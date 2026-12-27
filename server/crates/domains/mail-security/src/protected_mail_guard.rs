@@ -7,7 +7,7 @@
 use crate::exchange_smime_facade::{
     self as facade, Action, Encryption, OmeRights, Policy, Submission,
 };
-use setjoin_authz::principals::{MailboxPrincipal, UserPrincipal};
+use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId, MessageId};
 use std::num::NonZeroU32;
 
@@ -116,6 +116,29 @@ pub enum Denial {
     UnverifiedOutput,
 }
 
+impl Scope {
+    fn validate(&self) -> Result<(), Denial> {
+        if self.tenant_id <= 0
+            || self.generation == Generation(0)
+            || self.input_sha256 == Digest([0; 32])
+        {
+            return Err(Denial::InvalidScope);
+        }
+        Ok(())
+    }
+}
+
+fn check_authority(authority: &MailboxAuthority, intent: &Intent<'_>) -> Result<(), Denial> {
+    let allowed = match intent {
+        Intent::Send { .. } => authority.can_submit(),
+        Intent::Read { .. } => authority.can_read(),
+    };
+    if !allowed {
+        return Err(Denial::Unauthorized);
+    }
+    Ok(())
+}
+
 impl<'a> Request<'a> {
     /// Resolve the message and its immutable input in the authenticated mailbox.
     pub fn new(
@@ -143,6 +166,16 @@ impl<'a> Request<'a> {
             message,
             input_sha256,
         };
+        Self::from_scope(scope, mailbox.authority(), intent)
+    }
+
+    fn from_scope(
+        scope: Scope,
+        authority: &MailboxAuthority,
+        intent: Intent<'a>,
+    ) -> Result<Self, Denial> {
+        check_authority(authority, &intent)?;
+        scope.validate()?;
         Ok(Self { scope, intent })
     }
 
@@ -153,11 +186,8 @@ impl<'a> Request<'a> {
 
     fn check(&self, grant: Option<&Grant>, now: i64) -> Result<Binding, Denial> {
         let grant = grant.ok_or(Denial::Unauthorized)?;
-        if self.scope.tenant_id <= 0
-            || self.scope.generation == Generation(0)
-            || self.scope.input_sha256 == Digest([0; 32])
-            || grant.binding.credential_revision == Generation(0)
-        {
+        self.scope.validate()?;
+        if grant.binding.credential_revision == Generation(0) {
             return Err(Denial::InvalidScope);
         }
         if grant.binding.scope != self.scope {
@@ -257,6 +287,7 @@ mod tests {
         tests::{leaf, resolved},
         CertificateError, EncryptionPolicy, Mailbox,
     };
+    use setjoin_authz::principals::DelegatePermission as Permission;
     use setjoin_contracts::ids::InvalidId;
 
     const NOW: i64 = 1_900_000_000;
@@ -350,6 +381,44 @@ mod tests {
         let mut rotated = grant;
         rotated.binding.credential_revision = Generation(8);
         assert_eq!(release(&rotated, NOW), Err(Denial::UnverifiedOutput));
+    }
+
+    #[test]
+    fn construction_requires_mailbox_authority_for_each_intent() -> Result<(), InvalidId> {
+        let scope = scope()?;
+        let method = Encryption::Ome(OmeRights::EncryptOnly);
+        let submission = Submission {
+            action: Action::Send,
+            encryption: method,
+            confirmed_rights: Some(OmeRights::EncryptOnly),
+            signer: None,
+            recipients: &[NO_CERT],
+        };
+        let delegated = |permission| MailboxAuthority::Delegated([permission].into());
+        let empty = MailboxAuthority::Delegated(Default::default());
+        let denied = Err(Denial::Unauthorized);
+        for (authority, expected_send, expected_read) in [
+            (MailboxAuthority::Owner, Ok(()), Ok(())),
+            (empty, denied, denied),
+            (delegated(Permission::Read), denied, Ok(())),
+            (delegated(Permission::ManageCalendar), denied, denied),
+            (delegated(Permission::SendAs), Ok(()), Ok(())),
+            (delegated(Permission::SendOnBehalf), Ok(()), Ok(())),
+            (delegated(Permission::FullAccess), Ok(()), Ok(())),
+        ] {
+            let admit = |intent| Request::from_scope(scope, &authority, intent).map(|_| ());
+            assert_eq!(
+                admit(send(scope, method, &submission).intent),
+                expected_send,
+                "send with {authority:?}"
+            );
+            assert_eq!(
+                admit(read(scope, Some(method), View::Body).intent),
+                expected_read,
+                "read with {authority:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -543,6 +612,10 @@ mod tests {
         let operation = Operation::Decrypt(View::Body);
         for invalid in [
             Scope {
+                tenant_id: -1,
+                ..scope
+            },
+            Scope {
                 tenant_id: 0,
                 ..scope
             },
@@ -559,6 +632,10 @@ mod tests {
             assert_eq!(
                 request.plan(Some(&grant(invalid, method, operation)), NOW),
                 Err(Denial::InvalidScope)
+            );
+            assert_eq!(
+                Request::from_scope(invalid, &MailboxAuthority::Owner, request.intent).err(),
+                Some(Denial::InvalidScope)
             );
         }
         let request = read(scope, Some(method), View::Body);
