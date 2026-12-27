@@ -6,7 +6,7 @@
 // (featureEnabled + capsAllowed + nativeAvailable), lock arc, aria-live channel,
 // and auto-merge quiet confirmation (UI-UX-PRO-MAX 2026-06-23).
 import { untrack } from 'svelte';
-import { online } from 'svelte/reactivity/window';
+import { createSubscriber } from 'svelte/reactivity';
 import { get } from 'svelte/store';
 import { isOfflineAvailable } from './store';
 import { personalIssueView, personalLease, readPersonalIssues, setMailLock } from './personalSession';
@@ -63,10 +63,21 @@ class OfflineState {
 	lockState = $state<LockState>('unlocked');
 	enrolled = $state(false); // biometric/passphrase set up — first-time vs return
 
+	#subscribeOnline = createSubscriber((update) => {
+		if (typeof window === 'undefined') return;
+		window.addEventListener('online', update);
+		window.addEventListener('offline', update);
+		return () => {
+			window.removeEventListener('online', update);
+			window.removeEventListener('offline', update);
+		};
+	});
+
 	controlsActive = $derived(this.featureEnabled && this.capsAllowed && this.nativeAvailable);
-	effectiveOffline = $derived(
-		this.workOffline || online.current === false
-	);
+	effectiveOffline = $derived.by(() => {
+		this.#subscribeOnline();
+		return this.workOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
+	});
 	// BiometricUnlock blocks the inbox iff offline-active and not yet unlocked.
 	needsUnlock = $derived(
 		this.controlsActive && this.effectiveOffline && this.lockState !== 'unlocked'

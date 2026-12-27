@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { flushSync } from 'svelte';
 
 describe('offline state', () => {
 	let offline: typeof import('./state.svelte').offline;
@@ -22,6 +23,40 @@ describe('offline state', () => {
 	it('effectiveOffline is true when Work-Offline is forced', () => {
 		offline.workOffline = true;
 		expect(offline.effectiveOffline).toBe(true);
+	});
+
+	it('effectiveOffline reacts to browser online/offline events without window.matchMedia', () => {
+		const originalMatchMedia = window.matchMedia;
+		const originalOnLineDescriptor = Object.getOwnPropertyDescriptor(navigator, 'onLine');
+		let onLine = true;
+		Object.defineProperty(window, 'matchMedia', { value: undefined, configurable: true, writable: true });
+		Object.defineProperty(navigator, 'onLine', { get: () => onLine, configurable: true });
+		const observed: boolean[] = [];
+		const stop = $effect.root(() => {
+			$effect(() => {
+				observed.push(offline.effectiveOffline);
+			});
+		});
+		try {
+			flushSync();
+			expect(observed).toEqual([false]);
+			onLine = false;
+			window.dispatchEvent(new Event('offline'));
+			flushSync();
+			expect(observed).toEqual([false, true]);
+			onLine = true;
+			window.dispatchEvent(new Event('online'));
+			flushSync();
+			expect(observed).toEqual([false, true, false]);
+		} finally {
+			stop();
+			Object.defineProperty(window, 'matchMedia', { value: originalMatchMedia, configurable: true, writable: true });
+			if (originalOnLineDescriptor) {
+				Object.defineProperty(navigator, 'onLine', originalOnLineDescriptor);
+			} else {
+				delete (navigator as unknown as { onLine?: boolean }).onLine;
+			}
+		}
 	});
 
 	it('needsUnlock is true only when offline + active + still locked', () => {
