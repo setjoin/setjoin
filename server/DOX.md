@@ -1515,6 +1515,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership. See the [contract](crates/domains/compliance/DOX.md) and [collaboration retention and case holds](crates/domains/compliance/DOX.md#collaboration-retention-and-case-holds-g21-stage-a-1153).
+  - [Mail retention review](crates/domains/mail/DOX.md#mail-retention-review) (A17 Stage A, #983) compares recovery and hold evidence and checks each exported item against its grant and audit receipt in memory.
 - `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, [link notices](crates/domains/mail-security/DOX.md#link-notices), scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
 - [Mail sensitivity labels](crates/domains/mail-security/DOX.md#mail-sensitivity-labels) (U01 Stage A, #985) distinguish advisory labels from enforced restrictions and check recipient grants in memory.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, curated-app and Office responses, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
