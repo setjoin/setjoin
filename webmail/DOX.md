@@ -2579,15 +2579,19 @@ index on tab changes. A failed read or ambiguous write requires a reload.
 
 Rule and pattern switches use the saved name. Removal requires confirming
 the selected row and its effect. The local sample check covers enabled
-patterns only, lists expressions the browser could not evaluate, and clears
-the result when the sample or saved list changes.
+patterns only. It lists expressions the browser could not evaluate and keeps
+known matches, withholding the total until all enabled patterns are checked.
+Changing the sample or saved list clears the result.
 
 S/MIME trust anchors require a successful list read before showing an empty
-state. Import and deletion require `mail.security`. A failed deletion keeps
-the selected fingerprint and error in the dialog. TLS settings require a
-successful status read and `security.write` to save. A null domain list means
-no configured domains. A successful save leaves restart and certificate
-verification instructions visible for the rest of the page session.
+state. Each anchor must have a 64-digit hexadecimal SHA-256 fingerprint.
+Import and deletion require `mail.security`. A definite rejection keeps the
+selected fingerprint and error in the dialog. After an uncertain deletion,
+Retry reloads the list and any further deletion requires fresh confirmation.
+TLS settings require a successful status read and `security.write` to save.
+A null domain list means no configured domains. A successful save leaves
+restart and certificate verification instructions visible for the rest of
+the page session.
 
 The shared panel aborts pending previews and clears results on candidate changes,
 errors or dismissal. HURT warnings are advisory. DLP shows counts only and

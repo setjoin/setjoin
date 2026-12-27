@@ -419,7 +419,7 @@ describe('admin mail rules and DLP workflows', () => {
 		expect(screen.getByText('Not tested')).toBeInTheDocument();
 	});
 
-	it('names unchecked patterns alongside matches and ignores disabled patterns', async () => {
+	it.each(['ok', 'miss'])('omits the total for incomplete checks of "%s" and keeps known matches', async (sample) => {
 		api.fetch.mockResolvedValueOnce({ ok: true, json: async () => [
 			{ name: 'Good', regex: 'ok', enabled: true, severity: 'high' },
 			{ name: 'Broken', regex: '[', enabled: true, severity: 'high' },
@@ -427,9 +427,10 @@ describe('admin mail rules and DLP workflows', () => {
 		] });
 		await renderPage();
 		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
-		await fireEvent.input(await screen.findByLabelText('Sample text'), { target: { value: 'ok' } });
+		await fireEvent.input(await screen.findByLabelText('Sample text'), { target: { value: sample } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Check' }));
-		expect(screen.getByText('Matches: 1')).toBeInTheDocument();
+		expect(screen.queryByText(/^Matches:/)).toBeNull();
+		if (sample === 'ok') expect(screen.getByText('Good (high)')).toBeInTheDocument();
 		expect(screen.getByText('Could not check: Broken')).toBeInTheDocument();
 	});
 

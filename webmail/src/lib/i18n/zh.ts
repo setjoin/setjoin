@@ -6669,6 +6669,7 @@ const zh: Record<string, string> = {
   "admin.tls.restart": "已保存。重启网关后配置生效。重启后请逐个核对各主机名实际提供的证书、颁发者和有效期。",
   "admin.tls.invalidStatus": "TLS 配置不完整或无效。",
   "admin.smime_trust.invalid": "信任锚清单无效。",
+  "admin.smime_trust.delete_uncertain": "无法确认是否已删除 {label}。请选择“重试”以重新加载信任锚清单。",
   "rules.forwardInvalid": "请输入一个有效的转发地址。",
   "rules.forwardConflict": "规则已更改。请重新打开以查看当前设置。",
   "rules.forwardUncertain": "无法确认是否保存成功。请先查看刷新后的列表，再决定是否重试。",

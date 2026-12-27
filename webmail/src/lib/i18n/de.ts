@@ -7112,6 +7112,7 @@ const de: Record<string, string> = {
   "admin.tls.restart": "Gespeichert. Starten Sie das Gateway neu, um die Einstellungen zu übernehmen. Prüfen Sie danach für jeden Hostnamen das ausgelieferte Zertifikat, den Aussteller und das Ablaufdatum.",
   "admin.tls.invalidStatus": "Unvollständige oder ungültige TLS-Einstellungen.",
   "admin.smime_trust.invalid": "Ungültige Liste der Vertrauensanker.",
+  "admin.smime_trust.delete_uncertain": "Das Löschen von {label} konnte nicht bestätigt werden. Wählen Sie „Erneut versuchen“, um die Liste der Vertrauensanker neu zu laden.",
   "rules.forwardInvalid": "Geben Sie eine gültige Weiterleitungsadresse ein.",
   "rules.forwardConflict": "Die Regel wurde geändert. Öffnen Sie sie erneut, um die aktuellen Einstellungen anzuzeigen.",
   "rules.forwardUncertain": "Das Speichern konnte nicht bestätigt werden. Prüfen Sie die aktualisierte Liste vor einem neuen Versuch.",

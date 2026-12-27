@@ -6948,6 +6948,7 @@ const en: Record<string, string> = {
   "admin.tls.restart": "Saved. Restart the gateway to apply the saved settings. After restart, check the certificate served for each hostname, including its issuer and expiry.",
   "admin.tls.invalidStatus": "Incomplete or invalid TLS settings.",
   "admin.smime_trust.invalid": "Invalid trust anchor list.",
+  "admin.smime_trust.delete_uncertain": "Could not confirm deletion of {label}. Select Retry to reload the trust anchor list.",
   "rules.forwardInvalid": "Enter one valid forwarding address.",
   "rules.forwardConflict": "This rule changed. Reopen it to see its current settings.",
   "rules.forwardUncertain": "The save could not be confirmed. Check the refreshed list before trying again.",

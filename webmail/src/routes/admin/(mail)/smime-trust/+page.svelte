@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { problemDetail } from '$lib/errors';
+	import { extractSafeErrorDetails, problemDetail } from '$lib/errors';
 	import { adminFetch } from '$lib/admin/client';
 	import { t } from '$lib/i18n';
 	import { Card, Badge, Button, Dialog, EmptyState, ListSkeleton, Spinner, showToast } from '$lib/components/ui';
@@ -57,6 +57,7 @@
 			const data = await res.json() as { anchors: TrustAnchor[] };
 			if (!Array.isArray(data?.anchors) || !data.anchors.every(anchor =>
 				Number.isSafeInteger(anchor?.id) && typeof anchor.label === 'string'
+				&& typeof anchor.fingerprint === 'string' && /^[a-f0-9]{64}$/i.test(anchor.fingerprint)
 				&& (anchor.notAfter === null || Number.isFinite(Date.parse(anchor.notAfter))))) {
 				throw new Error(t('admin.smime_trust.invalid'));
 			}
@@ -119,17 +120,22 @@
 		if (!deleteTarget || !canWrite || deleting) return;
 		deleteError = '';
 		deleting = true;
-		const id = deleteTarget.id;
+		const { id, label } = deleteTarget;
 		try {
 			const res = await adminFetch(`/admin/smime/trust-anchors/${id}`, { method: 'DELETE', onError: problemDetail });
-			if (!res.ok) {
-				deleteError = await failure(res);
-				return;
-			}
+			if (!res.ok) throw Object.assign(new Error(await failure(res)), { status: res.status });
 			deleteTarget = null;
 			await load();
 		} catch (e) {
-			deleteError = e instanceof Error ? e.message : 'Delete failed';
+			const { status } = extractSafeErrorDetails(e, { surface: 'admin' });
+			if (status && status >= 400 && status < 500 && status !== 408) {
+				deleteError = e instanceof Error ? e.message : 'Delete failed';
+				return;
+			}
+			// The server may have committed. Retry must read the list before a new confirmation.
+			anchors = [];
+			error = t('admin.smime_trust.delete_uncertain', { label });
+			deleteTarget = null;
 		} finally {
 			deleting = false;
 		}

@@ -481,7 +481,9 @@
 				{#if dlpLoaded}
 					<div class="dlp-results" role="status">
 						{#if testResult}
-							<p class="dlp-results-count">{t('rules.matchesFound', { count: testResult.matches.length })}</p>
+							{#if testResult.unchecked.length === 0}
+								<p class="dlp-results-count">{t('rules.matchesFound', { count: testResult.matches.length })}</p>
+							{/if}
 							{#each testResult.matches as match (match)}
 								<Badge variant="warning" label={`${match.name} (${match.severity})`} />
 							{/each}
