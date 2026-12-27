@@ -48,6 +48,7 @@ pub mod mfa_stepup_freshness_guard;
 pub mod numeric_date;
 pub mod oauth_scope_narrow_guard;
 pub mod password;
+pub mod pdf_envelope_key;
 pub mod policy_gate;
 pub mod policy_runtime;
 pub mod principals;

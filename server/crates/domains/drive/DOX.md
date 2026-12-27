@@ -219,6 +219,33 @@ CSV audit export reads 1,000-row pages with a 50,000-row ceiling. Escape
 formula cells before CSV quoting. A failed or forbidden first page leaves
 the 200 response with its header row.
 
+## PdfSet envelopes (#1532)
+
+Use one in-memory [`EnvelopeSlot`](src/pdf_envelope.rs) per signed PDF version.
+Load a fresh `AuthorizedVersion` for each operation. The [scoped read](src/sql.rs)
+requires a live file, `download`, `read_metadata`, the download manifest and
+matching V023 history for a PDF of 1 byte through 64 MiB. The positive tenant
+ID must match both the sealed principal and the space owner's `users.domain_id`.
+When RLS hides the owner row, resolve the directory-visible owner through the
+caller's primary mailbox and require the resolved user ID to match the owner.
+Missing owner evidence denies access. Guests must also match the owner's
+domain. A guest provisioned under `guest.invalid` cannot open an envelope
+in the inviting user's domain even with download permission.
+
+Opening needs only that read proof. Wrapping also requires `modify_content`
+and deletion requires `delete`. Guests and members of Chat or Meet spaces
+receive no mutation grants for those slots. Check scope before protection.
+The [tenant key](../../authz/DOX.md#pdfset-envelope-keys)
+authenticates the space, file, version and protection flags at wrap time.
+Check the stored frame SHA-256 and the original Drive size and SHA-256 on open.
+The caller supplies already signed bytes and retains responsibility for export grants.
+
+Serialize slot changes with protection updates. Deletion and same-key replacement
+require an authentic original and a current clear tag, Legal Hold and WORM state.
+The wrap-time flags remain historical after release. Unit tests cover exact bytes,
+scope, tampering, key failures and all protection combinations. Stage B adds no
+route or durable write. V023 remains authoritative for actual Drive mutations.
+
 ## Files-On-Demand (F08 Stage A, #1151)
 
 Use one [in-memory policy](src/files_on_demand_policy.rs) per authorized local
