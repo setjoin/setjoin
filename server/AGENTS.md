@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go server deleted in `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md), closing the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md)). PL/pgSQL reducers (`sql/reducers/`) remain business authority; each request has one writer. The [setjoind host](bins/setjoind/DOX.md) composes the HTTP, auth, protocol and worker subsystems. JMAP ignores its retired pilot flags; see the [family contract](crates/domains/jmap/DOX.md).
-[DOX.md](DOX.md) is the detailed provenance, startup/protocol contract, and qualification reference for the workspace (deployment/installer contracts live in [`deploy/AGENTS.md`](../deploy/AGENTS.md)).
+Deleting the Go server in `#142` ([ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) completed Go-free spec `#25` and the [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md) migration. PL/pgSQL reducers (`sql/reducers/`) remain business authority. Each request has one writer. [JMAP](crates/domains/jmap/DOX.md) ignores retired pilot flags.
+[DOX.md](DOX.md) covers provenance, startup, protocols and qualification (deployment and installation in [`deploy/AGENTS.md`](../deploy/AGENTS.md)).
 
 ## Layout and ownership
 
 - `Cargo.toml` — workspace (resolver 2, edition 2021, `rust-version` 1.97.1):
-  - [setjoind](bins/setjoind/DOX.md) alone hosts HTTP, [Exchange, Drive Git and status](bins/setjoind/DOX.md#exchange-http), [auth](bins/auth/DOX.md), [SAML](bins/auth/DOX.md#continuation-compatibility), listeners and workers. See [shutdown](bins/setjoind/DOX.md#verification), [library preflights](bins/setjoind/DOX.md#library-preflight-helpers), [mailctl](bins/mailctl/DOX.md) ([upgrades](bins/mailctl/DOX.md#direct-database-commands-354)), and asrbot.
+  - [setjoind](bins/setjoind/DOX.md) alone hosts HTTP, protocols, [Exchange, Drive Git and status](bins/setjoind/DOX.md#exchange-http), [auth](bins/auth/DOX.md), [SAML](bins/auth/DOX.md#continuation-compatibility), listeners and workers. See [shutdown](bins/setjoind/DOX.md#verification), [library preflights](bins/setjoind/DOX.md#library-preflight-helpers), [mailctl](bins/mailctl/DOX.md) ([upgrades](bins/mailctl/DOX.md#direct-database-commands-354)), and asrbot.
   - [HTTP wire](crates/http-wire/DOX.md) shares bounded readers, byte ranges and JSON/XML escaping, checks complete JSON documents and builds RFC 9457 responses using [Edge](crates/edge-contract/DOX.md) types. Use [strict JSON decoding](crates/contracts/DOX.md#json-documents-760) and [strict UUID parsing](crates/contracts/DOX.md#uuid-identifiers-760). [Transactional reads](crates/pg/DOX.md#complete-query-results-760) must finish before a success response.
   - [Task reminders](crates/domains/jmap/DOX.md#task-reminders)
   - [Identity self-service](crates/domains/identity/DOX.md#mailserver-self-service-494) covers the [latest migration receipt](crates/domains/identity/SELF_SERVICE.md#latest-migration-receipt).
@@ -23,7 +23,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
   - [Conformance](tests/conformance/DOX.md) and `tests/sql-contracts` — live protocol assertions, shared fixtures and PostgreSQL verification (`DOX.md#conformance-harness-contract`).
 - `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).
 - `tools/bench-mark-read/` — standalone benchmark package; see [benchmark details](DOX.md#benchmark-details).
-- Full per-crate/per-binary ownership catalog and companion `DOX.md` links: [DOX.md](DOX.md#workspace-layout-and-crate-ownership).
+- Crate and binary owners and DOX links: [DOX.md](DOX.md#workspace-layout-and-crate-ownership).
 
 ## Local contracts
 

@@ -198,8 +198,11 @@ synthetic copy. Supply an independent snapshot of the original version and
 current permissions. The command never retrieves credentials, launches an
 editor or writes a file. The snapshot is advisory and cannot authorize a save.
 
-The UTF-8 JSON file (16 KiB maximum) contains the following fields. Replace
-the digest placeholder with the exact 64 hex digits recorded for the original
+The UTF-8 JSON file (16 KiB maximum) must use the named objects shown below.
+Positional arrays, duplicate keys and unknown fields are rejected at every level.
+Both inputs must be regular files. Inspection rejects symlinks at the final
+path component and checks the opened file against the original device and inode.
+Replace the digest placeholder with the original's recorded 64 hex digits
 and use its actual size in bytes.
 
 ```json

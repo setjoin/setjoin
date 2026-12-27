@@ -73,6 +73,8 @@ declaration bound to the main root name determines the family and version.
 The XML element walker rejects multiple roots and trailing content.
 Word field instructions and delimiters in the main part, conventional Word
 XML parts and WordprocessingML XML content types require external handling.
+The scanner matches the base media type even when parameters follow it and
+the part is outside `word/`.
 This includes ordinary fields such as page numbers. The scanner records the
 part name once without evaluating field codes or exposing their arguments.
 Embedded object and control markers also require external handling even

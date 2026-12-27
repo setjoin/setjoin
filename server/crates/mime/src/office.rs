@@ -118,11 +118,22 @@ pub enum PermissionState {
 /// `Unknown` is never treated as granted. `Default` is intentionally all
 /// `Unknown` so a caller cannot forget to supply authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PermissionFacts {
+    #[serde(deserialize_with = "permission_string")]
     pub read: PermissionState,
+    #[serde(deserialize_with = "permission_string")]
     pub download: PermissionState,
+    #[serde(deserialize_with = "permission_string")]
     pub edit: PermissionState,
+}
+
+// Serde also accepts externally tagged unit variants such as {"allowed":null}.
+fn permission_string<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<PermissionState, D::Error> {
+    use serde::{de::IntoDeserializer, Deserialize};
+    PermissionState::deserialize(String::deserialize(decoder)?.into_deserializer())
 }
 
 impl Default for PermissionFacts {
@@ -142,7 +153,7 @@ impl Default for PermissionFacts {
 /// surrounding whitespace), otherwise preflight blocks before inspecting
 /// content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OriginalLocator {
     pub space_id: i64,
     pub node_id: i64,
@@ -756,14 +767,12 @@ enum MimeHint {
     },
 }
 
+fn media_type_base(raw: &str) -> &str {
+    raw.split_once(';').map_or(raw, |(base, _)| base).trim()
+}
+
 fn mime_hint(declared: Option<&str>) -> Option<MimeHint> {
-    let raw = declared?;
-    let base = raw
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let base = media_type_base(declared?).to_ascii_lowercase();
     if base.is_empty() {
         return None;
     }
@@ -1444,7 +1453,7 @@ fn inspect_ooxml(
                         .is_some_and(|content_type| {
                             content_type.contains("wordprocessingml.settings")
                                 || (content_type.contains("wordprocessingml.")
-                                    && content_type.ends_with("+xml"))
+                                    && media_type_base(&content_type).ends_with("+xml"))
                         })
             })
             .cloned()
@@ -1912,12 +1921,7 @@ fn parse_ooxml_root(xml: &[u8]) -> Result<(OfficeFamily, OoxmlVersion), RootErro
 }
 
 fn classify_main_content_type(content_type: &str) -> Option<(OfficeFamily, OoxmlVariant)> {
-    let base = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let base = media_type_base(content_type).to_ascii_lowercase();
     let family = if base.contains("wordprocessingml") || base.contains("ms-word") {
         OfficeFamily::Word
     } else if base.contains("spreadsheetml") || base.contains("ms-excel") {

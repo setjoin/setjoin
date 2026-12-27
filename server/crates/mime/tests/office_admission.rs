@@ -582,7 +582,21 @@ fn word_fields_in_main_and_secondary_parts_never_activate() {
     let header = format!(
         r#"<w:hdr xmlns:w="{WORD_NS}"><w:r><w:instrText>DD</w:instrText></w:r><w:r><w:instrText>E synthetic</w:instrText></w:r></w:hdr>"#
     );
+    let outside = "parts/header.xml";
+    let types = content_types(&[
+        ("word/document.xml", WORD_CT),
+        (outside, "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml ; charset=utf-8"),
+    ]);
     for (part, bytes) in [
+        (
+            outside,
+            zip(&[
+                ("[Content_Types].xml".to_owned(), types),
+                ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+                ("word/document.xml".to_owned(), word_document()),
+                (outside.to_owned(), header.as_bytes().to_vec()),
+            ]),
+        ),
         ("word/document.xml", docx_with_main(main.as_bytes())),
         (
             "word/header1.xml",

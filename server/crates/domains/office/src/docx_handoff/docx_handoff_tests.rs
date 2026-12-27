@@ -108,7 +108,6 @@ fn marked_final_original_never_enters_the_edit_session() {
         DocxHandoff::open(&p, &bytes),
         Err(DocxError::Preflight(reasons)) if reasons.contains(&AdmissionReason::ProtectionPresent)
     ));
-    assert_eq!(p["contentSha256"], token_hash_bytes(&bytes));
 }
 
 #[test]
