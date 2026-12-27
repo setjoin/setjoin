@@ -114,6 +114,12 @@ pub static LTSC_2024: Catalog = Catalog {
     build: "Excel LTSC 2024 Windows 2408",
     entries: &[
         baseline(
+            "FIELDVALUE",
+            &["_xlfn.FIELDVALUE"],
+            r#"FIELDVALUE(B1,"Name")"#,
+            "Windows LTSC 2024 16.0.17932 returned #FIELD! (COM -2146826239). Linked data requires authorized Microsoft 365 service access or returns #BLOCKED!.",
+        ),
+        baseline(
             "SEQUENCE",
             &["_xlfn.SEQUENCE"],
             "SEQUENCE(A1)",
