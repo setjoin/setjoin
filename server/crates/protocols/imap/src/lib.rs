@@ -49,6 +49,7 @@ mod registry {
     pub use setjoin_threat::registry::*;
 }
 pub mod search_ast_planner;
+pub mod search_query_depth_guard;
 pub mod select_mailbox_acl_guard;
 mod session;
 pub mod shared_namespace;

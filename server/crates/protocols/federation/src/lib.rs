@@ -5,6 +5,7 @@ pub mod error;
 pub mod flags;
 pub mod log;
 pub mod oidc_discovery_pin_guard;
+pub mod oidc_pkce_challenge_guard;
 pub mod receiver;
 pub mod saml_assertion_window_guard;
 pub mod saml_slo_logout_guard;

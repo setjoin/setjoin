@@ -12,6 +12,7 @@ pub mod attr_redaction_acl;
 pub mod bind_throttle_guard;
 mod cancel;
 pub mod control_allowlist;
+pub mod control_allowlist_guard;
 pub mod deref_alias_policy_guard;
 mod directory;
 pub mod dirsync_cookie_plan;
