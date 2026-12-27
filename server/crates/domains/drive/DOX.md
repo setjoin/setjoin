@@ -86,6 +86,21 @@ the internal admission flag. A subsequent membership revocation can empty
 the fresh manifest read, while the admitted open remains auditable.
 Unconfigured preview storage returns 503 before writing an audit event.
 
+## Sync revocation (F05 Stage A, #1041)
+
+Keep one [`SyncGuard`](src/sync_revocation.rs) per mirror slot. Stop on
+revocation or account switch. Start reconnect before awaiting authorization.
+Admission matches the pinned origin, managed root, owner, generation and ACL
+epoch to a fresh grant. Recheck file rights before cache opens, transfers,
+each chunk and completion. Capture the originating session in the transport
+callback. An earlier receipt cannot settle a retry after switching back to
+the same account.
+
+The host serializes checks with effects and quarantines retired managed
+copies. Report plaintext exports as beyond remote recall. The
+`sync_revocation::tests` cases use synthetic inputs. Runtime enforcement
+and isolated OneDrive comparison remain unverified.
+
 ## Sync diagnostics (F16 Stage A, #1121)
 
 [`sync_fault_diagnosis`](src/sync_fault_diagnosis.rs) plans in memory for one
