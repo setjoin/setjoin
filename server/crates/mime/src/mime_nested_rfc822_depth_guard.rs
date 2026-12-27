@@ -197,7 +197,8 @@ impl<'a> Entity<'a> {
                     headers::Error::Headers(HeaderError::TooManyFields) => Error::HeaderLimit,
                     _ => Error::InvalidHeaders,
                 })?;
-                let end = crate::bytes::find(self.wire, b"\r\n\r\n").ok_or(Error::InvalidHeaders)?;
+                let end =
+                    crate::bytes::find(self.wire, b"\r\n\r\n").ok_or(Error::InvalidHeaders)?;
                 let (block, tail) = self
                     .wire
                     .split_at_checked(end)

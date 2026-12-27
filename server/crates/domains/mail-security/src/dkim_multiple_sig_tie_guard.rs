@@ -581,10 +581,7 @@ mod tests {
             state: State::Quarantined,
             ..LIVE
         };
-        assert_eq!(
-            guard.admit(quarantined, 10, |_| false),
-            Err(InvalidScope)
-        );
+        assert_eq!(guard.admit(quarantined, 10, |_| false), Err(InvalidScope));
         assert_eq!(guard.admit(quarantined, 10, |_| true), Err(Quarantined));
     }
 }
