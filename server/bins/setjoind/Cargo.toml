@@ -53,6 +53,7 @@ setjoin-http-adapters = { path = "../../crates/http-adapters" }
 setjoin-http-wire = { path = "../../crates/http-wire", features = ["artifact"] }
 setjoin-identity = { path = "../../crates/domains/identity", features = ["in-process-authority"] }
 setjoin-imap = { path = "../../crates/protocols/imap" }
+setjoin-jmap = { path = "../../crates/domains/jmap" }
 setjoin-ldap = { path = "../../crates/protocols/ldap" }
 setjoin-mail-security = { path = "../../crates/domains/mail-security" }
 setjoin-mailboxes = { path = "../../crates/domains/mailboxes" }
@@ -119,7 +120,6 @@ setjoin-config-secret = { path = "../../crates/config-secret" }
 setjoin-conformance = { path = "../../tests/conformance" }
 setjoin-db = { path = "../../crates/db" }
 setjoin-guests = { path = "../../crates/domains/guests" }
-setjoin-jmap = { path = "../../crates/domains/jmap" }
 setjoin-meet = { path = "../../crates/domains/meet" }
 setjoin-mime = { path = "../../crates/mime" }
 setjoin-notes = { path = "../../crates/domains/notes" }
@@ -182,6 +182,10 @@ path = "tests/drive_dispatch.rs"
 [[test]]
 name = "exchange_protocol_mount"
 path = "tests/exchange_protocol_mount.rs"
+
+[[test]]
+name = "exchange_service_host"
+path = "tests/exchange_service_host.rs"
 
 [[test]]
 name = "identity_source_runtime"
