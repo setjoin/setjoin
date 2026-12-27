@@ -1476,6 +1476,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - [Direct database tests](bins/mailctl/DOX.md#direct-database-commands-354) verify V003 through V006 retirements, including rollback and unchanged migration, device, timer and quarantine data. Fixture restoration releases partition locks between DDL statements.
 - `crates/domains/approvals` (`setjoin-approvals`, #269) — F10; read its [DOX.md](crates/domains/approvals/DOX.md).
 - `crates/domains/chat` (`setjoin-chat`, #266) — [F12 slices and compliance adapters](crates/domains/chat/DOX.md) and [in-memory team channel membership](crates/domains/chat/DOX.md#team-channel-membership-g05-stage-a-1166).
+- `crates/domains/chat` (`setjoin-chat`, #266) — [F12 and compliance adapters](crates/domains/chat/DOX.md) and [internal DM and group sends](crates/domains/chat/DOX.md#internal-dm-and-group-sends) (#1167).
 - Shared [UUID, JSON, command digest, CSV and timestamp formats](crates/contracts/DOX.md) (#266, #682).
 - Conformance fixture boundaries: [contract](tests/conformance/DOX.md) (#266).
 - F12 user channel scope and HTTP tests: [Chat contract](crates/domains/chat/DOX.md#user-channel-scope-267) (#267).
