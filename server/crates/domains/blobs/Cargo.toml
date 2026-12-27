@@ -30,6 +30,7 @@ tokio-util = { version = "=0.7.20", default-features = false }
 setjoin-http-wire = { path = "../../http-wire" }
 
 [dev-dependencies]
+tokio-postgres = "0.7.18"
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }
 
 [lints]

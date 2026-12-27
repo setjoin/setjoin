@@ -1,5 +1,4 @@
 import { EDGE_DEFAULT_ALLOW_STATUSES, createEdgeClient, toEdgeProblemError, type components } from '$lib/edge/client';
-import { httpRequest } from '$lib/http';
 import type { Attachment, Mutation } from './types';
 
 const edge = createEdgeClient({ cache: 'no-store', timeoutMs: 120_000,
@@ -92,14 +91,18 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 				signal, params: { path: { pageId, attachmentId }, header: { ...header, 'If-Match': etag } }
 			}).then(removed),
 		download: async (pageId: string, file: Attachment) => {
-			const page = encodeURIComponent(pageId);
-			const id = encodeURIComponent(file.id);
-			const generation = encodeURIComponent(file.generation);
-			const res = await httpRequest(`/api/notes/${page}/attachments/${id}/content/${generation}`, {
-				signal, cache: 'no-store', stillCurrent: () => !signal.aborted, allowStatuses: [403, 404]
-			});
-			if (!res.ok) throw toEdgeProblemError(null, res);
-			const bytes = await res.blob();
+			signal.throwIfAborted();
+			const { response, error } = await edge.GET(
+				'/api/notes/{pageId}/attachments/{attachmentId}/content/{generation}',
+				{
+					signal, parseAs: 'stream',
+					params: { path: { pageId, attachmentId: file.id, generation: file.generation } }
+				}
+			);
+			signal.throwIfAborted();
+			if (!response.ok) throw toEdgeProblemError(error, response);
+			const bytes = await response.blob();
+			signal.throwIfAborted();
 			if (bytes.size !== file.sizeBytes) throw new Error('Incomplete attachment');
 			return bytes;
 		}

@@ -41,3 +41,7 @@ path = "tests/suite_misc.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "dirsync_delta_fence_e2e"
+path = "tests/dirsync_delta_fence_e2e.rs"
