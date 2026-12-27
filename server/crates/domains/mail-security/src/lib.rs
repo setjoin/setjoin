@@ -66,6 +66,7 @@ pub mod spf_eval_depth_guard;
 pub mod spf_include_cycle_guard;
 pub mod spf_lookup_budget_guard;
 pub mod spf_macro_guard;
+pub mod spf_ptr_lookup_ban_guard;
 pub mod spf_redirect_loop_guard;
 pub mod sql;
 pub mod threat;

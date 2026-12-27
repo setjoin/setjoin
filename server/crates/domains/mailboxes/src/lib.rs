@@ -44,6 +44,7 @@ pub mod mailbox_oof_external_ban_guard;
 pub mod mailbox_quota;
 pub mod mailbox_quota_warn_guard;
 pub mod mailbox_retention_tag_cap_guard;
+pub mod mailbox_shared_quota_cap_guard;
 pub mod mailboxes;
 pub mod migration;
 pub mod migration_batch_scheduler;

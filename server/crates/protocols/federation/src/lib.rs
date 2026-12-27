@@ -8,6 +8,7 @@ pub mod log;
 pub mod oauth_device_code_cap_guard;
 pub mod oauth_dpop_proof_guard;
 pub mod oauth_jar_request_guard;
+pub mod oauth_refresh_rot_cap_guard;
 pub mod oidc_backchannel_logout_guard;
 pub mod oidc_discovery_pin_guard;
 pub mod oidc_nonce_binding_guard;
