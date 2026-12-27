@@ -214,6 +214,12 @@ async fn ca_membership_cannot_grant_directory_access_at_the_same_group_id() -> R
     assert!(!before.get::<_, bool>(0));
     assert!(before.get::<_, bool>(1));
 
+    tx.execute(
+        "INSERT INTO mailboxes(user_id,domain_id,email,display_name,type,is_primary)
+         VALUES ($1,$2,'member@groups.example.org','Member','personal',true)",
+        &[&user, &domain],
+    )
+    .await?;
     tx.execute("INSERT INTO user_identity_links(user_id,source_id,external_subject,purposes,state,link_method)
         VALUES ($1,$2,'anchor',ARRAY['provision'],'active','hard_anchor')", &[&user,&id]).await?;
     for expected in [true, false] {

@@ -173,7 +173,8 @@ async fn signed_traversal_and_posix_aliases_cannot_redirect_io() -> Result<(), S
             "posix: invalid object key"
         );
     }
-    std::os::unix::fs::symlink(&workspace.0, workspace.0.join("primary/bl/link")).unwrap();
+    std::fs::create_dir_all(workspace.0.join("primary/bl/bl")).unwrap();
+    std::os::unix::fs::symlink(&workspace.0, workspace.0.join("primary/bl/bl/link")).unwrap();
     let alias = format!("bl/link/{HASH}");
     assert!(primary
         .put(&alias, vec![0])
