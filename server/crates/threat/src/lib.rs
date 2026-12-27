@@ -5,6 +5,7 @@ mod denylist;
 pub mod email_homograph_punycode_guard;
 pub mod email_html_form_action_ban_guard;
 pub mod email_lnk_shortcut_block_guard;
+pub mod email_qr_code_phish_cap_guard;
 pub mod html_smuggling_guard;
 pub mod macro_doc_policy_guard;
 pub mod macro_ole_stream_guard;

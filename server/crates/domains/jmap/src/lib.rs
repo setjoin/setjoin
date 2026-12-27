@@ -19,6 +19,7 @@ pub mod http;
 pub mod http_blob;
 pub mod identity;
 pub mod jmap_blob_copy_cap_guard;
+pub mod jmap_email_import_cap_guard;
 pub mod jmap_email_parse_cap_guard;
 pub mod jmap_mailbox_set_acl_guard;
 pub mod jmap_push_subscription_cap_guard;
