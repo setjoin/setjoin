@@ -756,6 +756,18 @@ Run `cargo test --locked -p setjoin-office --lib docx_review_merge::` from `serv
 Office feature flags stay default-OFF. Native Excel LTSC 2024 reopen,
 cross-sheet recalculation and save parity remain **pending**.
 
+The [P10 Stage A guard](src/xlsx_drive_handoff_guard.rs) models a single
+Drive head in memory. Share one `DriveHead` per tenant, space and file across
+writers. Pass `validate_and_advance` the producer's metadata and prepared
+bytes, an independently resolved live write grant (`None` on denial or
+uncertainty) and a Drive-assigned version ID. The actor, scope, grant epoch
+and base must match exactly. The new ID must exceed the head. The guard
+checks the XLSX MIME, filename extension, nonzero length and SHA-256 before
+advancing. The immutable result preserves the producer's fresh, stale or
+unknown formula-cache marker. Refusals leave the head unchanged. This
+model performs no storage operations. Durable saves still use the reducer
+and conflict handling below.
+
 1. Resolve `projection` using the launch token and load the projected content.
    Pass the immutable `Launch`, selected Drive version ID and original bytes
    to `Edit::open`. The pin records the launch, session, actor, file, base,

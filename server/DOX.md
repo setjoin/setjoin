@@ -1554,6 +1554,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [DOCX notes and bibliography](crates/domains/office/DOX.md#docx-notes-and-bibliography-b07-stage-a-1071) checks note pairs and citation keys and plans renumbering in memory.
 - [DOCX review merge](crates/domains/office/DOX.md#docx-review-merge-1074) checks scoped B17 inputs and retains both reviews in unresolved paragraph conflicts.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067).
+- [P10 XLSX handoff guard](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) validates prepared bytes, write grants and version changes in memory.
 - [Pivot chart refresh](crates/domains/office/DOX.md#pivot-chart-refresh-c07-stage-a-1162) checks source, pivot and chart bindings in memory.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [workbook data model policy](crates/domains/office/DOX.md#workbook-data-model-policy-c12-1163-stage-a).
 - [XLSX coauthoring policy](crates/domains/office/DOX.md#xlsx-coauthoring-policy-c16-stage-a-1173) checks edit revisions, pending drafts and comment threads in memory.
