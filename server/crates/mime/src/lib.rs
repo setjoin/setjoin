@@ -21,6 +21,7 @@ mod media;
 pub mod mime_boundary_collision_guard;
 pub mod mime_boundary_nesting_guard;
 pub mod mime_charset_confusable_guard;
+pub mod mime_cte_smuggle_ban_guard;
 pub mod mime_encoded_word_depth_guard;
 pub mod mime_encoded_word_len_guard;
 pub mod mime_filename_spoof_ext_guard;

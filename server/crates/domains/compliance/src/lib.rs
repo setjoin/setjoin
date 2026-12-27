@@ -25,6 +25,7 @@ pub mod compliance_export_watermark_guard;
 pub mod compliance_hold_expiry_lock_guard;
 pub mod compliance_journal_encrypt_guard;
 pub mod compliance_journal_ndr_pin_guard;
+pub mod compliance_journal_wrap_pin_guard;
 pub mod compliance_lit_hold_quota_guard;
 pub mod compliance_retention_label_guard;
 pub mod compliance_retention_lock_pin_guard;

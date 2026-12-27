@@ -67,6 +67,7 @@ pub mod transport_bcc_copy_cap_guard;
 pub mod transport_disclaimer_cap_guard;
 pub mod transport_disclaimer_dup_guard;
 pub mod transport_disclaimer_html_cap_guard;
+pub mod transport_disclaimer_lock_guard;
 pub mod transport_dlp_incident_cap_guard;
 pub mod transport_dlp_notify_cap_guard;
 pub mod transport_dlp_notify_pin_guard;

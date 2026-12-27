@@ -15,6 +15,7 @@ pub mod api_token_scope_guard;
 pub mod auth_authority;
 pub mod authz_breakglass_audit_pin_guard;
 pub mod authz_delegation_chain_cap_guard;
+pub mod authz_delegation_depth_cap_guard;
 pub mod authz_elevated_jit_ttl_guard;
 pub mod authz_policy_version_pin_guard;
 pub mod authz_resource_tenant_pin_guard;
