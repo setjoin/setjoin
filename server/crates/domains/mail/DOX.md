@@ -43,3 +43,22 @@ contents with one LF between blocks and fails above 128 KiB.
 The module performs no I/O, HTML rendering or stationery import. Existing
 `EmailTemplate/*` handlers are unchanged. Synthetic unit tests cover the planner.
 Outlook Classic comparison and assistive technology checks remain pending.
+
+## Cross-terminal notifications and accessibility
+
+The [A18 Stage A verifier](../jmap/src/notification_a11y.rs) (#984) lives in
+`setjoin-jmap` after the mail crate rename (#252). For each reader in the
+[Webmail matrix](../../../../webmail/DOX.md#cross-terminal-notifications-and-accessibility-984),
+it checks nine zh/en/de paths for reading, sending and meeting responses,
+including keyboard exit, focus, announcements, contrast and reflow at 200%.
+Missing paths stay pending. A synthetic pass covers only that reader.
+
+Share one in-memory guard per tenant, actor, mailbox and generation. Supply a
+fresh scoped check with an increasing sequence on receive, reconnect and click.
+Do Not Disturb suppresses alerts. Locked, shared or uncertain surfaces withhold
+visual and spoken details. Up to 256 receipts suppress duplicates across devices.
+Only the original terminal can open once with a fresh grant on a private surface.
+
+[Unit tests](../jmap/src/notification_a11y/tests.rs) use synthetic data only.
+Live delivery, second-device replay, revocation and isolated Outlook Classic
+and Windows screen reader comparisons remain pending. No runtime wiring.
