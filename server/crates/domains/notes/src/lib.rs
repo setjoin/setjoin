@@ -29,6 +29,7 @@ pub mod note_canvas_layout;
 pub mod note_dual_sync;
 pub mod note_offline_merge;
 pub mod notebook_export_cap;
+pub mod notebook_import_preflight;
 pub mod notebook_share_cap;
 pub mod notebook_share_link_guard;
 pub mod notebook_trash_purge_guard;

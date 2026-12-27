@@ -323,6 +323,16 @@ or change to `feature.notes`.
 
 ## OneNote preflight and import plan (E11, #1114)
 
+`src/notebook_import_preflight.rs` adds a read-only Stage A check before
+planning a live import. Pass the verified write scope, requested destination,
+decoded inventory, current source grants and an independent lowercase SHA-256
+manifest keyed by attachment ID. Use local ASCII identifiers and represent
+links separately from literal text. Groups count toward the section limit,
+depth counts the root and leaves, and repeated payloads count each time.
+Scope, structure, path, resource, budget or digest errors reject the inventory.
+A blocked report stops import. Otherwise review `LossyFallback` items and
+`unsupported()` before proceeding. The report grants no write authority.
+
 `src/onenote_import.rs` operates on one decoded notebook inventory in memory.
 Supply opaque, notebook-unique item IDs, explicit parent IDs and placeholders
 for missing or inaccessible items. Keep page text separate from quotations.
