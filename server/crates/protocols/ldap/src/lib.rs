@@ -45,6 +45,7 @@ pub mod schema_query_cap_guard;
 pub mod search_base_scope_guard;
 pub mod search_timeout_guard;
 pub mod sort_key_allowlist;
+pub mod sync_repl_cookie_guard;
 mod tls;
 pub mod vlv_cursor_cap;
 pub mod vlv_sort_control_guard;

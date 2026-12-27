@@ -13,6 +13,7 @@ pub mod arc_seal_chain_guard;
 pub mod arc_signer_policy;
 pub mod bimi_cache_guard;
 pub mod bimi_svg_policy_guard;
+pub mod bimi_svg_tiny_ps_guard;
 pub mod bimi_vmc_chain_guard;
 pub mod bimi_vmc_policy;
 pub mod bimi_vmc_verify_guard;

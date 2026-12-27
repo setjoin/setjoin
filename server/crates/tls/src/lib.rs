@@ -10,6 +10,7 @@ pub mod client_reneg_block_guard;
 pub mod hsts_pin_header_guard;
 pub mod mtls_client_san_guard;
 pub mod ocsp_must_staple_guard;
+pub mod tls_key_update_cap_guard;
 mod policy;
 mod reloading_pem;
 pub mod session_resume_cap_guard;
