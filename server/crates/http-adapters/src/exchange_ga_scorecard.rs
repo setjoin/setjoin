@@ -189,6 +189,7 @@ pub enum CellBlocker {
     Failed(String),
     ProbeOnly,
     BlankEvidence,
+    DuplicateEvidence,
     MissingRevocations(Vec<ExchangeProtocol>),
     MissingMigrationCounts,
     MigrationDiscrepancy(MigrationCounts),
@@ -237,6 +238,7 @@ pub fn evaluate_ga_readiness(scorecard: &Scorecard) -> Result<GaVerdict, Vec<GaB
         .map(GaBlocker::ExclusionClaimed)
         .collect();
 
+    let mut seen_evidence = BTreeSet::new();
     for (client, journey) in matrix() {
         let mut cells = scorecard
             .cells
@@ -245,7 +247,17 @@ pub fn evaluate_ga_readiness(scorecard: &Scorecard) -> Result<GaVerdict, Vec<GaB
         let reason = match (cells.next(), cells.next()) {
             (None, _) => Some(CellBlocker::Missing),
             (Some(_), Some(_)) => Some(CellBlocker::Duplicate),
-            (Some(cell), None) if client.required() => cell.required_blocker(),
+            (Some(cell), None) if client.required() => match cell.required_blocker() {
+                Some(reason) => Some(reason),
+                None => match &cell.outcome {
+                    CellOutcome::Pass { evidence_ref }
+                        if !seen_evidence.insert(evidence_ref.trim()) =>
+                    {
+                        Some(CellBlocker::DuplicateEvidence)
+                    }
+                    _ => None,
+                },
+            },
             (Some(_), None) => None,
         };
         if let Some(reason) = reason {
@@ -478,6 +490,24 @@ mod tests {
                 Err(vec![GaBlocker::ExclusionClaimed(exclusion)])
             );
         }
+    }
+
+    #[test]
+    fn duplicate_evidence_ref_blocks_ga() {
+        let mut card = passing_scorecard();
+        let first_ref = match &cell_mut(&mut card, Outlook2024Ltsc, AutodiscoverSignIn).outcome {
+            CellOutcome::Pass { evidence_ref } => evidence_ref.clone(),
+            other => panic!("expected pass, got {other:?}"),
+        };
+        cell_mut(&mut card, AndroidOutlook, AutodiscoverSignIn).outcome = CellOutcome::Pass {
+            evidence_ref: format!("  {first_ref}  "),
+        };
+        assert_blocked(
+            &card,
+            AndroidOutlook,
+            AutodiscoverSignIn,
+            CellBlocker::DuplicateEvidence,
+        );
     }
 
     #[test]
