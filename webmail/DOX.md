@@ -531,10 +531,12 @@ pending, including draft recovery, localization, layout and push actions.
 
 #### Inbox workflows (#902)
 
-For online Email/query paging (#977), a changed total or a repeated message
-ID restarts the list at offset zero even if query state is missing. Each
-reported state is compared with the last known state since reset. A change
-restarts the list. Without state, disjoint pages with equal totals can still
+For online Email/query paging (#977), a changed total or an ID repeated
+within or across continuation pages restarts the list at offset zero even
+if query state is missing. The first page displays each ID once and counts
+all returned positions. Each reported state and total is compared with its
+last known value since reset. A change restarts the list. An empty page
+stops pagination. Without state, disjoint pages with equal totals can still
 hide a skipped message. Closing or switching messages or starting a new
 conversation read invalidates pending reads. Updating the same selected ID
 keeps the read active. Thread/get must identify the requested thread and

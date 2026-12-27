@@ -957,6 +957,67 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		expect(s.emails.map(e => e.id)).toEqual(['d']);
 	});
 
+	it('keeps the last total for pagination and change detection when a page omits it', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 3, position: 0 })
+			.mockResolvedValueOnce({ ids: ['b'], position: 1 })
+			.mockResolvedValueOnce({ ids: ['c'], total: 4, position: 2 })
+			.mockResolvedValueOnce({ ids: ['d'], total: 4, position: 0 });
+		emailGet
+			.mockResolvedValueOnce([em('a')])
+			.mockResolvedValueOnce([em('b')])
+			.mockResolvedValueOnce([em('d')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+		expect(s.totalEmails).toBe(3);
+		expect(s.hasMore).toBe(true);
+		expect(s.emails.map(e => e.id)).toEqual(['a', 'b']);
+		await s.loadEmails(false);
+
+		expect(emailQuery.mock.calls.map(call => call[3])).toEqual([undefined, 1, 2, undefined]);
+		expect(s.emails.map(e => e.id)).toEqual(['d']);
+	});
+
+	it('stops paging when an omitted total accompanies an empty page', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 3, position: 0 })
+			.mockResolvedValueOnce({ ids: [], position: 1 });
+		emailGet.mockResolvedValueOnce([em('a')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(s.totalEmails).toBe(3);
+		expect(s.currentPosition).toBe(1);
+		expect(s.hasMore).toBe(false);
+	});
+
+	it('restarts on duplicates within a continuation and deduplicates the reset page once', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 4, position: 0 })
+			.mockResolvedValueOnce({ ids: ['b', 'b'], total: 4, position: 1 })
+			.mockResolvedValueOnce({ ids: ['c', 'a', 'c'], total: 4, position: 0 });
+		emailGet
+			.mockResolvedValueOnce([em('a')])
+			.mockResolvedValueOnce([em('a'), em('c')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery.mock.calls.map(call => call[3])).toEqual([undefined, 1, undefined]);
+		expect(emailGet.mock.calls.map(call => call[0])).toEqual([['a'], ['c', 'a']]);
+		expect(s.emails.map(e => e.id)).toEqual(['c', 'a']);
+		expect(s.currentPosition).toBe(3);
+		expect(s.hasMore).toBe(true);
+	});
+
 	it('appends a normal next page when total, query state and IDs are unchanged', async () => {
 		emailQuery
 			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 5, position: 0, queryState: 'q1' })

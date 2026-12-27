@@ -515,7 +515,10 @@ export class InboxStore {
 				const populationChanged =
 					((allMail || totalComparable) && result.total !== this.#pageTotal) ||
 					((allMail || stateComparable) && result.queryState !== this.#pageState);
-				if (!reset && (populationChanged || result.ids.some(id => this.#pageIds.has(id)))) {
+				// A reset page must also yield unique rows without restarting again.
+				const ids = [...new SvelteSet(result.ids)];
+				const repeated = ids.length !== result.ids.length || ids.some(id => this.#pageIds.has(id));
+				if (!reset && (populationChanged || repeated)) {
 					// The positions now describe another population. Re-anchor once at
 					// zero rather than splicing incompatible pages into a keyed list.
 					return this.loadEmails(true, syncExec);
@@ -523,14 +526,14 @@ export class InboxStore {
 
 				let fetched: Email[] = [];
 				let emailState: string | null = null;
-				if (result.ids.length > 0) {
-					const got = await emailGetWithState(result.ids, undefined, signal, options);
+				if (ids.length > 0) {
+					const got = await emailGetWithState(ids, undefined, signal, options);
 					if (!current()) return;
 					emailState = got.state || null;
-					fetched = inQueryOrder(result.ids, got.list);
+					fetched = inQueryOrder(ids, got.list);
 					if (searchFilter.text && fetched.length) {
 						try {
-							const snippets = await searchSnippetGet(filter, result.ids, options, signal);
+							const snippets = await searchSnippetGet(filter, ids, options, signal);
 							if (!current()) return;
 							const byId = new SvelteMap(snippets.map(s => [s.emailId, s] as const));
 							fetched = fetched.map(email => {
@@ -559,14 +562,14 @@ export class InboxStore {
 					this.#mailboxState = mailboxAnchor;
 				}
 				if (result.queryState !== undefined) this.#pageState = result.queryState;
-				this.#pageTotal = result.total;
-				for (const id of result.ids) this.#pageIds.add(id);
+				if (result.total !== undefined) this.#pageTotal = result.total;
+				for (const id of ids) this.#pageIds.add(id);
 				this.emails = reset ? fetched : [...this.emails, ...fetched];
 				// Query positions count consumed IDs, even if an individual
 				// message disappeared before Email/get returned.
 				this.currentPosition = (result.position ?? offset) + result.ids.length;
-				this.totalEmails = result.total ?? 0;
-				this.hasMore = this.currentPosition < this.totalEmails;
+				this.totalEmails = this.#pageTotal ?? 0;
+				this.hasMore = ids.length > 0 && this.currentPosition < this.totalEmails;
 			}
 			syncExec?.fence?.assertCommitAllowed();
 			this.buildThreads();
