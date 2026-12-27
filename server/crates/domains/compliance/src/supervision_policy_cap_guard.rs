@@ -196,15 +196,15 @@ impl Policy<'_> {
         if let Some(reason) = *closed {
             return Err(reason);
         }
-        if controls.legal_hold {
-            self.legal_hold = true;
-            *closed = Some(Error::LegalHold);
-            return Err(Error::LegalHold);
-        }
         if controls.revoked {
             self.revoked = true;
             *closed = Some(Error::Revoked);
             return Err(Error::Revoked);
+        }
+        if controls.legal_hold {
+            self.legal_hold = true;
+            *closed = Some(Error::LegalHold);
+            return Err(Error::LegalHold);
         }
         Ok(())
     }
@@ -515,7 +515,7 @@ mod tests {
                 ..POLICY
             };
             let guard = SupervisionPolicyGuard::build(7, &[policy]).unwrap();
-            let stored = guard.policies.get(&11).unwrap().sample_percent;
+            let stored = guard.policies.get(&11).unwrap().0.sample_percent;
             assert_eq!(stored.to_bits(), sample_percent.to_bits());
         }
         for sample_percent in [
