@@ -211,3 +211,14 @@ describe('LOCATION_ROLES + stripLocationTags + isArchivable', () => {
 		expect(tags.map((t) => t.id)).toEqual(['4']);
 	});
 });
+
+it.each([7, 8, 9])('schedules and labels tomorrow at %i local time', (hour) => {
+	try {
+		localStorage.setItem('sj-snooze-morning', hour + ':00');
+		const preset = snoozePresets(new Date(2026, 11, 31, 20))[0];
+		expect(preset.label).toBe('Tomorrow, ' + hour + ':00');
+		expect(preset.date).toEqual(new Date(2027, 0, 1, hour));
+	} finally {
+		localStorage.removeItem('sj-snooze-morning');
+	}
+});

@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { parseError } from '$lib/errors';
 	import { Button, EmptyState } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
@@ -14,7 +15,8 @@
 		name: string;
 		description: string;
 		scope_type: string;
-		conditions: unknown;
+		scope_target?: string;
+		conditions: { device_platform?: string };
 		actions: unknown;
 	}
 
@@ -81,7 +83,7 @@
 		</div>
 	</header>
 
-	{#if !loading && !listError && !policiesExist}
+	{#if !loading && !listError && !policiesExist && templates.length > 0}
 		<!-- FIRST-TIME: hero banner -->
 		<div class="tmpl-hero" data-testid="tmpl-hero">
 			<p>{t('admin.conditional_access.wizard.hero')}</p>
@@ -105,8 +107,13 @@
 			</Button>
 		</div>
 	{:else if templates.length === 0}
-		<!-- 3 seeded templates exist; this is defensive-only -->
-		<EmptyState title={t('admin.conditional_access.wizard.load_error')} />
+		<EmptyState title={t('admin.ca.templates_empty')}>
+			{#snippet action()}
+				{#if hasPermission($adminPermissions, 'access.policy_write')}
+					<a class="sj-btn sj-btn--primary" href="/admin/conditional-access?new=1">{t('admin.ca.list.empty_cta')}</a>
+				{/if}
+			{/snippet}
+		</EmptyState>
 	{:else}
 		<div class="tmpl-grid">
 			{#each templates as tmpl (tmpl.id)}
@@ -124,6 +131,10 @@
 					<div class="tmpl-card-body">
 						<span class="tmpl-name">{tmpl.name}</span>
 						<span class="tmpl-desc">{tmpl.description}</span>
+						<span>{t('admin.ca.col.scope')} · {tmpl.scope_type} {tmpl.scope_target ?? ''}</span>
+						{#if tmpl.conditions?.device_platform}
+							<span>{t('admin.device_lockdown.col.platform')} · {tmpl.conditions.device_platform}</span>
+						{/if}
 					</div>
 					<div class="tmpl-arrow" aria-hidden="true">→</div>
 				</button>
@@ -189,7 +200,7 @@
 	/* Gallery grid */
 	.tmpl-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
 		gap: 12px;
 	}
 
@@ -242,17 +253,13 @@
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 
 	.tmpl-desc {
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 
 	.tmpl-arrow {

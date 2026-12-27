@@ -916,6 +916,7 @@
 												t('agent.settings.grant_revoke'),
 												grant.name,
 												grant.clientId,
+												grant.id,
 											].join(' — ')}
 											onclick={() => {
 												revokeError = null;
@@ -1112,6 +1113,9 @@
 				name: revokeTarget?.name ?? '',
 			})}
 		</p>
+		{#if revokeTarget}
+			<p><code>{revokeTarget.clientId}</code> · <code>{revokeTarget.id}</code></p>
+		{/if}
 		{#if revokeError}
 			<div class="sj-agents-alert sj-agents-alert--danger" role="alert">
 				<span>{revokeError}</span>
@@ -1447,6 +1451,7 @@
 	}
 
 	.sj-dialog-body p {
+		overflow-wrap: anywhere;
 		margin: 0;
 	}
 </style>

@@ -51,6 +51,7 @@ describe('directory page', () => {
 		) as HTMLButtonElement;
 		await fireEvent.click(orgTab);
 		expect(orgTab.getAttribute('aria-selected')).toBe('true');
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Company directory');
 	});
 
 	it('shows the localized error banner when the directory fails to load', async () => {

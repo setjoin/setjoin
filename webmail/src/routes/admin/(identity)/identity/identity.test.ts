@@ -1,3 +1,4 @@
+import { goto } from '$app/navigation';
 import { tick } from 'svelte';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -134,7 +135,7 @@ describe('admin identity workflows', () => {
 			apiVersion: 'setjoin.io/v1',
 			kind: 'IdentitySource',
 			metadata: { sourceKey: 'legacy:ad', displayName: 'Corporate AD' },
-			spec: { type: 'ad', capabilities: ['immutableSubject'] },
+			spec: { type: 'ad', capabilities: { immutableSubject: true } },
 		};
 		const sourceDetail = {
 			sourceKey: 'legacy:ad',
@@ -151,13 +152,13 @@ describe('admin identity workflows', () => {
 			secretConfigured: { bindPassword: true },
 		};
 		api.identitySourceDetail.mockResolvedValue(sourceDetail);
-		api.identitySourcePlan.mockResolvedValue({
+		api.identitySourcePlan.mockImplementation(async (desired) => ({
 			sourceKey: 'corp-ldap',
 			create: true,
 			changed: true,
-			desired: sourceDocument,
+			desired,
 			operations: ['create draft', 'validate mapping'],
-		});
+		}));
 		api.identitySourceApply.mockResolvedValue({ sourceKey: 'corp-ldap', generation: '1' });
 		api.identitySourceDryRun.mockResolvedValue({ generation: '3', valid: true, personWrites: 12 });
 		api.identitySourceActivate.mockResolvedValue({ generation: '4', state: 'active' });
@@ -302,7 +303,10 @@ describe('admin identity workflows', () => {
 				attemptCount: 1, nextAttemptAt: '2026-07-25T12:10:00Z',
 			}],
 		};
-		api.identityPreview.mockResolvedValue(preview);
+		api.identityPreview.mockImplementation(async (personId: string, _reason: string, _key: string, targetLinkId?: string) => ({
+			...preview,
+			preview: { personId, type: targetLinkId ? 'source_to_source' : 'directory_to_local', targetLinkId },
+		}));
 		api.identityDetail.mockResolvedValue(detail);
 		api.identityChallenge.mockImplementation((
 			target: { transitionId: string; previewDigest: string; transitionGeneration?: string },
@@ -379,8 +383,19 @@ describe('admin identity workflows', () => {
 		const password = screen.getByRole('switch', { name: 'Password enabled' });
 		const passkey = screen.getByRole('switch', { name: 'Passkey enabled' });
 		expect(password).toBeChecked();
+		expect(password.closest('li')).toHaveTextContent('ON');
+		expect(passkey.closest('li')).toHaveTextContent('OFF');
 		expect(passkey).not.toBeChecked();
 		expect(screen.getAllByRole('switch')).toHaveLength(2);
+	});
+
+	it('opens model tasks directly from compact navigation and links back to the overview', async () => {
+		await renderPage();
+		const tasks = screen.getByLabelText('Identity sections');
+		await fireEvent.change(tasks, { target: { value: 'people' } });
+		expect(goto).toHaveBeenCalledWith('/admin/identity/people');
+		await fireEvent.change(tasks, { target: { value: 'overview' } });
+		expect(await screen.findByRole('tab', { name: 'Overview' })).toHaveAttribute('href', '/admin/identity?section=overview');
 	});
 
 	it('saves, tests, syncs, and resolves AD configuration conflicts', async () => {
@@ -637,6 +652,9 @@ describe('admin identity workflows', () => {
 			expect.objectContaining({
 				apiVersion: 'setjoin.io/v1',
 				kind: 'IdentitySource',
+				spec: expect.objectContaining({
+					capabilities: { provisionLifecycle: true, immutableSubject: true },
+				}),
 			})
 		));
 		expect(screen.getByText('Create draft')).toBeInTheDocument();
@@ -1367,6 +1385,38 @@ describe('admin identity workflows', () => {
 		expect(screen.getByRole('link', { name: /First conflict needs proof/ })).not.toHaveAttribute('aria-current', 'page');
 	});
 
+	it.each(['people', 'conflicts'] as const)('ignores the first %s response after switching and returning to the same ID', async (initialSection) => {
+		const read = initialSection === 'people' ? api.identityPersonDetail : api.identityConflictDetail;
+		const base = await read('fixture');
+		const detail = (id: string, proof: string) => initialSection === 'people'
+			? { ...base, userId: id, displayName: id, links: [{ ...base.links[0], subjectFingerprint: proof }] }
+			: { ...base, id, evidenceDigest: proof };
+		let finish!: (value: typeof base) => void;
+		const late = new Promise<typeof base>((resolve) => { finish = resolve; });
+		read.mockClear().mockReturnValueOnce(late)
+			.mockResolvedValueOnce(detail('B', 'proof-B')).mockResolvedValueOnce(detail('A', 'fresh-A'));
+		const view = await renderIdentityConsole({ initialSection, selectedId: 'A' });
+		await waitFor(() => expect(read).toHaveBeenCalledWith('A'));
+		expect(screen.queryByRole('button', { name: 'Defer review' })).toBeNull();
+		await view.rerender({ initialSection, selectedId: 'B' });
+		expect(await screen.findByText('proof-B')).toBeInTheDocument();
+		if (initialSection === 'conflicts') {
+			await fireEvent.input(screen.getByLabelText('Audited reason'), { target: { value: 'Only B' } });
+		}
+		await view.rerender({ initialSection, selectedId: 'A' });
+		expect(await screen.findByText('fresh-A')).toBeInTheDocument();
+		finish(detail('A', 'outdated-A'));
+		await late;
+		await tick();
+		expect(screen.getByText('fresh-A')).toBeInTheDocument();
+		expect(screen.queryByText('outdated-A')).toBeNull();
+		expect(screen.queryByText('proof-B')).toBeNull();
+		if (initialSection === 'conflicts') {
+			expect(screen.getByLabelText('Audited reason')).toHaveValue('');
+			expect(screen.getByRole('button', { name: 'Defer review' })).toBeDisabled();
+		}
+	});
+
 	it('clears the previous person and returns to the people list when the selected detail is missing', async () => {
 		const basePerson = await api.identityPersonDetail('fixture');
 		api.identityPersonDetail.mockClear();
@@ -1601,7 +1651,7 @@ describe('admin identity workflows', () => {
 			apiVersion: 'setjoin.io/v1',
 			kind: 'IdentitySource',
 			metadata: { sourceKey: 'corp-ldap', displayName: 'Corporate LDAP (reviewed)' },
-			spec: { type: 'ldap', capabilities: ['provisionLifecycle'] },
+			spec: { type: 'ldap', capabilities: { provisionLifecycle: true } },
 		};
 		await fireEvent.input(screen.getByLabelText('Source document'), {
 			target: { value: JSON.stringify(changedDocument, null, 2) },
@@ -1614,7 +1664,7 @@ describe('admin identity workflows', () => {
 			create: false,
 			changed: true,
 			currentGeneration: '7',
-			desired: changedDocument,
+			desired: { ...changedDocument, spec: { capabilities: { provisionLifecycle: true }, type: 'ldap' } },
 			operations: ['update mapping'],
 		});
 		await fireEvent.click(plan);
@@ -1638,18 +1688,18 @@ describe('admin identity workflows', () => {
 	});
 
 	it('drops a late source plan response after the document has been edited', async () => {
-		const latePlan = await api.identitySourcePlan('fixture');
+		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+		const textarea = await screen.findByLabelText('Source document') as HTMLTextAreaElement;
+		const latePlan = await api.identitySourcePlan(JSON.parse(textarea.value));
 		api.identitySourcePlan.mockReset();
 		let resolvePlan!: (value: typeof latePlan) => void;
 		const pendingPlan = new Promise<typeof latePlan>((resolve) => { resolvePlan = resolve; });
 		api.identitySourcePlan.mockReturnValueOnce(pendingPlan);
-		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
 		const plan = await screen.findByRole('button', { name: 'Plan source' });
 		await waitFor(() => expect(plan).toBeEnabled());
 		await fireEvent.click(plan);
 		await waitFor(() => expect(api.identitySourcePlan).toHaveBeenCalledTimes(1));
 
-		const textarea = screen.getByLabelText('Source document') as HTMLTextAreaElement;
 		await fireEvent.input(textarea, { target: { value: `${textarea.value}\n` } });
 		resolvePlan(latePlan);
 		await pendingPlan;
@@ -1663,6 +1713,46 @@ describe('admin identity workflows', () => {
 		await fireEvent.click(plan);
 		await waitFor(() => expect(api.identitySourcePlan).toHaveBeenCalledTimes(2));
 		expect(await screen.findByText('Create draft')).toBeInTheDocument();
+	});
+
+	it.each([
+		{ changed: 'false', currentGeneration: '7' },
+		{ changed: undefined, currentGeneration: '7' },
+		{ changed: true, currentGeneration: 'invalid' },
+		{ changed: true, currentGeneration: '0' },
+		{ changed: true, currentGeneration: 7 },
+	])('rejects malformed source update plan %j', async (fields) => {
+		api.identitySourcePlan.mockImplementationOnce(async (desired) => ({
+			sourceKey: desired.metadata.sourceKey, create: false, desired, operations: [], ...fields,
+		}));
+		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+		const plan = await screen.findByRole('button', { name: 'Plan source' });
+		await waitFor(() => expect(plan).toBeEnabled());
+		await fireEvent.click(plan);
+		expect(await screen.findByRole('alert')).toHaveTextContent('source or generation');
+		expect(screen.queryByRole('button', { name: 'Save draft' })).toBeNull();
+	});
+
+	it('rejects a plan with a different endpoint under the same source key', async () => {
+		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+		const textarea = await screen.findByLabelText('Source document') as HTMLTextAreaElement;
+		const desired = JSON.parse(textarea.value);
+		desired.spec.endpoint.host = 'other.example.test';
+		api.identitySourcePlan.mockResolvedValueOnce({
+			sourceKey: desired.metadata.sourceKey, create: true, changed: true, desired, operations: [],
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Plan source' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('source or generation');
+		expect(screen.queryByRole('button', { name: 'Save draft' })).toBeNull();
+	});
+
+	it('keeps the editor but never offers a plan returned for another source', async () => {
+		api.identitySourcePlan.mockResolvedValueOnce({ sourceKey: 'other', changed: true, operations: [] });
+		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Plan source' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('source or generation');
+		expect(screen.getByLabelText('Source document')).toBeEnabled();
+		expect(screen.queryByRole('button', { name: 'Save draft' })).toBeNull();
 	});
 
 	it('keeps the source editor and reports an invalid JSON position inline', async () => {
@@ -1681,7 +1771,7 @@ describe('admin identity workflows', () => {
 			apiVersion: 'setjoin.io/v1',
 			kind: 'IdentitySource',
 			metadata: { sourceKey: 'corp-ldap', displayName: 'Corporate LDAP' },
-			spec: { type: 'ldap', capabilities: ['immutableSubject'] },
+			spec: { type: 'ldap', capabilities: { immutableSubject: true } },
 		};
 		await fireEvent.input(screen.getByLabelText('Source document'), {
 			target: { value: JSON.stringify(repairedDocument, null, 2) },
@@ -1912,6 +2002,7 @@ describe('admin identity workflows', () => {
 
 		const secondPreview = {
 			...basePreview,
+			preview: { ...basePreview.preview, personId: 'identity-910-person-bob' },
 			transitionId: '00000000-0000-4000-8000-000000009702',
 			previewDigest: 'c'.repeat(64),
 		};
@@ -1960,6 +2051,7 @@ describe('admin identity workflows', () => {
 
 		const secondPreview = {
 			...basePreview,
+			preview: { ...basePreview.preview, personId: '43' },
 			transitionId: '00000000-0000-4000-8000-000000009702',
 			previewDigest: 'c'.repeat(64),
 		};
@@ -2040,6 +2132,28 @@ describe('admin identity workflows', () => {
 		expect(api.identityPreview).not.toHaveBeenCalled();
 	});
 
+	it('rejects a different person, wrong destination, impossible timestamp and expired preview before authorization', async () => {
+		const base = await api.identityPreview('42', 'review', 'key', '9');
+		await renderIdentityConsole();
+		await screen.findByText(/alice@example\.test/);
+		await fireEvent.input(screen.getByLabelText('User ID'), { target: { value: '42' } });
+		await fireEvent.input(screen.getByLabelText('Target provisioning link ID (optional)'), { target: { value: '9' } });
+		await fireEvent.input(screen.getByLabelText('Audited reason'), { target: { value: 'review' } });
+		for (const reply of [
+			{ ...base, preview: { ...base.preview, personId: '43' } },
+			{ ...base, preview: { ...base.preview, targetLinkId: '8' } },
+			{ ...base, previewExpiresAt: '2099-02-30T11:00:00Z' },
+			{ ...base, previewExpiresAt: '2099-02-28T24:00:00+00:00' },
+			{ ...base, previewExpiresAt: '2000-01-01T00:00:00Z' },
+		]) {
+			api.identityPreview.mockResolvedValueOnce(reply);
+			await fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+			expect(await screen.findByRole('alert')).toHaveTextContent('preview expired or does not match');
+			expect(screen.queryByRole('button', { name: 'Authorize exact preview' })).toBeNull();
+		}
+		expect(api.identityChallenge).not.toHaveBeenCalled();
+	});
+
 	it('shows a direct verification handoff and a blocked-popup fallback before MFA', async () => {
 		await renderIdentityConsole();
 		await screen.findByText(/alice@example\.test/);
@@ -2052,6 +2166,7 @@ describe('admin identity workflows', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Authorize exact preview' }));
 		const dialog = await screen.findByRole('dialog');
 		const link = within(dialog).getByRole('link', { name: 'Open verification in a new tab' });
+		expect(dialog).toHaveTextContent('switch back to this tab');
 		expect(link).toHaveAttribute('href', '/');
 		expect(link).toHaveAttribute('target', '_blank');
 		expect(link).toHaveAttribute('rel', 'noopener noreferrer');
@@ -2137,7 +2252,7 @@ describe('admin identity workflows', () => {
 		expect(api.identityDetail).not.toHaveBeenCalled();
 	});
 
-	it('rejects an empty elevation id or missing elevation expiry before any command', async () => {
+	it('requires a usable elevation id, explicit false flags and valid expiry before any command', async () => {
 		const previewFixture = await api.identityPreview('fixture');
 		const validElevation = {
 			challengeId: 'challenge-id',
@@ -2160,6 +2275,9 @@ describe('admin identity workflows', () => {
 		const cases = [
 			[{ elevationId: '   ' }, /no longer usable/i],
 			[{ elevationId: '' }, /no longer usable/i],
+			[{ invalidated: undefined }, /no longer usable/i],
+			[{ consumed: undefined }, /no longer usable/i],
+			[{ replayed: undefined }, /no longer usable/i],
 			[{ expiresAt: 'not-a-date' }, /expired/i],
 			[{ expiresAt: undefined as unknown as string }, /expired/i],
 		] as const;
@@ -2208,14 +2326,23 @@ describe('admin identity workflows', () => {
 		expect(api.identityRollback).not.toHaveBeenCalled();
 	});
 
-	it('rechecks the current transition after MFA and stops when the object changed', async () => {
+	it.each([
+		{ change: 'digest changed', patch: { previewDigest: 'f'.repeat(64) }, message: /transition changed after verification/i },
+		{ change: 'mode changed', patch: { type: 'directory_to_local' }, message: /transition changed after verification/i },
+		{ change: 'destination changed', patch: { targetLinkId: '10' }, message: /transition changed after verification/i },
+		{ change: 'destination disappeared', patch: { targetLinkId: null }, message: /transition changed after verification/i },
+		{ change: 'live preview expired', patch: { previewExpiresAt: '2000-01-01T00:00:00Z' }, message: /reviewed preview changed/i },
+	])('stops after MFA when the $change', async ({ patch, message }) => {
 		const previewFixture = await api.identityPreview('fixture');
 		const baseDetail = await api.identityDetail('fixture');
 		await renderIdentityConsole();
 		await screen.findByText(/alice@example\.test/);
 		await fireEvent.input(screen.getByLabelText('User ID'), { target: { value: '42' } });
+		await fireEvent.input(screen.getByLabelText('Target provisioning link ID (optional)'), {
+			target: { value: '9' },
+		});
 		await fireEvent.input(screen.getByLabelText('Audited reason'), {
-			target: { value: 'Reviewed directory retirement' },
+			target: { value: 'Reviewed source migration' },
 		});
 		await fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
 		await screen.findByRole('region', { name: /Exact preview/ });
@@ -2223,12 +2350,14 @@ describe('admin identity workflows', () => {
 		const dialog = await screen.findByRole('dialog');
 		api.identityDetail.mockResolvedValueOnce({
 			...baseDetail,
+			type: 'source_to_source',
+			targetLinkId: '9',
 			state: 'previewed',
 			transitionGeneration: previewFixture.transitionGeneration,
-			previewDigest: 'f'.repeat(64),
+			...patch,
 		});
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'I completed MFA' }));
-		expect(await within(dialog).findByRole('alert')).toHaveTextContent(/changed after verification/i);
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent(message);
 		expect(api.identityDetail).toHaveBeenCalledWith(previewFixture.transitionId);
 		expect(api.identityRequest).not.toHaveBeenCalled();
 		expect(within(dialog).getByRole('button', { name: 'I completed MFA' })).toBeDisabled();
@@ -3072,6 +3201,7 @@ describe('admin identity workflows', () => {
 		api.identityPreview.mockClear();
 		const replacement = {
 			...fixture,
+			preview: { ...fixture.preview, personId: '42' },
 			transitionId: '00000000-0000-4000-8000-000000009701',
 			previewDigest: 'd'.repeat(64),
 		};
@@ -3335,7 +3465,7 @@ describe('admin identity workflows', () => {
 			Object.keys(bundle).filter((key) => key.startsWith('identity.')).sort();
 		const enKeys = identityKeys(en);
 		expect(enKeys.length).toBeGreaterThan(500);
-		expect(enKeys.filter((key) => key.startsWith('identity.console.')).length).toBe(457);
+		expect(enKeys.filter((key) => key.startsWith('identity.console.')).length).toBe(459);
 		expect(enKeys.filter((key) => key.startsWith('identity.page.')).length).toBe(95);
 		expect(identityKeys(zh)).toEqual(enKeys);
 		expect(identityKeys(de)).toEqual(enKeys);

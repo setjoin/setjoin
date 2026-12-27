@@ -81,6 +81,20 @@ describe('terms-of-use admin page', () => {
 		expect(screen.getByText('No terms of use yet')).toBeTruthy();
 	});
 
+	it('keeps the named document and rejection in the dialog for retry', async () => {
+		vi.mocked(fetch).mockResolvedValueOnce(response([doc]))
+			.mockResolvedValueOnce(response({ detail: 'Document in use' }, 409))
+			.mockResolvedValueOnce(response('', 204));
+		render(Page);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+		const commit = screen.getAllByRole('button', { name: 'Delete' }).at(-1)!;
+		await fireEvent.click(commit);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Document in use');
+		expect(screen.getByRole('dialog')).toHaveTextContent(doc.name);
+		await fireEvent.click(commit);
+		expect(await screen.findByText('No terms of use yet')).toBeVisible();
+	});
+
 	it('surfaces list and save failures and keeps the dialog open', async () => {
 		const fetchMock = vi.mocked(fetch);
 		fetchMock.mockResolvedValueOnce(response('failed', 503));

@@ -72,6 +72,10 @@ export interface EngineDeps {
 	spaceId: number;
 	deviceLabel: string;
 	isExcluded(relPath: string): boolean;
+	/** When supplied, only snapshot-approved heads may be materialized. */
+	includesHead?(meta: NodeMeta, relPath: string): boolean;
+	/** Incremental node metadata may omit grants available in the root snapshot. */
+	downloadRevoked?(nodeId: number): boolean;
 	todayYmd(): string;
 	now(): number;
 }
@@ -1097,7 +1101,13 @@ export class SyncEngine {
 		let bytesProcessed = 0;
 		let issues = 0;
 		let stoppedByBudget = false;
-		for (const nodeId of lastOpByNode.keys()) {
+		// Retire deleted and revoked heads before any per-write capacity check.
+		const needsCleanup = (id: number) => {
+			const meta = metaById.get(id);
+			return !meta || !!meta.deletedAt || this.downloadRevoked(meta);
+		};
+		if (this.d.includesHead) ids.sort((a, b) => Number(needsCleanup(b)) - Number(needsCleanup(a)));
+		for (const nodeId of ids) {
 			if (appliedChanges > 0 && this.isBudgetExceeded(exec, appliedChanges, bytesProcessed)) {
 				stoppedByBudget = true;
 				break;
@@ -1140,8 +1150,21 @@ export class SyncEngine {
 		};
 	}
 
+	private downloadRevoked(meta: NodeMeta): boolean {
+		return !!this.d.includesHead && meta.kind === 'file' &&
+			(!!this.d.downloadRevoked?.(meta.nodeId) || !!meta.traverseOnly || (meta.capabilities !== undefined &&
+				(!Array.isArray(meta.capabilities) || !meta.capabilities.includes('download'))));
+	}
+
 	private async applyNode(meta: NodeMeta): Promise<'downloaded' | 'ok' | 'issue'> {
 		if (meta.deletedAt) return this.applyRemove(meta.nodeId);
+		if (this.downloadRevoked(meta)) {
+			const issues = await this.d.index.getMirror(meta.nodeId)
+				? await this.applyAccessRevocation(meta.nodeId) : 0;
+			// Metadata remains visible even when local content must be removed.
+			await this.d.index.upsertNode(meta);
+			return issues ? 'issue' : 'ok';
+		}
 		await this.d.index.upsertNode(meta);
 		return meta.kind === 'folder' ? this.applyFolder(meta) : this.applyFile(meta);
 	}
@@ -1163,10 +1186,7 @@ export class SyncEngine {
 
 	private async applyFile(meta: NodeMeta): Promise<'downloaded' | 'ok' | 'issue'> {
 		const relPath = (await this.d.index.relPath(meta.nodeId)) ?? meta.name;
-		if (this.d.isExcluded(relPath)) {
-			await this.d.index.upsertNode(meta); // metadata mirror stays whole; content stays excluded
-			return 'ok';
-		}
+		if (this.d.isExcluded(relPath) || (this.d.includesHead && !this.d.includesHead(meta, relPath))) return 'ok';
 		let mirror = await this.d.index.getMirror(meta.nodeId);
 
 		if (mirror && mirror.relPath !== relPath) {
@@ -1193,7 +1213,7 @@ export class SyncEngine {
 			// device did not create itself (C2 — the only path by which a
 			// conflict reaches the non-conflicting machine).
 			await this.d.index.upsertMirror({ ...mirror, relPath, baseVersionId: meta.headVersionId });
-			await this.materializeKnownConflicts(meta, relPath);
+			if (!this.d.includesHead) await this.materializeKnownConflicts(meta, relPath);
 			result = 'ok';
 		} else if (
 			mirror &&
@@ -1232,7 +1252,7 @@ export class SyncEngine {
 		// conflict-triggered dc_branch_mirror row): reconcileBranches' own
 		// "already at this head" guard then skips re-materializing the SAME
 		// branch head under a second, different sibling name.
-		await this.reconcileBranches(meta, relPath);
+		if (!this.d.includesHead) await this.reconcileBranches(meta, relPath);
 		return result;
 	}
 
@@ -1461,9 +1481,16 @@ export class SyncEngine {
 			let epoch=expectedEpoch;
 			let rootCapabilities: string[]=[];
 			try {
-				for (let pageNo=0;pageNo<10_000;pageNo++) {
+				for (let pageNo=0; ;pageNo++) {
+					if (pageNo >= 10_000) throw new Error('Incomplete visibility snapshot');
 					this.assertAllowed(exec);
 					const page=await this.d.http.visibilitySnapshot(this.d.spaceId,after,epoch);
+					if (typeof page.epoch !== 'string' || !page.epoch || (epoch != null && page.epoch !== epoch) ||
+						typeof page.hasMore !== 'boolean' || typeof page.nextAfter !== 'string' ||
+						!Array.isArray(page.nodes) || !Array.isArray(page.rootCapabilities) ||
+						(page.hasMore && (!page.nodes.length || page.nextAfter === after))) {
+						throw new Error('Incomplete visibility snapshot');
+					}
 					if (epoch==null) epoch=page.epoch;
 					rootCapabilities=page.rootCapabilities;
 					visible.push(...page.nodes);
@@ -1471,7 +1498,10 @@ export class SyncEngine {
 					if (!page.hasMore) {
 						// Final empty/page-edge probe closes the epoch-change window between
 						// the penultimate page and local commit.
-						await this.d.http.visibilitySnapshot(this.d.spaceId,after,epoch,1);
+						const edge=await this.d.http.visibilitySnapshot(this.d.spaceId,after,epoch,1);
+						if (edge.epoch !== epoch || edge.hasMore !== false || !Array.isArray(edge.nodes) || edge.nodes.length) {
+							throw new Error('Visibility changed');
+						}
 						break;
 					}
 				}
@@ -1496,14 +1526,28 @@ export class SyncEngine {
 			try {
 				await this.d.index.transaction(async()=>{
 					this.assertAllowed(exec);
+					// Commit cleanup independently so a later allocation failure cannot
+					// restore revoked mirror rows. Cursors still require the whole pass.
+					for (const nodeId of known) {
+						if (seen.has(nodeId)) continue;
+						this.assertAllowed(exec);
+						issues+=await this.applyAccessRevocation(nodeId);
+					}
+					for (const meta of orderedVisible) {
+						this.assertAllowed(exec);
+						if (meta.deletedAt || this.downloadRevoked(meta)) {
+							if ((await this.applyNode(meta)) === 'issue') issues++;
+						}
+					}
+					this.assertAllowed(exec);
+				});
+				await this.d.index.transaction(async()=>{
+					this.assertAllowed(exec);
 					await this.d.index.setRootCapabilities(this.d.spaceId,rootCapabilities);
 					for (const meta of orderedVisible) {
 						this.assertAllowed(exec);
+						if (meta.deletedAt || this.downloadRevoked(meta)) continue;
 						if ((await this.applyNode(meta))==='downloaded') downloaded++;
-					}
-					for (const nodeId of known) {
-						if (seen.has(nodeId)) continue;
-						issues+=await this.applyAccessRevocation(nodeId);
 					}
 					this.assertAllowed(exec);
 					await this.d.index.setSyncState(this.d.spaceId,{
