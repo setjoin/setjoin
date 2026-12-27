@@ -1545,6 +1545,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 - [Office DOCX slice](crates/office-docx/DOX.md) (`setjoin-office-docx`, #993) — paragraph/run/whitespace round trip, insertion, deletion and explicit mixed-run rewrites. Unsupported content opens read-only. Copy saves enforce compressed and expanded sizes. No runtime wiring. Native Word reopen unverified.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067).
+- [Pivot chart refresh](crates/domains/office/DOX.md#pivot-chart-refresh-c07-stage-a-1162) checks source, pivot and chart bindings in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
