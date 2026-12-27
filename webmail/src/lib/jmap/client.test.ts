@@ -80,6 +80,22 @@ describe('jmap client', () => {
 	});
 
 	describe('jmapCall', () => {
+		it('declares vendor mail alongside submission for isolated inline sends', async () => {
+			const mockFetch = vi.fn().mockResolvedValue({
+				ok: true, status: 200, json: async () => ({
+					methodResponses: [['EmailSubmission/set', { accountId: '71', created: { x: { id: '5' } } }, '0']],
+				}),
+			});
+			vi.stubGlobal('fetch', mockFetch);
+			const create = { x: { delegateMode: 'send_as', inlineEmail: { from: [{ email: 'shared@example.test' }] } } };
+			await emailSubmissionSet(create, '71', () => true);
+			const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+			expect(body.using).toEqual(expect.arrayContaining([
+				'urn:ietf:params:jmap:submission', 'urn:ietf:params:jmap:mail', 'urn:setjoin:params:jmap:mail',
+			]));
+			expect(body.methodCalls).toEqual([['EmailSubmission/set', { accountId: '71', create }, '0']]);
+		});
+
 		it('posts correct structure', async () => {
 			const mockFetch = vi.fn().mockResolvedValue({
 				ok: true,

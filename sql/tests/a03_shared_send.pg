@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(15);
+SELECT plan(21);
 \ir _a03_shared.sql
 
 SELECT throws_ok(format('SELECT send(%s,%s,''raw'',''<bypass>'',%L,''[]'',''[]'',''[]'',''x'',NULL,NULL,NULL,NULL,1,false)',
@@ -38,9 +38,27 @@ SELECT ok(NOT mail_attachment_readable(repeat('b',64),:actor,:s),'equal id in ot
 INSERT INTO message_attachments(message_id,received_at,blob_sha256,content_type,size_bytes)
 VALUES(318703,'2024-06-15',repeat('b',64),'text/plain',1);
 SELECT ok(mail_attachment_readable(repeat('b',64),:actor,:s),'live shared attachment allowed');
+-- Prepare with the original grant, then revoke before the final handoff.
+SELECT jsonb_set(:'item','{inlineEmail,subject}','"Unsent A03"') AS pending \gset
+SELECT mail_inline_prepare(:s,:actor,:'pending') AS prepared \gset
+SELECT jmap_email_state AS before_state FROM mailboxes WHERE id=:s \gset
 DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor;
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'pending'::jsonb),
+  jsonb_build_object('x',:'prepared'::jsonb))#>>'{notCreated,x,type}',
+  'forbidden','revocation blocks a previously prepared message');
 SELECT ok(NOT mail_attachment_readable(repeat('b',64),:actor,:s),'revocation beats personal hash match');
 SELECT ok(mail_attachment_readable(repeat('b',64),:actor,:d),'personal access independent');
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:s,:actor,'read',:reviewer);
+INSERT INTO aliases(mailbox_id,email,domain_id) VALUES (:s,'a03alias@mk.test',:domain);
+SELECT ok(mail_attachment_readable(repeat('b',64),:actor,:s),'read alone admits the shared attachment');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',
+  jsonb_set(:'pending','{inlineEmail,from,0,email}','"a03alias@mk.test"')))#>>'{notCreated,x,type}',
+  'forbidden','a valid shared alias cannot turn read into send-as');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id IN (:d,:s,:r) AND subject='Unsent A03'),
+  0::bigint,'refusals leave no draft, Sent copy or recipient message');
+SELECT is((SELECT count(*) FROM outbound_queue_hot WHERE mailbox_id=:s),2::bigint,'no additional handoff');
+SELECT ok((SELECT jmap_email_state=:before_state AND sending_sent_today=2 FROM mailboxes WHERE id=:s),
+  'refusals leave shared state and quota unchanged');
 SELECT is(mail_render_wire(E'From: old@test\nSender: old@test\nBcc: hidden@test\n hidden\nResent-X: private\nReturn-Path: old@test\nDisposition-Notification-To: old@test\nSubject: ok\n\nbody',
   '{"wire_from_name":"Shared","wire_from":"shared@test"}'),
   E'From: "Shared" <shared@test>\r\nSubject: ok\r\n\r\nbody','LF draft normalized without private headers');

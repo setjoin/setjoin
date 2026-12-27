@@ -1,5 +1,4 @@
-//! Library adapter for one resolved, single-use JMAP operation. The live
-//! gateway does not call it. Callers supply verified evidence and shared guards.
+//! HTTP checks shared by the mounted JMAP route and resolved single-use operations.
 #![forbid(unsafe_code)]
 
 use crate::admission_guard_chain::{observe_terminal, AdmissionGuardChain, Denial};
@@ -81,6 +80,24 @@ fn http_decision<'op>(
     decision.map_err(|denial| refusal(status_for(denial), scheme))
 }
 
+// The gateway has already authenticated the session, including cookie sessions.
+// Never reinterpret an ambiguous header as a different credential.
+pub(super) fn check_session_http(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
+    use setjoin_jmap::http::{discovery, matches_command};
+    if !(matches_command(method, path)
+        || (path != "/.well-known/jmap" && discovery::matches(method, path)))
+        || (path.starts_with("/jmap/upload/")
+            && headers.get_all(CONTENT_TYPE).iter().nth(1).is_some())
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    check_headers(headers, true)
+}
+
 // Reject a mismatched dispatch before consuming a single-use bearer or charging
 // an upload. The server-enforced byte bound never comes from Content-Length.
 fn check_http(
@@ -91,13 +108,6 @@ fn check_http(
 ) -> Result<(), StatusCode> {
     if method != Method::POST {
         return Err(StatusCode::FORBIDDEN);
-    }
-    // Both CSRF checks read the first value. Refuse conflicting provenance
-    // before a proxy and the application can choose different values.
-    for name in ["host", "origin", "referer", "sec-fetch-site"] {
-        if headers.get_all(name).iter().nth(1).is_some() {
-            return Err(StatusCode::FORBIDDEN);
-        }
     }
     if let Some(upload) = upload {
         let account = path
@@ -114,8 +124,22 @@ fn check_http(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    // The shared credential extractor also accepts cookies. This profile only
-    // admits a single, unambiguous Authorization field.
+    check_headers(headers, false)
+}
+
+pub(super) fn check_headers(headers: &HeaderMap, allow_cookie: bool) -> Result<(), StatusCode> {
+    // Both CSRF checks read the first value. Refuse conflicting provenance
+    // before a proxy and the application can choose different values.
+    for name in ["host", "origin", "referer", "sec-fetch-site"] {
+        if headers.get_all(name).iter().nth(1).is_some() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if allow_cookie && !headers.contains_key(AUTHORIZATION) {
+        return setjoin_authz::token::extract(headers)
+            .map(|_| ())
+            .ok_or(StatusCode::UNAUTHORIZED);
+    }
     let mut credentials = headers.get_all(AUTHORIZATION).iter();
     let token = credentials
         .next()
@@ -264,6 +288,33 @@ mod tests {
             .unwrap();
             assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
             assert_eq!(guard.observe(binding, active), Err(denial));
+        }
+    }
+
+    #[test]
+    fn member_preflight_accepts_exact_sibling_routes() {
+        let headers = headers();
+        for path in [
+            "/jmap",
+            "/jmap/upload/5",
+            "/api/mail/attachment-transfer-token",
+            "/api/messages/9/undo",
+            "/api/messages/9/recall",
+            "/api/messages/9/focus",
+            "/api/messages/9/unsubscribe",
+        ] {
+            assert_eq!(check_session_http(&Method::POST, path, &headers), Ok(()));
+            assert!(check_session_http(&Method::GET, path, &headers).is_err());
+        }
+        for path in [
+            "/jmap/download/5/blob/name",
+            "/api/messages/9/download",
+            "/api/messages/9/attachments.zip",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(check_session_http(&method, path, &headers), Ok(()));
+            }
+            assert!(check_session_http(&Method::POST, path, &headers).is_err());
         }
     }
 

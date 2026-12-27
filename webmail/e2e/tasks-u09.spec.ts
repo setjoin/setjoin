@@ -2,7 +2,7 @@ import { test, expect } from './fixtures/test';
 import { jmapCalls, teamPage } from './fixtures/team-actions';
 
 test.describe('Tasks keyboard circuit #988 @admin', () => {
-	test.use({ storageState: { cookies: [], origins: [] }, serviceWorkers: 'block', reducedMotion: 'reduce' });
+	test.use({ storageState: { cookies: [], origins: [] }, serviceWorkers: 'block', reducedMotion: 'reduce', timezoneId: 'UTC' });
 
 	test('U09-01/02 edits and completes the middle row with forced colors and touch targets', async ({ page, baseURL }) => {
 		await page.setViewportSize({ width: 740, height: 900 });
@@ -46,7 +46,7 @@ test.describe('Tasks keyboard circuit #988 @admin', () => {
 		await expect(check).toBeFocused();
 		await page.keyboard.press('Tab');
 		await expect(open).toBeFocused();
-		await expect(open).toHaveAccessibleDescription(/To Do.*Due date.*Reminder/);
+		await expect(open).toHaveAccessibleDescription(/To Do.*Due date.*10:00.*Reminder.*09:00/);
 		await page.keyboard.press('Tab');
 		await expect(edit).toBeFocused();
 		await page.keyboard.press('Enter');
@@ -73,7 +73,10 @@ test.describe('Tasks keyboard circuit #988 @admin', () => {
 		await due.fill('2024-06-15T11:00');
 		await save.press('Enter');
 		await expect(edit).toBeFocused();
-		expect(writes).toEqual([expect.objectContaining({ status: 'needs-action', dueAt: '2024-06-15T11:00' })]);
+		expect(writes).toEqual([expect.objectContaining({
+			status: 'needs-action', dueAt: '2024-06-15T11:00:00.000Z', reminderAt: '2024-06-15T09:00',
+		})]);
+		await expect(open).toHaveAccessibleDescription(/To Do.*Due date.*11:00.*Reminder.*09:00/);
 		await page.keyboard.press('Shift+Tab');
 		await page.keyboard.press('Shift+Tab');
 		await expect(check).toBeFocused();
