@@ -865,20 +865,20 @@ mod tests {
         assert_eq!(t.entries.len(), 1);
         facts.policy.max_active_keys = 0;
         facts.evidence.state = State::Revoked;
-        let bad = Request {
-            binding: binding(2),
-            verifier: &CtOutput::new([0; 32].into()),
+        let zero_verifier = CtOutput::new([0; 32].into());
+        let bad = |binding| Request {
+            binding,
+            verifier: &zero_verifier,
             scopes: &[],
             action: Action::Issue(TERMS),
         };
         assert_eq!(
-            g.admit_with(&mut t, facts, bad, -1, |_, _| unreachable!()),
+            g.admit_with(&mut t, facts, bad(binding(2)), -1, |_, _| unreachable!()),
             Err(Denial::Forbidden)
         );
         assert!(t.entries.is_empty());
-        let matching_revoked = Request { binding: b, ..bad };
         assert_eq!(
-            g.admit_with(&mut t, facts, matching_revoked, -1, |_, _| unreachable!()),
+            g.admit_with(&mut t, facts, bad(b), -1, |_, _| unreachable!()),
             Err(Denial::Revoked)
         );
         for other in [
@@ -925,20 +925,20 @@ mod tests {
         let mut q = live(b);
         q.evidence.state = State::Quarantined;
         q.policy.max_active_keys = 0;
-        let zero_req = Request {
+        let zero_req = || Request {
             binding: b,
-            verifier: &CtOutput::new([0; 32].into()),
+            verifier: &zero_verifier,
             scopes: READ,
             action: Action::Issue(TERMS),
         };
         assert_eq!(
-            fresh.admit_with(&mut ft, q, zero_req, -1, |_, _| Err(Denial::Forbidden)),
+            fresh.admit_with(&mut ft, q, zero_req(), -1, |_, _| Err(Denial::Forbidden)),
             Err(Denial::Forbidden)
         );
         let mut open = live(b);
         open.granted_scopes = &[];
         assert_eq!(
-            fresh.admit_with(&mut ft, open, zero_req, -1, |_, _| Err(Denial::Forbidden)),
+            fresh.admit_with(&mut ft, open, zero_req(), -1, |_, _| Err(Denial::Forbidden)),
             Err(Denial::Forbidden)
         );
         assert_eq!((t.last_now, t.held_floor), (2, 60));
