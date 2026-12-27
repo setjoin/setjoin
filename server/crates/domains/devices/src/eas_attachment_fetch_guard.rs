@@ -352,9 +352,8 @@ mod tests {
             let mut live = access(&sync);
             live.device.state = Some(state);
             live.max_bytes_per_minute = 0;
-            let bad = FetchRequest::item_operations("../path", None).unwrap();
             assert_eq!(
-                guard.admit(live, bad, -1, |_, _, _| unreachable!()),
+                guard.admit(live, request(None), -1, |_, _, _| unreachable!()),
                 Err(denial)
             );
             assert_eq!(fetch(&mut guard, access(&sync), None, 10), Err(denial));
@@ -447,12 +446,11 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_opaque_references_in_the_authenticated_mailbox_resolve() {
-        let (mut guard, sync) = fixture();
-        let live = access(&sync);
+    fn wire_rejects_non_opaque_references_before_admission() {
         for reference in [
             ".",
             "..",
+            "../path",
             "a/b",
             "a\\b",
             "a.b",
@@ -464,22 +462,23 @@ mod tests {
             "part\u{2066}",
             "part\u{200b}",
             "pärt",
-        ] {
-            let bad = FetchRequest::item_operations(reference, None).unwrap();
-            assert_eq!(
-                guard.admit(live, bad, 0, |_, _, _| unreachable!()),
-                Err(Denial::InvalidReference)
-            );
-        }
-        for reference in [
             "",
             "a\t",
             "a\r\n",
             "a\u{2028}",
             &"x".repeat(wire::MAX_REFERENCE_BYTES + 1),
         ] {
-            assert!(FetchRequest::item_operations(reference, None).is_err());
+            assert_eq!(
+                FetchRequest::item_operations(reference, None),
+                Err(wire::Error::InvalidReference)
+            );
         }
+    }
+
+    #[test]
+    fn only_exact_opaque_references_in_the_authenticated_mailbox_resolve() {
+        let (mut guard, sync) = fixture();
+        let live = access(&sync);
         for (mailbox, reference) in [(18, TOKEN), (17, "part_7-ref")] {
             let mut wrong = file();
             wrong.attachment.mailbox_id = mailbox;

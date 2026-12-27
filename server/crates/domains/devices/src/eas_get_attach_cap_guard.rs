@@ -117,6 +117,17 @@ pub enum Denial {
     ExportForbidden,
 }
 
+impl Denial {
+    fn from_wire(error: wire::Error) -> Self {
+        match error {
+            wire::Error::InvalidReference => Self::InvalidReference,
+            wire::Error::InvalidRange => Self::InvalidRange,
+            wire::Error::TransferTooLarge => Self::TooLarge,
+            _ => Self::ContentBlocked,
+        }
+    }
+}
+
 pub struct Guard {
     binding: Binding,
     closed: Option<Denial>,
@@ -210,8 +221,8 @@ impl Guard {
             return Err(Denial::InvalidReference);
         }
         // The wire parser bounds both inclusive endpoints before lookup.
-        let fetch = FetchRequest::get_attachment(reference, request.range)
-            .map_err(|_| Denial::InvalidRange)?;
+        let fetch =
+            FetchRequest::get_attachment(reference, request.range).map_err(Denial::from_wire)?;
         let file = resolve(self.binding, reference).ok_or(Denial::InvalidReference)?;
         let plan = file.plan(live, request.policy_key, fetch)?;
         self.last_now = now;
@@ -256,11 +267,7 @@ impl Resolved<'_> {
                 &self.attachment,
                 policy.max_range_bytes,
             )
-            .map_err(|error| match error {
-                wire::Error::InvalidRange => Denial::InvalidRange,
-                wire::Error::TransferTooLarge => Denial::TooLarge,
-                _ => Denial::ContentBlocked,
-            })?;
+            .map_err(Denial::from_wire)?;
         if plan.length == 0
             || plan
                 .offset
@@ -678,6 +685,15 @@ mod tests {
     #[test]
     fn invalid_or_overflowing_endpoints_are_refused_before_resolution() {
         let sync = provisioned();
+        let oversized = format!("bytes=0-{MAX_TRANSFER_BYTES}");
+        let request = Request {
+            range: Some(&oversized),
+            ..REQUEST
+        };
+        assert_eq!(
+            guard().admit(live(&sync), access(), request, 0, |_, _| unreachable!()),
+            Err(TooLarge)
+        );
         for range in [
             "bytes=1-0",
             "bytes=0-",

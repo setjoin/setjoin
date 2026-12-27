@@ -385,7 +385,14 @@ fn parse_device<'a>(
         if text.is_empty()
             || text.len() > limit
             || text.trim() != text
-            || text.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            || text.contains(|c: char| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'
+                            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+            })
             || slot.replace(text).is_some()
         {
             return Err(InvalidDeviceInformation);
@@ -953,6 +960,23 @@ mod tests {
             vec![node(GET, vec![])]
         ))
         .is_err());
+    }
+
+    #[test]
+    fn device_information_rejects_noncharacters_and_directional_controls() {
+        for c in [
+            '\u{fffe}', '\u{ffff}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202b}', '\u{202c}',
+            '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let name = format!("a{c}b");
+            let fields = vec![
+                value(MODEL, "phone"),
+                value(OS, "os"),
+                value(FRIENDLY_NAME, &name),
+            ];
+            let bytes = section_request(DEVICE_INFORMATION, vec![node(SET, fields)]);
+            assert_eq!(parse(&bytes), Err(Error::InvalidDeviceInformation), "{c:?}");
+        }
     }
 
     #[test]
