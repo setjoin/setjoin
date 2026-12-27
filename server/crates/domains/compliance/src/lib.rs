@@ -41,6 +41,7 @@ pub mod journal_rule_scope_guard;
 pub mod journal_wrap_envelope;
 pub mod journal_wrap_policy;
 pub mod kql;
+pub mod litigation_hold_release_guard;
 pub mod mailbox_audit_log;
 pub mod mailbox_audit_query;
 pub mod mrm_retention_tags;
