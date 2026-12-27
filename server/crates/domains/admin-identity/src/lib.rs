@@ -24,6 +24,7 @@ pub mod mfa_exemption_policy_guard;
 pub mod org_policies;
 pub mod password_policy_floor_guard;
 pub mod privilege_escalation_guard;
+pub mod role_assign_quorum_guard;
 pub mod roles;
 pub mod scope_sets;
 pub mod service_acct_scopes_guard;

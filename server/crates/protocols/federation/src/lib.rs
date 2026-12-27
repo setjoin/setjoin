@@ -1,10 +1,12 @@
 //! Federation (s2s) peer protocol server and client.
 pub mod db;
+pub mod device_code_poll_cap_guard;
 pub mod discover;
 pub mod error;
 pub mod flags;
 pub mod log;
 pub mod oauth_dpop_proof_guard;
+pub mod oauth_jar_request_guard;
 pub mod oidc_backchannel_logout_guard;
 pub mod oidc_discovery_pin_guard;
 pub mod oidc_pkce_challenge_guard;

@@ -28,6 +28,7 @@ pub mod recovery_code_rotate_guard;
 pub mod session_revoke_epoch_guard;
 pub mod sql;
 pub mod totp_seed_provision_guard;
+pub mod webauthn_signcount_guard;
 
 /// Static typed SQL contract catalog for `setjoin-identity` (#546d).
 pub const SQL_CONTRACTS: &[setjoin_sql_catalog::SqlContract] = sql::CONTRACTS;
