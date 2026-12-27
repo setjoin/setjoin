@@ -146,25 +146,105 @@ pub struct Request<'a> {
     pub query: Query<'a>,
 }
 
-impl Authority<'_> {
-    fn require_direct_user(&self, binding: Binding) -> Result<(), Error> {
-        let Self { user, mailbox, .. } = self;
-        if user.domain_id() != Some(binding.tenant_id)
-            || user.user().get() != binding.user_id
-            || user.generation() != binding.generation
-            || user.is_guest()
-            || user.impersonator().is_some()
-            || user.agent_grant_id().is_some()
-            || mailbox.actor() != user.user()
-            || mailbox.mailbox().get() != binding.mailbox_id
-            || mailbox.generation() != binding.generation
-            || mailbox.impersonator().is_some()
-            || mailbox.agent_grant_id().is_some()
-            || !mailbox.authority().can_read()
+struct DirectFacts {
+    domain_id: Option<i64>,
+    user_id: i64,
+    user_generation: Generation,
+    guest: bool,
+    user_impersonated: bool,
+    user_agent: bool,
+    mailbox_actor: i64,
+    mailbox_id: i64,
+    mailbox_generation: Generation,
+    mailbox_impersonated: bool,
+    mailbox_agent: bool,
+    can_read: bool,
+}
+
+struct AdminFacts<'a> {
+    actor: i64,
+    generation: Generation,
+    scope: Option<i64>,
+    unconfined: bool,
+    roles: usize,
+    sod_enforced: bool,
+    classes: &'a BTreeSet<String>,
+    permissions: &'a BTreeSet<String>,
+}
+
+impl DirectFacts {
+    fn verify(&self, binding: Binding) -> Result<(), Error> {
+        if self.domain_id != Some(binding.tenant_id)
+            || self.user_id != binding.user_id
+            || self.user_generation != binding.generation
+            || self.guest
+            || self.user_impersonated
+            || self.user_agent
+            || self.mailbox_actor != self.user_id
+            || self.mailbox_id != binding.mailbox_id
+            || self.mailbox_generation != binding.generation
+            || self.mailbox_impersonated
+            || self.mailbox_agent
+            || !self.can_read
         {
             return Err(Error::AccessDenied);
         }
         Ok(())
+    }
+}
+
+impl AdminFacts<'_> {
+    fn verify(
+        &self,
+        binding: Binding,
+        user_id: i64,
+        global_any: impl Fn(&str) -> bool,
+        refused_for_scope: impl Fn(&str) -> bool,
+    ) -> Result<(), Error> {
+        let tenant = binding.tenant_id;
+        if self.actor != user_id
+            || self.generation != binding.generation
+            || self.scope != Some(tenant)
+            || !self.unconfined
+            || self.roles != 1
+            || !self.sod_enforced
+            || self.classes.len() != 1
+            || self.permissions.is_empty()
+            || self.permissions.len() > MAX_SCOPES
+            || self.permissions.iter().any(|p| {
+                p.len() > MAX_SCOPE_BYTES
+                    || p == "users.impersonate"
+                    || global_any(p.as_str())
+                    || refused_for_scope(p.as_str())
+                    || !permission_classes(p)
+                        .iter()
+                        .any(|class| self.classes.contains(*class))
+            })
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+}
+
+impl Authority<'_> {
+    fn require_direct_user(&self, binding: Binding) -> Result<(), Error> {
+        let Self { user, mailbox, .. } = self;
+        DirectFacts {
+            domain_id: user.domain_id(),
+            user_id: user.user().get(),
+            user_generation: user.generation(),
+            guest: user.is_guest(),
+            user_impersonated: user.impersonator().is_some(),
+            user_agent: user.agent_grant_id().is_some(),
+            mailbox_actor: mailbox.actor().get(),
+            mailbox_id: mailbox.mailbox().get(),
+            mailbox_generation: mailbox.generation(),
+            mailbox_impersonated: mailbox.impersonator().is_some(),
+            mailbox_agent: mailbox.agent_grant_id().is_some(),
+            can_read: mailbox.authority().can_read(),
+        }
+        .verify(binding)
     }
 
     fn authorize(&self, binding: Binding) -> Result<(), Error> {
@@ -172,32 +252,22 @@ impl Authority<'_> {
         let Some(admin) = self.admin else {
             return Ok(());
         };
-        let tenant = binding.tenant_id;
-        let admin_scope = admin.enforced_domain_scope();
-        let classes = admin.active_sod_classes();
-        let permissions = admin.permissions();
-        if admin.actor() != self.user.user()
-            || admin.generation() != binding.generation
-            || admin_scope.is_some_and(|id| id != tenant)
-            || !admin.is_unconfined()
-            || !(1..=256).contains(&admin.role_group_ids().len())
-            || !admin.sod_enforced()
-            || classes.len() != 1
-            || permissions.is_empty()
-            || permissions.len() > MAX_SCOPES
-            || permissions.iter().any(|p| {
-                p.len() > MAX_SCOPE_BYTES
-                    || p == "users.impersonate"
-                    || admin.global_any(&[p.as_str()])
-                    || admin.refused_for_scope(&[p.as_str()])
-                    || !permission_classes(p)
-                        .iter()
-                        .any(|class| classes.contains(*class))
-            })
-        {
-            return Err(Error::AccessDenied);
+        AdminFacts {
+            actor: admin.actor().get(),
+            generation: admin.generation(),
+            scope: admin.enforced_domain_scope(),
+            unconfined: admin.is_unconfined(),
+            roles: admin.role_group_ids().len(),
+            sod_enforced: admin.sod_enforced(),
+            classes: admin.active_sod_classes(),
+            permissions: admin.permissions(),
         }
-        Ok(())
+        .verify(
+            binding,
+            self.user.user().get(),
+            |p| admin.global_any(&[p]),
+            |p| admin.refused_for_scope(&[p]),
+        )
     }
 }
 
@@ -1429,5 +1499,114 @@ mod tests {
                 prop_assert_eq!(forward.map(|c| c.span as u64), Ok(width));
             }
         }
+    }
+
+    #[test]
+    fn direct_and_admin_facts_block_scope_splicing_and_delegation() {
+        let b = Binding {
+            tenant_id: 7,
+            user_id: 19,
+            mailbox_id: 23,
+            generation: Generation(2),
+        };
+        let user = DirectFacts {
+            domain_id: Some(7),
+            user_id: 19,
+            user_generation: Generation(2),
+            guest: false,
+            user_impersonated: false,
+            user_agent: false,
+            mailbox_actor: 19,
+            mailbox_id: 23,
+            mailbox_generation: Generation(2),
+            mailbox_impersonated: false,
+            mailbox_agent: false,
+            can_read: true,
+        };
+        assert_eq!(user.verify(b), Ok(()));
+        for bad in [
+            DirectFacts {
+                domain_id: Some(8),
+                ..user
+            },
+            DirectFacts {
+                guest: true,
+                ..user
+            },
+            DirectFacts {
+                user_impersonated: true,
+                ..user
+            },
+            DirectFacts {
+                user_agent: true,
+                ..user
+            },
+            DirectFacts {
+                mailbox_id: 99,
+                ..user
+            },
+            DirectFacts {
+                can_read: false,
+                ..user
+            },
+        ] {
+            assert_eq!(bad.verify(b), Err(Error::AccessDenied));
+        }
+        let classes = BTreeSet::from(["security".to_owned()]);
+        let multi = BTreeSet::from(["security".to_owned(), "audit".to_owned()]);
+        let perms = BTreeSet::from(["security.read".to_owned()]);
+        let imp = BTreeSet::from(["users.impersonate".to_owned()]);
+        let admin = AdminFacts {
+            actor: 19,
+            generation: Generation(2),
+            scope: Some(7),
+            unconfined: true,
+            roles: 1,
+            sod_enforced: true,
+            classes: &classes,
+            permissions: &perms,
+        };
+        assert_eq!(admin.verify(b, 19, |_| false, |_| false), Ok(()));
+        for bad in [
+            AdminFacts {
+                scope: None,
+                ..admin
+            },
+            AdminFacts {
+                scope: Some(8),
+                ..admin
+            },
+            AdminFacts { roles: 0, ..admin },
+            AdminFacts { roles: 2, ..admin },
+            AdminFacts {
+                unconfined: false,
+                ..admin
+            },
+            AdminFacts {
+                sod_enforced: false,
+                ..admin
+            },
+            AdminFacts {
+                classes: &multi,
+                ..admin
+            },
+            AdminFacts {
+                permissions: &imp,
+                ..admin
+            },
+        ] {
+            assert_eq!(
+                bad.verify(b, 19, |_| false, |_| false),
+                Err(Error::AccessDenied)
+            );
+        }
+        assert_eq!(
+            admin.verify(b, 19, |_| true, |_| false),
+            Err(Error::AccessDenied)
+        );
+        assert_eq!(
+            admin.verify(b, 19, |_| false, |_| true),
+            Err(Error::AccessDenied)
+        );
     }
 }
