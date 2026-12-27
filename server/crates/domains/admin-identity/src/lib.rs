@@ -8,12 +8,14 @@
 pub mod access_reviews;
 pub mod address_book_policy;
 pub mod admin_api_ip_allow_guard;
+pub mod admin_api_key_scope_cap_guard;
 pub mod admin_audit_retention_guard;
 pub mod admin_breakglass_alert_pin_guard;
 pub mod admin_jit_elevation_cap_guard;
 pub mod admin_jit_elevation_ttl_guard;
 pub mod admin_role_assign_cap_guard;
 pub mod admin_role_expiry_guard;
+pub mod admin_session_idle_pin_guard;
 pub mod api_key_rotation_guard;
 pub mod api_key_scope_floor_guard;
 pub mod audit_export_scope_guard;
