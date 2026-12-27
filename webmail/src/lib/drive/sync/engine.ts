@@ -72,6 +72,8 @@ export interface EngineDeps {
 	spaceId: number;
 	deviceLabel: string;
 	isExcluded(relPath: string): boolean;
+	/** When supplied, only snapshot-approved heads may be materialized. */
+	includesHead?(meta: NodeMeta, relPath: string): boolean;
 	todayYmd(): string;
 	now(): number;
 }
@@ -1163,7 +1165,7 @@ export class SyncEngine {
 
 	private async applyFile(meta: NodeMeta): Promise<'downloaded' | 'ok' | 'issue'> {
 		const relPath = (await this.d.index.relPath(meta.nodeId)) ?? meta.name;
-		if (this.d.isExcluded(relPath)) {
+		if (this.d.isExcluded(relPath) || (this.d.includesHead && !this.d.includesHead(meta, relPath))) {
 			await this.d.index.upsertNode(meta); // metadata mirror stays whole; content stays excluded
 			return 'ok';
 		}
@@ -1193,7 +1195,7 @@ export class SyncEngine {
 			// device did not create itself (C2 — the only path by which a
 			// conflict reaches the non-conflicting machine).
 			await this.d.index.upsertMirror({ ...mirror, relPath, baseVersionId: meta.headVersionId });
-			await this.materializeKnownConflicts(meta, relPath);
+			if (!this.d.includesHead) await this.materializeKnownConflicts(meta, relPath);
 			result = 'ok';
 		} else if (
 			mirror &&
@@ -1232,7 +1234,7 @@ export class SyncEngine {
 		// conflict-triggered dc_branch_mirror row): reconcileBranches' own
 		// "already at this head" guard then skips re-materializing the SAME
 		// branch head under a second, different sibling name.
-		await this.reconcileBranches(meta, relPath);
+		if (!this.d.includesHead) await this.reconcileBranches(meta, relPath);
 		return result;
 	}
 

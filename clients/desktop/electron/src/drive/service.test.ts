@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FetchLike } from '../../../../../webmail/src/lib/drive/sync/types.js';
 import type { NativeBinding } from '../native.js';
 import { MirrorService, TRAY_STRINGS, makeDriveMirrorHandlers, normalizeLocale } from './service.js';
+import { WindowsRoots } from './windowsRoot.js';
 import { FakeDriveServer } from './testing/fakeDriveServer.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -173,6 +174,35 @@ describe('MirrorService', () => {
 	afterEach(async () => {
 		await rm(mirrorBase, { recursive: true, force: true });
 		await rm(userDataDir, { recursive: true, force: true });
+	});
+
+	it('requires an authenticated regular space and never falls back to its display name on refusal', async () => {
+		const choose = vi.fn(async () => undefined);
+		const windowsRoots = new WindowsRoots(userDataDir, {
+			choose, review: async () => true, failed: async () => {},
+		});
+		const native = sqliteBackedNative();
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, windowsRoots,
+			fetchFn: fakeFetch([{ id: 1, name: 'Same' }, { id: 2, name: 'Same', classification: 'secure' }]),
+			deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+		});
+		const origin = 'https://drive.example.test';
+		const expires = new Date(Date.now() + 3600000).toISOString();
+		try {
+			await svc.addWindowsRoot(origin, fakeJwt(11), expires, 2);
+			await svc.addWindowsRoot(origin, fakeJwt(11), expires, 3);
+			expect(choose).not.toHaveBeenCalled();
+			await svc.addWindowsRoot(origin, fakeJwt(11), expires, 1);
+			expect(choose).toHaveBeenCalledTimes(1);
+			expect(svc.activeRoots()).toEqual([]);
+			expect(await readdir(mirrorBase)).toEqual([]);
+			await expect(svc.configure({ serverOrigin: 'https://other.example.test', spaces: [] })).rejects.toThrow('origin');
+			await expect(svc.refreshToken(fakeJwt(12), expires)).rejects.toThrow('account');
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
 	});
 
 	it('status() never throws when unconfigured and reports empty (list fields never null)', async () => {

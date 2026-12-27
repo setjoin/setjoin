@@ -24,6 +24,9 @@ import { pathToFileURL } from "node:url";
 import type { DriveMirrorStatus } from "../../../../webmail/src/lib/native/types.js";
 import { SqlMirrorIndex } from "../../../../webmail/src/lib/drive/sync/schema.js";
 import { configureAllowedOrigins, registerHandlers } from "./ipc";
+import { WindowsRoots } from "./drive/windowsRoot";
+import { rootDialogs, spacePickerLabel } from "./drive/rootDialogs";
+import { packagedDriveChoices } from "./drive/packagedDrive";
 import { loadNativeBinding } from "./native";
 import type { NativeBinding } from "./native";
 import { makeVaultHandlers } from "./handlers/vault";
@@ -34,7 +37,7 @@ import { makeDriveHandlers } from "./handlers/drive";
 import type { DriveConfinement, DriveTokenOwner } from "./handlers/drive";
 import { makeAttachmentTransferHandlers } from "./handlers/attachmentTransfer";
 import { makeOsHandlers } from "./handlers/os";
-import { makeMamHandlers } from "./mam";
+import { enrolledGatewayOrigin, makeMamHandlers } from "./mam";
 import { DEFAULT_MAM_ROLLOUT_MODE, MamLifecycleOwner } from "./mamLifecycleOwner";
 import { applySessionLockdown } from "./security/session-lockdown";
 import {
@@ -55,6 +58,7 @@ let mirrorService: MirrorService | undefined;
 let tray: Tray | undefined;
 let trayLocale: TrayLocale = "en";
 let mirrorBaseDir = "";
+let pickDriveSpace: (() => void) | undefined;
 
 // ── Drive P3 trusted wiring (deep-scan package desktop-drive-bridge-──────────
 // unconfined, Astra items 3/4 + r2 items 1/4: "Preserve the empty fail-closed
@@ -86,16 +90,6 @@ const driveTokenOwner: DriveTokenOwner = {
 			? driveTokenValue
 			: null,
 };
-
-/** Mirror space-folder name — mirrors drive/service.ts's private
- * sanitizeFolderName (out of this delta's write scope; do not diverge). */
-function mirrorSpaceFolder(name: string): string {
-	// Stripping control characters out of on-disk folder names is the point
-	// (same regex as service.ts, where the rule is disabled config-side).
-	// biome-ignore lint/suspicious/noControlCharactersInRegex: deliberate control-char stripping
-	const cleaned = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
-	return cleaned || "space";
-}
 
 /** Lazily open the same drive metadata store MirrorService uses and wrap it
  * in the shared mirror index (dc_*), so the membership checker consults the
@@ -148,7 +142,8 @@ async function isTrustedMirrorFile(
 		) {
 			continue;
 		}
-		const root = path.join(mirrorBaseDir, mirrorSpaceFolder(space.name));
+		const root = mirrorService.activeRoot(space.spaceId);
+		if (!root) continue;
 		let rootReal: string;
 		try {
 			rootReal = fs.realpathSync(root);
@@ -175,7 +170,9 @@ async function isTrustedMirrorFile(
  * (drive_mirror_configure, post-validation). */
 function widenDriveConfinement(native: NativeBinding, userDataDir: string): void {
 	driveConfinement = {
-		importRoots: mirrorBaseDir ? [mirrorBaseDir] : [],
+		importRoots: process.platform === "win32"
+			? (mirrorService?.activeRoots() ?? [])
+			: mirrorBaseDir ? [mirrorBaseDir] : [],
 		approvedOrigins: driveServerOrigin ? [driveServerOrigin] : [],
 		isTrustedMirrorFile: (srcPath) => isTrustedMirrorFile(native, userDataDir, srcPath),
 	};
@@ -273,11 +270,11 @@ function renderTrayMenu(status: DriveMirrorStatus): void {
 		Menu.buildFromTemplate([
 			{ label, enabled: false },
 			{ type: "separator" },
-			// ponytail: one generic "open" action for the mirror base folder, not
-			// per-space — the tray strings table has a single `open` label (spec's
-			// table, not this file's invention); per-space folder access lives in
-			// the webmail Drive app's SelectiveSyncSheet instead.
-			{ label: strings.open, click: () => void shell.openPath(mirrorBaseDir) },
+			...(pickDriveSpace ? [{ label: spacePickerLabel[trayLocale], click: pickDriveSpace }] : []),
+			{ label: strings.open, click: () => {
+				const root = process.platform === "win32" ? mirrorService?.activeRoots()[0] : mirrorBaseDir;
+				if (root) void shell.openPath(root);
+			} },
 			{
 				label: status.paused ? strings.resume : strings.pause,
 				click: () => void mirrorService?.setPaused(!status.paused),
@@ -438,7 +435,9 @@ function createWindow(): void {
 			// guard already pins the tee to `${driveServerOrigin}/...`, and the
 			// recorded origin is what getBearer() vouches against.
 			fetchFn: async (input, init) => {
-				const res = await fetch(input, init);
+				if (process.platform === "win32" && !devServerUrl &&
+					new URL(input).origin !== enrolledGatewayOrigin(native)) throw new Error("Unpaired Drive origin");
+				const res = await fetch(input, { ...init, redirect: "error" });
 				try {
 					if (
 						driveServerOrigin !== "" &&
@@ -457,6 +456,7 @@ function createWindow(): void {
 				return res;
 			},
 			mirrorBase: mirrorBaseDir,
+			windowsRoots: process.platform === "win32" ? new WindowsRoots(userDataDir, rootDialogs(trayLocale)) : undefined,
 			deviceLabel: os.hostname(),
 			locale: app.getLocale(),
 			openPath: (p) => void shell.openPath(p),
@@ -473,17 +473,39 @@ function createWindow(): void {
 		// origin.
 		widenDriveConfinement(native, userDataDir);
 		const mirrorHandlers = makeDriveMirrorHandlers(mirrorService);
+		if (process.platform === "win32" && !devServerUrl) {
+			const service = mirrorService;
+			const failed = rootDialogs(trayLocale).failed;
+			pickDriveSpace = () => {
+				void packagedDriveChoices(session.defaultSession, () => enrolledGatewayOrigin(native), service)
+					.then((choices) => {
+						if (!choices.length) return failed();
+						tray?.popUpContextMenu(Menu.buildFromTemplate(choices.map(({ label, select }) => ({
+							label,
+							click: () => void select().then(() => widenDriveConfinement(native, userDataDir)).catch(failed),
+						}))));
+					}).catch(failed);
+			};
+		}
 		const mirrorHandlersWithOwner: HandlerMap = {
 			...mirrorHandlers,
 			drive_mirror_configure: async (cfg: unknown) => {
 				// Underlying service FIRST: a configure the mirror layer rejects must
 				// never widen the policy (sync throws and promise rejections both skip
 				// admission); only an accepted configuration is validated + admitted.
+				if (process.platform === "win32") {
+					const origin = parseTrustedServerOrigin((cfg as { serverOrigin?: unknown })?.serverOrigin);
+					if (!origin || origin !== (cfg as { serverOrigin: string }).serverOrigin || !appOrigins.includes(origin)) throw new Error("Untrusted Drive origin");
+				}
 				const result = await mirrorHandlers.drive_mirror_configure(cfg);
 				admitConfiguredDriveOrigin(native, userDataDir, cfg);
+				if (process.platform === "win32") widenDriveConfinement(native, userDataDir);
 				return result;
 			},
-			drive_mirror_refresh_token: (token: unknown, expiresAt: unknown) => {
+			drive_mirror_refresh_token: async (token: unknown, expiresAt: unknown) => {
+				if (process.platform === "win32" && !devServerUrl) throw new Error("Use paired Drive session");
+				const result = await mirrorHandlers.drive_mirror_refresh_token(token, expiresAt);
+				if (process.platform === "win32") widenDriveConfinement(native, userDataDir);
 				// Main takes ownership of the bearer the moment it crosses the IPC
 				// boundary; the renderer's copy is one hand-off, never the source.
 				// The captured token is bound to the CURRENTLY ADMITTED origin (r2
@@ -494,7 +516,7 @@ function createWindow(): void {
 					driveTokenValue = token;
 					driveTokenOrigin = driveServerOrigin;
 				}
-				return mirrorHandlers.drive_mirror_refresh_token(token, expiresAt);
+				return result;
 			},
 		};
 		registerHandlers(mirrorHandlersWithOwner);

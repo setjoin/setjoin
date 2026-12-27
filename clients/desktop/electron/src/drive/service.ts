@@ -2,9 +2,8 @@
 // space, sharing ONE SQLCipher 'drive' metadata store (schema.ts's dc_* tables
 // are space_id-scoped, so one file serves every space on this device). Owns
 // the auth story (C3/C14/C15 — see native/types.ts's DriveMirrorBridge doc):
-// main has no server-origin cookie, so it authenticates with a short-lived
-// bearer token the renderer mints and hands over via refreshToken, sliding it
-// forward itself afterwards via POST /api/drive/native-token.
+// The SPA or the packaged Windows session mints a Drive-scoped bearer.
+// Main renews it via POST /api/drive/native-token.
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { DriveApiError, DriveHttp } from '../../../../../webmail/src/lib/drive/sync/protocol.js';
@@ -24,6 +23,8 @@ import {
 } from '../../../../../webmail/src/lib/sync/core/validate.js';
 import type { NativeBinding } from '../native.js';
 import { appKeyDbFile } from '../handlers/db.js';
+import type { PlannedDownload } from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
+import type { RootSession, WindowsRoots } from './windowsRoot.js';
 import { FolderMirror, type FolderMirrorDeps } from './mirror.js';
 import type { HandlerMap } from '../handlers/db.js';
 import type { LocalOfficeApp, LocalOfficeAppId, LocalOfficeLauncher } from '../office/local.js';
@@ -72,6 +73,7 @@ export function normalizeLocale(locale: string): TrayLocale {
 // ── wiring surface ────────────────────────────────────────────────────────
 
 export interface MirrorServiceDeps {
+	windowsRoots?: WindowsRoots;
 	native: NativeBinding;
 	userDataDir: string;
 	/** Raw, un-authenticated fetch (Node's global fetch / Electron's net.fetch).
@@ -100,6 +102,7 @@ export interface MirrorServiceDeps {
 }
 
 interface SpaceRuntime {
+	selection?: RootSession;
 	spaceId: number;
 	name: string;
 	root: string;
@@ -143,10 +146,8 @@ function nativeDbLike(native: NativeBinding): DbLike {
 	};
 }
 
-/** Cross-platform-conservative folder name (strips characters invalid on
- *  Windows even when running elsewhere — a single safe default beats a
- *  per-OS branch here). Ponytail: no CI-dedup against sibling space folders
- *  yet — two spaces sanitizing to the same name is an unhandled edge case. */
+/** Legacy folder layout for non-Windows shells. Windows always uses an
+ * explicitly chosen root, independent of the remote display name. */
 function sanitizeFolderName(name: string): string {
 	const cleaned = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
 	return cleaned || 'space';
@@ -156,6 +157,7 @@ export class MirrorService {
 	private index: SqlMirrorIndex | null = null;
 	private vaultLocked = false;
 	private token: string | null = null;
+	private accountId: number | null = null;
 	private tokenExpiresAt: number | null = null;
 	private serverOrigin = '';
 	private pendingSpaces: MirrorSpaceConfig[] = [];
@@ -193,14 +195,55 @@ export class MirrorService {
 	// ── bridge-facing API ──────────────────────────────────────────────────
 
 	async configure(cfg: { serverOrigin: string; spaces: MirrorSpaceConfig[] }): Promise<void> {
+		if (this.deps.windowsRoots && this.serverOrigin && this.serverOrigin !== cfg.serverOrigin) {
+			throw new Error('Drive origin changed');
+		}
 		this.serverOrigin = cfg.serverOrigin;
 		this.pendingSpaces = cfg.spaces;
+		// The SPA hands off a freshly minted Drive bearer immediately after
+		// configure. Never open a new Windows root using a previous login.
+		if (this.deps.windowsRoots) this.token = null;
 		if (!(await this.ensureReady(true))) return; // vault-locked -- nothing else to do until unlocked
 		await this.reconcileSpaces();
 		this.startPollLoop();
 	}
 
+	async addWindowsRoot(serverOrigin: string, token: string, expiresAt: string, spaceId: number): Promise<void> {
+		if (!this.deps.windowsRoots || !Number.isSafeInteger(spaceId) || spaceId < 1) throw new Error('Invalid Drive space');
+		this.checkAccount(token);
+		if (this.spaces.has(spaceId) && this.serverOrigin === serverOrigin) {
+			await this.refreshToken(token, expiresAt);
+			return this.openRoot(spaceId);
+		}
+		await this.configure({
+			serverOrigin,
+			spaces: [...this.pendingSpaces.filter((s) => s.spaceId !== spaceId),
+				{ spaceId, excludes: [], acceptUnmanagedAclRisk: true }],
+		});
+		await this.refreshToken(token, expiresAt);
+		if (!this.spaces.has(spaceId) && !this.blockedSpaces.has(spaceId)) throw new Error('Drive root unavailable');
+	}
+
+	activeRoot(spaceId: number): string | undefined {
+		return this.spaces.get(spaceId)?.root;
+	}
+
+	activeRoots(): string[] {
+		return Array.from(this.spaces.values(), (rt) => rt.root);
+	}
+
+	private checkAccount(token: string): void {
+		if (!this.deps.windowsRoots) return;
+		const id = this.selfUserId(token);
+		if (!id || !Number.isSafeInteger(id) || id < 1 || (this.accountId !== null && id !== this.accountId)) {
+			this.token = null;
+			throw new Error('Drive account changed or unavailable');
+		}
+		this.accountId = id;
+	}
+
 	async refreshToken(token: string, expiresAt: string): Promise<void> {
+		this.checkAccount(token);
 		this.token = token;
 		this.tokenExpiresAt = Date.parse(expiresAt);
 		if (await this.ensureReady(true)) {
@@ -485,6 +528,7 @@ export class MirrorService {
 
 	private async confirmFullSpaceRevocation(rt: SpaceRuntime): Promise<boolean> {
 		try {
+			await rt.selection?.refresh();
 			await rt.engine.reconcileVisibility();
 		} catch (err) {
 			// Only explicit HTTP 403 proves access revocation here — HTTP 404 can
@@ -607,12 +651,12 @@ export class MirrorService {
 		for (const id of this.blockedSpaces.keys()) {
 			if (!wanted.has(id)) this.blockedSpaces.delete(id);
 		}
-		if (!this.token) return; // can't resolve space names / auth engines yet
+		if (!this.token || !this.serverOrigin) return; // can't resolve space names / auth engines yet
 
 		const checkedToken = this.token;
 		const checkedOrigin = this.serverOrigin;
 		const probe = this.makeHttp();
-		let remote: Array<{ id: number; name: string; aclMode: 'acl' }>;
+		let remote: Awaited<ReturnType<DriveHttp['spaces']>>;
 		try {
 			remote = await probe.spaces();
 		} catch {
@@ -625,7 +669,8 @@ export class MirrorService {
 		for (const cfg of this.pendingSpaces) {
 			const remoteSpace = remoteById.get(cfg.spaceId);
 			const name = remoteSpace?.name ?? `space-${cfg.spaceId}`;
-			if (cfg.acceptUnmanagedAclRisk !== true) {
+			if (cfg.acceptUnmanagedAclRisk !== true || (this.deps.windowsRoots && (!remoteSpace ||
+				remoteSpace.classification !== 'regular' || remoteSpace.aclMode !== 'acl'))) {
 				const active = this.spaces.get(cfg.spaceId);
 				if (active) {
 					this.adapterUnsubs.get(cfg.spaceId)?.();
@@ -638,10 +683,41 @@ export class MirrorService {
 			}
 			this.blockedSpaces.delete(cfg.spaceId);
 			if (this.spaces.has(cfg.spaceId)) continue;
-			const root = path.join(this.deps.mirrorBase, sanitizeFolderName(name));
-			await fsp.mkdir(root, { recursive: true });
 			const http = this.makeHttp();
-			const mirror = new FolderMirror({ root, spaceId: cfg.spaceId, http, index: this.index, readdirFn: this.deps.mirrorReaddirFn });
+			let selection: RootSession | undefined;
+			if (this.deps.windowsRoots) {
+				if (!remoteSpace || userId === null) continue;
+				const selected = await this.deps.windowsRoots.select({
+					serverOrigin: checkedOrigin, accountId: userId, space: remoteSpace, http,
+					excludes: () => this.pendingSpaces.find((s) => s.spaceId === cfg.spaceId)?.excludes ?? [],
+					resident: async () => {
+						const rows = await nativeDbLike(this.deps.native).query<PlannedDownload>(
+							`SELECT node_id AS nodeId, CAST(space_id AS TEXT) AS spaceId, rel_path AS relPath,
+							 base_version_id AS headVersionId, disk_sha256 AS contentSha256, disk_size AS bytes
+							 FROM dc_mirror WHERE space_id = ? AND materialized_of_version IS NULL`, [cfg.spaceId],
+						);
+						return new Map(rows.map((row) => [row.nodeId, row]));
+					},
+					current: () => !this.shutdown.signal.aborted && this.serverOrigin === checkedOrigin &&
+						this.selfUserId() === userId && this.pendingSpaces.some((s) =>
+							s.spaceId === cfg.spaceId && s.acceptUnmanagedAclRisk === true),
+				}, async () => {
+					const db = nativeDbLike(this.deps.native);
+					for (const table of ['dc_meta', 'dc_nodes', 'dc_mirror', 'dc_outbound', 'dc_pending_revocations']) {
+						if ((await db.query(`SELECT 1 FROM ${table} LIMIT 1`)).length) return true;
+					}
+					return false;
+				});
+				if (!selected) {
+					cfg.acceptUnmanagedAclRisk = false;
+					this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name });
+					continue;
+				}
+				selection = selected;
+			}
+			const root = selection?.root ?? path.join(this.deps.mirrorBase, sanitizeFolderName(name));
+			if (!selection) await fsp.mkdir(root, { recursive: true });
+			const mirror = new FolderMirror({ root, selection, spaceId: cfg.spaceId, http, index: this.index, readdirFn: this.deps.mirrorReaddirFn });
 			await mirror.start();
 			const excludes = cfg.excludes;
 			const engine = new SyncEngine({
@@ -650,11 +726,13 @@ export class MirrorService {
 				store: mirror,
 				spaceId: cfg.spaceId,
 				deviceLabel: this.deps.deviceLabel,
-				isExcluded: (relPath) => excludes.some((ex) => relPath === ex || relPath.startsWith(`${ex}/`)),
+				includesHead: selection?.includes,
+				isExcluded: (relPath) => (this.spaces.get(cfg.spaceId)?.excludes ?? excludes).some((ex) => relPath === ex || relPath.startsWith(`${ex}/`)),
 				todayYmd: () => new Date().toISOString().slice(0, 10),
 				now: () => Date.now(),
 			});
 			const runtime: SpaceRuntime = {
+				selection,
 				spaceId: cfg.spaceId,
 				name,
 				root,
@@ -675,6 +753,9 @@ export class MirrorService {
 			};
 			this.spaces.set(cfg.spaceId, runtime);
 			this.registerSpaceAdapter(runtime);
+			if (selection && this.running && !this.paused) {
+				this.syncCoordinator.trigger({ kind: 'space', id: String(cfg.spaceId) }, { immediate: true });
+			}
 		}
 		if (this.running) {
 			this.reschedulePollTimer();
@@ -769,6 +850,8 @@ export class MirrorService {
 				ctx.fence.assertCommitAllowed();
 				await this.maybeRenewToken();
 				ctx.fence.assertCommitAllowed();
+				await rt.selection?.refresh();
+				ctx.fence.assertCommitAllowed();
 				const res = await rt.engine.reconcileVisibility({
 					signal: ctx.signal,
 					fence: ctx.fence,
@@ -781,6 +864,7 @@ export class MirrorService {
 				await this.maybeRenewToken();
 				if (event.subtreeAnchorId !== undefined) {
 					// ARCH-020: always run server-authoritative fullVisibilityReconcile().
+					await rt.selection?.refresh();
 					await rt.engine.reconcileVisibility();
 					return;
 				}
@@ -885,6 +969,8 @@ export class MirrorService {
 		let bytesProcessed = 0;
 		let hasMore = false;
 		try {
+			exec?.fence?.assertCommitAllowed();
+			await rt.selection?.refresh();
 			exec?.fence?.assertCommitAllowed();
 			const intake = async (change: LocalChange) => {
 				exec?.fence?.assertCommitAllowed();
@@ -1006,10 +1092,10 @@ export class MirrorService {
 	 *  regardless (LR-6), so a malformed/foreign token just means every hard
 	 *  lock chmods (the safe default: never silently skip a real foreign
 	 *  lock because self-identity was unknown). */
-	private selfUserId(): number | null {
-		if (!this.token) return null;
+	private selfUserId(token = this.token): number | null {
+		if (!token) return null;
 		try {
-			const payload = this.token.split('.')[1];
+			const payload = token.split('.')[1];
 			if (!payload) return null;
 			const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { uid?: unknown };
 			return typeof claims.uid === 'number' ? claims.uid : null;
@@ -1058,6 +1144,7 @@ export class MirrorService {
 			});
 			if (!res.ok) throw new Error(`native-token renewal failed: ${res.status}`);
 			const body = (await res.json()) as { token: string; expiresAt: string };
+			this.checkAccount(body.token);
 			this.token = body.token;
 			this.tokenExpiresAt = Date.parse(body.expiresAt);
 		} catch {
