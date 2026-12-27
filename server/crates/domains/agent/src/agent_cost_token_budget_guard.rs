@@ -174,9 +174,8 @@ impl From<&UserPrincipal> for Caller {
 }
 
 impl Caller {
-    fn require_direct_user(self, live: Live<'_>) -> Result<(), Denial> {
-        if !live.eligible
-            || self.domain_id != Some(live.binding.tenant_id)
+    fn require_identity(self, live: Live<'_>) -> Result<(), Denial> {
+        if self.domain_id != Some(live.binding.tenant_id)
             || self.user_id != live.binding.user_id
             || self.generation == Generation(0)
             || self.generation != live.binding.generation
@@ -346,8 +345,12 @@ impl<'a> AgentCostTokenBudgetGuard<'a> {
         now: i64,
         operation: Operation,
     ) -> Result<(), Denial> {
-        self.observe(live)?;
-        caller().require_direct_user(live)?;
+        let observed = self.observe(live);
+        caller().require_identity(live)?;
+        observed?;
+        if !live.eligible {
+            return Err(Denial::Forbidden);
+        }
         live.policy.validate(self.ceiling)?;
         if now < 0 || now < self.last_now {
             return Err(Denial::InvalidTime);

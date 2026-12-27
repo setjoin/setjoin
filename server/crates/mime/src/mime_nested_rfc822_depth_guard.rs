@@ -186,27 +186,28 @@ impl<'a> Entity<'a> {
         let digest = matches!(self.source, Source::Part { digest: true });
         // The shared header and transfer checks require a nonempty block.
         // A headerless MIME part still has a separator and defaults to 7bit.
-        let (block, body, fields) = if let Some(body) = self.wire.strip_prefix(b"\r\n") {
-            ("", body, 0)
-        } else {
-            let policy = headers::Policy {
-                max_headers,
-                ..headers::Policy::MAX
-            };
-            let fields = headers::inspect(self.wire, policy).map_err(|e| match e {
-                headers::Error::Headers(HeaderError::TooManyFields) => Error::HeaderLimit,
-                _ => Error::InvalidHeaders,
-            })?;
-            let end = crate::bytes::find(self.wire, b"\r\n\r\n").ok_or(Error::InvalidHeaders)?;
-            let (block, tail) = self
-                .wire
-                .split_at_checked(end)
-                .ok_or(Error::InvalidHeaders)?;
-            let block = std::str::from_utf8(block).map_err(|_| Error::InvalidHeaders)?;
-            let body = tail
-                .strip_prefix(b"\r\n\r\n")
-                .ok_or(Error::InvalidHeaders)?;
-            (block, body, fields)
+        let (block, body, fields) = match (&self.source, self.wire.strip_prefix(b"\r\n")) {
+            (Source::Part { .. }, Some(body)) => ("", body, 0),
+            _ => {
+                let policy = headers::Policy {
+                    max_headers,
+                    ..headers::Policy::MAX
+                };
+                let fields = headers::inspect(self.wire, policy).map_err(|e| match e {
+                    headers::Error::Headers(HeaderError::TooManyFields) => Error::HeaderLimit,
+                    _ => Error::InvalidHeaders,
+                })?;
+                let end = crate::bytes::find(self.wire, b"\r\n\r\n").ok_or(Error::InvalidHeaders)?;
+                let (block, tail) = self
+                    .wire
+                    .split_at_checked(end)
+                    .ok_or(Error::InvalidHeaders)?;
+                let block = std::str::from_utf8(block).map_err(|_| Error::InvalidHeaders)?;
+                let body = tail
+                    .strip_prefix(b"\r\n\r\n")
+                    .ok_or(Error::InvalidHeaders)?;
+                (block, body, fields)
+            }
         };
 
         // The CRLF before a delimiter belongs to framing, except that an
@@ -754,5 +755,13 @@ mod tests {
                 prop_assert_eq!(report.decoded_bytes, encoding.decode(&encoded).unwrap().len() as u64);
             }
         }
+    }
+
+    #[test]
+    fn headerless_shortcut_is_rejected_for_root_and_nested_messages() {
+        assert!(inspect(b"\r\nSubject: x\r\n\r\ny", Policy::default()).is_err());
+        let wrapper = "Content-Type: message/rfc822\r\n\r\n";
+        let nested = format!("{wrapper}\r\n{wrapper}Subject: deep\r\n\r\nx");
+        assert!(inspect(nested.as_bytes(), Policy::default()).is_err());
     }
 }

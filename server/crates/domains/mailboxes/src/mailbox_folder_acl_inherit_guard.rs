@@ -253,7 +253,7 @@ impl MailboxFolderAclInheritGuard {
         now: i64,
         authorize: impl FnOnce(Binding) -> Result<(), Denial>,
     ) -> Result<(), Denial> {
-        self.observe(live)?;
+        let observed = self.observe(live);
         let binding = self.ceiling.binding;
         if target.tenant_id != binding.tenant_id
             || target.mailbox_id != binding.mailbox_id.get()
@@ -261,6 +261,8 @@ impl MailboxFolderAclInheritGuard {
         {
             return Err(Denial::Forbidden);
         }
+        observed?;
+        authorize(binding)?;
         if !(self.last_now..=MAX_TIME).contains(&now) {
             return Err(Denial::InvalidTime);
         }
@@ -278,7 +280,6 @@ impl MailboxFolderAclInheritGuard {
         {
             return Err(Denial::InvalidPolicy);
         }
-        authorize(binding)?;
         live.check_path(target, operation, policy)?;
         self.last_now = now;
         Ok(())
@@ -967,6 +968,10 @@ mod tests {
         for now in [-1, 1, MAX_TIME + 1, i64::MAX] {
             assert_eq!(
                 guard.check(&live(), TARGET, READ_CHECK, now, no_lookup),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                guard.check(&live(), TARGET, READ_CHECK, now, allow),
                 Err(InvalidTime)
             );
         }
@@ -1004,6 +1009,10 @@ mod tests {
             let snapshot = Snapshot { policy, ..live() };
             assert_eq!(
                 guard.check(&snapshot, TARGET, READ_CHECK, MAX_TIME, no_lookup),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                guard.check(&snapshot, TARGET, READ_CHECK, MAX_TIME, allow),
                 Err(InvalidPolicy)
             );
         }

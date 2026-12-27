@@ -392,10 +392,10 @@ impl GuestCrossTenantMfaGuard {
             return Err(Forbidden);
         }
         observed?;
+        actor().require_guest(self.binding)?;
         if !(self.last_now..=MAX_UTC_SECS).contains(&now) {
             return Err(InvalidTime);
         }
-        actor().require_guest(self.binding)?;
         let age = match claims.proof {
             Proof::Missing => None,
             Proof::Local { mfa_at } | Proof::Home { mfa_at, .. } => {
@@ -1060,7 +1060,8 @@ mod tests {
         };
         assert_eq!(g.check(live(), home(0), 59, guest), Ok(()));
         assert_eq!(g.check(live(), home(0), 60, guest), Err(LocalMfaRequired));
-        assert_eq!(g.check(live(), home(0), 59, unexpected), Err(InvalidTime));
+        assert_eq!(g.check(live(), home(0), 59, unexpected), Err(Forbidden));
+        assert_eq!(g.check(live(), home(0), 59, guest), Err(InvalidTime));
         assert_eq!(g.check(live(), home(60), 60, guest), Err(LocalMfaRequired));
 
         let mut g = guard();

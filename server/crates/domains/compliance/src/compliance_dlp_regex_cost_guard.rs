@@ -238,10 +238,10 @@ impl ComplianceDlpRegexCostGuard {
             return Err(Denial::BindingMismatch);
         }
         observed?;
+        authorize(self.binding)?;
         if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(Denial::InvalidClock);
         }
-        authorize(self.binding)?;
         let policy = live.policy.ok_or(Denial::InvalidPolicy)?;
         policy.validate(self.ceiling)?;
         scan.validate(live.pattern_count, policy)?;

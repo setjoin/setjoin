@@ -291,13 +291,13 @@ impl Guard {
             return Err(Denial::InvalidBinding);
         }
         observation?;
+        authorize(self.binding.tenant_id)?;
         if !(0..=MAX_UNIX_SECONDS).contains(&now) || self.last_now.is_some_and(|last| now < last) {
             return Err(Denial::InvalidClock);
         }
         if live.state != Some(State::Enabled) {
             return Err(Denial::NotEnabled);
         }
-        authorize(self.binding.tenant_id)?;
         let policy = live.policy.ok_or(Denial::InvalidPolicy)?;
         policy.validate(self.ceiling)?;
 

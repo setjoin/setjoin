@@ -171,9 +171,6 @@ impl AuthzPolicyVersionPinGuard {
         {
             return Err(Denial::InvalidClock);
         }
-        let age = now
-            .checked_sub(bundle.issued_at)
-            .ok_or(Denial::InvalidBundle)?;
         // A malformed cache entry cannot undo independently authenticated
         // restrictions. Only the live authority contributes to this step.
         self.held_floor = Policy {
@@ -183,6 +180,9 @@ impl AuthzPolicyVersionPinGuard {
                 .max_bundle_age_secs
                 .min(live.policy.max_bundle_age_secs),
         };
+        let age = now
+            .checked_sub(bundle.issued_at)
+            .ok_or(Denial::InvalidBundle)?;
         if !valid_digest
             || bundle.version == 0
             || bundle.issued_at < 0
@@ -410,6 +410,20 @@ mod tests {
         };
         assert_eq!(g.check(LIVE, conflict, 110), Err(Equivocated));
         assert_eq!(g.check(LIVE, NEXT, 110), Err(Equivocated));
+
+        let mut g2 = guard();
+        assert_eq!(g2.check(LIVE, BUNDLE, 100), Ok(()));
+        let overflow_bundle = Bundle {
+            version: 5,
+            issued_at: i64::MIN,
+            ..NEXT
+        };
+        assert_eq!(
+            g2.check(Live { policy, ..LIVE }, overflow_bundle, 110),
+            Err(InvalidBundle)
+        );
+        assert_eq!(g2.held_floor.min_version, 4);
+        assert_eq!(g2.check(LIVE, BUNDLE, 110), Err(Rollback));
     }
 
     #[test]

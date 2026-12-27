@@ -140,9 +140,16 @@ impl Guard {
         now: i64,
         require_direct_user: impl FnOnce(i64) -> bool,
     ) -> Result<(), Denial> {
-        self.observe(live.binding, live.state)?;
+        let quarantined = match self.observe(live.binding, live.state) {
+            Ok(()) => false,
+            Err(Denial::Quarantined) => true,
+            Err(reason) => return Err(reason),
+        };
         if !require_direct_user(self.binding.tenant_id) {
             return Err(Denial::InvalidScope);
+        }
+        if quarantined {
+            return Err(Denial::Quarantined);
         }
         if now < 0 || jiff::Timestamp::from_second(now).is_err() {
             return Err(Denial::InvalidClock);
@@ -565,5 +572,19 @@ mod tests {
         assert_eq!(format!("{denial:?}"), "Err(Signature(DuplicateTag))");
         let pass = check(&[&good], |_| ED);
         assert_eq!(format!("{pass:?}"), "Ok(Decision { signature_index: 0 })");
+    }
+
+    #[test]
+    fn quarantined_state_does_not_leak_before_scope_authz() {
+        let mut guard = guard();
+        let quarantined = Live {
+            state: State::Quarantined,
+            ..LIVE
+        };
+        assert_eq!(
+            guard.admit(quarantined, 10, |_| false),
+            Err(InvalidScope)
+        );
+        assert_eq!(guard.admit(quarantined, 10, |_| true), Err(Quarantined));
     }
 }
