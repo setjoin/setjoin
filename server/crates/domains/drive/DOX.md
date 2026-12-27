@@ -115,6 +115,23 @@ finishes. `resume_entries` retains every unconfirmed operation in enqueue
 order. The host owns live access checks, durable journaling and authoritative
 reads. The `sync_resume::tests` cases use synthetic inputs. Gateway fault
 injection and isolated OneDrive comparison remain unverified.
+## Offline replay (F02 Stage A, #1039)
+
+[`ReplayGuard`](src/sync_offline_replay.rs) requests a full local walk and
+remote inventory on restart, watcher interruption, dropped events and safety
+polls. Supply a fresh pass ID and the same verified root on both scans. The
+host checks grants, maps equivalent paths to one slot and verifies moves by
+node identity. Limit the combined inventory to 4,096 regular files.
+
+Use no checkpoint on first sync. Only confirmed absence against an unchanged
+committed head can propose remote trash. Local removal needs a newer tombstone
+and an unchanged file. Conflicts preserve both observations. A failed read,
+partial scan or empty disk with tracked or remote files leaves the scan due.
+Recheck grants and file state before applying any proposal.
+
+The `sync_offline_replay::tests` cases use synthetic observations. As with the
+[client planner](../../../../webmail/src/lib/drive/sync/reconcile.ts), native
+watcher integration and isolated two-device OneDrive comparison remain unverified.
 
 ## Sync diagnostics (F16 Stage A, #1121)
 
