@@ -623,11 +623,14 @@ in `server/`. Native Excel qualification remains pending.
 ## XLSX depreciation and fractional dollars (X22, #1096)
 
 [`xlsx_fin_depr_verify`](src/xlsx_fin_depr_verify.rs) checks decoded SLN,
-SYD, DB, DDB, VDB, DOLLARDE and DOLLARFR inputs in memory. Stage A requires
-nonnegative cost and salvage, positive life and factor, periods from one
-through life (including partial-year DB), and positive integer denominators.
-VDB uses `0 <= start <= end <= life`. Invalid or non-finite values return
-`#NUM!`. Use `verify` with `Precision::Cents` for amounts rounded to cents or
+SYD, DB, DDB, VDB, DOLLARDE and DOLLARFR inputs in memory. SLN accepts signed
+inputs and returns `#DIV/0!` for zero life. Other depreciation functions require
+nonnegative cost and salvage, positive life and factor, and periods from one
+through life. DB truncates the period before validation and allows a prorated
+period through life + 1 for a partial first year. VDB uses `0 <= start <= end <= life`.
+DOLLARDE and DOLLARFR truncate nonnegative fractions and return `#DIV/0!` for
+a zero denominator. Other invalid or non-finite values return `#NUM!`.
+Use `verify` with `Precision::Cents` for amounts rounded to cents or
 `Precision::Full` for fractional quotes and unrounded results within
 `max(1e-10, abs(expected) * 1e-12)`. The module's unit tests run with the
 Office library tests. [Worksheet coercion and errors](../../spreadsheet/DOX.md#depreciation-and-currency-conversion-x22-1096)

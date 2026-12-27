@@ -1,9 +1,10 @@
 //! Independent scalar checks for XLSX depreciation and fractional dollars (X22, #1096).
-//! Stage A accepts decoded numbers only. Invalid inputs and non-finite results
-//! return `#NUM!`. No worksheet coercion, cached values or I/O are involved.
+//! Stage A accepts decoded numbers only and preserves `#NUM!` and `#DIV/0!`.
+//! No worksheet coercion, cached values or I/O are involved.
 #![forbid(unsafe_code)]
 
 pub const NUM: &str = "#NUM!";
+const DIV0: &str = "#DIV/0!";
 pub type Number = Result<f64, &'static str>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,8 +48,11 @@ fn validate_period(period: f64, life: f64) -> Result<(), &'static str> {
 
 /// Straight-line depreciation per period.
 pub fn sln(cost: f64, salvage: f64, life: f64) -> Number {
-    validate_asset(cost, salvage, life)?;
-    finite((cost - salvage) / life)
+    let amount = finite(cost)? - finite(salvage)?;
+    if finite(life)? == 0.0 {
+        return Err(DIV0);
+    }
+    finite(amount / life)
 }
 
 /// Sum-of-years' digits depreciation for a one-based period.
@@ -59,27 +63,32 @@ pub fn syd(cost: f64, salvage: f64, life: f64, period: f64) -> Number {
     finite((cost - salvage) * weight * (2.0 / (life + 1.0)))
 }
 
-/// Fixed declining balance. DB truncates period and month after range checks.
-/// A partial first year still requires period <= life in this verifier.
+/// Fixed declining balance. A partial first year leaves a prorated final period.
 pub fn db(cost: f64, salvage: f64, life: f64, period: f64, month: Option<f64>) -> Number {
     validate_asset(cost, salvage, life)?;
-    validate_period(period, life)?;
     let month = month.unwrap_or(12.0);
     if !(1.0..=12.0).contains(&month) {
         return Err(NUM);
     }
+    let month = month.trunc();
+    let period = period.trunc();
+    validate_period(period, if month < 12.0 { life + 1.0 } else { life })?;
     if cost == 0.0 {
         return Ok(0.0);
     }
     // Subtract in thousandths to preserve ties such as 1 - 1999/2000.
     let retention = (salvage / cost).powf(1.0 / life);
     let rate = (1000.0 - 1000.0 * retention).round() / 1000.0;
-    let first = finite(cost * rate * (month.trunc() / 12.0))?;
-    let period = period.trunc();
+    let first = finite(cost * rate * (month / 12.0))?;
     if period == 1.0 {
         return Ok(first);
     }
-    finite((cost - first) * (1.0 - rate).powf(period - 2.0) * rate)
+    let share = if period > life {
+        (12.0 - month) / 12.0
+    } else {
+        1.0
+    };
+    finite((cost - first) * (1.0 - rate).powf(period - 2.0) * rate * share)
 }
 
 struct Declining {
@@ -209,8 +218,12 @@ pub fn vdb(
 // Smallest decimal power >= fraction, divided by fraction. Divide before
 // the final factor of ten so denominators above 1e308 still work.
 fn quote_scale(fraction: f64) -> Number {
-    if finite(fraction)? < 1.0 || fraction.fract() != 0.0 {
+    if finite(fraction)? < 0.0 {
         return Err(NUM);
+    }
+    let fraction = fraction.trunc();
+    if fraction == 0.0 {
+        return Err(DIV0);
     }
     let power = 10.0_f64.powf(fraction.log10().floor());
     let ratio = power / fraction;
@@ -223,11 +236,13 @@ fn quote_scale(fraction: f64) -> Number {
 
 /// Decode a fractional dollar quote, e.g. 1.02 in sixteenths is 1.125.
 pub fn dollarde(amount: f64, fraction: f64) -> Number {
+    finite(amount)?;
     finite(amount.trunc() + amount.fract() * quote_scale(fraction)?)
 }
 
 /// Encode a decimal dollar amount, preserving the sign of the remainder.
 pub fn dollarfr(amount: f64, fraction: f64) -> Number {
+    finite(amount)?;
     finite(amount.trunc() + amount.fract() / quote_scale(fraction)?)
 }
 
@@ -246,6 +261,8 @@ mod tests {
     fn straight_line_and_sum_of_digits() {
         close(sln(30000.0, 7500.0, 10.0), 2250.0);
         close(sln(10.0, 20.0, 2.0), -5.0);
+        close(sln(-10.0, -20.0, -2.0), -5.0);
+        assert_eq!(sln(1.0, 0.0, 0.0), Err("#DIV/0!"));
         close(syd(30000.0, 7500.0, 10.0, 1.0), 4090.909090909091);
         close(syd(30000.0, 7500.0, 10.0, 10.0), 409.0909090909091);
         let total = (1..=10)
@@ -262,6 +279,9 @@ mod tests {
         close(db(2000.0, 1999.0, 1.0, 1.0, None), 2.0);
         close(db(0.0, 0.0, 1.0, 1.0, None), 0.0);
         close(db(1000.0, 250.0, 2.0, 1.9, Some(6.5)), 250.0);
+        close(db(1600.0, 100.0, 4.0, 4.01, None), 100.0);
+        close(db(1600.0, 100.0, 4.0, 5.0, Some(3.0)), 65.625);
+        assert_eq!(db(1600.0, 100.0, 4.0, 5.0, None), Err(NUM));
     }
 
     #[test]
@@ -302,6 +322,12 @@ mod tests {
         close(dollarfr(-1.125, 16.0), -1.02);
         close(dollarfr(0.5, 8.0), 0.4);
         close(dollarfr(1.25, 128.0), 1.032);
+        close(dollarde(1.02, 16.99), 1.125);
+        close(dollarfr(1.125, 16.99), 1.02);
+        for f in [0.0, 0.5] {
+            assert_eq!(dollarde(1.02, f), Err("#DIV/0!"));
+            assert_eq!(dollarfr(1.125, f), Err("#DIV/0!"));
+        }
         for fraction in [1.0, 10.0, 100.0] {
             close(dollarde(1.25, fraction), 1.25);
         }
@@ -316,23 +342,28 @@ mod tests {
     }
 
     #[test]
-    fn invalid_inputs_always_return_num_even_for_empty_schedules() {
-        for x in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    fn numeric_errors_even_for_empty_schedules() {
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(sln(x, 0.0, 1.0), Err(NUM));
+            assert_eq!(sln(1.0, x, 1.0), Err(NUM));
+            assert_eq!(sln(1.0, 0.0, x), Err(NUM));
+        }
+        for x in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(syd(1.0, x, 1.0, 1.0), Err(NUM));
             assert_eq!(db(0.0, x, 1.0, 1.0, None), Err(NUM));
             assert_eq!(ddb(x, 0.0, 1.0, 1.0, None), Err(NUM));
             assert_eq!(vdb(0.0, x, 1.0, 0.0, 0.0, None, false), Err(NUM));
         }
         for x in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(sln(1.0, 0.0, x), Err(NUM));
             assert_eq!(ddb(1.0, 0.0, 1.0, 1.0, Some(x)), Err(NUM));
             assert_eq!(vdb(0.0, 0.0, 1.0, 0.0, 0.0, Some(x), false), Err(NUM));
         }
         for p in [0.0, 0.5, 4.01, 5.0, f64::NAN, f64::INFINITY] {
             assert_eq!(syd(1.0, 0.0, 4.0, p), Err(NUM));
-            assert_eq!(db(1.0, 0.0, 4.0, p, Some(6.0)), Err(NUM));
             assert_eq!(ddb(1.0, 0.0, 4.0, p, None), Err(NUM));
+        }
+        for p in [0.0, 0.5, 6.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(db(1.0, 0.0, 4.0, p, Some(6.0)), Err(NUM));
         }
         for m in [0.0, 13.0, f64::NAN, f64::INFINITY] {
             assert_eq!(db(0.0, 0.0, 4.0, 1.0, Some(m)), Err(NUM));
@@ -346,7 +377,7 @@ mod tests {
         ] {
             assert_eq!(vdb(1.0, 0.0, 4.0, a, b, None, false), Err(NUM));
         }
-        for f in [-1.0, 0.0, 0.5, 16.99, f64::NAN, f64::INFINITY] {
+        for f in [-1.0, -0.5, f64::NAN, f64::INFINITY] {
             assert_eq!(dollarde(1.02, f), Err(NUM));
             assert_eq!(dollarfr(1.125, f), Err(NUM));
         }
@@ -369,6 +400,6 @@ mod tests {
         assert_eq!(verify(Ok(f64::MAX), f64::MAX / 2.0, Cents), Ok(false));
         assert_eq!(verify(charge, f64::NAN, Cents), Err(NUM));
         assert_eq!(verify(Ok(f64::INFINITY), 1.0, Full), Err(NUM));
-        assert_eq!(verify(sln(1.0, 0.0, 0.0), 0.0, Full), Err("#NUM!"));
+        assert_eq!(verify(sln(1.0, 0.0, 0.0), 0.0, Full), Err("#DIV/0!"));
     }
 }
