@@ -972,11 +972,11 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		expect(s.currentPosition).toBe(2);
 	});
 
-	it('re-anchors when a page repeats an id even though total and query state are unchanged', async () => {
+	it.each(['q1', undefined])('re-anchors when a page repeats an id at the same total (query state %s)', async (queryState) => {
 		emailQuery
-			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
-			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState: 'q1' })
-			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' });
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState })
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState });
 		emailGet
 			.mockResolvedValueOnce([em('e1'), em('e2')])
 			.mockResolvedValueOnce([em('e1'), em('e2')]);
@@ -1073,6 +1073,36 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		resolveEmails([em('a', { threadId: 't1' })]);
 		await pending;
 		expect(s.threadEmails).toEqual([]);
+	});
+
+	it('ignores a late failure while opening another message in the same thread', async () => {
+		const s = new InboxStore();
+		const first = em('a', { threadId: 't1' });
+		s.selectedEmail = first;
+		threadGet.mockRejectedValueOnce(new Error('old read'));
+		const pending = s.loadThread(first);
+		s.selectedEmail = em('b', { threadId: 't1' });
+		await pending;
+		expect(s.threadEmails).toEqual([]);
+	});
+
+	it('keeps the refreshed conversation when an older read of the same message finishes last', async () => {
+		const s = new InboxStore();
+		const opened = em('a', { threadId: 't1' });
+		s.selectedEmail = opened;
+		let finish!: (rows: Email[]) => void;
+		threadGet
+			.mockResolvedValueOnce([{ id: 't1', emailIds: ['a', 'b'] }])
+			.mockResolvedValueOnce([{ id: 't1', emailIds: ['a'] }]);
+		emailGet
+			.mockImplementationOnce(() => new Promise<Email[]>(resolve => { finish = resolve; }))
+			.mockResolvedValueOnce([opened]);
+		const pending = s.loadThread(opened);
+		await vi.waitFor(() => expect(emailGet).toHaveBeenCalledOnce());
+		await s.loadThread(opened);
+		finish([opened, em('b', { threadId: 't1' })]);
+		await pending;
+		expect(s.threadEmails.map(email => email.id)).toEqual(['a']);
 	});
 
 	it('uses email.id as the thread id when threadId is absent (single-message thread)', async () => {

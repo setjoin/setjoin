@@ -252,6 +252,7 @@ export class InboxStore {
 	};
 
 	#loadGen = 0;
+	#threadGen = 0;
 	#foldersGen = 0;
 	#pageAccount: string | null = null;
 	#pageState: string | undefined;
@@ -502,16 +503,12 @@ export class InboxStore {
 				// population the loaded pages came from. All Mail treats a missing state
 				// as a moved one (its guarded read requires an explicit primary account);
 				// ordinary views enable the check only when both pages reported the
-				// server's query state, preserving the old append path for state-less
-				// legacy responses (client.emailQuery now returns that state).
+				// server's query state. An overlapping ID proves the window moved
+				// even when a legacy response has no state.
 				const stateComparable = result.queryState !== undefined && this.#pageState !== undefined;
-				const stateMoved = allMail
-					? result.queryState !== this.#pageState
-					: stateComparable && result.queryState !== this.#pageState;
-				if (!reset && (allMail || stateComparable) && (
-					result.total !== this.totalEmails || stateMoved ||
-					result.ids.some(id => this.#pageIds.has(id))
-				)) {
+				const populationChanged = (allMail || stateComparable) &&
+					(result.total !== this.totalEmails || result.queryState !== this.#pageState);
+				if (!reset && (populationChanged || result.ids.some(id => this.#pageIds.has(id)))) {
 					// The positions now describe another population. Re-anchor once at
 					// zero rather than splicing incompatible pages into a keyed list.
 					return this.loadEmails(true, syncExec);
@@ -613,13 +610,15 @@ export class InboxStore {
 	 * single message on any fetch error so the pane never breaks.
 	 */
 	async loadThread(email: Email): Promise<void> {
+		const ticket = ++this.#threadGen;
 		const threadId = email.threadId || email.id;
 		const account = this.accountOverride;
 		const login = captureMailLogin();
 		const signal = this.workspaceSignal;
 		if (signal.aborted) return;
-		const stillCurrent = () => !signal.aborted && login() && account === this.accountOverride && !this.accessRevoked &&
-			(this.selectedEmail?.threadId || this.selectedEmail?.id) === threadId;
+		const stillCurrent = () => ticket === this.#threadGen && !signal.aborted && login() &&
+			account === this.accountOverride && !this.accessRevoked && this.selectedEmail?.id === email.id &&
+			(this.selectedEmail.threadId || this.selectedEmail.id) === threadId;
 		try {
 			const [thread] = await threadGet([threadId], account, signal);
 			if (!stillCurrent()) return;

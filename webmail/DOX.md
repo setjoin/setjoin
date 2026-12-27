@@ -531,6 +531,13 @@ pending, including draft recovery, localization, layout and push actions.
 
 #### Inbox workflows (#902)
 
+For online Email/query paging (#977), a message ID repeated across pages
+restarts the list at offset zero even if query state is missing. Without
+state, disjoint pages alone cannot rule out a skipped message. Only the
+latest conversation read for the selected message and thread may replace
+the cards or fall back to a single message. See
+[`InboxStore` tests](src/lib/stores/inboxStore.svelte.test.ts).
+
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared
 `Drawer`. At 1280 and above `MailSidebar` remains in the split view. Selection
 returns to the list. Switching accounts, folders or tags clears the old query,
