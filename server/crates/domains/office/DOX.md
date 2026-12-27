@@ -423,7 +423,8 @@ or a native spreadsheet application.
 ## Third-party sidecar catalog
 
 [`craft_sidecar_catalog`](src/craft_sidecar_catalog.rs) records the 20 default-OFF
-Apache-2.0 `storytold` apps in [ARCH-048](../../../../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md).
+`MIT OR Apache-2.0` dual-licensed real `storytold` apps (requiring MIT) in [ARCH-048](../../../../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md).
 Four core engines and 15 third-party sidecars are eligible for server use.
-`boxcraft` is operator-desktop-only. AGPL-3.0 `tokencraft` is excluded.
+`boxcraft` is operator-desktop-only. `Apache-2.0`-only, `AGPL-3.0-only` (`tokencraft`),
+and non-app repositories are excluded.
 Validation checks metadata only and never starts or enables an engine.
