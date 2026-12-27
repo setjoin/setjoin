@@ -34,6 +34,7 @@ pub mod jmap_query_changes_cap_guard;
 pub mod jmap_submission_undo_guard;
 pub mod jmap_submission_undo_ttl_guard;
 pub mod jmap_vacation_reply_cap_guard;
+pub mod mail_task;
 pub mod mailbox;
 pub mod mailbox_import_quota_guard;
 pub mod mailbox_set;

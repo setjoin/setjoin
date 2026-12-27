@@ -112,3 +112,20 @@ Live clients, server delivery and Outlook Classic comparison remain unverified.
 
 Remote unit lane from `server/` runs
 `cargo test --locked -p setjoin-mailboxes --lib standard_client_mail`.
+
+Stage A (#979, A08) lives in [setjoin-jmap](../jmap/src/mail_task.rs), the
+mail crate renamed in #252. One in-memory plan represents a single linked
+task. Completion or cancellation clears its flag and reminder. The task and
+calendar keep the deadline. Fresh task access governs the body, calendar
+access gates the agenda, and only the owner with a live message ID and
+matching received instant sees the reference.
+
+The plan accepts titles up to 512 bytes and bodies up to 16 KiB. Initial
+reminders may precede or equal the deadline. A snooze can pass it. Reconnects
+reuse the plan and each task fires once per absolute microsecond timestamp.
+[V020](../../../../sql/DOX.md#mail-tasks-and-reminders-v020) owns durable
+delivery and reconciliation across multiple linked tasks.
+
+Run the [synthetic tests](../jmap/src/mail_task/tests.rs) from `server/` with
+`cargo test --locked -p setjoin-jmap --lib mail_task::`. Live integration,
+second-device delivery and Outlook Classic comparison remain unverified.
