@@ -37,6 +37,7 @@ pub mod invite_flood_guard;
 pub mod invite_rsvp_scope_guard;
 pub mod meeting_forward_guard;
 pub mod meeting_series_exceptions;
+pub mod org_address_map;
 pub mod org_freebusy;
 #[path = "../../mail/src/personal_sync.rs"]
 pub mod personal_sync;
