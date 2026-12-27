@@ -182,7 +182,18 @@ mod tests {
             assert_eq!(lookup(entry.id), Some(entry));
             assert_eq!(entry.license, Apache2);
             assert!(!entry.default_enabled);
-            assert_eq!(entry.forbidden_dep_classes, FORBIDDEN_DEP_CLASSES);
+            assert_eq!(
+                entry.forbidden_dep_classes,
+                &[
+                    "egui",
+                    "eframe",
+                    "winit",
+                    "artcraft-account",
+                    "suite-account",
+                    "cloud",
+                    "http-server",
+                ]
+            );
             let server_allowed = entry.tier != OperatorDesktopOnly;
             assert_eq!(entry.sidecar_allowed_in_server, server_allowed);
             match entry.tier {

@@ -45,7 +45,7 @@ Use one Microsoft Compatibility core. Isolate quirks such as Excel's fictitious 
 
 Compare each candidate against the corresponding self-built Office slice using Office 2024 LTSC as the oracle. Proceed in order from PdfSet (`pdfcraft`) → `wordcraft` → `deckcraft` → `gridcraft`.
 
-**Graduation gate.** Freeze the engine revision and take ownership only when both thresholds hold for two consecutive months — Strict ≥ 98–99% and upstream hits < 5%. Until then, continue comparative qualification.
+**Graduation gate.** Freeze the engine revision and take ownership only when both thresholds hold for two consecutive months — Strict ≥ 98% (minimum cutoff) and upstream hits < 5%. Until then, continue comparative qualification.
 
 ### 4. Register all 20 Apache-2.0 `storytold` apps default-OFF
 
