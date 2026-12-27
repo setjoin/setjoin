@@ -715,6 +715,22 @@ removes only C0 controls.
 with decimal ties rounded away from zero. It accepts up to 255 UTF-16 units
 of format text. Date and time formats and workbook evaluation are outside
 this verifier. The module's unit tests cover the limits and error cases.
+## DOCX notes and bibliography (B07 Stage A, #1071)
+
+[`Inventory::verify`](src/docx_notes_bibliography.rs) checks decoded IDs and
+keys in memory. Supply anchors in reading order and all ordinary definitions,
+excluding separators. Each positive ID must occur once on each side within
+its kind. Edits use original IDs. Apply the final assignments to both sides
+simultaneously, numbering footnotes and endnotes separately from one.
+Delete a note only as an explicit reference and definition pair.
+
+Supply one case-sensitive key per citation occurrence. `BrokenCitation`
+identifies the first invalid key, missing source or missing bibliography
+entry by occurrence index. A bibliography entry protects its source from
+deletion even if uncited. The two note kinds share an 8,192-note limit.
+Citation occurrences, sources and bibliography entries each have a separate
+8,192-item limit. Keys are at most 128 UTF-8 bytes. Package parsing and
+writing remain outside this verifier.
 
 ## Pinned XLSX handoff (#1067)
 
