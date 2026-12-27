@@ -113,6 +113,8 @@ Live clients, server delivery and Outlook Classic comparison remain unverified.
 Remote unit lane from `server/` runs
 `cargo test --locked -p setjoin-mailboxes --lib standard_client_mail`.
 
+## Mail follow-up tasks
+
 Stage A (#979, A08) lives in [setjoin-jmap](../jmap/src/mail_task.rs), the
 mail crate renamed in #252. One in-memory plan represents a single linked
 task. Completion or cancellation clears its flag and reminder. The task and
