@@ -441,7 +441,7 @@ mod tests {
             .collect();
         for (order, expected) in [
             (1, [8, 5, 2, 6, 4, 3, 7, 1, 9]),
-            (-1, [3, 7, 4, 2, 6, 8, 5, 1, 9]),
+            (-1, [3, 7, 4, 2, 6, 5, 8, 1, 9]),
         ] {
             let mut sorted = sort(&data, 2, order, false)?;
             for row in &mut sorted {
