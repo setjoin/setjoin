@@ -457,6 +457,16 @@ The cache must cover every source row. The chart must match the ordered
 pivot series and their finite values, including an empty selection.
 The verifier uses the engine's source and chart limits and runs in memory
 without refreshing or publishing snapshots.
+## Workbook data model policy (C12, #1163 Stage A)
+
+[`WorkbookDataModel::validate`](src/xlsx_data_model_policy.rs) consumes typed
+tables, relationships and named expressions in memory. It uses the
+[spreadsheet validator and limits](../../spreadsheet/DOX.md#data-models-relationships-and-measures-c12-1163).
+`ManyToOne` filters from the target primary key to the source.
+`OneToOne` requires primary keys at both ends and filters both ways.
+Inactive links retain key checks. Only active links contribute to cycles
+and ambiguous paths. Validation checks even unused measures and performs
+no evaluation, workbook edits or I/O.
 
 ## Third-party sidecar catalog
 
