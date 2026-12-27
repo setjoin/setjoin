@@ -1,8 +1,8 @@
 //! One serialized authority per live meeting. Supply authenticated actors and
 //! a verified roster. Keep the original fence with queued commands and frames
 //! through dispatch. A replacement authority must start above all prior epochs.
-//! The host grants presentation. The host or presenter must approve a different
-//! actor's request for control, even when the requester is the host.
+//! The host grants presentation. Only the active presenter may approve remote
+//! control of their screen. The host and presenter can revoke either grant.
 #![forbid(unsafe_code)]
 
 use setjoin_contracts::ids::{ActorId, MeetingId};
@@ -85,6 +85,8 @@ pub enum ControlError {
 pub struct ScreenShareControl {
     fence: Fence,
     state: State,
+    presentation_epoch: Option<u64>,
+    control_epoch: Option<u64>,
     host: ActorId,
     participants: BTreeSet<ActorId>,
 }
@@ -101,6 +103,8 @@ impl ScreenShareControl {
         Ok(Self {
             fence,
             state: State::Idle,
+            presentation_epoch: None,
+            control_epoch: None,
             host,
             participants: roster.iter().copied().collect(),
         })
@@ -114,11 +118,11 @@ impl ScreenShareControl {
         self.fence
     }
 
-    fn check(&self, fence: Fence, actor: ActorId) -> Result<(), ControlError> {
+    fn check(&self, fence: Fence, actor: ActorId, earliest_epoch: u64) -> Result<(), ControlError> {
         if fence.scope != self.fence.scope {
             return Err(ControlError::InvalidScope);
         }
-        if fence.session_epoch != self.fence.session_epoch {
+        if !(earliest_epoch..=self.fence.session_epoch).contains(&fence.session_epoch) {
             return Err(ControlError::StaleEpoch);
         }
         if !self.participants.contains(&actor) {
@@ -129,13 +133,21 @@ impl ScreenShareControl {
 
     /// Every accepted action replaces the fence, including a new request for
     /// the same controller. Only the host can assign the single presenter.
+    /// Revocations accept fences back to the start of the active presentation
+    /// or control phase. Approval starts a new phase after the pending request.
     pub fn apply(
         &mut self,
         fence: Fence,
         actor: ActorId,
         action: Action,
     ) -> Result<Fence, ControlError> {
-        self.check(fence, actor)?;
+        let earliest_epoch = match action {
+            Action::RevokePresenter => self.presentation_epoch,
+            Action::RevokeControl => self.control_epoch,
+            _ => None,
+        }
+        .unwrap_or(self.fence.session_epoch);
+        self.check(fence, actor, earliest_epoch)?;
         let manages_share = actor == self.host || self.state.presenter() == Some(actor);
         let next = match (self.state, action) {
             (State::Idle, Action::GrantPresenter(presenter)) => {
@@ -163,7 +175,7 @@ impl ScreenShareControl {
                 },
                 Action::ApproveControl(target),
             ) => {
-                if !manages_share || actor == requester {
+                if actor != presenter {
                     return Err(ControlError::Forbidden);
                 }
                 if target != requester {
@@ -181,13 +193,13 @@ impl ScreenShareControl {
                 if !manages_share && actor != other {
                     return Err(ControlError::Forbidden);
                 }
-                return self.withdraw(State::Presenting { presenter });
+                return self.advance(State::Presenting { presenter });
             }
             (_, Action::RevokePresenter) if self.state.presenter().is_some() => {
                 if !manages_share {
                     return Err(ControlError::Forbidden);
                 }
-                return self.withdraw(State::Idle);
+                return self.advance(State::Idle);
             }
             _ => return Err(ControlError::InvalidTransition),
         };
@@ -196,22 +208,27 @@ impl ScreenShareControl {
         if self.fence.session_epoch >= u64::MAX - 1 {
             return Err(ControlError::EpochExhausted);
         }
-        self.fence.session_epoch += 1;
-        self.state = next;
-        Ok(self.fence)
+        self.advance(next)
     }
 
-    fn withdraw(&mut self, next: State) -> Result<Fence, ControlError> {
-        self.fence.session_epoch = self
+    fn advance(&mut self, next: State) -> Result<Fence, ControlError> {
+        let epoch = self
             .fence
             .session_epoch
             .checked_add(1)
             .ok_or(ControlError::EpochExhausted)?;
-        self.state = if self.fence.session_epoch == u64::MAX {
-            State::Idle
-        } else {
-            next
-        };
+        let next = if epoch == u64::MAX { State::Idle } else { next };
+
+        // Bystander departures change only the fence. Control transitions
+        // leave the presentation intact, even when control changes hands.
+        if self.state.presenter() != next.presenter() {
+            self.presentation_epoch = next.presenter().map(|_| epoch);
+        }
+        if self.state != next {
+            self.control_epoch = next.control_parties().map(|_| epoch);
+        }
+        self.fence.session_epoch = epoch;
+        self.state = next;
         Ok(self.fence)
     }
 
@@ -233,7 +250,7 @@ impl ScreenShareControl {
             Some((presenter, other)) if other == actor => State::Presenting { presenter },
             _ => self.state,
         };
-        let fence = self.withdraw(next)?;
+        let fence = self.advance(next)?;
         self.participants.remove(&actor);
         Ok(fence)
     }
@@ -246,7 +263,7 @@ impl ScreenShareControl {
         actor: ActorId,
         dispatch: impl FnOnce(),
     ) -> Result<(), ControlError> {
-        self.check(fence, actor)?;
+        self.check(fence, actor, self.fence.session_epoch)?;
         match self.state {
             State::ControlGranted { controller, .. } if controller == actor => {
                 dispatch();
@@ -281,13 +298,14 @@ mod tests {
         ScreenShareControl::new(fence, actor(1), &[actor(1), actor(2), actor(3), actor(4)]).unwrap()
     }
 
-    fn grant(share: &mut ScreenShareControl, approver: ActorId) -> Fence {
+    fn grant(share: &mut ScreenShareControl) -> Fence {
+        let presenter = actor(2);
         let presenting = share
-            .apply(share.fence(), actor(1), GrantPresenter(actor(2)))
+            .apply(share.fence(), actor(1), GrantPresenter(presenter))
             .unwrap();
         let requested = share.apply(presenting, actor(3), RequestControl).unwrap();
         share
-            .apply(requested, approver, ApproveControl(actor(3)))
+            .apply(requested, presenter, ApproveControl(actor(3)))
             .unwrap()
     }
 
@@ -336,16 +354,22 @@ mod tests {
     }
 
     #[test]
-    fn only_host_or_presenter_can_approve_the_exact_pending_request() {
+    fn only_the_presenter_can_approve_the_exact_pending_request() {
         let host = actor(1);
-        let presenter = actor(2);
         let guest = actor(3);
-        for approver in [host, presenter] {
+        for presenter in [actor(2), host] {
             let mut share = session(initial());
             let live = share
                 .apply(initial(), host, GrantPresenter(presenter))
                 .unwrap();
             let pending = share.apply(live, guest, RequestControl).unwrap();
+            if host != presenter {
+                assert_eq!(
+                    share.apply(pending, host, ApproveControl(guest)),
+                    Err(Forbidden)
+                );
+                assert_eq!(share.fence(), pending);
+            }
             denied(&share, pending, guest, Forbidden);
             assert_eq!(
                 share.apply(pending, guest, ApproveControl(guest)),
@@ -356,7 +380,7 @@ mod tests {
                 Err(Forbidden)
             );
             assert_eq!(
-                share.apply(pending, approver, ApproveControl(actor(4))),
+                share.apply(pending, presenter, ApproveControl(actor(4))),
                 Err(WrongRequester)
             );
             assert_eq!(
@@ -372,7 +396,7 @@ mod tests {
             );
 
             let active = share
-                .apply(pending, approver, ApproveControl(guest))
+                .apply(pending, presenter, ApproveControl(guest))
                 .unwrap();
             assert_eq!(
                 share.state(),
@@ -390,7 +414,7 @@ mod tests {
             );
             assert_eq!(share.apply(active, actor(4), RevokeControl), Err(Forbidden));
             denied(&share, pending, guest, StaleEpoch);
-            for sender in [host, presenter, actor(4)] {
+            for sender in [host, actor(2), actor(4)] {
                 denied(&share, active, sender, Forbidden);
             }
             let mut count = 0;
@@ -399,6 +423,81 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 1);
         }
+    }
+
+    #[test]
+    fn queued_control_revocation_survives_bystander_departure_in_either_phase() {
+        let host = actor(1);
+        let presenter = actor(2);
+        let guest = actor(3);
+        for approved in [false, true] {
+            let mut share = session(initial());
+            let live = share
+                .apply(initial(), host, GrantPresenter(presenter))
+                .unwrap();
+            let pending = share.apply(live, guest, RequestControl).unwrap();
+            let queued = if approved {
+                share
+                    .apply(pending, presenter, ApproveControl(guest))
+                    .unwrap()
+            } else {
+                pending
+            };
+            let current = share.participant_left(queued.scope, actor(4)).unwrap();
+            denied(&share, queued, guest, StaleEpoch);
+            if !approved {
+                assert_eq!(
+                    share.apply(queued, presenter, ApproveControl(guest)),
+                    Err(StaleEpoch)
+                );
+            }
+            let revoked = share.apply(queued, host, RevokeControl).unwrap();
+            assert!(revoked.session_epoch > current.session_epoch);
+            assert_eq!(share.state(), State::Presenting { presenter });
+            denied(&share, revoked, guest, Forbidden);
+        }
+    }
+
+    #[test]
+    fn queued_presenter_revocation_survives_departure_and_control_churn() {
+        let host = actor(1);
+        let presenter = actor(2);
+        let guest = actor(3);
+        for manager in [host, presenter] {
+            let mut share = session(initial());
+            let queued = share
+                .apply(initial(), host, GrantPresenter(presenter))
+                .unwrap();
+            share.participant_left(queued.scope, actor(4)).unwrap();
+            for _ in 0..3 {
+                let pending = share.apply(share.fence(), guest, RequestControl).unwrap();
+                share.apply(pending, guest, RevokeControl).unwrap();
+            }
+            let pending = share.apply(share.fence(), guest, RequestControl).unwrap();
+            let active = share
+                .apply(pending, presenter, ApproveControl(guest))
+                .unwrap();
+            assert_eq!(share.apply(queued, guest, RevokePresenter), Err(Forbidden));
+            let idle = share.apply(queued, manager, RevokePresenter).unwrap();
+            assert!(idle.session_epoch > active.session_epoch);
+            assert_eq!(share.state(), State::Idle);
+            denied(&share, active, guest, StaleEpoch);
+        }
+    }
+
+    #[test]
+    fn future_fences_cannot_revoke_either_grant() {
+        let mut share = session(initial());
+        let active = grant(&mut share);
+        let future = Fence {
+            session_epoch: active.session_epoch + 1,
+            ..active
+        };
+        for action in [RevokeControl, RevokePresenter] {
+            assert_eq!(share.apply(future, actor(1), action), Err(StaleEpoch));
+        }
+        assert_eq!(share.fence(), active);
+        assert_eq!(share.apply_control_frame(active, actor(3), || {}), Ok(()));
     }
 
     #[test]
@@ -413,9 +512,10 @@ mod tests {
         let cancelled = share.apply(first, guest, RevokeControl).unwrap();
         let second = share.apply(cancelled, guest, RequestControl).unwrap();
         assert_eq!(
-            share.apply(first, host, ApproveControl(guest)),
+            share.apply(first, actor(2), ApproveControl(guest)),
             Err(StaleEpoch)
         );
+        assert_eq!(share.apply(first, host, RevokeControl), Err(StaleEpoch));
         denied(&share, second, guest, Forbidden);
         assert_eq!(share.fence(), second);
     }
@@ -425,7 +525,7 @@ mod tests {
         let mut share = session(initial());
         let presenter = actor(2);
         let guest = actor(3);
-        let old = grant(&mut share, presenter);
+        let old = grant(&mut share);
         let live = share.apply(old, presenter, RevokeControl).unwrap();
         assert!(live.session_epoch > old.session_epoch);
         assert_eq!(share.state(), State::Presenting { presenter });
@@ -433,8 +533,14 @@ mod tests {
         denied(&share, live, guest, Forbidden);
         let pending = share.apply(live, guest, RequestControl).unwrap();
         let new = share
-            .apply(pending, actor(1), ApproveControl(guest))
+            .apply(pending, presenter, ApproveControl(guest))
             .unwrap();
+        assert_eq!(share.apply(old, presenter, RevokeControl), Err(StaleEpoch));
+        assert_eq!(
+            share.apply(pending, presenter, RevokeControl),
+            Err(StaleEpoch)
+        );
+        assert_eq!(share.fence(), new);
         denied(&share, old, guest, StaleEpoch);
         assert_eq!(share.apply_control_frame(new, guest, || {}), Ok(()));
     }
@@ -445,7 +551,7 @@ mod tests {
         let host = actor(1);
         let presenter = actor(2);
         let guest = actor(3);
-        let first = grant(&mut share, host);
+        let first = grant(&mut share);
         assert_eq!(
             share.apply(first, host, RequestControl),
             Err(InvalidTransition)
@@ -467,13 +573,13 @@ mod tests {
     #[test]
     fn revoking_presenter_ends_both_grants_before_restart() {
         let mut share = session(initial());
-        let old = grant(&mut share, actor(1));
+        let old = grant(&mut share);
         let idle = share.apply(old, actor(1), RevokePresenter).unwrap();
         assert!(idle.session_epoch > old.session_epoch);
         assert_eq!(share.state(), State::Idle);
         denied(&share, old, actor(3), StaleEpoch);
         denied(&share, idle, actor(3), Forbidden);
-        let new = grant(&mut share, actor(2));
+        let new = grant(&mut share);
         denied(&share, old, actor(3), StaleEpoch);
         assert_eq!(share.apply(old, actor(1), RevokePresenter), Err(StaleEpoch));
         assert_eq!(share.fence(), new);
@@ -483,7 +589,7 @@ mod tests {
     fn every_departure_fences_frames_and_removes_the_departing_actor() {
         for leaving in [actor(1), actor(2), actor(3), actor(4)] {
             let mut share = session(initial());
-            let active = grant(&mut share, actor(1));
+            let active = grant(&mut share);
             let prior = share.state();
             let current = share.participant_left(active.scope, leaving).unwrap();
             assert!(current.session_epoch > active.session_epoch);
@@ -526,11 +632,11 @@ mod tests {
         let pending = share.apply(live, guest, RequestControl).unwrap();
         let current = share.participant_left(live.scope, guest).unwrap();
         assert_eq!(
-            share.apply(pending, host, ApproveControl(guest)),
+            share.apply(pending, actor(2), ApproveControl(guest)),
             Err(StaleEpoch)
         );
         assert_eq!(
-            share.apply(current, host, ApproveControl(guest)),
+            share.apply(current, actor(2), ApproveControl(guest)),
             Err(InvalidTransition)
         );
     }
@@ -538,7 +644,7 @@ mod tests {
     #[test]
     fn identical_actors_and_epochs_cannot_cross_tenants_or_meetings() {
         let mut share = session(initial());
-        let active = grant(&mut share, actor(1));
+        let active = grant(&mut share);
         for scope in [
             Scope {
                 tenant_id: 2,
@@ -550,7 +656,7 @@ mod tests {
             },
         ] {
             let mut other = session(Fence { scope, ..initial() });
-            let foreign = grant(&mut other, actor(1));
+            let foreign = grant(&mut other);
             assert_eq!(active.session_epoch, foreign.session_epoch);
             denied(&share, foreign, actor(3), InvalidScope);
             assert_eq!(
@@ -568,7 +674,7 @@ mod tests {
             session_epoch: u64::MAX - 4,
             ..initial()
         });
-        let active = grant(&mut share, actor(1));
+        let active = grant(&mut share);
         let terminal = share.apply(active, actor(1), RevokeControl).unwrap();
         assert_eq!(terminal.session_epoch, u64::MAX);
         assert_eq!(share.state(), State::Idle);
