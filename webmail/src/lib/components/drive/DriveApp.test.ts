@@ -290,6 +290,30 @@ describe('DriveApp', () => {
 		expect(empty).toBeInTheDocument();
 	});
 
+	it('keeps root sync rows out while shared folder access is pending', async () => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		const access = Promise.withResolvers<unknown>();
+		h.listDriveQuickView.mockResolvedValue([{
+			kind: 'shared', nodeId: '32', spaceId: '7', name: 'Design', spaceName: 'Product', nodeKind: 'folder',
+		}]);
+		h.getNodeAccess.mockReturnValueOnce(access.promise);
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Shared with me' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /Design/ }));
+		h.changesPage.mockResolvedValueOnce({ changed: [{seq: 67}], newState: 67, hasMore: false, bytes: 100 });
+		h.treePage.mockResolvedValueOnce({ nodes: [file], head: 67, hasMore: false, bytes: 150 });
+		const coordinator = getWebmailSyncCoordinator('member');
+		coordinator.handleWakeup({ scopeKind: 'space', scopeId: '7', seq: 67 });
+		await vi.waitFor(() => expect(h.treePage).toHaveBeenCalledOnce());
+		await coordinator.flush();
+		expect(screen.queryByText(file.name)).toBeNull();
+		h.tree.mockResolvedValueOnce([{ ...file, parentId: 32, name: 'Shared child' }]);
+		access.resolve({ nodeId: '32', spaceId: '7', capabilities: [] });
+		await screen.findByText('Shared child');
+		expect(h.tree).toHaveBeenLastCalledWith(7, { parent: 32, deleted: false });
+	});
+
 	it('discards the previous listing before opening a shared folder', async () => {
 		h.listDriveQuickView.mockResolvedValue([{
 			kind: 'shared', nodeId: '32', spaceId: '7', name: 'Design', spaceName: 'Product', nodeKind: 'folder',

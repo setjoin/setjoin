@@ -7468,6 +7468,8 @@ const de: Record<string, string> = {
   "admin.sharing.delete_confirm_action": "Entfernen bestätigen",
   "admin.sharing.fallback":
     "Dieselbe Zielgruppe nach dem Entfernen — {fallback}. Andere Zielgruppen und direkte Freigaben können den Zugriff beeinflussen.",
+  "admin.sharing.rule_changed": "Die Regel wurde geändert oder entfernt. Aktualisieren Sie die Regeln.",
+  "admin.sharing.fallback_changed": "Regel entfernt. Die Ersatzregel für {audience} hat sich von {reviewed} zu {fallback} geändert. Prüfen Sie die Zugriffsrechte.",
   "admin.sharing.deleted_reread":
     "Regel entfernt. Erneut geprüft für {audience} — {fallback}. Andere Zielgruppen und direkte Freigaben können ebenfalls gelten.",
   "admin.sharing.removed":
@@ -8208,6 +8210,8 @@ const de: Record<string, string> = {
   "drive.admin.lockList.since": "Seit",
   "drive.admin.lockList.expires": "Läuft ab",
   "drive.admin.lockList.empty": "Derzeit sind keine Dateien ausgecheckt.",
+  "drive.admin.lockList.changed": "Die Auscheckung wurde geändert oder ist abgelaufen. Prüfen Sie die aktualisierte Liste.",
+  "drive.admin.lockList.race": "Der Server kann Änderungen zwischen Prüfung und Freigabe nicht ausschließen. Eine neue Auscheckung könnte aufgehoben werden.",
   "drive.admin.lockList.break": "Auscheckung aufheben",
   "drive.admin.lockList.confirmBreak":
     'Auscheckung von „{name}" aufheben? Die bearbeitende Person wird benachrichtigt, nicht gespeicherte externe Änderungen können verloren gehen.',

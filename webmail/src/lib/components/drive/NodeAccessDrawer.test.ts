@@ -185,7 +185,7 @@ describe('NodeAccessDrawer', () => {
 
 	it('resumes inheritance using the preview epoch and the narrower no-offline-impact copy', async () => {
 		const onChanged = vi.fn();
-		h.get.mockResolvedValue(detail({ inheritanceBroken: true }));
+		h.get.mockResolvedValue(detail({ inheritanceBroken: true, epoch: '12' }));
 		h.previewInheritance.mockResolvedValue({ nodeId: '12', spaceId: '7', epoch: '12', requestedBreak: false, currentBreak: true, changed: true, affectedNodeCount: 3, affectedPrincipalCount: 1, currentManagerSourceCount: 1, mayRemoveOfflineContent: false });
 		render(NodeAccessDrawer, { node, onClose: vi.fn(), onChanged });
 		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Resume inheriting' })).toBeTruthy());
@@ -319,8 +319,14 @@ describe('NodeAccessDrawer', () => {
 		expect(screen.getByRole('button', { name: 'Submit request' })).toBeDisabled();
 	});
 
-	it('rejects an inheritance preview for a different node', async () => {
-		h.previewInheritance.mockResolvedValueOnce({ nodeId: '13', spaceId: '7', requestedBreak: true, epoch: '8' });
+	it.each([
+		{ nodeId: '13' }, { epoch: '12' }, { currentBreak: true }, { changed: false },
+		{ affectedNodeCount: -1 }, { affectedPrincipalCount: 1.5 }, { affectedNodeCount: Number.MAX_SAFE_INTEGER + 1 }
+	])('rejects a stale or invalid inheritance preview %o', async (override) => {
+		h.previewInheritance.mockResolvedValueOnce({
+			nodeId: '12', spaceId: '7', requestedBreak: true, epoch: '8', currentBreak: false,
+			changed: true, affectedNodeCount: 5, affectedPrincipalCount: 2, ...override
+		});
 		render(NodeAccessDrawer, { node, onClose: vi.fn() });
 		await fireEvent.click(await screen.findByRole('button', { name: 'Stop inheriting' }));
 		await screen.findByRole('alert');

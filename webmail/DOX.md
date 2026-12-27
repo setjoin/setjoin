@@ -1317,10 +1317,16 @@ identity and sharing fallback checks use current observations.
 Drive stays default-OFF. This model performs no writes or cache deletion.
 
 In the UI, `DriveApp` discards late shared and historical listings on navigation.
-`NodeAccessDrawer` checks the node, space and direction before showing inheritance
-impact. Count Unicode code points after trimming the access request reason.
-Admin Drive checks the selected checkout and its lifetime again at confirmation.
-Admin Sharing compares defaults for the same audience before and after removal.
+Background sync cannot replace a listing during folder navigation or install
+root rows while shared access is pending. `NodeAccessDrawer` requires matching
+node, space, ACL epoch and inheritance state, a real change in the requested
+direction and nonnegative safe integer impact counts. Count Unicode code points
+after trimming the access request reason.
+Admin Drive rereads locks before breaking an active checkout and requires the
+same node, holder and acquisition time. The unlock reducer has no atomic
+holder or acquisition precondition, so a replacement after this read can still
+be released. Admin Sharing rechecks rule identity, owner, resource, audience
+and level before deletion and warns if the reread fallback differs from review.
 Personal rules use the owner's oversight projection. Organization rules show the
 domain baseline. Other audiences and explicit grants still require server resolution.
 The DriveApp, NodeAccessDrawer, drive-admin and sharing-admin component tests

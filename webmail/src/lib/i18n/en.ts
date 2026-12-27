@@ -7299,6 +7299,8 @@ const en: Record<string, string> = {
   "admin.sharing.delete_confirm_action": "Confirm removal",
   "admin.sharing.fallback":
     "Same audience after removal — {fallback}. Other matching audiences and direct grants may affect individual access.",
+  "admin.sharing.rule_changed": "The rule changed or disappeared. Refresh the rules before trying again.",
+  "admin.sharing.fallback_changed": "Rule removed. The fallback for {audience} changed from {reviewed} to {fallback}. Review who now has access.",
   "admin.sharing.deleted_reread":
     "Rule removed. Rechecked {audience} — {fallback}. Other audiences and direct grants may also apply.",
   "admin.sharing.removed":
@@ -8006,6 +8008,8 @@ const en: Record<string, string> = {
   "drive.admin.lockList.since": "Since",
   "drive.admin.lockList.expires": "Expires",
   "drive.admin.lockList.empty": "No files are currently checked out.",
+  "drive.admin.lockList.changed": "The checkout changed or expired. Review the refreshed list before trying again.",
+  "drive.admin.lockList.race": "The server cannot guarantee the checkout stays the same between verification and release. A new checkout could be released instead.",
   "drive.admin.lockList.break": "Break checkout",
   "drive.admin.lockList.confirmBreak":
     'Break the checkout on "{name}"? The person editing it will be notified and any unsaved external changes may be lost.',

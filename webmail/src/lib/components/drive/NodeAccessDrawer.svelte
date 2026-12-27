@@ -336,7 +336,11 @@
 
 	async function checkedPreview(id: number, requestedBreak: boolean) {
 		const preview = await api.previewNodeInheritance(id, requestedBreak);
-		if (preview.nodeId !== String(id) || preview.spaceId !== access?.spaceId || preview.requestedBreak !== requestedBreak) {
+		if (!access || preview.nodeId !== String(id) || preview.spaceId !== access.spaceId ||
+			preview.epoch !== access.epoch || preview.requestedBreak !== requestedBreak ||
+			preview.currentBreak !== access.inheritanceBroken || requestedBreak === access.inheritanceBroken ||
+			preview.changed !== true || ![preview.affectedNodeCount, preview.affectedPrincipalCount]
+				.every(count => Number.isSafeInteger(count) && count >= 0)) {
 			throw new Error(t('drive.access.changedWhileEditing'));
 		}
 		return preview;

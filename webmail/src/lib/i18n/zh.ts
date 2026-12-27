@@ -7010,6 +7010,8 @@ const zh: Record<string, string> = {
   "admin.sharing.delete_confirm_action": "确认移除",
   "admin.sharing.fallback":
     "移除后，同一受众的默认权限为 {fallback}。其他匹配的受众规则和直接授权也可能影响个人权限。",
+  "admin.sharing.rule_changed": "规则已变更或删除。请刷新规则后重试。",
+  "admin.sharing.fallback_changed": "规则已删除。{audience} 的回退规则已从 {reviewed} 变为 {fallback}。请检查当前访问权限。",
   "admin.sharing.deleted_reread":
     "规则已移除。已复核 {audience} 的默认权限为 {fallback}。其他受众规则和直接授权也可能生效。",
   "admin.sharing.removed":
@@ -7689,6 +7691,8 @@ const zh: Record<string, string> = {
   "drive.admin.lockList.since": "起始时间",
   "drive.admin.lockList.expires": "到期时间",
   "drive.admin.lockList.empty": "当前没有已签出的文件。",
+  "drive.admin.lockList.changed": "签出已变更或过期。请先检查更新后的列表。",
+  "drive.admin.lockList.race": "服务器无法保证从检查到解锁期间签出保持不变。新签出也可能被解除。",
   "drive.admin.lockList.break": "强制解锁",
   "drive.admin.lockList.confirmBreak":
     "确定要解除“{name}”的签出吗？正在编辑的人员将收到通知，未保存的外部更改可能会丢失。",

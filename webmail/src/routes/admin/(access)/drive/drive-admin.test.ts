@@ -108,6 +108,21 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 		expect(listLocks).toHaveBeenLastCalledWith(1);
 	});
 
+	it.each(['holder', 'acquisition'])('refuses a replacement checkout with a different %s', async field => {
+		const lock = lockRow();
+		const replacement = field === 'holder' ? { ...lock, holderId: 10 } :
+			{ ...lock, acquiredAt: new Date(Date.parse(lock.acquiredAt) + 1).toISOString() };
+		listSpacesAdmin.mockResolvedValue(SPACES);
+		listLocks.mockResolvedValueOnce({ locks: [lock] }).mockResolvedValueOnce({ locks: [replacement] });
+		await renderWithPerms(['drive.view', 'drive.manage']);
+		const name = t('drive.admin.lockList.break');
+		await fireEvent.click(await screen.findByRole('button', { name }));
+		expect(screen.getByText(t('drive.admin.lockList.race'))).toBeInTheDocument();
+		await fireEvent.click(screen.getAllByRole('button', { name })[1]);
+		await screen.findByText(t('drive.admin.lockList.changed'));
+		expect(unlockFile).not.toHaveBeenCalled();
+	});
+
 	it('breaking a checkout confirms then calls unlockFile with break:true', async () => {
 		listSpacesAdmin.mockResolvedValue(SPACES);
 		listLocks.mockResolvedValue({ locks: [lockRow()] });
@@ -307,16 +322,18 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 
 	it('handles unknown-outcome unlock failure by re-reading authoritative locks and keeping refreshed table visible', async () => {
 		listSpacesAdmin.mockResolvedValue(SPACES);
+		const lock = lockRow();
 		listLocks
-			.mockResolvedValueOnce({ locks: [lockRow()] })
+			.mockResolvedValueOnce({ locks: [lock] })
+			.mockResolvedValueOnce({ locks: [lock] })
 			.mockResolvedValueOnce({ locks: [lockRow({ nodeId: 999, name: 'still-locked.docx' })] });
 		unlockFile.mockRejectedValueOnce(new DriveError({ status: 504, code: '', detail: 'gateway timeout' }));
 		await renderWithPerms(['drive.view', 'drive.manage']);
 		await waitFor(() => expect(screen.getByText('report.docx')).toBeInTheDocument());
 		await fireEvent.click(screen.getByRole('button', { name: t('drive.admin.lockList.break') }));
 		await fireEvent.click(screen.getAllByRole('button', { name: t('drive.admin.lockList.break') })[1]);
-		await waitFor(() => expect(listLocks).toHaveBeenCalledTimes(2));
-		expect(screen.getByRole('alert').textContent).toContain(t('drive.errors.unknownOutcome'));
+		await waitFor(() => expect(listLocks).toHaveBeenCalledTimes(3));
+		expect((await screen.findByRole('alert')).textContent).toContain(t('drive.errors.unknownOutcome'));
 		expect(screen.getByText('still-locked.docx')).toBeInTheDocument();
 	});
 });

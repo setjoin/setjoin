@@ -36,13 +36,14 @@ function setSharingPerms(perms = ['sharing.read', 'sharing.manage']) {
 	} as any);
 }
 
-function stubFetch(defaults: unknown[] = DEFAULTS, fixtures: { users?: unknown[]; oversight?: unknown; audit?: unknown[] } = {}) {
+function stubFetch(defaults: unknown[] = DEFAULTS, fixtures: { onDelete?: () => void; users?: unknown[]; oversight?: unknown; audit?: unknown[] } = {}) {
 	const calls: { url: string; method: string }[] = [];
 	vi.stubGlobal(
 		'fetch',
 		vi.fn((url: string, init?: RequestInit) => {
 			const method = init?.method ?? 'GET';
 			calls.push({ url, method });
+			if (method === 'DELETE') fixtures.onDelete?.();
 			if (url.includes('/api/admin/sharing/defaults') && method === 'GET') {
 				return Promise.resolve({ ok: true, status: 200, json: async () => defaults, text: async () => '' });
 			}
@@ -105,7 +106,7 @@ describe('admin sharing console', () => {
 	it('delete confirms with precedence/broaden warning, cancels cleanly, then fires DELETE and re-reads defaults', async () => {
 		clearToasts();
 		const rules = [...DEFAULTS];
-		const calls = stubFetch(rules);
+		const calls = stubFetch(rules, { onDelete: () => rules.pop() });
 		await renderAsUser(SharingPage, {}, { isAdmin: true });
 		setSharingPerms();
 		await waitFor(() => expect(screen.getByText(/Whole domain — test.local/)).toBeTruthy());
@@ -125,7 +126,6 @@ describe('admin sharing console', () => {
 		const getsBeforeConfirm = calls.filter((c) => c.method === 'GET' && c.url.includes('/api/admin/sharing/defaults')).length;
 		await fireEvent.click(screen.getByLabelText('Delete default'));
 		const confirmDialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
-		rules.pop();
 		await fireEvent.click(confirmDialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
 		await waitFor(() => {
 			expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/api/admin/sharing/defaults/11'))).toBe(true);
@@ -145,6 +145,31 @@ describe('admin sharing console', () => {
 		await waitFor(() => expect(toasts.some(item => item.message.includes('Could not verify removal'))).toBe(true));
 	});
 
+	it.each([{ level: 'read' }, { ownerRef: 43 }, { audienceRef: 2 }, { ownerScope: 'org' }])(
+		'blocks removal when oversight returns the same ID with changed fields %o', async change => {
+			const row = { ...DEFAULTS[0], ownerScope: 'user', ownerRef: 42 };
+			const calls = stubFetch([row], { oversight: { userId: 42, defaults: [{ ...row, ...change }] } });
+			await renderAsUser(SharingPage, {}, { isAdmin: true });
+			setSharingPerms();
+			await fireEvent.click(await screen.findByLabelText('Delete default'));
+			await screen.findByText(/The rule changed or disappeared/);
+			expect(screen.getByRole('button', { name: 'Confirm removal' })).toBeDisabled();
+			expect(calls.some(call => call.method === 'DELETE')).toBe(false);
+		}
+	);
+
+	it('rechecks the reviewed level on confirmation', async () => {
+		const rules = [...DEFAULTS];
+		const calls = stubFetch(rules);
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await fireEvent.click(await screen.findByLabelText('Delete default'));
+		rules[0] = { ...rules[0], level: 'read' };
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm removal' }));
+		await screen.findByText(/The rule changed or disappeared/);
+		expect(calls.some(call => call.method === 'DELETE')).toBe(false);
+	});
+
 	it('warns when deleting a user none override may broaden access and re-reads oversight', async () => {
 		const userOverride = {
 			...DEFAULTS[0],
@@ -157,6 +182,7 @@ describe('admin sharing console', () => {
 		clearToasts();
 		const rules = [DEFAULTS[0], userOverride];
 		const calls = stubFetch(rules, {
+			onDelete: () => rules.splice(0, 2, { ...DEFAULTS[0], level: 'read' }),
 			users: [{ id: 42, email: 'alice@test.local', displayName: 'Alice' }],
 			oversight: {
 				userId: 42,
@@ -181,12 +207,11 @@ describe('admin sharing console', () => {
 		expect(dialog.textContent).toContain('alice@test.local');
 		expect(dialog.textContent).toContain('Same audience after removal — Whole domain');
 		expect(dialog.textContent).toContain('Free-busy');
-		rules.splice(0, 2, { ...DEFAULTS[0], level: 'read' });
 		const oversightGetsBefore = calls.filter((c) => c.url.includes('/api/admin/sharing/users/42')).length;
 		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
 		await waitFor(() => expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/api/admin/sharing/defaults/12'))).toBe(true));
 		await waitFor(() => expect(calls.filter((c) => c.url.includes('/api/admin/sharing/users/42')).length).toBeGreaterThan(oversightGetsBefore));
-		await waitFor(() => expect(toasts.some(item => item.message.includes('Full detail'))).toBe(true));
+		await waitFor(() => expect(toasts.some(item => item.variant === 'danger' && /fallback .*changed from .*Free-busy to .*Full detail/.test(item.message))).toBe(true));
 	});
 
 	it('shows honest reread-failed toast when post-delete defaults reread fails', async () => {
@@ -204,11 +229,13 @@ describe('admin sharing console', () => {
 		await renderAsUser(SharingPage, {}, { isAdmin: true });
 		setSharingPerms();
 		await waitFor(() => expect(screen.getByLabelText('Delete default')).toBeTruthy());
+		let deleted = false;
 		const prevFetch = fetch;
 		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 			const url = typeof input === 'string' ? input : input.toString();
 			const method = init?.method?.toUpperCase() ?? 'GET';
-			if (url.endsWith('/api/admin/sharing/defaults') && method === 'GET') {
+			if (method === 'DELETE') deleted = true;
+			if (deleted && url.endsWith('/api/admin/sharing/defaults') && method === 'GET') {
 				return new Response('boom', { status: 500 });
 			}
 			return prevFetch(input, init);
