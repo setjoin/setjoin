@@ -236,6 +236,23 @@ Each grid axis takes 1–128 cells (at most 16,384 tiles). Feather and softness
 must be finite and within `[0.0, 1.0]`. After validation, reduced motion selects
 a cut without black. Stage A returns the playback effect in memory and leaves
 the authored spec, renderer and saved slides unchanged.
+## Remote presentation (D18 Stage A, #1108)
+
+Create one [`Broadcast`](src/pptx_remote_present.rs) per authenticated
+presenter, tenant, Drive space, deck, version and fresh session ID. The host
+supplies the pinned slideshow and complete review threads. The audience
+projection accepts up to 1,000 source slides, excludes hidden slides and
+rejects private text collisions. Navigation uses zero-based visible positions.
+
+Only the presenter can move the broadcast, enable local browsing, admit
+up to the configured limit (1–1,000 viewers), kick or end. Call `view` on
+every delivery with the authenticated viewer and current in-process token.
+`FollowPresenter` is the default. `BrowseLocal` requires live permission
+and leaves the broadcast unchanged. Withhold output on denial, including
+requests for speaker notes. Kick revokes that admission and end revokes all
+admissions permanently. No transport, persistence or route is enabled.
+
+Run `cargo test --locked -p setjoin-office --lib pptx_remote_present::` from `server/`.
 
 ## PPTX version handoff (#1068)
 
