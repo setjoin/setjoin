@@ -449,6 +449,14 @@ comparison. Synthetic consistency grants no access or rollout approval.
 
 #### Mail session isolation (#989)
 
+The personal Inbox withdraws rows and pending detail reads when disconnected
+without an unlocked personal lease. It resumes discovery or reloads the list
+on recovery. A missing bridge fails the local read. An empty legacy index
+cannot rule out undownloaded mail. Verify with `src/routes/inbox-all-mail.test.ts`
+and `src/lib/offline/readpath.test.ts`. The [native A01 store](../clients/DOX.md#a01)
+has separate owner-scoped bodies and coverage. The current renderer bridge
+does not expose these or issue a cold-start license.
+
 When shared mailboxes are available, the folder header and switcher identify
 the primary or shared mailbox by address and JMAP account ID. Each button's
 accessible name is the address. Its description gives the kind and ID.
@@ -3852,7 +3860,7 @@ existing controls. Never run an older unscoped reader on a marked queue.
   - [SyncIssuesInspector](src/lib/components/SyncIssuesInspector.svelte) shows eligible personal conflicts. Only one action can own a row at a time. Discard requires explicit confirmation. See [component tests](src/lib/components/SyncIssuesInspector.test.ts).
   - **`WatermarkOverlay.svelte` (offline #2b)** — tiled text watermark overlay (user email × date). Mounted as an absolute overlay inside `ReadingPane`; gated on `isNative() && caps.offline.watermark`. `aria-hidden=true`, `pointer-events:none`, `user-select:none` — purely decorative, invisible to AT and screen-capture tools (DLP deterrent only; not a security control). Tests: `WatermarkOverlay.test.ts`.
 - **Lock arc + idle-relock wiring** (`routes/inbox/+page.svelte`, offline #1a Task 19): `$effect` installs `installIdleRelock(15, ...)` when `offline.controlsActive`; onRelock calls `lockMail()` + `offline.setLockState('locked')` + `offline.announce('offline.live.relocked')`; disposer returned from `$effect` tears it down on destroy. `BiometricUnlock` is the gate — the full mail body (MailSidebar/MessageList/ReadingPane) renders only when `!offline.needsUnlock`. Gate is purely presentational; the JMAP client is unaffected.
-- **Read-path wiring** (`src/lib/stores/inboxStore.svelte.ts`, offline #1a Task 19): `InboxStore.loadEmails()` routes through `loadList`/`searchList` (from `$lib/offline/readpath`) when `offline.effectiveOffline` and the view is inbox with no tag filter; maps `ListRow[]` to minimal `Email[]` for the list (full body fetched on open). The scheduled/Snoozed views remain online-only in #1a. The online standard path is unchanged.
+- **Read-path wiring** (`src/lib/stores/inboxStore.svelte.ts`, offline #1a Task 19): `InboxStore.loadEmails()` routes through `loadList`/`searchList` (from `$lib/offline/readpath`) when `offline.effectiveOffline` and the view is inbox with no tag filter; maps `ListRow[]` to minimal `Email[]` for the list. This legacy index covers headers and previews. Opening a local row skips JMAP body and conversation requests. The scheduled/Snoozed views remain online-only in #1a. The online standard path is unchanged.
 - **e2e** (`e2e/offline-mail.spec.ts`): two always-run browser assertions (no `work-offline-toggle`, no unlock gate on plain browser); full native-shell flow skipped unless `SETJOIN_NATIVE_E2E` env is set (requires the native-shell harness — follow-up for #2a). Both plain-browser assertions also depend on a live gateway (`baseURL: localhost:8080`) — flagged as a follow-up in TODOS.md.
 
 **Mail helpers (`src/lib/mail/`):**

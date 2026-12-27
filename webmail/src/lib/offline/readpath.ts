@@ -12,7 +12,8 @@ export interface ListRow { id: string; receivedAt: number; subject?: string; fro
 // (serve cache, refresh in background) if perceived latency becomes a concern.
 export async function loadList(opts: { limit: number; offset?: number }): Promise<ListRow[]> {
 	const store = getStore();
-	if (offline.effectiveOffline && store) {
+	if (offline.effectiveOffline) {
+		if (!store) throw new Error('Offline mail cache unavailable');
 		// §19 P1: SQL ORDER BY received_at + LIMIT/OFFSET — page only, no full scan.
 		const rows = await store.listByReceivedDesc(opts.limit, opts.offset ?? 0);
 		return rows.map((r) => ({ id: r.id, receivedAt: r.receivedAt, subject: r.subject, from: r.from }));
@@ -32,7 +33,8 @@ export async function loadList(opts: { limit: number; offset?: number }): Promis
 // FTS returns only messages_fts-indexed rows; add attachment/sender ranking in #1b.
 export async function searchList(query: string, limit = 100): Promise<ListRow[]> {
 	const store = getStore();
-	if (offline.effectiveOffline && store) {
+	if (offline.effectiveOffline) {
+		if (!store) throw new Error('Offline mail cache unavailable');
 		const ids = await searchOffline(query, limit);
 		// Hydrate from the SQLCipher cache — NOT from the network.
 		const rows = await Promise.all(ids.map((id) => store.getMessage(id)));

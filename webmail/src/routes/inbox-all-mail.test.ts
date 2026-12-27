@@ -210,6 +210,44 @@ async function personalList() {
 
 // Use the mounted view for navigation and rendered counts. Browser layout and
 // pointer hit targets are checked separately at real breakpoints.
+describe('personal Inbox without an admitted cache', () => {
+	it('keeps a disconnected start and search unconfirmed until reconnect', async () => {
+		const api = gateway();
+		offline.setWorkOffline(true);
+		render(InboxPage);
+		await screen.findByText(/Offline Inbox unavailable/);
+		await search('Inbox control');
+		expectNoEmptyResult();
+		expect(screen.queryByText('No matching messages')).not.toBeInTheDocument();
+		expect(api.requests('Email/query')).toHaveLength(0);
+		expect(api.requests('Email/get')).toHaveLength(0);
+		offline.setWorkOffline(false);
+		await screen.findByText('Inbox control');
+		expect(screen.queryByText(/Offline Inbox unavailable/)).not.toBeInTheDocument();
+	});
+
+	it('withdraws the visible personal page on link loss and reloads it on reconnect', async () => {
+		const api = gateway();
+		const link = vi.spyOn(navigator, 'onLine', 'get');
+		try {
+			render(InboxPage);
+			await screen.findByText('Inbox control');
+			const before = api.requests('Email/query').length;
+			link.mockReturnValue(false);
+			window.dispatchEvent(new Event('offline'));
+			await screen.findByText(/Offline Inbox unavailable/);
+			expect(screen.queryByText('Inbox control')).not.toBeInTheDocument();
+			expectNoEmptyResult();
+			link.mockReturnValue(true);
+			window.dispatchEvent(new Event('online'));
+			await screen.findByText('Inbox control');
+			expect(api.requests('Email/query').length).toBeGreaterThan(before);
+		} finally {
+			link.mockRestore();
+		}
+	});
+});
+
 describe('All Mail in the inbox', () => {
 	it('opens a single personal destination including a tagless archive, separate from Archive', async () => {
 		const api = gateway();

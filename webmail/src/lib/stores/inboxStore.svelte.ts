@@ -312,6 +312,18 @@ export class InboxStore {
 		this.#refreshPrimary = true;
 	}
 
+	/** Retire pending detail reads as well as the already rendered personal page. */
+	withdrawInbox(): void {
+		if (this.workspaceSignal.aborted || this.accountOverride || this.view !== 'inbox' || this.tagFilter) return;
+		this.#cancelReads();
+		this.#workspace = new AbortController();
+		this.#clearList();
+		this.selectedEmail = null;
+		this.threadEmails = [];
+		this.bundles = [];
+		this.error = '';
+	}
+
 	/**
 	 * #225: true only when EVERY inbox data type the push names carries exactly
 	 * the token the list already reflects. Any unknown or moved state (e.g. a

@@ -46,6 +46,19 @@ describe('read path selector', () => {
 		expect(list.find((m) => m.id === '1')?.subject).toBe('Cached');
 	});
 
+	it('does not turn loss of the mail bridge into a server query or a confirmed miss', async () => {
+		const { emailQuery, emailGet } = await import('$lib/jmap/client');
+		vi.stubGlobal('setjoinNative', undefined);
+		try {
+			await expect(readpath.loadList({ limit: 10 })).rejects.toThrow('cache unavailable');
+			await expect(readpath.searchList('Cached')).rejects.toThrow('cache unavailable');
+			expect(emailQuery).not.toHaveBeenCalled();
+			expect(emailGet).not.toHaveBeenCalled();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('searchList returns cache rows offline — never calls emailGet', async () => {
 		const { emailGet } = await import('$lib/jmap/client');
 		const rows = await readpath.searchList('Cached', 10);

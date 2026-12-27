@@ -28,7 +28,7 @@
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { vipSenders } from '$lib/stores/vipSenders.svelte';
-	import { captureMailLogin, mailLoginGeneration, mailLoginSignal, onlineMailPrimary } from '$lib/offline/personalSession';
+	import { captureMailLogin, mailLoginGeneration, mailLoginSignal, onlineMailPrimary, personalLease } from '$lib/offline/personalSession';
 	import { MailWriteIssue, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import { EmailActionStore, sharedWriteDenied, TrashReviewError, type TrashReviewReason, type Snapshot, type EmailAction, type DispatchResult } from '$lib/stores/emailActionStore.svelte';
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
@@ -90,6 +90,10 @@
 	/** True whenever the URL carries ?mbx=, even before sharedAccounts resolves
 	 *  (the read path must not wait — accountOverride is set immediately). */
 	let inSharedContext = $derived(!!mbxParam);
+	const localInbox = $derived(!inSharedContext && !store.accountOverride && store.view === 'inbox' &&
+		!store.tagFilter && (!store.online || offline.effectiveOffline));
+	const cacheUnavailable = $derived(localInbox && (!offline.controlsActive ||
+		offline.lockState !== 'unlocked' || !$personalLease?.isCurrent()));
 	const sharedScope = $derived(mailIdentity('shared', mbxParam ?? '', currentShared?.name ?? ''));
 	let sharedGrants = $derived(currentShared?.grants ?? []);
 	/** DANGER STATE: no send capability at all — compose/reply/forward disable. */
@@ -177,6 +181,7 @@
 	}
 
 	const emptyList = $derived.by(() => {
+		if (localInbox) return { title: t('inbox.list.local_empty') };
 		if (inSharedContext && mailWorkFilter !== 'all' && store.threadList.length) {
 			return { title: t('inbox.list.work'), action: { label: t('inbox.list.clear_work'), run: clearWorkFilter } };
 		}
@@ -399,6 +404,7 @@
 	// loadEmails surfaces store errors onto the page error banner (the store
 	// rethrows non-abort failures so the page owns the user-facing message).
 	async function loadEmails(reset = true) {
+		if (cacheUnavailable) return;
 		const epoch = workspaceEpoch;
 		const login = captureMailLogin();
 		const current = () => login() && epoch === workspaceEpoch && !store.accessRevoked;
@@ -413,7 +419,10 @@
 				markProductInteractive('inbox-interactive');
 			}
 		} catch (e) {
-			if (current()) store.error = parseError(e).message;
+			if (current() && localInbox) {
+				store.withdrawInbox();
+				store.listIssue = 'failed';
+			} else if (current()) store.error = parseError(e).message;
 		}
 	}
 
@@ -560,11 +569,13 @@
 	}
 
 	async function openEmail(email: Email) {
+		if (cacheUnavailable) return;
 		const epoch = ++paneEpoch;
 		const login = captureMailLogin();
 		const current = () => login() && epoch === paneEpoch && !store.accessRevoked && store.selectedEmail?.id === email.id;
 		store.selectedEmail = email; // instant: list item carries metadata + preview
 		store.threadEmails = []; // clear the previous conversation; pane falls back to [selectedEmail] until loadThread
+		if (localInbox) return;
 		try {
 			const threadId = email.threadId || email.id;
 			goto(inboxUrl(threadId), { replaceState: false, keepFocus: true, noScroll: true });
@@ -617,6 +628,7 @@
 				const found = store.emails.find((e) => e.id === match.id);
 				if (found) {
 					store.selectedEmail = found;
+					if (localInbox) return;
 					store.loadThread(found); // rebuild the conversation-view stack for the deep-linked thread
 
 					// Push-action bridge (QoL #9): a native-shell "Archive" notification tap
@@ -1287,7 +1299,27 @@
 		};
 	});
 
-	onMount(async () => {
+	let waitingForCache = false;
+	$effect.pre(() => {
+		const unavailable = cacheUnavailable;
+		untrack(() => {
+			if (!mountedLogin()) return;
+			if (unavailable) {
+				waitingForCache = true;
+				paneEpoch++;
+				store.withdrawInbox();
+			} else if (waitingForCache) {
+				waitingForCache = false;
+				if (inSharedContext || store.view !== 'inbox' || store.tagFilter) return;
+				if (mbxInitialized) void loadEmails();
+				else void startInbox();
+			}
+		});
+	});
+
+	onMount(() => { if (!cacheUnavailable) void startInbox(); });
+
+	async function startInbox() {
 		logger.log('inbox: onMount start');
 		const login = captureMailLogin();
 		if (!memberMailbox) {
@@ -1299,7 +1331,7 @@
 			vipSenders.load().catch(() => {});
 
 			const discovery = await loadSession();
-			if (!login() || workspaceEpoch !== 0) return;
+			if (!login() || workspaceEpoch !== 0 || cacheUnavailable) return;
 			accountIdVal = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
 			void loadSharedAccounts(discovery);
 			mbxInitialized = true;
@@ -1324,7 +1356,7 @@
 		} finally {
 			initialLoad = false;
 		}
-	});
+	}
 
 	onDestroy(() => {
 		workspaceEpoch++;
@@ -1579,7 +1611,7 @@
 		<SearchIntentRail
 			intent={searchIntentState.preview.intent}
 			mailboxes={store.mailboxes}
-			zeroResults={store.listConfirmed && !initialLoad && !store.loading && !store.listIssue && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
+			zeroResults={!localInbox && store.listConfirmed && !initialLoad && !store.loading && !store.listIssue && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
 			onEdit={(raw) => (store.rawSearch = raw)}
 			onApply={applySearchIntent}
 		/>
@@ -1611,6 +1643,10 @@
 		{#if offline.needsUnlock}
 			<div class="sj-inbox__locked">
 				<BiometricUnlock />
+			</div>
+		{:else if cacheUnavailable}
+			<div class="sj-inbox__access-removed" role="alert">
+				<EmptyState title={t('inbox.list.cache_unavailable')} />
 			</div>
 		{:else if store.accessRevoked}
 			<!-- #13 DANGER STATE: any denied call in shared context (grant revoked
@@ -1645,6 +1681,9 @@
 						}}
 					/>
 				</div>
+			{/if}
+			{#if localInbox}
+				<div class="sj-inbox__range" role="status">{t('inbox.list.local_scope')}</div>
 			{/if}
 			{#if store.listIssue}
 				<div class="sj-inbox__read-error" role="alert">
