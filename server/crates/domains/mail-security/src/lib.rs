@@ -19,6 +19,7 @@ pub mod bimi_vmc_verify_guard;
 pub mod cert_pin_rotate;
 pub mod certificate;
 pub mod dane_tlsa_guard;
+pub mod dane_tlsa_rollover_guard;
 pub mod dane_tlsa_verify_guard;
 pub mod dkim_body_hash_cap_guard;
 pub mod dkim_key_length_floor_guard;
