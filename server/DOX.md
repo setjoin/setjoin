@@ -1494,7 +1494,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/config-secret` — [EK01 codec](crates/config-secret/DOX.md) and [PdfSet envelope encryption](crates/config-secret/DOX.md#pdfset-envelope-encryption-1532).
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
-- `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership; [contract](crates/domains/compliance/DOX.md).
+- `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership. See the [contract](crates/domains/compliance/DOX.md) and [collaboration retention and case holds](crates/domains/compliance/DOX.md#collaboration-retention-and-case-holds-g21-stage-a-1153).
 - `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, [link notices](crates/domains/mail-security/DOX.md#link-notices), scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, curated-app and Office responses, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, synchronization, profile and native `suite_settings` checks.

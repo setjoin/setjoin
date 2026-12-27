@@ -119,6 +119,21 @@ Use [the HTTP cases](../../../tests/conformance/compliance/CASES.md) and
 routes, compare HTTP responses and database state, verify audit chains and
 notifications, and check committed effects after interrupted COMMITs.
 
+## Collaboration retention and case holds (G21 Stage A, #1153)
+
+[`collab_case_hold`](src/collab_case_hold.rs) evaluates a complete in-memory
+snapshot for one authenticated tenant. Policies and holds can cover a tenant,
+channel, meeting, artifact kind or individual item. Messages, attachments,
+recordings and transcripts inherit coverage from their source. Any active
+matching hold blocks purge. Release requires the assigned custodian and a
+current server grant for that tenant, case and hold. Other holds remain active.
+
+Only `EligibleForPurge` clears this check. It requires a matching finite policy,
+expiry of the longest window and no indefinite retention. Deadlines are exclusive
+and measured in 24-hour days from creation. Errors and missing policy coverage
+block purge. The caller verifies grants and rechecks the snapshot at commit.
+Stage A grants no content access and changes no live routes or workers.
+
 ## Chat compliance (#291)
 
 `src/chat.rs` and `crates/http-adapters/src/chat_compliance.rs` own the
