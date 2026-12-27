@@ -28,6 +28,7 @@ pub mod idle_notify;
 pub mod idle_rate_guard;
 pub mod idle_session_cap_guard;
 pub mod idle_watcher_cap_guard;
+pub mod list_pattern_dos_guard;
 pub mod list_status_guard;
 pub mod literal_plus_cap_guard;
 mod messages;
@@ -50,6 +51,7 @@ mod registry {
     pub use setjoin_threat::registry::*;
 }
 pub mod search_ast_planner;
+pub mod search_query_depth_guard;
 pub mod select_mailbox_acl_guard;
 mod session;
 pub mod shared_namespace;

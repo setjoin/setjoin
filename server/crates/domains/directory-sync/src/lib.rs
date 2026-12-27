@@ -10,11 +10,13 @@ pub mod ad_uac_sync_guard;
 pub mod group_nesting_cycle_guard;
 pub mod ldap;
 pub mod ldap_delta_cookie_guard;
+pub mod object_sid_spoof_guard;
 pub mod observers;
 pub mod opath_filter;
 pub mod scim;
 pub mod scim_filter_depth_guard;
 pub mod scim_group_member_cap_guard;
+pub mod scim_patch_op_cap_guard;
 pub mod split_domain;
 pub mod sql;
 

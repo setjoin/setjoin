@@ -49,6 +49,7 @@ pub mod retention_delete_block_guard;
 pub mod retention_hold_override_guard;
 pub mod retention_label_cascade;
 pub mod retention_lock_plan;
+pub mod retention_lock_policy_guard;
 pub mod retention_mrm;
 pub mod retention_tag_hierarchy_guard;
 pub mod search;
