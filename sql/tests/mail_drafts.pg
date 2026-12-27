@@ -69,7 +69,7 @@ SELECT throws_ok(format($q$SELECT mail_draft_submission_authorize(%s,%s,%L,2,3,8
   :shared_mb,:full_user,(:'open_result'::jsonb->>'id')::uuid,:'draft_received'),
   'BZ005',NULL,'submission revalidates current send permission');
 INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
-  VALUES(:shared_mb,:full_user,'full_access',:full_user);
+  VALUES(:shared_mb,:full_user,'send_as',:full_user);
 SELECT ok(mail_draft_submission_authorize(:shared_mb,:full_user,(:'open_result'::jsonb->>'id')::uuid,
   2,3,898201,:'draft_received'),'current holder with exact revision may submit');
 SELECT is((SELECT state FROM mail_draft_collaboration WHERE draft_session_id=(:'open_result'::jsonb->>'id')::uuid),

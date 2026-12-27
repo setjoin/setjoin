@@ -7,6 +7,8 @@ CREATE OR REPLACE FUNCTION agent_pending_action_claim_and_execute(
 LANGUAGE plpgsql
 VOLATILE
 SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+SET timezone = 'UTC'
 AS $$
 DECLARE
   v_enabled BOOLEAN;
@@ -303,8 +305,12 @@ BEGIN
           v_src_id, v_src_rec
         );
 
-        -- send() returns the canonical id. D-only evidence belongs to D.
-        IF v_is_owner OR v_mb_row.delegated_sent_policy<>'delegate_only' THEN
+        -- Only expose the canonical id if the target actually retained it.
+        IF v_is_owner OR EXISTS (
+          SELECT 1 FROM public.messages m
+          WHERE m.mailbox_id=v_mb_id AND m.id=v_sent_id AND m.received_at=now()
+            AND m.submission_handed_off
+        ) THEN
           v_shared_id := v_sent_id;
         END IF;
         IF v_sent_id IS NULL THEN
@@ -1113,3 +1119,6 @@ BEGIN
   ));
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.agent_pending_action_claim_and_execute(bigint,uuid,inet) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.agent_pending_action_claim_and_execute(bigint,uuid,inet) TO setjoin_app, setjoin_worker;

@@ -1,7 +1,7 @@
 CREATE OR REPLACE FUNCTION public.mail_inline_submit(
   p_mailbox_id bigint, p_user_id bigint, p_creation_id text, p_creation jsonb, p_prepared jsonb
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER
-SET search_path = pg_catalog, public AS $$
+SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
 DECLARE
   v_email jsonb := p_creation->'inlineEmail';
   v_live jsonb;
@@ -49,8 +49,8 @@ BEGIN
     v_identity->>'mode',jsonb_build_object('inline',true,'submit_only',true,'attachments',v_live->'attachments',
       'undo',v_use_undo,
       'authority',v_identity,'prepared_wire',encode(sha256(convert_to(p_prepared->>'raw_ref','UTF8')),'hex')));
-  SELECT delegated_sent_policy='delegate_only' AND NOT COALESCE(v_at>now(),false)
-    INTO v_private FROM public.mailboxes WHERE id=p_mailbox_id;
+  SELECT public.mail_sent_policy(mb,v_identity->>'mode')='delegate_only' AND NOT COALESCE(v_at>now(),false)
+    INTO v_private FROM public.mailboxes mb WHERE mb.id=p_mailbox_id;
   RETURN jsonb_build_object(p_creation_id,jsonb_build_object(
     'id',CASE WHEN v_private THEN p_prepared->>'message_id' ELSE COALESCE(v_sent::text,p_prepared->>'message_id') END,
     'emailId',CASE WHEN NOT v_private THEN v_sent::text END,

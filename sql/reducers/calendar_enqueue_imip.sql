@@ -4,7 +4,7 @@
 CREATE OR REPLACE FUNCTION public.calendar_enqueue_imip(
   p_actor_user_id bigint, p_uid text, p_from text, p_recipients text[],
   p_raw_ref text, p_context jsonb
-) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
 DECLARE
   v_calendar_id bigint := (p_context->>'calendarId')::bigint;
   v_event_id bigint := (p_context->>'eventId')::bigint;
@@ -27,7 +27,7 @@ BEGIN
     SELECT 1 FROM public.resolve_identity(p_from) ri WHERE ri.user_id = p_actor_user_id
        OR EXISTS (SELECT 1 FROM public.mailbox_delegates d
                    WHERE d.mailbox_id = ri.primary_mailbox AND d.user_id = p_actor_user_id
-                     AND d.permission IN ('send_as','full_access'))
+                     AND d.permission='send_as' FOR SHARE)
   ) THEN
     RAISE EXCEPTION 'Sender no longer authorized' USING ERRCODE = '42501';
   END IF;
@@ -85,5 +85,6 @@ BEGIN
 END;
 $$;
 
-SELECT public.apply_worker_ownership(
-  'public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb)'::regprocedure);
+ALTER FUNCTION public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb) TO setjoin_app, setjoin_worker;

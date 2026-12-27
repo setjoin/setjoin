@@ -64,6 +64,8 @@ CREATE OR REPLACE FUNCTION jmap_calendar_event_set_create_with_replace(
 ) RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+SET timezone = 'UTC'
 AS $$
 DECLARE
   v_key             TEXT;
@@ -223,12 +225,12 @@ BEGIN
 
         SELECT display_name INTO v_delegator_name FROM users WHERE id = v_delegator_user;
 
-        -- Verify actor has send_as or full_access delegation on delegator's mailbox
+        -- Acting as the organizer requires an explicit Send As grant.
         IF NOT EXISTS (
           SELECT 1 FROM mailbox_delegates
           WHERE mailbox_id = v_delegator_mbox
             AND user_id = p_actor_id
-            AND permission IN ('send_as', 'full_access')
+            AND permission = 'send_as'
         ) THEN
           v_notCreated := v_notCreated || jsonb_build_object(v_key,
             jsonb_build_object('type', 'forbidden', 'description', 'Not authorized to send on behalf of ' || v_delegated_from));

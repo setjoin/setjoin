@@ -8,7 +8,8 @@ DECLARE
   v_actor bigint;
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    IF NEW.delegated_sent_policy = 'both' THEN
+    IF NEW.delegated_sent_policy = 'both'
+       AND NEW.message_copy_for_sent_as_enabled AND NEW.message_copy_for_send_on_behalf_enabled THEN
       RETURN NEW;
     END IF;
 
@@ -19,6 +20,8 @@ BEGIN
 
   IF NEW.delegated_sent_policy
        IS NOT DISTINCT FROM OLD.delegated_sent_policy
+     AND NEW.message_copy_for_sent_as_enabled IS NOT DISTINCT FROM OLD.message_copy_for_sent_as_enabled
+     AND NEW.message_copy_for_send_on_behalf_enabled IS NOT DISTINCT FROM OLD.message_copy_for_send_on_behalf_enabled
   THEN
     RETURN NEW;
   END IF;

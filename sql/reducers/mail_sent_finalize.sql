@@ -1,7 +1,7 @@
 CREATE OR REPLACE FUNCTION public.mail_sent_finalize(
   p_user_id bigint, p_mailbox_id bigint, p_submission jsonb, p_handoff_at timestamptz
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER
-SET search_path = pg_catalog, public AS $$
+SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
 DECLARE
   v_msg public.messages%ROWTYPE := jsonb_populate_record(NULL::public.messages,p_submission);
   v_identity jsonb := p_submission->'authority';
@@ -20,8 +20,8 @@ BEGIN
       v_identity->>'mode',true) IS DISTINCT FROM v_identity THEN
     RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
-  SELECT CASE WHEN v_identity->>'mode'='owner' THEN 'shared_only' ELSE delegated_sent_policy END
-    INTO STRICT v_policy FROM public.mailboxes WHERE id=p_mailbox_id;
+  SELECT public.mail_sent_policy(mb,v_identity->>'mode')
+    INTO STRICT v_policy FROM public.mailboxes mb WHERE mb.id=p_mailbox_id;
   IF v_policy='delegate_only' AND public.mail_submission_held(p_mailbox_id,v_source_id,v_source_at) THEN
     RAISE EXCEPTION 'Shared copy required by hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
