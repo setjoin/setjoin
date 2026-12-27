@@ -910,6 +910,22 @@ Unknown or incompatible units give `#N/A`. Only numeric `CONVERT` results use
 a tolerance. The verifier has no workbook, storage or route side effects.
 The module's unit tests cover all binary words, narrowing, shift overflow,
 unit families and affine temperatures. Native Excel parity remains pending.
+## XLSX cash flows and interest (X20 Stage A, #1094)
+
+[`xlsx_fin_cashflow_verify`](src/xlsx_fin_cashflow_verify.rs) independently
+checks PV, FV, PMT, IPMT, PPMT, NPER, RATE, NPV, IRR, XNPV and XIRR on numeric
+inputs. Receipts are positive and payments negative. NPV starts at period one,
+IRR at zero. NPV accepts rates below −1 and returns `#DIV/0!` at −1.
+PV, FV and PMT accept negative period counts. Dated flows use Excel 1900
+serial days in any order from the first date onward, net same-day amounts
+and discount on an actual/365 basis. XNPV requires a positive rate.
+
+Inputs are limited to 8,192 flows. IRR and XIRR need both signs after netting.
+RATE, IRR and XIRR default to a 10% guess and return `#NUM!` if bounded
+iteration cannot verify a finite root. Inline tests cover reference values,
+payment identities and error cases. Stage A performs no I/O and leaves the
+[worksheet evaluator](../../spreadsheet/DOX.md#cash-flows-loans-and-rates-x20-1094)
+and Office activation unchanged.
 
 ## MS Compatibility gradient (#1535)
 
