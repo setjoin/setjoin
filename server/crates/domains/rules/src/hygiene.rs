@@ -1,5 +1,7 @@
 //! Read-only filing suggestions from already authorized mailbox evidence.
 //! Callers supply normalized sender and List-ID values from a single snapshot.
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
@@ -11,8 +13,14 @@ use setjoin_edge_contract::generated::{
 
 use crate::input;
 
+pub mod review;
+
+/// Per collection. Never truncate a snapshot: the last row may veto a group.
+pub const MAX_ROWS: usize = 4096;
 const TRIAGE_THRESHOLD: usize = 3;
 const NOISE_THRESHOLD: usize = 5;
+const TRIAGE_WINDOW: Duration = Duration::from_secs(1_209_600); // 14 days
+const NOISE_WINDOW: Duration = Duration::from_secs(2_592_000); // 30 days
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Subject<'a> {
@@ -21,9 +29,27 @@ pub enum Subject<'a> {
     SenderDomain(&'a str),
 }
 
+impl<'a> Subject<'a> {
+    fn valid(self) -> bool {
+        match self {
+            Self::ListId(id) => valid_list(id),
+            Self::FromAddr(addr) => sender_domain(addr).is_some(),
+            Self::SenderDomain(domain) => valid_domain(domain),
+        }
+    }
+
+    fn predicate(self) -> (&'static str, &'a str) {
+        match self {
+            Self::ListId(value) => ("list_id", value),
+            Self::FromAddr(value) => ("from_addr", value),
+            Self::SenderDomain(value) => ("sender_domain", value),
+        }
+    }
+}
+
 pub type Dismissals<'a> = BTreeSet<(MailboxId, Subject<'a>)>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Message<'a> {
     pub mailbox: MailboxId,
     pub id: MessageId,
@@ -39,11 +65,14 @@ impl<'a> Message<'a> {
         (self.id, self.received_at)
     }
 
+    fn valid(self, mailbox: MailboxId) -> bool {
+        self.mailbox == mailbox
+            && self.list_id.is_none_or(valid_list)
+            && sender_domain(self.from_addr).is_some()
+    }
+
     fn subjects(self) -> impl Iterator<Item = Subject<'a>> {
-        let list = self
-            .list_id
-            .filter(|id| valid_token(id))
-            .map(Subject::ListId);
+        let list = self.list_id.map(Subject::ListId);
         let domain = sender_domain(self.from_addr);
         [
             list,
@@ -61,8 +90,42 @@ impl<'a> Message<'a> {
 }
 
 fn sender_domain(address: &str) -> Option<&str> {
+    if address.len() > 254 {
+        return None;
+    }
     let (local, domain) = address.split_once('@')?;
-    (valid_token(local) && valid_token(domain) && !domain.contains('@')).then_some(domain)
+    (local.len() <= 64 && dot_atom(local) && valid_domain(domain)).then_some(domain)
+}
+
+// Require canonical keys. Mixed case must never bypass a dismissal or split
+// one sender's engagement across multiple buckets.
+fn dot_atom(value: &str) -> bool {
+    value.split('.').all(|part| {
+        !part.is_empty()
+            && part.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-/=?^_`{|}~".contains(&b)
+            })
+    })
+}
+
+fn valid_list(value: &str) -> bool {
+    value.len() <= 255 && dot_atom(value)
+}
+
+fn valid_domain(value: &str) -> bool {
+    value.len() <= 253
+        && value.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn valid_dismissals(dismissals: &Dismissals<'_>) -> bool {
+    dismissals.len() <= MAX_ROWS && dismissals.iter().all(|(_, key)| key.valid())
 }
 
 fn covers_dismissed_sender(mailbox: MailboxId, domain: &str, dismissals: &Dismissals<'_>) -> bool {
@@ -72,16 +135,8 @@ fn covers_dismissed_sender(mailbox: MailboxId, domain: &str, dismissals: &Dismis
     })
 }
 
-fn valid_token(value: &str) -> bool {
-    !value.is_empty()
-        && !value.contains(['<', '>'])
-        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
-fn recent(as_of: SystemTime, at: SystemTime, days: u64) -> bool {
-    as_of
-        .duration_since(at)
-        .is_ok_and(|age| age <= Duration::from_secs(days * 86_400))
+fn recent(as_of: SystemTime, at: SystemTime, window: Duration) -> bool {
+    as_of.duration_since(at).is_ok_and(|age| age <= window)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,12 +147,23 @@ pub enum Organization<'a> {
 }
 
 impl Organization<'_> {
+    fn valid(self) -> bool {
+        let target = match self {
+            Self::Archive => return true,
+            Self::MoveTo(target) | Self::Tag(target) => target,
+        };
+        (1..=255).contains(&target.len())
+            && target.trim() == target
+            && !target.chars().any(char::is_control)
+            && !(matches!(self, Self::MoveTo(_)) && target.eq_ignore_ascii_case("archive"))
+    }
+
     fn action(self) -> Option<RuleAction> {
+        if !self.valid() {
+            return None;
+        }
         let (kind, key, target) = match self {
-            Self::MoveTo(folder) if !folder.trim().eq_ignore_ascii_case("archive") => {
-                ("move_to", "folder", folder)
-            }
-            Self::MoveTo(_) => return None,
+            Self::MoveTo(folder) => ("move_to", "folder", folder),
             Self::Archive => {
                 return Some(RuleAction {
                     r#type: "archive".into(),
@@ -106,9 +172,6 @@ impl Organization<'_> {
             }
             Self::Tag(tag) => ("categorize", "category", tag),
         };
-        if target.trim().is_empty() || target.contains('\0') {
-            return None;
-        }
         Some(RuleAction {
             r#type: kind.into(),
             params: Some([(key.into(), target.into())].into()),
@@ -139,24 +202,34 @@ pub fn triage(
     dismissals: &Dismissals<'_>,
 ) -> Option<Probes> {
     let message = trigger.message;
-    if !recent(as_of, trigger.at, 14)
+    if history.len() > MAX_ROWS
+        || !valid_dismissals(dismissals)
+        || !message.valid(message.mailbox)
+        || !recent(as_of, trigger.at, TRIAGE_WINDOW)
         || trigger.at < message.received_at
         || message.dismissed(dismissals)
     {
         return None;
     }
+    let action = trigger.action.action()?;
+    let mut seen = BTreeMap::from([(message.key(), message)]);
     let mut groups = message
         .subjects()
         .filter(|s| !matches!(s, Subject::SenderDomain(_)))
         .map(|subject| (subject, BTreeSet::from([message.key()])))
         .collect::<Vec<_>>();
     for event in history {
-        if event.message.mailbox != message.mailbox
-            || event.action != trigger.action
+        if !event.message.valid(message.mailbox)
+            || !event.action.valid()
             || event.at > trigger.at
             || event.message.received_at > event.at
-            || !recent(as_of, event.at, 14)
+            || seen
+                .insert(event.message.key(), event.message)
+                .is_some_and(|prior| prior != event.message)
         {
+            return None;
+        }
+        if event.action != trigger.action || !recent(as_of, event.at, TRIAGE_WINDOW) {
             continue;
         }
         for (subject, distinct) in &mut groups {
@@ -176,38 +249,50 @@ pub fn triage(
         return None;
     }
 
-    let actions = vec![trigger.action.action()?];
-    let action_bytes = input::json(&actions).ok()?.len();
     let mut inputs = Vec::new();
     for subject in message.subjects() {
-        let (field, value) = match subject {
-            Subject::ListId(value) => ("list_id", value),
-            Subject::FromAddr(value) => ("from_addr", value),
-            Subject::SenderDomain(value) => {
-                // The domain may cover an opted-out sender absent from the filing history.
-                if covers_dismissed_sender(message.mailbox, value, dismissals) {
-                    continue;
-                }
-                ("sender_domain", value)
+        if let Subject::SenderDomain(domain) = subject {
+            // The domain may cover an opted-out sender absent from the filing history.
+            if covers_dismissed_sender(message.mailbox, domain, dismissals) {
+                continue;
             }
-        };
-        let conditions = RuleConditionProgram::RuleConditionLeaf(RuleConditionLeaf {
-            field: field.into(),
-            op: "equals".into(),
-            value: Some(RuleConditionValue::String(value.into())),
-        });
-        input::validate_personal_program_size(input::json(&conditions).ok()?.len(), action_bytes)
-            .ok()?;
-        inputs.push(RuleReplayInput {
-            conditions,
-            actions: actions.clone(),
-        });
+        }
+        inputs.push(probe(subject, action.clone())?);
     }
     Some(Probes {
         mailbox: message.mailbox,
         as_of,
         inputs,
     })
+}
+
+fn probe(subject: Subject<'_>, action: RuleAction) -> Option<RuleReplayInput> {
+    let (field, value) = subject.predicate();
+    let conditions = RuleConditionProgram::RuleConditionLeaf(RuleConditionLeaf {
+        field: field.into(),
+        op: "equals".into(),
+        value: Some(RuleConditionValue::String(value.into())),
+    });
+    let actions = vec![action];
+    input::validate_personal_program_size(
+        input::json(&conditions).ok()?.len(),
+        input::json(&actions).ok()?.len(),
+    )
+    .ok()?;
+    Some(RuleReplayInput {
+        conditions,
+        actions,
+    })
+}
+
+fn predicate(input: &RuleReplayInput) -> Option<(&str, &str)> {
+    let RuleConditionProgram::RuleConditionLeaf(leaf) = &input.conditions else {
+        return None;
+    };
+    let Some(RuleConditionValue::String(value)) = &leaf.value else {
+        return None;
+    };
+    Some((&leaf.field, value))
 }
 
 /// A completed personal replay for the exact program and snapshot.
@@ -241,7 +326,7 @@ impl Probes {
                 || report.days != 90
                 || report.input != input
                 || report.result.total_scanned != total_scanned
-                || !complete(report.result)
+                || !complete(input, report.result)
             {
                 return None;
             }
@@ -257,18 +342,93 @@ impl Probes {
 }
 
 // Mirror public.rule_personal_replay's count relationships and sample caps.
-fn complete(result: &RuleReplayResult) -> bool {
-    (0..=1000).contains(&result.total_scanned)
-        && (0..=result.total_scanned).contains(&result.match_count)
-        && (0..=result.match_count).contains(&result.hurt_count)
-        && result.sample_matches.len() == result.match_count.min(25) as usize
-        && result.hurt_matches.len() == result.hurt_count.min(25) as usize
-        && result.suggested_exception.is_some() == (result.hurt_count > 0)
+fn complete(input: &RuleReplayInput, result: &RuleReplayResult) -> bool {
+    use setjoin_edge_contract::generated::{RuleConditionNode, RuleConditionOperator};
+
+    if !(0..=1000).contains(&result.total_scanned)
+        || !(0..=result.total_scanned).contains(&result.match_count)
+        || !(0..=result.match_count).contains(&result.hurt_count)
+        || usize::try_from(result.match_count.min(25)).ok() != Some(result.sample_matches.len())
+        || usize::try_from(result.hurt_count.min(25)).ok() != Some(result.hurt_matches.len())
+    {
+        return false;
+    }
+    if let Some(group) = &result.suggested_exception {
+        if result.hurt_count == 0
+            || group.operator != Some(RuleConditionOperator::NOT)
+            || !matches!(group.conditions.as_slice(), [RuleConditionNode::RuleConditionLeaf(leaf)]
+                if leaf.field == "protected" && leaf.op == "is_true" && leaf.value.is_none())
+        {
+            return false;
+        }
+    } else if result.hurt_count != 0 {
+        return false;
+    }
+
+    let Some((field, value)) = predicate(input) else {
+        return false;
+    };
+    let valid_header = |id: i64, at: &str, from: &str, subject: &str| {
+        id > 0
+            && at.len() == 27
+            && at.ends_with('Z')
+            && setjoin_contracts::rfc3339::parse_strict(at).is_some()
+            && subject.len() <= 3992 // At most 998 four-byte UTF-8 characters.
+            && subject.chars().count() <= 998
+            && !subject.contains(['\r', '\n', '\0'])
+            && sender_domain(from).is_some_and(|domain| match field {
+                "list_id" => true,
+                "from_addr" => from == value,
+                "sender_domain" => domain == value,
+                _ => false,
+            })
+    };
+    let mut samples = BTreeMap::new();
+    for row in &result.sample_matches {
+        if !valid_header(
+            row.message_id,
+            &row.received_at,
+            &row.from_addr,
+            &row.subject,
+        ) || samples
+            .insert(
+                (row.message_id, &row.received_at),
+                (&row.from_addr, &row.subject),
+            )
+            .is_some()
+        {
+            return false;
+        }
+    }
+    let mut collisions = BTreeSet::new();
+    for row in &result.hurt_matches {
+        let key = (row.message_id, &row.received_at);
+        if !valid_header(
+            row.message_id,
+            &row.received_at,
+            &row.from_addr,
+            &row.subject,
+        ) || !collisions.insert(key)
+            || !(1..=4).contains(&row.reasons.len())
+            || row
+                .reasons
+                .iter()
+                .any(|reason| row.reasons.iter().filter(|other| *other == reason).count() != 1)
+        {
+            return false;
+        }
+        match samples.get(&key) {
+            Some(header) if *header != (&row.from_addr, &row.subject) => return false,
+            None if result.match_count <= 25 => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Include all recent deliveries, even ordinary mail from a bulk sender.
 /// Engagement signals reflect the full window, including later mark-unread.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Delivery<'a> {
     pub message: Message<'a>,
     pub bulk: bool,
@@ -294,10 +454,22 @@ pub fn low_engagement<'a>(
     deliveries: &[Delivery<'a>],
     dismissals: &Dismissals<'_>,
 ) -> Vec<Subject<'a>> {
+    if deliveries.len() > MAX_ROWS || !valid_dismissals(dismissals) {
+        return Vec::new();
+    }
+    let mut seen = BTreeMap::new();
     let mut groups = BTreeMap::<_, Group>::new();
     for row in deliveries {
         let message = row.message;
-        if message.mailbox != mailbox || !recent(as_of, message.received_at, 30) {
+        if !message.valid(mailbox)
+            || message.received_at > as_of
+            || seen
+                .insert(message.key(), row)
+                .is_some_and(|prior| prior != row)
+        {
+            return Vec::new();
+        }
+        if !recent(as_of, message.received_at, NOISE_WINDOW) {
             continue;
         }
         let exclude = row.opened

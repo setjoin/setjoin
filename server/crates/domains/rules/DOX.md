@@ -64,8 +64,8 @@ already scoped evidence in memory for #804 and #768. Crate tests cover
 thresholds and ordering. The [setjoind tests](../../../bins/setjoind/DOX.md#verification)
 also check committed rescue counts and individual HTTP previews using
 synthetic manual filing events. No route, worker, storage or feature switch
-invokes either module. The post-GA work still needs authoritative history, persistent
-dismissals and explicit human confirmation for every change.
+invokes either module. Authoritative history, persistent dismissals and
+Webmail confirmation remain post-GA.
 
 Health orders enabled personal server rules by priority then ID. A high
 regret finding requires three rescues and at least one rescue per ten
@@ -76,6 +76,8 @@ those equalities. It may also include the [preview exception](../../../../docs/r
 that excludes protected messages. A rule with this exception cannot prove
 an earlier stop because protection can change during delivery. Other operators
 supply no proof. Dismissed rules still stop later rules.
+
+## Inbox hygiene review
 
 Triage counts three distinct messages filed the same way within 14 days
 for one List-ID or sender. Probe the triggering List-ID, address and domain
@@ -88,8 +90,15 @@ Equal counts alone cannot establish a shared snapshot.
 An invalid report rejects the entire prefix, including any earlier candidate.
 Low engagement requires five distinct list or bulk messages
 within 30 days. Any open, read, reply, Safe Sender, contact, VIP or matching
-opt-out excludes the group. Provide complete history and normalized sender
-keys from one mailbox snapshot.
+opt-out excludes the group. Supply complete history, deliveries and dismissals
+with lowercase ASCII sender and list keys. Each collection allows 4,096 rows.
+
+The [SR4 Stage A planner](src/hygiene/review.rs) (#768) binds offers to the
+tenant, owner, mailbox, revision and evaluation time. Both triage and cleanup
+archive rules require a zero-HURT preview. Confirmation consumes the offer
+and returns only a plan. Bundle and opt-out need no preview. Unsubscribe
+requires caller-verified RFC 8058 evidence for a recent group member.
+The [unit tests](src/hygiene/tests.rs) cover bounds, replay and scope changes.
 
 ## Mail merge dispatch
 

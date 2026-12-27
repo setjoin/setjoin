@@ -1,4 +1,6 @@
 use super::*;
+use review::{archive_probe, Action, Decision, ScopedReplay, Snapshot, VerifiedOneClick};
+use setjoin_contracts::ids::ActorId;
 use setjoin_edge_contract::generated::{
     ProtectedRuleMatch, RuleConditionGroup, RuleConditionOperator, RuleProtectionReason,
     RuleReplayMatch,
@@ -498,4 +500,328 @@ fn opted_out_senders_do_not_supply_evidence_under_a_shared_list() {
     assert!(triage(NOW, event(3), &history, &dismissals).is_none());
     history.reverse();
     assert!(triage(NOW, event(3), &history, &dismissals).is_none());
+}
+
+fn snapshot() -> Snapshot {
+    Snapshot {
+        tenant_id: 10,
+        owner: ActorId::new(11).unwrap(),
+        mailbox: mailbox(),
+        revision: 1,
+        as_of: NOW,
+    }
+}
+
+fn scoped<'a>(input: &'a RuleReplayInput, result: &'a RuleReplayResult) -> ScopedReplay<'a> {
+    ScopedReplay {
+        snapshot: snapshot(),
+        report: report(input, result),
+    }
+}
+
+#[test]
+fn triage_confirmation_uses_the_first_safe_predicate_and_exact_destination() {
+    let rows = [1, 2, 3].map(|id| ManualEvent {
+        action: Organization::MoveTo("Receipts"),
+        ..event(id)
+    });
+    let empty = Dismissals::new();
+    let probes = triage(NOW, rows[2], &rows, &empty).unwrap();
+    let inputs = probes.inputs();
+    let hurt = result(true);
+    let safe = result(false);
+    let reports = [scoped(&inputs[0], &hurt), scoped(&inputs[1], &safe)];
+    let current = snapshot();
+    assert!(current
+        .triage_offer(rows[2], &rows, &empty, &reports[..1])
+        .is_none());
+    let offer = || {
+        current
+            .triage_offer(rows[2], &rows, &empty, &reports)
+            .unwrap()
+    };
+    assert_eq!(offer().subject(), Subject::FromAddr(SENDER));
+    assert_eq!(offer().rule(), Some(&inputs[1]));
+    for decision in [Decision::Decline, Decision::Bundle, Decision::Unsubscribe] {
+        assert_eq!(offer().confirm(current, decision), None);
+    }
+    let plan = offer().confirm(current, Decision::CreateRule).unwrap();
+    assert_eq!(plan.snapshot, current);
+    assert_eq!(plan.action, Action::CreateRule(inputs[1].clone()));
+    let opt_out = offer()
+        .confirm(current, Decision::DontSuggestAgain)
+        .unwrap();
+    assert_eq!(opt_out.action, Action::DontSuggestAgain);
+    let dismissed = Dismissals::from([(opt_out.snapshot.mailbox, opt_out.subject)]);
+    assert!(current
+        .triage_offer(rows[2], &rows, &dismissed, &reports)
+        .is_none());
+}
+
+#[test]
+fn changed_owner_tenant_mailbox_or_snapshot_rejects_replay_and_confirmation() {
+    let current = snapshot();
+    let empty = Dismissals::new();
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let safe = result(false);
+    let first = scoped(&inputs[0], &safe);
+    let rows = [event(1), event(2)];
+    let offer =
+        |reports: &[ScopedReplay<'_>]| current.triage_offer(event(3), &rows, &empty, reports);
+    for changed in [
+        Snapshot {
+            tenant_id: 99,
+            ..current
+        },
+        Snapshot {
+            owner: ActorId::new(21).unwrap(),
+            ..current
+        },
+        Snapshot {
+            mailbox: MailboxId::new(22).unwrap(),
+            ..current
+        },
+        Snapshot {
+            revision: 2,
+            ..current
+        },
+        Snapshot {
+            as_of: NOW + Duration::from_secs(1),
+            ..current
+        },
+    ] {
+        let later = ScopedReplay {
+            snapshot: changed,
+            ..scoped(&inputs[1], &safe)
+        };
+        assert!(offer(&[first, later]).is_none());
+        assert_eq!(
+            offer(&[first])
+                .unwrap()
+                .confirm(changed, Decision::CreateRule),
+            None
+        );
+        assert_eq!(
+            offer(&[first])
+                .unwrap()
+                .confirm(changed, Decision::DontSuggestAgain),
+            None
+        );
+    }
+    let foreign = Dismissals::from([(MailboxId::new(22).unwrap(), Subject::ListId(LIST))]);
+    assert!(current
+        .triage_offer(event(3), &rows, &foreign, &[first])
+        .is_none());
+}
+
+#[test]
+fn cleanup_offers_only_replayed_archive_and_verified_in_group_one_click() {
+    let current = snapshot();
+    let rows = (1..=5).map(delivery).collect::<Vec<_>>();
+    let empty = Dismissals::new();
+    let key = Subject::ListId(LIST);
+    let proof = VerifiedOneClick {
+        snapshot: current,
+        message_id: rows[0].message.id,
+        received_at: rows[0].message.received_at,
+    };
+    let offer = |archive, proof| current.cleanup_offer(key, &rows, &empty, archive, proof);
+    let plain = || offer(None, None).unwrap();
+    assert_eq!(plain().rule(), None);
+    assert_eq!(plain().one_click(), None);
+    assert_eq!(plain().confirm(current, Decision::CreateRule), None);
+    assert_eq!(plain().confirm(current, Decision::Unsubscribe), None);
+    assert_eq!(
+        plain().confirm(current, Decision::Bundle).unwrap().action,
+        Action::Bundle
+    );
+    let opt_out = plain()
+        .confirm(current, Decision::DontSuggestAgain)
+        .unwrap();
+    let dismissed = Dismissals::from([(opt_out.snapshot.mailbox, opt_out.subject)]);
+    assert!(current
+        .cleanup_offer(key, &rows, &dismissed, None, None)
+        .is_none());
+
+    let draft = archive_probe(key).unwrap();
+    let other = archive_probe(Subject::FromAddr(SENDER)).unwrap();
+    assert!(archive_probe(Subject::SenderDomain("example.org")).is_none());
+    let safe = result(false);
+    let hurt = result(true);
+    assert!(offer(Some(scoped(&other, &safe)), None).is_none());
+    assert!(offer(Some(scoped(&draft, &hurt)), None).is_none());
+    let approved = offer(Some(scoped(&draft, &safe)), Some(proof)).unwrap();
+    assert_eq!(approved.rule(), Some(&draft));
+    assert_eq!(
+        approved
+            .confirm(current, Decision::CreateRule)
+            .unwrap()
+            .action,
+        Action::CreateRule(draft.clone())
+    );
+    assert_eq!(
+        offer(None, Some(proof))
+            .unwrap()
+            .confirm(current, Decision::Unsubscribe)
+            .unwrap()
+            .action,
+        Action::Unsubscribe(proof)
+    );
+    for invalid in [
+        VerifiedOneClick {
+            snapshot: Snapshot {
+                tenant_id: 33,
+                ..current
+            },
+            ..proof
+        },
+        VerifiedOneClick {
+            message_id: MessageId::new(6).unwrap(),
+            ..proof
+        },
+        VerifiedOneClick {
+            received_at: NOW,
+            ..proof
+        },
+    ] {
+        assert!(offer(None, Some(invalid)).is_none());
+    }
+    let mut mixed = rows.clone();
+    mixed.push(delivery(6));
+    mixed[0].message.list_id = Some("other.example.org");
+    assert!(current
+        .cleanup_offer(key, &mixed, &empty, None, Some(proof))
+        .is_none());
+    mixed[0].bulk = false;
+    assert!(current
+        .cleanup_offer(Subject::FromAddr(SENDER), &mixed, &empty, None, Some(proof))
+        .is_none());
+}
+
+#[test]
+fn invalid_evidence_after_a_qualifying_prefix_blocks_both_planners() {
+    let empty = Dismissals::new();
+    let long = "a".repeat(256);
+    for invalid in [
+        Message {
+            mailbox: MailboxId::new(99).unwrap(),
+            ..message(6)
+        },
+        Message {
+            received_at: NOW + Duration::from_secs(1),
+            ..message(6)
+        },
+        Message {
+            list_id: Some(&long),
+            ..message(6)
+        },
+        Message {
+            list_id: Some("other.example.org"),
+            ..message(1)
+        },
+        Message {
+            from_addr: "News@example.org",
+            ..message(6)
+        },
+        Message {
+            from_addr: "a@bad..example.org",
+            ..message(6)
+        },
+        Message {
+            from_addr: "a@-example.org",
+            ..message(6)
+        },
+        Message {
+            from_addr: &long,
+            ..message(6)
+        },
+    ] {
+        let history = [
+            event(1),
+            event(2),
+            ManualEvent {
+                message: invalid,
+                ..event(6)
+            },
+        ];
+        assert!(triage(NOW, event(3), &history, &empty).is_none());
+        let mut rows = (1..=5).map(delivery).collect::<Vec<_>>();
+        rows.push(Delivery {
+            message: invalid,
+            ..delivery(6)
+        });
+        assert!(low_engagement(mailbox(), NOW, &rows, &empty).is_empty());
+    }
+}
+
+#[test]
+fn snapshot_limits_are_inclusive_and_never_truncate() {
+    let empty = Dismissals::new();
+    let mut history = vec![event(1); MAX_ROWS];
+    history[0] = event(2);
+    let mut rows = vec![delivery(1); MAX_ROWS];
+    rows[..5].copy_from_slice(&[1, 2, 3, 4, 5].map(delivery));
+    assert!(triage(NOW, event(3), &history, &empty).is_some());
+    assert_eq!(low_engagement(mailbox(), NOW, &rows, &empty).len(), 2);
+    history.push(event(1));
+    rows.push(delivery(1));
+    assert!(triage(NOW, event(3), &history, &empty).is_none());
+    assert!(low_engagement(mailbox(), NOW, &rows, &empty).is_empty());
+    let keys = (0..=MAX_ROWS)
+        .map(|id| format!("list{id}.example.org"))
+        .collect::<Vec<_>>();
+    let dismissed = keys
+        .iter()
+        .map(|id| (mailbox(), Subject::ListId(id)))
+        .collect();
+    assert!(triage(NOW, event(3), &history[..2], &dismissed).is_none());
+    assert!(low_engagement(mailbox(), NOW, &rows[..5], &dismissed).is_empty());
+}
+
+#[test]
+fn malformed_headers_exceptions_and_nonfinite_predicates_veto_a_safe_prefix() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let safe = result(false);
+    let first = report(&inputs[0], &safe);
+    let mut oversized = safe.clone();
+    oversized.sample_matches[0].subject = "x".repeat(999);
+    let mut wrong = safe.clone();
+    wrong.sample_matches[0].from_addr = "other@example.org".into();
+    let mut duplicate = safe.clone();
+    duplicate.match_count = 2;
+    duplicate
+        .sample_matches
+        .push(safe.sample_matches[0].clone());
+    let mut invalid_time = safe.clone();
+    invalid_time.sample_matches[0].received_at = "invalid".into();
+    let mut bad_exception = result(true);
+    bad_exception
+        .suggested_exception
+        .as_mut()
+        .unwrap()
+        .conditions
+        .clear();
+    let mut missing_reason = result(true);
+    missing_reason.hurt_matches[0].reasons.clear();
+    for bad in [
+        oversized,
+        wrong,
+        duplicate,
+        invalid_time,
+        bad_exception,
+        missing_reason,
+    ] {
+        assert_eq!(probes.suggestion(&[first, report(&inputs[1], &bad)]), None);
+    }
+    for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut changed = inputs[1].clone();
+        changed.conditions = RuleConditionProgram::RuleConditionLeaf(RuleConditionLeaf {
+            field: "from_addr".into(),
+            op: "equals".into(),
+            value: Some(RuleConditionValue::Float64(number)),
+        });
+        assert_eq!(probes.suggestion(&[first, report(&changed, &safe)]), None);
+    }
 }
