@@ -246,6 +246,7 @@ pub struct TotpSeedProvisionGuard {
     tenant_id: i64,
     policy: Policy,
     slots: HashMap<ActorId, Slot>,
+    last_now: i64,
 }
 
 impl TotpSeedProvisionGuard {
@@ -263,7 +264,16 @@ impl TotpSeedProvisionGuard {
             tenant_id,
             policy,
             slots,
+            last_now: 0,
         })
+    }
+
+    fn tombstone_expiry(&self) -> i64 {
+        if self.last_now > 0 {
+            self.last_now.saturating_add(self.policy.ttl_secs)
+        } else {
+            i64::MAX
+        }
     }
 
     /// Observe independently of a request. Only an exact binding can close a
@@ -294,8 +304,12 @@ impl TotpSeedProvisionGuard {
                 && (binding.generation, binding.enroll_id)
                     > (slot.binding.generation, slot.binding.enroll_id)
             {
-                slot.binding = binding.clone();
-                slot.status = status;
+                let expiry = self.tombstone_expiry();
+                if let Some(slot) = self.slots.get_mut(&binding.user_id) {
+                    slot.binding = binding.clone();
+                    slot.status = status;
+                    slot.expires_at = expiry;
+                }
             }
             return Err(Denied);
         }
@@ -304,10 +318,11 @@ impl TotpSeedProvisionGuard {
         }
         // Record unseen terminal tombstone so a stale Pending provision fails.
         if self.slots.len() >= self.policy.capacity {
-            self.slots
-                .retain(|_, s| !(s.status != Status::Pending && s.last_now >= s.expires_at));
+            let floor = self.last_now;
+            self.slots.retain(|_, s| floor < s.expires_at);
         }
         if self.slots.len() < self.policy.capacity {
+            let expiry = self.tombstone_expiry();
             self.slots.insert(
                 binding.user_id,
                 Slot {
@@ -317,7 +332,7 @@ impl TotpSeedProvisionGuard {
                         digits: 6,
                         period_secs: 30,
                     },
-                    expires_at: 0,
+                    expires_at: expiry,
                     last_now: 0,
                     failures: 0,
                     status,
@@ -406,16 +421,22 @@ impl TotpSeedProvisionGuard {
                 {
                     return Err(Denied);
                 }
-            } else if self.slots.len() >= self.policy.capacity {
-                // Reclaim only closed & expired slots to prevent tenant-wide DoS.
-                self.slots
-                    .retain(|_, s| !(s.status != Status::Pending && now >= s.expires_at));
-                if self.slots.len() >= self.policy.capacity {
-                    return Err(Denied);
-                }
+            } else if self.slots.values().filter(|s| now < s.expires_at).count()
+                >= self.policy.capacity
+            {
+                // Read-only pre-authz capacity check; do not evict before authorize().
+                return Err(Denied);
             }
         }
         authorize(binding, self.policy.max_step_up_secs)?;
+        // Anchor any startup tombstones once an authorized clock arrives.
+        let anchored = now.saturating_add(self.policy.ttl_secs);
+        for slot in self.slots.values_mut() {
+            if slot.expires_at == i64::MAX {
+                slot.expires_at = anchored;
+            }
+        }
+        self.last_now = self.last_now.max(now);
 
         if let Some(code) = confirm_code {
             let slot = self.slots.get_mut(&binding.user_id).ok_or(Denied)?;
@@ -432,6 +453,13 @@ impl TotpSeedProvisionGuard {
             return Err(Denied);
         }
 
+        if !existing && self.slots.len() >= self.policy.capacity {
+            // Reclaim expired slots (closed or abandoned Pending) after authorize().
+            self.slots.retain(|_, s| now < s.expires_at);
+            if self.slots.len() >= self.policy.capacity {
+                return Err(Denied);
+            }
+        }
         self.slots.insert(
             binding.user_id,
             Slot {
@@ -841,5 +869,72 @@ mod tests {
             Ok(())
         );
         assert_eq!(g.slots.len(), 2);
+    }
+
+    #[test]
+    fn abandoned_expired_pending_slots_are_reclaimed_only_after_authorize() {
+        let u1 = binding(2, 1, SHA1);
+        let u2 = binding(8, 1, SHA1);
+        let u3 = binding(9, 1, SHA1);
+        let mut g = guard();
+        g.apply(live(&u1), SHA1, None, 10, admitted).unwrap();
+        g.apply(live(&u2), SHA1, None, 10, admitted).unwrap();
+        // Unauthorized attempt past expiry must not evict other users' slots.
+        assert_eq!(
+            g.apply(live(&u3), SHA1, None, 100, |_, _| Err(Denied)),
+            Err(Denied)
+        );
+        assert_eq!(g.slots.len(), 2);
+        // Invalid profile/seed past expiry must not invoke authorize() or evict.
+        let bad_profile = Live {
+            profile: Profile {
+                digits: 0,
+                ..PROFILE
+            },
+            ..live(&u3)
+        };
+        assert_eq!(
+            g.apply(bad_profile, SHA1, None, 100, |_, _| panic!()),
+            Err(Denied)
+        );
+        assert_eq!(
+            g.apply(live(&u3), SHA256, None, 100, |_, _| panic!()),
+            Err(Denied)
+        );
+        assert_eq!(g.slots.len(), 2);
+        // Authorized attempt past expires_at (70) reclaims abandoned Pending slots.
+        assert_eq!(g.apply(live(&u3), SHA1, None, 100, admitted), Ok(()));
+        assert!(g.slots.contains_key(&u3.user_id));
+        assert_eq!(g.slots.len(), 1);
+    }
+
+    #[test]
+    fn unseen_terminal_tombstone_survives_at_capacity_and_blocks_stale_pending() {
+        let u1 = binding(2, 1, SHA1);
+        let u2 = binding(8, 1, SHA1);
+        let u3 = binding(9, 1, SHA1);
+        let mut g = guard();
+        // Startup tombstone (last_now == 0) is unanchored until first authorized apply.
+        assert_eq!(g.observe(&u1, Status::Revoked), Err(Denied));
+        assert_eq!(g.slots.get(&u1.user_id).unwrap().expires_at, i64::MAX);
+        // Anchors at 10 + ttl_secs (70), still rejects stale Pending for u1.
+        assert_eq!(g.apply(live(&u2), SHA1, None, 10, admitted), Ok(()));
+        assert_eq!(g.apply(live(&u1), SHA1, None, 20, admitted), Err(Denied));
+        // Full table of live slots still blocks u3; u1's live tombstone survives.
+        assert_eq!(
+            g.apply(live(&u3), SHA1, None, 30, |_, _| panic!()),
+            Err(Denied)
+        );
+        assert_eq!(g.observe(&u3, Status::Revoked), Err(Denied));
+        assert_eq!(g.apply(live(&u1), SHA1, None, 30, admitted), Err(Denied));
+        // Closed slot can be reclaimed once expired to admit an unseen revocation.
+        let mut g2 = guard();
+        g2.apply(live(&u1), SHA1, None, 10, admitted).unwrap();
+        g2.apply(live(&u2), SHA1, None, 10, admitted).unwrap();
+        assert_eq!(g2.observe(&u1, Status::Revoked), Err(Denied));
+        g2.last_now = 100;
+        assert_eq!(g2.observe(&u3, Status::Revoked), Err(Denied));
+        assert!(g2.slots.contains_key(&u3.user_id));
+        assert_eq!(g2.apply(live(&u3), SHA1, None, 105, admitted), Err(Denied));
     }
 }
