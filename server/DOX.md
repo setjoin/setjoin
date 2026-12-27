@@ -1724,6 +1724,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 ### Notes and imports
 
+  - [Migration identity and disposition](crates/domains/admin-identity/DOX.md#migration-identity-and-disposition) checks H04 identity approvals, item decisions and read-only custody before cutover.
   - [Protected page recovery](crates/domains/notes/DOX.md#page-recovery-and-protected-sections-e10-1113) checks the session unlock and live grants on each in-memory history operation.
   - [Offline page edits](crates/domains/notes/DOX.md#offline-page-edits-e06-1110) require fresh permission and session checks before in-memory replay or conflict recovery.
   - [Sticky note sharing](crates/domains/notes/DOX.md#sticky-note-sharing-e05-1109) plans a new shared page in memory and keeps source provenance private.

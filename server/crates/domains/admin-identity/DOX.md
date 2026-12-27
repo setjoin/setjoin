@@ -189,6 +189,30 @@ clears the list. Reject null, positional rows, duplicate keys, aliases and
 extra fields before invoking the reducer. The existing role, department
 and distribution-group checks still apply.
 
+## Migration identity and disposition
+
+H04 Stage A (#1047) runs [verify_cutover](src/migration_identity_disposition.rs)
+in memory. Supply the authenticated tenant, immutable manifest ID, current
+Unix seconds and complete source inventory independently of the decisions.
+Change the manifest ID when the snapshot changes. The host authenticates
+reviewers, verifies their authority and supplies fresh source probe results.
+Recheck at cutover. This verifier grants no access and performs no I/O.
+
+Require 1–10,000 identities and 1–100,000 items. Each source needs one
+approved immutable ID pair with a unique target in the tenant. Display names
+(up to 256 UTF-8 bytes) only flag collisions. After trimming and lowercasing,
+every matching name needs explicit collision review. An expired guest needs
+a review dated between expiry and the current time, inclusive.
+
+Each item must have a mapped owner and exactly one decision. Choose
+`MigratePreserve`, `Convert`, `Reissue`, `RetainReadOnlyAtSource` or `Block`.
+An unrecognized protection requires explicit review of that item and
+decision. Retention requires a tenant custodian, a future review expiry
+and independent evidence of successful read and denied write for that
+custodian, item and exact HTTPS endpoint. Use a DNS host and nonempty
+resource path within 2,048 bytes, without credentials, queries or fragments.
+Missing custody, `Block` or any failed check rejects the entire cutover.
+
 ## Team cutover recovery
 
 H11 Stage A (#1196) runs [DeltaVerifier](src/team_cutover_delta.rs) in memory.
