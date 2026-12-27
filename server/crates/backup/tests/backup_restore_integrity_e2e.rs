@@ -1,0 +1,307 @@
+#![forbid(unsafe_code)]
+
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use setjoin_backup::{
+    digest, json,
+    recovery::{self, Artifact, Counts, Envelope, ExpectedSet, Keys, Manifest, ProtectedKey},
+    restore::{download_manifest, restore_from_manifest, BlobManifest, Index},
+    seal_dump,
+    store::Store,
+    verify_dump, DumpEnvelope, TempFile,
+};
+use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+
+const DATA: &[u8] = b"abc";
+const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const MAC_KEY: &[u8] = &[17; 32];
+
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new() -> Self {
+        let mut random = [0; 16];
+        use ring::rand::{SecureRandom, SystemRandom};
+        SystemRandom::new().fill(&mut random).unwrap();
+        let root = std::env::temp_dir().join(format!("backup-{}", setjoin_backup::hex(&random)));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        Self(root)
+    }
+
+    fn store(&self, name: &str) -> Result<Store, String> {
+        let path = self.0.join(name);
+        Store::driver("posix", "", "", path.to_str().unwrap(), "", "")
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn dump_rejects_substitution_truncation_and_rewritten_checksum() -> Result<(), String> {
+    let dump = TempFile::new("backup-integrity-", ".dump")?;
+    let key = "archives/database.dump";
+    dump.write(DATA)?;
+    let sidecar = seal_dump(&dump.path, key, MAC_KEY)?;
+    verify_dump(&dump.path, key, MAC_KEY, &sidecar)?;
+    let mut envelope: DumpEnvelope = serde_json::from_slice(&sidecar).unwrap();
+    assert_eq!(envelope.sha256, HASH);
+    assert_eq!(envelope.size_bytes, 3);
+    assert!(
+        verify_dump(&dump.path, "archives/other.dump", MAC_KEY, &sidecar)
+            .unwrap_err()
+            .contains("sidecar binds")
+    );
+
+    for bytes in [b"ab".as_slice(), b"abd"] {
+        dump.write(bytes)?;
+        assert!(verify_dump(&dump.path, key, MAC_KEY, &sidecar)
+            .unwrap_err()
+            .contains("size/digest mismatch"));
+    }
+    envelope.sha256 = digest(b"abd");
+    assert!(
+        verify_dump(&dump.path, key, MAC_KEY, json(&envelope).as_bytes())
+            .unwrap_err()
+            .contains("HMAC mismatch")
+    );
+    Ok(())
+}
+
+fn signed_index(primary_key: &str) -> Index {
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+    let public = signer.public_key().as_ref();
+    let mut index = Index {
+        schema_version: 1,
+        blob_count: 1,
+        blob_total_size_bytes: 3,
+        blob_manifest: BlobManifest {
+            kind: "incr".into(),
+            hashes: vec![HASH.into()],
+            count: 1,
+            total_size: 3,
+            primary_keys: [(HASH.into(), primary_key.into())].into(),
+            ..Default::default()
+        },
+        signing_public_key: STANDARD_NO_PAD.encode(public),
+        signing_key_id: digest(public),
+        ..Default::default()
+    };
+    index.signature = STANDARD_NO_PAD.encode(signer.sign(json(&index).as_bytes()));
+    index
+}
+
+#[tokio::test]
+async fn signed_restore_refuses_corrupt_source_then_repairs_primary_once() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let backup = workspace.store("backup")?;
+    let primary = workspace.store("primary")?;
+    let blob = format!("blobs/{HASH}");
+    let latest = "backup-manifest.json";
+    backup
+        .put(latest, json(&signed_index(HASH)).into_bytes())
+        .await?;
+    let mut index = download_manifest(&backup).await?;
+    primary.put(HASH, b"old".to_vec()).await?;
+    backup.put(&blob, b"bad".to_vec()).await?;
+    let (count, errors) = restore_from_manifest(&primary, &backup, &index).await;
+    assert_eq!(count, 0);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("backup verification: sha-256 mismatch"));
+    assert_eq!(primary.get(HASH, 3).await?, b"old");
+
+    backup.put(&blob, DATA.to_vec()).await?;
+    for expected in [1, 0] {
+        assert_eq!(
+            restore_from_manifest(&primary, &backup, &index).await,
+            (expected, vec![])
+        );
+        assert_eq!(primary.get(HASH, 3).await?, DATA);
+    }
+
+    index.blob_manifest.primary_keys.clear();
+    backup.put(latest, json(&index).into_bytes()).await?;
+    let error = download_manifest(&backup)
+        .await
+        .err()
+        .expect("modified signed layout accepted");
+    assert!(error.contains("signature verification failed"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_traversal_and_posix_aliases_cannot_redirect_io() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let backup = workspace.store("backup")?;
+    let primary = workspace.store("primary")?;
+    let blob = format!("blobs/{HASH}");
+    backup.put(&blob, DATA.to_vec()).await?;
+    let traversal = format!("blobs/../../../{HASH}");
+    let index = signed_index(&traversal);
+    backup
+        .put("backup-manifest.json", json(&index).into_bytes())
+        .await?;
+    let verified = download_manifest(&backup).await?;
+    let (count, errors) = restore_from_manifest(&primary, &backup, &verified).await;
+    assert_eq!(count, 0);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("invalid primary key layout"));
+    assert!(!workspace.0.join("primary").exists());
+
+    let outside = workspace.0.join(HASH);
+    fs::write(&outside, b"keep").unwrap();
+    primary.put(&blob, DATA.to_vec()).await?;
+    for key in [
+        traversal.as_str(),
+        "blobs/./item",
+        r"blobs\..\item",
+        "blobs//item",
+    ] {
+        assert_eq!(
+            primary.put(key, vec![0]).await.unwrap_err(),
+            "posix: invalid object key"
+        );
+        assert_eq!(
+            primary.get(key, 4).await.unwrap_err(),
+            "posix: invalid object key"
+        );
+        assert_eq!(
+            primary.delete(key).await.unwrap_err(),
+            "posix: invalid object key"
+        );
+    }
+    std::os::unix::fs::symlink(&workspace.0, workspace.0.join("primary/bl/link")).unwrap();
+    let alias = format!("bl/link/{HASH}");
+    assert!(primary
+        .put(&alias, vec![0])
+        .await
+        .unwrap_err()
+        .contains("symbolic links"));
+    assert!(primary
+        .delete(&alias)
+        .await
+        .unwrap_err()
+        .contains("symbolic links"));
+    assert_eq!(fs::read(outside).unwrap(), b"keep");
+    assert_eq!(primary.get(&blob, 3).await?, DATA);
+    Ok(())
+}
+
+async fn publish(store: &Store, key: &str, bytes: &[u8]) -> Result<Artifact, String> {
+    store.put(key, bytes.to_vec()).await?;
+    recovery::artifact(store, key).await
+}
+
+async fn commit_set(store: &Store, id: &str, day: u8) -> Result<Envelope, String> {
+    let base = format!("recovery-sets/{id}");
+    let stamp = format!("202601{day:02}T000000Z");
+    let inventory = serde_json::json!({
+        "type": "incr", "timestamp": stamp, "hashes": [HASH], "count": 1, "total_size": 3
+    });
+    let manifest = Manifest {
+        version: recovery::MANIFEST_VERSION,
+        recovery_set_id: id.into(),
+        installation_id: "00000000-0000-4000-8000-000000000003".into(),
+        timeline_id: "00000000-0000-4000-8000-000000000004".into(),
+        source_release_id: "2026.1".into(),
+        schema_version: 1,
+        created_at: format!("2026-01-{day:02}T00:00:00Z"),
+        expires_at: format!("2026-01-{:02}T00:00:00Z", day + 1),
+        database: publish(store, &format!("{base}/database.dump"), b"PGDMP").await?,
+        database_restore_list: publish(store, &format!("{base}/database.list"), b"TABLE").await?,
+        blobs: publish(
+            store,
+            &format!("manifests/incr-{stamp}.json"),
+            inventory.to_string().as_bytes(),
+        )
+        .await?,
+        configuration: publish(store, &format!("config-{stamp}.json"), b"{}").await?,
+        protected_key_evidence: ProtectedKey {
+            mode: "external".into(),
+            key_id: "config".into(),
+            fingerprint: digest(&[23; 32]),
+        },
+        feature_toggle_sha256: digest(b"{}"),
+        counts: Counts {
+            blobs: 1,
+            blob_bytes: 3,
+            ..Default::default()
+        },
+        representative_ids: Some(vec![format!("blob:{HASH}")]),
+    };
+    recovery::commit(store, manifest, MAC_KEY).await
+}
+
+async fn verify(
+    store: &Store,
+    registered: &Envelope,
+    now: &str,
+) -> Result<recovery::VerifiedSet, String> {
+    let m = &registered.manifest;
+    let expected = ExpectedSet {
+        recovery_set_id: &m.recovery_set_id,
+        installation_id: &m.installation_id,
+        timeline_id: &m.timeline_id,
+        source_release_id: &m.source_release_id,
+        schema_version: m.schema_version,
+        manifest_digest: Some(&registered.manifest_sha256),
+    };
+    let keys = Keys {
+        hmac: MAC_KEY,
+        protected_id: "config",
+        protected_key: &[23; 32],
+    };
+    recovery::verify_for_context(store, keys, expected, recovery::instant(now)?).await
+}
+
+// Exercise the public recovery boundary after pruning. GFS selection is private to the worker.
+#[tokio::test]
+async fn expiry_and_inventory_pruning_preserve_the_next_sets_shared_blob() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let store = workspace.store("backup")?;
+    store.put(&format!("blobs/{HASH}"), DATA.to_vec()).await?;
+    let old = commit_set(&store, "00000000-0000-4000-8000-000000000001", 1).await?;
+    let next = commit_set(&store, "00000000-0000-4000-8000-000000000002", 2).await?;
+    let before = "2026-01-01T23:59:59.999999999Z";
+    let boundary = "2026-01-02T00:00:00Z";
+    let verified = verify(&store, &old, before).await?;
+    assert!(verified.check_fresh(recovery::instant(boundary)?).is_err());
+    assert_eq!(
+        verify(&store, &old, boundary).await.err().as_deref(),
+        Some("recovery set is stale")
+    );
+    assert_eq!(
+        verify(&store, &next, before).await.err().as_deref(),
+        Some("recovery set is stale")
+    );
+
+    let inventory = &old.manifest.blobs.object_key;
+    store.delete(inventory).await?;
+    store.delete(inventory).await?;
+    // Replay the earlier trusted clock to isolate the missing component from expiry.
+    assert!(store.head(inventory).await.is_err());
+    assert!(verify(&store, &old, before).await.is_err());
+    store.delete(&old.manifest.configuration.object_key).await?;
+    verify(&store, &next, boundary).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_set_rejects_same_length_dump_replacement() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let store = workspace.store("backup")?;
+    store.put(&format!("blobs/{HASH}"), DATA.to_vec()).await?;
+    let set = commit_set(&store, "00000000-0000-4000-8000-000000000001", 1).await?;
+    let now = &set.manifest.created_at;
+    verify(&store, &set, now).await?;
+    let key = &set.manifest.database.object_key;
+    store.put(key, b"PGDMX".to_vec()).await?;
+    assert_eq!(
+        verify(&store, &set, now).await.err(),
+        Some(format!("verify {key}: artifact digest mismatch"))
+    );
+    Ok(())
+}
