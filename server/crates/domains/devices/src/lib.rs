@@ -17,6 +17,7 @@ pub mod eas_autodi_xml_depth_guard;
 pub mod eas_calendar_sync_cap;
 pub mod eas_cert_enroll_guard;
 pub mod eas_contacts_sync_cap;
+pub mod eas_fetch_item_body_cap_guard;
 pub mod eas_folder_sync_cap;
 pub mod eas_folder_sync_cap_guard;
 pub mod eas_get_attach_cap_guard;

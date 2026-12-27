@@ -24,6 +24,7 @@ pub mod x509_crl_freshness_pin_guard;
 pub mod x509_eku_purpose_pin_guard;
 pub mod x509_name_constraints_guard;
 pub mod x509_san_dns_pin_guard;
+pub mod x509_san_wildcard_ban_guard;
 pub mod x509_validity_span_cap_guard;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};

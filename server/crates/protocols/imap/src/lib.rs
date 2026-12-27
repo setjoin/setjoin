@@ -35,6 +35,7 @@ pub mod idle_watcher_cap_guard;
 pub mod imap_condstore_modseq_guard;
 pub mod imap_id_param_cap_guard;
 pub mod imap_quota_root_cap_guard;
+pub mod imap_search_cost_budget_guard;
 pub mod imap_search_cost_cap_guard;
 pub mod list_pattern_dos_guard;
 pub mod list_status_guard;

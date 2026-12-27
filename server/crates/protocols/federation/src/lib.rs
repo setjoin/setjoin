@@ -11,6 +11,7 @@ pub mod oauth_jar_request_guard;
 pub mod oauth_refresh_rot_cap_guard;
 pub mod oidc_backchannel_logout_guard;
 pub mod oidc_discovery_pin_guard;
+pub mod oidc_logout_uri_pin_guard;
 pub mod oidc_nonce_binding_guard;
 pub mod oidc_nonce_replay_guard;
 pub mod oidc_pkce_challenge_guard;
