@@ -462,6 +462,7 @@
 		max-width: 900px;
 	}
 	.fed-header {
+		flex-wrap: wrap;
 		display: flex;
 		align-items: flex-start;
 		justify-content: space-between;
@@ -514,6 +515,23 @@
 		font-size: var(--text-sm);
 		color: var(--text-secondary);
 		margin: 0;
+	}
+	@media (max-width: 767px) {
+		.fed-table thead { position: absolute; inset-inline-start: 0; width: 1px; overflow: hidden; clip-path: inset(50%); }
+		.fed-table, .fed-table tbody { display: block; }
+		.fed-table .fed-row {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			padding: var(--space-2);
+			border-bottom: 1px solid var(--border-default);
+		}
+		.fed-table .fed-row td {
+			padding: var(--space-2);
+			border: none;
+			overflow-wrap: anywhere;
+		}
+		.fed-mono, .fed-health { flex-basis: 100%; }
 	}
 	.fed-table {
 		width: 100%;

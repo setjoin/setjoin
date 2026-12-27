@@ -172,6 +172,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let c = db.connect().await?;
     let a = principal(&c, "owner").await?;
     let b = principal(&c, "foreign").await?;
+    let mut secondary_mailbox = None;
     let mut created_role = None;
     let mut toggle_before = None;
     let mut jit_before = None;
@@ -244,6 +245,22 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 )
                 .await?;
             }
+        }
+        if route == "overview" && case == "success" {
+            // The same grantee has a different permission outside the revoke target.
+            let secondary: i64 = c
+                .query_one(
+                    "INSERT INTO mailboxes(user_id,domain_id,email,display_name,type,is_primary) VALUES($1,$2,$3,'Secondary','personal',false) RETURNING id",
+                    &[&a.user, &a.domain, &format!("secondary-{}", a.email)],
+                )
+                .await?
+                .get(0);
+            secondary_mailbox = Some(secondary);
+            c.execute(
+                "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES($1,$2,'send_as',$3)",
+                &[&secondary, &b.user, &a.user],
+            )
+            .await?;
         }
         if route != "grant" {
             c.execute(
@@ -731,6 +748,13 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         .await?;
         c.execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
             .await?;
+    }
+    if let Some(secondary) = secondary_mailbox {
+        c.execute(
+            "DELETE FROM mailboxes WHERE id=$1 AND user_id=$2 AND NOT is_primary",
+            &[&secondary, &a.user],
+        )
+        .await?;
     }
     cleanup(&c, &a).await?;
     cleanup(&c, &b).await?;

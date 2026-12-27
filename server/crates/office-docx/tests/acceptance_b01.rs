@@ -597,6 +597,46 @@ fn save_package_too_large_boundary_is_enforced_without_output() {
 }
 
 #[test]
+fn save_as_rejects_unreopenable_total_and_allows_retry_at_exact_limit() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let original = temp.path().join("source.docx");
+    let copy = temp.path().join("copy.docx");
+    let input = package_with_body(contract_body());
+    fs::write(&original, &input).expect("write contract");
+
+    let text = "合同 Agreement ".repeat(100);
+    let mut baseline = editable(&input);
+    baseline.set_paragraph_text(1, &text).expect("edit");
+    let expected = baseline.save().expect("save under default limits");
+    let limit: usize = unzip(&expected).values().map(Vec::len).sum();
+    let limits = Limits {
+        max_total_uncompressed_bytes: limit,
+        ..Limits::default()
+    };
+    let mut author = Document::open_with_limits(&fs::read(&original).expect("read"), &limits)
+        .expect("original fits");
+    let longer = format!("x{text}");
+    author.set_paragraph_text(1, &longer).expect("edit");
+    assert_eq!(
+        author.save_as_new_file(&copy),
+        Err(SaveCopyError::Save(SaveError::TotalUncompressedTooLarge {
+            bytes: limit as u64 + 1,
+            limit: limit as u64,
+        }))
+    );
+    assert!(!copy.exists());
+    assert_eq!(fs::read(&original).expect("original intact"), input);
+    assert_eq!(paragraph_texts(&author)[1], longer);
+
+    author.set_paragraph_text(1, &text).expect("shorten");
+    author.save_as_new_file(&copy).expect("retry at limit");
+    let saved = fs::read(copy).expect("read copy");
+    assert_eq!(saved, expected);
+    let colleague = Document::open_with_limits(&saved, &limits).expect("reopen at limit");
+    assert_eq!(paragraph_texts(&colleague)[1], text);
+}
+
+#[test]
 fn save_as_new_file_refuses_overwrites_and_hands_off_independent_copies() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let original_path = temp.path().join("b01-original.docx");

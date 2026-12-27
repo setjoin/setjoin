@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::activation::{Activated, SdNotify};
+use crate::exchange_runtime_boot::{ExchangeRuntimeBoot, ServiceBackend};
 use crate::{Config, Gateway, TrustedProxies};
 
 /// Default unified graceful shutdown drain budget across all active subsystems.
@@ -57,7 +58,9 @@ pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>, String
 pub struct RuntimeOptions {
     pub subsystems: Subsystems,
     pub exchange_protocols: setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags,
+    /// Legacy provider alone cannot satisfy the TLS service preflight.
     pub exchange_host_provider: Option<Arc<dyn crate::ExchangeHostProvider>>,
+    pub exchange_backend: Option<ServiceBackend>,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
     /// Use [`spawn_listen_hub`] so cancelling `shutdown` leaves LISTEN
     /// available until this runtime has drained its peers.
@@ -95,6 +98,7 @@ impl RuntimeOptions {
             subsystems,
             exchange_protocols: Default::default(),
             exchange_host_provider: None,
+            exchange_backend: None,
             auth_authority: None,
             listen_hub: None,
             activated,
@@ -136,15 +140,6 @@ pub async fn run_with_options(
     if let Some(err) = crate::routes::override_error_from_env() {
         return Err(err.into());
     }
-    if subsystems.http {
-        match std::env::var("SETJOIN_EXCHANGE_PROTOCOLS") {
-            Ok(raw) => options.exchange_protocols = crate::parse_exchange_protocols(Some(&raw))?,
-            Err(std::env::VarError::NotPresent) => {}
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err("SETJOIN_EXCHANGE_PROTOCOLS must be UTF-8".into());
-            }
-        }
-    }
     let mut reload_signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| format!("SIGHUP registration: {e}"))?;
     let mut settings = configuration.startup_settings();
@@ -162,20 +157,13 @@ pub async fn run_with_options(
         .filter(|s| !s.is_empty())
         .map(|dsn| AppPool::from_dsn(&dsn, 2).map_err(|e| e.0))
         .transpose()?;
-    configuration
-        .refresh_proxies(configuration_exec.as_ref())
-        .await;
-
     let listen = std::env::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8090".into());
     let trusted = std::env::var("GATEWAY_TRUSTED_PROXIES").unwrap_or_default();
-    let activated = options.activated;
+    let has_https = options.activated.https.is_some();
     if subsystems.http {
-        crate::tls_runtime::guard_activation(
-            &|name| std::env::var(name).ok(),
-            activated.https.is_some(),
-        )?;
+        crate::tls_runtime::guard_activation(&|name| std::env::var(name).ok(), has_https)?;
     }
-    let tls_frontend = if subsystems.http && activated.https.is_some() {
+    let tls_frontend = if subsystems.http && has_https {
         let verifier = crate::tls_runtime::client_verifier(configuration_exec.as_ref()).await?;
         Some(
             setjoin_tls::Frontend::from_env_with_client_verifier(
@@ -189,6 +177,13 @@ pub async fn run_with_options(
     } else {
         None
     };
+
+    let backend = options.exchange_backend.take();
+    let exchange = ExchangeRuntimeBoot::prepare(&mut options, tls_frontend.as_ref(), backend)?;
+    let activated = options.activated;
+    configuration
+        .refresh_proxies(configuration_exec.as_ref())
+        .await;
 
     let federation = if subsystems.protocols {
         setjoin_federation::runtime::Runtime::prepare(activated.federation, &|name| {
@@ -745,7 +740,7 @@ pub async fn run_with_options(
             .and_then(|l| l.local_addr().ok())
             .map(|a| a.to_string())
             .unwrap_or_else(|| listen.clone());
-        let (route_table, edge_limit) = routes::build(
+        let (mut route_table, edge_limit) = routes::build(
             &settings,
             routes::RouteDeps {
                 approval_key,
@@ -806,15 +801,15 @@ pub async fn run_with_options(
                 .parse()
                 .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?;
         }
+        if let Some(boot) = &exchange {
+            boot.bind_report(&mut route_table);
+        }
+        // Only ExchangeRuntimeBoot installs protocols on its TLS copy.
         let mut gateway = Gateway::new(config, route_table)?
-            .with_exchange_protocols(options.exchange_protocols)
             .with_http_limits(http_limits)
             .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?
             .with_configuration(&configuration)
             .with_search_runtime(search_runtime.clone());
-        if let Some(provider) = options.exchange_host_provider.take() {
-            gateway = gateway.with_exchange_host_provider(provider);
-        }
         if let Some(facade) = search_facade {
             gateway = gateway.with_search_facade(facade);
         }
@@ -1516,23 +1511,22 @@ pub async fn run_with_options(
     // Serve HTTP/HTTPS (or wait for shutdown when HTTP subsystem is disabled).
     let serve_stop = root_stop.clone();
     let serving = async move {
-        match (gateway_opt, http_listener, activated.https, tls_frontend) {
-            (Some(gateway), Some(listener), Some(https), Some(frontend)) => {
-                let tls_gateway = gateway.clone();
-                tokio::join!(
-                    gateway.serve_until(listener, serve_stop.clone().cancelled_owned()),
-                    tls_gateway.serve_tls_until(https, frontend, serve_stop.cancelled_owned()),
-                );
-            }
-            (Some(gateway), Some(listener), _, _) => {
-                gateway
-                    .serve_until(listener, serve_stop.cancelled_owned())
-                    .await;
-            }
-            _ => {
-                serve_stop.cancelled().await;
-            }
-        }
+        let (Some(gateway), Some(listener)) = (gateway_opt, http_listener) else {
+            return serve_stop.cancelled().await;
+        };
+        let tls_gateway = gateway.clone();
+        tokio::join!(
+            gateway.serve_until(listener, serve_stop.cancelled()),
+            async {
+                if let Some(boot) = exchange {
+                    boot.serve_until(tls_gateway, serve_stop.cancelled()).await;
+                } else if let (Some(https), Some(frontend)) = (activated.https, tls_frontend) {
+                    tls_gateway
+                        .serve_tls_until(https, frontend, serve_stop.cancelled())
+                        .await;
+                }
+            },
+        );
     };
     tokio::pin!(serving);
     let mut serving_done = false;
