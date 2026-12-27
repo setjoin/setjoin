@@ -1,13 +1,7 @@
 #![forbid(unsafe_code)]
-//! Standalone cross-crate tests. From server/ with the default target directory:
+//! Cross-crate tests in crates/pg/tests/db_lifecycle_safety_e2e.rs. From server/:
 //! ```sh
-//! cargo build --locked -p setjoin-contracts -p setjoin-db -p setjoin-pg
-//! rustc --edition 2021 --test crates/db/tests/db_lifecycle_safety_e2e.rs \
-//!   -L dependency=target/debug/deps --out-dir target/debug \
-//!   --extern setjoin_contracts=target/debug/libsetjoin_contracts.rlib \
-//!   --extern setjoin_db=target/debug/libsetjoin_db.rlib \
-//!   --extern setjoin_pg=target/debug/libsetjoin_pg.rlib
-//! ./target/debug/db_lifecycle_safety_e2e
+//! cargo test --locked -p setjoin-pg --test db_lifecycle_safety_e2e
 //! ```
 
 use setjoin_contracts::{
@@ -24,7 +18,7 @@ use setjoin_pg::{
     commit_failure_observation, pg_version_allows_prepared_rls,
     rls_preflight::{redact_dsn, DsnRoleSummary},
     workers::DirectListener,
-    AppPool, PgBouncerAttestation,
+    AppPool, PgBouncerAttestation, WorkerPool,
 };
 use std::time::{Duration, Instant};
 
@@ -32,8 +26,38 @@ const APP: &str = "postgresql://setjoin_app@db.example.org/mail";
 const WORKER: &str = "host=db.example.org user=setjoin_worker dbname=mail";
 const OWNER: &str = "postgres://db.example.org/mail?user=setjoin_owner";
 
+#[tokio::test]
+async fn rollback_releases_a_failed_transaction_for_the_next_checkout() {
+    let Some(dsn) = std::env::var("TEST_DB_DSN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        if matches!(std::env::var("REQUIRE_DB").as_deref(), Ok("1" | "true")) {
+            panic!("REQUIRE_DB requires TEST_DB_DSN");
+        }
+        eprintln!("CONFORMANCE-SKIP: TEST_DB_DSN is missing");
+        return;
+    };
+    let pool = WorkerPool::from_dsn(&dsn, 1).unwrap_or_else(|_| panic!("invalid TEST_DB_DSN"));
+    let mut tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .unwrap_or_else(|_| panic!("first checkout failed"));
+    let failure = tx.query("SELECT 1 / 0", &[]).await.err();
+    assert!(tx.rollback().await.is_ok(), "failed transaction rollback");
+    assert_eq!(failure.and_then(|e| e.sqlstate).as_deref(), Some("22012"));
+
+    let mut tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .unwrap_or_else(|_| panic!("second checkout failed"));
+    let rows = tx.query("SELECT 1", &[]).await;
+    assert!(tx.rollback().await.is_ok(), "second rollback failed");
+    assert!(matches!(rows, Ok(rows) if rows.len() == 1 && rows[0].get::<_, i32>(0) == 1));
+}
+
 #[test]
-fn role_separation_uses_decoded_identity_across_dsn_formats() {
+fn dsn_parsing_uses_decoded_identity_without_connecting() {
     for dsn in [APP, WORKER, OWNER] {
         DirectListener::validate_dsn(dsn).unwrap();
     }

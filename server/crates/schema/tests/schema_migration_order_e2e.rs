@@ -11,7 +11,9 @@ fn forward_migrations_are_contiguous_and_executable_in_order() {
         assert!(name.starts_with(&format!("V{version:03}__")), "{name}");
         if version > 1 {
             let body = migration_body(version).unwrap();
-            assert!(!body.trim().is_empty() && raw.contains(body), "{name}");
+            assert!(!body.trim().is_empty(), "{name}");
+            // All current forward migrations are unwrapped. Preserve every byte.
+            assert!(body == raw, "{name}: execution range changed");
         }
     }
     assert_eq!(migration_body(0), None);
@@ -30,8 +32,6 @@ fn first_forward_migration_preserves_checksum_input() {
         b = (b + a) % 65521;
     }
     assert_eq!((b << 16) | a, 0xeba1_bbef, "{name} checksum mismatch");
-    // V002 has no transaction wrapper, so its execution range is the full file.
-    assert_eq!(migration_body(version), Some(raw));
 }
 
 #[test]

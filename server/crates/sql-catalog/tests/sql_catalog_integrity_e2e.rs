@@ -72,9 +72,9 @@ fn identical_email_sql_requires_distinct_user_and_worker_keys() {
 }
 
 #[test]
-fn public_readiness_has_no_unqualified_or_malformed_aliases() {
-    let index = contracts_by_id();
-    let ping = index["static.ready_ping"];
+fn public_readiness_has_one_canonical_contract() {
+    let ping = &public_site::READY_PING;
+    assert_eq!(ping.id, "static.ready_ping");
     assert_eq!(ping.scope, SqlScope::AuthPreScope);
     assert!(ping.scope.is_read_only());
     assert!(!ping.scope.is_admin());
@@ -82,18 +82,20 @@ fn public_readiness_has_no_unqualified_or_malformed_aliases() {
     assert_eq!(ping.sql, "SELECT 1");
     assert!(ping.params.is_empty());
     assert_eq!(ping.columns, &[ColumnSpec::unnamed(Type::INT4)]);
-    for key in [
-        "",
-        "ready_ping",
-        "approvals.ready_ping",
-        "static.READY_PING",
-        "static.ready_ping ",
-        "static.ready_ping\0",
-        "static.ready_ping.extra",
-        ping.sql,
-    ] {
-        assert!(!index.contains_key(key), "unexpected catalog alias {key:?}");
-    }
+    // Contracts are selected statically. Check every registration of this SQL.
+    let mut ids = public_site::SQL_CONTRACTS
+        .iter()
+        .chain(approvals::SQL_CONTRACTS)
+        .filter(|contract| contract.sql == ping.sql)
+        .map(|contract| contract.id);
+    assert_eq!(ids.next(), Some(ping.id));
+    assert_eq!(ids.next(), None);
+}
+
+#[test]
+fn builtin_type_lookup_rejects_invalid_and_unknown_oids() {
+    assert_eq!(Type::from_oid(0), None);
+    assert_eq!(Type::from_oid(u32::MAX), None);
 }
 
 #[test]
