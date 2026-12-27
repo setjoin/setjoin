@@ -7,6 +7,7 @@ pub mod alpn_protocol_allow_guard;
 mod certificates;
 pub mod cipher_suite_floor_guard;
 pub mod client_reneg_block_guard;
+pub mod ech_grease_fallback_guard;
 pub mod hsts_pin_header_guard;
 pub mod mtls_client_san_guard;
 pub mod ocsp_must_staple_guard;
