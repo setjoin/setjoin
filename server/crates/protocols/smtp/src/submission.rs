@@ -817,8 +817,7 @@ impl Submission {
                 .reply(553, "Envelope-from address not authorized for this user")
                 .await;
         };
-        // Re-verify live MailboxPrincipal and mint SubmitCapability
-        // (`Owner | full_access | send_as | send_on_behalf` + lifecycle check).
+        // Recheck the primary mailbox lifecycle and mint its SubmitCapability.
         let Ok(mb_principal) = tx_factory
             .mint_primary_mailbox_from_authorized(authorized, &c.ip)
             .await

@@ -2715,7 +2715,8 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .unwrap()
         .get(0);
 
-    // Grant Alice full_access delegation over Bob's mailbox so allow_delegated_mailboxes is exercised.
+    // Keep full_access for the cross-mailbox calendar denial. Give Alice an
+    // explicit send grant so only allow_delegated_mailboxes varies between draft calls.
     owner
         .execute(
             "DELETE FROM mailbox_delegates WHERE mailbox_id = $1 AND user_id = $2",
@@ -2726,7 +2727,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
     owner
         .execute(
             "INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by)
-             VALUES ($1, $2, 'full_access', $3)",
+             VALUES ($1, $2, 'full_access', $3), ($1, $2, 'send_as', $3)",
             &[&bob_mb, &alice_uid, &bob_uid],
         )
         .await

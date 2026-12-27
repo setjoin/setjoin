@@ -304,6 +304,12 @@ personal primary and alias identities. Retired `d` selectors are missing. Delega
 enforce alias ownership, user state and per-item errors. SQL faults become
 `serverFail`.
 
+Under V025, delegated `EmailSubmission/*` calls require `send_as` or
+`send_on_behalf` through `Gate::Submit`. A delegate with only `full_access`
+can still edit shared drafts and participate in mail work through
+`Gate::Collaborate`. Both account resolution and writes enforce the
+[mailbox capabilities](../../authz/DOX.md).
+
 `EmailSubmission/get` reports missing and malformed IDs in `notFound`.
 Query applies `before`, `after`, `undoStatus`, `emailIds`, `identityIds`
 and `threadIds` filters and counts matches before paging. Cancel calls

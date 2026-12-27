@@ -826,6 +826,7 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
     assert_eq!(owner_p.authority(), &MailboxAuthority::Owner);
     assert!(owner_p.require_owner().is_ok());
     assert!(owner_p.require_mutate().is_ok());
+    assert!(owner_p.require_collaborate().is_ok());
     // Prove TxFactory actually opens MailboxTx<ReadOnly> from ReadCapability!
     let mut ro_tx = factory
         .begin_mailbox_read(&owner_p.require_read().unwrap())
@@ -860,12 +861,12 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
         Err(PrincipalError::Forbidden(_))
     ));
 
-    for (perm_str, want_read, want_mutate, want_submit, want_send_as, want_cal) in [
-        ("full_access", true, true, true, true, true),
-        ("send_as", true, false, true, true, false),
-        ("send_on_behalf", true, false, true, false, false),
-        ("read", true, false, false, false, false),
-        ("manage_calendar", false, false, false, false, true),
+    for (perm_str, want_read, want_mutate, want_submit, want_send_as, want_collaborate, want_cal) in [
+        ("full_access", true, true, false, false, true, true),
+        ("send_as", true, false, true, true, true, false),
+        ("send_on_behalf", true, false, true, false, true, false),
+        ("read", true, false, false, false, false, false),
+        ("manage_calendar", false, false, false, false, false, true),
     ] {
         owner
             .execute(
@@ -890,6 +891,11 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
             p.require_send_as().is_ok(),
             want_send_as,
             "{perm_str} send_as"
+        );
+        assert_eq!(
+            p.require_collaborate().is_ok(),
+            want_collaborate,
+            "{perm_str} collaborate"
         );
         assert_eq!(
             p.require_manage_calendar().is_ok(),
@@ -943,6 +949,9 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
     assert!(shared_p.require_owner().is_err());
     assert!(shared_p.require_read().is_ok());
     assert!(shared_p.require_mutate().is_ok());
+    assert!(shared_p.require_collaborate().is_ok());
+    assert!(shared_p.require_submit().is_err());
+    assert!(shared_p.require_send_as().is_err());
     let mut shared_tx = factory
         .begin_mailbox_read(&shared_p.require_read().unwrap())
         .await

@@ -404,7 +404,7 @@ mod tests {
             (delegated(Permission::ManageCalendar), denied, denied),
             (delegated(Permission::SendAs), Ok(()), Ok(())),
             (delegated(Permission::SendOnBehalf), Ok(()), Ok(())),
-            (delegated(Permission::FullAccess), Ok(()), Ok(())),
+            (delegated(Permission::FullAccess), denied, Ok(())),
         ] {
             let admit = |intent| Request::from_scope(scope, &authority, intent).map(|_| ());
             assert_eq!(
