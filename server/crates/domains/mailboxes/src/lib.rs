@@ -47,6 +47,7 @@ pub mod move_throttle_budget;
 pub mod oab_v4;
 pub mod oof_engine;
 pub mod oof_external_scope_guard;
+pub mod oof_forward_conflict_guard;
 pub mod oof_reply_loop_guard;
 pub mod oof_schedule_window_guard;
 pub mod oof_suppression_ledger;

@@ -28,6 +28,7 @@ pub mod impersonation_grant_guard;
 pub mod jwks;
 pub mod kerberos;
 pub mod mailbox;
+pub mod mfa_stepup_freshness_guard;
 pub mod numeric_date;
 pub mod password;
 pub mod policy_gate;

@@ -8,6 +8,7 @@ pub mod auto_reply_suppression_guard;
 pub mod connector_tls_pin_guard;
 pub mod disclaimer_idempotence;
 pub mod disclaimer_inject_guard;
+pub mod dlp_action_order_guard;
 pub mod dlp_override_reason_guard;
 pub mod dlp_pattern_gate;
 pub mod encrypt_policy_gate;
