@@ -198,6 +198,16 @@ for review. The accepted text and all counters stay unchanged.
 Comments keep their slide or shape anchor across text edits. Opening, resolving
 and reopening advance the deck version. Transitions require the comment's
 last revision. Stage A has no transport, persistence or native PPTX writes.
+## D09 transition validation (#1144)
+
+`pptx_complex_transition::ComplexTransitionSpec` checks one
+[D09 preset](../../presentation-format/DOX.md#complex-transitions-and-gap-inventory-1144)
+in memory. Stage A accepts 0–60,000 ms and finite fractions in [0, 1].
+Particle effects require 1–4,096 particles. Warp grids require 1–256 cells
+per side and at most 16,384 cells total. Each preset accepts only its own
+parameter family. `reduced_motion_fallback` validates first, then returns a
+cut at zero or a fade lasting the shorter of the requested duration and
+200 ms. The validator leaves playback, package bytes and Drive saves unchanged.
 
 ## PPTX version handoff (#1068)
 
