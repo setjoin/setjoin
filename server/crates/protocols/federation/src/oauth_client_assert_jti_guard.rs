@@ -1035,7 +1035,7 @@ mod tests {
 
     #[test]
     fn wrong_key_or_alg_cannot_probe_spent_jti_or_quarantine() -> Result<(), Denial> {
-        let mut g = guard()?;
+        let mut g = guard(1);
         g.consume(&LIVE, &GOOD, 60, 100)?;
         let quarantined = Observation {
             quarantined: true,
