@@ -174,6 +174,21 @@ The [tests](src/external_editor/external_editor_tests.rs) use synthetic callback
 No SQL or runtime wiring changes. Real WOPI provider and native Office LTSC 2024
 channel parity remain **pending**.
 
+## Editor keyboard navigation (P07 Stage A, #1064)
+
+[`office_a11y_keymap::Keymap`](src/office_a11y_keymap.rs) validates a complete
+in-memory map before dispatch. Editor, toolbar and modal each need next and
+previous focus commands. Each scope allows one shortcut per command and one
+command per shortcut. Use Tab and Shift+Tab or unmodified arrows for navigation,
+with optional Home and End. Plain Escape must return from the toolbar to the
+editor and dismiss a modal back to its invoker. Other chords stay with the host.
+
+Resolve the exact key and modifiers only in the active scope. The host applies
+the command and announces its original plain-text label (1–256 UTF-8 bytes,
+no blank labels or control characters). The module tests cover conflicts, exits,
+reserved keys and label boundaries. Browser focus and screen-reader integration
+remain pending.
+
 ## Offline recovery (#1065)
 
 [`offline::OfflineCopy`](src/offline.rs) models one document in memory.
