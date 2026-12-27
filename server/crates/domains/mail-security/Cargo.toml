@@ -49,3 +49,7 @@ path = "tests/domain_seams.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "dmarc_dane_policy_e2e"
+path = "tests/dmarc_dane_policy_e2e.rs"

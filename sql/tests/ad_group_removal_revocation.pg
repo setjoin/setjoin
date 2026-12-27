@@ -1,0 +1,64 @@
+-- AD reconciliation must revoke only the missing directory membership.
+BEGIN;
+SELECT plan(11);
+
+SELECT mk_account('ad-removed') AS removed_mb \gset
+SELECT mk_account('ad-retained') AS retained_mb \gset
+SELECT user_id AS removed_user, domain_id AS dom FROM mailboxes WHERE id = :removed_mb \gset
+SELECT user_id AS retained_user FROM mailboxes WHERE id = :retained_mb \gset
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by)
+VALUES (:removed_user, 1, :removed_user);
+
+INSERT INTO identity_sources(source_key, display_name, kind, capabilities, state, created_by)
+VALUES ('ad-removal', 'AD removal', 'ad', '{"groups":true}', 'active', :removed_user)
+RETURNING id AS source_id, generation AS source_gen \gset
+INSERT INTO user_identity_links(user_id, source_id, external_subject, purposes, state, link_method)
+VALUES (:removed_user, :source_id, 'removed', ARRAY['provision'], 'active', 'hard_anchor'),
+       (:retained_user, :source_id, 'retained', ARRAY['provision'], 'active', 'hard_anchor');
+
+SELECT directory_group_source_upsert(
+  :source_id, :source_gen, 'reviewers', :dom, 'AD reviewers'
+) AS directory_id \gset
+SELECT is(directory_group_source_reconcile_members(
+  :source_id, :source_gen, 'reviewers', ARRAY['removed', 'retained']
+), 2::bigint, 'initial AD snapshot resolves both users');
+SELECT ok(directory_group_effective_member(:removed_user, :directory_id),
+  'the admin initially has effective directory membership');
+SELECT ok(NOT EXISTS (
+  SELECT 1 FROM user_group_members WHERE user_id = :removed_user
+), 'directory membership grants no Conditional Access membership');
+
+-- Exercise the same exclusion before and after assigning a colliding CaGroupId.
+SELECT format($sql$
+  SELECT ca_lockout_guard('on', 'global', '{"action":"block"}', '[]', jsonb_build_array(%s))
+$sql$, :directory_id) AS guard_sql \gset
+SELECT throws_ok(:'guard_sql', 'BZ080', NULL,
+  'a DirectoryGroupId alone cannot keep the admin reachable through a CA exclusion');
+INSERT INTO user_group_members(user_id, group_id) VALUES (:removed_user, :directory_id);
+
+-- Both setup writes also notify. Inspect only durable intents queued by removal.
+SELECT coalesce(max(id), 0) AS before_removal FROM notify_intents \gset
+SELECT is(directory_group_source_reconcile_members(
+  :source_id, :source_gen, 'reviewers', ARRAY['retained']
+), 1::bigint, 'the next AD snapshot removes one member');
+SELECT is(directory_group_effective_member(:removed_user, :directory_id), false,
+  'the same numeric CA group ID cannot preserve directory access');
+SELECT ok(directory_group_effective_member(:retained_user, :directory_id),
+  'the retained user still has effective directory membership');
+SELECT ok(EXISTS (
+  SELECT 1 FROM directory_group_invalidations
+   WHERE group_id = :directory_id AND user_id = :removed_user AND reason = 'member_remove'
+), 'the removal records the affected directory group and user');
+SELECT is(ARRAY(
+  SELECT payload::jsonb FROM notify_intents
+   WHERE id > :before_removal AND channel = 'group_membership_changed'
+), ARRAY[jsonb_build_object('source', 'directory_group_invalidations', 'user_id', :removed_user)],
+  'reconciliation queues exactly one group invalidation targeting the removed user');
+
+SELECT ok(EXISTS (
+  SELECT 1 FROM user_group_members WHERE user_id = :removed_user AND group_id = :directory_id
+), 'the independent CA membership survives AD removal');
+SELECT lives_ok(:'guard_sql', 'the surviving CA membership still satisfies the lockout guard');
+
+SELECT * FROM finish();
+ROLLBACK;
