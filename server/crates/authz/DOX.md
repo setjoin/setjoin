@@ -496,7 +496,8 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
   `run_mailbox_locked_tx(&MutateCapability)`, `run_user_effect_write(&UserPrincipal)`,
   `lookup_submission(&SubmitCapability, OperationId)`). JMAP `Gate::Collaborate`
   uses `run_mailbox_collaborate_pipelined` and `run_mailbox_collaborate_effect_write`
-  with a `CollaborateCapability`. All `run_mailbox_submit*` methods and
+  with a `CollaborateCapability`. Agent draft edits use the same proof with
+  `run_mailbox_collaborate_contract_pipelined`. All `run_mailbox_submit*` methods and
   `lookup_submission` require a `SubmitCapability`. Ordinary mutations retain principal
   validation, operation locks and audit requirements without a receipt input.
 - A `pub(crate)` pre-auth credential-proof seam

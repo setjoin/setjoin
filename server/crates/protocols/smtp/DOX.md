@@ -155,8 +155,11 @@ Use `check_protocol_post_auth` and `TxFactory` from `DB_DSN` to mint sealed
 `UserPrincipal` and `MailboxPrincipal`. Prove `SubmitCapability` at AUTH and
 MAIL FROM. Look up the authenticated sender on `UserTx<ReadOnly>` as
 `setjoin_app`. DATA requires one From, rejects duplicate originator fields and mints the actual
-mailbox capability again. A shared envelope must match From and the original
-send-as grant. A personal envelope plus shared From requires behalf authority.
+mailbox capability again. Under V025 only explicit send grants participate in
+delegated address lookup, with `send_as` preferred over `send_on_behalf`.
+A shared envelope must match From and the original send-as grant.
+The fresh target capability must return `true` from `can_send_as()`.
+A personal envelope plus shared From requires `send_on_behalf`.
 The MSA removes blind fields and rebuilds delegated From and Sender before hashing.
 The worker calls `smtp_submit_resolved` for these combinations and
 `smtp_submission_send` for owner mail. The delegated reducer partitions RCPT TO against To and Cc. Decode the single result before COMMIT. Record one

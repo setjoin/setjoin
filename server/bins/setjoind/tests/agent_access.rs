@@ -2715,8 +2715,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .unwrap()
         .get(0);
 
-    // Keep full_access for the cross-mailbox calendar denial. Give Alice an
-    // explicit send grant so only allow_delegated_mailboxes varies between draft calls.
+    // Full access permits shared draft edits without granting submission.
     owner
         .execute(
             "DELETE FROM mailbox_delegates WHERE mailbox_id = $1 AND user_id = $2",
@@ -2727,7 +2726,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
     owner
         .execute(
             "INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by)
-             VALUES ($1, $2, 'full_access', $3), ($1, $2, 'send_as', $3)",
+             VALUES ($1, $2, 'full_access', $3)",
             &[&bob_mb, &alice_uid, &bob_uid],
         )
         .await
@@ -3016,7 +3015,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         &alice_jwt,
         password,
         "Alice Delegated 723",
-        &["mail:read", "mail:write_local"],
+        &["mail:read", "mail:write_local", "mail:act"],
         true,
     )
     .await;
@@ -3175,8 +3174,13 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .header("authorization", format!("Bearer {alice_delegated_sja}"))
         .header("content-type", "application/json")
         .body(
-            json!({"mailboxId": bob_mb, "subject": "Shared Ok", "bodyText": "Delegated"})
-                .to_string(),
+            json!({
+                "mailboxId": bob_mb,
+                "to": [{"email": alice_email}],
+                "subject": "Shared Ok",
+                "bodyText": "Delegated"
+            })
+            .to_string(),
         )
         .send()
         .await
@@ -3187,6 +3191,21 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .unwrap()
         .parse()
         .unwrap();
+
+    // The same token has mail:act, so denial must come from the mailbox grant.
+    let send_denied = client
+        .post(format!("{base}/api/v1/agent/mail/send"))
+        .bearer_auth(&alice_delegated_sja)
+        .header("content-type", "application/json")
+        .body(json!({"mailboxId": bob_mb, "draftId": deleg_draft_id.to_string()}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_denied.status(), 403);
+    assert_eq!(
+        send_denied.json::<Value>().await.unwrap()["detail"],
+        "mailbox submit/send permission denied"
+    );
 
     let alice_draft_audit_grant: String = owner
         .query_one(

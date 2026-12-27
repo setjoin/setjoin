@@ -2060,6 +2060,31 @@ SELECT ra.role_group_id, \
             .await
     }
 
+    /// Run a 1-RTT collaboration contract with a [`CollaborateCapability`].
+    pub async fn run_mailbox_collaborate_contract_pipelined<C, T, P>(
+        &self,
+        cap: &CollaborateCapability,
+        envelope: &CommandEnvelope<C>,
+        deadline: Instant,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+        project: P,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
+    {
+        self.pool
+            .run_mailbox_write_contract_pipelined(
+                envelope,
+                cap.verified(),
+                deadline,
+                contract,
+                values,
+                project,
+            )
+            .await
+    }
+
     /// Run a 1-RTT collaboration write with a [`CollaborateCapability`].
     pub async fn run_mailbox_collaborate_pipelined<C, T, P>(
         &self,
