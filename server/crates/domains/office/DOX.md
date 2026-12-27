@@ -1021,6 +1021,23 @@ number or an Excel error literal. It runs in memory without opening a workbook.
   bits. Malformed or all-weekend masks return `#VALUE!`. More than 65,536
   holidays return `#NUM!` before deduplication.
 - WEEKNUM accepts 1, 2, 11–17 and 21. Type 21 and ISOWEEKNUM use ISO weeks.
+## X11 text verifier (#1085 Stage A)
+
+[`TextFunction`](src/xlsx_text_dbcs_verify.rs) takes already-coerced text and
+numeric arguments. `evaluate` returns a spreadsheet `CellValue` and `verify`
+compares a supplied observation exactly, including its type. Both run in
+memory without changing workbook evaluation or activating a feature.
+
+`LEN`, `LEFT`, `RIGHT` and `MID` count UTF-16 units. Splitting a surrogate
+pair returns `#VALUE!`. Their B variants count Unicode 17.0 Wide and Fullwidth
+scalars as two bytes and all others as one. A partial double-byte scalar
+returns one space. This deliberately differs from the
+[spreadsheet approximation](../../spreadsheet/DOX.md#x11-text-and-dbcs-functions)
+for characters such as `é`. Inputs and outputs are bounded by 32,767 UTF-16
+units and 65,534 DBCS bytes. `UNICODE` reads the first scalar. `UNICHAR`
+rejects zero, surrogates, out-of-range codes and U+FFFE/U+FFFF with `#VALUE!`.
+`ASC` and `DBCS` fold printable ASCII, spaces, katakana and kana punctuation.
+The module tests use synthetic observations. Native Excel parity remains unverified.
 
 ## MS Compatibility gradient (#1535)
 
