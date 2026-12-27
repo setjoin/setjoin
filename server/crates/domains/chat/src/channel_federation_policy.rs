@@ -1,5 +1,7 @@
 //! In-memory federation gate for one local tenant across its channels.
 //! Supply authenticated peer domains and current room grants from the server.
+//! Serialize dispatch with revocation. Derive resource scopes from trusted
+//! sharing records, never from the requesting peer or the requested channel.
 //! An external guest is a remote participant, never a local guest account.
 //! This gate cannot override Chat entitlement, membership, history floors or
 //! reducer restrictions such as the current text-only federated room rule.
@@ -9,7 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::{mpsc, Arc, Weak};
 
+/// Exact allows bound the number of external organizations across all rooms.
+/// Count input entries before normalization so duplicates consume budget too.
 pub const MAX_DOMAINS_PER_LIST: usize = 256;
+pub const MAX_DOMAIN_BYTES: usize = 253;
 pub const MAX_REMOTE_SESSIONS: usize = 4096;
 pub const MAX_ATTACHMENTS: usize = 8;
 /// Upper bound for the combined size of all attachments on one message.
@@ -49,10 +54,34 @@ pub enum DlpVerdict {
     Unavailable,
 }
 
+/// The local tenant, authorized external organization and room for one resource.
+#[derive(Clone, Copy, Debug)]
+pub struct ShareScope<'a> {
+    pub local_domain: &'a str,
+    pub peer_domain: &'a str,
+    pub channel_id: i64,
+}
+
+impl ShareScope<'_> {
+    fn check(self, expected: ShareScope<'_>) -> Result<(), Denial> {
+        // Exact comparison against validated DNS names also rejects malformed scopes.
+        if !self
+            .local_domain
+            .eq_ignore_ascii_case(expected.local_domain)
+            || !self.peer_domain.eq_ignore_ascii_case(expected.peer_domain)
+            || self.channel_id != expected.channel_id
+        {
+            return Err(Denial::Forbidden);
+        }
+        Ok(())
+    }
+}
+
 /// Use detected MIME, measured length and the current trusted scanner result
 /// for the immutable blob. Never take the verdict from a message payload.
 #[derive(Clone, Copy, Debug)]
 pub struct Attachment<'a> {
+    pub scope: ShareScope<'a>,
     pub mime: &'a str,
     pub bytes: u64,
     pub sha256: [u8; 32],
@@ -60,8 +89,18 @@ pub struct Attachment<'a> {
 }
 
 pub enum Action<'a> {
+    /// Live channel access only. Check each replayed row with ReadHistory.
     ReadMessages,
-    PostMessage { attachments: &'a [Attachment<'a>] },
+    /// Supply the original message sequence and the current grant's exclusive
+    /// floor after applying membership and join-time visibility checks.
+    ReadHistory {
+        scope: ShareScope<'a>,
+        message_seq: i64,
+        history_floor_seq: i64,
+    },
+    PostMessage {
+        attachments: &'a [Attachment<'a>],
+    },
     UploadToDrive,
     ManageMembers,
     Compliance,
@@ -75,9 +114,9 @@ pub type SessionId = [u8; 16];
 pub struct RemoteSession {
     id: SessionId,
     channel_id: i64,
-    domain: String,
+    // A fresh allocation per admission, even for another session of the same peer.
+    domain: Arc<str>,
     access: GuestAccess,
-    registration: Arc<()>,
 }
 
 impl RemoteSession {
@@ -95,7 +134,7 @@ impl RemoteSession {
 pub type Eviction = mpsc::Receiver<Infallible>;
 
 struct Registration {
-    session: Weak<()>,
+    session: Weak<str>,
     // Sole sender. Removing this registration disconnects the receiver.
     _liveness: mpsc::SyncSender<Infallible>,
 }
@@ -200,12 +239,12 @@ impl FederationPolicy {
         if self.sessions.len() >= MAX_REMOTE_SESSIONS {
             return Err(Denial::SessionLimit);
         }
-        let registration = Arc::new(());
+        let domain: Arc<str> = Arc::from(peer);
         let (sender, eviction) = mpsc::sync_channel(0);
         self.sessions.insert(
             id,
             Registration {
-                session: Arc::downgrade(&registration),
+                session: Arc::downgrade(&domain),
                 _liveness: sender,
             },
         );
@@ -213,9 +252,8 @@ impl FederationPolicy {
             RemoteSession {
                 id,
                 channel_id,
-                domain: peer,
+                domain,
                 access,
-                registration,
             },
             eviction,
         ))
@@ -226,7 +264,7 @@ impl FederationPolicy {
     fn registered(&self, session: &RemoteSession) -> bool {
         self.sessions
             .get(&session.id)
-            .is_some_and(|entry| entry.session.ptr_eq(&Arc::downgrade(&session.registration)))
+            .is_some_and(|entry| entry.session.ptr_eq(&Arc::downgrade(&session.domain)))
     }
 
     /// Revoke on disconnect or a change to the underlying room grant.
@@ -234,6 +272,20 @@ impl FederationPolicy {
         if self.registered(session) {
             self.sessions.remove(&session.id);
         }
+    }
+
+    /// Withdraw an exact organization grant across all rooms. Only a replacement
+    /// policy can admit this peer again, even after a disable/enable cycle.
+    pub fn revoke_peer(&mut self, peer_domain: &str) -> Result<(), Denial> {
+        let peer = domain(peer_domain)?;
+        self.allowed.remove(&peer);
+        self.sessions.retain(|_, entry| {
+            entry
+                .session
+                .upgrade()
+                .is_some_and(|live| live.as_ref() != peer.as_str())
+        });
+        Ok(())
     }
 
     /// Check at dispatch for each operation. Pass the complete attachment
@@ -253,10 +305,20 @@ impl FederationPolicy {
         if channel_id != session.channel_id {
             return Err(Denial::WrongChannel);
         }
+        let expected = ShareScope {
+            local_domain: &self.local,
+            peer_domain: session.domain(),
+            channel_id,
+        };
         match action {
             Action::ReadMessages => Ok(()),
+            Action::ReadHistory {
+                scope,
+                message_seq,
+                history_floor_seq,
+            } if history_floor_seq >= 0 && message_seq > history_floor_seq => scope.check(expected),
             Action::PostMessage { attachments } if session.access == GuestAccess::ReadAndPost => {
-                check_attachments(attachments, self.attachment_budget)
+                check_attachments(attachments, self.attachment_budget, expected)
             }
             _ => Err(Denial::Forbidden),
         }
@@ -266,7 +328,7 @@ impl FederationPolicy {
 // Require DNS host names in ASCII wire form. Reject ambiguous spellings,
 // literals, wildcards, ports, empty labels and surrounding whitespace.
 fn domain(name: &str) -> Result<String, Denial> {
-    if name.len() > 253
+    if name.len() > MAX_DOMAIN_BYTES
         || !name
             .rsplit_once('.')
             .is_some_and(|(_, tld)| tld.starts_with(|c: char| c.is_ascii_alphabetic()))
@@ -284,11 +346,16 @@ fn domain(name: &str) -> Result<String, Denial> {
     Ok(name.to_ascii_lowercase())
 }
 
-fn check_attachments(files: &[Attachment<'_>], mut remaining: u64) -> Result<(), Denial> {
+fn check_attachments(
+    files: &[Attachment<'_>],
+    mut remaining: u64,
+    expected: ShareScope<'_>,
+) -> Result<(), Denial> {
     if files.len() > MAX_ATTACHMENTS {
         return Err(Denial::AttachmentLimit);
     }
     for file in files {
+        file.scope.check(expected)?;
         if file.bytes == 0 {
             return Err(Denial::AttachmentLimit);
         }
@@ -313,12 +380,23 @@ fn check_attachments(files: &[Attachment<'_>], mut remaining: u64) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use GuestAccess::{ReadAndPost, ReadOnly};
+    use super::{
+        check_attachments, Action, Attachment, Denial, DlpVerdict, FederationPolicy,
+        GuestAccess::{ReadAndPost, ReadOnly},
+        SessionId, ShareScope, MAX_ATTACHMENTS, MAX_DOMAINS_PER_LIST, MAX_DOMAIN_BYTES,
+        MAX_REMOTE_SESSIONS,
+    };
+    use std::sync::mpsc;
 
     const ID: SessionId = [1; 16];
     const PEER: &str = "peer.test";
+    const SCOPE: ShareScope<'static> = ShareScope {
+        local_domain: "local.test",
+        peer_domain: PEER,
+        channel_id: 7,
+    };
     const CLEAN: Attachment<'static> = Attachment {
+        scope: SCOPE,
         mime: "Image/PNG",
         bytes: 5,
         sha256: [3; 32],
@@ -341,6 +419,7 @@ mod tests {
                 "PEER.test",
                 "bad.test",
                 "sub.bad.test",
+                "team.sub.bad.test",
                 "notbad.test",
             ],
             &["Bad.Test"],
@@ -356,10 +435,13 @@ mod tests {
             ("Local.Test", Denial::LocalDomain),
             ("bad.TEST", Denial::Blocked),
             ("sub.bad.test", Denial::Blocked),
+            ("TEAM.sub.BAD.test", Denial::Blocked),
             ("sub.peer.test", Denial::NotAllowed),
             ("peer.test.example", Denial::NotAllowed),
         ] {
-            assert_eq!(policy.admit(ID, 1, peer, ReadOnly).err(), Some(reason));
+            for access in [ReadOnly, ReadAndPost] {
+                assert_eq!(policy.admit(ID, 1, peer, access).err(), Some(reason));
+            }
         }
         assert!(policy.admit(ID, 1, "notbad.test", ReadOnly).is_ok());
         let mut empty = FederationPolicy::new("local.test", &[], &[], 0).unwrap();
@@ -371,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_inputs_cannot_silently_weaken_rules() {
+    fn malformed_tenant_domains_fail_closed_at_every_entry_point() {
         let mut policy = enabled();
         for peer in [
             "",
@@ -380,6 +462,9 @@ mod tests {
             "peer..test",
             "peer.test.",
             "peer.test ",
+            "peer.\0test",
+            "peer.test\n",
+            "peer.1test",
             "a@peer.test",
             "peer.test:443",
             "*.test",
@@ -395,14 +480,133 @@ mod tests {
                 policy.admit(ID, 1, peer, ReadOnly),
                 Err(Denial::InvalidDomain)
             ));
-            assert!(FederationPolicy::new("local.test", &[PEER], &[peer], 0).is_err());
+            assert_eq!(policy.revoke_peer(peer), Err(Denial::InvalidDomain));
+            for result in [
+                FederationPolicy::new(peer, &[PEER], &[], 0),
+                FederationPolicy::new("local.test", &[peer], &[], 0),
+                FederationPolicy::new("local.test", &[PEER], &[peer], 0),
+            ] {
+                assert_eq!(result.err(), Some(Denial::InvalidDomain), "{peer:?}");
+            }
         }
+    }
+
+    #[test]
+    fn domain_limits_apply_before_deduplication_and_across_valid_labels() -> Result<(), Denial> {
+        let label = "a".repeat(63);
+        let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert_eq!(longest.len(), MAX_DOMAIN_BYTES);
+        let mut policy = FederationPolicy::new(
+            "local.test",
+            &[longest.as_str(); MAX_DOMAINS_PER_LIST],
+            &[],
+            0,
+        )?;
+        policy.enable();
+        let (_guest, _watch) = policy.admit(ID, 1, &longest, ReadOnly)?;
+        let too_long = format!("{longest}b");
+        assert_eq!(
+            policy.admit([2; 16], 1, &too_long, ReadOnly).err(),
+            Some(Denial::InvalidDomain)
+        );
         let excessive = [PEER; MAX_DOMAINS_PER_LIST + 1];
         assert!(FederationPolicy::new("local.test", &excessive, &[], 0).is_err());
         assert!(FederationPolicy::new("local.test", &[], &excessive, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_budget_and_session_ids_are_rejected() {
+        let mut policy = enabled();
         assert!(FederationPolicy::new("local.test", &[PEER], &[], u64::MAX).is_err());
         assert!(policy.admit([0; 16], 1, PEER, ReadOnly).is_err());
         assert!(policy.admit(ID, 0, PEER, ReadOnly).is_err());
+    }
+
+    #[test]
+    fn history_and_each_attachment_must_belong_to_the_same_share() -> Result<(), Denial> {
+        let mut policy = enabled();
+        let (guest, _watch) = policy.admit(ID, 7, PEER, ReadAndPost)?;
+        let history = |scope, message_seq, history_floor_seq| {
+            policy.authorize(
+                &guest,
+                7,
+                Action::ReadHistory {
+                    scope,
+                    message_seq,
+                    history_floor_seq,
+                },
+            )
+        };
+        history(SCOPE, 11, 10)?;
+        for (seq, floor) in [(9, 10), (10, 10), (0, 0), (11, -1)] {
+            assert_eq!(history(SCOPE, seq, floor), Err(Denial::Forbidden));
+        }
+        for scope in [
+            ShareScope {
+                local_domain: "foreign.test",
+                ..SCOPE
+            },
+            ShareScope {
+                peer_domain: "other.test",
+                ..SCOPE
+            },
+            ShareScope {
+                peer_domain: "peer.test.",
+                ..SCOPE
+            },
+            ShareScope {
+                channel_id: 8,
+                ..SCOPE
+            },
+        ] {
+            assert_eq!(history(scope, 11, 10), Err(Denial::Forbidden));
+            let files = [CLEAN, Attachment { scope, ..CLEAN }];
+            let post = Action::PostMessage {
+                attachments: &files,
+            };
+            assert_eq!(policy.authorize(&guest, 7, post), Err(Denial::Forbidden));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_revocation_stops_reads_posts_and_rejoins_across_rooms() -> Result<(), Denial> {
+        let mut policy = enabled();
+        let (first, watch) = policy.admit(ID, 7, PEER, ReadAndPost)?;
+        let (second, second_watch) = policy.admit([2; 16], 8, PEER, ReadAndPost)?;
+        let (other, other_watch) = policy.admit([3; 16], 7, "other.test", ReadOnly)?;
+        policy.revoke_peer("PEER.Test")?;
+        for (guest, signal) in [(first, watch), (second, second_watch)] {
+            assert_eq!(signal.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            let channel_id = guest.channel_id;
+            for action in [
+                Action::ReadMessages,
+                Action::ReadHistory {
+                    scope: ShareScope {
+                        channel_id,
+                        ..SCOPE
+                    },
+                    message_seq: 1,
+                    history_floor_seq: 0,
+                },
+                Action::PostMessage { attachments: &[] },
+            ] {
+                assert_eq!(
+                    policy.authorize(&guest, channel_id, action),
+                    Err(Denial::InvalidSession)
+                );
+            }
+        }
+        assert_eq!(other_watch.try_recv(), Err(mpsc::TryRecvError::Empty));
+        policy.authorize(&other, 7, Action::ReadMessages)?;
+        policy.kill_switch();
+        policy.enable();
+        assert_eq!(
+            policy.admit(ID, 7, PEER, ReadOnly).err(),
+            Some(Denial::NotAllowed)
+        );
+        Ok(())
     }
 
     #[test]
@@ -432,19 +636,24 @@ mod tests {
             }
             policy.revoke(&guest);
             assert_eq!(eviction.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-            assert_eq!(
-                policy.authorize(&guest, 7, Action::ReadMessages),
-                Err(Denial::InvalidSession)
-            );
+            for action in [
+                Action::ReadMessages,
+                Action::PostMessage { attachments: &[] },
+            ] {
+                assert_eq!(
+                    policy.authorize(&guest, 7, action),
+                    Err(Denial::InvalidSession)
+                );
+            }
         }
     }
 
     #[test]
     fn attachment_budget_applies_to_whole_post_and_each_file_must_pass() {
         let mut policy = enabled();
-        let (guest, _) = policy.admit(ID, 1, PEER, ReadAndPost).unwrap();
+        let (guest, _) = policy.admit(ID, 7, PEER, ReadAndPost).unwrap();
         let post = |attachments: &[Attachment<'_>]| {
-            policy.authorize(&guest, 1, Action::PostMessage { attachments })
+            policy.authorize(&guest, 7, Action::PostMessage { attachments })
         };
         assert_eq!(post(&[CLEAN, CLEAN]), Ok(()));
         assert_eq!(post(&[CLEAN, CLEAN, CLEAN]), Err(Denial::AttachmentLimit));
@@ -460,8 +669,11 @@ mod tests {
             post(&[small; MAX_ATTACHMENTS + 1]),
             Err(Denial::AttachmentLimit)
         );
-        assert_eq!(check_attachments(&[small], 0), Err(Denial::AttachmentLimit));
-        assert_eq!(check_attachments(&[], 0), Ok(()));
+        assert_eq!(
+            check_attachments(&[small], 0, SCOPE),
+            Err(Denial::AttachmentLimit)
+        );
+        assert_eq!(check_attachments(&[], 0, SCOPE), Ok(()));
         for mime in ["image/png", "image/jpeg", "application/pdf", "text/plain"] {
             assert_eq!(post(&[Attachment { mime, ..CLEAN }]), Ok(()));
         }
