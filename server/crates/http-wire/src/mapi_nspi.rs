@@ -2,6 +2,8 @@
 //! supplies X-RequestType, strips response metadata and looks up one handle per
 //! authenticated session. Neither the server GUID nor any STAT or MID is authority.
 //! The directory must resolve all IDs and names within the current tenant and ABP.
+//! Bind numeric grants with SessionContext::with_principal on both halves of
+//! each exchange. Use SessionHandle::encode_lookup for these directory results.
 //!
 //! Each request starts one exchange. Only a complete, successful Bind response
 //! activates the handle. Discard it on transport loss or session revocation.
@@ -9,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 use crate::mapi_http::{self, Frame, MAX_AUXILIARY_BYTES};
+use crate::oab_binpatch::Scope;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_ROWS: usize = 256;
@@ -56,6 +59,24 @@ impl TryFrom<&str> for RequestType {
     }
 }
 
+/// Fresh host decision for the directory and its offline publication. Never
+/// obtain the policy ID or principal status from a request or cached Bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryPrincipal {
+    Active(Scope),
+    Revoked,
+    Disabled,
+}
+
+impl DirectoryPrincipal {
+    pub fn scope(self) -> Option<Scope> {
+        match self {
+            Self::Active(scope) if scope.tenant_id > 0 && scope.abp_id > 0 => Some(scope),
+            _ => None,
+        }
+    }
+}
+
 /// Construct from fresh authentication data for each call. The server assigns
 /// a unique, nonzero session ID and must never recycle it across bindings.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,9 +84,12 @@ pub struct SessionContext<'a> {
     tenant_id: i64,
     abp_segment: &'a str,
     session_id: [u8; 16],
+    principal: Option<DirectoryPrincipal>,
 }
 
 impl<'a> SessionContext<'a> {
+    /// For hosts already enforcing the live numeric ABP outside the codec.
+    /// The segment must uniquely identify the policy within the tenant.
     pub fn new(tenant_id: i64, abp_segment: &'a str, session_id: [u8; 16]) -> Result<Self, Error> {
         if tenant_id <= 0
             || abp_segment.is_empty()
@@ -83,7 +107,13 @@ impl<'a> SessionContext<'a> {
             tenant_id,
             abp_segment,
             session_id,
+            principal: None,
         })
+    }
+
+    pub fn with_principal(mut self, principal: DirectoryPrincipal) -> Self {
+        self.principal = Some(principal);
+        self
     }
 
     pub fn tenant_id(&self) -> i64 {
@@ -146,6 +176,13 @@ pub struct Row<'a> {
     pub tenant_id: i64,
     pub abp_segment: &'a str,
     pub values: Vec<Value>,
+}
+
+/// Original directory metadata, retained until visibility has been checked.
+pub struct DirectoryEntry<'a> {
+    pub abp_id: i64,
+    pub hidden_from_gal: bool,
+    pub row: Row<'a>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -596,10 +633,23 @@ impl Request {
         let (kind, limit) = match self {
             Self::Bind { .. } => (RequestType::Bind, 0),
             Self::Unbind { .. } => (RequestType::Unbind, 0),
-            Self::QueryRows { row_count, .. } => {
-                (RequestType::QueryRows, bounded(*row_count, MAX_ROWS)?)
+            Self::QueryRows {
+                row_count,
+                explicit_table,
+                ..
+            } => {
+                let count = bounded(*row_count, MAX_ROWS)?;
+                let limit = explicit_table
+                    .as_ref()
+                    .map_or(count, |ids| count.min(ids.len()));
+                (RequestType::QueryRows, limit)
             }
-            Self::ResolveNames { names, .. } => (RequestType::ResolveNames, names.len()),
+            Self::ResolveNames { names, .. } => {
+                if names.len() > MAX_NAMES {
+                    return Err(Error::LimitExceeded);
+                }
+                (RequestType::ResolveNames, names.len())
+            }
         };
         Ok(Pending { kind, limit, side })
     }
@@ -612,8 +662,9 @@ enum Phase {
     Closed,
 }
 
-/// Server use pairs parse_request with encode_response. Client use pairs
-/// encode_request with parse_response. A rejected frame never advances state.
+/// Server use pairs parse_request with encode_response or encode_lookup.
+/// Client use pairs encode_request with parse_response. Malformed frames
+/// never advance state. Revocation retires the matching handle immediately.
 pub struct SessionHandle<'s> {
     owner: SessionContext<'s>,
     phase: Phase,
@@ -629,7 +680,19 @@ impl<'s> SessionHandle<'s> {
         }
     }
 
-    fn check(&self, current: SessionContext<'_>) -> Result<(), Error> {
+    fn check(&mut self, current: SessionContext<'_>) -> Result<(), Error> {
+        if let Some(principal) = current.principal {
+            if principal
+                .scope()
+                .is_none_or(|scope| scope.tenant_id != current.tenant_id)
+            {
+                if self.owner.session_id == current.session_id {
+                    self.phase = Phase::Closed;
+                    self.pending = None;
+                }
+                return Err(Error::InvalidSession);
+            }
+        }
         if self.owner != current || self.phase == Phase::Closed {
             return Err(Error::InvalidSession);
         }
@@ -648,7 +711,7 @@ impl<'s> SessionHandle<'s> {
         }
     }
 
-    fn awaiting(&self, current: SessionContext<'_>, side: Side) -> Result<Pending, Error> {
+    fn awaiting(&mut self, current: SessionContext<'_>, side: Side) -> Result<Pending, Error> {
         self.check(current)?;
         self.pending
             .filter(|p| p.side == side)
@@ -714,6 +777,106 @@ impl<'s> SessionHandle<'s> {
         frame: &Frame<'_, Response<'_>>,
     ) -> Result<Vec<u8>, Error> {
         let pending = self.awaiting(current, Side::Server)?;
+        // A plain Row has no numeric ABP or GAL visibility. Require the
+        // directory projection below even for replies containing only MIDs.
+        if current.principal.is_some()
+            && matches!(
+                frame.body,
+                Response::QueryRows { .. } | Response::ResolveNames { .. }
+            )
+        {
+            return Err(Error::InvalidScope);
+        }
+        if let Response::ResolveNames {
+            minimal_ids, rows, ..
+        } = &frame.body
+        {
+            // Even a host enforcing policy outside the codec must supply a
+            // scope-checked row for each resolved MID. 0 and 1 have no row.
+            let ids = minimal_ids.as_deref().unwrap_or_default();
+            if ids.len() > pending.limit {
+                return Err(Error::LimitExceeded);
+            }
+            if ids.iter().filter(|&&id| id > 1).count()
+                != rows.as_ref().map_or(0, |set| set.rows.len())
+            {
+                return Err(Error::InvalidRow);
+            }
+        }
+        self.write_response(pending, frame)
+    }
+
+    /// QueryRows takes a bounded page. ResolveNames takes one candidate per
+    /// name, with None for a miss. Never emit pre-filter counts, STAT or IDs.
+    pub fn encode_lookup(
+        &mut self,
+        current: SessionContext<'_>,
+        columns: Vec<u32>,
+        candidates: Vec<Option<DirectoryEntry<'_>>>,
+        code_page: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let pending = self.awaiting(current, Side::Server)?;
+        let scope = current
+            .principal
+            .and_then(DirectoryPrincipal::scope)
+            .ok_or(Error::InvalidSession)?;
+        if candidates.len() > pending.limit || columns.len() > MAX_COLUMNS {
+            return Err(Error::LimitExceeded);
+        }
+        let resolve = match pending.kind {
+            RequestType::ResolveNames if candidates.len() != pending.limit => {
+                return Err(Error::InvalidRow)
+            }
+            RequestType::ResolveNames => true,
+            RequestType::QueryRows => false,
+            _ => return Err(Error::InvalidSequence),
+        };
+        let mut rows = Vec::new();
+        let mut ids = Vec::new();
+        for candidate in candidates {
+            let visible = candidate.filter(|entry| {
+                !entry.hidden_from_gal
+                    && entry.abp_id == scope.abp_id
+                    && entry.row.tenant_id == scope.tenant_id
+                    && entry.row.abp_segment == current.abp_segment
+            });
+            if resolve {
+                // MS-OXNSPI MID_UNRESOLVED / MID_RESOLVED.
+                ids.push(if visible.is_some() { 2 } else { 0 });
+            }
+            if let Some(entry) = visible {
+                rows.push(entry.row);
+            }
+        }
+        let rows = Some(RowSet { columns, rows });
+        let body = if resolve {
+            Response::ResolveNames {
+                error_code: 0,
+                code_page,
+                minimal_ids: Some(ids),
+                rows,
+            }
+        } else {
+            Response::QueryRows {
+                error_code: 0,
+                state: None,
+                rows,
+            }
+        };
+        self.write_response(
+            pending,
+            &Frame {
+                body,
+                auxiliary: Vec::new(),
+            },
+        )
+    }
+
+    fn write_response(
+        &mut self,
+        pending: Pending,
+        frame: &Frame<'_, Response<'_>>,
+    ) -> Result<Vec<u8>, Error> {
         let mut writer = Writer::default();
         writer.response(self.owner, pending, &frame.body)?;
         let bytes = writer.finish(&frame.auxiliary)?;
@@ -764,14 +927,166 @@ mod tests {
     }
 
     fn bound() -> SessionHandle<'static> {
-        let mut handle = SessionHandle::new(context());
-        handle.parse_request(context(), Bind, BIND).unwrap();
+        bind(context())
+    }
+
+    fn bind(ctx: SessionContext<'static>) -> SessionHandle<'static> {
+        let mut handle = SessionHandle::new(ctx);
+        handle.parse_request(ctx, Bind, BIND).unwrap();
         let reply = frame(Response::Bind {
             error_code: 0,
             server_guid: [9; 16],
         });
-        handle.encode_response(context(), &reply).unwrap();
+        handle.encode_response(ctx, &reply).unwrap();
         handle
+    }
+
+    fn scoped(tenant_id: i64, abp_id: i64) -> SessionContext<'static> {
+        context().with_principal(DirectoryPrincipal::Active(Scope { tenant_id, abp_id }))
+    }
+
+    fn entry(tenant_id: i64, abp_id: i64, hidden_from_gal: bool) -> DirectoryEntry<'static> {
+        DirectoryEntry {
+            abp_id,
+            hidden_from_gal,
+            row: Row {
+                tenant_id,
+                abp_segment: "Sales",
+                values: vec![Value::Unicode("A".into())],
+            },
+        }
+    }
+
+    #[test]
+    fn numeric_policy_is_bound_before_parse_and_again_before_publication() {
+        let ctx = scoped(7, 11);
+        for foreign in [scoped(8, 11), scoped(7, 12), scoped(7, 0), context()] {
+            let mut handle = bind(ctx);
+            assert_eq!(
+                handle.parse_request(foreign, ResolveNames, &[]),
+                Err(Error::InvalidSession)
+            );
+            let mut handle = bind(ctx);
+            handle.parse_request(ctx, QueryRows, QUERY).unwrap();
+            assert_eq!(
+                handle.encode_lookup(foreign, vec![], vec![], 0),
+                Err(Error::InvalidSession)
+            );
+        }
+        for status in [DirectoryPrincipal::Revoked, DirectoryPrincipal::Disabled] {
+            let denied = context().with_principal(status);
+            assert_eq!(
+                SessionHandle::new(denied).parse_request(denied, Bind, BIND),
+                Err(Error::InvalidSession)
+            );
+            let mut handle = bind(ctx);
+            handle.parse_request(ctx, ResolveNames, RESOLVE).unwrap();
+            for current in [denied, ctx] {
+                assert_eq!(
+                    handle.encode_lookup(
+                        current,
+                        vec![0x3001_001f],
+                        vec![Some(entry(7, 11, false)), None],
+                        1252
+                    ),
+                    Err(Error::InvalidSession)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_and_foreign_candidates_have_the_same_wire_result_as_a_miss() {
+        let ctx = scoped(7, 11);
+        let encode = |kind, candidate| {
+            let mut server = bind(ctx);
+            let (bytes, candidates) = if kind == ResolveNames {
+                (RESOLVE, vec![candidate, Some(entry(7, 11, false))])
+            } else {
+                (QUERY, vec![candidate])
+            };
+            server.parse_request(ctx, kind, bytes).unwrap();
+            server
+                .encode_lookup(ctx, vec![0x3001_001f], candidates, 1252)
+                .unwrap()
+        };
+        for kind in [QueryRows, ResolveNames] {
+            let miss = encode(kind, None);
+            for denied in [entry(8, 11, false), entry(7, 12, false), entry(7, 11, true)] {
+                assert_eq!(encode(kind, Some(denied)), miss);
+            }
+        }
+        assert_eq!(encode(QueryRows, Some(entry(7, 11, false))), QUERY_REPLY);
+        let mut client = bind(ctx);
+        client
+            .encode_request(ctx, &frame(resolve(vec!["A".into(), "B".into()])))
+            .unwrap();
+        let reply = encode(ResolveNames, None);
+        assert!(matches!(
+            client.parse_response(ctx, &reply).unwrap().body,
+            Response::ResolveNames { minimal_ids: Some(ids), rows: Some(set), .. }
+                if ids == [0, 2] && set.rows.len() == 1
+        ));
+    }
+
+    #[test]
+    fn reject_raw_numeric_replies_and_oversized_pages_before_filtering() {
+        let ctx = scoped(7, 11);
+        let mut server = bind(ctx);
+        server.parse_request(ctx, QueryRows, QUERY).unwrap();
+        let raw = frame(Response::QueryRows {
+            error_code: 0,
+            state: Some(Stat {
+                total_recs: 1,
+                ..Stat::default()
+            }),
+            rows: None,
+        });
+        assert_eq!(server.encode_response(ctx, &raw), Err(Error::InvalidScope));
+        let oversized = (0..=MAX_ROWS).map(|_| Some(entry(7, 11, true))).collect();
+        assert_eq!(
+            server.encode_lookup(ctx, vec![], oversized, 0),
+            Err(Error::LimitExceeded)
+        );
+        assert_eq!(
+            server.encode_lookup(ctx, vec![0; MAX_COLUMNS + 1], vec![], 0),
+            Err(Error::LimitExceeded)
+        );
+        assert_eq!(
+            server
+                .encode_lookup(ctx, vec![0x3001_001f], vec![Some(entry(7, 11, false))], 0)
+                .unwrap(),
+            QUERY_REPLY
+        );
+    }
+
+    #[test]
+    fn unbacked_resolution_ids_and_results_beyond_the_explicit_table_are_rejected() {
+        let mut handle = bound();
+        handle
+            .parse_request(context(), ResolveNames, RESOLVE)
+            .unwrap();
+        let only_ids = frame(Response::ResolveNames {
+            error_code: 0,
+            code_page: 1252,
+            minimal_ids: Some(vec![2, 0]),
+            rows: None,
+        });
+        assert_eq!(
+            handle.encode_response(context(), &only_ids),
+            Err(Error::InvalidRow)
+        );
+
+        let ctx = scoped(7, 11);
+        let mut server = bind(ctx);
+        let mut query = QUERY.to_vec();
+        query[14..18].copy_from_slice(&2_u32.to_le_bytes());
+        server.parse_request(ctx, QueryRows, &query).unwrap();
+        let rows = vec![Some(entry(7, 11, false)), Some(entry(7, 11, false))];
+        assert_eq!(
+            server.encode_lookup(ctx, vec![0x3001_001f], rows, 0),
+            Err(Error::LimitExceeded)
+        );
     }
 
     #[test]
