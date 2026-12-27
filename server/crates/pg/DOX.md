@@ -66,6 +66,10 @@ comparison stops admission. Correct registry drift before retrying.
 
 ## Existing executor and worker contract
 
+All pooled and direct connections append `-c TimeZone=UTC` to the DSN startup
+options so PostgreSQL serializes `timestamptz` in UTC, including in JSON.
+PgBouncer tracks `TimeZone` across transactions by default.
+
   - `crates/pg` (`setjoin-pg`, #213, updated `#758`) — scoped PostgreSQL executor
     (`tokio-postgres` 0.7.18 + `SetjoinPool`/`deadpool`; `deadpool-postgres` retired in `#758`): one transaction
     per command; `set_config('app.current_mailbox_id', $1, true)` from

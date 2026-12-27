@@ -2945,6 +2945,26 @@ async fn worker_pool_begin_read_write_bounded_with_enforces_idle_and_lock_timeou
 }
 
 #[tokio::test]
+async fn fresh_app_pool_starts_in_utc() {
+    let Some(dsn) = explicit_app_dsn().or_else(|| owner_dsn().map(|owner| app_dsn(&owner))) else {
+        skip_or_fail("fresh_app_pool_starts_in_utc", "no-dsn");
+        return;
+    };
+    // Probe the original DSN separately so a rejected startup option fails the test.
+    if connect_raw(&dsn).await.is_err() {
+        skip_or_fail("fresh_app_pool_starts_in_utc", "connect");
+        return;
+    }
+    let pool = AppPool::from_dsn(&dsn, 1).expect("AppPool");
+    let rows = pool
+        .run_autocommit_query("SHOW TimeZone", &[])
+        .await
+        .expect("SHOW TimeZone on the first checkout");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "UTC");
+}
+
+#[tokio::test]
 async fn pool_public_read_auth_event_and_autocommit_helpers_enforce_contracts() {
     let Some(fx) = setup_fixture("public_read_and_autocommit").await else {
         return;

@@ -131,9 +131,8 @@ impl ListenHub {
         shutdown: CancellationToken,
     ) -> Result<Self, ListenHubError> {
         let dsn = direct_dsn.into();
-        let config: Config = dsn
-            .parse()
-            .map_err(|e: tokio_postgres::Error| ListenHubError::InvalidDsn(e.to_string()))?;
+        let config = crate::pool::connection_config(&dsn)
+            .map_err(|e| ListenHubError::InvalidDsn(e.to_string()))?;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let epoch = Arc::new(AtomicU64::new(0));
         let (connected_tx, connected_rx) = watch::channel(None);

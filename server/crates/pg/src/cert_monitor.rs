@@ -15,7 +15,7 @@ impl CertMonitorDatabase {
     /// Use the worker credential, with the request DSN only as its fallback.
     pub fn new(dsn: &str) -> Result<Self, tokio_postgres::Error> {
         Ok(Self {
-            config: dsn.parse()?,
+            config: crate::pool::connection_config(dsn)?,
         })
     }
 
