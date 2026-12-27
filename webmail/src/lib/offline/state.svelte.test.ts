@@ -25,19 +25,28 @@ describe('offline state', () => {
 		expect(offline.effectiveOffline).toBe(true);
 	});
 
-	it('effectiveOffline reacts to browser online/offline events without window.matchMedia', () => {
-		const originalMatchMedia = window.matchMedia;
+	it('effectiveOffline reacts to browser online/offline events without window.matchMedia', async () => {
+		const originalMatchMediaDescriptor = Object.getOwnPropertyDescriptor(window, 'matchMedia');
 		const originalOnLineDescriptor = Object.getOwnPropertyDescriptor(navigator, 'onLine');
-		let onLine = true;
+		let onLine: boolean | undefined = undefined;
 		Object.defineProperty(window, 'matchMedia', { value: undefined, configurable: true, writable: true });
 		Object.defineProperty(navigator, 'onLine', { get: () => onLine, configurable: true });
-		const observed: boolean[] = [];
-		const stop = $effect.root(() => {
-			$effect(() => {
-				observed.push(offline.effectiveOffline);
-			});
-		});
+		let stop: (() => void) | undefined;
 		try {
+			vi.resetModules();
+			const fresh = (await import('./state.svelte')).offline;
+			fresh.workOffline = false;
+			const observed: boolean[] = [];
+			stop = $effect.root(() => {
+				$effect(() => {
+					observed.push(fresh.effectiveOffline);
+				});
+			});
+			flushSync();
+			// Absent navigator.onLine must NOT be misclassified as offline.
+			expect(observed).toEqual([false]);
+			onLine = true;
+			window.dispatchEvent(new Event('online'));
 			flushSync();
 			expect(observed).toEqual([false]);
 			onLine = false;
@@ -49,8 +58,12 @@ describe('offline state', () => {
 			flushSync();
 			expect(observed).toEqual([false, true, false]);
 		} finally {
-			stop();
-			Object.defineProperty(window, 'matchMedia', { value: originalMatchMedia, configurable: true, writable: true });
+			stop?.();
+			if (originalMatchMediaDescriptor) {
+				Object.defineProperty(window, 'matchMedia', originalMatchMediaDescriptor);
+			} else {
+				delete (window as unknown as { matchMedia?: unknown }).matchMedia;
+			}
 			if (originalOnLineDescriptor) {
 				Object.defineProperty(navigator, 'onLine', originalOnLineDescriptor);
 			} else {

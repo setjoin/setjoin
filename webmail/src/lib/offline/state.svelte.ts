@@ -76,7 +76,7 @@ class OfflineState {
 	controlsActive = $derived(this.featureEnabled && this.capsAllowed && this.nativeAvailable);
 	effectiveOffline = $derived.by(() => {
 		this.#subscribeOnline();
-		return this.workOffline || (typeof navigator !== 'undefined' && !navigator.onLine);
+		return this.workOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
 	});
 	// BiometricUnlock blocks the inbox iff offline-active and not yet unlocked.
 	needsUnlock = $derived(
