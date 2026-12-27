@@ -185,6 +185,19 @@ Durations are 1–60,000 ms, with zero allowed for an instant Cut. A timed Cut
 switches at its midpoint. `evaluate` clamps elapsed progress, applies cubic
 smoothstep and returns the engine's slide layers. Reduced motion immediately
 shows the incoming slide using Cut. Sampling leaves the deck unchanged.
+## D16 deck coauthoring policy (#1146)
+
+The host supplies authenticated actors and one [in-memory deck](src/pptx_coauthor_policy.rs)
+per tenant, Drive node and pinned source version. Start with the stable slide
+and shape IDs from [local review](../../presentation-format/DOX.md#local-review-and-version-comparison-1146).
+Whole-deck checks require an exact version. Each accepted edit increments
+the shape, slide and deck revisions. Independent edits can share a base.
+For a stale shape, retain both branches returned by `EditOutcome::Conflict`
+for review. The accepted text and all counters stay unchanged.
+
+Comments keep their slide or shape anchor across text edits. Opening, resolving
+and reopening advance the deck version. Transitions require the comment's
+last revision. Stage A has no transport, persistence or native PPTX writes.
 
 ## PPTX version handoff (#1068)
 
