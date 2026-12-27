@@ -4,6 +4,9 @@
 //! monotonic millisecond clock and share the policy across channels and sessions.
 //! A queued plan carries no delivery authority. Resolve it against fresh state
 //! immediately before sending, serialized with membership and session changes.
+//! Presence is status only. Keep last-seen timestamps and calendar event
+//! details out of both the roster and deliveries. Apply notification policy
+//! separately from these passive updates.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -19,6 +22,12 @@ pub const MAX_TYPING_USERS: usize = 4_096;
 pub struct Channel {
     pub tenant_id: i64,
     pub channel_id: i64,
+}
+
+impl Channel {
+    fn valid(self) -> bool {
+        self.tenant_id > 0 && self.channel_id > 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,8 +50,35 @@ pub struct Member {
     pub membership: Membership,
     pub chat_entitled: bool,
     pub can_post: bool,
+    /// Live connection state, independent of the user's visibility choice.
     pub online: bool,
+    pub hidden: bool,
     pub dnd: bool,
+    /// Current status approved for sharing with full members of this channel.
+    pub calendar: CalendarStatus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CalendarStatus {
+    /// No free/busy disclosure. A connection alone does not imply availability.
+    Unknown,
+    Free,
+    Busy,
+    InMeeting,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotificationPriority {
+    Normal,
+    Priority,
+}
+
+/// A directional grant from the recipient's current DND breakthrough list.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PriorityContact {
+    pub tenant_id: i64,
+    pub recipient_id: i64,
+    pub sender_id: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,7 +91,11 @@ pub enum Signal {
 pub enum Presence {
     Offline,
     Dnd,
+    /// Coarse online bit without a free/busy assertion.
     Online,
+    Available,
+    Busy,
+    InMeeting,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,7 +127,9 @@ pub enum PolicyError {
 
 impl Member {
     fn admitted(&self) -> bool {
-        self.chat_entitled
+        self.channel.valid()
+            && self.user_id > 0
+            && self.chat_entitled
             && self.generation != 0
             && matches!(
                 self.membership,
@@ -98,32 +140,67 @@ impl Member {
             )
     }
 
+    /// Gate a local alert for an authorized message using fresh server rows
+    /// and recipient preferences at dispatch. Keep the decision private.
+    /// A breakthrough never grants presence access or enables typing.
+    pub fn allows_notification_from(
+        &self,
+        sender: &Self,
+        priority: NotificationPriority,
+        breakthroughs: &HashSet<PriorityContact>,
+    ) -> bool {
+        if self.channel != sender.channel
+            || self.user_id == sender.user_id
+            || !self.admitted()
+            || !self.online
+            || !sender.admitted()
+            || !sender.can_post
+        {
+            return false;
+        }
+        !self.dnd
+            || (priority == NotificationPriority::Priority
+                && breakthroughs.contains(&PriorityContact {
+                    tenant_id: self.channel.tenant_id,
+                    recipient_id: self.user_id,
+                    sender_id: sender.user_id,
+                }))
+    }
+
+    fn visible_online(&self) -> bool {
+        self.online && !self.hidden
+    }
+
     fn can_send(&self, signal: Signal) -> bool {
         self.admitted()
-            && (signal == Signal::Presence || (self.can_post && self.online && !self.dnd))
+            && (signal == Signal::Presence || (self.can_post && self.visible_online() && !self.dnd))
     }
 
     fn can_receive(&self, signal: Signal) -> bool {
-        self.admitted() && self.online && (signal == Signal::Presence || !self.dnd)
+        self.admitted() && self.visible_online() && (signal == Signal::Presence || !self.dnd)
     }
 
     // A guest on either side restricts presence to the co-member online bit.
     fn presence_for(&self, viewer: &Self) -> Presence {
-        if !self.online {
+        if !self.visible_online() {
             Presence::Offline
-        } else if self.dnd
-            && self.membership == Membership::Member
-            && viewer.membership == Membership::Member
-        {
+        } else if self.membership != Membership::Member || viewer.membership != Membership::Member {
+            Presence::Online
+        } else if self.dnd {
             Presence::Dnd
         } else {
-            Presence::Online
+            match self.calendar {
+                CalendarStatus::Unknown => Presence::Online,
+                CalendarStatus::Free => Presence::Available,
+                CalendarStatus::Busy => Presence::Busy,
+                CalendarStatus::InMeeting => Presence::InMeeting,
+            }
         }
     }
 }
 
 fn roster(channel: Channel, rows: &[Member]) -> Result<BTreeMap<i64, &Member>, PolicyError> {
-    if channel.tenant_id <= 0 || channel.channel_id <= 0 || rows.len() > MAX_ROSTER_ROWS {
+    if !channel.valid() || rows.len() > MAX_ROSTER_ROWS {
         return Err(PolicyError::InvalidRoster);
     }
     let mut members = BTreeMap::new();
@@ -273,6 +350,7 @@ impl PendingFanout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use NotificationPriority::{Normal, Priority};
 
     const ROOM: Channel = Channel {
         tenant_id: 1,
@@ -286,6 +364,11 @@ mod tests {
         tenant_id: 2,
         ..ROOM
     };
+    const GRANT: PriorityContact = PriorityContact {
+        tenant_id: ROOM.tenant_id,
+        recipient_id: 2,
+        sender_id: 1,
+    };
 
     fn member(user_id: i64) -> Member {
         Member {
@@ -296,7 +379,9 @@ mod tests {
             chat_entitled: true,
             can_post: true,
             online: true,
+            hidden: false,
             dnd: false,
+            calendar: CalendarStatus::Unknown,
         }
     }
 
@@ -346,6 +431,224 @@ mod tests {
                 ..member(1)
             },
         ]
+    }
+
+    #[test]
+    fn dnd_needs_both_priority_and_a_current_directional_grant() {
+        let sender = member(1);
+        let mut recipient = Member {
+            calendar: CalendarStatus::InMeeting,
+            ..member(2)
+        };
+        let mut grants = HashSet::from([
+            PriorityContact {
+                tenant_id: OTHER_TENANT.tenant_id,
+                ..GRANT
+            },
+            PriorityContact {
+                recipient_id: 3,
+                ..GRANT
+            },
+            PriorityContact {
+                sender_id: 3,
+                ..GRANT
+            },
+            PriorityContact {
+                sender_id: 2,
+                recipient_id: 1,
+                ..GRANT
+            },
+        ]);
+        assert!(recipient.allows_notification_from(&sender, Normal, &grants));
+        recipient.dnd = true;
+        assert!(!recipient.allows_notification_from(&sender, Normal, &grants));
+        assert!(!recipient.allows_notification_from(&sender, Priority, &grants));
+        grants.insert(GRANT);
+        assert!(!recipient.allows_notification_from(&sender, Normal, &grants));
+        assert!(recipient.allows_notification_from(&sender, Priority, &grants));
+        let rows = [sender, recipient];
+        assert_eq!(
+            plan(Signal::Typing, &rows).unwrap().resolve(101, &rows),
+            Ok(vec![])
+        );
+        grants.remove(&GRANT);
+        assert!(!recipient.allows_notification_from(&sender, Priority, &grants));
+        recipient.dnd = false;
+        assert!(recipient.allows_notification_from(&sender, Normal, &grants));
+    }
+
+    #[test]
+    fn priority_never_bypasses_channel_scope_or_current_authority() {
+        let grants = HashSet::from([GRANT]);
+        let recipient = Member {
+            dnd: true,
+            ..member(2)
+        };
+        for invalid in ineligible() {
+            assert!(!recipient.allows_notification_from(&invalid, Priority, &grants));
+            assert!(!member(2).allows_notification_from(&invalid, Normal, &grants));
+            let target = Member {
+                user_id: 2,
+                dnd: true,
+                ..invalid
+            };
+            assert!(!target.allows_notification_from(&member(1), Priority, &grants));
+        }
+        let read_only = Member {
+            can_post: false,
+            ..member(1)
+        };
+        assert!(!recipient.allows_notification_from(&read_only, Priority, &grants));
+        let offline = Member {
+            online: false,
+            ..recipient
+        };
+        assert!(!offline.allows_notification_from(&member(1), Priority, &grants));
+        let other_sender = Member {
+            channel: OTHER_TENANT,
+            ..member(1)
+        };
+        let other_recipient = Member {
+            channel: OTHER_TENANT,
+            ..recipient
+        };
+        assert!(!other_recipient.allows_notification_from(&other_sender, Priority, &grants));
+    }
+
+    #[test]
+    fn matching_grants_cannot_authorize_invalid_identifiers_or_self_alerts() {
+        for (tenant_id, channel_id, sender_id, recipient_id) in [
+            (0, 7, 1, 2),
+            (1, -1, 1, 2),
+            (1, 7, 0, 2),
+            (1, 7, 1, 0),
+            (1, 7, 1, 1),
+        ] {
+            let channel = Channel {
+                tenant_id,
+                channel_id,
+            };
+            let sender = Member {
+                channel,
+                ..member(sender_id)
+            };
+            let recipient = Member {
+                channel,
+                dnd: true,
+                ..member(recipient_id)
+            };
+            let grants = HashSet::from([PriorityContact {
+                tenant_id,
+                sender_id,
+                recipient_id,
+            }]);
+            assert!(!recipient.allows_notification_from(&sender, Priority, &grants));
+        }
+    }
+
+    #[test]
+    fn dispatch_uses_current_calendar_unless_hidden_offline_or_dnd() {
+        let initial = [member(1), member(2)];
+        let check = |sender, expected| {
+            assert_eq!(
+                plan(Signal::Presence, &initial)
+                    .unwrap()
+                    .resolve(101, &[sender, member(2)]),
+                Ok(vec![delivery(2, Update::Presence(expected))])
+            );
+        };
+        for (calendar, status) in [
+            (CalendarStatus::Unknown, Presence::Online),
+            (CalendarStatus::Free, Presence::Available),
+            (CalendarStatus::Busy, Presence::Busy),
+            (CalendarStatus::InMeeting, Presence::InMeeting),
+        ] {
+            let mut sender = Member {
+                calendar,
+                ..member(1)
+            };
+            check(sender, status);
+            sender.dnd = true;
+            check(sender, Presence::Dnd);
+            sender.hidden = true;
+            check(sender, Presence::Offline);
+            sender.hidden = false;
+            sender.online = false;
+            check(sender, Presence::Offline);
+        }
+    }
+
+    #[test]
+    fn clearing_dnd_restores_current_status_only_for_full_members() {
+        let guest = Membership::Guest {
+            signals_allowed: true,
+        };
+        let mut rows = [
+            Member {
+                dnd: true,
+                calendar: CalendarStatus::Free,
+                ..member(1)
+            },
+            member(2),
+            Member {
+                membership: guest,
+                ..member(3)
+            },
+        ];
+        let pending = plan(Signal::Presence, &rows).unwrap();
+        rows[0].dnd = false;
+        rows[0].calendar = CalendarStatus::InMeeting;
+        assert_eq!(
+            pending.resolve(101, &rows),
+            Ok(vec![
+                delivery(2, Update::Presence(Presence::InMeeting)),
+                delivery(3, Update::Presence(Presence::Online)),
+            ])
+        );
+        rows[0].membership = guest;
+        let rows = &rows[..2];
+        assert_eq!(
+            plan(Signal::Presence, rows).unwrap().resolve(101, rows),
+            Ok(vec![delivery(2, Update::Presence(Presence::Online))])
+        );
+    }
+
+    #[test]
+    fn hidden_and_offline_send_the_same_status_only_to_admitted_peers() {
+        let initial = [
+            member(1),
+            member(2),
+            Member {
+                membership: Membership::Guest {
+                    signals_allowed: true,
+                },
+                ..member(3)
+            },
+            member(4),
+        ];
+        let hidden = Member {
+            hidden: true,
+            calendar: CalendarStatus::Busy,
+            ..member(1)
+        };
+        let offline = Member {
+            online: false,
+            ..member(1)
+        };
+        for sender in [hidden, offline] {
+            let mut current = initial;
+            current[0] = sender;
+            current[3].channel = OTHER_TENANT;
+            assert_eq!(
+                plan(Signal::Presence, &initial)
+                    .unwrap()
+                    .resolve(101, &current),
+                Ok(vec![
+                    delivery(2, Update::Presence(Presence::Offline)),
+                    delivery(3, Update::Presence(Presence::Offline)),
+                ])
+            );
+        }
     }
 
     #[test]
@@ -435,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_overrides_dnd_and_both_suppress_typing_in_either_direction() {
+    fn offline_hidden_and_dnd_suppress_typing_in_either_direction() {
         let initial = [member(1), member(2)];
         let offline = Member {
             online: false,
@@ -450,6 +753,11 @@ mod tests {
         );
         for sender in [
             offline,
+            Member {
+                hidden: true,
+                calendar: CalendarStatus::InMeeting,
+                ..member(1)
+            },
             Member {
                 dnd: true,
                 ..member(1)
@@ -475,6 +783,10 @@ mod tests {
                     ..sender
                 },
             ];
+            assert_eq!(
+                plan(Signal::Typing, &rows).unwrap().resolve(101, &initial),
+                Ok(vec![])
+            );
             assert_eq!(
                 plan(Signal::Typing, &initial).unwrap().resolve(101, &rows),
                 Ok(vec![])
