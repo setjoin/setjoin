@@ -21,16 +21,16 @@ use setjoin_http_adapters::{
     eas_dispatch::{self, EasDispatchService},
     ews_dispatch::{EwsDispatchService, EwsHost},
     exchange_protocol_router::{Endpoint, ExchangeProtocolRouter, ProtocolHost},
-    mapi_dispatch::{self as mapi, MapiDispatchService},
+    mapi_dispatch as mapi,
     mapi_http_handler::ValidatedRequest,
     Body, RequestContext,
 };
 use setjoin_http_wire::{
-    autodiscover::Settings, eas_provision::State, ews_soap, mapi_http, response,
+    autodiscover::Settings, eas_provision::State, ews_soap, mapi_http, mapi_nspi, response,
 };
-use tokio::sync::Mutex;
 
 use crate::{ExchangeDenial, ExchangeHostProvider, ExchangeSession};
+pub use mapi::MapiBinding;
 use ExchangeDenial::{Forbidden, Unauthorized};
 
 /// Both keys come from the backend. The credential's original grant and
@@ -54,15 +54,6 @@ pub trait ExchangeBackend: Send + Sync {
         claims: &'a Value,
         ctx: &'a RequestContext,
     ) -> AuthFuture<'a, Option<ServiceGrant<Self::Host>>>;
-}
-
-/// The backend retains the session for this authenticated transport only.
-/// Invalidate it on revocation and disconnect. Client correlation IDs are
-/// never session identifiers.
-pub struct MapiBinding<'a> {
-    pub mailbox_dn: &'a str,
-    pub scope: mapi::Scope<'a>,
-    pub session: &'a Mutex<mapi::Session<'static>>,
 }
 
 pub type DeviceBinding<'a> = (
@@ -343,20 +334,10 @@ async fn dispatch_mapi(
 ) -> Result<Response<Body>, ExchangeDenial> {
     let principal = host.mailbox().ok_or(Forbidden)?;
     let binding = host.transport().ok_or(Forbidden)?;
-    let mut session = binding.session.lock().await;
-    let admission = mapi::Admission {
-        principal,
-        current,
-        mailbox_dn: binding.mailbox_dn,
-        scope: binding.scope,
-        session: &mut session,
-    };
-    Ok(MapiDispatchService { enabled: true }
-        .dispatch(
-            request,
-            async move |_| Some(admission),
-            async |p, scope, op| host.execute(p, scope, op).await,
-        )
+    Ok(binding
+        .dispatch(request, principal, current, async |p, scope, op| {
+            host.execute(p, scope, op).await
+        })
         .await)
 }
 
@@ -478,6 +459,19 @@ impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
                     }),
             )
         })
+    }
+    fn nspi(&self) -> Option<(AuthorityKey, MapiBinding<'_>)> {
+        Some((self.grant.current, self.grant.host.transport()?))
+    }
+    fn execute_nspi<'a>(
+        &'a self,
+        principal: &'a MailboxPrincipal,
+        scope: mapi::Scope<'a>,
+        request: mapi_nspi::Request,
+    ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
+        self.grant
+            .host
+            .execute(principal, scope, mapi::Operation::Directory(request))
     }
     fn mapi<'a>(
         &'a self,

@@ -222,7 +222,7 @@ pub fn parse_pox_request(body: &[u8]) -> Result<PoxRequest, AutodiscoverError> {
     })
 }
 
-fn dns_name(name: &str) -> bool {
+pub(crate) fn dns_name(name: &str) -> bool {
     if name.len() > 253 {
         return false;
     }
@@ -252,7 +252,7 @@ fn dns_name(name: &str) -> bool {
 }
 
 // SMTP dot-atom addresses with a DNS domain. Preserve local-part case.
-fn validate_email(email: &str) -> Result<(), AutodiscoverError> {
+pub(crate) fn validate_email(email: &str) -> Result<(), AutodiscoverError> {
     let (local, domain) = email.split_once('@').ok_or(InvalidEmail)?;
     if email.len() > 254
         || local.len() > 64
@@ -316,7 +316,8 @@ pub struct Settings<'a> {
 }
 
 impl Settings<'_> {
-    fn validate(&self) -> Result<(), AutodiscoverError> {
+    /// Validate the mailbox and both networks before publishing discovery data.
+    pub fn validate(&self) -> Result<(), AutodiscoverError> {
         if self.display_name.len() > MAX_BODY_BYTES {
             return Err(TooLarge);
         }

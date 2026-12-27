@@ -2,8 +2,12 @@
 //! target because this package disables automatic test discovery.
 #![forbid(unsafe_code)]
 
+#[path = "exchange_nspi.rs"]
+mod exchange_nspi;
+
 use super::*;
 use crate::{Config, Gateway, RouteTable};
+use exchange_nspi::{scope, PATH as NSPI};
 use hyper::{
     header::{CONTENT_TYPE, WWW_AUTHENTICATE},
     Method,
@@ -50,7 +54,6 @@ use setjoin_http_wire::{
     ews_batch_item_ops as items,
     ews_conversation::FolderId,
     ews_delegate_ops as delegates,
-    mapi_nspi::SessionContext,
     wbxml::{self, Node},
 };
 use setjoin_mailboxes::oab_v4::{AddressList, Download};
@@ -61,8 +64,11 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 
 const SOAP: &str = "/Autodiscover/Autodiscover.svc";
+const JSON: &str = "/Autodiscover/Autodiscover.json?Email=a%40example.org&Protocol=EWS";
+const JSON_PATH: &str = "/autodiscover/autodiscover.json/v1.0/a%40EXAMPLE.ORG?Protocol=MapiHttp";
 const EWS: &str = "/EWS/Exchange.asmx";
 const EAS: &str = "/Microsoft-Server-ActiveSync?Cmd=Provision&DeviceId=Phone7";
 const MAPI: &str = "/mapi/emsmdb/";
@@ -70,7 +76,7 @@ const OAB: &str = "/OAB/oab.xml";
 const MOUNT: &str = "/git/team/App.git";
 const REFS: &str = "/git/team/App.git/info/refs?service=git-upload-pack";
 const LFS: &str = "/git/team/App.git/info/lfs/objects/batch";
-const PATHS: [&str; 7] = [SOAP, EWS, EAS, MAPI, OAB, REFS, LFS];
+const PATHS: [&str; 10] = [SOAP, JSON, JSON_PATH, EWS, EAS, MAPI, NSPI, OAB, REFS, LFS];
 const DN: &str = "/o=Team/cn=A";
 
 struct Server {
@@ -414,13 +420,6 @@ const EVIDENCE: Evidence<'static> = Evidence {
     app: SOFTWARE,
 };
 
-fn scope() -> mapi::Scope<'static> {
-    mapi::Scope {
-        context: SessionContext::new(1, "team", [1; 16]).unwrap(),
-        abp_id: 7,
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 enum DeviceCase {
     Valid,
@@ -645,13 +644,15 @@ impl ServiceHost for Host {
     fn execute<'a>(
         &'a self,
         p: &'a MailboxPrincipal,
-        _: mapi::Scope<'a>,
+        live_scope: mapi::Scope<'a>,
         op: mapi::Operation<'a>,
     ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
         Box::pin(async move {
             assert_eq!(p, &self.principal);
             assert_eq!(self.key, self.live());
+            assert!(live_scope == scope());
             let reply = match op {
+                mapi::Operation::Directory(input) => return exchange_nspi::reply(input),
                 mapi::Operation::Connect(_) => mapi_http::Response::Connect {
                     error_code: 0,
                     polls_max: 1,
@@ -974,7 +975,8 @@ async fn tcp_requires_one_explicit_credential_and_both_backends() {
         }
         server.shutdown().await;
     }
-    assert_eq!(authority.calls.load(Ordering::SeqCst), 3);
+    // One Bearer introspection for each gateway path with an authority.
+    assert_eq!(authority.calls.load(Ordering::SeqCst), 6);
     authority.shutdown().await;
 }
 
@@ -1127,7 +1129,28 @@ async fn eas_dispatch_requires_direct_owner_and_matching_device() {
     authority.shutdown().await;
 }
 
-async fn check_xml_services(server: &Server, bearer: &str) {
+async fn check_discovery_and_ews(server: &Server, bearer: &str) {
+    for (path, protocol, url) in [
+        (JSON, "EWS", "https://mail.example.org/EWS/Exchange.asmx"),
+        (
+            JSON_PATH,
+            "MapiHttp",
+            "https://mail.example.org/mapi/emsmdb/",
+        ),
+    ] {
+        let reply = server
+            .request(Method::GET, path)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200, "{path}");
+        assert_eq!(reply.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.bytes().await.unwrap()).unwrap(),
+            json!({"Protocol": protocol, "Url": url})
+        );
+    }
     let soap = build_get_user_settings_request(
         "a@example.org",
         "https://mail.example.org/Autodiscover/Autodiscover.svc",
@@ -1151,6 +1174,15 @@ async fn check_xml_services(server: &Server, bearer: &str) {
 }
 
 async fn check_mapi(server: &Server, bearer: &str, chunked: bool) {
+    let post = || server.request(Method::POST, NSPI).bearer_auth(bearer);
+    for (req, expected) in exchange_nspi::handshake(post) {
+        let reply = req.send().await.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.headers()[CONTENT_TYPE], mapi_http::CONTENT_TYPE);
+        assert_eq!(reply.headers()["x-responsecode"], "0");
+        let body = reply.bytes().await.unwrap();
+        assert_eq!(body.strip_prefix(b"DONE\r\n\r\n"), Some(expected));
+    }
     for (kind, op) in [
         (
             "Connect",
@@ -1280,7 +1312,7 @@ async fn gateway_rejects_dispatch_only_endpoints_and_accepts_chunked_mapi() {
     assert!(post.headers().contains_key(AUTHORIZATION));
 
     let server = start_gateway(provider).await;
-    check_xml_services(&server, &authority.bearer).await;
+    check_discovery_and_ews(&server, &authority.bearer).await;
     check_mapi(&server, &authority.bearer, true).await;
     server.shutdown().await;
     authority.shutdown().await;
@@ -1298,7 +1330,7 @@ async fn tcp_services_and_revocation() {
     let request = |path| {
         server
             .request(
-                if matches!(path, OAB | REFS) {
+                if matches!(path, JSON | JSON_PATH | OAB | REFS) {
                     Method::GET
                 } else {
                     Method::POST
@@ -1307,7 +1339,7 @@ async fn tcp_services_and_revocation() {
             )
             .bearer_auth(&authority.bearer)
     };
-    check_xml_services(&server, &authority.bearer).await;
+    check_discovery_and_ews(&server, &authority.bearer).await;
     let provision = b"\x03\x01\x6a\x00\x00\x0e\x45\x46\x47\x48\x03MS-EAS-Provisioning-WBXML\x00\x01\x01\x01\x01";
     let body = success(
         request(EAS)
@@ -1364,10 +1396,10 @@ async fn tcp_services_and_revocation() {
             "{path}"
         );
     }
-    // One extra MAPI call for disconnect and one for the unknown Git mount.
+    // Extra calls for QueryRows, Unbind, Disconnect and the unknown Git mount.
     assert_eq!(
         authority.calls.load(Ordering::SeqCst),
-        3 * PATHS.len() as u64 + 2
+        3 * PATHS.len() as u64 + 4
     );
     server.shutdown().await;
     authority.shutdown().await;
@@ -1380,6 +1412,19 @@ async fn full_request_services_preserve_policy_and_git_version() {
     let provider = ServiceExchangeHostProvider::new(Some(authority.remote.clone()), Some(store));
     let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
     let ctx = context();
+    for path in [JSON, JSON_PATH] {
+        let request = Request::post(path)
+            .header(AUTHORIZATION, format!("Bearer {}", authority.bearer))
+            .body(full(vec![]))
+            .unwrap();
+        let reply = provider
+            .dispatch(&router, request, &ctx, "fixture")
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(reply.status(), 405, "{path}");
+        assert_eq!(reply.headers()[hyper::header::ALLOW], "GET");
+    }
     let soap = build_get_user_settings_request(
         "a@example.org",
         "https://mail.example.org/Autodiscover/Autodiscover.svc",

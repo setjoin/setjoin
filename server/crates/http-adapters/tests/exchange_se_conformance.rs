@@ -302,7 +302,6 @@ async fn gateway_rejects_subject_only_and_spoofed_identity_before_dispatch() {
     let provider = gateway::AuthAuthorityProtocolHost::new(Some(authority.clone()));
     let all = gateway::parse_exchange_protocols(Some("all")).unwrap();
     let off = gateway::parse_exchange_protocols(None).unwrap();
-    // NSPI is served by MapiDispatchService, outside this mailbox-only router.
     for (path, method, scheme) in [
         (XML, Method::GET, MAILBOX),
         (XML, Method::POST, MAILBOX),
@@ -310,6 +309,7 @@ async fn gateway_rejects_subject_only_and_spoofed_identity_before_dispatch() {
         (EWS, Method::POST, MAILBOX),
         (EAS, Method::POST, BASIC),
         (EMSMDB, Method::POST, MAILBOX),
+        (NSPI, Method::POST, MAILBOX),
         (OAB, Method::GET, MAILBOX),
     ] {
         let mut disabled = all;
@@ -317,7 +317,7 @@ async fn gateway_rejects_subject_only_and_spoofed_identity_before_dispatch() {
             XML | SVC => disabled.autodiscover = false,
             EWS => disabled.ews = false,
             EAS => disabled.eas = false,
-            EMSMDB => disabled.mapi_http = false,
+            EMSMDB | NSPI => disabled.mapi_http = false,
             OAB => disabled.oab = false,
             _ => unreachable!(),
         }
@@ -472,6 +472,7 @@ async fn router_hides_methods_and_never_buffers_anonymous_git_requests() {
         (EWS, Method::POST, mailbox),
         (EAS, Method::POST, None),
         (EMSMDB, Method::POST, mailbox),
+        (NSPI, Method::POST, mailbox),
         (OAB, Method::GET, None),
         (
             "/git/team/app.git/info/refs?service=git-upload-pack",

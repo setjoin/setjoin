@@ -140,7 +140,7 @@ async fn authenticated(
     )
 }
 
-fn refusal(status: StatusCode) -> Response<Body> {
+pub(crate) fn refusal(status: StatusCode) -> Response<Body> {
     response(status, Vec::new())
 }
 

@@ -13,8 +13,9 @@ use serde_json::Value;
 use setjoin_authz::{auth_authority::AuthFuture, principals::MailboxPrincipal};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_http_wire::{
-    autodiscover::Settings, eas_sync::DeviceState, ews_soap::Operation, input::read_body,
-    mapi_http, response::empty_response, wbxml::Node,
+    autodiscover::Settings, autodiscover_conformance::is_v2_path, eas_sync::DeviceState,
+    ews_soap::Operation, input::read_body, mapi_http, mapi_nspi, response::empty_response,
+    wbxml::Node,
 };
 
 use crate::autodiscover_handler::AutodiscoverHandler;
@@ -23,7 +24,8 @@ use crate::drive_git_handler::{
 };
 use crate::eas_handler::{EasHandler, MailboxCommand};
 use crate::ews_handler::EwsHandler;
-use crate::mapi_http_handler::{MapiHttpHandler, ValidatedRequest};
+use crate::mapi_dispatch as mapi;
+use crate::mapi_http_handler::{refusal, MapiHttpHandler, ValidatedRequest};
 use crate::oab_handler::OabHandler;
 use crate::{Body, RequestContext};
 
@@ -100,6 +102,20 @@ pub trait ProtocolHost {
         Box::pin(ready(Err(mapi_http::Error::UnsupportedRequestType)))
     }
 
+    /// NSPI uses the transport's directory binding and live address book policy.
+    fn nspi(&self) -> Option<(AuthorityKey, mapi::MapiBinding<'_>)> {
+        None
+    }
+
+    fn execute_nspi<'a>(
+        &'a self,
+        _principal: &'a MailboxPrincipal,
+        _scope: mapi::Scope<'a>,
+        _request: mapi_nspi::Request,
+    ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
+        Box::pin(ready(Err(mapi::DispatchError::Forbidden)))
+    }
+
     fn eas(&mut self) -> Option<EasSession<'_>> {
         None
     }
@@ -151,6 +167,9 @@ impl ExchangeProtocolRouter {
     /// Never decode or collapse ambiguous segments.
     /// The query is left intact for the protocol's own parser.
     pub fn recognize(path: &str) -> Option<Endpoint<'_>> {
+        if is_v2_path(path) {
+            return Some(Endpoint::Autodiscover);
+        }
         let raw = path.strip_prefix('/')?;
         if raw.contains(['%', '\\'])
             || raw.split('/').any(|s| matches!(s, "." | ".."))
@@ -171,13 +190,7 @@ impl ExchangeProtocolRouter {
         if surface.eq_ignore_ascii_case("ews") && tail.eq_ignore_ascii_case("exchange.asmx") {
             return Some(Endpoint::Ews);
         }
-        // This adapter implements only the mailbox endpoint.
-        if surface.eq_ignore_ascii_case("mapi")
-            && tail
-                .strip_suffix('/')
-                .unwrap_or(tail)
-                .eq_ignore_ascii_case("emsmdb")
-        {
+        if mapi::Endpoint::from_path(path).is_some() {
             return Some(Endpoint::Mapi);
         }
         if surface.eq_ignore_ascii_case("oab") && !tail.is_empty() && !tail.contains('/') {
@@ -247,6 +260,25 @@ impl ExchangeProtocolRouter {
                 }
                 .handle(request, session.device, session.execute)
                 .await
+            }
+            Endpoint::Mapi
+                if mapi::Endpoint::from_path(request.uri().path())
+                    == Some(mapi::Endpoint::Directory) =>
+            {
+                let Some(principal) = host.mailbox() else {
+                    return refusal(StatusCode::UNAUTHORIZED);
+                };
+                let Some((current, binding)) = host.nspi() else {
+                    return refusal(StatusCode::FORBIDDEN);
+                };
+                binding
+                    .dispatch(request, principal, current, async |p, scope, op| {
+                        let mapi::Operation::Directory(input) = op else {
+                            return Err(mapi::DispatchError::Forbidden);
+                        };
+                        host.execute_nspi(p, scope, input).await
+                    })
+                    .await
             }
             Endpoint::Mapi => {
                 MapiHttpHandler { enabled: true }
@@ -348,6 +380,7 @@ mod tests {
     const EWS: &str = "/EWS/Exchange.asmx";
     const EAS: &str = "/Microsoft-Server-ActiveSync?Cmd=Provision&User=a%40example.org";
     const MAPI: &str = "/mapi/emsmdb/?MailboxId=a%40example.org";
+    const NSPI: &str = "/mapi/nspi/";
     const OAB: &str = "/OAB/oab.xml";
     const REFS: &str = "/git/team/App.git/info/refs?service=git-upload-pack";
     const BATCH: &str = "/git/team/App.git/info/lfs/objects/batch";
@@ -458,6 +491,10 @@ mod tests {
             drive_git: true,
             ..off
         };
+        let mapi = ProtocolSurfaceFlags {
+            mapi_http: true,
+            ..off
+        };
         let cases = [
             (
                 ProtocolSurfaceFlags {
@@ -469,14 +506,8 @@ mod tests {
             ),
             (ProtocolSurfaceFlags { ews: true, ..off }, EWS, Method::POST),
             (ProtocolSurfaceFlags { eas: true, ..off }, EAS, Method::POST),
-            (
-                ProtocolSurfaceFlags {
-                    mapi_http: true,
-                    ..off
-                },
-                MAPI,
-                Method::POST,
-            ),
+            (mapi, MAPI, Method::POST),
+            (mapi, NSPI, Method::POST),
             (ProtocolSurfaceFlags { oab: true, ..off }, OAB, Method::GET),
             (git, REFS, Method::GET),
             (git, BATCH, Method::POST),
@@ -496,11 +527,11 @@ mod tests {
                 if flags != *owner || *uri == OAB {
                     assert_eq!(reply.status(), 404, "{uri}");
                     assert!(!reply.headers().contains_key(ALLOW));
-                } else if matches!(*uri, DISCOVERY | EWS | MAPI) {
+                } else if matches!(*uri, DISCOVERY | EWS | MAPI | NSPI) {
                     assert_eq!(reply.status(), 401, "{uri}");
                     assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
                     assert!(!reply.headers().contains_key(ALLOW));
-                    if *uri == MAPI {
+                    if matches!(*uri, MAPI | NSPI) {
                         assert_eq!(reply.headers()["x-responsecode"], "1");
                     }
                 } else {
@@ -523,10 +554,15 @@ mod tests {
         });
         for path in [
             "/autodiscover/../ews/exchange.asmx",
+            "/autodiscover/autodiscover.json/v1.0/a%2fb%40example.org",
+            "/autodiscover/autodiscover.json/v1.0/a%2540example.org",
+            "/autodiscover/autodiscover.json/v1.0/a@example.org/extra",
             "/ews/other",
             "/ewsx/exchange.asmx",
             "/microsoft-server-activesync/",
-            "/mapi/nspi/",
+            "/mapi/nspi//",
+            "/mapi/nspi/extra",
+            "/mapi/%6espi/",
             "/oab/dir/oab.xml",
             "/oab/..",
             "/oab/%6fab.xml",
@@ -550,7 +586,9 @@ mod tests {
             router.endpoint("/autodiscover/autodiscover.xml"),
             Some(Endpoint::Autodiscover)
         );
-        assert_eq!(router.endpoint("/mapi/emsmdb"), Some(Endpoint::Mapi));
+        for path in ["/mapi/emsmdb", NSPI, "/MAPI/NsPi", "/mApi/NSPI/"] {
+            assert_eq!(router.endpoint(path), Some(Endpoint::Mapi), "{path}");
+        }
         assert_eq!(
             router.endpoint("/git/app/objects/batch"),
             Some(Endpoint::LfsBatch("/git/app"))

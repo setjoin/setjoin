@@ -1,4 +1,4 @@
-//! Unmounted discovery and address book routes. The host supplies a verified
+//! Discovery and address book routes. The host supplies a verified
 //! mailbox and resolves its current settings independently of HTTP input.
 #![forbid(unsafe_code)]
 
@@ -18,7 +18,8 @@ use hyper::{
 use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_contracts::ids::MailboxId;
 use setjoin_http_wire::{
-    autodiscover, autodiscover_mobile_config as profile, oab_binpatch::Scope, response,
+    autodiscover, autodiscover_conformance::is_v2_path, autodiscover_mobile_config as profile,
+    oab_binpatch::Scope, response,
 };
 use setjoin_mailboxes::oab_v4::AddressList;
 
@@ -94,6 +95,7 @@ impl<'a> Route<'a> {
         if family.eq_ignore_ascii_case("Autodiscover") {
             if leaf.eq_ignore_ascii_case("Autodiscover.xml")
                 || leaf.eq_ignore_ascii_case("Autodiscover.svc")
+                || is_v2_path(path)
             {
                 return Some(Self::Discovery);
             }
@@ -235,6 +237,11 @@ mod tests {
         for (path, scheme) in [
             ("/Autodiscover/Autodiscover.xml", "Basic"),
             ("/autodiscover/autodiscover.svc", "Basic"),
+            ("/AutoDiscover/Autodiscover.json?Protocol=EWS", "Basic"),
+            (
+                "/autodiscover/autodiscover.json/v1.0/sam%40example.org",
+                "Basic",
+            ),
             ("/Autodiscover/scp", "Negotiate"),
             ("/Autodiscover/srv", "Negotiate"),
             ("/Autodiscover/mobileconfig", "Negotiate"),
@@ -273,6 +280,8 @@ mod tests {
     async fn disabled_and_unowned_routes_stay_hidden() {
         for (enabled, path) in [
             (false, "/OAB/oab.xml"),
+            (false, "/autodiscover/autodiscover.json"),
+            (true, "/autodiscover/autodiscover.json/v1.0/a%2fb"),
             (true, "/EWS/Exchange.asmx"),
             (true, "/Autodiscover/unknown"),
         ] {

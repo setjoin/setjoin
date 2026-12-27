@@ -51,6 +51,9 @@ for the optional Exchange and Drive Git router. The request host supplies a
 sealed mailbox principal for Autodiscover, EWS and MAPI, authorized device
 state for ActiveSync and a live address book policy for OAB. Check the policy
 against the validated publication before revealing allowed methods.
+For NSPI the host supplies a live grant and `MapiBinding`. The router passes
+the original request to `MapiDispatchService`, which checks session ownership
+and directory scope before calling `ProtocolHost::execute_nspi`.
 Bind each Git grant to the exact mount and gateway authority. Never read a
 discovery body. Check the live Drive grant, method and singleton LFS media
 type before buffering a batch. Reauthorize specific operation targets in the

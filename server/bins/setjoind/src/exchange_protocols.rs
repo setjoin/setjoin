@@ -189,11 +189,16 @@ pub(super) async fn dispatch(
         reply
             .headers_mut()
             .insert(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
-        if mapi {
-            reply
-                .headers_mut()
-                .insert("x-responsecode", HeaderValue::from_static("1"));
-        }
+    }
+    if mapi
+        && matches!(
+            reply.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    {
+        reply
+            .headers_mut()
+            .insert("x-responsecode", HeaderValue::from_static("1"));
     }
     reply
 }
