@@ -865,6 +865,21 @@ successive backward recurrences above that point. `ERF` and `ERFC` use a
 central series and a continued fraction for the tail. `erf_between` evaluates
 two-limit intervals using the smaller tail when both limits lie beyond ±1
 on the same side. Unit tests live in the module.
+## XLSX engineering verifier (X23 Stage A, #1097)
+
+[`xlsx_eng_base_verify`](src/xlsx_eng_base_verify.rs) independently recomputes
+`BIN2DEC`, `HEX2BIN`, `OCT2HEX`, `BITAND`, `BITOR`, `BITXOR`, `BITLSHIFT`,
+`BITRSHIFT` and `CONVERT` from resolved scalar arguments. Use `Call::evaluate`
+for the expected `CellValue` or `Call::verify` to check an observed value.
+The caller handles formula parsing, coercion and argument errors.
+
+Follow the [X23 widths, unit table and comparison tolerances](../../spreadsheet/DOX.md#x23-engineering-functions).
+Ten digits encode signed 10-, 30- and 40-bit words in binary, octal and
+hexadecimal respectively. Bit operands and results must fit unsigned 48 bits.
+Unknown or incompatible units give `#N/A`. Only numeric `CONVERT` results use
+a tolerance. The verifier has no workbook, storage or route side effects.
+The module's unit tests cover all binary words, narrowing, shift overflow,
+unit families and affine temperatures. Native Excel parity remains pending.
 
 ## MS Compatibility gradient (#1535)
 
