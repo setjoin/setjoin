@@ -44,6 +44,7 @@ pub use routes::RouteTable;
 pub mod activation;
 pub mod admission_guard_chain;
 pub mod cert_monitor;
+pub mod exchange_protocols_admin_http;
 pub mod exchange_service_host;
 pub mod http_limits;
 pub mod imap_runtime;
