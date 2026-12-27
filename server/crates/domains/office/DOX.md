@@ -529,6 +529,22 @@ both refs, retries, reopen and further editing, quota, failed storage,
 permission revocation, fencing and lock rejection. It does not qualify S3
 or a native spreadsheet application.
 
+## Microsoft 365 text and statistics verifier (X31 Stage A, #1140)
+
+[`xlsx_m365_text_stats`](src/xlsx_m365_text_stats.rs) computes reference
+results in memory from decoded arguments. `TEXTSPLIT`, `TEXTBEFORE` and
+`TEXTAFTER` match ordered delimiter lists on Unicode scalar boundaries.
+`ARRAYTOTEXT` and scalar `VALUETOTEXT` support concise and strict formatting.
+The verifier caps text at 32,767 UTF-16 units, arrays at 16,384 columns and
+65,536 cells, repeated padding at 1 MiB and matching at 1,048,576 comparisons.
+An empty spill gives `#CALC!`. Missing matches and default padding give
+`#N/A`. Invalid arguments and limit violations give `#VALUE!`.
+
+`STDEV.S` and `STDEV.P` use centered, scaled Welford updates on numeric
+slices. Insufficient observations give `#DIV/0!` and non-finite inputs
+or results give `#VALUE!`. Inline tests use synthetic fixtures. This module
+does not register workbook functions or establish native Excel parity.
+
 ## MS Compatibility gradient (#1535)
 
 [`evaluate_gradient`](src/office_compat_oracle.rs) accepts WordSet (`wordcraft`),
