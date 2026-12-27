@@ -556,7 +556,7 @@ CREATE OR REPLACE FUNCTION send_read_receipt(
   p_message_id BIGINT,
   p_recipient_email TEXT,
   p_consent BOOLEAN DEFAULT FALSE
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_orig_msg_id   TEXT;
   v_orig_from     TEXT;
@@ -618,14 +618,14 @@ BEGIN
   v_mdn_raw := 'From: ' || email_header_value(p_recipient_email) || E'\r\n' ||
     'To: ' || email_header_value(v_orig_from) || E'\r\n' ||
     'Message-ID: ' || v_mdn_msg_id || E'\r\n' ||
-    'Date: ' || to_char(v_now, 'Dy, DD Mon YYYY HH24:MI:SS +0000') || E'\r\n' ||
+    'Date: ' || to_char(v_now AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS +0000') || E'\r\n' ||
     'Subject: Read: ' || email_header_value(v_orig_subject) || E'\r\n' ||
     'MIME-Version: 1.0' || E'\r\n' ||
     'Content-Type: multipart/report; report-type=disposition-notification; boundary="' || v_boundary || '"' || E'\r\n' ||
     E'\r\n' ||
     '--' || v_boundary || E'\r\n' ||
     'Content-Type: text/plain; charset=utf-8' || E'\r\n' || E'\r\n' ||
-    'Your message was displayed on ' || to_char(v_now, 'Dy, DD Mon YYYY HH24:MI:SS +0000') || E'\r\n' ||
+    'Your message was displayed on ' || to_char(v_now AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS +0000') || E'\r\n' ||
     '--' || v_boundary || E'\r\n' ||
     'Content-Type: message/disposition-notification' || E'\r\n' || E'\r\n' ||
     'Reporting-UA: mailserver; JMAP Webmail' || E'\r\n' ||
@@ -645,6 +645,9 @@ BEGIN
   RETURN jsonb_build_object('status', 'sent', 'mdnMessageId', v_mdn_msg_id);
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.send_read_receipt(bigint,bigint,text,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.send_read_receipt(bigint,bigint,text,boolean) TO setjoin_app, setjoin_worker;
 
 CREATE OR REPLACE FUNCTION send(
   p_user_id         BIGINT,

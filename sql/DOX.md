@@ -652,10 +652,13 @@ decision as apply_failed. See the [verification and scope inventory](A03_VERIFIC
 
 [V024](dbschema/V024__jmap_v017_delegate_rls_and_utc_date.sql) gives the authenticated
 actor precedence over mailbox-only grant discovery. Owners issue grants as
-themselves. Delegates see their own grants on the target. Email/get checks live
-mail access and the separate decrypt audit binds that actor to the encrypted
-message in the selected mailbox. Keys remain actor-scoped. Draft and inline
-MIME dates, Email projections and the sending quota day use UTC.
+themselves. Delegates see their own grants on the target. Email/get and its
+audit both check live mail and lifecycle access. A decrypt audit requires a
+non-deleted S/MIME encrypted message in the selected mailbox. Keys remain
+actor-scoped. V024 grants Email/get to the application and worker and rejects
+upgrades that would restore a revoked application grant. Draft, inline and
+read receipt dates, deleted and live Email timestamps, scheduled submission
+timestamps and the sending quota day use UTC.
 See the [application-role and UTC cases](tests/rls_jmap_v017_delegate.pg).
 
 ### Scheduled send / undo send

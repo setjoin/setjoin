@@ -111,6 +111,9 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+REVOKE ALL ON FUNCTION public.jmap_email_get(bigint,bigint[],text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_get(bigint,bigint[],text[]) TO setjoin_app, setjoin_worker;
+
 -- jmap_email_query: search/filter emails.
 -- Supported filters: inMailbox, inArchive, inAllMail, focus, text, from, to, cc, bcc,
 --                subject, body, hasAttachment, hasKeyword, before, after, minSize, maxSize
@@ -1009,7 +1012,7 @@ CREATE OR REPLACE FUNCTION jmap_email_query_deleted(
   p_mailbox_id BIGINT,
   p_limit      INT DEFAULT 50,
   p_position   INT DEFAULT 0
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_result  JSONB := '[]'::JSONB;
   -- messages%ROWTYPE (not RECORD) so v_row can be passed to message_to_jmap_email().
@@ -1051,6 +1054,9 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_email_query_deleted(bigint,integer,integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_query_deleted(bigint,integer,integer) TO setjoin_app, setjoin_worker;
 
 -- jmap_email_recover: restore soft-deleted emails to Inbox.
 --

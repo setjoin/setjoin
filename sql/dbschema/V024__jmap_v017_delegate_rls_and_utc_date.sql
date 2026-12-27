@@ -25,6 +25,7 @@ BEGIN
      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_worker'
                     AND rolbypassrls AND NOT rolsuper)
      OR NOT pg_catalog.pg_has_role(current_user,'setjoin_worker','USAGE')
+     OR NOT pg_catalog.pg_has_role(current_user,'setjoin_worker','SET')
      OR pg_catalog.pg_has_role('setjoin_app','setjoin_worker','MEMBER')
      OR pg_catalog.pg_has_role('setjoin_app','setjoin_owner','MEMBER')
      OR pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE')
@@ -36,10 +37,24 @@ BEGIN
      OR NOT pg_catalog.has_function_privilege('setjoin_app','public.jmap_email_set_create(bigint,jsonb)','EXECUTE') THEN
     RAISE EXCEPTION 'V024 requires the V017 application grants';
   END IF;
+  -- A fresh catalog can precede reducer replay. Preserve narrower upgrade ACLs.
+  IF EXISTS (
+    SELECT 1 FROM (VALUES
+      (pg_catalog.to_regprocedure('public.jmap_email_get(bigint,bigint[],text[])')),
+      (pg_catalog.to_regprocedure('public.jmap_email_query_deleted(bigint,integer,integer)')),
+      (pg_catalog.to_regprocedure('public.jmap_email_submission_get(bigint,bigint[])')),
+      (pg_catalog.to_regprocedure('public.send_read_receipt(bigint,bigint,text,boolean)'))
+    ) AS existing(fn)
+    WHERE fn IS NOT NULL AND NOT pg_catalog.has_function_privilege('setjoin_app',fn,'EXECUTE')
+  ) THEN
+    RAISE EXCEPTION 'V024 requires application EXECUTE on existing mail reducers';
+  END IF;
 END;
 $preflight$;
 
 SELECT pg_catalog.set_config('search_path', 'public', true);
+-- Acquire the parent before either child, as runtime mailbox writes do.
+LOCK TABLE public.mailboxes, public.mailbox_delegates, public.mailbox_audit_log IN ACCESS EXCLUSIVE MODE;
 
 -- V017's owner policy also admits owner reads. Only legacy mailbox-only
 -- calls may translate a mailbox to a user. A delegated target is not the actor.
@@ -67,6 +82,41 @@ WITH CHECK (
   )
 );
 
+-- CREATE POLICY resolves functions immediately, before fresh-install reducer replay.
+-- Leave installed lifecycle helpers and their grants untouched on upgrades.
+DO $lifecycle$
+BEGIN
+  GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  IF pg_catalog.to_regprocedure('public.mailbox_lifecycle_enabled()') IS NULL THEN
+-- Source: sql/reducers/mailbox_lifecycle_enabled.sql
+CREATE OR REPLACE FUNCTION mailbox_lifecycle_enabled() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT COALESCE((SELECT enabled FROM feature_toggles
+                    WHERE key='feature.mailbox_lifecycle_retention'),false)
+$$;
+
+ALTER FUNCTION mailbox_lifecycle_enabled() OWNER TO setjoin_worker;
+
+    REVOKE ALL ON FUNCTION public.mailbox_lifecycle_enabled() FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION public.mailbox_lifecycle_enabled() TO setjoin_app, setjoin_worker;
+  END IF;
+  IF pg_catalog.to_regprocedure('public.mailbox_lifecycle_access_allowed(bigint)') IS NULL THEN
+-- Source: sql/reducers/mailbox_lifecycle_access_allowed.sql
+CREATE OR REPLACE FUNCTION mailbox_lifecycle_access_allowed(p_mailbox_id bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT CASE WHEN NOT mailbox_lifecycle_enabled() THEN COALESCE((SELECT enabled FROM mailboxes WHERE id=p_mailbox_id),false)
+              ELSE COALESCE((SELECT binding_state IN ('bound','shared') AND access_state='active' FROM mailbox_lifecycle WHERE mailbox_id=p_mailbox_id),false) END
+$$;
+
+ALTER FUNCTION mailbox_lifecycle_access_allowed(bigint) OWNER TO setjoin_worker;
+
+    REVOKE ALL ON FUNCTION public.mailbox_lifecycle_access_allowed(bigint) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION public.mailbox_lifecycle_access_allowed(bigint) TO setjoin_app, setjoin_worker;
+  END IF;
+  REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+END;
+$lifecycle$;
+
 -- The restrictive policy complements the mailbox check. A decrypt audit runs
 -- in a separate transaction, so recheck the grant before releasing plaintext.
 CREATE POLICY mailbox_audit_log_jmap_read ON public.mailbox_audit_log
@@ -78,6 +128,7 @@ WITH CHECK (
       SELECT 1 FROM public.mailboxes mb
       JOIN public.users actor ON actor.id = mailbox_audit_log.actor_user_id AND actor.enabled
       WHERE mb.id = mailbox_audit_log.mailbox_id AND mb.enabled
+        AND public.mailbox_lifecycle_access_allowed(mb.id)
         AND (mb.user_id = actor.id OR public.rls_mailbox_delegate_for_current_user(
           mb.id, ARRAY['read','send_as','send_on_behalf','full_access']))
     )
@@ -314,6 +365,213 @@ END;
 $$ LANGUAGE plpgsql;
 
 REVOKE ALL ON FUNCTION public.jmap_email_get(bigint,bigint[],text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_get(bigint,bigint[],text[]) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/jmap_email.sql (jmap_email_query_deleted)
+CREATE OR REPLACE FUNCTION jmap_email_query_deleted(
+  p_mailbox_id BIGINT,
+  p_limit      INT DEFAULT 50,
+  p_position   INT DEFAULT 0
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+  v_result  JSONB := '[]'::JSONB;
+  -- messages%ROWTYPE (not RECORD) so v_row can be passed to message_to_jmap_email().
+  v_row     messages%ROWTYPE;
+  v_total   INT;
+BEGIN
+  SELECT COUNT(*) INTO v_total
+  FROM messages m
+  WHERE m.mailbox_id = p_mailbox_id AND m.is_deleted;
+
+  FOR v_row IN
+    SELECT m.*
+    FROM messages m
+    WHERE m.mailbox_id = p_mailbox_id AND m.is_deleted
+    ORDER BY m.deleted_at DESC, m.id DESC
+    LIMIT p_limit OFFSET p_position
+  LOOP
+    -- Same single-sourced row projection jmap_email_get uses, so the inline
+    -- trash-view objects never re-drift from the live Email/get objects. Deleted-
+    -- specific overlay: deletedAt, plus mailboxIds forced to '{}' (a soft-deleted
+    -- message is detached from its tags — there are no mailboxes to report).
+    v_result := v_result || (
+      message_to_jmap_email(v_row)
+      || jsonb_build_object('deletedAt', v_row.deleted_at, 'mailboxIds', '{}'::JSONB)
+    );
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'ids', (SELECT jsonb_agg(sub.id::TEXT ORDER BY sub.deleted_at DESC, sub.id DESC) FROM (
+      SELECT m.id, m.deleted_at FROM messages m
+      WHERE m.mailbox_id = p_mailbox_id AND m.is_deleted
+      ORDER BY m.deleted_at DESC, m.id DESC
+      LIMIT p_limit OFFSET p_position
+    ) sub),
+    'total', v_total,
+    'position', p_position,
+    'list', v_result
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_email_query_deleted(bigint,integer,integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_query_deleted(bigint,integer,integer) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/jmap_email_submission.sql (jmap_email_submission_get)
+CREATE OR REPLACE FUNCTION jmap_email_submission_get(
+  p_mailbox_id BIGINT,
+  p_ids        BIGINT[] DEFAULT NULL
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+  v_list      JSONB;
+  v_not_found JSONB := '[]'::JSONB;
+  v_state     BIGINT;
+BEGIN
+  SELECT jmap_email_state INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
+
+  SELECT COALESCE(jsonb_agg(row), '[]'::JSONB) INTO v_list
+  FROM (
+    SELECT jsonb_build_object(
+      'id', (sa.payload->>'message_id'),
+      'emailId', (sa.payload->>'message_id'),
+      'undoStatus', 'pending',
+      'sendAt', sa.fire_at,
+      'undoSendBefore', CASE WHEN sa.payload->>'undo' = 'true' THEN sa.fire_at ELSE NULL END
+    ) AS row
+    FROM scheduled_actions sa
+    WHERE sa.mailbox_id = p_mailbox_id          -- R1: ownership
+      AND sa.action_kind = 'send'
+      AND sa.status IN ('pending', 'enqueued')
+      AND (p_ids IS NULL OR (sa.payload->>'message_id')::BIGINT = ANY(p_ids))
+    ORDER BY sa.fire_at ASC
+  ) sub;
+
+  -- #259: report valid requested IDs not found in this mailbox's pending submissions.
+  IF p_ids IS NOT NULL AND COALESCE(array_length(p_ids, 1), 0) > 0 THEN
+    SELECT COALESCE(jsonb_agg(u.req_id::TEXT ORDER BY u.ord), '[]'::JSONB)
+    INTO v_not_found
+    FROM unnest(p_ids) WITH ORDINALITY AS u(req_id, ord)
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM scheduled_actions sa
+      WHERE sa.mailbox_id = p_mailbox_id
+        AND sa.action_kind = 'send'
+        AND sa.status IN ('pending', 'enqueued')
+        AND (sa.payload->>'message_id')::BIGINT = u.req_id
+    );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'state', COALESCE(v_state, 0)::TEXT,
+    'list', v_list,
+    'notFound', v_not_found
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_email_submission_get(bigint,bigint[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_submission_get(bigint,bigint[]) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/send.sql (send_read_receipt)
+CREATE OR REPLACE FUNCTION send_read_receipt(
+  p_mailbox_id BIGINT,
+  p_message_id BIGINT,
+  p_recipient_email TEXT,
+  p_consent BOOLEAN DEFAULT FALSE
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_orig_msg_id   TEXT;
+  v_orig_from     TEXT;
+  v_orig_subject  TEXT;
+  v_orig_received TIMESTAMPTZ;
+  v_mdn_raw       TEXT;
+  v_mdn_msg_id    TEXT;
+  v_now           TIMESTAMPTZ := now();
+  v_boundary      TEXT := 'mdn-boundary-20384727';
+  v_policy        TEXT;
+  v_user_id       BIGINT;
+BEGIN
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+
+  -- Ownership: the message must live in the caller's account mailbox (R1/R3).
+  -- p_mailbox_id is a mailbox id, so scope by mb.id (NOT mb.user_id, which would
+  -- treat the mailbox id as a user id and match zero rows for any real account).
+  PERFORM 1 FROM messages m
+  JOIN mailboxes mb ON mb.id = m.mailbox_id
+  WHERE m.id = p_message_id AND mb.id = p_mailbox_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Message not found'
+      USING ERRCODE = 'BZ002', HINT = jsonb_build_object('type', 'forbidden', 'message_id', p_message_id, 'mailbox_id', p_mailbox_id)::TEXT;
+  END IF;
+
+  -- Resolve the owning (sender) user behind the account mailbox for the policy
+  -- lookup. NULL for a shared/resource mailbox or an unknown one; a NULL user_id
+  -- has no global policy row, so get_read_receipt_policy() falls back to 'ask'.
+  SELECT s.user_id INTO v_user_id FROM account_scope(p_mailbox_id) s;
+
+  -- Privacy gate (the enforcement point — every policy value is honored here).
+  v_policy := get_read_receipt_policy(v_user_id);
+  IF v_policy = 'never' THEN
+    RETURN jsonb_build_object('status', 'suppressed', 'reason', 'policy_never');
+  END IF;
+  IF v_policy = 'ask' AND COALESCE(p_consent, FALSE) = FALSE THEN
+    RETURN jsonb_build_object('status', 'declined', 'reason', 'no_consent');
+  END IF;
+  -- policy 'always', or 'ask' with consent -> fall through and send.
+
+  -- Ownership already established above (mb.id = p_mailbox_id); fetch by message id.
+  SELECT m.message_id, m.from_addr, COALESCE(m.subject, ''),
+         COALESCE(m.sent_at, m.received_at)
+  INTO v_orig_msg_id, v_orig_from, v_orig_subject, v_orig_received
+  FROM messages m WHERE m.id = p_message_id;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('type', 'notFound', 'description', 'message not found');
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM read_receipts WHERE message_id = p_message_id AND recipient_email = p_recipient_email) THEN
+    RETURN jsonb_build_object('status', 'already_sent');
+  END IF;
+
+  v_mdn_msg_id := '<mdn-' || p_message_id || '-' || EXTRACT(EPOCH FROM v_now)::TEXT || '@mailserver>';
+
+  -- email_header_value(): strip CR/LF from echoed original-message fields (From/Subject/
+  -- Message-ID were attacker-supplied on the inbound side) → no MDN header injection.
+  v_mdn_raw := 'From: ' || email_header_value(p_recipient_email) || E'\r\n' ||
+    'To: ' || email_header_value(v_orig_from) || E'\r\n' ||
+    'Message-ID: ' || v_mdn_msg_id || E'\r\n' ||
+    'Date: ' || to_char(v_now AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS +0000') || E'\r\n' ||
+    'Subject: Read: ' || email_header_value(v_orig_subject) || E'\r\n' ||
+    'MIME-Version: 1.0' || E'\r\n' ||
+    'Content-Type: multipart/report; report-type=disposition-notification; boundary="' || v_boundary || '"' || E'\r\n' ||
+    E'\r\n' ||
+    '--' || v_boundary || E'\r\n' ||
+    'Content-Type: text/plain; charset=utf-8' || E'\r\n' || E'\r\n' ||
+    'Your message was displayed on ' || to_char(v_now AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS +0000') || E'\r\n' ||
+    '--' || v_boundary || E'\r\n' ||
+    'Content-Type: message/disposition-notification' || E'\r\n' || E'\r\n' ||
+    'Reporting-UA: mailserver; JMAP Webmail' || E'\r\n' ||
+    'Original-Recipient: rfc822;' || email_header_value(p_recipient_email) || E'\r\n' ||
+    'Final-Recipient: rfc822;' || email_header_value(p_recipient_email) || E'\r\n' ||
+    'Original-Message-ID: ' || email_header_value(v_orig_msg_id) || E'\r\n' ||
+    'Disposition: manual-action/MDN-sent-manually; displayed' || E'\r\n' ||
+    '--' || v_boundary || '--';
+
+  INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status)
+  VALUES (v_mdn_msg_id, p_recipient_email, ARRAY[v_orig_from], v_mdn_raw, 'pending');
+
+  INSERT INTO read_receipts (message_id, received_at, recipient_email, read_at)
+  VALUES (p_message_id, v_orig_received, p_recipient_email, v_now)
+  ON CONFLICT DO NOTHING;
+
+  RETURN jsonb_build_object('status', 'sent', 'mdnMessageId', v_mdn_msg_id);
+END;
+$$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.send_read_receipt(bigint,bigint,text,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.send_read_receipt(bigint,bigint,text,boolean) TO setjoin_app, setjoin_worker;
 
 -- Source: sql/reducers/jmap_email.sql (jmap_email_set_create)
 CREATE OR REPLACE FUNCTION jmap_email_set_create(
@@ -836,6 +1094,19 @@ BEGIN
   IF pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE') THEN
     RAISE EXCEPTION 'V024 leaked schema CREATE';
   END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+    WHERE p.oid IN ('public.mailbox_lifecycle_enabled()'::regprocedure,
+                    'public.mailbox_lifecycle_access_allowed(bigint)'::regprocedure)
+      AND (p.proowner <> 'setjoin_worker'::regrole OR NOT p.prosecdef OR p.provolatile <> 's'
+        OR NOT COALESCE('search_path=pg_catalog, public' = ANY(p.proconfig), false)
+        OR pg_catalog.has_function_privilege('public',p.oid,'EXECUTE')
+        OR NOT pg_catalog.has_function_privilege('setjoin_worker',p.oid,'EXECUTE'))
+  ) OR NOT pg_catalog.has_function_privilege(
+    'setjoin_app','public.mailbox_lifecycle_access_allowed(bigint)','EXECUTE'
+  ) THEN
+    RAISE EXCEPTION 'V024 requires worker-owned lifecycle helpers and application access checks';
+  END IF;
   FOREACH v_table IN ARRAY ARRAY[
     'public.users'::regclass, 'public.mailboxes'::regclass, 'public.mailbox_delegates'::regclass,
     'public.messages'::regclass, 'public.message_attachments'::regclass,
@@ -855,6 +1126,9 @@ BEGIN
   FOR v_fn IN SELECT * FROM (VALUES
     ('public.reset_sending_quotas()'::regprocedure, true, true, true),
     ('public.jmap_email_get(bigint,bigint[],text[])'::regprocedure, true, true, false),
+    ('public.jmap_email_query_deleted(bigint,integer,integer)'::regprocedure, true, true, true),
+    ('public.jmap_email_submission_get(bigint,bigint[])'::regprocedure, true, true, true),
+    ('public.send_read_receipt(bigint,bigint,text,boolean)'::regprocedure, true, true, false),
     ('public.jmap_email_set_create(bigint,jsonb)'::regprocedure, true, true, false),
     ('public.message_to_jmap_email(public.messages)'::regprocedure, true, false, true),
     ('public.mail_inline_prepare(bigint,bigint,jsonb)'::regprocedure, false, false, false),

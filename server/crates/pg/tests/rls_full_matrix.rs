@@ -347,9 +347,8 @@ enum GucMode {
     /// (e.g. `migration_checkpoints` and `migration_source_instances`):
     /// BOTH swapped pairs `(USER_A, MAILBOX_B)` and `(USER_B, MAILBOX_A)` MUST deny.
     BothRequired,
-    /// Policy keys on `user_id = current_user_id OR mailbox_id = current_mailbox_id`
-    /// (`mailboxes`, `mailbox_delegates`): Tenant B `(USER_B, MAILBOX_B)` denied on all 4 ops;
-    /// unset/empty GUC denied on all 4 ops.
+    /// Mailboxes admit the selected mailbox or its owner. With a user GUC, delegate
+    /// rows are visible only to the owner and the named delegate. Only owners write grants.
     MailboxOrOwnerUser,
     /// Zero permissive policies for `setjoin_app` (`identity_auth_link_elevations`,
     /// `identity_media_admissions`): pure default-deny on ALL ops even for Tenant A.
@@ -3494,19 +3493,24 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                         assert_eq!(err.code().map(|c| c.code()), Some("42501"));
                         rollback_tx(app).await;
                     }
-                    set_scope(app, Some(USER_B), Some(MAILBOX_A)).await;
-                    assert_eq!(select_count_in_tx(app, probe.table, probe.where_a).await, 1);
-                    assert_update_denied(app, probe, "delegate scope").await;
-                    assert_delete_denied(app, probe, "delegate scope").await;
-                    assert_insert_denied_42501(
-                        app,
-                        probe.table,
-                        probe.insert_a_sql,
-                        "delegate scope",
-                    )
-                    .await;
-                    rollback_tx(app).await;
+                    // The probe seeds a read grant for 910003 on MAILBOX_A.
+                    for (user, visible, ctx) in [
+                        (USER_B, 0, "unrelated user"),
+                        (910003, 1, "named delegate"),
+                    ] {
+                        set_scope(app, Some(user), Some(MAILBOX_A)).await;
+                        assert_eq!(
+                            select_count_in_tx(app, probe.table, probe.where_a).await,
+                            visible,
+                            "grant visibility for {ctx}"
+                        );
+                        assert_update_denied(app, probe, ctx).await;
+                        assert_delete_denied(app, probe, ctx).await;
+                        assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, ctx).await;
+                        rollback_tx(app).await;
+                    }
                     set_scope(app, Some(USER_A), Some(MAILBOX_B)).await;
+                    assert_eq!(select_count_in_tx(app, probe.table, probe.where_a).await, 1);
                     assert_eq!(
                         app.execute(
                             "UPDATE mailbox_delegates SET permission=permission WHERE mailbox_id=920001 AND user_id=910003 AND permission='read'",
@@ -3523,6 +3527,15 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                         "bound owner",
                     )
                     .await;
+                    assert_eq!(
+                        app.execute(
+                            "DELETE FROM mailbox_delegates WHERE mailbox_id=920001 AND user_id=910003 AND permission='read'",
+                            &[],
+                        )
+                        .await
+                        .expect("owner can revoke the grant"),
+                        1
+                    );
                     rollback_tx(app).await;
                 }
                 // Verify (USER_B, MAILBOX_A) is denied on `mailboxes` INSERT.
