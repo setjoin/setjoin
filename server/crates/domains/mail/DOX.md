@@ -178,3 +178,14 @@ against edited text. [Welcome mail](src/welcome.rs) checks locale and revision,
 UTF-16 selections, inert previews, simulated receipts and measured control edges.
 Only a matching save can clear edits. [Unit tests](src/tests.rs) use synthetic
 data. No routes, database calls, browser measurements, rule execution or delivery.
+
+## Rule Health cleanup
+
+The [Stage A planner for #804](../rules/src/health/cleanup.rs) extends
+[personal rule diagnostics](../rules/DOX.md#personal-rule-diagnostics) in
+`setjoin-rules`. It proposes narrowing a High-Regret rule or excluding
+protected messages, disabling or deleting a Dead rule, and reordering or
+merging a Shadowed rule. Confirmation must match the live tenant, owner,
+mailbox, revision, finding, blocker and action. Reloading a scoped dismissal
+hides that rule's findings while preserving its stop. Plans are in memory
+only. Storage, rule edits, HTTP and Webmail integration remain pending.

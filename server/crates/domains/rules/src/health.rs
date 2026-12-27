@@ -1,4 +1,8 @@
 //! Side-effect-free diagnostics for one already authorized personal delivery snapshot.
+#![forbid(unsafe_code)]
+
+pub mod cleanup;
+
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -9,6 +13,8 @@ use setjoin_edge_contract::generated::{
 };
 
 use crate::{input, PERSONAL_RULE_CAP};
+
+const DEAD_AFTER: Duration = Duration::from_secs(5_184_000); // 60 continuous days
 
 /// A persisted personal rule. The caller supplies a proven continuous enablement
 /// interval only when known. Creation and last edit times cannot establish it.
@@ -27,7 +33,7 @@ pub struct PersonalRule<'a> {
     pub dismissed: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finding {
     HighRegret { rule_id: i64 },
     Dead { rule_id: i64 },
@@ -37,23 +43,32 @@ pub enum Finding {
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidSnapshot;
 
+fn check_count(count: usize) -> Result<(), InvalidSnapshot> {
+    if i64::try_from(count).map_err(|_| InvalidSnapshot)? > PERSONAL_RULE_CAP {
+        return Err(InvalidSnapshot);
+    }
+    Ok(())
+}
+
 /// Return findings in delivery order. A dismissal hides the finding, never
-/// the effect of an earlier stopping rule. No state is read or changed here.
+/// the effect of an earlier stopping rule. This read-only projection filters
+/// foreign rows. Use [cleanup] for strict owner checks before planning changes.
 pub fn diagnose(
     mailbox: MailboxId,
     rules: &[PersonalRule<'_>],
 ) -> Result<Vec<Finding>, InvalidSnapshot> {
+    check_count(rules.len())?;
     let mut ordered = Vec::new();
     let mut ids = BTreeSet::new();
     for rule in rules.iter().filter(|r| r.mailbox == mailbox) {
         if rule.id <= 0
             || !ids.insert(rule.id)
-            || ids.len() > PERSONAL_RULE_CAP as usize
             || !(0..=100).contains(&rule.priority)
             || !(0..=rule.match_count).contains(&rule.rescue_count)
         {
             return Err(InvalidSnapshot);
         }
+        validate_conditions(rule.conditions)?;
         if rule.enabled && input::server_executes(&rule.run_on) {
             ordered.push(rule);
         }
@@ -65,16 +80,13 @@ pub fn diagnose(
     for rule in ordered {
         let rule_id = rule.id;
         if !rule.dismissed {
-            if rule.rescue_count >= 3
-                && i128::from(rule.rescue_count) * 10 >= i128::from(rule.match_count)
-            {
+            let scaled = i128::from(rule.rescue_count)
+                .checked_mul(10)
+                .ok_or(InvalidSnapshot)?;
+            if rule.rescue_count >= 3 && scaled >= i128::from(rule.match_count) {
                 findings.push(Finding::HighRegret { rule_id });
             }
-            if rule.match_count == 0
-                && rule
-                    .enabled_for
-                    .is_some_and(|age| age >= Duration::from_secs(60 * 86_400))
-            {
+            if rule.match_count == 0 && rule.enabled_for.is_some_and(|age| age >= DEAD_AFTER) {
                 findings.push(Finding::Dead { rule_id });
             }
         }
@@ -96,6 +108,64 @@ pub fn diagnose(
     Ok(findings)
 }
 
+// In-memory DTOs have no streaming body limit. Bound the tree and each string
+// before validation or serialization, including branches we cannot use as proof.
+fn validate_conditions(program: &RuleConditionProgram) -> Result<(), InvalidSnapshot> {
+    let mut remaining = input::MAX_ENTRIES;
+    match program {
+        RuleConditionProgram::RuleConditionNodeArray(nodes) => {
+            check_nodes(nodes, input::MAX_DEPTH, &mut remaining)?;
+        }
+        RuleConditionProgram::RuleConditionGroup(group) => {
+            remaining = remaining.checked_sub(1).ok_or(InvalidSnapshot)?;
+            let depth = input::MAX_DEPTH.checked_sub(1).ok_or(InvalidSnapshot)?;
+            check_nodes(&group.conditions, depth, &mut remaining)?;
+        }
+        RuleConditionProgram::RuleConditionLeaf(leaf) => check_leaf(leaf)?,
+    }
+    // Include JSON escaping and structural bytes in the same personal program cap.
+    let mut buffer = [0; input::PERSONAL_PROGRAM_BYTES];
+    serde_json::to_writer(buffer.as_mut_slice(), program).map_err(|_| InvalidSnapshot)
+}
+
+fn check_nodes(
+    nodes: &[RuleConditionNode],
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<(), InvalidSnapshot> {
+    *remaining = remaining.checked_sub(nodes.len()).ok_or(InvalidSnapshot)?;
+    for node in nodes {
+        match node {
+            RuleConditionNode::RuleConditionLeaf(leaf) => check_leaf(leaf)?,
+            RuleConditionNode::RuleConditionGroup(group) => {
+                let next = depth.checked_sub(1).ok_or(InvalidSnapshot)?;
+                check_nodes(&group.conditions, next, remaining)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_leaf(leaf: &RuleConditionLeaf) -> Result<(), InvalidSnapshot> {
+    if leaf.field.len() > input::PERSONAL_PROGRAM_BYTES
+        || leaf.op.len() > input::PERSONAL_PROGRAM_BYTES
+    {
+        return Err(InvalidSnapshot);
+    }
+    match &leaf.value {
+        Some(RuleConditionValue::String(value))
+            if value.len() > input::PERSONAL_PROGRAM_BYTES || value.contains('\0') =>
+        {
+            return Err(InvalidSnapshot);
+        }
+        Some(RuleConditionValue::Float64(value)) if !value.is_finite() => {
+            return Err(InvalidSnapshot)
+        }
+        _ => {}
+    }
+    input::validate_leaf(leaf, true).map_err(|_| InvalidSnapshot)
+}
+
 // The replay exception narrows a later rule without relaxing its required
 // equalities. It cannot prove an earlier stop because protection can change.
 #[derive(Default)]
@@ -105,7 +175,6 @@ struct Conjunction<'a> {
 }
 
 fn conjunction(program: &RuleConditionProgram) -> Option<Conjunction<'_>> {
-    input::validate_programs(Some(program), None, true).ok()?;
     let mut terms = Conjunction::default();
     match program {
         RuleConditionProgram::RuleConditionNodeArray(nodes) => collect(nodes, &mut terms)?,
