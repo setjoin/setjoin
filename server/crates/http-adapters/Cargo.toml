@@ -88,3 +88,7 @@ workspace = true
 [[test]]
 name = "exchange_se_conformance"
 path = "tests/exchange_se_conformance.rs"
+
+[[test]]
+name = "outlook_ltsc_autodiscover_e2e"
+path = "tests/outlook_ltsc_autodiscover_e2e.rs"
