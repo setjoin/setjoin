@@ -536,6 +536,22 @@ Resolve by reference ID and use `Resolved::verify` to check target identity,
 display text and page independently. Structural edits and reload invalidate
 pages. Supply fresh layout with `set_page` before expecting a page verdict.
 The module's unit tests exercise edits, broken links, reload and limits.
+## DOCX table pagination (B03 Stage A, #1069)
+
+[`docx_table_pagination`](src/docx_table_pagination.rs) works in memory on one
+table of measured rows. Supply integer twips and include reserved page header
+and footer space in the margins. `paginate_table` fills the body width and
+may split ordinary rows at whole twips. `validate_pagination` also accepts
+other break positions and checks source indices, offsets, heights and order.
+Each page needs the complete leading header group and some body content.
+An oversized `cantSplit` row fails. A `keepWithNext` row must end on the page
+where its successor starts. Floating figures must fit inside the margins on
+their caller-resolved anchor page. All indices start at zero.
+
+The [B03 flow limits](../../office-docx/DOX.md#b03-tables-and-pictures-1069)
+allow 16,384 rows, 16,384 pages, 512 figures and 262,144 fragments including
+header copies. Unit tests cover malformed layouts and budget exhaustion.
+This check leaves DOCX parsing, rendering and Drive handoffs unchanged.
 
 ## Native DOCX version handoff (#1066)
 
