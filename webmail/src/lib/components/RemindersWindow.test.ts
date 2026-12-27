@@ -131,6 +131,28 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		await screen.findByText('Notify support');
 	});
 
+	it('suppresses equivalent offsets on reconnect but announces the next snooze', async () => {
+		updateMailIdentity({ email: 'offset@example.test', userId: 86, hasMailbox: true }, true, false);
+		sessionStorage.setItem('setjoin.reminders.seen.86', JSON.stringify(['r1:2026-12-24T17:00:00+08:00']));
+		h.reminderGet.mockResolvedValue([first]);
+		render(RemindersWindow);
+		await screen.findByText(first.title);
+		await settled();
+		const live = screen.getByRole('status');
+		expect(live.textContent).toBe('');
+		h.reminderGet.mockResolvedValue([{ ...first, snoozedUntil: '2026-12-24T10:00:00Z' }]);
+		await h.refresh!();
+		await settled();
+		expect(live).toHaveTextContent(first.title);
+		const announcement = Array.from(live.childNodes).find(node => node.textContent?.includes(first.title));
+		expect(announcement).toBeDefined();
+		h.reminderGet.mockResolvedValue([{ ...first, snoozedUntil: '2026-12-24T05:00:00-05:00' }]);
+		await h.refresh!();
+		await settled();
+		expect(announcement?.parentNode).toBe(live);
+		endMailLogin();
+	});
+
 	it('persists only firing keys across remounts and announces a new snooze once', async () => {
 		updateMailIdentity({ email: 'seen@example.test', userId: 85, hasMailbox: true }, true, false);
 		const view = render(RemindersWindow);

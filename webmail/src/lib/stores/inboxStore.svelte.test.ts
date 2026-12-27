@@ -8,6 +8,10 @@ const loadSession = vi.fn();
 const mailboxGet = vi.fn();
 const emailQuery = vi.fn();
 const emailGet = vi.fn();
+const emailSet = vi.fn();
+vi.mock('$lib/jmap/offline-client', () => ({
+	emailSet: (...args: unknown[]) => emailSet(...args),
+}));
 const emailSubmissionQuery = vi.fn();
 const emailSubmissionGet = vi.fn();
 const emailBundles = vi.fn();
@@ -53,6 +57,7 @@ vi.mock('$lib/jmap/savedsearches', () => ({
 
 import { protectRead, readMail } from '$lib/mail/protectedMail';
 import { InboxStore } from './inboxStore.svelte';
+import { EmailActionStore } from './emailActionStore.svelte';
 
 // ── Fixtures ──
 function mb(id: string, overrides: Partial<Mailbox> = {}): Mailbox {
@@ -1121,6 +1126,49 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 	});
 });
 
+describe('InboxStore follow-up reads', () => {
+	it.each([true, false])('keeps an unflag when Email/get finishes before confirmation: %s', async readFirst => {
+		const s = new InboxStore();
+		const actions = new EmailActionStore(s);
+		const scheduled = () => em('a', {
+			keywords: { $flagged: true, $seen: true },
+			flagDueAt: '2026-06-14T17:00:00Z', flagReminderAt: '2026-06-14T16:00:00Z',
+			bodyText: 'Full message',
+		});
+		const row = { ...scheduled(), bodyText: undefined };
+		emailSet.mockReset();
+		s.selectedEmail = row;
+		s.threadEmails = [scheduled()];
+		let finishRead!: (emails: Email[]) => void;
+		let finishWrite!: () => void;
+		emailGet.mockReturnValueOnce(new Promise<Email[]>(resolve => { finishRead = resolve; }));
+		emailSet.mockReturnValueOnce(new Promise<void>(resolve => { finishWrite = resolve; })
+			.then(() => ({ kind: 'online', response: { updated: { a: null } } })));
+		const read = s.loadSelectedEmail(row, () => true);
+		const write = actions.dispatch({ type: 'star', email: row });
+		await vi.waitFor(() => expect(emailSet).toHaveBeenCalled());
+		if (readFirst) {
+			finishRead([scheduled()]);
+			await read;
+		}
+		finishWrite();
+		await write;
+		if (!readFirst) {
+			finishRead([scheduled()]);
+			await read;
+		}
+		expect(s.selectedEmail.bodyText).toBe('Full message');
+		for (const copy of [s.selectedEmail, s.threadEmails[0]]) {
+			expect(copy).toMatchObject({ keywords: { $flagged: false, $seen: true } });
+			expect(copy.flagDueAt).toBeUndefined();
+			expect(copy.flagReminderAt).toBeUndefined();
+		}
+		emailGet.mockResolvedValueOnce([scheduled()]);
+		await s.loadSelectedEmail(row, () => true);
+		expect(s.selectedEmail.flagDueAt).toBe(scheduled().flagDueAt);
+	});
+});
+
 describe('InboxStore.loadThread — conversation-view depth', () => {
 	it('fetches the thread and sorts messages oldest→newest into threadEmails', async () => {
 		threadGet.mockResolvedValue([{ id: 't1', emailIds: ['a', 'b', 'c'] }]);
@@ -1252,6 +1300,29 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 
 		expect(threadGet).toHaveBeenCalledWith(['solo'], null, expect.any(AbortSignal));
 		expect(s.threadEmails.map((e) => e.id)).toEqual(['solo']);
+	});
+
+	it('replays a confirmed unflag on the detached fallback when the thread read fails', async () => {
+		const s = new InboxStore();
+		const opened = em('a', {
+			threadId: 'tx', keywords: { $flagged: true, $seen: true },
+			flagDueAt: '2026-06-14T17:00:00Z', flagReminderAt: '2026-06-14T16:00:00Z',
+		});
+		s.selectedEmail = opened;
+		let fail!: (error: Error) => void;
+		threadGet.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+		const read = s.loadThread(opened);
+		s.selectedEmail = { ...opened, keywords: { ...opened.keywords } };
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { updated: { a: null } } });
+		await new EmailActionStore(s).dispatch({ type: 'star', email: s.selectedEmail });
+		expect(opened.flagDueAt).toBeDefined();
+		fail(new Error('thread unavailable'));
+		await read;
+		expect(s.threadEmails).toHaveLength(1);
+		const [card] = s.threadEmails;
+		expect(card).toMatchObject({ id: 'a', keywords: { $flagged: false, $seen: true } });
+		expect(card.flagDueAt).toBeUndefined();
+		expect(card.flagReminderAt).toBeUndefined();
 	});
 
 	it('falls back to the single email when the thread fetch fails', async () => {

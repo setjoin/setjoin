@@ -31,7 +31,7 @@
 	import { getWebmailSyncCoordinator, subscribeMailboxInvalidated } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { calendarSubscriptions, formatSyncedAgo } from '$lib/stores/calendarSubscriptions.svelte';
-	import { fetchTasks, priorityColor } from '$lib/stores/tasks';
+	import { fetchTasks, isTaskAccessLoss, priorityColor } from '$lib/stores/tasks';
 	import { parseError } from '$lib/errors';
 	import type { JmapSession, CalendarEvent, FreeSlot, EventAttendee, Delegation, EventAlarm, Task, AvailabilityResult, AvailabilityQuery, AvailabilityInterval, AvailabilitySlot, ContactCard } from '$lib/types/jmap';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
@@ -443,6 +443,12 @@
 		window.removeEventListener('pointerup', onDragEnd);
 	});
 
+	function clearCalendarTasks() {
+		calendarTasks = [];
+		selectedTask = null;
+		loadedTaskRangeKey = '';
+	}
+
 	async function refreshEvents() {
 		if (!alive) return;
 		const seq = ++refreshSeq;
@@ -455,10 +461,7 @@
 		try {
 			const range = getViewRange($selectedDate, $viewMode);
 			const rangeKey = `${range.start.toISOString()}..${range.end.toISOString()}`;
-			if (rangeKey !== loadedTaskRangeKey) {
-				calendarTasks = [];
-				loadedTaskRangeKey = '';
-			}
+			if (rangeKey !== loadedTaskRangeKey) clearCalendarTasks();
 			const loadPromise = eventsStore.load(range.start, range.end, { isActive: () => alive });
 			expectedEventSeq = eventsStore.loadSeq;
 			await loadPromise;
@@ -470,13 +473,25 @@
 				isCurrent
 			);
 			if (!isCurrent()) return;
-			calendarTasks = dueTasks;
+			// A task can move between Task/query and Task/get.
+			calendarTasks = dueTasks.filter(task => {
+				if (!task.dueAt || task.status === 'completed' || task.status === 'cancelled') return false;
+				const due = Date.parse(task.dueAt);
+				return due > range.start.getTime() && due < range.end.getTime();
+			});
+			if (selectedTask) {
+				selectedTask = calendarTasks.find(task => task.id === selectedTask?.id) ?? null;
+			}
 			loadedTaskRangeKey = rangeKey;
 			refreshError = '';
 		} catch (e) {
-			if (isCurrent()) {
-				refreshError = parseError(e).message;
-			}
+			if (!alive) return;
+			if (isTaskAccessLoss(e)) {
+				// Even a superseded read can revoke access while another refresh is in flight.
+				refreshSeq++;
+				clearCalendarTasks();
+			} else if (!isCurrent()) return;
+			refreshError = parseError(e).message;
 		}
 	}
 
@@ -600,7 +615,6 @@
 		const map = new Map<string, Task[]>();
 		for (const task of calendarTasks) {
 			if (!task.dueAt) continue;
-			if (task.status === 'completed' || task.status === 'cancelled') continue;
 			const day = localDayKey(new Date(task.dueAt));
 			const list = map.get(day) || [];
 			list.push(task);
@@ -2167,7 +2181,6 @@
 	// QoL #16 — tasks due on/after the agenda's start date, done/cancelled hidden.
 	let agendaTasks = $derived(calendarTasks
 		.filter((task) => task.dueAt && new Date(task.dueAt) >= new Date($selectedDate))
-		.filter((task) => task.status !== 'completed' && task.status !== 'cancelled')
 		.sort((a, b) => new Date(a.dueAt!).getTime() - new Date(b.dueAt!).getTime()));
 
 	let userIsAttendee = $derived(editingEvent && (editingEvent.attendees || []).some(
@@ -2559,6 +2572,9 @@
 	{#if selectedTask}
 		<p>{t('calendar.task_number', { id: selectedTask.id })}</p>
 		<p>{t('calendar.task_due')} {formatDateShort(selectedTask.dueAt)} {formatTime(selectedTask.dueAt)}</p>
+		{#if selectedTask.reminderAt}
+			<p>{t('tasks.form.reminder')} <time datetime={selectedTask.reminderAt}>{formatDateShort(selectedTask.reminderAt)} {formatTime(selectedTask.reminderAt)}</time></p>
+		{/if}
 		{#if selectedTask.description}<p class="detail-desc">{selectedTask.description}</p>{/if}
 	{/if}
 </Drawer>

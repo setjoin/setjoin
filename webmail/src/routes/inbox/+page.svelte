@@ -11,7 +11,6 @@
 	import {
 		loadSession,
 		emailGet,
-		FULL_EMAIL_PROPS,
 		getAccountId,
 		getDelegatedAccounts,
 		isJmapMethodError,
@@ -23,7 +22,7 @@
 	import { logger } from '$lib/logger';
 	import { selectionFromUrl, taskFromEmail, replyAllRecipients, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
 	import { isCiphertext } from '$lib/mail/protectedMail';
-	import { blocks, composeSource, messagePolicy, threadWithListSensitivity, withKnownSensitivity, withReplySensitivity } from '$lib/mail/sensitivity';
+	import { blocks, composeSource, messagePolicy, threadWithListSensitivity, withReplySensitivity } from '$lib/mail/sensitivity';
 	import { InboxStore } from '$lib/stores/inboxStore.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
@@ -587,8 +586,7 @@
 		// message on open — otherwise the reading pane falls back to the 256-char preview
 		// and HTML mail never renders. Merge so the pane doesn't flash empty.
 		try {
-			const [full] = await emailGet([email.id], FULL_EMAIL_PROPS, store.workspaceSignal, store.accountOverride);
-			if (full && current()) store.selectedEmail = withKnownSensitivity(full, email);
+			await store.loadSelectedEmail(email, current);
 		} catch { /* keep the list item on fetch failure */ }
 		// Conversation-view depth: stack the whole thread as collapsible cards.
 		if (current()) store.loadThread(email);
