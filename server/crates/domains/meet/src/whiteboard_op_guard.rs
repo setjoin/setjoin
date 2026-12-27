@@ -34,12 +34,15 @@ pub struct Policy {
 }
 
 /// Verified session facts. Active requires live admission and entitlement.
+/// A board write grant is required even for the host and presenter.
 #[derive(Clone, Copy)]
 pub struct Actor {
     pub scope: Scope,
     pub identity: Identity,
     pub role: Role,
     pub active: bool,
+    pub revoked: bool,
+    pub can_write: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +53,7 @@ pub enum Denial {
     PresenterRequired,
     InvalidOperation,
     Duplicate,
+    RevisionConflict,
     InvalidPointCount,
     InvalidCoordinate,
     DegenerateShape,
@@ -98,6 +102,8 @@ pub enum Drawing<'a, Text> {
 pub struct Operation<'a> {
     pub scope: Scope,
     pub id: u64,
+    /// Board revision observed by the author, starting at zero.
+    pub base_revision: u64,
     pub drawing: Drawing<'a, &'a str>,
 }
 
@@ -106,6 +112,8 @@ pub struct Admission<'a> {
     pub scope: Scope,
     pub author: i64,
     pub id: u64,
+    /// Board revision after this operation.
+    pub revision: u64,
     pub drawing: Drawing<'a, String>,
 }
 
@@ -193,6 +201,12 @@ impl WhiteboardOpGuard {
         })
     }
 
+    /// Each accepted operation adds one key, never evicted during the board's
+    /// lifetime. MAX_BOARD_OPS bounds the revision independently of client IDs.
+    pub fn revision(&self) -> u64 {
+        self.seen.len() as u64
+    }
+
     fn authorize(&self, policy: Policy, actor: Actor, target: Scope) -> Result<i64, Denial> {
         if policy.scope != self.scope || actor.scope != self.scope || target != self.scope {
             return Err(Denial::InvalidScope);
@@ -200,8 +214,10 @@ impl WhiteboardOpGuard {
         if matches!(policy.access, Access::PresenterOnly(..=0)) {
             return Err(Denial::InvalidPolicy);
         }
-        let (Identity::User(user @ 1..), Role::Host | Role::Member, true) =
-            (actor.identity, actor.role, actor.active)
+        if !actor.active || actor.revoked || !actor.can_write {
+            return Err(Denial::Forbidden);
+        }
+        let (Identity::User(user @ 1..), Role::Host | Role::Member) = (actor.identity, actor.role)
         else {
             return Err(Denial::Forbidden);
         };
@@ -237,6 +253,9 @@ impl WhiteboardOpGuard {
         let key = (author, op.id);
         if self.seen.contains(&key) {
             return Err(Denial::Duplicate);
+        }
+        if op.base_revision != self.revision() {
+            return Err(Denial::RevisionConflict);
         }
         let bytes = self
             .bytes
@@ -274,6 +293,7 @@ impl WhiteboardOpGuard {
             scope: self.scope,
             author,
             id: op.id,
+            revision: self.revision(),
             drawing,
         })
     }
@@ -297,6 +317,8 @@ mod tests {
         identity: Identity::User(7),
         role: Role::Member,
         active: true,
+        revoked: false,
+        can_write: true,
     };
     const A: Point = Point {
         x: -MAX_COORDINATE,
@@ -308,9 +330,14 @@ mod tests {
     };
 
     fn stroke(id: u64) -> Operation<'static> {
+        stroke_at(id, 0)
+    }
+
+    fn stroke_at(id: u64, base_revision: u64) -> Operation<'static> {
         Operation {
             scope: SCOPE,
             id,
+            base_revision,
             drawing: Drawing::Stroke(&[A, B]),
         }
     }
@@ -361,7 +388,7 @@ mod tests {
                 );
             }
         }
-        assert!(board.admit(OPEN, MEMBER, 0, 100, stroke(2)).is_ok());
+        assert!(board.admit(OPEN, MEMBER, 0, 100, stroke_at(2, 1)).is_ok());
     }
 
     #[test]
@@ -427,7 +454,104 @@ mod tests {
             board.admit(locked(8), MEMBER, 0, 100, stroke(1)).err(),
             Some(Denial::PresenterRequired)
         );
-        assert!(board.admit(locked(8), host, 0, 100, stroke(1)).is_ok());
+        assert!(board
+            .admit(locked(8), host, 0, 100, stroke_at(1, 1))
+            .is_ok());
+    }
+
+    #[test]
+    fn competing_authors_must_rebase_without_losing_their_operation_id() -> Result<(), Denial> {
+        let mut board = guard();
+        let other = Actor {
+            identity: Identity::User(8),
+            ..MEMBER
+        };
+        assert_eq!(board.revision(), 0);
+        let first = board.admit(OPEN, MEMBER, 10, 100, stroke(99))?;
+        assert_eq!(first.revision, 1);
+        for base in [0, 2, u64::MAX] {
+            assert_eq!(
+                board.admit(OPEN, other, 11, 100, stroke_at(99, base)).err(),
+                Some(Denial::RevisionConflict)
+            );
+        }
+        assert_eq!(board.revision(), 1);
+        assert_eq!(board.bytes, 100);
+        assert_eq!(board.recent.len(), 1);
+        let second = board.admit(OPEN, other, 12, 100, stroke_at(99, first.revision))?;
+        assert_eq!(second.revision, 2);
+        assert_eq!(
+            board.admit(OPEN, other, 12, 100, stroke_at(99, 1)).err(),
+            Some(Denial::Duplicate)
+        );
+        let third = board.admit(OPEN, MEMBER, 12, 100, stroke_at(1, second.revision))?;
+        assert_eq!(third.revision, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn revoked_and_view_only_presenters_cannot_write_or_probe_replays() -> Result<(), Denial> {
+        let mut board = guard();
+        let locked = Policy {
+            access: Access::PresenterOnly(7),
+            ..OPEN
+        };
+        let first = board.admit(OPEN, MEMBER, 0, 100, stroke(1))?;
+        for actor in [
+            Actor {
+                revoked: true,
+                ..MEMBER
+            },
+            Actor {
+                can_write: false,
+                ..MEMBER
+            },
+        ] {
+            for policy in [OPEN, locked] {
+                for op in [stroke(1), stroke(2), stroke_at(2, first.revision)] {
+                    assert_eq!(
+                        board.admit(policy, actor, 1, 100, op).err(),
+                        Some(Denial::Forbidden)
+                    );
+                }
+            }
+        }
+        assert_eq!(board.revision(), 1);
+        assert_eq!(board.bytes, 100);
+        assert_eq!(board.recent.len(), 1);
+        let next = board.admit(locked, MEMBER, 2, 100, stroke_at(2, first.revision))?;
+        assert_eq!(next.revision, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stroke_limits_apply_together_before_advancing_the_board() -> Result<(), Denial> {
+        let mut board = guard();
+        let mut points = [A; MAX_POINTS + 1];
+        points[MAX_POINTS - 1].y = MAX_COORDINATE + 1.0;
+        for (len, denial) in [
+            (MAX_POINTS + 1, Denial::InvalidPointCount),
+            (MAX_POINTS, Denial::InvalidCoordinate),
+        ] {
+            let op = Operation {
+                drawing: Drawing::Stroke(&points[..len]),
+                ..stroke(1)
+            };
+            assert_eq!(
+                board.admit(OPEN, MEMBER, 0, MAX_OP_BYTES, op).err(),
+                Some(denial)
+            );
+        }
+        assert_eq!(board.revision(), 0);
+        assert_eq!(board.bytes, 0);
+        assert!(board.recent.is_empty());
+        points[MAX_POINTS - 1].y = MAX_COORDINATE;
+        let op = Operation {
+            drawing: Drawing::Stroke(&points[..MAX_POINTS]),
+            ..stroke(1)
+        };
+        assert_eq!(board.admit(OPEN, MEMBER, 0, MAX_OP_BYTES, op)?.revision, 1);
+        Ok(())
     }
 
     #[test]
@@ -547,22 +671,25 @@ mod tests {
         };
         for id in (1..=MAX_USER_OPS_PER_SECOND as u64).rev() {
             let time = if id == 1 { 1 } else { 0 };
-            assert!(board.admit(OPEN, MEMBER, time, 100, stroke(id)).is_ok());
+            let op = stroke_at(id, board.revision());
+            assert!(board.admit(OPEN, MEMBER, time, 100, op).is_ok());
         }
+        let next = stroke_at(100, board.revision());
         assert_eq!(
-            board.admit(OPEN, host, 999, 100, stroke(100)).err(),
+            board.admit(OPEN, host, 999, 100, next).err(),
             Some(Denial::RateLimited)
         );
-        assert!(board.admit(OPEN, other, 999, 100, stroke(1)).is_ok());
-        assert!(board.admit(OPEN, host, 1000, 100, stroke(100)).is_ok());
+        let op = stroke_at(1, board.revision());
+        assert!(board.admit(OPEN, other, 999, 100, op).is_ok());
+        let op = stroke_at(100, board.revision());
+        assert!(board.admit(OPEN, host, 1000, 100, op).is_ok());
         assert_eq!(board.recent.len(), 3);
         assert_eq!(
             board.admit(OPEN, host, 1000, 100, stroke(1)).err(),
             Some(Denial::Duplicate)
         );
-        assert!(board
-            .admit(OPEN, MEMBER, u64::MAX, 100, stroke(101))
-            .is_ok());
+        let op = stroke_at(101, board.revision());
+        assert!(board.admit(OPEN, MEMBER, u64::MAX, 100, op).is_ok());
         assert_eq!(
             board.admit(OPEN, MEMBER, 0, 100, stroke(102)).err(),
             Some(Denial::ClockRegression)
@@ -580,14 +707,19 @@ mod tests {
             let time = (i / MAX_BOARD_OPS_PER_SECOND) as u64 * 1000;
             if i == MAX_BOARD_OPS_PER_SECOND {
                 assert_eq!(
-                    board.admit(OPEN, actor, 999, 100, stroke(1)).err(),
+                    board
+                        .admit(OPEN, actor, 999, 100, stroke_at(1, i as u64))
+                        .err(),
                     Some(Denial::RateLimited)
                 );
             }
-            assert!(board.admit(OPEN, actor, time, 100, stroke(1)).is_ok());
+            assert!(board
+                .admit(OPEN, actor, time, 100, stroke_at(1, i as u64))
+                .is_ok());
         }
+        let op = stroke_at(2, MAX_BOARD_OPS as u64);
         assert_eq!(
-            board.admit(OPEN, MEMBER, u64::MAX, 100, stroke(2)).err(),
+            board.admit(OPEN, MEMBER, u64::MAX, 100, op).err(),
             Some(Denial::BoardFull)
         );
     }
@@ -598,6 +730,7 @@ mod tests {
         for (id, bytes, reason) in [
             (0, 100, Denial::InvalidOperation),
             (1, 0, Denial::InvalidOperation),
+            (1, MAX_OP_BYTES + 1, Denial::FrameTooLarge),
             (1, usize::MAX, Denial::FrameTooLarge),
         ] {
             assert_eq!(
@@ -610,7 +743,7 @@ mod tests {
             .admit(OPEN, MEMBER, 0, MAX_OP_BYTES, stroke(1))
             .is_ok());
         assert_eq!(
-            board.admit(OPEN, MEMBER, 1000, 1, stroke(2)).err(),
+            board.admit(OPEN, MEMBER, 1000, 1, stroke_at(2, 1)).err(),
             Some(Denial::BoardFull)
         );
         assert_eq!(board.bytes, MAX_BOARD_BYTES);
