@@ -9,10 +9,11 @@
 //! A confirmed replay permanently occupies one slot for this guard's lifetime.
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_SKEW_SECONDS: i64 = 60;
 pub const MAX_IDS_PER_TENANT: usize = 4096;
+const MAX_REPLAYS_PER_KEY: usize = 16;
 const MAX_URI_BYTES: usize = 2048;
 const MAX_METHOD_BYTES: usize = 32;
 const MAX_JTI_BYTES: usize = 512;
@@ -127,7 +128,9 @@ pub struct OAuthDpopProofGuard<P> {
     capacity: usize,
     provider: P,
     last_now: i64,
-    seen: HashMap<[u8; 32], ReplayState>,
+    seen: HashMap<[u8; 32], (Option<[u8; 32]>, ReplayState)>,
+    per_key_replays: HashMap<[u8; 32], usize>,
+    revoked_keys: HashSet<[u8; 32]>,
     closed: Option<Denied>,
 }
 
@@ -151,6 +154,8 @@ impl<P: DpopProvider> OAuthDpopProofGuard<P> {
             provider,
             last_now: 0,
             seen: HashMap::new(),
+            per_key_replays: HashMap::new(),
+            revoked_keys: HashSet::new(),
             closed: None,
         })
     }
@@ -164,11 +169,17 @@ impl<P: DpopProvider> OAuthDpopProofGuard<P> {
         if let Some(error) = self.closed {
             return Err(error);
         }
-        if !self.latch_existing(&jti_digest) {
+        if !self.latch_existing(&jti_digest, None) {
+            if self.seen.len() >= self.capacity {
+                let watermark = self.last_now;
+                self.seen.retain(|_, (_, entry)| {
+                    !matches!(entry, ReplayState::ConsumedUntil(end) if *end <= watermark)
+                });
+            }
             if self.seen.len() >= self.capacity || self.seen.try_reserve(1).is_err() {
                 return Err(*self.closed.get_or_insert(Denied));
             }
-            self.seen.insert(jti_digest, ReplayState::Replayed);
+            self.seen.insert(jti_digest, (None, ReplayState::Replayed));
         }
         Ok(())
     }
@@ -193,13 +204,18 @@ impl<P: DpopProvider> OAuthDpopProofGuard<P> {
         if let Some(error) = self.closed {
             return Err(error);
         }
+        if self.revoked_keys.contains(&signature.jwk_thumbprint) {
+            return Err(Denied);
+        }
         if !(1..=MAX_JTI_BYTES).contains(&proof.jti.len())
             || !proof.jti.bytes().all(|b| b.is_ascii_graphic())
         {
             return Err(Denied);
         }
         let digest = self.provider.sha256(proof.jti);
-        if self.provider.ct_eq(digest, [0; 32]) || self.latch_existing(&digest) {
+        if self.provider.ct_eq(digest, [0; 32])
+            || self.latch_existing(&digest, Some(signature.jwk_thumbprint))
+        {
             return Err(Denied);
         }
 
@@ -222,24 +238,55 @@ impl<P: DpopProvider> OAuthDpopProofGuard<P> {
         // No clock can expire a replay latch or evict a live proof.
         self.last_now = now;
         if self.seen.len() >= self.capacity {
-            self.seen.retain(
-                |_, entry| !matches!(entry, ReplayState::ConsumedUntil(end) if *end <= now),
-            );
+            self.seen.retain(|_, (_, entry)| {
+                !matches!(entry, ReplayState::ConsumedUntil(end) if *end <= now)
+            });
             if self.seen.len() >= self.capacity {
                 return Err(Denied);
             }
         }
         self.seen.try_reserve(1).map_err(|_| Denied)?;
-        self.seen
-            .insert(digest, ReplayState::ConsumedUntil(expires));
+        self.seen.insert(
+            digest,
+            (
+                Some(signature.jwk_thumbprint),
+                ReplayState::ConsumedUntil(expires),
+            ),
+        );
         Ok(())
     }
 
-    fn latch_existing(&mut self, digest: &[u8; 32]) -> bool {
-        let Some(entry) = self.seen.get_mut(digest) else {
+    fn latch_existing(&mut self, digest: &[u8; 32], key: Option<[u8; 32]>) -> bool {
+        let Some((owner, state)) = self.seen.get_mut(digest) else {
             return false;
         };
-        *entry = ReplayState::Replayed;
+        if matches!(*state, ReplayState::Replayed) {
+            return true;
+        }
+        *state = ReplayState::Replayed;
+        let culprit = key.or(*owner);
+        if let Some(k) = culprit {
+            let next = self
+                .per_key_replays
+                .get(&k)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            if next > MAX_REPLAYS_PER_KEY {
+                if self.revoked_keys.len() < MAX_IDS_PER_TENANT
+                    && self.revoked_keys.try_reserve(1).is_ok()
+                {
+                    self.revoked_keys.insert(k);
+                    self.per_key_replays.remove(&k);
+                    self.seen.retain(|_, (entry_owner, _)| *entry_owner != Some(k));
+                }
+            } else if self.per_key_replays.contains_key(&k)
+                || (self.per_key_replays.len() < MAX_IDS_PER_TENANT
+                    && self.per_key_replays.try_reserve(1).is_ok())
+            {
+                self.per_key_replays.insert(k, next);
+            }
+        }
         true
     }
 

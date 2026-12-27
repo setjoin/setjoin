@@ -41,12 +41,11 @@ impl ChunkingBdatSizeGuard {
         binary_mime: bool,
         now: i64,
     ) -> Result<Self, Error> {
+        let transfer = BdatChunkLimitGuard::new(limits, declared_size, binary_mime, now)?;
         if declared_size.is_some_and(|size| size > limits.max_message_bytes) {
             return Err(Error::Protocol(FramingError::TooLarge));
         }
-        Ok(Self {
-            transfer: BdatChunkLimitGuard::new(limits, declared_size, binary_mime, now)?,
-        })
+        Ok(Self { transfer })
     }
 
     pub fn state(&self) -> State {

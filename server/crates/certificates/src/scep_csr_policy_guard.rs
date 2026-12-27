@@ -330,7 +330,7 @@ fn public_key(r: &mut SliceReader<'_>) -> Result<Key, Denial> {
                 if !(256..=1024).contains(&n.len())
                     || (n.len() == 256 && n.first().is_none_or(|b| b & 0x80 == 0))
                     || n.last().is_none_or(|b| b & 1 == 0)
-                    || e < 3
+                    || !(65_537..=u64::from(u32::MAX)).contains(&e)
                     || e & 1 == 0
                 {
                     return Err(Denial::Key);

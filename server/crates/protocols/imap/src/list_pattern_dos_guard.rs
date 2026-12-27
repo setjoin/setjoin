@@ -100,6 +100,7 @@ pub enum Error {
 
 pub struct Guard {
     scope: Scope,
+    last_now: i64,
     closed: Option<Error>,
 }
 
@@ -125,6 +126,7 @@ impl Guard {
         require_direct_user(user, scope)?;
         Ok(Self {
             scope,
+            last_now: 0,
             closed: None,
         })
     }
@@ -156,7 +158,11 @@ impl Guard {
         lookup: impl FnOnce(Scope) -> Option<&'a [Candidate<'a>]>,
     ) -> Result<Vec<Folder>, Error> {
         self.observe(live)?;
-        if now < 0 || !live.active || now >= live.expires_at {
+        if now < 0 || now < self.last_now || now == i64::MAX {
+            return Err(Error::AccessDenied);
+        }
+        self.last_now = now;
+        if !live.active || now >= live.expires_at {
             return Err(Error::AccessDenied);
         }
         policy.validate(self.scope.tenant_id)?;
