@@ -28,6 +28,7 @@ pub mod mail_security_tls;
 pub mod mail_security_trace;
 pub mod mailbox_io;
 pub mod migration;
+pub mod migration_cutover_verify;
 pub mod migration_runner;
 pub mod offline;
 pub mod platform;
