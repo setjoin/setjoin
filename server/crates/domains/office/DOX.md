@@ -1048,6 +1048,22 @@ Cases allow 2–8 sheets, 256 cells, 16 names and 16 edits. Comparisons are
 exact, with integer cents in the monthly fixture. Cycles, volatile calls and
 spills are refused. No runtime wiring. Native Excel LTSC 2024 parity is pending.
 
+## Protected workbook exchange (C14 Stage A, #1030)
+
+[`xlsx_exchange::Plan`](src/xlsx_exchange.rs) binds the immutable source and
+requested format to an actor, tenant, document epoch, Drive version and SHA-256.
+Supply a fresh authorized pin and the proposal's source pin to `review`.
+Both must match. The [exchange engine](../../spreadsheet/DOX.md#read-only-workbook-exchange-c14-1030)
+inspects up to 16 MiB per input. Reports show formats, risk differences,
+changed part counts and both directions of protection changes by kind.
+They omit names, paths, coordinates and ACLs.
+
+Keep the original under its existing controls on every refusal. Only risk-free
+XLSX repackaging with identical members and protections returns a verified copy.
+The guard performs no conversion, decryption, activation or writes.
+Run `cargo test --locked -p setjoin-office --lib xlsx_exchange` in `server/`
+for synthetic cases. Native Excel LTSC 2024 comparison remains pending.
+
 ## Pinned XLSX handoff (#1067)
 
 [`xlsx_handoff`](src/xlsx_handoff.rs) is a library entry point for the
