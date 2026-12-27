@@ -145,6 +145,20 @@ Scan plans retain up to 100 ordered originals even on failure. Outputs require
 a separate node. Only local processors qualify and no location data leaves
 the planner. The synthetic `photo_scan_index::tests` cases cover in-memory
 decisions only. Live integration and OneDrive comparison remain unverified.
+## Recent, shared and favorite files (F11 Stage A, #1002)
+
+[`recent_shared_favorites`](src/recent_shared_favorites.rs) plans pages in memory
+from a complete member snapshot. Supply live files and actor-specific recent,
+incoming share, outgoing share and favorite references. Search matches literal
+lowercased names across readable files or within a collection and space.
+The planner counts and pages distinct space and node pairs in stable order.
+
+Advance the snapshot revision on grant, file or reference changes. Recheck
+each hit and suggestion against current authority before disclosure. The live
+file supplies the original parent. Summaries, thumbnails and previews share
+one preview check. Synthetic unit cases cover the planner only. Live wiring
+and OneDrive comparisons remain unverified. Downloaded plaintext is outside
+revocation control.
 
 ## Sync diagnostics (F16 Stage A, #1121)
 

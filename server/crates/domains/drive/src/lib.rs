@@ -47,6 +47,7 @@ pub mod pdf_envelope;
 pub mod photo_scan_index;
 pub mod quarantine_batch_resume;
 pub mod quota_ledger_plan;
+pub mod recent_shared_favorites;
 pub mod sql;
 pub mod sync_conflict_policy;
 pub mod sync_fault_diagnosis;
