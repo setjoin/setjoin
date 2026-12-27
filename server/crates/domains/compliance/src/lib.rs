@@ -12,6 +12,7 @@ pub mod audit_search_scope_guard;
 pub mod auto_expand_archive;
 pub mod chat;
 pub mod chat_export;
+pub mod compliance_retention_lock_pin_guard;
 pub mod content;
 pub mod custodian_bundle;
 pub mod custodian_hold_matrix;
