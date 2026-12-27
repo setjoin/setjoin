@@ -13,6 +13,7 @@ pub mod spam;
 pub mod stream;
 pub mod trust;
 pub mod wire;
+pub mod ws_fed_realm_pin_guard;
 
 pub mod reap;
 
