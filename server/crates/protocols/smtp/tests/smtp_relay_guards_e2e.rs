@@ -1,11 +1,63 @@
 #![forbid(unsafe_code)]
 
 use setjoin_contracts::ids::Generation;
+use setjoin_smtp::mail_auth::MailAuth;
 use setjoin_smtp::{
     envelope_sender_size_guard as mail, rcpt_domain_relay_guard as relay, relay_hop_guard as trace,
     starttls_strip_detect_guard as tls,
 };
+use std::sync::Arc;
 use tls::Transport::{Plaintext, Tls};
+
+#[path = "support/auth_dns.rs"]
+mod auth_dns;
+#[path = "support/dkim.rs"]
+mod dkim;
+
+#[tokio::test]
+async fn dkim_rejects_same_length_body_and_signed_subject_substitutions() {
+    let auth = MailAuth::new(
+        Default::default(),
+        Arc::new(auth_dns::FixtureDns(dkim::dns())),
+    );
+    let signed = dkim::rsa_message();
+    let original = auth.verify_dkim(signed.as_bytes()).await;
+    assert_eq!(original.result, "pass");
+    assert_eq!(original.domains, [dkim::DOMAIN]);
+
+    for (field, changed) in [
+        ("body", signed.replace("body line", "body edit")),
+        ("subject", signed.replace("DKIM fixture", "Fake invoice")),
+    ] {
+        assert_eq!(changed.len(), signed.len(), "{field}");
+        let verdict = auth.verify_dkim(changed.as_bytes()).await;
+        assert_eq!(verdict.result, "fail", "{field}");
+        assert!(verdict.domains.is_empty(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn dkim_verifies_the_last_subject_when_a_duplicate_is_injected() {
+    let auth = MailAuth::new(
+        Default::default(),
+        Arc::new(auth_dns::FixtureDns(dkim::dns())),
+    );
+    let signed = dkim::rsa_message();
+    let subject = "Subject: DKIM fixture";
+    let injected = "sUbJeCt: Updated invoice";
+
+    // h= lists Subject once. A prepended duplicate remains unsigned and
+    // must be rejected separately by the mail-security header guard.
+    let before = signed.replace(subject, &format!("{injected}\r\n{subject}"));
+    let verdict = auth.verify_dkim(before.as_bytes()).await;
+    assert_eq!(verdict.result, "pass");
+    assert_eq!(verdict.domains, [dkim::DOMAIN]);
+
+    let after = signed.replace(subject, &format!("{subject}\r\n{injected}"));
+    let verdict = auth.verify_dkim(after.as_bytes()).await;
+    assert_eq!(verdict.result, "fail");
+    assert!(verdict.domains.is_empty());
+}
 
 fn routes() -> relay::RcptDomainRelayGuard {
     relay::RcptDomainRelayGuard::new(relay::Policy {
