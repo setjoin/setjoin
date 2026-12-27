@@ -1131,11 +1131,11 @@ mod tests {
     #[test]
     fn unauthorized_caller_gets_ineligible_before_spent_nonce_or_live_oracles() {
         let mut g = guard();
-        let ticket = issue(&mut g, "spent-nonce", 10).unwrap();
-        assert_eq!(submit(&mut g, &ticket, claims("spent-nonce"), 11), Ok(()));
+        let ticket = issue(&mut g, "spent-nonce", 100).unwrap();
+        assert_eq!(submit(&mut g, &ticket, claims("spent-nonce"), 110), Ok(()));
         let bad_user = (Some(1), 99, USER.2);
         assert_eq!(
-            g.issue(&bad_user, &LIVE, session(A), "spent-nonce", 12)
+            g.issue(&bad_user, &LIVE, session(A), "spent-nonce", 112)
                 .err(),
             Some(Denial::Ineligible)
         );
