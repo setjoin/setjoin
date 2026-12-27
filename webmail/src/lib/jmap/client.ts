@@ -1036,7 +1036,7 @@ export async function calendarGetShared(
     ["Calendar/getShared", { accountId, ownerEmail }, "0"],
   ]);
   return (
-    ((data.methodResponses[0][1] as JmapMethodResponse).list as Calendar[]) ??
+    (assertOk(data.methodResponses[0][1] as JmapMethodResponse).list as Calendar[]) ??
     []
   );
 }
@@ -1051,7 +1051,7 @@ export async function calendarEventGetShared(
   if (before) args.before = before;
   const data = await jmapCall([["CalendarEvent/getShared", args, "0"]]);
   return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
+    (assertOk(data.methodResponses[0][1] as JmapMethodResponse)
       .list as CalendarEvent[]) ?? []
   );
 }
