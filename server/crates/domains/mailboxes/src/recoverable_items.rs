@@ -79,8 +79,8 @@ pub enum Folder {
     SubstrateHolds,
 }
 
-/// Effective hold for this item. Use Discovery for a matching discovery hold
-/// even if the mailbox is also under litigation hold.
+/// Legacy effective hold. Use Discovery for a matching discovery hold even if
+/// the mailbox is also under litigation hold. Use [`Protections`] to report both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hold {
     None,
@@ -88,11 +88,45 @@ pub enum Hold {
     Discovery,
 }
 
+/// Independent, live protections for this item. In-Place includes matching
+/// eDiscovery holds. A clear flag never cancels another source of protection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Protections {
+    pub legal_hold: bool,
+    pub in_place_hold: bool,
+    pub litigation_hold: bool,
+    pub immutable_version: bool,
+}
+
+impl Protections {
+    fn active(self) -> bool {
+        self.legal_hold || self.in_place_hold || self.litigation_hold || self.immutable_version
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
     pub single_item_recovery: bool,
     pub retention_seconds: u64,
     pub hold: Hold,
+}
+
+impl Policy {
+    fn effective(self, mut live: Protections) -> Protections {
+        live.in_place_hold |= self.hold == Hold::Discovery;
+        live.litigation_hold |= self.hold == Hold::Litigation;
+        live
+    }
+
+    /// Copy the pre-edit contents here before committing a modification.
+    /// If the required copy cannot be stored, the edit must not proceed.
+    #[must_use = "Preserve the required version before applying the edit"]
+    pub fn version_before_modify(self, live: Protections, now: i64) -> Option<Item> {
+        self.effective(live).active().then_some(Item {
+            folder: Folder::Versions,
+            deleted_at: now,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +155,19 @@ pub enum Outcome {
     PermanentlyDelete,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeDenial {
+    /// Report every active reason, independently of the destination folder.
+    Protected(Protections),
+    SingleItemRecovery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PurgeDenied {
+    pub retained: Item,
+    pub reason: PurgeDenial,
+}
+
 impl Item {
     pub fn soft_delete(now: i64) -> Self {
         Self {
@@ -137,49 +184,75 @@ impl Item {
             .is_some_and(|deadline| now >= deadline)
     }
 
+    /// Compatibility projection for callers with only the legacy hold.
     pub fn transition(self, event: Event, policy: Policy, now: i64) -> Outcome {
+        match self.transition_with_protections(event, policy, Protections::default(), now) {
+            Ok(outcome) => outcome,
+            Err(denied) => Outcome::Retain(denied.retained),
+        }
+    }
+
+    /// A denied purge still requires preservation at the returned location.
+    /// An early sweep makes no purge attempt.
+    pub fn transition_with_protections(
+        self,
+        event: Event,
+        policy: Policy,
+        live: Protections,
+        now: i64,
+    ) -> Result<Outcome, PurgeDenied> {
+        let protections = policy.effective(live);
         let expired = self.expired(now, policy.retention_seconds);
         match event {
             Event::UserRecover | Event::AdminRecover => {
                 let accessible = self.folder == Folder::Deletions
                     || (event == Event::AdminRecover && self.folder == Folder::Purges);
                 if !accessible || expired {
-                    return Outcome::Retain(self);
+                    return Ok(Outcome::Retain(self));
                 }
-                return if policy.hold == Hold::None {
-                    Outcome::Restore
-                } else {
+                return Ok(if protections.active() {
                     Outcome::RestoreCopy
-                };
+                } else {
+                    Outcome::Restore
+                });
             }
-            Event::Sweep if !expired => return Outcome::Retain(self),
+            Event::Sweep if !expired => return Ok(Outcome::Retain(self)),
             Event::Sweep | Event::Purge => {}
         }
 
-        // Every destructive path resolves the live hold before considering
-        // expiry or the single-item recovery switch.
-        let folder = match policy.hold {
-            Hold::Discovery | Hold::Litigation if self.folder == Folder::SubstrateHolds => {
-                Folder::SubstrateHolds
-            }
-            Hold::Discovery => Folder::DiscoveryHolds,
-            Hold::Litigation => Folder::Purges,
-            Hold::None if policy.single_item_recovery && !expired => match self.folder {
+        // Routing priority never determines whether destruction is allowed.
+        let (folder, reason) = if protections.active() {
+            let folder = match self.folder {
+                Folder::Versions | Folder::SubstrateHolds => self.folder,
+                _ if protections.in_place_hold => Folder::DiscoveryHolds,
+                _ => Folder::Purges,
+            };
+            (folder, PurgeDenial::Protected(protections))
+        } else if policy.single_item_recovery && !expired {
+            let folder = match self.folder {
                 Folder::Deletions => Folder::Purges,
                 hidden => hidden,
-            },
-            Hold::None => return Outcome::PermanentlyDelete,
+            };
+            (folder, PurgeDenial::SingleItemRecovery)
+        } else {
+            return Ok(Outcome::PermanentlyDelete);
         };
-        Outcome::Retain(Self { folder, ..self })
+        Err(PurgeDenied {
+            retained: Self { folder, ..self },
+            reason,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use Event::{AdminRecover, Purge, Sweep, UserRecover};
-    use Folder::{Deletions, DiscoveryHolds, Purges, SubstrateHolds, Versions};
-    use Outcome::{PermanentlyDelete, Restore, RestoreCopy, Retain};
+    use super::Event::{AdminRecover, Purge, Sweep, UserRecover};
+    use super::Folder::{Deletions, DiscoveryHolds, Purges, SubstrateHolds, Versions};
+    use super::Outcome::{PermanentlyDelete, Restore, RestoreCopy, Retain};
+    use super::{
+        Hold, Item, Policy, Protections, PurgeDenial, PurgeDenied, Quota, QuotaError, QuotaStatus,
+        Usage,
+    };
 
     const POLICY: Policy = Policy {
         single_item_recovery: true,
@@ -248,6 +321,13 @@ mod tests {
             ..item
         };
         assert_eq!(item.transition(Purge, POLICY, 105), Retain(hidden));
+        assert_eq!(
+            item.transition_with_protections(Purge, POLICY, Protections::default(), 105),
+            Err(PurgeDenied {
+                retained: hidden,
+                reason: PurgeDenial::SingleItemRecovery,
+            })
+        );
         assert_eq!(hidden.transition(Purge, POLICY, 109), Retain(hidden));
         assert_eq!(hidden.transition(UserRecover, POLICY, 109), Retain(hidden));
         assert_eq!(hidden.transition(AdminRecover, POLICY, 109), Restore);
@@ -280,7 +360,7 @@ mod tests {
                 (Hold::Discovery, DiscoveryHolds),
                 (Hold::Litigation, Purges),
             ] {
-                let destination = if folder == SubstrateHolds {
+                let destination = if matches!(folder, Versions | SubstrateHolds) {
                     folder
                 } else {
                     target
@@ -303,6 +383,100 @@ mod tests {
                     assert_eq!(held.transition(Sweep, POLICY, 112), PermanentlyDelete);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_protection_combination_blocks_until_the_last_release() {
+        let clear = Protections::default();
+        assert_eq!(POLICY.version_before_modify(clear, 100), None);
+        for mask in 1..16 {
+            let live = Protections {
+                legal_hold: mask & 1 != 0,
+                in_place_hold: mask & 2 != 0,
+                litigation_hold: mask & 4 != 0,
+                immutable_version: mask & 8 != 0,
+            };
+            assert_eq!(
+                POLICY.version_before_modify(live, 100),
+                Some(Item {
+                    folder: Versions,
+                    deleted_at: 100,
+                })
+            );
+            assert_eq!(
+                Item::soft_delete(100).transition_with_protections(UserRecover, POLICY, live, 101),
+                Ok(RestoreCopy)
+            );
+            for folder in [Deletions, Versions, Purges, DiscoveryHolds, SubstrateHolds] {
+                let item = Item {
+                    folder,
+                    deleted_at: 100,
+                };
+                let target = match folder {
+                    Versions | SubstrateHolds => folder,
+                    _ if live.in_place_hold => DiscoveryHolds,
+                    _ => Purges,
+                };
+                let retained = Item {
+                    folder: target,
+                    ..item
+                };
+                for single_item_recovery in [false, true] {
+                    let policy = Policy {
+                        single_item_recovery,
+                        ..POLICY
+                    };
+                    for (event, now) in [(Purge, 109), (Purge, 110), (Sweep, 110)] {
+                        assert_eq!(
+                            item.transition_with_protections(event, policy, live, now),
+                            Err(PurgeDenied {
+                                retained,
+                                reason: PurgeDenial::Protected(live),
+                            }),
+                            "{event:?} at {now} in {folder:?} under {live:?}"
+                        );
+                    }
+                    for event in [Purge, Sweep] {
+                        assert_eq!(
+                            retained.transition_with_protections(event, policy, clear, 111),
+                            Ok(PermanentlyDelete)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_flags_cannot_clear_policy_holds_or_displace_prior_versions() {
+        let policy = Policy {
+            hold: Hold::Litigation,
+            ..POLICY
+        };
+        let discovery = Protections {
+            in_place_hold: true,
+            ..Protections::default()
+        };
+        for deleted_at in [100, 105] {
+            let version = Item {
+                folder: Versions,
+                deleted_at,
+            };
+            assert_eq!(
+                policy.version_before_modify(Protections::default(), deleted_at),
+                Some(version)
+            );
+            assert_eq!(
+                version.transition_with_protections(Purge, policy, discovery, 120),
+                Err(PurgeDenied {
+                    retained: version,
+                    reason: PurgeDenial::Protected(Protections {
+                        litigation_hold: true,
+                        ..discovery
+                    }),
+                })
+            );
         }
     }
 

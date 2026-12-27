@@ -1,14 +1,144 @@
-//! In-memory outbound quotas for one tenant. Share the guard across all
-//! submission paths and delegates, keyed by the authorized sending mailbox.
+//! Mailbox storage admission, recipient tracking and outbound rate limits.
+//! Share one [`SendQuotaWindow`] per tenant across all submission paths and
+//! delegates, keyed by the authorized sending mailbox.
 //! Only start empty for known zero usage. Restarting loses reservations.
 //! Durable enforcement requires the reducer to serialize quota with enqueue.
 #![forbid(unsafe_code)]
 
+pub use crate::inbox_quota_warn_guard::Tier as QuotaTier;
 pub use crate::send_recipient_quota::{Mailbox, WINDOW_SECONDS};
+use setjoin_contracts::ids::MessageId;
 use std::collections::{HashMap, VecDeque};
 
 pub const MAX_MAILBOXES: usize = 65_536;
 pub const MAX_CHARGES: usize = 1_048_576;
+
+/// Primary mailbox limits in signed storage bytes, independent of rate limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailboxQuota {
+    issue_warning: i64,
+    prohibit_send: i64,
+    prohibit_send_receive: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MailboxOperation {
+    UserSend,
+    InboundDelivery,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MailboxQuotaError {
+    NegativeSize,
+    InvalidThresholdOrder,
+    UsageOverflow,
+    SendProhibited(QuotaTier),
+    ReceiveProhibited,
+}
+
+impl MailboxQuota {
+    pub fn new(
+        issue_warning: i64,
+        prohibit_send: i64,
+        prohibit_send_receive: i64,
+    ) -> Result<Self, MailboxQuotaError> {
+        if issue_warning < 0 || prohibit_send < 0 || prohibit_send_receive < 0 {
+            return Err(MailboxQuotaError::NegativeSize);
+        }
+        if issue_warning > prohibit_send || prohibit_send > prohibit_send_receive {
+            return Err(MailboxQuotaError::InvalidThresholdOrder);
+        }
+        Ok(Self {
+            issue_warning,
+            prohibit_send,
+            prohibit_send_receive,
+        })
+    }
+
+    /// Check before charging a send. Added bytes count the stored sent copy
+    /// (zero if omitted) or inbound delivery. The strictest inclusive limit wins.
+    pub fn evaluate(
+        self,
+        operation: MailboxOperation,
+        used_bytes: i64,
+        added_bytes: i64,
+    ) -> Result<QuotaTier, MailboxQuotaError> {
+        if used_bytes < 0 || added_bytes < 0 {
+            return Err(MailboxQuotaError::NegativeSize);
+        }
+        let projected = used_bytes
+            .checked_add(added_bytes)
+            .ok_or(MailboxQuotaError::UsageOverflow)?;
+        let tier = if projected >= self.prohibit_send_receive {
+            QuotaTier::ProhibitSendReceive
+        } else if projected >= self.prohibit_send {
+            QuotaTier::ProhibitSend
+        } else if projected >= self.issue_warning {
+            QuotaTier::IssueWarning
+        } else {
+            QuotaTier::Normal
+        };
+        match operation {
+            MailboxOperation::UserSend if tier >= QuotaTier::ProhibitSend => {
+                Err(MailboxQuotaError::SendProhibited(tier))
+            }
+            MailboxOperation::InboundDelivery if tier == QuotaTier::ProhibitSendReceive => {
+                Err(MailboxQuotaError::ReceiveProhibited)
+            }
+            MailboxOperation::UserSend | MailboxOperation::InboundDelivery => Ok(tier),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrackingEvent {
+    Submitted,
+    Expanded,
+    Delivered,
+    Deferred,
+    Failed,
+    Journaled,
+}
+
+/// One delivery attempt per expanded recipient, keyed by internal message ID
+/// and envelope ordinal. Never store addresses, headers or diagnostic text.
+pub struct RecipientTracking {
+    message_id: MessageId,
+    recipient_index: u32,
+    status: TrackingEvent,
+}
+
+impl RecipientTracking {
+    pub fn submitted(message_id: MessageId, recipient_index: u32) -> Self {
+        Self {
+            message_id,
+            recipient_index,
+            status: TrackingEvent::Submitted,
+        }
+    }
+
+    pub fn key(&self) -> (MessageId, u32) {
+        (self.message_id, self.recipient_index)
+    }
+
+    pub fn status(&self) -> TrackingEvent {
+        self.status
+    }
+
+    /// Reject skips and replays without changing the record. A retry after
+    /// deferral starts a new attempt.
+    #[must_use]
+    pub fn advance(&mut self, next: TrackingEvent) -> bool {
+        use TrackingEvent::{Deferred, Delivered, Expanded, Failed, Journaled, Submitted};
+        match (self.status, next) {
+            (Submitted, Expanded) | (Expanded, Delivered | Deferred | Failed | Journaled) => {
+                self.status = next;
+                true
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Counts {
@@ -227,7 +357,17 @@ impl SendQuotaWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::MailboxOperation::{InboundDelivery, UserSend};
+    use super::MailboxQuotaError::{
+        InvalidThresholdOrder, NegativeSize, ReceiveProhibited, SendProhibited, UsageOverflow,
+    };
+    use super::QuotaTier::{IssueWarning, Normal, ProhibitSend, ProhibitSendReceive};
+    use super::TrackingEvent::{Deferred, Delivered, Expanded, Failed, Journaled, Submitted};
+    use super::{
+        Counts, Error, Mailbox, MailboxQuota, MailboxQuotaError, Policy, RecipientTracking,
+        SendQuotaWindow, Usage, Window, MAX_CHARGES, MAX_MAILBOXES, WINDOW_SECONDS,
+    };
+    use setjoin_contracts::ids::{InvalidId, MessageId};
 
     const A: Mailbox = Mailbox {
         tenant_id: 1,
@@ -247,6 +387,123 @@ mod tests {
             messages,
             total_recipients,
         }
+    }
+
+    #[test]
+    fn storage_rejects_inverted_negative_and_overflowing_sizes() -> Result<(), MailboxQuotaError> {
+        for quota in [MailboxQuota::new(2, 1, 3), MailboxQuota::new(1, 3, 2)] {
+            assert_eq!(quota, Err(InvalidThresholdOrder));
+        }
+        for quota in [
+            MailboxQuota::new(-1, 2, 3),
+            MailboxQuota::new(1, -1, 3),
+            MailboxQuota::new(1, 2, -1),
+        ] {
+            assert_eq!(quota, Err(NegativeSize));
+        }
+        let quota = MailboxQuota::new(1, 2, i64::MAX)?;
+        for operation in [UserSend, InboundDelivery] {
+            assert_eq!(quota.evaluate(operation, -1, 1), Err(NegativeSize));
+            assert_eq!(quota.evaluate(operation, 1, -1), Err(NegativeSize));
+            assert_eq!(quota.evaluate(operation, i64::MAX, 1), Err(UsageOverflow));
+        }
+        assert_eq!(
+            quota.evaluate(InboundDelivery, i64::MAX - 1, 1),
+            Err(ReceiveProhibited)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn projected_storage_limits_are_inclusive_per_operation() -> Result<(), MailboxQuotaError> {
+        let quota = MailboxQuota::new(10, 20, 30)?;
+        let send_only = Err(SendProhibited(ProhibitSend));
+        let both = Err(SendProhibited(ProhibitSendReceive));
+        for (total, send, receive) in [
+            (9, Ok(Normal), Ok(Normal)),
+            (10, Ok(IssueWarning), Ok(IssueWarning)),
+            (11, Ok(IssueWarning), Ok(IssueWarning)),
+            (19, Ok(IssueWarning), Ok(IssueWarning)),
+            (20, send_only, Ok(ProhibitSend)),
+            (21, send_only, Ok(ProhibitSend)),
+            (29, send_only, Ok(ProhibitSend)),
+            (30, both, Err(ReceiveProhibited)),
+            (31, both, Err(ReceiveProhibited)),
+        ] {
+            assert_eq!(quota.evaluate(UserSend, total, 0), send);
+            assert_eq!(quota.evaluate(UserSend, total - 1, 1), send);
+            assert_eq!(quota.evaluate(InboundDelivery, total - 1, 1), receive);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strictest_storage_threshold_wins_ties() -> Result<(), MailboxQuotaError> {
+        let send = MailboxQuota::new(10, 10, 20)?;
+        assert_eq!(
+            send.evaluate(UserSend, 9, 1),
+            Err(SendProhibited(ProhibitSend))
+        );
+        assert_eq!(send.evaluate(InboundDelivery, 9, 1), Ok(ProhibitSend));
+        for (quota, used) in [
+            (MailboxQuota::new(5, 10, 10)?, 10),
+            (MailboxQuota::new(0, 0, 0)?, 0),
+        ] {
+            assert_eq!(
+                quota.evaluate(UserSend, used, 0),
+                Err(SendProhibited(ProhibitSendReceive))
+            );
+            assert_eq!(
+                quota.evaluate(InboundDelivery, used, 0),
+                Err(ReceiveProhibited)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tracking_accepts_only_the_five_forward_edges() -> Result<(), InvalidId> {
+        let id = MessageId::new(7)?;
+        let events = [Submitted, Expanded, Delivered, Deferred, Failed, Journaled];
+        let allowed = [
+            (Submitted, Expanded),
+            (Expanded, Delivered),
+            (Expanded, Deferred),
+            (Expanded, Failed),
+            (Expanded, Journaled),
+        ];
+        for from in events {
+            for next in events {
+                let mut record = RecipientTracking::submitted(id, 0);
+                if from != Submitted {
+                    assert!(record.advance(Expanded));
+                    if from != Expanded {
+                        assert!(record.advance(from));
+                    }
+                }
+                let valid = allowed.contains(&(from, next));
+                assert_eq!(record.advance(next), valid, "{from:?} -> {next:?}");
+                assert_eq!(record.status(), if valid { next } else { from });
+                assert_eq!(record.key(), (id, 0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tracking_outcomes_are_independent_per_recipient() -> Result<(), InvalidId> {
+        let id = MessageId::new(7)?;
+        let mut first = RecipientTracking::submitted(id, 0);
+        let mut second = RecipientTracking::submitted(id, 1);
+        assert_ne!(first.key(), second.key());
+        assert!(first.advance(Expanded));
+        assert!(first.advance(Delivered));
+        assert_eq!(second.status(), Submitted);
+        assert!(second.advance(Expanded));
+        assert!(second.advance(Deferred));
+        assert_eq!(first.status(), Delivered);
+        assert_eq!(second.status(), Deferred);
+        Ok(())
     }
 
     #[test]
