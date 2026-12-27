@@ -115,13 +115,13 @@ pub fn observe(as_of: SystemTime, grant: Grant<'_>, history: History<'_>) -> Opt
         }
         // Validate and deduplicate the complete input before excluding old history.
         if event.at >= start {
-            scopes[index].record(event.source);
+            scopes.get_mut(index)?.record(event.source)?;
         }
     }
     Some(summarize(&scopes))
 }
 
-fn canonical_uuid(id: &str) -> bool {
+pub(crate) fn canonical_uuid(id: &str) -> bool {
     id.len() == 36 && parse_nonzero_uuid(id).as_deref() == Some(id)
 }
 
@@ -161,7 +161,7 @@ impl Grant<'_> {
         }
         let mut scopes = vec![Usage::default(); ALL_SUPPORTED_SCOPES.len()];
         for name in self.stored_scopes {
-            let scope = &mut scopes[scope_index(name)?];
+            let scope = scopes.get_mut(scope_index(name)?)?;
             if scope.granted {
                 return None;
             }
@@ -205,7 +205,7 @@ struct Usage {
 }
 
 impl Usage {
-    fn record(&mut self, source: Source<'_>) {
+    fn record(&mut self, source: Source<'_>) -> Option<()> {
         match source {
             Source::Audit {
                 outcome: AuditOutcome::Success | AuditOutcome::ConfirmationRequired,
@@ -214,11 +214,11 @@ impl Usage {
             Source::Audit {
                 outcome: AuditOutcome::ScopeDeniedBz330,
                 ..
-            } => self.denials += 1,
+            } => self.denials = self.denials.checked_add(1)?,
             Source::PendingAction {
                 decision: Decision::HumanRejection,
                 ..
-            } => self.rejections += 1,
+            } => self.rejections = self.rejections.checked_add(1)?,
             Source::Audit {
                 outcome: AuditOutcome::Other,
                 ..
@@ -228,6 +228,7 @@ impl Usage {
                 ..
             } => {}
         }
+        Some(())
     }
 }
 

@@ -1,6 +1,8 @@
 //! Mail tools (`mail_search`, `mail_get_thread`, `mail_upsert_draft`, `mail_organize`, `mail_send`, `mail_trash`)
 //! for Agent Access (`#721`, `#723`, `#724`, ARCH-039).
 
+pub mod smart_rules;
+
 use crate::{
     actions, deadline,
     framing::{

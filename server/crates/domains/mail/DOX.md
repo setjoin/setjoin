@@ -189,3 +189,24 @@ merging a Shadowed rule. Confirmation must match the live tenant, owner,
 mailbox, revision, finding, blocker and action. Reloading a scoped dismissal
 hides that rule's findings while preserving its stop. Plans are in memory
 only. Storage, rule edits, HTTP and Webmail integration remain pending.
+
+## Smart Rules agent bridge
+
+[SR6 Stage A (#770)](../agent/src/mail/smart_rules.rs) lives in `setjoin_agent::mail`.
+Supply fresh PolicyGate and `agent_access` decisions for the grant and primary
+mailbox. `rules_list` and `rules_preview` require `mail:read`. Replay verifies
+up to 1,000 eligible Inbox rows over 90 days. Each hiding match counts at
+most once toward HURT, even when several protection reasons apply.
+
+`rules_propose` requires `mail:act` and stages a single-use in-memory ticket
+(`-32042`, URL mode). The owner reviews the exact conditions, actions and
+counts over interactive HTTP. The planner accepts a flat conjunction of sender,
+subject or attachment checks and archive, mute-thread or mark-read actions.
+Approval rechecks policy and the 100-rule cap.
+The caller owns unique action IDs and atomic claims.
+
+The [advisor](../agent/src/mail/smart_rules/advisor.rs) uses [14-day grant
+evidence](../agent/DOX.md#grant-review-evidence). Two distinct scope denials
+or human rejections prompt review. Only unused scopes qualify for removal
+after step-up and revision checks. [Unit tests](../agent/src/mail/smart_rules/tests.rs)
+use fixed inputs. No routes, UI, storage or mutations are enabled.
