@@ -526,10 +526,7 @@ mod tests {
     #[test]
     fn denied_subdomain_does_not_burn_hop_and_preserves_invalid_uri() -> Result<(), ChaseError> {
         let mut guard = query(1, 4)?;
-        for sub in [
-            "ldaps://sub.dc.example.org",
-            "Ldaps://sub.dc.example.org",
-        ] {
+        for sub in ["ldaps://sub.dc.example.org", "Ldaps://sub.dc.example.org"] {
             assert_eq!(
                 guard.prepare(ACTOR, 7, Anonymous, sub).err(),
                 Some(Transport(ReferralError::HostDenied))
