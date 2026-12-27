@@ -9,6 +9,7 @@ pub mod bdat_chunk_limit_guard;
 pub mod bdat_chunking_guard;
 pub mod bounce_dsn_rate_guard;
 pub mod bounce_suppression_ledger;
+pub mod chunking_bdat_size_guard;
 pub mod chunking_pipeline_guard;
 mod delivery;
 pub mod dmarc_alignment_eval;
