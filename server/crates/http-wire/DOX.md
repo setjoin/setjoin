@@ -9,6 +9,45 @@ messages child. Mailbox dispatch limits input to 1 MiB and 16 levels including
 empty tags, and refuses identity overrides. Only the separate impersonation
 profile can authorize impersonation headers. Field decoding and target
 authorization remain with the selected codec and host.
+## ActiveSync mail, Search and Ping
+
+[ComposeMail](src/eas_meeting_response.rs) validates the complete OPAQUE
+message for SendMail, SmartReply and SmartForward. The MIME limit is 16 MiB
+within the WBXML transport limit. Allow 32 KiB of CRLF headers, 998 bytes
+per line, a single address block before Subject and no folding. Validate
+individual values before serialization.
+
+The [smart mail adapter](../http-adapters/src/eas_smart_reply_adapter.rs)
+loads the exact authorized tenant, user, mailbox, folder and item snapshot.
+Supply the [composer](src/eas_smart_reply_mime.rs) with decoded text and
+every original transfer-encoded MIME part in order, excluding the parent
+boundary and its CRLF. For partial SmartForward, confirm an empty list
+explicitly. Forward only leaf parts with an unambiguous media type when
+specified. Reject `multipart/*`, `message/*`, bidi controls and U+FFFE/U+FFFF
+in part headers. Allowed transfer encodings are `7bit` (ASCII body only),
+`8bit`, `quoted-printable` and `base64`. When forwarding attachments, reject
+the outer boundary token anywhere in the assembled text or a stored part,
+ignoring ASCII case. Missing parts, unsupported entities, boundary collisions
+and overflow fail the send. The 1 MiB body budget includes multipart framing
+and up to 100 parts. SmartReply quotes text only. Explicit ReplaceMime
+still requires the owned source and a complete client message with matching
+From. The client profile accepts single-part UTF-8 plain text.
+
+[Search](src/eas_search.rs) accepts one store. Directory-only callers use
+`decode` with a current GAL grant. The [device guard](../domains/devices/src/eas_search_query_cap_guard.rs)
+passes the authenticated tenant and mailbox to `decode_scoped` and requires
+matching local GAL policy and grant. DocumentLibrary has a separate
+`decode_document` path and requires live LinkId authorization before lookup.
+Bind literal terms and both ownership
+predicates in the lookup. Supply stored row scope for rechecking before
+counting and paging. Requests allow 8192 bytes, 1024 resolved query bytes,
+32 whitespace-separated terms, 64 nodes, depth 8 and inclusive Range 0–99.
+
+[EasHandler::ping](../http-adapters/src/eas_handler.rs) calls
+[DeviceState::ping](src/eas_sync.rs) before dispatching a Direct Push wait.
+The inclusive limits are 60 and 3540 seconds. Out-of-range intervals return
+Ping status 5 and the nearest bound. See `ping_reports_the_nearest_boundary`
+and `ping_returns_retry_interval_or_delegates_wait`.
 
 ## Autodiscover
 

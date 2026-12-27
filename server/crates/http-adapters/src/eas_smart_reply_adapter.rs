@@ -47,6 +47,8 @@ pub struct Session<'a, 'policy> {
 
 impl EasSmartReplyAdapter {
     /// Load the current authorized source, including its stored owner and IDs.
+    /// For partial SmartForward, supply every original attachment entity
+    /// from that same snapshot. Return None if any part is inaccessible.
     /// Submit only the composed MIME and SMTP envelope. Return true only after
     /// committing the send and exact ClientId receipt together for this device
     /// and mailbox, or confirming an identical committed retry.
@@ -323,6 +325,7 @@ mod tests {
             item_id: "3:17",
         },
         text: Some("original"),
+        attachments: Some(&[]),
     };
     const PARTIAL: &[u8] = b"To: a@example.org\r\nBcc: b@example.org\r\n\r\nthanks";
     const FULL: &[u8] = b"From: me@example.org\r\nTo: a@example.org\r\n\r\nnew";
@@ -569,6 +572,11 @@ mod tests {
             message(0x47, b"\x13", PARTIAL),
             message(0x47, b"\0\x11\x08\0\x15", PARTIAL),
             message(0x47, &[], b"To: a@example.org\n\nbad"),
+            message(
+                0x47,
+                &[],
+                b"Subject: hi\r\nBcc: other@example.org\r\n\r\nbad",
+            ),
             b"\x03\x01\x6a\0\0\x15\x47\x51\x03id\0\x01\x50\xc3\x01x\x01\x01".to_vec(),
             // Zero FolderId and non-OPAQUE Mime respectively.
             b"\x03\x01\x6a\0\0\x15\x47\x51\x03id\0\x01\x4b\x4c\x030\0\x01\x4d\x03i\0\x01\x01\
@@ -691,14 +699,17 @@ mod tests {
                 ..ORIGINAL
             }),
         ] {
-            for flags in [b"".as_slice(), b"\x09"] {
-                let req = post(message(0x47, flags, FULL));
-                empty(
-                    ON.handle(req, Some(session(&mut device)), |_, _| original, no_submit)
-                        .await,
-                    403,
-                )
-                .await;
+            for (tag, uri) in [(0x47, "/?Cmd=SmartReply"), (0x46, "/?Cmd=SmartForward")] {
+                for flags in [b"".as_slice(), b"\x09"] {
+                    let mut req = post(message(tag, flags, FULL));
+                    *req.uri_mut() = uri.parse().unwrap();
+                    empty(
+                        ON.handle(req, Some(session(&mut device)), |_, _| original, no_submit)
+                            .await,
+                        403,
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -726,27 +737,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forward_requires_complete_parts_and_rejects_injection_before_submission() {
+        let mut device = active();
+        let request = |mime: &[u8]| {
+            let mut req = post(message(0x46, &[], mime));
+            *req.uri_mut() = "/?Cmd=SmartForward".parse().unwrap();
+            req
+        };
+        let injected = b"To: a@example.org\r\nSubject: hi\r\nCc: other@example.org\r\n\r\nbody";
+        empty(
+            ON.handle(
+                request(injected),
+                Some(session(&mut device)),
+                no_load,
+                no_submit,
+            )
+            .await,
+            400,
+        )
+        .await;
+        for (attachments, status) in [
+            (None, 403),
+            (
+                Some(["Content-Type: text/plain\r\nBcc: other@example.org\r\n\r\nx"].as_slice()),
+                400,
+            ),
+        ] {
+            empty(
+                ON.handle(
+                    request(FULL),
+                    Some(session(&mut device)),
+                    |_, _| {
+                        Some(SourceMessage {
+                            attachments,
+                            ..ORIGINAL
+                        })
+                    },
+                    no_submit,
+                )
+                .await,
+                status,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn forward_and_replace_respect_source_text_and_sent_flag() {
+        const PART: &str = "Content-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=\"a.bin\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\nAP8=";
         let mut device = active();
         for flags in [b"".as_slice(), b"\x09"] {
             let mut req = post(message(0x46, flags, FULL));
             *req.uri_mut() = "/?Cmd=SmartForward".parse().unwrap();
             let mut submitted = false;
             let reply = ON
-                .handle(req, Some(session(&mut device)), load, |_, mail| {
-                    submitted = true;
-                    assert!(!mail.save_in_sent_items);
-                    let body = mail.mime.split_once("\r\n\r\n").unwrap().1;
-                    if flags.is_empty() {
-                        assert_eq!(
-                            body,
-                            "new\r\n\r\n---------- Forwarded message ---------\r\noriginal\r\n"
-                        );
-                    } else {
-                        assert_eq!(body, "new\r\n");
-                    }
-                    true
-                })
+                .handle(
+                    req,
+                    Some(session(&mut device)),
+                    |owner, source| {
+                        let mut original = load(owner, source)?;
+                        original.attachments = Some(&[PART]);
+                        Some(original)
+                    },
+                    |_, mail| {
+                        submitted = true;
+                        assert!(!mail.save_in_sent_items);
+                        let body = mail.mime.split_once("\r\n\r\n").unwrap().1;
+                        if flags.is_empty() {
+                            assert!(body.contains(
+                                "new\r\n\r\n---------- Forwarded message ---------\r\noriginal\r\n"
+                            ));
+                            assert!(body.contains(PART));
+                        } else {
+                            assert_eq!(body, "new\r\n");
+                        }
+                        true
+                    },
+                )
                 .await;
             assert!(submitted);
             empty(reply, 200).await;

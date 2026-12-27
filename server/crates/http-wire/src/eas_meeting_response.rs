@@ -212,6 +212,12 @@ fn validate_mime(mime: &[u8]) -> Result<(), Error> {
         return Err(Error::InvalidMimeSize);
     }
     let prefix = mime.get(..MAX_HEADER_BYTES).unwrap_or(mime);
+    // All three ComposeMail commands close the address block at Subject.
+    // Reject duplicate singletons even if their spelling or case changes.
+    const ADDRESSES: [&str; 6] = ["From", "Sender", "Reply-To", "To", "Cc", "Bcc"];
+    const MIME_FIELDS: [&str; 3] = ["MIME-Version", "Content-Type", "Content-Transfer-Encoding"];
+    let mut seen = [false; ADDRESSES.len() + MIME_FIELDS.len()];
+    let mut subject = false;
     for (index, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
         let line = line.strip_suffix(b"\r\n").ok_or(Error::InvalidHeader)?;
         if line.is_empty() && index > 0 {
@@ -222,6 +228,27 @@ fn validate_mime(mime: &[u8]) -> Result<(), Error> {
             .and_then(|s| s.split_once(':'))
             .ok_or(Error::InvalidHeader)?;
         validate_header(name, value)?;
+        if name.eq_ignore_ascii_case("Subject") {
+            if subject {
+                return Err(Error::InvalidHeader);
+            }
+            subject = true;
+        } else if let Some(index) = ADDRESSES
+            .iter()
+            .chain(&MIME_FIELDS)
+            .position(|field| name.eq_ignore_ascii_case(field))
+        {
+            if (subject && index < ADDRESSES.len()) || seen[index] {
+                return Err(Error::InvalidHeader);
+            }
+            seen[index] = true;
+        } else if name.eq_ignore_ascii_case("Return-Path")
+            || name
+                .get(.."Resent-".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Resent-"))
+        {
+            return Err(Error::InvalidHeader);
+        }
     }
     Err(Error::InvalidHeader)
 }
@@ -513,6 +540,39 @@ mod tests {
         }
         mail.mime = b"Subject: x\r\n\r\n\xff\0\r\nBcc: body\n";
         assert!(mail.validate().is_ok());
+    }
+
+    #[test]
+    fn send_mail_rejects_late_routing_fields_and_duplicate_singletons() {
+        for injected in [
+            "bCc: other@example.org",
+            "Cc: other@example.org",
+            "From: other@example.org",
+            "Reply-To: other@example.org",
+            "Return-Path: other@example.org",
+            "Resent-To: other@example.org",
+            "sUbJeCt: again",
+            "Content-Type: text/plain\r\ncontent-type: text/html",
+        ] {
+            let raw = format!("To: a@example.org\r\nSubject: hello\r\n{injected}\r\n\r\nbody");
+            assert_eq!(
+                MailEnvelope {
+                    mime: raw.as_bytes(),
+                    ..MAIL
+                }
+                .validate(),
+                Err(Error::InvalidHeader)
+            );
+        }
+        let duplicate = b"To: a@example.org\r\ntO: b@example.org\r\n\r\n";
+        assert_eq!(
+            MailEnvelope {
+                mime: duplicate,
+                ..MAIL
+            }
+            .validate(),
+            Err(Error::InvalidHeader)
+        );
     }
 
     #[test]

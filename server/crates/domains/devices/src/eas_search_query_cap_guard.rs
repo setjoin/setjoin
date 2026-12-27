@@ -25,8 +25,7 @@ pub struct Policy {
     pub max_depth: usize,
     pub max_free_text_bytes: usize,
     pub max_results: u32,
-    /// None disables GAL. Naming a foreign directory explicitly permits that
-    /// tenant and address book only. A matching live grant is always required.
+    /// None disables GAL. Require a matching live grant in the owner's tenant.
     pub permitted_gal: Option<GalScope>,
 }
 
@@ -192,7 +191,11 @@ impl Guard {
             return Err(Denial::InvalidRequest);
         }
         let viewer = access.gal.filter(|s| Some(*s) == policy.permitted_gal);
-        let request = wire::decode(bytes, viewer).map_err(|error| match error {
+        let owner = wire::MailboxScope {
+            tenant_id: self.binding.tenant_id,
+            mailbox_id: self.mailbox_id.get(),
+        };
+        let request = wire::decode_scoped(bytes, owner, viewer).map_err(|error| match error {
             wire::Error::InvalidScope | wire::Error::UnsupportedStore => Denial::Forbidden,
             wire::Error::InvalidRange => Denial::InvalidRange,
             wire::Error::QueryTooDeep => Denial::TooDeep,
@@ -210,7 +213,9 @@ impl Guard {
 
         let mut remaining = policy.max_free_text_bytes;
         match request.query() {
-            Query::Mailbox(root) => check_mailbox(root, policy.max_depth, &mut remaining)?,
+            Query::Mailbox { expression, .. } => {
+                check_mailbox(expression, policy.max_depth, &mut remaining)?
+            }
             Query::Gal { text, .. } => charge(text, &mut remaining)?,
             Query::DocumentLibrary { .. } => return Err(Denial::Forbidden),
         }
@@ -612,6 +617,10 @@ mod tests {
             let bytes = search("Mailbox", free("a"), range);
             let plan = guard.admit(access(), POLICY, &bytes, 0).unwrap();
             assert_eq!(plan.mailbox_id(), access().mailbox_id);
+            assert!(
+                matches!(plan.request().query(), Query::Mailbox { scope, .. }
+                if scope.tenant_id == POLICY.tenant_id && scope.mailbox_id == plan.mailbox_id().get())
+            );
             assert_eq!(plan.request().range(), wire::SearchRange { start, end });
         }
         for range in ["0-3", "96-99", "3-2", "99-100", "0-4294967295", "01-1"] {
@@ -650,14 +659,16 @@ mod tests {
                 Some(Denial::Forbidden)
             );
         }
-        for scope in [LOCAL, foreign] {
-            let limits = Policy {
-                permitted_gal: Some(scope),
-                ..POLICY
-            };
-            let plan = guard.admit(viewer(scope), limits, &bytes, 0).unwrap();
-            assert!(matches!(plan.request().query(), Query::Gal { scope: s, .. } if *s == scope));
-        }
+        let limits = Policy {
+            permitted_gal: Some(foreign),
+            ..POLICY
+        };
+        assert_eq!(
+            guard.admit(viewer(foreign), limits, &bytes, 0).err(),
+            Some(Denial::Forbidden)
+        );
+        let plan = guard.admit(viewer(LOCAL), policy, &bytes, 0).unwrap();
+        assert!(matches!(plan.request().query(), Query::Gal { scope, .. } if *scope == LOCAL));
         let long = search("GAL", Node::Text("猫猫a"), "0-0");
         assert_eq!(
             guard.admit(viewer(LOCAL), policy, &long, 0).err(),
