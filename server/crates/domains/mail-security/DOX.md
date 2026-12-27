@@ -57,6 +57,17 @@ notifications. It bounds generated timestamps by the database clock around
 the request. Filter by `mailsec_<slice>::` in that suite. A blocked-read test
 releases the lock after the error and repeats the request through the same pool.
 
+## Monthly report PDF draft
+
+[I01 Stage A (#1178)](src/pdf_draft_guard.rs) takes a trusted monthly report
+approval and the tenant's current domain allowlist. `DraftGuard::prepare`
+requires one mailbox with an exact case-insensitive domain match, a `%PDF-`
+prefix, at most 8 MiB and the approved SHA-256. It rejects auto-send and
+returns only a `DraftOnly` borrowing the verified bytes. Reuse the guard across
+retries. It records each admitted `(tenant_id, report_id, pdf_sha256)` in
+memory and rejects duplicates even if the recipient changes. There is no
+database, submission or runtime integration.
+
 ## Link notices
 
 The [two link pages](src/http/link_protect_pages.rs) display the decision
