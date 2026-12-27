@@ -100,6 +100,21 @@ The host serializes checks with effects and quarantines retired managed
 copies. Report plaintext exports as beyond remote recall. The
 `sync_revocation::tests` cases use synthetic inputs. Runtime enforcement
 and isolated OneDrive comparison remain unverified.
+## Sync resume (F04 Stage A, #1040)
+
+[`ResumeQueue`](src/sync_resume.rs) tracks up to 256 operations for one
+verified device root in memory. Only a matching committed receipt or server
+read confirms an attempt. After a timeout or lost reply, require definitive
+absence before retrying with the original operation ID. Restoring access
+during a lookup resumes verification. Retries honor Retry-After and
+exponential backoff. Conflicts, full storage and exhausted retry budgets
+require explicit recovery.
+
+An invalid change cursor pauses dispatch until the current root rescan
+finishes. `resume_entries` retains every unconfirmed operation in enqueue
+order. The host owns live access checks, durable journaling and authoritative
+reads. The `sync_resume::tests` cases use synthetic inputs. Gateway fault
+injection and isolated OneDrive comparison remain unverified.
 
 ## Sync diagnostics (F16 Stage A, #1121)
 
