@@ -193,6 +193,7 @@ pub enum Observation {
 
 enum Fence {
     ConsumedUntil(i64),
+    ReplayedUntil(i64),
     Replayed,
 }
 
@@ -205,12 +206,19 @@ struct Bucket<'a> {
     key: IssuerKey<'a>,
     entries: Vec<Entry>,
     last_now: i64,
-    sealed: bool,
+    sealed_until: Option<i64>,
 }
 
 impl Bucket<'_> {
     fn valid_clock(&self, now: i64) -> bool {
         (self.last_now..=MAX_NOW).contains(&now)
+    }
+
+    fn is_sealed(&self, now: i64) -> bool {
+        match self.sealed_until {
+            None => false,
+            Some(until) => !self.valid_clock(now) || now < until,
+        }
     }
 
     /// A rollback must never resurrect a token whose slot was recycled.
@@ -220,9 +228,14 @@ impl Bucket<'_> {
         } else {
             self.last_now
         };
+        if self.sealed_until.is_some_and(|until| floor >= until) {
+            self.sealed_until = None;
+        }
         let previous = self.entries.len();
-        self.entries
-            .retain(|entry| !matches!(entry.fence, Fence::ConsumedUntil(end) if end <= floor));
+        self.entries.retain(|entry| match entry.fence {
+            Fence::ConsumedUntil(end) | Fence::ReplayedUntil(end) => end > floor,
+            Fence::Replayed => true,
+        });
         if self.entries.len() < previous {
             self.last_now = floor;
         }
@@ -276,7 +289,7 @@ impl<'a, P: LogoutProvider> OidcBackchannelLogoutGuard<'a, P> {
                 key,
                 entries,
                 last_now: 0,
-                sealed: false,
+                sealed_until: None,
             });
         }
         Ok(Self {
@@ -342,8 +355,9 @@ impl<'a, P: LogoutProvider> OidcBackchannelLogoutGuard<'a, P> {
             return Err(Denied);
         }
         let capacity = self.capacity;
+        let skew = self.skew;
         let (provider, bucket) = self.bucket(id.key)?;
-        if bucket.sealed {
+        if bucket.is_sealed(now) {
             return Err(Denied);
         }
         let confirmed = matches!(observation, Observation::Replayed);
@@ -352,12 +366,36 @@ impl<'a, P: LogoutProvider> OidcBackchannelLogoutGuard<'a, P> {
             .iter_mut()
             .find(|entry| provider.ct_eq(entry.jti, id.jti_sha256))
         {
-            let Fence::ConsumedUntil(end) = entry.fence else {
-                return Err(Denied);
-            };
-            if confirmed || now < end || !(bucket.last_now..=MAX_NOW).contains(&now) {
-                entry.fence = Fence::Replayed;
-                return Err(Denied);
+            match entry.fence {
+                Fence::Replayed => return Err(Denied),
+                Fence::ReplayedUntil(end) => {
+                    if confirmed {
+                        entry.fence = Fence::Replayed;
+                        return Err(Denied);
+                    }
+                    if now < end || !bucket.valid_clock(now) {
+                        return Err(Denied);
+                    }
+                }
+                Fence::ConsumedUntil(end) => {
+                    if confirmed {
+                        entry.fence = Fence::Replayed;
+                        return Err(Denied);
+                    }
+                    if !bucket.valid_clock(now) {
+                        // Do not poison an already-expired slot on a bad clock.
+                        if bucket.last_now < end {
+                            entry.fence = Fence::ReplayedUntil(end);
+                        }
+                        return Err(Denied);
+                    }
+                    if now < end {
+                        // Keep time-bounded replay denial through `end` so routine
+                        // retries never permanently exhaust the shared key bucket.
+                        entry.fence = Fence::ReplayedUntil(end);
+                        return Err(Denied);
+                    }
+                }
             }
         }
         if confirmed {
@@ -367,7 +405,29 @@ impl<'a, P: LogoutProvider> OidcBackchannelLogoutGuard<'a, P> {
                     fence: Fence::Replayed,
                 });
             } else {
-                bucket.sealed = true;
+                // Time-bound the overflow seal so a burst or bad clock cannot
+                // permanently brick back-channel logout for this signing key.
+                let base = if bucket.valid_clock(now) {
+                    now
+                } else {
+                    bucket.last_now
+                };
+                let bound = base
+                    .saturating_add(MAX_LIFETIME_SECONDS)
+                    .saturating_add(skew.saturating_mul(2));
+                let max_entry_end = bucket
+                    .entries
+                    .iter()
+                    .filter_map(|e| match e.fence {
+                        Fence::ConsumedUntil(end) | Fence::ReplayedUntil(end) => Some(end),
+                        Fence::Replayed => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let next_until = bound
+                    .max(max_entry_end)
+                    .max(bucket.sealed_until.unwrap_or(0));
+                bucket.sealed_until = Some(next_until);
             }
             return Err(Denied);
         }
@@ -878,7 +938,11 @@ mod tests {
                 ),
                 Err(Denied)
             );
-            assert_eq!(consume(&mut g, PRIMARY, later("first"), 220), Err(Denied));
+            // Still blocked within the original lifetime (`end = 210`).
+            assert_eq!(
+                consume(&mut g, PRIMARY, claims(PRIMARY, "first"), 209),
+                Err(Denied)
+            );
             assert_eq!(g.provider.authorizations.get(), 1);
             assert_eq!(consume(&mut g, PRIMARY, later("other"), 220), Ok(()));
         }
@@ -928,7 +992,8 @@ mod tests {
             ..token(&bytes)
         };
         assert_eq!(g.consume(&user, &live, &jwt, 100), Err(Denied));
-        assert_eq!(consume(&mut g, PRIMARY, later("same"), 210), Err(Denied));
+        // Duplicate remains denied throughout its lifetime across clients/generations.
+        assert_eq!(consume(&mut g, PRIMARY, claims(PRIMARY, "same"), 209), Err(Denied));
         assert_eq!(g.provider.authorizations.get(), 1);
     }
 
@@ -970,8 +1035,30 @@ mod tests {
             g.observe(evidence(PRIMARY, "other"), Observation::Replayed, i64::MAX),
             Err(Denied)
         );
-        assert!(g.buckets[0].sealed);
+        assert!(g.buckets[0].sealed_until.is_some());
         assert_eq!(consume(&mut g, PRIMARY, later("new"), 220), Err(Denied));
+        // Once past the time-bounded seal, the key unseals instead of permanent DoS.
+        let until = g.buckets[0].sealed_until.unwrap();
+        assert_eq!(
+            g.observe(evidence(PRIMARY, "probe"), Observation::Presented, until),
+            Ok(())
+        );
+        // With capacity=1 still holding confirmed `first`, a fresh entry waits;
+        // a bucket filled by temporary ConsumedUntil entries recovers completely.
+        let mut temp = guard(1);
+        assert_eq!(
+            consume(&mut temp, PRIMARY, claims(PRIMARY, "tmp"), 100),
+            Ok(())
+        );
+        assert_eq!(
+            temp.observe(evidence(PRIMARY, "burst"), Observation::Replayed, 150),
+            Err(Denied)
+        );
+        let temp_until = temp.buckets[0].sealed_until.unwrap();
+        let mut recovered = claims(PRIMARY, "recovered");
+        recovered["iat"] = json!(temp_until);
+        recovered["exp"] = json!(temp_until + 100);
+        assert_eq!(consume(&mut temp, PRIMARY, recovered, temp_until), Ok(()));
         assert_eq!(consume(&mut g, ROTATED, claims(ROTATED, "id"), 200), Ok(()));
         assert_eq!(consume(&mut g, OTHER, claims(OTHER, "id"), 100), Ok(()));
     }
