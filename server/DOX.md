@@ -1559,6 +1559,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX array verifier](crates/domains/office/DOX.md#xlsx-array-verifier-x08-stage-a-1137) checks captured slicing, stacking and wrapping results in memory.
 - [X05 array verifier](crates/domains/office/DOX.md#xlsx-array-verifier-x05-stage-a-1135) compares decoded SEQUENCE and seeded RANDARRAY results in memory.
 - [XLSX external refresh policy](crates/domains/office/DOX.md#external-refresh-policy-c11-stage-a-1134) checks manual source approvals, limits and DNS answers in memory. Refresh defaults OFF.
+- [Monthly pivot validation](crates/domains/office/DOX.md#monthly-pivot-validation-c06-stage-a-1133) checks internal C06 refreshes, slicers and cache consistency in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.

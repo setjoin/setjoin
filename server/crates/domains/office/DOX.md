@@ -615,6 +615,23 @@ with the original TLS hostname, disable redirects, proxies and repeat lookups,
 and enforce the approved limits throughout refresh. Tenant limits can lower
 the ceilings of 10,000 rows before filtering, 4 MiB expanded and 30 seconds.
 Stage A adds no live connector, route or workbook changes.
+## Monthly pivot validation (C06 Stage A, #1133)
+
+[`xlsx_pivot_refresh`](src/xlsx_pivot_refresh.rs) uses the
+[internal pivot engine](../../spreadsheet/DOX.md#internal-pivots-c06-1133)
+in memory. `build` accepts a range or table with `Dept` first on rows,
+`When` grouped by month on columns and `Sum` of `Amount`. Edit the source in
+the workbook and call `refresh`. `slice` replaces the slicers and keeps report
+filters. Blank items remain distinct from literal `(blank)` text, and
+selections survive removal and reinsertion.
+
+Refresh and slice invalidate the report before staging a workbook copy.
+Publication requires a newer revision, resolved references and finite totals.
+Failure leaves the pending definition stale and returns
+`RefreshFailed { last_good_revision }`. Zero means no successful in-memory
+snapshot. `validate_cache` compares the entire supplied snapshot with the
+current report. A reopened workbook requires refresh. Unit tests in the
+module use synthetic workbooks. No route, persistence or rollout changes.
 
 ## MS Compatibility gradient (#1535)
 
