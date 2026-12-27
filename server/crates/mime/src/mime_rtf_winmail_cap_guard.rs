@@ -255,7 +255,7 @@ impl Guard {
                 _ => return Err(Error::InvalidAttribute),
             }
             match (level, id, kind) {
-                (1, 0x9006, 8) if len == 4 && data == &0x0001_0000u32.to_le_bytes() => {
+                (1, 0x9006, 8) if len == 4 && data == 0x0001_0000u32.to_le_bytes() => {
                     self.charge_bytes(len)?
                 }
                 (1, 0x9007, 6) if len == 8 => {

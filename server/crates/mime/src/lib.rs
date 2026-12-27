@@ -38,6 +38,7 @@ pub mod mime_uuencode_inline_ban_guard;
 pub mod multipart_boundary_cap_guard;
 pub mod nested_multipart_depth_guard;
 pub mod office;
+pub mod pdf;
 mod rewrite;
 pub mod rfc2047_encoded_word_cap_guard;
 pub mod rfc2231_param_decode_guard;
