@@ -2545,9 +2545,15 @@ and [synthetic tests](src/lib/acceptance/webmail15RulesTemplates.test.ts)
 are Stage 0 and default OFF. They cover guarded quick step and template edits,
 ordered rule previews and recovery, signature defaults and welcome email
 selections, receipts and layout observations. They perform no writes, rule
-execution or mail delivery. Live server checks, UI and accessibility review,
-and browser E2E verification including German layouts at 320, 390 and 768 px
-remain pending.
+execution or mail delivery.
+
+The [signature settings tests](src/routes/settings/signatures/page.test.ts)
+exercise both ways to remove one default. [ComposeScreen tests](src/lib/components/ComposeScreen.test.ts)
+follow an edited signature through a mocked save, list preview, reopen and
+insertion into a new message and a reply. The [browser review](e2e/settings-editors-review.spec.ts)
+checks settings workflows, keyboard access, axe and German welcome email
+layouts from 320 to 1280 px using mocked responses. These checks do not
+verify live persistence or delivery.
 
 #### Personal rule preview
 

@@ -274,6 +274,28 @@ describe('WelcomeForm.save + sendTest', () => {
 		expect(form.cfg.locales.en.subject).toBe('Saved subject');
 	});
 
+	it('keeps edits made during a retry when the welcome template arrives late', async () => {
+		const form = new WelcomeForm();
+		form.activeLocale = 'de';
+		adminGetWelcomeEmail.mockRejectedValueOnce(new Error('offline'));
+		await form.load();
+		expect(form.loadError).toBeTruthy();
+
+		let finish!: (config: WelcomeEmailConfig) => void;
+		adminGetWelcomeEmail.mockReturnValueOnce(new Promise<WelcomeEmailConfig>((resolve) => {
+			finish = resolve;
+		}));
+		const retry = form.load();
+		form.setField('body_html', '<p>Hallo {{DisplayName}}</p>');
+		finish(cfgWith({ subject: 'Remote', body_text: 'Remote body' }));
+		await retry;
+
+		expect(form.loading).toBe(false);
+		expect(form.activeLocale).toBe('de');
+		expect(form.current.body_html).toBe('<p>Hallo {{DisplayName}}</p>');
+		expect(form.isDirty).toBe(true);
+	});
+
 	it('uses the same bounded load error for different unknown transport failures', async () => {
 		const first = new WelcomeForm();
 		adminGetWelcomeEmail.mockRejectedValueOnce(new Error('synthetic-welcome-load-first-1a2b'));

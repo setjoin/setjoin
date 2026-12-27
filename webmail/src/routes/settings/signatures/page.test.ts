@@ -613,6 +613,8 @@ describe('Signatures settings card (Task 3)', () => {
 		}> = [
 			{ target: 'new', newOn: true, replyOn: false, role: 'new', isDefault: true }, // (true, false)
 			{ target: 'reply', newOn: true, replyOn: true, role: 'both', isDefault: true }, // (true, true)
+			{ target: 'reply', newOn: true, replyOn: false, role: 'new', isDefault: true },
+			{ target: 'reply', newOn: true, replyOn: true, role: 'both', isDefault: true },
 			{ target: 'new', newOn: false, replyOn: true, role: 'reply', isDefault: false }, // (false, true)
 			{ target: 'reply', newOn: false, replyOn: false, role: 'none', isDefault: false }, // (false, false)
 		];
