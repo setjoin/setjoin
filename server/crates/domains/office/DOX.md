@@ -428,3 +428,14 @@ Four core engines and 15 third-party sidecars are eligible for server use.
 `boxcraft` is operator-desktop-only. `Apache-2.0`-only, `AGPL-3.0-only` (`tokencraft`),
 and non-app repositories are excluded.
 Validation checks metadata only and never starts or enables an engine.
+
+### Sidecar admin policy (#1536 Stage A, refs #1526)
+
+[`SidecarAdminPolicy::default_off`](src/sidecar_admin_policy.rs) exposes a
+read-only snapshot. Supply an independently trusted release pin and a complete
+inventory of resolved packages, dependency classes and bundled assets.
+Evaluation replaces the app's last assessment, including on missing evidence.
+It checks metadata and digest formats in memory. The caller must verify the
+actual bytes and inventory. Stage A accepts MIT and MIT/Apache dual licensing
+for dependencies and assets. A passing decision leaves every app OFF and
+performs no I/O. Desktop qualification never permits server activation.
