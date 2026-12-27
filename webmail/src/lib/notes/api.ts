@@ -19,6 +19,15 @@ function mutation(res: Result<Mutation>): Mutation {
 	return result(res);
 }
 
+function quickReceipt(res: Result<Mutation>, fromMail = false): Mutation {
+	const receipt = result(res);
+	if ((receipt?.outcome !== 'created' && !(fromMail && receipt?.outcome === 'existing'))
+		|| typeof receipt.pageId !== 'string' || !receipt.pageId.trim()) {
+		throw new Error('Invalid quick note receipt');
+	}
+	return receipt;
+}
+
 function removed(res: Result<unknown>): Mutation {
 	if (!res.response.ok) throw toEdgeProblemError(res.error, res.response);
 	return { outcome: 'deleted' };
@@ -34,6 +43,13 @@ function parts(metadata: object, files: File[]) {
 export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 	const header = { 'Idempotency-Key': key };
 	return {
+		quick: (category: string, cursor?: string) => edge.GET('/api/notes/quick', {
+			signal, params: { query: { category: category || undefined, cursor } }
+		}).then(result<components['schemas']['Notes.NoteQuickList']>),
+		createQuick: (body: components['schemas']['Notes.CreateQuickPageRequest']) =>
+			edge.POST('/api/notes/quick', { signal, params: { header }, body }).then(quickReceipt),
+		fromMail: (body: components['schemas']['Notes.QuickPageFromMailRequest']) =>
+			edge.POST('/api/notes/quick/from-mail', { signal, params: { header }, body }).then(res => quickReceipt(res, true)),
 		books: () => edge.GET('/api/notes/notebooks', { signal }).then(result<components['schemas']['Notes.NoteNotebookList']>),
 		tree: (id: string) => edge.GET('/api/notes/notebooks/{id}/tree', {
 			signal, params: { path: { id } }

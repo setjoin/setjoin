@@ -10,10 +10,11 @@ import * as parcelWatcher from '@parcel/watcher';
 import { lstat, realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 import { isIgnoredName } from '../../../../../webmail/src/lib/drive/sync/names.js';
+import { isReservedRootEntryName } from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
 import type { LocalChange } from '../../../../../webmail/src/lib/drive/sync/types.js';
 
 export function isIgnoredMirrorName(name: string): boolean {
-	return name.toLowerCase() === '.setjoin-quarantine' || isIgnoredName(name);
+	return isReservedRootEntryName(name) || name.toLowerCase() === '.setjoin-quarantine' || isIgnoredName(name);
 }
 
 export interface WatcherDeps {

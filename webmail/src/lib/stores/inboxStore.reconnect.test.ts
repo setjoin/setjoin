@@ -285,12 +285,14 @@ describe('InboxStore — push skip covers every state the inbox depends on (#225
 
 describe('InboxStore — Email state anchoring across pagination (#225)', () => {
 	it('a later page never advances the anchor past a change the visible first page missed', async () => {
+		emailQuery.mockResolvedValueOnce({ ids: ['m1'], total: 2, position: 0 });
 		const s = await connectedStore(); // page 1 reflects Email state 5
 		// A change lands between page 1 and page 2; page 2 is read at state 6.
 		seen = true;
 		serverState = '6';
 		emailQuery.mockImplementationOnce(async () => ({ ids: ['m2'], total: 2, position: 1 }));
 		await s.loadEmails(false);
+		expect(emailQuery).toHaveBeenCalledTimes(2);
 		// The push for state 6 must still reload: page 1 (m1) was read before it.
 		push({ Email: '6', Mailbox: '3' });
 		await vi.advanceTimersByTimeAsync(300);
@@ -299,10 +301,12 @@ describe('InboxStore — Email state anchoring across pagination (#225)', () => 
 	});
 
 	it('a later page does not move the reconnect resync anchor', async () => {
+		emailQuery.mockResolvedValueOnce({ ids: ['m1'], total: 2, position: 0 });
 		const s = await connectedStore();
 		serverState = '6';
 		emailQuery.mockImplementationOnce(async () => ({ ids: ['m2'], total: 2, position: 1 }));
 		await s.loadEmails(false);
+		expect(emailQuery).toHaveBeenCalledTimes(2);
 		await dropAndReconnect();
 		await vi.advanceTimersByTimeAsync(300);
 		expect(emailChanges.mock.calls[0][0]).toBe('5');

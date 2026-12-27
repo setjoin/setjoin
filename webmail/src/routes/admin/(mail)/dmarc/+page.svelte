@@ -331,13 +331,16 @@
 
 			<Card title="Domains">
 				{#snippet children()}
-					<table class="sj-table">
-						<thead><tr><th>Domain</th><th>Pass</th><th>Fail</th><th>Policy</th></tr></thead>
-						<tbody>
-							{#if stats.byDomain.length === 0}<tr><td colspan="4">No data today</td></tr>
-							{:else}{#each stats.byDomain as d}<tr><td>{d.domain}</td><td>{d.pass}</td><td>{d.fail}</td><td><Badge variant={policyVariant(d.policy)} label={d.policy || '—'} /></td></tr>{/each}{/if}
-						</tbody>
-					</table>
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div class="table-scroll" role="region" tabindex="0" aria-label={t('admin.dmarc.section.live')}>
+						<table class="sj-table">
+							<thead><tr><th>Domain</th><th>Pass</th><th>Fail</th><th>Policy</th></tr></thead>
+							<tbody>
+								{#if stats.byDomain.length === 0}<tr><td colspan="4">No data today</td></tr>
+								{:else}{#each stats.byDomain as d}<tr><td>{d.domain}</td><td>{d.pass}</td><td>{d.fail}</td><td><Badge variant={policyVariant(d.policy)} label={d.policy || '—'} /></td></tr>{/each}{/if}
+							</tbody>
+						</table>
+					</div>
 				{/snippet}
 			</Card>
 
@@ -438,13 +441,16 @@
 							</p>
 						{/if}
 					{:else}
-						<table class="sj-table">
-							<thead><tr><th>Time</th><th>From</th><th>SPF</th><th>DKIM</th><th>DMARC</th></tr></thead>
-							<tbody>
-								{#if failures.length === 0}<tr><td colspan="5">No recent failures</td></tr>
-								{:else}{#each failures as f}<tr><td>{new Date(f.time).toLocaleTimeString()}</td><td>{f.from}</td><td>{f.spf}</td><td>{f.dkim}</td><td>{f.dmarc}</td></tr>{/each}{/if}
-							</tbody>
-						</table>
+						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+						<div class="table-scroll" role="region" tabindex="0" aria-label={t('admin.dmarc.section.failures')}>
+							<table class="sj-table">
+								<thead><tr><th>Time</th><th>From</th><th>SPF</th><th>DKIM</th><th>DMARC</th></tr></thead>
+								<tbody>
+									{#if failures.length === 0}<tr><td colspan="5">No recent failures</td></tr>
+									{:else}{#each failures as f}<tr><td>{new Date(f.time).toLocaleTimeString()}</td><td>{f.from}</td><td>{f.spf}</td><td>{f.dkim}</td><td>{f.dmarc}</td></tr>{/each}{/if}
+								</tbody>
+							</table>
+						</div>
 						{#if failuresState.lastSuccessAt !== null}
 							<p class="sj-section-meta">
 								<span>{lastSuccessLabel(failuresState.lastSuccessAt)}</span>
@@ -475,6 +481,12 @@
 	.sj-stat--fail { background: var(--danger-bg); color: var(--danger-fg); border-color: var(--danger-fg); }
 	.sj-stat--none { background: var(--surface-sunken); color: var(--text-secondary); }
 	.sj-stat--temperror { background: var(--warning-bg); color: var(--warning-fg); border-color: var(--warning-fg); }
+	.table-scroll { overflow-x: auto; }
+	.table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+	@media (forced-colors: active) {
+		.table-scroll:focus-visible { outline-color: Highlight; }
+	}
 	.sj-table { width: 100%; border-collapse: collapse; }
 	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: 600; border-bottom: 1px solid var(--border-default); }
 	.sj-table td { padding: 8px 12px; font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); }

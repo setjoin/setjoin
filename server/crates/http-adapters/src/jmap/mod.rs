@@ -169,11 +169,16 @@ fn context(ctx: RequestContext) -> setjoin_jmap::RequestContext {
     }
 }
 
-pub struct JmapRoute(domain::JmapRoute);
+pub struct JmapRoute(domain::JmapRoute, Option<domain::HttpPreflight>);
 
 impl JmapRoute {
     pub fn new<K: KeySource + 'static>(commands: Arc<JmapCommands<K>>) -> Self {
-        Self(domain::JmapRoute(domain_commands(commands)))
+        Self(domain::JmapRoute(domain_commands(commands)), None)
+    }
+
+    pub fn with_preflight(mut self, check: domain::HttpPreflight) -> Self {
+        self.1 = Some(check);
+        self
     }
 }
 
@@ -185,7 +190,7 @@ impl Intercept for JmapRoute {
         self.0.matches(req)
     }
     fn handle(&self, req: Request<Body>, ctx: RequestContext) -> BoxFuture<Response<Body>> {
-        self.0.handle(req, context(ctx))
+        self.0.handle_with_preflight(req, context(ctx), self.1)
     }
 }
 

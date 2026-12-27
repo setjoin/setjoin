@@ -51,6 +51,16 @@ describe('admin roles page workflows', () => {
 	});
 	afterEach(() => resetStores());
 
+	it('shows the unmatched keyword and clears the search without another request', async () => {
+		await renderPage();
+		await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'missing-role' } });
+		expect(screen.getByRole('status')).toHaveTextContent('missing-role');
+		expect(screen.queryByText('No roles')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+		expect(screen.getByText('Mail operator')).toBeInTheDocument();
+		expect(api.list).toHaveBeenCalledTimes(1);
+	});
+
 	it('loads, categorizes, filters, and compares roles', async () => {
 		await renderPage();
 		expect(screen.getByText('Global admin')).toBeInTheDocument();
