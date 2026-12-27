@@ -20,6 +20,20 @@ confirming the exact result can plan replacement of the original scope.
 Synthetic provider tests cover denial and result binding. This metadata-only
 module leaves [existing routes](../static/DOX.md#assist-and-translation)
 unchanged. Live enforcement, durable audit and product acceptance remain pending.
+## Self-hosted extension approval
+
+[`extension_approval`](src/extension_approval.rs) (#1050, I06 Stage A) models
+one review per direct owner session and mailbox. A same-tenant administrator
+with global `access.policy_write` can approve a subset of the requested
+document reads, edits and account sends. Review shows the local source,
+extension ID, version, host, package digest and permissions. Labels allow
+128 ASCII bytes and each permission set allows 1–64 distinct actions.
+
+The host supplies verified snapshots and advances the revision on changes,
+including rollback. Check current organization and user rights before each
+action. Rejection, revocation, sign-out or observed snapshot changes close
+the review. Synthetic unit cases only. No marketplace, runtime dispatch,
+persistence or rollout is enabled. Product acceptance remains unverified.
 
 ## DM migration isolation
 
