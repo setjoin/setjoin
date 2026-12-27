@@ -1,0 +1,184 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { goto } from '$app/navigation';
+import { setLocale } from '$lib/i18n';
+import { createHistory } from '$lib/pdf/operations';
+import { user } from '$lib/stores/auth';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
+import type { JmapSession } from '$lib/types/jmap';
+import PdfSetPage from '../../../routes/pdf/+page.svelte';
+import PdfSetPageRail from './PdfSetPageRail.svelte';
+import PdfSetToolbar from './PdfSetToolbar.svelte';
+
+const email = 'member@example.test';
+
+function session(pdf: boolean): JmapSession {
+	const apps = { mail: false, pdf };
+	return {
+		username: email, accounts: {}, primaryAccounts: {}, capabilities: {},
+		apiUrl: '', downloadUrl: '', uploadUrl: '', eventSourceUrl: '', state: '',
+		effectiveCapabilities: { apps, features: {} }
+	};
+}
+
+function openShell() {
+	user.set({ email, isAdmin: false, hasMailbox: true, accountType: 'member' });
+	jmapSession.set(session(true));
+	sessionResolved.set(true);
+	return render(PdfSetPage);
+}
+
+function railButtons() {
+	return within(screen.getByRole('region', { name: 'Sample pages' })).getAllByRole('button');
+}
+
+function action(name: string) {
+	return within(screen.getByRole('toolbar', { name: 'Page actions' })).getByRole('button', { name });
+}
+
+afterEach(() => {
+	cleanup();
+	setLocale('en');
+	user.set(null);
+	jmapSession.set(null);
+	sessionResolved.set(false);
+	vi.clearAllMocks();
+});
+
+describe('PdfSet Phase A', () => {
+	it('names the sample shell and its rendering boundary without simulating a document', () => {
+		const { container } = openShell();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('PdfSet / 版集');
+		expect(screen.getByText(/Phase A/)).toBeVisible();
+		expect(screen.getByText(/Phase B.*WASM.*#1521/)).toBeVisible();
+		expect(container.querySelector('canvas, iframe, object, embed')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Unverified');
+		expect(action('Undo')).toBeDisabled();
+		expect(action('Redo')).toBeDisabled();
+		expect(action('Move earlier')).toBeDisabled();
+		expect(railButtons()[0]).toHaveAttribute('aria-current', 'page');
+	});
+
+	it('keeps the selected source page focused through keyboard moves, rotation and restoration', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		await fireEvent.keyDown(first, { key: 'ArrowDown' });
+		expect(second).toHaveFocus();
+		expect(second).toHaveAttribute('aria-current', 'page');
+		expect(first).toHaveAttribute('tabindex', '-1');
+		await fireEvent.keyDown(second, { key: 'ArrowUp', shiftKey: true });
+		expect(railButtons()[0]).toBe(second);
+		expect(second).toHaveFocus();
+		expect(action('Move earlier')).toBeDisabled();
+		await fireEvent.keyDown(second, { key: 'r' });
+		expect(second).toHaveAccessibleName(/Source page 2.*90°/);
+		await fireEvent.keyDown(second, { key: 'Delete' });
+		expect(second).toHaveTextContent('Deleted');
+		expect(action('Restore page')).toBeEnabled();
+		await fireEvent.keyDown(second, { key: 'Delete', repeat: true });
+		expect(second).toHaveTextContent('Deleted');
+		await fireEvent.keyDown(second, { key: 'Delete' });
+		expect(second).not.toHaveTextContent('Deleted');
+		expect(second).toHaveFocus();
+		expect(screen.getByRole('status')).toHaveTextContent('Unverified');
+	});
+
+	it('shares history between the toolbar and keyboard, including after moving the last page', async () => {
+		openShell();
+		const last = railButtons()[3];
+		await fireEvent.click(last);
+		expect(action('Move later')).toBeDisabled();
+		await fireEvent.click(action('Move earlier'));
+		expect(railButtons()[2]).toBe(last);
+		await fireEvent.click(action('Rotate 90° clockwise'));
+		expect(last).toHaveTextContent('90°');
+		await fireEvent.click(action('Delete page'));
+		expect(last).toHaveTextContent('Deleted');
+		await fireEvent.click(action('Restore page'));
+		expect(last).not.toHaveTextContent('Deleted');
+		await fireEvent.click(action('Undo'));
+		expect(last).toHaveTextContent('Deleted');
+		await fireEvent.click(action('Redo'));
+		expect(last).not.toHaveTextContent('Deleted');
+		await fireEvent.click(action('Undo'));
+		await fireEvent.keyDown(last, { key: 'ArrowDown', shiftKey: true });
+		expect(action('Redo')).toBeDisabled();
+		expect(railButtons()[3]).toBe(last);
+		expect(last).toHaveAttribute('aria-current', 'page');
+		expect(last).toHaveTextContent('Deleted');
+	});
+
+	it('ignores moves outside the rail, browser shortcuts and composing keystrokes', async () => {
+		const onCommand = vi.fn();
+		const onSelect = vi.fn();
+		render(PdfSetPageRail, {
+			pages: [{ id: 'p', sourceIndex: 0, rotationDeg: 0, deleted: false }],
+			selectedId: 'p', onSelect, onCommand
+		});
+		const [button] = railButtons();
+		for (const key of ['ArrowUp', 'ArrowDown']) {
+			await fireEvent.keyDown(button, { key, shiftKey: true });
+			await fireEvent.keyDown(button, { key });
+		}
+		await fireEvent.keyDown(button, { key: 'r', ctrlKey: true });
+		await fireEvent.keyDown(button, { key: 'R', metaKey: true });
+		await fireEvent.keyDown(button, { key: 'Delete', isComposing: true });
+		expect(onCommand).not.toHaveBeenCalled();
+		expect(onSelect).not.toHaveBeenCalled();
+	});
+
+	it('updates localized labels in place without losing the selected page', async () => {
+		openShell();
+		const second = railButtons()[1];
+		await fireEvent.click(second);
+		setLocale('zh');
+		await tick();
+		expect(screen.getByRole('toolbar', { name: '页面操作' })).toBeVisible();
+		expect(second).toHaveAttribute('aria-current', 'page');
+		expect(screen.getByRole('status')).toHaveTextContent('未验证');
+		setLocale('de');
+		await tick();
+		expect(screen.getByRole('toolbar', { name: 'Seitenaktionen' })).toBeVisible();
+		expect(second).toHaveAccessibleName(/Originalseite 2/);
+	});
+
+	it('hides the shell until the matching member has a grant and after revocation', async () => {
+		user.set({ email, isAdmin: false, hasMailbox: true });
+		render(PdfSetPage);
+		expect(screen.queryByRole('toolbar')).toBeNull();
+		expect(goto).not.toHaveBeenCalled();
+		jmapSession.set({ ...session(true), username: 'other@example.test' });
+		await tick();
+		expect(screen.queryByRole('toolbar')).toBeNull();
+		jmapSession.set({ ...session(true), isGuest: true });
+		await tick();
+		expect(screen.queryByRole('toolbar')).toBeNull();
+		jmapSession.set(session(true));
+		sessionResolved.set(true);
+		await tick();
+		expect(screen.getByRole('toolbar')).toBeVisible();
+		jmapSession.set(session(false));
+		await tick();
+		expect(screen.queryByRole('toolbar')).toBeNull();
+		expect(goto).toHaveBeenCalledWith('/apps', { replaceState: true });
+	});
+
+	it('cannot turn an overlay into a verified badge even with zero counts', async () => {
+		const audit = { passed: true, recoverableTextCount: 0, fauxRedactionCount: 0 };
+		const { rerender } = render(PdfSetToolbar, {
+			history: createHistory([]), index: 0, onCommand: vi.fn(),
+			evidence: { method: 'true_burn' }
+		});
+		const badge = screen.getByRole('status');
+		expect(badge).toHaveTextContent('Removal pending verification');
+		expect(action('Delete page')).toBeDisabled();
+		await rerender({ evidence: { method: 'true_burn', audit } });
+		expect(badge).toHaveTextContent('Verified · No recoverable text');
+		await rerender({ evidence: { method: 'overlay', audit } });
+		expect(badge).toHaveTextContent('Rejected');
+		expect(badge).not.toHaveTextContent('Verified');
+		expect(badge).toHaveAttribute('data-redaction-status', 'rejected_faux_overlay');
+	});
+});

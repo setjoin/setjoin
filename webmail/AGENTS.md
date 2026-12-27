@@ -47,6 +47,7 @@ For [personal compose](src/lib/components/ComposeScreen.svelte), show the staged
   - [Approvals](DOX.md#approvals-srcroutesapprovalspagesvelte) — request drafts, queue checks, decision receipts and mail delivery references
   - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1) — [Selection, access and sharing](DOX.md#webmail-13-drive-operations-and-sharing-903), [Version history, restore receipts, Office keyboard access and XLSX tab restoration](DOX.md#office-editor-entry-points)
     - [Windows sync roots](../clients/DOX.md#drive-roots) use the shared visibility and capacity policy.
+  - [PdfSet](DOX.md#pdfset) covers the Phase A page commands and redaction verification badge.
   - [Guest G4 Drive view-only behavior](DOX.md#guest-g4-drive-view-only-behavior)
   - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only) — verified DM participants and channel membership
   - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording) — joining by link, checking creation receipts and leaving the public wait
