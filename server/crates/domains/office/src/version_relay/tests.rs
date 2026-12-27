@@ -306,6 +306,42 @@ fn soft_checkout_preserves_main_even_with_a_current_base_and_valid_wopi_lock() {
 }
 
 #[test]
+fn denied_opens_and_saves_do_not_advance_relay_time() {
+    let a = launch(1, SESSION, initial());
+    let b = launch(2, OTHER, initial());
+    let access = live(1, &a);
+    let second = live(2, &b);
+    let mut foreign = access.grant.expect("grant");
+    foreign.file.tenant_id = 13;
+    let saved = main_save(1, initial(), version(2, b"A"));
+
+    // At MAX every grant has expired. At 99 the other writer has a live grant.
+    for now in [u64::MAX, 99] {
+        let mut relay = relay();
+        let edit = relay.open(access).expect("original writer");
+        for grant in [None, Some(foreign)] {
+            let denied = Live {
+                grant,
+                now,
+                ..access
+            };
+            assert_eq!(relay.open(denied), Err(Error::Denied));
+            assert_eq!(relay.open(access).as_ref(), Ok(&edit));
+        }
+
+        let other = Live { now, ..second };
+        assert_eq!(
+            relay.verify_save(other, &edit, "a", b"A", Some(saved)),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            relay.verify_save(access, &edit, "a", b"A", Some(saved)),
+            Ok(saved.receipt)
+        );
+    }
+}
+
+#[test]
 fn live_scope_fence_and_projection_must_match_the_original_edit() {
     let mut relay = relay();
     let a = launch(1, SESSION, initial());

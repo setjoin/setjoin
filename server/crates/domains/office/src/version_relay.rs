@@ -286,16 +286,17 @@ impl VersionRelay {
         })
     }
 
-    fn authorize(&mut self, live: Live<'_>) -> Result<Writer, Error> {
-        if live.now < self.last_time {
+    fn authorize(&mut self, live: Live<'_>, expected: Option<&Writer>) -> Result<Writer, Error> {
+        let writer = live.writer(self.file)?;
+        if live.now < self.last_time || expected.is_some_and(|pinned| pinned != &writer) {
             return Err(Error::Denied);
         }
         self.last_time = live.now;
-        live.writer(self.file)
+        Ok(writer)
     }
 
     pub fn open(&mut self, live: Live<'_>) -> Result<Edit, Error> {
-        let writer = self.authorize(live)?;
+        let writer = self.authorize(live, None)?;
         let lock = live.lock_pin(&writer)?;
         if Version::projected(live.projection)? != self.main {
             return Err(Error::StaleProjection);
@@ -326,10 +327,7 @@ impl VersionRelay {
         bytes: &[u8],
         confirmed: Option<Confirmation>,
     ) -> Result<Receipt, Error> {
-        let writer = self.authorize(live)?;
-        if writer != edit.writer {
-            return Err(Error::Denied);
-        }
+        let writer = self.authorize(live, Some(&edit.writer))?;
         if !self.known_main(edit.base) || !self.known_main(Version::projected(live.projection)?) {
             return Err(Error::StaleProjection);
         }
