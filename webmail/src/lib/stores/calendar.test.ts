@@ -41,6 +41,8 @@ import {
 	listResources,
 	sendMeetingUpdate,
 	calendars,
+	selectedCalendarIds,
+	visibleCalendarIds,
 	identities,
 	loadCalendars,
 	loadIdentities,
@@ -75,13 +77,83 @@ describe('calendar store — A3 actions', () => {
 	});
 
 	it('openSharedCalendar passes ownerEmail (never a viewer id) and merges read-only calendars', async () => {
+		calendars.set([{ id: 'mine', name: 'Mine' }]);
+		selectedCalendarIds.set(['mine']);
 		await openSharedCalendar('alice@x.test');
 		expect(client.calendarGetShared).toHaveBeenCalledWith('alice@x.test');
-		expect(client.calendarEventGetShared).toHaveBeenCalledWith('alice@x.test');
+		expect(get(visibleCalendarIds)).toEqual(['mine', 'c9']);
+		const start = new Date('2026-06-01');
+		const end = new Date('2026-07-01');
+		await calendarEvents.load(start, end);
+		expect(client.calendarEventGetShared).toHaveBeenCalledTimes(1);
+		expect(client.calendarEventGetShared).toHaveBeenCalledWith('alice@x.test', start.toISOString(), end.toISOString());
 		// The returned shared calendar is merged into the store, tagged read-only.
 		const cals = get(calendars);
 		expect(cals.some((c) => c.id === 'c9' && c.isReadOnly)).toBe(true);
 		expect(calendarEvents.events.some((e) => e.id === 'e9' && e.isReadOnly)).toBe(true);
+	});
+
+	it('refreshes shared occurrences after a move and cancellation without replaying invitations', async () => {
+		const owner = 'alice@x.test';
+		await openSharedCalendar(owner);
+		await openSharedCalendar(owner);
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual(['c9']);
+		const first = { id: 'series', calendarId: 'c9', start: '2026-03-02T14:00:00Z' };
+		const second = { ...first, start: '2026-03-09T13:00:00Z' };
+		const moved = { ...second, id: 'override', start: '2026-03-09T15:00:00Z' };
+		vi.mocked(client.calendarEventGetShared)
+			.mockResolvedValueOnce([first, second])
+			.mockResolvedValueOnce([first, moved, moved])
+			.mockResolvedValueOnce([first])
+			.mockResolvedValueOnce([]);
+		await calendarEvents.load(new Date('2026-03-01'), new Date('2026-04-01'));
+		expect(calendarEvents.events.map((e) => e.start)).toEqual([first.start, second.start]);
+		await calendarEvents.reload();
+		expect(calendarEvents.events.map((e) => e.start)).toEqual([first.start, moved.start]);
+		await calendarEvents.reload();
+		expect(calendarEvents.events.map((e) => e.start)).toEqual([first.start]);
+		await calendarEvents.reload();
+		expect(calendarEvents.events).toEqual([]);
+		expect(client.calendarEventGetShared).toHaveBeenCalledTimes(4);
+		expect(client.calendarEventSendUpdate).not.toHaveBeenCalled();
+		expect(client.calendarEventSetOccurrence).not.toHaveBeenCalled();
+		expect(client.calendarEventSet).not.toHaveBeenCalled();
+	});
+
+	it('drops a late shared response after a newer empty window and forgets owners on reset', async () => {
+		await openSharedCalendar('alice@x.test');
+		let release!: () => void;
+		vi.mocked(client.calendarEventGetShared)
+			.mockImplementationOnce(() => new Promise((resolve) => {
+				release = () => resolve([{ id: 'old', calendarId: 'c9', start: '2026-03-09T13:00:00Z' }]);
+			}))
+			.mockResolvedValueOnce([]);
+		const pending = calendarEvents.load(new Date('2026-03-01'), new Date('2026-04-01'));
+		await vi.waitFor(() => expect(client.calendarEventGetShared).toHaveBeenCalledTimes(1));
+		await calendarEvents.reload();
+		release();
+		await pending;
+		expect(calendarEvents.events).toEqual([]);
+		reset();
+		await calendarEvents.load(new Date('2026-03-01'), new Date('2026-04-01'));
+		expect(client.calendarEventGetShared).toHaveBeenCalledTimes(2);
+	});
+
+	it('does not open a previous session’s shared calendar after reset', async () => {
+		let release!: () => void;
+		vi.mocked(client.calendarGetShared).mockImplementationOnce(() => new Promise((resolve) => {
+			release = () => resolve([{ id: 'c9', name: 'Previous' }]);
+		}));
+		const opening = openSharedCalendar('alice@x.test');
+		await vi.waitFor(() => expect(client.calendarGetShared).toHaveBeenCalledTimes(1));
+		reset();
+		release();
+		expect(await opening).toEqual([]);
+		expect(get(calendars)).toEqual([]);
+		expect(get(selectedCalendarIds)).toEqual([]);
+		await calendarEvents.load(new Date('2026-03-01'), new Date('2026-04-01'));
+		expect(client.calendarEventGetShared).not.toHaveBeenCalled();
 	});
 
 	it('listDelegations calls calendarDelegateList and returns the list', async () => {

@@ -1,5 +1,5 @@
 import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
-import { writable, derived } from 'svelte/store';
+import { writable, derived, get } from 'svelte/store';
 import {
 	calendarGet,
 	calendarEventGet,
@@ -11,7 +11,6 @@ import {
 	identityGet,
 	loadSession,
 	calendarGetShared,
-	calendarEventGetShared,
 	calendarShareGet,
 	calendarShareSet,
 	calendarDelegateList,
@@ -65,10 +64,20 @@ export async function loadCalendars(): Promise<void> {
 	const seq = ++calendarsLoadSeq;
 	await loadSession();
 	if (seq !== calendarsLoadSeq) return;
-	const list = await calendarGet();
+	const list = (await calendarGet()) || [];
 	if (seq !== calendarsLoadSeq) return;
-	calendars.set(list || []);
-	if (list && list.length > 0) {
+	const owners = get(sharedOwners);
+	if (owners.length) {
+		const shared = await Promise.all(owners.map((owner) => calendarGetShared(owner)));
+		if (seq !== calendarsLoadSeq) return;
+		const selected = get(selectedCalendarIds);
+		const merged = mergeCalendars(list, shared.flat());
+		calendars.set(merged);
+		selectedCalendarIds.set(merged.filter((c) => selected.includes(c.id)).map((c) => c.id));
+		return;
+	}
+	calendars.set(list);
+	if (list.length > 0) {
 		const stored =
 			typeof localStorage !== 'undefined' ? localStorage.getItem('selected_calendar_ids') : null;
 		if (stored) {
@@ -88,7 +97,6 @@ export function reset() {
 	selectedCalendarIds.set([]);
 	viewMode.set('month');
 	identities.set([]);
-	sharedOwners.set([]);
 }
 
 let identitiesLoadSeq = 0;
@@ -196,7 +204,7 @@ export async function readCalendarEvent(id: string): Promise<CalendarEvent | und
 
 // Tracks which owner emails the user has opened shared calendars for, so refreshes can
 // re-merge their events alongside the user's own.
-export const sharedOwners = writable<string[]>([]);
+export const sharedOwners = calendarEvents.sharedOwners;
 
 export async function shareCalendar(
 	calendarId: string,
@@ -218,23 +226,30 @@ export async function loadShares(calendarId: string): Promise<CalendarShare[]> {
 	return (res.list as CalendarShare[]) ?? [];
 }
 
-// openSharedCalendar fetches another user's calendars + events by OWNER EMAIL only — the
-// viewer is always the authenticated user server-side; we never pass a viewer id. The
-// returned calendars/events are merged into the stores tagged read-only.
+function mergeCalendars(personal: Calendar[], shared: Calendar[]): Calendar[] {
+	const byId = new Map(personal.map((c) => [c.id, c]));
+	for (const calendar of shared) {
+		if (!byId.has(calendar.id)) {
+			byId.set(calendar.id, { ...calendar, isShared: true, isReadOnly: true });
+		}
+	}
+	return [...byId.values()];
+}
+
+// The view's next refresh fetches the events for its actual date range.
 export async function openSharedCalendar(ownerEmail: string): Promise<Calendar[]> {
+	const seq = calendarsLoadSeq;
 	await loadSession();
+	if (seq !== calendarsLoadSeq) return [];
 	const sharedCals = await calendarGetShared(ownerEmail);
-	const sharedEvents = await calendarEventGetShared(ownerEmail);
+	if (seq !== calendarsLoadSeq) return [];
 
 	if (sharedCals.length > 0) {
-		calendars.update((cs) => {
-			const existing = new Set(cs.map((c) => c.id));
-			const merged = sharedCals
-				.filter((c) => !existing.has(c.id))
-				.map((c) => ({ ...c, isShared: true, isReadOnly: true }));
-			return [...cs, ...merged];
+		calendars.update((cs) => mergeCalendars(cs, sharedCals));
+		selectedCalendarIds.update((ids) => {
+			if (!ids.length) return get(calendars).map((c) => c.id);
+			return [...new Set([...ids, ...sharedCals.map((c) => c.id)])];
 		});
-		calendarEvents.mergeShared(sharedEvents);
 		sharedOwners.update((owners) =>
 			owners.includes(ownerEmail) ? owners : [...owners, ownerEmail]
 		);

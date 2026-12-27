@@ -475,6 +475,25 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 	});
 
 	describe('CalendarApp', () => {
+		it('reconciles the same attendee copy on reconnect after a move and a retained cancellation', async () => {
+			const h = createLifecycleHarness();
+			const view = render(CalendarApp);
+			await screen.findByText(/Cal Initial Event/);
+
+			const moved = { ...CAL_RECONNECT_EVENT, id: CAL_INIT_EVENT.id, status: 'confirmed' };
+			h.setEvents([moved]);
+			await triggerControlledReconnect();
+			await screen.findByText(/Cal Reconnected Event/);
+			expect(screen.queryByText(/Cal Initial Event/)).toBeNull();
+			expect(calendarEvents.events).toEqual([moved]);
+
+			h.setEvents([{ ...moved, status: 'cancelled' }]);
+			await triggerControlledReconnect();
+			await waitFor(() => expect(screen.queryByText(/Cal Reconnected Event/)).toBeNull());
+			expect(calendarEvents.events).toEqual([]);
+			view.unmount();
+		});
+
 		it('normal-order control: live view refreshes once on reconnect, closed view refreshes zero times', async () => {
 			const h = createLifecycleHarness();
 			const coord = getWebmailSyncCoordinator('member');
