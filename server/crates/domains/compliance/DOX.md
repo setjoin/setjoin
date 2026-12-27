@@ -112,6 +112,20 @@ object without `Last-Modified` remains valid. A missing blob or read error
 returns 500 before header flush, or aborts a flushed stream (#218). A client
 disconnect cancels outstanding work. HEAD drains object reads.
 
+## Policy archive and controlled export
+
+[U04 Stage A (#1017)](src/archive_retention_export_guard/policy.rs)
+extends the [compliance manifest guard](src/archive_retention_export_guard.rs).
+Supply a current grant and a complete, ordered mailbox snapshot. Preview the
+half-open time range, held and deferred messages, selected bytes and projected
+usage. Confirmation requires a matching fresh preview within capacity.
+
+Administrators with global `compliance.write` can plan server copies of due,
+unheld mail. Members need an exact server-resolved `mail.export` grant.
+Independent `audit.export` verification checks the pinned manifest and complete
+MIME bytes, including attachments, against the reviewed selection. No deletion,
+PST transfer or live I/O. Outlook Classic comparison remains pending.
+
 ## eDiscovery verification
 
 Use [the HTTP cases](../../../tests/conformance/compliance/CASES.md) and
