@@ -1490,7 +1490,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/domains/mailboxes` (`setjoin-mailboxes`, #292) — F05 slices (#293 migration); [contract](crates/domains/mailboxes/DOX.md).
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
 - [Complete query results](crates/pg/DOX.md#complete-query-results-760) are required before returning a successful list.
-- `crates/config-secret` — EK01 codec; [DOX](crates/config-secret/DOX.md).
+- `crates/config-secret` — [EK01 codec](crates/config-secret/DOX.md) and [PdfSet envelope encryption](crates/config-secret/DOX.md#pdfset-envelope-encryption-1532).
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership; [contract](crates/domains/compliance/DOX.md).

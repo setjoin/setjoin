@@ -6,8 +6,13 @@
 //! The envelope is authenticated with the AAD
 //! `setjoin-system-config-v1 \0 deployment \0 source \0 configKey \0 keyVersion`.
 //! Key material is never logged, formatted or placed in an error.
+//!
+//! See [`pdf_envelope`] for the standalone PdfSet outer envelope.
+
+#![forbid(unsafe_code)]
 
 mod envelope;
+pub mod pdf_envelope;
 mod sm4;
 
 pub use envelope::{CryptoProfile, EnvelopeError};
