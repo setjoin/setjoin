@@ -158,8 +158,10 @@ impl Guard {
                 Some(State::WipeRequested(_) | State::WipeAcknowledged(_) | State::WipeExecuted(_)),
             ) => Denial::WipeFenced,
             (_, Some(State::Revoked)) => Denial::Revoked,
-            (_, Some(State::Quarantined)) => Denial::Quarantined,
-            (RemoteWipe::None, None | Some(State::Allowed | State::Blocked)) => return Ok(()),
+            (
+                RemoteWipe::None,
+                None | Some(State::Allowed | State::Blocked | State::Quarantined),
+            ) => return Ok(()),
         };
         self.closed = Some(reason);
         Err(reason)
@@ -180,6 +182,9 @@ impl Guard {
     ) -> Result<SyncKey, Denial> {
         self.observe(access.device)?;
         access.require_direct_user(self.binding)?;
+        if access.device.state == Some(State::Quarantined) {
+            return Err(Denial::Quarantined);
+        }
         if access.device.state != Some(State::Allowed) {
             return Err(Denial::DeviceNotAllowed);
         }
@@ -208,6 +213,7 @@ impl Guard {
 
 fn forbidden(c: char) -> bool {
     c.is_control()
+        || (c != ' ' && c.is_whitespace())
         || matches!(c,
             '\u{00ad}' | '\u{034f}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
             | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{115f}'..='\u{1160}'
@@ -220,7 +226,9 @@ fn forbidden(c: char) -> bool {
 }
 
 fn valid_id(id: &str) -> bool {
-    (1..=MAX_ID_BYTES).contains(&id.len()) && id.trim() == id && !id.contains(forbidden)
+    (1..=MAX_ID_BYTES).contains(&id.len())
+        && !id.contains(char::is_whitespace)
+        && !id.contains(forbidden)
 }
 
 fn mutable_type(kind: u8) -> bool {
@@ -235,8 +243,9 @@ enum Node<'a> {
 
 impl Policy {
     fn valid_name(self, name: &str) -> bool {
-        name.len() <= self.max_display_name_bytes
-            && !name.trim().is_empty()
+        !name.is_empty()
+            && name.len() <= self.max_display_name_bytes
+            && name.trim() == name
             && name.chars().count() <= MAX_NAME_CHARS
             && !name.contains(forbidden)
     }

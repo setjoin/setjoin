@@ -297,12 +297,19 @@ impl DelegationChainCapGuard {
         now: i64,
     ) -> Result<(), Denial> {
         self.observe(live, status)?;
-        if now < 0 || now < self.last_now || !valid_scopes(requested_scopes) {
+        if now < 0 || now < self.last_now {
             return Err(Denial::Forbidden);
         }
         let (presented, start, end) = chain.validate(live.tenant_id, policy)?;
         if presented != self.binding {
             return Err(Denial::WrongBinding);
+        }
+        if now >= end {
+            self.terminal = Some(Denial::Expired);
+            return Err(Denial::Expired);
+        }
+        if !valid_scopes(requested_scopes) {
+            return Err(Denial::Forbidden);
         }
         let leaf = chain.hops.last().ok_or(Denial::Forbidden)?.agent;
         if now < start
@@ -310,10 +317,6 @@ impl DelegationChainCapGuard {
             || !requested_scopes.iter().all(|s| leaf.has_scope(s))
         {
             return Err(Denial::Forbidden);
-        }
-        if now >= end {
-            self.terminal = Some(Denial::Expired);
-            return Err(Denial::Expired);
         }
         self.last_now = now;
         Ok(())

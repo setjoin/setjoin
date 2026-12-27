@@ -325,7 +325,15 @@ impl TenantBudget {
         proof.require_direct_user(&binding)?;
         let issued_at = proof.issued_at;
         let expires_at = proof.expires_at.ok_or(Denial::InvalidTime)?;
-        if issued_at < 0 || now < issued_at || now >= expires_at {
+        const MAX_SESSION_TTL_SECS: i64 = 86_400;
+        const MAX_SESSIONS_PER_USER: usize = 64;
+        if issued_at < 0
+            || now < issued_at
+            || now >= expires_at
+            || expires_at
+                .checked_sub(issued_at)
+                .is_none_or(|ttl| ttl > MAX_SESSION_TTL_SECS)
+        {
             return Err(Denial::InvalidTime);
         }
         let mut registry = self.registry.lock().map_err(|_| Denial::Capacity)?;
@@ -338,6 +346,24 @@ impl TenantBudget {
         }
         // Reclaim only expired records. The registry clock and the signed
         // expiry prevent a later rollback from registering them again.
+        let user_sessions = registry
+            .sessions
+            .iter()
+            .filter(|s| s.binding.user_id == binding.user_id && s.expires_at > now)
+            .count();
+        if user_sessions >= MAX_SESSIONS_PER_USER {
+            registry
+                .sessions
+                .retain(|s| s.binding.user_id != binding.user_id || s.expires_at > now);
+            let live_for_user = registry
+                .sessions
+                .iter()
+                .filter(|s| s.binding.user_id == binding.user_id)
+                .count();
+            if live_for_user >= MAX_SESSIONS_PER_USER {
+                return Err(Denial::UserLimit);
+            }
+        }
         if registry.sessions.len() == MAX_SESSIONS_PER_TENANT {
             registry.sessions.retain(|s| s.expires_at > now);
             if registry.sessions.len() == MAX_SESSIONS_PER_TENANT {

@@ -240,7 +240,11 @@ impl Guard<'_> {
         if now < 0 || now < self.last_now.load(Ordering::Acquire) {
             return Err(Error::InvalidTime);
         }
-        if !live.eligible || now >= live.expires_at {
+        if !live.eligible {
+            return Err(Error::AccessDenied);
+        }
+        if now >= live.expires_at {
+            self.last_now.fetch_max(now, Ordering::AcqRel);
             return Err(Error::AccessDenied);
         }
         let (cost, items) = request.validate(self.binding, live.policy)?;

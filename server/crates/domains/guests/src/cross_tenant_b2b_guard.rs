@@ -218,6 +218,7 @@ enum PartnerState {
 pub struct CrossTenantB2bGuard {
     tenant_id: i64,
     blocked: bool,
+    reject_untracked: bool,
     partners: HashMap<i64, PartnerState>,
 }
 
@@ -229,6 +230,7 @@ impl CrossTenantB2bGuard {
         Ok(Self {
             tenant_id,
             blocked: false,
+            reject_untracked: false,
             partners: HashMap::new(),
         })
     }
@@ -262,8 +264,9 @@ impl CrossTenantB2bGuard {
                 if self.reserve_partner().is_ok() {
                     self.partners.insert(partner, PartnerState::Revoked);
                 } else {
-                    // Never lose an early tombstone or evict another partner.
-                    self.blocked = true;
+                    // Never lose an early tombstone or evict another partner,
+                    // without bricking already-active tracked partnerships.
+                    self.reject_untracked = true;
                 }
             }
             _ => {}
@@ -338,7 +341,7 @@ impl CrossTenantB2bGuard {
         let partner = target.partner_tenant_id;
         let new_partner = match self.partners.get(&partner) {
             Some(PartnerState::Active { last_now }) if now >= *last_now => false,
-            None if self.partners.len() < MAX_PARTNERS_PER_TENANT => true,
+            None if !self.reject_untracked && self.partners.len() < MAX_PARTNERS_PER_TENANT => true,
             _ => return Err(Denied),
         };
         let policy = lookup(self.tenant_id).ok_or(Denied)?;
