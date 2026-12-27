@@ -21,6 +21,7 @@ pub mod tls_alpn_fallback_guard;
 pub mod tls_cipher_suite_floor_guard;
 pub mod tls_client_auth_eku_guard;
 pub mod tls_client_cert_eku_guard;
+pub mod tls_client_cert_verify_guard;
 pub mod tls_key_update_cap_guard;
 pub mod tls_key_update_rate_guard;
 pub mod tls_post_handshake_auth_guard;

@@ -27,6 +27,7 @@ pub mod gal_filter;
 pub mod group_nesting_cap;
 pub mod ldap_bind_dn_syntax_guard;
 pub mod ldap_channel_binding_guard;
+pub mod ldap_compare_rate_cap_guard;
 pub mod ldap_deref_alias_cap_guard;
 pub mod ldap_filter_depth_cap_guard;
 pub mod ldap_modify_dn_depth_guard;
