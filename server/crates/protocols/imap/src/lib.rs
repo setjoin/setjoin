@@ -37,6 +37,7 @@ pub mod imap_id_param_cap_guard;
 pub mod imap_literal_plus_size_cap_guard;
 pub mod imap_move_uidplus_cap_guard;
 pub mod imap_quota_root_cap_guard;
+pub mod imap_quota_set_acl_guard;
 pub mod imap_search_cost_budget_guard;
 pub mod imap_search_cost_cap_guard;
 pub mod imap_thread_depth_cap_guard;

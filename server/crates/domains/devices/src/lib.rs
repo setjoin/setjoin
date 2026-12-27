@@ -37,6 +37,7 @@ pub mod eas_ping_heartbeat_guard;
 pub mod eas_policy_ack_guard;
 pub mod eas_policykey_guard;
 pub mod eas_provision_nonce;
+pub mod eas_provision_wipe_ack_guard;
 pub mod eas_resolve_recipients_guard;
 pub mod eas_search_query_cap_guard;
 pub mod eas_sendmail_cap_guard;

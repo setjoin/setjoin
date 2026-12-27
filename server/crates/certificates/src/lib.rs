@@ -21,6 +21,7 @@ pub mod scep_csr_policy_guard;
 pub mod self_signed;
 pub mod trust;
 pub mod x509_crl_freshness_pin_guard;
+pub mod x509_eku_chain_intersect_guard;
 pub mod x509_eku_purpose_pin_guard;
 pub mod x509_name_constraints_guard;
 pub mod x509_ocsp_staple_fresh_guard;
