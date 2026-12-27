@@ -18,6 +18,22 @@ tables used by the live HTTP fixtures.
 Each slice registers its own adapters and domain modules. Keep domain
 dependencies within the foundation layer.
 
+## Journal delivery failures
+
+[Stage A](src/journal_delivery_policy.rs) (#1567, EX13-19, #1548) plans
+failures for a rule-selected, verified `journal_wrap_policy::Report`. It
+performs no I/O. Missing or unverified routes block primary delivery.
+`FailClosedReject` also blocks primary delivery on any journal failure.
+The default `DeadLetterWithAlert` requires a durable report, immutable record
+and redacted operator alert together before acknowledging primary delivery.
+Never redirect failures to the sender.
+
+Serialize replay against the latest record and the durable delivery receipt
+for the tenant and exact report SHA-256. Transient retries double from one
+minute to one hour, with ten total attempts and a seven-day window from
+first failure. Terminal failures and exhausted retries trigger a critical
+alert and quarantine. The deadline never authorizes deletion.
+
 ## Authorization
 
 eDiscovery is organization-wide. A domain-scoped principal receives an audited
