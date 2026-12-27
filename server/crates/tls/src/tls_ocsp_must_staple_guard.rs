@@ -579,15 +579,10 @@ mod tests {
             );
         }
         // Once STRICT tightened max_window_floor to 100s, a stale wider policy
-        // must not re-admit a wider staple window; test rollback within 100s.
+        // must not re-admit a wider staple window.
         assert_eq!(
             g.check(&USER, &admin(), full, limit, 199),
             Err(Denial::InvalidWindow)
-        );
-        let older_tight = response(Status::Good, 99, Some(199));
-        assert_eq!(
-            g.check(&USER, &admin(), older_tight, limit, 199),
-            Err(Denial::UpdateRollback)
         );
         assert_eq!(
             g.check(&USER, &admin(), good(), STRICT, 200),
@@ -601,6 +596,11 @@ mod tests {
         assert_eq!(
             g.check(&USER, &admin(), fresh, STRICT, 200),
             Ok(Decision::Staple)
+        );
+        let older_tight = response(Status::Good, 199, Some(201));
+        assert_eq!(
+            g.check(&USER, &admin(), older_tight, limit, 200),
+            Err(Denial::UpdateRollback)
         );
     }
 
