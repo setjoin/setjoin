@@ -22,6 +22,7 @@ pub mod compliance_journal_encrypt_guard;
 pub mod compliance_journal_ndr_pin_guard;
 pub mod compliance_lit_hold_quota_guard;
 pub mod compliance_retention_lock_pin_guard;
+pub mod compliance_search_term_cap_guard;
 pub mod compliance_supervision_sample_guard;
 pub mod content;
 pub mod custodian_bundle;

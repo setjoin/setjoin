@@ -72,6 +72,7 @@ pub mod transport_header_inject_cap_guard;
 pub mod transport_header_stamp_cap_guard;
 pub mod transport_journal_exclude_cap_guard;
 pub mod transport_mod_sender_pin_guard;
+pub mod transport_priority_downgrade_guard;
 pub mod transport_priority_order_guard;
 pub mod transport_redirect_hop_cap_guard;
 pub mod transport_tls_route_pin_guard;

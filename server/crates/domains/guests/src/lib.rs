@@ -8,6 +8,7 @@ pub mod guest_consent_ttl_cap_guard;
 pub mod guest_cross_cloud_pin_guard;
 pub mod guest_cross_tenant_invite_guard;
 pub mod guest_cross_tenant_mfa_guard;
+pub mod guest_directory_enum_ban_guard;
 pub mod guest_domain_block_fence_guard;
 pub mod guest_domain_expire_guard;
 pub mod guest_external_sharing_guard;

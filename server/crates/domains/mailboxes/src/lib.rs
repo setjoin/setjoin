@@ -44,6 +44,7 @@ pub mod mailbox_inbox_rule_quota_guard;
 pub mod mailbox_move_guard;
 pub mod mailbox_move_plan;
 pub mod mailbox_oof_external_ban_guard;
+pub mod mailbox_oof_external_cap_guard;
 pub mod mailbox_quota;
 pub mod mailbox_quota_warn_guard;
 pub mod mailbox_retention_tag_cap_guard;
