@@ -3639,7 +3639,7 @@ export async function adminGetScopeSet(id: number): Promise<ScopeSet> {
     set: ScopeSet;
     members: ScopeSetMember[];
   };
-  return { ...data.set, members: data.members ?? [] };
+  return { ...data.set, members: data.members };
 }
 
 export async function adminCreateScopeSet(
@@ -4208,9 +4208,16 @@ export async function adminDeleteChatRetentionPolicy(
     allowStatuses: [409],
     onError: problemDetail,
   });
-  if (res.status === 409)
-    return (await res.json()) as ChatPolicyExposureConflict;
-  return null;
+  if (res.status !== 409) return null;
+  const conflict = (await res.json()) as ChatPolicyExposureConflict | null;
+  if (
+    conflict?.code !== "exposure" ||
+    !Number.isSafeInteger(conflict.exposedChannels) ||
+    conflict.exposedChannels <= 0
+  ) {
+    throw new Error(translateWithFallback("errors.generic", "Something went wrong"));
+  }
+  return conflict;
 }
 
 /** GET /admin/chat-channels?q=&userId=&limit=&offset= — participant-projecting (verify C3). */
