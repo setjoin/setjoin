@@ -11,6 +11,7 @@ pub mod admin_api_ip_allow_guard;
 pub mod admin_api_key_scope_cap_guard;
 pub mod admin_audit_retention_guard;
 pub mod admin_breakglass_alert_pin_guard;
+pub mod admin_emergency_rotate_guard;
 pub mod admin_jit_elevation_cap_guard;
 pub mod admin_jit_elevation_ttl_guard;
 pub mod admin_role_assign_cap_guard;

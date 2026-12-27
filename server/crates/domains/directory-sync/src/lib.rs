@@ -15,6 +15,7 @@ pub mod dirsync_group_nesting_cap_guard;
 pub mod dirsync_scim_filter_depth_guard;
 pub mod dirsync_soft_delete_cap_guard;
 pub mod dirsync_soft_delete_floor_guard;
+pub mod dirsync_soft_restore_pin_guard;
 pub mod group_claim_overage_guard;
 pub mod group_nesting_cycle_guard;
 pub mod group_writeback_cap_guard;
