@@ -30,3 +30,16 @@ applying autocomplete, or sending. Logout permanently closes the guard.
 Synthetic unit cases cover colliding IDs, late replies and logout. Client
 integration, persistent cache removal and Outlook Classic comparison remain
 unverified. This models session switching and imports no Outlook profiles.
+
+## Organization templates (U02 Stage A #986)
+
+[`setjoin_jmap::org_templates`](src/org_templates.rs) plans saves for a verified
+organization editor. Insert and reply previews require live membership, a matching
+draft owner and the current approved template revision from the caller's catalog.
+Only generic fonts at 12–36 pt and solid black/white pairs are admitted.
+Render the blocks as literal text in reading order. Plain text preserves their
+contents with one LF between blocks and fails above 128 KiB.
+
+The module performs no I/O, HTML rendering or stationery import. Existing
+`EmailTemplate/*` handlers are unchanged. Synthetic unit tests cover the planner.
+Outlook Classic comparison and assistive technology checks remain pending.

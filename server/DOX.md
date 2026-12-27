@@ -1449,6 +1449,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
     (`recover(CommitObservation)`). No database driver is linked here.
   - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, retention, [deferred promotion](crates/domains/blobs/DOX.md#deferred-promotion) and supervised cleanup. See [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 ContactCard writes, verified first and deduplicated Email/set attachments, mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
+    - The [organization template planner](crates/domains/mail/DOX.md#organization-templates-u02-stage-a-986) (#986) checks scoped saves and builds insert, reply and plain-text previews in memory.
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface, bundled API reader and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — [recording publication](crates/domains/recording/DOX.md)
     over injected trusted stores and [slide narration export validation](crates/domains/recording/DOX.md#slide-narration-export-1147-d17-stage-a).
