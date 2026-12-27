@@ -45,7 +45,12 @@ impl MathFunction {
     /// TRUNC defaults to zero decimal places and LOG to base ten.
     /// Invalid argument counts produce #VALUE!.
     pub fn evaluate(self, args: &[f64]) -> Result<f64, MathError> {
-        if args.len() > 2 {
+        let valid_arity = match self {
+            Abs | Sign | Int | Ln | Log10 | Exp | Sqrt => args.len() == 1,
+            Round | RoundUp | RoundDown | Mod | Quotient | Power => args.len() == 2,
+            Trunc | Log => (1..=2).contains(&args.len()),
+        };
+        if !valid_arity {
             return Err(Value);
         }
         if args.iter().any(|x| !x.is_finite()) {
@@ -289,6 +294,16 @@ mod tests {
         assert_eq!(Power.evaluate(&[-0.0, -1.0]), Err(Div0));
         assert_eq!(Power.evaluate(&[1e200, 2.0]), Err(Num));
         assert_eq!(Exp.evaluate(&[1000.0]), Err(Num));
+    }
+
+    #[test]
+    fn unary_arity_error_precedes_nonfinite_argument_error() {
+        assert_eq!(Abs.evaluate(&[1.0, f64::NAN]), Err(Value));
+    }
+
+    #[test]
+    fn binary_arity_error_precedes_nonfinite_argument_error() {
+        assert_eq!(Mod.evaluate(&[f64::NAN]), Err(Value));
     }
 
     #[test]
