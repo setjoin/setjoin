@@ -291,6 +291,28 @@ describe('admin guests console', () => {
 		expect(api.revokeGuestInvite).toHaveBeenCalledWith(17, '9007199254740993');
 	});
 
+	it('refreshes the pending invite when management is lost during revocation', async () => {
+		const revoke = deferred<void>();
+		api.revokeGuestInvite.mockReturnValueOnce(revoke.promise);
+		api.getGuest.mockResolvedValueOnce({
+			...detail,
+			pendingInvite: { inviteId: '9002', createdAt: '2026-07-20T00:00:00Z', expiresAt: '2099-07-20T00:00:00Z', createdByEmail: null },
+		});
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Pat Guest' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Revoke invitation' }));
+		const review = screen.getByRole('dialog', { name: 'Revoke invitation' });
+		await fireEvent.click(within(review).getByRole('button', { name: 'Revoke invitation' }));
+		expect(api.revokeGuestInvite).toHaveBeenCalledWith(17, '9002');
+		setAdminSession(['guests.view']);
+		await waitFor(() => expect(review).not.toBeInTheDocument());
+		expect(screen.getByText('9002')).toBeInTheDocument();
+		revoke.resolve(undefined);
+		expect(await screen.findByText('No pending invitation.')).toBeInTheDocument();
+		expect(screen.queryByText('9002')).toBeNull();
+		expect(api.listGuests).toHaveBeenCalledTimes(2);
+	});
+
 	it('retains an unconfirmed delivery warning only for the matching committed invite', async () => {
 		const pendingDetail = {
 			...detail,

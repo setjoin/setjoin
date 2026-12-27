@@ -261,6 +261,7 @@
 			invalidateTab(activeTab);
 			activeTab = 'overview';
 			sheetOpen = false;
+			sheetChannel = null;
 			overview = null;
 			overviewPreview = null;
 			policies = [];

@@ -154,7 +154,11 @@
 		try {
 			const full = await adminGetScopeSet(Number(id));
 			if (generation !== compositionGeneration) return;
-			if (full.id !== Number(id) || !Array.isArray(full.members)) {
+			if (full.id !== Number(id) || !Array.isArray(full.members) ||
+				!full.members.every(member =>
+					(member?.memberType === 'ou' || member?.memberType === 'group' || member?.memberType === 'user') &&
+					Number.isSafeInteger(member.memberId) && member.memberId > 0
+				)) {
 				compositionStatus = 'failed';
 				return;
 			}

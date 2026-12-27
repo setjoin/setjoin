@@ -423,6 +423,42 @@ describe('hold toggle posts the right body, including the matter on release', ()
 	});
 	afterEach(() => vi.unstubAllGlobals());
 
+	it('retires a typed release confirmation when only management access is lost', async () => {
+		const { fn, state } = makeFetchMock({ channels: [HELD_CHANNEL] });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Channels'));
+		await fireEvent.click(await view.findByText('general'));
+		await fireEvent.click(await view.findByText('Release hold', { selector: 'button' }));
+		await fireEvent.input(view.getByLabelText(/type DESTROY to confirm/i), { target: { value: 'DESTROY' } });
+		const confirm = view.getAllByText('Release hold', { selector: 'button' }).at(-1)!;
+		expect(confirm).toBeEnabled();
+		setPerms(false);
+		confirm.click();
+		await waitFor(() => expect(view.queryByLabelText(/type DESTROY to confirm/i)).toBeNull());
+		expect(state.holdCalls).toEqual([]);
+		setPerms(true);
+		await view.findByText('Release hold', { selector: 'button' });
+		expect(view.queryByLabelText(/type DESTROY to confirm/i)).toBeNull();
+	});
+
+	it('does not reload the previous channel audit when view access returns', async () => {
+		const { fn } = makeFetchMock({ channels: [HELD_CHANNEL] });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(false);
+		await fireEvent.click(view.getByText('Channels'));
+		await fireEvent.click(await view.findByText('general'));
+		const auditCalls = () => fn.mock.calls.filter(([input]) =>
+			/\/chat-channels\/\d+\/audit/.test(input instanceof Request ? input.url : String(input))
+		);
+		await waitFor(() => expect(auditCalls()).toHaveLength(1));
+		jmapSession.set(null);
+		await view.findByText(/ask an administrator/i);
+		setPerms(false);
+		await view.findByText('Channels');
+		expect(auditCalls()).toHaveLength(1);
+	});
+
 	it('keeps a pending policy read alive when a channel hold release finishes late', async () => {
 		const { fn } = makeFetchMock({ channels: [HELD_CHANNEL] });
 		vi.stubGlobal('fetch', fn);

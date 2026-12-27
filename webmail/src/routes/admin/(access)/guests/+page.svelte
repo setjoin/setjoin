@@ -223,13 +223,17 @@
 		revokeBusy = true;
 		try {
 			await revokeGuestInvite(target.userId, target.inviteId);
-			if (target !== revokeTarget) return;
-			revokeTarget = null;
-			const nextWarnings = { ...deliveryWarnings };
-			delete nextWarnings[detail.id];
-			deliveryWarnings = nextWarnings;
-			showToast(t('admin.guests.inviteRevoked'), { variant: 'success' });
-			await refreshDetail();
+			if (target === revokeTarget) {
+				revokeTarget = null;
+				showToast(t('admin.guests.inviteRevoked'), { variant: 'success' });
+			}
+			if (deliveryWarnings[target.userId] === target.inviteId) {
+				const nextWarnings = { ...deliveryWarnings };
+				delete nextWarnings[target.userId];
+				deliveryWarnings = nextWarnings;
+			}
+			if (canView && detail?.id === target.userId) await refreshDetail();
+			else await loadAll();
 		} catch (e) {
 			if (target !== revokeTarget) return;
 			if (e instanceof GuestInviteStateError) {

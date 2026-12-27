@@ -927,6 +927,29 @@ describe('RoleMembersPanel — OU scope picker on single-assign', () => {
 		expect(adminAssignMember).toHaveBeenCalledWith(1, expect.objectContaining({ scopeType: 'set', scopeId: 2 }), undefined);
 	});
 
+	it.each([
+		{ members: [{}] },
+		{ members: [{ memberType: 'domain', memberId: 1 }] },
+		{ members: [{ memberType: 'ou', memberId: 1 }, { memberType: 'user', memberId: 0 }] },
+		{ members: [{ memberType: 'group', memberId: 1.5 }] },
+	])('blocks assignment for malformed scope members $members', async ({ members }) => {
+		const { adminListScopeSets, adminGetScopeSet } = await import('$lib/admin/client');
+		const { adminAssignMember } = await import('$lib/admin/roles');
+		const east = { id: 1, name: 'East', description: '' };
+		vi.mocked(adminListScopeSets).mockResolvedValueOnce([east]);
+		vi.mocked(adminGetScopeSet).mockResolvedValueOnce({ ...east, members } as import('$lib/admin/client').ScopeSet);
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Add member'));
+		await fireEvent.change(view.container.querySelector('.sj-assign-form select')!, { target: { value: String(MANAGEABLE_USER.id) } });
+		await fireEvent.click(view.container.querySelector('input[value="set"]')!);
+		await fireEvent.change(await view.findByLabelText('Scope-set'), { target: { value: '1' } });
+		await view.findByText('Composition unavailable');
+		const assign = view.getByRole('button', { name: 'Assign' });
+		expect(assign).toBeDisabled();
+		await fireEvent.click(assign);
+		expect(adminAssignMember).not.toHaveBeenCalled();
+	});
+
 	it('set-mode with no set selected shows an error and does NOT call adminAssignMember', async () => {
 		const { adminListScopeSets, adminUserList } = await import('$lib/admin/client');
 		const SCOPE_SET = { id: 1, name: 'Region East', description: '' };
