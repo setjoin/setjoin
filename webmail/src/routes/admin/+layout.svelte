@@ -16,7 +16,10 @@
 	let { children } = $props();
 
 	let mobileOpen = $state(false);
-	let activeConsole = $state<ConsoleId | null>(null);
+	const activeConsole = $derived.by(() => {
+		const resolved = consoleForPath(page.url.pathname);
+		return resolved && $adminConsoles.includes(resolved) ? resolved : $adminConsoles[0] ?? null;
+	});
 	let assistOpen = $state(false);
 	let retryingSession = $state(false);
 	let sidebarEl = $state<HTMLElement | null>(null);
@@ -62,12 +65,6 @@
 		return () => {
 			if (trigger?.isConnected) trigger.focus();
 		};
-	});
-
-	// Keep active console in sync with the current URL.
-	$effect(() => {
-		const resolved = consoleForPath(page.url.pathname);
-		activeConsole = resolved && $adminConsoles.includes(resolved) ? resolved : $adminConsoles[0] ?? null;
 	});
 
 	// Route guard — redirect unauthenticated users, users with zero consoles,
@@ -118,7 +115,6 @@
 
 	function switchConsole(id: ConsoleId) {
 		mobileOpen = false;
-		activeConsole = id;
 		const def = CONSOLES.find((c) => c.id === id);
 		if (def && def.items.length > 0) {
 			goto(def.items[0].path);
@@ -165,7 +161,7 @@
 {#snippet personalRoles()}
 	<a class="roles-back" href="/apps">{t('admin.jit.back_to_apps')}</a>
 	{#if !$jmapSession}
-		<ErrorFallback title={t('admin.jit.session_failed')} onRetry={() => void retrySession()} />
+		<ErrorFallback headingLevel={1} title={t('admin.jit.session_failed')} onRetry={() => void retrySession()} />
 	{:else if $user}
 		{#key authIdentity($user)}
 			{@render children()}
@@ -176,16 +172,17 @@
 {#if $authInitializing}
 	<div class="loading-screen">
 		<Spinner size={28} />
-		<p>{t('common.loading')}</p>
+		<h1>{t('common.loading')}</h1>
 	</div>
-{:else if selfService && member && (!$sessionResolved || retryingSession)}
+{:else if member && (!$sessionResolved || retryingSession)}
+	<h1 class="sr-only">{t('common.loading')}</h1>
 	<ListSkeleton label={t('common.loading')} rows={3} />
 {:else if selfService && member && (!$jmapSession || !canRenderRoute)}
 	<!-- A personal role assignment never confers the Access console. -->
 	<div class="sj-admin-main">
 		{@render personalRoles()}
 	</div>
-{:else if $authenticated && (!selfService || member) && $adminConsoles.length > 0 && canRenderRoute}
+{:else if member && $adminConsoles.length > 0 && canRenderRoute}
 	<div class="admin-layout">
 		{#if mobileOpen}
 			<div
@@ -269,7 +266,10 @@
 
 				<button
 					class="assist-toggle-btn"
-					onclick={() => (assistOpen = !assistOpen)}
+					onclick={(event) => {
+						event.currentTarget.focus({ preventScroll: true });
+						assistOpen = !assistOpen;
+					}}
 					aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
 					aria-haspopup="dialog"
 					aria-expanded={assistOpen}

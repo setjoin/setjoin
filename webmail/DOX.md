@@ -397,7 +397,17 @@ and [synthetic tests](src/lib/acceptance/webmail03NavMenu.test.ts) keep rollout
 OFF by default. Fixture grants, feature flags and entitlements determine visible
 destinations, title keys and permitted badge reads. Supplied measurements and
 focus records cover drawers, touch targets, headings, wide tables and Assist.
-Live server authorization, rendered UI and browser E2E verification remain pending.
+
+The [launcher](src/routes/apps/+page.svelte) selects the first granted console
+in rail order. Without a live console, the existing admin entry handles role
+activation. The [admin layout](src/routes/admin/+layout.svelte) waits for
+member discovery before mounting controls and follows the committed URL
+when a switch is cancelled. The global menu and Assist focus their triggers
+before opening so touch activation also supports focus return. Assist presets
+use the shared minimum touch size on narrow screens and coarse pointers.
+See the [launcher](src/routes/apps/apps.test.ts), [shell](src/routes/layout.test.ts)
+and [console](src/routes/admin/layout.test.ts) component tests. The synthetic
+contract alone supplies no live authorization or browser evidence.
 
 ---
 
@@ -1242,6 +1252,8 @@ copies of the same sample for create, offline, update, revoke and repeat pulls.
 
 ### Directory (`src/routes/directory/+page.svelte`)
 
+The directory heading stays above both tabs and the narrow member view.
+The organization chart lists reports under a second-level heading.
 Select a department to load members. Only a successful, empty response
 means the department has no members. Retry a failed page against the same
 department. Ignore late results from earlier selections. In narrow views,

@@ -76,6 +76,21 @@ describe('apps launcher gating', () => {
     expect(screen.getByText('Admin')).toBeTruthy();
   });
 
+  it('sends an auth-only administrator directly to the granted console', async () => {
+    user.update((u) => u && { ...u, isAdmin: true });
+    const session = sessionWith({});
+    session.capabilities = {
+      'urn:setjoin:params:jmap:mail': { admin: { consoles: ['auth'], permissions: [] } },
+    };
+    jmapSession.set(session);
+    render(AppsPage);
+    const link = screen.getByRole('link', { name: /Admin/ });
+    expect(link).toHaveAttribute('href', '/admin/users');
+    jmapSession.set(sessionWith({}));
+    await tick();
+    expect(link).toHaveAttribute('href', '/admin');
+  });
+
   it('reads branding from the shared session store (no second fetch needed)', () => {
     const s = sessionWith({ mail: true });
     s.branding = { name: 'Acme Mail', logoUrl: '' };

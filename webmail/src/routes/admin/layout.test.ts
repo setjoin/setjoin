@@ -144,9 +144,11 @@ describe('authenticated my-roles entry', () => {
 		]);
 		open();
 		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/loading/i);
 		expect(goto).not.toHaveBeenCalled();
 		sessionResolved.set(true);
 		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Could not check your access');
 		expect(wire).not.toHaveBeenCalled();
 		expectNoConsole();
 		expect(goto).not.toHaveBeenCalled();
@@ -215,6 +217,31 @@ describe('authenticated my-roles entry', () => {
 		expectNoConsole();
 	});
 
+	it('withholds the auth page during discovery and after a guest session replaces the member', async () => {
+		jmapSession.set(session(['auth']));
+		sessionResolved.set(false);
+		open('/admin/users');
+		expectNoConsole();
+		expect(screen.queryByText('Other admin page')).toBeNull();
+		sessionResolved.set(true);
+		expect(await screen.findByText('Other admin page')).toBeVisible();
+		jmapSession.set(session(['auth'], true));
+		await tick();
+		expectNoConsole();
+		expect(screen.queryByText('Other admin page')).toBeNull();
+	});
+
+	it('restores the Assist trigger after an unfocused tap and Escape', async () => {
+		jmapSession.set(session(['auth']));
+		open('/admin/users');
+		const trigger = screen.getByRole('button', { name: 'Assist' });
+		await fireEvent.click(trigger);
+		const dialog = screen.getByRole('dialog', { name: 'Assist' });
+		expect(dialog).toHaveFocus();
+		await fireEvent.keyDown(dialog, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+	});
+
 	it('returns focus to the menu trigger after an unfocused touch-style open and Escape', async () => {
 		jmapSession.set(session(['access']));
 		stubFetchRoutes([[/\/api\/admin\/me\/roles$/, []]]);
@@ -242,6 +269,8 @@ describe('authenticated my-roles entry', () => {
 		await fireEvent.click(mailTab);
 		expect(goto).toHaveBeenCalledWith('/admin');
 		await tick();
+		// A navigation guard can cancel the switch. The URL still owns the selection.
+		expect(screen.getByRole('navigation')).toHaveTextContent('Roles & Permissions');
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(trigger).toHaveFocus();
 	});
