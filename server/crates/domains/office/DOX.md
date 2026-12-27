@@ -208,6 +208,15 @@ per side and at most 16,384 cells total. Each preset accepts only its own
 parameter family. `reduced_motion_fallback` validates first, then returns a
 cut at zero or a fade lasting the shorter of the requested duration and
 200 ms. The validator leaves playback, package bytes and Drive saves unchanged.
+## PPTX transition validation (#1143)
+
+[`TransitionSpec`](src/pptx_3d_transition.rs) pairs a [D08 spatial preset](../../presentation-format/DOX.md#dynamic-content-and-3d-slide-transitions-1143)
+with host geometry and a duration of 0–60,000 ms. Stage A accepts finite
+perspective distances of 1–10,000 px, angles of −360° to 360° and nonzero
+axes with each component between −1 and 1 inclusive. `for_playback` validates
+first, then selects an instant change for reduced motion or zero duration.
+Otherwise it returns the original preset and duration. Geometry stays on
+the spec. This check runs in memory and does not edit a deck or start playback.
 
 ## PPTX version handoff (#1068)
 

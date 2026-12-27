@@ -10,6 +10,7 @@ pub mod office_compat_oracle;
 pub mod offline;
 pub mod pdf_oracle_harness;
 pub mod pdf_sidecar;
+pub mod pptx_3d_transition;
 pub mod pptx_basic_transition;
 pub mod pptx_coauthor_policy;
 pub mod pptx_complex_transition;
