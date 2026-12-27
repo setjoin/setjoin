@@ -43,6 +43,7 @@ pub mod schema_attr_acl_guard;
 pub mod schema_attr_validator;
 pub mod schema_query_cap_guard;
 pub mod search_base_scope_guard;
+pub mod search_page_cap_guard;
 pub mod search_timeout_guard;
 pub mod sort_key_allowlist;
 mod tls;
