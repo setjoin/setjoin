@@ -2,7 +2,13 @@
 //! resolver. No fetches, HTML rendering, task writes or permission caching.
 #![forbid(unsafe_code)]
 
-use crate::canonical::{validate_href, LINK_MAX, SEARCH_TEXT_BYTES_MAX, TEXT_NODE_MAX};
+mod guard;
+#[cfg(test)]
+mod tests;
+
+pub use guard::{Access, Caller, CreateGrant, LedgerScope, ResolvedLink, WebSelection};
+
+use crate::canonical::{validate_href, LINK_MAX};
 use crate::request_digest;
 use setjoin_contracts::ids::{ActorId, OperationId};
 use std::collections::BTreeMap;
@@ -10,6 +16,9 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 pub type Id = NonZeroU64;
+
+/// Completed captures and offline reservations share this budget.
+pub const MAX_RECEIPTS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Destination {
@@ -28,31 +37,15 @@ pub enum Reference {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RecordId(usize);
+pub struct RecordId {
+    scope: LedgerScope,
+    index: usize,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Location {
     pub destination: Destination,
     pub record: RecordId,
-}
-
-/// The clipper binds a stable selection ID to both the source URL and the
-/// explicitly selected plain text. Never infer provenance from pasted markup.
-pub struct WebSelection<'a> {
-    pub url: &'a str,
-    pub text: &'a str,
-}
-
-/// Bind to one authenticated caller per operation. Deny missing, deleted and
-/// inaccessible resources alike. Resolve only that caller's authorized text,
-/// excluding any nested quotations they cannot read.
-pub trait Access {
-    fn actor(&self) -> ActorId;
-    fn can_create(&self, destination: Destination) -> bool;
-    fn can_read(&self, location: Location) -> bool;
-    fn can_edit(&self, location: Location) -> bool;
-    fn web_selection(&self, id: Id) -> Option<WebSelection<'_>>;
-    fn resolve(&self, reference: Reference) -> Option<&str>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,6 +58,7 @@ pub enum CaptureError {
     PreviewChanged,
     IdempotencyConflict,
     Offline,
+    LedgerFull,
 }
 
 impl fmt::Display for CaptureError {
@@ -78,6 +72,7 @@ impl fmt::Display for CaptureError {
             Self::PreviewChanged => "review the capture again",
             Self::IdempotencyConflict => "operation ID already used for a different capture",
             Self::Offline => "capture offline, retry after reconnecting",
+            Self::LedgerFull => "capture ledger full",
         })
     }
 }
@@ -117,19 +112,8 @@ fn check_url(url: &str) -> Result<(), CaptureError> {
     Ok(())
 }
 
-// No HTML parser in this slice. Fail closed on markup and directional
-// overrides. Render every returned string as text, never as HTML or Markdown.
 fn plain_text(raw: &str) -> Result<String, CaptureError> {
-    if raw.len() > SEARCH_TEXT_BYTES_MAX
-        || raw.trim().is_empty()
-        || raw.chars().count() > TEXT_NODE_MAX
-        || raw.chars().any(|c| {
-            (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-                || matches!(c, '<' | '>' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-    {
-        return Err(CaptureError::InvalidText);
-    }
+    guard::validate_text(raw)?;
     Ok(raw.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
@@ -152,9 +136,7 @@ pub enum Scope {
 }
 
 fn clip(access: &impl Access, selection: Id) -> Result<Scope, CaptureError> {
-    let source = access
-        .web_selection(selection)
-        .ok_or(CaptureError::Unavailable)?;
+    let source = guard::selection(access, selection)?;
     check_url(source.url)?;
     Ok(Scope::Web {
         selection,
@@ -164,8 +146,7 @@ fn clip(access: &impl Access, selection: Id) -> Result<Scope, CaptureError> {
 }
 
 pub struct Preview {
-    actor: ActorId,
-    destination: Destination,
+    grant: CreateGrant,
     scope: Scope,
 }
 
@@ -176,9 +157,7 @@ pub fn preview(
     destination: Destination,
     input: Input<'_>,
 ) -> Result<Preview, CaptureError> {
-    if !access.can_create(destination) {
-        return Err(CaptureError::Unavailable);
-    }
+    let grant = guard::target(access, destination)?;
     if matches!(destination, Destination::TaskList(_))
         && !matches!(
             &input,
@@ -191,32 +170,29 @@ pub fn preview(
         Input::Quick(text) => Scope::Quick(plain_text(text)?),
         Input::Web(id) => clip(access, id)?,
         Input::Link(reference) => {
-            access.resolve(reference).ok_or(CaptureError::Unavailable)?;
+            guard::link(access, reference).ok_or(CaptureError::Unavailable)?;
             Scope::Link(reference)
         }
     };
-    Ok(Preview {
-        actor: access.actor(),
-        destination,
-        scope,
-    })
+    Ok(Preview { grant, scope })
 }
 
 impl Preview {
     pub fn destination(&self) -> Destination {
-        self.destination
+        self.grant.destination
     }
 
     /// Use this for initial display and each redisplay of an offline preview.
     pub fn scope(&self, access: &impl Access) -> Result<&Scope, CaptureError> {
-        if self.actor != access.actor() || !access.can_create(self.destination) {
+        if self.grant.caller != access.caller() {
             return Err(CaptureError::Unavailable);
+        }
+        if guard::target(access, self.destination())? != self.grant {
+            return Err(CaptureError::PreviewChanged);
         }
         match &self.scope {
             Scope::Link(reference) => {
-                access
-                    .resolve(*reference)
-                    .ok_or(CaptureError::Unavailable)?;
+                guard::link(access, *reference).ok_or(CaptureError::Unavailable)?;
             }
             Scope::Web { selection, .. } if clip(access, *selection)? != self.scope => {
                 return Err(CaptureError::PreviewChanged);
@@ -282,23 +258,51 @@ impl Scope {
 
 struct Receipt {
     destination: Destination,
+    generation: Id,
     fingerprint: Fingerprint,
     // None reserves the key after an offline failure without storing copy text.
     record: Option<RecordId>,
 }
 
-#[derive(Default)]
 pub struct CaptureLedger {
+    scope: LedgerScope,
     receipts: BTreeMap<(ActorId, [u8; 16]), Receipt>,
     // Append-only IDs. Detaching clears the payload without freeing its ID.
     records: Vec<(Destination, Option<Scope>)>,
 }
 
 impl CaptureLedger {
+    pub fn new(scope: LedgerScope) -> Self {
+        Self {
+            scope,
+            receipts: BTreeMap::new(),
+            records: Vec::new(),
+        }
+    }
+
     pub fn offline_failed(&self, access: &impl Access, operation: OperationId) -> bool {
+        let caller = access.caller();
+        self.scope == caller.scope
+            && self
+                .receipts
+                .get(&(caller.actor, operation.0))
+                .is_some_and(|receipt| receipt.record.is_none())
+    }
+
+    /// Discover unresolved failures without disclosing sources or destinations.
+    pub fn offline_failures(&self, access: &impl Access) -> Vec<OperationId> {
+        let caller = access.caller();
+        if self.scope != caller.scope {
+            return Vec::new();
+        }
         self.receipts
-            .get(&(access.actor(), operation.0))
-            .is_some_and(|receipt| receipt.record.is_none())
+            .iter()
+            .take(MAX_RECEIPTS)
+            .filter_map(|(&(owner, operation), receipt)| {
+                (owner == caller.actor && receipt.record.is_none())
+                    .then_some(OperationId(operation))
+            })
+            .collect()
     }
 
     pub fn confirm(
@@ -312,14 +316,21 @@ impl CaptureLedger {
         if operation.0 == [0; 16] {
             return Err(CaptureError::InvalidOperation);
         }
+        if self.scope != preview.grant.caller.scope {
+            return Err(CaptureError::Unavailable);
+        }
         let scope = preview.scope(access)?;
-        if destination != preview.destination {
+        if destination != preview.destination() {
             return Err(CaptureError::PreviewChanged);
         }
         let fingerprint = scope.fingerprint();
-        let key = (preview.actor, operation.0);
+        let key = (preview.grant.caller.actor, operation.0);
+        let generation = preview.grant.generation;
         if let Some(receipt) = self.receipts.get(&key) {
-            if receipt.destination != destination || receipt.fingerprint != fingerprint {
+            if receipt.destination != destination
+                || receipt.generation != generation
+                || receipt.fingerprint != fingerprint
+            {
                 return Err(CaptureError::IdempotencyConflict);
             }
             if let Some(record) = receipt.record {
@@ -327,16 +338,25 @@ impl CaptureLedger {
                     destination,
                     record,
                 };
-                if !access.can_read(location) {
+                if !self.readable(access, location) {
                     return Err(CaptureError::Unavailable);
                 }
                 return Ok(Outcome::Duplicate(location));
             }
+        } else if self.receipts.len() >= MAX_RECEIPTS {
+            return Err(CaptureError::LedgerFull);
         }
         let record = match connection {
             Connection::Offline => None,
             Connection::Online => {
-                let id = RecordId(self.records.len());
+                // Each reservation can transition to a record only once.
+                if self.records.len() >= MAX_RECEIPTS {
+                    return Err(CaptureError::LedgerFull);
+                }
+                let id = RecordId {
+                    scope: self.scope,
+                    index: self.records.len(),
+                };
                 self.records.push((destination, Some(scope.clone())));
                 Some(id)
             }
@@ -345,6 +365,7 @@ impl CaptureLedger {
             key,
             Receipt {
                 destination,
+                generation,
                 fingerprint,
                 record,
             },
@@ -361,18 +382,18 @@ impl CaptureLedger {
         access: &'a impl Access,
         location: Location,
     ) -> Result<View<'a>, CaptureError> {
-        if !access.can_read(location) {
+        if !self.readable(access, location) {
             return Err(CaptureError::Unavailable);
         }
         let (_, scope) = self
             .records
-            .get(location.record.0)
+            .get(location.record.index)
             .filter(|(destination, _)| *destination == location.destination)
             .ok_or(CaptureError::Unavailable)?;
         Ok(match scope {
             None => View::Detached,
             Some(Scope::Quick(text)) => View::Quick(text),
-            Some(Scope::Link(reference)) => match access.resolve(*reference) {
+            Some(Scope::Link(reference)) => match guard::link(access, *reference) {
                 Some(text) => View::Link {
                     reference: *reference,
                     text,
@@ -399,15 +420,21 @@ impl CaptureLedger {
         })
     }
 
+    fn readable(&self, access: &impl Access, location: Location) -> bool {
+        self.scope == access.caller().scope
+            && self.scope == location.record.scope
+            && access.can_read(location)
+    }
+
     /// Detachment requires edit access to the result, even after source loss.
     /// A retry of the original operation cannot resurrect a detached link.
     pub fn detach(&mut self, access: &impl Access, location: Location) -> Result<(), CaptureError> {
-        if !access.can_read(location) || !access.can_edit(location) {
+        if !self.readable(access, location) || !access.can_edit(location) {
             return Err(CaptureError::Unavailable);
         }
         let (_, scope) = self
             .records
-            .get_mut(location.record.0)
+            .get_mut(location.record.index)
             .filter(|(destination, _)| *destination == location.destination)
             .ok_or(CaptureError::Unavailable)?;
         if matches!(scope, Some(Scope::Quick(_))) {

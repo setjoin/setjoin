@@ -408,8 +408,8 @@ pending. The module has no runtime entry point and leaves `feature.notes` OFF.
 
 ## Quick capture and task links (E13, #1038)
 
-`src/capture.rs` and `tests/e13_capture.rs` model synthetic captures in memory.
-Bind `Access` to the verified caller and supply fresh grants on every call.
+[`capture`](src/capture.rs) models synthetic captures in memory. Use the
+[Stage A guard](#capture-guard-e13-stage-a) on every lookup.
 Preview the destination and copy scope before confirming. Quick text and
 selected web text are plain text only. The trusted clipper binds a selection
 ID to text and an HTTP(S) URL with an ASCII DNS host and simple path.
@@ -419,13 +419,26 @@ Render as text. A changed or inaccessible selection hides the entire clip.
 File, mail and task references copy no content. A note can create a task
 with a link to a private original or shared copy. Check each source separately
 from the result, including mail access. Lost access hides the source and
-editors can detach it. Actor-scoped operation IDs distinguish duplicates
-from changed requests. `offline_failed` tracks retries until success within
-the ledger lifetime. Retries cannot reattach a detached link.
+editors can detach it. Retries cannot reattach a detached link.
 
 Live authorization, browser clipping, durable offline storage, SQL and task
 writes, UI and native OneNote/Outlook Classic comparison remain pending.
 `feature.notes` stays OFF.
+
+### Capture guard (E13 Stage A)
+
+[`capture/guard.rs`](src/capture/guard.rs) binds fresh grants and source
+projections to the verified tenant, ledger and actor. Use a unique ledger ID
+per lifetime. Rotate the destination grant generation on permission or
+audience changes. A changed generation requires a new preview and operation ID.
+Invalid or mismatched references yield `View::Unavailable` on read. Plain text
+is limited to 64 KiB and 20,000 Unicode scalar values.
+
+Each ledger admits 256 actor-scoped operations including offline reservations.
+At capacity only existing keys can retry. Exact replays return `Duplicate`
+with the original location after access checks. Changed requests conflict.
+`offline_failures` lists only the caller's pending operation IDs. Synthetic
+coverage lives in [unit tests](src/capture/tests.rs) and [E13](tests/e13_capture.rs).
 
 ## Cross-system references (H07 Stage A, #1190)
 
