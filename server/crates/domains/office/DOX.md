@@ -183,14 +183,9 @@ exact expiry and policies must match the original pin. Reject expired locks,
 unauthorized Save As and empty or oversized files. The limit cannot exceed
 the WOPI 200 MiB bound. The saved size may change and must match at close.
 
-For each new session check `ProviderState::effective_enabled` with current
-facts for that provider revision. Only admin enablement, unexpired qualification
-and confirmed health together admit sessions. Supply `None` for a lost or
-revoked qualification. Never write the effective result back to `admin_enabled`.
-Reevaluate `active_session` for each active user on changes and at expiry.
-Writers may flush and close under fresh authority. Force read-only on loss of
-write access and evict on revoked or unknown read access. The host must enforce
-these decisions and recheck authority before any save.
+Provider IDs follow the 2–64 byte configuration grammar. Locks contain
+1–4,096 UTF-8 characters. Hash their exact bytes. See the
+[channel guard](#external-editor-channel-guard-p05-stage-a) for session checks.
 
 Run `cargo test --locked -p setjoin-office --lib external_editor` from `server/`.
 The [tests](src/external_editor/external_editor_tests.rs) use synthetic callbacks.
@@ -210,6 +205,20 @@ The verifier never runs sample code or loads plug-ins. Compatibility stays untes
 
 From `server/`, the focused synthetic lane is
 `cargo test --locked -p setjoin-office --lib office_addon_inventory`.
+### External editor channel guard (P05 Stage A)
+
+[`external_editor::channel`](src/external_editor/channel.rs) checks one
+existing provider in memory. Supply independently trusted facts for the
+tenant and configuration. `Channel::admission` requires the selected passed
+qualification from the generation before activation and fresh, available
+health for the active generation. Use `None` for missing or revoked evidence.
+Disablement and draining block opens without changing the admin switch.
+
+Use `Session::open` and `verify_callback` for one base, at most one proposed
+save and a close. Call `review` on changes and expiry. A draining writer can
+only flush the original. Lost write access forces read-only. Revocation,
+scope changes and invalid evidence evict. Recovery requires a fresh launch.
+The host still enforces routing, entitlement and atomic write authority.
 
 ## Editor keyboard navigation (P07 Stage A, #1064)
 
