@@ -1625,3 +1625,44 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Spreadsheet engine](crates/spreadsheet/DOX.md) extends the pure XLSX C01 slice with no DB/auth/runtime wiring; native Excel reopen is unverified. See [calc modes](crates/spreadsheet/DOX.md#calculation-modes-c03-1075), [charts](crates/spreadsheet/DOX.md#editable-charts-c07-1162), [X01–X29](crates/spreadsheet/DOX.md#worksheet-functions), [X30](crates/spreadsheet/DOX.md#entity-fields-x30-1139), [X31](crates/spreadsheet/DOX.md#microsoft-365-increment-x31-1140), [Power Query](crates/spreadsheet/DOX.md#controlled-external-data-and-power-query-preview-c11-1134), [data models](crates/spreadsheet/DOX.md#data-models-relationships-and-measures-c12-1163), [what-if](crates/spreadsheet/DOX.md#what-if-analysis-c13-1079), [read-only exchange](crates/spreadsheet/DOX.md#read-only-workbook-exchange-c14-1030) and [co-authoring](crates/spreadsheet/DOX.md#offline-co-authoring-c16-1173).
 - Presentation format (#996) has a [PPTX engine](crates/presentation-format/DOX.md) and [local copy editor](crates/presentation-format/DOX.md#local-copy-editor) without DB/auth/runtime wiring. Native PowerPoint acceptance remains 未验. Covers [embedded media](crates/presentation-format/DOX.md#embedded-media-1107), [local review](crates/presentation-format/DOX.md#local-review-and-version-comparison-1146), and [offline courseware](crates/presentation-format/DOX.md#offline-courseware-1147-d17).
 - Setjoin spreadsheet slice: `cargo test --locked --offline -p setjoin-spreadsheet` in `server/`; see [contract](crates/spreadsheet/DOX.md#verification).
+
+## Stage A feature index
+
+### Mail and channel history
+
+  - [Monthly report PDF draft](crates/domains/mail-security/DOX.md#monthly-report-pdf-draft) covers offline approval and duplicate checks for I01 Stage A.
+- [Channel history import](crates/domains/platform/DOX.md#channel-history-import) checks scope, sequence, retries and notification suppression in memory.
+- [Mail merge dispatch](crates/domains/rules/DOX.md#mail-merge-dispatch) models B12 confirmation and pause/resume in memory.
+- [Journal delivery policy](crates/domains/compliance/DOX.md#journal-delivery-failures) covers Stage A dead letters, alerts, participant checks and mailbox-specific replay receipts.
+- [Mail merge batch approval](crates/domains/rules/DOX.md#mail-merge-batch-approval) checks tenant limits and dual review in memory before release.
+
+### Drive and sync
+
+  - [Files-On-Demand](crates/domains/drive/DOX.md#files-on-demand-f08-stage-a-1151) models verified hydration, pinning and local eviction in memory.
+  - [Quarantine batch resume](crates/domains/drive/DOX.md#quarantine-batch-resume-h05-1123) verifies isolated file histories and receipts in memory.
+  - [Sync diagnostics](crates/domains/drive/DOX.md#sync-diagnostics-f16-stage-a-1121) scope reports to one managed root and reserve recovery planning for its owner.
+  - [Collaborative saves](crates/domains/drive/DOX.md#collaborative-saves-f13-stage-a-1120) model session locks and conflict copies in memory.
+  - [Transfer policy](crates/domains/drive/DOX.md#transfer-policy-f12-stage-a-1119) tracks confirmed uploads, quota reservations and bandwidth in memory.
+  - [Multi-space sync planning](crates/domains/drive/DOX.md#multi-space-sync-planning-f09-stage-a-1118) covers local exclusions, shortcut grants and reversible root moves in memory.
+  - [Sync restore planning](crates/domains/drive/DOX.md#sync-restore-planning-f06-stage-a-1117) checks recycle-bin and history sources in memory and preserves concurrent edits on main.
+
+### Notes and imports
+
+  - [Protected page recovery](crates/domains/notes/DOX.md#page-recovery-and-protected-sections-e10-1113) checks the session unlock and live grants on each in-memory history operation.
+  - [Offline page edits](crates/domains/notes/DOX.md#offline-page-edits-e06-1110) require fresh permission and session checks before in-memory replay or conflict recovery.
+  - [Sticky note sharing](crates/domains/notes/DOX.md#sticky-note-sharing-e05-1109) plans a new shared page in memory and keeps source provenance private.
+  - [OneNote preflight and retries](crates/domains/notes/DOX.md#onenote-preflight-and-import-plan-e11-1114) run in memory on decoded inventories. Native parsing and live writes remain pending.
+  - The [cross-system reference verifier](crates/domains/notes/DOX.md#cross-system-references-h07-stage-a-1190) checks tenant-bound mappings and explicit share reissues in memory.
+  - [Quick Notes convergence](crates/domains/notes/DOX.md#quick-notes-convergence-e14-1115) verifies two devices in memory and preserves offline edits that race a soft delete.
+
+### Server feature links
+
+- [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), workers, [PPTX version handoff](crates/domains/office/DOX.md#pptx-version-handoff-1068), Exchange, [MAPI ICS checkpoints](crates/http-wire/DOX.md#mapi-ics-checkpoints) and [OST permissions and conflicts](crates/http-adapters/DOX.md#mapi-ics-admission), and conformance.
+- [Office offline edit journal](crates/domains/office/DOX.md#offline-edit-journal-p08-stage-a) — scoped recovery and reconnect checks under [Server](AGENTS.md).
+- [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [screen sharing and remote control](crates/domains/recording/DOX.md#screen-sharing-and-remote-control), workers, Exchange, and conformance.
+- [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [directory presence](crates/domains/devices/DOX.md#directory-presence-g22-stage-a-1183), workers, Exchange, and conformance.
+- [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [channel history import](crates/domains/platform/DOX.md#channel-history-import), workers, Exchange, and conformance.
+- [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [team migration freeze gate](crates/domains/approvals/DOX.md#team-migration-freeze-gate), workers, Exchange, and conformance.
+- [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [mail merge dispatch](crates/domains/rules/DOX.md#mail-merge-dispatch), workers, Exchange, and conformance.
+- [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [offline Notes edits](crates/domains/notes/DOX.md#offline-page-edits-e06-1110), workers, Exchange, and conformance.
+- [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [mail merge dispatch](crates/domains/rules/DOX.md#mail-merge-dispatch), [contract PDF gate](crates/domains/office/DOX.md#contract-pdf-gate-b08-stage-a-1072), workers, Exchange, and conformance.

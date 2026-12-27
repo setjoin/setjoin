@@ -17,7 +17,6 @@ Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) co
   - [HTTP adapters](crates/http-adapters/DOX.md) bind requests to domain interfaces. [Administration](crates/admin-adapters/DOX.md) supplies account, directory and platform handlers and [mail migration and Exchange](crates/domains/mailboxes/RUNNER_EXCHANGE.md). [Workers](crates/worker-adapters/DOX.md) bind leased jobs and worker stores. Keep route order and process lifetime in `bins/setjoind`.
   - `crates/` (foundations `authz`, `contracts`, `http-wire`, `db`, `pg`, `pg-mint`, `schema`, `sql-catalog`, `config-secret`, `boot`, `threat`, `tls`, `push`, `backup`, `workqueue`, `search`, `edge-contract`, `mime`, `spam`, `certificates`, `calendar-format`, `office-docx`, `presentation-format`, `spreadsheet`; `domains/*`; `protocols/*`).
   - [Office engine slices](DOX.md#office-engine-slice-index) (`office-docx`, `spreadsheet`, `presentation-format`, XLSX copy guards, offline recovery and [edit journals](crates/domains/office/DOX.md#offline-edit-journal-p08-stage-a), desktop handoff, external editor qualification).
-  - [Monthly report PDF draft](crates/domains/mail-security/DOX.md#monthly-report-pdf-draft) covers offline approval and duplicate checks for I01 Stage A.
   - [Schema](crates/schema/DOX.md) embeds the canonical migration catalog for mailctl and setjoind. [Calendar upgrade checks](bins/mailctl/tests/calendar_schedule_upgrade.py) cover V008 and V009. [Boot](crates/boot/DOX.md) and [locked package admission](bins/mailctl/DOX.md#package-verification-and-schema-handoff-778) check the current schema generation, complete ledger and clean switch registry.
   - [Blobs](crates/domains/blobs/DOX.md) owns HTTP, S3, retention, [deferred promotion](crates/domains/blobs/DOX.md#deferred-promotion), GC and [offline file cutover recovery](crates/domains/blobs/DOX.md#file-cutover-recovery). [Meet](crates/domains/meet/DOX.md) owns HTTP, RTC, LiveKit and reconciliation. The host binds verified identities, worker credentials and supervision.
   - [Public API reader and keyboard navigation](crates/domains/static/DOX.md#routes) and [offline Exchange reports](bins/mailctl/DOX.md#offline-tools-355) own the generated HTML and its keyboard behavior.
@@ -31,7 +30,7 @@ Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) co
 
 - [EWS SOAP classification](crates/http-wire/DOX.md#ews-soap-dispatch) and [mailbox dispatch](crates/http-adapters/DOX.md#exchange-requests) share operation names, tenant-bound admission and fault handling.
 - [ActiveSync mail, Search and Ping](crates/http-wire/DOX.md#activesync-mail-search-and-ping) covers source snapshots, scoped lookups and heartbeat limits.
-- [Channel history import](crates/domains/platform/DOX.md#channel-history-import) checks scope, sequence, retries and notification suppression in memory.
+- [Stage A contracts for mail, channel history, Drive and Notes](DOX.md#stage-a-feature-index).
 - [Delegated JMAP submission](crates/domains/jmap/DOX.md#identity-and-submission-317-328-356), [SMTP submission](crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501) and attachment transfer use [V017](../sql/DOX.md#delegated-send-v017). Verify with the [A03 backend lanes](../sql/A03_VERIFICATION.md).
 
 - [All Mail](crates/domains/jmap/DOX.md#mail-command-contracts) uses the [V010 query](../sql/DOX.md#all-mail-v010). [Upgrade checks](bins/mailctl/DOX.md#all-mail-rehearsal) verify query identity and recovery.
@@ -41,27 +40,11 @@ Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) co
 - [Shared calendar scheduling](../sql/DOX.md#shared-scheduling-v019) binds SMTP [iMIP](crates/protocols/smtp/src/inbound/DOX.md#imip) to transport evidence and live grants. Verify the V019 role, DST and cancellation cases.
 - [Personal calendar availability](crates/domains/jmap/DOX.md#personal-calendar-availability) uses the verified primary account. Test both mounted transports and the [database projection](../sql/DOX.md#verified-calendar-availability).
 - [Personal rule preview](crates/domains/rules/DOX.md#personal-rule-preview) checks primary ownership and reads through the mailbox role. Test exceptions in delivery and sweeps. [A07 migration](crates/domains/rules/DOX.md#offline-a07-contract-checks).
-- [Mail merge dispatch](crates/domains/rules/DOX.md#mail-merge-dispatch) models B12 confirmation and pause/resume in memory.
 - [Drive and sharing](crates/domains/drive/DOX.md) bind the actor to each command. [Version history](crates/domains/drive/DOX.md#sub-router-b-275) checks live access. [Version saves](../sql/DOX.md#drive-version-checkouts) enforce per-ref checkouts and return replay receipts. Verify mounted HTTP and database effects with `suite_drive`.
 - [ActiveSync secondary commands](crates/http-wire/DOX.md#activesync-secondary-commands-1562) and [attachment admission](crates/domains/devices/DOX.md#activesync-attachment-admission-1562) share range and transfer limits.
-  - [Files-On-Demand](crates/domains/drive/DOX.md#files-on-demand-f08-stage-a-1151) models verified hydration, pinning and local eviction in memory.
-  - [Quarantine batch resume](crates/domains/drive/DOX.md#quarantine-batch-resume-h05-1123) verifies isolated file histories and receipts in memory.
-  - [Sync diagnostics](crates/domains/drive/DOX.md#sync-diagnostics-f16-stage-a-1121) scope reports to one managed root and reserve recovery planning for its owner.
-  - [Collaborative saves](crates/domains/drive/DOX.md#collaborative-saves-f13-stage-a-1120) model session locks and conflict copies in memory.
-  - [Transfer policy](crates/domains/drive/DOX.md#transfer-policy-f12-stage-a-1119) tracks confirmed uploads, quota reservations and bandwidth in memory.
-  - [Multi-space sync planning](crates/domains/drive/DOX.md#multi-space-sync-planning-f09-stage-a-1118) covers local exclusions, shortcut grants and reversible root moves in memory.
-  - [Sync restore planning](crates/domains/drive/DOX.md#sync-restore-planning-f06-stage-a-1117) checks recycle-bin and history sources in memory and preserves concurrent edits on main.
 - [MAM writes](crates/domains/devices/DOX.md#slice-mam-311-default-on) commit policy, required evidence and notification together. Verify both COMMIT cuts in `suite_admin`.
 - [Notes](crates/domains/notes/DOX.md) (`setjoin-notes`) owns notebooks, sections, pages, search, conflict copies, sharing, receipts, authorship, atomic attachments and [Outlook imports](crates/domains/notes/DOX.md#outlook-imports). Keep `feature.notes` OFF. Verify the crate, schema, pgTAP, RLS, concurrency, [revocation](crates/domains/jmap/DOX.md) and [download cancellation](crates/http-adapters/DOX.md) on disposable PostgreSQL.
-  - [Protected page recovery](crates/domains/notes/DOX.md#page-recovery-and-protected-sections-e10-1113) checks the session unlock and live grants on each in-memory history operation.
-  - [Offline page edits](crates/domains/notes/DOX.md#offline-page-edits-e06-1110) require fresh permission and session checks before in-memory replay or conflict recovery.
-  - [Sticky note sharing](crates/domains/notes/DOX.md#sticky-note-sharing-e05-1109) plans a new shared page in memory and keeps source provenance private.
-  - [OneNote preflight and retries](crates/domains/notes/DOX.md#onenote-preflight-and-import-plan-e11-1114) run in memory on decoded inventories. Native parsing and live writes remain pending.
-  - The [cross-system reference verifier](crates/domains/notes/DOX.md#cross-system-references-h07-stage-a-1190) checks tenant-bound mappings and explicit share reissues in memory.
-  - [Quick Notes convergence](crates/domains/notes/DOX.md#quick-notes-convergence-e14-1115) verifies two devices in memory and preserves offline edits that race a soft delete.
 - [Mail policy replay](crates/domains/rules/DOX.md#admin-policy-replay) requires live global grants and audit before an org-wide read. The [PG read handles](crates/pg/DOX.md#capability-handles-recyclingmethodfast-and-1-rtt-pipelining-540) can tighten the local deadline.
-- [Journal delivery policy](crates/domains/compliance/DOX.md#journal-delivery-failures) covers Stage A dead letters, alerts, participant checks and mailbox-specific replay receipts.
-- [Mail merge batch approval](crates/domains/rules/DOX.md#mail-merge-batch-approval) checks tenant limits and dual review in memory before release.
 
 - A write is one Rust statement only when the entire transaction is that single statement, with no other write, audit, state bump or notify; otherwise call a reducer owning the transaction. When in doubt use a reducer (ARCH-028, ARCH-031, #243).
 - Family isolation and licence policy: [dependency guards](DOX.md#family-dependency-guards).
