@@ -81,6 +81,40 @@ describe('DriveApp', () => {
 		} finally { await view.unmount(); }
 	});
 
+	it('replays an uncommitted sync from the previous cursor after failed folder navigation', async () => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		const view = render(DriveApp);
+		const coordinator = getWebmailSyncCoordinator('member');
+		const scope = { kind: 'space', id: '7' } as const;
+		const wakeup = { scopeKind: 'space', scopeId: '7', seq: 8 };
+		const navigation = Promise.withResolvers<typeof file[]>();
+		try {
+			await screen.findByText(file.name);
+			h.tree.mockReturnValueOnce(navigation.promise);
+			await fireEvent.click(screen.getAllByRole('button', { name: /Plans/ })[0]);
+			expect(h.tree).toHaveBeenLastCalledWith(7, { parent: 11, deleted: false });
+			h.changesPage.mockResolvedValue({ changed: [{ seq: 8 }], newState: 8, hasMore: false, bytes: 60 });
+			h.treePage.mockResolvedValueOnce({ nodes: [{ ...file, name: 'Discarded.docx' }], head: 8, hasMore: false, bytes: 80 })
+				.mockResolvedValueOnce({ nodes: [{ ...file, name: 'Updated.docx' }], head: 8, hasMore: false, bytes: 80 });
+
+			coordinator.handleWakeup(wakeup);
+			await vi.waitFor(() => expect(h.treePage).toHaveBeenCalledOnce());
+			await coordinator.flush();
+			expect(coordinator.getState('drive-online:7', scope)?.lastAppliedSeq).toBe(0);
+			navigation.reject(new Error('folder down'));
+			await screen.findByText(/Could not open "Plans"/);
+			expect(screen.getByText(file.name)).toBeInTheDocument();
+			expect(screen.queryByText('Discarded.docx')).toBeNull();
+
+			coordinator.handleWakeup(wakeup);
+			await screen.findByText('Updated.docx');
+			await coordinator.flush();
+			expect(h.changesPage.mock.calls.map(call => call[1])).toEqual([space.changeSeq, space.changeSeq]);
+			expect(h.treePage.mock.calls.map(call => call[3])).toEqual([0, 0]);
+			expect(coordinator.getState('drive-online:7', scope)?.lastAppliedSeq).toBe(8);
+		} finally { await view.unmount(); }
+	});
+
 	it('aborts an active listing on critical activity and discards the late folder response', async () => {
 		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
 		const { getSharedCriticalActivity } = await import('$lib/offline/criticalScope');

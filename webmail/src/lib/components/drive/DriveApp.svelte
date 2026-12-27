@@ -865,9 +865,10 @@
 					fetchTree: (offset, budget, signal) => api.treePage(spaceId, currentFolderId, deletedView, offset, budget, signal),
 					replaceListing: (nodes: DriveNode[]) => {
 						// A shared anchor has no confirmed folder while access is pending.
-						if (selectedSpaceId !== spaceId || listingLoading || (virtualAnchor && currentFolderId === null)) return;
+						if (selectedSpaceId !== spaceId || listingLoading || (virtualAnchor && currentFolderId === null)) return false;
 						listingGen++;
 						replaceListing(nodes);
+						return true;
 					},
 					requestRefresh: () => coord.trigger({ kind: 'space', id: String(spaceId) }, {consumerId: 'drive-online:' + spaceId}),
 					clearSpaceView: () => {

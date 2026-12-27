@@ -7101,6 +7101,7 @@ const zh: Record<string, string> = {
   "admin.sharing.fallback":
     "移除后，同一受众的默认权限为 {fallback}。其他匹配的受众规则和直接授权也可能影响个人权限。",
   "admin.sharing.rule_changed": "规则已变更或删除。请刷新规则后重试。",
+  "admin.sharing.fallback_review": "删除已暂停。回退规则已从 {reviewed} 变为 {fallback}。请检查变更并再次确认。",
   "admin.sharing.fallback_changed": "规则已删除。{audience} 的回退规则已从 {reviewed} 变为 {fallback}。请检查当前访问权限。",
   "admin.sharing.deleted_reread":
     "规则已移除。已复核 {audience} 的默认权限为 {fallback}。其他受众规则和直接授权也可能生效。",

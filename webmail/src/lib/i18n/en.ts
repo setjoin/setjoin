@@ -7388,6 +7388,7 @@ const en: Record<string, string> = {
   "admin.sharing.fallback":
     "Same audience after removal — {fallback}. Other matching audiences and direct grants may affect individual access.",
   "admin.sharing.rule_changed": "The rule changed or disappeared. Refresh the rules before trying again.",
+  "admin.sharing.fallback_review": "Removal paused. The fallback changed from {reviewed} to {fallback}. Review the change and confirm again.",
   "admin.sharing.fallback_changed": "Rule removed. The fallback for {audience} changed from {reviewed} to {fallback}. Review who now has access.",
   "admin.sharing.deleted_reread":
     "Rule removed. Rechecked {audience} — {fallback}. Other audiences and direct grants may also apply.",

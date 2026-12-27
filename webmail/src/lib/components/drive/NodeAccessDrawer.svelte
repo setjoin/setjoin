@@ -41,7 +41,17 @@
 	let addTriggerWrapEl = $state<HTMLDivElement | null>(null);
 	let preset = $state<DrivePreset>('viewer');
 	let scope = $state<'self' | 'subtree'>('subtree');
-	let grantStage = $state<'edit' | 'review'>('edit');
+	// Each draft edit or access reload produces a new snapshot. Keep its
+	// identity through preview and confirmation, even if an edit is undone.
+	const grantDraft = $derived.by(() => {
+		if (!selected || !access?.canManage || !access.writesEnabled || access.nodeId !== String(node.id)) return null;
+		return {
+			nodeId: node.id, spaceId: access.spaceId, expectedEpoch: access.epoch,
+			body: { subjectKind: selected.kind, subjectId: selected.id, preset, scope },
+		};
+	});
+	let reviewedGrant = $state.raw<typeof grantDraft>(null);
+	const grantReady = $derived(reviewedGrant !== null && reviewedGrant === grantDraft);
 	let saving = $state(false);
 	let mutationError = $state('');
 	let announce = $state('');
@@ -169,7 +179,7 @@
 		searchHasRun = false;
 		preset = 'viewer';
 		scope = 'subtree';
-		grantStage = 'edit';
+		reviewedGrant = null;
 		mutationError = '';
 	}
 
@@ -212,7 +222,6 @@
 
 	async function search() {
 		selected = null;
-		grantStage = 'edit';
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
 		const generation = ++searchGeneration;
@@ -251,22 +260,27 @@
 		searchHasRun = false;
 	}
 
-	function grantInput(): api.DriveGrantInput | null {
-		if (!selected) return null;
-		return { subjectKind: selected.kind, subjectId: selected.id, preset, scope };
-	}
-
 	async function reviewGrant() {
-		const body = grantInput();
-		if (!body) return;
-		const targetNodeId = node.id;
+		const draft = grantDraft;
+		if (!draft || saving) return;
+		const { nodeId: targetNodeId, body } = draft;
 		const currentNodeGen = nodeGen;
 		saving = true;
+		reviewedGrant = null;
 		mutationError = '';
 		try {
-			await api.previewNodeGrant(targetNodeId, body);
+			const preview = await api.previewNodeGrant(targetNodeId, { ...body });
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
-			grantStage = 'review';
+			if (draft !== grantDraft || preview.nodeId !== String(targetNodeId) || preview.spaceId !== draft.spaceId ||
+				preview.subjectKind !== body.subjectKind ||
+				preview.subjectUserId !== (body.subjectKind === 'user' ? body.subjectId : null) ||
+				preview.subjectGroupId !== (body.subjectKind === 'group' ? body.subjectId : null) ||
+				preview.preset !== body.preset || preview.propagation !== body.scope ||
+				preview.startsAt !== null || preview.expiresAt !== null || preview.maxUses !== null) {
+				mutationError = t('drive.access.changedWhileEditing');
+				return;
+			}
+			reviewedGrant = draft;
 		} catch (e) {
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			mutationError = driveErrorMessage(e);
@@ -276,11 +290,10 @@
 	}
 
 	async function submitGrant() {
-		const body = grantInput();
-		if (!body || !access) return;
-		const targetNodeId = node.id;
+		const draft = reviewedGrant;
+		if (!draft || draft !== grantDraft || saving) return;
+		const { nodeId: targetNodeId, body, expectedEpoch } = draft;
 		const currentNodeGen = nodeGen;
-		const expectedEpoch = access.epoch;
 		const selectedLabel = selected?.label ?? '';
 		saving = true;
 		mutationError = '';
@@ -299,7 +312,7 @@
 			if (e instanceof api.DriveError && e.status === 409) {
 				await load(true);
 				if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
-				grantStage = 'edit';
+				reviewedGrant = null;
 				mutationError = t('drive.access.changedWhileEditing');
 			} else mutationError = message;
 		} finally {
@@ -482,7 +495,7 @@
 					{#if addOpen}
 						<div id="drive-access-add-panel" class="nad-form" role="region" aria-label={t('drive.access.addPeople')} tabindex="-1" bind:this={addPanelEl} use:escapeClose>
 							{#if selected}
-								<div class="nad-selection"><span><strong>{selected.label}</strong><small>{selected.secondary ?? t(`drive.access.subject.${selected.kind}`)}</small></span><Button variant="ghost" size="sm" onclick={() => { selected = null; grantStage = 'edit'; }}>{t('drive.members.change')}</Button></div>
+								<div class="nad-selection"><span><strong>{selected.label}</strong><small>{selected.secondary ?? t(`drive.access.subject.${selected.kind}`)}</small></span><Button variant="ghost" size="sm" onclick={() => { selected = null; }}>{t('drive.members.change')}</Button></div>
 							{:else}
 								<Input label={t('drive.access.person')} hint={t('drive.access.searchHint')} placeholder={t('drive.access.searchPlaceholder')} autocomplete="off" bind:value={query} oninput={() => void search()} role="combobox" aria-expanded={subjects.length > 0} aria-controls="drive-access-subjects" />
 								<div class="nad__status" aria-live="polite">
@@ -500,11 +513,18 @@
 								{#if subjects.length > 0}<ul id="drive-access-subjects" class="nad-results" role="listbox">{#each subjects as subject (subject.kind + subject.id)}<li role="option" aria-selected="false"><button type="button" onclick={() => pickSubject(subject)}><strong>{subject.label}</strong><small>{subject.secondary ?? t(`drive.access.subject.${subject.kind}`)}</small></button></li>{/each}</ul>{/if}
 							{/if}
 
-							<fieldset><legend>{t('drive.access.permission')}</legend>{#each access.presets as option (option)}<label class="nad-choice"><input type="radio" name="drive-preset" value={option} checked={preset === option} onchange={() => { preset = option; grantStage = 'edit'; }} /><span><strong>{t(`drive.access.preset.${option}.label`)}</strong><small>{t(`drive.access.preset.${option}.description`)}</small></span></label>{/each}</fieldset>
-							<fieldset><legend>{t('drive.access.scopeLabel')}</legend>{#each ['self','subtree'] as option (option)}<label class="nad-choice"><input type="radio" name="drive-scope" value={option} checked={scope === option} onchange={() => { scope = option as 'self' | 'subtree'; grantStage = 'edit'; }} /><span><strong>{t(`drive.access.scope.${option}`)}</strong></span></label>{/each}</fieldset>
-							{#if grantStage === 'review' && selected}<p class="nad-review" role="status">{t('drive.access.reviewSentence', { name: selected.label, preset: t(`drive.access.preset.${preset}.label`), scope: t(`drive.access.scope.${scope}`) })}</p>{/if}
+							<fieldset><legend>{t('drive.access.permission')}</legend>{#each access.presets as option (option)}<label class="nad-choice"><input type="radio" name="drive-preset" value={option} checked={preset === option} onchange={() => { preset = option; }} /><span><strong>{t(`drive.access.preset.${option}.label`)}</strong><small>{t(`drive.access.preset.${option}.description`)}</small></span></label>{/each}</fieldset>
+							<fieldset><legend>{t('drive.access.scopeLabel')}</legend>{#each ['self','subtree'] as option (option)}<label class="nad-choice"><input type="radio" name="drive-scope" value={option} checked={scope === option} onchange={() => { scope = option as 'self' | 'subtree'; }} /><span><strong>{t(`drive.access.scope.${option}`)}</strong></span></label>{/each}</fieldset>
+							{#if grantReady && selected}<p class="nad-review" role="status">{t('drive.access.reviewSentence', { name: selected.label, preset: t(`drive.access.preset.${preset}.label`), scope: t(`drive.access.scope.${scope}`) })}</p>{/if}
 							{#if mutationError}<p class="nad__error-text" role="alert">{mutationError}</p>{/if}
-							<div class="nad__buttons">{#if grantStage === 'edit'}<Button variant="primary" disabled={!selected || saving} onclick={reviewGrant}>{saving ? t('common.loading') : t('drive.access.reviewGrant')}</Button>{:else}<Button variant="primary" disabled={saving} onclick={submitGrant}>{saving ? t('common.loading') : t('drive.access.grant')}</Button><Button variant="secondary" disabled={saving} onclick={() => (grantStage = 'edit')}>{t('common.back')}</Button>{/if}</div>
+							<div class="nad__buttons">
+								{#if !grantReady}
+									<Button variant="primary" disabled={!grantDraft || saving} onclick={reviewGrant}>{saving ? t('common.loading') : t('drive.access.reviewGrant')}</Button>
+								{:else}
+									<Button variant="primary" disabled={saving} onclick={submitGrant}>{saving ? t('common.loading') : t('drive.access.grant')}</Button>
+									<Button variant="secondary" disabled={saving} onclick={() => (reviewedGrant = null)}>{t('common.back')}</Button>
+								{/if}
+							</div>
 						</div>
 					{/if}
 				</section>

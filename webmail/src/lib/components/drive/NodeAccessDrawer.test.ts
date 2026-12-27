@@ -34,12 +34,28 @@ function detail(overrides: Partial<DriveNodeAccess> = {}): DriveNodeAccess {
 	};
 }
 
+function grantPreview(preset: 'viewer' | 'editor' = 'viewer', propagation: 'self' | 'subtree' = 'subtree') {
+	const capabilities = ['traverse', 'list_children', 'read_metadata', 'preview', 'download'];
+	if (preset === 'editor') capabilities.push('create_child', 'modify_content', 'rename', 'move', 'delete');
+	return {
+		nodeId: '12', spaceId: '7', subjectKind: 'user', subjectUserId: '23', subjectGroupId: null,
+		subjectGeneration: null, preset, propagation, capabilities, startsAt: null, expiresAt: null, maxUses: null,
+	};
+}
+
+async function selectBob() {
+	render(NodeAccessDrawer, { node, onClose: vi.fn() });
+	await fireEvent.click(await screen.findByRole('button', { name: 'Add people' }));
+	await fireEvent.input(screen.getByLabelText('Person or group'), { target: { value: 'Bo' } });
+	await fireEvent.click(await screen.findByRole('button', { name: /Bob/ }));
+}
+
 describe('NodeAccessDrawer', () => {
 	beforeEach(() => {
 		user.set({ email: 'manager@example.test', userId: 1, isAdmin: false, hasMailbox: true });
 		h.get.mockReset().mockResolvedValue(detail());
 		h.search.mockReset().mockResolvedValue([{ kind: 'user', id: '23', label: 'Bob', secondary: 'bob@example.test' }]);
-		h.preview.mockReset().mockResolvedValue({ requestable: true });
+		h.preview.mockReset().mockResolvedValue(grantPreview());
 		h.grant.mockReset().mockResolvedValue({ grantId: '33', epoch: '9', replayed: false });
 		h.revoke.mockReset().mockResolvedValue({ grantId: '31', epoch: '9', state: 'revoked' });
 		h.previewInheritance.mockReset().mockResolvedValue({ nodeId: '12', spaceId: '7', epoch: '8', requestedBreak: true, currentBreak: false, changed: true, affectedNodeCount: 5, affectedPrincipalCount: 2, currentManagerSourceCount: 1, mayRemoveOfflineContent: true });
@@ -62,20 +78,49 @@ describe('NodeAccessDrawer', () => {
 	});
 
 	it('previews then submits the exact preset grant and refreshes authority', async () => {
-		render(NodeAccessDrawer, { node, onClose: vi.fn() });
-		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
-		await fireEvent.click(screen.getByRole('button', { name: 'Add people' }));
-		await fireEvent.input(screen.getByLabelText('Person or group'), { target: { value: 'Bo' } });
-		await vi.waitFor(() => expect(screen.getByRole('button', { name: /Bob/ })).toBeTruthy());
-		await fireEvent.click(screen.getByRole('button', { name: /Bob/ }));
+		h.preview.mockResolvedValueOnce(grantPreview('editor', 'self'));
+		await selectBob();
 		await fireEvent.click(screen.getByRole('radio', { name: /Editor/ }));
 		await fireEvent.click(screen.getByRole('radio', { name: /This item only/ }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
 		await vi.waitFor(() => expect(h.preview).toHaveBeenCalledWith(12, { subjectKind: 'user', subjectId: '23', preset: 'editor', scope: 'self' }));
 		expect(screen.getByText(/Grant Bob Editor access/)).toBeTruthy();
 		await fireEvent.click(screen.getByRole('button', { name: 'Grant access' }));
-		await vi.waitFor(() => expect(h.grant).toHaveBeenCalledWith(12, expect.objectContaining({ expectedEpoch: '8', idempotencyKey: '00000000-0000-4000-8000-000000000001' })));
+		await vi.waitFor(() => expect(h.grant).toHaveBeenCalledWith(12, {
+			subjectKind: 'user', subjectId: '23', preset: 'editor', scope: 'self',
+			expectedEpoch: '8', idempotencyKey: '00000000-0000-4000-8000-000000000001',
+		}));
 		expect(h.get).toHaveBeenCalledTimes(2);
+	});
+
+	it('requires a fresh preview when the preset changes while review is pending', async () => {
+		const pending = Promise.withResolvers<ReturnType<typeof grantPreview>>();
+		h.preview.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(grantPreview('editor'));
+		await selectBob();
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		expect(h.preview).toHaveBeenCalledWith(12, expect.objectContaining({ preset: 'viewer' }));
+		await fireEvent.click(screen.getByRole('radio', { name: /Editor/ }));
+		pending.resolve(grantPreview());
+		expect(await screen.findByRole('alert')).toHaveTextContent('Permissions changed while you were editing');
+		expect(screen.queryByRole('button', { name: 'Grant access' })).toBeNull();
+		expect(h.grant).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Grant access' }));
+		expect(h.preview).toHaveBeenCalledTimes(2);
+		expect(h.grant).toHaveBeenCalledWith(12, expect.objectContaining({ preset: 'editor' }));
+	});
+
+	it.each([
+		{ nodeId: '13' }, { spaceId: '8' }, { subjectKind: 'group' }, { subjectUserId: '50' },
+		{ subjectGroupId: '4' }, { preset: 'editor' }, { propagation: 'self' }, { maxUses: 1 },
+	])('blocks a grant when the preview differs from the draft %o', async override => {
+		h.preview.mockResolvedValueOnce({ ...grantPreview(), ...override });
+		await selectBob();
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		await screen.findByRole('alert');
+		expect(screen.queryByRole('button', { name: 'Grant access' })).toBeNull();
+		expect(h.grant).not.toHaveBeenCalled();
 	});
 
 	it('fails closed when manage_acl is absent but still explains the caller effective source', async () => {
@@ -90,12 +135,7 @@ describe('NodeAccessDrawer', () => {
 
 	it('retains the grant draft and forces review after a stale epoch conflict', async () => {
 		h.grant.mockRejectedValueOnce(new DriveError({ status: 409, code: 'BZ254', detail: 'epoch conflict' }));
-		render(NodeAccessDrawer, { node, onClose: vi.fn() });
-		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
-		await fireEvent.click(screen.getByRole('button', { name: 'Add people' }));
-		await fireEvent.input(screen.getByLabelText('Person or group'), { target: { value: 'Bo' } });
-		await vi.waitFor(() => screen.getByRole('button', { name: /Bob/ }));
-		await fireEvent.click(screen.getByRole('button', { name: /Bob/ }));
+		await selectBob();
 		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
 		await vi.waitFor(() => screen.getByRole('button', { name: 'Grant access' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Grant access' }));

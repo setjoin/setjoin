@@ -7555,6 +7555,7 @@ const de: Record<string, string> = {
   "admin.sharing.fallback":
     "Dieselbe Zielgruppe nach dem Entfernen — {fallback}. Andere Zielgruppen und direkte Freigaben können den Zugriff beeinflussen.",
   "admin.sharing.rule_changed": "Die Regel wurde geändert oder entfernt. Aktualisieren Sie die Regeln.",
+  "admin.sharing.fallback_review": "Entfernung angehalten. Die Ersatzregel hat sich von {reviewed} zu {fallback} geändert. Prüfen Sie die Änderung und bestätigen Sie erneut.",
   "admin.sharing.fallback_changed": "Regel entfernt. Die Ersatzregel für {audience} hat sich von {reviewed} zu {fallback} geändert. Prüfen Sie die Zugriffsrechte.",
   "admin.sharing.deleted_reread":
     "Regel entfernt. Erneut geprüft für {audience} — {fallback}. Andere Zielgruppen und direkte Freigaben können ebenfalls gelten.",

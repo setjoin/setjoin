@@ -170,6 +170,35 @@ describe('admin sharing console', () => {
 		expect(calls.some(call => call.method === 'DELETE')).toBe(false);
 	});
 
+	it('blocks removal until a broader fallback is displayed and confirmed again', async () => {
+		const row = { ...DEFAULTS[0], id: 12, ownerScope: 'user', ownerRef: 42, level: 'none' };
+		const rules = [row];
+		const oversight = { userId: 42, email: 'alice@test.local', defaults: [row, DEFAULTS[0]] };
+		const calls = stubFetch(rules, {
+			oversight,
+			onDelete: () => {
+				rules.pop();
+				oversight.defaults.shift();
+			},
+		});
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await fireEvent.click(await screen.findByLabelText('Delete default'));
+		await screen.findByText(/Same audience after removal .*Free-busy/);
+
+		oversight.defaults[1] = { ...DEFAULTS[0], level: 'read' };
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm removal' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/Free-busy to .*Full detail.*confirm again/);
+		expect(screen.getByText(/Same audience after removal .*Full detail/)).toBeInTheDocument();
+		expect(calls.some(call => call.method === 'DELETE')).toBe(false);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm removal' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(calls.filter(call => call.method === 'DELETE')).toEqual([
+			{ method: 'DELETE', url: expect.stringContaining('/api/admin/sharing/defaults/12') },
+		]);
+	});
+
 	it('warns when deleting a user none override may broaden access and re-reads oversight', async () => {
 		const userOverride = {
 			...DEFAULTS[0],
