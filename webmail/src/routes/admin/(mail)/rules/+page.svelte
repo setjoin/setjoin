@@ -188,6 +188,11 @@
 		return undefined;
 	}
 
+	function isDefiniteRejection(err: unknown): boolean {
+		const status = httpStatus(err);
+		return status !== undefined && status >= 400 && status < 500 && status !== 408;
+	}
+
 	async function replacePatterns(rows: DlpPattern[]): Promise<boolean> {
 		if (!canWriteDlp) return false;
 		dlpSaving = true;
@@ -204,8 +209,7 @@
 			await loadDLP();
 			return true;
 		} catch (err) {
-			const status = httpStatus(err);
-			if (status !== undefined && status >= 400 && status < 500) {
+			if (isDefiniteRejection(err)) {
 				// Deterministic 4xx validation/conflict leaves editor drafts loaded for retry;
 				// table toggles revert their uncommitted Switch state.
 				if (editingPattern === undefined) {
@@ -214,7 +218,7 @@
 				}
 				return false;
 			}
-			// A lost or 5xx response leaves the replacement outcome unknown.
+			// A timeout, lost response or 5xx leaves the replacement outcome unknown.
 			dlpLoaded = false;
 			dlpError = t('policyReplay.dlpLoadFailed');
 			return false;
@@ -303,6 +307,10 @@
 			showToast('Rule deleted');
 		} catch (e) {
 			error = parseError(e).message;
+			if (!isDefiniteRejection(e)) {
+				rules = [];
+				await refreshRules();
+			}
 		} finally {
 			deletingRule = false;
 		}

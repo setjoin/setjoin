@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { extractSafeErrorDetails, problemDetail } from '$lib/errors';
 	import { adminFetch } from '$lib/admin/client';
@@ -58,7 +59,8 @@
 			if (!Array.isArray(data?.anchors) || !data.anchors.every(anchor =>
 				Number.isSafeInteger(anchor?.id) && typeof anchor.label === 'string'
 				&& typeof anchor.fingerprint === 'string' && /^[a-f0-9]{64}$/i.test(anchor.fingerprint)
-				&& (anchor.notAfter === null || Number.isFinite(Date.parse(anchor.notAfter))))) {
+				&& (anchor.notAfter === null || Number.isFinite(Date.parse(anchor.notAfter))))
+				|| new SvelteSet(data.anchors.map(anchor => anchor.id)).size !== data.anchors.length) {
 				throw new Error(t('admin.smime_trust.invalid'));
 			}
 			anchors = data.anchors;

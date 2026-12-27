@@ -42,6 +42,20 @@ describe('TLS certificate management', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Restart the gateway');
 	});
 
+	it('clears Saved after a rejected update but keeps restart guidance for the earlier save', async () => {
+		api.fetch.mockResolvedValueOnce(response(empty))
+			.mockResolvedValueOnce(response({}))
+			.mockRejectedValueOnce(new Error('save denied'));
+		await renderAsUser(Page, {}, { isAdmin: true }); grant();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+		expect(await screen.findByRole('status')).toHaveTextContent('Saved.');
+		await fireEvent.input(screen.getByLabelText('Domains'), { target: { value: 'next.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('save denied');
+		expect(screen.getByRole('status')).not.toHaveTextContent('Saved.');
+		expect(screen.getByRole('status')).toHaveTextContent(/Restart the gateway.*issuer and expiry/);
+	});
+
 	it('surfaces load and save failures', async () => {
 		api.fetch.mockRejectedValueOnce(new Error('TLS unavailable'));
 		await renderAsUser(Page, {}, { isAdmin: true }); grant();

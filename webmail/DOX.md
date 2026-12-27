@@ -2569,13 +2569,16 @@ The layout waits for console authorization before mounting a child. DMARC and MA
 The Mail Rules page uses `$lib/admin/policy-replay.ts` for typed previews of
 new and edited drafts. Transport admins may use the guided form or retain a
 complete JSON program. New rules start disabled. Existing programs are saved
-only on explicit submission. The DLP editor maps severity to the enforcement
+only on explicit submission. An uncertain rule deletion requires a successful
+list refresh and fresh confirmation before another deletion.
+The DLP editor maps severity to the enforcement
 action and labels keyword, confidence, extension and size inputs as preview-only.
 Its existing save persists the pattern name, regex, severity and enabled state.
 Preserve significant whitespace in both previewed and saved regexes. The API
 replaces the whole list. Load it successfully before enabling edits, allow
 one change at a time through the confirming refresh, and invalidate the edit
-index on tab changes. A failed read or ambiguous write requires a reload.
+index on tab changes. A failed read or ambiguous write, including HTTP 408,
+requires a reload.
 
 Rule and pattern switches use the saved name. Removal requires confirming
 the selected row and its effect. The local sample check covers enabled
@@ -2584,14 +2587,14 @@ known matches, withholding the total until all enabled patterns are checked.
 Changing the sample or saved list clears the result.
 
 S/MIME trust anchors require a successful list read before showing an empty
-state. Each anchor must have a 64-digit hexadecimal SHA-256 fingerprint.
+state. Each anchor must have a unique ID and a 64-digit hexadecimal SHA-256 fingerprint.
 Import and deletion require `mail.security`. A definite rejection keeps the
 selected fingerprint and error in the dialog. After an uncertain deletion,
 Retry reloads the list and any further deletion requires fresh confirmation.
 TLS settings require a successful status read and `security.write` to save.
 A null domain list means no configured domains. A successful save leaves
 restart and certificate verification instructions visible for the rest of
-the page session.
+the page session. Starting another save clears the previous success message.
 
 The shared panel aborts pending previews and clears results on candidate changes,
 errors or dismissal. HURT warnings are advisory. DLP shows counts only and

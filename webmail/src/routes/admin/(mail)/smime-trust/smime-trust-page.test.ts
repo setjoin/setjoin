@@ -62,6 +62,16 @@ describe('S/MIME trust anchors', () => {
 		expect(await screen.findByText(/No trust anchors/)).toBeInTheDocument();
 	});
 
+	it('rejects duplicate anchor IDs before rendering and accepts a valid retry', async () => {
+		api.fetch.mockResolvedValueOnce(response({ anchors: [anchors[0], { ...anchors[1], id: anchors[0].id }] }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		expect(await screen.findByRole('alert')).toHaveTextContent('Invalid trust anchor list');
+		expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('Current CA')).toBeInTheDocument();
+	});
+
 	it.each([undefined, '', 'aa', 'z'.repeat(64)])('blocks confirmation for invalid fingerprint %s', async (fingerprint) => {
 		api.fetch.mockResolvedValueOnce(response({ anchors: [{ ...anchors[0], fingerprint }] }));
 		await renderAsUser(Page, {}, { isAdmin: true });

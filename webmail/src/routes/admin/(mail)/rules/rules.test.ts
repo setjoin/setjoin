@@ -186,6 +186,24 @@ describe('admin mail rules and DLP workflows', () => {
 		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(2));
 	});
 
+	it('requires a successful read and fresh confirmation after a 503 rule delete', async () => {
+		await renderPage();
+		api.remove.mockRejectedValueOnce(Object.assign(new Error('Unavailable'), { status: 503 }));
+		api.list.mockRejectedValueOnce(new Error('Read failed'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(screen.queryByRole('button', { name: 'Delete rule' })).toBeNull();
+		expect(api.list).toHaveBeenCalledTimes(2);
+		await fireEvent.click(retry);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
+		expect(api.list).toHaveBeenCalledTimes(3);
+		expect(api.remove).toHaveBeenCalledTimes(1);
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+		expect(api.remove).toHaveBeenCalledTimes(2);
+	});
+
 	it('requires a successful pattern load before replacing the list, including after a failed refresh', async () => {
 		api.fetch.mockRejectedValueOnce(new Error('Offline'));
 		await renderPage();
@@ -219,12 +237,13 @@ describe('admin mail rules and DLP workflows', () => {
 		expect(api.fetch).toHaveBeenCalledTimes(1);
 	});
 
-	it('keeps the draft and prevents a second write after losing the save response', async () => {
+	it.each(['lost response', 'HTTP 408'])('keeps the draft and prevents a second write after a %s', async (failure) => {
 		await renderPage();
 		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
 		await fireEvent.click(await screen.findByRole('button', { name: 'Edit pattern' }));
 		await fireEvent.input(screen.getByLabelText('Pattern name'), { target: { value: 'New name' } });
-		api.fetch.mockRejectedValueOnce(new Error('Interrupted'));
+		if (failure === 'HTTP 408') api.fetch.mockResolvedValueOnce(new Response(null, { status: 408 }));
+		else api.fetch.mockRejectedValueOnce(new Error('Interrupted'));
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 		expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t confirm');
 		expect(screen.getByLabelText('Pattern name')).toHaveValue('New name');

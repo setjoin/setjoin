@@ -19,6 +19,7 @@
 	let status = $state<Settings>();
 	const canWrite = $derived(hasPermission($adminPermissions, 'security.write'));
 	let saved = $state(false);
+	let restartRequired = $state(false);
 	let loading = $state(true);
 	let saving = $state(false);
 	let error = $state('');
@@ -65,6 +66,7 @@
 	async function save() {
 		if (!status || !canWrite || saving || loading) return;
 		error = '';
+		saved = false;
 		saving = true;
 		try {
 			const res = await adminFetch('/admin/tls/config', {
@@ -79,6 +81,7 @@
 			});
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			saved = true;
+			restartRequired = true;
 		} catch (e) {
 			error = parseError(e).message;
 		} finally {
@@ -151,8 +154,10 @@
 					<p class="tls-error" role="alert">{error}</p>
 				{/if}
 
-				{#if saved}
-					<p class="tls-success" role="status">{t('admin.tls.restart')}</p>
+				{#if restartRequired}
+					<p class:tls-success={saved} role="status">
+						{#if saved}{t('admin.tls.saved')} {/if}{t('admin.tls.restart')}
+					</p>
 				{/if}
 
 				<div class="tls-actions">
