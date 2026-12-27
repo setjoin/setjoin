@@ -1555,7 +1555,7 @@ mod tests {
         }
         let classes = BTreeSet::from(["security".to_owned()]);
         let multi = BTreeSet::from(["security".to_owned(), "audit".to_owned()]);
-        let perms = BTreeSet::from(["security.read".to_owned()]);
+        let perms = BTreeSet::from(["compliance.read".to_owned()]);
         let imp = BTreeSet::from(["users.impersonate".to_owned()]);
         let admin = AdminFacts {
             actor: 19,
