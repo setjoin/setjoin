@@ -40,6 +40,7 @@ pub mod mailbox_set;
 pub mod mailbox_set_acl_guard;
 pub mod messages;
 #[path = "../../mail/src/org_templates.rs"]
+pub mod notification_a11y;
 pub mod org_templates;
 pub mod ports;
 pub mod push_state;
