@@ -1006,6 +1006,21 @@ This library has no workbook or runtime integration.
   non-finite arguments or results give `#NUM!`.
 - `RANK.EQ` returns the first tied position and `RANK.AVG` the mean tied
   position. Zero order ranks largest first. Missing numbers give `#N/A`.
+## XLSX date and workday verifier (X13, #1087)
+
+[`xlsx_date_workday_verify`](src/xlsx_date_workday_verify.rs) computes
+independent expected values for the [X13 worksheet functions](../../spreadsheet/DOX.md#date-and-time-functions-x13-1087).
+Stage A accepts integer arguments after worksheet coercion and returns a
+number or an Excel error literal. It runs in memory without opening a workbook.
+
+- DATE, DATEDIF, EDATE and EOMONTH use serials 0 through 2,958,465.
+  January day zero is 0 and the fictitious 1900-02-29 is 60. Reversed
+  DATEDIF dates, unknown units and out-of-range dates return `#NUM!`.
+- NETWORKDAYS counts both endpoints. WORKDAY excludes the start for nonzero
+  shifts. Both INTL variants accept numeric weekend codes or seven Monday-first
+  bits. Malformed or all-weekend masks return `#VALUE!`. More than 65,536
+  holidays return `#NUM!` before deduplication.
+- WEEKNUM accepts 1, 2, 11–17 and 21. Type 21 and ISOWEEKNUM use ISO weeks.
 
 ## MS Compatibility gradient (#1535)
 
