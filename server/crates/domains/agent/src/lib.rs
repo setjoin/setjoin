@@ -7,6 +7,7 @@ pub mod agent_cost_token_budget_guard;
 pub mod agent_delegated_scope_cap_guard;
 pub mod agent_delegation_depth_guard;
 pub mod agent_egress_allow_pin_guard;
+pub mod agent_egress_domain_allow_guard;
 pub mod agent_egress_domain_pin_guard;
 pub mod agent_egress_header_strip_guard;
 pub mod agent_file_path_jail_guard;
