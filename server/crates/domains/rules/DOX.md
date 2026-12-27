@@ -155,6 +155,22 @@ SQL contracts are collected in SQL_CONTRACTS. The pgTAP suite
 sql/tests/rule_personal_and_template_crud.pg checks partial writes, rollback of
 audit/state/notify, template scope, and FORCE RLS.
 
+## Mail merge batch approval
+
+[B11 Stage A](src/merge_batch_approval.rs) (#1160) evaluates tenant policy in
+memory. Count ceilings are inclusive. Exceeding the self-confirmation ceiling
+or the external share limit in basis points requires the initiator to confirm
+and a distinct designated manager to approve. Disabled or invalid policy,
+inconsistent batch facts, a missing required reviewer or an exceeded batch
+cap blocks release.
+
+Supply authenticated actors and derive both counts and the recipient SHA-256
+from the same resolved list. Each actor confirms the digest of the tenant ID,
+batch ID and recipient hash. Call `check_release` with current policy and batch
+facts before use. Any observed change retires the gate. This preflight has no
+delivery effects. [Document approval](../../office-docx/DOX.md#mail-merge-approval-b11--1160)
+separately covers the generated drafts and artifacts.
+
 ## Offline A07 contract checks
 
 `tests/delivery_oracle.rs` is DB-free: it exercises production `input::*` and
