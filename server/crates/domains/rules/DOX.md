@@ -91,6 +91,22 @@ within 30 days. Any open, read, reply, Safe Sender, contact, VIP or matching
 opt-out excludes the group. Provide complete history and normalized sender
 keys from one mailbox snapshot.
 
+## Mail merge dispatch
+
+[B12 Stage A (#1172)](src/mail_merge_batch.rs) models one in-memory batch
+of 1–1,000 distinct mailboxes. The caller supplies the verified
+[B11 snapshot and ordered drafts](../../office-docx/DOX.md#mail-merge-approval-b11--1160).
+The operator confirms a SHA-256 digest covering their ID, the snapshot,
+rate, ordered addresses and draft hashes. Only a draft can replace recipients.
+
+Keep one dispatcher per snapshot. Each dispatch reserves one B12 delivery
+key and charges the batch's rolling minute limit (1–64 attempts). Only a
+matching acceptance advances the checkpoint. Pause preserves the rate
+window and unresolved key. Cancellation blocks further dispatch even if a
+late receipt arrives. Unit tests cover these transitions and the key format.
+There is no transport or persistent ledger. Reconcile any outstanding
+delivery independently if the dispatcher is lost.
+
 ## Admin policy replay
 
 `POST /api/admin/rules/replay` accepts unsaved conditions and actions with a
