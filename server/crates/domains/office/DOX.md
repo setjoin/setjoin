@@ -521,6 +521,21 @@ It checks both refs and authors, retry counts, upload claims, ACL-only edits,
 revocation, quota and storage failures. Live object storage and Word reopen
 require separate verification.
 
+### DOCX Drive handoff guard (P09 Stage A)
+
+[`DriveHead::validate_and_advance`](src/docx_drive_handoff_guard.rs) models
+one in-memory head shared by all writers. Supply the trusted Drive filename,
+the caller's current write grant and a fresh Drive version ID. The pinned
+tenant, space, file, base version and positive grant epoch must match.
+Version IDs must increase but may have gaps. A refusal leaves the head intact.
+
+The guard checks the DOCX extension and MIME type, exact nonempty byte length
+and lowercase SHA-256. The exporter must attest to retention of tracked changes
+and comments. P01 package inspection and B01 edit restrictions still apply.
+This guard performs no storage or database writes. Drive must check the live
+grant and base atomically when saving. The `docx_drive_handoff_guard` unit
+tests cover competing writers, rejected inputs and head preservation.
+
 ## XLSX coauthoring policy (C16 Stage A, #1173)
 
 Create one [`WorkbookPolicy`](src/xlsx_coauthor_policy.rs) per tenant and

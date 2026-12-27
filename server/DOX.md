@@ -1546,6 +1546,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 
 Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
+- [DOCX Drive handoff guard](crates/domains/office/DOX.md#docx-drive-handoff-guard-p09-stage-a) checks immutable version advances in memory.
 - [Office DOCX slice](crates/office-docx/DOX.md) (`setjoin-office-docx`, #993) — paragraph/run/whitespace round trip, insertion, deletion and explicit mixed-run rewrites. Unsupported content opens read-only. Copy saves enforce compressed and expanded sizes. No runtime wiring. Native Word reopen unverified.
 - [DOCX complex objects](crates/domains/office/DOX.md#docx-complex-objects-b15-stage-a-1132) checks B15 editability, inert handling and round-trip identity in memory.
 - [Mail merge generation plan](crates/domains/office/DOX.md#mail-merge-generation-plan-b10-1131) checks preview bindings and policy before returning per-recipient DOCX, PDF and draft outputs.
