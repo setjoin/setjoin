@@ -8,6 +8,10 @@ const loadSession = vi.fn();
 const mailboxGet = vi.fn();
 const emailQuery = vi.fn();
 const emailGet = vi.fn();
+const emailSet = vi.fn();
+vi.mock('$lib/jmap/offline-client', () => ({
+	emailSet: (...args: unknown[]) => emailSet(...args),
+}));
 const emailSubmissionQuery = vi.fn();
 const emailSubmissionGet = vi.fn();
 const emailBundles = vi.fn();
@@ -53,6 +57,7 @@ vi.mock('$lib/jmap/savedsearches', () => ({
 
 import { protectRead, readMail } from '$lib/mail/protectedMail';
 import { InboxStore } from './inboxStore.svelte';
+import { EmailActionStore } from './emailActionStore.svelte';
 
 // ── Fixtures ──
 function mb(id: string, overrides: Partial<Mailbox> = {}): Mailbox {
@@ -1029,6 +1034,49 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		expect(s.currentPosition).toBe(3);
 		expect(s.totalEmails).toBe(5);
 		expect(s.hasMore).toBe(true);
+	});
+});
+
+describe('InboxStore follow-up reads', () => {
+	it.each([true, false])('keeps an unflag when Email/get finishes before confirmation: %s', async readFirst => {
+		const s = new InboxStore();
+		const actions = new EmailActionStore(s);
+		const scheduled = () => em('a', {
+			keywords: { $flagged: true, $seen: true },
+			flagDueAt: '2026-06-14T17:00:00Z', flagReminderAt: '2026-06-14T16:00:00Z',
+			bodyText: 'Full message',
+		});
+		const row = { ...scheduled(), bodyText: undefined };
+		emailSet.mockReset();
+		s.selectedEmail = row;
+		s.threadEmails = [scheduled()];
+		let finishRead!: (emails: Email[]) => void;
+		let finishWrite!: () => void;
+		emailGet.mockReturnValueOnce(new Promise<Email[]>(resolve => { finishRead = resolve; }));
+		emailSet.mockReturnValueOnce(new Promise<void>(resolve => { finishWrite = resolve; })
+			.then(() => ({ kind: 'online', response: { updated: { a: null } } })));
+		const read = s.loadSelectedEmail(row, () => true);
+		const write = actions.dispatch({ type: 'star', email: row });
+		await vi.waitFor(() => expect(emailSet).toHaveBeenCalled());
+		if (readFirst) {
+			finishRead([scheduled()]);
+			await read;
+		}
+		finishWrite();
+		await write;
+		if (!readFirst) {
+			finishRead([scheduled()]);
+			await read;
+		}
+		expect(s.selectedEmail.bodyText).toBe('Full message');
+		for (const copy of [s.selectedEmail, s.threadEmails[0]]) {
+			expect(copy).toMatchObject({ keywords: { $flagged: false, $seen: true } });
+			expect(copy.flagDueAt).toBeUndefined();
+			expect(copy.flagReminderAt).toBeUndefined();
+		}
+		emailGet.mockResolvedValueOnce([scheduled()]);
+		await s.loadSelectedEmail(row, () => true);
+		expect(s.selectedEmail.flagDueAt).toBe(scheduled().flagDueAt);
 	});
 });
 

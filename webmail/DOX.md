@@ -1169,8 +1169,10 @@ display local minutes and preserve unedited instants. Email changes refresh
 task links. Revocation retires outstanding personal and shared reads before
 redacting links. Task wakeups refresh calendar deadlines. Calendar checks
 returned due dates against the requested range and clears deadlines and the
-open task drawer on access loss. List and reading-pane reads request both
-follow-up times. Unflagging clears them across loaded copies of the message.
+open task drawer on access loss, including `accountNotFound`. List and
+reading-pane reads request both follow-up times. Unflagging clears them
+across loaded copies, including conversation cards. List, pane and thread
+reads apply flag changes confirmed while the read was in flight.
 Inbox task creation reports duplicates separately and discards feedback after
 a workspace switch.
 

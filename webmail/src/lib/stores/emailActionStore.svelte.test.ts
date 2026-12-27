@@ -66,6 +66,8 @@ function makeHost(over: Partial<Record<string, unknown>> = {}) {
 	return {
 		mailboxes: MAILBOXES,
 		selectedEmail: null as Email | null,
+		threadEmails: [] as Email[],
+		recordFlagChange: vi.fn(),
 		emails: [] as Email[],
 		threads: new Map(),
 		mutating: new Set<string>(),
@@ -607,12 +609,18 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 
 	it('persists follow-up deadlines with and without reminders', async () => {
 		const target = em('e1');
-		const store = new EmailActionStore(makeHost() as never);
+		const card = em('e1', { keywords: { $seen: true } });
+		const store = new EmailActionStore(makeHost({ threadEmails: [card] }) as never);
 		const due = new Date('2026-09-01T12:00:00Z');
 		const reminder = new Date('2026-09-01T11:00:00Z');
 		await store.dispatch({ type: 'followUp', email: target, dueAt: due, reminderAt: reminder });
 		expect(target).toMatchObject({ flagDueAt: due.toISOString(), flagReminderAt: reminder.toISOString() });
+		expect(card).toMatchObject({
+			keywords: { $seen: true, $flagged: true },
+			flagDueAt: due.toISOString(), flagReminderAt: reminder.toISOString(),
+		});
 		await store.dispatch({ type: 'followUp', email: target, dueAt: due, reminderAt: null });
+		expect(card.flagReminderAt).toBeUndefined();
 		expect(target.flagReminderAt).toBeUndefined();
 	});
 

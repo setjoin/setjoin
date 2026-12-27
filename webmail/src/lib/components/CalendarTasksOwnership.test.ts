@@ -160,7 +160,7 @@ interface PendingTaskQuery {
 	kind: 'calendar' | 'board';
 	month: string;
 	filter: Record<string, unknown>;
-	deferred: Deferred<Task[] | 'forbidden'>;
+	deferred: Deferred<Task[] | 'forbidden' | 'accountNotFound'>;
 }
 
 function createHarness() {
@@ -256,7 +256,7 @@ function createHarness() {
 						responses.push([name, { ids: auto.map((t) => t.id), total: auto.length }, callId]);
 					} else {
 						const isCal = 'afterDue' in filter || 'beforeDue' in filter;
-						const deferred = createDeferred<Task[] | 'forbidden'>();
+						const deferred = createDeferred<Task[] | 'forbidden' | 'accountNotFound'>();
 						pendingTaskQueries.push({
 							kind: isCal ? 'calendar' : 'board',
 							month: isCal ? rangeMonthKey(filter.afterDue, filter.beforeDue) : 'board',
@@ -264,7 +264,7 @@ function createHarness() {
 							deferred,
 						});
 						const list = await deferred.promise;
-						if (list === 'forbidden') return jmapOk([['error', { type: 'forbidden' }, callId]]);
+						if (typeof list === 'string') return jmapOk([['error', { type: list }, callId]]);
 						indexTasks(list);
 						responses.push([name, { ids: list.map((t) => t.id), total: list.length }, callId]);
 					}
@@ -328,7 +328,10 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		vi.unstubAllGlobals();
 	});
 
-	it.each([false, true])('clears same-range deadlines and the drawer on forbidden (overlap %s)', async overlap => {
+	it.each([
+		['forbidden', false], ['forbidden', true],
+		['accountNotFound', false], ['accountNotFound', true],
+	] as const)('clears same-range deadlines and the drawer on %s (overlap %s)', async (error, overlap) => {
 		const h = createHarness();
 		h.setAutoEvents(() => []);
 		h.setAutoTasks(() => [{ ...JUNE_TASK, reminderAt: '2026-06-15T10:00:00Z' }]);
@@ -343,7 +346,7 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 			selectedDate.set(new Date('2026-06-17T12:00:00'));
 			await waitFor(() => expect(h.pendingTaskQueries).toHaveLength(2));
 		}
-		h.pendingTaskQueries[0].deferred.resolve('forbidden');
+		h.pendingTaskQueries[0].deferred.resolve(error);
 		await waitFor(() => expect(screen.queryAllByText(JUNE_TASK.title)).toHaveLength(0));
 		expect(screen.queryByRole('dialog', { name: JUNE_TASK.title })).toBeNull();
 		if (overlap) {

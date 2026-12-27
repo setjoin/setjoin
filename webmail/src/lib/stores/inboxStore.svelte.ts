@@ -14,6 +14,7 @@
 
 import { get } from 'svelte/store';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { withKnownSensitivity } from '$lib/mail/sensitivity';
 import { jmapSession } from './session';
 import { captureMailLogin, mailLoginSignal, onlineMailPrimary } from '$lib/offline/personalSession';
 import type { Email, EmailBundle, Mailbox } from '$lib/types/jmap';
@@ -109,6 +110,39 @@ export class InboxStore {
 	 * holds the current page/view (missing older + cross-folder Sent messages).
 	 */
 	threadEmails = $state<Email[]>([]);
+
+	// Replay only writes confirmed during a read. Later reads remain
+	// authoritative, including changes made by another client.
+	#flagReads = new SvelteSet<Array<(email: Email) => void>>();
+
+	private beginFlagRead() {
+		const changes: Array<(email: Email) => void> = [];
+		this.#flagReads.add(changes);
+		return {
+			apply: (email: Email) => changes.forEach(change => change(email)),
+			close: () => this.#flagReads.delete(changes),
+		};
+	}
+
+	recordFlagChange(id: string, apply: (copy: Email) => void) {
+		for (const changes of this.#flagReads) {
+			changes.push(email => { if (email.id === id) apply(email); });
+		}
+	}
+
+	async loadSelectedEmail(email: Email, current: () => boolean) {
+		const flags = this.beginFlagRead();
+		try {
+			const [full] = await emailGet([email.id], FULL_EMAIL_PROPS, this.workspaceSignal, this.accountOverride);
+			if (full && current()) {
+				flags.apply(full);
+				this.selectedEmail = withKnownSensitivity(full, email);
+			}
+		} finally {
+			flags.close();
+		}
+	}
+
 	view = $state<ViewId>('inbox');
 	tagFilter = $state<string | null>(null);
 	rawSearch = $state('');
@@ -392,6 +426,7 @@ export class InboxStore {
 			this.loadingMore = true;
 		}
 
+		const flags = this.beginFlagRead();
 		try {
 			if (allMail) this.#pageAccount = primary;
 			if (allMail && this.#refreshPrimary) {
@@ -422,6 +457,7 @@ export class InboxStore {
 					const fetched = await emailGet(emailIds, undefined, signal);
 					if (!current()) return;
 					syncExec?.fence?.assertCommitAllowed();
+					fetched.forEach(flags.apply);
 					this.emails = reset ? fetched : [...this.emails, ...fetched];
 					const next = { ...this.scheduledMap };
 					for (const sub of submissions) {
@@ -556,6 +592,7 @@ export class InboxStore {
 				}
 				this.#pageState = result.queryState;
 				for (const id of result.ids) this.#pageIds.add(id);
+				fetched.forEach(flags.apply);
 				this.emails = reset ? fetched : [...this.emails, ...fetched];
 				// Query positions count consumed IDs, even if an individual
 				// message disappeared before Email/get returned.
@@ -580,6 +617,7 @@ export class InboxStore {
 				throw e;
 			}
 		} finally {
+			flags.close();
 			syncExec?.signal?.removeEventListener('abort', onExternalAbort);
 			if (ownsLoad()) {
 				this.loading = false;
@@ -620,17 +658,21 @@ export class InboxStore {
 		if (signal.aborted) return;
 		const stillCurrent = () => !signal.aborted && login() && account === this.accountOverride && !this.accessRevoked &&
 			(this.selectedEmail?.threadId || this.selectedEmail?.id) === threadId;
+		const flags = this.beginFlagRead();
 		try {
 			const [thread] = await threadGet([threadId], account, signal);
 			if (!stillCurrent()) return;
 			const ids = thread?.emailIds?.length ? thread.emailIds : [email.id];
 			const msgs = await emailGet(ids, FULL_EMAIL_PROPS, signal, account);
 			if (!stillCurrent()) return;
+			msgs.forEach(flags.apply);
 			this.threadEmails = msgs
 				.slice()
 				.sort((a, b) => new Date(a.receivedAt ?? 0).getTime() - new Date(b.receivedAt ?? 0).getTime());
 		} catch {
 			if (stillCurrent()) this.threadEmails = [email];
+		} finally {
+			flags.close();
 		}
 	}
 
