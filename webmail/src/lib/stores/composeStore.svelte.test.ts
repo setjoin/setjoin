@@ -1278,6 +1278,75 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		vi.mocked(recordSend).mockReset();
 	});
 
+	describe.each(['to', 'bcc'] as const)('unresolved group in %s', (field) => {
+		const query = 'team@example.test';
+		const group = { id: 'g', name: query, memberCount: 1 };
+
+		function startGroup() {
+			const c = new ComposeStore();
+			c.mailboxes = MAILBOXES;
+			c.to = 'other@example.test';
+			c[field] = query;
+			c.onGalInput(field, query);
+			return { c, pick: c.pickGroup(group) };
+		}
+
+		async function expectBlocked(c: ComposeStore) {
+			expect(c[field]).toContain(query);
+			await expect(c.createAndSubmit(null, 'me@x.test', 'now', 30)).rejects.toMatchObject({ reason: 'busy' });
+			expect(emailSet).not.toHaveBeenCalled();
+			expect(mailDraftReplace).not.toHaveBeenCalled();
+			expect(emailSubmissionSet).not.toHaveBeenCalled();
+		}
+
+		it.each(['rejected', 'empty', 'malformed'])('blocks after a %s expansion until retry succeeds', async (failure) => {
+			const member = { name: '', email: 'member@example.test' };
+			if (failure === 'rejected') vi.mocked(expandGroup).mockRejectedValueOnce(new Error('offline'));
+			else vi.mocked(expandGroup).mockResolvedValueOnce(failure === 'empty' ? [] : [
+				member, { name: '', email: 'bad,address@example.test' }
+			]);
+			const { c, pick } = startGroup();
+			await pick;
+			expect(c[field]).toBe(query);
+			await expectBlocked(c);
+
+			c.onGalInput(field, query);
+			vi.mocked(expandGroup).mockResolvedValueOnce([member]);
+			await c.pickGroup(group);
+			expect(c[field]).toBe(member.email);
+			expect(c.expandingGroup).toBe(false);
+			c.teardown();
+		});
+
+		it.each(['edit', 'mention', 'mailbox switch'])('keeps blocking across an unrelated %s', async (change) => {
+			const pending = Promise.withResolvers<Awaited<ReturnType<typeof expandGroup>>>();
+			vi.mocked(expandGroup).mockReturnValueOnce(pending.promise);
+			const { c, pick } = startGroup();
+			if (change === 'edit') {
+				c[field] = `another@example.test, ${query}`;
+				c.onGalInput(field, c[field], 3);
+			} else if (change === 'mention') {
+				c.mentionRecipient('Another', 'another@example.test');
+			} else {
+				c.switchSenderMailbox('shared');
+				c.mailboxes = MAILBOXES;
+			}
+			await expectBlocked(c);
+			pending.resolve([{ name: '', email: 'member@example.test' }]);
+			await pick;
+			if (change === 'mention' && field === 'bcc') {
+				// A To mention leaves the Bcc lookup current.
+				expect(c.bcc).toBe('member@example.test');
+			} else {
+				await expectBlocked(c);
+				c[field] = 'replacement@example.test';
+				c.onGalInput(field, c[field]);
+			}
+			expect(c.expandingGroup).toBe(false);
+			c.teardown();
+		});
+	});
+
 	it('blocks submission of an address-shaped group query until members replace it', async () => {
 		const c = new ComposeStore();
 		c.mailboxes = MAILBOXES;

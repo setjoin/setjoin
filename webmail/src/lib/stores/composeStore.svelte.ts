@@ -285,8 +285,10 @@ export class ComposeStore {
 	#recipientEdit: RecipientEdit | null = null;
 	// Equal text can represent a later edit or a different group selection.
 	#pendingGroups = new SvelteMap<RecipientField, symbol>();
+	// Cancelling a lookup does not resolve the query left in the draft.
+	#unresolvedGroups = new SvelteSet<string>();
 	get expandingGroup() {
-		return this.#pendingGroups.size > 0;
+		return this.#pendingGroups.size > 0 || this.#unresolvedGroups.size > 0;
 	}
 	#validatedDirectoryEmails = new SvelteSet<string>();
 	#observedOrgDomains = new SvelteSet<string>();
@@ -691,6 +693,14 @@ export class ComposeStore {
 		);
 	}
 
+	#pruneUnresolvedGroups(field: RecipientField, raw: string) {
+		if (!this.#unresolvedGroups.size) return;
+		const present = this.parseAddrList(raw).map(({ email }) => this.#metaKey(field, email));
+		for (const key of this.#unresolvedGroups) {
+			if (key.startsWith(`${field}\0`) && !present.includes(key)) this.#unresolvedGroups.delete(key);
+		}
+	}
+
 	#pruneFieldMeta(field: RecipientField, raw: string) {
 		const present = this.parseAddrList(raw).map((addr) => addr.email.toLowerCase().trim());
 		const prefix = `${field}\0`;
@@ -759,6 +769,7 @@ export class ComposeStore {
 
 	onGalInput(target: RecipientField, val: string, selectionStart?: number | null) {
 		this.#pendingGroups.delete(target);
+		this.#pruneUnresolvedGroups(target, val);
 		const caret = selectionStart ?? val.length;
 		this.galTarget = target;
 		const start = val.slice(0, caret).lastIndexOf(',') + 1;
@@ -912,7 +923,10 @@ export class ComposeStore {
 		if (target === 'to') this.to = this.to ? this.to + ', ' + display : display;
 		else if (target === 'cc') this.cc = this.cc ? this.cc + ', ' + display : display;
 		else if (target === 'bcc') this.bcc = this.bcc ? this.bcc + ', ' + display : display;
-		else if (target === 'replyTo') this.replyTo = display;
+		else if (target === 'replyTo') {
+			this.replyTo = display;
+			this.#pruneUnresolvedGroups(target, '');
+		}
 	}
 
 	appendRecipient(display: string) {
@@ -925,7 +939,10 @@ export class ComposeStore {
 		this.#pendingGroups.delete(target);
 		if (edit && target !== 'replyTo') {
 			const prefix = edit.value.slice(0, edit.start);
-			this[target] = (prefix ? prefix + ' ' : '') + display + edit.value.slice(edit.end);
+			const suffix = edit.value.slice(edit.end);
+			// Only the replaced entry is resolved, even if a member has the same address.
+			this.#pruneUnresolvedGroups(target, prefix + suffix);
+			this[target] = (prefix ? prefix + ' ' : '') + display + suffix;
 			this.#pruneFieldMeta(target, this[target]);
 		} else {
 			this.#appendRecipientTo(target, display);
@@ -963,6 +980,10 @@ export class ComposeStore {
 		const target = this.galTarget;
 		const edit = this.#recipientEdit;
 		const original = this[target];
+		if (edit && edit.target === target && edit.value === original) {
+			const [query] = this.parseAddrList(original.slice(edit.start, edit.end));
+			if (query) this.#unresolvedGroups.add(this.#metaKey(target, query.email));
+		}
 		const ticket = Symbol();
 		this.#pendingGroups.set(target, ticket);
 		this.#dismissGalDropdown();
@@ -1344,6 +1365,7 @@ export class ComposeStore {
 		this.sharedAccountId = null;
 		this.sentCopy = new SentCopy(null, this.mailboxSignal);
 		this.draftSaveError = false;
+		this.#unresolvedGroups.clear();
 		this.#clearSuggestions();
 		this.batchDone = 0;
 		this.batchTotal = 0;
@@ -1535,6 +1557,7 @@ export class ComposeStore {
 	// calls this so they never fire after unmount.
 	teardown() {
 		this.#pendingGroups.clear();
+		this.#unresolvedGroups.clear();
 		this.#closed = true;
 		this.#login.removeEventListener('abort', this.#retire);
 		this.#mailbox.abort();

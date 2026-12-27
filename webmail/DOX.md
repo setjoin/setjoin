@@ -848,8 +848,10 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
   personal contacts, cache, GAL. A pick replaces only the searched entry.
   Escape from a suggestion returns focus to its field. Dismissing the list,
   including removing its last suggestion, cancels pending search results.
-  Block Send until each selected group resolves or a new edit or selection
-  supersedes it in that field. Apply members together if the field is unchanged.
+  Block Send until each selected group resolves or its entry is edited or
+  removed. Failed, empty and malformed expansions keep the guard, as do
+  unrelated edits, body mentions and sender mailbox changes. Apply members
+  together only while the lookup is current and the field is unchanged.
   Review addresses, source and visibility by field before sending. Keep Bcc
   separate.
   See [recipient tests](src/lib/stores/composeStore.svelte.test.ts).
