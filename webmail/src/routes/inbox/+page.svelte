@@ -509,7 +509,7 @@
 
 	// #13 nudges: personal Inbox only (no tag/search) — the same personal-context gate as bundles.
 	let showNudges = $derived(
-		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
+		!localInbox && !inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
 	);
 
 	// Focused/Other split tabs (V078): plain Inbox view only (no tag/search), and only
@@ -1129,7 +1129,7 @@
 		// card the user expands). Collapsed older messages stay unread.
 		// #13: omitted entirely (never wired, never attempted) without the
 		// mutate grant — see sharedCanMutate's comment.
-		onMarkSeen: sharedCanMutate ? (email) => setRead(true, email) : undefined,
+		onMarkSeen: !localInbox && sharedCanMutate ? (email) => setRead(true, email) : undefined,
 		onSenderControlChanged: () => loadEmails(),
 	});
 
@@ -1319,7 +1319,8 @@
 			if (!mountedLogin() || previousMode === mode) return;
 			const initial = previousMode === undefined;
 			previousMode = mode;
-			if (!initial && (inSharedContext || store.accountOverride || store.view !== 'inbox' || store.tagFilter)) return;
+			// Before discovery, a shared URL must retire the local page and start discovery itself.
+			if (!initial && ((inSharedContext && mbxInitialized) || store.accountOverride || store.view !== 'inbox' || store.tagFilter)) return;
 			readEpoch++;
 			if (!initial || mode !== 'online') {
 				paneEpoch++;

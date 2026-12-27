@@ -451,7 +451,10 @@ comparison. Synthetic consistency grants no access or rollout approval.
 
 The personal Inbox retires rows, bodies and pending detail reads on each
 switch between online, local and unavailable modes. An unlocked personal
-lease permits a local start without discovery or Mailbox/get. Reconnect
+lease permits a local start without discovery or Mailbox/get. Local reads
+skip nudges and automatic mark-seen writes. A shared mailbox URL withdraws
+the personal page before discovery, even on the first switch. Local FTS5
+search quotes each whitespace-separated term as literal text. Reconnect
 resumes discovery or reloads the list. The primary folder response supplies
 a unique Inbox role ID stored under the lease origin, user and account.
 A missing mapping or bridge fails the local read. An empty legacy index

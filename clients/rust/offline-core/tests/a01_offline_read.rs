@@ -762,6 +762,9 @@ fn reconnect_cannot_restore_evicted_bodies_or_replace_newer_search_hits() {
     drop(core);
 
     let core = open_core(&dir, "reconnect");
+    // The eviction timestamp must survive reopening even without a body row.
+    late.downloaded_at = page.synced_at;
+    core.a01_store_body(&late).unwrap();
     let mut session = A01Session::open(core, &owner, "7");
     assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
     let hits = session.search("预算", 10, 0, now).unwrap();

@@ -234,6 +234,34 @@ function admitCache() {
 }
 
 describe('personal Inbox with an admitted cache', () => {
+	it('withdraws personal cache before the first shared mailbox finishes loading', async () => {
+		const api = gateway();
+		admitCache();
+		offline.setWorkOffline(true);
+		render(InboxPage);
+		await screen.findByText('Local copy');
+		const resume = api.hold('Mailbox/get');
+		navigate('?mbx=3');
+		try {
+			await waitFor(() => expect(api.requests('Mailbox/get')[0]?.accountId).toBe('3'));
+			expect(screen.queryByText('Local copy')).not.toBeInTheDocument();
+		} finally {
+			resume();
+		}
+	});
+
+	it('opens an unread cached row without nudges, discovery or automatic writes', async () => {
+		const api = gateway();
+		admitCache();
+		offline.setWorkOffline(true);
+		render(InboxPage);
+		await fireEvent.click(await screen.findByText('Local copy'));
+		await waitFor(() => expect(screen.getAllByText('Local copy').length).toBeGreaterThan(1));
+		expect(api.requests('Email/nudges')).toHaveLength(0);
+		expect(api.requests('Email/set')).toHaveLength(0);
+		expect(api.discoveries()).toBe(0);
+	});
+
 	it('starts locally before discovery and retires pending detail reads on the next disconnect', async () => {
 		const api = gateway();
 		const db = admitCache();

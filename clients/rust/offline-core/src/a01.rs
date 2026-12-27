@@ -971,7 +971,8 @@ impl OfflineCore {
                     "cannot cache body for unknown message".into(),
                 ));
             };
-            if body.downloaded_at < synced_at {
+            // Eviction removes the body row. Its metadata sync still fences replays.
+            if body.downloaded_at <= synced_at {
                 return Ok(());
             }
             tx.execute(
@@ -2229,6 +2230,7 @@ mod tests {
         message.tag_ids.push("folder".into());
         writer.a01_upsert_message(&message).unwrap();
         let mut body = A01BodyRecord::new(&owner, "7", "m", "");
+        body.downloaded_at = 1;
         body.html_body = "<div>预<b>算</b><br/>Q&#49; &#x672C;月</div>".into();
         writer.a01_store_body(&body).unwrap();
         let mut session = A01Session::open(reader.clone(), &owner, "7");
@@ -2250,6 +2252,7 @@ mod tests {
                         )
                     {
                         evicted = true;
+                        message.synced_at = 2;
                         message.cache_state = A01CacheState::NotDownloaded;
                         writer.a01_upsert_message(&message).unwrap();
                     }

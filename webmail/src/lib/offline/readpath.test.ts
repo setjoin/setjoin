@@ -26,7 +26,7 @@ describe('offline Inbox', () => {
 		} });
 		const store = (await import('./store')).getStore()!;
 		for (const [id, subject, ...tagIds] of [
-			['5', 'Cached sent', '14'], ['4', 'Cached archive'], ['3', 'Unrelated', '11'],
+			['5', 'Cached sent', '14'], ['4', 'Cached archive'], ['3', 'Unrelated is:unread', '11'],
 			['2', 'Cached personal', '11', '13'], ['1', 'Cached older', '11']
 		]) {
 			await store.upsertMessage({ id, threadId: id, receivedAt: Number(id), flags: [],
@@ -51,6 +51,12 @@ describe('offline Inbox', () => {
 		const rows = await readpath.searchList('Cached', 1);
 		expect(rows.map(m => m.subject)).toEqual(['Cached personal']);
 		expect(await readpath.searchList('sent')).toEqual([]);
+	});
+
+	it('treats addresses and filter syntax as literal FTS text', async () => {
+		expect((await readpath.searchList('a@x')).map(m => m.id)).toEqual(['3', '2', '1']);
+		expect((await readpath.searchList('is:unread')).map(m => m.id)).toEqual(['3']);
+		expect((await readpath.searchList('a@x "personal')).map(m => m.id)).toEqual(['2']);
 	});
 
 	it('refuses missing or ambiguous Inbox membership', async () => {
