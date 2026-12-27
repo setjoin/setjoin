@@ -235,6 +235,11 @@ impl<'a> KeyLengthFloorGuard<'a> {
             binding.terminal = Some(Denial::Expired);
             return Err(Denial::Expired);
         }
+        if !(1..=MAX_TXT_BYTES).contains(&policy.max_txt_bytes)
+            || !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&policy.min_rsa_bits)
+        {
+            return Err(Denial::InvalidPolicy);
+        }
         binding.last_now = now;
         admit(owner.domain, evidence, policy)
     }
@@ -932,6 +937,15 @@ mod tests {
         let mut independent = KeyLengthFloorGuard::new(Scope(2));
         independent.register(Scope(2), owner, 100)?;
         independent.check(Scope(2), owner, ED, policy, 0)?;
+        let bad_policy = Policy {
+            min_rsa_bits: 1024,
+            ..policy
+        };
+        assert_eq!(
+            independent.check(Scope(2), owner, ED, bad_policy, 90),
+            Err(InvalidPolicy)
+        );
+        independent.check(Scope(2), owner, ED, policy, 50)?;
         Ok(())
     }
 }

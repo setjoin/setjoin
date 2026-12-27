@@ -46,6 +46,7 @@ pub fn inspect_message(policy: DecodePolicy, payloads: &[&[u8]]) -> Result<(), D
     if !(1..=MAX_QR_CODES).contains(&policy.max_qr_codes)
         || !(1..=MAX_DECODED_BYTES).contains(&policy.max_decoded_bytes)
         || !(1..=MAX_PAYLOAD_BYTES).contains(&policy.max_payload_bytes)
+        || policy.max_payload_bytes > policy.max_decoded_bytes
     {
         return Err(Denial::InvalidPolicy);
     }
@@ -181,6 +182,14 @@ fn inspect_target(payload: &[u8]) -> Result<Option<IpAddr>, Denial> {
         return Ok(None);
     }
     let host = url.host_str().ok_or(Denial::InvalidUrl)?;
+    if !host.starts_with('[') {
+        let raw_host = authority
+            .split_once(':')
+            .map_or(authority, |(name, _)| name);
+        if raw_host != host {
+            return Err(Denial::InvalidUrl);
+        }
+    }
     let literal = host
         .strip_prefix('[')
         .and_then(|v| v.strip_suffix(']'))
@@ -507,6 +516,36 @@ mod tests {
         assert_eq!(
             check_egress(mapped, &[PUBLIC, v6]),
             Err(Denial::UnsafeDestination)
+        );
+    }
+
+    #[test]
+    fn noncanonical_ipv4_and_inconsistent_policy_are_rejected() {
+        for raw in [
+            "http://0127.0.0.1/",
+            "http://010.0.0.1/",
+            "http://0172.016.0.1/",
+            "http://0x01010101/",
+            "http://16843009/",
+            "http://1.1/",
+            "http://1.1.1.1./",
+        ] {
+            assert_eq!(
+                inspect_message(POLICY, &[raw.as_bytes()]),
+                Err(Denial::InvalidUrl)
+            );
+            assert_eq!(check_egress(raw.as_bytes(), &[PUBLIC]), Err(Denial::InvalidUrl));
+        }
+        assert_eq!(
+            inspect_message(
+                DecodePolicy {
+                    max_decoded_bytes: 64,
+                    max_payload_bytes: 128,
+                    ..POLICY
+                },
+                &[URL]
+            ),
+            Err(Denial::InvalidPolicy)
         );
     }
 
