@@ -1584,6 +1584,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX lookup verification](crates/domains/office/DOX.md#xlsx-lookup-verification-1164) checks INDEX, MATCH and XLOOKUP on decoded cells in memory.
 - [D09 transition validation](crates/domains/office/DOX.md#d09-transition-validation-1144) checks PPTX effect parameters and selects a reduced-motion fallback in memory.
 - [PPTX mask transitions](crates/domains/office/DOX.md#pptx-mask-transitions-1142) validate D07 variants, grid dimensions and edge settings before applying reduced motion.
+- [Microsoft 365 function comparisons](crates/domains/office/DOX.md#microsoft-365-function-comparisons-c15-stage-a-1031) isolate LTSC controls, release differences and preview probes for synthetic review.
 - [Microsoft 365 text and statistics verifier](crates/domains/office/DOX.md#microsoft-365-text-and-statistics-verifier-x31-stage-a-1140) computes offline reference results for seven worksheet functions.
 - [XLSX entity field verification](crates/domains/office/DOX.md#xlsx-entity-fields-x30-stage-a-1139) covers FIELDVALUE and dot paths in tenant-scoped snapshots.
 - [XLSX lexical evaluation](crates/domains/office/DOX.md#xlsx-lexical-evaluation-x10-stage-a-1138) covers bounded numeric expressions and array callbacks in memory.
