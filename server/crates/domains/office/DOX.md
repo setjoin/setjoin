@@ -544,6 +544,20 @@ An empty spill gives `#CALC!`. Missing matches and default padding give
 slices. Insufficient observations give `#DIV/0!` and non-finite inputs
 or results give `#VALUE!`. Inline tests use synthetic fixtures. This module
 does not register workbook functions or establish native Excel parity.
+## XLSX entity fields (X30 Stage A, #1139)
+
+[`EntityRegistry`](src/xlsx_entity_fields.rs) consumes a decoded snapshot for
+one nonzero tenant and one source. Supply the authenticated tenant and current
+access policy on every read. Cross-tenant records, links and reads are blocked.
+Numeric links resolve only inside the snapshot. No provider requests occur.
+
+`field_value` and `dot_field` share the [spreadsheet field rules](../../spreadsheet/DOX.md#entity-fields-x30-1139).
+Pass the bound cell's key and decoded selector, such as `HQ.City`. The limit
+of eight segments includes links and inline fields. Missing fields and dangling
+links return `#FIELD!`. Revisiting an entity or ending on a non-scalar returns
+`#VALUE!`. Only `resolve_cached_readonly` exposes stale linked scalars offline
+or under unentitled LTSC. Revocation blocks all reads. The in-memory unit tests
+cover decoded inputs only. Native Microsoft 365 verification remains pending.
 
 ## MS Compatibility gradient (#1535)
 

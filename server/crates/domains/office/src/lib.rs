@@ -21,6 +21,7 @@ pub mod sidecar_admin_policy;
 pub mod sql;
 pub mod xlsx_coauthor_policy;
 pub mod xlsx_data_model_policy;
+pub mod xlsx_entity_fields;
 pub mod xlsx_handoff;
 pub mod xlsx_lookup_verify;
 pub mod xlsx_m365_text_stats;
