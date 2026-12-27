@@ -31,6 +31,7 @@ pub mod pptx_3d_transition;
 pub mod pptx_animation_timeline;
 pub mod pptx_basic_transition;
 pub mod pptx_coauthor_policy;
+pub mod pptx_compat_365;
 pub mod pptx_complex_transition;
 pub mod pptx_drive_handoff_guard;
 pub mod pptx_handoff;
