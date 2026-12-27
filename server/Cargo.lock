@@ -6234,6 +6234,7 @@ dependencies = [
  "serde_json",
  "setjoin-backup",
  "setjoin-contracts",
+ "setjoin-mime",
  "setjoin-pg",
  "setjoin-push",
  "setjoin-schema",
