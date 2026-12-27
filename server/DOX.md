@@ -1553,6 +1553,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX lookup verification](crates/domains/office/DOX.md#xlsx-lookup-verification-1164) checks INDEX, MATCH and XLOOKUP on decoded cells in memory.
 - [D09 transition validation](crates/domains/office/DOX.md#d09-transition-validation-1144) checks PPTX effect parameters and selects a reduced-motion fallback in memory.
 - [PPTX mask transitions](crates/domains/office/DOX.md#pptx-mask-transitions-1142) validate D07 variants, grid dimensions and edge settings before applying reduced motion.
+- [Microsoft 365 text and statistics verifier](crates/domains/office/DOX.md#microsoft-365-text-and-statistics-verifier-x31-stage-a-1140) computes offline reference results for seven worksheet functions.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
