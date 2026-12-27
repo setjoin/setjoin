@@ -9,6 +9,7 @@ pub mod external_editor;
 pub mod offline;
 pub mod pdf_sidecar;
 pub mod pptx_handoff;
+pub mod sidecar_admin_policy;
 pub mod sql;
 pub mod xlsx_handoff;
 pub use sql::SQL_CONTRACTS;
