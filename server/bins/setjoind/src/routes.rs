@@ -16,10 +16,6 @@ pub(crate) const EXCHANGE_REPORT: EdgeRoute<'static> = EdgeRoute {
     target: Target::LocalRust,
 };
 
-fn gateway_routes() -> impl Iterator<Item = EdgeRoute<'static>> {
-    edge_routes().chain([EXCHANGE_REPORT])
-}
-
 /// Reject a stale operator override before opening listeners or loading services.
 pub fn override_error_from_env() -> Option<&'static str> {
     std::env::var_os("GATEWAY_ROUTE_INVENTORY")
@@ -49,7 +45,7 @@ pub struct RouteTable {
 impl RouteTable {
     #[cfg(any(test, feature = "route-tests"))]
     pub fn with_edge_routes(mut self, include: impl Fn(EdgeRoute<'static>) -> bool) -> Self {
-        let items: Box<[_]> = gateway_routes().filter(|route| include(*route)).collect();
+        let items: Box<[_]> = edge_routes().filter(|route| include(*route)).collect();
         let auth = !items.is_empty() && items.iter().all(|r| !r.scope.gateway());
         let root = items
             .iter()
@@ -69,7 +65,7 @@ impl RouteTable {
                 selection.auth,
             );
         }
-        resolve(gateway_routes(), method.as_str(), path, false)
+        resolve(edge_routes(), method.as_str(), path, false)
     }
 
     pub(crate) fn auth_only(&self) -> bool {

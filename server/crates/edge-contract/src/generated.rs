@@ -3919,6 +3919,18 @@ pub struct EffectivePerms {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeProtocolReport {
+    pub surfaces: Vec<ExchangeProtocolStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeProtocolStatus {
+    pub id: String,
+    pub enabled: bool,
+    pub health: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportRequestBody {
     #[serde(rename = "versionId")]
     pub version_id: i64,
@@ -6676,6 +6688,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/admin/dengbao/sod-mode"),
     ("PUT", "/api/admin/dengbao/sod-mode"),
     ("POST", "/api/admin/dlp/replay"),
+    ("GET", "/api/admin/exchange-protocols"),
     ("GET", "/api/admin/guest-profile-domains"),
     ("GET", "/api/admin/guest-profiles"),
     ("POST", "/api/admin/guest-profiles"),
@@ -6799,7 +6812,10 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/notes/imports/{batchId}/cancel"),
     ("GET", "/api/notes/imports/{batchId}/items"),
     ("PATCH", "/api/notes/imports/{batchId}/items/{itemId}"),
-    ("POST", "/api/notes/imports/{batchId}/items/{itemId}/resolve"),
+    (
+        "POST",
+        "/api/notes/imports/{batchId}/items/{itemId}/resolve",
+    ),
     ("POST", "/api/notes/imports/{batchId}/run"),
     ("GET", "/api/notes/notebooks"),
     ("POST", "/api/notes/notebooks"),
@@ -6824,7 +6840,10 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/notes/{pageId}/attachments"),
     ("POST", "/api/notes/{pageId}/attachments"),
     ("DELETE", "/api/notes/{pageId}/attachments/{attachmentId}"),
-    ("GET", "/api/notes/{pageId}/attachments/{attachmentId}/content/{generation}"),
+    (
+        "GET",
+        "/api/notes/{pageId}/attachments/{attachmentId}/content/{generation}",
+    ),
     ("POST", "/api/notes/{pageId}/copy"),
     ("POST", "/api/notes/{pageId}/mail-refs"),
     ("DELETE", "/api/notes/{pageId}/mail-refs/{refId}"),

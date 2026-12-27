@@ -65,6 +65,12 @@ A CSRF failure returns 403 with `csrf_failed`.
 
 ## Listener and token checks
 
+For a first-party session pair, sign the refresh JWT first. The access `jti`
+is the first 32 lowercase hex digits of SHA-256 over the stored refresh hash.
+Every login, MFA completion and rotation uses a fresh random refresh JTI.
+This binds the [Exchange report](../setjoind/DOX.md#exchange-http) to one
+generation without comparing issuer and database clocks.
+
 Use the [login fixture](../../tests/conformance/identity-login/README.md)
 with disposable PostgreSQL. `setjoin-auth` target `suite_auth_catalog`
 group `oracle` checks login, forced changes and guest scope. `suite_misc`

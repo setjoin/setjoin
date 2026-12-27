@@ -6,6 +6,15 @@ import { jmapSession, sessionResolved } from '$lib/stores/session';
 
 const request = vi.hoisted(() => vi.fn<(path: string, options?: RequestInit) => Promise<Response>>());
 vi.mock('$lib/admin/client', () => ({ adminFetch: request }));
+vi.mock('$lib/edge/client', async importOriginal => ({
+	...await importOriginal<typeof import('$lib/edge/client')>(),
+	adminEdgeClient: {
+		async GET(url: string, options: RequestInit) {
+			const response = await request(url, options);
+			return { response, data: response.ok ? await response.json() : undefined };
+		}
+	}
+}));
 import Page from './+page.svelte';
 
 const path = '/admin/exchange-protocols';
@@ -47,7 +56,7 @@ describe('Exchange protocols', () => {
 	it('marks the region busy without inventing readings while loading', async () => {
 		request.mockReturnValueOnce(new Promise(() => {}));
 		await mount();
-		expect(request).toHaveBeenCalledWith(path, expect.objectContaining({ signal: expect.anything() }));
+		expect(request).toHaveBeenCalledWith('/api' + path, expect.objectContaining({ signal: expect.anything() }));
 		expect(screen.getByRole('region', { name: 'Protocol surfaces' }).getAttribute('aria-busy')).toBe('true');
 		expect(screen.getByText('Loading protocol status…')).toBeTruthy();
 		expect(screen.queryByText('Healthy')).toBeNull();
@@ -127,7 +136,7 @@ describe('Exchange protocols', () => {
 		await fireEvent.click(button('Disable EWS'));
 		await screen.findByText('EWS is now disabled.');
 		expect(request).toHaveBeenNthCalledWith(2, path + '/ews/revoke', expect.objectContaining({ method: 'POST' }));
-		expect(request.mock.calls.map(([url]) => url)).toEqual([path, path + '/ews/revoke', path]);
+		expect(request.mock.calls.map(([url]) => url)).toEqual(['/api' + path, path + '/ews/revoke', '/api' + path]);
 		expect(surface('EWS').getByText('Disabled · HTTP 404')).toBeTruthy();
 	});
 

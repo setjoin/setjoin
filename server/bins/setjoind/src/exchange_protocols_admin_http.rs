@@ -10,7 +10,6 @@ use setjoin_contracts::ids::{ActorId, Generation};
 use setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags;
 use setjoin_http_adapters::{http_gate, BoxFuture, Intercept, RequestContext};
 use setjoin_http_wire::{json_line, response, response::Body};
-use setjoin_mail_security::MAIL_CONSOLE;
 use setjoin_pg::Type;
 
 pub(crate) const ENDPOINT: &str = "/admin/exchange-protocols";
@@ -72,10 +71,8 @@ pub(crate) struct AdminSession {
 }
 
 impl AdminSession {
-    /// Resolve the signed address and family at issuance separately from the
-    /// live user and unrotated refresh row. Each rotation inserts a new row,
-    /// so its immutable ID is the generation. JWT iat has second precision.
-    /// Missing or ambiguous issuance evidence must deny the read.
+    /// Compare the signed access JTI (AuthServer::access_jti) with the sole
+    /// live refresh generation. Neither clock time nor family alone identifies it.
     async fn resolve(
         admission: &GateAdmission,
         factory: &TxFactory,
@@ -96,19 +93,19 @@ impl AdminSession {
             return None;
         }
         let admin = admission.mint_admin(factory).await.ok()?;
-        let grant = admin.require_global_permission(&MAIL_CONSOLE).ok()?;
+        let grant = admin
+            .require_global_permission(&["reports.read", "mail.security"])
+            .ok()?;
         let user = admission.mint_user(factory).await.ok()?;
         let rows = factory
             .run_user_read_pipelined(
                 &user,
-                "SELECT d.id, issued.id, u.id, u.domain_id, live.id
+                "SELECT d.id, left(encode(sha256(live.token_hash), 'hex'), 32), u.id, u.domain_id, live.id
                    FROM users u
                    JOIN domains d ON lower(d.name) = lower(split_part($3, '@', 2))
-                   JOIN oauth_tokens issued ON issued.user_id = u.id
-                   JOIN oauth_tokens live ON live.user_id = u.id AND live.family_id = issued.family_id
+                   JOIN oauth_tokens live ON live.user_id = u.id
                   WHERE u.id = $1 AND u.enabled AND u.email = $3
-                    AND issued.family_id = $2::text::uuid AND issued.token_type = 'refresh'
-                    AND floor(extract(epoch FROM issued.issued_at))::bigint = $4
+                    AND live.family_id = $2::text::uuid
                     AND live.token_type = 'refresh' AND live.revoked_at IS NULL
                     AND live.rotated_at IS NULL AND live.expires_at > now()
                   LIMIT 2",
@@ -116,21 +113,24 @@ impl AdminSession {
                     (&admission.user_id(), Type::INT8),
                     (&admission.token_family(), Type::TEXT),
                     (&admission.email(), Type::TEXT),
-                    (&admission.issued_at(), Type::INT8),
                 ],
             )
             .await
             .ok()?;
         let [row] = rows.as_slice() else { return None };
+        if row.try_get::<_, &str>(1).ok()? != admission.token_id() {
+            return None;
+        }
+        let generation = Generation(row.try_get::<_, i64>(4).ok()?.try_into().ok()?);
         let authenticated = AdminBinding {
             actor: admission.actor(),
             tenant_id: row.try_get(0).ok()?,
-            generation: Generation(row.try_get::<_, i64>(1).ok()?.try_into().ok()?),
+            generation,
         };
         let current = AdminBinding {
             actor: ActorId::new(row.try_get(2).ok()?).ok()?,
             tenant_id: row.try_get(3).ok()?,
-            generation: Generation(row.try_get::<_, i64>(4).ok()?.try_into().ok()?),
+            generation,
         };
         let global_mail_grant = Some((grant.actor(), user.domain_id()?));
         Some((
@@ -151,6 +151,19 @@ impl AdminSession {
     }
 }
 
+pub(crate) fn method_not_allowed<B>(request: &Request<B>, scheme: &str) -> Response<Body> {
+    let id = response::request_id(
+        request.headers().get("x-request-id"),
+        response::random_operation().unwrap_or_default(),
+    );
+    let mut reply =
+        response::instance_problem(405, "Method Not Allowed", ENDPOINT, Some("en"), scheme, &id);
+    reply
+        .headers_mut()
+        .insert(ALLOW, HeaderValue::from_static("GET"));
+    reply
+}
+
 fn forbidden(scheme: &str, id: &str) -> Response<Body> {
     response::instance_problem(403, "Forbidden", ENDPOINT, Some("en"), scheme, id)
 }
@@ -165,6 +178,9 @@ pub(crate) fn handle_get_exchange_protocols<B>(
     flags: ProtocolSurfaceFlags,
     health: impl Fn(Surface) -> BackendHealth,
 ) -> Response<Body> {
+    if request.method() != Method::GET {
+        return method_not_allowed(request, scheme);
+    }
     let id = response::request_id(
         request.headers().get("x-request-id"),
         response::random_operation().unwrap_or_default(),
@@ -172,13 +188,6 @@ pub(crate) fn handle_get_exchange_protocols<B>(
     let problem = |status, detail| {
         response::instance_problem(status, detail, ENDPOINT, Some("en"), scheme, &id)
     };
-    if request.method() != Method::GET {
-        let mut reply = problem(405, "Method Not Allowed");
-        reply
-            .headers_mut()
-            .insert(ALLOW, HeaderValue::from_static("GET"));
-        return reply;
-    }
     let path = request.uri().path();
     if path.strip_prefix("/api").unwrap_or(path) != ENDPOINT {
         return response::status_problem(404, "Not Found", scheme, &id);

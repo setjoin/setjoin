@@ -29,6 +29,7 @@ in the ordered response and preserve earlier successful changes.
 Request identity comes from verified admission. The domain compares
 an account ID with the admitted mailbox or resolves a delegated grant.
 `JmapScope` carries actor, mailbox and generation for operation envelopes.
+`JmapScope::from_principal` copies those fields from a resolved mailbox.
 Queries still need a matching principal or capability.
 
 The [injected services](src/ports.rs) connect the host's front door, object

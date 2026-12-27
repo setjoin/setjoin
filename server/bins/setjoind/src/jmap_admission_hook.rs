@@ -58,7 +58,10 @@ fn wire<T>(
 
 #[cfg(test)]
 mod tests {
+    mod fixture;
+
     use super::*;
+    use fixture::{session, with_chain};
     use http_body_util::BodyExt;
     use hyper::StatusCode;
     use serde_json::{json, Value};
@@ -74,8 +77,77 @@ mod tests {
         runtime_guard_chain as jmap,
     };
 
-    // Principal and JmapScope constructors are private to their issuers.
-    // Exercise the HTTP projection with decisions from the public guards.
+    fn current() -> Binding {
+        Binding {
+            tenant_id: 7,
+            user_id: ActorId::new(2).unwrap(),
+            account_id: MailboxId::new(5).unwrap(),
+            generation: Generation(1),
+        }
+    }
+
+    fn checked_query(args: &Value) -> Operation<'_> {
+        Operation::EmailQuery {
+            access: Some(query::ReadableAccount {
+                tenant_id: 7,
+                account_id: 5,
+                readable_mailbox_ids: &[11],
+            }),
+            args,
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_checks_the_executor_before_dispatching_the_query() {
+        let args = json!({"accountId":"5","filter":{"inMailbox":"11"},"position":2,"limit":7});
+        for impersonating in [false, true] {
+            let context = session(impersonating).await;
+            let admitted = with_chain(&context, |chain, request, target, now| {
+                preflight(
+                    chain,
+                    request,
+                    target,
+                    Some(current()),
+                    checked_query(&args),
+                    now,
+                )
+            });
+            assert!(matches!(
+                admitted,
+                Ok(Admission::Query(query::Page {
+                    position: 2,
+                    limit: 7
+                }))
+            ));
+        }
+        for binding in [
+            Binding {
+                tenant_id: 8,
+                ..current()
+            },
+            Binding {
+                generation: Generation(2),
+                ..current()
+            },
+        ] {
+            let context = session(false).await;
+            let denied = with_chain(&context, |chain, request, target, now| {
+                preflight(
+                    chain,
+                    request,
+                    target,
+                    Some(binding),
+                    checked_query(&args),
+                    now,
+                )
+            });
+            assert_eq!(
+                forbidden(denied.err().unwrap()).await,
+                refusal(Denial::WrongTarget).await
+            );
+        }
+    }
+
     fn query(tenant_id: i64) -> Result<Admission<'static>, Denial> {
         let access = query::ReadableAccount {
             tenant_id,
@@ -104,6 +176,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-request-id", "request-7".parse().unwrap());
         let response = wire::<()>(&headers, "https", Err(denial)).unwrap_err();
+        forbidden(response).await
+    }
+
+    async fn forbidden(response: Box<Response<Body>>) -> (HeaderMap, hyper::body::Bytes) {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let (parts, body) = response.into_parts();
         assert_eq!(parts.headers["content-type"], "application/problem+json");
@@ -165,12 +241,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn email_import_terminal_fence_survives_refusal_and_a_clear_snapshot() {
+    async fn preflight_delivers_import_fences_even_on_an_early_denial() {
         let binding = mime::Binding {
             tenant_id: 7,
             owner: ActorId::new(2).unwrap(),
             account_id: MailboxId::new(5).unwrap(),
-            generation: Generation(4),
+            generation: current().generation,
         };
         let mut guard = mime::EmailImportMimeCapGuard::new(binding).unwrap();
         let live = mime::Live {
@@ -185,29 +261,142 @@ mod tests {
                 max_received_at_skew_secs: 0,
             },
         };
-        guard.observe(live).unwrap();
-        let hold = guard
-            .observe(mime::Live {
-                legal_hold: true,
-                ..live
-            })
-            .unwrap_err();
-        assert_eq!(hold, mime::Denial::LegalHold);
-        let response = refusal(Denial::Jmap(jmap::Denial::Mime(hold))).await;
-        assert_eq!(response, refusal(Denial::WrongTarget).await);
+        let quota = quota::Quota {
+            used: quota::Usage::default(),
+            reserved: quota::Usage::default(),
+            limit: quota::Usage {
+                bytes: 128,
+                blobs: 1,
+            },
+        };
+        let mut budget = quota::MailboxImportQuotaGuard::new(
+            7,
+            quota,
+            &[quota::Account {
+                binding,
+                quota,
+                fence: None,
+            }],
+        )
+        .unwrap();
+        let context = session(false).await;
+        let limits = quota::Live {
+            binding,
+            fence: None,
+            writable: true,
+            valid_until: context.auth.issued_at() + 60,
+            limits: quota::Limits {
+                max_blobs: 1,
+                max_blob_bytes: 128,
+                max_batch_bytes: 128,
+            },
+        };
+        let denied = with_chain(&context, |chain, mut request, target, now| {
+            request.session = None;
+            preflight(
+                chain,
+                request,
+                target,
+                Some(current()),
+                Operation::EmailImport {
+                    principals: jmap::Principals {
+                        user: &context.user,
+                        mailbox: &context.mailbox,
+                    },
+                    mime: &mut guard,
+                    live: mime::Live {
+                        legal_hold: true,
+                        ..live
+                    },
+                    quota: &mut budget,
+                    budget: quota::Live {
+                        fence: Some(quota::Fence::Held),
+                        ..limits
+                    },
+                    request: mime::Request {
+                        account_id: binding.account_id,
+                        emails: &[],
+                    },
+                },
+                now,
+            )
+        });
+        forbidden(denied.err().unwrap()).await;
         assert_eq!(guard.observe(live), Err(mime::Denial::LegalHold));
+        assert_eq!(
+            budget.reserve(
+                &context.user,
+                &context.mailbox,
+                binding.account_id,
+                limits,
+                &[],
+                context.auth.issued_at()
+            ),
+            Err(quota::Denial::Fenced(quota::Fence::Held))
+        );
     }
 
-    #[test]
-    fn wire_retains_a_borrowed_permit_until_the_caller_drops_it() {
-        // UploadPermit is sealed. Use a real single-slot semaphore to check
-        // ownership transfer through the same generic response conversion.
-        let slots = tokio::sync::Semaphore::new(1);
-        let permit = slots.try_acquire().unwrap();
-        let held = wire(&HeaderMap::new(), "https", Ok(permit)).unwrap();
-        assert!(slots.try_acquire().is_err());
+    #[tokio::test]
+    async fn preflight_refuses_impersonated_upload_and_retains_the_owners_slot() {
+        let b = current();
+        let binding = upload::Binding {
+            tenant_id: 7,
+            account_id: b.account_id,
+            owner: b.user_id,
+            generation: b.generation,
+        };
+        let guard = upload::BlobUploadRateGuard::new(7, 60, &[binding]).unwrap();
+        let owner = session(false).await;
+        let admin = session(true).await;
+        let live = upload::Live {
+            binding,
+            quota_locked: false,
+            suspended: false,
+            revoked: false,
+            writable: true,
+            valid_until: owner.auth.issued_at() + 100,
+            policy: upload::Policy {
+                max_upload_bytes: 128,
+                max_concurrent_uploads: 1,
+                bytes_per_window: 1024,
+            },
+        };
+        let upload = upload::Upload {
+            account_id: b.account_id,
+            bytes: 12,
+            media_type: None,
+        };
+        // Even valid target-owner proofs cannot authorize a write through an impersonation grant.
+        let operation = || Operation::Upload {
+            principals: jmap::Principals {
+                user: &owner.user,
+                mailbox: &owner.mailbox,
+            },
+            guard: &guard,
+            live,
+            request: upload,
+        };
+        let denied = with_chain(&admin, |chain, request, target, now| {
+            preflight(chain, request, target, Some(b), operation(), now)
+        });
+        forbidden(denied.err().unwrap()).await;
+        let held = with_chain(&owner, |chain, request, target, now| {
+            preflight(chain, request, target, Some(b), operation(), now)
+        })
+        .unwrap();
+        assert!(matches!(held, Admission::Upload(_)));
+        let another = || {
+            guard.admit(
+                &owner.user,
+                &owner.mailbox,
+                live,
+                upload,
+                owner.auth.issued_at(),
+            )
+        };
+        assert_eq!(another().err(), Some(upload::Denial::ConcurrentLimit));
         drop(held);
-        assert_eq!(slots.available_permits(), 1);
+        assert!(another().is_ok());
     }
 
     #[test]

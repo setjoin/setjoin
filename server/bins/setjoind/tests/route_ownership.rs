@@ -19,7 +19,9 @@ async fn exchange_protocols_live_access() -> Result<(), setjoin_conformance::har
     use setjoind::{Config, Gateway};
     use std::sync::Arc;
 
-    let db = Db::for_case("exchange-protocols-admin").ok_or("missing disposable database")?;
+    let Some(db) = Db::for_case("exchange-protocols-admin") else {
+        return Ok(());
+    };
     let owner = db.connect().await?;
     let app = common::patient_exec(db.app_dsn(), 3)?;
     let worker = common::patient_worker(db.worker_dsn(), 2)?;
@@ -56,25 +58,28 @@ async fn exchange_protocols_live_access() -> Result<(), setjoin_conformance::har
     let result = std::panic::AssertUnwindSafe(async {
         let anchor = owner.query_one(
             "INSERT INTO oauth_tokens(user_id, token_hash, token_type, issued_at, expires_at, family_id)
-             VALUES ($1, uuid_send(gen_random_uuid()), 'refresh', now() - interval '30 seconds',
+             VALUES ($1, sha256(uuid_send(gen_random_uuid())), 'refresh', now() - interval '30 seconds',
                      now() + interval '1 hour', gen_random_uuid())
-             RETURNING family_id::text, floor(extract(epoch FROM issued_at))::bigint,
+             RETURNING family_id::text, floor(extract(epoch FROM issued_at))::bigint - 1,
+                       left(encode(sha256(token_hash), 'hex'), 32),
                        (SELECT email FROM users WHERE id = $1)",
             &[&account.user],
         ).await?;
         let family: String = anchor.get(0);
-        let issued: i64 = anchor.get(1);
-        let email: String = anchor.get(2);
-        let read = |email: &str, iat: i64| {
+        // The DB clock crossed a second after the issuer sampled iat.
+        let iat: i64 = anchor.get(1);
+        let issued: String = anchor.get(2);
+        let email: String = anchor.get(3);
+        let read = |email: &str, jti: &str| {
             let token = common::recovery_token_with(account.user, json!({
                 "email": email, "admin": true, "perms": ["mail.security"], "fam": family,
-                "iat": iat, "jti": format!("report-{iat}-{}", account.user)
+                "iat": iat, "jti": jti
             }));
             common::send(address, Request::get("/api/admin/exchange-protocols")
                 .header("authorization", format!("Bearer {token}"))
                 .body(common::full("")).unwrap())
         };
-        assert_eq!(read(&email, issued).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(read(&email, &issued).await.status(), StatusCode::FORBIDDEN);
         let role = owner.query_one(
             "INSERT INTO admin_role_groups(name, permissions)
              VALUES ('exchange-report-' || gen_random_uuid()::text, ARRAY['mail.security'])
@@ -93,13 +98,13 @@ async fn exchange_protocols_live_access() -> Result<(), setjoin_conformance::har
              VALUES ($1, $2, $1, $3)",
             &[&account.user, &role, &domain],
         ).await?;
-        assert_eq!(read(&email, issued).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(read(&email, &issued).await.status(), StatusCode::FORBIDDEN);
         owner.execute(
             "UPDATE admin_role_assignments SET domain_override = NULL
               WHERE user_id = $1 AND role_group_id = $2",
             &[&account.user, &role],
         ).await?;
-        let response = read(&email, issued).await;
+        let response = read(&email, &issued).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["content-type"], "application/json");
         assert_eq!(response.headers()["cache-control"], "no-store");
@@ -112,19 +117,38 @@ async fn exchange_protocols_live_access() -> Result<(), setjoin_conformance::har
             {"id":"oab-v4","enabled":false,"health":"disabled"},
             {"id":"drive-git","enabled":false,"health":"disabled"}
         ]}));
-        assert_eq!(read(&foreign_email, issued).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(read(&foreign_email, &issued).await.status(), StatusCode::FORBIDDEN);
+        for (permission, expected) in [
+            ("queue.read", StatusCode::FORBIDDEN),
+            ("domains.read", StatusCode::FORBIDDEN),
+            ("mail.pipeline", StatusCode::FORBIDDEN),
+            ("reports.read", StatusCode::OK),
+        ] {
+            assert_eq!(owner.execute(
+                "UPDATE admin_role_groups SET permissions = ARRAY[$2::text] WHERE id = $1",
+                &[&role, &permission],
+            ).await?, 1);
+            assert_eq!(read(&email, &issued).await.status(), expected, "{permission}");
+        }
+        // Both generations have identical JWT and SQL timestamps.
         let rotated = owner.query_one(
             "WITH old AS (
                  UPDATE oauth_tokens SET rotated_at = now() WHERE user_id = $1
-                   AND family_id = $2::text::uuid RETURNING user_id, family_id, token_hash
-             ) INSERT INTO oauth_tokens(user_id, token_hash, token_type, expires_at, family_id, previous_token_hash)
-               SELECT user_id, uuid_send(gen_random_uuid()), 'refresh', now() + interval '1 hour',
-                      family_id, token_hash FROM old
-               RETURNING floor(extract(epoch FROM issued_at))::bigint",
+                   AND family_id = $2::text::uuid RETURNING user_id, family_id, token_hash, issued_at
+             ) INSERT INTO oauth_tokens(user_id, token_hash, token_type, expires_at, family_id, previous_token_hash, issued_at)
+               SELECT user_id, sha256(uuid_send(gen_random_uuid())), 'refresh', now() + interval '1 hour',
+                      family_id, token_hash, issued_at FROM old
+               RETURNING left(encode(sha256(token_hash), 'hex'), 32)",
             &[&account.user, &family],
-        ).await?.get::<_, i64>(0);
-        assert_eq!(read(&email, issued).await.status(), StatusCode::FORBIDDEN);
-        assert_eq!(read(&email, rotated).await.status(), StatusCode::OK);
+        ).await?.get::<_, String>(0);
+        assert_eq!(read(&email, &issued).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(read(&email, &rotated).await.status(), StatusCode::OK);
+        assert_eq!(owner.execute(
+            "UPDATE oauth_tokens SET revoked_at = now()
+              WHERE user_id = $1 AND family_id = $2::text::uuid AND rotated_at IS NULL",
+            &[&account.user, &family],
+        ).await?, 1);
+        assert_eq!(read(&email, &rotated).await.status(), StatusCode::FORBIDDEN);
         Ok::<_, setjoin_conformance::harness::BoxError>(())
     }).catch_unwind().await;
     let _ = stop.send(());
@@ -157,7 +181,7 @@ fn every_registration_has_one_listener_and_owner() {
         (3, Outer, LocalRust, 35),
         (4, Outer, LocalRust, 39),
         (5, Outer, LocalRust, 48),
-        (6, Outer, LocalRust, 56),
+        (6, Outer, LocalRust, 57),
         (7, Outer, LocalRust, 35),
         (7, Endpoint, LocalRust, 1),
         (8, Outer, LocalRust, 92),

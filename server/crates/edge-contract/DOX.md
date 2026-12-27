@@ -20,6 +20,7 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
   responses and singular `/admin/system/upgrade/status` history read.
   `GET` and implicit `HEAD /api/admin/system/version` are read-only.
   Client update and deploy routes retain their own gates.
+- The [Exchange protocol report](../../bins/setjoind/DOX.md#exchange-http) uses the F06 API-only GET registration with session and Admin budget. The host refuses implicit HEAD and all other methods.
 - Native rule previews use `Scope::Endpoint` on the API mount. Both Admin previews require the Admin budget and a session. The personal preview requires a session.
 - Host tests resolve each generated operation and check listener ownership, distinct patterns, session requirements and rate limits. The API namespace and coverage guards compile this same registration source. `setjoind` refuses a nonempty `GATEWAY_ROUTE_INVENTORY`.
 - `#![forbid(unsafe_code)]`.
