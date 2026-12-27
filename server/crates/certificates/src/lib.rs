@@ -11,6 +11,7 @@ pub mod crl_size_fetch_guard;
 pub mod est_enroll_policy_guard;
 pub mod hybrid_trust;
 pub mod key_usage_constraint_guard;
+pub mod ocsp_must_staple_guard;
 pub mod ocsp_nonce_freshness_guard;
 pub mod ocsp_responder_pin_guard;
 pub mod ocsp_staple_freshness_guard;
