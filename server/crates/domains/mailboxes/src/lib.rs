@@ -109,6 +109,8 @@ pub mod shared_send_on_behalf_guard;
 pub mod shared_sendas_policy;
 pub mod shared_sendas_policy_guard;
 pub mod sql;
+#[path = "../../mail/src/standard_client_mail.rs"]
+pub mod standard_client_mail;
 pub mod three_way_reconcile;
 pub mod transport_rule_budget;
 pub mod write_fence;
