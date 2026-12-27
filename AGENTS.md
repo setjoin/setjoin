@@ -63,6 +63,7 @@ Read the owning child `AGENTS.md` for subtree details and DOX links:
 
 - [CI runners](.github/CI-RUNNERS.md) — x86_64 builds, optional Beta builds, weekly database plans.
 - [Server](server/AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](server/crates/domains/jmap/DOX.md#http-push-and-synchronization-685), workers, Exchange, [MAPI ICS checkpoints](server/crates/http-wire/DOX.md#mapi-ics-checkpoints) and [OST permissions and conflicts](server/crates/http-adapters/DOX.md#mapi-ics-admission), and conformance.
+- [Server](server/AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](server/crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [screen sharing and remote control](server/crates/domains/recording/DOX.md#screen-sharing-and-remote-control), workers, Exchange, and conformance.
 - [SQL](sql/AGENTS.md) — schema, migrations, PL/pgSQL reducers, RLS, pgTAP, and [auth reducers](sql/DOX.md#authentication-and-threat-reducers).
 - [Webmail](webmail/AGENTS.md) — SvelteKit UI, inbox/admin/settings/calendar/tasks/offline workflows, Drive operations and sharing, [PdfSet](webmail/DOX.md#pdfset), and [Playwright e2e](webmail/e2e/AGENTS.md).
 - [Deploy](deploy/AGENTS.md) — systemd, OCI Compose, install/upgrade, signed packages, lifecycle controller, and monitoring.

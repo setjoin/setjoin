@@ -13,3 +13,17 @@ Self-review uses the installed review-agent procedure, inspecting complete sourc
 Unqualified production work: real serialized driver/reset verification and commit-response classification; schema/role/workspace adoption; trusted verifier/observer; membership/live ACL/holds/retention/GC; media stop/cancellation; actual C01-C03 participants/SYS-05. No full-slice acceptance or runtime activation.
 
 Successor after coordinator P1/P2 review: persisted reconciliation_required is read under the same operation lock before both publication and journal lookup. While set, no receipt or staging-cleanup permission is returned; journal/projection/evidence remain intact. There is no clearing API. Evidence and flag share one atomic transaction; ambiguous commits require a new clean lookup. OperationId must be nonzero and original issuance positive and BIGINT-bounded, and both must match the retained committed operation. Prior13-test version is preserved separately; five affected tests qualify this successor.
+
+## Screen sharing and remote control
+
+In [ScreenShareControl](src/screenshare_control.rs), the host assigns the presenter.
+Only the active presenter can approve remote input. Both the host and presenter
+can stop the presentation, deny a request or revoke control. A requester can
+cancel their request and a controller can release control.
+
+Keep each queued command's original fence. Presenter revocation accepts epochs
+from the start of the presentation through the current epoch, inclusive.
+Control revocation uses the same rule for the current request or grant.
+Approval starts a fresh control phase. Bystander departures advance the session
+epoch without restarting either phase. All other commands and input frames
+require the current epoch.
