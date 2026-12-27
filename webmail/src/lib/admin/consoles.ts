@@ -16,6 +16,8 @@ export type ConsoleId = "mail" | "system" | "logs" | "auth" | "access";
 export interface ConsoleNavItem {
   /** i18n key for the sidebar label. */
   label: string;
+  /** Optional product name before the translated label. */
+  product?: string;
   /** Route path (must start with /admin). */
   path: string;
   /** Lucide icon name as imported in Icon.svelte. */
@@ -104,6 +106,13 @@ export const CONSOLES: ConsoleDef[] = [
         path: "/admin/exchange-replacement",
         icon: "FileSearch",
         perm: "exchange.assessment.read",
+      },
+      {
+        product: "Exchange",
+        label: "admin.features.category_protocol",
+        path: "/admin/exchange-protocols",
+        icon: "ServerCog",
+        perm: ["reports.read", "mail.security"],
       },
       {
         label: "admin.sidebar.reports",

@@ -18,6 +18,8 @@ use crate::blob_store::{ObjectStore, S3Store};
 use futures_util::future::BoxFuture;
 use setjoin_smtp::{
     mail_auth::{Features, MailAuth, SystemDns},
+    runtime_guard_chain::{Admission, Data, Denial, SmtpRuntimeGuardChain},
+    smtp_pipelining_sync_ban_guard as pipeline,
     submission::Flags,
     RawBlobs, Server, Submission,
 };
@@ -528,6 +530,29 @@ fn inbound_batch_warning(inbound_count: usize) -> Option<&'static str> {
 }
 
 impl SmtpRuntime {
+    /// Final DATA preflight for a separately authorized inbound TLS connector.
+    /// Supply the listener's binding and retained guards before committing staged
+    /// mail. On denial discard the message and close without exposing diagnostics.
+    pub fn preflight_inbound_data<'a>(
+        binding: Option<pipeline::Binding>,
+        chain: &mut SmtpRuntimeGuardChain<'_>,
+        data: Data<'a>,
+    ) -> Result<Admission<'a>, Denial> {
+        let live = data.live;
+        let result = if binding == Some(live.binding) {
+            chain.evaluate(data)
+        } else {
+            Err(Denial::Pipeline(pipeline::Error::InvalidBinding))
+        };
+        result.inspect_err(|_| {
+            // A refusal after the terminator must also retire the pipeline.
+            let _ = chain.pipeline.observe(pipeline::Live {
+                aborted: true,
+                ..live
+            });
+        })
+    }
+
     /// Multiplex `session_revoke` onto a shared [`setjoin_pg::ListenHub`] (#543).
     pub fn with_listen_hub(mut self, hub: setjoin_pg::ListenHub) -> Self {
         self.listen_hub = Some(hub);
@@ -636,7 +661,256 @@ pub fn start_or_log(result: Result<Option<SmtpRuntime>, String>) -> Option<SmtpR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use setjoin_contracts::ids::Generation;
+    use setjoin_smtp::{
+        dmarc_alignment_eval as dmarc, envelope_sender_size_guard as envelope,
+        rcpt_domain_relay_guard as relay, relay_hop_guard as hops, requiretls_policy_guard as tls,
+        size_ext_param_guard as size,
+        tls_cipher_floor::{KeyExchange, TlsSession, Validity},
+    };
     use std::collections::HashMap;
+
+    const BINDING: pipeline::Binding = pipeline::Binding {
+        tenant_id: 7,
+        conn_id: 3,
+        generation: Generation(1),
+    };
+    const LIVE: pipeline::Live = pipeline::Live {
+        binding: BINDING,
+        aborted: false,
+        revoked: false,
+    };
+    const TLS_BINDING: tls::Binding = tls::Binding {
+        tenant_id: BINDING.tenant_id,
+        conn_id: BINDING.conn_id,
+        generation: BINDING.generation,
+    };
+    const PEER: &str = "192.0.2.8";
+    const FROM: &[u8] = b"From: sender@example.org\r\n";
+
+    fn aligned_data(record: &dmarc::Record) -> Data<'_> {
+        Data {
+            live: LIVE,
+            pipeline_policy: pipeline::Policy {
+                max_queued_commands: 1,
+                max_line_bytes: 1024,
+            },
+            final_line: b".\r\n",
+            buffered_bytes: 0,
+            monotonic_seconds: 2,
+            unix_seconds: 100,
+            peer: PEER,
+            transport: tls::Snapshot {
+                binding: TLS_BINDING,
+                state: tls::State::Active,
+                tls: Some(TlsSession {
+                    version: 0x0304,
+                    cipher_suite: 0x1301,
+                    key_exchange: KeyExchange::Ecdhe,
+                    compression_method: 0,
+                    certificate: Some(Validity {
+                        not_before: 0,
+                        not_after: 200,
+                    }),
+                }),
+                certificate_verified: true,
+                post_tls_requiretls: false,
+            },
+            tls_policy: tls::Policy {
+                require_tls: true,
+                max_hops: 8,
+                max_recipients: 4,
+            },
+            requiretls_parameters: &[],
+            headers: &[("From", "sender@example.org")],
+            envelope_policy: envelope::Policy {
+                max_message_bytes: 1024,
+                require_size: false,
+                eight_bit_mime: false,
+                smtp_utf8: false,
+            },
+            mail_argument: "FROM:<sender@example.org>",
+            transfer: envelope::Transfer {
+                declared_size: None,
+                message_bytes: FROM.len() + 2,
+                has_utf8_headers: false,
+                has_eight_bit_body: false,
+            },
+            recipients: &["recipient@example.test"],
+            record,
+            authentication: dmarc::Request {
+                from_domains: &["example.org"],
+                from_status: dmarc::DomainStatus::Exists,
+                policy_domain: "example.org",
+                spf_pass: Some("example.org"),
+                dkim_passes: &[],
+                sample_seed: 0,
+            },
+        }
+    }
+
+    fn staged_pipeline(data: &Data<'_>) -> pipeline::SmtpPipeliningSyncBanGuard {
+        use pipeline::{Event, Verb};
+
+        // Revocation can arrive between the last body line and the preflight.
+        let mut pipeline = pipeline::SmtpPipeliningSyncBanGuard::new(
+            BINDING,
+            pipeline::Transport::Tls,
+            pipeline::SessionPolicy {
+                require_tls: true,
+                allow_auth: false,
+                max_burst: data.pipeline_policy.max_queued_commands,
+                max_wire_line: data.pipeline_policy.max_line_bytes,
+            },
+        )
+        .unwrap();
+        let mut stage = |event: Event<'_>| {
+            pipeline
+                .apply(LIVE, data.pipeline_policy, event, 1)
+                .unwrap();
+        };
+        fn command(wire: &[u8]) -> Event<'_> {
+            Event::Command {
+                wire,
+                buffered_bytes: 0,
+            }
+        }
+        stage(Event::BannerSent { buffered_bytes: 0 });
+        stage(command(b"EHLO mx.example.org\r\n"));
+        stage(Event::FinalReply(Verb::Ehlo));
+        stage(command(
+            format!("MAIL {}\r\n", data.mail_argument).as_bytes(),
+        ));
+        stage(Event::FinalReply(Verb::Mail));
+        for address in data.recipients {
+            stage(command(format!("RCPT TO:<{address}>\r\n").as_bytes()));
+            stage(Event::FinalReply(Verb::Rcpt));
+        }
+        stage(command(b"DATA\r\n"));
+        stage(Event::DataReady { buffered_bytes: 0 });
+        for wire in [FROM, b"\r\n"] {
+            stage(Event::DataLine {
+                wire,
+                buffered_bytes: 0,
+            });
+        }
+        pipeline
+    }
+
+    fn preflight(
+        binding: Option<pipeline::Binding>,
+        edit: impl FnOnce(&mut Data<'_>),
+    ) -> Result<size::Usage, Denial> {
+        let record = dmarc::Record::parse("v=DMARC1; p=reject").unwrap();
+        let mut data = aligned_data(&record);
+        edit(&mut data);
+        let mut pipeline = staged_pipeline(&data);
+        let mut budget = size::SizeExtParamGuard::new(
+            size::Binding {
+                tenant_id: BINDING.tenant_id,
+                session_id: BINDING.conn_id,
+                generation: BINDING.generation,
+            },
+            size::Policy {
+                max_message_bytes: 1024,
+                max_session_bytes: 4096,
+                max_recipient_bytes: 4096,
+            },
+            size::Source::Inbound,
+        )
+        .unwrap();
+        let routes = relay::RcptDomainRelayGuard::new(relay::Policy {
+            tenant_id: BINDING.tenant_id,
+            generation: BINDING.generation,
+            accepted_domains: &[relay::AcceptedDomain {
+                tenant_id: BINDING.tenant_id,
+                name: "example.test",
+                verified: true,
+            }],
+            partner: None,
+            allow_ip_literals: false,
+            max_recipients: data.tls_policy.max_recipients,
+            max_hops: data.tls_policy.max_hops,
+        })
+        .unwrap();
+        let mut chain = SmtpRuntimeGuardChain {
+            pipeline: &mut pipeline,
+            transport: &mut tls::RequireTlsPolicyGuard::new(TLS_BINDING).unwrap(),
+            budget: &mut budget,
+            routes: &routes,
+            trace: &hops::Policy {
+                max_hops: data.tls_policy.max_hops,
+                local_relay: "mx.example.test",
+                trusted_relays: &[PEER],
+            },
+        };
+        let result = SmtpRuntime::preflight_inbound_data(binding, &mut chain, data);
+        if result.is_err() {
+            assert!(
+                pipeline.observe(LIVE).is_err(),
+                "denied session still usable"
+            );
+        }
+        result.map(|admission| admission.usage)
+    }
+
+    #[test]
+    fn preflight_denies_missing_or_stale_listener_binding() {
+        let stale = pipeline::Binding {
+            generation: Generation(2),
+            ..BINDING
+        };
+        for binding in [None, Some(stale)] {
+            assert_eq!(
+                preflight(binding, |_| {}),
+                Err(Denial::Pipeline(pipeline::Error::InvalidBinding))
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_denies_revoked_session() {
+        assert_eq!(
+            preflight(Some(BINDING), |data| data.live.revoked = true),
+            Err(Denial::Pipeline(pipeline::Error::Revoked))
+        );
+    }
+
+    #[test]
+    fn preflight_denies_malformed_envelope() {
+        assert_eq!(
+            preflight(Some(BINDING), |data| {
+                data.mail_argument = "FROM:<a..b@example.org>";
+            }),
+            Err(Denial::Envelope(envelope::Error::InvalidSender))
+        );
+    }
+
+    #[test]
+    fn preflight_preserves_tls_and_relay_denials() {
+        assert_eq!(
+            preflight(Some(BINDING), |data| data.transport.tls = None),
+            Err(Denial::Transport(tls::Rejection::Downgraded))
+        );
+        assert_eq!(
+            preflight(Some(BINDING), |data| {
+                data.recipients = &["recipient@example.test", "external@example.org"];
+            }),
+            Err(Denial::Recipient(relay::Rejection::RelayDenied))
+        );
+    }
+
+    #[test]
+    fn preflight_allows_and_charges_aligned_local_delivery_once() {
+        let bytes = (FROM.len() + 2) as u64;
+        assert_eq!(
+            preflight(Some(BINDING), |_| {}),
+            Ok(size::Usage {
+                session_bytes: bytes,
+                recipient_bytes: bytes
+            })
+        );
+    }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
