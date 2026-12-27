@@ -90,6 +90,10 @@ name = "exchange_se_conformance"
 path = "tests/exchange_se_conformance.rs"
 
 [[test]]
+name = "exchange_ga_journeys_1_6_e2e"
+path = "tests/exchange_ga_journeys_1_6_e2e.rs"
+
+[[test]]
 name = "outlook_ltsc_autodiscover_e2e"
 path = "tests/outlook_ltsc_autodiscover_e2e.rs"
 

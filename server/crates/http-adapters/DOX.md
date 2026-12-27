@@ -83,6 +83,16 @@ destination IDs and requires a matching run receipt with verified write fencing.
 The verdict retains the candidate and topology. Exchange 2019 lab evidence
 cannot qualify SE CU1 or customer acceptance. Callers establish artifact origin.
 
+The [Journeys 1–6 harness](tests/exchange_ga_journeys_1_6_e2e.rs) (#1530)
+runs in process with disposable PG17, the conformance DB gate and
+`DB_APP_DSN`. Select `--test exchange_ga_journeys_1_6_e2e` with
+`REQUIRE_DB=1` for a mandatory run. It checks one automated LTSC profile
+under `Ex2019Lab` and verifies sanitized JSON in memory. The fixture supplies
+session lookup and EWS search and fetch fields, passes iTIP attachments to
+calendar reducers, and simulates a client restart. The LDAP disable reducer
+revokes the session before replay on six gateway routes. Real Windows and
+mobile client runs, AD integration and migration evidence remain separate.
+
 ## Request and error contracts (#760)
 
 `RequestContext::problem` passes the listener scheme and request ID to the
