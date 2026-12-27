@@ -1723,6 +1723,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 ### Server feature links
 
 - [Assistant processing governance](crates/domains/conditional-access/DOX.md#assistant-processing-governance) (#1008, I16 Stage A) checks consent, live scope and human confirmation in memory.
+- [Platform comparison](crates/domains/conditional-access/DOX.md#platform-comparison) (J05 Stage A, #1055) checks synthetic deployment, offline and accessibility evidence per device in memory.
 - [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), workers, [PPTX version handoff](crates/domains/office/DOX.md#pptx-version-handoff-1068), Exchange, [MAPI ICS checkpoints](crates/http-wire/DOX.md#mapi-ics-checkpoints) and [OST permissions and conflicts](crates/http-adapters/DOX.md#mapi-ics-admission), and conformance.
 - [Office offline edit journal](crates/domains/office/DOX.md#offline-edit-journal-p08-stage-a) — scoped recovery and reconnect checks under [Server](AGENTS.md).
 - [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [screen sharing and remote control](crates/domains/recording/DOX.md#screen-sharing-and-remote-control), workers, Exchange, and conformance.
