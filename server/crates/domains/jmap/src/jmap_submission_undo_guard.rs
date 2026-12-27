@@ -855,7 +855,10 @@ mod tests {
         );
         let mut g2 = guard();
         let orig2 = pending(1);
-        assert_eq!(apply(&mut g2, orig2, Register, 100), Ok(UndoStatus::Pending));
+        assert_eq!(
+            apply(&mut g2, orig2, Register, 100),
+            Ok(UndoStatus::Pending)
+        );
         let mut tightened2 = orig2;
         tightened2.policy.max_hold_secs = 5;
         assert_eq!(
