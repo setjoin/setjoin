@@ -283,9 +283,6 @@ pub fn validate_pagination(
             .rows
             .split_at_checked(table.headers.len())
             .ok_or(HeaderMismatch { page })?;
-        if rows.is_empty() {
-            return Err(EmptyPage { page });
-        }
         let mut bottom = table.area.top;
         for fragment in &layout.rows {
             let rect = fragment.rect;
@@ -305,6 +302,9 @@ pub fn validate_pagination(
             {
                 return Err(HeaderMismatch { page });
             }
+        }
+        if rows.is_empty() {
+            return Err(EmptyPage { page });
         }
         for (position, fragment) in rows.iter().enumerate() {
             let row = source.get(expected).ok_or(RowCoverage { expected })?;
