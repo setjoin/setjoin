@@ -27,6 +27,7 @@ pub mod distribution_group;
 pub mod exchange;
 pub mod exchange_artifact;
 pub mod exchange_claim;
+pub mod exchange_estate_facts;
 pub mod exchange_mailbox_facade;
 pub mod folder_acl_inherit_guard;
 pub mod folder_permission_cap_guard;

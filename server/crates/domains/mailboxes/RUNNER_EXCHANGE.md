@@ -134,3 +134,24 @@ return a `400` problem with `invalid JSON object`.
 
 [setjoin-mime](../../mime/DOX.md) owns shared MIME processing.
 `setjoin_mailboxes::mimeutil` remains its public API here.
+
+## Offline estate properties (#1563, Stage A)
+
+Run [the v2 collector](../../../../scripts/exchange-assessment/Collect-SetjoinExchangeEstateProperties.ps1)
+with `-Output <new-file>` in the source Exchange shell. It writes a local UTF-8
+`setjoin.exchange.estate-properties/v2` report. Keep the v1 assessment and its
+registry separate. Report-local keyed hashes correlate equal trustee spellings
+within one run. The key is discarded. Quotas are exact bytes or `Unlimited`.
+
+[exchange_estate_facts::validate](src/exchange_estate_facts.rs) accepts up to
+64 MiB and 100,000 observations per probe. Only `complete_zero` establishes an
+empty set. Counts on `partial`, `failed` and `not_permitted` describe retained
+rows. Incomplete mailbox enumeration, permissions or resource policy block
+planning for the affected mailbox. A complete resource probe has one policy.
+
+The collector removes matching denies and omits inherited allows and system
+trustees. Resolve the individual identities, aliases, groups and effective
+access independently before calling `EstateFacts::plan_for`. It uses
+`permission_migrator` and `sent_copy_policy` for an offline proposal only.
+No grants are applied. Check the [PowerShell fixtures](../../../../scripts/exchange-assessment/Collect-SetjoinExchangeEstateProperties.test.ps1)
+in a fresh session and the `exchange_estate_facts::tests` unit tests.
