@@ -530,7 +530,13 @@ fn merged_v011_matches_reducers_and_projects_only_audit_metadata() {
 
 #[test]
 fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
-    let deliver_raw = read_repo("sql/reducers/deliver_internal.sql");
+    let wrapper_raw = read_repo("sql/reducers/deliver_internal.sql");
+    let wrapper = normalize_sql(&wrapper_raw);
+    assert!(
+        wrapper.contains("RETURN public.mail_deliver_attributed("),
+        "deliver_internal wrapper must delegate to public.mail_deliver_attributed"
+    );
+    let deliver_raw = read_repo("sql/reducers/mail_deliver_attributed.sql");
     let deliver = normalize_sql(&deliver_raw);
     let lock = "PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE;";
     let rules = "IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN PERFORM apply_rules(v_message_id, now()::TIMESTAMPTZ, v_mailbox.id, 'server'); END IF;";
@@ -1316,7 +1322,13 @@ fn a07_delivery_vacation_and_apply_sql_contracts() {
         "IF NOT FOUND THEN RAISE no_data_found USING MESSAGE = 'forwarding source message or raw data unavailable'; END IF;",
     );
 
-    let deliver_raw = read_repo("sql/reducers/deliver_internal.sql");
+    let wrapper_raw = read_repo("sql/reducers/deliver_internal.sql");
+    let wrapper = normalize_sql(&wrapper_raw);
+    assert!(
+        wrapper.contains("RETURN public.mail_deliver_attributed("),
+        "deliver_internal wrapper must delegate to public.mail_deliver_attributed"
+    );
+    let deliver_raw = read_repo("sql/reducers/mail_deliver_attributed.sql");
     let deliver = normalize_sql(&deliver_raw);
     assert_sql_contract(
         &deliver,
