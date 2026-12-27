@@ -1089,7 +1089,7 @@ async fn eas_dispatch_requires_direct_owner_and_matching_device() {
         let server = server_for(store).await;
         let ping_body: Vec<u8> = b"\x03\x01\x6a\0\0\x0d\x45\x48\x0360\0\x01\x01".to_vec();
         let ping = server
-            .request(Method::POST, &format!("{path}?Cmd=Ping&DeviceId=phone7"))
+            .request(Method::POST, &format!("{path}?Cmd=Ping&DeviceId=Phone7"))
             .bearer_auth(&authority.bearer)
             .header(CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
             .header("MS-ASProtocolVersion", "16.1")
@@ -1103,7 +1103,7 @@ async fn eas_dispatch_requires_direct_owner_and_matching_device() {
         let prov = server
             .request(
                 Method::POST,
-                &format!("{path}?Cmd=Provision&DeviceId=phone7"),
+                &format!("{path}?Cmd=Provision&DeviceId=Phone7"),
             )
             .bearer_auth(&authority.bearer)
             .header(CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
