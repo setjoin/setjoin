@@ -313,7 +313,7 @@ impl<'a> RolloverGuard<'a> {
             || live.answer.dnssec != Dnssec::Secure
             || !live.answer.authenticated_data
         {
-            return Err(Denial::Verification(dane::Rejection::DnssecRequired));
+            return Err(Denial::Verification(dane::Denial::DnssecRequired));
         }
         self.check_pins(live.answer.records, now)?;
         self.held_floor.max_ttl_secs = next_max_ttl;

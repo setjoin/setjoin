@@ -308,7 +308,7 @@ impl GuestDomainExpireGuard {
                     *record = Record::Terminal(reason);
                     return Err(reason);
                 }
-                if live.state == State::Quarantined {
+                if matches!(live.state, State::Quarantined) {
                     return Err(Denied);
                 }
                 Ok(())
@@ -318,7 +318,7 @@ impl GuestDomainExpireGuard {
                     self.insert_new(partner, Record::Terminal(reason))?;
                     return Err(reason);
                 }
-                if live.state == State::Quarantined {
+                if matches!(live.state, State::Quarantined) {
                     return Err(Denied);
                 }
                 Ok(())
