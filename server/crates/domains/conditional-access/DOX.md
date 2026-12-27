@@ -16,6 +16,21 @@ Private DMs have two local members or a group of at least three. Federated
 threads need both local and external members. Each thread retains its kind,
 exact mapped membership and message count. Public channels, shared destinations
 and overflowing batch totals fail verification. No route or write is enabled.
+
+## Collaboration authorization matrix
+
+[`collab_authz_matrix::Checklist`](src/collab_authz_matrix.rs) (#1005, G01
+Stage A) models the [Stage 0 design](../../../../docs/design/2026-12-23-internal-collaboration-permission-isolation-acceptance.md).
+`plan` takes positive synthetic tenant and fixture IDs and one reference
+product. `rows` pairs 19 scenarios with one operation from each of 62 entry
+groups. `Entry::details` identifies the authority, intended effect and open
+finding. Re-entry excludes earlier history even when a separate grant survives.
+
+`verify` requires all 1,178 distinct rows in the same scope with unchanged
+targets. Unknowns stay pending. Isolation, evidence, licenses, thresholds
+and stop lines await sign-off. Teams and Skype for Business comparisons
+remain untested. This module performs no I/O and grants no pilot approval.
+
 ## Collaboration acceptance evidence (G03 Stage 0, #1122)
 
 [`collab_evidence_ledger`](src/collab_evidence_ledger.rs) evaluates a pilot in
