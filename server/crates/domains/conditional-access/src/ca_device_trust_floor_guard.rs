@@ -236,7 +236,9 @@ impl Authority<'_> {
 
 pub struct CaDeviceTrustFloorGuard {
     ceiling: Policy,
-    held_floor: Policy,
+    policy_floor: Policy,
+    attested_trust: TrustLevel,
+    attested_os_build: u64,
     last_now: i64,
     last_attested_at: i64,
     terminal: Option<Denial>,
@@ -257,7 +259,9 @@ impl CaDeviceTrustFloorGuard {
         })?;
         Ok(Self {
             ceiling,
-            held_floor: ceiling,
+            policy_floor: ceiling,
+            attested_trust: ceiling.min_trust,
+            attested_os_build: ceiling.min_os_build,
             last_now: 0,
             last_attested_at: 0,
             terminal: None,
@@ -299,7 +303,7 @@ impl CaDeviceTrustFloorGuard {
         authorize(live.binding)?;
         let policy = live.policy.ok_or(Denial::InvalidPolicy)?;
         policy.validate(self.ceiling)?;
-        Ok(self.held_floor.stricter(policy))
+        Ok(self.policy_floor.stricter(policy))
     }
 
     /// Admit only tightening changes from a separate security administrator.
@@ -338,7 +342,7 @@ impl CaDeviceTrustFloorGuard {
         if floor.stricter(proposed) != proposed {
             return Err(Denial::Downgrade);
         }
-        self.held_floor = proposed;
+        self.policy_floor = proposed;
         self.last_now = now;
         Ok(())
     }
@@ -377,8 +381,9 @@ impl CaDeviceTrustFloorGuard {
             .transpose()?;
 
         // An authorized tightening and trusted clock survive failed checks.
-        // Only admitted claims may raise the floor beyond policy.
-        self.held_floor = floor;
+        // Keep device anti-rollback high-water marks separate from policy_floor
+        // so normal up-to-date attestations never wedge subsequent writes.
+        self.policy_floor = floor;
         self.last_now = now;
         let (proof, attest_age, patch_age) = evidence.ok_or(Denial::InvalidAttestation)?;
         // A newer verified report of a downgrade supersedes older proofs,
@@ -390,14 +395,14 @@ impl CaDeviceTrustFloorGuard {
         if patch_age >= floor.max_patch_age_secs {
             return Err(Denial::StalePatch);
         }
-        if proof.trust < floor.min_trust {
+        if proof.trust < floor.min_trust.max(self.attested_trust) {
             return Err(Denial::BelowTrustFloor);
         }
-        if proof.os_build < floor.min_os_build {
+        if proof.os_build < floor.min_os_build.max(self.attested_os_build) {
             return Err(Denial::BelowOsFloor);
         }
-        self.held_floor.min_trust = proof.trust;
-        self.held_floor.min_os_build = proof.os_build;
+        self.attested_trust = self.attested_trust.max(proof.trust);
+        self.attested_os_build = self.attested_os_build.max(proof.os_build);
         Ok(())
     }
 }
@@ -712,7 +717,7 @@ mod tests {
             ),
             Err(InvalidPolicy)
         );
-        assert!(guard.held_floor == policy);
+        assert!(guard.policy_floor == policy);
         assert_eq!(guard.last_now, 0);
         assert_eq!(guard.check(user, live, Some(proof), 100), Ok(()));
     }
@@ -1018,7 +1023,7 @@ mod tests {
             guard.write_for(live, strict, 150, |_| Err(Forbidden)),
             Err(Forbidden)
         );
-        assert!(guard.held_floor == policy);
+        assert!(guard.policy_floor == policy);
         assert_eq!(guard.write_for(live, strict, 100, |_| Ok(())), Ok(()));
         for weaker in [
             Policy {
@@ -1056,5 +1061,39 @@ mod tests {
             ..compliant
         };
         assert_eq!(guard.check(user, live, Some(updated), 100), Ok(()));
+    }
+
+    #[test]
+    fn attested_high_water_marks_do_not_wedge_policy_tightening_writes() {
+        let (mut guard, user, live, policy, proof) = fixture();
+        let higher = Attestation {
+            trust: HardwareAttested,
+            os_build: 20,
+            ..proof
+        };
+        assert_eq!(guard.check(user, live, Some(higher), 100), Ok(()));
+        let tighter = Policy {
+            max_attest_age_secs: 30,
+            ..policy
+        };
+        assert_eq!(guard.write_for(live, tighter, 100, |_| Ok(())), Ok(()));
+        let rollback = Attestation {
+            trust: Compliant,
+            os_build: 20,
+            ..proof
+        };
+        assert_eq!(
+            guard.check(user, live, Some(rollback), 100),
+            Err(BelowTrustFloor)
+        );
+        let os_rollback = Attestation {
+            trust: HardwareAttested,
+            os_build: 19,
+            ..proof
+        };
+        assert_eq!(
+            guard.check(user, live, Some(os_rollback), 100),
+            Err(BelowOsFloor)
+        );
     }
 }

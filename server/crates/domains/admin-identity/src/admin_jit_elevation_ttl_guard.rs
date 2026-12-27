@@ -236,8 +236,14 @@ impl Authority<'_> {
         {
             return Err(Denial::Forbidden);
         }
-        // An unrelated unrestricted grant must never lift an OU-only one.
-        let require_global = self.roles.len() > 1 || self.admin_scope.is_none();
+        // Approve validates the target assignment separately, so keep the
+        // multi-role global check there; tenant-scoped Use already proved the
+        // activated target role is unconfined and scoped to this tenant.
+        let require_global = match purpose {
+            Purpose::Approve => self.roles.len() > 1 || self.admin_scope.is_none(),
+            Purpose::Use(..) => self.admin_scope.is_none(),
+            Purpose::Activate(_) => false,
+        };
         for &key in required {
             if !self.permissions.contains(key) || (require_global && !global_any(&[key])) {
                 return Err(Denial::Forbidden);
@@ -890,6 +896,12 @@ mod tests {
             Err(Denial::Forbidden)
         );
         assert_eq!(subject().authorize(b, use_role, |_| true), Ok(()));
+        // Tenant-scoped multi-role Use must succeed without global standing grants.
+        let scoped_use = Authority {
+            admin_scope: Some(7),
+            ..subject()
+        };
+        assert_eq!(scoped_use.authorize(b, use_role, |_| false), Ok(()));
         let other = Binding {
             generation: Generation(4),
             ..b
