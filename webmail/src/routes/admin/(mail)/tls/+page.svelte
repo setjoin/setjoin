@@ -3,10 +3,21 @@
 <script lang="ts">
 	import { Card, Button, Input, Select, Spinner } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
+	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 
-	let status = $state<any>({ challenge: '', domains: '', email: '', dns_provider: '', cache_dir: '', enabled: false });
+	interface Settings {
+		challenge: string;
+		domains: string;
+		email: string;
+		dns_provider: string;
+		cache_dir: string;
+		cert_info?: { subject: string; issuer: string; not_after: string; days_left: number };
+	}
+
+	let status = $state<Settings>();
+	const canWrite = $derived(hasPermission($adminPermissions, 'security.write'));
 	let saved = $state(false);
 	let loading = $state(true);
 	let saving = $state(false);
@@ -31,14 +42,18 @@
 		error = '';
 		try {
 			const res = await adminFetch('/admin/tls/status');
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			const data = await res.json();
+			if (!data || typeof data.challenge !== 'string' || typeof data.email !== 'string'
+				|| typeof data.dns_provider !== 'string' || typeof data.cache_dir !== 'string'
+				|| (data.domains !== null && (!Array.isArray(data.domains)
+					|| !data.domains.every((domain: unknown) => typeof domain === 'string')))) {
+				throw new Error(t('admin.tls.invalidStatus'));
+			}
 			status = {
 				...data,
-				challenge: data.challenge === 'none' ? '' : (data.challenge ?? ''),
-				domains: Array.isArray(data.domains) ? data.domains.join(', ') : (data.domains ?? ''),
-				email: data.email ?? '',
-				dns_provider: data.dns_provider ?? '',
-				cache_dir: data.cache_dir ?? '',
+				challenge: data.challenge === 'none' ? '' : data.challenge,
+				domains: data.domains?.join(', ') ?? '',
 			};
 		} catch (e) {
 			error = parseError(e).message;
@@ -48,11 +63,11 @@
 	}
 
 	async function save() {
+		if (!status || !canWrite || saving || loading) return;
 		error = '';
-		saved = false;
 		saving = true;
 		try {
-			await adminFetch('/admin/tls/config', {
+			const res = await adminFetch('/admin/tls/config', {
 				method: 'PUT',
 				body: JSON.stringify({
 					'tls_autocert_challenge': status.challenge || '',
@@ -62,8 +77,8 @@
 					'tls_autocert_cache_dir': status.cache_dir || '',
 				}),
 			});
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			saved = true;
-			setTimeout(() => (saved = false), 3000);
 		} catch (e) {
 			error = parseError(e).message;
 		} finally {
@@ -88,11 +103,15 @@
 				<Spinner size={20} />
 				<span>Loading TLS status…</span>
 			</div>
+		{:else if !status}
+			<p class="tls-error" role="alert">{error}</p>
+			<Button variant="secondary" onclick={loadStatus}>{t('common.retry')}</Button>
 		{:else}
 			<div class="tls-form">
 				<Select
 					label="ACME challenge type"
 					options={CHALLENGE_OPTIONS}
+					disabled={saving || !canWrite}
 					bind:value={status.challenge}
 				/>
 
@@ -100,12 +119,14 @@
 					label="Domains"
 					type="text"
 					placeholder="mail.corp.com, imap.corp.com"
+					disabled={saving || !canWrite}
 					bind:value={status.domains}
 				/>
 
 				<Input
 					label="Notification email"
 					type="email"
+					disabled={saving || !canWrite}
 					bind:value={status.email}
 				/>
 
@@ -113,6 +134,7 @@
 					<Select
 						label="DNS provider"
 						options={DNS_PROVIDER_OPTIONS}
+						disabled={saving || !canWrite}
 						bind:value={status.dns_provider}
 					/>
 				{/if}
@@ -130,11 +152,11 @@
 				{/if}
 
 				{#if saved}
-					<p class="tls-success">Saved. Restart gateway to apply.</p>
+					<p class="tls-success" role="status">{t('admin.tls.restart')}</p>
 				{/if}
 
 				<div class="tls-actions">
-					<Button variant="primary" size="md" onclick={save} disabled={saving || !hasPermission($adminPermissions, 'security.write')}>
+					<Button variant="primary" size="md" onclick={save} disabled={saving || !canWrite}>
 						{saving ? 'Saving…' : 'Save'}
 					</Button>
 				</div>
@@ -176,6 +198,7 @@
 	}
 
 	.tls-form {
+		overflow-wrap: anywhere;
 		display: flex;
 		flex-direction: column;
 		gap: 14px;

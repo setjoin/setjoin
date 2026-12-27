@@ -2,6 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 
+import { jmapSession } from '$lib/stores/session';
+
+function grant() {
+	jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: {
+		'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['mail.security'] } }
+	} } as never);
+}
+
 const api = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({ adminFetch: api.fetch }));
 import Page from './+page.svelte';
@@ -21,8 +29,11 @@ describe('S/MIME trust anchors', () => {
 
 	it('renders expiration states, imports a file, and deletes an anchor', async () => {
 		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
 		expect(await screen.findByText('Expired CA')).toBeInTheDocument();
-		expect(screen.getByText('Current Root')).toBeInTheDocument();
+		const region = screen.getByRole('region', { name: 'S/MIME Trust Anchors' });
+		expect(region).toHaveAttribute('tabindex', '0');
+		expect(within(region).getByText('Current Root')).toBeInTheDocument();
 		expect(screen.getByText('Expired')).toBeInTheDocument();
 
 		const file = new File(['certificate'], 'root.pem', { type: 'application/x-pem-file' });
@@ -34,12 +45,36 @@ describe('S/MIME trust anchors', () => {
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0]);
 		const dialog = screen.getByRole('dialog', { name: 'Delete' });
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
-		await waitFor(() => expect(api.fetch).toHaveBeenCalledWith('/admin/smime/trust-anchors/1', { method: 'DELETE' }));
+		await waitFor(() => expect(api.fetch).toHaveBeenCalledWith('/admin/smime/trust-anchors/1', expect.objectContaining({ method: 'DELETE' })));
 	});
 
-	it('shows load, import, and delete API errors', async () => {
+	it('retries failed and malformed lists before confirming an empty list', async () => {
 		api.fetch.mockResolvedValueOnce(response({ error: 'load denied' }, false, 403));
 		await renderAsUser(Page, {}, { isAdmin: true });
 		expect(await screen.findByRole('alert')).toHaveTextContent('load denied');
+		expect(screen.queryByText(/No trust anchors/)).toBeNull();
+		api.fetch.mockResolvedValueOnce(response({})).mockResolvedValueOnce(response({ anchors: [] }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Invalid trust anchor list');
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText(/No trust anchors/)).toBeInTheDocument();
+	});
+
+	it('requires mail.security and keeps the target and rejection inside the dialog for retry', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true });
+		await screen.findByText('Current Root');
+		const trigger = screen.getAllByRole('button', { name: 'Delete' })[1];
+		expect(trigger).toBeDisabled();
+		grant();
+		await waitFor(() => expect(trigger).toBeEnabled());
+		await fireEvent.click(trigger);
+		const dialog = within(screen.getByRole('dialog'));
+		api.fetch.mockResolvedValueOnce(response({ detail: 'Still in use' }, false, 409));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Delete' }));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('Still in use');
+		expect(dialog.getByText('Current CA')).toBeInTheDocument();
+		await fireEvent.click(dialog.getByRole('button', { name: 'Delete' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(api.fetch.mock.calls.filter(([path]) => path.endsWith('/2'))).toHaveLength(2);
 	});
 });

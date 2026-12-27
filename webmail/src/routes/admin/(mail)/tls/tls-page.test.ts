@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, screen } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 
@@ -8,6 +8,7 @@ vi.mock('$lib/admin/client', () => ({ adminFetch: api.fetch }));
 import Page from './+page.svelte';
 
 function response(data: unknown) { return { ok: true, json: vi.fn().mockResolvedValue(data) }; }
+const empty = { challenge: 'none', domains: null, email: '', dns_provider: '', cache_dir: '' };
 function grant() {
 	jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: {
 		'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['security.write'] } }
@@ -16,7 +17,7 @@ function grant() {
 
 describe('TLS certificate management', () => {
 	beforeEach(() => { resetStores(); vi.clearAllMocks(); });
-	afterEach(() => resetStores());
+	afterEach(() => { vi.useRealTimers(); resetStores(); });
 
 	it('renders certificate metadata, DNS fields, and persists configuration', async () => {
 		api.fetch.mockImplementation(async (path: string) => path.endsWith('/status')
@@ -27,17 +28,41 @@ describe('TLS certificate management', () => {
 		expect(screen.getByLabelText('DNS provider')).toBeInTheDocument();
 		await fireEvent.change(screen.getByLabelText('ACME challenge type'), { target: { value: 'http-01' } });
 		await fireEvent.input(screen.getByLabelText('Domains'), { target: { value: 'mail.example.test, imap.example.test' } });
+		vi.useFakeTimers({ toFake: ['setTimeout'] });
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-		await waitFor(() => expect(api.fetch).toHaveBeenCalledWith('/admin/tls/config', expect.objectContaining({ method: 'PUT' })));
-		expect(await screen.findByText('Saved. Restart gateway to apply.')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(10_000);
+		vi.useRealTimers();
+		expect(api.fetch).toHaveBeenCalledWith('/admin/tls/config', expect.objectContaining({ method: 'PUT' }));
+		expect(await screen.findByRole('status')).toHaveTextContent(/Restart the gateway.*issuer and expiry/);
+		expect(JSON.parse(api.fetch.mock.calls[1][1].body)).toEqual({
+			tls_autocert_challenge: 'http-01', tls_autocert_domains: 'mail.example.test, imap.example.test',
+			tls_autocert_email: 'ops@example.test', tls_dns_provider: 'cloudflare', tls_autocert_cache_dir: '/var/lib/acme'
+		});
+		await fireEvent.input(screen.getByLabelText('Domains'), { target: { value: 'next.test' } });
+		expect(screen.getByRole('status')).toHaveTextContent('Restart the gateway');
 	});
 
 	it('surfaces load and save failures', async () => {
 		api.fetch.mockRejectedValueOnce(new Error('TLS unavailable'));
 		await renderAsUser(Page, {}, { isAdmin: true }); grant();
 		expect(await screen.findByRole('alert')).toHaveTextContent('TLS unavailable');
+		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+		api.fetch.mockResolvedValueOnce(response(empty));
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByLabelText('Domains')).toHaveValue('');
 		api.fetch.mockRejectedValueOnce(new Error('save denied'));
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 		expect(await screen.findByRole('alert')).toHaveTextContent('save denied');
+		expect(screen.queryByText(/Restart the gateway/)).toBeNull();
+	});
+
+	it('rejects malformed status and keeps a successful read read-only without permission', async () => {
+		api.fetch.mockResolvedValueOnce(response({})).mockResolvedValueOnce(response(empty));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByRole('alert')).toHaveTextContent('invalid TLS settings');
+		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByRole('button', { name: 'Save' })).toBeDisabled();
+		expect(api.fetch).toHaveBeenCalledTimes(2);
 	});
 });

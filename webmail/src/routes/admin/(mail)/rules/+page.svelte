@@ -14,7 +14,7 @@
 	import { extractSafeErrorDetails, parseError } from '$lib/errors';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
-		Card, Table, Tabs, Badge, Button, IconButton, Switch, Checkbox, Input,
+		Card, Dialog, Table, Tabs, Badge, Button, IconButton, Switch, Checkbox, Input,
 		EmptyState, ListSkeleton, showToast,
 		type TableColumn, type TabItem,
 	} from '$lib/components/ui';
@@ -32,6 +32,8 @@
 	let deletingRule = $state(false);
 	let ruleSwitchGen = $state(0);
 	let dlpSwitchGen = $state(0);
+	let readError = $state('');
+	let removal = $state<{ kind: 'rule'; row: AdminRule } | { kind: 'pattern'; row: DlpPattern }>();
 	let rulesRefreshGen = 0;
 
 
@@ -102,8 +104,11 @@
 	let editingPattern = $state<number>();
 	const canWriteDlp = $derived(canEditDlp && dlpLoaded && !dlpLoading && !dlpSaving);
 	const canStartDlpEdit = $derived(canWriteDlp && editingPattern === undefined);
+	const canRemove = $derived(removal?.kind === 'rule'
+		? canEditTransport && !ruleMutating && !loading && rules.includes(removal.row)
+		: !!removal && canStartDlpEdit && dlpPatterns.includes(removal.row));
 	let dlpTestText = $state('');
-	let dlpTestResults = $state<string[]>([]);
+	let testResult = $state<{ matches: DlpPattern[]; unchecked: string[] }>();
 
 	const TAB_ITEMS: TabItem[] = [
 		{ id: 'rules', label: 'Mail rules' },
@@ -135,6 +140,7 @@
 	async function refreshRules() {
 		const gen = ++rulesRefreshGen;
 		loading = true;
+		readError = '';
 		try {
 			const list = await adminForwardingList();
 			if (gen !== rulesRefreshGen) return;
@@ -143,7 +149,7 @@
 		} catch (e) {
 			if (gen !== rulesRefreshGen) return;
 			canManageForwarding = false;
-			error = parseError(e).message;
+			readError = parseError(e).message;
 		} finally {
 			if (gen === rulesRefreshGen) loading = false;
 		}
@@ -156,7 +162,7 @@
 		dlpLoading = true;
 		dlpLoaded = false;
 		dlpError = '';
-		dlpTestResults = [];
+		testResult = undefined;
 		try {
 			const res = await adminFetch('/admin/dlp/patterns');
 			if (!res.ok) throw new Error();
@@ -185,6 +191,7 @@
 	async function replacePatterns(rows: DlpPattern[]): Promise<boolean> {
 		if (!canWriteDlp) return false;
 		dlpSaving = true;
+		testResult = undefined;
 		dlpError = '';
 		try {
 			const res = await adminFetch('/admin/dlp/patterns', {
@@ -221,9 +228,12 @@
 		void replacePatterns(dlpPatterns.map((row, i) => i === idx ? { ...row, enabled: !row.enabled } : row));
 	}
 
-	function removeDlpPattern(idx: number) {
-		if (!canStartDlpEdit || !dlpPatterns[idx]) return;
-		void replacePatterns(dlpPatterns.filter((_, i) => i !== idx));
+	function confirmRemoval() {
+		if (!removal || !canRemove) return;
+		const target = removal;
+		removal = undefined;
+		if (target.kind === 'rule') void removeRule(target.row.id);
+		else void replacePatterns(dlpPatterns.filter(row => row !== target.row));
 	}
 
 	async function savePattern(index: number, pattern: DlpPattern) {
@@ -235,16 +245,18 @@
 	}
 
 	function testDlpPattern() {
-		if (!dlpTestText.trim()) { dlpTestResults = []; return; }
-		dlpTestResults = [];
+		if (!dlpLoaded || dlpSaving || !dlpTestText.trim()) return;
+		const matches: DlpPattern[] = [];
+		const unchecked: string[] = [];
 		for (const p of dlpPatterns) {
 			if (!p.enabled) continue;
 			try {
-				if (new RegExp(p.regex, 'i').test(dlpTestText)) {
-					dlpTestResults = [...dlpTestResults, `${p.name} (${p.severity})`];
-				}
-			} catch { /* invalid regex */ }
+				if (new RegExp(p.regex, 'i').test(dlpTestText)) matches.push(p);
+			} catch {
+				unchecked.push(p.name);
+			}
 		}
+		testResult = { matches, unchecked };
 	}
 
 	function severityVariant(s: string): BadgeVariant {
@@ -283,6 +295,7 @@
 	async function removeRule(id: number) {
 		if (ruleMutating) return;
 		deletingRule = true;
+		error = '';
 		try {
 			await adminRuleDelete(id);
 			if (transport && transport.id === id) transport = undefined;
@@ -316,22 +329,25 @@
 </header>
 
 <h2 class="sr-only">{tab === 'rules' ? 'Mailbox and transport rules' : 'Data-loss-prevention patterns'}</h2>
-<Tabs items={TAB_ITEMS} active={tab} disabled={ruleMutating || dlpSaving} onChange={selectTab} />
+<div class="rule-tabs">
+	<Tabs items={TAB_ITEMS} active={tab} disabled={ruleMutating || dlpSaving} onChange={selectTab} />
+</div>
 
 {#if error}
 	<p class="rules-error" role="alert">{error}</p>
 {/if}
 
 {#if tab === 'rules'}
-	{#if canEditTransport}
-		{#if transport !== undefined}
-			<TransportEditor rule={transport} close={() => transport = undefined} saved={refreshRules} onBusyChange={busy => (transportSaving = busy)} disabled={ruleMutating && !transportSaving} />
-		{:else}
+	<div class="rule-actions">
+		{#if canEditTransport && transport === undefined}
 			<Button size="sm" disabled={ruleMutating} onclick={() => transport = null}>{t('policyReplay.newRule')}</Button>
 		{/if}
-	{/if}
-	{#if canForward && !forwarding}
-		<Button size="sm" disabled={ruleMutating} onclick={() => openForward(null)}>{t('rules.forwardIncoming')}</Button>
+		{#if canForward && !forwarding}
+			<Button variant="secondary" size="sm" disabled={ruleMutating} onclick={() => openForward(null)}>{t('rules.forwardIncoming')}</Button>
+		{/if}
+	</div>
+	{#if canEditTransport && transport !== undefined}
+		<TransportEditor rule={transport} close={() => transport = undefined} saved={refreshRules} onBusyChange={busy => (transportSaving = busy)} disabled={ruleMutating && !transportSaving} />
 	{/if}
 	{#if canForward && forwarding}
 		<Card title={editingRule ? t('rules.forwardEdit') : t('rules.forwardIncoming')}>
@@ -353,12 +369,15 @@
 	{/if}
 	{#if loading}
 		<ListSkeleton rows={5} variant="table" label="Loading rules…" />
+	{:else if readError}
+		<p class="rules-error" role="alert">{readError}</p>
+		<Button size="sm" onclick={refreshRules} disabled={ruleMutating}>{t('common.retry')}</Button>
 	{:else if rules.length === 0}
 		<EmptyState title="No rules configured." watermark={true} />
 	{:else}
 		<Card flush={true}>
 			{#snippet children()}
-				<Table columns={RULE_COLUMNS} rows={ruleRows}>
+				<Table scrollLabel="Mail rules" columns={RULE_COLUMNS} rows={ruleRows}>
 					{#snippet cell(row, col)}
 						{@const r = row as unknown as AdminRule}
 						{#if col.key === 'name'}
@@ -378,7 +397,7 @@
 							{r.priority}
 						{:else if col.key === 'enabled'}
 							{#key `${r.id}-${ruleSwitchGen}`}
-								<Switch checked={r.enabled} onchange={() => toggleRule(r)} disabled={ruleMutating || !hasPermission($adminPermissions, 'mail.pipeline')} />
+								<Switch aria-label={r.name} checked={r.enabled} onchange={() => toggleRule(r)} disabled={ruleMutating || !hasPermission($adminPermissions, 'mail.pipeline')} />
 							{/key}
 						{:else if col.key === 'conditions'}
 							<code class="cond-code">{formatConditions(r.conditions)}</code>
@@ -389,7 +408,7 @@
 							{#if canForward && !r.isTransportRule && String(r.mailboxId) === primary && typeof r.forwardingKeepOriginal === 'boolean'}
 								<Button size="sm" variant="ghost" disabled={ruleMutating} onclick={() => openForward(r)}>{t('rules.forwardEdit')}</Button>
 							{/if}
-							<IconButton label="Delete rule" variant="ghost" size="sm" disabled={ruleMutating || !hasPermission($adminPermissions, 'mail.pipeline') || transport?.id === r.id} onclick={() => removeRule(r.id)}>
+							<IconButton label="Delete rule" variant="ghost" size="sm" disabled={ruleMutating || !hasPermission($adminPermissions, 'mail.pipeline') || transport?.id === r.id} onclick={() => removal = { kind: 'rule', row: r }}>
 								<Icon name="Trash2" size={14} strokeWidth={1.75} />
 							</IconButton>
 						{/if}
@@ -425,7 +444,7 @@
 			{:else if dlpLoaded && dlpPatterns.length === 0}
 				<EmptyState title="No DLP patterns configured." />
 			{:else if dlpLoaded}
-				<Table columns={DLP_COLUMNS} rows={dlpRows}>
+				<Table scrollLabel="DLP patterns" columns={DLP_COLUMNS} rows={dlpRows}>
 					{#snippet cell(row, col)}
 						{@const p = row as unknown as DlpPattern}
 						{@const idx = dlpPatterns.indexOf(p)}
@@ -437,7 +456,7 @@
 							<Badge variant={severityVariant(p.severity)} label={p.severity} />
 						{:else if col.key === 'enabled'}
 							{#key `${idx}-${dlpSwitchGen}`}
-								<Switch checked={p.enabled} onchange={() => toggleDlpPattern(idx)} disabled={!canStartDlpEdit} />
+								<Switch aria-label={p.name} checked={p.enabled} onchange={() => toggleDlpPattern(idx)} disabled={!canStartDlpEdit} />
 							{/key}
 						{:else if col.key === 'actions'}
 							{#if canEditDlp}
@@ -445,7 +464,7 @@
 									<Icon name="Pencil" size={14} strokeWidth={1.75} />
 								</IconButton>
 							{/if}
-							<IconButton label="Remove pattern" variant="ghost" size="sm" disabled={!canStartDlpEdit} onclick={() => removeDlpPattern(idx)}>
+							<IconButton label="Remove pattern" variant="ghost" size="sm" disabled={!canStartDlpEdit} onclick={() => removal = { kind: 'pattern', row: p }}>
 								<Icon name="Trash2" size={14} strokeWidth={1.75} />
 							</IconButton>
 						{/if}
@@ -456,15 +475,22 @@
 			<div class="dlp-test-section">
 				<h3 class="dlp-test-head">Test patterns</h3>
 				<div class="dlp-test">
-					<div class="dlp-test-field"><Input type="text" placeholder="Paste sample text to test…" bind:value={dlpTestText} /></div>
-					<Button variant="secondary" size="md" disabled={!dlpLoaded || dlpSaving} onclick={testDlpPattern}>Check</Button>
+					<div class="dlp-test-field"><Input type="text" placeholder="Paste sample text to test…" label={t('rules.sample')} bind:value={dlpTestText} oninput={() => testResult = undefined} /></div>
+					<Button variant="secondary" size="md" disabled={!dlpLoaded || dlpSaving || !dlpTestText.trim()} onclick={testDlpPattern}>Check</Button>
 				</div>
-				{#if dlpTestResults.length > 0}
-					<div class="dlp-results">
-						<p class="dlp-results-count">Matches: {dlpTestResults.length}</p>
-						{#each dlpTestResults as r}
-							<Badge variant="warning" label={r} />
-						{/each}
+				{#if dlpLoaded}
+					<div class="dlp-results" role="status">
+						{#if testResult}
+							<p class="dlp-results-count">{t('rules.matchesFound', { count: testResult.matches.length })}</p>
+							{#each testResult.matches as match (match)}
+								<Badge variant="warning" label={`${match.name} (${match.severity})`} />
+							{/each}
+							{#if testResult.unchecked.length}
+								<p>{t('rules.unchecked', { names: testResult.unchecked.join(', ') })}</p>
+							{/if}
+						{:else}
+							{t('rules.untested')}
+						{/if}
 					</div>
 				{/if}
 			</div>
@@ -472,7 +498,30 @@
 	</Card>
 {/if}
 
+<Dialog open={!!removal} title={removal?.kind === 'rule' ? t('common.delete') : t('common.remove')} onClose={() => removal = undefined}>
+	{#snippet children()}
+		{#if removal}
+			<strong class="target-name">{removal.row.name}</strong>
+			<p>{removal.kind === 'rule' ? t('rules.adminDeleteImpact') : t('rules.removeImpact')}</p>
+		{/if}
+	{/snippet}
+	{#snippet footer()}
+		<Button variant="ghost" onclick={() => removal = undefined}>{t('common.cancel')}</Button>
+		<Button variant="danger" disabled={!canRemove} onclick={confirmRemoval}>
+			{removal?.kind === 'rule' ? t('common.delete') : t('common.remove')}
+		</Button>
+	{/snippet}
+</Dialog>
+
 <style>
+	.target-name, .dlp-results { overflow-wrap: anywhere; }
+	.rule-tabs, .rule-actions { margin-bottom: var(--space-4); }
+	.rule-actions { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+	.rule-actions:empty { display: none; }
+
+	@media (max-width: 32rem) {
+		.rule-actions { flex-direction: column; align-items: stretch; }
+	}
 	.forward-form { display: grid; gap: var(--space-3); }
 	.forward-form p { margin: 0; }
 	pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -528,7 +577,7 @@
 	.dlp-test {
 		display: flex;
 		gap: 8px;
-		align-items: center;
+		align-items: end;
 	}
 
 	.dlp-test-field {
@@ -547,7 +596,7 @@
 	.dlp-results-count {
 		font-family: var(--font-sans);
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		margin: 0;
 		width: 100%;
 	}
