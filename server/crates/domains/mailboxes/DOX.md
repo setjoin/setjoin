@@ -131,6 +131,26 @@ Provider tests isolate all external dependencies.
   Consent derives `redirect_uri` from `HOSTNAME`, escapes the client ID,
   and sets `m365_oauth_state`. Executable startup tests exercise route selection.
 
+## Journey 7 cutover reconciliation
+
+[`cutover_reconcile`](src/cutover_reconcile.rs) checks Exchange-GA-3 (#1531)
+in memory. Supply complete, independently measured inventories for one tenant,
+mailbox, run and holder. Pin the current fence version and both approvers
+independently. Bind `source_checkpoint` through [`MailboxFence`](src/write_fence.rs)
+before signing. The frozen source trace must cover every delivery exactly once.
+An interrupted page needs an identical retry. A committed cursor replay must
+insert nothing and leave the latest checkpoint unchanged.
+
+Record each post-MX delivery as an SMTP create with its delivery ID and
+`Message::image_sha256` in journal order. Keep the referenced bytes.
+`verify` rejects duplicate delivery IDs or Message-IDs, missing or extra mail,
+and differences in content, ordered attachment digests and counts, folder,
+flags, sender or recipient. Rollback also requires a frozen target, an open
+rollback window and a fresh source snapshot containing the full delta.
+
+The [unit tests](src/cutover_reconcile/tests.rs) use synthetic evidence.
+Stage A makes no writes and cannot qualify a live cutover.
+
 ## Verification
 
 Use `cargo test --locked -p setjoind --test suite_calendar_mail` with the

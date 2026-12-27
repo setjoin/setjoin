@@ -21,6 +21,7 @@ pub mod classic_directory_calendar;
 pub mod classic_sync;
 pub mod cutover_preflight;
 pub mod cutover_receipt;
+pub mod cutover_reconcile;
 pub mod delegate_calendar_acl_guard;
 pub mod delegate_inbox_guard;
 pub mod delegate_send_audit;
