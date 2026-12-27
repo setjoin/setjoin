@@ -19,6 +19,7 @@ pub mod ca_risky_country_block_guard;
 pub mod ca_session_signin_freq_guard;
 pub mod ca_token_binding_pop_guard;
 pub mod ca_token_lifetime_cap_guard;
+pub mod ca_token_replay_jti_guard;
 mod cmd;
 pub mod compliant_device_grace_guard;
 pub mod console;

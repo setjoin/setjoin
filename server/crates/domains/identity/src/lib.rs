@@ -76,6 +76,7 @@ pub mod identity_links;
 pub mod self_service;
 
 pub mod guest_invite;
+pub mod mfa_fido_backup_floor_guard;
 pub mod mfa_fido_uv_floor_guard;
 pub mod mfa_otp_drift_cap_guard;
 pub mod mfa_push_number_match_guard;
