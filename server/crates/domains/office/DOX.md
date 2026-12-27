@@ -1110,6 +1110,18 @@ numeric differences up to `max(1e-15, 2e-14 * abs(expected))` per the
 [X03 contract](../../spreadsheet/DOX.md#x03-trigonometric-and-hyperbolic-functions).
 The module's unit tests use synthetic references. Stage A adds no workbook
 or runtime integration.
+## XLSX numeric verifier (X02 Stage A, #1081)
+
+[`MathFunction`](src/xlsx_math_bounds_verify.rs) evaluates numeric arguments
+in memory and verifies a supplied number or worksheet error. It covers
+`ABS`, `SIGN`, `INT`, `TRUNC`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `MOD`,
+`QUOTIENT`, `LN`, `LOG`, `LOG10`, `EXP`, `POWER` and `SQRT`.
+The three ROUND functions use the spreadsheet engine's precision range
+of −15 through 15. [X02](../../spreadsheet/DOX.md#numeric-bounds-and-transforms-x02-1081)
+defines the domain errors and comparison rules. Logs, exponentials, powers
+and roots allow relative error up to 2e-15. Other results and errors must
+match exactly, and all zero results must be positive zero. Unit tests use
+synthetic inputs. Stage A has no workbook or runtime integration.
 
 ## MS Compatibility gradient (#1535)
 
