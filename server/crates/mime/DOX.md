@@ -68,8 +68,16 @@ template/slideshow extensions (`.dotx`, `.xltx`, `.potx`, `.ppsx`) remain
 
 The candidate verifies real ZIP entries (CRC, declared size and actual
 decompressed bytes), package/content-type and relationship structure,
-Strict/Transitional namespaces, and protection markers. It reads entry names,
-content types and relationship types as untrusted input: the main part comes
+Strict/Transitional namespaces, and protection markers. Only the namespace
+declaration bound to the main root name determines the family and version.
+The XML element walker rejects multiple roots and trailing content.
+Word field instructions and delimiters in the main part, conventional Word
+XML parts and WordprocessingML XML content types require external handling.
+This includes ordinary fields such as page numbers. The scanner records the
+part name once without evaluating field codes or exposing their arguments.
+Embedded object and control markers also require external handling even
+when the corresponding relationship is missing. The scanner treats part names,
+content types and relationship types as untrusted input. The main part comes
 from the root relationship, active relationships are classified regardless of
 `TargetMode` (so internal OLE/ActiveX/template/custom-UI and `aFChunk`/`control`
 links on non-standard or secondary Word parts are caught), and XML character
@@ -106,11 +114,14 @@ flag), multiple protection carriers, corruption/truncation, ZIP bounds and
 exact boundaries, identity mismatch and permission inputs. The
 `office_preflight_never_panics...` property in `src/proptest_test.rs` tightens
 writeback, locator, reason/fallback and outcome invariants.
+[Offline inspection](../../bins/mailctl/DOX.md#office-copy-inspection-992),
+[DOCX handoff](../domains/office/DOX.md#native-docx-version-handoff-1066)
+and [desktop checks](../domains/office/DOX.md#desktop-handoff-1062) consume the report.
 No production open, launch, local-open, preview or search caller is wired to
 this candidate yet; those paths keep their existing allowlists until an
 owner-reviewed integration covers live authority, protocol/API and UI changes.
 The module does not claim an original Office application reopens these files.
-Known detector limits remain: DDE/field-code analysis, arbitrary embedded
+Known detector limits remain: field semantics, arbitrary embedded
 formats, legacy OLE2 or ODF protection details, digital signatures, full OOXML
 schema validation, and content that hides activity outside the scanned markers.
 

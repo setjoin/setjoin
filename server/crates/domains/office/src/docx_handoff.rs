@@ -9,6 +9,10 @@ use super::{deadline, invalid, sql, token_hash, token_hash_bytes, user_envelope,
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, VersionId};
+use setjoin_mime::office::{
+    assess_office_open, AdmissionOutcome, AdmissionReason, OfficePreflightRequest, OriginalLocator,
+    PermissionFacts, PermissionState,
+};
 use setjoin_office_docx::{Document, EditError, Limits, OpenError, ReadOnlyReason, SaveError};
 use setjoin_pg::{CommandOutcome, ReadWrite, Rejection, StatementFailure, UserTx};
 
@@ -28,6 +32,7 @@ const LIMITS: Limits = Limits {
 pub enum DocxError {
     InvalidLaunch,
     SourceMismatch,
+    Preflight(Vec<AdmissionReason>),
     ReadOnly(Vec<ReadOnlyReason>),
     Open(OpenError),
     Edit(EditError),
@@ -149,11 +154,41 @@ impl<'a> DocxHandoff<'a> {
         if bytes.len() > LIMITS.max_package_bytes || launch["size"] != bytes.len() {
             return Err(DocxError::SourceMismatch);
         }
-        let source_sha = token_hash_bytes(bytes);
+        // The sealed writable launch supplied these bytes. It does not attest
+        // to permission to export a copy outside this handoff.
+        let report = assess_office_open(&OfficePreflightRequest {
+            original: &OriginalLocator {
+                space_id: launch["spaceId"].as_i64().ok_or(DocxError::InvalidLaunch)?,
+                node_id: launch["fileNodeId"]
+                    .as_i64()
+                    .ok_or(DocxError::InvalidLaunch)?,
+                version_id: base.get(),
+                content_sha256: launch["contentSha256"]
+                    .as_str()
+                    .ok_or(DocxError::SourceMismatch)?
+                    .to_owned(),
+            },
+            display_name: launch["name"].as_str().ok_or(DocxError::InvalidLaunch)?,
+            declared_mime: Some(MIME),
+            declared_size: launch["size"].as_u64(),
+            bytes,
+            permissions: PermissionFacts {
+                read: PermissionState::Allowed,
+                edit: PermissionState::Allowed,
+                download: PermissionState::Unknown,
+            },
+        });
+        if report.reasons.contains(&AdmissionReason::InputTooLarge) {
+            return Err(DocxError::Preflight(report.reasons));
+        }
+        let source_sha = report.actual_sha256.ok_or(DocxError::SourceMismatch)?;
         if launch["contentSha256"] != source_sha {
             return Err(DocxError::SourceMismatch);
         }
         let document = editable(bytes)?;
+        if report.outcome != AdmissionOutcome::Editable {
+            return Err(DocxError::Preflight(report.reasons));
+        }
         let (remaining, prefix) = xml_budget(bytes)?;
         // A self-closing paragraph can gain </p>, <r>...</r> and <t>...</t>.
         // Each break or tab may also close and reopen a preserved text span.

@@ -29,7 +29,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 
 - [Delegated JMAP submission](crates/domains/jmap/DOX.md#identity-and-submission-317-328-356), [SMTP submission](crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501) and attachment transfer use [V017](../sql/DOX.md#delegated-send-v017). Verify with the [A03 backend lanes](../sql/A03_VERIFICATION.md).
 
-- [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages, live grants and Drive versions in memory. Native launch stays gated.
+- [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages, live grants and Drive versions in memory. Native launch stays gated. [Office copy inspection](bins/mailctl/DOX.md#office-copy-inspection-992) runs offline.
 - [External editor qualification and exit](crates/domains/office/DOX.md#external-editor-qualification-and-exit-1063) keeps isolated receipts out of production and preserves the admin toggle during outages. Real WOPI provider and native Office LTSC 2024 channel parity remain pending.
 - [All Mail](crates/domains/jmap/DOX.md#mail-command-contracts) uses the [V010 query](../sql/DOX.md#all-mail-v010). [Upgrade checks](bins/mailctl/DOX.md#all-mail-rehearsal) verify query identity and recovery.
 - [Deleted-items discovery](crates/domains/jmap/DOX.md#deleted-items-discovery) and the [scheduled worker](crates/worker-adapters/DOX.md#deleted-items-sweep) share [V007 retention rules](../sql/DOX.md#deleted-items-retention-v007).

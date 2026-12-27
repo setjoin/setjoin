@@ -100,6 +100,18 @@ fn prefix_cost_and_original_xml_share_one_atomic_budget() {
 }
 
 #[test]
+fn marked_final_original_never_enters_the_edit_session() {
+    let properties = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property></Properties>"#;
+    let bytes = package(BODY, Some(("docProps/custom.xml", properties)));
+    let p = launch(&bytes, 1);
+    assert!(matches!(
+        DocxHandoff::open(&p, &bytes),
+        Err(DocxError::Preflight(reasons)) if reasons.contains(&AdmissionReason::ProtectionPresent)
+    ));
+    assert_eq!(p["contentSha256"], token_hash_bytes(&bytes));
+}
+
+#[test]
 fn save_freezes_the_original_version_author_and_independent_editable_copy() {
     let source = package(BODY, None);
     let p = launch(&source, 19);

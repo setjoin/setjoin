@@ -31,8 +31,8 @@
 //!   targets a new version based on the supplied original version; this module
 //!   never authorizes overwriting the original.
 //!
-//! Known uncovered items (documented in the owning report): DDE/field-code
-//! analysis, arbitrary embedded formats, legacy OLE2 or ODF protection details,
+//! Word field instructions require external handling without evaluation.
+//! Known uncovered items: arbitrary embedded formats, legacy OLE2 or ODF protection details,
 //! digital signatures, full OOXML schema validation, real Office/external-app
 //! re-open evidence, and any wiring into `/office/choices`, launch, local-open,
 //! preview or search.
@@ -100,7 +100,7 @@ impl OfficeFamily {
 
 /// A caller-supplied authorization fact. This module never derives it from
 /// file metadata, feature switches, filenames or guessed ownership.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionState {
     Allowed,
@@ -117,7 +117,7 @@ pub enum PermissionState {
 ///
 /// `Unknown` is never treated as granted. `Default` is intentionally all
 /// `Unknown` so a caller cannot forget to supply authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionFacts {
     pub read: PermissionState,
@@ -141,7 +141,7 @@ impl Default for PermissionFacts {
 /// `content_sha256` must be exactly 64 ASCII hex digits (case-insensitive, no
 /// surrounding whitespace), otherwise preflight blocks before inspecting
 /// content.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OriginalLocator {
     pub space_id: i64,
@@ -280,6 +280,7 @@ pub enum ActiveContentKind {
     OleEmbedding,
     ExternalReference,
     AltChunk,
+    WordField,
     WebExtension,
     CustomUi,
 }
@@ -1418,7 +1419,7 @@ fn inspect_ooxml(
             evidence: format!("extension: .{}", expectation.extension),
         });
     }
-    scan_main_xml(
+    scan_document_xml(
         &main_bytes,
         family,
         &main_name,
@@ -1431,30 +1432,32 @@ fn inspect_ooxml(
     })?;
 
     if family == OfficeFamily::Word {
-        let mut settings_parts: Vec<String> = names
+        let mut word_parts: Vec<String> = names
             .iter()
+            .filter(|name| *name != &main_name)
             .filter(|name| {
                 let lower = name.to_ascii_lowercase();
-                lower == "word/settings.xml"
+                (lower.starts_with("word/") && lower.ends_with(".xml"))
                     || lower.ends_with("/settings.xml")
                     || content_types
                         .content_type_for(&lower)
                         .is_some_and(|content_type| {
                             content_type.contains("wordprocessingml.settings")
+                                || (content_type.contains("wordprocessingml.")
+                                    && content_type.ends_with("+xml"))
                         })
             })
             .cloned()
             .collect();
-        settings_parts.sort();
-        settings_parts.dedup();
-        for settings_name in settings_parts {
-            let settings = read_part(archive, &settings_name, remaining, limits)?;
-            scan_word_protection(&settings, &settings_name, &mut protection).map_err(|_| {
-                Stop::Blocked {
+        word_parts.sort();
+        for name in word_parts {
+            let bytes = read_part(archive, &name, remaining, limits)?;
+            scan_document_xml(&bytes, family, &name, &mut protection, &mut active).map_err(
+                |_| Stop::Blocked {
                     integrity: Integrity::Corrupt,
                     reason: AdmissionReason::InvalidXml,
-                }
-            })?;
+                },
+            )?;
         }
     }
     if family == OfficeFamily::Sheet {
@@ -1662,15 +1665,26 @@ fn walk_elements(
     let mut reader = XmlReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut depth: usize = 0;
+    let mut saw_root = false;
     loop {
         match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(_) | Event::Empty(_)) if depth == 0 && saw_root => return Err(()),
+            Ok(Event::Text(text)) if depth == 0 => {
+                let bytes: &[u8] = text.as_ref();
+                if !bytes.iter().all(u8::is_ascii_whitespace) {
+                    return Err(());
+                }
+            }
+            Ok(Event::CData(_) | Event::GeneralRef(_)) if depth == 0 => return Err(()),
             Ok(Event::Start(element)) => {
+                saw_root = true;
                 depth = depth.saturating_add(1);
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
                 visit(local, &element)?;
             }
             Ok(Event::Empty(element)) => {
+                saw_root = true;
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
                 visit(local, &element)?;
@@ -1686,7 +1700,7 @@ fn walk_elements(
             }
             Ok(Event::DocType(_)) => return Err(()),
             Ok(Event::Eof) => {
-                if depth != 0 {
+                if depth != 0 || !saw_root {
                     return Err(());
                 }
                 break;
@@ -1852,29 +1866,30 @@ fn parse_ooxml_root(xml: &[u8]) -> Result<(OfficeFamily, OoxmlVersion), RootErro
             Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
-                let attrs = attributes(&element).map_err(|_| RootError::InvalidXml)?;
-                let mut family: Option<OfficeFamily> = None;
-                let mut version: Option<OoxmlVersion> = None;
-                for (_, value) in &attrs {
-                    let value = value.trim();
-                    let Some((_, found_family, found_version)) = NAMESPACES
-                        .iter()
-                        .find(|(namespace, _, _)| *namespace == value)
-                    else {
-                        continue;
-                    };
-                    match (family, version) {
-                        (None, None) => {
-                            family = Some(*found_family);
-                            version = Some(*found_version);
-                        }
-                        (Some(previous_family), Some(previous_version))
-                            if previous_family == *found_family
-                                && previous_version == *found_version => {}
-                        _ => return Err(RootError::Corrupt),
+                // Only the declaration binding the root QName identifies its format.
+                let name =
+                    std::str::from_utf8(qname.as_ref()).map_err(|_| RootError::InvalidXml)?;
+                let binding = match name.split_once(':') {
+                    Some(("" | "xml" | "xmlns", _)) => return Err(RootError::InvalidXml),
+                    Some((prefix, tail)) if !tail.contains(':') => format!("xmlns:{prefix}"),
+                    Some(_) => return Err(RootError::InvalidXml),
+                    None => "xmlns".to_owned(),
+                };
+                let mut detected = None;
+                for attribute in element.attributes() {
+                    let attribute = attribute.map_err(|_| RootError::InvalidXml)?;
+                    #[allow(deprecated)]
+                    let value = attribute
+                        .unescape_value()
+                        .map_err(|_| RootError::InvalidXml)?;
+                    if attribute.key.as_ref() == binding.as_bytes() {
+                        detected = NAMESPACES
+                            .iter()
+                            .copied()
+                            .find(|(uri, _, _)| *uri == value.as_ref());
                     }
                 }
-                let (Some(family), Some(version)) = (family, version) else {
+                let Some((_, family, version)) = detected else {
                     return Err(RootError::UnsupportedVersion);
                 };
                 let expected_local: &[u8] = match family {
@@ -2051,19 +2066,30 @@ fn scan_names_active(names: &[String], active: &mut Vec<ActiveContentFinding>) {
     }
 }
 
-fn scan_main_xml(
+fn scan_document_xml(
     xml: &[u8],
     family: OfficeFamily,
     part: &str,
     protection: &mut Vec<ProtectionFinding>,
     active: &mut Vec<ActiveContentFinding>,
 ) -> Result<(), ()> {
+    // Instructions can span runs, hyperlinks and revisions. Never evaluate or
+    // echo their text. Bound repeated evidence to one finding per kind and part.
+    let mut markers = std::collections::BTreeSet::new();
     walk_elements(xml, |local, element| {
-        if local == b"altChunk" {
-            active.push(ActiveContentFinding {
-                kind: ActiveContentKind::AltChunk,
-                evidence: clip(part, 160),
-            });
+        let marker = match (family, local) {
+            (_, b"altChunk") => Some(ActiveContentKind::AltChunk),
+            (OfficeFamily::Word, b"fldSimple" | b"instrText" | b"delInstrText" | b"fldChar") => {
+                Some(ActiveContentKind::WordField)
+            }
+            (OfficeFamily::Word, b"object" | b"objectEmbed" | b"objectLink" | b"OLEObject") => {
+                Some(ActiveContentKind::OleEmbedding)
+            }
+            (OfficeFamily::Word, b"control") => Some(ActiveContentKind::ActiveX),
+            _ => None,
+        };
+        if let Some(kind) = marker {
+            markers.insert(kind);
             return Ok(());
         }
         match family {
@@ -2076,17 +2102,12 @@ fn scan_main_xml(
             }
         }
         Ok(())
-    })
-}
-
-fn scan_word_protection(
-    xml: &[u8],
-    part: &str,
-    protection: &mut Vec<ProtectionFinding>,
-) -> Result<(), ()> {
-    walk_elements(xml, |local, element| {
-        scan_word_protection_element(local, element, part, protection)
-    })
+    })?;
+    active.extend(markers.into_iter().map(|kind| ActiveContentFinding {
+        kind,
+        evidence: clip(part, 160),
+    }));
+    Ok(())
 }
 
 fn scan_word_protection_element(

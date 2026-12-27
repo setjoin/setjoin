@@ -261,6 +261,12 @@ and leaves all feature defaults unchanged. Check `wopi_enabled` before opening.
 The launch must allow writes and identify a DOCX by extension and MIME type.
 `DocxHandoff::open` verifies size and SHA-256 and pins the actor and base version
 from that projection. A newer projection must never replace the original base.
+Before exposing the edit session, require both B01 editability and an editable
+[P01 source](../../mime/DOX.md#office-package-preflight-992). P01 further limits
+input to 20 MiB, 256 entries, 32 MiB expanded and its compression ratio cap.
+Return `DocxError::Preflight` with the reasons if the package fails this check,
+including a document marked final in custom properties. The launch alone
+does not establish permission to export a copy.
 
 [B01](../../office-docx/DOX.md#contract) limits apply to input and output
 (32 MiB package, 512 entries, 64 MiB expanded, 8 MiB document XML). Only

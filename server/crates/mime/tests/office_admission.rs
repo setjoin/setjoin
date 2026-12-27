@@ -553,6 +553,52 @@ fn report_is_json_ready_deterministic_and_never_mutates_the_input() {
 }
 
 #[test]
+fn only_the_namespace_bound_to_the_root_identifies_the_format() {
+    for xml in [
+        format!(r#"<w:document xmlns:w="urn:other" label="{WORD_NS}"/>"#),
+        format!(r#"<document xmlns:x="{WORD_NS}"/>"#),
+    ] {
+        assert_external(
+            &run("wrong.docx", &docx_with_main(xml.as_bytes())),
+            AdmissionReason::UnsupportedOoxmlVersion,
+        );
+    }
+    let valid = format!(r#"<document xmlns="{WORD_NS}" xmlns:s="{SHEET_NS}"><body/></document>"#);
+    assert_eq!(
+        run("valid.docx", &docx_with_main(valid.as_bytes())).outcome,
+        AdmissionOutcome::Editable
+    );
+    for suffix in ["<second/>", "trailing data", "<![CDATA[text]]>"] {
+        let bytes = docx_with_main(format!("{valid}{suffix}").as_bytes());
+        assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn word_fields_in_main_and_secondary_parts_never_activate() {
+    let main = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:fldSimple w:instr="DDEAUTO synthetic"/></w:body></w:document>"#
+    );
+    let header = format!(
+        r#"<w:hdr xmlns:w="{WORD_NS}"><w:r><w:instrText>DD</w:instrText></w:r><w:r><w:instrText>E synthetic</w:instrText></w:r></w:hdr>"#
+    );
+    for (part, bytes) in [
+        ("word/document.xml", docx_with_main(main.as_bytes())),
+        (
+            "word/header1.xml",
+            docx_with(&[("word/header1.xml", header.as_bytes())]),
+        ),
+    ] {
+        let report = run("field.docx", &bytes);
+        assert_external(&report, AdmissionReason::ActiveContentPresent);
+        assert_eq!(report.active_content.len(), 1);
+        assert_eq!(report.active_content[0].kind, ActiveContentKind::WordField);
+        assert_eq!(report.active_content[0].evidence, part);
+        assert_eq!(report.original.content_sha256, sha256_hex(&bytes));
+    }
+}
+
+#[test]
 fn strict_ooxml_namespace_is_recognized_as_strict() {
     let bytes = docx_with_main(&strict_document());
     let report = run("strict.docx", &bytes);
