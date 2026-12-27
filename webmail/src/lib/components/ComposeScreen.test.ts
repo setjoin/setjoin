@@ -1277,7 +1277,7 @@ describe('ComposeScreen', () => {
 			await waitFor(() => expect(get(composeStore).sessions).toHaveLength(2));
 			const restored = get(composeStore).sessions.find((item) => item.opts.restored);
 			expect(restored?.opts).toEqual(shared
-				? { draftId: 'eid-1', restored: true, accountId: '9200', from: 'sales@example.test' }
+				? { draftId: 'eid-1', restored: true, accountId: '9200', from: 'sales@example.test', delegateMode: 'send_as' }
 				: { draftId: 'eid-1', restored: true });
 			expect(emailSubmissionCancel).toHaveBeenCalledTimes(1);
 			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', shared ? '9200' : null);
@@ -1545,6 +1545,52 @@ describe('ComposeScreen', () => {
 				await submitAs('9200', 'team@example.test');
 			});
 
+			it.each([
+				['alias:sales%40example.test', 'sales@example.test', 'send_as'],
+				['onbehalf', member.email, 'send_on_behalf'],
+			])('requires reselection after Undo loses the %s grant', async (token, address, mode) => {
+				getDelegatedAccountsMock.mockResolvedValueOnce([{
+					id: '9200', name: 'team@example.test', isReadOnly: false,
+					grants: ['full_access', 'send_on_behalf'], sendAsAliases: ['sales@example.test'],
+				}]);
+				await mount();
+				await advance();
+				await select('s:9200:' + token);
+				await edit('Keep this draft');
+				await fireEvent.click(send());
+				await advance();
+				expect(emailSubmissionSetMock.mock.calls[0][0]['sub-1']).toMatchObject({ delegateMode: mode });
+				receipt.resolve({ kind: 'online', response: {
+					accountId: '9200', created: { 'sub-1': { id: 'pending' } },
+				} });
+				await advance();
+				await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+				await advance();
+				const restored = get(composeStore).sessions.find(item => item.opts.restored)!;
+				expect(restored.opts).toMatchObject({ accountId: '9200', from: address, delegateMode: mode });
+				unmount?.();
+				getDelegatedAccountsMock.mockResolvedValueOnce([{
+					id: '9200', name: 'team@example.test', isReadOnly: false,
+					grants: ['full_access'], sendAsAliases: [],
+				}]);
+				vi.mocked(emailGet).mockResolvedValueOnce([{
+					id: 'stage-1', subject: 'Keep this draft', from: [{ email: 'team@example.test' }],
+					to: [{ email: 'recipient@example.test' }], mailboxIds: { 'drafts-mb': true }, receivedAt: '2024-06-15T00:00:00Z',
+				}]);
+				unmount = render(ComposeScreen, { props: { session: restored } }).unmount;
+				await advance();
+				expect(subject()).toHaveValue('Keep this draft');
+				expect(from()).toHaveValue('');
+				expect(from()).toBeEnabled();
+				expect(send()).toBeDisabled();
+				await edit('Still here');
+				await advance(5000);
+				expect(emailSetMock).toHaveBeenCalledOnce();
+				await select('s:9200:as');
+				expect(from()).toHaveValue('s:9200:as');
+				expect(send()).toBeEnabled();
+			});
+
 			it('keeps both granted modes and restores the transient editor on Undo', async () => {
 				getDelegatedAccountsMock.mockResolvedValueOnce([{
 					id: '9300', name: 'support@example.test', isReadOnly: true,
@@ -1570,7 +1616,7 @@ describe('ComposeScreen', () => {
 				expect(screen.getByLabelText('Close')).toBeDisabled();
 				const id = get(composeStore).sessions[0].id;
 				composeStore.requestClose(id);
-				await fireEvent.keyDown(window, { key: 'Escape' });
+				expect(await fireEvent.keyDown(screen.getByTestId('compose-screen'), { key: 'Escape' })).toBe(false);
 				await advance(15000);
 				expect(get(composeStore).sessions[0]?.id).toBe(id);
 				pending.resolve({ cancelled: true });
@@ -1584,17 +1630,55 @@ describe('ComposeScreen', () => {
 				expect(emailSetMock).not.toHaveBeenCalled();
 			});
 
+			it('blocks discard through inline acceptance and toast cancellation', async () => {
+				await mount();
+				await advance();
+				await select('s:9300:onbehalf');
+				await submitAs('9300', member.email);
+				const id = get(composeStore).sessions[0].id;
+				composeStore.requestClose(id);
+				await advance();
+				expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull();
+				const accepted = { id: 'pending', emailId: '713' };
+				receipt.resolve({ kind: 'online', response: {
+					accountId: '9300', created: { 'sub-1': accepted },
+				} });
+				await advance();
+				const pending = deferred<JmapMethodResponse>();
+				vi.mocked(emailSubmissionCancel).mockReturnValueOnce(pending.promise);
+				const cancel = toasts.find(toast => toast.actionLabel === 'Cancel')!.onAction!;
+				void cancel();
+				await advance();
+				expect(emailSubmissionCancel).toHaveBeenCalledWith('713', '9300');
+				expect(screen.queryByRole('button', { name: 'Discard changes' })).toBeNull();
+				expect(screen.getByLabelText('Discard')).toBeDisabled();
+				composeStore.requestClose(id);
+				await advance();
+				expect(get(composeStore).sessions[0]?.id).toBe(id);
+				pending.resolve({ cancelled: true });
+				await advance();
+				expect(subject()).toHaveValue('Confirm sender');
+				expect(screen.getByLabelText('Close')).toBeEnabled();
+			});
+
 			it('keeps the text after revocation without retrying through a personal mailbox', async () => {
 				await mount();
 				await advance();
 				await select('s:9300:onbehalf');
 				await submitAs('9300', member.email);
+				getDelegatedAccountsMock.mockClear();
 				receipt.resolve({ kind: 'online', response: {
 					accountId: '9300', notCreated: { 'sub-1': { type: 'forbidden', description: 'Grant revoked' } },
 				} });
 				await advance();
 				expect(screen.getByText(t('compose.send_failed'))).toBeVisible();
 				expect(subject()).toHaveValue('Confirm sender');
+				expect(getDelegatedAccountsMock).toHaveBeenCalledOnce();
+				expect(from()).toHaveValue('');
+				expect(send()).toBeDisabled();
+				await select('s:9200:as');
+				expect(from()).toHaveValue('s:9200:as');
+				expect(send()).toBeEnabled();
 				expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
 				expect(emailSetMock).not.toHaveBeenCalled();
 			});
@@ -1702,7 +1786,7 @@ describe('ComposeScreen', () => {
 				expect(draftCalls()).toHaveLength(0);
 			});
 
-			it.each(['own', 'alias', 'behalf'])('pins the shared sender when selecting %s after autosave', async (choice) => {
+			it.each(['own', 'alias', 'behalf', 'after rejection'])('pins the shared sender after autosave (%s)', async (choice) => {
 				getDelegatedAccountsMock.mockResolvedValueOnce([{
 					id: '9200', name: 'team@example.test', isReadOnly: false,
 					grants: ['full_access', 'send_on_behalf'], sendAsAliases: ['sales@example.test'],
@@ -1740,6 +1824,24 @@ describe('ComposeScreen', () => {
 				]);
 				expect(from()).toBeDisabled();
 				expect(from().querySelector('option[value="s:9200:onbehalf"]')).toBeDisabled();
+				if (choice === 'after rejection') {
+					await fireEvent.click(send());
+					await advance();
+					expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+					receipt.resolve({ kind: 'online', response: {
+						accountId: '9200', notCreated: { 'sub-1': { type: 'forbidden', description: 'Grant revoked' } },
+					} });
+					await advance();
+					expect(from()).toHaveValue('');
+					expect(send()).toBeDisabled();
+					expect(from()).toBeEnabled();
+					await select(alias.value);
+					expect(from()).toHaveValue('');
+					await select('s:9200:as');
+					expect(from()).toBeDisabled();
+					expect(send()).toBeEnabled();
+					return;
+				}
 				await select(choice === 'own' ? 'own' : choice === 'alias' ? alias.value : 's:9200:onbehalf');
 				await edit('Keep this shared');
 				await advance(5000);

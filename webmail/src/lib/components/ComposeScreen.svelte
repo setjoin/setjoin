@@ -8,11 +8,11 @@
 	import { composeStore } from '$lib/stores/compose';
 	import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 	import { beginSend, MailWriteIssue, sendState, type Current, type DraftOutcome, type ReplyOutcome } from '$lib/stores/mailWrite';
-	import type { ComposeSession } from '$lib/stores/compose';
+	import type { ComposeOpts, ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
 	import { typedFetch } from '$lib/http';
 	import { createEdgeClient } from '$lib/edge/client';
-	import { loadSession, mailboxGet, emailGet, FULL_EMAIL_PROPS, emailSubmissionCancel, assistComplete, calendarEventResourceList, getDelegatedAccounts } from '$lib/jmap/client';
+	import { isJmapMethodError, loadSession, mailboxGet, emailGet, FULL_EMAIL_PROPS, emailSubmissionCancel, assistComplete, calendarEventResourceList, getDelegatedAccounts } from '$lib/jmap/client';
 	import type { DelegatedAccount } from '$lib/jmap/client';
 	import { emailTemplateList } from '$lib/jmap/emailTemplates';
 	import type { EmailTemplate } from '$lib/types/jmap';
@@ -92,7 +92,7 @@
 	// cross this exact own insertion and never a real user edit.
 	let replyQuoteRevision: { before: number; after: number } | null = null;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
-	let cancelTicket = $state.raw<{ id: string; account: string | null; from: string; encryptionMode: EncryptionMode; current: Current } | null>(null);
+	let cancelTicket = $state.raw<{ id: string; account: string | null; from: string; mode: ComposeOpts['delegateMode']; encryptionMode: EncryptionMode; current: Current } | null>(null);
 	// Keep the window identity stable through edits. Server IDs are scoped to
 	// their mailbox and can be opened independently in another compose window.
 	const draftKey = (account: string | null, id: string) => JSON.stringify(['compose-draft', account, id]);
@@ -217,9 +217,11 @@
 	};
 	const nonempty = (value: string) => typeof value === 'string' && value.trim().length > 0;
 	let fromSelectValue = $state('own');
+	const closeBlocked = $derived(cancellingInline || (sending && (submitOnly || compose.sentCopy.choice !== null)));
+	const discardBlocked = $derived(exitSaveBusy || compose.draftSaving || sending || pendingInline || cancellingInline);
 	const draftBlocked = $derived(sensitivityBlocked || encryptionRequested || submitOnly || !fromSelectValue);
-	let recoveringSender = $state(false);
-	let recoveredMode = $state<'send_as' | 'send_on_behalf'>();
+	let senderSelection = $state<'default' | 'restore' | 'reselect'>('default');
+	let recoveredMode = $state<ComposeOpts['delegateMode']>();
 	const delegateMode = (kind: MailIdentityKind) => kind === 'behalf' ? 'send_on_behalf' : 'send_as';
 	let senderOptions = $derived.by(() => {
 		const options: SenderOption[] = [];
@@ -256,23 +258,27 @@
 
 	// MailDraft/replace pins the final sender from the first save.
 	const sharedSenderLocked = $derived(!!compose.sharedAccountId &&
-		((!!compose.editingDraftId && !!fromSelectValue) || !!compose.sharedDraftSession || writeBlocked));
+		((!!compose.editingDraftId && !!fromSelectValue) || writeBlocked));
 
-	function canSelectAccount(account: string | null) {
+	function canSelectSender(sender: SenderOption) {
 		if (sharedSenderLocked) return false;
-		return account === compose.sharedAccountId ||
-			(!compose.editingDraftId && !compose.sharedDraftSession && !writeBlocked);
+		// A rejected leased draft can only be reauthorized for its pinned identity.
+		if (compose.sharedDraftSession) {
+			return senderSelection === 'reselect' && sender.account === compose.sharedAccountId &&
+				sender.email === compose.fromEmail && delegateMode(sender.kind) === recoveredMode;
+		}
+		return sender.account === compose.sharedAccountId || (!compose.editingDraftId && !writeBlocked);
 	}
 
 	function handleFromSelectChange(select: HTMLSelectElement) {
 		const sender = senderOptions.find(option => option.value === select.value);
 		// A sender alias may change within a mailbox. Never transfer a draft
 		// ID, lease or outstanding operation to another mailbox via From.
-		if (!sender || !canSelectAccount(sender.account)) {
+		if (!sender || !canSelectSender(sender)) {
 			select.value = fromSelectValue;
 			return;
 		}
-		recoveringSender = false;
+		senderSelection = 'default';
 		recoveredMode = undefined;
 		fromSelectValue = sender.value;
 		// An explicit sender change also retires the prior Undo and delayed
@@ -502,8 +508,8 @@
 		// falls back to opts.from/userEmail like the personal path.
 		const sharedId = opts.accountId ?? null;
 		compose.sharedAccountId = sharedId;
-		recoveringSender = !!(opts.isRecoveredSnapshot && opts.from);
-		recoveredMode = recoveringSender ? opts.delegateMode : undefined;
+		senderSelection = opts.from && (opts.isRecoveredSnapshot || (sharedId && opts.restored)) ? 'restore' : 'default';
+		recoveredMode = senderSelection === 'restore' ? opts.delegateMode : undefined;
 		if (sharedId) {
 			fromSelectValue = 's:' + sharedId + ':as'; // corrected below once sharedAccounts loads, if onbehalf-only
 		} else {
@@ -650,14 +656,14 @@
 	// stable even when another option has the same address.
 	$effect(() => {
 		const id = compose.sharedAccountId;
-		if (!mountedLogin() || closed) return;
+		if (!mountedLogin() || closed || senderSelection === 'reselect') return;
 		const choices = senderOptions.filter(option => option.account === id);
 		const matches = choices.filter(option => option.email.toLowerCase() === compose.fromEmail.toLowerCase() &&
 			(!recoveredMode || delegateMode(option.kind) === recoveredMode));
-		const sender = recoveringSender && matches.length !== 1 ? undefined :
+		const sender = senderSelection === 'restore' && matches.length !== 1 ? undefined :
 			matches.find(option => option.value === fromSelectValue) ?? matches[0] ?? (id ? choices[0] : undefined);
 		if (!sender) {
-			if (recoveringSender) fromSelectValue = '';
+			if (senderSelection === 'restore') fromSelectValue = '';
 			return;
 		}
 		fromSelectValue = sender.value;
@@ -762,7 +768,7 @@
 	function requestClose(source: 'escape' | 'close' | 'dock') {
 		const currentSession = session;
 		if (!currentSession || closed || !mountedLogin()) return;
-		if (cancellingInline || (sending && compose.sentCopy.choice !== null)) return;
+		if (closeBlocked) return;
 		if (exitPromptOpen) {
 			if (source !== 'dock' || !currentSession.minimized) return;
 			composeStore.restore(currentSession.id);
@@ -807,7 +813,7 @@
 	}
 
 	function discardExitPrompt() {
-		if (exitSaveBusy || compose.draftSaving || sending) return;
+		if (discardBlocked) return;
 		exitPromptOpen = false;
 		exitSaveOutcome = 'idle';
 		localSaveError = false;
@@ -976,7 +982,7 @@
 		mailboxError = '';
 		try {
 			if (!foldersOnly) {
-				const discovery = await loadSession({ signal });
+				const discovery = await loadSession({ signal, fresh: senderSelection !== 'default' });
 				if (!current()) return;
 				primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
 				// Use the same discovery as the primary ID. A folder error
@@ -1187,7 +1193,8 @@
 				return;
 			}
 			const editorHydration = compose.applyHydration(hydration, () => {
-				compose.fromEmail = email.from?.[0]?.email || userEmail || '';
+				// On-behalf mail can have the shared From header but uses the actor selector.
+				if (senderSelection === 'default') compose.fromEmail = email.from?.[0]?.email || userEmail || '';
 				compose.to = email.to?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.cc = email.cc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.bcc = email.bcc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
@@ -1330,6 +1337,7 @@
 		const account = compose.sharedAccountId;
 		const from = compose.fromEmail;
 		const inline = submitOnly;
+		const mode = account && sender ? delegateMode(sender.kind) : undefined;
 		const encryptionMode = compose.encryptionMode;
 		let outcome: ReplyOutcome = 'failed';
 		sending = true;
@@ -1337,7 +1345,7 @@
 		try {
 			const result = await compose.createAndSubmit(
 				editorRef, userEmail, scheduleMode, onSendUndoWindowSeconds, current, write.trackDraft,
-				account && sender ? { mode: delegateMode(sender.kind), submitOnly: inline } : undefined,
+				mode ? { mode, submitOnly: inline } : undefined,
 			);
 			if ('queued' in result) {
 				outcome = 'queued';
@@ -1364,7 +1372,8 @@
 			const bookedRoom = includeMeeting ? meetingStore.selectedRoom?.name : undefined;
 
 			pendingInline = inline;
-			if (!pendingInline) resetForm();
+			if (pendingInline) exitPromptOpen = false;
+			else resetForm();
 			filing = result.copy ?? null;
 
 			// Toast composition (Task 10)
@@ -1386,7 +1395,7 @@
 			const afterReset = captureEditor();
 			const grant = sharedAccounts.find((entry) => entry.id === account);
 			const valid = () => afterReset() && (!account || (!!grant && sharedAccounts.includes(grant)));
-			const ticket = { id: emailId, account, from, encryptionMode, current: valid };
+			const ticket = { id: emailId, account, from, mode, encryptionMode, current: valid } as const;
 			cancelTicket = ticket;
 			undoSendEmailId = emailId;
 			undoCountdown = onSendUndoWindowSeconds;
@@ -1421,6 +1430,14 @@
 				return;
 			}
 			if (!current()) return;
+			if (account && ((e instanceof SubmissionMarkerError && e.code === 'forbidden') || isJmapMethodError(e, 'forbidden'))) {
+				// Even unchanged discovery cannot authorize an automatic retry.
+				senderSelection = 'reselect';
+				recoveredMode = mode;
+				fromSelectValue = '';
+				sharedAccounts = [];
+				void loadMailboxes();
+			}
 			if (e instanceof ProtectionError) {
 				error = t(`protection.${e.code}`);
 			} else if (e instanceof MailWriteIssue && e.reason === 'unavailable') {
@@ -1496,7 +1513,7 @@
 			}
 			composeStore.open({
 				draftId: ticket.id, restored: true,
-				...(ticket.account ? { accountId: ticket.account, from: ticket.from } : {}),
+				...(ticket.account ? { accountId: ticket.account, from: ticket.from, delegateMode: ticket.mode } : {}),
 				...(ticket.encryptionMode !== 'standard' ? { encryptionMode: ticket.encryptionMode } : {}),
 			});
 		} catch {
@@ -1534,7 +1551,7 @@
 		showMore = false; scheduleMode = 'now';
 		showSignatureMenu = false; showTemplateMenu = false; attachmentWarningShown = false;
 		showOrganizationTemplates = false;
-		recoveringSender = false;
+		senderSelection = 'default';
 		recoveredMode = undefined;
 		fromSelectValue = 'own';
 		compose.fromEmail = userEmail;
@@ -1668,7 +1685,12 @@
 
 	function triggerFilePicker() { document.getElementById(`${uid}-file`)?.click(); }
 
-	function discard() { resetForm(); error = ''; if (session) composeStore.close(session.id); }
+	function discard() {
+		if (discardBlocked) return;
+		resetForm();
+		error = '';
+		if (session) composeStore.close(session.id);
+	}
 
 	function addCategory() {
 		const cat = compose.newCategory.trim();
@@ -1753,7 +1775,7 @@
 			<IconButton label={t('compose.minimize')} variant="ghost" size="sm" onclick={() => session && composeStore.minimize(session.id)}>
 				<Icon name="Minus" size={16} />
 			</IconButton>
-			<IconButton label={t('compose.close')} disabled={cancellingInline} variant="ghost" size="sm" onclick={() => requestClose('close')}>
+			<IconButton label={t('compose.close')} disabled={closeBlocked} variant="ghost" size="sm" onclick={() => requestClose('close')}>
 				<Icon name="X" size={16} />
 			</IconButton>
 		</div>
@@ -1836,7 +1858,7 @@
 						{#if !fromSelectValue}<option disabled value="">{t('compose.reselect_sender')}</option>{/if}
 						{#each senderOptions as sender (sender.identity.key)}
 							<optgroup label={sender.identity.label}>
-								<option value={sender.value} disabled={!canSelectAccount(sender.account)}>{sender.label}</option>
+								<option value={sender.value} disabled={!canSelectSender(sender)}>{sender.label}</option>
 							</optgroup>
 						{/each}
 					</select>
@@ -2206,7 +2228,7 @@
 						<span class="draft-save-error" role="button" tabindex="0" onclick={() => { void saveDraft(); }} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void saveDraft(); } }}>
 							{t('compose.draftNotSaved')}</span>
 					{/if}
-					<IconButton label={t('compose.discard')} onclick={discard} disabled={exitSaveBusy || compose.draftSaving || sending} variant="ghost" size="sm">
+					<IconButton label={t('compose.discard')} onclick={discard} disabled={discardBlocked} variant="ghost" size="sm">
 						<Icon name="Trash2" size={16} />
 					</IconButton>
 				</div>
@@ -2434,7 +2456,7 @@
 		<Button variant="secondary" size="sm" onclick={minimizeExitPrompt}>
 			{t('compose.exit_minimize')}
 		</Button>
-		<Button variant="ghost" size="sm" disabled={exitSaveBusy || compose.draftSaving || sending} onclick={discardExitPrompt}>
+		<Button variant="ghost" size="sm" disabled={discardBlocked} onclick={discardExitPrompt}>
 			{t('compose.exit_discard')}
 		</Button>
 		</div>
