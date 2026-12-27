@@ -95,7 +95,7 @@ describe('TOTP replay protection (RFC 6238)', () => {
 	it('removes controls, bidi marks, line separators and grapheme joiners from formatted counts', () => {
 		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
 		vi.spyOn(prototype, 'format', 'get').mockReturnValue(
-			() => '\u034f\u0000\u0085\u20661\u2028,\u200b23\u20294\u2069\ufeff\u034f'
+			() => '\u034f\u0000\u0085\u2066\u00a0\u202f\u3000\u115f\u1160\u3164\uffa01\u2028,\u200b23\u20294\u2069\ufeff\u034f\u180b\u180f\ufe00\ufe0f\u{e0100}\u{e01ef}'
 		);
 		render(Panel, { props: { report } });
 		expect(screen.getAllByRole('definition').map(dd => dd.textContent)).toEqual(Array<string>(4).fill('1,234'));

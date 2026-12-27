@@ -126,8 +126,7 @@
 		return numbers.format(n)
 			.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')
 			.replaceAll("\u034f", "")
-			.replace(/\p{White_Space}/gu, '')
-			.replace(/[\u115f\u1160\u3164\uffa0]|[\ufe00-\ufe0f]|[\u{e0100}-\u{e01ef}]/gu, '');
+			.replace(/[\p{Zs}\p{Variation_Selector}\u115f\u1160\u3164\uffa0]/gu, '');
 	}
 
 	let header: HTMLElement;
