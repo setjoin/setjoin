@@ -8,6 +8,7 @@
 import type { AppId } from '$lib/types/jmap';
 import type { ConsoleId } from '$lib/admin/consoles';
 import type { IconName } from '$lib/components/Icon.svelte';
+import { suiteIcon } from './suiteApps';
 
 /** Re-exported from ConsoleId — single source of truth. */
 export type AdminConsoleId = ConsoleId;
@@ -26,15 +27,15 @@ export interface NavAdmin {
 }
 
 export const RAIL_APPS = [
-	{ id: 'mail',      icon: 'Inbox',          path: '/inbox',     prefixes: ['/inbox'] },
-	{ id: 'calendar',  icon: 'Calendar',       path: '/calendar',  prefixes: ['/calendar'] },
-	{ id: 'contacts',  icon: 'Users',          path: '/contacts',  prefixes: ['/contacts'] },
-	{ id: 'tasks',     icon: 'SquareCheck',    path: '/tasks',     prefixes: ['/tasks'] },
-	{ id: 'notes',     icon: 'FileText',       path: '/notes',     prefixes: ['/notes'] },
-	{ id: 'approvals', icon: 'ClipboardCheck', path: '/approvals', prefixes: ['/approvals'] },
-	{ id: 'drive',     icon: 'HardDrive',      path: '/drive',     prefixes: ['/drive'] },
-	{ id: 'chat',      icon: 'MessageCircle',  path: '/chat',      prefixes: ['/chat'] },
-	{ id: 'meet',      icon: 'Video',          path: '/meet',      prefixes: ['/meet'] },
+	{ id: 'mail',      icon: suiteIcon('mail'),      path: '/inbox',     prefixes: ['/inbox'] },
+	{ id: 'calendar',  icon: 'Calendar',             path: '/calendar',  prefixes: ['/calendar'] },
+	{ id: 'contacts',  icon: 'Users',                path: '/contacts',  prefixes: ['/contacts'] },
+	{ id: 'tasks',     icon: 'SquareCheck',          path: '/tasks',     prefixes: ['/tasks'] },
+	{ id: 'notes',     icon: suiteIcon('notes'),     path: '/notes',     prefixes: ['/notes'] },
+	{ id: 'approvals', icon: suiteIcon('approvals'), path: '/approvals', prefixes: ['/approvals'] },
+	{ id: 'drive',     icon: suiteIcon('drive'),     path: '/drive',     prefixes: ['/drive'] },
+	{ id: 'chat',      icon: 'MessageCircle',        path: '/chat',      prefixes: ['/chat'] },
+	{ id: 'meet',      icon: suiteIcon('meet'),      path: '/meet',      prefixes: ['/meet'] },
 ] as const satisfies readonly NavApp[];
 
 /** Canonical app launch order, derived from the visible catalog. */

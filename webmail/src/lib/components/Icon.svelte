@@ -5,6 +5,7 @@
   import Archive from 'lucide-svelte/icons/archive';
   import ArrowLeft from 'lucide-svelte/icons/arrow-left';
   import ArrowLeftRight from 'lucide-svelte/icons/arrow-left-right';
+  import ArrowRightLeft from 'lucide-svelte/icons/arrow-right-left';
   import Cloud from 'lucide-svelte/icons/cloud';
   import CloudOff from 'lucide-svelte/icons/cloud-off';
   import BarChart3 from 'lucide-svelte/icons/bar-chart-3';
@@ -86,6 +87,7 @@
   import Pencil from 'lucide-svelte/icons/pencil';
   import Plus from 'lucide-svelte/icons/plus';
   import PlusCircle from 'lucide-svelte/icons/plus-circle';
+  import Presentation from 'lucide-svelte/icons/presentation';
   import Printer from 'lucide-svelte/icons/printer';
   import Quote from 'lucide-svelte/icons/quote';
   import RefreshCw from 'lucide-svelte/icons/refresh-cw';
@@ -126,6 +128,9 @@
   import Route from 'lucide-svelte/icons/route';
   import Zap from 'lucide-svelte/icons/zap';
   import Table from 'lucide-svelte/icons/table';
+  import Table2 from 'lucide-svelte/icons/table-2';
+  import StickyNote from 'lucide-svelte/icons/sticky-note';
+  import Workflow from 'lucide-svelte/icons/workflow';
   import Rows3 from 'lucide-svelte/icons/rows-3';
   import Columns3 from 'lucide-svelte/icons/columns-3';
   import BetweenHorizontalEnd from 'lucide-svelte/icons/between-horizontal-end';
@@ -167,6 +172,7 @@
     Mic, Square, Pin, Bookmark,
     MicOff, VideoOff, ScreenShare, ScreenShareOff, Hand, PhoneOff,
     Captions, CaptionsOff,
+    ArrowRightLeft, Presentation, StickyNote, Table2, Workflow,
   } as const;
 
   export type IconName = keyof typeof iconMap;

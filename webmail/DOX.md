@@ -3588,6 +3588,8 @@ remain pending. No product acceptance or rollout is granted.
 
 **Navigation config (`src/lib/nav/navConfig.ts`):**
 
+- [Suite catalog](src/lib/nav/suiteApps.ts) defines the ten 合集集 products in [ARCH-048 Scheme B](../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md) order. All locales carry the formal and short Chinese names under `suite.app.*`. Shell destinations share the catalog icons and use localized `app.*` labels (two Hanzi in Chinese, including 流程 for `approvals`).
+- `visibleSuiteApps` reads the raw effective app map and explicit slice flags for Word, Grid, Slide and Migrate. PdfSet requires `apps.pdf === true`. Keep PDF outside `AppId`, `APP_IDS` and the rail until discovery and a landing route support it. Catalog visibility grants no access.
 - `AdminConsoleId` type (`mail | system | logs | auth | access`), `NavApp` and `NavAdmin` interfaces, `RAIL_APPS` and `RAIL_ADMIN` constant arrays. Single source of truth for all nav item definitions; imported by `AppRail.svelte` and `GlobalDrawer.svelte`. Extract here instead of duplicating in each component.
 
 **Admin console model (`src/lib/admin/consoles.ts`):**
