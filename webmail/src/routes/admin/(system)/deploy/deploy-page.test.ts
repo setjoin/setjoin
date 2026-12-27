@@ -154,6 +154,26 @@ describe('deploy wizard state machine', () => {
 		unmount();
 	});
 
+	it('refreshes the winning run when another administrator starts during review', async () => {
+		api.fetch.mockResolvedValueOnce(response(emptyStatus()))
+			.mockResolvedValueOnce({ ...response({}), ok: false, status: 409 })
+			.mockResolvedValueOnce(response(emptyStatus({ status: 'deploying' })));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(EMPTY_TEXT);
+		await fillHosts(['node.test', 'NODE.test:22', 'third.test']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		expect(screen.getByRole('alert')).toHaveTextContent('Duplicate host: NODE.test:22');
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await fillHosts(['node.test', 'node.test:2222', 'third.test']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		await fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Confirm deployment' }));
+		expect(await screen.findByRole('button', { name: 'Cancel Deployment' })).toBeEnabled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Deployment cannot start');
+		expect(startCalls()).toHaveLength(1);
+		expect(statusCalls()).toHaveLength(2);
+	});
+
 	it('surfaces a start failure, closes the review, and allows retrying', async () => {
 		let failStart = true;
 		api.fetch.mockImplementation(async (path: string) => {
@@ -311,6 +331,23 @@ describe('deploy wizard state machine', () => {
 		await waitFor(() => expect(screen.getByText('Complete')).toBeInTheDocument());
 		expect(calls).toBe(2);
 		second.unmount();
+	});
+
+	it('keeps tracking through idle snapshots after an active status', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		for (const status of ['deploying', '', 'config', 'done']) {
+			api.fetch.mockResolvedValueOnce(response(emptyStatus({ status })));
+		}
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText('Deploying');
+		for (let i = 0; i < 2; i++) {
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(screen.queryByRole('button', { name: 'Start Deployment' })).toBeNull();
+			expect(document.querySelector('[data-deploy-poll-error]')).toBeTruthy();
+		}
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(screen.getByText('Complete')).toBeInTheDocument();
 	});
 
 	it('stops polling after leaving the page', async () => {

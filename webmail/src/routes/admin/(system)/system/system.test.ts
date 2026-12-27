@@ -1166,6 +1166,37 @@ describe('admin system operations', () => {
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 	});
 
+	it('retains a logo-only draft when the old URL survives and resends it on retry', async () => {
+		vi.stubGlobal('URL', class extends URL {
+			static createObjectURL() { return 'blob:preview'; }
+		});
+		const original = mocks.fetch.getMockImplementation()!;
+		const uploads: FormData[] = [];
+		let logoUrl = '/old.png';
+		mocks.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path !== '/admin/branding') return original(path, init);
+			if (init?.method === 'POST') uploads.push(init.body as FormData);
+			return response({ name: 'Acme', logoUrl });
+		});
+		await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		await waitFor(() => expect(screen.getByLabelText('Brand name')).toHaveValue('Acme'));
+		const logo = new File(['image'], 'new.png', { type: 'image/png' });
+		await fireEvent.change(screen.getByLabelText('Logo'), { target: { files: [logo] } });
+		const save = screen.getByRole('button', { name: 'Save Branding' });
+		await fireEvent.click(save);
+		await waitFor(() => expect(document.querySelector('[data-branding-state="save-failed"]')).toBeTruthy());
+		expect(document.querySelector('[data-brand-dirty="true"]')).toBeTruthy();
+		expect(screen.getByAltText('Logo preview')).toHaveAttribute('src', 'blob:preview');
+		expect(screen.queryByText('Branding saved.')).toBeNull();
+
+		logoUrl = '/blob/branding/logo';
+		await fireEvent.click(save);
+		expect(await screen.findByText('Branding saved.')).toBeInTheDocument();
+		expect(uploads.map(form => (form.get('logo') as File).name)).toEqual(['new.png', 'new.png']);
+		expect(document.querySelector('[data-brand-dirty="false"]')).toBeTruthy();
+		expect(screen.getByAltText('Logo preview')).toHaveAttribute('src', logoUrl);
+	});
+
 	it('keeps the branding draft until a valid matching read-back confirms the save', async () => {
 		const original = mocks.fetch.getMockImplementation()!;
 		let current: unknown = { name: 'Acme', logoUrl: '' };
@@ -1304,15 +1335,80 @@ describe('admin system operations', () => {
 		await fireEvent.input(dialog.getByLabelText('SSH private key'), { target: { value: 'mock-key' } });
 		const standby = dialog.getByLabelText('Standby server IPs (comma-separated)');
 		const review = dialog.getByRole('button', { name: 'Review deployment targets' });
-		await fireEvent.input(standby, { target: { value: 'A.test, b.test' } });
+		await fireEvent.input(standby, { target: { value: 'A.test:22, b.test' } });
 		await fireEvent.click(review);
-		expect(dialog.getByText(/Duplicate host: A.test/)).toBeInTheDocument();
+		expect(dialog.getByText(/Duplicate host: A.test:22/)).toBeInTheDocument();
 		await fireEvent.input(standby, { target: { value: 'b.test, c.test' } });
 		await fireEvent.click(review);
 		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm deployment' }));
 		expect(await dialog.findByRole('alert')).toHaveTextContent('Deployment cannot start');
 		await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
 		expect(mocks.fetch).not.toHaveBeenCalledWith('/admin/deploy/start', expect.anything());
+	});
+
+	async function reviewHA() {
+		await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		await fireEvent.click(screen.getByRole('button', { name: 'Enable HA' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		await fireEvent.input(dialog.getByLabelText('Primary node IP (this server)'), { target: { value: 'a.test' } });
+		await fireEvent.input(dialog.getByLabelText('Standby server IPs (comma-separated)'), {
+			target: { value: 'b.test, c.test' },
+		});
+		await fireEvent.input(dialog.getByLabelText('SSH private key'), { target: { value: 'mock-key' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Review deployment targets' }));
+		return dialog;
+	}
+
+	it.each(['cancel', 'revoke'])('discards pending HA preflight after %s', async (action) => {
+		const dialog = await reviewHA();
+		let finish!: (result: ReturnType<typeof response>) => void;
+		const pending = new Promise<ReturnType<typeof response>>(resolve => { finish = resolve; });
+		mocks.fetch.mockReturnValueOnce(pending);
+		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm deployment' }));
+		expect(mocks.fetch).toHaveBeenLastCalledWith('/admin/deploy/status');
+		if (action === 'cancel') await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+		else setAdminPermissions(['system.config']);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		allowAll();
+		await fireEvent.click(screen.getByRole('button', { name: 'Enable HA' }));
+		finish(response({ status: '' }));
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(screen.getByLabelText('SSH private key')).toHaveValue('');
+		expect(mocks.fetch).not.toHaveBeenCalledWith('/admin/deploy/start', expect.anything());
+	});
+
+	it('reports a competing start after an idle HA preflight without claiming acceptance', async () => {
+		const dialog = await reviewHA();
+		mocks.fetch.mockResolvedValueOnce(response({ status: '' })).mockResolvedValueOnce(errorResponse(409));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm deployment' }));
+		expect(await screen.findByText(/Status: Deployment cannot start/)).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Enable HA' })).toBeEnabled();
+		expect(mocks.fetch.mock.calls.filter(([path]) => path === '/admin/deploy/start')).toHaveLength(1);
+	});
+
+	it.each(['done', 'failed', 'resumed'])('tracks HA through idle snapshots until %s', async (outcome) => {
+		const dialog = await reviewHA();
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm deployment' }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.getByText('Status: Deployment started')).toBeInTheDocument();
+		for (const status of ['', 'config', 'verifying']) {
+			mocks.fetch.mockResolvedValueOnce(response({ status }));
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(screen.getByRole('button', { name: 'Deploying...' })).toBeDisabled();
+			expect(screen.getByText(status === 'verifying' ? 'Status: verifying'
+				: 'Status: Deployment status is unknown')).toBeInTheDocument();
+		}
+		mocks.fetch.mockResolvedValueOnce(response({ status: outcome }));
+		await vi.advanceTimersByTimeAsync(5000);
+		if (outcome === 'resumed') {
+			expect(screen.getByText(/Previous deployment was interrupted/)).toHaveTextContent('deployment wizard');
+		} else {
+			expect(screen.getByText('Status: ' + outcome)).toBeInTheDocument();
+		}
+		expect(screen.getByRole('button', { name: 'Enable HA' })).toBeEnabled();
+		await vi.advanceTimersByTimeAsync(10000);
+		expect(mocks.fetch.mock.calls.filter(([path]) => path === '/admin/deploy/status')).toHaveLength(5);
 	});
 
 	it('resets haDeploying and surfaces an error toast without leaking SSH key when deploy/start rejects', async () => {

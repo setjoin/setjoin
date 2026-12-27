@@ -165,7 +165,8 @@
 			const data = await resp.json().catch(() => null);
 			if (!mounted || request !== statusRequest) return false;
 			const next = asDeployState(data);
-			if (!next) {
+			// An idle snapshot cannot confirm the outcome of a tracked run.
+			if (!next || (pollTimer !== null && deploymentPhase(next.status) === 'empty')) {
 				statusConfirmed = false;
 				if (deployState) {
 					pollError = t('admin.deploy.refresh_failed');
@@ -235,12 +236,18 @@
 		cancelError = '';
 		cancelInfo = '';
 		try {
-			await adminFetch('/admin/deploy/start', {
+			const res = await adminFetch('/admin/deploy/start', {
+				allowStatuses: [409],
 				method: 'POST',
 				body: JSON.stringify({ nodes: payload })
 			});
 			if (!mounted) return;
 			confirmOpen = false;
+			if (res.status === 409) {
+				error = t('admin.system.ha_blocked');
+				await loadStatus('retry');
+				return;
+			}
 			// 202 means the server accepted the run; show it as active immediately and
 			// confirm through the same status endpoint (never assume a fixed duration).
 			deployState = {

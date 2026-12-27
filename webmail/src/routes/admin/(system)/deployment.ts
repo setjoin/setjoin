@@ -23,5 +23,6 @@ export function allowsDeployment(status: unknown) {
 }
 
 export function duplicateHost(hosts: string[]) {
-	return hosts.find((host, i) => hosts.slice(0, i).some(other => other.toLowerCase() === host.toLowerCase()));
+	const endpoints = hosts.map(host => host.trim().toLowerCase().replace(/:0*22$/, ''));
+	return hosts.find((_, i) => endpoints.indexOf(endpoints[i]) !== i);
 }

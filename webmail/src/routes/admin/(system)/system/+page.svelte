@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onDestroy, onMount, untrack } from 'svelte';
-	import { allowsDeployment, duplicateHost } from '../deployment';
+	import { allowsDeployment, deploymentPhase, duplicateHost } from '../deployment';
 	import ServerVersion from './ServerVersion.svelte';
 	import { adminFetch, adminSystemVersion, type SystemVersion } from '$lib/admin/client';
 	import { adminHealth, type HealthCheck } from '$lib/admin/health';
@@ -553,7 +553,7 @@
 			const res = await adminFetch('/admin/branding', { method: 'POST', body: form });
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			const current = await readBranding();
-			if (current.name !== brandName || (brandLogoFile && !current.logoUrl)) {
+			if (current.name !== brandName || (brandLogoFile && current.logoUrl !== '/blob/branding/logo')) {
 				brandError = t('admin.system.branding_save_failed');
 				return;
 			}
@@ -852,6 +852,10 @@
 			const res = await adminFetch('/admin/deploy/status');
 			const data = res.ok ? await res.json() : null;
 			if (request !== haRequest || !canUpgrade) return;
+			if (deploymentPhase(data?.status) === 'resumed') {
+				haCheckError = interruptedDeployment();
+				return;
+			}
 			if (!allowsDeployment(data?.status)) {
 				haCheckError = t('admin.system.ha_blocked');
 				return;
@@ -875,11 +879,17 @@
 
 		try {
 			const res = await adminFetch('/admin/deploy/start', {
+				allowStatuses: [409],
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ nodes }),
 			});
 			if (!componentAlive) return;
+			if (res.status === 409) {
+				haStatus = t('admin.system.ha_blocked');
+				haDeploying = false;
+				return;
+			}
 			if (!res.ok) throw new Error('Deployment rejected');
 			haStatus = 'Deployment started';
 			haPoll = setTimeout(refreshHA, 5000);
@@ -892,14 +902,24 @@
 		}
 	}
 
+	function interruptedDeployment() {
+		return `${t('admin.deploy.resumed_title')}. ${t('admin.system.ha_blocked')}`;
+	}
+
 	async function refreshHA() {
 		try {
 			const res = await adminFetch('/admin/deploy/status');
 			const data = res.ok ? await res.json() : null;
 			if (!componentAlive) return;
-			haStatus = typeof data?.status === 'string' && data.status
-				? data.status : t('admin.deploy.unknown_title');
-			if (allowsDeployment(data?.status)) {
+			const phase = deploymentPhase(data?.status);
+			if (phase === 'resumed') {
+				haStatus = interruptedDeployment();
+				haDeploying = false;
+				return;
+			}
+			haStatus = phase === 'empty' || phase === 'unknown'
+				? t('admin.deploy.unknown_title') : data.status;
+			if (phase === 'done' || phase === 'failed') {
 				haDeploying = false;
 				return;
 			}
@@ -1234,7 +1254,7 @@
 	<Card>
 		{#snippet children()}
 			<div class="sj-ha-row">
-				<span>Status: {haStatus || 'Single Node — No Failover'}</span>
+				<span role="status">Status: {haStatus || 'Single Node — No Failover'}</span>
 				<Button variant="primary" size="sm" onclick={enableHA} disabled={haDeploying || !canUpgrade}>
 					{haDeploying ? 'Deploying...' : 'Enable HA'}
 				</Button>

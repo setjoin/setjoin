@@ -2971,9 +2971,12 @@ The System HA dialog and deployment wizard share the status and host rules in
 `src/routes/admin/(system)/deployment.ts`. The dialog reviews one primary and
 exactly two standbys and checks current status before submission. Closing it
 invalidates pending checks. Both reviews close on loss of `system.upgrade`.
-An unfamiliar status during wizard polling cannot establish termination.
+Compare SSH hosts case-insensitively with port 22 as the default. A conflicting
+start returns 409 and the wizard refreshes status. During polling, empty,
+config and unknown states cannot confirm termination. Done and failed end
+tracking. Resumed stops automatic checks and directs operators to recovery.
 Branding writes can partially succeed. Keep the draft until the read-back
-confirms the name and a logo URL for an uploaded logo. The URL alone cannot
+confirms the name and `/blob/branding/logo` for an uploaded logo. The URL alone cannot
 verify the uploaded bytes.
 
 ### Migration project authorization (H01, #1006)
