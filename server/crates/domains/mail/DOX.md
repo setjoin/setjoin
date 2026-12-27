@@ -256,3 +256,17 @@ Private notes stay out. Replacements and clears require per-field choices.
 No uploads, image fetches, writes or delivery. Outlook Classic comparison
 remains unverified. Focused lane from `server/` is
 `cargo test --locked -p setjoin-calendar --lib vcard_exchange::tests`.
+
+## Organization address maps
+
+[U06 Stage A (#1019)](../calendar/src/org_address_map.rs) lives in
+`setjoin-calendar`, the [Contacts owner](../calendar/DOX.md#contacts-slice-contacts-297).
+The in-memory planner names the approved HTTPS host and discloses whether
+it receives the selected postal address or coordinates. Open rechecks the
+tenant, member, selection, approved template, connectivity and availability.
+Change the selection ID on edits or reselection. Cancellation, offline use
+and missing, disabled or unavailable services leave a valid address copyable.
+
+Synthetic unit cases follow the [Webmail contract](../../../../webmail/DOX.md#organization-address-maps-1019).
+Live policy, navigation, isolated provider calls and Outlook Classic comparison
+remain unverified.
