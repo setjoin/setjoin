@@ -99,20 +99,12 @@
 		};
 	}
 
-	function isAbortError(error: unknown): boolean {
-		return (
-			error !== null &&
-			typeof error === 'object' &&
-			'name' in error &&
-			(error as { name?: unknown }).name === 'AbortError'
-		);
-	}
-
 	function isUnknownOutcomeProblem(
 		response: Response,
 		problem: Record<string, unknown> | undefined
 	): boolean {
 		if (response.status !== 503) return false;
+		if (problem?.error_description === 'operation outcome unknown') return true;
 		const detail = typeof problem?.detail === 'string' ? problem.detail : '';
 		const title = typeof problem?.title === 'string' ? problem.title : '';
 		const code = typeof problem?.code === 'string' ? problem.code : '';
@@ -228,8 +220,8 @@
 				errorState = 'error';
 				errorMessage = oauthDesc || t('agent.oauth.load_error');
 			}
-		} catch (error) {
-			if (generation !== viewGeneration || controller.signal.aborted || isAbortError(error)) {
+		} catch {
+			if (generation !== viewGeneration || controller.signal.aborted) {
 				return;
 			}
 			errorState = 'error';
@@ -370,7 +362,8 @@
 			const errObj = error as Record<string, unknown> | undefined;
 			if (response.ok || isUnknownOutcomeProblem(response, errObj)) {
 				outcomeUnknown = true;
-				outcomeUnknownDetail = typeof errObj?.detail === 'string' ? errObj.detail : '';
+				const detail = errObj?.error_description ?? errObj?.detail;
+				outcomeUnknownDetail = typeof detail === 'string' ? detail : '';
 				return;
 			}
 			submitError =
@@ -379,12 +372,11 @@
 					: typeof errObj?.detail === 'string'
 						? errObj.detail
 						: t('agent.oauth.approve_error');
-		} catch (error) {
+		} catch {
 			if (
 				requestGeneration !== viewGeneration ||
 				requestIdentity !== identityKey ||
-				controller.signal.aborted ||
-				isAbortError(error)
+				controller.signal.aborted
 			) {
 				return;
 			}

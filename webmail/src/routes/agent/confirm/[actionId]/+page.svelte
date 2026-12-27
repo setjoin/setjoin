@@ -169,15 +169,6 @@
 			}));
 	}
 
-	function isAbortError(error: unknown): boolean {
-		return (
-			error !== null &&
-			typeof error === 'object' &&
-			'name' in error &&
-			(error as { name?: unknown }).name === 'AbortError'
-		);
-	}
-
 	/**
 	 * A 503 can mean the server committed the decision but could not confirm the
 	 * result (`UnknownExecution` / `UnknownOutcome` in the agent adapter). Treat
@@ -281,8 +272,8 @@
 				errorMessage =
 					typeof problem?.detail === 'string' ? problem.detail : t('agent.confirm.load_error');
 			}
-		} catch (error) {
-			if (generation !== viewGeneration || controller.signal.aborted || isAbortError(error)) {
+		} catch {
+			if (generation !== viewGeneration || controller.signal.aborted) {
 				return;
 			}
 			errorState = 'error';
@@ -453,12 +444,11 @@
 			}
 			submitError =
 				typeof problem?.detail === 'string' ? problem.detail : t('agent.confirm.load_error');
-		} catch (error) {
+		} catch {
 			if (
 				requestGeneration !== viewGeneration ||
 				requestIdentity !== identityKey ||
-				controller.signal.aborted ||
-				isAbortError(error)
+				controller.signal.aborted
 			) {
 				return;
 			}

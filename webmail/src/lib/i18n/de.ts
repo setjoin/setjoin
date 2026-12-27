@@ -7238,10 +7238,10 @@ const de: Record<string, string> = {
   "sharing.subtitle":
     "Wer Ihren Kalender und Ihre E-Mails sehen kann und wer in Ihrem Namen handeln darf",
   "sharing.calendar_section": "Wer meinen Kalender sehen kann",
-  "sharing.mail_section": "Wer meine E-Mails sehen kann",
+  "sharing.mail_section": "Wer mein primäres Postfach sehen kann",
   "sharing.only_you": "Nur Sie können das sehen",
   "sharing.revoke": "Zugriff entfernen",
-  "sharing.revoke_all": "Alle Stellvertretungsrechte von {delegate} für {mailbox} werden entfernt. Zur Wiederherstellung müssen Sie jedes Recht erneut erteilen.",
+  "sharing.revoke_all": "Alle Stellvertretungsrechte von {delegate} für Ihr primäres Postfach ({mailbox}) werden entfernt. Zur Wiederherstellung müssen Sie jedes Recht erneut erteilen.",
   "sharing.revoke_aria":
     "Zugriff entfernen — {delegate} — {permission} — Postfach {mailbox}",
   "sharing.my_mailbox": "Mein Postfach",
@@ -7256,7 +7256,7 @@ const de: Record<string, string> = {
   "sharing.delegate_access": "Zugriff delegieren",
   "sharing.delegate_title": "Postfachzugriff delegieren",
   "sharing.delegate_intro":
-    "Delegierte können in Ihrem Postfach auf der gewählten Stufe handeln. Sie können den Zugriff jederzeit entfernen.",
+    "Delegierte können in Ihrem primären Postfach auf der gewählten Stufe handeln. Sie können den Zugriff jederzeit entfernen.",
   "sharing.current_delegates": "Personen mit Zugriff",
   "sharing.delegates_empty": "Niemand sonst hat Zugriff",
   "sharing.grantee_email": "Person (E-Mail)",

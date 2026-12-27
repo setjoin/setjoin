@@ -7071,10 +7071,10 @@ const en: Record<string, string> = {
   "sharing.subtitle":
     "Who can see your calendar and mail, and who can act on your behalf",
   "sharing.calendar_section": "Who can see my calendar",
-  "sharing.mail_section": "Who can see my mail",
+  "sharing.mail_section": "Who can see my primary mailbox",
   "sharing.only_you": "Only you can see this",
   "sharing.revoke": "Remove access",
-  "sharing.revoke_all": "This removes all delegate permissions for {delegate} on {mailbox}. To restore access, grant each permission again.",
+  "sharing.revoke_all": "This removes all delegate permissions for {delegate} on your primary mailbox ({mailbox}). To restore access, grant each permission again.",
   "sharing.revoke_aria":
     "Remove access — {delegate} — {permission} — mailbox {mailbox}",
   "sharing.my_mailbox": "My mailbox",
@@ -7089,7 +7089,7 @@ const en: Record<string, string> = {
   "sharing.delegate_access": "Delegate access",
   "sharing.delegate_title": "Delegate mailbox access",
   "sharing.delegate_intro":
-    "Delegates can act on your mailbox at the level you pick. You can remove access at any time.",
+    "Delegates can act on your primary mailbox at the level you pick. You can remove access at any time.",
   "sharing.current_delegates": "People with access",
   "sharing.delegates_empty": "No one else has access",
   "sharing.grantee_email": "Person (email)",

@@ -102,7 +102,7 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 		const button = await screen.findByRole('button', { name: /bob.*send on behalf.*read/i });
 		await fireEvent.click(button);
 		const dialog = await screen.findByRole('dialog');
-		expect(dialog).toHaveTextContent(/all delegate permissions for bob/i);
+		expect(dialog).toHaveTextContent(/all delegate permissions for bob.*primary mailbox/i);
 		expect(dialog).toHaveTextContent('send_on_behalf');
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 		expect(revokeDelegate).not.toHaveBeenCalled();

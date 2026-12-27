@@ -14,7 +14,7 @@
 		onRevoke: (userId: number) => Promise<void>;
 	} = $props();
 
-	// DELETE targets the grantee on the caller's primary mailbox, across all permissions.
+	// The overview and DELETE both scope delegates to the primary mailbox.
 	type Delegate = Pick<SharingDelegate, 'userId' | 'email'> & { permissions: string[] };
 	const people = $derived.by(() => {
 		const groups = new SvelteMap<number, Delegate>();

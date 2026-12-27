@@ -414,14 +414,15 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
 	});
 
-	it('treats a transport failure during approval as unknown and restores actions only after a fresh pending status', async () => {
+	it.each(['offline', 'timeout'])('locks both decisions on %s during approval', async (reason) => {
+		const failure = reason === 'timeout' ? new DOMException('timeout', 'AbortError') : new TypeError('offline');
 		let getCount = 0;
 		const http: HttpRequestMock = async (_path, opts) => {
 			if (isGet(opts)) {
 				getCount += 1;
 				return json(pendingAction());
 			}
-			throw new Error('network connection lost');
+			throw failure;
 		};
 		mocks.httpRequest.mockImplementation(http);
 
@@ -436,6 +437,7 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 			expect(screen.getByTestId('agent-confirm-outcome-unknown')).toBeInTheDocument();
 		});
 		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
+		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeDisabled();
 		expect(screen.queryByTestId('agent-confirm-submit-error')).not.toBeInTheDocument();
 
 		await fireEvent.click(screen.getByTestId('agent-confirm-refresh-btn'));
