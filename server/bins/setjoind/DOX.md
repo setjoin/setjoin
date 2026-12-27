@@ -6,7 +6,7 @@
 
 ## Composition
 
-`src/runtime/routes.rs` builds the ordered table. `src/routes.rs` resolves compiled registrations and `src/router.rs` serves the selected handler. The [HTTP](../../crates/http-adapters/DOX.md), [administration](../../crates/admin-adapters/DOX.md) and [worker](../../crates/worker-adapters/DOX.md) crates bind concrete services. No adapter owns a second router. Target the host's consolidated test binaries when checking the full dispatch path.
+`src/runtime/routes.rs` builds the ordered table. `src/routes.rs` resolves compiled registrations and `src/router.rs` serves the selected handler. The [HTTP](../../crates/http-adapters/DOX.md), [administration](../../crates/admin-adapters/DOX.md) and [worker](../../crates/worker-adapters/DOX.md) crates bind concrete services. The host also selects the optional [Exchange and Drive Git paths](#exchange-http) before SPA fallback. Target the host's consolidated test binaries when checking the full dispatch path.
 
 ## Contract
 
@@ -28,7 +28,31 @@
 - **Packaged socket activation (#778)** uses `SETJOIND_SOCKET_<NAME>` in the rendered service to pin each named descriptor to its `ListenStream`. Any such setting selects this contract. `SETJOIND_SOCKET_HTTP` is mandatory. A bare port requires a wildcard bind. Explicit addresses must match the inherited TCP endpoint. The service checks the exact PID, positive decimal count, contiguous descriptors and individual names before accepting traffic. It requires `http` and any configured `https`. The other protocol units use `Wants`, so an occupied optional port may leave HTTP serving. An additive package handoff requires the whole configured set. See the [deployment contract](../../../deploy/DOX.md#socket-identity-during-package-upgrades-778).
 - Standalone and split hosts without these service settings can still accept a single unnamed HTTP descriptor or the default `setjoind` and `setjoind.socket` names. Foreign PID activation leaves the normal standalone bind path intact. The separate `auth` descriptor stays outside the package catalog.
 
+## Exchange HTTP
+
+On HTTP startup, `SETJOIN_EXCHANGE_PROTOCOLS` overrides `RuntimeOptions.exchange_protocols`.
+Leave it unset for the all-off default. Use a comma-separated subset of
+`autodiscover`, `ews`, `eas`, `mapi_http`, `oab` and `drive_git`, or `all` alone.
+Whitespace around names is allowed. Empty, repeated and unknown names fail startup.
+Disabled endpoints return 404 for every method, including with a website installed.
+These paths have no Edge registrations. Enabled requests retain URL validation
+and IP budgets. The gateway strips cookies and requires one explicit Authorization
+credential before invoking a provider in place of the browser CSRF check.
+
+The default host introspects Bearer tokens on each request. Missing, invalid,
+revoked and unsupported credentials receive the endpoint's 401 challenge.
+Active OAuth status alone receives 403. The authority cannot validate Basic
+or Negotiate here or supply protocol grants. To serve data, supply an
+`ExchangeHostProvider` via `RuntimeOptions.exchange_host_provider` or
+`Gateway::with_exchange_host_provider`. Verify credentials and live permissions
+on every call. Bind the actor, resource and generation to the
+[request host](../../crates/http-adapters/DOX.md#exchange-requests).
+
 ## Verification
+
+Run `cargo test --locked -p setjoind --test exchange_protocol_mount` from
+`server/` for TCP dispatch, challenges, revocation and disabled paths.
+The fixture uses a local PostgreSQL wire peer for sealed principal issuance.
 
 The host supplies the monotonic clock for every shutdown budget calculation.
 The positive TLS reap test fixes the elapsed samples at cooperative expiry

@@ -33,6 +33,11 @@
 //! }
 //! ```
 
+mod exchange_protocols;
+pub use exchange_protocols::{
+    parse_exchange_protocols, AuthAuthorityProtocolHost, ExchangeDenial, ExchangeHostProvider,
+    ExchangeSession,
+};
 mod router;
 pub use router::{Config, Gateway, HEALTH_PATH, PUBLIC_HEALTHZ_PATH};
 pub use routes::RouteTable;

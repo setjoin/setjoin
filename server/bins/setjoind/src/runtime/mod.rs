@@ -56,6 +56,8 @@ pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>, String
 /// Composition inputs for [`run_with_options`].
 pub struct RuntimeOptions {
     pub subsystems: Subsystems,
+    pub exchange_protocols: setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags,
+    pub exchange_host_provider: Option<Arc<dyn crate::ExchangeHostProvider>>,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
     /// Use [`spawn_listen_hub`] so cancelling `shutdown` leaves LISTEN
     /// available until this runtime has drained its peers.
@@ -91,6 +93,8 @@ impl RuntimeOptions {
     ) -> Self {
         Self {
             subsystems,
+            exchange_protocols: Default::default(),
+            exchange_host_provider: None,
             auth_authority: None,
             listen_hub: None,
             activated,
@@ -131,6 +135,15 @@ pub async fn run_with_options(
     }
     if let Some(err) = crate::routes::override_error_from_env() {
         return Err(err.into());
+    }
+    if subsystems.http {
+        match std::env::var("SETJOIN_EXCHANGE_PROTOCOLS") {
+            Ok(raw) => options.exchange_protocols = crate::parse_exchange_protocols(Some(&raw))?,
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("SETJOIN_EXCHANGE_PROTOCOLS must be UTF-8".into());
+            }
+        }
     }
     let mut reload_signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| format!("SIGHUP registration: {e}"))?;
@@ -794,10 +807,14 @@ pub async fn run_with_options(
                 .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?;
         }
         let mut gateway = Gateway::new(config, route_table)?
+            .with_exchange_protocols(options.exchange_protocols)
             .with_http_limits(http_limits)
             .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?
             .with_configuration(&configuration)
             .with_search_runtime(search_runtime.clone());
+        if let Some(provider) = options.exchange_host_provider.take() {
+            gateway = gateway.with_exchange_host_provider(provider);
+        }
         if let Some(facade) = search_facade {
             gateway = gateway.with_search_facade(facade);
         }

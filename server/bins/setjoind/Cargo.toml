@@ -180,6 +180,10 @@ name = "drive_dispatch"
 path = "tests/drive_dispatch.rs"
 
 [[test]]
+name = "exchange_protocol_mount"
+path = "tests/exchange_protocol_mount.rs"
+
+[[test]]
 name = "identity_source_runtime"
 path = "tests/identity_source_runtime.rs"
 
