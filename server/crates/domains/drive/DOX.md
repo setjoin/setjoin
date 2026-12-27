@@ -15,7 +15,9 @@ as `$3`. The audit action catalog checks the actor even when the target is zero.
 The ten routes under `/me/sharing` and `/admin/sharing` use
 [`DriveRoute`](../../http-adapters/src/drive.rs). Self-service derives ownership
 from the active principal and live primary mailbox, including on a concurrent
-mailbox change. Request identity fields cannot change that scope. Admin actions
+mailbox change. The self-service delegate list covers only the primary mailbox,
+matching grant and revoke. Admin oversight lists all owned mailboxes.
+Request identity fields cannot change that scope. Admin actions
 check current, unexpired permissions and the applicable domain scope. Sharing
 audit reads require permission.
 

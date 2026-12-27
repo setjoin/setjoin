@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { render, fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { goto } from '$app/navigation';
+import { toEdgeProblemError } from '$lib/edge/client';
+import { user } from '$lib/stores/auth';
 import MessageCard from './MessageCard.svelte';
 import type { Email } from '$lib/types/jmap';
 import { jmapSession } from '$lib/stores/session';
@@ -20,6 +23,12 @@ vi.mock('$lib/stores/contacts', async (importOriginal) => {
 		},
 	};
 });
+
+const { fromMail, page, notesApi } = vi.hoisted(() => ({
+	fromMail: vi.fn(), page: vi.fn(), notesApi: vi.fn()
+}));
+vi.mock('$lib/notes/api', () => ({ notesApi }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 
 // U3 Item A: tracker-image detection + count + load-but-strip banner.
 
@@ -59,7 +68,124 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
+describe('Mail to Notes', () => {
+	const pageId = '11111111-1111-4111-8111-111111111111';
+	const email = { ...makeEmail('<p>private mail</p>'), id: '998' };
+
+	beforeEach(() => {
+		const username = 'member@example.test';
+		user.set({ email: username, accountType: 'member', isAdmin: false, hasMailbox: true });
+		jmapSession.set({ username, effectiveCapabilities: { apps: { notes: true } } } as never);
+		notesApi.mockReset().mockReturnValue({ fromMail, page });
+		page.mockReset().mockResolvedValue({ id: pageId, isShared: false });
+	});
+
+	async function openNote() {
+		render(MessageCard, { email, accountId: '42', expanded: true, onToggle: noop, onReply: noop, onForward: noop });
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Open note' }));
+	}
+
+	it('warns before navigating to an existing shared page', async () => {
+		fromMail.mockResolvedValue({ outcome: 'existing', pageId });
+		page.mockResolvedValue({ id: pageId, isShared: true });
+		await openNote();
+		const open = await screen.findByRole('button', { name: 'Open shared note' });
+		expect(screen.getByRole('alert')).toHaveTextContent('Other members can see your edits');
+		expect(page).toHaveBeenCalledWith(pageId);
+		expect(goto).not.toHaveBeenCalled();
+		await fireEvent.click(open);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(fromMail).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		new TypeError('connection closed'),
+		toEdgeProblemError(null, new Response(null, { status: 201 }))
+	])('retries an unknown write with the original key and request only on demand after %s', async error => {
+		fromMail.mockRejectedValueOnce(error).mockResolvedValue({ pageId });
+		await openNote();
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(fromMail).toHaveBeenCalledTimes(1);
+		expect(page).not.toHaveBeenCalled();
+		const key = notesApi.mock.calls[0][1];
+		expect(key).toBeTruthy();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(notesApi.mock.calls[1][1]).toBe(key);
+		expect(fromMail.mock.calls[1][0]).toBe(fromMail.mock.calls[0][0]);
+	});
+
+	it('retries an empty page ID with the original request and key', async () => {
+		fromMail.mockResolvedValueOnce({ pageId: '' }).mockResolvedValue({ pageId });
+		await openNote();
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(page).not.toHaveBeenCalled();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(fromMail).toHaveBeenCalledTimes(2);
+		expect(fromMail.mock.calls[1][0]).toBe(fromMail.mock.calls[0][0]);
+		expect(notesApi.mock.calls[1][1]).toBe(notesApi.mock.calls[0][1]);
+	});
+
+	it.each([429, 408, 503])('retries only verification with the original key after HTTP %i', async status => {
+		fromMail.mockResolvedValue({ pageId });
+		page.mockRejectedValueOnce(toEdgeProblemError(null, new Response(null, { status })));
+		await openNote();
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(goto).not.toHaveBeenCalled();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(fromMail).toHaveBeenCalledTimes(1);
+		expect(page.mock.calls).toEqual([[pageId], [pageId]]);
+		expect(notesApi.mock.calls[1][1]).toBe(notesApi.mock.calls[0][1]);
+	});
+
+	it('blocks an unverified destination and retries only the read', async () => {
+		fromMail.mockResolvedValue({ pageId });
+		page.mockResolvedValueOnce({ id: pageId });
+		await openNote();
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(goto).not.toHaveBeenCalled();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(fromMail).toHaveBeenCalledTimes(1);
+		expect(page).toHaveBeenCalledTimes(2);
+	});
+
+	afterEach(() => {
+		user.set(null);
+		jmapSession.set(null);
+		vi.mocked(goto).mockClear();
+		fromMail.mockReset();
+	});
+
+	it.each([false, true])('sends only the mail key and fences navigation on session change %s', async changed => {
+		let resolve!: (value: { pageId: string }) => void;
+		fromMail.mockReturnValue(new Promise(done => { resolve = done; }));
+		await openNote();
+		await waitFor(() => expect(fromMail).toHaveBeenCalledWith({
+			mailboxId: 42, messageId: 998, receivedAt: email.receivedAt
+		}));
+		if (changed) jmapSession.set(null);
+		resolve({ pageId });
+		await tick();
+		if (changed) expect(goto).not.toHaveBeenCalled();
+		else await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+	});
+});
+
 describe('MessageCard external identity label', () => {
+	it.each([true, false])('shows the recipient both identities only for a distinct Sender (expanded %s)', async expanded => {
+		const email = makeEmail('<p>hi</p>');
+		const props = { email, expanded, onToggle: noop, onReply: noop, onForward: noop };
+		const view = render(MessageCard, props);
+		expect(view.getByText('Sender')).toBeVisible();
+		expect(view.queryByText(/On behalf of/)).toBeNull();
+		await view.rerender({ ...props, email: { ...email, sender: [{ email: 'agent@example.test' }] } });
+		expect(view.getByText('agent@example.test · On behalf of Sender')).toBeVisible();
+	});
+
 	it('labels an external sender in the expanded identity block and keeps the warning banner', () => {
 		setExternalLabels(true);
 		const email = { ...makeEmail('<p>hi</p>'), isExternal: true };

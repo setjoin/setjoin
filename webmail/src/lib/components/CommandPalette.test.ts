@@ -6,8 +6,8 @@ import { get } from 'svelte/store';
 import { tick } from 'svelte';
 import CommandPalette from './CommandPalette.svelte';
 import * as tour from '$lib/onboarding/tour.svelte';
-import { user } from '$lib/stores/auth';
-import { jmapSession } from '$lib/stores/session';
+import { authenticated, authInitializing, user } from '$lib/stores/auth';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { composeStore } from '$lib/stores/compose';
 import { loadLocale, setLocale } from '$lib/i18n';
 
@@ -57,6 +57,25 @@ describe('CommandPalette', () => {
 		jmapSession.set(null);
 		composeStore.reset();
 		vi.restoreAllMocks();
+	});
+
+	it('exposes personal settings and waits for member discovery before offering migration', async () => {
+		authenticated.set(true);
+		authInitializing.set(false);
+		user.set({ email: 'member@example.test', isAdmin: false, hasMailbox: true });
+		try {
+			render(CommandPalette, { open: true });
+			expect(screen.getByText('Notification settings')).toBeVisible();
+			expect(screen.getByText('About Setjoin')).toBeVisible();
+			expect(screen.queryByText('Migration settings')).toBeNull();
+			sessionResolved.set(true);
+			await fireEvent.click(await screen.findByText('Migration settings'));
+			expect(gotoMock).toHaveBeenCalledWith('/settings/migration');
+		} finally {
+			authenticated.set(false);
+			authInitializing.set(true);
+			sessionResolved.set(false);
+		}
 	});
 
 	it('renders hidden by default (open=false)', () => {

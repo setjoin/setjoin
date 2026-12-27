@@ -305,6 +305,7 @@ export interface Email {
   threadId?: string;
   mailboxIds: Record<string, boolean>;
   from?: EmailAddress[];
+  sender?: EmailAddress[] | null;
   to?: EmailAddress[];
   cc?: EmailAddress[];
   bcc?: EmailAddress[];
