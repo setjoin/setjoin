@@ -115,9 +115,7 @@
 				loadError = t('settings.notif_load_failed');
 				return;
 			}
-			const global = data.preferences.find((p) => !p.device_fingerprint) ?? null;
-			// A first-time user (no global row) keeps the defaults as their cancel baseline.
-			saved = toEdit(global);
+			saved = toEdit(data.preferences);
 			edit = { ...saved };
 			savedSnapshot = snapshot(saved);
 			loaded = true;

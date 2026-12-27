@@ -5,6 +5,8 @@ import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { setLocale, t } from '$lib/i18n';
 import { readPushStatus } from '$lib/push/subscribe';
 import type { JmapSession } from '$lib/types/jmap';
+import NotificationSummary from './NotificationSummary.svelte';
+import { DEFAULT_EDIT, canReceiveMail, isNotificationPrefsResponse } from './notifications/preferences';
 import Page from './+page.svelte';
 
 vi.mock('$lib/push/subscribe', () => ({ readPushStatus: vi.fn() }));
@@ -19,6 +21,23 @@ describe('effective preferences on the settings home page', () => {
 		setLocale('en');
 		localStorage.clear();
 		vi.unstubAllGlobals();
+	});
+
+	it('uses the disabled device preference when no global row exists', async () => {
+		vi.mocked(readPushStatus).mockResolvedValue({ permission: 'granted', subscribed: true });
+		const device = { ...DEFAULT_EDIT, device_fingerprint: 'phone', push_enabled: false,
+			dnd_start: null, dnd_end: null };
+		vi.stubGlobal('fetch', vi.fn(async () => Response.json({ preferences: [device] })));
+		render(NotificationSummary);
+		expect(await screen.findByText(/This device can't receive mail notifications/))
+			.toHaveTextContent(t('settings.push_account_off'));
+		expect(isNotificationPrefsResponse({ preferences: [
+			device, { ...device, device_fingerprint: 'tablet', push_enabled: true }
+		] })).toBe(false);
+	});
+
+	it('never claims delivery for an unknown mail scope', () => {
+		expect(canReceiveMail({ ...DEFAULT_EDIT, mail_notifications: 'unknown' }, 'granted', true)).toBe(false);
 	});
 
 	it.each(['zh', 'de'] as const)('uses the active %s locale even with stale local settings', lang => {

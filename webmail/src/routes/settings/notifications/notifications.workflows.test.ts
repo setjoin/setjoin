@@ -423,6 +423,13 @@ describe('notification settings workflows', () => {
 	});
 
 	it.each([
+		{ label: 'unknown mail scope', data: { preferences: [{ ...initial, mail_notifications: 'other' }] } },
+		{ label: 'negative mask', data: { preferences: [{ ...initial, dnd_days: -1 }] } },
+		{ label: 'eighth day', data: { preferences: [{ ...initial, dnd_days: 128 }] } },
+		{ label: 'invalid hour', data: { preferences: [{ ...initial, dnd_start: '24:00' }] } },
+		{ label: 'invalid minute', data: { preferences: [{ ...initial, dnd_end: '07:60' }] } },
+		{ label: 'invalid second', data: { preferences: [{ ...initial, dnd_end: '07:30:60' }] } },
+		{ label: 'time suffix', data: { preferences: [{ ...initial, dnd_start: '22:00junk' }] } },
 		{ label: 'missing list', data: {} },
 		{ label: 'non-array list', data: { preferences: 'bad' } },
 		{ label: 'incomplete row', data: { preferences: [{ push_enabled: true }] } },

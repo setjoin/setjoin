@@ -6,8 +6,8 @@ interface NotificationPrefs {
 	push_enabled: boolean;
 	push_sound: string;
 	stop_push_when_desktop_online: boolean;
-	dnd_start?: string;
-	dnd_end?: string;
+	dnd_start?: string | null;
+	dnd_end?: string | null;
 	dnd_days: number;
 	mail_notifications: string;
 	calendar_reminders: boolean;
@@ -26,6 +26,11 @@ export interface NotificationEdit {
 	task_reminders: boolean;
 }
 
+function validTime(value: unknown) {
+	return value == null || (typeof value === 'string' &&
+		/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?$/.test(value));
+}
+
 function normalizeTime(value: string | null | undefined): string {
 	if (!value) return '';
 	const match = /^(\d{2}):(\d{2})/.exec(value);
@@ -42,12 +47,10 @@ function isNotificationPrefs(value: unknown): value is NotificationPrefs {
 		typeof row.push_enabled === 'boolean' &&
 		typeof row.push_sound === 'string' &&
 		typeof row.stop_push_when_desktop_online === 'boolean' &&
-		(row.dnd_start === undefined ||
-			row.dnd_start === null ||
-			typeof row.dnd_start === 'string') &&
-		(row.dnd_end === undefined || row.dnd_end === null || typeof row.dnd_end === 'string') &&
-		Number.isInteger(row.dnd_days) &&
-		typeof row.mail_notifications === 'string' &&
+		validTime(row.dnd_start) && validTime(row.dnd_end) &&
+		typeof row.dnd_days === 'number' && Number.isInteger(row.dnd_days) &&
+		row.dnd_days >= 0 && row.dnd_days <= 127 &&
+		(row.mail_notifications === 'all' || row.mail_notifications === 'important' || row.mail_notifications === 'off') &&
 		typeof row.calendar_reminders === 'boolean' &&
 		typeof row.task_reminders === 'boolean'
 	);
@@ -61,8 +64,20 @@ export function isNotificationPrefsResponse(
 	return (
 		Array.isArray(response.preferences) &&
 		response.preferences.every(isNotificationPrefs) &&
-		response.preferences.filter((row) => !row.device_fingerprint).length <= 1
+		unambiguousPreferences(response.preferences)
 	);
+}
+
+function unambiguousPreferences(rows: NotificationPrefs[]) {
+	const globals = rows.filter(row => !row.device_fingerprint);
+	if (globals.length) return globals.length === 1;
+	// The API orders devices by fingerprint and omits IDs. Never guess between conflicting rows.
+	const first = rows[0];
+	return rows.every(row => row.push_enabled === first.push_enabled &&
+		row.mail_notifications === first.mail_notifications && row.push_sound === first.push_sound &&
+		row.stop_push_when_desktop_online === first.stop_push_when_desktop_online &&
+		row.dnd_start === first.dnd_start && row.dnd_end === first.dnd_end && row.dnd_days === first.dnd_days &&
+		row.calendar_reminders === first.calendar_reminders && row.task_reminders === first.task_reminders);
 }
 
 // Defaults a first-time user sees. They are also the cancel baseline until a
@@ -79,7 +94,9 @@ export const DEFAULT_EDIT: NotificationEdit = {
 	task_reminders: true,
 };
 
-export function toEdit(p: NotificationPrefs | null): NotificationEdit {
+// push_should_notify prefers the global row, then the lowest device row ID.
+export function toEdit(rows: NotificationPrefs[]): NotificationEdit {
+	const p = rows.find(row => !row.device_fingerprint) ?? rows[0];
 	if (!p) return { ...DEFAULT_EDIT };
 	return {
 		push_enabled: p.push_enabled,
@@ -88,7 +105,7 @@ export function toEdit(p: NotificationPrefs | null): NotificationEdit {
 		dnd_start: normalizeTime(p.dnd_start),
 		dnd_end: normalizeTime(p.dnd_end),
 		dnd_days: p.dnd_days ?? 127,
-		mail_notifications: p.mail_notifications || 'all',
+		mail_notifications: p.mail_notifications,
 		calendar_reminders: p.calendar_reminders ?? true,
 		task_reminders: p.task_reminders ?? true,
 	};
@@ -107,5 +124,5 @@ export function deviceMessage(pushState: PushPermissionState, pushSubscribed: bo
 }
 
 export function canReceiveMail(account: NotificationEdit, permission: PushPermissionState, subscribed: boolean) {
-	return account.push_enabled && account.mail_notifications !== 'off' && permission === 'granted' && subscribed;
+	return account.push_enabled && (account.mail_notifications === 'all' || account.mail_notifications === 'important') && permission === 'granted' && subscribed;
 }

@@ -25,7 +25,7 @@
 			const data = await typedFetch<unknown>('/api/user/notification-preferences', { signal });
 			if (signal.aborted || current !== revision) return;
 			if (isNotificationPrefsResponse(data)) {
-				account = toEdit(data.preferences.find(row => !row.device_fingerprint) ?? null);
+				account = toEdit(data.preferences);
 			} else failed = true;
 		} catch {
 			if (!signal.aborted && current === revision) failed = true;

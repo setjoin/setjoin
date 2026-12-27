@@ -131,7 +131,7 @@ describe('storage settings page', () => {
 		expect(offline.saveOfflineWindow).toHaveBeenCalledTimes(1);
 		finish();
 		await findByRole('alert');
-		expect(offline.saveOfflineWindow).toHaveBeenLastCalledWith('365d');
+		expect(offline.saveOfflineWindow).toHaveBeenLastCalledWith('365d', expect.any(Function));
 		expect(slider.value).toBe('2');
 		await fireEvent.click(await findByRole('button', { name: /retry/i }));
 		await waitFor(() => expect(slider.value).toBe('4'));
@@ -145,7 +145,7 @@ describe('storage settings page', () => {
 		const slider = getByRole('slider') as HTMLInputElement;
 		slider.value = '2'; // index 2 = 90d
 		await fireEvent.input(slider);
-		await waitFor(() => expect(offline.saveOfflineWindow).toHaveBeenCalledWith('90d'));
+		await waitFor(() => expect(offline.saveOfflineWindow).toHaveBeenCalledWith('90d', expect.any(Function)));
 	});
 
 	it('fit-to-space picks the largest window under free space (from the native bridge)', async () => {
@@ -154,7 +154,7 @@ describe('storage settings page', () => {
 		await waitFor(() => getByText(/4\.8 MB/));
 		// free = 94 MB (bridge getFreeSpaceBytes) → 180d (50 MB) fits, 365d (120 MB) doesn't.
 		await fireEvent.click(getByText(/fit/i));
-		await waitFor(() => expect(offline.saveOfflineWindow).toHaveBeenCalledWith('180d'));
+		await waitFor(() => expect(offline.saveOfflineWindow).toHaveBeenCalledWith('180d', expect.any(Function)));
 	});
 
 	it('hides the Offline section entirely on a plain browser', async () => {

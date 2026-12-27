@@ -39,7 +39,7 @@ describe('offline api', () => {
 	it('saves the window by merging into existing view prefs', async () => {
 		mockFetchOnce({ defaultView: 'flat', smartMute: true }); // GET (read)
 		mockFetchOnce({ status: 'ok' }); // PUT (merge)
-		await saveOfflineWindow('180d');
+		await saveOfflineWindow('180d', () => true);
 		expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][0]).toBe('/api/settings/view');
 		const putCall = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[1];
 		expect(putCall[0]).toBe('/api/settings/view');

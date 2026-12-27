@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { untrack } from 'svelte';
 	import { TriangleAlert } from 'lucide-svelte';
 	import { WindowPreference } from '../offlineWindow.svelte';
 	import WindowStatus from '../WindowStatus.svelte';
@@ -9,7 +9,7 @@
 	import { logger } from '$lib/logger';
 	import { parseError } from '$lib/errors';
 	import { jmapSession } from '$lib/stores/session';
-	import { user } from '$lib/stores/auth';
+	import { authGeneration, authIdentity, user } from '$lib/stores/auth';
 	import { Card, Button, Slider, Spinner, EmptyState, Dialog, Progress, showToast, Toast } from '$lib/components/ui';
 	import type { OfflineCaps } from '$lib/offline/caps';
 	import { offlineAllowed, offlineReason, parseOfflineCaps } from '$lib/offline/caps'; // pure resolver: caps.allowed && bridgePresent
@@ -39,9 +39,8 @@
 		? parseOfflineCaps($jmapSession.effectiveCapabilities?.offline) : undefined));
 
 	let estimate = $state<SizeEstimate>({ buckets: [] });
-	let active = true;
-	onDestroy(() => { active = false; });
-	const pref = new WindowPreference(() => active && !inert);
+	const identity = $derived($user ? authIdentity($user) : null);
+	let pref = $state(new WindowPreference(() => false));
 	const windowSel = $derived(pref.selected);
 	let cloudUsed = $state(0); // this user's total mailbox bytes used (GET /user/quota)
 	let cloudQuota = $state(0); // this user's total mailbox quota bytes
@@ -69,31 +68,45 @@
 	const estimateId = 'sj-offline-estimate';
 
 	async function load() {
+		const editor = pref;
 		loading = true;
 		loadError = '';
 		try {
-			let quota: { usedBytes: number; quotaBytes: number };
-			[estimate, , quota] = await Promise.all([
+			const result = await Promise.all([
 				getOfflineSizeEstimate(),
-				pref.load(),
+				editor.load(),
 				getMailboxQuota()
 			]);
+			if (editor !== pref) return;
+			estimate = result[0];
+			const quota = result[2];
 			cloudUsed = quota.usedBytes;
 			cloudQuota = quota.quotaBytes;
 			if (offlineAvailable) {
 				// Device + cache sizes come from the NATIVE BRIDGE only — never
 				// navigator.storage.estimate() (that browser quota API measured
 				// the deleted IndexedDB cache; removed in the native-offline pivot).
-				[cacheUsed, deviceFree] = await Promise.all([getCacheSizeBytes(), getFreeSpaceBytes()]);
+				const sizes = await Promise.all([getCacheSizeBytes(), getFreeSpaceBytes()]);
+				if (editor !== pref) return;
+				[cacheUsed, deviceFree] = sizes;
 			}
 		} catch (e) {
+			if (editor !== pref) return;
 			loadError = parseError(e).message;
 			logger.error('settings/storage: load failed', e);
 		}
 		loading = false;
 	}
 
-	onMount(() => { void load(); });
+	$effect(() => {
+		void $authGeneration;
+		void identity;
+		let active = true;
+		const editor = new WindowPreference(() => active && !inert);
+		pref = editor;
+		untrack(() => { void load(); });
+		return () => { active = false; };
+	});
 
 	function onSlide(index: number) {
 		if (inert || syncing) return;

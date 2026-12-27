@@ -2396,13 +2396,18 @@ The security page reviews account security. Direct password, app password and
 webhook management are unavailable there.
 
 The home and notification pages combine the saved global mail preference with
-browser permission and subscription status. Only the notification page requests
+browser permission and subscription status. Without a global row, use the device
+preference if all device rows agree. The API omits the IDs used to break ties.
+Conflicting device-only rows, unknown mail scopes, invalid weekday masks and
+malformed quiet hours show a load error. Only the notification page requests
 permission, on explicit activation. Failed reads do not authorize saving defaults.
 Delegation and automatic replies retain the submitted snapshot across concurrent
 edits. Enabling undated, previously disabled replies requires a duration choice.
 
 `WindowPreference` reads the selected stop from `/api/settings/view`, serializes
 writes within a mounted editor, and restores the last confirmed stop on failure.
+New loads and selections invalidate older reads. The editor checks the account,
+auth generation and current permission again between the merge GET and PUT.
 The home caption applies the policy cap. E5 keeps storage as the sole editor.
 Use the route tests for retry, cancellation and out-of-order responses. Browser
 component checks do not replace live service or screen reader verification.
