@@ -64,6 +64,7 @@ pub mod sql;
 pub mod threat;
 pub mod tls;
 pub mod tls_rpt_aggregate_guard;
+pub mod tls_rpt_endpoint_pin_guard;
 pub mod tlsrpt_report_parser;
 pub mod trace;
 pub mod worker;

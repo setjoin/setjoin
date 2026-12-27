@@ -76,6 +76,7 @@ pub mod send_limit_velocity_guard;
 pub mod send_quota_window;
 pub mod send_recipient_quota;
 pub mod sent_copy_policy;
+pub mod shared_audit_delegate_guard;
 pub mod shared_automap_guard;
 pub mod shared_delegation_depth_guard;
 pub mod shared_mailbox_automap;

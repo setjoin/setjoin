@@ -24,6 +24,7 @@ pub mod dlp_rule_priority_guard;
 pub mod dlp_sensitive_type_cap_guard;
 pub mod ediscovery_bundle_verify;
 pub mod ediscovery_export_cap_guard;
+pub mod ediscovery_export_hash_guard;
 pub mod ediscovery_export_manifest;
 pub mod ediscovery_hold;
 pub mod ediscovery_hold_cap;
