@@ -50,6 +50,7 @@ pub mod oof_engine;
 pub mod oof_external_scope_guard;
 pub mod oof_forward_conflict_guard;
 pub mod oof_reply_loop_guard;
+pub mod oof_reply_rate_cap_guard;
 pub mod oof_schedule_window_guard;
 pub mod oof_suppression_ledger;
 pub mod permission_migrator;

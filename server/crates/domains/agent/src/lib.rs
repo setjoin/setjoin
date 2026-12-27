@@ -14,6 +14,7 @@ pub mod agent_sandbox_egress_guard;
 pub mod agent_tool_allowlist_guard;
 pub mod agent_tool_scope_pin_guard;
 pub mod agent_webhook_egress_guard;
+pub mod agent_webhook_sign_pin_guard;
 pub mod calendar;
 pub mod chat;
 pub mod cimd;
