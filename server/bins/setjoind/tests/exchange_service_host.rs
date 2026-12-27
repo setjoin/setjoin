@@ -42,6 +42,7 @@ use setjoin_http_wire::{
         DevicePolicy, DeviceState as Evidence, PinEvidence, ProvisionDoc, Software, Version,
         VersionRule,
     },
+    eas_provision as provision,
     eas_search::GalScope,
     eas_smart_reply_mime::{ComposedMail, Owner, SourceMessage},
     eas_sync::{DeviceState, SyncKey},
@@ -1062,7 +1063,6 @@ async fn eas_dispatch_requires_direct_owner_and_matching_device() {
         server.shutdown().await;
     }
     for case in [
-        DeviceCase::WipePending,
         DeviceCase::Mismatched,
         DeviceCase::InvalidId(""),
         DeviceCase::InvalidId("phone-7"),
@@ -1079,6 +1079,53 @@ async fn eas_dispatch_requires_direct_owner_and_matching_device() {
             .await
             .unwrap();
         assert_eq!(reply.status(), 403, "{case:?}");
+        server.shutdown().await;
+    }
+    // State::WipePending must pass checked_device so EasDispatchService can
+    // deny data commands (Ping) while still delivering MS-ASPROV RemoteWipe.
+    {
+        let mut store = Store::new().await;
+        store.device_case = DeviceCase::WipePending;
+        let server = server_for(store).await;
+        let ping_body = wbxml::encode(&Node {
+            tag: (0x0D, 0x05),
+            children: vec![],
+        })
+        .unwrap();
+        let ping = server
+            .request(Method::POST, &format!("{path}?Cmd=Ping&DeviceId=phone7"))
+            .bearer_auth(&authority.bearer)
+            .header(CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
+            .header("MS-ASProtocolVersion", "16.1")
+            .header("X-MS-PolicyKey", "5")
+            .body(ping_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ping.status(), 403, "WipePending Ping must be denied");
+        let prov_body = provision::Request::RequestPolicy.encode().unwrap();
+        let prov = server
+            .request(
+                Method::POST,
+                &format!("{path}?Cmd=Provision&DeviceId=phone7"),
+            )
+            .bearer_auth(&authority.bearer)
+            .header(CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
+            .header("MS-ASProtocolVersion", "16.1")
+            .body(prov_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            prov.status(),
+            200,
+            "WipePending Provision must deliver RemoteWipe"
+        );
+        let bytes = prov.bytes().await.unwrap();
+        assert_eq!(
+            provision::Response::decode(&bytes),
+            Ok(provision::Response::RemoteWipe)
+        );
         server.shutdown().await;
     }
     authority.shutdown().await;

@@ -311,7 +311,7 @@ fn checked_device(
             .is_some_and(|scope| scope.tenant_id != binding.owner.tenant_id)
         || matches!(
             session.device.provisioner.state(),
-            State::Denied | State::WipePending | State::WipeAcked
+            State::Denied | State::WipeAcked
         )
     {
         return Err(Forbidden);
