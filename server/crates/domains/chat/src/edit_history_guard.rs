@@ -9,7 +9,7 @@ use crate::{
         Access, Action, Change, Evidence, HoldSnapshot, LedgerError, MemberAccess, MemberView,
         MessageEditLedger, MessageKey, Revision, MAX_EDIT_WINDOW_SECS, MAX_REVISIONS,
     },
-    reaction_pin_policy::Actor,
+    reaction_pin_policy::{Actor, Channel},
 };
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
 
@@ -28,21 +28,59 @@ pub struct Message {
     pub tenant_id: i64,
     pub target: MessageKey,
     pub author_id: i64,
+    /// Immutable channel sequence at creation, independent of edits and IDs.
+    pub created_seq: i64,
     pub created_at_secs: i64,
 }
 
-/// Server decision after entitlement, membership and history visibility checks.
+/// Each policy can only narrow the current grant's authorized intervals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JoinRangeVisibility {
+    FullHistory,
+    FromJoin,
+    /// Positive window including messages exactly this many seconds old.
+    RollingWindow {
+        seconds: i64,
+    },
+    /// Inclusive channel creation sequences.
+    ExplicitRange {
+        start_seq: i64,
+        end_seq: i64,
+    },
+}
+
+/// Server projection for one admission. Never merge across a removal or
+/// reuse a generation. Only the first admission may include earlier history.
 #[derive(Clone, Copy)]
-pub struct Grant {
+pub struct JoinRange<'a> {
+    pub channel: Channel,
+    pub member_id: i64,
+    /// One for first admission, increasing on each rejoin.
+    pub generation: u64,
+    /// Channel high-water mark at this admission, exclusive.
+    pub join_floor_seq: i64,
+    pub joined_at_secs: i64,
+    /// Ordered, disjoint, inclusive (start_seq, end_seq) pairs.
+    pub intervals: &'a [(i64, i64)],
+    pub visibility: JoinRangeVisibility,
+}
+
+/// Current server decision after entitlement and membership checks.
+#[derive(Clone, Copy)]
+pub struct Grant<'a> {
     pub tenant_id: i64,
     pub target: MessageKey,
     pub actor_id: i64,
     pub access: Access,
+    /// From live membership, independently of the supplied history snapshot.
+    pub membership_generation: u64,
+    /// None for removed, revoked, unknown or incomplete membership.
+    pub history: Option<JoinRange<'a>>,
 }
 
 #[derive(Clone, Copy)]
-pub struct Write {
-    pub grant: Grant,
+pub struct Write<'a> {
+    pub grant: Grant<'a>,
     pub policy: TenantPolicy,
     /// Includes inherited tenant holds. Unknown or partial evidence is None.
     pub holds: Option<HoldSnapshot>,
@@ -93,8 +131,56 @@ impl TenantPolicy {
     }
 }
 
+impl JoinRange<'_> {
+    fn allows(self, message: Message, now_secs: i64) -> bool {
+        if self.join_floor_seq < 0
+            || !(0..=now_secs).contains(&self.joined_at_secs)
+            || !(0..=now_secs).contains(&message.created_at_secs)
+            || !self.contains_sequence(message.created_seq)
+        {
+            return false;
+        }
+
+        let seq = message.created_seq;
+        if (self.generation > 1 || self.visibility == JoinRangeVisibility::FromJoin)
+            && (seq <= self.join_floor_seq || message.created_at_secs < self.joined_at_secs)
+        {
+            return false;
+        }
+
+        match self.visibility {
+            JoinRangeVisibility::FullHistory | JoinRangeVisibility::FromJoin => true,
+            JoinRangeVisibility::RollingWindow { seconds } => {
+                seconds > 0
+                    && now_secs
+                        .checked_sub(message.created_at_secs)
+                        .is_some_and(|age| age <= seconds)
+            }
+            JoinRangeVisibility::ExplicitRange { start_seq, end_seq } => {
+                start_seq > 0 && start_seq <= end_seq && (start_seq..=end_seq).contains(&seq)
+            }
+        }
+    }
+
+    // Validate even the tail after a match. Never bridge a gap or accept
+    // a partial decision from an inconsistent snapshot.
+    fn contains_sequence(self, seq: i64) -> bool {
+        let mut previous_end = 0;
+        let mut authorized = false;
+        for &(start_seq, end_seq) in self.intervals {
+            if start_seq <= previous_end || start_seq > end_seq {
+                return false;
+            }
+            authorized |= (start_seq..=end_seq).contains(&seq);
+            previous_end = end_seq;
+        }
+        authorized
+    }
+}
+
 impl Message {
-    fn authorize(self, actor: Actor, grant: Grant) -> Result<(), LedgerError> {
+    fn authorize(self, actor: Actor, grant: Grant<'_>, now_secs: i64) -> Result<(), LedgerError> {
+        let history = grant.history.ok_or(LedgerError::AccessDenied)?;
         if actor.guest
             || actor.user_id <= 0
             || actor.user_id != grant.actor_id
@@ -102,6 +188,12 @@ impl Message {
             || grant.tenant_id != self.tenant_id
             || grant.target != self.target
             || grant.access == Access::Denied
+            || history.channel.tenant_id != self.tenant_id
+            || history.channel.channel_id != self.target.channel_id
+            || history.member_id != actor.user_id
+            || history.generation == 0
+            || history.generation != grant.membership_generation
+            || !history.allows(self, now_secs)
         {
             return Err(LedgerError::AccessDenied);
         }
@@ -127,6 +219,9 @@ impl EditHistoryGuard {
         body: &str,
     ) -> Result<Self, LedgerError> {
         policy.deadline(message)?;
+        if message.created_seq <= 0 {
+            return Err(LedgerError::InvalidMessage);
+        }
         let ledger = MessageEditLedger::new(
             message.target,
             message.author_id,
@@ -146,10 +241,10 @@ impl EditHistoryGuard {
     fn authorize_write(
         &self,
         actor: Actor,
-        write: Write,
+        write: Write<'_>,
         action: Action,
     ) -> Result<HoldSnapshot, LedgerError> {
-        self.message.authorize(actor, write.grant)?;
+        self.message.authorize(actor, write.grant, write.now_secs)?;
         let moderator_delete = action == Action::Deleted && write.grant.access == Access::Moderator;
         if !matches!(write.grant.access, Access::Member | Access::Moderator)
             || (actor.user_id != self.message.author_id && !moderator_delete)
@@ -165,7 +260,7 @@ impl EditHistoryGuard {
     fn check_write(
         &self,
         head: MemberView<'_>,
-        write: Write,
+        write: Write<'_>,
         action: Action,
     ) -> Result<(), LedgerError> {
         let MemberView::Live { revision, .. } = head else {
@@ -191,7 +286,7 @@ impl EditHistoryGuard {
 
     /// The ledger preserves exact prior bodies across hold changes and appends
     /// a terminal marker on deletion. Only deletion can use moderator authority.
-    pub fn apply(&mut self, user: &UserPrincipal, write: Write, change: Change<'_>) -> Audit {
+    pub fn apply(&mut self, user: &UserPrincipal, write: Write<'_>, change: Change<'_>) -> Audit {
         let action = match change {
             Change::Edit(_) => Action::Edited,
             Change::Delete => Action::Deleted,
@@ -222,13 +317,20 @@ impl EditHistoryGuard {
         }
     }
 
-    /// Omit the entire deleted row from ordinary listings, even under hold.
+    /// Omit hidden and deleted rows alike, even under hold. Filter before
+    /// counting, paginating or deriving any other member-visible metadata.
     pub fn member_view(
         &self,
         user: &UserPrincipal,
-        grant: Grant,
+        grant: Grant<'_>,
+        now_secs: i64,
     ) -> Result<Option<LiveMessage<'_>>, LedgerError> {
-        self.message.authorize(actor(user)?, grant)?;
+        if actor(user)
+            .and_then(|actor| self.message.authorize(actor, grant, now_secs))
+            .is_err()
+        {
+            return Ok(None);
+        }
         let member = MemberAccess::for_user(user, grant.target, grant.access);
         Ok(live_message(self.ledger.member_view(member)?))
     }
@@ -293,11 +395,19 @@ fn live_message(view: MemberView<'_>) -> Option<LiveMessage<'_>> {
 ///     let user_id = std::num::NonZeroI64::new(2).ok_or(LedgerError::InvalidMessage)?;
 ///     let author = UserPrincipal { tenant_id: 1, user_id };
 ///     let target = MessageKey { channel_id: 3, message_id: 4 };
-///     let message = Message { tenant_id: 1, target, author_id: 2, created_at_secs: 100 };
+///     let message = Message { tenant_id: 1, target, author_id: 2, created_seq: 12, created_at_secs: 100 };
 ///     let policy = TenantPolicy { tenant_id: 1, edit_window_secs: 60, max_revisions: 3 };
 ///     let clear = Holds { legal: false, litigation: false };
 ///     let holds = HoldSnapshot { conversation: clear, message: clear };
-///     let grant = Grant { tenant_id: 1, actor_id: 2, target, access: Access::Member };
+///     let history = JoinRange {
+///         channel: reaction_pin_policy::Channel { tenant_id: 1, channel_id: 3 },
+///         member_id: 2, generation: 1, join_floor_seq: 10, joined_at_secs: 90,
+///         intervals: &[(1, 12)], visibility: JoinRangeVisibility::FromJoin,
+///     };
+///     let grant = Grant {
+///         tenant_id: 1, actor_id: 2, target, access: Access::Member,
+///         membership_generation: 1, history: Some(history),
+///     };
 ///     let write = Write { grant, policy, holds: Some(holds), expected_revision: 1, now_secs: 150 };
 ///     let mut guard = EditHistoryGuard::new(message, policy, holds, "original")?;
 ///
@@ -328,14 +438,38 @@ fn live_message(view: MemberView<'_>) -> Option<LiveMessage<'_>> {
 ///     ] {
 ///         assert_eq!(guard.apply(&author, attempt, Change::Edit("oops")).outcome, Err(error));
 ///     }
-///     assert!(matches!(guard.member_view(&author, grant)?,
+///     let rejoined = Grant {
+///         membership_generation: 2,
+///         history: Some(JoinRange {
+///             generation: 2, join_floor_seq: 13, joined_at_secs: 120,
+///             intervals: &[(1, 14)], visibility: JoinRangeVisibility::FullHistory, ..history
+///         }),
+///         ..grant
+///     };
+///     let gap = Grant {
+///         history: Some(JoinRange { intervals: &[(1, 11), (13, 14)], ..history }),
+///         ..grant
+///     };
+///     let expired = Grant {
+///         history: Some(JoinRange {
+///             visibility: JoinRangeVisibility::RollingWindow { seconds: 30 }, ..history
+///         }),
+///         ..grant
+///     };
+///     for hidden in [other, Grant { history: None, ..grant }, rejoined, gap, expired] {
+///         assert!(guard.member_view(&author, hidden, 160)?.is_none());
+///         let attempt = Write { grant: hidden, expected_revision: 99, ..late };
+///         assert_eq!(guard.apply(&author, attempt, Change::Delete).outcome,
+///             Err(LedgerError::AccessDenied));
+///     }
+///     assert!(matches!(guard.member_view(&author, grant, 160)?,
 ///         Some(LiveMessage { revision: 2, body: " exact " })));
 ///     assert_eq!(guard.apply(&author, late, Change::Delete).outcome, Ok(3));
 ///     for change in [Change::Edit("restore"), Change::Delete] {
 ///         let attempt = Write { expected_revision: 3, now_secs: 200, ..write };
 ///         assert_eq!(guard.apply(&author, attempt, change).outcome, Err(LedgerError::AccessDenied));
 ///     }
-///     assert!(guard.member_view(&author, grant)?.is_none());
+///     assert!(guard.member_view(&author, grant, 200)?.is_none());
 ///     let admin = AdminPrincipal(VIEW);
 ///     let case = AdminPrincipal("chat.ediscovery");
 ///     assert!(matches!(guard.ediscovery(&admin), Err(LedgerError::AccessDenied)));
@@ -351,6 +485,7 @@ mod guarded_history {}
 
 #[cfg(test)]
 mod tests {
+    use super::JoinRangeVisibility::*;
     use super::*;
     use crate::{message_edit_ledger::MAX_BODY_BYTES, retention_purge_plan::Holds};
 
@@ -366,6 +501,7 @@ mod tests {
             message_id: 4,
         },
         author_id: AUTHOR.user_id,
+        created_seq: 12,
         created_at_secs: 100,
     };
     const POLICY: TenantPolicy = TenantPolicy {
@@ -381,19 +517,314 @@ mod tests {
         conversation: CLEAR,
         message: CLEAR,
     };
-    const GRANT: Grant = Grant {
+    const HISTORY: JoinRange<'static> = JoinRange {
+        channel: Channel {
+            tenant_id: AUTHOR.tenant_id,
+            channel_id: MESSAGE.target.channel_id,
+        },
+        member_id: AUTHOR.user_id,
+        generation: 1,
+        join_floor_seq: 10,
+        joined_at_secs: 90,
+        intervals: &[(1, 6), (11, 20)],
+        visibility: JoinRangeVisibility::FromJoin,
+    };
+    const GRANT: Grant<'static> = Grant {
         tenant_id: AUTHOR.tenant_id,
         actor_id: AUTHOR.user_id,
         target: MESSAGE.target,
         access: Access::Member,
+        membership_generation: 1,
+        history: Some(HISTORY),
     };
-    const WRITE: Write = Write {
+    const WRITE: Write<'static> = Write {
         grant: GRANT,
         policy: POLICY,
         holds: Some(FREE),
         expected_revision: 1,
         now_secs: 101,
     };
+
+    fn visible(message: Message, history: JoinRange<'_>, now_secs: i64) -> bool {
+        let grant = Grant {
+            access: Access::ReadOnly,
+            membership_generation: history.generation,
+            history: Some(history),
+            ..GRANT
+        };
+        message.authorize(AUTHOR, grant, now_secs).is_ok()
+    }
+
+    #[test]
+    fn first_admission_intersects_each_policy_with_disjoint_intervals() {
+        for (visibility, expected) in [
+            (
+                FullHistory,
+                vec![1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+            ),
+            (FromJoin, (11..=20).collect::<Vec<i64>>()),
+            (
+                RollingWindow { seconds: 14 },
+                vec![6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+            ),
+            (
+                ExplicitRange {
+                    start_seq: 6,
+                    end_seq: 12,
+                },
+                vec![6, 11, 12],
+            ),
+            (
+                ExplicitRange {
+                    start_seq: 11,
+                    end_seq: 11,
+                },
+                vec![11],
+            ),
+            (
+                ExplicitRange {
+                    start_seq: 7,
+                    end_seq: 10,
+                },
+                vec![],
+            ),
+        ] {
+            let history = JoinRange {
+                visibility,
+                ..HISTORY
+            };
+            let rows: Vec<_> = (1..=21)
+                .filter(|&created_seq| {
+                    let message = Message {
+                        created_seq,
+                        created_at_secs: 80 + created_seq,
+                        ..MESSAGE
+                    };
+                    visible(message, history, 100)
+                })
+                .collect();
+            assert_eq!(rows, expected, "{visibility:?}");
+        }
+    }
+
+    #[test]
+    fn from_join_and_every_rejoin_require_both_sequence_and_creation_time() {
+        for (generation, visibility) in [
+            (1, FromJoin),
+            (2, FullHistory),
+            (2, FromJoin),
+            (2, RollingWindow { seconds: i64::MAX }),
+            (
+                3,
+                ExplicitRange {
+                    start_seq: 1,
+                    end_seq: i64::MAX,
+                },
+            ),
+        ] {
+            let history = JoinRange {
+                visibility,
+                generation,
+                intervals: &[(1, 20)],
+                ..HISTORY
+            };
+            for (created_seq, created_at_secs, allowed) in [
+                (1, 10, false),
+                (9, 89, false),
+                (10, 90, false),
+                (10, 91, false),
+                (11, 89, false),
+                (11, 90, true),
+                (20, 100, true),
+                (21, 100, false),
+            ] {
+                let message = Message {
+                    created_seq,
+                    created_at_secs,
+                    ..MESSAGE
+                };
+                assert_eq!(
+                    visible(message, history, 100),
+                    allowed,
+                    "{visibility:?} seq {created_seq}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_requires_current_member_channel_tenant_and_generation() -> Result<(), LedgerError> {
+        let guard = EditHistoryGuard::new(MESSAGE, POLICY, FREE, "original")?;
+        let channel = HISTORY.channel;
+        for history in [
+            None,
+            Some(JoinRange {
+                member_id: 9,
+                ..HISTORY
+            }),
+            Some(JoinRange {
+                channel: Channel {
+                    tenant_id: 9,
+                    ..channel
+                },
+                ..HISTORY
+            }),
+            Some(JoinRange {
+                channel: Channel {
+                    channel_id: 9,
+                    ..channel
+                },
+                ..HISTORY
+            }),
+            Some(JoinRange {
+                generation: 2,
+                ..HISTORY
+            }),
+            Some(JoinRange {
+                intervals: &[(1, 11), (13, 20)],
+                ..HISTORY
+            }),
+        ] {
+            let grant = Grant {
+                history,
+                access: Access::Moderator,
+                ..GRANT
+            };
+            assert_eq!(
+                MESSAGE.authorize(AUTHOR, grant, 101),
+                Err(LedgerError::AccessDenied)
+            );
+            let write = Write {
+                grant,
+                expected_revision: u32::MAX,
+                ..WRITE
+            };
+            for action in [Action::Edited, Action::Deleted] {
+                assert_eq!(
+                    guard.authorize_write(AUTHOR, write, action),
+                    Err(LedgerError::AccessDenied)
+                );
+            }
+        }
+        let stale = Grant {
+            membership_generation: 2,
+            ..GRANT
+        };
+        assert_eq!(
+            MESSAGE.authorize(AUTHOR, stale, 101),
+            Err(LedgerError::AccessDenied)
+        );
+        assert!(!visible(
+            MESSAGE,
+            JoinRange {
+                generation: 0,
+                ..HISTORY
+            },
+            101
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_ranges_reject_the_entire_snapshot() {
+        let invalid: &[&[(i64, i64)]] = &[
+            &[],
+            &[(-1, 12)],
+            &[(0, 12)],
+            &[(11, 12), (15, 14)],
+            &[(11, 12), (12, 13)],
+            &[(11, 12), (1, 2)],
+            &[(11, 12), (11, 12)],
+        ];
+        for &intervals in invalid {
+            assert!(!visible(
+                MESSAGE,
+                JoinRange {
+                    intervals,
+                    ..HISTORY
+                },
+                101
+            ));
+        }
+        for (start_seq, end_seq) in [(13, 11), (0, 12), (-1, 12)] {
+            let visibility = ExplicitRange { start_seq, end_seq };
+            assert!(!visible(
+                MESSAGE,
+                JoinRange {
+                    visibility,
+                    ..HISTORY
+                },
+                101
+            ));
+        }
+        let message = Message {
+            created_seq: i64::MAX,
+            ..MESSAGE
+        };
+        let history = JoinRange {
+            intervals: &[(1, i64::MAX - 1), (i64::MAX, i64::MAX)],
+            visibility: ExplicitRange {
+                start_seq: i64::MAX,
+                end_seq: i64::MAX,
+            },
+            ..HISTORY
+        };
+        assert!(visible(message, history, 101));
+        for created_seq in [i64::MIN, -1, 0] {
+            let message = Message {
+                created_seq,
+                ..MESSAGE
+            };
+            assert!(matches!(
+                EditHistoryGuard::new(message, POLICY, FREE, "body"),
+                Err(LedgerError::InvalidMessage)
+            ));
+        }
+    }
+
+    #[test]
+    fn rolling_window_checks_creation_time_and_server_clock_without_overflow() {
+        for (seconds, now_secs, allowed) in [
+            (0, 100, false),
+            (-1, 100, false),
+            (1, 99, false),
+            (1, 100, true),
+            (1, 101, true),
+            (1, 102, false),
+            (i64::MIN, i64::MAX, false),
+            (i64::MAX, i64::MAX, true),
+            (i64::MAX, i64::MIN, false),
+        ] {
+            let history = JoinRange {
+                visibility: RollingWindow { seconds },
+                ..HISTORY
+            };
+            assert_eq!(visible(MESSAGE, history, now_secs), allowed);
+        }
+        for history in [
+            JoinRange {
+                joined_at_secs: -1,
+                ..HISTORY
+            },
+            JoinRange {
+                joined_at_secs: 102,
+                ..HISTORY
+            },
+            JoinRange {
+                join_floor_seq: -1,
+                ..HISTORY
+            },
+        ] {
+            assert!(!visible(
+                MESSAGE,
+                JoinRange {
+                    visibility: FullHistory,
+                    ..history
+                },
+                101
+            ));
+        }
+    }
 
     #[test]
     fn reject_invalid_policies_and_initial_snapshots() {
@@ -516,6 +947,10 @@ mod tests {
         for access in [Access::Member, Access::Moderator] {
             let grant = Grant {
                 actor_id: other.user_id,
+                history: Some(JoinRange {
+                    member_id: other.user_id,
+                    ..HISTORY
+                }),
                 access,
                 ..GRANT
             };
