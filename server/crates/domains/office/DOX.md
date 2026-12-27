@@ -64,6 +64,26 @@ and its SHA-256 with the original signed PDF. Record each verdict once with
 
 The unit tests use synthetic observations. Live engine qualification remains pending.
 
+## Edit history and restore (#1061)
+
+[`office_history_restore::History`](src/office_history_restore.rs) models P03
+Stage A in memory. Load the full trusted timeline in increasing revision
+order for one tenant, account, space, node and document epoch. The host
+supplies the active actor, current grant generation, live grant, time,
+deletion status and protections on every call.
+
+`pin_diff` checks both snapshots against the timeline and their SHA-256
+digests. Keep the actor-bound pin and fetch the source again for `restore`.
+Use the latest history and a fresh write grant. A changed head returns a
+branch for review without changing history. A matching base appends a new
+revision referencing the source and retaining legal hold and delete
+protection from the source, head and live policy. Publication covers only
+this in-memory timeline. Durable writes still require an atomic authority
+and head check. No route or storage integration is enabled.
+
+The module's unit tests cover scope, integrity, revocation, conflicts and
+append-only restoration.
+
 ## Desktop handoff (#1062)
 
 [`desktop_handoff`](src/desktop_handoff.rs) is a pure P04 library contract.
