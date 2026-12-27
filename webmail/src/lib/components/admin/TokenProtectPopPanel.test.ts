@@ -188,7 +188,7 @@ describe('Scoped refresh', () => {
 		};
 		const read = vi.fn((target: object, key: PropertyKey) => Reflect.get(target, key));
 		const enumerate = vi.fn(() => { throw new Error('private-metadata'); });
-		const input = new Proxy({ ...quiet, ...privateData }, { get: read, ownKeys: enumerate });
+		const input = new Proxy<TokenProtectPopReport>({ ...quiet, ...privateData } as TokenProtectPopReport, { get: read, ownKeys: enumerate });
 		const onRefresh = vi.fn().mockRejectedValueOnce(new Error(privateData.token)).mockResolvedValueOnce(privateData as unknown as void);
 		const { container } = render(Panel, { props: { report: input, onRefresh } });
 		const button = screen.getByRole('button', { name: 'Refresh counts' });
