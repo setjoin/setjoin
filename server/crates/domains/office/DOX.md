@@ -748,6 +748,21 @@ hunk with the base and both alternatives, even if the accepted text agrees.
 write or Drive publication.
 
 Run `cargo test --locked -p setjoin-office --lib docx_review_merge::` from `server/`.
+## XLSX sum and rounding verifier (X01 Stage A, #1080)
+
+[`xlsx_math_sum_verify`](src/xlsx_math_sum_verify.rs) checks captured numbers
+and Excel errors exactly against results recomputed from decoded cells in
+memory. It has no workbook, save or runtime hooks. Each row-major reference
+holds 1–8192 cells. `SUM` and `SUMPRODUCT` take up to 255 references.
+`SUMIF` and `SUMIFS` accept up to 255 UTF-16 units per criterion and
+`SUMIFS` accepts 1–127 pairs. Text bytes and wildcard steps share a
+4,194,304-unit budget per call. Exceeding a limit or misaligning dimensions
+in a conditional sum or product returns `#VALUE!`.
+
+The four aggregates use Neumaier compensation. `CEILING.MATH`, `FLOOR.MATH`
+and `MROUND` use integer remainders of the shortest round-tripping decimals.
+`MROUND` takes ties away from zero and rejects opposite nonzero signs with
+`#NUM!`. The module's unit tests cover cancellation and half-cent boundaries.
 
 ## Pinned XLSX handoff (#1067)
 

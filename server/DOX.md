@@ -1600,6 +1600,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX numeric verifier](crates/domains/office/DOX.md#xlsx-numeric-verifier-x02-stage-a-1081) checks scalar results and worksheet errors in memory.
 - [XLSX spill recovery](crates/domains/office/DOX.md#xlsx-spill-recovery-c04-stage-a-1076) previews collisions and recovery after workbook edits.
 - [XLSX calculation controller](crates/domains/office/DOX.md#xlsx-calculation-controller-c03-stage-a-1075) checks cache freshness and circular calculation results in memory.
+- [XLSX sum and rounding verifier](crates/domains/office/DOX.md#xlsx-sum-and-rounding-verifier-x01-stage-a-1080) checks decoded ranges and decimal rounding in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.

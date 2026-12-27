@@ -55,6 +55,7 @@ pub mod xlsx_lookup_verify;
 pub mod xlsx_m365_text_stats;
 pub mod xlsx_math_bounds_verify;
 pub mod xlsx_math_matrix_verify;
+pub mod xlsx_math_sum_verify;
 pub mod xlsx_math_trig_verify;
 pub mod xlsx_pivot_chart_bind;
 pub mod xlsx_pivot_refresh;
