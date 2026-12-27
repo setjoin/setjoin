@@ -18,6 +18,7 @@ use setjoin_mime::office::{
     OfficePreflightLimits, OfficePreflightReport, OfficePreflightRequest, OriginalLocator,
     PermissionFacts, PermissionState,
 };
+use tokio_postgres::{Client, NoTls, Transaction};
 use tokio_util::sync::CancellationToken;
 
 // Published SHA-256 vector for "abc", also a one-field CSV record.
@@ -215,15 +216,9 @@ fn manifest_protects_downloadable_references_but_not_accounting_or_gc_state() {
         ("message_attachments", "blob_sha256"),
         ("contacts", "avatar_sha256"),
     ] {
-        let root = roots
+        assert!(roots
             .iter()
-            .find(|r| r["table"] == table && r["column"] == column)
-            .unwrap();
-        let predicate = root["predicate"]
-            .as_str()
-            .unwrap()
-            .replace(" = p_sha256", "=$1");
-        assert!(BLOB_OWNED.sql.contains(&predicate), "{table}.{column}");
+            .any(|r| r["table"] == table && r["column"] == column));
     }
     let internal = manifest["blobs_internal"].as_array().unwrap();
     for table in ["blob_gc_state", "blob_user_charges", "blob_dedup_uploads"] {
@@ -255,13 +250,12 @@ fn raw_message_roots_require_bare_keys_and_inline_mail_never_qualifies() {
         "journal_queue",
         "held_inbound_messages",
     ] {
-        let root = roots
-            .iter()
-            .find(|r| r["table"] == table && r["column"] == "raw_ref")
-            .unwrap();
-        let predicate = root["predicate"].as_str().unwrap();
-        assert!(predicate.contains("~ '^[0-9a-f]{64}$'"), "{table}");
-        assert!(predicate.contains(".raw_ref = p_sha256"), "{table}");
+        assert!(
+            roots
+                .iter()
+                .any(|r| r["table"] == table && r["column"] == "raw_ref"),
+            "{table}"
+        );
     }
     assert!(is_bare_sha256(KEY));
     assert!(!is_inline_message(KEY));
@@ -270,6 +264,173 @@ fn raw_message_roots_require_bare_keys_and_inline_mail_never_qualifies() {
         assert!(is_inline_message(&raw));
         assert!(!is_bare_sha256(&raw));
     }
+}
+
+async fn test_db() -> Option<Client> {
+    let Some(dsn) = std::env::var("TEST_DB_DSN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        if matches!(std::env::var("REQUIRE_DB").as_deref(), Ok("1" | "true")) {
+            panic!("REQUIRE_DB requires TEST_DB_DSN");
+        }
+        eprintln!("CONFORMANCE-SKIP blobs_gc_manifest_e2e missing TEST_DB_DSN");
+        return None;
+    };
+    let (client, connection) = tokio_postgres::connect(&dsn, NoTls)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to TEST_DB_DSN"));
+    tokio::spawn(connection);
+    Some(client)
+}
+
+async fn account(tx: &Transaction<'_>) -> (i64, i64) {
+    let row = tx
+        .query_one(
+            "SELECT (a->>'user_id')::bigint, (a->>'mailbox_id')::bigint
+             FROM provision_account(gen_random_uuid()::text || '@gc-' || txid_current() || '.test') AS a",
+            &[],
+        )
+        .await
+        .unwrap();
+    (row.get(0), row.get(1))
+}
+
+async fn seed_blob(tx: &Transaction<'_>) -> String {
+    tx.query_one(
+        "INSERT INTO blobs (sha256, minio_ref, size_bytes, content_type)
+         SELECT sha, 'mailblobs/' || sha, 3, 'image/png'
+         FROM (SELECT encode(sha256(uuid_send(gen_random_uuid())), 'hex') AS sha) AS fixture
+         RETURNING sha256",
+        &[],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+async fn owned(tx: &Transaction<'_>, key: &str, user: i64) -> bool {
+    tx.query_one(BLOB_OWNED.sql, &[&key, &user])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn live(tx: &Transaction<'_>, key: &str) -> bool {
+    tx.query_one("SELECT public.blob_has_live_reference($1)", &[&key])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+const INSERT_MESSAGE: &str =
+    "INSERT INTO messages (raw_ref, mailbox_id, folder_id, thread_id, imap_uid, message_id, from_addr)
+     VALUES ($1, $2, get_tag_id('Inbox', $2), 'gc', 1001, '<gc@blob-gc.test>', 'a@blob-gc.test')";
+
+#[tokio::test]
+async fn attachment_and_avatar_downloads_require_ownership() {
+    let Some(mut db) = test_db().await else {
+        return;
+    };
+    let tx = db.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL app.audit_hmac_key = 'blob-gc-test'")
+        .await
+        .unwrap();
+    let (owner, mailbox) = account(&tx).await;
+    let (other, _) = account(&tx).await;
+    let attachment = seed_blob(&tx).await;
+    let avatar = seed_blob(&tx).await;
+    tx.execute(INSERT_MESSAGE, &[&"Subject: inline\r\n\r\nabc", &mailbox])
+        .await
+        .unwrap();
+    tx.execute(
+        "INSERT INTO message_attachments (message_id, received_at, blob_sha256, filename, content_type, size_bytes)
+         SELECT id, received_at, $1, 'a.png', 'image/png', 3 FROM messages
+         WHERE mailbox_id = $2 AND message_id = '<gc@blob-gc.test>'",
+        &[&attachment, &mailbox],
+    ).await.unwrap();
+    assert!(owned(&tx, &attachment, owner).await);
+    assert!(!owned(&tx, &attachment, other).await);
+    assert!(live(&tx, &attachment).await);
+
+    // The other user uploaded the same bytes but has no linked contact.
+    tx.execute(
+        "INSERT INTO blob_user_charges (user_id, blob_sha256, size_bytes) VALUES ($1,$2,3)",
+        &[&other, &avatar],
+    )
+    .await
+    .unwrap();
+    assert!(!live(&tx, &avatar).await);
+    tx.execute(
+        "WITH book AS (INSERT INTO addressbooks (mailbox_id, name) VALUES ($1, 'gc') RETURNING id)
+         INSERT INTO contacts (addressbook_id, vcard_uid, display_name, avatar_sha256)
+         SELECT id, 'gc-contact', 'Alice', $2 FROM book",
+        &[&mailbox, &avatar],
+    )
+    .await
+    .unwrap();
+    assert!(live(&tx, &avatar).await);
+    assert!(!owned(&tx, &avatar, owner).await);
+    assert!(!owned(&tx, &avatar, other).await);
+    tx.execute(
+        "INSERT INTO blob_dedup_uploads (user_id, blob_sha256) VALUES ($1,$2)",
+        &[&owner, &avatar],
+    )
+    .await
+    .unwrap();
+    assert!(owned(&tx, &avatar, owner).await);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn gc_keeps_only_exact_bare_raw_references() {
+    let Some(mut db) = test_db().await else {
+        return;
+    };
+    let mut tx = db.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL app.audit_hmac_key = 'blob-gc-test'")
+        .await
+        .unwrap();
+    let (owner, mailbox) = account(&tx).await;
+    let key = seed_blob(&tx).await;
+    let inline = format!("Subject: {key}\r\n\r\nabc");
+    let prefixed = format!("mailblobs/{key}");
+    let held = tx.query_one(
+        "WITH grp AS (INSERT INTO distribution_groups (mailbox_id) VALUES ($1) RETURNING id),
+         req AS (INSERT INTO approval_requests (consumer_type, requester_user_id, subject, payload,
+                 approver_kind, approver_ref, expires_at)
+                 VALUES ('mail.group_moderation', $2, 'gc', '{}', 'user', $2, now() + interval '1 day')
+                 RETURNING id)
+         SELECT req.id, grp.id FROM req, grp", &[&mailbox, &owner],
+    ).await.unwrap();
+    let request: i64 = held.get(0);
+    let group: i64 = held.get(1);
+    for (raw, expected) in [(&inline, false), (&prefixed, false), (&key, true)] {
+        type Params<'a> = &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)];
+        let cases: [(&str, &str, Params<'_>); 5] = [
+            ("messages", INSERT_MESSAGE, &[raw, &mailbox]),
+            ("outbound_queue", "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref)
+              VALUES ('<gc@blob-gc.test>', 'a@blob-gc.test', ARRAY['b@blob-gc.test'], $1)", &[raw]),
+            ("outbound_queue_hot", "INSERT INTO outbound_queue_hot (message_id, from_addr, rcpt_addrs, raw_ref)
+              VALUES ('<gc@blob-gc.test>', 'a@blob-gc.test', ARRAY['b@blob-gc.test'], $1)", &[raw]),
+            ("journal_queue", "INSERT INTO journal_queue (message_id, envelope_from, envelope_to, raw_ref, journal_mailbox_id)
+              VALUES ('<gc@blob-gc.test>', 'a@blob-gc.test', 'b@blob-gc.test', $1, $2)", &[raw, &mailbox]),
+            ("held_inbound_messages", "INSERT INTO held_inbound_messages (raw_ref, approval_request_id, group_id, envelope, deliver_params)
+              VALUES ($1, $2, $3, '{}', '{}')", &[raw, &request, &group]),
+        ];
+        for (table, insert, params) in cases {
+            // Each source must retain the digest on its own.
+            let case = tx.transaction().await.unwrap();
+            assert_eq!(case.execute(insert, params).await.unwrap(), 1);
+            assert_eq!(live(&case, &key).await, expected, "{table}");
+            if !expected {
+                assert!(!live(&case, raw).await, "{table}");
+            }
+            case.rollback().await.unwrap();
+            assert!(!live(&tx, &key).await, "{table}");
+        }
+    }
+    tx.rollback().await.unwrap();
 }
 
 #[test]
