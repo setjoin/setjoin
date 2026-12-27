@@ -1653,3 +1653,190 @@ fn a02_reconcile_mid_flight_revoke_still_commits_confirmed_receipt() {
     assert_eq!(persisted_sr.state, A02OutboxState::Confirmed);
     assert_eq!(persisted_sr.receipt_id.as_deref(), Some("rcpt-rec-mid-sr"));
 }
+
+// Append every submission, including duplicates. Receipt lookup observes only
+// what reached this synthetic recipient, independently of the sender's store.
+#[derive(Default)]
+struct SyntheticInbox<'a> {
+    deliveries: Mutex<Vec<A02SubmitRequest>>,
+    during_lookup: Option<&'a dyn Fn()>,
+}
+
+impl A02Transport for SyntheticInbox<'_> {
+    fn verify_send_auth(
+        &self,
+        _: &str,
+        account: &str,
+        mailbox: &str,
+    ) -> Result<bool, TransportError> {
+        Ok(account == "101" && mailbox == "mbox-1")
+    }
+
+    fn submit(&self, request: &A02SubmitRequest) -> SubmitOutcome {
+        assert_eq!(request.recipients, ["recipient@example.test"]);
+        self.deliveries.lock().unwrap().push(request.clone());
+        SubmitOutcome::UnknownLostResponse
+    }
+
+    fn lookup_receipt(
+        &self,
+        owner: &str,
+        account: &str,
+        mailbox: &str,
+        operation: &str,
+    ) -> ReceiptLookup {
+        if let Some(change) = self.during_lookup {
+            change();
+        }
+        let inbox = self.deliveries.lock().unwrap();
+        match inbox.iter().find(|mail| {
+            mail.owner_id == owner
+                && mail.account_id == account
+                && mail.sender_mailbox_id == mailbox
+                && mail.operation_id == operation
+        }) {
+            Some(mail) => ReceiptLookup::Committed {
+                receipt_id: format!("received-{operation}"),
+                attachment_digest: canonical_attachment_digest(&mail.attachments),
+            },
+            None => ReceiptLookup::Absent,
+        }
+    }
+}
+
+fn stage_sample(core: Arc<OfflineCore>) -> (String, A02Session) {
+    let owner = register_owner(&core, "101", "sender@example.test", NOW_MS);
+    core.a02_set_send_right(&owner, "101", "mbox-1", true, NOW_MS)
+        .unwrap();
+    let session = open_unlocked_session(core, &owner, "101", NOW_MS);
+    let sample = draft_input(
+        "sample",
+        "mbox-1",
+        &["recipient@example.test"],
+        "A02",
+        "body",
+        vec![abc_attachment("a", "sample.txt")],
+    );
+    session.save_draft(&sample, NOW_MS).unwrap();
+    (owner, session)
+}
+
+#[test]
+fn a02_synthetic_inbox_counts_only_explicit_send_after_cold_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = SyntheticInbox::default();
+    let (owner, session) = stage_sample(open_core(&dir, "a02-inbox"));
+    assert!(session.list_outbox(NOW_MS).unwrap().is_empty());
+    session.queue_send("sample", "cancel", NOW_MS).unwrap();
+    session.cancel_queued("cancel", NOW_MS).unwrap();
+    let queued = session.queue_send("sample", "send", NOW_MS).unwrap();
+    drop(session);
+
+    let session = open_unlocked_session(open_core(&dir, "a02-inbox"), &owner, "101", NOW_MS + 1);
+    assert_eq!(
+        session.attempt_send_queued("cancel", &inbox, NOW_MS + 1),
+        Err(A02Error::InvalidState {
+            current: A02OutboxState::Cancelled
+        })
+    );
+    assert!(inbox.deliveries.lock().unwrap().is_empty());
+    let lost = session
+        .attempt_send_queued("send", &inbox, NOW_MS + 2)
+        .unwrap();
+    assert_eq!(lost.state, A02OutboxState::Unconfirmed);
+    drop(session);
+
+    let session = open_unlocked_session(open_core(&dir, "a02-inbox"), &owner, "101", NOW_MS + 3);
+    for now in [NOW_MS + 3, NOW_MS + 4] {
+        assert!(matches!(
+            session.attempt_send_queued("send", &inbox, now),
+            Err(A02Error::InvalidState { .. })
+        ));
+        let settled = session.reconcile_unconfirmed("send", &inbox, now).unwrap();
+        assert_eq!(settled.state, A02OutboxState::Confirmed);
+        assert_eq!(
+            settled.receipt_id,
+            Some(format!("received-{}", queued.operation_id))
+        );
+    }
+    let received = inbox.deliveries.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].operation_id, queued.operation_id);
+    assert_eq!(received[0].attachments, queued.attachments);
+    assert_eq!(
+        hex::encode(Sha256::digest(&received[0].attachments[0].bytes)),
+        ABC_SHA256
+    );
+}
+
+#[test]
+fn a02_revoked_during_receipt_lookup_never_reaches_synthetic_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a02-revoke");
+    let (owner, session) = stage_sample(core.clone());
+    session.queue_send("sample", "q", NOW_MS).unwrap();
+    let revoke = || {
+        core.a02_set_send_right(&owner, "101", "mbox-1", false, NOW_MS + 1)
+            .unwrap();
+    };
+    let inbox = SyntheticInbox {
+        during_lookup: Some(&revoke),
+        ..Default::default()
+    };
+    assert_eq!(
+        session.attempt_send_queued("q", &inbox, NOW_MS),
+        Err(A02Error::AuthRevoked)
+    );
+    assert!(inbox.deliveries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a02_account_round_trip_during_lookup_retires_all_old_editors() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a02-switch");
+    let (owner, session) = stage_sample(core.clone());
+    let other = register_owner(&core, "202", "other@example.test", NOW_MS);
+    let editor = open_unlocked_session(core.clone(), &owner, "101", NOW_MS);
+    editor.queue_send("sample", "q", NOW_MS).unwrap();
+    let switch = || {
+        open_unlocked_session(core.clone(), &other, "202", NOW_MS);
+        open_unlocked_session(core.clone(), &owner, "101", NOW_MS);
+    };
+    let inbox = SyntheticInbox {
+        during_lookup: Some(&switch),
+        ..Default::default()
+    };
+    assert_eq!(
+        session.attempt_send_queued("q", &inbox, NOW_MS),
+        Err(A02Error::AccessDenied(A01AccessState::Locked))
+    );
+    assert!(!editor.is_unlocked());
+    assert!(inbox.deliveries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a02_reused_queue_id_requires_fresh_lookup_after_another_core_wipes_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, session) = stage_sample(open_core(&dir, "a02-reuse"));
+    let old = session.queue_send("sample", "q", NOW_MS).unwrap();
+    let replace = || {
+        let second = open_core(&dir, "a02-reuse");
+        second.a01_wipe_owner(&owner).unwrap();
+        let (_, editor) = stage_sample(second);
+        let new = editor.queue_send("sample", "q", NOW_MS).unwrap();
+        assert_ne!(new.operation_id, old.operation_id);
+    };
+    let inbox = SyntheticInbox {
+        during_lookup: Some(&replace),
+        ..Default::default()
+    };
+    assert_eq!(
+        session.attempt_send_queued("q", &inbox, NOW_MS),
+        Err(A02Error::NotFound)
+    );
+    assert!(inbox.deliveries.lock().unwrap().is_empty());
+    assert_eq!(
+        session.get_outbox("q", NOW_MS).unwrap().unwrap().state,
+        A02OutboxState::Queued
+    );
+}

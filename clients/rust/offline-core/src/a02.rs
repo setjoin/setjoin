@@ -831,6 +831,14 @@ fn validate_recipients(recipients: &[String]) -> Result<(), A02Error> {
 // ── OfflineCore write helper (send rights) ───────────────────────────────────
 
 impl OfflineCore {
+    pub(crate) fn invalidate_a02(&self, owner: Option<&str>) {
+        if let Ok(mut active) = self.a02_owner.lock() {
+            if owner.is_none() || active.as_deref() == owner {
+                *active = None;
+            }
+        }
+    }
+
     /// Persist a send-right observation using revocation-wins monotonic fencing.
     /// At equal `updated_at`, `can_send = false` (0) always wins over `true` (1).
     pub fn a02_set_send_right(
@@ -885,7 +893,9 @@ pub struct A02Session {
     core: Arc<OfflineCore>,
     owner_id: String,
     account_id: String,
-    unlocked: bool,
+    // Concurrent editors share one owner lifetime. Switching away and back
+    // must never revive a handle that was waiting on a network response.
+    lifetime: Option<Arc<str>>,
     denied_state: Option<A01AccessState>,
 }
 
@@ -899,38 +909,61 @@ impl A02Session {
             core,
             owner_id: owner_id.into(),
             account_id: account_id.into(),
-            unlocked: false,
+            lifetime: None,
             denied_state: None,
         }
     }
 
     pub fn is_unlocked(&self) -> bool {
-        self.unlocked
+        self.lifetime.as_ref().is_some_and(|token| {
+            self.core
+                .a02_owner
+                .lock()
+                .is_ok_and(|active| active.as_ref().is_some_and(|id| Arc::ptr_eq(id, token)))
+        })
     }
 
     pub fn lock(&mut self) {
-        self.unlocked = false;
+        if let (Some(token), Ok(mut active)) = (self.lifetime.take(), self.core.a02_owner.lock()) {
+            if active.as_ref().is_some_and(|id| Arc::ptr_eq(id, &token)) {
+                *active = None;
+            }
+        }
         self.denied_state = None;
     }
 
     pub fn switch_account(&mut self, owner_id: impl Into<String>, account_id: impl Into<String>) {
+        self.lock();
         self.owner_id = owner_id.into();
         self.account_id = account_id.into();
-        self.unlocked = false;
-        self.denied_state = None;
     }
 
     pub fn unlock(&mut self, now_ms: i64) -> Result<A01AccessState, OfflineError> {
-        let state = self.core.a01_with_conn(|conn| {
-            evaluate_access(conn, &self.owner_id, &self.account_id, true, now_ms)
+        self.lifetime = None;
+        let (state, lifetime) = self.core.a01_with_conn(|conn| {
+            let mut active = self
+                .core
+                .a02_owner
+                .lock()
+                .map_err(|_| OfflineError::Database("outbox lock poisoned".into()))?;
+            let previous = active.take();
+            let state = evaluate_access(conn, &self.owner_id, &self.account_id, true, now_ms)?;
+            if state == A01AccessState::Allowed {
+                *active = Some(
+                    previous
+                        .filter(|id| id.as_ref() == self.owner_id)
+                        .unwrap_or_else(|| Arc::from(self.owner_id.as_str())),
+                );
+            }
+            Ok((state, active.clone()))
         })?;
-        self.unlocked = state == A01AccessState::Allowed;
-        self.denied_state = if self.unlocked { None } else { Some(state) };
+        self.lifetime = lifetime;
+        self.denied_state = (state != A01AccessState::Allowed).then_some(state);
         Ok(state)
     }
 
     fn require_unlocked(&self) -> Result<(), A02Error> {
-        if self.unlocked {
+        if self.is_unlocked() {
             Ok(())
         } else {
             Err(A02Error::AccessDenied(
@@ -943,7 +976,37 @@ impl A02Session {
         &self,
         run: impl FnOnce(&Connection) -> Result<T, A02Error>,
     ) -> Result<T, A02Error> {
-        self.require_unlocked()?;
+        self.with_store(|conn| {
+            self.require_unlocked()?;
+            run(conn)
+        })
+    }
+
+    // An owner can be wiped and re-enrolled while the transport runs. Even
+    // identical queue IDs and attachments cannot transfer a receipt or claim.
+    fn operation_tx<'a>(
+        &self,
+        conn: &'a Connection,
+        queue_id: &str,
+        operation_id: &str,
+    ) -> Result<Transaction<'a>, A02Error> {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM a02_outbox_items
+              WHERE owner_id = ?1 AND account_id = ?2 AND queue_id = ?3 AND operation_id = ?4)",
+            params![self.owner_id, self.account_id, queue_id, operation_id],
+            |row| row.get(0),
+        )?;
+        if !matches {
+            return Err(A02Error::NotFound);
+        }
+        Ok(tx)
+    }
+
+    fn with_store<T>(
+        &self,
+        run: impl FnOnce(&Connection) -> Result<T, A02Error>,
+    ) -> Result<T, A02Error> {
         let stores = self
             .core
             .stores
@@ -1306,7 +1369,7 @@ impl A02Session {
                 // Persist revocation unconditionally even if another caller
                 // concurrently moved the row out of `queued`.
                 self.with_conn(|conn| {
-                    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                    let tx = self.operation_tx(conn, queue_id, &operation_id)?;
                     persist_revoked_send_right(
                         &tx,
                         &self.owner_id,
@@ -1329,6 +1392,7 @@ impl A02Session {
             Err(err) => return Err(A02Error::Transport(err.message)),
         }
 
+        self.require_unlocked()?;
         // Step 2.5: No DB lock held — pre-submit receipt lookup prevents double-sends.
         match transport.lookup_receipt(
             &self.owner_id,
@@ -1341,7 +1405,7 @@ impl A02Session {
                 attachment_digest,
             } => {
                 return self.with_conn(|conn| {
-                    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                    let tx = self.operation_tx(conn, queue_id, &operation_id)?;
                     if !receipt_id.trim().is_empty() && attachment_digest == expected_digest {
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
@@ -1383,7 +1447,7 @@ impl A02Session {
             }
             ReceiptLookup::AuthDenied => {
                 self.with_conn(|conn| {
-                    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                    let tx = self.operation_tx(conn, queue_id, &operation_id)?;
                     persist_revoked_send_right(
                         &tx,
                         &self.owner_id,
@@ -1411,7 +1475,7 @@ impl A02Session {
 
         // Step 3: Under DB lock (IMMEDIATE), re-check gates & digest and mark submitting.
         let req = self.with_conn(|conn| {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let tx = self.operation_tx(conn, queue_id, &operation_id)?;
             check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
             let item = read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
                 .ok_or(A02Error::NotFound)?;
@@ -1428,6 +1492,7 @@ impl A02Session {
             )? {
                 return Err(A02Error::AuthRevoked);
             }
+            self.require_unlocked()?;
             let changed = tx.execute(
                 "UPDATE a02_outbox_items
                     SET state = 'submitting', updated_at = ?1
@@ -1456,8 +1521,8 @@ impl A02Session {
 
         // Step 5: Persist settlement strictly from `submitting`, commit, then
         // re-check access BEFORE reading/returning protected item data.
-        self.with_conn(|conn| {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        self.with_store(|conn| {
+            let tx = self.operation_tx(conn, queue_id, &operation_id)?;
             match outcome {
                 SubmitOutcome::Confirmed {
                     receipt_id,
@@ -1518,6 +1583,7 @@ impl A02Session {
                 }
             }
             tx.commit()?;
+            self.require_unlocked()?;
             check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
             let item = read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)?
                 .ok_or(A02Error::NotFound)?;
@@ -1593,7 +1659,7 @@ impl A02Session {
                 // Persist revocation unconditionally even if another caller
                 // concurrently changed the row's state.
                 self.with_conn(|conn| {
-                    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                    let tx = self.operation_tx(conn, queue_id, &operation_id)?;
                     persist_revoked_send_right(
                         &tx,
                         &self.owner_id,
@@ -1616,6 +1682,7 @@ impl A02Session {
             Err(err) => return Err(A02Error::Transport(err.message)),
         }
 
+        self.require_unlocked()?;
         // Step 3: No DB lock held — lookup receipt by immutable operation_id.
         let lookup = transport.lookup_receipt(
             &self.owner_id,
@@ -1627,7 +1694,7 @@ impl A02Session {
         // Step 4: Under DB lock, apply receipt outcome strictly while
         // `unconfirmed` or `returned_to_draft`.
         self.with_conn(|conn| {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let tx = self.operation_tx(conn, queue_id, &operation_id)?;
             match lookup {
                 ReceiptLookup::AuthDenied => {
                     persist_revoked_send_right(
@@ -1734,6 +1801,7 @@ impl A02Session {
                 }
             }
             tx.commit()?;
+            self.require_unlocked()?;
             check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
             let item = read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)?
                 .ok_or(A02Error::NotFound)?;

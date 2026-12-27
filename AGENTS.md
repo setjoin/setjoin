@@ -65,7 +65,7 @@ Read [execution and cleanup](docs/guides/TASK_EXECUTION_AND_CLEANUP.md) before b
   - [Outbound queue](webmail/DOX.md#admin-console-srcroutesadmin) — retry, bounce and delivery feedback.
   - [Browser evidence](webmail/e2e/DOX.md#evidence-review)
 - `deploy/AGENTS.md` — systemd unit/socket templates, [OCI Compose admission](deploy/oci/README.md#start-and-verify-the-resident-service), install/upgrade, [configuration preflight](deploy/packages/README.md#configuration-preflight), [private signing settings](deploy/DOX.md#ownership-and-installer-contracts), [package directory modes](deploy/packages/README.md#package-directory-modes), [signed package activation and lineage](deploy/DOX.md#package-activation-778), lifecycle controller, and monitoring assets.
-- `clients/AGENTS.md` — Electron desktop, shared client Rust crates and [client dependency checks](.github/CI-RUNNERS.md#client-dependency-checks).
+- [Desktop, Rust and A02](clients/AGENTS.md#a02-offline-send) and [client dependencies](.github/CI-RUNNERS.md#client-dependency-checks).
 - `docs/AGENTS.md` — documentation taxonomy, owners, [documentation checks](docs/DOX.md#documentation-checks), [First Core GA evidence](docs/verification/2026-12-20-first-core-ga-w6.md) and [application recovery](docs/guides/UPGRADE_RECOVERY.md).
 
 Excluded: `node_modules/`, generated `build/`.

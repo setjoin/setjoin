@@ -1467,6 +1467,27 @@ describe('ComposeScreen', () => {
 			expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe(draftId);
 		}
 
+		it('keeps the queued personal sender and staged file visible after an editor change', async () => {
+			openCompose({
+				to: 'recipient@example.test', subject: 'A02',
+				attachments: [{ name: 'sample.txt', blobId: 'b1', size: 3, type: 'text/plain' }],
+			});
+			unmount = render(ComposeScreen).unmount;
+			await screen.findByRole('option', { name: member.email });
+			await fireEvent.click(send());
+			await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledOnce());
+			receipt.resolve({ kind: 'queued', operation: 'submission', offline: true });
+			const status = (await screen.findByText(t('mail.submission_queued'))).closest('[role="status"]');
+			await fireEvent.click(screen.getByRole('button', { name: 'Remove attachment sample.txt' }));
+			expect(screen.queryByRole('button', { name: 'Remove attachment sample.txt' })).toBeNull();
+			expect(status).toBeVisible();
+			expect(status).toHaveTextContent(member.email);
+			expect(status).toHaveTextContent('sample.txt');
+			expect(screen.getByRole('button', { name: t('compose.discard') })).toBeDisabled();
+			expect(send()).toBeDisabled();
+			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+		});
+
 		async function pendingSend() {
 			await mount();
 			await fireEvent.input(subject(), { target: { value: 'Autosaved' } });

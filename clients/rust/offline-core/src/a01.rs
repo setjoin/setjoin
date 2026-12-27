@@ -965,6 +965,7 @@ impl OfflineCore {
         parse_owner_id(owner_id)?;
         self.a01_with_conn(|conn| {
             self.a01_workspace.invalidate(Some(owner_id));
+            self.invalidate_a02(Some(owner_id));
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             for table in [
                 "a02_draft_attachments",
