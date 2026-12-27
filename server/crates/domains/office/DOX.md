@@ -1050,6 +1050,21 @@ cell value. `verify` returns that value on a mismatch. Invalid arity returns
 
 The module tests check the order of resolver calls and exact Excel error
 literals. Stage A adds no workbook execution path or native Excel qualification.
+## XLSX statistics verifier (#1088)
+
+[`xlsx_stat_desc_verify`](src/xlsx_stat_desc_verify.rs) checks the Stage A
+subset of [X14](../../spreadsheet/DOX.md#descriptive-statistics-and-conditional-counts-x14-1088).
+Pass decoded `CellValue` arguments in Excel order to `evaluate` or use `verify`
+for an exact numeric or error comparison. Supply references as row-major
+rectangles with explicit blanks, including for a single referenced cell.
+The verifier runs independently of workbook calculation and save.
+
+The profile covers `AVERAGE`, `AVERAGEIF`, `AVERAGEIFS`, `COUNT`, `COUNTA`,
+`COUNTBLANK`, `COUNTIF`, `COUNTIFS`, `MEDIAN` and `MODE.SNGL`. It accepts up to
+255 arguments, 127 criteria pairs and 8,192 cells per range. Each criterion
+allows 255 UTF-16 units. A call shares 4 MiB of text and four million wildcard
+steps. Exceeding a resource budget refuses verification. Misaligned ranges
+give `#VALUE!`. The module's synthetic tests leave native Excel parity pending.
 
 ## MS Compatibility gradient (#1535)
 
