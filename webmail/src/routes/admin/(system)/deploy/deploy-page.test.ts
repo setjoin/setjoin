@@ -16,8 +16,8 @@ type JsonResponse = {
 	json: () => Promise<unknown>;
 };
 
-function response(data: unknown): JsonResponse {
-	return { ok: true, status: 200, json: vi.fn().mockResolvedValue(data) };
+function response(data: unknown, status = 200): JsonResponse {
+	return { ok: true, status, json: vi.fn().mockResolvedValue(data) };
 }
 
 function emptyStatus(over: Record<string, unknown> = {}) {
@@ -98,7 +98,7 @@ describe('deploy wizard state machine', () => {
 				listCount += 1;
 				return response(listCount === 1 ? emptyStatus() : emptyStatus({ status: 'deploying', nodes: [] }));
 			}
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 
@@ -187,13 +187,50 @@ describe('deploy wizard state machine', () => {
 		expect(statusCalls()).toHaveLength(2);
 	});
 
+	it.each([
+		{ code: 409, body: {} },
+		{ code: 200, body: {} },
+		{ code: 200, body: { status: 'deploying' } },
+		{ code: 204, body: undefined },
+		{ code: 202, body: {} }
+	])('tracks an unconfirmed start ($code $body) through idle snapshots', async ({ code, body }) => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		api.fetch.mockResolvedValueOnce(response(emptyStatus()))
+			.mockResolvedValueOnce({ ...response(body, code), ok: code !== 409 });
+		for (const status of ['', 'config', 'done']) {
+			api.fetch.mockResolvedValueOnce(response(emptyStatus({ status })));
+		}
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(EMPTY_TEXT);
+		await fillHosts(['a.test', 'b.test', 'c.test']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		await fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Confirm deployment' }));
+		const notice = code === 409 ? /Deployment cannot start/ : 'Deployment status is unknown';
+		expect(await screen.findByText(notice)).toBeInTheDocument();
+		if (code !== 409) await vi.advanceTimersByTimeAsync(2000);
+		for (const count of [2, 3]) {
+			expect(statusCalls()).toHaveLength(count);
+			expect(screen.queryByText(EMPTY_TEXT)).toBeNull();
+			expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeDisabled();
+			expect(screen.queryByRole('button', { name: 'Cancel Deployment' })).toBeNull();
+			await vi.advanceTimersByTimeAsync(2000);
+		}
+		expect(screen.getByText('Complete')).toBeInTheDocument();
+		expect(screen.queryByText(notice)).toBeNull();
+		expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeEnabled();
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(statusCalls()).toHaveLength(4);
+		expect(startCalls()).toHaveLength(1);
+	});
+
 	it('surfaces a start failure, closes the review, and allows retrying', async () => {
 		let failStart = true;
 		api.fetch.mockImplementation(async (path: string) => {
 			if (path === '/admin/deploy/status') return response(emptyStatus());
 			if (path === '/admin/deploy/start') {
 				if (failStart) throw new Error('Request failed (500)');
-				return response({ status: 'deploying' });
+				return response({ status: 'deploying' }, 202);
 			}
 			throw new Error(`unexpected ${path}`);
 		});
@@ -418,7 +455,7 @@ describe('deploy wizard state machine', () => {
 				if (statusCount === 2) throw new Error('Request failed (500)');
 				return response(emptyStatus({ status: 'done', steps: [{ name: 'Install', status: 'done' }] }));
 			}
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
@@ -479,7 +516,7 @@ describe('deploy wizard state machine', () => {
 				if (statusCount === 2) throw new TypeError('Failed to fetch');
 				return failedStatus();
 			}
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
@@ -668,7 +705,7 @@ describe('deploy wizard state machine', () => {
 				return response(emptyStatus({ status: 'deploying' }));
 			}
 			if (path === '/admin/deploy/cancel') return response({});
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
@@ -700,7 +737,7 @@ describe('deploy wizard state machine', () => {
 				return response(emptyStatus({ status: 'deploying' }));
 			}
 			if (path === '/admin/deploy/cancel') throw new Error('Request failed (409)');
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
@@ -744,7 +781,7 @@ describe('deploy wizard state machine', () => {
 		await waitFor(() => expect(startCalls()).toHaveLength(1));
 		rendered.unmount();
 
-		pendingStart.resolve(response({ status: 'deploying' }));
+		pendingStart.resolve(response({ status: 'deploying' }, 202));
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(statusCalls()).toHaveLength(1);
 	});

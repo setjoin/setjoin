@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { allowsDeployment, deploymentPhase, duplicateHost } from '../deployment';
+	import { allowsDeployment, deploymentAccepted, deploymentPhase, duplicateHost } from '../deployment';
 	import { onMount } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
 	import { isUnavailableError } from '$lib/admin/unavailable';
@@ -138,7 +138,10 @@
 	function syncPolling(status: string) {
 		if (isActiveStatus(status)) ensurePolling();
 		// A new, unrecognized transition cannot confirm that a tracked job stopped.
-		else if (deploymentPhase(status) !== 'unknown') stopPolling();
+		else if (deploymentPhase(status) !== 'unknown') {
+			if (pollTimer !== null) error = '';
+			stopPolling();
+		}
 	}
 
 	async function pollOnce(generation: number) {
@@ -241,29 +244,32 @@
 				method: 'POST',
 				body: JSON.stringify({ nodes: payload })
 			});
+			const accepted = await deploymentAccepted(res);
 			if (!mounted) return;
 			confirmOpen = false;
+			statusConfirmed = false;
+			// Track before refreshing so an idle snapshot cannot authorize a second start.
+			ensurePolling();
 			if (res.status === 409) {
 				error = t('admin.system.ha_blocked');
 				await loadStatus('retry');
 				return;
 			}
-			// 202 means the server accepted the run; show it as active immediately and
-			// confirm through the same status endpoint (never assume a fixed duration).
+			if (!accepted) {
+				pollError = t('admin.deploy.unknown_title');
+				return;
+			}
 			deployState = {
 				profile: deployState?.profile ?? 0,
 				nodes: payload,
 				steps: null,
 				status: 'deploying',
-				log: null,
-				started_at: new Date().toISOString()
+				log: null
 			};
-			statusConfirmed = false;
 			lastUpdatedAt = Date.now();
 			pollError = '';
 			statusError = '';
 			statusUnavailable = null;
-			ensurePolling();
 			void loadStatus('poll');
 		} catch (e) {
 			if (!mounted) return;
@@ -451,7 +457,7 @@
 				{@render deploySteps(ds.steps, t('admin.deploy.no_steps'))}
 			{/snippet}
 		</Card>
-	{:else if deployState && phase === 'empty'}
+	{:else if deployState && phase === 'empty' && statusConfirmed}
 		<Card>
 			{#snippet children()}
 				<p class="sj-deploy-msg" data-deploy-state="empty">{t('admin.deploy.empty')}</p>

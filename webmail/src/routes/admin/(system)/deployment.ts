@@ -1,5 +1,11 @@
 import { SvelteURL } from 'svelte/reactivity';
 
+export async function deploymentAccepted(response: Response): Promise<boolean> {
+	if (response.status !== 202) return false;
+	const receipt = await response.json().catch(() => null);
+	return receipt?.status === 'deploying';
+}
+
 // The wizard returns an empty string before the first job. On restart it
 // restores recorded steps as "resumed", without confirming remote state.
 export function deploymentPhase(status: unknown) {

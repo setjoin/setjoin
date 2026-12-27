@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onDestroy, onMount, untrack } from 'svelte';
-	import { allowsDeployment, deploymentPhase, duplicateHost } from '../deployment';
+	import { allowsDeployment, deploymentAccepted, deploymentPhase, duplicateHost } from '../deployment';
 	import ServerVersion from './ServerVersion.svelte';
 	import { adminFetch, adminSystemVersion, type SystemVersion } from '$lib/admin/client';
 	import { adminHealth, type HealthCheck } from '$lib/admin/health';
@@ -96,7 +96,8 @@
 	let replicaSecretKey = $state('');
 
 	let haStatus = $state('');
-	let haDeploying = $state(false);
+	let haRun = $state<'idle' | 'checking' | 'active'>('idle');
+	const haDeploying = $derived(haRun !== 'idle');
 
 	let pendingDeleteBackup = $state<BackupTarget | null>(null);
 	let deletingBackup = $state(false);
@@ -874,8 +875,8 @@
 		];
 
 		closeHaDialog();
-		haDeploying = true;
-		haStatus = 'Deploying...';
+		haRun = 'checking';
+		haStatus = t('admin.deploy.loading');
 
 		try {
 			const res = await adminFetch('/admin/deploy/start', {
@@ -884,19 +885,21 @@
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ nodes }),
 			});
+			const accepted = await deploymentAccepted(res);
 			if (!componentAlive) return;
 			if (res.status === 409) {
 				haStatus = t('admin.system.ha_blocked');
-				haDeploying = false;
+				haRun = 'idle';
 				return;
 			}
 			if (!res.ok) throw new Error('Deployment rejected');
-			haStatus = 'Deployment started';
+			if (accepted) haRun = 'active';
+			haStatus = accepted ? 'Deployment started' : t('admin.deploy.unknown_title');
 			haPoll = setTimeout(refreshHA, 5000);
 		} catch {
 			if (!componentAlive) return;
 			// Never log error details because request payloads carry the SSH private key.
-			haDeploying = false;
+			haRun = 'idle';
 			haStatus = 'Failed to start deployment';
 			showToast(t('admin.system.ha_deploy_failed'), { variant: 'danger' });
 		}
@@ -912,15 +915,16 @@
 			const data = res.ok ? await res.json() : null;
 			if (!componentAlive) return;
 			const phase = deploymentPhase(data?.status);
+			if (phase === 'active') haRun = 'active';
 			if (phase === 'resumed') {
 				haStatus = interruptedDeployment();
-				haDeploying = false;
+				haRun = 'idle';
 				return;
 			}
 			haStatus = phase === 'empty' || phase === 'unknown'
 				? t('admin.deploy.unknown_title') : data.status;
 			if (phase === 'done' || phase === 'failed') {
-				haDeploying = false;
+				haRun = 'idle';
 				return;
 			}
 		} catch {
@@ -1256,7 +1260,7 @@
 			<div class="sj-ha-row">
 				<span role="status">Status: {haStatus || 'Single Node — No Failover'}</span>
 				<Button variant="primary" size="sm" onclick={enableHA} disabled={haDeploying || !canUpgrade}>
-					{haDeploying ? 'Deploying...' : 'Enable HA'}
+					{haRun === 'active' ? 'Deploying...' : 'Enable HA'}
 				</Button>
 			</div>
 		{/snippet}

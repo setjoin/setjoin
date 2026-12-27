@@ -2972,10 +2972,13 @@ The System HA dialog and deployment wizard share the status and host rules in
 exactly two standbys and checks current status before submission. Closing it
 invalidates pending checks. Both reviews close on loss of `system.upgrade`.
 Compare SSH hosts case-insensitively, canonicalize bracketed IPv6 addresses
-and compare ports numerically with 22 as the default. A conflicting
-start returns 409 and the wizard refreshes status. During polling, empty,
-config and unknown states cannot confirm termination. Done and failed end
-tracking. Resumed stops automatic checks and directs operators to recovery.
+and compare ports numerically with 22 as the default. Both pages require
+HTTP 202 with `{"status":"deploying"}` to confirm acceptance. Other 2xx
+responses leave the outcome unknown and start status polling. A conflicting
+start returns 409 and the wizard begins polling before refreshing status.
+During polling, empty, config and unknown states cannot confirm termination.
+Done and failed end tracking. Resumed stops automatic checks and directs
+operators to recovery.
 Branding writes can partially succeed. Keep the draft until the read-back
 confirms the name and `/blob/branding/logo` for an uploaded logo. The URL alone cannot
 verify the uploaded bytes.

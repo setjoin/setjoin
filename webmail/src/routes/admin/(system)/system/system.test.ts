@@ -81,6 +81,7 @@ describe('admin system operations', () => {
 		mocks.fetch.mockImplementation(async (path: string) => {
 			if (path === '/admin/system/config/import?format=export') return response({ imported: 2, skipped: 1 });
 			if (path === '/admin/deploy/status') return response({ status: '' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, true, 202);
 			if (path === '/admin/health') return response(healthPayload);
 			if (path === '/admin/system/backup/list') return response([completedBackup]);
 			if (path === '/admin/system/version') return response({ version: '1.2.3', stagedVersion: '1.3.0', advisory: { status: 'stale', latestVersion: null, publishedAt: null, expiresAt: null } });
@@ -1384,6 +1385,26 @@ describe('admin system operations', () => {
 		expect(await screen.findByText(/Status: Deployment cannot start/)).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Enable HA' })).toBeEnabled();
 		expect(mocks.fetch.mock.calls.filter(([path]) => path === '/admin/deploy/start')).toHaveLength(1);
+	});
+
+	it.each([
+		{ code: 200, body: {} },
+		{ code: 200, body: { status: 'deploying' } },
+		{ code: 204, body: null },
+		{ code: 202, body: { status: 'done' } }
+	])('checks HA status without claiming acceptance for $code $body', async ({ code, body }) => {
+		const dialog = await reviewHA();
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		mocks.fetch.mockResolvedValueOnce(response({ status: '' }))
+			.mockResolvedValueOnce(response(body, true, code));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm deployment' }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.getByText('Status: Deployment status is unknown')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Enable HA' })).toBeDisabled();
+		mocks.fetch.mockResolvedValueOnce(response({ status: 'done' }));
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(screen.getByText('Status: done')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Enable HA' })).toBeEnabled();
 	});
 
 	it.each(['done', 'failed', 'resumed'])('tracks HA through idle snapshots until %s', async (outcome) => {
