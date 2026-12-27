@@ -31,6 +31,7 @@ pub mod pptx_zoom_nav;
 pub mod sidecar_admin_policy;
 pub mod sql;
 pub mod xlsx_array_stack;
+pub mod xlsx_calc_mode;
 pub mod xlsx_coauthor_policy;
 pub mod xlsx_cube_verify;
 pub mod xlsx_data_model_policy;
