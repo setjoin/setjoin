@@ -163,19 +163,58 @@ export class WindowsRoots {
 		}
 	}
 
-	private async bind(input: Selection, legacy: () => Promise<boolean>): Promise<RootSession | null> {
-		const { space, accountId, serverOrigin, http, current } = input;
+	private async registry(serverOrigin: string, accountId: number): Promise<Registry | null> {
 		const previous = await fs.readFile(this.file, 'utf8').catch((err: NodeJS.ErrnoException) => {
 			if (err.code !== 'ENOENT') throw err;
 			return null;
 		});
-		if (previous === null && await legacy()) throw new Error('Unattributed mirror');
-		const registry: Registry = previous === null ? { managerId: randomUUID(), roots: [] } : JSON.parse(previous);
-		if (!registry.roots.length && previous !== null) throw new Error('Empty registry');
+		if (previous === null) return null;
+		const registry: Registry = JSON.parse(previous);
+		if (!registry.roots.length) throw new Error('Empty registry');
 		for (const r of registry.roots) {
 			if (r.managerId !== registry.managerId || r.binding.serverOrigin !== serverOrigin ||
 				r.binding.accountId !== String(accountId)) throw new Error('Different Drive account');
 		}
+		return registry;
+	}
+
+	// Never infer a stopped root from a display name or start a watcher for cleanup.
+	async revokedRoots(serverOrigin: string, accountId: number, missing: (id: number) => boolean) {
+		const registry = await this.registry(serverOrigin, accountId);
+		const roots: { spaceId: number; root: string }[] = [];
+		if (!registry) return roots;
+		for (const known of registry.roots) {
+			const id = Number(known.binding.spaceId);
+			if (!Number.isSafeInteger(id) || id < 1 || !missing(id)) continue;
+			// An offline volume or unreadable marker must not prevent cleanup
+			// of other registered roots. Retry it on the next membership check.
+			const target = await observe(known.path).catch(() => null);
+			if (target?.rootMarker?.state !== 'present') continue;
+			const otherSyncRoots = await this.providers(known.path).catch(() => null);
+			if (!otherSyncRoots) continue;
+			const decision = preflightRootSelection({
+				managerId: registry.managerId, serverOrigin, accountId,
+				space: { id, name: String(id), classification: 'regular', rootCapabilities: [] },
+				nodes: [], target, capacity: { freeBytes: 0 }, knownRoots: registry.roots,
+				otherSyncRoots, protectedPaths: this.protectedPaths(),
+			});
+			if (decision.binding && rootBindingKey(decision.binding) === rootBindingKey(known.binding) &&
+				decision.blockers.every((b) => b.code === 'download-not-confirmed')) {
+				roots.push({ spaceId: id, root: known.path });
+			}
+		}
+		return roots;
+	}
+
+	private protectedPaths() {
+		return [this.profile, process.env.SystemRoot, process.env.ProgramFiles].filter((p): p is string => !!p);
+	}
+
+	private async bind(input: Selection, legacy: () => Promise<boolean>): Promise<RootSession | null> {
+		const { space, accountId, serverOrigin, http, current } = input;
+		const saved = await this.registry(serverOrigin, accountId);
+		if (!saved && await legacy()) throw new Error('Unattributed mirror');
+		const registry: Registry = saved ?? { managerId: randomUUID(), roots: [] };
 		const known = registry.roots.find((r) => r.binding.spaceId === String(space.id));
 		const root = known?.path ?? await this.dialogs.choose(space);
 		if (!root || !current()) return null;
@@ -192,15 +231,15 @@ export class WindowsRoots {
 			return preflightRootSelection({
 				managerId: registry.managerId, serverOrigin, accountId, space: { ...space, rootCapabilities },
 				nodes, target, capacity: { freeBytes }, knownRoots: registry.roots, otherSyncRoots,
-				protectedPaths: [this.profile, process.env.SystemRoot, process.env.ProgramFiles].filter(
-					(p): p is string => !!p,
-				),
+				protectedPaths: this.protectedPaths(),
 			}, { excludes: input.excludes(), resident });
 		};
+		const canOpen = (result: RootSelectionDecision) => result.ok || (!!known &&
+			result.blockers.every((b) => b.code === 'capacity-shortfall' || b.code === 'download-not-confirmed'));
 		const decision = await decide();
-		const confirmed = await this.dialogs.review(space, decision);
-		if (!confirmed || !decision.ok || !current()) return null;
-		if (!decision.marker || !decision.binding) throw new Error('Missing binding');
+		const confirmed = await this.dialogs.review(space, { ...decision, ok: canOpen(decision) });
+		if (!confirmed || !canOpen(decision) || !current()) return null;
+		if (!decision.binding) throw new Error('Missing binding');
 		const binding = decision.binding;
 		const verify = async () => {
 			const target = await observe(root);
@@ -213,18 +252,24 @@ export class WindowsRoots {
 				!current()) throw new Error('Root changed');
 		};
 		const fresh = await decide();
-		if (!fresh.ok || JSON.stringify(fresh.downloads) !== JSON.stringify(decision.downloads) || !current()) {
+		if (!canOpen(fresh) || JSON.stringify(fresh.downloads) !== JSON.stringify(decision.downloads) || !current()) {
 			throw new Error('Selection changed');
 		}
 		if (!known) {
-			if ((await fs.readdir(root)).length || !current()) throw new Error('Selection changed');
+			if (!decision.marker || (await fs.readdir(root)).length || !current()) throw new Error('Selection changed');
 			const markerPath = path.join(root, ROOT_MARKER_FILE_NAME);
 			const contents = serializeRootMarker(decision.marker);
 			const temp = this.file + '.' + randomUUID();
 			registry.roots.push({ path: root, managerId: registry.managerId, binding });
-			await fs.writeFile(temp, JSON.stringify(registry), { flag: 'wx' });
+			const staged = `${markerPath}.${randomUUID()}`;
 			try {
-				await fs.writeFile(markerPath, contents, { flag: 'wx' });
+				await fs.writeFile(temp, JSON.stringify(registry), { flag: 'wx' });
+				await fs.writeFile(staged, contents, { flag: 'wx', flush: true });
+				const entries = await fs.readdir(root);
+				if (entries.length !== 1 || entries[0] !== path.basename(staged) || !current()) {
+					throw new Error('Selection changed');
+				}
+				await fs.rename(staged, markerPath);
 				try {
 					await verify();
 					await fs.rename(temp, this.file);
@@ -233,13 +278,13 @@ export class WindowsRoots {
 					throw error;
 				}
 			} finally {
-				await fs.rm(temp, { force: true });
+				await Promise.all([fs.rm(temp, { force: true }), fs.rm(staged, { force: true })]);
 			}
 		}
 		await verify();
 		let allowed = new Map<number, PlannedDownload>();
 		let excluded = new Map<number, string>();
-		let shortfall = false;
+		let shortfall = fresh.blockers.some((b) => b.code === 'capacity-shortfall');
 		return {
 			root,
 			async refresh() {

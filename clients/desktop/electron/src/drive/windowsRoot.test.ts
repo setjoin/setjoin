@@ -17,7 +17,7 @@ vi.mock('node:fs/promises', () => ({
 	lstat: (file: string) => fs.lstat(local(file)),
 	readdir: (file: string) => fs.readdir(local(file)),
 	readFile: (file: string) => fs.readFile(local(file), 'utf8'),
-	writeFile: (file: string, body: string, options: { flag: string }) => fs.writeFile(local(file), body, options),
+	writeFile: vi.fn((file: string, body: string, options: { flag: string; flush?: boolean }) => fs.writeFile(local(file), body, options)),
 	rename: vi.fn((from: string, to: string) => fs.rename(local(from), local(to))),
 	rm: (file: string) => fs.rm(local(file), { force: true }),
 	statfs: async () => ({ bavail: 5n, bsize: 1n }),
@@ -96,11 +96,56 @@ it('pins the full binding, excludes restricted rows and checks the exact head be
 it('rolls back the first marker and permits retry after a failed registry rename', async () => {
 	const { select } = fixture();
 	const { rename } = await import('node:fs/promises');
-	vi.mocked(rename).mockRejectedValueOnce(new Error('Registry unavailable'));
+	vi.mocked(rename).mockImplementationOnce((from, to) => fs.rename(local(String(from)), local(String(to))))
+		.mockRejectedValueOnce(new Error('Registry unavailable'));
 	expect(await select()).toBeNull();
 	expect(await fs.readdir(local(root))).toEqual([]);
 	expect(await fs.readdir(local(profile))).toEqual([]);
 	expect((await select())?.root).toBe(root);
+});
+
+it('removes a partially written temporary marker and permits retry', async () => {
+	const { select } = fixture();
+	const { writeFile } = await import('node:fs/promises');
+	let staged = '';
+	vi.mocked(writeFile).mockImplementationOnce((file, data, options) => fs.writeFile(local(String(file)), data, options))
+		.mockImplementationOnce(async (file) => {
+			staged = String(file);
+			await fs.writeFile(local(staged), '{');
+			throw new Error('Disk full');
+		});
+	expect(await select()).toBeNull();
+	expect(staged.startsWith(marker + '.')).toBe(true);
+	expect(writeFile).toHaveBeenCalledWith(staged, expect.any(String), { flag: 'wx', flush: true });
+	expect(await fs.readdir(local(root))).toEqual([]);
+	expect(await fs.readdir(local(profile))).toEqual([]);
+	expect((await select())?.root).toBe(root);
+});
+
+it('resolves only verified stopped roots for the matching account', async () => {
+	const { select, input } = fixture();
+	await select();
+	const restarted = new WindowsRoots(profile, {
+		choose: async () => undefined, review: async () => false, failed: async () => {},
+	}, async () => []);
+	const lookup = () => restarted.revokedRoots(input.serverOrigin, input.accountId, () => true);
+	expect(await lookup()).toEqual([{ spaceId: 7, root }]);
+	await expect(restarted.revokedRoots(input.serverOrigin, 12, () => true)).rejects.toThrow();
+	await fs.unlink(local(marker));
+	expect(await lookup()).toEqual([]);
+});
+
+it('reopens a registered root for cleanup while blocking oversized downloads', async () => {
+	const { select, dialogs, file, restricted } = fixture();
+	await select();
+	file.sizeBytes = 6;
+	dialogs.review.mockImplementationOnce(async (_, decision) => decision.ok);
+	const reopened = await select();
+	expect(reopened?.capacityShortfall).toBe(true);
+	await reopened!.refresh();
+	expect(reopened!.downloadRevoked?.(restricted.nodeId)).toBe(true);
+	expect(() => reopened!.includes(file, file.name)).toThrow('Insufficient space');
+	expect(dialogs.choose).toHaveBeenCalledTimes(1);
 });
 
 it('allows cleanup on shortfall but refuses the oversized head', async () => {

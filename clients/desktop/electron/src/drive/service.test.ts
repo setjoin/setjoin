@@ -623,7 +623,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		};
 	}
 
-	it.each(['membership loss', 'folder re-inclusion'])('reconciles Windows roots on %s without a content change', async (scenario) => {
+	it.each(['membership loss', 'poll loss', 'snapshot loss', 'restart loss', 'invalid list', 'folder re-inclusion', 'reselection'])('reconciles Windows roots on %s without a content change', async (scenario) => {
 		const native = sqliteBackedNative();
 		const server = new FakeDriveServer();
 		server.addSpace(1, 'Team');
@@ -647,17 +647,37 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const windowsRoots = new WindowsRoots(userDataDir, {
 			choose: async () => mirrorBase, review: async () => true, failed: async () => {},
 		});
-		vi.spyOn(windowsRoots, 'select').mockResolvedValue({
-			root: mirrorBase, refresh: async () => {}, includes: () => true, check: async () => {},
-		});
+		vi.spyOn(windowsRoots, 'select').mockImplementation(async ({ http }) => ({
+			root: mirrorBase,
+			async refresh() {
+				await http.visibilitySnapshot(1, '0', null);
+			},
+			includes: () => true, check: async () => {},
+		}));
 		let admitted = true;
+		vi.spyOn(windowsRoots, 'revokedRoots').mockImplementation(async (_, __, missing) =>
+			missing(1) ? [{ spaceId: 1, root: mirrorBase }] : []);
 		const forward = wrapFakeDriveForService(server);
-		const svc = new MirrorService({
+		const start = () => new MirrorService({
 			native, userDataDir, mirrorBase, windowsRoots,
-			fetchFn: (input, init) => !admitted && new URL(input).pathname.endsWith('/spaces')
-				? Promise.resolve(jsonResponse([])) : forward(input, init),
+			fetchFn: async (input, init) => {
+				const endpoint = new URL(input).pathname;
+				if (!admitted && endpoint.endsWith('/spaces')) {
+					if (scenario === 'invalid list') {
+						const [space] = await (await forward(input, init)).json() as [{ id: number }];
+						return jsonResponse([{ ...space, id: '1' }]);
+					}
+					return jsonResponse([]);
+				}
+				if (!admitted && endpoint.endsWith(scenario === 'poll loss' ? '/access-invalidations' : '/visibility-snapshot')) {
+					return jsonResponse({}, 404);
+				}
+				return forward(input, init);
+			},
 			deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
 		});
+		let svc = start();
+		const deselect = () => svc.configure({ serverOrigin: 'https://drive.example.test', spaces: [] });
 		const configure = async (excludes: string[]) => {
 			await svc.configure({ serverOrigin: 'https://drive.example.test',
 				spaces: [{ spaceId: 1, excludes, acceptUnmanagedAclRisk: true }] });
@@ -666,16 +686,33 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		};
 		const target = path.join(mirrorBase, 'docs', 'memo.txt');
 		try {
-			if (scenario === 'folder re-inclusion') {
+			if (scenario === 'folder re-inclusion' || scenario === 'reselection') {
 				await configure(['docs']);
 				await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+				if (scenario === 'reselection') await deselect();
 				await configure([]);
 				expect(await readFile(target, 'utf8')).toBe('memo');
 			} else {
 				await configure([]);
 				expect(await readFile(target, 'utf8')).toBe('memo');
 				admitted = false;
-				await configure([]);
+				if (scenario === 'restart loss') {
+					await svc.stop();
+					svc = start();
+					await deselect();
+					await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3600000).toISOString());
+				} else if (scenario === 'poll loss' || scenario === 'snapshot loss' || scenario === 'invalid list') {
+					await svc['pollOnce']();
+					if (scenario === 'invalid list') {
+						await configure([]);
+						expect(svc.activeRoots()).toEqual([mirrorBase]);
+						expect(await readFile(target, 'utf8')).toBe('memo');
+						expect(native.db.prepare('SELECT 1 FROM dc_mirror WHERE node_id = ?').get(file)).toBeDefined();
+						return;
+					}
+				} else {
+					await configure([]);
+				}
 				expect(svc.activeRoots()).toEqual([]);
 				await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
 				expect(native.db.prepare('SELECT 1 FROM dc_mirror WHERE node_id = ?').get(file)).toBeUndefined();

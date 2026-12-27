@@ -16,7 +16,7 @@ function fixture() {
 		{ id: 3, name: 'Vault', classification: 'secure', aclMode: 'acl' },
 	]));
 	vi.stubGlobal('fetch', spaces);
-	const service = { addWindowsRoot: vi.fn(async () => {}) };
+	const service = { reconcileWindowsMembership: vi.fn(async () => {}), addWindowsRoot: vi.fn(async () => {}) };
 	const origin = 'https://drive.example.test';
 	return {
 		load: () => packagedDriveChoices(session, () => origin, service),
@@ -35,6 +35,14 @@ it('lists enrolled regular spaces by stable ID and binds the exact menu selectio
 	}));
 	await choices[1].select();
 	expect(service.addWindowsRoot).toHaveBeenCalledWith(origin, 'drive-only', expect.any(String), 2);
+});
+
+it('checks registered roots when the restarted picker has no remaining spaces', async () => {
+	const { load, service, origin, spaces } = fixture();
+	spaces.mockResolvedValueOnce(Response.json([]));
+	expect(await load()).toEqual([]);
+	expect(service.reconcileWindowsMembership).toHaveBeenCalledWith(origin, 'drive-only', []);
+	expect(service.addWindowsRoot).not.toHaveBeenCalled();
 });
 
 it('refuses a stale menu after the desktop session changes', async () => {

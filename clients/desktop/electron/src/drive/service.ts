@@ -29,6 +29,25 @@ import { FolderMirror, type FolderMirrorDeps } from './mirror.js';
 import type { HandlerMap } from '../handlers/db.js';
 import type { LocalOfficeApp, LocalOfficeAppId, LocalOfficeLauncher } from '../office/local.js';
 
+// A Windows snapshot 404 needs a separate membership check before the
+// shared engine can interpret it as an empty visibility set.
+class MissingVisibilityError extends Error {}
+
+type Membership = Awaited<ReturnType<DriveHttp['spaces']>>;
+
+function validMembership(spaces: Membership): boolean {
+	const ids = new Set<number>();
+	return Array.isArray(spaces) && spaces.every((row) => {
+		if (!row || typeof row !== 'object' || !Number.isSafeInteger(row.id) || row.id < 1 || ids.has(row.id) ||
+			typeof row.name !== 'string' || !row.name.trim() || typeof row.role !== 'string' || !row.role.trim() ||
+			typeof row.classification !== 'string' || !row.classification.trim() || row.aclMode !== 'acl' ||
+			!Number.isSafeInteger(row.changeSeq) || row.changeSeq < 0 ||
+			!Number.isSafeInteger(row.aclEpoch) || row.aclEpoch < 0) return false;
+		ids.add(row.id);
+		return true;
+	});
+}
+
 // ── tray strings (main has no SPA i18n runtime) ──────────────────────────────
 
 export const TRAY_STRINGS = {
@@ -539,19 +558,25 @@ export class MirrorService {
 			if (err instanceof DriveApiError && err.status === 403) {
 				return true;
 			}
-			if (!(err instanceof DriveApiError && err.status === 404)) {
+			if (!(err instanceof MissingVisibilityError || (err instanceof DriveApiError && err.status === 404))) {
 				// Transient network/5xx/401: fail safe — do NOT delete user files.
 				return false;
 			}
 		}
+		return this.membershipLost(rt);
+	}
+
+	private async membershipLost(rt: SpaceRuntime): Promise<boolean> {
+		const token = this.token;
 		// Visibility probe returned 200 OK or ambiguous 404; check authoritative
 		// membership via GET /spaces. Only 403 or a 200 OK list omitting rt.spaceId
 		// confirms revocation.
 		try {
 			const remoteSpaces = await rt.http.spaces();
-			return !remoteSpaces.some((s) => s.id === rt.spaceId);
+			return !!token && token === this.token && validMembership(remoteSpaces) &&
+				!remoteSpaces.some((s) => s.id === rt.spaceId);
 		} catch (err) {
-			if (err instanceof DriveApiError && err.status === 403) {
+			if (!rt.selection && err instanceof DriveApiError && err.status === 403) {
 				return true;
 			}
 			return false;
@@ -628,12 +653,59 @@ export class MirrorService {
 	private makeHttp(): DriveHttp {
 		const fetchFn: FetchLike = async (input, init) => {
 			if (!this.token) throw new Error('drive: no auth token (waiting on refreshToken)');
-			return this.fetch(input, {
+			const response = await this.fetch(input, {
 				...init,
 				headers: { ...(init?.headers ?? {}), Authorization: `Bearer ${this.token}` },
 			});
+			if (response.ok && response.status !== 200 && input.endsWith('/spaces')) {
+				throw new Error('Incomplete Drive membership response');
+			}
+			if (this.deps.windowsRoots && response.status === 404 && new URL(input).pathname.endsWith('/visibility-snapshot')) {
+				throw new MissingVisibilityError();
+			}
+			return response;
 		};
 		return new DriveHttp(fetchFn, `${this.serverOrigin}/api/drive`);
+	}
+
+	// Called by the packaged picker even when membership loss leaves no
+	// selectable spaces. The IPC bridge cannot supply this list.
+	async reconcileWindowsMembership(serverOrigin: string, token: string, remote: Membership): Promise<void> {
+		const roots = this.deps.windowsRoots;
+		if (!roots || !validMembership(remote) || (this.serverOrigin && this.serverOrigin !== serverOrigin)) {
+			throw new Error('Invalid Drive membership');
+		}
+		this.checkAccount(token);
+		const userId = this.selfUserId(token);
+		const previousToken = this.token;
+		const current = () => !this.shutdown.signal.aborted && this.token === previousToken &&
+			(!this.serverOrigin || this.serverOrigin === serverOrigin);
+		if (userId === null || !await this.ensureReady() || !this.index || !current()) return;
+		const members = new Set(remote.map((space) => space.id));
+		const active = new Set(this.spaces.keys());
+		for (const id of active) {
+			if (members.has(id)) continue;
+			if (!current()) return;
+			await this.syncCoordinator.handleScopeRevoked({
+				scopeKind: 'space', scopeId: String(id), reason: 'server_confirmed_space_revoked',
+			});
+		}
+
+		// The registry survives shutdown and deselection. Reuse the same
+		// purge and durable busy-file retry path without starting a watcher.
+		const revoked = await roots.revokedRoots(serverOrigin, userId, (id) => !members.has(id) && !active.has(id));
+		for (const { spaceId, root } of revoked) {
+			if (!current()) return;
+			if (this.spaces.has(spaceId)) continue;
+			const http = this.makeHttp();
+			const store = new FolderMirror({ root, spaceId, http, index: this.index });
+			const engine = new SyncEngine({
+				http, index: this.index, store, spaceId, deviceLabel: this.deps.deviceLabel,
+				isExcluded: () => false, todayYmd: () => new Date().toISOString().slice(0, 10), now: Date.now,
+			});
+			await this.index.discardStoppedWatchPaths({ serverOrigin, userId, spaceId, root });
+			if ((await engine.purgeSpaceLocal()).busy > 0) this.scheduleBusyRevocationRetry(spaceId, engine);
+		}
 	}
 
 	private async reconcileSpaces(): Promise<void> {
@@ -659,7 +731,7 @@ export class MirrorService {
 		const checkedToken = this.token;
 		const checkedOrigin = this.serverOrigin;
 		const probe = this.makeHttp();
-		let remote: Awaited<ReturnType<DriveHttp['spaces']>>;
+		let remote: Membership;
 		try {
 			remote = await probe.spaces();
 		} catch {
@@ -667,7 +739,12 @@ export class MirrorService {
 		}
 		if (this.shutdown.signal.aborted || this.token !== checkedToken || this.serverOrigin !== checkedOrigin) return;
 		const userId = this.selfUserId();
-		const remoteById = new Map(remote.map((s) => [s.id, s]));
+		if (this.deps.windowsRoots) {
+			if (!validMembership(remote)) return;
+			await this.reconcileWindowsMembership(checkedOrigin, checkedToken, remote);
+			if (this.shutdown.signal.aborted || this.token !== checkedToken || this.serverOrigin !== checkedOrigin) return;
+		}
+		const remoteById = new Map(remote.map((space) => [space.id, space]));
 
 		for (const cfg of this.pendingSpaces) {
 			const remoteSpace = remoteById.get(cfg.spaceId);
@@ -675,11 +752,7 @@ export class MirrorService {
 			if (cfg.acceptUnmanagedAclRisk !== true || (this.deps.windowsRoots && (
 				remoteSpace?.classification !== 'regular' || remoteSpace.aclMode !== 'acl'))) {
 				const active = this.spaces.get(cfg.spaceId);
-				if (active && !remoteSpace && this.deps.windowsRoots) {
-					await this.syncCoordinator.handleScopeRevoked({
-						scopeKind: 'space', scopeId: String(cfg.spaceId), reason: 'server_confirmed_space_revoked',
-					});
-				} else if (active) {
+				if (active) {
 					this.adapterUnsubs.get(cfg.spaceId)?.();
 					this.adapterUnsubs.delete(cfg.spaceId);
 					await active.mirror.stop();
@@ -758,7 +831,7 @@ export class MirrorService {
 				lastSyncMs: null,
 				lastPolledAtMs: 0,
 				verifyBeforeNextPass: false,
-				reconcileOnNextPass: false,
+				reconcileOnNextPass: !!selection,
 				replayStoppedChanges: remoteSpace !== undefined,
 				watchScope: userId === null ? null : { serverOrigin: checkedOrigin, userId, spaceId: cfg.spaceId, root },
 				manualResyncRequested: false,
@@ -778,11 +851,11 @@ export class MirrorService {
 	}
 
 	private scheduleBusyRevocationRetry(spaceId: number, engine: SyncEngine): void {
-		if (!this.running || this.busyRetryTimers.has(spaceId)) return;
+		if (this.shutdown.signal.aborted || this.busyRetryTimers.has(spaceId)) return;
 		const retryMs = this.deps.busyRevocationRetryMs ?? 5_000;
 		const timer = setTimeout(() => {
 			this.busyRetryTimers.delete(spaceId);
-			if (!this.running) return;
+			if (this.shutdown.signal.aborted) return;
 			void engine
 				.drainPendingRevocations()
 				.then((drained) => {
@@ -850,6 +923,10 @@ export class MirrorService {
 					fence: ctx.fence,
 					budget: ctx.budget,
 				});
+				if (pass.revoked) {
+					ctx.fence.assertCommitAllowed();
+					return { kind: 'scopeRevoked', detail: 'server_confirmed_space_revoked' };
+				}
 				// Preserve manualResyncRequested across 'partial' pages so a paused
 				// manual resync finishes every page before clearing the flag (#555).
 				if (!pass.hasMore) {
@@ -972,7 +1049,7 @@ export class MirrorService {
 			fence?: { assertCommitAllowed(): void };
 			budget?: { maxRecords: number; maxBytes: number; deadlineMonoMs: number };
 		},
-	): Promise<{ processed: number; bytesProcessed: number; hasMore: boolean }> {
+	): Promise<{ processed: number; bytesProcessed: number; hasMore: boolean; revoked?: boolean }> {
 		if (!this.token) {
 			rt.state = 'auth-expired';
 			this.notify();
@@ -1040,6 +1117,10 @@ export class MirrorService {
 		} catch (err) {
 			if (err instanceof Error && (err.name === 'SyncFenceAbortedError' || err.name === 'AbortError')) {
 				return { processed, bytesProcessed, hasMore: false };
+			}
+			if (rt.selection && (err instanceof MissingVisibilityError ||
+				(err instanceof DriveApiError && err.status === 404)) && await this.membershipLost(rt)) {
+				return { processed, bytesProcessed, hasMore: false, revoked: true };
 			}
 			// If the Drive SQLite store was wiped mid-session (`db.wipe('drive')`),
 			// re-open and re-apply schema idempotently so sync recovers cleanly

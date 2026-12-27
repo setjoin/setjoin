@@ -7,7 +7,7 @@ import type { MirrorService } from './service.js';
 export async function packagedDriveChoices(
 	session: Pick<Session, 'cookies' | 'fetch'>,
 	gateway: () => string,
-	service: Pick<MirrorService, 'addWindowsRoot'>,
+	service: Pick<MirrorService, 'addWindowsRoot' | 'reconcileWindowsMembership'>,
 ) {
 	const origin = gateway();
 	const url = origin + '/api/drive/native-token';
@@ -26,11 +26,16 @@ export async function packagedDriveChoices(
 	if (typeof token !== 'string' || !token || !(Date.parse(expiresAt) > Date.now())) {
 		throw new Error('Drive authorization unavailable');
 	}
-	const http = new DriveHttp((input) => fetch(input, {
-		redirect: 'error', headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(30000),
-	}), origin + '/api/drive');
+	const http = new DriveHttp(async (input) => {
+		const response = await fetch(input, {
+			redirect: 'error', headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(30000),
+		});
+		if (response.status !== 200) throw new Error('Drive membership unavailable');
+		return response;
+	}, origin + '/api/drive');
 	const spaces = await http.spaces();
 	if (await cookie() !== initial) throw new Error('Drive session changed');
+	await service.reconcileWindowsMembership(origin, token, spaces);
 	return spaces.filter((space) => space.classification === 'regular' && space.aclMode === 'acl').map((space) => ({
 		label: space.name.replaceAll('&', '&&') + ' (#' + space.id + ')',
 		async select() {
