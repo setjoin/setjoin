@@ -23,6 +23,7 @@ pub mod docx_table_pagination;
 pub mod docx_toc_outline;
 pub mod external_editor;
 pub mod office_a11y_keymap;
+pub mod office_addon_inventory;
 pub mod office_compat_oracle;
 pub mod office_history_restore;
 pub mod office_offline_journal;
