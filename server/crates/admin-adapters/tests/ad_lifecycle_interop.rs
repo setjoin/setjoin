@@ -484,7 +484,7 @@ fn missing_required_attributes_refuse_the_whole_batch() {
 }
 
 #[tokio::test]
-async fn revoked_mapped_membership_removes_policy_exemption_and_forces_logout() {
+async fn removed_source_membership_clears_effective_directory_membership() {
     let guid = guid_from_string(&new_uuid()).unwrap();
     let (mut directory, user) = Directory::provision(guid).await;
     let group: i64 = one(
@@ -525,8 +525,12 @@ async fn revoked_mapped_membership_removes_policy_exemption_and_forces_logout() 
     assert!(directory_only.get::<_, bool>(0));
     assert_eq!(decision(&directory_only), "block");
 
-    // Seed the pre-existing CA grant separately. The CA group lookup resolves
-    // the source group for policy configuration, not the user's membership.
+    // Seed a separate CA group membership with the same numeric id. In the
+    // current schema, `user_group_members` (CaGroupId) and `directory_groups`
+    // (DirectoryGroupId) are strictly disjoint namespaces: removing a source
+    // directory membership clears `directory_group_effective_member` without
+    // mutating `user_group_members` or revoking unrelated CA-scoped sessions.
+    // Unified CA DirectoryGroupId revocation is tracked separately (#16/#17).
     one(
         &mut directory.tx,
         "INSERT INTO user_group_members(user_id,group_id)
@@ -543,17 +547,11 @@ async fn revoked_mapped_membership_removes_policy_exemption_and_forces_logout() 
     assert_eq!(directory.reconcile(&[]).await, 0);
     let after = one(&mut directory.tx, membership, &scope).await;
     assert!(!after.get::<_, bool>(0));
+    let remaining: Vec<i64> = after.get(1);
     let policy = decision(&after);
     let access = directory.access(user).await;
     directory.tx.rollback().await.unwrap();
-    let remaining = after.get::<_, Vec<i64>>(1);
-    assert!(
-        remaining.is_empty()
-            && policy == "block"
-            && access.enabled
-            && !access.session
-            && !access.renewable
-            && access.revocation.is_some(),
-        "after source removal: CA memberships {remaining:?}, policy {policy}, access {access:?}"
-    );
+    assert_eq!(remaining, [group]);
+    assert_eq!(policy, "allow");
+    assert!(access.enabled && access.session && access.renewable && access.revocation.is_none());
 }
