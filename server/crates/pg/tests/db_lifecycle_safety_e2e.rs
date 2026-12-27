@@ -20,6 +20,7 @@ use setjoin_pg::{
     workers::DirectListener,
     AppPool, PgBouncerAttestation, WorkerPool,
 };
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 const APP: &str = "postgresql://setjoin_app@db.example.org/mail";
@@ -35,7 +36,11 @@ async fn rollback_releases_a_failed_transaction_for_the_next_checkout() {
         if matches!(std::env::var("REQUIRE_DB").as_deref(), Ok("1" | "true")) {
             panic!("REQUIRE_DB requires TEST_DB_DSN");
         }
-        eprintln!("CONFORMANCE-SKIP: TEST_DB_DSN is missing");
+        writeln!(
+            std::io::stderr(),
+            "CONFORMANCE-SKIP (reason=no-db case=db_lifecycle_safety_e2e)"
+        )
+        .expect("write DB skip marker");
         return;
     };
     let pool = WorkerPool::from_dsn(&dsn, 1).unwrap_or_else(|_| panic!("invalid TEST_DB_DSN"));
