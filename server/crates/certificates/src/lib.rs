@@ -5,6 +5,7 @@ pub mod acme_challenge_token_guard;
 pub mod ca_chain_depth_guard;
 pub mod certificate;
 pub mod crl_delta_freshness_guard;
+pub mod crl_size_fetch_guard;
 pub mod hybrid_trust;
 pub mod key_usage_constraint_guard;
 pub mod ocsp_responder_pin_guard;

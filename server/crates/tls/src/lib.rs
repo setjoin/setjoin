@@ -12,6 +12,7 @@ pub mod mtls_client_san_guard;
 pub mod ocsp_must_staple_guard;
 mod policy;
 mod reloading_pem;
+pub mod session_resume_cap_guard;
 pub mod sni_hostname_policy_guard;
 pub mod tls_client_auth_eku_guard;
 pub mod tls_session_ticket_key_guard;
