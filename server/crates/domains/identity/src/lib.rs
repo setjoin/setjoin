@@ -80,6 +80,7 @@ pub mod mfa_otp_drift_cap_guard;
 pub mod mfa_recovery_code_cap_guard;
 pub mod passkey_resident_cap_guard;
 pub mod password_spray_subnet_guard;
+pub mod totp_backup_code_entropy_guard;
 
 #[cfg(test)]
 mod proptest_test;
