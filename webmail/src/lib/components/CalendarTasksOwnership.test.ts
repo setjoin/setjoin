@@ -160,7 +160,7 @@ interface PendingTaskQuery {
 	kind: 'calendar' | 'board';
 	month: string;
 	filter: Record<string, unknown>;
-	deferred: Deferred<Task[]>;
+	deferred: Deferred<Task[] | 'forbidden'>;
 }
 
 function createHarness() {
@@ -256,7 +256,7 @@ function createHarness() {
 						responses.push([name, { ids: auto.map((t) => t.id), total: auto.length }, callId]);
 					} else {
 						const isCal = 'afterDue' in filter || 'beforeDue' in filter;
-						const deferred = createDeferred<Task[]>();
+						const deferred = createDeferred<Task[] | 'forbidden'>();
 						pendingTaskQueries.push({
 							kind: isCal ? 'calendar' : 'board',
 							month: isCal ? rangeMonthKey(filter.afterDue, filter.beforeDue) : 'board',
@@ -264,6 +264,7 @@ function createHarness() {
 							deferred,
 						});
 						const list = await deferred.promise;
+						if (list === 'forbidden') return jmapOk([['error', { type: 'forbidden' }, callId]]);
 						indexTasks(list);
 						responses.push([name, { ids: list.map((t) => t.id), total: list.length }, callId]);
 					}
@@ -327,7 +328,36 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		vi.unstubAllGlobals();
 	});
 
-	it.each(['completed', 'cancelled'] as const)('updates the open calendar reminder and closes it when %s', async status => {
+	it.each([false, true])('clears same-range deadlines and the drawer on forbidden (overlap %s)', async overlap => {
+		const h = createHarness();
+		h.setAutoEvents(() => []);
+		h.setAutoTasks(() => [{ ...JUNE_TASK, reminderAt: '2026-06-15T10:00:00Z' }]);
+		render(CalendarApp);
+		await fireEvent.click(await screen.findByText(JUNE_TASK.title));
+		await screen.findByRole('dialog', { name: JUNE_TASK.title });
+
+		h.setAutoTasks(null);
+		selectedDate.set(new Date('2026-06-16T12:00:00'));
+		await waitFor(() => expect(h.pendingTaskQueries).toHaveLength(1));
+		if (overlap) {
+			selectedDate.set(new Date('2026-06-17T12:00:00'));
+			await waitFor(() => expect(h.pendingTaskQueries).toHaveLength(2));
+		}
+		h.pendingTaskQueries[0].deferred.resolve('forbidden');
+		await waitFor(() => expect(screen.queryAllByText(JUNE_TASK.title)).toHaveLength(0));
+		expect(screen.queryByRole('dialog', { name: JUNE_TASK.title })).toBeNull();
+		if (overlap) {
+			h.pendingTaskQueries[1].deferred.resolve([JUNE_TASK]);
+			await flushMicrotasks();
+			expect(screen.queryByText(JUNE_TASK.title)).toBeNull();
+		}
+	});
+
+	it.each([
+		['completed', { status: 'completed' }],
+		['cancelled', { status: 'cancelled' }],
+		['rescheduled outside the view', { dueAt: '2026-08-15T12:00:00' }],
+	] as const)('updates the open calendar reminder and closes it when %s', async (_, change) => {
 		const h = createHarness();
 		const reminderAt = '2026-06-15T00:15:00+08:00';
 		h.setAutoEvents(() => []);
@@ -350,7 +380,7 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		await refresh(1);
 		await waitFor(() => expect(drawer).not.toHaveTextContent('Reminder'));
 		expect(drawer).toBeVisible();
-		h.setAutoTasks(() => [{ ...JUNE_TASK, status }]);
+		h.setAutoTasks(() => [{ ...JUNE_TASK, ...change }]);
 		await refresh(2);
 		await waitFor(() => expect(screen.queryByText(JUNE_TASK.title)).toBeNull());
 	});

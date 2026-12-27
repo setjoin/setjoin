@@ -582,6 +582,16 @@ describe('jmap client', () => {
 			await expect(page()).rejects.toThrow('Unconfirmed mail response');
 		});
 
+		it('requests follow-up times for both list and reading-pane loads', async () => {
+			const fetch = vi.fn().mockResolvedValue(response('Email/get', { list: [] }));
+			vi.stubGlobal('fetch', fetch);
+			for (const properties of [undefined, FULL_EMAIL_PROPS]) {
+				await emailGet(['7'], properties, undefined, '42');
+				const args = JSON.parse(fetch.mock.calls.at(-1)?.[1].body).methodCalls[0][1];
+				expect(args.properties).toEqual(expect.arrayContaining(['flagDueAt', 'flagReminderAt']));
+			}
+		});
+
 		it('keeps hosted decryption out of partial and unconfirmed reads', async () => {
 			const list = [{ id: '7', cryptoType: 'smime-encrypted', decryptState: 'decrypted',
 				bodyText: 'secret', preview: 'secret', attachments: [{ blobId: 'secret' }] }];

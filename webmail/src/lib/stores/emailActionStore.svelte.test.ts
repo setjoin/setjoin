@@ -315,11 +315,15 @@ describe('EmailActionStore.dispatch — star', () => {
 
 	it('clears the follow-up schedule on unflag and does not revive it on reflag', async () => {
 		const target = em('e1', { keywords: { $flagged: true }, ...schedule });
-		const store = new EmailActionStore(makeHost({ selectedEmail: target }) as never);
+		const pane = em('e1', { keywords: { $flagged: true, $seen: true }, ...schedule });
+		const store = new EmailActionStore(makeHost({ selectedEmail: pane, emails: [target] }) as never);
 		await store.dispatch({ type: 'star', email: target });
 		expect(target.flagDueAt).toBeUndefined();
 		expect(target.flagReminderAt).toBeUndefined();
-		await store.dispatch({ type: 'star', email: target });
+		expect(pane.keywords).toMatchObject({ $flagged: false, $seen: true });
+		expect(pane.flagDueAt).toBeUndefined();
+		expect(pane.flagReminderAt).toBeUndefined();
+		await store.dispatch({ type: 'star', email: pane });
 		expect(target.keywords?.$flagged).toBe(true);
 		expect(target.flagDueAt).toBeUndefined();
 		expect(target.flagReminderAt).toBeUndefined();

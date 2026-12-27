@@ -431,24 +431,40 @@ export class EmailActionStore {
 		return null;
 	}
 
+	private emailCopies(email: Email): Email[] {
+		const copies = [email];
+		const include = (candidate: Email | null) => {
+			if (candidate?.id === email.id && !copies.includes(candidate)) copies.push(candidate);
+		};
+		include(this.host.selectedEmail);
+		this.host.emails.forEach(include);
+		for (const thread of this.host.threads.values()) thread.emails.forEach(include);
+		return copies;
+	}
+
 	private async star(scope: Scope, email: Email): Promise<null | PendingEdit> {
 		const wasFlagged = email.keywords?.['$flagged'] || false;
-		const { flagDueAt, flagReminderAt } = email;
-		email.keywords = { ...email.keywords, $flagged: !wasFlagged };
-		if (wasFlagged) {
-			email.flagDueAt = undefined;
-			email.flagReminderAt = undefined;
+		const previous = this.emailCopies(email).map(copy => ({
+			copy, flagged: !!copy.keywords?.$flagged, due: copy.flagDueAt, reminder: copy.flagReminderAt,
+		}));
+		for (const { copy } of previous) {
+			copy.keywords = { ...copy.keywords, $flagged: !wasFlagged };
+			if (wasFlagged) {
+				copy.flagDueAt = undefined;
+				copy.flagReminderAt = undefined;
+			}
 		}
 		try {
 			await loadSession();
 			requireCurrent(scope.current);
 			if (await edit(scope, { [email.id]: { keywords: { $flagged: !wasFlagged } } })) return pendingEdit;
 		} catch (e) {
-			if (scope.current() && email.keywords?.$flagged === !wasFlagged) {
-				email.keywords = { ...email.keywords, $flagged: wasFlagged };
+			if (scope.current()) for (const { copy, flagged, due, reminder } of previous) {
+				if (copy.keywords?.$flagged !== !wasFlagged) continue;
+				copy.keywords = { ...copy.keywords, $flagged: flagged };
 				if (wasFlagged) {
-					email.flagDueAt = flagDueAt;
-					email.flagReminderAt = flagReminderAt;
+					copy.flagDueAt = due;
+					copy.flagReminderAt = reminder;
 				}
 			}
 			throw e;
@@ -527,9 +543,11 @@ export class EmailActionStore {
 			},
 		})) return pendingEdit;
 		requireCurrent(scope.current);
-		email.keywords = { ...email.keywords, $flagged: true };
-		email.flagDueAt = dueAt.toISOString();
-		email.flagReminderAt = reminderAt ? reminderAt.toISOString() : undefined;
+		for (const copy of this.emailCopies(email)) {
+			copy.keywords = { ...copy.keywords, $flagged: true };
+			copy.flagDueAt = dueAt.toISOString();
+			copy.flagReminderAt = reminderAt?.toISOString();
+		}
 		return null;
 	}
 
