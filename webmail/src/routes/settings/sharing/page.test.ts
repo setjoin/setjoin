@@ -87,10 +87,32 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 
 		const mailRow = screen.getByText('bob@test.local').closest('li')!;
 		await fireEvent.click(mailRow.querySelector('button')!);
-
-		await waitFor(() => expect(revokeDelegate).toHaveBeenCalledWith(2));
+		const dialog = await screen.findByRole('dialog', { name: 'Remove access' });
+		expect(revokeDelegate).not.toHaveBeenCalled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove access' }));
+		await waitFor(() => expect(revokeDelegate).toHaveBeenCalledExactlyOnceWith(2));
 		const live = container.querySelector('[aria-live="polite"]')!;
 		expect(live.textContent).toContain('Access removed');
+	});
+
+	it('confirms every permission removed by one delegate DELETE and reloads the other delegate', async () => {
+		const [bob, dave] = WITH_DEFAULT.delegates;
+		getSharingOverview
+			.mockResolvedValueOnce({ ...WITH_DEFAULT, delegates: [bob, dave, { ...bob, permission: 'read' }] })
+			.mockResolvedValueOnce({ ...WITH_DEFAULT, delegates: [dave] });
+		render(SharingPage);
+		const button = await screen.findByRole('button', { name: /bob.*send on behalf.*read/i });
+		await fireEvent.click(button);
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent(/all delegate permissions for bob.*primary mailbox/i);
+		expect(dialog).toHaveTextContent('send_on_behalf');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(revokeDelegate).not.toHaveBeenCalled();
+		await fireEvent.click(button);
+		await fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Remove access' }));
+		await screen.findByText(dave.email);
+		expect(screen.queryByText(bob.email)).toBeNull();
+		expect(revokeDelegate).toHaveBeenCalledExactlyOnceWith(bob.userId);
 	});
 
 	it('revoking a calendar grant routes through the calendar share reducer path', async () => {
@@ -156,6 +178,25 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 		expect(screen.getByRole('button', { name: /remove access.*(Work.*carol@test[.]local|carol@test[.]local.*Work)/i })).toBeVisible();
 		expect(revokeShare).not.toHaveBeenCalled();
 		expect(revokeDelegate).not.toHaveBeenCalled();
+	});
+
+	it('distinguishes same-name calendars and group defaults before removal', async () => {
+		getSharingOverview.mockResolvedValue({
+			...WITH_DEFAULT,
+			calendarGrants: [9, 10].map(calendarId => ({ ...WITH_DEFAULT.calendarGrants[0], calendarId })),
+			myDefaults: [41, 42].map(audienceRef => ({
+				...WITH_DEFAULT.myDefaults[0], id: audienceRef + 5, audience: 'group', audienceRef,
+			})),
+		});
+		render(SharingPage);
+		await screen.findByRole('button', { name: /carol.*Work.*#9/ });
+		expect(screen.getByRole('button', { name: /carol.*Work.*#10/ })).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: /group #42/ }));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent('group #42');
+		expect(dialog).not.toHaveTextContent('group #41');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(clearMyDefault).not.toHaveBeenCalled();
 	});
 
 	it('names the default revoke control, confirms the default object, and cancels without a request', async () => {

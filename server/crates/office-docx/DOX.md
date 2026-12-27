@@ -127,18 +127,15 @@ editable. A read-only
 `save` return `ReadOnly` reasons and change nothing. Opening the package does
 not alter the input bytes.
 
-**Independent copy save.** `Document::save` returns bytes. With no edits it
-returns the exact input bytes. After text or structural edits it rebuilds only
-`word/document.xml`: untouched paragraphs, raw separators, `w:sectPr`, and the
-document head/tail are byte-preserved; every other ZIP entry is raw-copied
-(compressed bytes, CRC, timestamps, extra fields unchanged). The rebuilt
-document part keeps its compression method/time/permissions but not entry-local
-comments/extra fields. `Document::save_as_new_file` (and `Document::save`)
-never overwrite: the file helper uses `create_new`, refuses an existing
-destination (including the original path) before writing, and removes a file it
-partially created on write failure. Rejected edits/saves leave the input and
-existing files unchanged. Edited XML or final ZIP exceeding `Limits` is
-rejected without output.
+**Independent copy save.** `Document::save` returns the exact input bytes
+until edited. It then rebuilds only `word/document.xml`, preserving untouched
+paragraphs, separators, `w:sectPr`, head and tail verbatim. Other entries retain
+compressed bytes, CRC, timestamps and extra fields. The rebuilt part retains
+compression, time and permissions but loses entry comments and extra fields.
+Save checks rendered XML, total uncompressed size (replacement plus unchanged
+entries) and final ZIP size before returning bytes. `Document::save_as_new_file`
+uses `create_new` after these checks and removes partial writes on failure.
+Rejected edits and saves preserve the input and all existing files.
 
 **Resource bounds.** Default `Limits` cap the compressed package (32 MiB),
 entry count (512), summed declared uncompressed size (64 MiB) and

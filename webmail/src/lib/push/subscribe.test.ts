@@ -166,7 +166,7 @@ describe('readPushStatus (read-only permission + subscription status)', () => {
 			permission: 'granted',
 			runningSubscription: { endpoint: 'https://push.example/sub' }
 		});
-		expect(await readPushStatus()).toEqual({ permission: 'granted', subscribed: true });
+		expect(await readPushStatus()).toEqual({ permission: 'granted', subscribed: true, registered: false });
 		expect(withSub).not.toHaveBeenCalled();
 	});
 
@@ -289,5 +289,12 @@ describe('enablePushNotifications (only ever called from a user click)', () => {
 
 		expect(await enablePushNotifications()).toBe('granted');
 		expect(subscribe).not.toHaveBeenCalled();
+		expect(await readPushStatus()).toMatchObject({ subscribed: true, registered: true });
+
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/auth/device/register'
+			? new Response(null, { status: 503 })
+			: Response.json({ vapid_public_key: 'abcd' })));
+		await expect(enablePushNotifications()).rejects.toThrow('failed to register push subscription');
+		expect(await readPushStatus()).toEqual({ permission: 'granted', subscribed: true, registered: false });
 	});
 });

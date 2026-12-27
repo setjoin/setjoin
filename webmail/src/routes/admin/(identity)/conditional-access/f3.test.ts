@@ -874,12 +874,12 @@ describe('Simulate page', () => {
 				found: true,
 				user_id: 71,
 				rows: [{
-					id: 13, occurred_at: '2026-09-15T11:00:00Z', user_id: 71,
+					correlation_id: 'CA-abc', id: 13, occurred_at: '2026-09-15T11:00:00Z', user_id: 71,
 					protocol: 'imap', client_type: 'imap', country: 'US', source_ip: '203.0.113.7',
 					matched_policy_id: 9402, decision: 'block', report_only: false, evaluated: []
 				}, {
 					// why-lookup orders by occurred_at DESC; the newest row seeds the form.
-					id: 12, occurred_at: '2026-09-14T09:00:00Z', user_id: 99,
+					correlation_id: 'CA-abc', id: 12, occurred_at: '2026-09-14T09:00:00Z', user_id: 99,
 					protocol: 'smtp', client_type: 'legacy', country: 'DE', source_ip: '192.0.2.44',
 					matched_policy_id: null, decision: 'allow', report_only: false, evaluated: []
 				}]
@@ -959,7 +959,7 @@ describe('Simulate page', () => {
 				found: true,
 				user_id: 71,
 				rows: [{
-					id: 14, user_id: 71, protocol: 'imap', client_type: 'imap',
+					correlation_id: 'CA-boom', id: 14, user_id: 71, protocol: 'imap', client_type: 'imap',
 					country: 'US', source_ip: '203.0.113.7'
 				}]
 			})
@@ -977,6 +977,17 @@ describe('Simulate page', () => {
 		expect(urls.some((url) => url.includes('/conditional-access/why?'))).toBe(false);
 	});
 
+	it.each(['other', undefined])('rejects an unverified seed correlation %s', async (correlation_id) => {
+		mockFetch.mockResolvedValueOnce(Response.json({ found: true, user_id: 0, rows: [
+			{ id: 12, user_id: 71, correlation_id }
+		] }));
+		render(SimulatePage, {});
+		await fireEvent.input(screen.getByLabelText(en['admin.conditional_access.simulate.seed_correlation_label']), { target: { value: 'expected' } });
+		await fireEvent.click(screen.getByTestId('seed-btn'));
+		expect(await screen.findByTestId('seed-error')).toBeVisible();
+		expect(screen.queryByTestId('seed-success')).toBeNull();
+	});
+
 	it('fails closed when why-lookup rows[0] is malformed instead of seeding a later row', async () => {
 		mockFetch.mockResolvedValueOnce({
 			ok: true,
@@ -987,7 +998,7 @@ describe('Simulate page', () => {
 				rows: [
 					null,
 					{
-						id: 13, user_id: 71, protocol: 'imap', client_type: 'imap',
+						correlation_id: 'CA-corrupt', user_id: 71, id: 13, protocol: 'imap', client_type: 'imap',
 						country: 'US', source_ip: '203.0.113.7'
 					}
 				]
@@ -1014,7 +1025,7 @@ describe('Simulate page', () => {
 				found: true,
 				user_id: 71,
 				rows: [{
-					id: 13, user_id: 71, protocol: 'imap', client_type: 'imap',
+					correlation_id: 'CA-abc', id: 13, user_id: 71, protocol: 'imap', client_type: 'imap',
 					country: 'US', source_ip: '203.0.113.7'
 				}]
 			})
@@ -1104,9 +1115,9 @@ describe('Coverage page', () => {
 			ok: true,
 			json: async () => ({
 				gaps: [
+					{ kind: 'client_type', detail: 'mobile', severity: 'warning' },
 					{ kind: 'client_type', detail: 'imap', severity: 'danger' },
 					{ kind: 'client_type', detail: 'smtp', severity: 'danger' },
-					{ kind: 'client_type', detail: 'mobile', severity: 'warning' },
 					{ kind: 'scope', detail: 'role', severity: 'warning' },
 				],
 				shadowed: [],

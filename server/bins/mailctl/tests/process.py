@@ -111,6 +111,8 @@ def observe(binary, case):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(base64.b64decode(body))
                 path.chmod(case.get("file_modes", {}).get(name, 0o600))
+            for name, size in case.get("file_sizes", {}).items():
+                os.truncate(Path(home, name), size)
             for name, destination in case.get("symlinks", {}).items():
                 Path(home, name).symlink_to(Path(home, destination))
             args = [
@@ -361,6 +363,95 @@ def self_test(binary, cases):
     )
 
 
+def office_inspection(binary):
+    import hashlib
+    import io
+    import zipfile
+
+    mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    ns = "http://schemas.openxmlformats.org"
+    for body, edit, expected, fallbacks in (
+        ("<w:p/>", "allowed", "editable", []),
+        ("<w:p/>", "denied", "read_only", ["view_read_only"]),
+        ("<w:object/>", "allowed", "external_required", []),
+        ("<w:fldSimple/>", "allowed", "external_required", []),
+        ("<w:p>", "allowed", "blocked", []),
+    ):
+        buffer = io.BytesIO()
+        parts = {
+            "[Content_Types].xml": (
+                f'<Types xmlns="{ns}/package/2006/content-types">'
+                f'<Override PartName="/word/document.xml" ContentType="{mime}.main+xml"/></Types>'
+            ),
+            "_rels/.rels": (
+                f'<Relationships xmlns="{ns}/package/2006/relationships">'
+                f'<Relationship Id="r1" Type="{ns}/officeDocument/2006/relationships/officeDocument" '
+                'Target="word/document.xml"/></Relationships>'
+            ),
+            "word/document.xml": (
+                f'<w:document xmlns:w="{ns}/wordprocessingml/2006/main">'
+                f"<w:body>{body}</w:body></w:document>"
+            ),
+        }
+        with zipfile.ZipFile(buffer, "w") as package:
+            for name, xml in parts.items():
+                package.writestr(zipfile.ZipInfo(name), xml)
+        data = buffer.getvalue()
+        encoded = base64.b64encode(data).decode()
+        facts = {
+            "original": {
+                "spaceId": 7,
+                "nodeId": 42,
+                "versionId": 9,
+                "contentSha256": hashlib.sha256(data).hexdigest(),
+            },
+            "displayName": "synthetic.docx",
+            "declaredMime": mime,
+            "declaredSize": len(data),
+            "permissions": {"read": "allowed", "edit": edit, "download": "denied"},
+        }
+        got = observe(
+            binary,
+            {
+                "args": ["office", "inspect", "$HOME/facts.json", "$HOME/copy"],
+                "files": {"facts.json": json.dumps(facts)},
+                "binary_files": {"copy": encoded},
+                "capture_files": ["copy"],
+                "binary_capture": ["copy"],
+            },
+        )
+        assert not got["requests"]
+        assert got["files"]["copy"]["body_base64"] == encoded
+        assert got["exit"] == (0 if expected == "editable" else 2), got
+        report = json.loads(got["stdout"])
+        assert report["original"] == facts["original"]
+        assert report["outcome"] == expected
+        assert report["fallbacks"] == fallbacks
+        assert report["writeback"]["overwriteOriginal"] is False
+        assert report["writeback"]["permitted"] == (expected == "editable")
+        if expected == "editable":
+            office_input_rejections(binary, json.dumps(facts), encoded)
+
+
+def office_input_rejections(binary, facts, copy):
+    inputs = {
+        "files": {"facts.json": facts},
+        "binary_files": {"copy": copy},
+    }
+    args = ["office", "inspect", "$HOME/facts.json", "$HOME/copy"]
+    limits = ((2, "facts.json", 16 * 1024), (3, "copy", 20 * 1024 * 1024))
+    for index, name, limit in limits:
+        linked = args.copy()
+        linked[index] = "$HOME/link"
+        got = observe(binary, {**inputs, "args": linked, "symlinks": {"link": name}})
+        assert got["exit"] == 1 and "expected a regular file" in got["stderr"], got
+        assert not got["stdout"] and not got["requests"], got
+
+        got = observe(binary, {**inputs, "args": args, "file_sizes": {name: limit + 1}})
+        assert got["exit"] == 1 and "size limit exceeded" in got["stderr"], got
+        assert not got["stdout"] and not got["requests"], got
+
+
 def main():
     if not __debug__:
         raise SystemExit("mailctl process checks require Python assertions")
@@ -373,6 +464,7 @@ def main():
         from wire_checks import check_wire
 
         check_wire(args.binary, observe)
+        office_inspection(args.binary)
         return
     if args.group == "self-test":
         self_test(args.binary, cases)

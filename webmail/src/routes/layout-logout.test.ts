@@ -64,15 +64,18 @@ describe('Layout doLogout error feedback (#693)', () => {
 			to: { ...target, url: new URL('https://example.test/inbox?mbx=42') },
 			cancel
 		};
+		const pending = composeStore.open()!;
+		composeStore.registerSnapshotReader(pending, () => null);
 		const id = composeStore.open({ subject: 'Keep this draft' })!;
 		composeStore.minimize(id);
 		try {
 			guard(navigation);
 			expect(cancel).toHaveBeenCalledOnce();
-			expect(get(composeStore).sessions[0]).toMatchObject({ id, minimized: false });
+			expect(get(composeStore).sessions[1]).toMatchObject({ id, minimized: false });
 			expect(composeStore.collectLiveSnapshots()[0].subject).toBe('Keep this draft');
 		} finally {
 			composeStore.close(id);
+			composeStore.close(pending);
 		}
 		guard(navigation);
 		expect(cancel).toHaveBeenCalledOnce();

@@ -16,8 +16,8 @@ type JsonResponse = {
 	json: () => Promise<unknown>;
 };
 
-function response(data: unknown): JsonResponse {
-	return { ok: true, status: 200, json: vi.fn().mockResolvedValue(data) };
+function response(data: unknown, status = 200): JsonResponse {
+	return { ok: true, status, json: vi.fn().mockResolvedValue(data) };
 }
 
 function emptyStatus(over: Record<string, unknown> = {}) {
@@ -98,7 +98,7 @@ describe('deploy wizard state machine', () => {
 				listCount += 1;
 				return response(listCount === 1 ? emptyStatus() : emptyStatus({ status: 'deploying', nodes: [] }));
 			}
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 
@@ -154,13 +154,83 @@ describe('deploy wizard state machine', () => {
 		unmount();
 	});
 
+	it.each([
+		['node.test', 'NODE.test:22'],
+		['node.test', 'node.test:00022'],
+		['node.test:2222', 'node.test:02222'],
+		['[2001:db8::1]:22', '[2001:0db8::1]:22']
+	])('blocks duplicate SSH endpoints %s and %s before review', async (first, second) => {
+		api.fetch.mockResolvedValueOnce(response(emptyStatus()));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(EMPTY_TEXT);
+		await fillHosts([first, second, 'third.test']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		expect(screen.getByRole('alert')).toHaveTextContent(`Duplicate host: ${second}`);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(startCalls()).toHaveLength(0);
+	});
+
+	it('refreshes the winning run when another administrator starts during review', async () => {
+		api.fetch.mockResolvedValueOnce(response(emptyStatus()))
+			.mockResolvedValueOnce({ ...response({}), ok: false, status: 409 })
+			.mockResolvedValueOnce(response(emptyStatus({ status: 'deploying' })));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(EMPTY_TEXT);
+		await fillHosts(['node.test', 'node.test:2222', 'third.test']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		await fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Confirm deployment' }));
+		expect(await screen.findByRole('button', { name: 'Cancel Deployment' })).toBeEnabled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Deployment cannot start');
+		expect(startCalls()).toHaveLength(1);
+		expect(statusCalls()).toHaveLength(2);
+	});
+
+	it.each([
+		{ code: 409, body: {} },
+		{ code: 200, body: {} },
+		{ code: 200, body: { status: 'deploying' } },
+		{ code: 204, body: undefined },
+		{ code: 202, body: {} }
+	])('tracks an unconfirmed start ($code $body) through idle snapshots', async ({ code, body }) => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		api.fetch.mockResolvedValueOnce(response(emptyStatus()))
+			.mockResolvedValueOnce({ ...response(body, code), ok: code !== 409 });
+		for (const status of ['', 'config', 'done']) {
+			api.fetch.mockResolvedValueOnce(response(emptyStatus({ status })));
+		}
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(EMPTY_TEXT);
+		await fillHosts(['a.test', 'b.test', 'c.test']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		await fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Confirm deployment' }));
+		const notice = code === 409 ? /Deployment cannot start/ : 'Deployment status is unknown';
+		expect(await screen.findByText(notice)).toBeInTheDocument();
+		if (code !== 409) await vi.advanceTimersByTimeAsync(2000);
+		for (const count of [2, 3]) {
+			expect(statusCalls()).toHaveLength(count);
+			expect(await screen.findByRole('button', { name: 'Start Deployment' })).toBeDisabled();
+			expect(screen.queryByText(EMPTY_TEXT)).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Cancel Deployment' })).toBeNull();
+			await vi.advanceTimersByTimeAsync(2000);
+		}
+		expect(screen.getByText('Complete')).toBeInTheDocument();
+		expect(screen.queryByText(notice)).toBeNull();
+		expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeEnabled();
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(statusCalls()).toHaveLength(4);
+		expect(startCalls()).toHaveLength(1);
+	});
+
 	it('surfaces a start failure, closes the review, and allows retrying', async () => {
 		let failStart = true;
 		api.fetch.mockImplementation(async (path: string) => {
 			if (path === '/admin/deploy/status') return response(emptyStatus());
 			if (path === '/admin/deploy/start') {
 				if (failStart) throw new Error('Request failed (500)');
-				return response({ status: 'deploying' });
+				return response({ status: 'deploying' }, 202);
 			}
 			throw new Error(`unexpected ${path}`);
 		});
@@ -313,6 +383,23 @@ describe('deploy wizard state machine', () => {
 		second.unmount();
 	});
 
+	it('keeps tracking through idle snapshots after an active status', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		for (const status of ['deploying', '', 'config', 'done']) {
+			api.fetch.mockResolvedValueOnce(response(emptyStatus({ status })));
+		}
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText('Deploying');
+		for (let i = 0; i < 2; i++) {
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(screen.queryByRole('button', { name: 'Start Deployment' })).toBeNull();
+			expect(document.querySelector('[data-deploy-poll-error]')).toBeTruthy();
+		}
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(screen.getByText('Complete')).toBeInTheDocument();
+	});
+
 	it('stops polling after leaving the page', async () => {
 		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 		api.fetch.mockResolvedValue(response(emptyStatus({ status: 'deploying' })));
@@ -368,7 +455,7 @@ describe('deploy wizard state machine', () => {
 				if (statusCount === 2) throw new Error('Request failed (500)');
 				return response(emptyStatus({ status: 'done', steps: [{ name: 'Install', status: 'done' }] }));
 			}
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
@@ -429,7 +516,7 @@ describe('deploy wizard state machine', () => {
 				if (statusCount === 2) throw new TypeError('Failed to fetch');
 				return failedStatus();
 			}
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
@@ -529,6 +616,34 @@ describe('deploy wizard state machine', () => {
 		rendered.unmount();
 	});
 
+	it('tracks a reopened verifying job through an unknown cancel response until done', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		api.fetch.mockResolvedValueOnce(response(emptyStatus({ status: 'verifying' })))
+			.mockRejectedValueOnce(new TypeError('lost receipt'))
+			.mockResolvedValueOnce(response(emptyStatus({ status: 'stopping' })))
+			.mockResolvedValueOnce(response(emptyStatus({ status: 'done' })));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Cancel Deployment' }));
+		expect(await screen.findByText('Deployment status is unknown')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(screen.getByText('Complete')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(statusCalls()).toHaveLength(3);
+	});
+
+	it('withdraws the open review when upgrade permission is revoked', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(EMPTY_TEXT);
+		await fillHosts(['a.test', 'b.test', 'c.test']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+		grantWithoutUpgrade();
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(startCalls()).toHaveLength(0);
+	});
+
 	it('keeps checking when the cancel receipt is lost', async () => {
 		let calls = 0;
 		api.fetch.mockImplementation(async (path: string) => {
@@ -590,7 +705,7 @@ describe('deploy wizard state machine', () => {
 				return response(emptyStatus({ status: 'deploying' }));
 			}
 			if (path === '/admin/deploy/cancel') return response({});
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
@@ -622,7 +737,7 @@ describe('deploy wizard state machine', () => {
 				return response(emptyStatus({ status: 'deploying' }));
 			}
 			if (path === '/admin/deploy/cancel') throw new Error('Request failed (409)');
-			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' }, 202);
 			throw new Error(`unexpected ${path}`);
 		});
 		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
@@ -666,7 +781,7 @@ describe('deploy wizard state machine', () => {
 		await waitFor(() => expect(startCalls()).toHaveLength(1));
 		rendered.unmount();
 
-		pendingStart.resolve(response({ status: 'deploying' }));
+		pendingStart.resolve(response({ status: 'deploying' }, 202));
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(statusCalls()).toHaveLength(1);
 	});

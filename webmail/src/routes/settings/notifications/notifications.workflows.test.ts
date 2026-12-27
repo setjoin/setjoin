@@ -24,7 +24,7 @@ const initial = {
 	stop_push_when_desktop_online: false,
 	dnd_start: '22:00',
 	dnd_end: '07:00',
-	dnd_days: 1,
+	dnd_days: 2,
 	mail_notifications: 'important',
 	calendar_reminders: true,
 	task_reminders: false,
@@ -57,6 +57,9 @@ describe('notification settings workflows', () => {
 		vi.stubGlobal('fetch', fetchMock);
 		render(Page);
 		await waitFor(() => expect(screen.getByLabelText('Notification sound')).toHaveValue('chime'));
+		expect(screen.getByText('Mon')).toHaveAttribute('aria-pressed', 'true');
+		expect(screen.getByText('Sun')).toHaveAttribute('aria-pressed', 'false');
+		await fireEvent.click(screen.getByText('Sun'));
 		await fireEvent.click(screen.getByText('Tue'));
 		await fireEvent.click(screen.getByText('Mon'));
 		await fireEvent.change(screen.getByLabelText('Notification sound'), { target: { value: 'silent' } });
@@ -76,7 +79,7 @@ describe('notification settings workflows', () => {
 			stop_push_when_desktop_online: false,
 			dnd_start: null,
 			dnd_end: '06:30',
-			dnd_days: 2,
+			dnd_days: 5,
 			mail_notifications: 'off',
 			calendar_reminders: false,
 			task_reminders: true,
@@ -423,6 +426,13 @@ describe('notification settings workflows', () => {
 	});
 
 	it.each([
+		{ label: 'unknown mail scope', data: { preferences: [{ ...initial, mail_notifications: 'other' }] } },
+		{ label: 'negative mask', data: { preferences: [{ ...initial, dnd_days: -1 }] } },
+		{ label: 'eighth day', data: { preferences: [{ ...initial, dnd_days: 128 }] } },
+		{ label: 'invalid hour', data: { preferences: [{ ...initial, dnd_start: '24:00' }] } },
+		{ label: 'invalid minute', data: { preferences: [{ ...initial, dnd_end: '07:60' }] } },
+		{ label: 'invalid second', data: { preferences: [{ ...initial, dnd_end: '07:30:60' }] } },
+		{ label: 'time suffix', data: { preferences: [{ ...initial, dnd_start: '22:00junk' }] } },
 		{ label: 'missing list', data: {} },
 		{ label: 'non-array list', data: { preferences: 'bad' } },
 		{ label: 'incomplete row', data: { preferences: [{ push_enabled: true }] } },
@@ -548,7 +558,7 @@ describe('notification settings workflows', () => {
 			vi.fn().mockResolvedValue(response({ preferences: [{ ...initial, push_enabled: false }] }))
 		);
 		push.permissionState.mockReturnValue('granted');
-		push.readStatus.mockResolvedValue({ permission: 'granted', subscribed: true });
+		push.readStatus.mockResolvedValue({ permission: 'granted', subscribed: true, registered: true });
 		render(Page);
 
 		await waitFor(() =>
@@ -557,6 +567,33 @@ describe('notification settings workflows', () => {
 		expect(screen.getByText('Account notifications are off.')).toBeInTheDocument();
 		expect(screen.getByText("This device can't receive mail notifications.")).toBeInTheDocument();
 		expect(screen.getByRole('switch', { name: 'Enable push notifications' })).not.toBeChecked();
+	});
+
+	it('keeps the device status on the saved preference until the account edit succeeds', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ preferences: [initial] })));
+		push.permissionState.mockReturnValue('granted');
+		push.readStatus.mockResolvedValue({ permission: 'granted', subscribed: true, registered: true });
+		render(Page);
+		await fireEvent.click(await screen.findByRole('switch', { name: 'Enable push notifications' }));
+		expect(screen.getByTestId('push-receive-state')).toHaveTextContent('can receive');
+		await fireEvent.click(screen.getByTestId('notif-save'));
+		await waitFor(() => expect(screen.getByTestId('push-receive-state')).toHaveTextContent("can't receive"));
+	});
+
+	it('keeps registration retry available after a failed upload leaves a browser subscription', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ preferences: [initial] })));
+		push.permissionState.mockReturnValue('granted');
+		push.readStatus.mockResolvedValueOnce({ permission: 'granted', subscribed: false })
+			.mockResolvedValue({ permission: 'granted', subscribed: true, registered: false });
+		push.enable.mockRejectedValueOnce(new Error('registration failed')).mockResolvedValueOnce('granted');
+		render(Page);
+		await fireEvent.click(await screen.findByText('Enable mail notifications'));
+		expect(await screen.findByText(/server registration is unconfirmed/)).toBeVisible();
+		await fireEvent.focus(window);
+		expect(screen.queryByText(/This device can receive/)).toBeNull();
+		expect(screen.queryByText('Notifications are enabled on this device.')).toBeNull();
+		await fireEvent.click(screen.getByText('Enable mail notifications'));
+		expect(await screen.findByText(/This device can receive/)).toBeVisible();
 	});
 
 	it('submits push enable once, announces the result, and moves focus to the status', async () => {

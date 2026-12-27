@@ -99,6 +99,8 @@ Commands:
   feature get <key>  Show a single feature toggle
   feature set <key> <on|off>
                      Set a feature toggle (confirms for security-family flags)
+  office inspect <facts.json> <copy>
+                     Inspect an Office copy offline before opening it
   office doctor|diagnostics|status|configure|qualify|activate
                      Check Office/Drive History feature readiness without reading provider secrets
   sources status|doctor

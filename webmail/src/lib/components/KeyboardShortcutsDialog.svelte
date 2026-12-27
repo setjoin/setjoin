@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { Dialog } from '$lib/components/ui';
+	import { tomorrowMorning } from '$lib/stores/tagHelpers';
 	import { t } from '$lib/i18n';
 	import {
 		SHORTCUT_CATEGORIES,
@@ -59,7 +60,7 @@
 				<dl class="shortcuts-list">
 					{#each shortcutsForCategory(category) as item (item.id)}
 						<div class="shortcut-row">
-							<dt class="shortcut-label">{t(item.labelKey)}</dt>
+							<dt class="shortcut-label">{t(item.labelKey)}{#if item.id === 'mail.snooze'} · {tomorrowMorning().getHours()}:00{/if}</dt>
 							<dd class="shortcut-keys">
 								{#each formatShortcutParts(item, apple) as keyCap, i (`${item.id}-${i}`)}
 									<kbd class="shortcut-kbd">{keyCap}</kbd>

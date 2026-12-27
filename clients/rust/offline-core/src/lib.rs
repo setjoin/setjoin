@@ -39,6 +39,7 @@ pub struct OfflineCore {
     // serve paths — it never re-keys or re-opens, only reads/writes rows.
     pub(crate) stores: Mutex<HashMap<String, (Connection, String)>>,
     a01_workspace: a01::A01Workspace,
+    a02_owner: Mutex<Option<Arc<str>>>,
     /// Loopback render servers, one per app_key (drive.rs, ARCH-017). pub(crate).
     pub(crate) serves: Mutex<HashMap<String, drive::ServeHandle>>,
 }
@@ -61,6 +62,7 @@ impl OfflineCore {
             registered,
             stores: Mutex::new(HashMap::new()),
             a01_workspace: a01::A01Workspace::default(),
+            a02_owner: Mutex::new(None),
             serves: Mutex::new(HashMap::new()),
         })
     }
@@ -324,6 +326,7 @@ impl OfflineCore {
         if let Some((conn, path)) = guard.remove(&app_key) {
             if app_key == a01::MAIL_APP_KEY {
                 self.a01_workspace.invalidate(None);
+                self.invalidate_a02(None);
             }
             drop(conn); // close before deleting
             wipe_db_files(&path)?;

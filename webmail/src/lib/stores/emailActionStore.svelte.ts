@@ -37,6 +37,8 @@ interface HostThread {
 export interface ActionHost {
 	mailboxes: Mailbox[];
 	selectedEmail: Email | null;
+	threadEmails: Email[];
+	recordFlagChange(id: string, apply: (copy: Email) => void): void;
 	emails: Email[];
 	threads: Map<string, HostThread>;
 	mutating: Set<string>;
@@ -187,7 +189,9 @@ export class EmailActionStore {
 		const id = action.type === 'cancelScheduled' ? action.emailId : action.email.id;
 		const scope = this.capture(() => allowed() && (!email || email.id === id));
 		const tag = action.type === 'toggleTag' ? action.tagId : '';
-		const key = JSON.stringify([scope.account, action.type, id, tag]);
+		// Unflagging also clears the follow-up schedule.
+		const mutation = action.type === 'followUp' ? 'star' : action.type;
+		const key = JSON.stringify([scope.account, mutation, id, tag]);
 		if (this.#active.get(key)?.()) {
 			if (action.type === 'cancelScheduled' || action.type === 'mute') return null;
 			throw new MailWriteIssue('busy');
@@ -431,15 +435,51 @@ export class EmailActionStore {
 		return null;
 	}
 
+	private emailCopies(email: Email): Email[] {
+		const copies = [email];
+		const include = (candidate: Email | null) => {
+			if (candidate?.id === email.id && !copies.includes(candidate)) copies.push(candidate);
+		};
+		include(this.host.selectedEmail);
+		this.host.threadEmails.forEach(include);
+		this.host.emails.forEach(include);
+		for (const thread of this.host.threads.values()) thread.emails.forEach(include);
+		return copies;
+	}
+
+	private confirmFlag(email: Email, apply: (copy: Email) => void) {
+		this.host.recordFlagChange(email.id, apply);
+		this.emailCopies(email).forEach(apply);
+	}
+
 	private async star(scope: Scope, email: Email): Promise<null | PendingEdit> {
 		const wasFlagged = email.keywords?.['$flagged'] || false;
-		email.keywords = { ...email.keywords, $flagged: !wasFlagged };
+		const previous = this.emailCopies(email).map(copy => ({
+			copy, flagged: !!copy.keywords?.$flagged, due: copy.flagDueAt, reminder: copy.flagReminderAt,
+		}));
+		const apply = (copy: Email) => {
+			copy.keywords = { ...copy.keywords, $flagged: !wasFlagged };
+			if (wasFlagged) {
+				copy.flagDueAt = undefined;
+				copy.flagReminderAt = undefined;
+			}
+		};
+		for (const { copy } of previous) apply(copy);
 		try {
 			await loadSession();
 			requireCurrent(scope.current);
 			if (await edit(scope, { [email.id]: { keywords: { $flagged: !wasFlagged } } })) return pendingEdit;
+			requireCurrent(scope.current);
+			this.confirmFlag(email, apply);
 		} catch (e) {
-			if (scope.current() && email.keywords?.$flagged === !wasFlagged) email.keywords = { ...email.keywords, $flagged: wasFlagged };
+			if (scope.current()) for (const { copy, flagged, due, reminder } of previous) {
+				if (copy.keywords?.$flagged !== !wasFlagged) continue;
+				copy.keywords = { ...copy.keywords, $flagged: flagged };
+				if (wasFlagged) {
+					copy.flagDueAt = due;
+					copy.flagReminderAt = reminder;
+				}
+			}
 			throw e;
 		}
 		return null;
@@ -516,9 +556,11 @@ export class EmailActionStore {
 			},
 		})) return pendingEdit;
 		requireCurrent(scope.current);
-		email.keywords = { ...email.keywords, $flagged: true };
-		email.flagDueAt = dueAt.toISOString();
-		email.flagReminderAt = reminderAt ? reminderAt.toISOString() : undefined;
+		this.confirmFlag(email, copy => {
+			copy.keywords = { ...copy.keywords, $flagged: true };
+			copy.flagDueAt = dueAt.toISOString();
+			copy.flagReminderAt = reminderAt?.toISOString();
+		});
 		return null;
 	}
 
