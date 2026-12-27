@@ -305,7 +305,7 @@ impl Edit {
         value: CellValue,
     ) -> Result<(), Refusal> {
         check_usage(&self.workbook, Some((sheet, addr)), cell_text_bytes(&value))?;
-        self.apply(|book| book.set_cell_value(sheet, addr, value))
+        self.apply_style_edit(|book| book.set_cell_value(sheet, addr, value))
     }
 
     pub fn set_formula(
@@ -332,10 +332,17 @@ impl Edit {
         {
             return Err(Refusal::Limit);
         }
+        self.apply_style_edit(|book| book.set_cell_format(sheet, addr, format))
+    }
+
+    // Date/number changes can append styles just like explicit formatting.
+    // Check the escaped xl/styles.xml before replacing the last good workbook.
+    fn apply_style_edit(
+        &mut self,
+        edit: impl FnOnce(&mut Workbook) -> Result<(), Error>,
+    ) -> Result<(), Refusal> {
         let mut candidate = self.workbook.clone();
-        candidate.set_cell_format(sheet, addr, format)?;
-        // Styles accumulate even when replacing a single cell's format.
-        // Reopen to enforce the part limit on the actual escaped xl/styles.xml.
+        edit(&mut candidate)?;
         let sheets = self.edited_sheets.as_ref().unwrap_or(&self.pin.sheets);
         checked_bytes(&mut candidate, sheets)?;
         self.workbook = candidate;
@@ -375,6 +382,10 @@ impl Edit {
             .tables()
             .iter()
             .any(|table| table.sheet_index == source)
+            || book
+                .pivot_tables()
+                .iter()
+                .any(|pivot| book.sheet_index(&pivot.definition().sheet) == Some(source))
             || book
                 .charts()
                 .iter()

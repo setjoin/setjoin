@@ -319,8 +319,10 @@ cross-sheet recalculation and save parity remain **pending**.
    `insert_sheet`, `copy_sheet` and `move_sheet` first verify the expected
    sheet list, then round-trip the candidate before adopting its new order.
    Copy inserts after the source and refuses sheets that own structured
-   tables or charts. Move takes a final index. `set_format` accepts up to
-   256 UTF-8 bytes per font name and 1024 per number format. It round-trips
+   tables, pivot reports or charts, even when a linked chart is on another
+   sheet. Move takes a final index. `set_format` accepts up to 256 UTF-8
+   bytes per font name and 1024 per number format. Both `set_format` and
+   `set_value` (which can derive date and number styles) round-trip
    the candidate before adoption, enforcing the 4 MiB uncompressed part limit
    on the accumulated `xl/styles.xml`. Keep the original
    launch pin for authorization. The manifest and receipt describe the output

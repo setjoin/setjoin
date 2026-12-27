@@ -189,12 +189,7 @@ fn structural_edits_keep_the_source_pin_and_publish_the_reopened_sheet_order() {
     assert_eq!(book.cell(3, a1()).unwrap().value, CellValue::Number(7.0));
 }
 
-#[test]
-fn copying_a_table_or_chart_sheet_is_atomic() {
-    use setjoin_spreadsheet::charts::{
-        ChartDefinition, ChartRange, ChartSeries, ChartSource, SeriesName,
-    };
-
+fn revenue_book() -> Workbook {
     let mut book = Workbook::with_sheet_name("Data").unwrap();
     book.add_sheet("Report").unwrap();
     book.add_sheet("Plain").unwrap();
@@ -217,6 +212,52 @@ fn copying_a_table_or_chart_sheet_is_atomic() {
         false,
     )
     .unwrap();
+    book
+}
+
+#[test]
+fn copying_a_pivot_report_with_its_chart_elsewhere_is_atomic() {
+    use setjoin_spreadsheet::{
+        charts::{ChartDefinition, ChartSource},
+        pivot::{PivotDefinition, PivotSource},
+        TotalsRowFunction::Sum,
+    };
+
+    let mut book = revenue_book();
+    let mut pivot = PivotDefinition::new(
+        "Totals",
+        PivotSource::Table("Revenue".into()),
+        "Report",
+        a1(),
+    );
+    pivot.rows.push("Region".into());
+    pivot.values.push(("Sales".into(), Sum));
+    book.add_pivot(pivot).unwrap();
+    book.add_chart(ChartDefinition::new(
+        "By region",
+        "Plain",
+        a1(),
+        ChartSource::Pivot("Totals".into()),
+    ))
+    .unwrap();
+    book.recalculate().unwrap();
+    let bytes = book.to_bytes().unwrap();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    // Compare without prepare(), whose recalculation advances pivot revisions.
+    let good = edit.workbook().to_bytes().unwrap();
+    assert!(edit.workbook().pivot("Totals").is_some());
+    assert_eq!(edit.copy_sheet(1, None), Err(Refusal::Unfaithful));
+    assert_eq!(edit.workbook().to_bytes().unwrap(), good);
+    assert_eq!(edit.prepare().unwrap().sheets, edit.pin().sheets);
+}
+
+#[test]
+fn copying_a_table_or_chart_sheet_is_atomic() {
+    use setjoin_spreadsheet::charts::{
+        ChartDefinition, ChartRange, ChartSeries, ChartSource, SeriesName,
+    };
+
+    let mut book = revenue_book();
     book.add_chart(ChartDefinition::new(
         "Sales",
         "Report",
@@ -252,21 +293,38 @@ fn oversized_format_inputs_and_style_part_leave_the_previous_version_intact() {
         assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
     }
 
-    // Fill the uncompressed part exactly to the limit with compressible whitespace.
-    let part = "xl/styles.xml";
-    let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
-    let size = archive.by_name(part).unwrap().size() as usize;
-    let end = "</styleSheet>";
-    let padded = rewrite(
-        &bytes,
-        part,
-        end,
-        &(" ".repeat(LIMITS.max_part_bytes - size) + end),
-    );
+    let padded = fill_style_part(&bytes);
     let mut edit = Edit::open(&launch(&padded), 42, &padded).unwrap();
     let good = edit.prepare().unwrap();
     let format = CellFormat::general().with_font_name("New Font");
     assert_eq!(edit.set_format(0, a1(), &format), Err(Refusal::Limit));
+    assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+}
+
+fn fill_style_part(bytes: &[u8]) -> Vec<u8> {
+    let part = "xl/styles.xml";
+    let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let size = archive.by_name(part).unwrap().size() as usize;
+    let end = "</styleSheet>";
+    rewrite(
+        bytes,
+        part,
+        end,
+        &(" ".repeat(LIMITS.max_part_bytes - size) + end),
+    )
+}
+
+#[test]
+fn value_derived_styles_cannot_overflow_the_style_part() {
+    let mut book = Workbook::with_sheet_name("Data").unwrap();
+    book.set_cell_value(0, a1(), CellValue::Number(7.0))
+        .unwrap();
+    let bytes = fill_style_part(&book.to_bytes().unwrap());
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    edit.set_value(0, a1(), CellValue::Number(8.0)).unwrap();
+    let good = edit.prepare().unwrap();
+    let date = CellValue::Date(ExcelDate::from_ymd(2024, 6, 15).unwrap());
+    assert_eq!(edit.set_value(0, a1(), date), Err(Refusal::Limit));
     assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
 }
 
