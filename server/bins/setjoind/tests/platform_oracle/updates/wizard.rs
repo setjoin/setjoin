@@ -239,7 +239,7 @@ impl<'a> Wizard<'a> {
                 "",
                 "Deploy failed. Check the server logs for details.",
             ))?;
-            self.probe("status").await?.expect(200, &idle())?;
+            self.probe("status").await?.expect(200, &self.state)?;
             peer.check_trace(0, true)?;
         }
         Ok(written)

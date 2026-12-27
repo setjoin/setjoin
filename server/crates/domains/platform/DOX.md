@@ -431,8 +431,11 @@ rows unchanged and cannot recover node credentials or the start time.
 permission checks.
 
 The native start/cancel adapter owns an asynchronous run beyond the HTTP response.
-Reset cancels and drains for ten seconds; unconfirmed remote termination fences future
-runs across restarts through `deploy_remote_fence`. Shutdown cancels the
+Start checks and installs the run under one process-local lock. A competing
+start returns 409 without cancelling the current run. Only explicit
+cancel calls reset, which waits up to ten seconds for the run to drain.
+Unconfirmed remote termination fences future runs across restarts through
+`deploy_remote_fence`. Shutdown cancels the
 active run. Status omits inline credentials. Worker writes carry the
 verified actor and persist successful steps as `done`.
 

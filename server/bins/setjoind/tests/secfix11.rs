@@ -395,16 +395,21 @@ async fn deploy_fence_survives_restart() -> Result<(), BoxError> {
     let org = w.bearer(&w.org);
     let body = nodes(&peer, &peer.private_key).to_string();
     let first = serve(&w, Some(&peer), None).await?;
-    let (status, text) = call(
-        first,
-        "POST",
-        "/api/admin/deploy/start",
-        &org,
-        "application/json",
-        body.clone(),
-    )
-    .await?;
-    assert_eq!(status, 202, "{text}");
+    // Both callers may have seen idle. Only one can own the held SSH command.
+    let start = || {
+        call(
+            first,
+            "POST",
+            "/api/admin/deploy/start",
+            &org,
+            "application/json",
+            body.clone(),
+        )
+    };
+    let (left, right) = tokio::try_join!(start(), start())?;
+    let mut statuses = [left.0, right.0];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [202, 409]);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while peer.command_count() == 0 {
         assert!(
@@ -413,6 +418,17 @@ async fn deploy_fence_survives_restart() -> Result<(), BoxError> {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    // A late start must also leave the in-flight command alone.
+    let status = || call(first, "GET", "/api/admin/deploy/status", &org, "", "");
+    let (code, active) = status().await?;
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&active)?["status"],
+        "deploying"
+    );
+    assert_eq!(start().await?.0, 409);
+    assert_eq!(status().await?, (200, active));
+    assert_eq!(peer.command_count(), 1);
     let (status, _) = call(
         first,
         "POST",
