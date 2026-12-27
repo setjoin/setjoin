@@ -508,7 +508,7 @@ mod tests {
             };
             assert!(valid.binding(7, policy).is_err());
             assert_eq!(
-                guard.authorize(&live, Status::Active, &valid, POLICY, bad, i64::MAX),
+                guard.authorize(&live, Status::Active, &valid, POLICY, bad, 100),
                 Err(Denial::Forbidden)
             );
         }
