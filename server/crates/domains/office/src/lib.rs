@@ -49,6 +49,7 @@ pub mod xlsx_m365_text_stats;
 pub mod xlsx_pivot_chart_bind;
 pub mod xlsx_pivot_refresh;
 pub mod xlsx_rand_sequence;
+pub mod xlsx_stat_cont_verify;
 pub mod xlsx_stat_discrete_verify;
 pub mod xlsx_web_func_policy;
 pub use sql::SQL_CONTRACTS;

@@ -650,6 +650,19 @@ It returns `#NUM!` if no nonnegative yield reprices within `1e-13` of
 the target in relative terms. `verify` compares a numeric observation
 within `1e-10 * max(1, abs(expected))` and propagates calculation errors.
 Stage A runs in memory with no workbook writes or runtime registration.
+## X17 continuous distribution verifier (#1091)
+
+[`xlsx_stat_cont_verify`](src/xlsx_stat_cont_verify.rs) provides independent
+Stage A scalar checks for the [spreadsheet X17 functions](../../spreadsheet/DOX.md#continuous-distributions-x17-1091).
+It covers normal and standard normal distributions and inverses, plus
+lognormal, exponential, gamma and beta distributions. Pass finite numbers
+and a boolean for CDF (true) or density (false). Beta defaults to [0, 1].
+Use `beta_dist_with_bounds` for a custom interval.
+
+Both inverses require 0 < p < 1 and an absolute CDF residual at most 1e-9
+after scaling. Invalid domains, nonfinite results, singular densities and
+failed convergence return `#NUM!`. The module's unit tests exercise these
+checks in memory. Workbook evaluation and Drive saves are unchanged.
 
 ## Pinned XLSX handoff (#1067)
 
