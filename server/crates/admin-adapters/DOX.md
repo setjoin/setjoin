@@ -13,6 +13,13 @@ retired mail ingestion paths stay unregistered on the admin adapter.
 The [IMAP connector](src/migration_runner/imap.rs) supplies per-message read
 and flagged state for [initial imports](../domains/mailboxes/RUNNER_EXCHANGE.md).
 
+[ARCH-048 Journey 7](tests/exchange_ga_journey_7_e2e.rs) (#1531, refs #1526)
+drives the migration engine and write fence with an in-memory mailbox and
+simulated MX switch. It checks final-page retry, stale cursors and journal
+replay against independent body and attachment digests before submitting
+sanitized IDs to the [evidence verifier](../http-adapters/src/exchange_evidence_bundle.rs).
+The synthetic Ex2019Lab cell runs without a database and cannot qualify a release.
+
 Use [HTTP wire](../http-wire/DOX.md#input) for bounded requests. The
 multipart reader verifies the boundary and reads the whole body before
 field selection. Apply the existing caps of 10 MiB for user CSV, 50 MiB
