@@ -137,29 +137,26 @@ impl AutoArchiveMoveGuard {
         if live.archive.binding != self.binding {
             return Err(Denial::InvalidScope);
         }
-        if let Some(reason) = self.terminal {
-            return Err(reason);
-        }
         let held = |hold| matches!(hold, Some(Hold::Litigation | Hold::Discovery));
         // Also honor individual rows if the aggregate is stale. The aggregate
         // covers selections beyond the hard inspection bound.
-        let reason = if held(live.hold)
+        let legal_hold = held(live.hold)
             || live
                 .items
                 .iter()
                 .take(MAX_BATCH_ITEMS)
-                .any(|item| item.mailbox == self.binding.primary && held(item.hold))
-        {
-            Denial::LegalHold
-        } else if live.locked == Some(true) {
-            Denial::Locked
-        } else if live.archive.state == State::Revoked {
-            Denial::Revoked
-        } else {
-            return Ok(());
-        };
-        self.terminal = Some(reason);
-        Err(reason)
+                .any(|item| item.mailbox == self.binding.primary && held(item.hold));
+        for (present, reason) in [
+            (legal_hold, Denial::LegalHold),
+            (live.locked == Some(true), Denial::Locked),
+            (live.archive.state == State::Revoked, Denial::Revoked),
+        ] {
+            if present || self.terminal == Some(reason) {
+                self.terminal = Some(reason);
+                return Err(reason);
+            }
+        }
+        Ok(())
     }
 
     /// Require fresh sealed principals for the same direct session. Never
@@ -596,15 +593,30 @@ mod tests {
                 let mut g = guard();
                 assert_eq!(g.check(&bad, now, |_| unreachable!()), Err(reason));
                 assert_eq!((g.last_now, g.held_floor), (0, 0));
+                // Higher-priority holds escalate over Locked/Revoked; equal/lower cannot downgrade.
                 let later = Snapshot {
                     hold: Some(Hold::Discovery),
                     ..snapshot()
                 };
-                assert_eq!(g.observe(&later), Err(reason));
-                assert_eq!(g.check(&snapshot(), -1, |_| unreachable!()), Err(reason));
-                assert_eq!(g.check(&snapshot(), 20, authorized), Err(reason));
+                assert_eq!(g.observe(&later), Err(Denial::LegalHold));
+                assert_eq!(
+                    g.check(&snapshot(), -1, |_| unreachable!()),
+                    Err(Denial::LegalHold)
+                );
+                assert_eq!(g.check(&snapshot(), 20, authorized), Err(Denial::LegalHold));
             }
         }
+        // Locked also escalates over Revoked, and never downgrades back to Revoked.
+        let mut g = guard();
+        let mut revoked = snapshot();
+        revoked.archive.state = State::Revoked;
+        assert_eq!(g.observe(&revoked), Err(Denial::Revoked));
+        let locked = Snapshot {
+            locked: Some(true),
+            ..snapshot()
+        };
+        assert_eq!(g.observe(&locked), Err(Denial::Locked));
+        assert_eq!(g.observe(&revoked), Err(Denial::Locked));
     }
 
     #[test]

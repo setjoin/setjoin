@@ -78,7 +78,7 @@ fn require_manage(
         || roles == 0
         || !unconfined
         || enforced_classes
-            .is_none_or(|classes| classes.len() != 1 || !classes.contains("security"))
+            .is_some_and(|classes| classes.len() != 1 || !classes.contains("security"))
         || !permitted(MANAGE, roles > 1 || admin_scope.is_none())
     {
         return Err(Denied);
@@ -189,8 +189,9 @@ impl GuestInviteRateCapGuard {
         })
     }
 
-    /// A pause or revocation permanently closes this guard, including when
-    /// observed without an invitation, usable policy, clock or principal.
+    /// Revocation permanently closes this guard and clears history, including
+    /// when observed without an invitation, usable policy, clock or principal.
+    /// A pause denies transiently without destroying quota history or latching.
     pub fn observe(&mut self, live: LiveTenant) -> Result<(), Denied> {
         if live.tenant_id != self.tenant_id {
             return Err(Denied);
@@ -198,9 +199,12 @@ impl GuestInviteRateCapGuard {
         if self.terminal {
             return Err(Denied);
         }
-        if live.paused || live.revoked {
+        if live.revoked {
             self.terminal = true;
             self.charges.clear();
+            return Err(Denied);
+        }
+        if live.paused {
             return Err(Denied);
         }
         Ok(())
@@ -371,7 +375,8 @@ mod tests {
         assert!(require_manage(7, Some(7), 1, false, classes, global).is_err());
         assert!(require_manage(7, None, 0, true, classes, global).is_err());
         assert!(require_manage(7, None, 1, true, classes, |p, _| p == "guests.view").is_err());
-        assert!(require_manage(7, None, 1, true, None, global).is_err());
+        // When SoD mode is disabled (`None`), admins holding `guests.manage` pass.
+        assert!(require_manage(7, None, 1, true, None, global).is_ok());
         for wrong in [
             BTreeSet::new(),
             BTreeSet::from(["Security".into()]),
@@ -383,8 +388,22 @@ mod tests {
     }
 
     #[test]
-    fn pause_and_revocation_latch_before_every_fallible_request_check() {
-        for (paused, revoked) in [(true, false), (false, true), (true, true)] {
+    fn pause_denies_transiently_and_revocation_latches_before_request_checks() {
+        // Temporary pause denies without latching or destroying rolling-window charges.
+        let paused = LiveTenant {
+            paused: true,
+            ..LIVE
+        };
+        let mut p = guard();
+        assert_eq!(invite(&mut p, 1, 10), Ok(()));
+        assert_eq!(p.observe(paused), Err(Denied));
+        assert!(!p.terminal);
+        assert_eq!(p.charges.len(), 1);
+        assert_eq!(p.observe(LIVE), Ok(()));
+        assert_eq!(invite(&mut p, 2, 11), Ok(()));
+
+        // Revocation latches permanently before every fallible request check.
+        for (paused, revoked) in [(false, true), (true, true)] {
             let terminal = LiveTenant {
                 paused,
                 revoked,
