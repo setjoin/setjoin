@@ -62,3 +62,21 @@ Only the original terminal can open once with a fresh grant on a private surface
 [Unit tests](../jmap/src/notification_a11y/tests.rs) use synthetic data only.
 Live delivery, second-device replay, revocation and isolated Outlook Classic
 and Windows screen reader comparisons remain pending. No runtime wiring.
+
+## Mail retention review
+
+[A17 Stage A](../compliance/src/mail_retention_review.rs) (#983) runs in
+`setjoin-compliance`. It compares observed mailbox state and the ordinary
+recovery window with [retention and archive policies](../compliance/src/retention_label_cascade.rs)
+and holds. An empty client view or elapsed deadline cannot prove destruction.
+
+Direct global administrators need a Mail console permission for review.
+Export separately requires `mail.export` and a current grant for each record
+in one mailbox, active case and completed search. The verifier
+checks ordered versions, sizes and SHA-256 against an independently committed
+[export audit](../compliance/DOX.md#export) and original inventory. Keep the
+receipt with the case. Log only counts, byte totals and error codes. Missing
+or conflicting integrity evidence leaves the result uncertain and originals
+untouched. [Synthetic tests](../compliance/src/mail_retention_review/tests.rs)
+cover the in-memory checks. Live enforcement, receipt storage and isolated
+Outlook Classic comparison remain unverified.

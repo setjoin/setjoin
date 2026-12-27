@@ -78,6 +78,7 @@ pub mod journal_wrap_policy;
 pub mod journal_wrap_size_guard;
 pub mod kql;
 pub mod litigation_hold_release_guard;
+pub mod mail_retention_review;
 pub mod mailbox_audit_log;
 pub mod mailbox_audit_query;
 pub mod mrm_retention_tags;
