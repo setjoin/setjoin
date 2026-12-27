@@ -10,6 +10,7 @@ pub mod model;
 pub mod received_hop_trust_guard;
 pub mod reputation_decay_cap_guard;
 pub mod spf_dmarc_weight_guard;
+pub mod surbl_uri_extract_cap_guard;
 pub mod url_shortener_risk_guard;
 use model::{Model, SIZE};
 use std::{

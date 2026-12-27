@@ -10,6 +10,7 @@ pub mod address_book_policy;
 pub mod admin_role_expiry_guard;
 pub mod api_key_rotation_guard;
 pub mod api_key_scope_floor_guard;
+pub mod audit_export_scope_guard;
 pub mod break_glass_account_guard;
 pub mod break_glass_use_guard;
 pub mod idv2;

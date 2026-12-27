@@ -14,6 +14,7 @@ pub mod header_folding_abuse_guard;
 pub mod header_param_inject_guard;
 pub mod inline_image_svg_guard;
 pub mod journal_envelope;
+pub mod rfc2047_encoded_word_cap_guard;
 mod media;
 pub mod nested_multipart_depth_guard;
 pub mod office;
