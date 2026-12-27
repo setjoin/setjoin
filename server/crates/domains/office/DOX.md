@@ -316,6 +316,21 @@ fade in place. `MorphTrack::interpolate` accepts progress in `[0, 1]` and
 interpolates fractional coordinates, signed rotation and opacity linearly.
 This API leaves PPTX parsing, playback and version handoffs unchanged.
 
+## D19 deck compatibility (#1035)
+
+[`pptx_compat_365::review`](src/pptx_compat_365.rs) pairs independent synthetic
+copies by deck version, sample digest, procedure, build and capture settings.
+The [D19 catalog](../../presentation-format/DOX.md#microsoft-365-and-legacy-playback-d19-1035)
+supplies planned groups. Each edition reports open, play, select and re-edit
+discrepancies separately from those groups. Played animations and exact slide
+transition variants require matching keyframe digests. Trigger-relative starts
+allow 100 ms for animations and require equality for transitions.
+
+Stage A accepts up to 512 effects per inventory or capture and 96-byte IDs.
+Withhold a pair without authorization, isolation, builds or the approved sample.
+Missing probes and previews stay pending. Native LTSC 2024 and 365 inventories,
+legacy playback and external dependencies remain unverified.
+
 ## Qualified adapters
 
 `OfficeRoute` covers CheckFileInfo, chunk-stream GetFile, WOPI locks and PutFile.

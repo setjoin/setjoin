@@ -17,6 +17,7 @@ pub mod pdf_sidecar;
 pub mod pptx_3d_transition;
 pub mod pptx_basic_transition;
 pub mod pptx_coauthor_policy;
+pub mod pptx_compat_365;
 pub mod pptx_complex_transition;
 pub mod pptx_handoff;
 pub mod pptx_mask_transition;

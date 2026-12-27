@@ -1557,6 +1557,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX coauthoring policy](crates/domains/office/DOX.md#xlsx-coauthoring-policy-c16-stage-a-1173) checks edit revisions, pending drafts and comment threads in memory.
 - [Basic PPTX transitions](crates/domains/office/DOX.md#basic-pptx-transitions-1141) validate direction and timing, then sample D06 slide layers with a reduced-motion option.
 - [D16 deck coauthoring policy](crates/domains/office/DOX.md#d16-deck-coauthoring-policy-1146) covers shape conflicts, version checks and anchored comments in memory.
+- [D19 deck compatibility](crates/domains/office/DOX.md#d19-deck-compatibility-1035) checks synthetic LTSC 2024 and 365 legacy-deck operations, keyframes and timing per effect.
 - [XLSX lookup verification](crates/domains/office/DOX.md#xlsx-lookup-verification-1164) checks INDEX, MATCH and XLOOKUP on decoded cells in memory.
 - [D09 transition validation](crates/domains/office/DOX.md#d09-transition-validation-1144) checks PPTX effect parameters and selects a reduced-motion fallback in memory.
 - [PPTX mask transitions](crates/domains/office/DOX.md#pptx-mask-transitions-1142) validate D07 variants, grid dimensions and edge settings before applying reduced motion.
