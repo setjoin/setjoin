@@ -48,6 +48,7 @@ pub mod sidecar_admin_policy;
 pub mod sql;
 pub mod version_relay;
 pub mod xlsx_array_stack;
+pub mod xlsx_automation_review;
 pub mod xlsx_calc_mode;
 pub mod xlsx_coauthor_policy;
 pub mod xlsx_cross_sheet_recalc;

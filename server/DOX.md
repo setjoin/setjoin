@@ -1591,6 +1591,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX lexical evaluation](crates/domains/office/DOX.md#xlsx-lexical-evaluation-x10-stage-a-1138) covers bounded numeric expressions and array callbacks in memory.
 - [XLSX array verifier](crates/domains/office/DOX.md#xlsx-array-verifier-x08-stage-a-1137) checks captured slicing, stacking and wrapping results in memory.
 - [X05 array verifier](crates/domains/office/DOX.md#xlsx-array-verifier-x05-stage-a-1135) compares decoded SEQUENCE and seeded RANDARRAY results in memory.
+- [XLSX automation review](crates/domains/office/DOX.md#xlsx-automation-review-i15-stage-a-1052) compares synthetic script, cloud connector and Python behavior in memory and reports data destinations.
 - [XLSX external refresh policy](crates/domains/office/DOX.md#external-refresh-policy-c11-stage-a-1134) checks manual source approvals, limits and DNS answers in memory. Refresh defaults OFF.
 - [Monthly pivot validation](crates/domains/office/DOX.md#monthly-pivot-validation-c06-stage-a-1133) checks internal C06 refreshes, slicers and cache consistency in memory.
 - [X07 dynamic array verifier](crates/domains/office/DOX.md#dynamic-array-verifier-x07-stage-a-1136) computes bounded reference spills from decoded cells in memory.
