@@ -89,11 +89,9 @@ describe('ESLint Svelte safety guards (#1513 retro)', () => {
 			expect(msgs.filter((m) => m.ruleId === 'no-restricted-syntax'), file).toEqual([]);
 		}
 
-		const dtsMsgs = await lintSnippet(
-			'declare function $state<T>(v: T): T;\nexport type Ok = ReturnType<typeof $state>;\n',
-			'src/lib/edge/schema.d.ts'
-		);
-		expect(dtsMsgs.filter((m) => m.ruleId === 'no-restricted-syntax')).toEqual([]);
+		const dtsConfig = await eslint.calculateConfigForFile(resolve(webmailRoot, 'src/lib/edge/schema.d.ts'));
+		const dtsRule = dtsConfig.rules?.['no-restricted-syntax'];
+		expect(dtsRule === undefined || (Array.isArray(dtsRule) && dtsRule[0] === 0)).toBe(true);
 	});
 
 	it('keeps native popup ban active alongside the new syntax rule', async () => {
