@@ -20,7 +20,8 @@ use setjoin_http_adapters::oab_handler::OabHandler;
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext};
 use setjoin_http_wire::autodiscover::{build_get_user_settings_request, Endpoints, Settings};
 use setjoin_http_wire::eas_sync::DeviceState;
-use setjoin_http_wire::{ews_soap, mapi_http, response, wbxml};
+use setjoin_http_wire::mapi_http::RequestType::{Connect, Disconnect, Execute};
+use setjoin_http_wire::{ews_soap, mapi_http, mapi_rop, response, wbxml};
 use setjoin_mailboxes::oab_v4::{AddressList, Download};
 use setjoind::{
     parse_exchange_protocols, Config, ExchangeDenial, ExchangeHostProvider, ExchangeSession,
@@ -36,13 +37,25 @@ use tokio::net::TcpListener;
 
 const POX: &str = "/Autodiscover/Autodiscover.xml";
 const SOAP: &str = "/Autodiscover/Autodiscover.svc";
+const JSON: &str = "/Autodiscover/Autodiscover.json?Email=a%40example.org&Protocol=EWS";
+const JSON_PATH: &str = "/autodiscover/autodiscover.json/v1.0/a%40EXAMPLE.ORG?Protocol=MapiHttp";
 const EWS: &str = "/EWS/Exchange.asmx";
 const EAS: &str = "/Microsoft-Server-ActiveSync?Cmd=Provision&User=a%40example.org";
 const MAPI: &str = "/mapi/emsmdb/?MailboxId=a%40example.org";
 const OAB: &str = "/OAB/oab.xml";
+const PATCH: &str = "/OAB/Team-3.binpatch";
 const REFS: &str = "/git/team/App.git/info/refs?service=git-upload-pack";
 const LFS: &str = "/git/team/App.git/info/lfs/objects/batch";
-const PATHS: [&str; 8] = [POX, SOAP, EWS, EAS, MAPI, OAB, REFS, LFS];
+const PATHS: [&str; 11] = [
+    POX, SOAP, JSON, JSON_PATH, EWS, EAS, MAPI, OAB, PATCH, REFS, LFS,
+];
+
+fn method(path: &str) -> Method {
+    match path {
+        JSON | JSON_PATH | OAB | PATCH | REFS => Method::GET,
+        _ => Method::POST,
+    }
+}
 
 #[test]
 fn configuration_is_explicit_and_unambiguous() {
@@ -197,16 +210,7 @@ async fn no_credentials_invalid_credentials_and_cookies_always_challenge() {
     let server =
         Server::start(gateway(100).with_exchange_protocols(ProtocolSurfaceFlags::ALL)).await;
     for path in PATHS {
-        let request = || {
-            server.request(
-                if matches!(path, REFS | OAB) {
-                    Method::GET
-                } else {
-                    Method::POST
-                },
-                path,
-            )
-        };
+        let request = || server.request(method(path), path);
         for req in [
             request(),
             request().header(COOKIE, format!("access_token={}", token())),
@@ -215,14 +219,7 @@ async fn no_credentials_invalid_credentials_and_cookies_always_challenge() {
             request().header(AUTHORIZATION, format!("Negotiate {}", token())),
             server.request(Method::DELETE, path),
         ] {
-            let reply = req.send().await.unwrap();
-            assert_eq!(reply.status(), 401, "{path}");
-            assert_eq!(reply.headers()[WWW_AUTHENTICATE], challenge(path));
-            assert!(!reply.headers().contains_key(ALLOW));
-            assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
-            if path == MAPI {
-                assert_eq!(reply.headers()["x-responsecode"], "1");
-            }
+            denied(path, req, 401).await;
         }
     }
     server.shutdown().await;
@@ -401,6 +398,29 @@ struct Provider {
     token: String,
     principal: MailboxPrincipal,
     generation: AtomicU64,
+    override_keys: Option<(AuthorityKey, AuthorityKey)>,
+}
+
+impl Provider {
+    fn new(principal: MailboxPrincipal) -> Self {
+        Self {
+            token: token(),
+            generation: AtomicU64::new(principal.generation().0),
+            principal,
+            override_keys: None,
+        }
+    }
+
+    async fn mount(self) -> (Arc<Self>, Server) {
+        let provider = Arc::new(self);
+        let server = Server::start(
+            gateway(100)
+                .with_exchange_protocols(ProtocolSurfaceFlags::ALL)
+                .with_exchange_host_provider(provider.clone()),
+        )
+        .await;
+        (provider, server)
+    }
 }
 
 impl ExchangeHostProvider for Provider {
@@ -427,12 +447,14 @@ impl ExchangeHostProvider for Provider {
                 scope,
                 generation: self.principal.generation(),
             };
+            let current = AuthorityKey {
+                generation: Generation(generation),
+                ..authenticated
+            };
+            let (authenticated, current) = self.override_keys.unwrap_or((authenticated, current));
             Ok(ExchangeSession {
                 authenticated,
-                current: AuthorityKey {
-                    generation: Generation(generation),
-                    ..authenticated
-                },
+                current,
                 host: Box::new(Host {
                     principal: self.principal.clone(),
                     key: authenticated,
@@ -451,6 +473,21 @@ fn book() -> &'static AddressList<'static> {
             .flat_map(u32::to_le_bytes)
             .collect()
     });
+    // [MS-OXOAB] v3.2 differential envelope targeting the 16-byte full book.
+    static PATCH_BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        [3_u32, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    });
+    static DIFFS: std::sync::LazyLock<[Download<'static>; 1]> = std::sync::LazyLock::new(|| {
+        [Download {
+            abp_id: 7,
+            seq: 3,
+            filename: "Team-3.binpatch",
+            bytes: &PATCH_BYTES,
+        }]
+    });
     static LIST: std::sync::LazyLock<AddressList<'static>> =
         std::sync::LazyLock::new(|| AddressList {
             abp_id: 7,
@@ -463,7 +500,7 @@ fn book() -> &'static AddressList<'static> {
                 filename: "Full.lzx",
                 bytes: &BYTES,
             },
-            diffs: &[],
+            diffs: DIFFS.as_slice(),
         });
     &LIST
 }
@@ -491,7 +528,10 @@ impl ProtocolHost for Host {
         Some(Settings {
             email: "a@example.org",
             display_name: "A",
-            internal: endpoints,
+            internal: Endpoints {
+                ews_url: "https://inside.example.org/EWS/Exchange.asmx",
+                ..endpoints
+            },
             external: endpoints,
         })
     }
@@ -521,10 +561,40 @@ impl ProtocolHost for Host {
         request: ValidatedRequest<'a>,
     ) -> AuthFuture<'a, Result<Vec<u8>, mapi_http::Error>> {
         assert_eq!(principal, &self.principal);
-        assert_eq!(request.frame.body, mapi_http::Request::Disconnect);
-        Box::pin(async {
+        Box::pin(async move {
+            use mapi_http::{Request, Response};
+            let output;
+            let body = match request.frame.body {
+                Request::Connect { user_dn, .. } => {
+                    assert_eq!(user_dn, "/o=Team/cn=A");
+                    assert!(request.rops.is_none());
+                    Response::Connect {
+                        error_code: 0,
+                        polls_max: 10,
+                        retry_count: 3,
+                        retry_delay: 5,
+                        dn_prefix: "/o=Team",
+                        display_name: "A".into(),
+                    }
+                }
+                Request::Execute { .. } => {
+                    let input = request.rops.unwrap();
+                    assert_eq!(input.handles, [42]);
+                    assert_eq!(input.rops.len(), 1);
+                    let rop = &input.rops[0];
+                    assert_eq!(rop.opcode, mapi_rop::RopCode::Release);
+                    assert_eq!((rop.logon_id, rop.input_handle_index), (7, Some(0)));
+                    output = mapi_rop::encode_rgb_out(&[], &[mapi_rop::EMPTY_HANDLE]).unwrap();
+                    Response::Execute {
+                        error_code: 0,
+                        flags: 0,
+                        rop_buffer: &output,
+                    }
+                }
+                Request::Disconnect => Response::Disconnect { error_code: 0 },
+            };
             mapi_http::encode_response(&mapi_http::Frame {
-                body: mapi_http::Response::Disconnect { error_code: 0 },
+                body,
                 auxiliary: vec![],
             })
         })
@@ -565,6 +635,7 @@ impl ProtocolHost for Host {
 async fn success(req: RequestBuilder, media: &str) -> bytes::Bytes {
     let reply = req.send().await.unwrap();
     assert_eq!(reply.status(), 200, "{}", reply.url());
+    assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
     assert!(reply.headers()[CACHE_CONTROL]
         .to_str()
         .unwrap()
@@ -579,44 +650,145 @@ async fn success(req: RequestBuilder, media: &str) -> bytes::Bytes {
     reply.bytes().await.unwrap()
 }
 
+// [MS-OXCMAPIHTTP] independent little-endian requests, without the wire encoder.
+fn mapi_request(req: RequestBuilder, kind: mapi_http::RequestType) -> RequestBuilder {
+    let (name, sequence, bytes) = match kind {
+        Connect => {
+            let mut bytes = b"/o=Team/cn=A\0".to_vec();
+            for field in [0_u32, 1252, 1033, 1033, 0] {
+                bytes.extend(field.to_le_bytes());
+            }
+            ("Connect", 1, bytes)
+        }
+        Execute => {
+            // [MS-OXCROPS] RopRelease, logon 7, slot 0, handle 42.
+            let bytes = vec![
+                0, 0, 0, 0, 17, 0, 0, 0, // flags, RopBufferSize
+                0, 0, 4, 0, 9, 0, 9, 0, // final plain RPC_HEADER_EXT
+                5, 0, 1, 7, 0, 42, 0, 0, 0, // RopSize, ROP, handle table
+                64, 0, 0, 0, 0, 0, 0, 0, // MaxRopOut, no auxiliary data
+            ];
+            ("Execute", 2, bytes)
+        }
+        Disconnect => ("Disconnect", 3, vec![0; 4]),
+    };
+    req.header(CONTENT_TYPE, mapi_http::CONTENT_TYPE)
+        .header("x-requesttype", name)
+        .header("x-clientinfo", "{00112233-4455-6677-8899-aabbccddeeff}:1")
+        .header(
+            "x-requestid",
+            format!("{{12345678-9ABC-DEF0-1234-56789ABCDEF0}}:{sequence}"),
+        )
+        .header("x-clientapplication", "Outlook/16.0.1234.5678")
+        .body(bytes)
+}
+
+async fn denied(path: &str, req: RequestBuilder, status: u16) {
+    let reply = req.send().await.unwrap();
+    assert_eq!(reply.status(), status, "{path}");
+    assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+    assert!(!reply.headers().contains_key(ALLOW));
+    assert!(!reply.headers().contains_key(CONTENT_TYPE));
+    assert!(!reply.headers().contains_key(hyper::header::ETAG));
+    if status == 401 {
+        assert_eq!(reply.headers()[WWW_AUTHENTICATE], challenge(path));
+    } else {
+        assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+    }
+    if path == MAPI {
+        assert_eq!(reply.headers()["x-responsecode"], "1");
+    }
+    assert!(reply.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mapi_rejects_mismatched_live_grants_and_sealed_principals() {
+    let principal = mailbox_principal().await;
+    let key = AuthorityKey {
+        actor: principal.actor(),
+        scope: ResourceScope::Mailbox(principal.mailbox()),
+        generation: principal.generation(),
+    };
+    let actor = AuthorityKey {
+        actor: ActorId::new(9).unwrap(),
+        ..key
+    };
+    let mailbox = AuthorityKey {
+        scope: ResourceScope::Mailbox(MailboxId::new(9).unwrap()),
+        ..key
+    };
+    let newer = AuthorityKey {
+        generation: Generation(key.generation.0 + 1),
+        ..key
+    };
+    let user = AuthorityKey {
+        scope: ResourceScope::User(key.actor),
+        ..key
+    };
+    for keys in [
+        (key, actor),
+        (key, mailbox),
+        (key, newer),
+        // Even matching authority keys cannot substitute a different principal.
+        (actor, actor),
+        (mailbox, mailbox),
+        (newer, newer),
+        (user, user),
+    ] {
+        let mut fixture = Provider::new(principal.clone());
+        fixture.override_keys = Some(keys);
+        let (provider, server) = fixture.mount().await;
+        for kind in [Connect, Execute, Disconnect] {
+            let req = server
+                .request(Method::POST, MAPI)
+                .bearer_auth(&provider.token);
+            denied(MAPI, mapi_request(req, kind), 403).await;
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn autodiscover_json_binds_one_mailbox_and_protocol_before_returning_settings() {
+    let (provider, server) = Provider::new(mailbox_principal().await).mount().await;
+    let request = |method, path: &str| server.request(method, path).bearer_auth(&provider.token);
+    let oab = JSON.replace("EWS", "OAB");
+    let body = success(request(Method::GET, &oab), "application/json").await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"Protocol":"OAB", "Url":"https://mail.example.org/OAB/"})
+    );
+    for (path, status) in [
+        (JSON.replace("a%40", "b%40"), 404),
+        (JSON_PATH.replace("a%40", "A%40"), 404),
+        (format!("{JSON}&Protocol=OAB"), 400),
+        (format!("{JSON_PATH}&Email=a%40example.org"), 400),
+        (JSON.replace("EWS", "ActiveSync"), 404),
+    ] {
+        let reply = request(Method::GET, &path).send().await.unwrap();
+        assert_eq!(reply.status(), status, "{path}");
+        assert!(reply.bytes().await.unwrap().is_empty());
+    }
+    let reply = request(Method::POST, JSON).send().await.unwrap();
+    assert_eq!(reply.status(), 405);
+    assert_eq!(reply.headers()[ALLOW], "GET");
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn authenticated_tcp_round_trips_and_live_revocation() {
-    let principal = mailbox_principal().await;
-    let generation = principal.generation().0;
-    let provider = Arc::new(Provider {
-        token: token(),
-        principal,
-        generation: AtomicU64::new(generation),
-    });
-    let server = Server::start(
-        gateway(100)
-            .with_exchange_protocols(ProtocolSurfaceFlags::ALL)
-            .with_exchange_host_provider(provider.clone()),
-    )
-    .await;
+    let (provider, server) = Provider::new(mailbox_principal().await).mount().await;
+    let generation = provider.principal.generation().0;
     let cookie = format!("access_token={}", provider.token);
     let request = |path| {
         server
-            .request(
-                if matches!(path, OAB | REFS) {
-                    Method::GET
-                } else {
-                    Method::POST
-                },
-                path,
-            )
+            .request(method(path), path)
             .header(COOKIE, &cookie)
             .bearer_auth(&provider.token)
     };
     for path in PATHS {
-        let reply = server
-            .request(Method::POST, path)
-            .header(COOKIE, &cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(reply.status(), 401);
-        assert_eq!(reply.headers()[WWW_AUTHENTICATE], challenge(path));
+        let req = server.request(method(path), path).header(COOKIE, &cookie);
+        denied(path, req, 401).await;
     }
     for invalid in [
         request(EWS).bearer_auth(token()),
@@ -627,6 +799,13 @@ async fn authenticated_tcp_round_trips_and_live_revocation() {
     ] {
         assert_eq!(invalid.send().await.unwrap().status(), 401);
     }
+    // Replay the same valid entities, headers and credential after each change.
+    let mut replay = Vec::new();
+    let mut round_trip = |path: &'static str, req: RequestBuilder, media: &'static str| {
+        replay.push((path, req.try_clone().unwrap()));
+        success(req, media)
+    };
+    // [MS-OXDSCLI] POX advertises both the mailbox and [MS-OXNSPI] address book.
     let pox = r#"<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006">
         <Request><EMailAddress>a@example.org</EMailAddress>
         <AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema>
@@ -642,18 +821,42 @@ async fn authenticated_tcp_round_trips_and_live_revocation() {
         (SOAP, soap.as_str(), "<GetUserSettingsResponseMessage>"),
         (EWS, ews, "<m:ResponseCode>NoError</m:ResponseCode>"),
     ] {
-        let body = success(
+        let body = round_trip(
+            path,
             request(path)
                 .header(CONTENT_TYPE, "text/xml")
                 .body(xml.to_owned()),
             "text/xml",
         )
         .await;
-        assert!(std::str::from_utf8(&body).unwrap().contains(expected));
+        let xml = std::str::from_utf8(&body).unwrap();
+        assert!(xml.contains(expected));
+        if path == POX {
+            assert!(
+                xml.contains("<ExternalUrl>https://mail.example.org/mapi/emsmdb/</ExternalUrl>")
+            );
+            assert!(xml.contains("<ExternalUrl>https://mail.example.org/mapi/nspi/</ExternalUrl>"));
+            assert!(xml.contains("<OABUrl>https://mail.example.org/OAB/</OABUrl>"));
+        }
+    }
+    for (path, protocol, url) in [
+        (JSON, "EWS", "https://mail.example.org/EWS/Exchange.asmx"),
+        (
+            JSON_PATH,
+            "MapiHttp",
+            "https://mail.example.org/mapi/emsmdb/",
+        ),
+    ] {
+        let body = round_trip(path, request(path), "application/json").await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"Protocol": protocol, "Url": url})
+        );
     }
     let provision = b"\x03\x01\x6a\x00\x00\x0e\x45\x46\x47\x48\x03MS-EAS-Provisioning-WBXML\x00\x01\x01\x01\x01";
     let media = "application/vnd.ms-sync.wbxml";
-    let body = success(
+    let body = round_trip(
+        EAS,
         request(EAS)
             .header(CONTENT_TYPE, media)
             .header("ms-asprotocolversion", "16.1")
@@ -663,24 +866,55 @@ async fn authenticated_tcp_round_trips_and_live_revocation() {
     .await;
     let root = wbxml::decode(&body).unwrap().root;
     assert_eq!((root.page, root.tag), (14, 5));
-    let body = success(
-        request(MAPI)
-            .header(CONTENT_TYPE, mapi_http::CONTENT_TYPE)
-            .header("x-requesttype", "Disconnect")
-            .header("x-clientinfo", "{00112233-4455-6677-8899-aabbccddeeff}:1")
-            .header("x-requestid", "{12345678-9ABC-DEF0-1234-56789ABCDEF0}:23")
-            .header("x-clientapplication", "Outlook/16.0.1234.5678")
-            .body(vec![0; 4]),
-        mapi_http::CONTENT_TYPE,
+    for kind in [Connect, Execute, Disconnect] {
+        let req = mapi_request(request(MAPI), kind);
+        let body = round_trip(MAPI, req, mapi_http::CONTENT_TYPE).await;
+        let bytes = body.strip_prefix(b"DONE\r\n\r\n").unwrap();
+        let frame = mapi_http::parse_response(kind, bytes).unwrap();
+        assert!(frame.auxiliary.is_empty());
+        match kind {
+            Connect => assert!(matches!(frame.body, mapi_http::Response::Connect {
+                error_code: 0, dn_prefix: "/o=Team", display_name, ..
+            } if display_name == "A")),
+            Execute => {
+                // Release has no response ROP and clears the object handle.
+                assert_eq!(
+                    frame.body,
+                    mapi_http::Response::Execute {
+                        error_code: 0,
+                        flags: 0,
+                        rop_buffer: &[0, 0, 4, 0, 6, 0, 6, 0, 2, 0, 255, 255, 255, 255],
+                    }
+                );
+            }
+            Disconnect => assert_eq!(bytes, &[0; 12]),
+        }
+    }
+    let body = round_trip(OAB, request(OAB), "application/xml").await;
+    let manifest = std::str::from_utf8(&body).unwrap();
+    assert!(manifest.contains(">Full.lzx</Full>"));
+    assert!(manifest.contains(r#"<Diff seq="3" ver="32" size="48" uncompressedsize="16""#));
+    assert!(manifest.contains(">Team-3.binpatch</Diff>"));
+    let patch = round_trip(PATCH, request(PATCH), "application/octet-stream").await;
+    assert_eq!(patch.as_ref(), book().diffs[0].bytes);
+    let unlisted = server
+        .request(Method::GET, "/OAB/team-3.binpatch")
+        .bearer_auth(&provider.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlisted.status(), 404);
+    assert!(unlisted.bytes().await.unwrap().is_empty());
+    let body = round_trip(
+        REFS,
+        request(REFS),
+        "application/x-git-upload-pack-advertisement",
     )
     .await;
-    assert_eq!(body.strip_prefix(b"DONE\r\n\r\n").unwrap(), &[0; 12]);
-    let body = success(request(OAB), "application/xml").await;
-    assert!(std::str::from_utf8(&body).unwrap().contains("Full.lzx"));
-    let body = success(request(REFS), "application/x-git-upload-pack-advertisement").await;
     assert!(body.starts_with(b"001e# service=git-upload-pack\n0000"));
     let batch = json!({"operation":"download","objects":[{"oid":"a".repeat(64),"size":7}]});
-    let body = success(
+    let body = round_trip(
+        LFS,
         request(LFS)
             .header(CONTENT_TYPE, LFS_MEDIA_TYPE)
             .body(batch.to_string()),
@@ -692,14 +926,13 @@ async fn authenticated_tcp_round_trips_and_live_revocation() {
         batch["objects"]
     );
 
+    for path in PATHS {
+        assert!(replay.iter().any(|(sent, _)| *sent == path), "{path}");
+    }
     for (current, status) in [(generation + 1, 403), (0, 401)] {
         provider.generation.store(current, Ordering::SeqCst);
-        for path in PATHS {
-            let reply = request(path).send().await.unwrap();
-            assert_eq!(reply.status(), status, "{path}");
-            if status == 401 {
-                assert_eq!(reply.headers()[WWW_AUTHENTICATE], challenge(path));
-            }
+        for (path, req) in &replay {
+            denied(path, req.try_clone().unwrap(), status).await;
         }
     }
     server.shutdown().await;

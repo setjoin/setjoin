@@ -48,6 +48,11 @@ or Negotiate here or supply protocol grants. To serve data, supply an
 on every call. Bind the actor, resource and generation to the
 [request host](../../crates/http-adapters/DOX.md#exchange-requests).
 
+Autodiscover accepts POX and SOAP POSTs plus authenticated JSON GETs at
+`/autodiscover/autodiscover.json` with `Email` or a `/v1.0/{mailbox}` suffix.
+One `Protocol` selects the authorized mailbox's external EWS, MapiHttp or OAB URL.
+MAPI admission returns `X-ResponseCode: 1` on both 401 and 403. Only 401 challenges.
+
 The separate `GET /api/admin/exchange-protocols` report requires a signed
 administrator with a live global `reports.read` or `mail.security` grant.
 Match the verified user, email domain and family to exactly one active refresh

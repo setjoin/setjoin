@@ -11,6 +11,7 @@ use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::NsReader;
 use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_http_wire::autodiscover::{self, AutodiscoverError, Settings, MAX_BODY_BYTES};
+use setjoin_http_wire::autodiscover_conformance::{self as v2, Protocol};
 use setjoin_http_wire::input::read_body;
 
 #[derive(Default)]
@@ -35,13 +36,20 @@ impl AutodiscoverHandler {
         mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
         authorized_settings: Option<&Settings<'_>>,
     ) -> Response<Body> {
+        let json = v2::is_v2_path(request.uri().path());
         if !self.enabled {
-            return response(Err(StatusCode::NOT_FOUND));
+            return response(Err(StatusCode::NOT_FOUND), json);
         }
         let Some(settings) = authorized_settings else {
-            return response(Err(StatusCode::UNAUTHORIZED));
+            return response(Err(StatusCode::UNAUTHORIZED), json);
         };
-        let result = if request.method() != Method::POST {
+        let result = if json {
+            if request.method() == Method::GET {
+                discovery_json(request.uri(), settings)
+            } else {
+                Err(StatusCode::METHOD_NOT_ALLOWED)
+            }
+        } else if request.method() != Method::POST {
             Err(StatusCode::METHOD_NOT_ALLOWED)
         } else if !xml_content_type(request.headers()) {
             Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
@@ -52,13 +60,38 @@ impl AutodiscoverHandler {
                 Err(_) => Err(StatusCode::BAD_REQUEST),
             }
         };
-        response(result)
+        response(result, json)
     }
 }
 
-fn response(result: Result<String, StatusCode>) -> Response<Body> {
+fn discovery_json(uri: &hyper::Uri, settings: &Settings<'_>) -> Result<String, StatusCode> {
+    let protocol =
+        v2::parse_v2_request(uri.path(), uri.query().unwrap_or_default(), settings.email).map_err(
+            |error| match error {
+                v2::Error::OutOfScope => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            },
+        )?;
+    settings
+        .validate()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let external = settings.external;
+    let (name, url) = match protocol {
+        Protocol::Ews => ("EWS", external.ews_url),
+        Protocol::Oab => ("OAB", external.oab_url),
+        Protocol::MapiHttp => ("MapiHttp", external.mapi_mail_store_url),
+        Protocol::ActiveSync | Protocol::AutodiscoverV1 => return Err(StatusCode::NOT_FOUND),
+    };
+    let body = serde_json::json!({"Protocol": name, "Url": url}).to_string();
+    if body.len() > v2::MAX_JSON_BYTES {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    Ok(body)
+}
+
+fn response(result: Result<String, StatusCode>, json: bool) -> Response<Body> {
     let (status, body) = match result {
-        Ok(xml) => (StatusCode::OK, Bytes::from(xml)),
+        Ok(body) => (StatusCode::OK, Bytes::from(body)),
         Err(status) => (status, Bytes::new()),
     };
     let mut response = Response::new(Full::new(body).map_err(|never| match never {}).boxed());
@@ -68,7 +101,11 @@ fn response(result: Result<String, StatusCode>) -> Response<Body> {
     if status == StatusCode::OK {
         headers.insert(
             CONTENT_TYPE,
-            HeaderValue::from_static("text/xml; charset=utf-8"),
+            HeaderValue::from_static(if json {
+                "application/json"
+            } else {
+                "text/xml; charset=utf-8"
+            }),
         );
     } else if status == StatusCode::UNAUTHORIZED {
         headers.insert(
@@ -76,7 +113,10 @@ fn response(result: Result<String, StatusCode>) -> Response<Body> {
             HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
         );
     } else if status == StatusCode::METHOD_NOT_ALLOWED {
-        headers.insert(ALLOW, HeaderValue::from_static("POST"));
+        headers.insert(
+            ALLOW,
+            HeaderValue::from_static(if json { "GET" } else { "POST" }),
+        );
     }
     response
 }

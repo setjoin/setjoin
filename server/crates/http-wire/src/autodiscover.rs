@@ -316,7 +316,8 @@ pub struct Settings<'a> {
 }
 
 impl Settings<'_> {
-    fn validate(&self) -> Result<(), AutodiscoverError> {
+    /// Validate the mailbox and both networks before publishing discovery data.
+    pub fn validate(&self) -> Result<(), AutodiscoverError> {
         if self.display_name.len() > MAX_BODY_BYTES {
             return Err(TooLarge);
         }

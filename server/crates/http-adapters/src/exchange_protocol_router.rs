@@ -13,8 +13,8 @@ use serde_json::Value;
 use setjoin_authz::{auth_authority::AuthFuture, principals::MailboxPrincipal};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_http_wire::{
-    autodiscover::Settings, eas_sync::DeviceState, ews_soap::Operation, input::read_body,
-    mapi_http, response::empty_response, wbxml::Node,
+    autodiscover::Settings, autodiscover_conformance::is_v2_path, eas_sync::DeviceState,
+    ews_soap::Operation, input::read_body, mapi_http, response::empty_response, wbxml::Node,
 };
 
 use crate::autodiscover_handler::AutodiscoverHandler;
@@ -151,6 +151,9 @@ impl ExchangeProtocolRouter {
     /// Never decode or collapse ambiguous segments.
     /// The query is left intact for the protocol's own parser.
     pub fn recognize(path: &str) -> Option<Endpoint<'_>> {
+        if is_v2_path(path) {
+            return Some(Endpoint::Autodiscover);
+        }
         let raw = path.strip_prefix('/')?;
         if raw.contains(['%', '\\'])
             || raw.split('/').any(|s| matches!(s, "." | ".."))
@@ -523,6 +526,9 @@ mod tests {
         });
         for path in [
             "/autodiscover/../ews/exchange.asmx",
+            "/autodiscover/autodiscover.json/v1.0/a%2fb%40example.org",
+            "/autodiscover/autodiscover.json/v1.0/a%2540example.org",
+            "/autodiscover/autodiscover.json/v1.0/a@example.org/extra",
             "/ews/other",
             "/ewsx/exchange.asmx",
             "/microsoft-server-activesync/",

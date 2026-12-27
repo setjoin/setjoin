@@ -277,42 +277,56 @@ impl Url<'_> {
         if self.path.eq_ignore_ascii_case(POX) && self.query.is_empty() {
             return Ok(Route::Pox);
         }
-        // v2 supports the v1.0 path mailbox and the Email query form.
-        let mut address = None;
-        if !self.path.eq_ignore_ascii_case(JSON) {
-            let (base, raw) = self.path.rsplit_once('/').ok_or(InvalidUrl)?;
-            if !base.eq_ignore_ascii_case("/autodiscover/autodiscover.json/v1.0") {
-                return Err(InvalidUrl);
-            }
-            let decoded = raw
-                .replace("%40", "@")
-                .replace("%2B", "+")
-                .replace("%2b", "+");
-            if decoded.contains('%') {
-                return Err(InvalidUrl);
-            }
-            address = Some(decoded);
-        }
-        let mut protocol = None;
-        for field in self.query.split('&') {
-            let (key, value) = field.split_once('=').ok_or(InvalidUrl)?;
-            match key.to_ascii_lowercase().as_str() {
-                "protocol" if protocol.is_none() => protocol = Some(Protocol::parse(value)?),
-                "email" if address.is_none() => {
-                    address = Some(decode_query_component(value).ok_or(InvalidUrl)?);
-                }
-                _ => return Err(InvalidUrl),
-            }
-        }
-        if mailbox(&address.ok_or(InvalidMailbox)?)?.0 != email {
-            return Err(OutOfScope);
-        }
-        let protocol = protocol.ok_or(ProtocolMismatch)?;
+        let protocol = parse_v2_request(self.path, self.query, email)?;
         if protocol != requested && protocol != Protocol::AutodiscoverV1 {
             return Err(ProtocolMismatch);
         }
         Ok(Route::V2(protocol))
     }
+}
+
+/// Only the last mailbox segment can contain escapes, for @ and +.
+pub fn is_v2_path(path: &str) -> bool {
+    path.eq_ignore_ascii_case(JSON)
+        || path.rsplit_once('/').is_some_and(|(base, raw)| {
+            base.eq_ignore_ascii_case("/autodiscover/autodiscover.json/v1.0")
+                && !matches!(raw, "" | "." | "..")
+                && !raw.contains('\\')
+                && raw.split('%').skip(1).all(|part| {
+                    part.starts_with("40") || part.starts_with("2B") || part.starts_with("2b")
+                })
+        })
+}
+
+/// Bind the v1.0 path or Email query to an independently authorized mailbox.
+pub fn parse_v2_request(path: &str, query: &str, email: &str) -> Result<Protocol, Error> {
+    if path.len().saturating_add(query.len()) > MAX_URL_BYTES || !is_v2_path(path) {
+        return Err(InvalidUrl);
+    }
+    let mut address = None;
+    if !path.eq_ignore_ascii_case(JSON) {
+        let (_, raw) = path.rsplit_once('/').ok_or(InvalidUrl)?;
+        address = Some(
+            raw.replace("%40", "@")
+                .replace("%2B", "+")
+                .replace("%2b", "+"),
+        );
+    }
+    let mut protocol = None;
+    for field in query.split('&') {
+        let (key, value) = field.split_once('=').ok_or(InvalidUrl)?;
+        match key.to_ascii_lowercase().as_str() {
+            "protocol" if protocol.is_none() => protocol = Some(Protocol::parse(value)?),
+            "email" if address.is_none() => {
+                address = Some(decode_query_component(value).ok_or(InvalidUrl)?);
+            }
+            _ => return Err(InvalidUrl),
+        }
+    }
+    if mailbox(&address.ok_or(InvalidMailbox)?)?.0 != mailbox(email)?.0 {
+        return Err(OutOfScope);
+    }
+    protocol.ok_or(ProtocolMismatch)
 }
 
 impl Source<'_> {
