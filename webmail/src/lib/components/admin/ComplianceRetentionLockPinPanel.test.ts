@@ -146,8 +146,8 @@ describe('Preservation Lock (WORM)', () => {
 		const original = new Intl.NumberFormat('en').format;
 		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
 		vi.spyOn(prototype, 'format', 'get').mockReturnValue((n: number) =>
-			'\u0000\u0085\u034f\u202e\u115f\u1160\u3164\uffa0' + original(n)
-			+ '\u2028\u2029\u2069\u034f\ufe00\ufe0f\u{e0100}\u{e01ef}');
+			'\u0000\u0085\u034f\u202e\u00a0\u202f\u3000\u115f\u1160\u3164\uffa0' + original(n)
+			+ '\u2028\u2029\u2069\u034f\u180b\u180f\ufe00\ufe0f\u{e0100}\u{e01ef}');
 		render(Panel, { props: { report } });
 		expect(screen.getAllByRole('definition').map(dd => dd.textContent)).toEqual(['1,234', '57', '9', '8']);
 	});

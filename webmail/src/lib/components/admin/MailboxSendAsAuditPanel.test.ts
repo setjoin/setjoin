@@ -151,9 +151,9 @@ describe('Exchange Send As audit', () => {
 		const original = new Intl.NumberFormat('en').format;
 		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
 		vi.spyOn(prototype, 'format', 'get').mockReturnValue((n: number) =>
-			'\u0000\u0085\u034f\u061c\u202e' + original(n) + '\u2028\u2029\u2069\u034f\u{e0020}');
+			'\u0000\u0085\u034f\u061c\u202e\u00a0\u202f\u3000\u115f\u1160\u3164\uffa0' + original(n) + '\u2028\u2029\u2069\u034f\u{e0020}\u180b\u180f\ufe00\ufe0f\u{e0100}\u{e01ef}');
 		render(Panel, { props: { report } });
-		expect(screen.getByText('Admitted sends').nextElementSibling?.textContent).toBe('1,234');
+		expect(screen.getAllByRole('definition').map(dd => dd.textContent)).toEqual(['1,234', '7', '5', '3']);
 	});
 
 	it('updates language and formatting in place, including warnings and retry guidance', async () => {

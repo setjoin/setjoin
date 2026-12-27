@@ -87,7 +87,7 @@ describe('RFC 8617 ARC instance chain integrity', () => {
 		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
 		vi.spyOn(prototype, 'format', 'get').mockReturnValue((n: number) =>
 			'\u2066\u0000\u000c\u0085\u00a0\u202f\u034f\u115f\u1160\u3164\uffa0' + n +
-			'\u2028\u2029\u202e\u034f\ufe00\ufe0f\u{e0100}\u{e01ef}');
+			'\u2028\u2029\u202e\u034f\u180b\u180f\ufe00\ufe0f\u{e0100}\u{e01ef}');
 		const { container } = render(Panel, { props: { report } });
 		const numbers = container.querySelectorAll('dd bdi[dir="auto"]');
 		expect(Array.from(numbers, node => node.textContent)).toEqual(['1234', '7', '3', '2']);
