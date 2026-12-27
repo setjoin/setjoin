@@ -7,6 +7,7 @@
 use crate::eas_policy::{DevicePolicy, DeviceState, Disposition, PolicyError, ProvisionDoc};
 pub use crate::eas_sync::PolicyKey;
 use crate::wbxml::{self, Document, Element, Node};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Includes the header, string table and any nested policy. The inner
 /// EASProvisionDoc has its own stricter limit in eas_policy.
@@ -32,6 +33,7 @@ pub enum Error {
     InvalidPolicy(PolicyError),
     InvalidPolicyKey,
     KeyExhausted,
+    InvalidTransition,
     UnexpectedWipeAck,
     WipePending,
     WipeAcked,
@@ -309,12 +311,41 @@ pub enum State {
     Denied,
 }
 
+/// Authoritative partnership state. The adapter-facing State groups both
+/// denial modes and keeps completed wipes closed as WipeAcked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartnershipState {
+    Unprovisioned,
+    ProvisionPending,
+    Active,
+    Quarantined,
+    Blocked,
+    WipePending,
+    WipeAcknowledged,
+    Wiped,
+}
+
+// Reserve the offer and final key together. Discard both on revocation.
+// Only uniqueness within this process is provided here. Hosts sharing or
+// restoring sessions must coordinate a durable issuance floor.
+static LAST_RESERVED: AtomicU32 = AtomicU32::new(0);
+
+fn reserve_pair(issuer: &AtomicU32) -> Result<PolicyKey, Error> {
+    issuer
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            last.checked_add(2)
+        })
+        .map(|last| PolicyKey(last + 1))
+        .map_err(|_| Error::KeyExhausted)
+}
+
 /// Keep one instance for the lifetime of a device partnership. Keys are
 /// opaque equality tokens to the client, never proof of device identity.
 /// Only the issuer advances the counter, including across policy changes.
 pub struct Provisioner<'a> {
     policy: DevicePolicy<'a>,
-    state: State,
+    state: PartnershipState,
+    shared_issuer: bool,
     last_issued: PolicyKey,
     // RemoteWipe has no key. Do not consume an unsolicited ACK before
     // returning the command at least once for this partnership.
@@ -322,41 +353,72 @@ pub struct Provisioner<'a> {
 }
 
 impl<'a> Provisioner<'a> {
+    /// Standalone adapters own the authenticated binding and local key
+    /// namespace. Use the session engine for multi-partnership admission.
     pub fn new(policy: DevicePolicy<'a>) -> Result<Self, Error> {
         policy.validate().map_err(Error::InvalidPolicy)?;
         Ok(Self {
             policy,
-            state: State::Initial,
+            state: PartnershipState::Unprovisioned,
+            shared_issuer: false,
             last_issued: PolicyKey(0),
             wipe_issued: false,
         })
     }
 
-    pub fn state(&self) -> State {
+    pub(crate) fn for_session(policy: DevicePolicy<'a>) -> Result<Self, Error> {
+        Ok(Self {
+            shared_issuer: true,
+            ..Self::new(policy)?
+        })
+    }
+
+    pub fn partnership_state(&self) -> PartnershipState {
         self.state
+    }
+
+    pub fn state(&self) -> State {
+        use PartnershipState::*;
+        match self.state {
+            Unprovisioned => State::Initial,
+            ProvisionPending => State::TempPolicyKey,
+            Active => State::Active,
+            Quarantined | Blocked => State::Denied,
+            WipePending => State::WipePending,
+            WipeAcknowledged | Wiped => State::WipeAcked,
+        }
     }
 
     /// A trusted policy change revokes outstanding offers and active keys.
     /// Invalid replacements leave the partnership denied. Only this server
     /// action can reopen a denied negotiation.
     pub fn replace_policy(&mut self, policy: DevicePolicy<'a>) -> Result<(), Error> {
-        match self.state {
+        match self.state() {
             State::WipePending => return Err(Error::WipePending),
             State::WipeAcked => return Err(Error::WipeAcked),
             _ => {}
         }
         self.policy = policy;
-        self.state = State::Denied;
+        self.state = PartnershipState::Blocked;
         policy.validate().map_err(Error::InvalidPolicy)?;
-        self.state = State::Initial;
+        self.state = PartnershipState::Unprovisioned;
         Ok(())
     }
 
     /// Trusted server event. Repeated requests cannot roll back an ACK.
     pub fn request_wipe(&mut self) {
-        if self.state != State::WipeAcked {
-            self.state = State::WipePending;
+        if self.state() != State::WipeAcked {
+            self.state = PartnershipState::WipePending;
         }
+    }
+
+    /// Only an independent trusted confirmation can complete a received wipe.
+    pub fn complete_wipe(&mut self) -> Result<(), Error> {
+        if self.state != PartnershipState::WipeAcknowledged {
+            return Err(Error::InvalidTransition);
+        }
+        self.state = PartnershipState::Wiped;
+        Ok(())
     }
 
     fn next_key(&self) -> Result<PolicyKey, Error> {
@@ -368,14 +430,22 @@ impl<'a> Provisioner<'a> {
     }
 
     fn offer(&mut self) -> Result<Response, Error> {
-        if self.state != State::TempPolicyKey {
-            // Reserve space for the final key before invalidating a live key.
-            let key = self.next_key()?;
+        if self.state != PartnershipState::ProvisionPending {
+            // A session can only restart negotiation on a trusted replacement.
+            // Standalone adapters also support client-initiated renewal.
+            let key = if self.shared_issuer {
+                if self.state != PartnershipState::Unprovisioned {
+                    return Err(Error::InvalidTransition);
+                }
+                reserve_pair(&LAST_RESERVED)?
+            } else {
+                self.next_key()?
+            };
             if key.0 == u32::MAX {
                 return Err(Error::KeyExhausted);
             }
             self.last_issued = key;
-            self.state = State::TempPolicyKey;
+            self.state = PartnershipState::ProvisionPending;
         }
         Ok(Response::PolicyOffer(
             self.last_issued,
@@ -387,7 +457,7 @@ impl<'a> Provisioner<'a> {
     /// noncompliance is enforced on ACK and access, so a device can first
     /// obtain the policy needed to become compliant.
     fn evaluate(&mut self, device: &DeviceState<'_>) -> Result<Disposition, Error> {
-        match self.state {
+        match self.state() {
             State::WipePending => return Err(Error::WipePending),
             State::WipeAcked => return Err(Error::WipeAcked),
             _ => {}
@@ -397,33 +467,38 @@ impl<'a> Provisioner<'a> {
             self.request_wipe();
             return Err(Error::WipePending);
         }
-        if self.state == State::Denied {
+        if self.state() == State::Denied {
             return Err(Error::Denied);
         }
         Ok(disposition)
     }
 
-    fn require_key(&self, state: State, key: PolicyKey) -> Result<(), Error> {
-        if self.state != state || self.last_issued != key {
+    fn require_key(&self, state: PartnershipState, key: PolicyKey) -> Result<(), Error> {
+        if self.state != state || key.0 == 0 || self.last_issued != key {
             return Err(Error::InvalidPolicyKey);
         }
         Ok(())
     }
 
-    fn enforce(&mut self, compliant: bool) -> Result<(), Error> {
-        if !compliant {
-            self.state = State::Denied;
-            return Err(Error::Denied);
-        }
-        Ok(())
+    fn enforce(&mut self, disposition: Disposition) -> Result<(), Error> {
+        self.state = match disposition {
+            Disposition::Allow => return Ok(()),
+            Disposition::Quarantine => PartnershipState::Quarantined,
+            Disposition::Block => PartnershipState::Blocked,
+            Disposition::RemoteWipe => {
+                self.request_wipe();
+                return Err(Error::WipePending);
+            }
+        };
+        Err(Error::Denied)
     }
 
     /// Authorize a non-Provision command only with the current final key
     /// and fresh evidence. Never accept a larger, guessed key as a renewal.
     pub fn verify(&mut self, key: PolicyKey, device: &DeviceState<'_>) -> Result<(), Error> {
         let disposition = self.evaluate(device)?;
-        self.require_key(State::Active, key)?;
-        self.enforce(disposition == Disposition::Allow)
+        self.require_key(PartnershipState::Active, key)?;
+        self.enforce(disposition)
     }
 
     pub fn handle(
@@ -434,7 +509,7 @@ impl<'a> Provisioner<'a> {
         let disposition = match self.evaluate(device) {
             Err(Error::WipePending) => {
                 if self.wipe_issued && matches!(request, Request::AckRemoteWipe { success: true }) {
-                    self.state = State::WipeAcked;
+                    self.state = PartnershipState::WipeAcknowledged;
                     return Ok(Response::WipeAcked);
                 }
                 self.wipe_issued = true;
@@ -446,10 +521,14 @@ impl<'a> Provisioner<'a> {
             Request::RequestPolicy => self.offer(),
             Request::AckRemoteWipe { .. } => Err(Error::UnexpectedWipeAck),
             Request::AckPolicy(key, status) => {
-                self.require_key(State::TempPolicyKey, key)?;
-                self.enforce(status == PolicyStatus::Applied && disposition == Disposition::Allow)?;
+                self.require_key(PartnershipState::ProvisionPending, key)?;
+                self.enforce(if status == PolicyStatus::Applied {
+                    disposition
+                } else {
+                    Disposition::Block
+                })?;
                 self.last_issued = self.next_key()?;
-                self.state = State::Active;
+                self.state = PartnershipState::Active;
                 Ok(Response::Provisioned(self.last_issued))
             }
         }
@@ -720,6 +799,14 @@ mod tests {
     }
 
     #[test]
+    fn shared_issuer_reserves_both_keys_or_neither() {
+        let issuer = AtomicU32::new(u32::MAX - 3);
+        assert_eq!(reserve_pair(&issuer), Ok(PolicyKey(u32::MAX - 2)));
+        assert_eq!(reserve_pair(&issuer), Err(Error::KeyExhausted));
+        assert_eq!(issuer.load(Ordering::Relaxed), u32::MAX - 1);
+    }
+
+    #[test]
     fn exhausted_issuer_never_wraps_or_revokes_the_live_key() {
         let mut p = active();
         for last in [u32::MAX - 1, u32::MAX] {
@@ -784,6 +871,7 @@ mod tests {
                 Err(Error::Denied)
             );
             assert_eq!(p.state(), State::Denied);
+            assert_eq!(p.partnership_state(), PartnershipState::Quarantined);
             assert_eq!(p.handle(ACK, &DEVICE), Err(Error::Denied));
         }
         for device in [
@@ -825,6 +913,7 @@ mod tests {
             let request = AckPolicy(PolicyKey(1), status);
             assert_eq!(Request::decode(&request.encode().unwrap()), Ok(request));
             assert_eq!(p.handle(request, &DEVICE), Err(Error::Denied));
+            assert_eq!(p.partnership_state(), PartnershipState::Blocked);
             assert_eq!(p.handle(RequestPolicy, &DEVICE), Err(Error::Denied));
             p.replace_policy(POLICY_CONFIG).unwrap();
             assert_eq!(

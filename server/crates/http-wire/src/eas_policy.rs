@@ -277,6 +277,21 @@ pub struct PinEvidence {
     pub age_days: u32,
 }
 
+/// Canonical identifiers from the authenticated enrollment. A request's
+/// DeviceId or User parameter alone cannot establish a partnership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Partnership<'a> {
+    pub tenant_id: i64,
+    pub mailbox_id: i64,
+    pub device_id: &'a str,
+}
+
+impl Partnership<'_> {
+    pub(crate) fn valid(self) -> bool {
+        self.tenant_id > 0 && self.mailbox_id > 0 && valid_id(self.device_id)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceState<'a> {
     pub pin: Option<PinEvidence>,
