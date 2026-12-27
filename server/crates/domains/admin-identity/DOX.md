@@ -189,6 +189,17 @@ clears the list. Reject null, positional rows, duplicate keys, aliases and
 extra fields before invoking the reducer. The existing role, department
 and distribution-group checks still apply.
 
+## Team cutover recovery
+
+H11 Stage A (#1196) runs [DeltaVerifier](src/team_cutover_delta.rs) in memory.
+Supply the trusted tenant, team and nonzero cutover epoch independently of
+the starting cursor. Keep one verifier for the recovery. Cursors, rows and
+reads must match that scope. Check each contiguous batch against independent
+source counts. Repeated member/version/status tuples or message IDs within
+or across batches reject the batch without changing state or advancing the
+cursor. Membership changes may arrive out of order. Revocation wins ties.
+Verification grants no access and performs no durable writes.
+
 ## Verification
 
 Run the `setjoind` targets `suite_admin` and `admin_identity_v2` through

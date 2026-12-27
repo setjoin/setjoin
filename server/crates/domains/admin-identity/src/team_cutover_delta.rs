@@ -2,17 +2,18 @@
 //!
 //! Start once at the trusted cutover cursor and retain the verifier for the
 //! entire recovery. It tracks only post-cutover changes. A cursor alone cannot
-//! restore the removal history or the set of recovered message IDs.
+//! restore the membership history or the set of recovered message IDs.
 //! Supply counts from the source manifest independently of the recovered rows.
 //! This in-memory projection grants no access and performs no writes.
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Scope {
     pub tenant_id: i64,
     pub team_id: i64,
+    pub cutover_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,7 +22,7 @@ pub struct DeltaCursor {
     pub position: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Membership {
     Active,
     Revoked,
@@ -69,6 +70,7 @@ pub enum DeltaError {
     StaleCursor,
     CursorGap,
     InvalidMembership,
+    DuplicateMembership,
     InvalidMessage,
     DuplicateMessage,
     CountOverflow,
@@ -79,17 +81,23 @@ pub enum DeltaError {
 pub struct DeltaVerifier {
     cursor: DeltaCursor,
     members: HashMap<i64, MembershipDelta>,
+    seen_memberships: HashSet<(i64, u64, Membership)>,
     message_channels: HashMap<i64, i64>,
 }
 
 impl DeltaVerifier {
-    pub fn new(cutover: DeltaCursor) -> Result<Self, DeltaError> {
-        if cutover.scope.tenant_id <= 0 || cutover.scope.team_id <= 0 {
+    /// Supply the current trusted scope independently of the cutover cursor.
+    pub fn new(scope: Scope, cutover: DeltaCursor) -> Result<Self, DeltaError> {
+        if scope.tenant_id <= 0 || scope.team_id <= 0 || scope.cutover_epoch == 0 {
             return Err(DeltaError::InvalidScope);
+        }
+        if cutover.scope != scope {
+            return Err(DeltaError::ScopeMismatch);
         }
         Ok(Self {
             cursor: cutover,
             members: HashMap::new(),
+            seen_memberships: HashSet::new(),
             message_channels: HashMap::new(),
         })
     }
@@ -98,12 +106,18 @@ impl DeltaVerifier {
         self.cursor
     }
 
-    /// None means this member has no post-cutover change.
-    pub fn membership(&self, member_id: i64) -> Option<Membership> {
+    /// Returns None outside the pinned scope or without a post-cutover change.
+    pub fn membership(&self, scope: Scope, member_id: i64) -> Option<Membership> {
+        if scope != self.cursor.scope {
+            return None;
+        }
         self.members.get(&member_id).map(|row| row.membership)
     }
 
-    pub fn message_channel(&self, message_id: i64) -> Option<i64> {
+    pub fn message_channel(&self, scope: Scope, message_id: i64) -> Option<i64> {
+        if scope != self.cursor.scope {
+            return None;
+        }
         self.message_channels.get(&message_id).copied()
     }
 
@@ -130,12 +144,17 @@ impl DeltaVerifier {
         }
         // With the total fixed, checking removals also verifies the add count.
         let mut remaining_removals = expected.removals;
+        let mut memberships = HashSet::new();
         for row in batch.memberships {
             if row.scope != self.cursor.scope {
                 return Err(DeltaError::ScopeMismatch);
             }
             if row.member_id <= 0 || row.version == 0 {
                 return Err(DeltaError::InvalidMembership);
+            }
+            let key = (row.member_id, row.version, row.membership);
+            if self.seen_memberships.contains(&key) || !memberships.insert(key) {
+                return Err(DeltaError::DuplicateMembership);
             }
             if row.membership == Membership::Revoked {
                 remaining_removals = remaining_removals
@@ -172,6 +191,7 @@ impl DeltaVerifier {
                 *current = row;
             }
         }
+        self.seen_memberships.extend(memberships);
         self.message_channels.extend(messages);
         self.cursor.position = batch.through;
         Ok(self.cursor)
@@ -186,6 +206,7 @@ mod tests {
     const TEAM: Scope = Scope {
         tenant_id: 1,
         team_id: 2,
+        cutover_epoch: 5,
     };
     const START: DeltaCursor = DeltaCursor {
         scope: TEAM,
@@ -222,7 +243,7 @@ mod tests {
 
     #[test]
     fn replay_is_rejected_without_reapplying_effects() -> Result<(), DeltaError> {
-        let mut verifier = DeltaVerifier::new(START)?;
+        let mut verifier = DeltaVerifier::new(TEAM, START)?;
         let cursor = verifier.apply(BATCH)?;
         assert_eq!(
             cursor,
@@ -233,9 +254,9 @@ mod tests {
         );
         assert_eq!(verifier.apply(BATCH), Err(DeltaError::StaleCursor));
         assert_eq!(verifier.cursor(), cursor);
-        assert_eq!(verifier.membership(3), Some(Active));
-        assert_eq!(verifier.membership(4), Some(Revoked));
-        assert_eq!(verifier.message_channel(6), Some(5));
+        assert_eq!(verifier.membership(TEAM, 3), Some(Active));
+        assert_eq!(verifier.membership(TEAM, 4), Some(Revoked));
+        assert_eq!(verifier.message_channel(TEAM, 6), Some(5));
         Ok(())
     }
 
@@ -248,12 +269,12 @@ mod tests {
                 ..ADD
             };
             for rows in [[REMOVE, add], [add, REMOVE]] {
-                let mut verifier = DeltaVerifier::new(START)?;
+                let mut verifier = DeltaVerifier::new(TEAM, START)?;
                 verifier.apply(DeltaBatch {
                     memberships: &rows,
                     ..BATCH
                 })?;
-                assert_eq!(verifier.membership(4), Some(Revoked));
+                assert_eq!(verifier.membership(TEAM, 4), Some(Revoked));
             }
         }
         Ok(())
@@ -261,7 +282,7 @@ mod tests {
 
     #[test]
     fn newer_batch_cannot_restore_a_member_with_an_old_add() -> Result<(), DeltaError> {
-        let mut verifier = DeltaVerifier::new(START)?;
+        let mut verifier = DeltaVerifier::new(TEAM, START)?;
         verifier.apply(BATCH)?;
         for (through, version, status) in [(30, 1, Revoked), (40, 2, Revoked), (50, 3, Active)] {
             verifier.apply(DeltaBatch {
@@ -278,28 +299,42 @@ mod tests {
                 }],
                 messages: &[],
             })?;
-            assert_eq!(verifier.membership(4), Some(status));
+            assert_eq!(verifier.membership(TEAM, 4), Some(status));
         }
         Ok(())
     }
 
     #[test]
-    fn tenant_and_team_must_match_on_cursor_and_each_row() -> Result<(), DeltaError> {
-        let mut verifier = DeltaVerifier::new(START)?;
+    fn scope_must_match_on_construction_cursor_rows_and_reads() -> Result<(), DeltaError> {
         for scope in [
             Scope {
                 tenant_id: 9,
                 ..TEAM
             },
             Scope { team_id: 9, ..TEAM },
+            Scope {
+                cutover_epoch: 0,
+                ..TEAM
+            },
+            Scope {
+                cutover_epoch: 4,
+                ..TEAM
+            },
+            Scope {
+                cutover_epoch: 6,
+                ..TEAM
+            },
         ] {
+            let from = DeltaCursor { scope, ..START };
+            assert_eq!(
+                DeltaVerifier::new(TEAM, from),
+                Err(DeltaError::ScopeMismatch)
+            );
+            let mut verifier = DeltaVerifier::new(TEAM, START)?;
             let foreign_remove = MembershipDelta { scope, ..REMOVE };
             let foreign_message = ChannelMessage { scope, ..MESSAGE };
             for batch in [
-                DeltaBatch {
-                    from: DeltaCursor { scope, ..START },
-                    ..BATCH
-                },
+                DeltaBatch { from, ..BATCH },
                 DeltaBatch {
                     memberships: &[ADD, foreign_remove],
                     ..BATCH
@@ -310,8 +345,11 @@ mod tests {
                 },
             ] {
                 assert_eq!(verifier.apply(batch), Err(DeltaError::ScopeMismatch));
-                assert_eq!(verifier, DeltaVerifier::new(START)?);
+                assert_eq!(verifier, DeltaVerifier::new(TEAM, START)?);
             }
+            verifier.apply(BATCH)?;
+            assert_eq!(verifier.membership(scope, 4), None);
+            assert_eq!(verifier.message_channel(scope, 6), None);
         }
         Ok(())
     }
@@ -327,13 +365,17 @@ mod tests {
                 team_id: -1,
                 ..TEAM
             },
+            Scope {
+                cutover_epoch: 0,
+                ..TEAM
+            },
         ] {
             assert_eq!(
-                DeltaVerifier::new(DeltaCursor { scope, ..START }),
+                DeltaVerifier::new(scope, DeltaCursor { scope, ..START }),
                 Err(DeltaError::InvalidScope)
             );
         }
-        let mut verifier = DeltaVerifier::new(START)?;
+        let mut verifier = DeltaVerifier::new(TEAM, START)?;
         for row in [
             MembershipDelta {
                 member_id: 0,
@@ -363,13 +405,13 @@ mod tests {
             };
             assert_eq!(verifier.apply(batch), Err(DeltaError::InvalidMessage));
         }
-        assert_eq!(verifier, DeltaVerifier::new(START)?);
+        assert_eq!(verifier, DeltaVerifier::new(TEAM, START)?);
         Ok(())
     }
 
     #[test]
     fn reject_regression_overlap_and_gaps() -> Result<(), DeltaError> {
-        let mut verifier = DeltaVerifier::new(START)?;
+        let mut verifier = DeltaVerifier::new(TEAM, START)?;
         for (position, through, error) in [
             (10, 9, DeltaError::StaleCursor),
             (10, 10, DeltaError::StaleCursor),
@@ -382,14 +424,14 @@ mod tests {
                 ..BATCH
             };
             assert_eq!(verifier.apply(batch), Err(error));
-            assert_eq!(verifier, DeltaVerifier::new(START)?);
+            assert_eq!(verifier, DeltaVerifier::new(TEAM, START)?);
         }
         Ok(())
     }
 
     #[test]
     fn detect_missing_rows_and_substitutions_even_with_matching_total() -> Result<(), DeltaError> {
-        let mut verifier = DeltaVerifier::new(START)?;
+        let mut verifier = DeltaVerifier::new(TEAM, START)?;
         for batch in [
             DeltaBatch {
                 messages: &[],
@@ -432,14 +474,14 @@ mod tests {
             },
         ] {
             assert_eq!(verifier.apply(batch), Err(DeltaError::CountMismatch));
-            assert_eq!(verifier, DeltaVerifier::new(START)?);
+            assert_eq!(verifier, DeltaVerifier::new(TEAM, START)?);
         }
         Ok(())
     }
 
     #[test]
     fn overflowing_counts_cannot_wrap_to_an_empty_batch() -> Result<(), DeltaError> {
-        let mut verifier = DeltaVerifier::new(START)?;
+        let mut verifier = DeltaVerifier::new(TEAM, START)?;
         let batch = DeltaBatch {
             expected: Counts {
                 adds: usize::MAX,
@@ -451,13 +493,64 @@ mod tests {
             ..BATCH
         };
         assert_eq!(verifier.apply(batch), Err(DeltaError::CountOverflow));
-        assert_eq!(verifier, DeltaVerifier::new(START)?);
+        assert_eq!(verifier, DeltaVerifier::new(TEAM, START)?);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_revocations_in_one_batch_are_atomic_errors() -> Result<(), DeltaError> {
+        let mut verifier = DeltaVerifier::new(TEAM, START)?;
+        let batch = DeltaBatch {
+            expected: Counts {
+                removals: 2,
+                ..BATCH.expected
+            },
+            memberships: &[ADD, REMOVE, REMOVE],
+            ..BATCH
+        };
+        assert_eq!(verifier.apply(batch), Err(DeltaError::DuplicateMembership));
+        assert_eq!(verifier.cursor(), START);
+        assert_eq!(verifier, DeltaVerifier::new(TEAM, START)?);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_revocations_across_batches_are_atomic_errors() -> Result<(), DeltaError> {
+        let mut verifier = DeltaVerifier::new(TEAM, START)?;
+        let first = DeltaBatch {
+            expected: Counts {
+                messages: 0,
+                ..BATCH.expected
+            },
+            memberships: &[
+                REMOVE,
+                MembershipDelta {
+                    member_id: 4,
+                    version: 3,
+                    ..ADD
+                },
+            ],
+            messages: &[],
+            ..BATCH
+        };
+        let from = verifier.apply(first)?;
+        assert_eq!(verifier.membership(TEAM, 4), Some(Active));
+        let batch = DeltaBatch {
+            from,
+            through: 30,
+            ..BATCH
+        };
+        assert_eq!(verifier.apply(batch), Err(DeltaError::DuplicateMembership));
+        assert_eq!(verifier.cursor(), from);
+        let mut unchanged = DeltaVerifier::new(TEAM, START)?;
+        unchanged.apply(first)?;
+        assert_eq!(verifier, unchanged);
         Ok(())
     }
 
     #[test]
     fn duplicate_ids_across_channels_or_batches_are_atomic_errors() -> Result<(), DeltaError> {
-        let mut verifier = DeltaVerifier::new(START)?;
+        let mut verifier = DeltaVerifier::new(TEAM, START)?;
         let duplicate = ChannelMessage {
             channel_id: 7,
             ..MESSAGE
@@ -471,7 +564,7 @@ mod tests {
             ..BATCH
         };
         assert_eq!(verifier.apply(batch), Err(DeltaError::DuplicateMessage));
-        assert_eq!(verifier, DeltaVerifier::new(START)?);
+        assert_eq!(verifier, DeltaVerifier::new(TEAM, START)?);
 
         let from = verifier.apply(BATCH)?;
         let fresh = ChannelMessage {
@@ -487,23 +580,23 @@ mod tests {
                     member_id: 3,
                     ..REMOVE
                 },
-                ADD,
+                MembershipDelta { version: 2, ..ADD },
             ],
             ..batch
         };
         assert_eq!(verifier.apply(retry), Err(DeltaError::DuplicateMessage));
         assert_eq!(verifier.cursor(), from);
-        assert_eq!(verifier.message_channel(6), Some(5));
-        assert_eq!(verifier.message_channel(8), None);
-        assert_eq!(verifier.membership(3), Some(Active));
+        assert_eq!(verifier.message_channel(TEAM, 6), Some(5));
+        assert_eq!(verifier.message_channel(TEAM, 8), None);
+        assert_eq!(verifier.membership(TEAM, 3), Some(Active));
 
         verifier.apply(DeltaBatch {
             messages: &[fresh],
             expected: BATCH.expected,
             ..retry
         })?;
-        assert_eq!(verifier.message_channel(8), Some(5));
-        assert_eq!(verifier.membership(3), Some(Revoked));
+        assert_eq!(verifier.message_channel(TEAM, 8), Some(5));
+        assert_eq!(verifier.membership(TEAM, 3), Some(Revoked));
         Ok(())
     }
 }
