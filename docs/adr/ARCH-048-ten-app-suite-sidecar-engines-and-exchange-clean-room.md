@@ -47,9 +47,9 @@ Compare each candidate against the corresponding self-built Office slice using O
 
 **Graduation gate.** Freeze the engine revision and take ownership only when both thresholds hold for two consecutive months — Strict ≥ 98% (minimum cutoff) and upstream hits < 5%. Until then, continue comparative qualification.
 
-### 4. Register all 20 Apache-2.0 `storytold` apps default-OFF
+### 4. Register all 20 `MIT OR Apache-2.0` dual-licensed `storytold` apps default-OFF
 
-The [compile-time catalog](../../server/crates/domains/office/src/craft_sidecar_catalog.rs) binds each ID to `storytold/<id>`. Registration alone grants no runtime activation.
+The [compile-time catalog](../../server/crates/domains/office/src/craft_sidecar_catalog.rs) binds each ID to `storytold/<id>`. Every registered app declares `license = "MIT OR Apache-2.0"` in `Cargo.toml` and ships both `LICENSE-MIT` and `LICENSE-APACHE`. Registration alone grants no runtime activation.
 
 | Tier | Count | App IDs |
 | --- | ---: | --- |
@@ -57,7 +57,7 @@ The [compile-time catalog](../../server/crates/domains/office/src/craft_sidecar_
 | `ThirdPartySidecar` | 15 | `photocraft`, `filmcraft`, `lightcraft`, `vectorcraft`, `effectcraft`, `cadcraft`, `figcraft`, `designcraft`, `soundcraft`, `texturecraft`, `anicraft`, `materialcraft`, `loopcraft`, `stencilcraft`, `fontcraft` |
 | `OperatorDesktopOnly` | 1 | `boxcraft` (`sidecar_allowed_in_server: false`) |
 
-Server engines must be isolated and headless. Exclude GUI (`egui`, `eframe`, `winit`), account (`artcraft-account`, `suite-account`), cloud and HTTP-server crates from their dependency graphs. Exclude AGPL-3.0 apps including `tokencraft`. Exclude non-app repositories `artcraft-services`, `craft-wiki`, `craft-skills`, `craft-pr-review-tool` and `craft-libs`, including its account and cloud crates.
+Server engines must be isolated and headless. Exclude GUI (`egui`, `eframe`, `winit`), account (`artcraft-account`, `suite-account`), cloud and HTTP-server crates from their dependency graphs. Reject `Apache-2.0`-only and `AGPL-3.0-only` apps (including `tokencraft`); MIT dual licensing is required. Exclude non-app repositories `artcraft`, `autocraft`, `craft-launcher`, `craft-repo-status-app`, `artcraft-services`, `craft-wiki`, `craft-skills`, `craft-pr-review-tool` and `craft-libs`, including its account and cloud crates.
 
 ### 5. Exchange clean-room GA exit gate
 

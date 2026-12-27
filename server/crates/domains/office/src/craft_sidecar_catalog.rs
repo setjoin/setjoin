@@ -16,8 +16,9 @@ impl CraftAppTier {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CraftLicense {
-    Apache2,
-    Agpl3,
+    MitOrApache2,
+    Apache2Only,
+    Agpl3Only,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,10 @@ pub const FORBIDDEN_DEP_CLASSES: &[&str] = &[
 ];
 
 pub const EXCLUDED_NON_APP_REPOS: &[&str] = &[
+    "artcraft",
+    "autocraft",
+    "craft-launcher",
+    "craft-repo-status-app",
     "artcraft-services",
     "craft-wiki",
     "craft-skills",
@@ -66,7 +71,7 @@ macro_rules! app {
         CraftSidecarAppEntry {
             id: $id,
             repo: concat!("storytold/", $id),
-            license: CraftLicense::Apache2,
+            license: CraftLicense::MitOrApache2,
             tier: CraftAppTier::$tier,
             default_enabled: false,
             sidecar_allowed_in_server: CraftAppTier::$tier.allows_server(),
@@ -103,7 +108,7 @@ pub fn lookup(id: &str) -> Option<&'static CraftSidecarAppEntry> {
 }
 
 /// Require a registered ID and tier. A caller cannot promote a desktop app
-/// by supplying a different tier or relabel an excluded app as Apache-2.0.
+/// by supplying a different tier or relabel an excluded app as MIT OR Apache-2.0.
 pub fn validate_candidate(
     id: &str,
     license: CraftLicense,
@@ -113,7 +118,7 @@ pub fn validate_candidate(
 ) -> Result<(), CraftAdmissionError> {
     use CraftAdmissionError::*;
 
-    if license != CraftLicense::Apache2 || EXCLUDED_AGPL_APPS.contains(&id) {
+    if license != CraftLicense::MitOrApache2 || EXCLUDED_AGPL_APPS.contains(&id) {
         return Err(DisallowedLicense);
     }
     if EXCLUDED_NON_APP_REPOS.contains(&id) {
@@ -169,7 +174,7 @@ mod tests {
     use CraftLicense::*;
 
     #[test]
-    fn catalog_has_exact_20_apache2_default_off_entries() {
+    fn catalog_has_exact_20_mit_or_apache2_default_off_entries() {
         assert_eq!(CRAFT_SIDECAR_CATALOG.len(), 20);
         assert_eq!(validate_catalog(CRAFT_SIDECAR_CATALOG), Ok(()));
         let mut ids = BTreeSet::new();
@@ -180,7 +185,7 @@ mod tests {
             assert!(repos.insert(entry.repo));
             assert_eq!(entry.repo, format!("storytold/{}", entry.id));
             assert_eq!(lookup(entry.id), Some(entry));
-            assert_eq!(entry.license, Apache2);
+            assert_eq!(entry.license, MitOrApache2);
             assert!(!entry.default_enabled);
             assert_eq!(
                 entry.forbidden_dep_classes,
@@ -232,18 +237,20 @@ mod tests {
         let policy = lookup("boxcraft").map(|app| (app.tier, app.sidecar_allowed_in_server));
         assert_eq!(policy, Some((OperatorDesktopOnly, false)));
         assert_eq!(
-            validate_candidate("boxcraft", Apache2, OperatorDesktopOnly, false, false),
+            validate_candidate("boxcraft", MitOrApache2, OperatorDesktopOnly, false, false),
             Ok(())
         );
     }
 
     #[test]
-    fn rejects_agpl3_tokencraft() {
+    fn rejects_non_mit_and_agpl3_licenses() {
         assert_eq!(lookup("tokencraft"), None);
         for (id, license) in [
-            ("tokencraft", Agpl3),
-            ("tokencraft", Apache2),
-            ("photocraft", Agpl3),
+            ("tokencraft", Agpl3Only),
+            ("tokencraft", MitOrApache2),
+            ("photocraft", Agpl3Only),
+            ("photocraft", Apache2Only),
+            ("pdfcraft", Apache2Only),
         ] {
             assert_eq!(
                 validate_candidate(id, license, ThirdPartySidecar, false, true),
@@ -263,12 +270,12 @@ mod tests {
     fn rejects_operator_desktop_only_in_server() {
         for tier in [OperatorDesktopOnly, ThirdPartySidecar, CoreOfficeEngine] {
             assert_eq!(
-                validate_candidate("boxcraft", Apache2, tier, false, true),
+                validate_candidate("boxcraft", MitOrApache2, tier, false, true),
                 Err(ServerSidecarForbidden)
             );
         }
         assert_eq!(
-            validate_candidate("pdfcraft", Apache2, OperatorDesktopOnly, false, true),
+            validate_candidate("pdfcraft", MitOrApache2, OperatorDesktopOnly, false, true),
             Err(ServerSidecarForbidden)
         );
     }
@@ -276,6 +283,10 @@ mod tests {
     #[test]
     fn rejects_non_app_infra_repos() {
         for id in [
+            "artcraft",
+            "autocraft",
+            "craft-launcher",
+            "craft-repo-status-app",
             "artcraft-services",
             "craft-wiki",
             "craft-skills",
@@ -284,7 +295,7 @@ mod tests {
         ] {
             assert_eq!(lookup(id), None);
             assert_eq!(
-                validate_candidate(id, Apache2, ThirdPartySidecar, false, true),
+                validate_candidate(id, MitOrApache2, ThirdPartySidecar, false, true),
                 Err(NonAppInfraExcluded)
             );
         }

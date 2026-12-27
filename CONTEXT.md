@@ -41,7 +41,7 @@ A Drive version tagged by its owner or a space admin to prevent deletion. Protec
 
 ## Third-Party Sidecar App
 
-An isolated, headless Apache-2.0 engine registered default-OFF in the [Office catalog](server/crates/domains/office/src/craft_sidecar_catalog.rs). Its dependency graph must contain zero account, cloud, GUI or HTTP-server crates. AGPL-3.0 apps are excluded.
+An isolated, headless real app carrying **`MIT OR Apache-2.0` dual licensing (MIT required)** registered default-OFF in the [Office catalog](server/crates/domains/office/src/craft_sidecar_catalog.rs). Its dependency graph must contain zero account, cloud, GUI or HTTP-server crates. `Apache-2.0`-only, `AGPL-3.0-only` apps, and non-app repositories are excluded.
 
 ## ScheduledAction
 
