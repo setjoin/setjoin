@@ -16,6 +16,22 @@ Private DMs have two local members or a group of at least three. Federated
 threads need both local and external members. Each thread retains its kind,
 exact mapped membership and message count. Public channels, shared destinations
 and overflowing batch totals fail verification. No route or write is enabled.
+
+## Cross-organization federation
+
+[`cross_org_federation::Relationship`](src/cross_org_federation.rs) (G18 Stage A, #1189)
+models up to 1,024 disclosures per organization pair and generation.
+Both policies must allow identity exposure, the content and the route. The
+host supplies exact consent per recipient and current shared-channel membership.
+Guest access stays separate. Native federation requires its own permission.
+Automatic local account creation always fails.
+
+Stopping blocks both directions. Use a fresh generation for any restart or
+policy change. Each side reports retained or deleted copies
+by origin and item. Reconciliation requires exact coverage and preserves
+different outcomes. This offline model enables no traffic or writes. Teams
+and Skype for Business comparisons remain unverified.
+
 ## Collaboration acceptance evidence (G03 Stage 0, #1122)
 
 [`collab_evidence_ledger`](src/collab_evidence_ledger.rs) evaluates a pilot in

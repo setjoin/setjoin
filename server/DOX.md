@@ -1630,6 +1630,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 ### Mail and channel history
 
+  - [Cross-organization federation](crates/domains/conditional-access/DOX.md#cross-organization-federation) models partner consent, channel access and retention after a relationship ends (G18, #1189).
   - [Monthly report PDF draft](crates/domains/mail-security/DOX.md#monthly-report-pdf-draft) covers offline approval and duplicate checks for I01 Stage A.
 - [Channel history import](crates/domains/platform/DOX.md#channel-history-import) checks scope, sequence, retries and notification suppression in memory.
 - [Mail merge dispatch](crates/domains/rules/DOX.md#mail-merge-dispatch) models B12 confirmation and pause/resume in memory.

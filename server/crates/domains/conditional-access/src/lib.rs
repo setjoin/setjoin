@@ -29,6 +29,7 @@ pub mod collab_evidence_ledger;
 pub mod compliant_device_grace_guard;
 pub mod console;
 pub mod continuous_access_eval_guard;
+pub mod cross_org_federation;
 pub mod device_cert_pin_guard;
 pub mod device_trust_floor_guard;
 pub mod dm_migration_boundary;
