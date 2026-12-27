@@ -109,7 +109,11 @@
 	});
 
 	function format(n: number) {
-		return copy.numbers.format(n).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').replaceAll("\u034f", "");
+		return copy.numbers
+			.format(n)
+			.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')
+			.replaceAll("\u034f", "")
+			.replace(/[\p{Zs}\p{Variation_Selector}\u115f\u1160\u3164\uffa0]/gu, '');
 	}
 
 	let header: HTMLElement;

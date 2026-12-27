@@ -149,7 +149,7 @@ describe('Directory sync mass-deletion protection', () => {
 		const original = new Intl.NumberFormat('en').format;
 		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
 		vi.spyOn(prototype, 'format', 'get').mockReturnValue(
-			(n: number) => '\u0000\u0085\u061c\u034f\u202e' + original(n) + '\u2028\u2029\ufeff\u034f'
+			(n: number) => '\u0000\u0085\u061c\u034f\u202e\u00a0\u2003\u115f\u1160\u3164\uffa0' + original(n) + '\u2028\u2029\ufeff\u034f\u180b\ufe00\ufe0f\u{e0100}\u{e01ef}'
 		);
 		render(Panel, { props: { report } });
 		expect(count('Admitted sync runs')?.textContent).toBe('1,234');

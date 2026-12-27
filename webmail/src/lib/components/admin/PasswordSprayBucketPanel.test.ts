@@ -105,7 +105,7 @@ describe('Password spray protection', () => {
 	it('isolates counts and removes controls, bidi marks, separators and the combining grapheme joiner', () => {
 		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
 		vi.spyOn(prototype, 'format', 'get').mockReturnValue(
-			(n: number) => '\u0000\u0085\u2066\u034f' + n + '\u202e\u2028\u2029\u2069\u034f'
+			(n: number) => '\u0000\u0085\u2066\u034f\u00a0\u2003\u115f\u1160\u3164\uffa0' + n + '\u202e\u2028\u2029\u2069\u034f\u180b\ufe00\ufe0f\u{e0100}\u{e01ef}'
 		);
 		render(Panel, { props: { report } });
 		const counts = screen.getByRole('region').querySelectorAll('dd bdi[dir="auto"]');
