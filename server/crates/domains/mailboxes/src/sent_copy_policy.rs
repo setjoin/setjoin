@@ -46,12 +46,10 @@ pub struct SentCopyPlan<'a> {
 }
 
 impl SentCopyPolicy {
-    /// Exchange's MessageCopyForSentAsEnabled and MessageCopyForSendOnBehalfEnabled
-    /// toggle the additional shared copy. SharedMailboxOnly is a Setjoin option.
-    pub fn from_exchange_flags(
-        message_copy_for_sent_as_enabled: bool,
-        message_copy_for_send_on_behalf_enabled: bool,
-    ) -> Self {
+    /// Import `MessageCopyForSentAsEnabled` and `MessageCopyForSendOnBehalfEnabled`
+    /// independently. Each explicit `false` keeps only the sender's copy, even
+    /// though new mailboxes default to both copies for each mode.
+    pub fn from_exchange_flags(copy_for_sent_as: bool, copy_for_send_on_behalf: bool) -> Self {
         fn location(enabled: bool) -> SentCopyLocation {
             if enabled {
                 SentCopyLocation::BothCopies
@@ -61,8 +59,8 @@ impl SentCopyPolicy {
         }
 
         Self {
-            send_as: location(message_copy_for_sent_as_enabled),
-            send_on_behalf: location(message_copy_for_send_on_behalf_enabled),
+            send_as: location(copy_for_sent_as),
+            send_on_behalf: location(copy_for_send_on_behalf),
         }
     }
 

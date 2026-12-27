@@ -1,6 +1,11 @@
 //! Offline Exchange permission planning. No identity lookup, authorization or writes.
 //! Map one resolved mailbox and trustee at a time, after evaluating inheritance,
 //! group membership and denies. Never pass raw allow rows from an unresolved ACL.
+//!
+//! Keep production callers on [`plan_permissions`] ([`map_permissions`]) until the
+//! V025 SQL cutover. `sql/reducers/mail_submit_identity.sql:60` still accepts
+//! FullAccess for Send As. Switch to [`plan_permissions_decoupled`] only when
+//! send rights also cease to confer attachment reads and draft edits.
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,19 +55,45 @@ pub struct PermissionReport<'a> {
     pub mailbox_id: i64,
     pub user_id: i64,
     pub mailbox_grants: BTreeSet<MailboxGrant>,
-    /// Matching send modes withheld because they also allow mailbox access.
+    /// Explicit send rights withheld on legacy targets without independent mailbox access.
     pub withheld_send_grants: BTreeSet<MailboxGrant>,
     pub calendar_grants: BTreeMap<i64, CalendarGrant>,
     pub remediations: Vec<Remediation<'a>>,
 }
 
-/// Plan only the subset supported by the target reducers. IDs are mapped
+enum Target {
+    Legacy,
+    Decoupled,
+}
+
+/// Plan only the subset supported by the current reducers. IDs are mapped
 /// Setjoin IDs. The caller must bind each calendar to the source folder.
 /// Supply one entry per right, including unknown rights and sharing flags.
 pub fn map_permissions<'a>(
     mailbox_id: i64,
     user_id: i64,
     permissions: &[ExchangePermission<'a>],
+) -> PermissionReport<'a> {
+    plan_for_target(mailbox_id, user_id, permissions, Target::Legacy)
+}
+
+pub use map_permissions as plan_permissions;
+
+/// Plan each effective send right independently for a decoupled target.
+/// FullAccess still maps to read pending review of calendar delegation.
+pub fn plan_permissions_decoupled<'a>(
+    mailbox_id: i64,
+    user_id: i64,
+    permissions: &[ExchangePermission<'a>],
+) -> PermissionReport<'a> {
+    plan_for_target(mailbox_id, user_id, permissions, Target::Decoupled)
+}
+
+fn plan_for_target<'a>(
+    mailbox_id: i64,
+    user_id: i64,
+    permissions: &[ExchangePermission<'a>],
+    target: Target,
 ) -> PermissionReport<'a> {
     use ExchangePermission::*;
 
@@ -74,12 +105,12 @@ pub fn map_permissions<'a>(
         calendar_grants: BTreeMap::new(),
         remediations: Vec::new(),
     };
-    // mail_attachment_readable and the draft reducers also admit send
-    // delegates. Require independent mailbox access regardless of input order.
+    // Only legacy targets need independent content access for a send grant.
     let is_full_access = |right: &str| right.trim().eq_ignore_ascii_case("FullAccess");
-    let full_access = permissions
-        .iter()
-        .any(|p| matches!(p, MailboxPermission(right) if is_full_access(right)));
+    let withhold_send = matches!(target, Target::Legacy)
+        && !permissions
+            .iter()
+            .any(|p| matches!(p, MailboxPermission(right) if is_full_access(right)));
     for &permission in permissions {
         let mut review = |action| report.remediations.push(Remediation { permission, action });
         if mailbox_id <= 0 || user_id <= 0 {
@@ -87,25 +118,29 @@ pub fn map_permissions<'a>(
             continue;
         }
         let mut send = |grant| {
-            if full_access {
-                report.mailbox_grants.insert(grant);
-            } else {
+            if withhold_send {
                 report.withheld_send_grants.insert(grant);
                 review(
                     "Verify independent mailbox access before enabling this send mode. \
                         Setjoin also permits attachment reads and draft edits.",
                 );
+            } else {
+                report.mailbox_grants.insert(grant);
             }
         };
         match permission {
             MailboxPermission(right) if is_full_access(right) => {
-                // mail_submit_identity accepts full_access as send_as. Exchange
-                // FullAccess alone conveys neither sending nor delegate RSVP.
+                // Exchange FullAccess alone conveys neither sending nor delegate RSVP.
                 report.mailbox_grants.insert(MailboxGrant::Read);
-                review(
-                    "Review mailbox edits separately. Only read is mapped because \
-                        full_access also permits Send As and calendar responses.",
-                );
+                review(match target {
+                    Target::Legacy => {
+                        "Review mailbox edits separately. Only read is mapped because \
+                        full_access also permits Send As and calendar responses."
+                    }
+                    Target::Decoupled => {
+                        "Review mailbox edits separately to avoid granting calendar responses."
+                    }
+                });
             }
             MailboxPermission(right) if right.trim().eq_ignore_ascii_case("ReadPermission") => {
                 review("Review ACL inspection separately. ReadPermission covers only the ACL.");
@@ -184,15 +219,19 @@ mod tests {
         assert!(report.mailbox_grants.is_empty());
         assert_eq!(reviewed(&report), [acl]);
 
-        let report = map_permissions(90, 70, &[full]);
-        assert_eq!(report.mailbox_grants, BTreeSet::from([MailboxGrant::Read]));
-        assert!(report.calendar_grants.is_empty());
-        assert!(report.withheld_send_grants.is_empty());
-        assert_eq!(reviewed(&report), [full]);
+        for report in [
+            plan_permissions(90, 70, &[full]),
+            plan_permissions_decoupled(90, 70, &[full]),
+        ] {
+            assert_eq!(report.mailbox_grants, BTreeSet::from([MailboxGrant::Read]));
+            assert!(report.calendar_grants.is_empty());
+            assert!(report.withheld_send_grants.is_empty());
+            assert_eq!(reviewed(&report), [full]);
+        }
     }
 
     #[test]
-    fn send_modes_require_independent_content_access() {
+    fn only_legacy_targets_require_content_access_for_send_rights() {
         for (permission, grant) in [
             (RecipientPermission("SendAs"), MailboxGrant::SendAs),
             (GrantSendOnBehalfTo, MailboxGrant::SendOnBehalf),
@@ -203,15 +242,37 @@ mod tests {
             assert_eq!(report.withheld_send_grants, BTreeSet::from([grant]));
             assert_eq!(reviewed(&report), [permission, acl]);
 
-            let full = MailboxPermission(" fullACCESS ");
-            let report = map_permissions(90, 70, &[permission, full, permission]);
-            assert_eq!(
-                report.mailbox_grants,
-                BTreeSet::from([MailboxGrant::Read, grant])
-            );
+            let report = plan_permissions_decoupled(90, 70, &[permission, acl]);
+            assert_eq!(report.mailbox_grants, BTreeSet::from([grant]));
             assert!(report.withheld_send_grants.is_empty());
-            assert_eq!(reviewed(&report), [full]);
+            assert_eq!(reviewed(&report), [acl]);
+
+            let full = MailboxPermission(" fullACCESS ");
+            let rights = [permission, full, permission];
+            for report in [
+                map_permissions(90, 70, &rights),
+                plan_permissions_decoupled(90, 70, &rights),
+            ] {
+                assert_eq!(
+                    report.mailbox_grants,
+                    BTreeSet::from([MailboxGrant::Read, grant])
+                );
+                assert!(report.withheld_send_grants.is_empty());
+                assert_eq!(reviewed(&report), [full]);
+            }
         }
+    }
+
+    #[test]
+    fn decoupled_send_rights_need_no_mailbox_grant_or_remediation() {
+        let send_as = RecipientPermission(" SendAs ");
+        let report = plan_permissions_decoupled(90, 70, &[GrantSendOnBehalfTo, send_as, send_as]);
+        assert_eq!(
+            report.mailbox_grants,
+            BTreeSet::from([MailboxGrant::SendAs, MailboxGrant::SendOnBehalf])
+        );
+        assert!(report.withheld_send_grants.is_empty());
+        assert!(report.remediations.is_empty());
     }
 
     #[test]
@@ -267,6 +328,7 @@ mod tests {
             folder(1, "Editor,Delegate"),
         ];
         let report = map_permissions(90, 70, &rights);
+        assert_eq!(plan_permissions_decoupled(90, 70, &rights), report);
         assert!(report.mailbox_grants.is_empty());
         assert!(report.withheld_send_grants.is_empty());
         assert!(report.calendar_grants.is_empty());
@@ -282,6 +344,7 @@ mod tests {
         ];
         for (mailbox, user) in [(0, 70), (90, -1)] {
             let report = map_permissions(mailbox, user, &rights);
+            assert_eq!(plan_permissions_decoupled(mailbox, user, &rights), report);
             assert!(report.mailbox_grants.is_empty());
             assert!(report.calendar_grants.is_empty());
             assert_eq!(reviewed(&report), rights);
