@@ -1,5 +1,6 @@
 pub mod archive_bomb_guard;
 pub mod attachment_hash_fence_guard;
+pub mod attachment_ole_macro_guard;
 mod denylist;
 pub mod html_smuggling_guard;
 pub mod macro_doc_policy_guard;
@@ -17,6 +18,7 @@ pub use denylist::AuthDenylist;
 mod watchers;
 pub use watchers::Watchers;
 mod gate;
+pub mod html_meta_refresh_guard;
 pub mod ole_cfb_fat_loop_guard;
 mod suppressed;
 pub mod zip_slip_archive_path_guard;

@@ -11,6 +11,7 @@ pub mod oidc_backchannel_logout_guard;
 pub mod oidc_discovery_pin_guard;
 pub mod oidc_nonce_binding_guard;
 pub mod oidc_pkce_challenge_guard;
+pub mod oidc_pkce_downgrade_guard;
 pub mod receiver;
 pub mod saml_assertion_window_guard;
 pub mod saml_recipient_pin_guard;
@@ -26,5 +27,6 @@ pub mod wire;
 pub mod reap;
 
 pub mod runtime;
+pub mod saml_authn_context_guard;
 pub mod saml_xml_sig_wrap_guard;
 pub mod ws_fed_realm_pin_guard;
