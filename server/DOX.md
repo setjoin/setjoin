@@ -1674,6 +1674,8 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 ## Stage A feature index
 
+- [Admin applicability](crates/domains/conditional-access/DOX.md#admin-applicability) (J04, #1013) checks tenant access and reports five independent evidence conclusions per app, platform, version and workflow in memory.
+
 ### Mail and channel history
 
   - [Monthly report PDF draft](crates/domains/mail-security/DOX.md#monthly-report-pdf-draft) covers offline approval and duplicate checks for I01 Stage A.

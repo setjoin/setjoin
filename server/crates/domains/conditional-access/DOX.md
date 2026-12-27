@@ -68,6 +68,23 @@ receipts for that tenant as needing re-verification, even after rollback.
 The module's unit tests cover lifecycle, isolation and readiness. Stage 0
 adds no routes, storage or rollout approval.
 
+## Admin applicability
+
+[`admin_applicability::report`](src/admin_applicability.rs) (J04 Stage A, #1013)
+requires an unrestricted admin and a live tenant-wide report grant matching
+the actor and generation. The host supplies current receipt metadata and Unix
+seconds for up to 128 app, platform, version and workflow scopes. Keys use
+1–64 ASCII letters, digits, dots, hyphens or underscores and start with a
+letter or digit. Each column accepts at most one receipt per scope.
+
+Business outcome, file round-trip, legacy client, permissions and history
+are independent. Only a current, independently approved matching run can
+show availability. Differences and active exceptions restrict it. Missing,
+expired, withdrawn, wrong-version or unapproved evidence and expired exceptions
+require review. Evidence details are limited to opaque IDs and typed results.
+Synthetic fixtures cover the in-memory rules. No route, raw material access,
+product qualification or rollout is enabled.
+
 ## Route ownership
 
 | Slice | Routes | State |
