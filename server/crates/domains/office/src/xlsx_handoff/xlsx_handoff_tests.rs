@@ -135,6 +135,77 @@ fn cross_sheet_recalculation_ignores_forged_cache_and_preserves_types() {
 }
 
 #[test]
+fn structural_edits_keep_the_source_pin_and_publish_the_reopened_sheet_order() {
+    let bytes = sample();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    let source = edit.pin().clone();
+    let blank = CellAddr::from_a1("B2").unwrap();
+    let format = CellFormat::general()
+        .with_bold()
+        .with_number_format("0.00%");
+    edit.set_format(0, blank, &format).unwrap();
+    edit.set_active_sheet(1).unwrap();
+    assert_eq!(edit.insert_sheet(0, "Cover").unwrap(), 0);
+    assert_eq!(edit.copy_sheet(1, Some("Backup")).unwrap(), 2);
+    assert_eq!(edit.move_sheet(3, 1).unwrap(), 1);
+    assert_eq!(edit.pin(), &source);
+    let saved = edit.prepare().unwrap();
+    let expected = json!({"sheetCount":4,"sheets":[
+        {"sheetId":3,"name":"Cover"},{"sheetId":2,"name":"Summary"},
+        {"sheetId":1,"name":"Input data"},{"sheetId":4,"name":"Backup"}
+    ]});
+    let manifest: Value = serde_json::from_str(&saved.manifest).unwrap();
+    assert_eq!(manifest[0]["xlsx"], expected);
+    let receipt = saved
+        .receipt(json!({"versionId":43,"conflict":false,"branchId":null,
+            "responseClass":"accepted","replayed":false}))
+        .unwrap();
+    assert_eq!(receipt.sheets, expected);
+    let mut next = launch(saved.bytes());
+    next.0["versionId"] = json!(43);
+    next.0["actorUserId"] = json!(18);
+    let mut colleague = Edit::open(&next, 43, saved.bytes()).unwrap();
+    assert_eq!(colleague.pin().sheets, expected);
+    assert_eq!(colleague.workbook().active_sheet_index(), 1);
+    assert!(colleague.workbook().sheets()[3]
+        .cells()
+        .eq(edit.workbook().sheets()[2].cells()));
+    let copied = colleague.workbook().cell_format(3, blank).unwrap();
+    assert!(copied.bold);
+    assert_eq!(copied.number_format, "0.00%");
+    assert_eq!(
+        colleague.workbook().cell(3, blank).unwrap().value,
+        CellValue::Empty
+    );
+    colleague
+        .set_value(2, a1(), CellValue::Number(11.0))
+        .unwrap();
+    let second = colleague.prepare().unwrap();
+    let book = Workbook::from_bytes(second.bytes()).unwrap();
+    assert_eq!(
+        book.evaluate_cell(1, a1()).unwrap(),
+        CellValue::Number(22.0)
+    );
+    assert_eq!(book.cell(3, a1()).unwrap().value, CellValue::Number(7.0));
+}
+
+#[test]
+fn rejected_sheet_changes_leave_the_last_good_version_intact() {
+    let bytes = sample();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    edit.move_sheet(0, 1).unwrap();
+    let good = edit.prepare().unwrap();
+    assert!(edit.copy_sheet(1, Some("Summary")).is_err());
+    assert!(edit.insert_sheet(3, "Missing").is_err());
+    assert!(edit.move_sheet(0, 2).is_err());
+    assert!(edit.set_active_sheet(2).is_err());
+    assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+    edit.workbook.move_sheet(1, 0).unwrap();
+    assert_eq!(edit.insert_sheet(0, "Cover"), Err(Refusal::Unfaithful));
+    assert_eq!(edit.prepare().err(), Some(Refusal::Unfaithful));
+}
+
+#[test]
 fn authentic_projection_must_match_pin_and_exact_original_bytes() {
     let bytes = sample();
     for (key, value, reason) in [
@@ -230,9 +301,15 @@ fn enforce_package_directory_expansion_and_sheet_limits() {
     );
     assert!(matches!(read(&expanded), Err(Refusal::Limit)));
     let mut w = Workbook::new();
-    for i in 0..LIMITS.max_sheets {
+    for i in 1..LIMITS.max_sheets {
         w.add_sheet(&format!("t{i}")).unwrap();
     }
+    let full = w.to_bytes().unwrap();
+    let mut edit = Edit::open(&launch(&full), 42, &full).unwrap();
+    assert_eq!(edit.copy_sheet(0, None), Err(Refusal::Limit));
+    assert_eq!(edit.workbook().sheet_count(), LIMITS.max_sheets);
+    edit.prepare().unwrap();
+    w.add_sheet("Overflow").unwrap();
     assert_eq!(
         checked_bytes(&mut w, &Value::Null).err(),
         Some(Refusal::Limit)

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_contracts::ids::ActorId;
 use setjoin_pg::{CommandOutcome, ReadWrite, Rejection, StatementFailure, UserTx};
-use setjoin_spreadsheet::{CellAddr, CellValue, Error, Limits, Workbook};
+use setjoin_spreadsheet::{CellAddr, CellFormat, CellValue, Error, Limits, Workbook};
 use std::io::Cursor;
 use zip::ZipArchive;
 
@@ -58,6 +58,7 @@ pub struct Pin {
 pub struct Edit {
     pin: Pin,
     workbook: Workbook,
+    edited_sheets: Option<Value>,
 }
 
 fn identity(book: &Workbook) -> Value {
@@ -186,6 +187,8 @@ fn checked_bytes(book: &mut Workbook, sheets: &Value) -> Result<Vec<u8>, Refusal
     let bytes = book.to_bytes()?;
     let mut reopened = read(&bytes)?;
     calculate(&mut reopened)?;
+    // Cell equality includes style indices. Resolve each shared style only once.
+    let mut styles = std::collections::BTreeSet::new();
     // Both models have now undergone independent full calculations.
     if identity(&reopened) != *sheets
         || book.active_sheet_index() != reopened.active_sheet_index()
@@ -194,7 +197,14 @@ fn checked_bytes(book: &mut Workbook, sheets: &Value) -> Result<Vec<u8>, Refusal
             .sheets()
             .iter()
             .zip(reopened.sheets())
-            .any(|(a, b)| !a.cells().eq(b.cells()))
+            .enumerate()
+            .any(|(index, (a, b))| {
+                !a.cells().eq(b.cells())
+                    || a.cells().any(|(addr, cell)| {
+                        styles.insert(cell.style.unwrap_or(0))
+                            && book.cell_format(index, addr) != reopened.cell_format(index, addr)
+                    })
+            })
     {
         return Err(Refusal::Unfaithful);
     }
@@ -257,7 +267,11 @@ impl Edit {
             sheets: identity(&workbook),
         };
         checked_bytes(&mut workbook, &pin.sheets)?;
-        Ok(Self { pin, workbook })
+        Ok(Self {
+            pin,
+            workbook,
+            edited_sheets: None,
+        })
     }
 
     pub fn pin(&self) -> &Pin {
@@ -276,6 +290,7 @@ impl Edit {
     ) -> Result<(), Refusal> {
         let mut candidate = self.workbook.clone();
         edit(&mut candidate)?;
+        check_usage(&candidate, None, 0)?;
         calculate(&mut candidate)?;
         self.workbook = candidate;
         Ok(())
@@ -301,17 +316,61 @@ impl Edit {
         self.apply(|book| book.set_formula(sheet, addr, formula))
     }
 
+    pub fn set_format(
+        &mut self,
+        sheet: usize,
+        addr: CellAddr,
+        format: &CellFormat,
+    ) -> Result<(), Refusal> {
+        self.apply(|book| book.set_cell_format(sheet, addr, format))
+    }
+
+    pub fn set_active_sheet(&mut self, index: usize) -> Result<(), Refusal> {
+        self.apply(|book| book.set_active_sheet(index))
+    }
+
+    // Only explicit structural operations may advance the expected sheet list.
+    // Keep the launch pin immutable even after preparing a new version.
+    fn restructure(
+        &mut self,
+        edit: impl FnOnce(&mut Workbook) -> Result<usize, Error>,
+    ) -> Result<usize, Refusal> {
+        if identity(&self.workbook) != *self.edited_sheets.as_ref().unwrap_or(&self.pin.sheets) {
+            return Err(Refusal::Unfaithful);
+        }
+        let mut candidate = self.workbook.clone();
+        let index = edit(&mut candidate)?;
+        let sheets = identity(&candidate);
+        checked_bytes(&mut candidate, &sheets)?;
+        self.workbook = candidate;
+        self.edited_sheets = Some(sheets);
+        Ok(index)
+    }
+
+    pub fn insert_sheet(&mut self, index: usize, name: &str) -> Result<usize, Refusal> {
+        self.restructure(|book| book.insert_sheet(index, name))
+    }
+
+    pub fn copy_sheet(&mut self, source: usize, name: Option<&str>) -> Result<usize, Refusal> {
+        self.restructure(|book| book.copy_sheet(source, name))
+    }
+
+    pub fn move_sheet(&mut self, from: usize, to: usize) -> Result<usize, Refusal> {
+        self.restructure(|book| book.move_sheet(from, to))
+    }
+
     /// Freeze a deterministic retry payload before starting any I/O.
     pub fn prepare(&mut self) -> Result<Prepared, Refusal> {
-        let bytes = checked_bytes(&mut self.workbook, &self.pin.sheets)?;
+        let sheets = self.edited_sheets.as_ref().unwrap_or(&self.pin.sheets);
+        let bytes = checked_bytes(&mut self.workbook, sheets)?;
         let sha = token_hash_bytes(&bytes);
-        let manifest =
-            json!([{"sha256":sha, "size":bytes.len(), "xlsx":self.pin.sheets}]).to_string();
+        let manifest = json!([{"sha256":sha, "size":bytes.len(), "xlsx":sheets}]).to_string();
         if manifest.len() > MAX_MANIFEST {
             return Err(Refusal::Limit);
         }
         Ok(Prepared {
             pin: self.pin.clone(),
+            sheets: sheets.clone(),
             bytes,
             sha,
             manifest,
@@ -321,6 +380,7 @@ impl Edit {
 
 pub struct Prepared {
     pin: Pin,
+    sheets: Value,
     bytes: Vec<u8>,
     sha: String,
     manifest: String,
@@ -375,7 +435,7 @@ impl Prepared {
             content_sha256: self.sha.clone(),
             size: self.bytes.len(),
             content_type: CONTENT_TYPE,
-            sheets: self.pin.sheets.clone(),
+            sheets: self.sheets.clone(),
         })
     }
 

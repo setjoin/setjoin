@@ -1450,6 +1450,11 @@ options after the drawer unmounts. The upload tray handles errors after the
 author leaves. The handoff API cannot observe external editor closure,
 external saves or document comments.
 
+The read-only grid and formula bar at `/office/excel` restore the first
+workbook view's zero-based `activeTab` on open, recalculation and version
+change. A missing attribute selects the first tab. Invalid or out-of-range
+indices block the preview and save. Browsing tabs leaves XLSX bytes intact.
+
 `OfficeEntry.test.ts` covers keyboard and announcement behavior in Drive
 with mocked handoffs. Cross-family parity verification with native Windows
 Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
