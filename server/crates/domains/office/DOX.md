@@ -598,6 +598,21 @@ and within ±2⁵³. Decimal draws exclude the upper bound unless both bounds
 are equal. The verifier returns `#VALUE!` for zero dimensions or invalid
 arguments and `#CALC!` for overflow, excess cells, allocation failure or
 non-finite results. It never opens or modifies a workbook.
+## External refresh policy (C11 Stage A, #1134)
+
+[`xlsx_external_refresh`](src/xlsx_external_refresh.rs) is an in-memory gate
+for manual workbook links and [Power Query](../../spreadsheet/DOX.md#controlled-external-data-and-power-query-preview-c11-1134)
+sources. Refresh defaults OFF. Before DNS, check the exact HTTPS URL and
+connector against trusted tenant policy and obtain explicit consent for the
+actor, tenant, Drive space, file, revision and endpoint. Keep full inventory,
+credential and privacy checks in place. Preflight all sources before use.
+
+Supply fresh, complete DNS results for the approved host to `pin`. Any blocked
+address refuses the request. A future transport must use the pinned socket
+with the original TLS hostname, disable redirects, proxies and repeat lookups,
+and enforce the approved limits throughout refresh. Tenant limits can lower
+the ceilings of 10,000 rows before filtering, 4 MiB expanded and 30 seconds.
+Stage A adds no live connector, route or workbook changes.
 
 ## MS Compatibility gradient (#1535)
 
