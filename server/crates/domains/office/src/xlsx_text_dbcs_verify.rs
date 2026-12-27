@@ -56,10 +56,14 @@ impl TextFunction<'_> {
                 return Some(CellValue::Number(f64::from(u32::from(s.chars().next()?))));
             }
             Unichar(n) => {
-                if !(1.0..=f64::from(u32::from(char::MAX))).contains(&n) {
+                if !n.is_finite() {
                     return None;
                 }
-                char::from_u32(n as u32)?.to_string()
+                let code = n.trunc();
+                if !(1.0..=f64::from(u32::from(char::MAX))).contains(&code) {
+                    return None;
+                }
+                char::from_u32(code as u32)?.to_string()
             }
             Asc(s) => narrow(s)?,
             Dbcs(s) => {
@@ -503,6 +507,13 @@ mod tests {
         ] {
             assert_eq!(Unichar(n).evaluate(), invalid(), "{n:?}");
         }
+    }
+
+    #[test]
+    fn unichar_truncates_before_checking_code_point_bounds() {
+        assert_eq!(Unichar(1_114_111.9).evaluate(), Text("\u{10FFFF}".into()));
+        assert_eq!(Unichar(1_114_112.0).evaluate(), invalid());
+        assert_eq!(Unichar(0.9).evaluate(), invalid());
     }
 
     #[test]
