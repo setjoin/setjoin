@@ -28,6 +28,7 @@ pub mod poll_vote_integrity_guard;
 pub mod record_quorum_gate;
 pub mod recording_consent_gate;
 pub mod recording_marker_acl_guard;
+pub mod room_telephony;
 pub mod rtc;
 pub mod rtc_session_policy;
 pub mod screen_annot_rate_guard;

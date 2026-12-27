@@ -6,6 +6,19 @@ The gateway injects the verified member and its `TxFactory`. Public lobby
 and webhook routes have a narrow `PublicMeetExecutor`. External services
 hold no authoritative state. Tests use loopback peers and disposable PostgreSQL.
 
+## Room and telephony capabilities (G23 Stage A, #1044)
+
+[`room_telephony`](src/room_telephony.rs) checks one virtual provider declaration
+against a supplied tenant and site admin grant. The admin sees declared telephony,
+emergency service and room device responsibilities. An unconfigured site reports
+`Unavailable` and denies every plan. Only listed devices qualify (up to 64 per site).
+
+The verifier binds failure receipts to the full request, rejects missing or
+mismatched receipts and keeps the original system responsible. No calls, numbers,
+emergency addresses, routing, hardware access or connection success are modeled.
+Live approval and product verification remain pending under
+[V-09](../../../../docs/design/2026-12-23-internal-collaboration-permission-isolation-acceptance.md).
+
 ## Route groups
 
 - `golden-routes` (#285): `GET|POST /meet`, `GET /meet/{id}`, `GET /meet/by-slug/{slug}`,

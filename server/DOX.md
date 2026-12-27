@@ -1657,6 +1657,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 ### Server feature links
 
+- The [room and telephony verifier](crates/domains/meet/DOX.md#room-and-telephony-capabilities-g23-stage-a-1044) checks virtual site declarations, device references and failed handoffs in memory.
 - [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), workers, [PPTX version handoff](crates/domains/office/DOX.md#pptx-version-handoff-1068), Exchange, [MAPI ICS checkpoints](crates/http-wire/DOX.md#mapi-ics-checkpoints) and [OST permissions and conflicts](crates/http-adapters/DOX.md#mapi-ics-admission), and conformance.
 - [Office offline edit journal](crates/domains/office/DOX.md#offline-edit-journal-p08-stage-a) — scoped recovery and reconnect checks under [Server](AGENTS.md).
 - [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [screen sharing and remote control](crates/domains/recording/DOX.md#screen-sharing-and-remote-control), workers, Exchange, and conformance.
