@@ -7,6 +7,7 @@ pub mod desktop_handoff;
 pub mod docx_caption_xref;
 pub mod docx_coedit_session;
 pub mod docx_complex_objects;
+pub mod docx_contract_pdf_gate;
 pub mod docx_handoff;
 pub mod docx_mail_merge_plan;
 pub mod docx_notes_bibliography;

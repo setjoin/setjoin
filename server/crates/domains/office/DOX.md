@@ -763,6 +763,24 @@ The four aggregates use Neumaier compensation. `CEILING.MATH`, `FLOOR.MATH`
 and `MROUND` use integer remainders of the shortest round-tripping decimals.
 `MROUND` takes ties away from zero and rejects opposite nonzero signs with
 `#NUM!`. The module's unit tests cover cancellation and half-cent boundaries.
+## Contract PDF gate (B08 Stage A, #1072)
+
+Run [`preflight`](src/docx_contract_pdf_gate.rs) with the pinned version,
+source bytes and redline report before clean-copy acceptance. Supply the
+planned full pagination and face mappings in first-use order. Physical pages
+start at one. Positive margins must leave printable space. Each signature
+block must stay on the page with its introducing clause. Present pending
+revision counts, unresolved threads and each requested and replacement face.
+
+`verify_final` requires the same warnings acknowledged in order. A trusted
+renderer supplies the final page geometry, normalized content and placement
+hashes, signature positions, decoded font sizes, source revision and PDF
+digest. The gate checks fidelity against the plan, requires embedded outlines,
+runs [P01](../../mime/DOX.md#pdfset-admission-p01) and hashes the exact PDF.
+The receipt binds the big-endian version ID and both SHA-256 digests.
+The [B08 writer](../../office-docx/DOX.md#contract-pdf-export-slice-b08--1072-refs-only)
+currently relies on viewer fonts, so its output alone cannot pass. This
+in-memory gate does no rendering, font extraction, authorization or publishing.
 
 ## Pinned XLSX handoff (#1067)
 
