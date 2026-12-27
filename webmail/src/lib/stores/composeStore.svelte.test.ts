@@ -655,6 +655,61 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		vi.useRealTimers();
 	});
 
+	it('searches only the edited entry and submits the selected primary address between existing recipients', async () => {
+		const c = new ComposeStore();
+		vi.mocked(contactQuery).mockResolvedValueOnce({ ids: ['c1', 'c2'] });
+		vi.mocked(contactGet).mockResolvedValueOnce([
+			{ id: 'c1', displayName: 'Lee, Alex', email: 'other@example.test' },
+			{ id: 'c2', displayName: 'Lee, Alex', emails: [
+				{ type: 'home', address: 'secondary@example.test' },
+				{ type: 'work', address: 'chosen@example.test', is_primary: true },
+			] },
+		]);
+		c.to = 'first@example.test, Alex, last@example.test';
+		c.onGalInput('to', c.to, c.to.indexOf(', last'));
+		await vi.advanceTimersByTimeAsync(200);
+		expect(galSearch).toHaveBeenCalledWith('Alex', 10, expect.any(AbortSignal));
+		expect(contactQuery).toHaveBeenCalledWith({ text: 'Alex' }, null, 0, 10, expect.any(AbortSignal));
+		await c.pickAt(1);
+		expect(c.confirmationSnapshot().to[1]).toEqual({
+			displayName: 'Lee, Alex', email: 'chosen@example.test', source: 'local', visibility: 'local',
+		});
+		expect(c.buildMsg(null).to).toEqual([
+			{ email: 'first@example.test' }, { email: 'chosen@example.test' }, { email: 'last@example.test' },
+		]);
+	});
+
+	it('replaces a Bcc query with the complete group and rejects malformed or superseded expansions', async () => {
+		const c = new ComposeStore();
+		const group = { id: 'g1', name: 'Team', memberCount: 2 };
+		const members = [{ name: 'Lee, Alex', email: 'one@example.test' }, { name: '', email: 'two@example.test' }];
+		c.bcc = 'prior@example.test, Team';
+		c.onGalInput('bcc', c.bcc);
+		vi.mocked(expandGroup).mockResolvedValueOnce([members[0], { name: '', email: 'a@example.test,b@example.test' }]);
+		await c.pickGroup(group);
+		expect(c.bcc).toBe('prior@example.test, Team');
+
+		c.onGalInput('bcc', c.bcc);
+		vi.mocked(expandGroup).mockResolvedValueOnce(members);
+		await c.pickGroup(group);
+		expect(c.buildMsg(null).bcc).toEqual([
+			{ email: 'prior@example.test' }, { email: 'one@example.test' }, { email: 'two@example.test' },
+		]);
+		expect(c.confirmationSnapshot().bcc.map((r) => r.source)).toEqual(['external', 'group', 'group']);
+
+		c.bcc = 'Team';
+		c.onGalInput('bcc', c.bcc);
+		const pending = Promise.withResolvers<typeof members>();
+		vi.mocked(expandGroup).mockReturnValueOnce(pending.promise);
+		const pick = c.pickGroup(group);
+		c.bcc = 'replacement@example.test';
+		c.onGalInput('bcc', c.bcc);
+		pending.resolve(members);
+		await pick;
+		expect(c.bcc).toBe('replacement@example.test');
+		c.teardown();
+	});
+
 	it('A05-01: disambiguates same-name C1 (local), D1 (directory/org), G1 (group/members), and E1 (external/never org)', async () => {
 		const c = new ComposeStore();
 		c.fromEmail = 'me@corp.test';
