@@ -177,6 +177,23 @@ batch and item IDs from the path. Shared editors cannot import into another owne
 Test with `notes_e02.pg`, `rls_notes.pg`, the `notes_e02`
 HTTP suite and the import race in `reducer_concurrency.rs`.
 
+### Outlook import planning (E02 Stage A, #1036)
+
+[`outlook_import::plan`](src/outlook_import/plan.rs) reuses the package limits
+above. Keep one in-memory `Ledger` per tenant and owner, up to 500 committed
+source pairs. Supply the trusted package origin and fresh owner, destination
+and source grants. Private originals and shared copies use separate grants.
+Embedded mail references stay quarantined.
+
+`Batch::plan` reports one result per ordinal. Call `record_committed` only
+after a confirmed create, then replan waiting rows. Retry with the same
+ledger. Timestamp drift alone is a duplicate. Conflicts compare title, body,
+categories and color with the last imported source. `correct` replaces one
+failed record and reruns deduplication on the next plan.
+[Synthetic tests](src/outlook_import/plan/tests.rs) cover this offline model.
+V021 owns durable writes and live page comparisons. Outlook Classic parity
+remains unverified.
+
 ## Shared notebooks and attachments (V018, #1037)
 
 V018 expanded family 23 to 29 registrations. A standard notebook can start shared through
