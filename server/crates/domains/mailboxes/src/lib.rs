@@ -10,6 +10,7 @@
 pub mod archive_mailbox_policy;
 pub mod archive_move_quota_guard;
 pub mod archive_quota_tier_guard;
+pub mod archive_retention_hold_guard;
 pub mod auto_archive_move_guard;
 pub mod auto_forward_gate;
 pub mod auto_forward_loop_guard;

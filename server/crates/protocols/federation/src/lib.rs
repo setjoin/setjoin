@@ -7,6 +7,7 @@ pub mod log;
 pub mod oauth_dpop_proof_guard;
 pub mod oidc_backchannel_logout_guard;
 pub mod oidc_discovery_pin_guard;
+pub mod oidc_nonce_binding_guard;
 pub mod oidc_pkce_challenge_guard;
 pub mod receiver;
 pub mod saml_assertion_window_guard;

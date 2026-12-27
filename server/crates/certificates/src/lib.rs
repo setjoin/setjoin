@@ -15,6 +15,7 @@ pub mod pkcs12_import_budget_guard;
 pub mod scep_csr_policy_guard;
 pub mod self_signed;
 pub mod trust;
+pub mod x509_name_constraints_guard;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
