@@ -1499,6 +1499,26 @@ The cache must cover every source row. The chart must match the ordered
 pivot series and their finite values, including an empty selection.
 The verifier uses the engine's source and chart limits and runs in memory
 without refreshing or publishing snapshots.
+
+## Print area PDF (C08 Stage A, #1029)
+
+[`xlsx_print_area`](src/xlsx_print_area.rs) uses the [spreadsheet CSV and PDF
+engine](../../spreadsheet/DOX.md#c08-detail-import-and-print-area-pdf-print_pdf-1029)
+in memory. Give each tenant, actor, space and file its own `ReportSlot`.
+`preview` verifies the CSV digest, encoding and column choices. Only the
+authorized importer may see the full preview, including literal formula
+warnings. Limits are 1 MiB, 255 detail rows, 32 columns and 256 characters
+per field.
+
+`prepare` projects visible cells inside one rectangle, repeats row one,
+remaps manual row breaks and rejects page count mismatches, clipping and
+visible text outside WinAnsi. The PDF carries the CSV SHA-256 and version.
+`publish` requires a fresh matching source and
+visibility snapshot, the approved settings and PDF digest, and the next slot
+generation. Failure preserves the previous report. [Synthetic tests](src/xlsx_print_area/tests.rs)
+cover the guards. Live Drive authorization, persistence and Excel LTSC 2024
+comparison with a fixed print driver remain pending.
+
 ## Workbook data model policy (C12, #1163 Stage A)
 
 [`WorkbookDataModel::validate`](src/xlsx_data_model_policy.rs) consumes typed
