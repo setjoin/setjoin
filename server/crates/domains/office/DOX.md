@@ -558,6 +558,22 @@ links return `#FIELD!`. Revisiting an entity or ending on a non-scalar returns
 `#VALUE!`. Only `resolve_cached_readonly` exposes stale linked scalars offline
 or under unentitled LTSC. Revocation blocks all reads. The in-memory unit tests
 cover decoded inputs only. Native Microsoft 365 verification remains pending.
+## XLSX lexical evaluation (X10 Stage A, #1138)
+
+[`xlsx_lambda_eval::evaluate`](src/xlsx_lambda_eval.rs) takes a borrowed numeric
+expression and limits. It performs no parsing, workbook writes or I/O.
+`LET` evaluates bindings in order. A directly bound `LAMBDA` can call itself.
+Nested scopes may shadow names, but this boundary rejects case-insensitive
+duplicates within a single declaration, including a single `LET`. The
+[workbook evaluator](../../spreadsheet/DOX.md#lexical-functions-and-array-callbacks-x10-1138)
+keeps its existing rebinding rules.
+
+`MAP` broadcasts singleton axes. `REDUCE` and `SCAN` fold in row-major order
+with an optional seed. Callbacks produce one number per invocation. Each
+evaluation permits at most 32 active calls (`#NUM!`), 1,000,000 shared steps,
+4,096 pending tasks or operands per stack, 65,536 binding slots and 65,536
+cells per array (`#CALC!` on exhaustion). Callers can lower the call and
+step limits. Failure discards all partial results.
 
 ## MS Compatibility gradient (#1535)
 
