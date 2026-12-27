@@ -137,21 +137,21 @@ pub enum SourceAction {
     Remove,
 }
 
+impl Binding {
+    pub(crate) fn belongs_to(self, primary: Mailbox) -> bool {
+        self.primary == primary
+            && primary.tenant_id > 0
+            && primary.mailbox_id > 0
+            && self.archive.tenant_id == primary.tenant_id
+            && self.archive.mailbox_id > 0
+            && self.archive != primary
+            && self.generation != 0
+    }
+}
+
 impl ArchiveMailbox {
     fn check(&self, primary: Mailbox) -> Result<(), Error> {
-        let Binding {
-            primary: owner,
-            archive,
-            generation,
-        } = self.binding;
-        if primary != owner
-            || primary.tenant_id <= 0
-            || primary.mailbox_id <= 0
-            || archive.tenant_id != primary.tenant_id
-            || archive.mailbox_id <= 0
-            || archive == primary
-            || generation == 0
-        {
+        if !self.binding.belongs_to(primary) {
             return Err(Error::InvalidScope);
         }
         match self.state {
