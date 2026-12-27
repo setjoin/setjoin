@@ -48,7 +48,7 @@ fn specimen() -> Parts {
 <Default Extension="xml" ContentType="application/xml"/>
 <Override PartName="/{DOCUMENT_PART}" ContentType="{NORMAL_DOCUMENT_TYPE}"/>
 <Override PartName="/{COMMENTS}" ContentType="{MIME}.comments+xml"/>
-<Override PartName="/{EXTENDED}" ContentType="application/vnd.ms-word.commentsExtended+xml"/>
+<Override PartName="/{EXTENDED}" ContentType="{MIME}.commentsExtended+xml"/>
 <Override PartName="/{HEADER}" ContentType="{MIME}.header+xml"/>
 <Override PartName="/{FOOTER}" ContentType="{MIME}.footer+xml"/>
 </Types>"#

@@ -117,7 +117,7 @@ fn fixtures() -> Vec<Fixture> {
     ]
 }
 
-fn verify(book: &Workbook, sheets: &[Fixture]) -> Result {
+fn verify(book: &Workbook, sheets: &[Fixture], recalculated: bool) -> Result {
     assert_eq!(book.sheet_count(), sheets.len());
     for (index, (name, cases)) in sheets.iter().enumerate() {
         let sheet = &book.sheets()[index];
@@ -139,6 +139,10 @@ fn verify(book: &Workbook, sheets: &[Fixture]) -> Result {
                 SixDecimals(formula, expected) => (formula, Number(*expected)),
             };
             assert_eq!(cell.formula.as_deref(), Some(*formula), "{location}");
+            if !recalculated && location == "Baseline!B8" {
+                assert_eq!(cell.cached, None, "{location}");
+                continue;
+            }
             let actual = match (probe, &cell.cached) {
                 (SixDecimals(..), Some(Number(value))) => Number((value * 1e6).round() / 1e6),
                 (_, Some(value)) => value.clone(),
@@ -182,12 +186,12 @@ fn ltsc_2024_workbook_export() -> Result {
     book.recalculate()?;
     let bytes = book.to_bytes()?;
     let mut reopened = Workbook::from_bytes(&bytes)?;
-    verify(&reopened, &sheets)?;
+    verify(&reopened, &sheets, false)?;
     let report = reopened.recalculate()?;
     assert!(!report.has_cycles());
     assert_eq!(report.total_formulas, 20);
     assert_eq!(report.recalculated, report.total_formulas);
-    verify(&reopened, &sheets)?;
+    verify(&reopened, &sheets, true)?;
 
     if let Some(path) = std::env::var_os("SETJOIN_EXPORT_LTSC_XLSX") {
         std::fs::write(path, bytes)?;

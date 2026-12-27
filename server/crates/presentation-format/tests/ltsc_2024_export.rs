@@ -43,7 +43,8 @@ const NOTES: [&str; 4] = [
 ];
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const NS: &str = r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+const NS: &str = r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
 
 fn notes_tree(text: &str) -> String {
     format!(
@@ -72,13 +73,21 @@ fn add_notes(deck: &mut Fixture) {
     );
     deck.replace(PRESENTATION_RELS_PART, "</Relationships>",
         &format!(r#"<Relationship Id="rId9" Type="{REL}/notesMaster" Target="notesMasters/notesMaster1.xml"/></Relationships>"#));
-    deck.set("ppt/notesMasters/notesMaster1.xml", format!(r#"<p:notesMaster {NS}>{}
+    let notes_master = format!(
+        r#"{XML_DECL}
+<p:notesMaster {NS}>{}
 <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
-</p:notesMaster>"#, notes_tree("")));
+</p:notesMaster>"#,
+        notes_tree("")
+    );
+    assert!(notes_master.starts_with(XML_DECL));
+    assert!(notes_master.contains(r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#));
+    deck.set("ppt/notesMasters/notesMaster1.xml", notes_master);
     deck.set(
         "ppt/notesMasters/_rels/notesMaster1.xml.rels",
         format!(
-            r#"<Relationships xmlns="{PKG}">
+            r#"{XML_DECL}
+<Relationships xmlns="{PKG}">
 <Relationship Id="rId1" Type="{REL}/theme" Target="../theme/theme1.xml"/></Relationships>"#
         ),
     );
@@ -94,14 +103,16 @@ fn add_notes(deck: &mut Fixture) {
         deck.set(
             &format!("ppt/{page}"),
             format!(
-                r#"<p:notes {NS}>{}<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"#,
+                r#"{XML_DECL}
+<p:notes {NS}>{}<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"#,
                 notes_tree(note)
             ),
         );
         deck.set(
             &format!("ppt/notesSlides/_rels/notesSlide{n}.xml.rels"),
             format!(
-                r#"<Relationships xmlns="{PKG}">
+                r#"{XML_DECL}
+<Relationships xmlns="{PKG}">
 <Relationship Id="rId1" Type="{REL}/notesMaster" Target="../notesMasters/notesMaster1.xml"/>
 <Relationship Id="rId2" Type="{REL}/slide" Target="../slides/slide{n}.xml"/></Relationships>"#
             ),
