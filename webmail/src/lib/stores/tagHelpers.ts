@@ -86,7 +86,7 @@ export function buildTagTree(mailboxes: Mailbox[]): (Mailbox & { depth: number }
  * Generate snooze preset labels and timestamps relative to now.
  *
  * Exactly the four kit §7 presets (in order):
- *   Later today, 18:00 · Tomorrow, 8:00 · This weekend, Sat 9:00 · Next week, Mon 8:00
+ *   Later today, 18:00 · Tomorrow, configured morning · This weekend, Sat 9:00 · Next week, Mon 8:00
  * "Later today, 18:00" is dropped once 18:00 has passed (so the list shows the
  * remaining three after the evening). Labels match the kit fixture exactly.
  */
@@ -95,7 +95,7 @@ export function snoozePresets(now: Date = new Date()): { label: string; date: Da
 
 	const laterToday = new Date(now); laterToday.setHours(18, 0, 0, 0);
 
-	const tomorrow8am = new Date(now); tomorrow8am.setDate(tomorrow8am.getDate() + 1); tomorrow8am.setHours(8, 0, 0, 0);
+	const tomorrow = tomorrowMorning(now);
 
 	// Next Saturday 09:00 (always strictly in the future).
 	const saturday = new Date(now); saturday.setDate(saturday.getDate() + (6 - weekday)); saturday.setHours(9, 0, 0, 0);
@@ -111,9 +111,17 @@ export function snoozePresets(now: Date = new Date()): { label: string; date: Da
 	if (laterToday > now) {
 		presets.push({ label: 'Later today, 18:00', date: laterToday });
 	}
-	presets.push({ label: 'Tomorrow, 8:00', date: tomorrow8am });
+	presets.push({ label: `Tomorrow, ${tomorrow.getHours()}:00`, date: tomorrow });
 	presets.push({ label: 'This weekend, Sat 9:00', date: saturday });
 	presets.push({ label: 'Next week, Mon 8:00', date: nextMonday });
 
 	return presets;
+}
+
+export function tomorrowMorning(now = new Date()): Date {
+	const pref = typeof localStorage === 'undefined' ? null : localStorage.getItem('sj-snooze-morning');
+	const date = new Date(now);
+	date.setDate(date.getDate() + 1);
+	date.setHours(pref === '7:00' ? 7 : pref === '9:00' ? 9 : 8, 0, 0, 0);
+	return date;
 }

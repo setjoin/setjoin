@@ -586,7 +586,7 @@ describe('i18n framework', () => {
 			expect(en['settings.undo_30s']).toBe('30 seconds');
 			expect(en['settings.snooze_morning']).toBe('"Tomorrow morning" snooze time');
 			expect(en['settings.keyboard_shortcuts']).toBe('Keyboard shortcuts');
-			expect(en['settings.keyboard_shortcuts_desc']).toBe('e archive · s snooze · c compose · / search');
+			expect(en['settings.keyboard_shortcuts_desc']).toBe('e archive · z snooze · c compose · / search');
 			expect(en['settings.desktop_notifications']).toBe('Desktop notifications');
 			expect(en['settings.desktop_notifications_desc']).toBe('Only for messages tagged Urgent');
 			expect(en['settings.security_card']).toBe('Security');

@@ -32,14 +32,14 @@ For [personal compose](src/lib/components/ComposeScreen.svelte), show the staged
   - [Dependency policy](DOX.md#dependency-policy)
   - [Commit discipline](DOX.md#commit-discipline)
 - [4. Features / Capabilities](DOX.md#4-features--capabilities)
-  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — app and console menus, focus return, Assist and guest Meet discovery
+  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — [app and console menus](DOX.md#global-navigation-and-admin-menus-w03-893), focus return, Assist and guest Meet discovery
   - [Login and first-boot setup](DOX.md#login-srcroutespagesvelte) — hints, verification, support and readiness
   - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte) covers [session and mailbox isolation](DOX.md#mail-session-isolation-989), All Mail scope, virtual list keyboard navigation and sender actions, [navigation, search, draft exit and notification archive](DOX.md#inbox-workflows-902)
   - [Deleted mail recovery](DOX.md#deleted-mail-recovery), [quarantine decisions](DOX.md#quarantine-decisions) and [retention settings](DOX.md#retention-settings) — mailbox scope, permissions, confirmation and receipts
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte), [mail sensitivity](DOX.md#mail-sensitivity), [protected mail](DOX.md#protected-and-encrypted-mail-1022), [sent copy](src/lib/mail/sentCopy.svelte.ts), [organization templates](DOX.md#organization-templates) and [draft exit checks](e2e/DOX.md#inbox-and-draft-checks-902)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) covers local time, [directory availability](../server/crates/domains/jmap/DOX.md#personal-calendar-availability), session changes, narrow controls, partial saves, agenda printing, [picker regression](e2e/DOX.md#calendar-availability) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
   - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte) — initial address book selection, contact editing, merge and deletion receipts
-  - [Notes sharing](DOX.md#notes-sharing) covers capability gating, ephemeral editor state, independent attachments and live revocation.
+  - [Opening notes from Mail](DOX.md#notes) and [Notes sharing](DOX.md#notes-sharing) cover capability gating, ephemeral editor state, independent attachments and live revocation.
   - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — scope filters, editor guards, confirmed reads, exact receipts and restore copy
   - [Directory (`src/routes/directory/+page.svelte`)](DOX.md#directory-srcroutesdirectorypagesvelte)
   - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6) — vault lock across reconnect and [U09 reader checks](e2e/tasks-u09.report.md)
@@ -54,16 +54,19 @@ For [personal compose](src/lib/components/ComposeScreen.svelte), show the staged
   - [Installation and restricted devices](DOX.md#installation-and-restricted-devices) — platform choices, contact and reference feedback
   - [User settings and live personal rule previews](DOX.md#user-settings)
     - [Personal migration](DOX.md#personal-migration) covers setup, status and file receipts.
+    - [Personal preferences, delegation and replies](DOX.md#personal-preferences-delegation-and-automatic-replies-904)
     - [Account security](DOX.md#account-security-settings) — independent reads, factor state, session receipts and confirmation
   - [Directory administration](DOX.md#directory-administration-w18-908) covers account and role reviews, guest invitations and chat retention.
   - [Agent consent, delegation and approval policy](DOX.md#agent-authorization-and-approval-policy-w06-896) covers return targets, receipts and revocation scope.
   - [Personal role activation](DOX.md#admin-console-srcroutesadmin) covers eligibility, pending requests and expiry.
+  - [Role activation and conditional access](DOX.md#admin-console-srcroutesadmin) cover eligibility, risk reset receipts, coverage drafts, restores and sign-in evidence.
   - [Admin evidence review](e2e/DOX.md#evidence-review) covers selection and custody receipts
   - [Device registry and command confirmations](e2e/DOX.md#device-selection) and [offline policy authority](DOX.md#offline-policies-and-pending-approvals)
   - [Identity review](DOX.md#identity-review) covers selection, plan validity and verification.
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
   - [Admin console, user and mailbox edits, configuration import, Mail Rules / DLP, S/MIME and TLS (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
     - [Assessment scope](DOX.md#exchange-replacement-assessment) and [mailbox transfers](DOX.md#mailbox-transfers-and-folders) cover receipts and confirmations.
+    - [Admin migration](DOX.md#admin-console-srcroutesadmin) covers source credentials, CSV validation and cancellation receipts.
     - [Outbound queue](DOX.md#admin-console-srcroutesadmin) covers retry, confirmed bounce and uncertain receipts.
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)
     - [Personal sync issues](DOX.md#personal-sync-issues-and-retries-756), [delegated mail writes](DOX.md#delegated-offline-writes), [device cleanup](DOX.md#device-cleanup-and-sign-in) and [draft ownership](DOX.md#draft-and-message-ownership)

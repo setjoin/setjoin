@@ -264,6 +264,19 @@ describe('/admin/conditional-access/why page', () => {
 		expect(within(empty).queryByRole('button', { name: 'Widen the window' })).toBeNull();
 	});
 
+	it.each([72, undefined, 0, '71'])('rejects unverified resolved user %s for numeric lookups', async (user_id) => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id, rows: [{
+				id: 13, user_id, occurred_at: '2026-09-15T11:00:00Z', decision: 'block', evaluated: []
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+		expect(await screen.findByTestId('error-state')).toBeVisible();
+		expect(screen.queryByTestId('signin-record')).toBeNull();
+	});
+
 	it.each([{}, { found: true, rows: null }, { found: true, rows: [{}] }])(
 		'keeps malformed evidence distinct from an empty trace',
 		async (payload) => {
@@ -326,6 +339,17 @@ describe('/admin/conditional-access/why page', () => {
 		expect(screen.getAllByTestId('signin-record')).toHaveLength(2);
 		expect(screen.queryByTestId('why-announce')).toHaveTextContent('');
 		expect(document.querySelector('.why-record--highlight')).toBeNull();
+	});
+
+	it('rejects service evidence for another correlation instead of showing an unrelated sign-in', async () => {
+		pageMock.search = '?correlation_id=expected';
+		api.adminFetch.mockResolvedValue(res({ found: true, user_id: 0, rows: [{
+			id: 14, occurred_at: '2026-09-15T11:05:00Z', user_id: 71,
+			correlation_id: 'unrelated', decision: 'allow', evaluated: []
+		}] }));
+		render(WhyPage);
+		expect(await screen.findByTestId('error-state')).toBeVisible();
+		expect(screen.queryByTestId('signin-record')).toBeNull();
 	});
 
 	it('deep-link resolving to zero records shows the zero-signins state', async () => {
@@ -619,7 +643,7 @@ describe('/admin/conditional-access/why page', () => {
 		api.adminFetch.mockResolvedValueOnce(res({
 			found: true, user_id: 71,
 			rows: [{
-				id: 20, occurred_at: '2026-09-15T11:35:00Z', user_id: 71,
+				id: 20, occurred_at: '2026-09-15T11:35:00Z', user_id: 71, correlation_id: 'c-20',
 				matched_policy_id: null, decision: 'allow', report_only: false, evaluated: []
 			}]
 		}));
@@ -701,7 +725,9 @@ describe('/admin/conditional-access/why page', () => {
 		expect(screen.queryByTestId('error-state')).toBeNull();
 		expect(screen.getByText('Enter a user to see why their sign-ins were evaluated.')).toBeInTheDocument();
 
-		api.adminFetch.mockResolvedValueOnce(res(records));
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 72, rows: records.map((row) => ({ ...row, user_id: 72 }))
+		}));
 		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '72' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
 		await screen.findByTestId('result-state');

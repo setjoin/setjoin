@@ -36,6 +36,7 @@
 
 	// Delete confirm (T2: type-to-confirm "DELETE")
 	let deleteTarget: AuthStrength | null = $state(null);
+	let deleteError = $state('');
 	let deleteTypeInput = $state('');
 	let deleting = $state(false);
 
@@ -116,22 +117,26 @@
 		if (!deleteTarget || !deleteConfirmEnabled || deleting) return;
 		const target = deleteTarget;
 		deleting = true;
+		deleteError = '';
 		try {
-			await adminFetch(`/admin/conditional-access/auth-strengths/${target.id}`, { method: 'DELETE' });
+			await adminFetch(`/admin/conditional-access/auth-strengths/${target.id}`, { method: 'DELETE', onError: problemDetail });
 			// A 204 acknowledges the request even when the reducer retains this row.
 			await load();
-			if (listError) return;
-			if (strengths.some((s) => s.id === target.id)) {
-				showToast(t('admin.conditional_access.auth_strength.delete_retained', { name: target.name }), { variant: 'danger' });
-			} else {
-				showToast(t('admin.conditional_access.auth_strength.deleted_toast', { name: target.name }));
+			if (listError) {
+				deleteError = t('admin.ca.unverified', { name: target.name });
+				return;
 			}
-		} catch (e) {
-			listError = parseError(e).message;
-		} finally {
-			deleting = false;
+			if (strengths.some((s) => s.id === target.id)) {
+				deleteError = t('admin.conditional_access.auth_strength.delete_retained', { name: target.name });
+				return;
+			}
 			deleteTarget = null;
 			deleteTypeInput = '';
+			showToast(t('admin.conditional_access.auth_strength.deleted_toast', { name: target.name }));
+		} catch (e) {
+			deleteError = parseError(e).message;
+		} finally {
+			deleting = false;
 		}
 	}
 
@@ -216,7 +221,7 @@
 								<Button
 									variant="ghost"
 									size="sm"
-									onclick={() => { deleteTarget = s; deleteTypeInput = ''; }}
+									onclick={() => { deleteError = ''; deleteTarget = s; deleteTypeInput = ''; }}
 									data-testid="as-delete-btn-{s.id}"
 								>
 									{t('admin.common.delete')}
@@ -292,10 +297,11 @@
 	<Dialog
 		open={!!deleteTarget}
 		title={t('admin.conditional_access.auth_strength.delete_title', { name: deleteTarget.name })}
-		onClose={() => { deleteTarget = null; deleteTypeInput = ''; }}
+		onClose={deleting ? undefined : () => { deleteTarget = null; deleteTypeInput = ''; }}
 	>
 		{#snippet children()}
 			<div class="as-delete-body" data-testid="as-delete-dialog">
+				{#if deleteError}<p role="alert">{deleteError}</p>{/if}
 				<p class="as-delete-blast">
 					{t('admin.conditional_access.auth_strength.delete_body')}
 				</p>
@@ -316,15 +322,15 @@
 		{/snippet}
 		{#snippet footer()}
 			<Button
-				variant="primary"
-				disabled={!deleteConfirmEnabled || deleting}
+				variant="danger"
+				disabled={!deleteConfirmEnabled || deleting || !!listError}
 				onclick={confirmDelete}
 				data-testid="as-delete-confirm-btn"
 			>
 				{#if deleting}<Spinner size={16} />{/if}
-				{t('admin.conditional_access.auth_strength.delete_token')}
+				{t('admin.common.delete')} · {deleteTarget?.name}
 			</Button>
-			<Button variant="secondary" onclick={() => { deleteTarget = null; deleteTypeInput = ''; }}>
+			<Button variant="secondary" disabled={deleting} onclick={() => { deleteTarget = null; deleteTypeInput = ''; }}>
 				{t('common.cancel')}
 			</Button>
 		{/snippet}
@@ -364,7 +370,7 @@
 
 	.as-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
 		gap: 12px;
 	}
 
@@ -388,9 +394,7 @@
 		font-size: var(--text-sm);
 		color: var(--text-primary);
 		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 
 	.as-badges { display: flex; gap: 4px; flex-shrink: 0; }

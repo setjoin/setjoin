@@ -51,7 +51,7 @@ describe('device-approval queue — all states + a11y + motion', () => {
 			),
 		);
 		render(Page);
-		expect(await screen.findByText(/showing the 100 most recent/i)).toBeTruthy();
+		expect(await screen.findByText(/showing 100 matches.*read limit.*more devices may match/i)).toBeTruthy();
 	});
 
 	it('A11Y: aria-live region announces the approve outcome', async () => {

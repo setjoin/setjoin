@@ -2146,14 +2146,12 @@
 		"gap: 8px",
 		"gap: 8px",
 		"margin-top: 8px",
-		"margin-top: 8px",
 		"margin: 4px 0 0",
 		"margin: 6px 0 0",
 		"margin: 8px 0",
 		"margin: 8px 0 0",
 		"max-width: 720px",
 		"padding: 2px 0",
-		"padding: 4px 0",
 		"padding: 4px 0",
 		"padding: 6px 10px",
 		"padding: 8px",
@@ -2226,16 +2224,11 @@
 	],
 	"routes/settings/language/+page.svelte": [
 		"gap: 8px",
-		"gap: 8px",
-		"height: 24px",
-		"margin-top: 2px",
 		"margin: 0 0 12px",
 		"margin: 0 0 16px",
 		"max-width: 640px",
 		"padding: 12px",
-		"padding: 12px 16px",
-		"padding: clamp(16px, 4vw, 28px) clamp(12px, 4vw, 24px) 48px",
-		"width: 24px"
+		"padding: clamp(16px, 4vw, 28px) clamp(12px, 4vw, 24px) 48px"
 	],
 	"routes/settings/notifications/+page.svelte": [
 		"gap: 10px",
