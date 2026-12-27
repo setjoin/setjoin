@@ -18,6 +18,7 @@ pub mod csrf;
 pub mod delegated_consent_scope_guard;
 pub mod delegation_chain_cap_guard;
 pub mod device_cache;
+pub mod elevated_pim_window_guard;
 pub mod es256;
 pub mod gates;
 pub mod groups;
