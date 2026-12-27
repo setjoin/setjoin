@@ -34,6 +34,7 @@ pub mod policy_runtime;
 pub mod principals;
 pub mod profile_jwt;
 pub mod push;
+pub mod rbac_role_depth_cap_guard;
 pub mod scope_token_binding_guard;
 pub mod session_denylist;
 pub mod session_idle_cap_guard;

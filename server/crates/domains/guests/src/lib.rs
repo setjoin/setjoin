@@ -6,6 +6,7 @@ pub mod guest_bulk_import_cap_guard;
 pub mod guest_cross_cloud_pin_guard;
 pub mod guest_domain_expire_guard;
 pub mod guest_external_sharing_guard;
+pub mod guest_federation_trust_guard;
 pub mod guest_invite_expiry_guard;
 pub mod guest_invite_rate_cap_guard;
 pub mod guest_reverify_cadence_guard;

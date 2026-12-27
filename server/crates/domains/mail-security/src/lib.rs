@@ -24,6 +24,7 @@ pub mod dane_tlsa_rollover_guard;
 pub mod dane_tlsa_verify_guard;
 pub mod dkim_body_hash_cap_guard;
 pub mod dkim_canon_abuse_guard;
+pub mod dkim_ed25519_key_pin_guard;
 pub mod dkim_key_length_floor_guard;
 pub mod dkim_key_rotation_plan;
 pub mod dkim_rotation_ledger;
