@@ -79,6 +79,7 @@ pub mod shared_inbox_rule_cap_guard;
 pub use setjoin_mime as mimeutil;
 pub mod private_policy;
 pub mod pst_header;
+pub mod pst_import_manifest;
 pub mod public_folder_acl_depth_guard;
 pub mod public_folder_post_rate_guard;
 pub mod public_folder_quota_guard;
