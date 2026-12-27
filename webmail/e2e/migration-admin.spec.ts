@@ -311,7 +311,7 @@ test.describe('T55 migration CSV validation and batch cancellation @admin', () =
 			await expect(page.getByText('Fetching', { exact: true }).first()).toBeVisible();
 
 			// CSV: quoted comma parses, the invalid row is listed for correction and only valid rows import.
-			const csv = 'source_email,target_email\n"a,b@x.test",t1@x.test\nc@x.test,d@x.test\nbad-email,e@x.test\n';
+			const csv = 'source_email,target_email,password\n"a,b@x.test",t1@x.test,"fixture,only"\nc@x.test,d@x.test,pw\nbad-email,e@x.test,pw\n';
 			await page.locator('input[type="file"][accept=".csv"]').setInputFiles({
 				name: 'targets.csv',
 				mimeType: 'text/csv',

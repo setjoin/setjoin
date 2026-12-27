@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { jmapSession } from '$lib/stores/session';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { setLocale } from '$lib/i18n';
 import { page } from '$app/state';
 import { createRawSnippet } from 'svelte';
@@ -70,6 +70,7 @@ function setAdminSession(permissions: string[]) {
 			},
 		},
 	} as any);
+	sessionResolved.set(true);
 }
 
 async function renderPage(permissions = ['guests.view', 'guests.manage']) {
@@ -103,7 +104,7 @@ describe('admin guests console', () => {
 		api.transferGuest.mockResolvedValue({ channelOwnersTransferred: 0, driveSpacesTransferred: 0 });
 	});
 
-	afterEach(() => { setLocale('en'); vi.restoreAllMocks(); });
+	afterEach(() => { sessionResolved.set(false); setLocale('en'); vi.restoreAllMocks(); });
 
 	it('lists External identity, effective expired status, and grant count; detail shows seven derived apps', async () => {
 		await renderPage();
@@ -194,10 +195,11 @@ describe('admin guests console', () => {
 	});
 
 	it('hides Guests in admin navigation without either guest permission', async () => {
-		(page as { url: { pathname: string } }).url.pathname = '/admin/guests';
+		(page as { url: { pathname: string } }).url.pathname = '/admin/roles';
 		await renderAsUser(AdminLayout, { children: emptyChildren }, { isAdmin: true });
-		setAdminSession([]);
-		await waitFor(() => expect(screen.queryByText('Guests')).not.toBeInTheDocument());
+		setAdminSession(['roles.manage']);
+		await screen.findByRole('navigation');
+		expect(screen.queryByText('Guests')).not.toBeInTheDocument();
 	});
 
 	it('an elapsed guest offers extend, never enable, and validates a future expiry client-side', async () => {
@@ -282,7 +284,35 @@ describe('admin guests console', () => {
 		expect(screen.getByText('Superseded')).toBeInTheDocument();
 		expect(screen.getByText('Showing the 10 most recent invitations.')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Revoke invitation' }));
+		const review = screen.getByRole('dialog', { name: 'Revoke invitation' });
+		expect(review).toHaveTextContent('pat@example.net');
+		await fireEvent.click(within(review).getByText('Cancel'));
+		expect(api.revokeGuestInvite).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Revoke invitation' }));
+		await fireEvent.click(within(screen.getByRole('dialog', { name: 'Revoke invitation' })).getByRole('button', { name: 'Revoke invitation' }));
 		expect(api.revokeGuestInvite).toHaveBeenCalledWith(17, '9007199254740993');
+	});
+
+	it('refreshes the pending invite when management is lost during revocation', async () => {
+		const revoke = deferred<void>();
+		api.revokeGuestInvite.mockReturnValueOnce(revoke.promise);
+		api.getGuest.mockResolvedValueOnce({
+			...detail,
+			pendingInvite: { inviteId: '9002', createdAt: '2026-07-20T00:00:00Z', expiresAt: '2099-07-20T00:00:00Z', createdByEmail: null },
+		});
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Pat Guest' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Revoke invitation' }));
+		const review = screen.getByRole('dialog', { name: 'Revoke invitation' });
+		await fireEvent.click(within(review).getByRole('button', { name: 'Revoke invitation' }));
+		expect(api.revokeGuestInvite).toHaveBeenCalledWith(17, '9002');
+		setAdminSession(['guests.view']);
+		await waitFor(() => expect(review).not.toBeInTheDocument());
+		expect(screen.getByText('9002')).toBeInTheDocument();
+		revoke.resolve(undefined);
+		expect(await screen.findByText('No pending invitation.')).toBeInTheDocument();
+		expect(screen.queryByText('9002')).toBeNull();
+		expect(api.listGuests).toHaveBeenCalledTimes(2);
 	});
 
 	it('retains an unconfirmed delivery warning only for the matching committed invite', async () => {
@@ -354,6 +384,19 @@ describe('admin guests console', () => {
 		expect(api.deleteGuestProfile).toHaveBeenCalledWith(4);
 	});
 
+	it('groups profile permissions by app and explains inactive settings until enabled', async () => {
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'New profile' }));
+		const drive = within(screen.getByRole('group', { name: 'Drive' }));
+		expect(drive.getByText(/only apply when this app is enabled/)).toBeInTheDocument();
+		expect(drive.getByRole('switch', { name: /Allow downloads/ })).not.toBeChecked();
+		await fireEvent.click(drive.getByRole('switch', { name: 'Drive' }));
+		expect(drive.queryByText(/only apply when this app is enabled/)).toBeNull();
+		expect(within(screen.getByRole('group', { name: 'Chat' })).getByText('Can post')).toBeInTheDocument();
+		expect(within(screen.getByRole('group', { name: 'Meet' })).getByText(/only apply when/)).toBeInTheDocument();
+		expect(within(screen.getByRole('group', { name: 'Devices' })).getByText('Allow native shell')).toBeInTheDocument();
+	});
+
 	it('can create the first profile from the first reachable domain', async () => {
 		api.listGuestProfiles.mockResolvedValue([]);
 		await renderPage();
@@ -423,8 +466,9 @@ describe('admin guests console', () => {
 
 	it('renders Feature-OFF on 404 (hiding Feature Registry link without system.config) and Service-Unavailable on 503 with Retry (EN & ZH)', async () => {
 		api.listGuests.mockRejectedValueOnce(Object.assign(new Error('not found'), { status: 404, requestId: 'req-guest-404' }));
-		const { unmount } = await renderPage(['guests.view']);
+		const { unmount } = await renderPage(['guests.view', 'guests.manage']);
 		expect(await screen.findByText('Feature disabled')).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'New profile' })).toBeNull();
 		expect(screen.queryByRole('link', { name: 'Open Feature Registry' })).not.toBeInTheDocument();
 		expect(screen.queryByText(/^not found$/i)).not.toBeInTheDocument();
 		unmount();
@@ -436,6 +480,30 @@ describe('admin guests console', () => {
 		expect(screen.getByText('req-guest-503')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: '重试' }));
 		await waitFor(() => expect(screen.getByText('Pat Guest')).toBeInTheDocument());
+	});
+
+	it('retires the profile editor immediately when only guest management is revoked', async () => {
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit Partner' }));
+		const save = screen.getByRole('button', { name: 'Save profile' });
+		setAdminSession(['guests.view']);
+		save.click();
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(api.updateGuestProfile).not.toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: 'Pat Guest' })).toBeInTheDocument();
+		setAdminSession(['guests.view', 'guests.manage']);
+		await screen.findByRole('button', { name: 'Edit Partner' });
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it('retires open guest data when view access is withdrawn', async () => {
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Pat Guest' }));
+		await screen.findByRole('dialog', { name: 'Pat Guest' });
+		jmapSession.set(null);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(screen.queryByText('Pat Guest')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'New profile' })).toBeNull();
 	});
 
 	it('renders ListSkeleton while the guest table is loading', async () => {

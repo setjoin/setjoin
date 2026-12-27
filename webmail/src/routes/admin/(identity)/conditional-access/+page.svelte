@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
+	import '../identity-records.css';
 	import { onMount } from 'svelte';
 	import { parseError } from '$lib/errors';
 	import {
@@ -18,7 +20,8 @@
 	} from '$lib/components/ui';
 	import type { TableColumn, TabItem } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
-	import { t } from '$lib/i18n';
+	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { t, formatDate, localeCode } from '$lib/i18n';
 	import BreakGlassBanner from '$lib/components/admin/BreakGlassBanner.svelte';
 	import BreakGlassImpactCard from '$lib/components/admin/BreakGlassImpactCard.svelte';
 	import PrincipalPicker from '$lib/components/admin/PrincipalPicker.svelte';
@@ -38,6 +41,8 @@
 	interface Grant {
 		type: string;         // 'block' | 'allow' | 'notify' | 'step_up' | 'require_acr' | 'require_strength'
 		acr?: string;         // for require_acr
+		methods?: string[];
+		tou_id?: number;
 		strength_id?: number; // for require_strength
 	}
 
@@ -125,6 +130,38 @@
 	// Trash section
 	let deletedPolicies: Policy[] = $state([]);
 	let trashLoading = $state(false);
+	let changing = $state(false);
+	let receipt = $state('');
+	let gapSource = $state('');
+	let missingTarget = $state(false);
+	const canWrite = $derived(hasPermission($adminPermissions, 'access.policy_write'));
+
+	function followLink() {
+		const query = new URLSearchParams(window.location.search);
+		if (!canWrite && query.has('gap_kind')) {
+			missingTarget = true;
+			return;
+		}
+		if (query.has('edit')) {
+			const target = policies.find((row) => String(row.id) === query.get('edit'));
+			if (target && canWrite) openEdit(target);
+			else missingTarget = true;
+		} else if (query.get('new') === '1' && canWrite) {
+			const kind = query.get('gap_kind');
+			const value = query.get('gap_value') ?? '';
+			if (!kind && !value) return openNew();
+			if (kind === 'scope' && ['role', 'group'].includes(value)) {
+				openNew();
+				form.scope_type = value;
+				gapSource = t('admin.ca.scope.' + value);
+			} else if (kind === 'client_type' && ['imap', 'smtp', 'web', 'mobile'].includes(value)) {
+				openNew();
+				form.scope_type = 'global';
+				form.conditions = JSON.stringify({ client_type: value }, null, 2);
+				gapSource = value + ' · ' + t('admin.ca.scope.global');
+			} else missingTarget = true;
+		}
+	}
 
 	// Pre-flight (derived from bgAdminIds + form exclude sets)
 	// adminIds/adminGroups: we use the break-glass admin set as a proxy for admins
@@ -158,6 +195,7 @@
 	// ── Load ──
 	onMount(async () => {
 		await load();
+		if (!listError) followLink();
 	});
 
 	async function load() {
@@ -177,21 +215,26 @@
 	// ── CRUD ──
 	function openNew() {
 		editing = null;
-		form = { ...DEFAULT_FORM };
+		gapSource = '';
+		form = structuredClone(DEFAULT_FORM);
 		formError = null;
 		creatingForPromotion = false;
 		showForm = true;
 	}
 
 	function openEdit(p: Policy) {
+		gapSource = '';
 		editing = p;
 		// ponytail: parse grant-array from actions blob if present, else derive from legacy action field.
 		let grants: Grant[] = [{ type: p.action || 'block' }];
 		let grant_operator: 'all' | 'one' = 'all';
-		const acts = p.actions as { operator?: string; grants?: Grant[] } | null;
+		const acts = p.actions as (Omit<Grant, 'type'> & { operator?: string; grants?: Grant[]; action?: string }) | null;
 		if (acts && Array.isArray(acts.grants)) {
-			grants = acts.grants;
+			grants = structuredClone($state.snapshot(acts.grants));
 			grant_operator = acts.operator === 'one' ? 'one' : 'all';
+		} else if (acts?.action) {
+			const { action, acr, methods, tou_id, strength_id } = acts;
+			grants = [{ type: action, acr, methods, tou_id, strength_id }];
 		}
 		form = {
 			name: p.name,
@@ -220,8 +263,20 @@
 		let parsedConditions: unknown;
 		try {
 			parsedConditions = JSON.parse(form.conditions);
-		} catch {
-			formError = t('admin.ca.error.invalid') + ' (conditions)';
+		} catch (error) {
+			formError = t('admin.ca.error.invalid') + ' ' + t('admin.ca.form.conditions') + ' · ' + parseError(error).message;
+			return;
+		}
+		if (!parsedConditions || typeof parsedConditions !== 'object' || Array.isArray(parsedConditions)) {
+			formError = t('admin.ca.error.invalid') + ' ' + t('admin.ca.help');
+			return;
+		}
+		if (!form.name.trim()) {
+			formError = t('admin.ca.error.invalid') + ' · ' + t('admin.ca.col.name');
+			return;
+		}
+		if (!['global', 'guests'].includes(form.scope_type) && !/^[1-9]\d*$/.test(form.scope_target)) {
+			formError = t('admin.ca.target_id');
 			return;
 		}
 
@@ -279,13 +334,14 @@
 				: '/admin/conditional-access/policies';
 			const res = await adminFetch(url, {
 				method,
+				allowStatuses: [400, 409],
 				body: JSON.stringify(body),
 			});
 			if (!res.ok) {
 				let detail = '';
 				try {
 					const errData = await res.json();
-					detail = errData?.hint ?? errData?.detail ?? errData?.message ?? '';
+					detail = errData?.hint ?? errData?.detail ?? errData?.title ?? errData?.message ?? '';
 				} catch { /* ignore */ }
 				formError = saveErrorMessage(res.status, detail);
 				creatingForPromotion = false;
@@ -322,25 +378,34 @@
 	}
 
 	async function deletePolicy(p: Policy) {
-		const prev = policies;
-		policies = policies.filter((x) => x.id !== p.id);
+		if (changing || trashLoading || !canWrite) return;
+		changing = true;
+		receipt = '';
 		try {
 			const res = await adminFetch(`/admin/conditional-access/policies/${p.id}`, {
 				method: 'DELETE',
 			});
 			if (!res.ok) throw new Error(String(res.status));
-			deletedPolicies = [...deletedPolicies, { ...p, deleted_at: new Date().toISOString() }];
+			await loadDeleted();
+			if (listError || !deletedPolicies.some((row) => row.id === p.id)) {
+				receipt = t('admin.ca.unverified', { name: p.name });
+				return;
+			}
 			showToast(t('admin.ca.trash.deleted_toast', { name: p.name }), {
 				actionLabel: t('admin.ca.trash.undo'),
 				onAction: () => restorePolicy(p),
 			});
 		} catch (e) {
-			policies = prev;
 			listError = parseError(e).message;
+		} finally {
+			changing = false;
 		}
 	}
 
 	async function restorePolicy(p: Policy) {
+		if (changing || trashLoading || !canWrite) return;
+		changing = true;
+		receipt = '';
 		try {
 			const res = await adminFetch(`/admin/conditional-access/policies/${p.id}/restore`, {
 				method: 'POST',
@@ -354,21 +419,35 @@
 				}
 				return;
 			}
-			const restored: Policy = await res.json();
-			deletedPolicies = deletedPolicies.filter((x) => x.id !== p.id);
-			policies = [...policies, restored];
-			showToast(t('admin.ca.trash.deleted_toast', { name: p.name }));
+			// The restore adapter commits with 204. A 202 is still pending.
+			if (res.status !== 204 && res.status !== 200) {
+				receipt = t('admin.ca.unverified', { name: p.name });
+				return;
+			}
+			await loadDeleted();
+			const restored = policies.find((row) => row.id === p.id);
+			receipt = !listError && restored && ['on', 'off', 'report_only'].includes(restored.state)
+				? t('admin.ca.restored', { name: restored.name, state: t(stateLabelKey(restored.state)) })
+				: t('admin.ca.unverified', { name: p.name });
 		} catch (e) {
 			listError = parseError(e).message;
+		} finally {
+			changing = false;
 		}
 	}
 
 	async function loadDeleted() {
 		trashLoading = true;
+		listError = '';
 		try {
 			const res = await adminFetch('/admin/conditional-access/policies?include_deleted=1');
-			if (!res.ok) throw new Error(String(res.status));
+			if (res.status !== 200) throw new Error(String(res.status));
 			const all: Policy[] = await res.json();
+			// Active and deleted policies share one ID space. Reject ambiguous snapshots.
+			if (new SvelteSet(all.map((row) => row.id)).size !== all.length) {
+				throw new Error(t('errors.request_failed'));
+			}
+			policies = all.filter((p) => !p.deleted_at);
 			deletedPolicies = all.filter((p) => p.deleted_at);
 		} catch (e) {
 			listError = parseError(e).message;
@@ -425,13 +504,13 @@
 	}
 </script>
 
-<div class="sj-page">
+<div class="sj-page identity-records">
 	<header class="sj-page-head">
 		<div class="sj-page-head-left">
 			<h1>{t('admin.ca.page.title')}</h1>
 		</div>
 		<div class="sj-page-head-right">
-			<Button variant="primary" size="sm" onclick={openNew}>{t('admin.ca.list.empty_cta')}</Button>
+			<Button variant="primary" size="sm" disabled={!canWrite} onclick={openNew}>{t('admin.ca.list.empty_cta')}</Button>
 		</div>
 	</header>
 
@@ -472,6 +551,11 @@
 		<SignInTrace />
 	{/if}
 
+	{#if missingTarget}
+		<p role="alert">{t('admin.ca.unavailable')} <a href="/admin/conditional-access/coverage">{t('admin.conditional_access.coverage.gaps_heading')}</a></p>
+	{/if}
+	{#if receipt}<p role="status">{receipt}</p>{/if}
+
 	<!-- List area (Policies tab) -->
 	{#if activeTab === 'policies'}
 	{#if loading}
@@ -497,7 +581,7 @@
 			{#snippet action()}
 				<div class="sj-empty-body">
 					<p>{t('admin.ca.list.empty_body')}</p>
-					<Button variant="primary" size="sm" onclick={openNew}>{t('admin.ca.list.empty_cta')}</Button>
+					<Button variant="primary" size="sm" disabled={!canWrite} onclick={openNew}>{t('admin.ca.list.empty_cta')}</Button>
 				</div>
 			{/snippet}
 		</EmptyState>
@@ -507,10 +591,11 @@
 			<Table columns={COLUMNS} rows={rows}>
 				{#snippet cell(row, col)}
 					{@const p = row as unknown as Policy}
+					{#if col.label && col.key !== 'name'}<span class="record-label" aria-hidden="true">{col.label} · </span>{/if}
 					{@const i = policies.findIndex((x) => x.id === p.id)}
 					{#if col.key === 'priority'}{p.priority}
 					{:else if col.key === 'name'}
-						<Button variant="ghost" size="sm" onclick={() => openEdit(p)}>{p.name}</Button>
+						<Button variant="ghost" size="sm" disabled={!canWrite} onclick={() => openEdit(p)}>{p.name}</Button>
 					{:else if col.key === 'state'}
 						<span data-testid="ca-state-badge">
 							<Badge
@@ -521,12 +606,17 @@
 					{:else if col.key === 'scope'}
 						{p.scope_type}:{p.scope_target || '*'}
 					{:else if col.key === 'updated'}
-						<span class="sj-muted">{p.updated_at}</span>
+						{#if Number.isFinite(Date.parse(p.updated_at))}
+							<details class="sj-muted">
+								<summary>{formatDate(p.updated_at)}</summary>
+								<time datetime={p.updated_at}>{new Date(p.updated_at).toLocaleString(localeCode(), { timeZoneName: 'short' })}</time>
+							</details>
+						{:else}{p.updated_at}{/if}
 					{:else if col.key === 'actions'}
 						<div class="sj-actions">
-							<Button variant="ghost" size="sm" onclick={() => reorder(i, i - 1)} disabled={i === 0}>{t('admin.ca.col.move_up')}</Button>
-							<Button variant="ghost" size="sm" onclick={() => reorder(i, i + 1)} disabled={i >= policies.length - 1}>{t('admin.ca.col.move_down')}</Button>
-							<Button variant="ghost" size="sm" onclick={() => deletePolicy(p)}>{t('admin.common.delete')}</Button>
+							<Button variant="ghost" size="sm" onclick={() => reorder(i, i - 1)} disabled={!canWrite || changing || trashLoading || i === 0}>{t('admin.ca.col.move_up')}</Button>
+							<Button variant="ghost" size="sm" onclick={() => reorder(i, i + 1)} disabled={!canWrite || changing || trashLoading || i >= policies.length - 1}>{t('admin.ca.col.move_down')}</Button>
+							<Button variant="ghost" size="sm" disabled={!canWrite || changing || trashLoading} onclick={() => deletePolicy(p)}>{t('admin.common.delete')}</Button>
 						</div>
 					{/if}
 				{/snippet}
@@ -535,9 +625,9 @@
 	{/if}
 
 	<!-- Trash section — collapsible, loads on expand (D2 soft-delete) -->
-	{#if activeTab === 'policies' && deletedPolicies.length > 0}
+	{#if !loading}
 		<details class="ca-trash-section" data-testid="trash-section">
-			<summary class="ca-trash-summary" onclick={loadDeleted}>
+			<summary class="ca-trash-summary" onclick={() => { if (!changing && !trashLoading) void loadDeleted(); }}>
 				{t('admin.ca.trash.section_title')}
 				{#if trashLoading}<Spinner size={16} />{/if}
 			</summary>
@@ -545,11 +635,11 @@
 				{#each deletedPolicies as dp (dp.id)}
 					<div class="ca-trash-row" data-testid="trash-row">
 						<span class="ca-trash-name">{dp.name}</span>
-						<Badge variant="neutral" label={t('admin.ca.state.off')} />
+						<Badge variant="neutral" label={t(stateLabelKey(dp.state))} />
 						<Button
 							variant="secondary"
 							size="sm"
-							onclick={() => restorePolicy(dp)}
+							disabled={!canWrite || changing || trashLoading} onclick={() => restorePolicy(dp)}
 							data-testid="trash-restore-btn"
 						>
 							{t('admin.ca.trash.restore')}
@@ -571,6 +661,7 @@
 		>
 			{#snippet children()}
 				<div class="sj-form">
+					{#if gapSource}<p>{t('admin.ca.draft', { gap: gapSource })}</p>{/if}
 					<Input
 						label={t('admin.common.edit') + ' — ' + t('admin.ca.col.name')}
 						value={form.name}
@@ -622,7 +713,7 @@
 								label={t('admin.ca.form.target_label')}
 								value={form.scope_target}
 								oninput={(e) => (form.scope_target = (e.target as HTMLInputElement).value)}
-								placeholder={t('admin.ca.form.target_placeholder')}
+								placeholder={t('admin.ca.target_id')}
 								disabled={form.scope_type === 'global' || form.scope_type === 'guests'}
 							/>
 						</div>
@@ -711,11 +802,15 @@
 					<div class="sj-form-group">
 						<label class="sj-form-label" for="ca-conditions">{t('admin.ca.form.conditions')}</label>
 						<textarea
-							id="ca-conditions"
+							id="ca-conditions" aria-describedby="ca-help"
 							class="sj-textarea"
 							rows={4}
 							bind:value={form.conditions}
 						></textarea>
+						<div id="ca-help">
+							{t('admin.ca.help')}
+							<code>{JSON.stringify({ client_type: 'web', country_in: ['DE'], location_in: 42 })}</code>
+						</div>
 					</div>
 
 					<!-- Inline error area (409 HINT surfaced here) -->
@@ -729,7 +824,7 @@
 			{#snippet footer()}
 				<Button
 					variant="primary"
-					disabled={saving}
+					disabled={!canWrite || saving}
 					onclick={savePolicy}
 				>
 					{#if saving}<Spinner size={16} />{/if}
@@ -776,6 +871,13 @@
 </div>
 
 <style>
+	@media (max-width: 1024px) {
+		.sj-page :global(.sj-table td:first-child) { order: 1; }
+		.sj-page :global(.sj-table td:last-child) { order: 2; }
+		.sj-actions, .ca-trash-row, .sj-form-row { flex-wrap: wrap; }
+		.sj-form-col { min-width: min(100%, 12rem); }
+	}
+
 	.sj-page { max-width: 980px; }
 	.sj-page-head {
 		display: flex;
@@ -794,6 +896,12 @@
 	}
 	.sj-page-head-right { display: flex; gap: 8px; align-items: center; }
 
+	.identity-records :global(.sj-table td:nth-child(2) button) {
+		white-space: normal;
+		overflow-wrap: anywhere;
+		height: auto;
+		max-width: min(100%, 16rem);
+	}
 	.sj-muted { color: var(--text-secondary); font-size: var(--text-xs); }
 	.sj-actions { display: flex; gap: 4px; }
 	.sj-form { display: flex; flex-direction: column; gap: 12px; }

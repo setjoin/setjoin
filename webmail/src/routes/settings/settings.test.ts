@@ -2,12 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { beforeNavigate, goto } from '$app/navigation';
 import { jmapSession } from '$lib/stores/session';
+import SettingsPage from './+page.svelte';
 import { agentPendingStore } from '$lib/stores/agentPending.svelte';
 
 describe('Settings Page — Task 6 four-card layout', () => {
-	let SettingsPage: any;
-
-	beforeEach(async () => {
+	beforeEach(() => {
 		// Mock fetch with a flexible implementation
 		const mockFetch = vi.fn(() =>
 			Promise.resolve({
@@ -29,11 +28,7 @@ describe('Settings Page — Task 6 four-card layout', () => {
 			removeItem: vi.fn()
 		});
 
-		// Dynamic import once mocks are in place (cached after first test; warm-up can exceed default 10s)
-		if (!SettingsPage) {
-			SettingsPage = (await import('./+page.svelte')).default;
-		}
-	}, 30_000);
+	});
 
 	afterEach(() => {
 		vi.unstubAllGlobals();
@@ -88,8 +83,6 @@ describe('Settings Page — Task 6 four-card layout', () => {
 
 // ── Parity-audit remediation: saveProfile must surface server failures ──
 describe('Settings Page — profile save error handling', () => {
-	let SettingsPage: any;
-
 	afterEach(() => {
 		vi.unstubAllGlobals();
 	});
@@ -115,7 +108,6 @@ describe('Settings Page — profile save error handling', () => {
 			removeItem: vi.fn()
 		});
 
-		SettingsPage = (await import('./+page.svelte')).default;
 		render(SettingsPage);
 
 		const saveBtn = screen.getByRole('button', { name: /Save changes/ });
@@ -142,7 +134,6 @@ describe('Settings Page — profile save error handling', () => {
 			removeItem: vi.fn(),
 		});
 
-		SettingsPage = (await import('./+page.svelte')).default;
 		render(SettingsPage);
 
 		const nameInput = screen.getByLabelText('Display name');
@@ -164,9 +155,7 @@ describe('Settings Page — profile save error handling', () => {
 });
 
 describe('Settings Page — Connected Agents link & live badge gating', () => {
-	let SettingsPage: any;
-
-	beforeEach(async () => {
+	beforeEach(() => {
 		jmapSession.set(null);
 		agentPendingStore.reset();
 		vi.stubGlobal(
@@ -179,10 +168,7 @@ describe('Settings Page — Connected Agents link & live badge gating', () => {
 			setItem: vi.fn(),
 			removeItem: vi.fn(),
 		});
-		if (!SettingsPage) {
-			SettingsPage = (await import('./+page.svelte')).default;
-		}
-	}, 30_000);
+	});
 
 	afterEach(() => {
 		jmapSession.set(null);

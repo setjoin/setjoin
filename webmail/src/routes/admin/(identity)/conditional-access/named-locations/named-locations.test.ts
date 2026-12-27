@@ -228,10 +228,43 @@ describe('named-locations page — SOFT-DELETE', () => {
 		expect(screen.getByTestId('nl-delete-dialog')).toBeTruthy();
 	});
 
+	it('blocks deletion when policy references cannot be verified', async () => {
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([makeLocation()]))
+			.mockRejectedValueOnce(new Error('Policies unavailable'));
+		vi.stubGlobal('fetch', fetchMock);
+		render(NamedLocationsPage);
+		await fireEvent.click(await screen.findByTestId('nl-delete-btn-1'));
+		expect(await screen.findByText('Could not verify policy references.')).toBeVisible();
+		const confirm = screen.getByTestId('nl-delete-confirm-btn');
+		expect(confirm).toBeDisabled();
+		await fireEvent.click(confirm);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ conditions: [] },
+		{ conditions: { location_in: '1' } },
+		{ conditions: { location_trusted: 'false' } },
+	])('blocks deletion on malformed policy conditions (%#)', async ({ conditions }) => {
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([makeLocation()]))
+			.mockResolvedValueOnce(Response.json([{ name: 'Office gate', conditions }]));
+		vi.stubGlobal('fetch', fetchMock);
+		render(NamedLocationsPage);
+		await fireEvent.click(await screen.findByTestId('nl-delete-btn-1'));
+		expect(await screen.findByText('Could not verify policy references.')).toBeVisible();
+		const confirm = screen.getByTestId('nl-delete-confirm-btn');
+		expect(confirm).toBeDisabled();
+		await fireEvent.click(confirm);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
 	it('reloads deleted locations after DELETE and keeps same-name rows separately restorable', async () => {
 		const old = makeLocation({ id: 2, deleted_at: '2026-01-01T12:00:00Z' });
 		const fetchMock = vi.fn<typeof fetch>()
 			.mockResolvedValueOnce(Response.json([makeLocation(), old]))
+			.mockResolvedValueOnce(Response.json([{ name: 'Office gate', conditions: { location_in: 1 } }]))
 			.mockResolvedValueOnce(new Response(null, { status: 204 }))
 			.mockResolvedValueOnce(Response.json([
 				makeLocation({ deleted_at: '2026-01-02T00:00:00Z' }), old
@@ -240,11 +273,12 @@ describe('named-locations page — SOFT-DELETE', () => {
 		render(NamedLocationsPage);
 		await waitFor(() => expect(screen.getByTestId('nl-card-1')).toBeTruthy());
 		await fireEvent.click(screen.getByTestId('nl-delete-btn-1'));
+		expect(await screen.findByText('Office gate')).toBeVisible();
 		await fireEvent.click(screen.getByTestId('nl-delete-confirm-btn'));
 		await screen.findByTestId('nl-empty');
-		expect(fetchMock.mock.calls[1][0]).toBe('/api/admin/conditional-access/named-locations/1');
-		expect(fetchMock.mock.calls[1][1]?.method).toBe('DELETE');
-		expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/admin/conditional-access/named-locations?include_deleted=1');
+		expect(fetchMock.mock.calls[2][0]).toBe('/api/admin/conditional-access/named-locations/1');
+		expect(fetchMock.mock.calls[2][1]?.method).toBe('DELETE');
+		expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/admin/conditional-access/named-locations?include_deleted=1');
 		await fireEvent.click(screen.getByTestId('nl-trash-toggle'));
 		expect(screen.getByTestId('nl-restore-btn-1')).toBeInTheDocument();
 		expect(screen.getByTestId('nl-restore-btn-2')).toBeInTheDocument();
@@ -267,6 +301,25 @@ describe('named-locations page — SOFT-DELETE', () => {
 		expect(screen.getByTestId('nl-restore-btn-2')).toBeEnabled();
 	});
 
+	it.each([
+		{ id: 2, contradictory: false },
+		{ id: 1, contradictory: true },
+	])('withholds restore confirmation for an inconsistent receipt or snapshot (%#)', async ({ id, contradictory }) => {
+		const deleted = makeLocation({ deleted_at: '2026-01-02T00:00:00Z' });
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([deleted]))
+			.mockResolvedValueOnce(Response.json({ id }))
+			.mockResolvedValueOnce(Response.json(contradictory ? [makeLocation(), deleted] : [makeLocation()]));
+		vi.stubGlobal('fetch', fetchMock);
+		render(Toast);
+		render(NamedLocationsPage);
+		await fireEvent.click(await screen.findByTestId('nl-trash-toggle'));
+		await fireEvent.click(screen.getByTestId('nl-restore-btn-1'));
+		expect(await screen.findByText(/Could not verify the result/)).toBeVisible();
+		expect(screen.queryByRole('link', { name: 'Restored Corporate HQ' })).toBeNull();
+		expect(fetchMock).toHaveBeenCalledTimes(contradictory ? 3 : 2);
+	});
+
 	it('loads deleted locations on entry and reloads the active row after restore', async () => {
 		const loc = makeLocation({ deleted_at: '2026-01-02T00:00:00Z' });
 		const fetchMock = vi.fn<typeof fetch>()
@@ -283,6 +336,7 @@ describe('named-locations page — SOFT-DELETE', () => {
 		expect(fetchMock.mock.calls[1][1]?.method).toBe('POST');
 		expect((await screen.findByTestId('nl-card-1')).textContent).toContain('10.0.0.0/8');
 		expect(screen.getByTestId('nl-trusted-badge-1')).toBeTruthy();
+		expect(screen.getByRole('link', { name: 'Restored Corporate HQ' })).toHaveAttribute('href', '#location-1');
 		expect(screen.queryByTestId('nl-trash-toggle')).toBeNull();
 	});
 });

@@ -5,7 +5,7 @@ import CalendarApp from './CalendarApp.svelte';
 import ContactsApp from './ContactsApp.svelte';
 import TasksApp from './TasksApp.svelte';
 import { Toast, clearToasts } from '$lib/components/ui';
-import { calendars, reset as resetCalendar, selectedDate, viewMode as calViewMode } from '$lib/stores/calendar';
+import { calendars, openSharedCalendar, reset as resetCalendar, selectedDate, viewMode as calViewMode } from '$lib/stores/calendar';
 import { calendarEvents } from '$lib/stores/calendarEvents.svelte';
 import { addressBooks, reset as resetContacts } from '$lib/stores/contacts';
 import { resetGroups } from '$lib/stores/contactGroups';
@@ -123,6 +123,8 @@ const TASK_RECONNECT: Task = {
 };
 
 function createLifecycleHarness() {
+	let sharedAccess: 'read' | 'freebusy' | null = 'read';
+	let sharedOccurrence: 'public' | 'private' | 'removed' = 'public';
 	let currentEvents: CalendarEvent[] = [CAL_INIT_EVENT];
 	let currentContacts: ContactCard[] = [CONTACT_INIT];
 	let currentTasks: Task[] = [TASK_INIT];
@@ -203,6 +205,16 @@ function createLifecycleHarness() {
 					} else {
 						responses.push([name, { list: [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }], state: 'c1' }, callId]);
 					}
+				} else if (name === 'Calendar/getShared') {
+					const list = sharedAccess ? [{ id: 'shared', name: 'Shared', shareLevel: sharedAccess }] : [];
+					responses.push([name, { list }, callId]);
+				} else if (name === 'CalendarEvent/getShared') {
+					const event = { ...CAL_INIT_EVENT, id: 'other', calendarId: 'shared',
+						isReadOnly: true, isAllDay: false, timeZone: 'UTC', status: 'confirmed', recurrenceRule: null,
+						...(sharedAccess === 'read' && sharedOccurrence === 'public'
+							? { title: 'Shared appointment', location: 'Private room', description: 'Private notes' }
+							: { title: 'Busy', location: null, description: null }) };
+					responses.push([name, { list: sharedOccurrence === 'removed' ? [] : [event] }, callId]);
 				} else if (name === 'Identity/get') {
 					responses.push([name, { list: [], state: 'i1' }, callId]);
 				} else if (name === 'Calendar/delegateList') {
@@ -376,6 +388,12 @@ function createLifecycleHarness() {
 		pendingTaskSet,
 		recordedContactFilters,
 		recordedGalQueries,
+		setSharedOccurrence(state: 'private' | 'removed') {
+			sharedOccurrence = state;
+		},
+		setSharedAccess(level: 'freebusy' | null) {
+			sharedAccess = level;
+		},
 		holdCalendarInitOnce() {
 			holdNextCalendarGet = true;
 		},
@@ -475,6 +493,51 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 	});
 
 	describe('CalendarApp', () => {
+		it.each(['freebusy', null, 'private', 'removed'] as const)('clears shared details on reconnect after %s', async (level) => {
+			const h = createLifecycleHarness();
+			const view = render(CalendarApp);
+			await screen.findByText(/Cal Initial Event/);
+			await openSharedCalendar('alice@example.test');
+			await calendarEvents.reload();
+			await fireEvent.click(await screen.findByText(/Shared appointment/));
+			const dialog = await screen.findByRole('dialog');
+			expect(dialog).toHaveTextContent('Private room');
+			expect(dialog).toHaveTextContent('Private notes');
+
+			if (level === 'private' || level === 'removed') h.setSharedOccurrence(level);
+			else h.setSharedAccess(level);
+			await triggerControlledReconnect();
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(screen.queryByText(/Shared appointment/)).toBeNull();
+			expect(calendarEvents.events).toEqual(level && level !== 'removed'
+				? [CAL_INIT_EVENT, expect.objectContaining({ calendarId: 'shared', title: 'Busy' })]
+				: [CAL_INIT_EVENT]);
+			expect(get(calendarEvents.sharedOwners)).toEqual(level ? ['alice@example.test'] : []);
+			if (level === 'private' || level === 'removed') {
+				expect(get(calendars).find((c) => c.id === 'shared')?.shareLevel).toBe('read');
+			}
+			view.unmount();
+		});
+
+		it('reconciles the same attendee copy on reconnect after a move and a retained cancellation', async () => {
+			const h = createLifecycleHarness();
+			const view = render(CalendarApp);
+			await screen.findByText(/Cal Initial Event/);
+
+			const moved = { ...CAL_RECONNECT_EVENT, id: CAL_INIT_EVENT.id, status: 'confirmed' };
+			h.setEvents([moved]);
+			await triggerControlledReconnect();
+			await screen.findByText(/Cal Reconnected Event/);
+			expect(screen.queryByText(/Cal Initial Event/)).toBeNull();
+			expect(calendarEvents.events).toEqual([moved]);
+
+			h.setEvents([{ ...moved, status: 'cancelled' }]);
+			await triggerControlledReconnect();
+			await waitFor(() => expect(screen.queryByText(/Cal Reconnected Event/)).toBeNull());
+			expect(calendarEvents.events).toEqual([]);
+			view.unmount();
+		});
+
 		it('normal-order control: live view refreshes once on reconnect, closed view refreshes zero times', async () => {
 			const h = createLifecycleHarness();
 			const coord = getWebmailSyncCoordinator('member');

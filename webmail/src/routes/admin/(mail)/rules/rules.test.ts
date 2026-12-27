@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
-import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 
@@ -182,7 +182,26 @@ describe('admin mail rules and DLP workflows', () => {
 		await fireEvent.click(toggle);
 		await waitFor(() => expect(api.update).toHaveBeenCalledWith(2, { enabled: false }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(2));
+	});
+
+	it('requires a successful read and fresh confirmation after a 503 rule delete', async () => {
+		await renderPage();
+		api.remove.mockRejectedValueOnce(Object.assign(new Error('Unavailable'), { status: 503 }));
+		api.list.mockRejectedValueOnce(new Error('Read failed'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(screen.queryByRole('button', { name: 'Delete rule' })).toBeNull();
+		expect(api.list).toHaveBeenCalledTimes(2);
+		await fireEvent.click(retry);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
+		expect(api.list).toHaveBeenCalledTimes(3);
+		expect(api.remove).toHaveBeenCalledTimes(1);
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+		expect(api.remove).toHaveBeenCalledTimes(2);
 	});
 
 	it('requires a successful pattern load before replacing the list, including after a failed refresh', async () => {
@@ -218,12 +237,13 @@ describe('admin mail rules and DLP workflows', () => {
 		expect(api.fetch).toHaveBeenCalledTimes(1);
 	});
 
-	it('keeps the draft and prevents a second write after losing the save response', async () => {
+	it.each(['lost response', 'HTTP 408'])('keeps the draft and prevents a second write after a %s', async (failure) => {
 		await renderPage();
 		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
 		await fireEvent.click(await screen.findByRole('button', { name: 'Edit pattern' }));
 		await fireEvent.input(screen.getByLabelText('Pattern name'), { target: { value: 'New name' } });
-		api.fetch.mockRejectedValueOnce(new Error('Interrupted'));
+		if (failure === 'HTTP 408') api.fetch.mockResolvedValueOnce(new Response(null, { status: 408 }));
+		else api.fetch.mockRejectedValueOnce(new Error('Interrupted'));
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 		expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t confirm');
 		expect(screen.getByLabelText('Pattern name')).toHaveValue('New name');
@@ -313,6 +333,7 @@ describe('admin mail rules and DLP workflows', () => {
 
 		await waitFor(() => expect(screen.getByRole('button', { name: 'Remove pattern' })).toBeEnabled());
 		await fireEvent.click(screen.getByRole('button', { name: 'Remove pattern' }));
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove' }));
 		await waitFor(() => expect(api.fetch.mock.calls.filter(([, init]) => init?.method === 'PUT').length).toBeGreaterThan(1));
 	});
 
@@ -384,10 +405,62 @@ describe('admin mail rules and DLP workflows', () => {
 		expect(api.list).toHaveBeenCalledTimes(2);
 	});
 
-	it('renders empty and failure states without inventing rule data', async () => {
+	it('names switches and cancels both removals without writes', async () => {
+		const rows = [{ id: 1, name: 'First', enabled: true }, { id: 2, name: 'Second', enabled: false }];
+		api.list.mockResolvedValueOnce(listResponse(rows));
+		api.fetch.mockResolvedValueOnce({ ok: true, json: async () => rows.map(row => ({ ...row, regex: 'ok', severity: 'low' })) });
+		await renderPage();
+		for (const name of ['Delete rule', 'Remove pattern']) {
+			if (name === 'Remove pattern') await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
+			expect(await screen.findByRole('switch', { name: 'First' })).toHaveAttribute('aria-checked', 'true');
+			expect(screen.getByRole('switch', { name: 'Second' })).toHaveAttribute('aria-checked', 'false');
+			await fireEvent.click(screen.getAllByRole('button', { name })[1]);
+			const dialog = screen.getByRole('dialog');
+			expect(dialog).toHaveTextContent('Second');
+			expect(dialog).toHaveTextContent(/no longer/);
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+			expect(screen.getAllByRole('switch')).toHaveLength(2);
+		}
+		expect(api.remove).not.toHaveBeenCalled();
+		expect(api.fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('distinguishes zero matches from an untested sample and invalidates on input', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
+		const sample = await screen.findByLabelText('Sample text');
+		await fireEvent.input(sample, { target: { value: 'nothing' } });
+		expect(screen.getByText('Not tested')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+		expect(screen.getByText('Matches: 0')).toBeInTheDocument();
+		await fireEvent.input(sample, { target: { value: '1234' } });
+		expect(screen.queryByText('Matches: 0')).toBeNull();
+		expect(screen.getByText('Not tested')).toBeInTheDocument();
+	});
+
+	it.each(['ok', 'miss'])('omits the total for incomplete checks of "%s" and keeps known matches', async (sample) => {
+		api.fetch.mockResolvedValueOnce({ ok: true, json: async () => [
+			{ name: 'Good', regex: 'ok', enabled: true, severity: 'high' },
+			{ name: 'Broken', regex: '[', enabled: true, severity: 'high' },
+			{ name: 'Off', regex: '[', enabled: false, severity: 'high' }
+		] });
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
+		await fireEvent.input(await screen.findByLabelText('Sample text'), { target: { value: sample } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+		expect(screen.queryByText(/^Matches:/)).toBeNull();
+		if (sample === 'ok') expect(screen.getByText('Good (high)')).toBeInTheDocument();
+		expect(screen.getByText('Could not check: Broken')).toBeInTheDocument();
+	});
+
+	it('shows an empty list only after a successful retry', async () => {
+		api.list.mockRejectedValueOnce(new Error('Rules unavailable'));
 		api.list.mockResolvedValueOnce(listResponse([]));
 		await renderPage();
-		expect(screen.getByText('No rules configured.')).toBeInTheDocument();
+		expect(screen.getByRole('alert')).toHaveTextContent('Rules unavailable');
+		expect(screen.queryByText('No rules configured.')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('No rules configured.')).toBeInTheDocument();
 	});
 
 	it('locks TransportEditor, competing rule controls, forwarding forms, and tabs through PUT and confirming refresh (P1-03)', async () => {
@@ -601,6 +674,7 @@ describe('admin mail rules and DLP workflows', () => {
 		let finishDelete!: () => void;
 		api.remove.mockImplementationOnce(() => new Promise<unknown>(resolve => { finishDelete = () => resolve({}); }));
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete rule' })[1]);
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(10));
 		expect(screen.getByRole('button', { name: 'Save rule' })).toBeDisabled();
 		finishDelete();

@@ -137,6 +137,7 @@ async function addTargetRow(sourceEmail: string, targetEmail: string) {
 	await fireEvent.click(screen.getByRole('button', { name: '+ Add User' }));
 	await fireEvent.input(screen.getByLabelText('Source Email'), { target: { value: sourceEmail } });
 	await fireEvent.input(screen.getByLabelText('Target Email'), { target: { value: targetEmail } });
+	await fireEvent.input(screen.getByPlaceholderText('User password'), { target: { value: 'fixture-only' } });
 	await fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 }
 
@@ -180,6 +181,44 @@ describe('T55 CSV validation and confirmation', () => {
 		resetStores();
 	});
 
+	it('requires IMAP credentials before any EWS tab visit and accounts for missing passwords', async () => {
+		const fetchMock = installFetch({ jobs: () => [] });
+		const { container } = await renderPage();
+		await uploadCsv(container, 'source_email,target_email\na@x.test,b@x.test\n');
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('missing required columns: password'));
+		await uploadCsv(container, 'source_email,target_email,password\na@x.test,b@x.test,"fixture,only"\nc@x.test,d@x.test,\n');
+		await waitFor(() => expect(screen.getByText('Valid: 1')).toBeInTheDocument());
+		expect(screen.getByText('Needs correction: 1')).toBeInTheDocument();
+		expect(document.body.textContent).not.toContain('fixture,only');
+		await fireEvent.click(screen.getByRole('button', { name: 'Import valid (1)' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Migration (1 user)' }));
+		const request = fetchMock.mock.calls.find(([url]) => url === '/api/admin/migration/start');
+		expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({
+			source_type: 'imap', auth_mode: 'per_user',
+			targets: [{ source_email: 'a@x.test', target_email: 'b@x.test', password: 'fixture,only' }],
+		});
+	});
+
+	it('discards imported, pending and preview passwords on IMAP host changes', async () => {
+		installFetch({ jobs: () => [] });
+		const { container } = await renderPage();
+		const host = await screen.findByDisplayValue('imap.source.test');
+		await addTargetRow('old@x.test', 'old@y.test');
+		await fireEvent.click(screen.getByRole('button', { name: '+ Add User' }));
+		const pending = screen.getByPlaceholderText('User password');
+		await fireEvent.input(pending, { target: { value: 'pending' } });
+		await uploadCsv(container, 'source_email,target_email,password\na@x.test,b@x.test,secret\n');
+		await screen.findByText('CSV Preview: targets.csv');
+		await fireEvent.input(host, { target: { value: 'other.test' } });
+		expect(screen.queryByText('CSV Preview: targets.csv')).not.toBeInTheDocument();
+		expect(pending).toHaveValue('');
+		const rowPassword = screen.getByLabelText('Password old@x.test');
+		await fireEvent.input(rowPassword, { target: { value: 'uncommitted' } });
+		await fireEvent.input(host, { target: { value: 'another.test' } });
+		expect(screen.getByLabelText('Password old@x.test')).toHaveValue('');
+		expect(screen.getByRole('button', { name: 'Start Migration (1 user)' })).toBeDisabled();
+	});
+
 	it('P4/P5: reconciles every data row, imports only valid rows, clears the file input and can re-read the same file', async () => {
 		installFetch({ jobs: () => [job(1, 'pending', 5, 'imap')] });
 		const { container } = await renderPage();
@@ -187,12 +226,12 @@ describe('T55 CSV validation and confirmation', () => {
 		expect(screen.getByRole('heading', { name: 'Migration Targets (1)' })).toBeInTheDocument();
 
 		const csv = [
-			'source_email,target_email,note',
-			'"a,b@x.test",t1@x.test,"hello, world"',
-			'existing@x.test,exist@x.test,old',
-			'c@x.test,d@x.test,first',
-			'c@x.test,d@x.test,second',
-			'bad-email,e@x.test,no',
+			'source_email,target_email,password,note',
+			'"a,b@x.test",t1@x.test,pw,"hello, world"',
+			'existing@x.test,exist@x.test,pw,old',
+			'c@x.test,d@x.test,pw,first',
+			'c@x.test,d@x.test,pw,second',
+			'bad-email,e@x.test,pw,no',
 			'short',
 		].join('\r\n');
 		const { input } = await uploadCsv(container, csv);
@@ -252,7 +291,7 @@ describe('T55 CSV validation and confirmation', () => {
 	it('P6: source, auth-mode and target-list changes drop the preview; a new file error never shows the old preview', async () => {
 		installFetch({ jobs: () => [job(1, 'pending', 5, 'imap')] });
 		const { container } = await renderPage();
-		const csv = 'source_email,target_email\na@x.test,b@x.test\n';
+		const csv = 'source_email,target_email,password\na@x.test,b@x.test,pw\n';
 
 		await uploadCsv(container, csv);
 		await waitFor(() => expect(screen.getByText('CSV Preview: targets.csv')).toBeInTheDocument());
@@ -274,6 +313,14 @@ describe('T55 CSV validation and confirmation', () => {
 		await fireEvent.click(screen.getByLabelText('Per-User Credentials'));
 		expect(screen.queryByText('CSV Preview: targets.csv')).not.toBeInTheDocument();
 		expect(screen.getByRole('heading', { name: 'Migration Targets (1)' })).toBeInTheDocument();
+
+		const start = screen.getByRole('button', { name: 'Start Migration (1 user)' });
+		expect(start).toBeDisabled();
+		await fireEvent.change(screen.getByLabelText('Password other@x.test'), { target: { value: 'replacement' } });
+		expect(start).toBeDisabled();
+		await fireEvent.input(screen.getByPlaceholderText('Service account password'), { target: { value: 'service' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save EWS Config' }));
+		await waitFor(() => expect(start).toBeEnabled());
 
 		// A file error while a preview was open clears the old preview.
 		await uploadCsv(container, 'source_email,target_email,password\na@x.test,b@x.test,pw\n');
@@ -316,10 +363,10 @@ describe('T55 CSV validation and confirmation', () => {
 		await waitFor(() => expect(alertText()).toContain('The CSV file is empty.'));
 		expect(screen.queryByRole('button', { name: /^Import valid/ })).not.toBeInTheDocument();
 
-		await uploadCsv(container, 'source_email\na@x.test\n', 'header.csv');
+		await uploadCsv(container, 'source_email,password\na@x.test,pw\n', 'header.csv');
 		await waitFor(() => expect(alertText()).toContain('The CSV header is missing required columns: target_email.'));
 
-		await uploadCsv(container, 'source_email,target_email\na@x.test,b@x.test\n', 'good.csv');
+		await uploadCsv(container, 'source_email,target_email,password\na@x.test,b@x.test,pw\n', 'good.csv');
 		await waitFor(() => expect(screen.getByText('CSV Preview: good.csv')).toBeInTheDocument());
 		await uploadCsv(container, 'x'.repeat(MAX_CSV_CHARS + 1), 'big.csv');
 		await waitFor(() => expect(alertText()).toContain('The CSV file is too large (limit: 1000000 characters).'));
@@ -701,7 +748,7 @@ describe('T55 selection and batch cancellation', () => {
 		setLocale('zh');
 		installFetch({ jobs: () => [job(1, 'pending', 5, 'imap')] });
 		const { container } = await renderPage();
-		await uploadCsv(container, 'source_email,target_email\na@x.test,b@x.test\nbad-email,e@x.test\n');
+		await uploadCsv(container, 'source_email,target_email,password\na@x.test,b@x.test,pw\nbad-email,e@x.test,pw\n');
 		await waitFor(() => expect(screen.getByText('CSV 预览：targets.csv')).toBeInTheDocument());
 		expect(screen.getByText('总计：2')).toBeInTheDocument();
 		expect(screen.getByText('有效：1')).toBeInTheDocument();
@@ -772,7 +819,7 @@ describe('T55 continuation: edge cases, permissions, localization and a11y', () 
 	it('P6: enforces the CSV limit in characters, not in UTF-8 bytes', async () => {
 		installFetch({ jobs: () => [] });
 		const { container } = await renderPage();
-		const content = `source_email,target_email,note\na@x.test,b@x.test,${'汉'.repeat(400_000)}\n`;
+		const content = `source_email,target_email,password,note\na@x.test,b@x.test,pw,${'汉'.repeat(400_000)}\n`;
 		expect(content.length).toBeLessThan(MAX_CSV_CHARS);
 		const { file } = await uploadCsv(container, content, 'multibyte.csv');
 		expect(file.size).toBeGreaterThan(MAX_CSV_CHARS);
@@ -784,7 +831,7 @@ describe('T55 continuation: edge cases, permissions, localization and a11y', () 
 	it('P4: delimiter-only CSV rows remain visible in the preview as correction rows', async () => {
 		installFetch({ jobs: () => [] });
 		const { container } = await renderPage();
-		await uploadCsv(container, 'source_email,target_email\na@x.test,b@x.test\n,\n', 'delimiters.csv');
+		await uploadCsv(container, 'source_email,target_email,password\na@x.test,b@x.test,pw\n,,\n', 'delimiters.csv');
 		await waitFor(() => expect(screen.getByText('CSV Preview: delimiters.csv')).toBeInTheDocument());
 		expect(screen.getByText('Total: 2')).toBeInTheDocument();
 		expect(screen.getByText('Valid: 1')).toBeInTheDocument();
@@ -816,8 +863,8 @@ describe('T55 continuation: edge cases, permissions, localization and a11y', () 
 			}
 		}
 		vi.stubGlobal('FileReader', ControlledFileReader);
-		const firstCsv = 'source_email,target_email\nfirst@x.test,t1@x.test\n';
-		const secondCsv = 'source_email,target_email\nsecond@x.test,t2@x.test\n';
+		const firstCsv = 'source_email,target_email,password\nfirst@x.test,t1@x.test,pw\n';
+		const secondCsv = 'source_email,target_email,password\nsecond@x.test,t2@x.test,pw\n';
 		await uploadCsv(container, firstCsv, 'first.csv');
 		await uploadCsv(container, secondCsv, 'second.csv');
 		expect(readers).toHaveLength(2);

@@ -21,7 +21,7 @@
 	import { t, locale, localeCode } from '$lib/i18n';
 	import {
 		calendars, selectedDate, selectedCalendarIds, viewMode,
-		visibleCalendarIds, loadCalendars, toggleCalendarVisibility,
+		visibleCalendarIds, sharedOwners, loadCalendars, toggleCalendarVisibility,
 		getViewRange, findFreeSlots, identities, loadIdentities,
 		openSharedCalendar, listDelegations, rsvpOnBehalf,
 		sendMeetingUpdate, proposeNewTime, importEvents, readCalendarEvent, readCalendarAvailability, searchCalendarPeople
@@ -108,7 +108,7 @@
 	let proposeEnd = $state('');
 	let showModal = $state(false);
 	let modalMode = $state<'create' | 'edit' | 'detail'>('create');
-	let editingEvent = $state<CalendarEvent | null>(null);
+	let editingEvent = $state.raw<CalendarEvent | null>(null);
 
 	let form = $state({
 		title: '',
@@ -409,6 +409,8 @@
 					refresh: async () => {
 						if (!alive) return;
 						if (showSchedulingModal) resetScheduleResults();
+						if ($sharedOwners.length) await refreshCalendarList();
+						if (!alive) return;
 						await refreshEvents();
 						if (!alive) return;
 						// Re-fetch subscription status too — a webcal sync (async first
@@ -781,12 +783,41 @@
 		beginEditor();
 	}
 
+	let openedFreeBusyOnly = $state(false);
+
+	// Shared occurrences omit privacy. A redacted block can also replace
+	// a public event that was already named Busy but had visible details.
+	function isBusyBlock(event: CalendarEvent) {
+		return event.title === 'Busy' && !event.location && !event.description && !event.recurrenceRule;
+	}
+
 	function openDetailModal(event: CalendarEvent) {
 		modalMode = 'detail';
+		openedFreeBusyOnly = $calendars.find((c) => c.id === event.calendarId)?.shareLevel === 'freebusy';
 		editingEvent = event;
 		dialogError = '';
 		showModal = true;
 	}
+
+	$effect(() => {
+		const opened = editingEvent;
+		if (!opened?.isReadOnly) return;
+		const calendar = $calendars.find((c) => c.id === opened.calendarId);
+		if (!calendar || (calendar.shareLevel === 'freebusy') !== openedFreeBusyOnly) {
+			closeModal();
+			return;
+		}
+		// Personal rows arrive before the shared overlay. Once complete, use
+		// only the server's current details for this exact occurrence.
+		if (eventsStore.loading) return;
+		const refreshed = eventsStore.events.find((event) =>
+			event.isReadOnly && event.calendarId === opened.calendarId &&
+			event.id === opened.id && event.start === opened.start
+		);
+		if (!refreshed || refreshed.privacy !== opened.privacy ||
+			(isBusyBlock(refreshed) && !isBusyBlock(opened))) closeModal();
+		else if (refreshed !== opened) editingEvent = refreshed;
+	});
 
 	function requestClose() {
 		if (writeBusy) return;

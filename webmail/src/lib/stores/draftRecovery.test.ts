@@ -64,7 +64,8 @@ describe('draftRecovery store', () => {
 			cc: 'carol@example.com',
 			bcc: '',
 			from: 'alice@example.com',
-			accountId: null,
+			accountId: '42',
+			delegateMode: 'send_on_behalf',
 			replyToAddr: 'reply@example.com',
 			subject: 'Quarterly plan',
 			body: '<p>Draft body</p><img src="blob:https://mail.example/dead-uuid" alt="inline">',
@@ -90,7 +91,10 @@ describe('draftRecovery store', () => {
 		expect(parsed.ownerIdentity).toBe('user:10');
 		expect(parsed.expiresAt).toBe(now + DRAFT_RECOVERY_TTL_MS);
 		expect(parsed.drafts).toHaveLength(1);
+		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts[0].delegateMode).toBe('send_on_behalf');
 		expect(parsed.drafts[0]).toEqual({
+			accountId: '42',
+			delegateMode: 'send_on_behalf',
 			to: 'bob@example.com',
 			cc: 'carol@example.com',
 			from: 'alice@example.com',

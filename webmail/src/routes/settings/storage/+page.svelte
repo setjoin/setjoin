@@ -1,20 +1,20 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { untrack } from 'svelte';
 	import { TriangleAlert } from 'lucide-svelte';
+	import { WindowPreference } from '../offlineWindow.svelte';
+	import WindowStatus from '../WindowStatus.svelte';
 	import { t } from '$lib/i18n';
 	import { logger } from '$lib/logger';
 	import { parseError } from '$lib/errors';
 	import { jmapSession } from '$lib/stores/session';
-	import { user } from '$lib/stores/auth';
+	import { authGeneration, authIdentity, user } from '$lib/stores/auth';
 	import { Card, Button, Slider, Spinner, EmptyState, Dialog, Progress, showToast, Toast } from '$lib/components/ui';
 	import type { OfflineCaps } from '$lib/offline/caps';
-	import { offlineAllowed, parseOfflineCaps } from '$lib/offline/caps'; // pure resolver: caps.allowed && bridgePresent
+	import { offlineAllowed, offlineReason, parseOfflineCaps } from '$lib/offline/caps'; // pure resolver: caps.allowed && bridgePresent
 	import {
 		getOfflineSizeEstimate,
-		getOfflineWindow,
-		saveOfflineWindow,
 		getMailboxQuota
 	} from '$lib/api/offline';
 	import {
@@ -25,7 +25,7 @@
 		syncNow
 	} from '$lib/offline/storeFacade';
 	import { bytesForWindow, fitWindowToSpace, formatBytes, type SizeEstimate } from '$lib/offline/sizeFit';
-	import { OFFLINE_WINDOWS, windowLabelKey, type OfflineWindow } from '$lib/offline/window';
+	import { OFFLINE_WINDOWS, windowLabelKey } from '$lib/offline/window';
 
 	// Test-only seam: inject server caps without a network fetch (mirrors settings/+page.svelte).
 	// ponytail: __ prefix marks a test hook, not a product API; undefined in production.
@@ -39,7 +39,9 @@
 		? parseOfflineCaps($jmapSession.effectiveCapabilities?.offline) : undefined));
 
 	let estimate = $state<SizeEstimate>({ buckets: [] });
-	let windowSel = $state<OfflineWindow>('30d');
+	const identity = $derived($user ? authIdentity($user) : null);
+	let pref = $state(new WindowPreference(() => false));
+	const windowSel = $derived(pref.selected);
 	let cloudUsed = $state(0); // this user's total mailbox bytes used (GET /user/quota)
 	let cloudQuota = $state(0); // this user's total mailbox quota bytes
 	let cacheUsed = $state(0); // on-disk size of the 'mail' store (from native bridge)
@@ -66,52 +68,53 @@
 	const estimateId = 'sj-offline-estimate';
 
 	async function load() {
+		const editor = pref;
 		loading = true;
 		loadError = '';
 		try {
-			let quota: { usedBytes: number; quotaBytes: number };
-			[estimate, windowSel, quota] = await Promise.all([
+			const result = await Promise.all([
 				getOfflineSizeEstimate(),
-				getOfflineWindow(),
+				editor.load(),
 				getMailboxQuota()
 			]);
+			if (editor !== pref) return;
+			estimate = result[0];
+			const quota = result[2];
 			cloudUsed = quota.usedBytes;
 			cloudQuota = quota.quotaBytes;
 			if (offlineAvailable) {
 				// Device + cache sizes come from the NATIVE BRIDGE only — never
 				// navigator.storage.estimate() (that browser quota API measured
 				// the deleted IndexedDB cache; removed in the native-offline pivot).
-				[cacheUsed, deviceFree] = await Promise.all([getCacheSizeBytes(), getFreeSpaceBytes()]);
+				const sizes = await Promise.all([getCacheSizeBytes(), getFreeSpaceBytes()]);
+				if (editor !== pref) return;
+				[cacheUsed, deviceFree] = sizes;
 			}
 		} catch (e) {
+			if (editor !== pref) return;
 			loadError = parseError(e).message;
 			logger.error('settings/storage: load failed', e);
 		}
 		loading = false;
 	}
 
-	onMount(() => { void load(); });
-
-	async function commitWindow(w: OfflineWindow) {
-		windowSel = w;
-		actionError = '';
-		try {
-			await saveOfflineWindow(w);
-			// ponytail: no toast on slider move — immediate UI feedback is enough;
-			// toasting every slider stop would spam the user.
-		} catch (e) {
-			actionError = parseError(e).message;
-			logger.error('settings/storage: save window failed', e);
-		}
-	}
+	$effect(() => {
+		void $authGeneration;
+		void identity;
+		let active = true;
+		const editor = new WindowPreference(() => active && !inert);
+		pref = editor;
+		untrack(() => { void load(); });
+		return () => { active = false; };
+	});
 
 	function onSlide(index: number) {
 		if (inert || syncing) return;
-		commitWindow(OFFLINE_WINDOWS[index]);
+		void pref.choose(OFFLINE_WINDOWS[index]);
 	}
 
 	function fitToSpace() {
-		commitWindow(fitWindowToSpace(estimate, deviceFree));
+		void pref.choose(fitWindowToSpace(estimate, deviceFree));
 	}
 
 	async function onConfirmClear() {
@@ -145,6 +148,7 @@
 </script>
 
 <div class="sj-storage-page">
+	<a href="/settings">{t('shell.back_to_settings')}</a>
 	<h1 class="sj-page-title">{t('settings.storage.title')}</h1>
 
 	{#if loading}
@@ -175,7 +179,7 @@
 					<!-- EMPTY / FIRST-RUN: 0 B cached → warm first-run EmptyState, Sync now as CTA -->
 					<EmptyState title={t('settings.storage.first_run')}>
 						{#snippet action()}
-							<Button variant="primary" size="sm" disabled={syncing} onclick={onSyncNow}>
+							<Button variant="primary" size="sm" disabled={syncing || pref.pending} onclick={onSyncNow}>
 								{#if syncing}<Spinner size={16} label={t('settings.storage.syncing')} />{/if}
 								{syncing ? t('settings.storage.syncing') : t('settings.storage.sync_now')}
 							</Button>
@@ -192,7 +196,7 @@
 
 				{#if inert}
 					<!-- PARTIAL: caps falsy — explain, never a dead control with no reason -->
-					<p class="sj-inert" role="note">{t('settings.storage.offline_inert')}</p>
+					<p class="sj-inert" role="note">{t(offlineReason(liveCaps, offlineAvailable))}</p>
 				{/if}
 
 				<div class="sj-window">
@@ -205,6 +209,8 @@
 						disabled={inert || syncing}
 						describedById={estimateId}
 					/>
+
+					<WindowStatus {pref} disabled={inert || syncing} />
 
 					<!-- Estimate line: live region so overflow copy change is SR-announced -->
 					<p
@@ -237,7 +243,7 @@
 						>
 							{t('settings.storage.fit_to_space')}
 						</Button>
-						<Button variant="secondary" size="sm" disabled={inert || syncing} onclick={onSyncNow}>
+						<Button variant="secondary" size="sm" disabled={inert || syncing || pref.pending} onclick={onSyncNow}>
 							{#if syncing}<Spinner size={16} label={t('settings.storage.syncing')} />{/if}
 							{syncing ? t('settings.storage.syncing') : t('settings.storage.sync_now')}
 						</Button>
@@ -333,7 +339,7 @@
 	.sj-inert {
 		margin: 4px 0 0;
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.sj-actions {
 		display: flex;

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { page as route } from '$app/state';
 	import { onMount } from 'svelte';
 	import { get } from 'svelte/store';
 	import { Button, Checkbox, Dialog, Input, ListSkeleton, Select } from '$lib/components/ui';
@@ -18,11 +19,13 @@
 	let creating = $state<'book' | 'section'>();
 	let shared = $state(false);
 	let title = $state('');
+	let category = $state('');
 	let search = $state('');
 	const locked = $derived(store.blocked || store.dirty);
 
 	function reset(refresh = true) {
 		creating = undefined;
+		category = '';
 		search = '';
 		title = '';
 		store.invalidate(refresh);
@@ -36,7 +39,8 @@
 		};
 		window.addEventListener('pagehide', hide);
 		window.addEventListener('pageshow', show);
-		store.load();
+		const id = route.url.searchParams.get('page');
+		store.load(undefined, id && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? id : undefined);
 		return () => {
 			off();
 			window.removeEventListener('pagehide', hide);
@@ -58,6 +62,23 @@
 <div class="workspace">
 	<aside>
 		<h1>{t('app.notes')}</h1>
+		<Button disabled={locked} onclick={() => store.newQuick()}>{t('notes.newQuick')}</Button>
+		<form onsubmit={e => { e.preventDefault(); store.listQuick(category.trim()); }}>
+			<Input label={t('notes.category')} bind:value={category} disabled={locked} maxlength={64}/>
+			<Button type="submit" variant="secondary" disabled={locked}>{t('notes.listQuick')}</Button>
+		</form>
+		{#if store.quick}
+			{#each store.quick.items as item (item.pageId)}
+				<Button variant="ghost" disabled={locked} aria-current={store.page?.id === item.pageId ? 'page' : undefined}
+					onclick={() => store.load(undefined, item.pageId)}>{item.title || t('notes.untitled')}</Button>
+			{:else}
+				<p>{t('notes.noResults')}</p>
+			{/each}
+			{#if store.quick.nextCursor}
+				<Button variant="secondary" disabled={locked}
+					onclick={() => store.listQuick(store.category, store.quick?.nextCursor)}>{t('common.more')}</Button>
+			{/if}
+		{/if}
 		<form onsubmit={e => { e.preventDefault(); store.search(search.trim()); }}>
 			<Input type="search" label={t('notes.search')} bind:value={search} disabled={locked}/>
 			<Button type="submit" disabled={locked} variant="secondary">{t('common.search')}</Button>
@@ -65,7 +86,7 @@
 		{#if store.hits}
 			{#each store.hits.items as hit (hit.pageId)}
 				<Button variant="ghost" disabled={locked}
-					onclick={() => store.load(hit.notebookId, hit.pageId, store.query)}>{hit.title}</Button>
+					onclick={() => store.load(hit.containerKind === 'quick_notes' ? undefined : hit.notebookId, hit.pageId, store.query)}>{hit.title || t('notes.untitled')}</Button>
 				{#if hit.snippet}<small>{hit.snippet}</small>{/if}
 			{:else}
 				<p>{t('notes.noResults')}</p>
@@ -73,7 +94,8 @@
 		{/if}
 		{#if store.books.length}
 			<Select label={t('notes.book')} value={store.tree?.notebook.id ?? ''}
-				options={store.books.map(book => ({ value: book.id, label: book.title }))}
+				options={[...(store.tree ? [] : [{ value: '', label: t('notes.choose') }]),
+					...store.books.map(book => ({ value: book.id, label: book.title }))]}
 				disabled={locked} onchange={e => store.load(e.currentTarget.value)}/>
 		{/if}
 		<Button variant="secondary" disabled={locked}
@@ -110,7 +132,7 @@
 				onDismiss={store.retry ? undefined : () => { store.problem = ''; }}/>
 		{/if}
 		{#if store.busy}<ListSkeleton rows={2} />{/if}
-		{#if store.page || store.draftSection}
+		{#if store.page || store.draftSection || store.draftQuick}
 			{#key store.page ?? store.draftSection}
 				<NotePageEditor {store} />
 			{/key}

@@ -12,7 +12,7 @@ function fakeDb() {
 		}),
 		query: vi.fn(async (_appKey: string, sql: string, p: unknown[] = []) => {
 			if (/messages_fts MATCH/i.test(sql)) {
-				const q = (p[0] as string).toLowerCase();
+				const q = (p[0] as string).slice(1, -1).toLowerCase();
 				return [...fts.entries()].filter(([, t]) => t.includes(q)).map(([id]) => ({ id }));
 			}
 			return [];
