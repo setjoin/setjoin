@@ -124,17 +124,37 @@ async fn assert_decision(gate: &Gate, meta: &ConnectionMeta, action: ThreatActio
 
 #[tokio::test]
 async fn http_ip_lockout_precedes_rate_charging_and_errors_deny_admission() {
-    let Some(dsn) = std::env::var("TEST_DB_DSN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let [Some(fixture_dsn), Some(app_dsn), Some(worker_dsn)] =
+        ["TEST_DB_DSN", "DB_APP_DSN", "DB_WORKER_DSN"]
+            .map(|key| std::env::var(key).ok().filter(|s| !s.trim().is_empty()))
     else {
         if matches!(std::env::var("REQUIRE_DB").as_deref(), Ok("1" | "true")) {
-            panic!("TEST_DB_DSN required for threat gate tests");
+            panic!("TEST_DB_DSN, DB_APP_DSN and DB_WORKER_DSN required for threat gate tests");
         }
-        eprintln!("CONFORMANCE-SKIP: missing TEST_DB_DSN for threat gate tests");
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"CONFORMANCE-SKIP (reason=no-db case=threat_rate_edge_e2e) missing fixture, app or worker DSN\n",
+        )
+        .unwrap();
         return;
     };
-    let (mut db, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+    for (dsn, role) in [(&app_dsn, "setjoin_app"), (&worker_dsn, "setjoin_worker")] {
+        let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let row = client
+            .query_one(
+                "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, &str>(0), role);
+        assert!(!row.get::<_, bool>(1));
+        assert_eq!(row.get::<_, bool>(2), role == "setjoin_worker");
+    }
+    let (mut db, connection) = tokio_postgres::connect(&fixture_dsn, tokio_postgres::NoTls)
         .await
         .unwrap();
     tokio::spawn(connection);
@@ -152,8 +172,8 @@ async fn http_ip_lockout_precedes_rate_charging_and_errors_deny_admission() {
     }
     config.overrides.insert("feature.rate_limit".into(), true);
     let gate = Gate::load(
-        AppPool::from_dsn(&dsn, 2).unwrap(),
-        WorkerPools::from_dsn(&dsn).unwrap(),
+        AppPool::from_dsn(&app_dsn, 2).unwrap(),
+        WorkerPools::from_dsn(&worker_dsn).unwrap(),
         config,
         None,
     )

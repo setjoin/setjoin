@@ -186,7 +186,11 @@ async fn missing_worker_and_shared_owner_refuse_boot() {
             !matches!(std::env::var("REQUIRE_DB").as_deref(), Ok("1" | "true")),
             "TEST_DB_DSN is required for the boot role check"
         );
-        eprintln!("CONFORMANCE-SKIP: TEST_DB_DSN missing for boot role check");
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"CONFORMANCE-SKIP (reason=no-db case=boot_config_failclosed_e2e) missing TEST_DB_DSN\n",
+        )
+        .unwrap();
         return;
     };
     let log = boot_log("missing_worker_and_shared_owner_refuse_boot", &dsn);
