@@ -1493,6 +1493,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/domains/notes` (`setjoin-notes`, #999) — E03/V012 Notes notebooks, sections, pages, conflict copies, same-source search and `/api/notes/*` HTTP adapter; `feature.notes` defaults OFF. [Contract](crates/domains/notes/DOX.md).
   - [E07 canvas layout](crates/domains/notes/DOX.md#freeform-canvas-e07-1111) validates object bounds, table spans and file printout references in memory.
   - [E11 OneNote import planning](crates/domains/notes/DOX.md#onenote-preflight-and-import-plan-e11-1114) covers permission checks, per-item losses and in-memory retries. A real parser, native parity (E12, #1149) and live server/SQL wiring remain pending.
+  - [E13 quick capture guard](crates/domains/notes/DOX.md#capture-guard-e13-stage-a) checks destination grants and live source access, bounds in-memory receipts and lists the caller's offline failures.
 - `crates/domains/mailboxes` (`setjoin-mailboxes`, #292) — F05 slices (#293 migration); [contract](crates/domains/mailboxes/DOX.md).
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
 - [Complete query results](crates/pg/DOX.md#complete-query-results-760) are required before returning a successful list.

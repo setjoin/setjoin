@@ -3,11 +3,16 @@
 use setjoin_contracts::ids::{ActorId, OperationId};
 use setjoin_notes::canonical::{LINK_MAX, TEXT_NODE_MAX};
 use setjoin_notes::capture::{
-    preview, Access, CaptureError, CaptureLedger, Connection, Destination, Id, Input, Location,
-    Outcome, Preview, Reference, Scope, View, WebSelection,
+    preview, Access, Caller, CaptureError, CaptureLedger, Connection, CreateGrant, Destination, Id,
+    Input, LedgerScope, Location, Outcome, Preview, Reference, ResolvedLink, Scope, View,
+    WebSelection,
 };
 
 const ID: Id = Id::MIN;
+const LEDGER: LedgerScope = LedgerScope {
+    tenant: ID,
+    ledger: ID,
+};
 const SECTION: Destination = Destination::Section(ID);
 const LIST: Destination = Destination::TaskList(ID);
 const OP: OperationId = OperationId([1; 16]);
@@ -34,12 +39,19 @@ fn grants(actor: i64) -> Grants<'static> {
 }
 
 impl Access for Grants<'_> {
-    fn actor(&self) -> ActorId {
-        self.actor
+    fn caller(&self) -> Caller {
+        Caller {
+            scope: LEDGER,
+            actor: self.actor,
+        }
     }
 
-    fn can_create(&self, _: Destination) -> bool {
-        self.create
+    fn create_grant(&self, destination: Destination) -> Option<CreateGrant> {
+        self.create.then_some(CreateGrant {
+            caller: self.caller(),
+            destination,
+            generation: ID,
+        })
     }
 
     fn can_read(&self, _: Location) -> bool {
@@ -52,12 +64,21 @@ impl Access for Grants<'_> {
 
     fn web_selection(&self, id: Id) -> Option<WebSelection<'_>> {
         let (url, text) = self.clip?;
-        (id == ID).then_some(WebSelection { url, text })
+        (id == ID).then_some(WebSelection {
+            caller: self.caller(),
+            selection: id,
+            url,
+            text,
+        })
     }
 
-    fn resolve(&self, reference: Reference) -> Option<&str> {
+    fn resolve(&self, reference: Reference) -> Option<ResolvedLink<'_>> {
         let (granted, text) = self.reference?;
-        (reference == granted).then_some(text)
+        (reference == granted).then_some(ResolvedLink {
+            caller: self.caller(),
+            reference,
+            text,
+        })
     }
 }
 
@@ -81,7 +102,7 @@ fn create(ledger: &mut CaptureLedger, access: &Grants<'_>, plan: &Preview) -> Lo
 fn quick_capture_binds_actor_section_and_copy_before_confirming() {
     let mut access = grants(1);
     let other = grants(2);
-    let mut ledger = CaptureLedger::default();
+    let mut ledger = CaptureLedger::new(LEDGER);
     let plan = preview(&access, SECTION, Input::Quick("First\r\n第二行")).unwrap();
     assert_eq!(
         plan.scope(&access),
@@ -138,7 +159,7 @@ fn quick_capture_binds_actor_section_and_copy_before_confirming() {
 fn offline_failure_is_private_and_retries_are_idempotent() {
     let access = grants(1);
     let other = grants(2);
-    let mut ledger = CaptureLedger::default();
+    let mut ledger = CaptureLedger::new(LEDGER);
     let plan = preview(&access, SECTION, Input::Quick("original")).unwrap();
     assert_eq!(
         ledger.confirm(&access, OP, &plan, SECTION, Connection::Offline),
@@ -146,6 +167,8 @@ fn offline_failure_is_private_and_retries_are_idempotent() {
     );
     assert!(ledger.offline_failed(&access, OP));
     assert!(!ledger.offline_failed(&other, OP));
+    assert_eq!(ledger.offline_failures(&access), vec![OP]);
+    assert!(ledger.offline_failures(&other).is_empty());
     let changed = preview(&access, SECTION, Input::Quick("changed")).unwrap();
     assert_eq!(
         confirm(&mut ledger, &access, &changed),
@@ -154,6 +177,7 @@ fn offline_failure_is_private_and_retries_are_idempotent() {
     assert!(ledger.offline_failed(&access, OP));
     let location = create(&mut ledger, &access, &plan);
     assert!(!ledger.offline_failed(&access, OP));
+    assert!(ledger.offline_failures(&access).is_empty());
     let retry = preview(&access, SECTION, Input::Quick("original")).unwrap();
     assert_eq!(
         confirm(&mut ledger, &access, &retry),
@@ -164,9 +188,47 @@ fn offline_failure_is_private_and_retries_are_idempotent() {
 }
 
 #[test]
+fn offline_task_retry_requires_live_access_and_cannot_substitute_a_file() {
+    let mut access = grants(1);
+    let mut ledger = CaptureLedger::new(LEDGER);
+    let task = Reference::Task(ID);
+    access.reference = Some((task, "before disconnect"));
+    let plan = preview(&access, SECTION, Input::Link(task)).unwrap();
+    assert_eq!(
+        ledger.confirm(&access, OP, &plan, SECTION, Connection::Offline),
+        Err(CaptureError::Offline)
+    );
+    access.reference = None;
+    assert_eq!(
+        confirm(&mut ledger, &access, &plan),
+        Err(CaptureError::Unavailable)
+    );
+    assert_eq!(ledger.offline_failures(&access), vec![OP]);
+
+    let file = Reference::File(ID);
+    access.reference = Some((file, "different source"));
+    let changed = preview(&access, SECTION, Input::Link(file)).unwrap();
+    assert_eq!(
+        confirm(&mut ledger, &access, &changed),
+        Err(CaptureError::IdempotencyConflict)
+    );
+    assert!(ledger.offline_failed(&access, OP));
+    access.reference = Some((task, "after reconnect"));
+    let location = create(&mut ledger, &access, &plan);
+    assert!(ledger.offline_failures(&access).is_empty());
+    assert_eq!(
+        ledger.read(&access, location),
+        Ok(View::Link {
+            reference: task,
+            text: "after reconnect"
+        })
+    );
+}
+
+#[test]
 fn web_selection_cannot_change_between_preview_confirmation_and_read() {
     let mut access = grants(1);
-    let mut ledger = CaptureLedger::default();
+    let mut ledger = CaptureLedger::new(LEDGER);
     assert!(matches!(
         preview(&access, SECTION, Input::Web(ID)),
         Err(CaptureError::Unavailable)
@@ -273,7 +335,7 @@ fn both_task_directions_and_file_references_resolve_only_live_content() {
         (Reference::PrivateOriginal(ID), LIST),
         (Reference::SharedCopy(ID), LIST),
     ] {
-        let mut ledger = CaptureLedger::default();
+        let mut ledger = CaptureLedger::new(LEDGER);
         let mut access = grants(1);
         access.reference = Some((reference, "first"));
         let plan = preview(&access, destination, Input::Link(reference)).unwrap();
