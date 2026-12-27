@@ -17,6 +17,7 @@ pub mod eas_autodi_pox_host_pin_guard;
 pub mod eas_autodi_redirect_cap_guard;
 pub mod eas_autodi_redirect_guard;
 pub mod eas_autodi_xml_depth_guard;
+pub mod eas_calendar_attendee_cap_guard;
 pub mod eas_calendar_sync_cap;
 pub mod eas_cert_enroll_guard;
 pub mod eas_contacts_sync_cap;

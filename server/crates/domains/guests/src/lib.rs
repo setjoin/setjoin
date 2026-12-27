@@ -3,6 +3,7 @@
 
 pub mod cross_tenant_b2b_guard;
 pub mod guest_bulk_import_cap_guard;
+pub mod guest_bulk_invite_burst_guard;
 pub mod guest_consent_scope_cap_guard;
 pub mod guest_consent_scope_guard;
 pub mod guest_consent_ttl_cap_guard;
@@ -10,6 +11,7 @@ pub mod guest_cross_cloud_pin_guard;
 pub mod guest_cross_tenant_invite_guard;
 pub mod guest_cross_tenant_mfa_guard;
 pub mod guest_directory_enum_ban_guard;
+pub mod guest_directory_hide_pin_guard;
 pub mod guest_domain_block_fence_guard;
 pub mod guest_domain_expire_guard;
 pub mod guest_external_label_pin_guard;

@@ -13,6 +13,7 @@ pub mod admin_api_key_scope_cap_guard;
 pub mod admin_audit_retention_guard;
 pub mod admin_audit_sink_pin_guard;
 pub mod admin_breakglass_alert_pin_guard;
+pub mod admin_breakglass_notify_pin_guard;
 pub mod admin_consent_grant_pin_guard;
 pub mod admin_emergency_rotate_guard;
 pub mod admin_jit_approval_ttl_guard;
