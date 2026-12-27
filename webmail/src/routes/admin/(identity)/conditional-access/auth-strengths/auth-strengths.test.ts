@@ -216,6 +216,24 @@ describe('auth-strengths page — DELETE (T2 dangerous arc)', () => {
 		expect(screen.queryByText('Deleted Custom MFA.')).toBeNull();
 	});
 
+	it('keeps a rejected deletion inline and distinguishes a failed reread on retry', async () => {
+		vi.stubGlobal('fetch', vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([makeStrength()]))
+			.mockResolvedValueOnce(Response.json({ detail: 'Strength in use' }, { status: 409 }))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockRejectedValueOnce(new Error('Read unavailable')));
+		render(AuthStrengthsPage);
+		await fireEvent.click(await screen.findByTestId('as-delete-btn-1'));
+		const commit = screen.getByTestId('as-delete-confirm-btn');
+		await fireEvent.input(screen.getByTestId('as-delete-type-input'), { target: { value: 'DELETE' } });
+		await fireEvent.click(commit);
+		expect(await screen.findByText('Strength in use')).toBeVisible();
+		expect(commit).toHaveTextContent('Delete · Custom MFA');
+		await fireEvent.click(commit);
+		expect(await screen.findByText(/Request accepted for Custom MFA/)).toBeVisible();
+		expect(commit).toBeDisabled();
+	});
+
 	it('custom delete opens confirm Dialog with blast-radius message', async () => {
 		stubFetch([makeStrength()]);
 		render(AuthStrengthsPage);
@@ -243,12 +261,13 @@ describe('auth-strengths page — DELETE (T2 dangerous arc)', () => {
 describe('auth-strengths page — long name truncation', () => {
 	afterEach(() => vi.restoreAllMocks());
 
-	it('47-char name truncates with ellipsis (title carries full name)', async () => {
+	it('keeps the complete strength name in the card', async () => {
 		const longName = 'B'.repeat(47);
 		stubFetch([makeStrength({ id: 7, name: longName })]);
 		render(AuthStrengthsPage);
 		await waitFor(() => expect(screen.getByTestId('as-name-7')).toBeTruthy());
 		const nameEl = screen.getByTestId('as-name-7');
+		expect(nameEl.textContent?.trim()).toBe(longName);
 		expect(nameEl.getAttribute('title')).toBe(longName);
 	});
 });

@@ -1,59 +1,76 @@
-/**
- * SPA per-console route guards (S6 layer 1 — UX only).
- *
- * The real security boundary is the server-side RequirePerm 403; these helpers
- * prevent the shell from rendering a broken page when a user navigates directly
- * to a console they cannot see. Unknown paths default to allowed (no false
- * lockout).
- */
-import { CONSOLES, type ConsoleId } from './consoles';
+import { RAIL_ADMIN } from '$lib/nav/navConfig';
+import { CONSOLES, hasItemPermission, type ConsoleId, type ConsoleNavItem } from './consoles';
 
-/**
- * Resolve which console a given admin path belongs to by longest-prefix match
- * over every nav item across all four consoles. Returns null for unknown paths
- * (which are allowed — no false lockout; the server enforces 403).
- */
-export function consoleForPath(pathname: string): ConsoleId | null {
-	let best: { console: ConsoleId; len: number } | null = null;
-	for (const c of CONSOLES) {
-		for (const item of c.items) {
-			// Exact match
-			if (item.path === pathname) return c.id;
-			// Prefix match for sub-paths (e.g. /admin/users/123 matching /admin/users).
-			// Skip /admin as a prefix because it would match everything.
-			if (item.path !== '/admin' && pathname.startsWith(item.path + '/')) {
-				const len = item.path.length;
-				if (!best || len > best.len) {
-					best = { console: c.id, len };
-				}
-			}
+// Deep links have page grants but are not sidebar entries or landing pages.
+const deepLinks: { id: ConsoleId; perm: string; paths: string[]; alsoRequires?: ConsoleId }[] = [
+	{ id: 'mail', perm: 'mam.read', paths: ['abq-quarantine', 'mdm-compliance'] },
+	{ id: 'mail', perm: 'mail.pipeline', paths: [
+		'autodiscover-srv', 'hybrid-coexistence', 'journal-envelope', 'mailflow-loop-depth',
+		'oof-loop-guard', 'public-folders'
+	] },
+	{ id: 'mail', perm: 'mail.security', paths: [
+		'dane-tlsa', 'dkim-rotation', 'mta-sts-cache', 'require-tls', 'spam-verdict-floor', 'transport-dlp'
+	] },
+	{ id: 'mail', perm: 'compliance.write', paths: [
+		'dlp-rule-priority', 'ediscovery-hold', 'retention-holds', 'supervision-review'
+	] },
+	{ id: 'mail', perm: 'exchange.assessment.read', paths: ['exchange-migration'], alsoRequires: 'system' },
+	{ id: 'access', perm: 'federation.manage', paths: ['federation-policy', 'guest-federation'] },
+	{ id: 'access', perm: 'chat.compliance_view', paths: ['webhook-security'] }
+];
+
+// Only known detail routes inherit a sidebar grant.
+const details = [
+	/^\/admin\/users\/\d+$/,
+	/^\/admin\/mam\/devices\/[^/]+$/,
+	/^\/admin\/updates\/server$/,
+	/^\/admin\/conditional-access\/(auth-strengths|coverage|named-locations|simulate|templates|why)$/,
+	/^\/admin\/identity\/(audit|(conflicts|people|sources|transitions)(\/[^/]+)?)$/
+];
+
+interface AdminRoute {
+	id: ConsoleId;
+	item: Pick<ConsoleNavItem, 'path' | 'perm'>;
+	alsoRequires?: ConsoleId;
+}
+
+export function routeForPath(pathname: string): AdminRoute | null {
+	const detail = details.some(pattern => pattern.test(pathname));
+	for (const { id, items } of CONSOLES) {
+		for (const item of items) {
+			if (pathname === item.path) return { id, item };
+			if (detail && item.path !== '/admin' && pathname.startsWith(item.path + '/')) return { id, item };
 		}
 	}
-	return best?.console ?? null;
+	const link = deepLinks.find(group => group.paths.some(path => pathname === '/admin/' + path));
+	return link ? { id: link.id, item: { path: pathname, perm: link.perm }, alsoRequires: link.alsoRequires } : null;
 }
 
-/**
- * Returns true when the path may be rendered for the given console set.
- * - `/admin` root is always accessible (the layout entry point).
- * - Paths whose console cannot be resolved default to allowed (no false lockout).
- * - Otherwise the path's console must be in the user's set.
- */
-export function allowedPath(pathname: string, consoles: ConsoleId[]): boolean {
-	// The layout root is always accessible.
-	if (pathname === '/admin') return true;
-	const c = consoleForPath(pathname);
-	// Unknown paths: allow (no false lockout — server enforces 403).
-	if (!c) return true;
-	return consoles.includes(c);
+export function consoleForPath(pathname: string): ConsoleId | null {
+	return routeForPath(pathname)?.id ?? null;
 }
 
-/**
- * Return the first navigable path for a set of consoles. Falls back to /apps
- * when the user holds no consoles.
- */
-export function firstConsolePath(consoles: ConsoleId[]): string {
-	if (consoles.length === 0) return '/apps';
-	const def = CONSOLES.find((c) => c.id === consoles[0]);
-	if (def && def.items.length > 0) return def.items[0].path;
-	return '/apps';
+// Only explicit grants are safe landing pages. Unannotated sidebar items
+// retain their existing console-level visibility.
+export function adminNavigation(ids: readonly ConsoleId[], permissions: readonly string[]) {
+	const consoles = RAIL_ADMIN.flatMap(({ id, path }) => {
+		const def = CONSOLES.find(c => c.id === id);
+		if (!def || !ids.includes(id)) return [];
+		const items = def.items.filter(item => hasItemPermission(item.perm, permissions));
+		const granted = items.filter(item => item.perm);
+		const landing = granted.find(item => item.path === path) ?? granted[0];
+		return [{ ...def, items, path: landing?.path ?? null }];
+	});
+	const destinations = consoles.flatMap(c => c.path === null ? [] : [{ ...c, path: c.path }]);
+	return {
+		consoles,
+		destinations,
+		firstPath: destinations[0]?.path ?? null,
+		allowedPath(pathname: string) {
+			const route = routeForPath(pathname);
+			return route !== null && ids.includes(route.id)
+				&& (!route.alsoRequires || ids.includes(route.alsoRequires))
+				&& hasItemPermission(route.item.perm, permissions);
+		}
+	};
 }

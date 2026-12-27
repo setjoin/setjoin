@@ -15,7 +15,7 @@
 	type ExternalAudience = 'all' | 'contacts' | 'none';
 	// "range" requires both dates and is the only mode that sends a date window;
 	// "indefinite" is an explicit long-term choice that sends null dates.
-	type Duration = 'indefinite' | 'range';
+	type Duration = '' | 'indefinite' | 'range';
 
 	// Wire shape for GET/PUT /user/automatic-replies (matches Go AutoReply). Identity
 	// (which mailbox) is derived server-side from the JWT — never sent in this body.
@@ -99,6 +99,7 @@
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
 	const durationOptions = $derived([
+		{ value: '', label: t('autoReply.choose_duration') },
 		{ value: 'indefinite', label: t('autoReply.duration_indefinite') },
 		{ value: 'range', label: t('autoReply.duration_range') }
 	]);
@@ -134,7 +135,7 @@
 	}
 
 	function coerceDuration(v: string): Duration {
-		return v === 'range' ? 'range' : 'indefinite';
+		return v === 'range' || v === 'indefinite' ? v : '';
 	}
 
 	async function load() {
@@ -165,7 +166,7 @@
 			bodyExternal = data.body_external ?? '';
 			startDate = data.start_date ?? '';
 			endDate = data.end_date ?? '';
-			duration = startDate || endDate ? 'range' : 'indefinite';
+			duration = startDate || endDate ? 'range' : enabled ? 'indefinite' : '';
 			audience = coerceAudience(data.external_audience ?? 'all');
 			savedSnapshot = snapshot();
 			loaded = true;
@@ -197,7 +198,7 @@
 	}
 
 	async function save() {
-		if (!loaded || loading || saving) return;
+		if (!loaded || loading || saving || (enabled && !duration)) return;
 		error = '';
 
 		// Client-side guards for the required/inverted range the reducer rejects (BZ047).
@@ -251,6 +252,7 @@
 </script>
 
 <div class="sj-ar-page">
+	<a href="/settings">{t('shell.back_to_settings')}</a>
 	<h1 class="sj-page-title">{t('autoReply.title')}</h1>
 
 	<Card title={t('autoReply.card_title')}>
@@ -283,6 +285,10 @@
 						endError = '';
 					}}
 				/>
+
+				{#if enabled && !duration}
+					<p role="status">{t('autoReply.choose_duration')}</p>
+				{/if}
 
 				{#if duration === 'range'}
 					<div class="sj-ar-dates">
@@ -360,7 +366,7 @@
 						variant="primary"
 						size="sm"
 						onclick={save}
-						disabled={saving}
+						disabled={saving || (enabled && !duration)}
 						data-testid="ar-save"
 					>
 						{saving ? t('autoReply.saving') : t('autoReply.save')}
@@ -399,6 +405,8 @@
 	}
 
 	.sj-ar-stack {
+		container-type: inline-size;
+		overflow-wrap: anywhere;
 		display: flex;
 		flex-direction: column;
 		gap: 16px;

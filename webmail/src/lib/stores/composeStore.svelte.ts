@@ -175,6 +175,11 @@ export class SubmissionMarkerError extends Error {
 	}
 }
 
+type StagedMessage = Record<string, unknown> & {
+	from: [{ email: string }];
+	attachments?: Pick<ComposeAttachment, 'name' | 'size' | 'type' | 'blobId'>[];
+};
+
 export class ComposeStore {
 	#login = mailLoginSignal();
 	#mailbox = new AbortController();
@@ -383,7 +388,7 @@ export class ComposeStore {
 	// `userEmail` is the caller's session email (a component $derived off the auth
 	// store); it is only the `from`-address fallback when `fromEmail` is empty, so
 	// it stays a parameter rather than coupling the store to the auth store.
-	buildMsg(editor: EditorHandle | null, userEmail = ''): Record<string, unknown> {
+	buildMsg(editor: EditorHandle | null, userEmail = ''): StagedMessage {
 		this.#checkProtection();
 		const bodyTextVal = this.getBodyText(editor);
 		let bodyHTMLVal = this.getBodyHTML(editor);
@@ -405,7 +410,7 @@ export class ComposeStore {
 			bodyHTMLVal = bodyHTMLVal.replaceAll(a.previewUrl as string, `cid:${a.cid}`);
 		}
 
-		const msg: Record<string, unknown> = {
+		const msg: StagedMessage = {
 			from: [{ email: this.fromEmail || userEmail || 'unknown@unknown' }],
 			to: this.parseAddrList(this.to),
 			subject: this.subject,
@@ -511,6 +516,7 @@ export class ComposeStore {
 	#editRevision = 0;
 	#draftSavedTimer: ReturnType<typeof setTimeout> | null = null;
 	pendingStageId = $state<string | null>(null);
+	queuedSummary = $state.raw<{ sender: string; files: { name: string; size: number }[] } | null>(null);
 	pendingDelivery = $state<'unknown' | 'draft' | 'queued' | null>(null);
 
 	noteEdit() {
@@ -635,6 +641,14 @@ export class ComposeStore {
 				if (!inline && sent.kind === 'queued' && sent.operation === 'submission') {
 					if (!current()) throw new MailWriteIssue('unknown');
 					this.pendingStageId = emailId;
+					// Only the staged payload describes what will be sent. The editor
+					// can still change while the submission is waiting for delivery.
+					if (account == null) {
+						this.queuedSummary = {
+							sender: msg.from[0].email,
+							files: (msg.attachments ?? []).map(({ name, size }) => ({ name, size })),
+						};
+					}
 					this.pendingDelivery = 'queued';
 					return { emailId, queued: true };
 				}
@@ -1353,6 +1367,7 @@ export class ComposeStore {
 		this.#hydrationGeneration += 1;
 		this.pendingDelivery = null;
 		this.pendingStageId = null;
+		this.queuedSummary = null;
 		this.draftSaved = false;
 		for (const attachment of [...this.attachments]) {
 			if (attachment.uploadId) this.cancelUpload(attachment.uploadId);
