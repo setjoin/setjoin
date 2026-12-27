@@ -799,6 +799,7 @@ mod tests {
                 owner,
                 source: expected,
                 text: Some("original"),
+                attachments: Some(&[]),
             })
         }
 

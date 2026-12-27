@@ -1,5 +1,5 @@
 //! Compose a decoded ActiveSync SmartReply or SmartForward. This profile
-//! accepts single-part UTF-8 plain text, CRLF lines and bare SMTP addresses
+//! accepts single-part UTF-8 plain text from clients, CRLF lines and bare SMTP addresses
 //! preceding Subject. ReplaceMime requires an explicit matching From. For a
 //! partial message, an absent From is filled from the session.
 //! The host supplies a live partnership, authenticated mailbox and authorized
@@ -19,9 +19,13 @@ use crate::eas_provision::{self as provision, PolicyKey, Provisioner};
 
 /// Combined To, Cc and Bcc, before any downstream deduplication.
 pub const MAX_RECIPIENTS: usize = 100;
-/// Includes server-added text, quote prefixes and CRLFs.
+/// Includes server-added text, quote prefixes, MIME parts and framing.
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_LINE_BYTES: usize = 998;
+// Stable across ClientId retries. Reject collisions in every part.
+const BOUNDARY: &str = "=_Setjoin_SmartForward_1";
+const TEXT_HEADERS: &str =
+    "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -34,6 +38,7 @@ pub enum Error {
     InvalidRecipient,
     TooManyRecipients,
     InvalidReplacement,
+    InvalidAttachment,
     InvalidBody,
     TooLarge,
 }
@@ -52,13 +57,17 @@ pub struct AuthenticatedMailbox<'a> {
     pub sender: &'a str,
 }
 
-/// From the current mailbox lookup. Supply only the decoded plain-text body,
-/// without original headers or attachments. ReplaceMime needs only metadata.
+/// One authorized snapshot of the exact item. ReplaceMime needs only metadata.
 #[derive(Clone, Copy)]
 pub struct SourceMessage<'a> {
     pub owner: Owner,
     pub source: Source<'a>,
+    /// Decoded plain text. Use Some("") for an attachment-only message.
     pub text: Option<&'a str>,
+    /// Complete ordered MIME entities including part headers and original
+    /// transfer-encoded contents, excluding enclosing boundary CRLFs. Binary
+    /// files remain base64. Some(&[]) confirms no parts. None means unknown.
+    pub attachments: Option<&'a [&'a str]>,
 }
 
 /// Submit exactly this MIME with the returned SMTP envelope. Bcc addresses
@@ -123,20 +132,34 @@ pub fn compose<'a>(
     }
     headers.check_content(body)?;
     let recipients = headers.recipients()?;
-    let mut mime = headers.render(mailbox.sender)?;
+    let parts = if request.command == MailCommand::SmartForward && !request.replace_mime {
+        original.attachments.ok_or(Error::SourceDenied)?
+    } else {
+        &[]
+    };
+    if parts.len() > crate::eas_sync::MAX_ITEM_OPERATIONS {
+        return Err(Error::TooLarge);
+    }
+    let mut mime = headers.render(mailbox.sender, !parts.is_empty())?;
     let limit = mime
         .len()
         .checked_add(MAX_BODY_BYTES)
         .ok_or(Error::TooLarge)?
         .min(MAX_MIME_BYTES);
+    if !parts.is_empty() {
+        mime.push_str(&format!("--{BOUNDARY}\r\n{TEXT_HEADERS}"));
+    }
     append_text(&mut mime, limit, "", body)?;
     if !request.replace_mime {
         let text = original
             .text
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() || !parts.is_empty())
             .ok_or(Error::InvalidBody)?;
         append_text(&mut mime, limit, "", separator)?;
         append_text(&mut mime, limit, prefix, text)?;
+    }
+    if !parts.is_empty() {
+        append_parts(&mut mime, limit, parts)?;
     }
     Ok(ComposedMail {
         client_id,
@@ -186,17 +209,17 @@ struct Headers<'a> {
 }
 
 impl<'a> Headers<'a> {
-    // MailEnvelope already checked framing, field syntax, controls and
-    // folding. Close the address block before any free-form subject text.
+    // MailEnvelope already checked framing, field syntax, controls,
+    // folding and address placement. Enforce the smart command profile.
     fn parse(raw: &'a str) -> Result<Self, Error> {
         let mut fields = Self::default();
         for line in raw.split("\r\n") {
             let (name, value) = line.split_once(':').ok_or(Error::InvalidHeader)?;
             let slot = match name.to_ascii_lowercase().as_str() {
-                "from" if fields.subject.is_none() => &mut fields.from,
-                "to" if fields.subject.is_none() => &mut fields.to,
-                "cc" if fields.subject.is_none() => &mut fields.cc,
-                "bcc" if fields.subject.is_none() => &mut fields.bcc,
+                "from" => &mut fields.from,
+                "to" => &mut fields.to,
+                "cc" => &mut fields.cc,
+                "bcc" => &mut fields.bcc,
                 "subject" => &mut fields.subject,
                 "mime-version" => &mut fields.version,
                 "content-type" => &mut fields.content_type,
@@ -264,7 +287,7 @@ impl<'a> Headers<'a> {
         Ok(recipients)
     }
 
-    fn render(&self, sender: &str) -> Result<String, Error> {
+    fn render(&self, sender: &str, multipart: bool) -> Result<String, Error> {
         let mut mime = String::new();
         for (name, value) in [
             ("From", Some(sender)),
@@ -272,8 +295,6 @@ impl<'a> Headers<'a> {
             ("Cc", self.cc),
             ("Subject", self.subject),
             ("MIME-Version", Some("1.0")),
-            ("Content-Type", Some("text/plain; charset=utf-8")),
-            ("Content-Transfer-Encoding", Some("8bit")),
         ] {
             if let Some(text) = value {
                 let value = format!(" {text}");
@@ -284,12 +305,90 @@ impl<'a> Headers<'a> {
                 mime.push_str("\r\n");
             }
         }
-        mime.push_str("\r\n");
+        if multipart {
+            mime.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=\"{BOUNDARY}\"\r\n\r\n"
+            ));
+        } else {
+            mime.push_str(TEXT_HEADERS);
+        }
         if mime.len() > MAX_HEADER_BYTES {
             return Err(Error::TooLarge);
         }
         Ok(mime)
     }
+}
+
+fn append_parts(out: &mut String, limit: usize, parts: &[&str]) -> Result<(), Error> {
+    // RFC 2046 assigns the preceding CRLF to the delimiter, even when the
+    // preceding entity already ends in CRLF. Never trim the stored bytes.
+    let delimiter = format!("\r\n--{BOUNDARY}");
+    let closing = format!("{delimiter}--\r\n");
+    let opening = format!("{delimiter}\r\n");
+    let mut end = out
+        .len()
+        .checked_add(closing.len())
+        .ok_or(Error::TooLarge)?;
+    // Only the opening delimiter of the text part may already be present.
+    if out.matches(delimiter.as_str()).count() != 1 {
+        return Err(Error::InvalidAttachment);
+    }
+    for part in parts {
+        end = end
+            .checked_add(opening.len())
+            .and_then(|n| n.checked_add(part.len()))
+            .ok_or(Error::TooLarge)?;
+        if end > limit {
+            return Err(Error::TooLarge);
+        }
+        validate_part(part, &delimiter)?;
+        out.push_str(&opening);
+        out.push_str(part);
+    }
+    out.push_str(&closing);
+    Ok(())
+}
+
+fn validate_part(part: &str, delimiter: &str) -> Result<(), Error> {
+    let (headers, body) = part
+        .split_once("\r\n\r\n")
+        .ok_or(Error::InvalidAttachment)?;
+    if headers.len() > MAX_HEADER_BYTES - 4 || part.contains(delimiter) {
+        return Err(Error::InvalidAttachment);
+    }
+    // Only MIME entity headers belong here. Never copy message routing fields.
+    const FIELDS: [&str; 7] = [
+        "Content-Type",
+        "Content-Disposition",
+        "Content-Transfer-Encoding",
+        "Content-ID",
+        "Content-Description",
+        "Content-Location",
+        "Content-Language",
+    ];
+    let mut seen = [false; FIELDS.len()];
+    for line in headers.split("\r\n") {
+        let (name, value) = line.split_once(':').ok_or(Error::InvalidAttachment)?;
+        mail::validate_header(name, value).map_err(|_| Error::InvalidAttachment)?;
+        let (_, present) = FIELDS
+            .iter()
+            .zip(&mut seen)
+            .find(|(field, _)| field.eq_ignore_ascii_case(name))
+            .ok_or(Error::InvalidAttachment)?;
+        if *present || value.trim().is_empty() {
+            return Err(Error::InvalidAttachment);
+        }
+        *present = true;
+    }
+    if !seen[0] && !seen[1] {
+        return Err(Error::InvalidAttachment);
+    }
+    if body.split("\r\n").any(|line| {
+        line.len() > MAX_LINE_BYTES || line.chars().any(|c| c.is_control() && c != '\t')
+    }) {
+        return Err(Error::InvalidAttachment);
+    }
+    Ok(())
 }
 
 fn append_text(out: &mut String, limit: usize, prefix: &str, text: &str) -> Result<(), Error> {
@@ -380,6 +479,7 @@ mod tests {
         owner: MAILBOX.owner,
         source: SOURCE,
         text: Some("original\r\nFrom: body only"),
+        attachments: Some(&[]),
     };
     const REPLY: MailEnvelope<'static> = MailEnvelope {
         command: MailCommand::SmartReply,
@@ -395,6 +495,15 @@ mod tests {
             Content-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\nnew\r\n",
         ..REPLY
     };
+    const FORWARD: MailEnvelope<'static> = MailEnvelope {
+        command: MailCommand::SmartForward,
+        ..REPLY
+    };
+    const BINARY: &str = "Content-Type: application/octet-stream\r\n\
+        Content-Disposition: attachment; filename=\"data.bin\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nAP8B\r\nAgM=";
+    const INLINE: &str = "Content-Type: image/png\r\nContent-ID: <logo>\r\n\
+        Content-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n";
 
     fn active() -> Provisioner<'static> {
         let mut p = Provisioner::new(POLICY).unwrap();
@@ -450,11 +559,144 @@ mod tests {
     }
 
     #[test]
+    fn forward_keeps_order_repeats_transfer_encoding_and_terminal_crlf() {
+        let original = SourceMessage {
+            attachments: Some(&[BINARY, INLINE, BINARY]),
+            ..ORIGINAL
+        };
+        let send = |request| {
+            compose(
+                &mut active(),
+                &DEVICE,
+                KEY,
+                MAILBOX,
+                Some(original),
+                request,
+            )
+            .unwrap()
+        };
+        let mail = send(FORWARD);
+        assert_eq!(
+            mail.recipients,
+            ["a@example.org", "b@example.org", "c@example.org"]
+        );
+        let (headers, body) = mail.mime.split_once("\r\n\r\n").unwrap();
+        assert!(!headers.contains("Bcc:"));
+        assert!(headers.ends_with(&format!(
+            "Content-Type: multipart/mixed; boundary=\"{BOUNDARY}\""
+        )));
+        let expected = format!(
+            "--{BOUNDARY}\r\n{TEXT_HEADERS}thanks\r\n\r\n---------- Forwarded message ---------\r\n\
+            original\r\nFrom: body only\r\n\r\n--{BOUNDARY}\r\n{BINARY}\r\n--{BOUNDARY}\r\n\
+            {INLINE}\r\n--{BOUNDARY}\r\n{BINARY}\r\n--{BOUNDARY}--\r\n"
+        );
+        assert_eq!(body.as_bytes(), expected.as_bytes());
+        assert_eq!(mail.mime, send(FORWARD).mime);
+        assert_eq!(send(REPLY).mime, submit(REPLY).unwrap().mime);
+        let replaced = send(MailEnvelope {
+            command: MailCommand::SmartForward,
+            ..REPLACE
+        });
+        assert_eq!(replaced.mime, submit(REPLACE).unwrap().mime);
+    }
+
+    #[test]
+    fn incomplete_snapshot_or_unsafe_part_never_yields_a_partial_forward() {
+        fn forward(original: SourceMessage<'_>) -> Result<ComposedMail<'static>, Error> {
+            compose(
+                &mut active(),
+                &DEVICE,
+                KEY,
+                MAILBOX,
+                Some(original),
+                FORWARD,
+            )
+        }
+        let missing = SourceMessage {
+            attachments: None,
+            ..ORIGINAL
+        };
+        assert_eq!(forward(missing).err(), Some(Error::SourceDenied));
+        let only = SourceMessage {
+            text: Some(""),
+            attachments: Some(&[BINARY]),
+            ..ORIGINAL
+        };
+        assert!(forward(only).unwrap().mime.contains(BINARY));
+        let collision = format!("--{BOUNDARY}--");
+        assert_eq!(
+            forward(SourceMessage {
+                text: Some(&collision),
+                ..only
+            })
+            .err(),
+            Some(Error::InvalidAttachment)
+        );
+        let injected = format!("Content-Type: text/plain\r\n\r\n{collision}");
+        for bad in [
+            "",
+            "Content-Type: text/plain",
+            "Content-Type: x\nBcc: x@y\r\n\r\nbad",
+            "Content-Type: text/plain\r\nBcc: x@y\r\n\r\nbad",
+            "Content-Type: text/plain\r\n Content-ID: x\r\n\r\nbad",
+            "Content-Type: text/plain\r\ncontent-type: text/html\r\n\r\nbad",
+            "Content-Type: text/plain\r\n\r\na\nb",
+            &injected,
+        ] {
+            let parts = [BINARY, bad];
+            assert_eq!(
+                forward(SourceMessage {
+                    attachments: Some(&parts),
+                    ..ORIGINAL
+                })
+                .err(),
+                Some(Error::InvalidAttachment),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forward_limit_includes_all_parts_and_the_closing_boundary() {
+        fn forward(parts: &[&str]) -> Result<ComposedMail<'static>, Error> {
+            compose(
+                &mut active(),
+                &DEVICE,
+                KEY,
+                MAILBOX,
+                Some(SourceMessage {
+                    attachments: Some(parts),
+                    ..ORIGINAL
+                }),
+                FORWARD,
+            )
+        }
+        let many = [BINARY; crate::eas_sync::MAX_ITEM_OPERATIONS + 1];
+        assert_eq!(forward(&many).err(), Some(Error::TooLarge));
+        let mut part = String::from("Content-Type: text/plain\r\n\r\n");
+        let initial = forward(&[&part]).unwrap();
+        let available = MAX_BODY_BYTES - initial.mime.split_once("\r\n\r\n").unwrap().1.len();
+        part.push_str(&"abcde\r\n".repeat(available / 7));
+        part.push_str(&"x".repeat(available % 7));
+        let full = forward(&[&part]).unwrap();
+        assert_eq!(
+            full.mime.split_once("\r\n\r\n").unwrap().1.len(),
+            MAX_BODY_BYTES
+        );
+        part.push('x');
+        assert_eq!(forward(&[&part]).err(), Some(Error::TooLarge));
+    }
+
+    #[test]
     fn replacement_requires_a_complete_message_and_never_copies_source_text() {
         for command in [MailCommand::SmartReply, MailCommand::SmartForward] {
             let request = MailEnvelope { command, ..REPLACE };
             for text in [None, ORIGINAL.text] {
-                let original = SourceMessage { text, ..ORIGINAL };
+                let original = SourceMessage {
+                    text,
+                    attachments: None,
+                    ..ORIGINAL
+                };
                 let result = compose(
                     &mut active(),
                     &DEVICE,

@@ -2,9 +2,9 @@
 //! viewer, authorizes mailbox collections and document links, and executes the
 //! decoded query. A LinkId grants no access and must never trigger a blind fetch.
 //!
-//! Supply the viewer's current tenant and address book policy from trusted
-//! server state. Apply both predicates and exclude hidden entries in directory
-//! lookups. The encoder repeats these checks before counting or paging matches.
+//! Use the authenticated scope in every lookup. Bind terms as literals, never
+//! regex or LIKE patterns. The encoder rechecks row ownership and directory
+//! visibility before counting or paging matches.
 #![forbid(unsafe_code)]
 
 use crate::wbxml::{self, Document, Element, Node};
@@ -13,6 +13,7 @@ pub const MAX_REQUEST_BYTES: usize = 8192;
 pub const MAX_QUERY_BYTES: usize = 1024;
 pub const MAX_QUERY_DEPTH: usize = 8;
 pub const MAX_QUERY_NODES: usize = 64;
+pub const MAX_QUERY_TERMS: usize = 32;
 pub const MAX_WINDOW: u32 = 100;
 pub const MAX_FIELD_BYTES: usize = 2048;
 
@@ -56,6 +57,21 @@ pub enum Error {
     InvalidScope,
     InvalidResults,
     InvalidText,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailboxScope {
+    pub tenant_id: i64,
+    pub mailbox_id: i64,
+}
+
+impl MailboxScope {
+    fn validate(self) -> Result<Self, Error> {
+        if self.tenant_id <= 0 || self.mailbox_id <= 0 {
+            return Err(Error::InvalidScope);
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,9 +131,18 @@ pub enum MailboxQuery<'a> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Query<'a> {
-    Mailbox(MailboxQuery<'a>),
-    Gal { scope: GalScope, text: &'a str },
-    DocumentLibrary { link_id: &'a str },
+    Mailbox {
+        scope: MailboxScope,
+        expression: MailboxQuery<'a>,
+    },
+    Gal {
+        scope: GalScope,
+        text: &'a str,
+    },
+    DocumentLibrary {
+        scope: MailboxScope,
+        link_id: &'a str,
+    },
 }
 
 /// Only decoding can bind a query and a validated range to a response.
@@ -153,6 +178,7 @@ fn text<'a>(doc: &Document<'a>, nodes: &[Node<'a>]) -> Result<&'a str, Error> {
 struct Budget {
     bytes: usize,
     nodes: usize,
+    terms: usize,
 }
 
 impl Budget {
@@ -162,6 +188,21 @@ impl Budget {
             .bytes
             .checked_sub(term.len())
             .ok_or(Error::QueryTooLarge)?;
+        // A single FreeText or GAL value can contain many words. Charge
+        // every occurrence, including repeats in sibling branches.
+        self.terms = self
+            .terms
+            .checked_sub(term.split_whitespace().count())
+            .ok_or(Error::QueryTooLarge)?;
+        if term.contains([
+            '*', '?', '%', '_', '\\', '[', ']', '(', ')', '{', '}', '^', '$', '|', '+',
+        ]) || term.contains(['\u{2028}', '\u{2029}'])
+            || term
+                .split_whitespace()
+                .any(|word| word.trim_matches('.').is_empty())
+        {
+            return Err(Error::InvalidQuery);
+        }
         Ok(term)
     }
 
@@ -204,10 +245,37 @@ impl Budget {
     }
 }
 
-/// Decode one complete Search/Store with Name, Query and Options/Range.
-/// GAL accepts plain text, Mailbox accepts an Email expression and
-/// DocumentLibrary requires EqualTo over an empty LinkId and a Value.
+/// Directory-only callers supply a live grant. None disables GAL and
+/// possession of a directory grant never authorizes mailbox access.
 pub fn decode(bytes: &[u8], viewer: Option<GalScope>) -> Result<SearchRequest<'_>, Error> {
+    decode_store(bytes, None, viewer, None)
+}
+
+/// The owner and optional live GAL grant come from the authenticated session.
+/// A missing grant disables GAL even when mailbox access is authorized.
+pub fn decode_scoped(
+    bytes: &[u8],
+    owner: MailboxScope,
+    viewer: Option<GalScope>,
+) -> Result<SearchRequest<'_>, Error> {
+    if viewer.is_some_and(|scope| scope.tenant_id != owner.tenant_id || !scope.valid()) {
+        return Err(Error::InvalidScope);
+    }
+    decode_store(bytes, Some(owner.validate()?), viewer, None)
+}
+
+/// A mailbox or GAL grant alone never authorizes DocumentLibrary. Check the
+/// decoded LinkId against the viewer's live document permissions before use.
+pub fn decode_document(bytes: &[u8], owner: MailboxScope) -> Result<SearchRequest<'_>, Error> {
+    decode_store(bytes, None, None, Some(owner.validate()?))
+}
+
+fn decode_store(
+    bytes: &[u8],
+    owner: Option<MailboxScope>,
+    viewer: Option<GalScope>,
+    document: Option<MailboxScope>,
+) -> Result<SearchRequest<'_>, Error> {
     if bytes.len() > MAX_REQUEST_BYTES {
         return Err(Error::RequestTooLarge);
     }
@@ -230,6 +298,7 @@ pub fn decode(bytes: &[u8], viewer: Option<GalScope>) -> Result<SearchRequest<'_
     let mut budget = Budget {
         bytes: MAX_QUERY_BYTES,
         nodes: MAX_QUERY_NODES,
+        terms: MAX_QUERY_TERMS,
     };
     let query = if name.eq_ignore_ascii_case("GAL") {
         let scope = viewer.filter(GalScope::valid).ok_or(Error::InvalidScope)?;
@@ -241,7 +310,10 @@ pub fn decode(bytes: &[u8], viewer: Option<GalScope>) -> Result<SearchRequest<'_
         let [expr] = terms else {
             return Err(Error::InvalidQuery);
         };
-        Query::Mailbox(budget.mailbox(&doc, expr, MAX_QUERY_DEPTH)?)
+        Query::Mailbox {
+            scope: owner.ok_or(Error::InvalidScope)?,
+            expression: budget.mailbox(&doc, expr, MAX_QUERY_DEPTH)?,
+        }
     } else if name.eq_ignore_ascii_case("DocumentLibrary") {
         let [expr] = terms else {
             return Err(Error::InvalidQuery);
@@ -253,6 +325,7 @@ pub fn decode(bytes: &[u8], viewer: Option<GalScope>) -> Result<SearchRequest<'_
             return Err(Error::InvalidQuery);
         }
         Query::DocumentLibrary {
+            scope: document.ok_or(Error::InvalidScope)?,
             link_id: budget.term(&doc, children(value, VALUE)?)?,
         }
     } else {
@@ -272,6 +345,7 @@ pub struct GalEntry<'a> {
 
 #[derive(Clone, Copy)]
 pub struct MailboxEntry<'a> {
+    pub scope: MailboxScope,
     pub collection_id: &'a str,
     pub long_id: &'a str,
     pub subject: &'a str,
@@ -279,6 +353,7 @@ pub struct MailboxEntry<'a> {
 
 #[derive(Clone, Copy)]
 pub struct DocumentEntry<'a> {
+    pub scope: MailboxScope,
     pub link_id: &'a str,
     pub display_name: &'a str,
 }
@@ -337,17 +412,23 @@ impl<'a> SearchRequest<'a> {
                     )])
                 })
             }
-            (Query::Mailbox(_), Matches::Mailbox(entries)) => self.page(entries.iter(), |entry| {
-                let subject = field(SUBJECT, entry.subject)?;
-                Ok(vec![
-                    value(CLASS, "Email"),
-                    field(LONG_ID, entry.long_id)?,
-                    field(COLLECTION_ID, entry.collection_id)?,
-                    node(PROPERTIES, vec![subject]),
-                ])
-            }),
-            (Query::DocumentLibrary { .. }, Matches::DocumentLibrary(entries)) => {
-                self.page(entries.iter(), |entry| {
+            (Query::Mailbox { scope, .. }, Matches::Mailbox(entries)) => self.page(
+                entries.iter().filter(|entry| entry.scope == *scope),
+                |entry| {
+                    let subject = field(SUBJECT, entry.subject)?;
+                    Ok(vec![
+                        value(CLASS, "Email"),
+                        field(LONG_ID, entry.long_id)?,
+                        field(COLLECTION_ID, entry.collection_id)?,
+                        node(PROPERTIES, vec![subject]),
+                    ])
+                },
+            ),
+            (Query::DocumentLibrary { scope, link_id }, Matches::DocumentLibrary(entries)) => {
+                let visible = entries
+                    .iter()
+                    .filter(|entry| entry.scope == *scope && entry.link_id == *link_id);
+                self.page(visible, |entry| {
                     Ok(vec![node(
                         PROPERTIES,
                         vec![
@@ -402,6 +483,10 @@ impl<'a> SearchRequest<'a> {
 mod tests {
     use super::*;
 
+    const OWNER: MailboxScope = MailboxScope {
+        tenant_id: 7,
+        mailbox_id: 11,
+    };
     const VIEWER: GalScope = GalScope {
         tenant_id: 7,
         abp_id: 42,
@@ -543,7 +628,12 @@ mod tests {
                 vec![value(RANGE, "0-100")],
             ] {
                 let bytes = request("", name, vec![term.clone()], options);
-                assert!(decode(&bytes, Some(VIEWER)).is_err());
+                let request = if name == "DocumentLibrary" {
+                    decode_document(&bytes, OWNER)
+                } else {
+                    decode_scoped(&bytes, OWNER, Some(VIEWER))
+                };
+                assert!(request.is_err());
             }
         }
     }
@@ -637,17 +727,21 @@ mod tests {
             ],
         );
         let wire = search("MAILBOX", expr, "0-0");
-        let req = decode(&wire, None).unwrap();
+        let req = decode_scoped(&wire, OWNER, None).unwrap();
         use MailboxQuery::*;
         assert_eq!(
             req.query(),
-            &Query::Mailbox(And(vec![
-                Email,
-                CollectionId("inbox"),
-                Or(vec![FreeText("alpha"), FreeText("beta")])
-            ]))
+            &Query::Mailbox {
+                scope: OWNER,
+                expression: And(vec![
+                    Email,
+                    CollectionId("inbox"),
+                    Or(vec![FreeText("alpha"), FreeText("beta")])
+                ])
+            }
         );
         let entry = MailboxEntry {
+            scope: OWNER,
             collection_id: "inbox",
             long_id: "a",
             subject: "alpha",
@@ -702,18 +796,110 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_scope_is_required_and_filters_before_validation_count_and_range() {
+        let wire = search("Mailbox", value(FREE_TEXT, "alpha"), "1-9");
+        for viewer in [None, Some(VIEWER)] {
+            assert_eq!(decode(&wire, viewer), Err(Error::InvalidScope));
+        }
+        for scope in [
+            MailboxScope {
+                tenant_id: 0,
+                ..OWNER
+            },
+            MailboxScope {
+                mailbox_id: -1,
+                ..OWNER
+            },
+        ] {
+            assert_eq!(decode_scoped(&wire, scope, None), Err(Error::InvalidScope));
+        }
+        let req = decode_scoped(&wire, OWNER, None).unwrap();
+        let entry = MailboxEntry {
+            scope: OWNER,
+            collection_id: "inbox",
+            long_id: "a",
+            subject: "first",
+        };
+        let second = MailboxEntry {
+            long_id: "b",
+            subject: "second",
+            ..entry
+        };
+        let foreign = MailboxEntry {
+            scope: MailboxScope {
+                tenant_id: 8,
+                ..OWNER
+            },
+            subject: "\0private",
+            ..entry
+        };
+        let other = MailboxEntry {
+            scope: MailboxScope {
+                mailbox_id: 12,
+                ..OWNER
+            },
+            ..foreign
+        };
+        let encode =
+            |rows: &[MailboxEntry<'_>]| req.encode_response(Matches::Mailbox(rows)).unwrap();
+        assert_eq!(
+            encode(&[foreign, entry, other, second, foreign]),
+            encode(&[entry, second])
+        );
+        assert_eq!(encode(&[foreign, other]), encode(&[]));
+        assert_eq!(
+            req.encode_response(Matches::Gal(&[ADA])),
+            Err(Error::InvalidResults)
+        );
+        let gal = search("GAL", Node::Text("Ada"), "0-0");
+        for grant in [
+            None,
+            Some(GalScope {
+                tenant_id: 8,
+                ..VIEWER
+            }),
+        ] {
+            assert_eq!(decode_scoped(&gal, OWNER, grant), Err(Error::InvalidScope));
+        }
+        assert!(decode_scoped(&gal, OWNER, Some(VIEWER)).is_ok());
+    }
+
+    #[test]
     fn document_library_requires_link_id_comparison() {
         let link = "https://example.org/docs";
         let expr = node(EQUAL_TO, vec![node(LINK_ID, vec![]), value(VALUE, link)]);
         let wire = search("DocumentLibrary", expr, "0-1");
-        let req = decode(&wire, None).unwrap();
-        assert_eq!(req.query(), &Query::DocumentLibrary { link_id: link });
+        assert_eq!(decode(&wire, Some(VIEWER)), Err(Error::InvalidScope));
+        assert_eq!(
+            decode_scoped(&wire, OWNER, Some(VIEWER)),
+            Err(Error::InvalidScope)
+        );
+        let req = decode_document(&wire, OWNER).unwrap();
+        assert_eq!(
+            req.query(),
+            &Query::DocumentLibrary {
+                scope: OWNER,
+                link_id: link
+            }
+        );
         let entry = DocumentEntry {
+            scope: OWNER,
             link_id: link,
             display_name: "Docs",
         };
+        let foreign = DocumentEntry {
+            scope: MailboxScope {
+                tenant_id: 77,
+                ..OWNER
+            },
+            ..entry
+        };
+        let unrelated = DocumentEntry {
+            link_id: "different",
+            ..entry
+        };
         let bytes = req
-            .encode_response(Matches::DocumentLibrary(&[entry]))
+            .encode_response(Matches::DocumentLibrary(&[foreign, unrelated, entry]))
             .unwrap();
         assert_response(
             &bytes,
@@ -734,7 +920,7 @@ mod tests {
             value(FREE_TEXT, link),
             node(EQUAL_TO, vec![value(LINK_ID, "extra"), value(VALUE, link)]),
         ] {
-            assert!(decode(&search("DocumentLibrary", term, "0-0"), None).is_err());
+            assert!(decode_document(&search("DocumentLibrary", term, "0-0"), OWNER).is_err());
         }
     }
 
@@ -744,15 +930,15 @@ mod tests {
         for _ in 1..MAX_QUERY_DEPTH {
             expr = node(AND, vec![expr]);
         }
-        assert!(decode(&search("Mailbox", expr.clone(), "0-0"), None).is_ok());
+        assert!(decode_scoped(&search("Mailbox", expr.clone(), "0-0"), OWNER, None).is_ok());
         let deep = search("Mailbox", node(OR, vec![expr]), "0-0");
-        assert_eq!(decode(&deep, None), Err(Error::QueryTooDeep));
+        assert_eq!(decode_scoped(&deep, OWNER, None), Err(Error::QueryTooDeep));
         let wide = search(
             "Mailbox",
             node(OR, vec![value(FREE_TEXT, "x"); MAX_QUERY_NODES]),
             "0-0",
         );
-        assert_eq!(decode(&wide, None), Err(Error::QueryTooLarge));
+        assert_eq!(decode_scoped(&wide, OWNER, None), Err(Error::QueryTooLarge));
 
         let term = "\u{00e9}".repeat(MAX_QUERY_BYTES / 2);
         let wire = search("GAL", Node::Text(&term), "0-0");
@@ -765,7 +951,80 @@ mod tests {
             vec![node(AND, vec![reference; 2])],
             vec![value(RANGE, "0-0")],
         );
-        assert_eq!(decode(&wire, None), Err(Error::QueryTooLarge));
+        assert_eq!(decode_scoped(&wire, OWNER, None), Err(Error::QueryTooLarge));
+    }
+
+    #[test]
+    fn term_budget_spans_words_branches_and_table_references() {
+        for count in [MAX_QUERY_TERMS, MAX_QUERY_TERMS + 1] {
+            let words = "x ".repeat(count);
+            let gal = search("GAL", Node::Text(&words), "0-0");
+            let refs = vec![node(FREE_TEXT, vec![Node::TableString(0)]); count];
+            let mailbox = request(
+                "x\0",
+                "Mailbox",
+                vec![node(OR, refs)],
+                vec![value(RANGE, "0-0")],
+            );
+            for result in [
+                decode(&gal, Some(VIEWER)),
+                decode_scoped(&mailbox, OWNER, None),
+            ] {
+                assert_eq!(
+                    result.err(),
+                    (count > MAX_QUERY_TERMS).then_some(Error::QueryTooLarge)
+                );
+            }
+        }
+        let words = "one two ".repeat(MAX_QUERY_TERMS / 2);
+        let expr = node(
+            AND,
+            vec![
+                value(FREE_TEXT, &words),
+                node(OR, vec![value(FREE_TEXT, "more")]),
+            ],
+        );
+        let wire = search("Mailbox", expr, "0-0");
+        assert_eq!(decode_scoped(&wire, OWNER, None), Err(Error::QueryTooLarge));
+    }
+
+    #[test]
+    fn reject_patterns_and_multiple_stores_before_execution() {
+        for pattern in [
+            "*",
+            "a?",
+            "%",
+            "_",
+            ".*",
+            "(a+)+$",
+            "[a-z]",
+            "x{9}",
+            "a|b",
+            r"\d",
+            "^a",
+            "a\u{2028}b",
+        ] {
+            for wire in [
+                search("Mailbox", value(FREE_TEXT, pattern), "0-0"),
+                search("GAL", Node::Text(pattern), "0-0"),
+            ] {
+                assert_eq!(
+                    decode_scoped(&wire, OWNER, Some(VIEWER)),
+                    Err(Error::InvalidQuery)
+                );
+            }
+        }
+        let gal = search("GAL", Node::Text("Ada"), "0-0");
+        let mail = search("Mailbox", value(FREE_TEXT, "Ada"), "0-0");
+        let mut doc = wbxml::decode(&mail).unwrap();
+        doc.root
+            .children
+            .extend(wbxml::decode(&gal).unwrap().root.children);
+        let mixed = wbxml::encode(&doc).unwrap();
+        assert_eq!(
+            decode_scoped(&mixed, OWNER, Some(VIEWER)),
+            Err(Error::InvalidRequest)
+        );
     }
 
     #[test]
@@ -786,7 +1045,7 @@ mod tests {
             value((16, FREE_TEXT.1), "A"),
             value(CLASS, "Unknown"),
         ] {
-            assert!(decode(&search("Mailbox", term, "0-0"), None).is_err());
+            assert!(decode_scoped(&search("Mailbox", term, "0-0"), OWNER, None).is_err());
         }
     }
 
