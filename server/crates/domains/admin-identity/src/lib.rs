@@ -24,6 +24,7 @@ pub mod privilege_escalation_guard;
 pub mod roles;
 pub mod scope_sets;
 pub mod sod;
+pub mod sod_matrix_change_guard;
 pub mod sql;
 
 /// Static typed SQL contract catalog for `setjoin-admin-identity` (#546d).
