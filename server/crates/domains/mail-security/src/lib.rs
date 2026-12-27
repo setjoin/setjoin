@@ -10,6 +10,7 @@
 pub mod arc_chain_depth_guard;
 pub mod arc_chain_seal_guard;
 pub mod arc_chain_validator;
+pub mod arc_instance_chain_cap_guard;
 pub mod arc_seal_chain_guard;
 pub mod arc_signer_policy;
 pub mod bimi_cache_guard;

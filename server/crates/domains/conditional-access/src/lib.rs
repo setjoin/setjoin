@@ -12,6 +12,7 @@ pub mod ca_device_trust_floor_guard;
 pub mod ca_geo_impossible_travel_guard;
 pub mod ca_legacy_proto_block_guard;
 pub mod ca_session_signin_freq_guard;
+pub mod ca_token_binding_pop_guard;
 mod cmd;
 pub mod compliant_device_grace_guard;
 pub mod console;

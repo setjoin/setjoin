@@ -8,6 +8,7 @@ pub mod log;
 pub mod oauth_device_code_cap_guard;
 pub mod oauth_dpop_proof_guard;
 pub mod oauth_jar_request_guard;
+pub mod oauth_pkce_downgrade_ban_guard;
 pub mod oauth_refresh_rot_cap_guard;
 pub mod oidc_backchannel_logout_guard;
 pub mod oidc_discovery_pin_guard;
@@ -30,6 +31,7 @@ pub mod wire;
 pub mod reap;
 
 pub mod runtime;
+pub mod saml_assertion_audi_pin_guard;
 pub mod saml_authn_context_guard;
 pub mod saml_slo_logout_pin_guard;
 pub mod saml_xml_sig_wrap_guard;
