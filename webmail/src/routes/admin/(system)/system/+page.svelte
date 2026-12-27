@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, untrack } from 'svelte';
+	import { allowsDeployment, deploymentAccepted, deploymentPhase, duplicateHost } from '../deployment';
 	import ServerVersion from './ServerVersion.svelte';
 	import { adminFetch, adminSystemVersion, type SystemVersion } from '$lib/admin/client';
 	import { adminHealth, type HealthCheck } from '$lib/admin/health';
@@ -95,19 +96,25 @@
 	let replicaSecretKey = $state('');
 
 	let haStatus = $state('');
-	let haDeploying = $state(false);
+	let haRun = $state<'idle' | 'checking' | 'active'>('idle');
+	const haDeploying = $derived(haRun !== 'idle');
 
 	let pendingDeleteBackup = $state<BackupTarget | null>(null);
 	let deletingBackup = $state(false);
 	let deleteError = $state('');
 
+	const canUpgrade = $derived(hasPermission($adminPermissions, 'system.upgrade'));
+	let haReview = $state<string[]>([]);
+	let haChecking = $state(false);
+	let haCheckError = $state('');
+	let haRequest = 0;
 	let haDialogOpen = $state(false);
 	let haPrimaryIP = $state('');
 	let haStandbyIPs = $state('');
 	let haSshUser = $state('root');
 	let haSshKey = $state('');
 	let haErrors = $state<{ primary?: string; standby?: string; user?: string; key?: string }>({});
-	let haPoll: ReturnType<typeof setInterval> | null = null;
+	let haPoll: ReturnType<typeof setTimeout> | null = null;
 
 	const canReadBranding = $derived($adminConsoles.includes('mail'));
 	// /admin/health is gated by MAIL_CONSOLE (not the system console).
@@ -117,6 +124,8 @@
 	let savedBrandName = $state('SetJoin');
 	let brandLogoUrl = $state('');
 	let brandLogoFile = $state<File | null>(null);
+	let brandLoading = $state(false);
+	let brandInput = $state<HTMLInputElement>();
 	let brandSaving = $state(false);
 	let brandError = $state('');
 	let brandSavedNotice = $state('');
@@ -142,7 +151,7 @@
 		}
 	});
 	$effect(() => {
-		if (canReadBranding) void loadBranding();
+		if (canReadBranding) untrack(() => void loadBranding());
 	});
 	$effect(() => {
 		// Any pending file read or review prompt is invalid once write permission is gone.
@@ -152,6 +161,7 @@
 	});
 	onDestroy(() => {
 		componentAlive = false;
+		haRequest++;
 		healthRequest += 1;
 		backupListRequest += 1;
 		versionRequest += 1;
@@ -160,7 +170,7 @@
 		haSshKey = '';
 		haErrors = {};
 		if (haPoll) {
-			clearInterval(haPoll);
+			clearTimeout(haPoll);
 			haPoll = null;
 		}
 		stopBackupPolling();
@@ -507,28 +517,33 @@
 		}
 	}
 
-	async function loadBranding(): Promise<boolean> {
+	async function readBranding() {
+		const resp = await adminFetch('/admin/branding');
+		const data = resp.ok ? await resp.json() : null;
+		if (typeof data?.name !== 'string' || typeof data.logoUrl !== 'string') {
+			throw new Error('Invalid branding response');
+		}
+		return { name: data.name as string, logoUrl: data.logoUrl as string };
+	}
+
+	async function loadBranding() {
+		if (brandLoading || brandSaving) return;
+		brandLoading = true;
 		try {
-			const resp = await adminFetch('/admin/branding');
-			if (!resp.ok) {
-				brandLoadError = t('admin.system.branding_load_failed');
-				return false;
-			}
-			const data = await resp.json();
-			brandName = data.name || 'SetJoin';
-			savedBrandName = brandName;
-			brandLogoUrl = data.logoUrl || '';
+			const current = await readBranding();
+			if (brandName === savedBrandName) brandName = current.name;
+			savedBrandName = current.name;
+			brandLogoUrl = current.logoUrl;
 			brandLoadError = '';
-			return true;
 		} catch {
-			// Do not present defaults as confirmed values: keep the warning visible.
 			brandLoadError = t('admin.system.branding_load_failed');
-			return false;
+		} finally {
+			brandLoading = false;
 		}
 	}
 
 	async function saveBranding() {
-		if (brandSaving) return;
+		if (brandSaving || brandLoading || !hasPermission($adminPermissions, 'mail.pipeline')) return;
 		brandSaving = true;
 		brandError = '';
 		brandSavedNotice = '';
@@ -538,15 +553,19 @@
 			if (brandLogoFile) form.append('logo', brandLogoFile);
 			const res = await adminFetch('/admin/branding', { method: 'POST', body: form });
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
-			// POST was accepted: the typed value is now the saved value, so the
-			// unsaved guard clears even if the confirmation read-back fails.
+			const current = await readBranding();
+			if (current.name !== brandName || (brandLogoFile && current.logoUrl !== '/blob/branding/logo')) {
+				brandError = t('admin.system.branding_save_failed');
+				return;
+			}
+			savedBrandName = current.name;
+			brandLogoUrl = current.logoUrl;
 			brandLogoFile = null;
-			savedBrandName = brandName;
-			const reloaded = await loadBranding();
-			if (reloaded) brandSavedNotice = t('admin.system.branding_saved');
+			if (brandInput) brandInput.value = '';
+			brandLoadError = '';
+			brandSavedNotice = t('admin.system.branding_saved');
 		} catch {
-			// Keep brandName / brandLogoFile / savedBrandName untouched so the
-			// unsaved edits stay available for another attempt.
+			// Name and logo writes can succeed independently. Keep both drafts for retry.
 			brandError = t('admin.system.branding_save_failed');
 		} finally {
 			brandSaving = false;
@@ -781,7 +800,12 @@
 		}
 	}
 
+	$effect(() => {
+		if (!canUpgrade && haDialogOpen) closeHaDialog();
+	});
+
 	function enableHA() {
+		if (!canUpgrade || haDeploying) return;
 		haPrimaryIP = typeof window !== 'undefined' ? window.location.hostname : '';
 		haStandbyIPs = '';
 		haSshUser = 'root';
@@ -791,13 +815,18 @@
 	}
 
 	function closeHaDialog() {
+		haRequest++;
+		haReview = [];
+		haChecking = false;
+		haCheckError = '';
 		haDialogOpen = false;
 		haSshKey = '';
 		haErrors = {};
 	}
 
 	async function submitHA() {
-		if (haDeploying) return;
+		if (haDeploying || haChecking || !canUpgrade || !haDialogOpen) return;
+		haCheckError = '';
 		const primary = haPrimaryIP.trim();
 		const ips = haStandbyIPs.split(',').map((s: string) => s.trim()).filter(Boolean);
 		const sshUser = haSshUser.trim();
@@ -805,11 +834,39 @@
 
 		const nextErrors: { primary?: string; standby?: string; user?: string; key?: string } = {};
 		if (!primary) nextErrors.primary = t('admin.system.ha_err_primary');
-		if (ips.length < 2) nextErrors.standby = t('admin.system.ha_err_standby');
+		const duplicate = duplicateHost([primary, ...ips]);
+		if (ips.length !== 2) nextErrors.standby = t('admin.system.ha_err_standby');
+		else if (duplicate) nextErrors.standby = t('admin.deploy.duplicate_host', { host: duplicate });
 		if (!sshUser) nextErrors.user = t('admin.system.ha_err_user');
 		if (!sshKey) nextErrors.key = t('admin.system.ha_err_key');
 		haErrors = nextErrors;
 		if (Object.keys(nextErrors).length > 0) return;
+
+		if (!haReview.length) {
+			haReview = [primary, ...ips];
+			return;
+		}
+
+		const request = ++haRequest;
+		haChecking = true;
+		try {
+			const res = await adminFetch('/admin/deploy/status');
+			const data = res.ok ? await res.json() : null;
+			if (request !== haRequest || !canUpgrade) return;
+			if (deploymentPhase(data?.status) === 'resumed') {
+				haCheckError = interruptedDeployment();
+				return;
+			}
+			if (!allowsDeployment(data?.status)) {
+				haCheckError = t('admin.system.ha_blocked');
+				return;
+			}
+		} catch {
+			if (request === haRequest) haCheckError = t('admin.deploy.read_failed');
+			return;
+		} finally {
+			if (request === haRequest) haChecking = false;
+		}
 
 		const nodes = [
 			{ host: primary, role: 'primary', ssh_user: sshUser, ssh_key: sshKey },
@@ -818,50 +875,62 @@
 		];
 
 		closeHaDialog();
-		haDeploying = true;
-		haStatus = 'Deploying...';
-		let pollingStarted = false;
+		haRun = 'checking';
+		haStatus = t('admin.deploy.loading');
+
 		try {
 			const res = await adminFetch('/admin/deploy/start', {
+				allowStatuses: [409],
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ nodes }),
 			});
-			if (res.ok) {
-				pollingStarted = true;
-				haStatus = 'Deployment started';
-				if (haPoll) clearInterval(haPoll);
-				haPoll = setInterval(async () => {
-					try {
-						const s = await adminFetch('/admin/deploy/status');
-						if (s.ok) {
-							const data = await s.json();
-							haStatus = data.status || data.Status || 'deploying';
-							if (haStatus === 'done' || haStatus === 'failed') {
-								if (haPoll) {
-									clearInterval(haPoll);
-									haPoll = null;
-								}
-								haDeploying = false;
-							}
-						}
-					} catch {
-						// Keep polling on transient status-check errors.
-					}
-				}, 5000);
-			} else {
-				haStatus = 'Failed to start deployment';
-				showToast(t('admin.system.ha_deploy_failed'), { variant: 'danger' });
+			const accepted = await deploymentAccepted(res);
+			if (!componentAlive) return;
+			if (res.status === 409) {
+				haStatus = t('admin.system.ha_blocked');
+				haRun = 'idle';
+				return;
 			}
+			if (!res.ok) throw new Error('Deployment rejected');
+			if (accepted) haRun = 'active';
+			haStatus = accepted ? 'Deployment started' : t('admin.deploy.unknown_title');
+			haPoll = setTimeout(refreshHA, 5000);
 		} catch {
+			if (!componentAlive) return;
 			// Never log error details because request payloads carry the SSH private key.
+			haRun = 'idle';
 			haStatus = 'Failed to start deployment';
 			showToast(t('admin.system.ha_deploy_failed'), { variant: 'danger' });
-		} finally {
-			if (!pollingStarted) {
-				haDeploying = false;
-			}
 		}
+	}
+
+	function interruptedDeployment() {
+		return `${t('admin.deploy.resumed_title')}. ${t('admin.system.ha_blocked')}`;
+	}
+
+	async function refreshHA() {
+		try {
+			const res = await adminFetch('/admin/deploy/status');
+			const data = res.ok ? await res.json() : null;
+			if (!componentAlive) return;
+			const phase = deploymentPhase(data?.status);
+			if (phase === 'active') haRun = 'active';
+			if (phase === 'resumed') {
+				haStatus = interruptedDeployment();
+				haRun = 'idle';
+				return;
+			}
+			haStatus = phase === 'empty' || phase === 'unknown'
+				? t('admin.deploy.unknown_title') : data.status;
+			if (phase === 'done' || phase === 'failed') {
+				haRun = 'idle';
+				return;
+			}
+		} catch {
+			haStatus = t('admin.deploy.refresh_failed');
+		}
+		if (componentAlive) haPoll = setTimeout(refreshHA, 5000);
 	}
 
 	function healthVariant(s: string): 'success' | 'danger' | 'warning' | 'neutral' {
@@ -1189,9 +1258,9 @@
 	<Card>
 		{#snippet children()}
 			<div class="sj-ha-row">
-				<span>Status: {haStatus || 'Single Node — No Failover'}</span>
-				<Button variant="primary" size="sm" onclick={enableHA} disabled={haDeploying || !hasPermission($adminPermissions, 'system.upgrade')}>
-					{haDeploying ? 'Deploying...' : 'Enable HA'}
+				<span role="status">Status: {haStatus || 'Single Node — No Failover'}</span>
+				<Button variant="primary" size="sm" onclick={enableHA} disabled={haDeploying || !canUpgrade}>
+					{haRun === 'active' ? 'Deploying...' : 'Enable HA'}
 				</Button>
 			</div>
 		{/snippet}
@@ -1220,7 +1289,7 @@
 				{#if brandLoadError}
 					<div class="sj-alert-danger" role="alert" data-branding-state="load-failed">
 						<p>{brandLoadError}</p>
-						<Button variant="secondary" size="sm" onclick={() => void loadBranding()}>
+						<Button variant="secondary" size="sm" onclick={() => void loadBranding()} disabled={brandLoading || brandSaving}>
 							{t('common.retry')}
 						</Button>
 					</div>
@@ -1237,13 +1306,15 @@
 					class="sj-form-group"
 					data-brand-dirty={brandName !== savedBrandName || brandLogoFile !== null ? 'true' : 'false'}
 				>
-					<Input label="Brand name" type="text" placeholder="SetJoin" value={brandName} oninput={(e) => brandName = (e.target as HTMLInputElement).value} />
+					<Input label="Brand name" type="text" placeholder="SetJoin" value={brandName} disabled={brandSaving || brandLoading}
+						oninput={(e) => { brandSavedNotice = ''; brandName = (e.target as HTMLInputElement).value; }} />
 					<p class="sj-hint">Displayed on the login page, toolbar, and app launcher.</p>
 				</div>
 				<div class="sj-form-group">
 					<label class="sj-field-label" for="brand-logo">Logo</label>
 					<input class="sj-file-input" id="brand-logo" type="file" accept="image/png,image/svg+xml,image/jpeg"
-						onchange={(e) => brandLogoFile = (e.target as HTMLInputElement).files?.[0] || null} />
+						bind:this={brandInput} disabled={brandSaving || brandLoading}
+						onchange={() => { brandSavedNotice = ''; brandLogoFile = brandInput?.files?.[0] || null; }} />
 					<p class="sj-hint">PNG, SVG, or JPEG. Recommended 64x64px.</p>
 				</div>
 				{#if brandLogoUrl || brandLogoFile}
@@ -1259,7 +1330,7 @@
 						</div>
 					</div>
 				{/if}
-				<Button variant="primary" size="sm" onclick={saveBranding} disabled={brandSaving || !hasPermission($adminPermissions, 'mail.pipeline')}>
+				<Button variant="primary" size="sm" onclick={saveBranding} disabled={brandLoading || brandSaving || !hasPermission($adminPermissions, 'mail.pipeline')}>
 					{brandSaving ? 'Saving...' : 'Save Branding'}
 				</Button>
 			{/snippet}
@@ -1301,45 +1372,58 @@
 {#if haDialogOpen}
 	<Dialog open={true} title={t('admin.system.ha_title')} onClose={closeHaDialog}>
 		{#snippet children()}
-			<form class="sj-ha-form" onsubmit={(e) => { e.preventDefault(); void submitHA(); }}>
-				<p class="sj-dialog-copy">{t('admin.system.ha_desc')}</p>
-				<Input
-					label={t('admin.system.ha_primary_ip')}
-					mono={true}
-					bind:value={haPrimaryIP}
-					error={haErrors.primary}
-					autocomplete="off"
-				/>
-				<Input
-					label={t('admin.system.ha_standby_ips')}
-					mono={true}
-					placeholder="10.0.0.2, 10.0.0.3"
-					bind:value={haStandbyIPs}
-					hint={t('admin.system.ha_standby_hint')}
-					error={haErrors.standby}
-					autocomplete="off"
-				/>
-				<Input
-					label={t('admin.system.ha_ssh_user')}
-					mono={true}
-					bind:value={haSshUser}
-					error={haErrors.user}
-					autocomplete="off"
-				/>
-				<Input
-					type="password"
-					label={t('admin.system.ha_ssh_key')}
-					mono={true}
-					bind:value={haSshKey}
-					hint={t('admin.system.ha_ssh_key_hint')}
-					error={haErrors.key}
-					autocomplete="off"
-				/>
-			</form>
+			{#if haReview.length}
+				<p>{t('admin.deploy.confirm_body')}</p>
+				{#each haReview as host, index (host)}
+					<p class="sj-ha-target">{index === 0 ? t('admin.deploy.role_primary') : t('admin.deploy.role_standby')} &middot; {host}</p>
+				{/each}
+				{#if haCheckError}
+					<p role="alert">{haCheckError}</p>
+					<a href="/admin/deploy">{t('admin.deploy.wizard')}</a>
+				{/if}
+			{:else}
+				<form class="sj-ha-form" onsubmit={(e) => { e.preventDefault(); void submitHA(); }}>
+					<p class="sj-dialog-copy">{t('admin.system.ha_desc')}</p>
+					<Input
+						label={t('admin.system.ha_primary_ip')}
+						mono={true}
+						bind:value={haPrimaryIP}
+						error={haErrors.primary}
+						autocomplete="off"
+					/>
+					<Input
+						label={t('admin.system.ha_standby_ips')}
+						mono={true}
+						placeholder="10.0.0.2, 10.0.0.3"
+						bind:value={haStandbyIPs}
+						hint={t('admin.system.ha_standby_hint')}
+						error={haErrors.standby}
+						autocomplete="off"
+					/>
+					<Input
+						label={t('admin.system.ha_ssh_user')}
+						mono={true}
+						bind:value={haSshUser}
+						error={haErrors.user}
+						autocomplete="off"
+					/>
+					<Input
+						type="password"
+						label={t('admin.system.ha_ssh_key')}
+						mono={true}
+						bind:value={haSshKey}
+						hint={t('admin.system.ha_ssh_key_hint')}
+						error={haErrors.key}
+						autocomplete="off"
+					/>
+				</form>
+			{/if}
 		{/snippet}
 		{#snippet footer()}
 			<Button variant="ghost" onclick={closeHaDialog}>{t('common.cancel')}</Button>
-			<Button variant="primary" onclick={submitHA}>{t('admin.system.ha_submit')}</Button>
+			<Button variant="primary" onclick={submitHA} disabled={haChecking || !canUpgrade}>
+				{haChecking ? t('admin.deploy.loading') : haReview.length ? t('admin.deploy.confirm') : t('admin.deploy.confirm_title')}
+			</Button>
 		{/snippet}
 	</Dialog>
 {/if}
@@ -1506,6 +1590,7 @@
 	.sj-brand-logo { max-height: 48px; }
 
 	.sj-dialog-copy { margin: 0; font-size: var(--text-sm); color: var(--text-secondary); }
+	.sj-ha-target { overflow-wrap: anywhere; }
 	.sj-ha-form { display: flex; flex-direction: column; gap: var(--space-3); }
 
 </style>

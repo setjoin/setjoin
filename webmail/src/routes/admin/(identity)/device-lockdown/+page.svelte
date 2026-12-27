@@ -14,6 +14,7 @@
 
 	interface DeviceRow {
 		id: number;
+		user_id: number;
 		user_email: string;
 		user_display_name?: string;
 		enroll_state: string;
@@ -24,7 +25,6 @@
 		device_name?: string;
 	}
 
-	// ponytail: cap at 100 — server's stated limit; no client pagination needed at ≤500 rows
 	const LIMIT = 100;
 
 	// Table column definitions for M1 Table; evaluated once (no rune needed)
@@ -50,8 +50,9 @@
 	let loading = $state(true);
 	let error = $state('');
 	let entries = $state<DeviceRow[]>([]);
-	// Fix F4: enrolledCount tracked independently of current filter — never 0 on non-enrolled view
-	let enrolledCount = $state(0);
+	let appliedState = $state('enrolled');
+	let appliedSearch = $state('');
+	let isPartial = $state(false);
 	let stateFilter = $state('enrolled');
 	let searchQuery = $state('');
 	let activeTab = $state('queue');
@@ -71,10 +72,13 @@
 	let byUserQuery = $state('');
 	let byUserEntries = $state<DeviceRow[]>([]);
 	let byUserLoading = $state(false);
+	let lookupGeneration = 0;
 	let byUserError = $state('');
 
 	const emptyKind = $derived(queueEmptyKind({ state: stateFilter, query: searchQuery }));
-	const isPartial = $derived(entries.length >= LIMIT);
+	const dirty = $derived(stateFilter !== appliedState || searchQuery !== appliedSearch);
+	let submittedUser = $state('');
+	const validUser = $derived(/^[1-9]\d*$/.test(byUserQuery.trim()));
 	// Revoke commit requires REVOKE token + non-empty reason
 	const revokeCanCommit = $derived(revokeToken === 'REVOKE' && revokeReason.trim() !== '');
 
@@ -94,14 +98,20 @@
 		loading = true;
 		error = '';
 		try {
-			const params = new URLSearchParams();
-			params.set('state', stateFilter);
-			if (searchQuery) params.set('q', searchQuery);
-			params.set('limit', String(LIMIT));
-			const res = await adminFetch('/admin/devices/queue?' + params.toString());
-			entries = await res.json();
-			// Fix F4: only update enrolledCount from the enrolled filter load
-			if (stateFilter === 'enrolled') enrolledCount = entries.length;
+			appliedState = stateFilter;
+			appliedSearch = searchQuery;
+			// An empty state means enrolled on the server. Read each state for All.
+			const states = appliedState ? [appliedState] : ['enrolled', 'approved', 'revoked', 'unenrolled'];
+			const lists = await Promise.all(states.map(async (state) => {
+				const params = new URLSearchParams();
+				params.set('state', state);
+				params.set('limit', String(LIMIT));
+				if (appliedSearch) params.set('q', appliedSearch);
+				const res = await adminFetch('/admin/devices/queue?' + params.toString());
+				return await res.json() as DeviceRow[];
+			}));
+			isPartial = lists.some((list) => list.length >= LIMIT);
+			entries = lists.flat();
 		} catch (e) {
 			error = parseError(e).message;
 		} finally {
@@ -114,7 +124,8 @@
 		try {
 			await adminFetch(`/admin/devices/${row.id}/approve`, { method: 'POST' });
 			entries = entries.filter((e) => e.id !== row.id);
-			enrolledCount = Math.max(0, enrolledCount - 1);
+			if (isPartial || !appliedState) await load();
+			if (submittedUser === String(row.user_id) && !byUserLoading) submittedUser = '';
 			liveMsg = t('admin.device_lockdown.approved_announce', {
 				user: row.user_display_name ?? row.user_email,
 			});
@@ -133,20 +144,27 @@
 	}
 
 	async function confirmRevoke() {
-		if (!revokeTarget) return;
+		if (!revokeTarget || revoking || !revokeCanCommit) return;
+		const target = revokeTarget;
+		liveMsg = '';
 		revoking = true;
 		revokeError = '';
 		try {
-			await adminFetch(`/admin/devices/${revokeTarget.id}/revoke`, {
+			const res = await adminFetch(`/admin/devices/${target.id}/revoke`, {
 				method: 'POST',
 				body: JSON.stringify({ reason: revokeReason }),
 			});
-			const device = revokeTarget.device_name ?? String(revokeTarget.id);
-			// Fix F4: enrolled device being revoked decrements the waiting count
-			if (revokeTarget.enroll_state === 'enrolled') enrolledCount = Math.max(0, enrolledCount - 1);
-			entries = entries.map((e) =>
-				e.id === revokeTarget!.id ? { ...e, enroll_state: 'revoked' } : e,
-			);
+			const receipt = res.status === 200 ? await res.json() : null;
+			if (!Number.isSafeInteger(target.id) || receipt?.device_id !== target.id || receipt.state !== 'revoked') {
+				throw new Error(t('errors.request_failed'));
+			}
+			const device = target.device_name || String(target.id);
+			const refreshUser = submittedUser === String(target.user_id) && submittedUser === byUserQuery.trim();
+			// Supersede any pre-revoke read before starting the authoritative refresh.
+			++lookupGeneration;
+			byUserLoading = false;
+			if (!refreshUser) submittedUser = '';
+			await Promise.all([load(), refreshUser ? lookupUser() : undefined]);
 			liveMsg = t('admin.device_lockdown.revoked_announce', { device });
 			showToast(t('device.revoked_toast', { device }));
 			revokeTarget = null;
@@ -159,16 +177,25 @@
 	}
 
 	async function lookupUser() {
-		if (!byUserQuery.trim()) return;
+		if (!validUser || byUserLoading) return;
+		const generation = ++lookupGeneration;
+		const user = byUserQuery.trim();
+		submittedUser = user;
+		byUserEntries = [];
 		byUserLoading = true;
 		byUserError = '';
 		try {
-			const res = await adminFetch(`/admin/devices?user_id=${encodeURIComponent(byUserQuery)}`);
-			byUserEntries = await res.json();
+			const res = await adminFetch(`/admin/devices?user_id=${user}`);
+			const rows: DeviceRow[] = await res.json();
+			if (generation !== lookupGeneration) return;
+			if (!Array.isArray(rows) || rows.some((row) => String(row.user_id) !== user)) {
+				throw new Error(t('errors.request_failed'));
+			}
+			byUserEntries = rows;
 		} catch (e) {
-			byUserError = parseError(e).message;
+			if (generation === lookupGeneration) byUserError = parseError(e).message;
 		} finally {
-			byUserLoading = false;
+			if (generation === lookupGeneration) byUserLoading = false;
 		}
 	}
 
@@ -194,9 +221,10 @@
 		<div class="page-header-left">
 			<h1>
 				{t('admin.device_lockdown.title')}
-				<!-- Fix F2: use i18n key with formatCount — "3 devices waiting" not "3" -->
-				{#if !loading && !error}
-					<Badge label={t('admin.device_lockdown.waiting_count', { n: formatCount(enrolledCount) })} />
+				{#if activeTab === 'queue' && !loading && !error && !dirty}
+					<Badge label={appliedState === 'enrolled' && !appliedSearch && !isPartial
+						? t('admin.device_lockdown.waiting_count', { n: formatCount(entries.length) })
+						: t('admin.device_lockdown.matches', { n: formatCount(entries.length) })} />
 				{/if}
 			</h1>
 		</div>
@@ -240,6 +268,8 @@
 					</Table>
 				{/snippet}
 			</Card>
+		{:else if dirty}
+			<p role="status">{t('admin.device_lockdown.pending')}</p>
 		{:else if error}
 			<div role="alert" class="error-block">
 				<Icon name="AlertTriangle" size={16} strokeWidth={1.75} aria-hidden={true} />
@@ -298,7 +328,7 @@
 										})}
 										onclick={() => {
 											activeTab = 'by_user';
-											byUserQuery = dr.user_email;
+											byUserQuery = String(dr.user_id);
 											lookupUser();
 										}}
 									>
@@ -338,7 +368,7 @@
 										{:else if action === 'revoke'}
 											<IconButton
 												label={t('admin.device_lockdown.revoke_aria', {
-													device: dr.device_name ?? String(dr.id),
+													device: dr.device_name || String(dr.id),
 												})}
 												size="md"
 												disabled={busyId === dr.id}
@@ -368,21 +398,25 @@
 					<Input
 						label={t('admin.device_lockdown.by_user_lookup_label')}
 						placeholder={t('admin.device_lockdown.by_user_placeholder')}
-						bind:value={byUserQuery}
+						bind:value={byUserQuery} disabled={byUserLoading}
 					/>
 				</div>
-				<Button variant="secondary" size="md" onclick={lookupUser}>
+				<Button variant="secondary" size="md" onclick={lookupUser} disabled={!validUser || byUserLoading}>
 					{t('admin.device_lockdown.by_user_search')}
 				</Button>
 			</div>
 			{#if byUserLoading}
-				<div class="loading-center"><Spinner size={28} /></div>
+				<div class="loading-center" role="status"><Spinner size={28} />{t('admin.device_lockdown.loading')}</div>
+			{:else if !validUser}
+				<p>{t('admin.device_lockdown.by_user_placeholder')}</p>
+			{:else if submittedUser !== byUserQuery.trim()}
+				<p role="status">{t('admin.device_lockdown.pending')}</p>
 			{:else if byUserError}
 				<div role="alert" class="error-block">
 					<span>{byUserError}</span>
 					<Button variant="secondary" size="sm" onclick={lookupUser}>{t('common.retry')}</Button>
 				</div>
-			{:else if byUserEntries.length === 0 && byUserQuery}
+			{:else if byUserEntries.length === 0}
 				<EmptyState title={t('admin.device_lockdown.no_match')} watermark={true} />
 			{:else if byUserEntries.length > 0}
 				<!-- Fix F3: M1 Table for by-user panel too -->
@@ -393,7 +427,7 @@
 							{#snippet cell(row, col)}
 								{@const dr = row as unknown as DeviceRow}
 								{#if col.key === 'device'}
-									{dr.device_name ?? t('admin.device_lockdown.device_id', { id: String(dr.id) })}
+									{dr.device_name || t('admin.device_lockdown.device_id', { id: String(dr.id) })}
 								{:else if col.key === 'state'}
 									<DeviceEnrollBadge state={dr.enroll_state} />
 								{:else if col.key === 'actions'}
@@ -402,7 +436,7 @@
 											{#if action === 'revoke'}
 												<IconButton
 													label={t('admin.device_lockdown.revoke_aria', {
-														device: dr.device_name ?? String(dr.id),
+														device: dr.device_name || String(dr.id),
 													})}
 													size="md"
 													onclick={() => openRevoke(dr)}
@@ -439,7 +473,7 @@
 						<Button
 							variant="secondary"
 							size="sm"
-							onclick={() => { revokeTarget = null; load(); }}
+							onclick={() => { revokeTarget = null; void load(); if (activeTab === 'by_user') void lookupUser(); }}
 						>
 							{t('common.retry')}
 						</Button>
@@ -450,7 +484,7 @@
 					<span>{t('admin.device_lockdown.revoke_warn')}</span>
 				</div>
 				<p class="revoke-target-name">
-					{revokeTarget.user_display_name ?? revokeTarget.user_email}
+					{revokeTarget.user_display_name || revokeTarget.user_email || String(revokeTarget.user_id)} · #{revokeTarget.id}
 					{#if revokeTarget.device_name}&nbsp;— {revokeTarget.device_name}{/if}
 				</p>
 				<div class="revoke-field">

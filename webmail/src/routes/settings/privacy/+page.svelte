@@ -349,6 +349,7 @@
 </script>
 
 <div class="sj-privacy-page">
+	<a href="/settings">{t('shell.back_to_settings')}</a>
 	<h1 class="sj-page-title">{t('privacy.page_title')}</h1>
 
 	<Card title={t('privacy.card_title')}>

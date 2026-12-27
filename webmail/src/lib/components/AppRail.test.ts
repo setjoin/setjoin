@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import AppRail from './AppRail.svelte';
 import type { AppId } from '$lib/types/jmap';
 import type { AdminConsoleId } from '$lib/nav/navConfig';
+import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
 
 // All four enabled apps (default test case)
@@ -28,9 +29,17 @@ describe('AppRail', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		user.set(null);
+		jmapSession.set({
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { permissions: ['queue.read', 'identity.write', 'audit.read'] }
+				}
+			}
+		} as never);
 	});
 
 	afterEach(() => {
+		jmapSession.set(null);
 		vi.clearAllMocks();
 		user.set(null);
 	});
@@ -188,16 +197,16 @@ describe('AppRail', () => {
 		expect(nav!.classList.contains('sj-rail')).toBe(true);
 	});
 
-	it('navigates to the first auth console page from the auth admin button', async () => {
+	it('navigates to the granted identity page from the auth admin button', async () => {
 		const onNavigate = vi.fn();
 		render(AppRail, {
 			...defaultProps,
-			adminConsoles: ['auth'] as AdminConsoleId[],
+			adminConsoles: ['mail', 'auth'] as AdminConsoleId[],
 			onNavigate,
 		});
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Auth admin' }));
-		expect(onNavigate).toHaveBeenCalledWith('/admin/users');
+		expect(onNavigate).toHaveBeenCalledWith('/admin/identity');
 	});
 
 	it('highlights only mail for activeApp mail and only mail admin for admin:mail', async () => {

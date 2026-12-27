@@ -13,7 +13,7 @@ for operator database access. Server-family dependencies belong in the server.
   `approval`, `role`, plus `login` and `logout` (credential configuration).
 - #354: direct DB (`schema`, `bootstrap-admin`, `scim`, `smime`, `push`, `sources`).
 - #355: `backup`, `backup-db`, `restore`, backup worker and release replacement.
-- #355 also owns all offline tools: `dane`, `entitlement`, `exchange-a0`, `exchange`.
+- #355 also owns offline tools: `dane`, `entitlement`, `exchange-a0`, `exchange`.
 
 ## API and operator configuration
 
@@ -190,6 +190,45 @@ errors and captured requests. The dev-only `test-loopback` feature routes
 APNs and Web Push to those peers. Ordinary builds ignore both fixture
 environment variables. Keep the no-override URL refusal, empty VAPID public
 key parameter and existing `mailto:` prefix behavior covered.
+
+## Office copy inspection (#992)
+
+Run `mailctl office inspect facts.json copy.docx` before opening an approved
+synthetic copy. Supply an independent snapshot of the original version and
+current permissions. The command never retrieves credentials, launches an
+editor or writes a file. The snapshot is advisory and cannot authorize a save.
+
+The UTF-8 JSON file (16 KiB maximum) must use the named objects shown below.
+Positional arrays, duplicate keys and unknown fields are rejected at every level.
+Both inputs must be regular files. Inspection rejects symlinks at the final
+path component and checks the opened file against the original device and inode.
+Replace the digest placeholder with the original's recorded 64 hex digits
+and use its actual size in bytes.
+
+```json
+{
+  "original": {"spaceId": 7, "nodeId": 42, "versionId": 9, "contentSha256": "<recorded SHA-256>"},
+  "displayName": "synthetic.docx",
+  "declaredMime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "declaredSize": 1234,
+  "permissions": {"read": "allowed", "edit": "denied", "download": "unknown"}
+}
+```
+
+Use `allowed`, `denied` or `unknown` for each permission. Without confirmed
+read access the copy is never opened. JSON output identifies the original,
+detected format and generation, [package support](../../crates/mime/DOX.md#office-package-preflight-992),
+reasons and permitted fallback suggestions. Exit 0 means package-level
+`editable`. The selected editor may further restrict support. Exit 2 means
+`read_only`, `external_required` or `blocked`. Exit 1 means inspection failed,
+including nonregular inputs and copies over 20 MiB. Never treat an error as
+approval. Preserve the original and save edits only to a new version after
+checking live authority and the base again.
+
+Run `cargo test --locked -p setjoin-mailctl --test suite_misc strict_json_responses_and_requests`
+on a GitHub-hosted Linux runner. The process fixture checks all four outcomes,
+byte preservation and rejection of symlinks and oversized files for both inputs.
+Native Office LTSC 2024 comparison remains pending.
 
 ## Offline tools (#355)
 

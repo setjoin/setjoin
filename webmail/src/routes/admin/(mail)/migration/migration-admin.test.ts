@@ -113,7 +113,7 @@ describe('admin migration workflows', () => {
 
 	it('imports CSV preview and exercises job detail, retry, cancel, and bulk selection', async () => {
 		const { container } = await renderPage();
-		const csv = new File(['source_email,target_email\na@test,b@test\ninvalid,'], 'targets.csv', { type: 'text/csv' });
+		const csv = new File(['source_email,target_email,password\na@test,b@test,pw\ninvalid,'], 'targets.csv', { type: 'text/csv' });
 		const input = container.querySelector('input[type="file"][accept=".csv"]') as HTMLInputElement;
 		Object.defineProperty(input, 'files', { configurable: true, value: [csv] });
 		await fireEvent.change(input);
@@ -193,6 +193,7 @@ async function addTargetRow(sourceEmail: string, targetEmail: string) {
 	await fireEvent.click(screen.getByRole('button', { name: '+ Add User' }));
 	await fireEvent.input(screen.getByLabelText('Source Email'), { target: { value: sourceEmail } });
 	await fireEvent.input(screen.getByLabelText('Target Email'), { target: { value: targetEmail } });
+	await fireEvent.input(screen.getByPlaceholderText('User password'), { target: { value: 'fixture-only' } });
 	await fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 }
 

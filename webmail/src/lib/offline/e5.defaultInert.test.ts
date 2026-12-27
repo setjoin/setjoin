@@ -159,8 +159,11 @@ describe('Offline cache availability', () => {
 		expect(getByTestId('e5-saveall-start')).toBeTruthy();
 	});
 
-	it('settings page: no E5 preferences block in the default state; the pre-E5 window input remains', () => {
-		const { queryByTestId, getByLabelText } = render(SettingsPage, {
+	it('settings page: no E5 preferences block in the default state; the pre-E5 window input remains', async () => {
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/api/settings/view'
+			? Response.json({ offlineWindow: '30d' })
+			: new Response(null, { status: 404 })));
+		const { queryByTestId, findByLabelText } = render(SettingsPage, {
 			__offlineCaps: approvedCaps(),
 			__bridgePresent: true,
 		} as never);
@@ -168,7 +171,7 @@ describe('Offline cache availability', () => {
 		expect(queryByTestId('e5-effective-window')).toBeNull();
 		expect(queryByTestId('e5-crossed-explanation')).toBeNull();
 		// Baseline preserved: the editable window field still renders when OFF.
-		expect(getByLabelText(/days of mail to keep offline/i)).toBeTruthy();
+		expect(await findByLabelText('Preferred offline window')).toHaveValue('30d');
 	});
 
 	it('does not expose a policy preview without the console instance', () => {

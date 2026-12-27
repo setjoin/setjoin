@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { user } from '$lib/stores/auth';
 import ShareMailboxDialog from './ShareMailboxDialog.svelte';
 
@@ -71,11 +71,15 @@ describe('ShareMailboxDialog', () => {
 		expect(screen.getByText('Can read and manage everything in your mailbox')).toBeTruthy();
 	});
 
-	it('revokes a delegate', async () => {
+	it('confirms removal even when the delegate has one listed permission', async () => {
 		render(ShareMailboxDialog, { open: true, onClose: () => {} });
 		await waitFor(() => expect(screen.getByText('bob@test.local')).toBeTruthy());
 		await fireEvent.click(screen.getByText('Remove access').closest('button')!);
-		await waitFor(() => expect(revokeDelegate).toHaveBeenCalledWith(2));
+		const dialog = await screen.findByRole('dialog', { name: 'Remove access' });
+		expect(dialog).toHaveTextContent(/all delegate permissions for bob.*primary mailbox/i);
+		expect(revokeDelegate).not.toHaveBeenCalled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove access' }));
+		await waitFor(() => expect(revokeDelegate).toHaveBeenCalledExactlyOnceWith(2));
 	});
 
 	it('names each revoke control for the delegate, permission, and affected mailbox it removes', async () => {

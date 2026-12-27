@@ -1,0 +1,28 @@
+.identity-records .record-label { display: none; }
+
+@media (max-width: 1024px) {
+	.identity-records .record-label { display: inline; color: var(--text-secondary); }
+	.identity-records { min-width: 0; overflow-wrap: anywhere; }
+	.identity-records .sj-table thead {
+		display: block;
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+	}
+	.identity-records .sj-table,
+	.identity-records .sj-table tbody { display: block; }
+	.identity-records .sj-table tbody tr {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		padding-block: var(--space-2);
+		border-bottom: 1px solid var(--border-subtle);
+	}
+	.identity-records .sj-table td {
+		height: auto;
+		white-space: normal;
+		border-bottom: none;
+	}
+	.identity-records .sj-table button { white-space: normal; height: auto; max-width: 100%; }
+}

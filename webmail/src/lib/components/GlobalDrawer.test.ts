@@ -3,6 +3,7 @@ import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import GlobalDrawer from './GlobalDrawer.svelte';
 import type { AppId } from '$lib/types/jmap';
 import type { AdminConsoleId } from '$lib/nav/navConfig';
+import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
 import { locale, switchLocale } from '$lib/i18n';
 import { get } from 'svelte/store';
@@ -26,9 +27,17 @@ describe('GlobalDrawer', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		user.set(null);
+		jmapSession.set({
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { permissions: ['queue.read', 'identity.write', 'audit.read'] }
+				}
+			}
+		} as never);
 	});
 
 	afterEach(() => {
+		jmapSession.set(null);
 		vi.clearAllMocks();
 		user.set(null);
 	});
@@ -268,19 +277,19 @@ describe('GlobalDrawer', () => {
 		expect(document.activeElement).toBe(drawer);
 	});
 
-	it('navigates to the first auth console page from the auth admin row', async () => {
+	it('navigates to the granted identity page from the auth admin row', async () => {
 		const onNavigate = vi.fn();
 		const onClose = vi.fn();
 		render(GlobalDrawer, {
 			...defaultProps,
 			open: true,
-			adminConsoles: ['auth'] as AdminConsoleId[],
+			adminConsoles: ['mail', 'auth'] as AdminConsoleId[],
 			onNavigate,
 			onClose,
 		});
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Auth admin' }));
-		expect(onNavigate).toHaveBeenCalledWith('/admin/users');
+		expect(onNavigate).toHaveBeenCalledWith('/admin/identity');
 		expect(onClose).toHaveBeenCalledOnce();
 	});
 

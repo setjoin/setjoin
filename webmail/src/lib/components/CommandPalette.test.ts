@@ -6,8 +6,8 @@ import { get } from 'svelte/store';
 import { tick } from 'svelte';
 import CommandPalette from './CommandPalette.svelte';
 import * as tour from '$lib/onboarding/tour.svelte';
-import { user } from '$lib/stores/auth';
-import { jmapSession } from '$lib/stores/session';
+import { authenticated, authInitializing, user } from '$lib/stores/auth';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { composeStore } from '$lib/stores/compose';
 import { loadLocale, setLocale } from '$lib/i18n';
 
@@ -57,6 +57,25 @@ describe('CommandPalette', () => {
 		jmapSession.set(null);
 		composeStore.reset();
 		vi.restoreAllMocks();
+	});
+
+	it('exposes personal settings and waits for member discovery before offering migration', async () => {
+		authenticated.set(true);
+		authInitializing.set(false);
+		user.set({ email: 'member@example.test', isAdmin: false, hasMailbox: true });
+		try {
+			render(CommandPalette, { open: true });
+			expect(screen.getByText('Notification settings')).toBeVisible();
+			expect(screen.getByText('About Setjoin')).toBeVisible();
+			expect(screen.queryByText('Migration settings')).toBeNull();
+			sessionResolved.set(true);
+			await fireEvent.click(await screen.findByText('Migration settings'));
+			expect(gotoMock).toHaveBeenCalledWith('/settings/migration');
+		} finally {
+			authenticated.set(false);
+			authInitializing.set(true);
+			sessionResolved.set(false);
+		}
 	});
 
 	it('renders hidden by default (open=false)', () => {
@@ -153,7 +172,7 @@ describe('CommandPalette', () => {
 			username: 'alice@example.com',
 			capabilities: {
 				'urn:setjoin:params:jmap:mail': {
-					admin: { consoles: ['logs', 'access'], permissions: [] },
+					admin: { consoles: ['logs', 'access'], permissions: ['audit.read', 'roles.manage'] },
 				},
 			},
 			effectiveCapabilities: {
@@ -167,7 +186,7 @@ describe('CommandPalette', () => {
 					chat: true,
 					meet: false,
 				},
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		} as never);
 
@@ -395,7 +414,7 @@ describe('CommandPalette', () => {
 		expect(css).toContain('var(--tracking-caps)');
 	});
 
-	it('navigates to the first auth console page from the auth admin command', async () => {
+	it('navigates to the granted identity page from the auth admin command', async () => {
 		user.set({ email: 'operator@example.test', isAdmin: true, hasMailbox: false });
 		jmapSession.set({
 			apiUrl: '/jmap',
@@ -408,7 +427,7 @@ describe('CommandPalette', () => {
 			username: 'operator@example.test',
 			capabilities: {
 				'urn:setjoin:params:jmap:mail': {
-					admin: { consoles: ['auth'], permissions: [] },
+					admin: { consoles: ['mail', 'auth'], permissions: ['queue.read', 'identity.write'] },
 				},
 			},
 			effectiveCapabilities: {
@@ -429,7 +448,7 @@ describe('CommandPalette', () => {
 		render(CommandPalette, { open: true, onclose: onClose });
 
 		await fireEvent.click(screen.getByText('Auth admin'));
-		expect(gotoMock).toHaveBeenCalledWith('/admin/users');
+		expect(gotoMock).toHaveBeenCalledWith('/admin/identity');
 		expect(onClose).toHaveBeenCalled();
 	});
 });

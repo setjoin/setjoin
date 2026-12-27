@@ -261,6 +261,13 @@ and leaves all feature defaults unchanged. Check `wopi_enabled` before opening.
 The launch must allow writes and identify a DOCX by extension and MIME type.
 `DocxHandoff::open` verifies size and SHA-256 and pins the actor and base version
 from that projection. A newer projection must never replace the original base.
+Require an editable [P01 source](../../mime/DOX.md#office-package-preflight-992)
+before B01 opens the package and checks editability. P01 limits both input
+and prepared output to 20 MiB, 256 entries, 32 MiB expanded and a 100:1 compression ratio for
+entries larger than 64 KiB.
+Return `DocxError::Preflight` with the reasons if the package fails this check,
+including a document marked final in custom properties. The launch alone
+does not establish permission to export a copy.
 
 [B01](../../office-docx/DOX.md#contract) limits apply to input and output
 (32 MiB package, 512 entries, 64 MiB expanded, 8 MiB document XML). Only
@@ -274,7 +281,8 @@ Review markup, anchors, comment parts and unknown
 objects are read-only in B01. Return the reasons and keep the original bytes.
 Editable review-package round trips and native Word qualification remain open.
 
-`prepare` reopens the output, checks text and formatting and freezes the bytes.
+`prepare` runs P01 with the output size and digest before B01 reopens the
+package. It checks text and formatting before freezing the bytes.
 Retry the same prepared save and operation key after a lost response. Keys are
 scoped by authenticated actor inside the V013 cohort, with a separator forbidden
 in HTTP headers. This keeps another writer's receipt out of the replay path.
@@ -314,11 +322,23 @@ cross-sheet recalculation and save parity remain **pending**.
    original SHA-256 and ordered sheet IDs and names. Size, digest, write
    capability, XLSX MIME and extension must agree. Keep the original on any
    `Refusal`. The editor never writes to its input.
-2. Use `set_value` and `set_formula` for cell edits. Each edit recalculates
-   a private copy before exposing it. Both open and `prepare`
+2. Use `set_value`, `set_formula`, `set_format` and `set_active_sheet` on
+   zero-based sheet positions. Each edit recalculates a private copy.
+   `insert_sheet`, `copy_sheet` and `move_sheet` first verify the expected
+   sheet list, then round-trip the candidate before adopting its new order.
+   Copy inserts after the source and refuses sheets that own structured
+   tables, pivot reports or charts, even when a linked chart is on another
+   sheet. Move takes a final index. `set_format` accepts up to 256 UTF-8
+   bytes per font name and 1024 per number format. Both `set_format` and
+   `set_value` (which can derive date and number styles) round-trip
+   the candidate before adoption, enforcing the 4 MiB uncompressed part limit
+   on the accumulated `xl/styles.xml`. Keep the original
+   launch pin for authorization. The manifest and receipt describe the output
+   sheet IDs and names. Both open and `prepare`
    perform full engine recalculation before serialization and again on
    reopen. Compare sheet order and IDs, active sheet, defined names, cell
-   addresses, formulas, typed values, styles and recomputed results.
+   addresses, formulas, typed values, style indices, resolved formats and
+   recomputed results.
    Unsupported parts, protection, macros, cycles, formula errors and loss
    of fidelity refuse editing or save. An imported formula cache proves nothing.
 3. Retain the immutable `Prepared` bytes and operation key through retries.
@@ -349,6 +369,19 @@ are 8 KiB and 4 KiB. Operation keys are limited to 200 bytes.
 
 Run `cargo test --locked -p setjoin-office --lib` in `server/` for the
 [synthetic workbook tests](src/xlsx_handoff/xlsx_handoff_tests.rs).
+For #994, the structural edit case inserts Cover, copies Input data to
+Backup, and moves Summary to the second position. A second synthetic
+editor changes Input data!A1 from 7 to 11. Expect Summary!A1 to change
+from 14 to 22, Backup!A1 to stay 7 and the blank Backup!B2 to retain
+bold percentage formatting. A rejected edit must leave the prior output
+unchanged. The web preview uses
+[`openpyxl_workbook.xlsx`](../../spreadsheet/tests/fixtures/openpyxl_workbook.xlsx)
+(SHA-256 `91b935c3bef30be1f938887e3d94f6e09cc368319bd887e953c134ea84514bd2`).
+Its saved tab is Data Set, with Amount in A1. These are synthetic expectations.
+For native comparison, use independent copies, record both build IDs,
+roles, language, region and settings, then reopen and edit in LTSC 2024.
+Record actual types, formats, tabs and dependencies before judging differences.
+
 The [live handoff test](tests/xlsx_handoff.rs) uses disposable PG17 with
 V013, `TEST_DB_DSN` for fixtures and `DB_APP_DSN` for application calls.
 Run `REQUIRE_DB=1 cargo test --locked -p setjoin-office --test xlsx_handoff`.

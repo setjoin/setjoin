@@ -11,7 +11,7 @@ export const statusFilter = writable<string | null>(null);
 export function isTaskAccessLoss(error: unknown): boolean {
 	if (!error || typeof error !== 'object') return false;
 	return ('status' in error && (error.status === 401 || error.status === 403)) ||
-		('jmapType' in error && error.jmapType === 'forbidden');
+		('jmapType' in error && (error.jmapType === 'forbidden' || error.jmapType === 'accountNotFound'));
 }
 
 let resetRevision = 0;
@@ -64,6 +64,7 @@ export async function loadTasks(
 	opts?: LoadTasksOptions
 ): Promise<boolean> {
 	const seq = ++tasksLoadSeq;
+	const revision = resetRevision;
 	const stillCurrent = () =>
 		seq === tasksLoadSeq &&
 		!opts?.signal?.aborted &&
@@ -75,8 +76,13 @@ export async function loadTasks(
 		tasks.set(list);
 		return true;
 	} catch (error) {
-		if (!stillCurrent()) return false;
-		if (isTaskAccessLoss(error)) tasks.set([]);
+		const current = stillCurrent();
+		// A superseded read can still revoke access within this session.
+		if (revision === resetRevision && isTaskAccessLoss(error)) {
+			tasksLoadSeq++;
+			tasks.set([]);
+		}
+		if (!current) return false;
 		throw error;
 	}
 }

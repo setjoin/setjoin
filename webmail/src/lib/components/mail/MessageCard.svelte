@@ -2,6 +2,7 @@
 <script lang="ts">
 	import { get } from 'svelte/store';
 	import {
+		Button,
 		IconButton,
 		Avatar,
 		Badge,
@@ -28,7 +29,11 @@
 	import { addressBooks, loadAddressBooks } from '$lib/stores/contacts';
 	import { t } from '$lib/i18n';
 	import type { Email, Attachment } from '$lib/types/jmap';
-	import { effectiveCaps } from '$lib/stores/session';
+	import { goto } from '$app/navigation';
+	import { EdgeProblemError } from '$lib/edge/client';
+	import { onDestroy } from 'svelte';
+	import { user } from '$lib/stores/auth';
+	import { discoveryRevision, effectiveCaps, jmapSession } from '$lib/stores/session';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
 	import { e5TransferDisplay } from '$lib/offline/e5.uiProjection';
 	import { httpRequest, typedFetch } from '$lib/http';
@@ -213,6 +218,9 @@
 	const mono = $derived(isMonoBody(email));
 	const senderName = $derived(email.from?.[0]?.name || email.from?.[0]?.email || 'Unknown');
 	const senderEmail = $derived(email.from?.[0]?.email ?? '');
+	const agent = $derived(email.sender?.[0]?.email);
+	const senderLabel = $derived(agent && senderEmail && agent !== senderEmail
+		? `${agent} · ${t('compose.on_behalf_of', { name: senderName })}` : senderName);
 	const showExternalLabel = $derived(
 		$effectiveCaps.externalLabels && email.isExternal === true,
 	);
@@ -343,8 +351,71 @@
 
 	const shortDate = $derived(email.receivedAt ? new Date(email.receivedAt).toLocaleDateString() : '');
 
-	const moreMenuItems: MenuItem[] = [{ id: 'inspect-delivery', label: 'Inspect delivery' }];
+	const canOpenNote = $derived($user?.accountType === 'member' && $jmapSession?.username === $user.email
+		&& $effectiveCaps.enabledApps.includes('notes') && !access.error && !isCiphertext(source)
+		&& !!email.receivedAt && [accountId, email.id].every(id => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))));
+	let openingNote = $state(false);
+	type NoteRequest = {
+		generation: number;
+		ref: { mailboxId: number; messageId: number; receivedAt: string };
+		key: ReturnType<typeof crypto.randomUUID>;
+		pageId?: string;
+		shared?: boolean;
+	};
+	let pendingNote = $state.raw<NoteRequest>();
+	const pending = $derived(canOpenNote && pendingNote && pendingNote.generation === $discoveryRevision
+		&& pendingNote.ref.mailboxId === Number(accountId) && pendingNote.ref.messageId === Number(email.id)
+		&& pendingNote.ref.receivedAt === email.receivedAt ? pendingNote : undefined);
+	const lifetime = new AbortController();
+	onDestroy(() => lifetime.abort());
+
+	async function openNote() {
+		if (!canOpenNote || openingNote || !email.receivedAt) return;
+		const request: NoteRequest = pending ?? {
+			generation: $discoveryRevision, key: crypto.randomUUID(),
+			ref: { mailboxId: Number(accountId), messageId: Number(email.id), receivedAt: email.receivedAt }
+		};
+		const { generation, ref, key } = request;
+		let pageId = request.pageId;
+		const current = () => !lifetime.signal.aborted && generation === get(discoveryRevision) && canOpenNote
+			&& ref.mailboxId === Number(accountId) && ref.messageId === Number(email.id) && ref.receivedAt === email.receivedAt;
+		openingNote = true;
+		try {
+			const { notesApi } = await import('$lib/notes/api');
+			if (!current()) return;
+			const api = notesApi(lifetime.signal, key);
+			pageId ??= (await api.fromMail(ref)).pageId || undefined;
+			if (!current()) return;
+			if (!pageId) throw new Error('Missing note ID');
+			const page = await api.page(pageId);
+			if (!current()) return;
+			if (page.id !== pageId || typeof page.isShared !== 'boolean') throw new Error('Unverified note');
+			if (page.isShared && !request.shared) {
+				pendingNote = { ...request, pageId, shared: true };
+				return;
+			}
+			await goto('/notes?page=' + encodeURIComponent(pageId));
+			pendingNote = undefined;
+		} catch (error) {
+			if (!current()) return;
+			if (error instanceof EdgeProblemError && error.status >= 300 && error.status < 500
+				&& error.status !== 408 && error.status !== 429 && !error.problem.retryable) {
+				pendingNote = undefined;
+				showToast(t('notes.failed'), { variant: 'danger' });
+			} else {
+				pendingNote = { ...request, pageId };
+			}
+		} finally {
+			openingNote = false;
+		}
+	}
+
+	const moreMenuItems = $derived<MenuItem[]>([
+		{ id: 'inspect-delivery', label: 'Inspect delivery' },
+		...(canOpenNote && !pending ? [{ id: 'private-note', label: t('notes.openQuick'), disabled: openingNote }] : [])
+	]);
 	function handleMoreMenuSelect(id: string) {
+		if (id === 'private-note') void openNote();
 		if (id === 'inspect-delivery') showDelivery = true;
 	}
 
@@ -372,7 +443,7 @@
 			>
 				<div class="sj-reading-body__sender-info">
 					<div class="sj-reading-body__sender-line1">
-						<span class="sj-reading-body__sender-name">{senderName}</span>
+						<span class="sj-reading-body__sender-name">{senderLabel}</span>
 						{#if showExternalLabel}
 							<Badge variant="warning" label={t('mail.external_label')} />
 						{/if}
@@ -456,6 +527,14 @@
 			</div>
 		</div>
 
+		{#if pending}
+			<div role="alert">
+				{t(pending.shared ? 'notes.sharedWarning' : pending.pageId ? 'notes.failed' : 'notes.unknown')}
+				<Button size="sm" disabled={openingNote} onclick={() => void openNote()}>
+					{t(pending.shared ? 'notes.openShared' : 'common.retry')}
+				</Button>
+			</div>
+		{/if}
 		<EmailAnnotations email={email} />
 
 		<!-- Vote buttons -->
@@ -690,7 +769,7 @@
 		<!-- Collapsed: one-line summary header. -->
 		<button class="sj-msg-card__summary" onclick={onToggle} aria-expanded="false">
 			<Avatar name={senderName} size="sm" external={email.isExternal === true} />
-			<span class="sj-msg-card__summary-name">{senderName}</span>
+			<span class="sj-msg-card__summary-name">{senderLabel}</span>
 			{#if showExternalLabel}
 				<Badge variant="warning" label={t('mail.external_label')} />
 			{/if}

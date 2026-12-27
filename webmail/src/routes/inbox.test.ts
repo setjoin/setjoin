@@ -1374,6 +1374,13 @@ describe('Inbox action receipts and lifetimes', () => {
 		},
 	);
 
+	it.each(['send_as', 'send_on_behalf', 'full_access'])('requires sender selection for a %s reply', async grant => {
+		await inbox('delegated-reply', 'inbox', grant);
+		await open();
+		expect(document.querySelector('.sj-reading-body__reply textarea')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Reply' })).toBeEnabled();
+	});
+
 	it('moves the selected message only in its full-access shared mailbox', async () => {
 		await inbox('sharedMove', 'inbox', 'full_access');
 		await open();

@@ -11,7 +11,7 @@ import {
 	type OfficeDocument, type OfficePdf
 } from '$lib/office/nativeOfficeApi';
 import { downloadBlob } from '$lib/utils/downloadBlob';
-import Excel from './+page.svelte';
+import Excel, { parseActiveTab } from './+page.svelte';
 
 vi.mock('$app/state', async () => {
 	const { SvelteURL } = await import('svelte/reactivity');
@@ -77,6 +77,21 @@ async function show() {
 }
 
 describe('/office/excel', () => {
+	it('defaults to the first tab when the workbook view or attribute is missing', () => {
+		expect(parseActiveTab(undefined, 2)).toBe(0);
+		expect(parseActiveTab(null, 2)).toBe(0);
+	});
+
+	it.each([' 1 ', '+1', '\t+001\n', '\u00851'])('accepts unsigned activeTab %j', saved => {
+		expect(parseActiveTab(saved, 2)).toBe(1);
+	});
+
+	it.each(['', ' ', '+', '-0', '-1', '+ 1', '1.0', '1e0', '0x1', '2', '4294967296'])(
+		'rejects malformed or out-of-range activeTab %j', saved => {
+			expect(() => parseActiveTab(saved, 2)).toThrow('invalid-xlsx');
+		}
+	);
+
 	it('shows the loading skeleton and waits for session resolution before opening Drive', async () => {
 		sessionResolved.set(false);
 		render(Excel);
@@ -161,6 +176,14 @@ describe('/office/excel', () => {
 		expect(screen.getByText('Total')).toBeVisible();
 	});
 
+	it('opens the saved tab with the same selection in the grid and formula bar', async () => {
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64: fixture('openpyxl_workbook') });
+		render(Excel);
+		expect(await screen.findByRole('grid', { name: 'Data Set' })).toBeVisible();
+		expect(screen.getByRole('tab', { name: 'Data Set', selected: true })).toBeVisible();
+		expect(screen.getByRole('textbox', { name: 'Formula' })).toHaveValue('Amount');
+	});
+
 	it('saves only recalculated XLSX bytes against the original pin and adopts the receipt', async () => {
 		const contentBase64 = fixture('openpyxl_workbook');
 		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
@@ -169,7 +192,8 @@ describe('/office/excel', () => {
 		});
 		await show();
 		await fireEvent.click(button('Refresh'));
-		expect(await screen.findByRole('grid', { name: 'Summary' })).toBeVisible();
+		expect(await screen.findByRole('grid', { name: 'Data Set' })).toBeVisible();
+		await fireEvent.click(screen.getByRole('tab', { name: "Lookup's" }));
 		const signal = vi.mocked(openOfficeDocument).mock.calls[0][1];
 		expect(recalculateWorkbook).toHaveBeenCalledWith(pin, signal);
 		expect(button('Print')).toBeDisabled();
@@ -178,6 +202,8 @@ describe('/office/excel', () => {
 			nodeId: 7, family: 'xlsx', baseVersionId: 23, versionToken: 'v23', contentBase64
 		}, signal);
 		expect(await screen.findByText('24', { selector: 'code' })).toBeVisible();
+		expect(screen.getByRole('grid', { name: 'Data Set' })).toBeVisible();
+		expect(screen.getByRole('textbox', { name: 'Formula' })).toHaveValue('Amount');
 		expect(button('Save new version')).toBeDisabled();
 	});
 
@@ -186,7 +212,7 @@ describe('/office/excel', () => {
 		vi.mocked(saveOfficeVersion).mockRejectedValue(new OfficeApiError('conflict'));
 		await show();
 		await fireEvent.click(button('Refresh'));
-		await screen.findByRole('grid', { name: 'Summary' });
+		await screen.findByRole('grid', { name: 'Data Set' });
 		await fireEvent.click(button('Save new version'));
 		expect(await screen.findByRole('alert')).toHaveTextContent('Version conflict');
 		expect(saveOfficeVersion).toHaveBeenCalledOnce();

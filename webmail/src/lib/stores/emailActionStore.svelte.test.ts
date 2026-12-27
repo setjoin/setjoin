@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { SvelteDate } from 'svelte/reactivity';
 import { JmapMethodError } from '$lib/jmap/client';
 import { assertQueueInput } from '$lib/offline/personalQueueRecords';
 import type { Email, Mailbox } from '$lib/types/jmap';
@@ -66,6 +67,8 @@ function makeHost(over: Partial<Record<string, unknown>> = {}) {
 	return {
 		mailboxes: MAILBOXES,
 		selectedEmail: null as Email | null,
+		threadEmails: [] as Email[],
+		recordFlagChange: vi.fn(),
 		emails: [] as Email[],
 		threads: new Map(),
 		mutating: new Set<string>(),
@@ -311,15 +314,55 @@ describe('EmailActionStore.dispatch — star', () => {
 		expect(snap).toBeNull();
 	});
 
+	const schedule = { flagDueAt: '2026-06-14T17:00:00Z', flagReminderAt: '2026-06-14T16:00:00Z' };
+
+	it('blocks a follow-up on another copy until the unflag settles', async () => {
+		const target = em('e1', { keywords: { $flagged: true }, ...schedule });
+		const pane = em('e1', { keywords: { $flagged: true }, ...schedule });
+		const store = new EmailActionStore(makeHost({ selectedEmail: pane, emails: [target] }) as never);
+		let finish!: () => void;
+		emailSet.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; })
+			.then(() => ({ kind: 'online', response: { updated: { e1: null } } })));
+		const unflag = store.dispatch({ type: 'star', email: target });
+		await vi.waitFor(() => expect(emailSet).toHaveBeenCalledOnce());
+		const dueAt = new SvelteDate('2026-09-01T12:00:00Z');
+		const followUp = () => store.dispatch({ type: 'followUp', email: pane, dueAt, reminderAt: null });
+		await expect(followUp()).rejects.toMatchObject({ reason: 'busy' });
+		expect(emailSet).toHaveBeenCalledOnce();
+		finish();
+		await unflag;
+		await followUp();
+		for (const copy of [target, pane]) {
+			expect(copy).toMatchObject({ keywords: { $flagged: true }, flagDueAt: dueAt.toISOString() });
+		}
+	});
+
+	it('clears the follow-up schedule on unflag and does not revive it on reflag', async () => {
+		const target = em('e1', { keywords: { $flagged: true }, ...schedule });
+		const pane = em('e1', { keywords: { $flagged: true, $seen: true }, ...schedule });
+		const store = new EmailActionStore(makeHost({ selectedEmail: pane, emails: [target] }) as never);
+		await store.dispatch({ type: 'star', email: target });
+		expect(target.flagDueAt).toBeUndefined();
+		expect(target.flagReminderAt).toBeUndefined();
+		expect(pane.keywords).toMatchObject({ $flagged: false, $seen: true });
+		expect(pane.flagDueAt).toBeUndefined();
+		expect(pane.flagReminderAt).toBeUndefined();
+		await store.dispatch({ type: 'star', email: pane });
+		expect(target.keywords?.$flagged).toBe(true);
+		expect(target.flagDueAt).toBeUndefined();
+		expect(target.flagReminderAt).toBeUndefined();
+	});
+
 	it('rolls back the optimistic flag and rethrows so the page owns the error banner', async () => {
 		emailSet.mockRejectedValueOnce(new Error('boom'));
-		const target = em('e1', { keywords: { $flagged: true } });
+		const target = em('e1', { keywords: { $flagged: true }, ...schedule });
 		const host = makeHost({ selectedEmail: target });
 		const store = new EmailActionStore(host as never);
 
 		// The store rethrows; the page's dispatch wrapper catches it into store.error.
 		await expect(store.dispatch({ type: 'star', email: target })).rejects.toThrow('boom');
 		expect(target.keywords?.$flagged).toBe(true); // rolled back to prior value
+		expect(target).toMatchObject(schedule);
 	});
 });
 
@@ -588,12 +631,18 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 
 	it('persists follow-up deadlines with and without reminders', async () => {
 		const target = em('e1');
-		const store = new EmailActionStore(makeHost() as never);
+		const card = em('e1', { keywords: { $seen: true } });
+		const store = new EmailActionStore(makeHost({ threadEmails: [card] }) as never);
 		const due = new Date('2026-09-01T12:00:00Z');
 		const reminder = new Date('2026-09-01T11:00:00Z');
 		await store.dispatch({ type: 'followUp', email: target, dueAt: due, reminderAt: reminder });
 		expect(target).toMatchObject({ flagDueAt: due.toISOString(), flagReminderAt: reminder.toISOString() });
+		expect(card).toMatchObject({
+			keywords: { $seen: true, $flagged: true },
+			flagDueAt: due.toISOString(), flagReminderAt: reminder.toISOString(),
+		});
 		await store.dispatch({ type: 'followUp', email: target, dueAt: due, reminderAt: null });
+		expect(card.flagReminderAt).toBeUndefined();
 		expect(target.flagReminderAt).toBeUndefined();
 	});
 

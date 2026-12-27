@@ -3,11 +3,10 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { authenticated, authIdentity, user, logout, authInitializing, adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { authenticated, authIdentity, user, logout, authInitializing, adminConsoles, adminPermissions } from '$lib/stores/auth';
 	import { isGuestSession, jmapSession, loadSessionStore, sessionResolved } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
-	import { CONSOLES, navForConsoles, type ConsoleId } from '$lib/admin/consoles';
-	import { consoleForPath, allowedPath, firstConsolePath } from '$lib/admin/guard';
+	import { adminNavigation, routeForPath } from '$lib/admin/guard';
 	import { SidebarItem, Button, ListSkeleton, Spinner } from '$lib/components/ui';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import Icon from '$lib/components/Icon.svelte';
@@ -16,7 +15,10 @@
 	let { children } = $props();
 
 	let mobileOpen = $state(false);
-	let activeConsole = $state<ConsoleId | null>(null);
+	const navigation = $derived(adminNavigation($adminConsoles, $adminPermissions));
+	const route = $derived(routeForPath(page.url.pathname));
+	const activeConsole = $derived(navigation.consoles.find(c => c.id === route?.id) ?? navigation.consoles[0]);
+	const sidebarItems = $derived(activeConsole?.items ?? []);
 	let assistOpen = $state(false);
 	let retryingSession = $state(false);
 	let sidebarEl = $state<HTMLElement | null>(null);
@@ -64,17 +66,17 @@
 		};
 	});
 
-	// Keep active console in sync with the current URL.
-	$effect(() => {
-		const resolved = consoleForPath(page.url.pathname);
-		activeConsole = resolved && $adminConsoles.includes(resolved) ? resolved : $adminConsoles[0] ?? null;
-	});
-
 	// Route guard — redirect unauthenticated users, users with zero consoles,
 	// and users navigating to a console they cannot see (S6 layer 1 UX).
 	const selfService = $derived(page.url.pathname === '/admin/my-roles');
 	const member = $derived($authenticated && $user !== null && $user.accountType !== 'guest' && !$isGuestSession);
-	const canRenderRoute = $derived(allowedPath(page.url.pathname, $adminConsoles));
+	const admin = $derived(member && $user?.isAdmin === true);
+	const canRenderRoute = $derived(admin && navigation.consoles.length > 0 && navigation.allowedPath(page.url.pathname));
+
+	const canAssist = $derived(canRenderRoute && $sessionResolved);
+	$effect(() => {
+		if (!canAssist) assistOpen = false;
+	});
 
 	async function retrySession() {
 		if (retryingSession) return;
@@ -98,16 +100,16 @@
 		// load / refresh of a deep console link bounces to my-roles. (my-roles itself
 		// returned above, so a genuinely dormant admin still reaches it once resolved.)
 		if (!$sessionResolved) return;
+		if (!admin) { goto('/apps'); return; }
 		if ($adminConsoles.length === 0) {
 			// D10 dormant-admin gate: a dormant-eligible admin (is_admin true, zero
 			// live perms) lands on My-roles to activate — not a shown-then-403 console,
 			// and not /apps.
-			if ($user?.isAdmin) { goto('/admin/my-roles'); return; }
-			goto('/apps');
+			goto('/admin/my-roles');
 			return;
 		}
 		if (!canRenderRoute) {
-			goto(firstConsolePath($adminConsoles));
+			goto(activeConsole?.path ?? navigation.firstPath ?? '/apps');
 		}
 	});
 
@@ -115,57 +117,12 @@
 		await logout();
 		goto('/');
 	}
-
-	function switchConsole(id: ConsoleId) {
-		mobileOpen = false;
-		activeConsole = id;
-		const def = CONSOLES.find((c) => c.id === id);
-		if (def && def.items.length > 0) {
-			goto(def.items[0].path);
-		}
-	}
-
-	function matchesPath(pathname: string, path: string): boolean {
-		if (path === '/admin') return pathname === '/admin';
-		return pathname === path || pathname.startsWith(`${path}/`);
-	}
-
-	function consoleLabel(id: ConsoleId): string {
-		return t(CONSOLES.find((c) => c.id === id)?.label ?? 'admin.console.mail');
-	}
-
-	function hasItemPermission(perm: string | readonly string[] | undefined): boolean {
-		if (!perm) return true;
-		return Array.isArray(perm)
-			? perm.some((candidate) => hasPermission($adminPermissions, candidate))
-			: hasPermission($adminPermissions, perm as string);
-	}
-
-	// Visible consoles and active console's nav items.
-	let visibleConsoles = $derived(navForConsoles($adminConsoles));
-	let activeConsoleDef = $derived(CONSOLES.find((c) => c.id === activeConsole));
-	// Per-item permission gate: a Super-only surface (e.g. scope-sets) stays hidden
-	// from a caller who can see the console but lacks the item's permission.
-	let sidebarItems = $derived(
-		(activeConsoleDef?.items ?? []).filter((i) => hasItemPermission(i.perm))
-	);
-
-	// Exactly one current item: the longest visible path matching on a segment boundary.
-	let activePath = $derived.by(() => {
-		const pathname = page.url.pathname;
-		let match: string | null = null;
-		for (const item of sidebarItems) {
-			if (!matchesPath(pathname, item.path)) continue;
-			if (match === null || item.path.length > match.length) match = item.path;
-		}
-		return match;
-	});
 </script>
 
 {#snippet personalRoles()}
 	<a class="roles-back" href="/apps">{t('admin.jit.back_to_apps')}</a>
 	{#if !$jmapSession}
-		<ErrorFallback title={t('admin.jit.session_failed')} onRetry={() => void retrySession()} />
+		<ErrorFallback headingLevel={1} title={t('admin.jit.session_failed')} onRetry={() => void retrySession()} />
 	{:else if $user}
 		{#key authIdentity($user)}
 			{@render children()}
@@ -176,16 +133,17 @@
 {#if $authInitializing}
 	<div class="loading-screen">
 		<Spinner size={28} />
-		<p>{t('common.loading')}</p>
+		<h1>{t('common.loading')}</h1>
 	</div>
-{:else if selfService && member && (!$sessionResolved || retryingSession)}
+{:else if member && (!$sessionResolved || retryingSession)}
+	<h1 class="sr-only">{t('common.loading')}</h1>
 	<ListSkeleton label={t('common.loading')} rows={3} />
 {:else if selfService && member && (!$jmapSession || !canRenderRoute)}
 	<!-- A personal role assignment never confers the Access console. -->
 	<div class="sj-admin-main">
 		{@render personalRoles()}
 	</div>
-{:else if $authenticated && (!selfService || member) && $adminConsoles.length > 0 && canRenderRoute}
+{:else if canRenderRoute && $adminConsoles.length > 0}
 	<div class="admin-layout">
 		{#if mobileOpen}
 			<div
@@ -209,27 +167,30 @@
 		>
 			<!-- Console switcher tabs at top -->
 			<div class="console-switcher">
-				{#each visibleConsoles as c (c.id)}
-					{@const isActiveC = activeConsole === c.id}
+				{#each navigation.destinations as c (c.id)}
+					{@const isActiveC = activeConsole?.id === c.id}
 					<button
 						class="console-tab"
 						class:console-tab--active={isActiveC}
 						aria-current={isActiveC ? 'true' : undefined}
-						aria-label={consoleLabel(c.id)}
-						onclick={() => switchConsole(c.id)}
+						aria-label={t(c.label)}
+						onclick={() => {
+							mobileOpen = false;
+							if (c.path) goto(c.path);
+						}}
 					>
 						<Icon name={c.icon} size={16} strokeWidth={1.75} />
-						<span class="console-tab-label">{consoleLabel(c.id)}</span>
+						<span class="console-tab-label">{t(c.label)}</span>
 					</button>
 				{/each}
 			</div>
 
-			<nav class="console-nav" aria-label={activeConsole ? consoleLabel(activeConsole) : t('app.admin')}>
+			<nav class="console-nav" aria-label={activeConsole ? t(activeConsole.label) : t('app.admin')}>
 				{#each sidebarItems as item (item.path)}
 					{#snippet sideIcon()}<Icon name={item.icon} size={16} strokeWidth={1.75} />{/snippet}
 					<SidebarItem
 						label={item.product ? `${item.product} ${t(item.label)}` : t(item.label)}
-						active={item.path === activePath}
+						active={item.path === route?.item.path}
 						onclick={() => {
 							goto(item.path);
 							mobileOpen = false;
@@ -264,22 +225,27 @@
 				</button>
 
 				<span class="console-current-label" aria-live="polite">
-					{activeConsole ? consoleLabel(activeConsole) : ''}
+					{activeConsole ? t(activeConsole.label) : ''}
 				</span>
 
-				<button
-					class="assist-toggle-btn"
-					onclick={() => (assistOpen = !assistOpen)}
-					aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
-					aria-haspopup="dialog"
-					aria-expanded={assistOpen}
-				>
-					<Icon name="Sparkles" size={16} strokeWidth={1.75} />
-					<span>{t('admin.assist.title')}</span>
-				</button>
+				{#if canAssist}
+					<button
+						class="assist-toggle-btn"
+						onclick={(event) => {
+							event.currentTarget.focus({ preventScroll: true });
+							assistOpen = !assistOpen;
+						}}
+						aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
+						aria-haspopup="dialog"
+						aria-expanded={assistOpen}
+					>
+						<Icon name="Sparkles" size={16} strokeWidth={1.75} />
+						<span>{t('admin.assist.title')}</span>
+					</button>
+				{/if}
 			</div>
 
-			<section class="admin-content" aria-label={activeConsole ? consoleLabel(activeConsole) : t('app.admin')} tabindex="-1">
+			<section class="admin-content" aria-label={activeConsole ? t(activeConsole.label) : t('app.admin')} tabindex="-1">
 				<div class="sj-admin-main">
 					{#if selfService}
 						{@render personalRoles()}
@@ -290,10 +256,12 @@
 			</section>
 		</div>
 
-		<AssistDrawer
-			open={assistOpen}
-			onClose={() => (assistOpen = false)}
-		/>
+		{#if canAssist}
+			<AssistDrawer
+				open={assistOpen}
+				onClose={() => (assistOpen = false)}
+			/>
+		{/if}
 	</div>
 {/if}
 
