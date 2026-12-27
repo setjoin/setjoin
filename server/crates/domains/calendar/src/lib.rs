@@ -38,6 +38,8 @@ pub mod invite_rsvp_scope_guard;
 pub mod meeting_forward_guard;
 pub mod meeting_series_exceptions;
 pub mod org_freebusy;
+#[path = "../../mail/src/personal_sync.rs"]
+pub mod personal_sync;
 pub mod recurrence_depth_cap;
 pub mod recurrence_dst;
 pub mod recurrence_expansion_cap;
