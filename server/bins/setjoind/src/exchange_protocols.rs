@@ -84,6 +84,12 @@ pub trait ExchangeHostProvider: Send + Sync {
     ) -> AuthFuture<'a, Result<ExchangeSession, ExchangeDenial>>;
 }
 
+#[derive(Clone)]
+pub(crate) enum BoundProvider {
+    Mailbox(Arc<crate::exchange_backend::ProductionExchangeBackend>),
+    Explicit(Arc<dyn ExchangeHostProvider>),
+}
+
 pub struct AuthAuthorityProtocolHost {
     authority: Option<Arc<dyn AuthAuthority>>,
 }
@@ -149,20 +155,22 @@ fn credential(headers: &HeaderMap) -> Option<(&str, &str)> {
 
 pub(super) async fn dispatch(
     router: &ExchangeProtocolRouter,
-    provider: &dyn ExchangeHostProvider,
+    provider: &BoundProvider,
+    gate: Option<&dyn setjoin_http_adapters::http_gate::HttpPolicyGate>,
     mut req: Request<Body>,
     ctx: &RequestContext,
 ) -> Response<Body> {
-    let id = request_id(
-        req.headers().get("x-request-id"),
-        jmap::random().unwrap_or([0; 16]),
-    );
+    let Some(random) = jmap::random() else {
+        return empty_response(StatusCode::SERVICE_UNAVAILABLE, ctx.identity.proto, "");
+    };
+    let id = request_id(req.headers().get("x-request-id"), random);
     let reject = |status| empty_response(status, ctx.identity.proto, &id);
     req.headers_mut().remove(COOKIE);
     if !router.matches(req.uri().path()) {
         return reject(StatusCode::NOT_FOUND);
     }
-    let Some(endpoint) = ExchangeProtocolRouter::recognize(req.uri().path()) else {
+    let uri = req.uri().clone();
+    let Some(endpoint) = ExchangeProtocolRouter::recognize(uri.path()) else {
         return reject(StatusCode::NOT_FOUND);
     };
     let challenge = match endpoint {
@@ -171,10 +179,15 @@ pub(super) async fn dispatch(
         _ => "Negotiate, Bearer realm=\"mailserver\"",
     };
     let mapi = matches!(endpoint, Endpoint::Mapi);
-    let admission = if credential(req.headers()).is_some() {
-        provider.authenticate(endpoint, req.headers(), ctx).await
-    } else {
-        Err(ExchangeDenial::Unauthorized)
+    let admission = match provider {
+        BoundProvider::Mailbox(backend) => match gate {
+            Some(gate) => backend.authenticate(gate, endpoint, &mut req, ctx).await,
+            None => Err(ExchangeDenial::Unauthorized),
+        },
+        BoundProvider::Explicit(provider) if credential(req.headers()).is_some() => {
+            provider.authenticate(endpoint, req.headers(), ctx).await
+        }
+        BoundProvider::Explicit(_) => Err(ExchangeDenial::Unauthorized),
     };
     let mut reply = match admission {
         Ok(mut session) if session.admits(endpoint) => {

@@ -802,7 +802,7 @@ pub async fn run_with_options(
                 .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?;
         }
         if let Some(boot) = &exchange {
-            boot.bind_report(&mut route_table);
+            boot.bind_routes(&mut route_table)?;
         }
         // Only ExchangeRuntimeBoot installs protocols on its TLS copy.
         let mut gateway = Gateway::new(config, route_table)?

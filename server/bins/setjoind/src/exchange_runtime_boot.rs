@@ -12,6 +12,8 @@ use setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags;
 use setjoin_tls::Frontend;
 use tokio::net::TcpListener;
 
+use crate::exchange_backend::ProductionExchangeBackend;
+use crate::exchange_protocols::BoundProvider;
 use crate::exchange_protocols_admin_http::{self, HealthProbe};
 use crate::exchange_service_host::{ExchangeBackend, ServiceExchangeHostProvider};
 use crate::runtime::RuntimeOptions;
@@ -104,7 +106,7 @@ impl ServiceBackend {
 
 pub struct ExchangeRuntimeBoot {
     flags: ProtocolSurfaceFlags,
-    provider: Arc<dyn ExchangeHostProvider>,
+    provider: BoundProvider,
     probe: Option<Arc<HealthProbe>>,
     listener: TcpListener,
     frontend: Arc<Frontend>,
@@ -136,16 +138,28 @@ impl ExchangeRuntimeBoot {
                 https_listener: options.activated.https.is_some(),
                 tls_frontend: frontend.is_some(),
                 authority: options.auth_authority.is_some(),
-                backend: backend.is_some(),
+                backend: backend.is_some() || options.tx_factory.is_some(),
             },
         )?;
         if flags == ProtocolSurfaceFlags::default() {
             return Ok(None);
         }
-        let (Some(authority), Some(backend), Some(frontend)) =
-            (options.auth_authority.clone(), backend, frontend)
-        else {
+        let (Some(authority), Some(frontend)) = (options.auth_authority.clone(), frontend) else {
             return Err(format!("{PROTOCOLS} missing service wiring"));
+        };
+        let (provider, probe) = match backend {
+            Some(service) => (
+                BoundProvider::Explicit((service.bind)(authority)),
+                service.probe,
+            ),
+            None => {
+                let factory = options
+                    .tx_factory
+                    .as_ref()
+                    .ok_or("missing Exchange request pool")?;
+                let backend = ProductionExchangeBackend::new(factory, flags)?;
+                (BoundProvider::Mailbox(Arc::new(backend)), None)
+            }
         };
         let listener = options
             .activated
@@ -155,17 +169,21 @@ impl ExchangeRuntimeBoot {
         options.exchange_protocols = ProtocolSurfaceFlags::default();
         Ok(Some(Self {
             flags,
-            provider: (backend.bind)(authority),
-            probe: backend.probe,
+            provider,
+            probe,
             listener,
             frontend: frontend.clone(),
         }))
     }
 
-    pub(crate) fn bind_report(&self, routes: &mut crate::RouteTable) {
+    pub(crate) fn bind_routes(&self, routes: &mut crate::RouteTable) -> Result<(), String> {
+        if matches!(self.provider, BoundProvider::Mailbox(_)) && routes.policy_gate.is_none() {
+            return Err(format!("{PROTOCOLS} requires the HTTP policy gate"));
+        }
         if let Some(probe) = &self.probe {
             exchange_protocols_admin_http::bind_probe(routes, self.flags, Arc::downgrade(probe));
         }
+        Ok(())
     }
 
     /// Configure only the TLS copy. A forwarded scheme on the plaintext
@@ -175,7 +193,7 @@ impl ExchangeRuntimeBoot {
         let _probe = self.probe;
         gateway
             .with_exchange_protocols(self.flags)
-            .with_exchange_host_provider(self.provider)
+            .with_bound_exchange(self.provider)
             .serve_tls_until(self.listener, self.frontend, shutdown)
             .await;
     }

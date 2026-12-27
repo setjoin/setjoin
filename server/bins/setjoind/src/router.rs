@@ -63,7 +63,7 @@ pub struct Config {
 #[derive(Clone)]
 struct Shared {
     exchange_router: ExchangeProtocolRouter,
-    exchange_host: Option<Arc<dyn ExchangeHostProvider>>,
+    exchange_host: Option<exchange_protocols::BoundProvider>,
     rust_auth_upstream: Option<Upstream>,
     auth_authority: Option<Arc<dyn setjoin_authz::auth_authority::AuthAuthority>>,
     upstream_header_timeout: Duration,
@@ -132,7 +132,14 @@ impl Gateway {
         self
     }
 
-    pub fn with_exchange_host_provider(mut self, provider: Arc<dyn ExchangeHostProvider>) -> Self {
+    pub fn with_exchange_host_provider(self, provider: Arc<dyn ExchangeHostProvider>) -> Self {
+        self.with_bound_exchange(exchange_protocols::BoundProvider::Explicit(provider))
+    }
+
+    pub(crate) fn with_bound_exchange(
+        mut self,
+        provider: exchange_protocols::BoundProvider,
+    ) -> Self {
         Arc::make_mut(&mut self.shared).exchange_host = Some(provider);
         self
     }
@@ -709,11 +716,22 @@ async fn handle(
         }
     }
     if exchange_enabled {
-        let default =
-            exchange_protocols::AuthAuthorityProtocolHost::new(shared.auth_authority.clone());
+        let default;
+        let provider = match &shared.exchange_host {
+            Some(provider) => provider,
+            None => {
+                default = exchange_protocols::BoundProvider::Explicit(Arc::new(
+                    exchange_protocols::AuthAuthorityProtocolHost::new(
+                        shared.auth_authority.clone(),
+                    ),
+                ));
+                &default
+            }
+        };
         return exchange_protocols::dispatch(
             &shared.exchange_router,
-            shared.exchange_host.as_deref().unwrap_or(&default),
+            provider,
+            shared.routes.policy_gate.as_deref(),
             req,
             &request_context(identity),
         )
