@@ -130,6 +130,21 @@ redirection also requires an explicit inverse move and reserves the return
 path until rollback. Report uncertain paths, foreign markers and conflicts
 as `FolderState::Conflict`. The host owns grant rechecks, persistence and
 filesystem operations. Verify the `sync_root_relocation::tests` unit cases.
+## Sync restore planning (F06 Stage A, #1117)
+
+[`plan_restore`](src/sync_restore_history.rs) works in memory. Bind the request
+to an authorized tenant, space and file. Supply the selected immutable record,
+complete bytes and current head. Use a per-file generation that advances on
+edits, deletion and undeletion. A matching tombstone permits undeletion.
+Earlier versions append a new revision. A later head sends either restore
+to a new conflict branch and leaves the current head and deletion state alone.
+
+The planner verifies SHA-256. A delete tag, legal hold or active WORM period
+requires a matching strong reference on the source version. Keep that version
+and its protections intact. Recovery ends at the purge deadline even if
+storage retains the bytes. Before writing, the reducer must recheck access,
+checkout, source, retention and the observed head atomically. Replan on drift.
+The `sync_restore_history` unit tests require no database.
 
 ## Sub-router B (#275)
 
