@@ -49,6 +49,7 @@ Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) co
   - The [cross-system reference verifier](crates/domains/notes/DOX.md#cross-system-references-h07-stage-a-1190) checks tenant-bound mappings and explicit share reissues in memory.
 - [Mail policy replay](crates/domains/rules/DOX.md#admin-policy-replay) requires live global grants and audit before an org-wide read. The [PG read handles](crates/pg/DOX.md#capability-handles-recyclingmethodfast-and-1-rtt-pipelining-540) can tighten the local deadline.
 - [Journal delivery policy](crates/domains/compliance/DOX.md#journal-delivery-failures) covers Stage A dead letters, alerts, participant checks and mailbox-specific replay receipts.
+- [Mail merge batch approval](crates/domains/rules/DOX.md#mail-merge-batch-approval) checks tenant limits and dual review in memory before release.
 
 - A write is one Rust statement only when the entire transaction is that single statement, with no other write, audit, state bump or notify; otherwise call a reducer owning the transaction. When in doubt use a reducer (ARCH-028, ARCH-031, #243).
 - Family isolation and licence policy: [dependency guards](DOX.md#family-dependency-guards).
