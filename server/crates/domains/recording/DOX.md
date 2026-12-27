@@ -27,3 +27,18 @@ Control revocation uses the same rule for the current request or grant.
 Approval starts a fresh control phase. Bystander departures advance the session
 epoch without restarting either phase. All other commands and input frames
 require the current epoch.
+## Slide narration export (#1147, D17 Stage A)
+
+[`validate_slide_narration_export`](src/slide_narration_export.rs) checks one
+decoded video manifest against independently verified visible slides in deck
+order. The caller verifies slide and audio SHA-256 digests and audio durations.
+Scenes run contiguously from zero. Each scene carries one slide-local caption
+track in milliseconds. Adjacent cues may touch. Cues must end within the
+verified take or, when no take exists, within the scene.
+
+Check `ExportReport::is_complete()` before claiming a fully narrated and
+captioned export. The report separates missing audio and caption slide IDs,
+video duration and included audio duration. Invalid bindings, timing, text or
+totals fail the entire check. The validator follows the
+[offline courseware](../../presentation-format/DOX.md#offline-courseware-1147-d17)
+timeline and limits. It grants no access and performs no capture or encoding.
