@@ -28,6 +28,7 @@ pub mod xlsx_coauthor_policy;
 pub mod xlsx_data_model_policy;
 pub mod xlsx_entity_fields;
 pub mod xlsx_external_refresh;
+pub mod xlsx_filter_sort;
 pub mod xlsx_handoff;
 pub mod xlsx_lambda_eval;
 pub mod xlsx_lookup_verify;

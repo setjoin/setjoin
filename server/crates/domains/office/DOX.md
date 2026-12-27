@@ -686,6 +686,21 @@ Failure leaves the pending definition stale and returns
 snapshot. `validate_cache` compares the entire supplied snapshot with the
 current report. A reopened workbook requires refresh. Unit tests in the
 module use synthetic workbooks. No route, persistence or rollout changes.
+## Dynamic array verifier (X07 Stage A, #1136)
+
+[`xlsx_filter_sort`](src/xlsx_filter_sort.rs) computes reference spills for
+`FILTER`, `SORT`, `SORTBY` and `UNIQUE` from rectangular rows of
+`setjoin_spreadsheet::CellValue`. Supply resolved arguments and represent
+scalars as 1×1 arrays. The [X07 contract](../../spreadsheet/DOX.md#dynamic-filter-sort-and-unique-x07-1136)
+defines comparison, stable ordering and blank handling. Masks and sort keys
+must match a complete axis or return `#VALUE!`. Only a valid empty selection
+reads `if_empty`. Nonfinite numbers in a consumed array give `#NUM!`.
+
+Each array, including the output, is limited to 65,536 cells and the Excel
+column limit. Operands share a one-million-cell and 16 MiB text budget per
+call. `Error::LimitExceeded` rejects the operation without a partial result.
+The unit tests run in memory. Workbook evaluation, placement and native
+Excel qualification remain outside this verifier.
 
 ## MS Compatibility gradient (#1535)
 
