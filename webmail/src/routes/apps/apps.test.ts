@@ -127,7 +127,7 @@ describe('apps launcher gating', () => {
     render(AppsPage);
     expect(screen.getByRole('heading', { name: 'Apps' })).toBeVisible();
     expect(screen.getByText('SetJoin')).toBeVisible();
-    expect(screen.queryByText('集合')).toBeNull();
+    expect(screen.queryByText(/集合|合集集/)).toBeNull();
     expect(screen.getByText('Workspace')).toBeVisible();
   });
 

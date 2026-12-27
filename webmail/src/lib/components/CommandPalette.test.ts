@@ -106,8 +106,10 @@ describe('CommandPalette', () => {
 		expect(screen.getByRole('dialog', { name: '命令面板' })).toBeInTheDocument();
 		const zhInput = screen.getByPlaceholderText('输入命令…');
 		expect(screen.getByText('写邮件')).toBeInTheDocument();
-		expect(screen.getByText('审批')).toBeInTheDocument();
+		expect(screen.getByText('流程')).toBeInTheDocument();
 		expect(screen.getByText('云盘')).toBeInTheDocument();
+		await fireEvent.input(zhInput, { target: { value: '审批' } });
+		expect(screen.getByText('流程')).toBeInTheDocument();
 		await fireEvent.input(zhInput, { target: { value: 'zzzz-nonexistent' } });
 		expect(screen.getByText('没有匹配的命令')).toBeInTheDocument();
 

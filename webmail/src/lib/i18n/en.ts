@@ -1367,7 +1367,30 @@ const en: Record<string, string> = {
   "settings.storage.window.all": "All",
 
   // ── Brand ──
-  "brand.tagline": "集合 · Self-hosted workspace",
+  "brand.tagline": "合集集 · Self-hosted workspace",
+
+  // ARCH-048 Chinese suite names. Localized navigation uses app.*.
+  "suite.brand.zh": "合集集",
+  "suite.app.mail.formal": "合集邮件",
+  "suite.app.mail.short": "邮件",
+  "suite.app.word.formal": "合集文档",
+  "suite.app.word.short": "文档",
+  "suite.app.grid.formal": "合集表格",
+  "suite.app.grid.short": "表格",
+  "suite.app.slide.formal": "合集演示",
+  "suite.app.slide.short": "演示",
+  "suite.app.pdf.formal": "合集 PDF",
+  "suite.app.pdf.short": "PDF",
+  "suite.app.note.formal": "合集笔记",
+  "suite.app.note.short": "笔记",
+  "suite.app.drive.formal": "合集云盘",
+  "suite.app.drive.short": "云盘",
+  "suite.app.meet.formal": "合集会议",
+  "suite.app.meet.short": "会议",
+  "suite.app.migrate.formal": "合集迁移",
+  "suite.app.migrate.short": "迁移",
+  "suite.app.flow.formal": "合集流程",
+  "suite.app.flow.short": "流程",
 
   // ── MFA ──
   "mfa.title": "Two-factor verification",
@@ -1750,7 +1773,7 @@ const en: Record<string, string> = {
   "settings.health.version": "Version {version}",
   "settings.health.version_not_reported": "Version not reported",
   "settings.about.title": "About",
-  "settings.about.tagline": "集合 · Self-hosted workspace",
+  "settings.about.tagline": "合集集 · Self-hosted workspace",
   "settings.about.system_status": "System Status",
   "settings.about.server": "Server",
   "settings.about.account": "Account",

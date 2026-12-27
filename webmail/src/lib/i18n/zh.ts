@@ -1275,7 +1275,30 @@ const zh: Record<string, string> = {
   "settings.notif_dnd_days": "星期",
 
   // ── Brand ──
-  "brand.tagline": "集合 · 自托管工作空间",
+  "brand.tagline": "合集集 · 自托管工作空间",
+
+  // ARCH-048 Chinese suite names. Localized navigation uses app.*.
+  "suite.brand.zh": "合集集",
+  "suite.app.mail.formal": "合集邮件",
+  "suite.app.mail.short": "邮件",
+  "suite.app.word.formal": "合集文档",
+  "suite.app.word.short": "文档",
+  "suite.app.grid.formal": "合集表格",
+  "suite.app.grid.short": "表格",
+  "suite.app.slide.formal": "合集演示",
+  "suite.app.slide.short": "演示",
+  "suite.app.pdf.formal": "合集 PDF",
+  "suite.app.pdf.short": "PDF",
+  "suite.app.note.formal": "合集笔记",
+  "suite.app.note.short": "笔记",
+  "suite.app.drive.formal": "合集云盘",
+  "suite.app.drive.short": "云盘",
+  "suite.app.meet.formal": "合集会议",
+  "suite.app.meet.short": "会议",
+  "suite.app.migrate.formal": "合集迁移",
+  "suite.app.migrate.short": "迁移",
+  "suite.app.flow.formal": "合集流程",
+  "suite.app.flow.short": "流程",
 
   // ── MFA ──
   "mfa.title": "双因素验证",
@@ -1650,7 +1673,7 @@ const zh: Record<string, string> = {
   "settings.health.version": "版本 {version}",
   "settings.health.version_not_reported": "版本未报告",
   "settings.about.title": "关于",
-  "settings.about.tagline": "集合 · 自托管工作空间",
+  "settings.about.tagline": "合集集 · 自托管工作空间",
   "settings.about.system_status": "系统状态",
   "settings.about.server": "服务器",
   "settings.about.account": "账户",
@@ -1891,7 +1914,7 @@ const zh: Record<string, string> = {
   "shell.error_go_to_contacts": "转到联系人",
   "shell.error_go_to_tasks": "转到任务",
   "shell.error_go_to_notes": "转到笔记",
-  "shell.error_go_to_approvals": "转到审批",
+  "shell.error_go_to_approvals": "转到流程",
   "shell.error_go_to_drive": "转到云盘",
   "shell.error_go_to_chat": "转到聊天",
   "shell.error_go_to_meet": "转到会议",
@@ -6528,7 +6551,7 @@ const zh: Record<string, string> = {
   "admin.jit.defaults_save": "保存默认值",
 
   // ── Approvals (Task 12) ──
-  "app.approvals": "审批",
+  "app.approvals": "流程",
   "approvals.tab.pending": "待处理",
   "approvals.tab.my_requests": "我的申请",
   "approvals.empty.pending_title": "一切已处理完毕",
