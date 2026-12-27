@@ -136,7 +136,8 @@ fn validate_roster(
 }
 
 /// Return exactly one destination per identity, including those staying in
-/// main. Supply all open children and the complete active roster with one
+/// main. Resolve main from the committed meeting and supply all open children
+/// with their owning meeting IDs. Supply the complete active roster with one
 /// host and at most 32 co-hosts. Reserve moderator pins first, then seat each
 /// member in the least occupied child with space. No partial plan escapes on failure.
 pub fn allocate(
@@ -193,6 +194,16 @@ pub fn allocate(
                 .reserve()?;
         }
         plan.insert(identity, destination);
+    }
+
+    // Pins have already consumed seats. Main is never overflow capacity for
+    // members. Reject an impossible plan before starting the balancing pass.
+    let free_seats: usize = children
+        .values()
+        .map(|load| load.capacity - load.occupied)
+        .sum();
+    if participants.len() - plan.len() > free_seats {
+        return Err(Denial::Capacity);
     }
 
     // Both maps iterate in ID order. min_by_key keeps the first room on
@@ -295,6 +306,67 @@ mod tests {
             )?,
             expected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn one_cohost_cannot_reserve_two_destinations() {
+        let rooms = [room(2, 2), room(3, 2)];
+        let pinned = |id| Participant {
+            pinned_room: Some(id),
+            ..COHOST
+        };
+        for other in [MAIN, 3] {
+            assert_eq!(
+                plan(&rooms, &[HOST, pinned(2), pinned(other)]),
+                Err(Denial::InvalidRoster)
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_cannot_import_a_room_from_another_meeting() {
+        let foreign = Room {
+            meeting_id: MEETING + 1,
+            ..room(3, 2)
+        };
+        let pinned = Participant {
+            pinned_room: Some(foreign.id),
+            ..COHOST
+        };
+        let roster = [HOST, pinned, MEMBER];
+        assert_eq!(
+            plan(&[room(2, 2), foreign], &roster),
+            Err(Denial::InvalidRooms)
+        );
+        assert_eq!(plan(&[room(2, 2)], &roster), Err(Denial::InvalidPin));
+    }
+
+    #[test]
+    fn balancing_counts_pins_and_never_spills_members_into_main() -> Result<(), Denial> {
+        let rooms = [room(3, 2), room(2, 2)];
+        let mut roster = vec![
+            HOST,
+            Participant {
+                pinned_room: Some(2),
+                ..COHOST
+            },
+            MEMBER,
+            participant(User(4), Role::Member),
+            participant(User(5), Role::Member),
+        ];
+        assert_eq!(
+            plan(&rooms, &roster)?,
+            BTreeMap::from([
+                (User(10), MAIN),
+                (User(11), 2),
+                (User(2), 3),
+                (User(4), 2),
+                (User(5), 3),
+            ])
+        );
+        roster.push(participant(User(6), Role::Member));
+        assert_eq!(plan(&rooms, &roster), Err(Denial::Capacity));
         Ok(())
     }
 

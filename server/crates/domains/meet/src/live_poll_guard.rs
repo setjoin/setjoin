@@ -75,6 +75,7 @@ pub enum State<'a> {
     Published(&'a [usize]),
 }
 
+/// Aggregate projection only. Neither views nor vote receipts carry voter IDs.
 pub struct PollView<'a> {
     pub title: &'a str,
     pub options: &'a [String],
@@ -115,9 +116,14 @@ impl Participant {
 }
 
 enum Phase {
-    Open(BTreeSet<Identity>),
-    Closed,
-    Published,
+    Open {
+        // The guard's immutable scope supplies the poll ID for every key.
+        voters: BTreeSet<Identity>,
+        counts: Vec<usize>,
+    },
+    // Closing discards all identities and any suppressed tally.
+    Closed(Option<Vec<usize>>),
+    Published(Option<Vec<usize>>),
 }
 
 // Keep participation separate from counts. Neither the guard nor the caller
@@ -127,7 +133,6 @@ pub struct LivePollGuard {
     title: String,
     options: Vec<String>,
     privacy: Privacy,
-    counts: Vec<usize>,
     phase: Phase,
 }
 
@@ -187,8 +192,10 @@ impl LivePollGuard {
             title: title.to_owned(),
             options: labels,
             privacy,
-            counts: vec![0; options.len()],
-            phase: Phase::Open(BTreeSet::new()),
+            phase: Phase::Open {
+                voters: BTreeSet::new(),
+                counts: vec![0; options.len()],
+            },
         })
     }
 
@@ -196,10 +203,10 @@ impl LivePollGuard {
     /// choice gets the same no-op receipt so retries cannot probe the ballot.
     pub fn vote(&mut self, actor: Participant, choice: usize) -> Result<Vote, Denial> {
         actor.authorize(self.scope, Action::Vote)?;
-        let Phase::Open(voters) = &mut self.phase else {
+        let Phase::Open { voters, counts } = &mut self.phase else {
             return Err(Denial::Closed);
         };
-        let count = self.counts.get_mut(choice).ok_or(Denial::InvalidChoice)?;
+        let count = counts.get_mut(choice).ok_or(Denial::InvalidChoice)?;
         if voters.contains(&actor.identity) {
             return Ok(Vote::AlreadyVoted);
         }
@@ -216,42 +223,46 @@ impl LivePollGuard {
     /// A retry after publication cannot roll the poll back to unpublished.
     pub fn close(&mut self, actor: Participant) -> Result<(), Denial> {
         actor.authorize(self.scope, Action::Manage)?;
-        if matches!(self.phase, Phase::Open(_)) {
-            self.phase = Phase::Closed;
+        if let Phase::Open { counts, .. } = &mut self.phase {
+            let tally = if self.privacy == Privacy::Anonymous && Self::suppress_tally(counts) {
+                None
+            } else {
+                Some(std::mem::take(counts))
+            };
+            self.phase = Phase::Closed(tally);
         }
         Ok(())
     }
 
     pub fn publish(&mut self, actor: Participant) -> Result<(), Denial> {
         actor.authorize(self.scope, Action::Manage)?;
-        if matches!(self.phase, Phase::Open(_)) {
-            return Err(Denial::StillOpen);
+        match &mut self.phase {
+            Phase::Open { .. } => return Err(Denial::StillOpen),
+            Phase::Closed(tally) => self.phase = Phase::Published(tally.take()),
+            Phase::Published(_) => {}
         }
-        self.phase = Phase::Published;
         Ok(())
     }
 
     // Withhold turnout and every option if any nonempty group is too small.
     // Otherwise a suppressed count could be recovered by subtraction.
-    fn suppress_tally(&self) -> bool {
-        self.privacy == Privacy::Anonymous
-            && self
-                .counts
-                .iter()
-                .copied()
-                .filter(|&n| n > 0)
-                .min()
-                .is_none_or(|n| n < ANONYMITY_K)
+    fn suppress_tally(counts: &[usize]) -> bool {
+        counts
+            .iter()
+            .copied()
+            .filter(|&n| n > 0)
+            .min()
+            .is_none_or(|n| n < ANONYMITY_K)
     }
 
     /// Even the host gets no preview or individual ballots.
     pub fn view(&self, actor: Participant) -> Result<PollView<'_>, Denial> {
         actor.authorize(self.scope, Action::View)?;
-        let state = match self.phase {
-            Phase::Open(_) => State::Open,
-            Phase::Closed => State::Closed,
-            Phase::Published if self.suppress_tally() => State::Suppressed,
-            Phase::Published => State::Published(&self.counts),
+        let state = match &self.phase {
+            Phase::Open { .. } => State::Open,
+            Phase::Closed(_) => State::Closed,
+            Phase::Published(None) => State::Suppressed,
+            Phase::Published(Some(counts)) => State::Published(counts),
         };
         Ok(PollView {
             title: &self.title,
@@ -517,7 +528,7 @@ mod tests {
         }
         assert_eq!(poll.view(HOST)?.state, State::Open);
         poll.close(HOST)?;
-        assert!(matches!(poll.phase, Phase::Closed));
+        assert!(matches!(poll.phase, Phase::Closed(Some(_))));
         assert_eq!(poll.view(HOST)?.state, State::Closed);
         assert_eq!(poll.vote(actor, 1), Err(Denial::Closed));
         assert_eq!(poll.vote(HOST, 0), Err(Denial::Closed));
@@ -526,6 +537,63 @@ mod tests {
         poll.publish(HOST)?;
         assert_eq!(poll.vote(member(3), 0), Err(Denial::Closed));
         assert_eq!(poll.view(actor)?.state, State::Published(&[0, 1]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_voter_has_one_independent_ballot_per_poll() -> Result<(), Denial> {
+        let mut first = poll(Privacy::Standard)?;
+        let other_host = Participant {
+            scope: Scope {
+                poll_id: SCOPE.poll_id + 1,
+                ..SCOPE
+            },
+            ..HOST
+        };
+        let mut second = LivePollGuard::create(other_host, "Ready?", OPTIONS, Privacy::Standard)?;
+        let voter = member(2);
+        let other_voter = Participant {
+            scope: other_host.scope,
+            ..voter
+        };
+        assert_eq!(first.vote(voter, 0), Ok(Vote::Recorded));
+        assert_eq!(second.vote(voter, 1), Err(Denial::Forbidden));
+        assert_eq!(second.vote(other_voter, 1), Ok(Vote::Recorded));
+        assert_eq!(first.vote(voter, 1), Ok(Vote::AlreadyVoted));
+        assert_eq!(second.vote(other_voter, 0), Ok(Vote::AlreadyVoted));
+        first.close(HOST)?;
+        second.close(other_host)?;
+        first.publish(HOST)?;
+        second.publish(other_host)?;
+        assert_eq!(first.view(HOST)?.state, State::Published(&[1, 0]));
+        assert_eq!(second.view(other_host)?.state, State::Published(&[0, 1]));
+        Ok(())
+    }
+
+    #[test]
+    fn anonymous_close_keeps_only_publishable_counts_and_denies_all_votes() -> Result<(), Denial> {
+        let mut poll = poll(Privacy::Anonymous)?;
+        for id in (1001..).take(ANONYMITY_K) {
+            assert_eq!(poll.vote(member(id), 0), Ok(Vote::Recorded));
+        }
+        poll.close(HOST)?;
+        assert_eq!(poll.vote(member(1001), 1), Err(Denial::Closed));
+        assert_eq!(poll.vote(member(2), usize::MAX), Err(Denial::Closed));
+        poll.publish(HOST)?;
+        assert_eq!(poll.vote(member(2), 0), Err(Denial::Closed));
+        for viewer in [HOST, member(1001), member(2)] {
+            // Exhaustive destructuring makes additions to this projection explicit.
+            let PollView {
+                title,
+                options,
+                privacy,
+                state,
+            } = poll.view(viewer)?;
+            assert_eq!(title, "Ready?");
+            assert_eq!(options, OPTIONS);
+            assert_eq!(privacy, Privacy::Anonymous);
+            assert_eq!(state, State::Published(&[ANONYMITY_K, 0]));
+        }
         Ok(())
     }
 
@@ -547,6 +615,7 @@ mod tests {
             }
             assert_eq!(poll.view(HOST)?.state, State::Open);
             poll.close(HOST)?;
+            assert!(matches!(poll.phase, Phase::Closed(None)));
             assert_eq!(poll.view(HOST)?.state, State::Closed);
             poll.publish(HOST)?;
             for viewer in [HOST, member(2)] {
