@@ -184,10 +184,6 @@ name = "exchange_protocol_mount"
 path = "tests/exchange_protocol_mount.rs"
 
 [[test]]
-name = "exchange_service_host"
-path = "tests/exchange_service_host.rs"
-
-[[test]]
 name = "identity_source_runtime"
 path = "tests/identity_source_runtime.rs"
 
