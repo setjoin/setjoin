@@ -13,6 +13,11 @@ pub use setjoin_mail_security::http::{
 pub use setjoin_meet::livekit as meet_livekit;
 pub use setjoin_platform::{acme, discovery};
 
+pub mod autodiscover_oab_dispatch;
+pub mod drive_git_service;
+pub mod eas_dispatch;
+pub mod ews_dispatch;
+pub mod mapi_dispatch;
 pub mod routes;
 pub use forwarded::{ClientIdentity, TrustedProxies};
 pub use proxy::Upstream;

@@ -295,6 +295,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/exchange-protocols": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Read listener protocol status with global reports.read or mail.security permission. */
+        get: operations["AdminExchangeApi_getExchangeProtocols"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/guest-profile-domains": {
         parameters: {
             query?: never;
@@ -3620,6 +3637,16 @@ export interface components {
             domainScope?: number | null;
             sources: components["schemas"]["Admin.EffectivePermSource"][];
             consoles: string[] | null;
+        };
+        "Admin.ExchangeProtocolReport": {
+            surfaces: components["schemas"]["Admin.ExchangeProtocolStatus"][];
+        };
+        "Admin.ExchangeProtocolStatus": {
+            /** @enum {string} */
+            id: "autodiscover" | "ews" | "activesync" | "mapi-http" | "oab-v4" | "drive-git";
+            enabled: boolean;
+            /** @enum {string} */
+            health: "disabled" | "unknown" | "unhealthy" | "healthy";
         };
         "Admin.GuestAssignProfileRequest": {
             profileId: number | null;
@@ -8113,6 +8140,62 @@ export interface operations {
             };
             /** @description Server error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminExchangeApi_getExchangeProtocols: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Admin.ExchangeProtocolReport"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

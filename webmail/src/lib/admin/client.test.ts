@@ -612,6 +612,18 @@ describe("admin client", () => {
     ]);
   });
 
+  it("checks sparse identity pages before reporting zero and rejects a cursor loop", async () => {
+    const fetchPage = vi.fn()
+      .mockResolvedValueOnce(Response.json({ items: [], nextCursor: "more" }))
+      .mockResolvedValueOnce(Response.json({ items: [{ userId: "42" }] }))
+      .mockImplementation(() => Response.json({ items: [], nextCursor: "loop" }));
+    vi.stubGlobal("fetch", fetchPage);
+    await expect(adminIdentityPeople("Ada")).resolves.toEqual([{ userId: "42" }]);
+    expect(fetchPage.mock.calls[1][0]).toBe("/api/admin/identity/v2/people?filter=Ada&cursor=more");
+    await expect(adminIdentitySources()).rejects.toThrow("Incomplete identity list");
+    expect(fetchPage).toHaveBeenCalledTimes(4);
+  });
+
   it("identity v2 page clients preserve nextCursor and forward cursor while array clients stay compatible", async () => {
     const mockFetch = vi.fn().mockImplementation(async () => ({
       ok: true,

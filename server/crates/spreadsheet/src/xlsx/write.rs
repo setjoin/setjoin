@@ -48,7 +48,14 @@ fn write_cell(
     }
     if let Some(formula) = &cell.formula {
         let cached = if write_caches {
-            cell.cached.as_ref()
+            // Extended errors need rich-data metadata. Leave them for Excel to recalculate.
+            cell.cached.as_ref().filter(|value| match value {
+                CellValue::Error(literal) => matches!(
+                    literal.as_str(),
+                    "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A"
+                ),
+                _ => true,
+            })
         } else {
             None
         };
@@ -1020,6 +1027,26 @@ mod tests {
     fn expect_write_error(workbook: &Workbook, expected: &str) {
         let error = write_workbook(workbook).expect_err(expected);
         assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
+    fn formula_error_caches_only_write_classic_errors() {
+        for (literal, expected) in [
+            ("#FIELD!", r#"<c r="A1"><f>B1</f></c>"#),
+            ("#CALC!", r#"<c r="A1"><f>B1</f></c>"#),
+            ("#DIV/0!", r#"<c r="A1" t="e"><f>B1</f><v>#DIV/0!</v></c>"#),
+            ("#N/A", r#"<c r="A1" t="e"><f>B1</f><v>#N/A</v></c>"#),
+        ] {
+            let formula = Cell {
+                formula: Some("B1".to_owned()),
+                cached: Some(CellValue::Error(literal.to_owned())),
+                ..cell(CellValue::Empty)
+            };
+            let mut out = String::new();
+            write_cell(&mut out, addr("A1"), &formula, &BTreeMap::new(), true, None)
+                .expect("formula error cache");
+            assert_eq!(out, expected, "{literal}");
+        }
     }
 
     #[test]

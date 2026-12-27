@@ -1,4 +1,4 @@
-//! Unmounted Autodiscover adapter for a single, already authorized mailbox.
+//! Opt-in Autodiscover adapter for a single, already authorized mailbox.
 #![forbid(unsafe_code)]
 
 use crate::Body;

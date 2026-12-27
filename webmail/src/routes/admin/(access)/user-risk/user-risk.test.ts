@@ -1,11 +1,42 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, fireEvent, waitFor, within } from '@testing-library/svelte';
+import { setLocale } from '$lib/i18n';
+import { jmapSession } from '$lib/stores/session';
 import Risk from './+page.svelte';
 
 const mockFetch = (impl: (url: string, init?: any) => any) => vi.stubGlobal('fetch', vi.fn(impl));
 
 describe('user-risk dashboard', () => {
-	beforeEach(() => vi.restoreAllMocks());
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		jmapSession.set({
+			apiUrl: '', uploadUrl: '', downloadUrl: '', eventSourceUrl: '', state: '', username: 'admin',
+			accounts: {}, primaryAccounts: {},
+			capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { permissions: ['access.policy_write'] } } },
+		});
+	});
+
+	it('switches pagination language and applies the page size without granting writes', async () => {
+		jmapSession.set(null);
+		const rows = Array.from({ length: 30 }, (_, i) => ({
+			user_id: i + 1, email: 'user' + i + '@example.test', score: 95, level: 'high', signals: [], updated_at: '2026-06-23'
+		}));
+		mockFetch(() => Response.json(rows));
+		const ui = render(Risk);
+		try {
+			await ui.findByText('1–25 of 30');
+			expect(ui.queryByRole('checkbox')).toBeNull();
+			expect(ui.getByRole('button', { name: /reset risk for user0@/i })).toBeDisabled();
+			setLocale('zh');
+			expect(await ui.findByText('第 1–25 条，共 30 条')).toBeVisible();
+			await fireEvent.change(ui.getByLabelText('每页行数'), { target: { value: '50' } });
+			setLocale('de');
+			expect(await ui.findByText('1–30 von 30')).toBeVisible();
+			expect(ui.getByLabelText('Zeilen pro Seite')).toHaveValue('50');
+		} finally {
+			setLocale('en');
+		}
+	});
 
 	it('shows the "turned off" empty state when the feature is off', async () => {
 		mockFetch(() => ({ ok: false, status: 409, headers: new Headers({ 'x-feature-off': 'user_risk' }) }));
@@ -53,6 +84,15 @@ describe('user-risk dashboard', () => {
 		const { findByText, getAllByText } = render(Risk);
 		expect((await findByText(/showing 25 of 30/i))).toBeTruthy(); // risk.showing_of, pagination honesty
 		expect(getAllByText(/high/i).length).toBeGreaterThan(0); // badge label text present
+	});
+
+	it('identifies the capped read before applying a local filter', async () => {
+		const many = Array.from({ length: 100 }, (_, i) => ({
+			user_id: i + 1, email: 'user' + i + '@example.test', score: 95, level: 'high', signals: [], updated_at: '2026-06-23'
+		}));
+		mockFetch(() => Response.json(many));
+		const ui = render(Risk);
+		expect(await ui.findByText(/only the 100 loaded users/)).toBeVisible();
 	});
 
 	it('swaps toolbar to batch bar on single-row select and restores focus on Cancel', async () => {
@@ -341,6 +381,8 @@ describe('user-risk dashboard', () => {
 		expect(container.querySelector('[data-batch-toolbar="true"]')?.textContent).toContain('2 selected');
 		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
 		let dialog = await findByRole('dialog');
+		expect(dialog).toHaveTextContent(okRow.email);
+		expect(dialog).toHaveTextContent(failedRow.email);
 		await fireEvent.click(within(dialog).getByRole('button', { name: /reset 2 users/i }));
 		await waitFor(() => expect(resetIds).toHaveLength(2));
 
@@ -354,6 +396,8 @@ describe('user-risk dashboard', () => {
 		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
 		dialog = await findByRole('dialog');
 		expect(dialog.textContent).toContain('1 selected user');
+		expect(dialog).toHaveTextContent(failedRow.email);
+		expect(dialog).not.toHaveTextContent(okRow.email);
 		await fireEvent.click(within(dialog).getByRole('button', { name: /reset 1 user/i }));
 		await waitFor(() => expect(resetIds.filter((id) => id === '90922')).toHaveLength(2));
 		expect(resetIds.filter((id) => id === '90921')).toHaveLength(1);

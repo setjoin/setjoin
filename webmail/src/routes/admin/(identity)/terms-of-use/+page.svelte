@@ -1,10 +1,11 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import '../identity-records.css';
 	import { Button, Card, Dialog, EmptyState, Input, ListSkeleton, Spinner, Switch, Table, Textarea, showToast } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { t, formatDate } from '$lib/i18n';
-	import { parseError } from '$lib/errors';
+	import { parseError, problemDetail } from '$lib/errors';
 	import { adminFetch } from '$lib/admin/transport';
 
 	interface TouDoc {
@@ -31,6 +32,7 @@
 	let form = $state({ name: '', version: 1, enabled: true, body_md: '' });
 
 	// Delete confirm dialog
+	let deleteError = $state('');
 	let deleteTarget = $state<TouDoc | null>(null);
 	let deleting = $state(false);
 
@@ -92,19 +94,20 @@
 	}
 
 	async function doDelete() {
-		if (!deleteTarget) return;
+		if (!deleteTarget || deleting) return;
+		deleteError = '';
 		deleting = true;
 		try {
 			await adminFetch(`/admin/terms-of-use/${deleteTarget.id}`, {
 				method: 'DELETE',
-				onError: async (r) => parseError(await r.text()).message,
+				onError: problemDetail,
 			});
 			docs = docs.filter((d) => d.id !== deleteTarget!.id);
 			if (docs.length === 0) view = 'empty';
 			deleteTarget = null;
 			showToast(t('tou_admin.deleted_toast'));
-		} catch {
-			// deletion failure leaves modal target untouched
+		} catch (e) {
+			deleteError = parseError(e).message;
 		} finally {
 			deleting = false;
 		}
@@ -113,7 +116,7 @@
 	$effect(() => { load(); });
 </script>
 
-<div class="sj-page">
+<div class="sj-page identity-records">
 	<header class="sj-page-head">
 		<div class="sj-page-head-left">
 			<h1>{t('tou_admin.title')}</h1>
@@ -141,6 +144,7 @@
 			<Table columns={COLUMNS} rows={docs as unknown as Record<string, unknown>[]}>
 				{#snippet cell(row, col)}
 					{@const d = row as unknown as TouDoc}
+					{#if col.label && col.key !== 'name'}<span class="record-label" aria-hidden="true">{col.label} · </span>{/if}
 					{#if col.key === 'name'}
 						<span class="tou-name" title={d.name}>{d.name}</span>
 					{:else if col.key === 'version'}
@@ -152,7 +156,7 @@
 					{:else if col.key === 'actions'}
 						<div class="tou-actions">
 							<Button variant="ghost" size="sm" onclick={() => openEdit(d)}>{t('admin.common.edit')}</Button>
-							<Button variant="ghost" size="sm" onclick={() => (deleteTarget = d)}>{t('common.delete')}</Button>
+							<Button variant="ghost" size="sm" onclick={() => { deleteError = ''; deleteTarget = d; }}>{t('common.delete')}</Button>
 						</div>
 					{/if}
 				{/snippet}
@@ -233,10 +237,11 @@
 	<Dialog
 		open={!!deleteTarget}
 		title={t('tou_admin.delete_title', { name: deleteTarget.name })}
-		onClose={() => (deleteTarget = null)}
+		onClose={deleting ? undefined : () => (deleteTarget = null)}
 	>
 		{#snippet children()}
 			<p>{t('tou_admin.delete_body')}</p>
+			{#if deleteError}<p role="alert">{deleteError}</p>{/if}
 		{/snippet}
 		{#snippet footer()}
 			<Button variant="ghost" onclick={() => (deleteTarget = null)} disabled={deleting}>{t('common.cancel')}</Button>
@@ -246,6 +251,11 @@
 {/if}
 
 <style>
+	@media (max-width: 1024px) {
+		.sj-page .tou-name { max-width: 100%; white-space: normal; }
+		.tou-actions { flex-wrap: wrap; }
+	}
+
 	.sj-page { max-width: 980px; }
 	.sj-page-head {
 		display: flex;

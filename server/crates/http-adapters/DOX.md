@@ -44,6 +44,19 @@ Verify both paths with the `carddav` and `caldav` targets.
 
 Verify listener behavior through `setjoind` integration suites, including `suite_misc`, `suite_serial_mailsec_jmap` and `suite_calendar_mail`. Run the family-isolation guard and the library tests with their assigned database wrappers.
 
+## Exchange requests
+
+[setjoind](../../bins/setjoind/DOX.md#exchange-http) selects exact raw paths
+for the optional Exchange and Drive Git router. The request host supplies a
+sealed mailbox principal for Autodiscover, EWS and MAPI, authorized device
+state for ActiveSync and a live address book policy for OAB. Check the policy
+against the validated publication before revealing allowed methods.
+Bind each Git grant to the exact mount and gateway authority. Never read a
+discovery body. Check the live Drive grant, method and singleton LFS media
+type before buffering a batch. Reauthorize specific operation targets in the
+owning transaction. Verify with
+`cargo test --locked -p setjoin-http-adapters --lib exchange_protocol_router`.
+
 ## Request and error contracts (#760)
 
 `RequestContext::problem` passes the listener scheme and request ID to the

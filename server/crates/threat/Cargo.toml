@@ -26,3 +26,7 @@ path = "tests/suite_misc.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "threat_rate_edge_e2e"
+path = "tests/threat_rate_edge_e2e.rs"

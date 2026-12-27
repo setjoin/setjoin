@@ -13,7 +13,7 @@
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
-	// Wire shape for GET/PUT /user/approval-delegation (matches Go ApprovalDelegation).
+	// Wire shape for GET/PUT /user/approval-delegation.
 	// Identity (the delegator) is derived server-side from the JWT — never sent here.
 	interface DelegationWire {
 		enabled: boolean;
@@ -309,6 +309,7 @@
 </script>
 
 <div class="sj-ad-page">
+	<a href="/settings">{t('shell.back_to_settings')}</a>
 	<h1 class="sj-page-title">{t('approvalDelegation.title')}</h1>
 
 	<Card title={t('approvalDelegation.card_title')}>
@@ -463,6 +464,8 @@
 	}
 
 	.sj-ad-stack {
+		container-type: inline-size;
+		overflow-wrap: anywhere;
 		display: flex;
 		flex-direction: column;
 		gap: 16px;
@@ -481,6 +484,7 @@
 	}
 
 	.sj-ad-chip {
+		flex-wrap: wrap;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;

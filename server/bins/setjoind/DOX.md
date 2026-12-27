@@ -6,7 +6,7 @@
 
 ## Composition
 
-`src/runtime/routes.rs` builds the ordered table. `src/routes.rs` resolves compiled registrations and `src/router.rs` serves the selected handler. The [HTTP](../../crates/http-adapters/DOX.md), [administration](../../crates/admin-adapters/DOX.md) and [worker](../../crates/worker-adapters/DOX.md) crates bind concrete services. No adapter owns a second router. Target the host's consolidated test binaries when checking the full dispatch path.
+`src/runtime/routes.rs` builds the ordered table. `src/routes.rs` resolves compiled registrations and `src/router.rs` serves the selected handler. The [HTTP](../../crates/http-adapters/DOX.md), [administration](../../crates/admin-adapters/DOX.md) and [worker](../../crates/worker-adapters/DOX.md) crates bind concrete services. The host also selects the optional [Exchange and Drive Git paths](#exchange-http) before SPA fallback. Target the host's consolidated test binaries when checking the full dispatch path.
 
 ## Contract
 
@@ -28,7 +28,79 @@
 - **Packaged socket activation (#778)** uses `SETJOIND_SOCKET_<NAME>` in the rendered service to pin each named descriptor to its `ListenStream`. Any such setting selects this contract. `SETJOIND_SOCKET_HTTP` is mandatory. A bare port requires a wildcard bind. Explicit addresses must match the inherited TCP endpoint. The service checks the exact PID, positive decimal count, contiguous descriptors and individual names before accepting traffic. It requires `http` and any configured `https`. The other protocol units use `Wants`, so an occupied optional port may leave HTTP serving. An additive package handoff requires the whole configured set. See the [deployment contract](../../../deploy/DOX.md#socket-identity-during-package-upgrades-778).
 - Standalone and split hosts without these service settings can still accept a single unnamed HTTP descriptor or the default `setjoind` and `setjoind.socket` names. Foreign PID activation leaves the normal standalone bind path intact. The separate `auth` descriptor stays outside the package catalog.
 
+## Exchange HTTP
+
+On HTTP startup, `SETJOIN_EXCHANGE_PROTOCOLS` overrides `RuntimeOptions.exchange_protocols`.
+Leave it unset for the all-off default. Use a comma-separated subset of
+`autodiscover`, `ews`, `eas`, `mapi_http`, `oab` and `drive_git`, or `all` alone.
+Whitespace around names is allowed. Empty, repeated and unknown names fail startup.
+Disabled endpoints return 404 for every method, including with a website installed.
+These paths have no Edge registrations. Enabled requests retain URL validation
+and IP budgets. The gateway strips cookies and requires one explicit Authorization
+credential before invoking a provider in place of the browser CSRF check.
+
+The default host introspects Bearer tokens on each request. Missing, invalid,
+revoked and unsupported credentials receive the endpoint's 401 challenge.
+Active OAuth status alone receives 403. The authority cannot validate Basic
+or Negotiate here or supply protocol grants. To serve data, supply an
+`ExchangeHostProvider` via `RuntimeOptions.exchange_host_provider` or
+`Gateway::with_exchange_host_provider`. Verify credentials and live permissions
+on every call. Bind the actor, resource and generation to the
+[request host](../../crates/http-adapters/DOX.md#exchange-requests).
+
+The separate `GET /api/admin/exchange-protocols` report requires a signed
+administrator with a live global `reports.read` or `mail.security` grant.
+Match the verified user, email domain and family to exactly one active refresh
+row and verify its [access JTI](../auth/DOX.md#listener-and-token-checks).
+Older unbound access tokens need refresh or sign-in. Unsupported methods
+share the Admin budget and return a 405 problem with `Allow: GET`.
+
+## Library preflight helpers
+
+- [Mounted JMAP admission](src/jmap_admission_hook.rs) runs
+  `preflight_session` after HTTP authentication and before the handler reads
+  a batch, upload, message action or attachment transfer request. It also
+  covers message and blob downloads. WebSocket upgrades and each JMAP
+  Request frame share the live session check after push admission.
+  The mailbox-less session document retains its own discovery checks.
+- The verified user must match the enabled, accessible primary mailbox,
+  tenant and authority generation. A UUID family must have one unexpired,
+  unrotated, unrevoked refresh row for that user with a matching access JTI.
+  Only signed impersonation may omit the family. Malformed families, missing
+  evidence and timeouts fail closed. Impersonation forbids non-batch POSTs
+  and limits every call in a batch to `Email/query` or `Core/echo`.
+  A refusal returns 403 before dispatch. Delegated accounts still require
+  per-method authorization.
+- The single-use operation helpers `AdmissionGuardChain`, `observe_terminal`
+  and `UploadPermit` remain unwired on live HTTP traffic until the follow-up
+  slice. The refusal and permit behavior below applies to library callers.
+
+- `exchange_runtime_boot::ExchangeRuntimeBoot::prepare` is wired into
+  `runtime::run_with_options` and runs before proxy refresh, workers and
+  `READY=1`. When `SETJOIN_EXCHANGE_PROTOCOLS` and `options.exchange_protocols`
+  are all off it is a no-op; when any surface is enabled it fails closed unless
+  HTTPS, loaded TLS, `auth_authority` and a concrete `ServiceBackend` are
+  present (rejecting legacy `exchange_host_provider`-only wiring and
+  unimplemented full-request-dispatch flags). Enabled surfaces mount strictly
+  on the TLS `Gateway` clone and leave plaintext HTTP all-off. Live
+  `GET /api/admin/exchange-protocols` status uses `Weak<HealthProbe>` attached
+  only to that bound TLS listener (`unknown` when no probe is attached or once
+  the host stops; never falsely reports `healthy`).
+- `admission_http_adapter::evaluate_jmap_http_request` requires verified
+  evidence and persistent guards. An HTTP refusal still records trusted
+  revocations and holds before returning, without spending a bearer or quota.
+
 ## Verification
+
+Run `suite_misc route_ownership::` with disposable PostgreSQL for the report.
+The `jmap_admission_hook` unit tests use a loopback PostgreSQL wire peer to
+exercise preflight with signed bearers and sealed principals.
+Run `cargo test --locked -p setjoind --test suite_serial_mailsec_jmap mounted_jmap_preflight_pg17`
+against disposable PostgreSQL 17 for the [mounted HTTP, WebSocket and upload cases](tests/jmap_email_oracle/preflight.rs).
+
+Run `cargo test --locked -p setjoind --test exchange_protocol_mount` from
+`server/` for TCP dispatch, challenges, revocation and disabled paths.
+The fixture uses a local PostgreSQL wire peer for sealed principal issuance.
 
 The host supplies the monotonic clock for every shutdown budget calculation.
 The positive TLS reap test fixes the elapsed samples at cooperative expiry

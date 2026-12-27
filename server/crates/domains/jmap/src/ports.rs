@@ -8,7 +8,7 @@ use std::time::Duration;
 use hyper::header::HeaderMap;
 use hyper::{Request, Response};
 use setjoin_authz::clientip::ClientIdentity;
-use setjoin_authz::principals::{TxFactory, UserPrincipal};
+use setjoin_authz::principals::{MailboxPrincipal, PrincipalError, TxFactory, UserPrincipal};
 use setjoin_authz::Authorized;
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId, OperationId};
@@ -27,6 +27,30 @@ pub struct RequestContext {
 pub struct JmapScope(AuthorityKey);
 
 impl JmapScope {
+    /// Primary scope of an already authenticated HTTP session.
+    pub fn from_authorized(auth: &Authorized) -> Self {
+        Self::from_session(auth.context().database_scope())
+    }
+
+    /// Derive envelope metadata from a verified owner, never from request IDs.
+    pub fn from_owner(principal: &MailboxPrincipal) -> Result<Self, PrincipalError> {
+        principal.require_owner()?;
+        Ok(Self::for_mailbox(
+            principal.actor(),
+            principal.mailbox(),
+            principal.generation(),
+        ))
+    }
+
+    /// Preserve the actor, account and generation of an already resolved mailbox.
+    pub fn from_principal(principal: &setjoin_authz::principals::MailboxPrincipal) -> Self {
+        Self::for_mailbox(
+            principal.actor(),
+            principal.mailbox(),
+            principal.generation(),
+        )
+    }
+
     pub(crate) fn for_mailbox(actor: ActorId, mailbox: MailboxId, generation: Generation) -> Self {
         Self(AuthorityKey {
             actor,

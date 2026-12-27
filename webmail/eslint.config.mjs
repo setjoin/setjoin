@@ -505,5 +505,42 @@ export default tseslint.config(
 				}))
 			]
 		}
+	},
+	{
+		// Prevent eager DevicePixelRatio -> window.matchMedia() crashes in jsdom/headless
+		// environments (#972 / #1513 retro).
+		files: ['src/**/*.{svelte,js,mjs,ts}'],
+		rules: {
+			'no-restricted-imports': [
+				'error',
+				{
+					paths: [
+						{
+							name: 'svelte/reactivity/window',
+							message: "Do not import from 'svelte/reactivity/window': its module initialization calls window.matchMedia() via DevicePixelRatio and crashes jsdom/headless environments. Use explicit guarded window listeners or browser-safe $state helpers instead."
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		// Catch Svelte 5 runes placed in plain .ts/.test.ts files at lint time instead of
+		// failing at Vitest runtime with rune_outside_svelte (#1513 retro).
+		files: ['src/**/*.{js,mjs,ts}'],
+		ignores: [
+			'src/**/*.svelte.{js,mjs,ts}',
+			'src/**/*.svelte.{test,spec}.{js,mjs,ts}',
+			'src/**/*.d.ts'
+		],
+		rules: {
+			'no-restricted-syntax': [
+				'error',
+				{
+					selector: 'CallExpression[callee.name=/^\\$(state|derived|effect|props|bindable|inspect)$/], MemberExpression[object.name=/^\\$(state|derived|effect|props|bindable|inspect)$/]',
+					message: 'Svelte 5 runes only compile inside .svelte, .svelte.ts, or .svelte.test.ts files; rename this file accordingly.'
+				}
+			]
+		}
 	}
 );

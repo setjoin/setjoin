@@ -1,6 +1,9 @@
 //! Own HTTP transports and ordered dispatch. Concrete handlers live in the adapter crates.
 
-use crate::{http_limits, unmatched, RouteTable};
+use crate::{exchange_protocols, http_limits, unmatched, ExchangeHostProvider, RouteTable};
+use setjoin_http_adapters::exchange_protocol_router::{
+    ExchangeProtocolRouter, ProtocolSurfaceFlags,
+};
 use setjoin_http_adapters::{
     catchall, configuration, forwarded, http_gate, jmap, metrics, problem, proxy, rtc,
     search_facade, served_stats, surface, Body, ClientIdentity, RequestContext, TrustedProxies,
@@ -32,6 +35,8 @@ const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// The old host can accept a socket just before the parent takes over.
 const FIRST_REQUEST_GRACE: Duration = Duration::from_millis(500);
 
+const MAIL_CONSOLE_BUDGET: &str = "/api/admin/exchange-protocols";
+
 type Drain = watch::Receiver<Option<Instant>>;
 type Listeners = watch::Sender<Option<Instant>>;
 
@@ -55,18 +60,21 @@ pub struct Config {
     pub edge_limit: Option<jmap::limit::EdgeLimit>,
 }
 
+#[derive(Clone)]
 struct Shared {
+    exchange_router: ExchangeProtocolRouter,
+    exchange_host: Option<Arc<dyn ExchangeHostProvider>>,
     rust_auth_upstream: Option<Upstream>,
     auth_authority: Option<Arc<dyn setjoin_authz::auth_authority::AuthAuthority>>,
     upstream_header_timeout: Duration,
     trusted: configuration::ProxyRules,
     routes: RouteTable,
-    edge_limit: Option<jmap::limit::EdgeLimit>,
+    edge_limit: Option<Arc<jmap::limit::EdgeLimit>>,
     http_limits: http_limits::HttpLimits,
     connections: Arc<tokio::sync::Semaphore>,
     // Both listeners use the same routes. Keep them live until every listener
     // stopped accepting and every admitted transport began its first request.
-    listeners: tokio::sync::Mutex<std::sync::Weak<Listeners>>,
+    listeners: Arc<tokio::sync::Mutex<std::sync::Weak<Listeners>>>,
     search_runtime: Option<Arc<setjoin_search::SearchRuntime>>,
     search_facade: Option<Arc<search_facade::GatewaySearchFacade>>,
 }
@@ -100,12 +108,14 @@ impl Gateway {
         setjoin_tls::install_default_provider();
         Ok(Self {
             shared: Arc::new(Shared {
+                exchange_router: ExchangeProtocolRouter::default(),
+                exchange_host: None,
                 rust_auth_upstream: None,
                 auth_authority: None,
                 upstream_header_timeout: config.upstream_header_timeout,
                 trusted: configuration::ProxyRules::new(config.trusted_proxies),
                 routes,
-                edge_limit: config.edge_limit,
+                edge_limit: config.edge_limit.map(Arc::new),
                 http_limits: http_limits::HttpLimits::default(),
                 connections: Arc::new(tokio::sync::Semaphore::new(
                     http_limits::HttpLimits::default().max_connections,
@@ -115,6 +125,16 @@ impl Gateway {
                 search_facade: None,
             }),
         })
+    }
+
+    pub fn with_exchange_protocols(mut self, flags: ProtocolSurfaceFlags) -> Self {
+        Arc::make_mut(&mut self.shared).exchange_router = ExchangeProtocolRouter::new(flags);
+        self
+    }
+
+    pub fn with_exchange_host_provider(mut self, provider: Arc<dyn ExchangeHostProvider>) -> Self {
+        Arc::make_mut(&mut self.shared).exchange_host = Some(provider);
+        self
     }
 
     /// Attach the optional two-tier search runtime (#556; default OFF).
@@ -504,6 +524,9 @@ async fn handle(
             .await;
     }
     let route = shared.routes.match_edge(req.method(), req.uri().path());
+    let report = req.uri().path() == MAIL_CONSOLE_BUDGET
+        && shared.routes.match_edge(&Method::GET, req.uri().path())
+            == Some(crate::routes::EXCHANGE_REPORT);
     let auth_path = is_auth_path(req.uri().path());
     // The direct Auth listener checks CSRF per route. The gateway applies
     // its outer CSRF policy before dispatching a request to Auth.
@@ -542,12 +565,17 @@ async fn handle(
             &id,
         );
     }
+    // Reserve disabled protocol paths before the SPA and method-specific browser gates.
+    // Enabled protocols authenticate exclusively via the Authorization header.
+    let exchange = ExchangeProtocolRouter::recognize(req.uri().path()).is_some();
+    let exchange_enabled =
+        exchange && !auth_listener && shared.exchange_router.matches(req.uri().path());
     let mut csrf_verified = false;
     // Owner-approved security fix 2026-11-05 (#491): the global CSRF gate runs
     // before the over-budget branch. An over-budget request that is not answered
     // here used to skip it entirely (and the later gate only runs without an edge
     // limiter), so a cross-site mutation reached the routes unchecked.
-    if shared.edge_limit.is_some() && !auth_listener {
+    if shared.edge_limit.is_some() && !auth_listener && !exchange_enabled {
         if let Some(response) = csrf_denial(&req, &identity) {
             return response;
         }
@@ -560,7 +588,11 @@ async fn handle(
         // Go's coreLimit answers every over-budget request with its own 429 (#357).
         if !limit.limiter.allow(identity.client_ip, now) {
             return jmap::limit::rate_limited(req.headers().get("x-request-id"));
-        } else {
+        }
+        // Unsupported report methods consume the registered GET's Admin budget.
+        let budget_method = if report { &Method::GET } else { req.method() };
+        let budget_path = req.uri().path();
+        if !exchange {
             // Go mailserver's global CSRF gate runs before route-specific buckets.
             // Rejections are final before any route bucket or authentication.
 
@@ -639,7 +671,7 @@ async fn handle(
             // Go's guest belt precedes the route limit and may deliberately
             // answer 404. A local adapter may prove membership through its
             // verified precheck; unresolved callers remain with Go.
-            if limit.has_route_limit(req.method(), req.uri().path())
+            if limit.has_route_limit(budget_method, budget_path)
                 && !route.is_some_and(|r| r.target == Target::RustAuth)
                 && shared.routes.policy_gate.is_none()
                 && may_carry_guest_token(req.headers())
@@ -668,13 +700,24 @@ async fn handle(
                     );
                 }
             }
-            if !limit.allow_route(req.method(), req.uri().path(), identity.client_ip, now) {
-                return jmap::limit::route_rate_limited(
-                    req.headers().get("x-request-id"),
-                    identity.proto,
-                );
-            }
         }
+        if !limit.allow_route(budget_method, budget_path, identity.client_ip, now) {
+            return jmap::limit::route_rate_limited(
+                req.headers().get("x-request-id"),
+                identity.proto,
+            );
+        }
+    }
+    if exchange_enabled {
+        let default =
+            exchange_protocols::AuthAuthorityProtocolHost::new(shared.auth_authority.clone());
+        return exchange_protocols::dispatch(
+            &shared.exchange_router,
+            shared.exchange_host.as_deref().unwrap_or(&default),
+            req,
+            &request_context(identity),
+        )
+        .await;
     }
     if !auth_listener && shared.edge_limit.is_none() && (auth_target || matched.is_some()) {
         if let Some(response) = csrf_denial(&req, &identity) {
@@ -682,8 +725,17 @@ async fn handle(
         }
         csrf_verified = true;
     }
+    if exchange {
+        return catchall::not_found(&req, &request_context(identity));
+    }
     if blocked_auth {
         return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
+    }
+    if report {
+        if req.method() != Method::GET {
+            return crate::exchange_protocols_admin_http::method_not_allowed(&req, identity.proto);
+        }
+        req.extensions_mut().insert(shared.exchange_router.flags);
     }
     if shared.routes.catchall && shared.routes.has_root() {
         let ctx = request_context(identity.clone());
@@ -870,6 +922,137 @@ fn may_carry_guest_token(headers: &hyper::HeaderMap) -> bool {
             })
         })
     })
+}
+
+#[cfg(test)]
+mod exchange_report_tests {
+    use super::*;
+
+    const PATH: &str = "/api/admin/exchange-protocols";
+
+    #[test]
+    fn mail_console_uses_only_the_gateway_api_mount() {
+        use setjoin_edge_contract::routes::{registrations, RouteLimit};
+        let table = RouteTable::default();
+        let report = table.match_edge(&Method::GET, PATH).unwrap();
+        assert!(setjoin_edge_contract::CONTRACTED_OPERATIONS.contains(&("GET", PATH)));
+        let queue = table
+            .match_edge(&Method::GET, "/api/admin/queue/summary")
+            .unwrap();
+        assert!(registrations().any(|(group, method, path)| {
+            method == report.method
+                && path == report.path
+                && group
+                    .middleware
+                    .is_some_and(|m| m.session && m.limiter == Some(RouteLimit::Admin))
+        }));
+        assert_eq!(
+            report,
+            setjoin_edge_contract::routes::EdgeRoute {
+                path: "/admin/exchange-protocols",
+                ..queue
+            }
+        );
+        assert_ne!(table.match_edge(&Method::GET, report.path), Some(report));
+        assert_ne!(
+            table.match_edge(&Method::GET, &format!("{PATH}/ews/revoke")),
+            Some(report)
+        );
+        let auth = table.with_edge_routes(|r| !r.scope.gateway());
+        assert!(auth.match_edge(&Method::GET, PATH).is_none());
+    }
+
+    #[tokio::test]
+    async fn report_challenges_anonymous_reads_and_rejects_writes() {
+        let gateway = Gateway::new(
+            Config {
+                trusted_proxies: TrustedProxies::parse("").unwrap(),
+                upstream_header_timeout: proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: Some(jmap::limit::EdgeLimit::new(jmap::limit::Limiter::new(
+                    200, 60,
+                ))),
+            },
+            RouteTable::default().with_catchall(catchall::CatchallRoute::new()),
+        )
+        .unwrap();
+        for method in [
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::HEAD,
+            Method::OPTIONS,
+        ] {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(PATH)
+                .header("x-admin", "true")
+                .header("x-request-id", "exchange-test")
+                .body(
+                    http_body_util::Empty::<bytes::Bytes>::new()
+                        .map_err(|e| match e {})
+                        .boxed(),
+                )
+                .unwrap();
+            let response = handle(
+                &gateway.shared,
+                "192.0.2.10:443".parse().unwrap(),
+                request,
+                true,
+            )
+            .await;
+            if method == Method::GET {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert!(response
+                    .headers()
+                    .contains_key(hyper::header::WWW_AUTHENTICATE));
+            } else {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{method}"
+                );
+                assert_eq!(response.headers()[hyper::header::ALLOW], "GET");
+                assert_eq!(
+                    response.headers()["content-type"],
+                    "application/problem+json"
+                );
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                assert_eq!(response.headers()["x-request-id"], "exchange-test");
+                assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+                assert_eq!(response.headers()["x-frame-options"], "DENY");
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let problem: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(problem["status"], 405);
+                assert_eq!(problem["instance"], "/admin/exchange-protocols");
+            }
+        }
+        // Allow for a minute rollover. Even split across two windows, at least
+        // one gets 60 admin requests plus all four methods over budget.
+        let peer: SocketAddr = "192.0.2.11:443".parse().unwrap();
+        let methods = [Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
+        let mut limited = [false; 4];
+        for i in 0..2 * (60 + methods.len()) {
+            let index = i % methods.len();
+            let req = Request::builder()
+                .method(methods[index].clone())
+                .uri(PATH)
+                .body(
+                    http_body_util::Empty::<bytes::Bytes>::new()
+                        .map_err(|e| match e {})
+                        .boxed(),
+                )
+                .unwrap();
+            let status = handle(&gateway.shared, peer, req, true).await.status();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                limited[index] = true;
+            } else {
+                assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+            }
+        }
+        assert_eq!(limited, [true; 4]);
+    }
 }
 
 #[cfg(test)]

@@ -155,18 +155,42 @@ pub(super) async fn worker_mailbox_read(
 /// The route-table entry; cheap to clone.
 pub struct JmapRoute(pub Arc<JmapCommands>);
 
+/// Host check on the verified HTTP session. The same admission covers every
+/// method in a validated batch. Account grants are still resolved per method.
+pub type HttpPreflight = for<'a> fn(
+    &'a setjoin_authz::principals::TxFactory,
+    &'a setjoin_authz::Authorized,
+    &'a Request<Body>,
+    &'a RequestContext,
+) -> crate::ports::BoxFuture<
+    'a,
+    Result<setjoin_authz::principals::UserPrincipal, Box<Response<Body>>>,
+>;
+
+/// Member commands and message actions share one admission boundary.
+pub fn matches_command(method: &Method, path: &str) -> bool {
+    (method == Method::POST && (path == "/jmap" || submission_actions::target(path).is_some()))
+        || messages::target(method, path).is_some()
+}
+
 impl JmapRoute {
     pub fn matches(&self, req: &Request<Body>) -> bool {
-        (req.method() == Method::POST
-            && (req.uri().path() == "/jmap"
-                || submission_actions::target(req.uri().path()).is_some()))
-            || messages::target(req.method(), req.uri().path()).is_some()
+        matches_command(req.method(), req.uri().path())
             || (self.0.services.is_some() && discovery::matches(req.method(), req.uri().path()))
     }
 
     pub fn handle(&self, req: Request<Body>, ctx: RequestContext) -> BoxFuture<Response<Body>> {
+        self.handle_with_preflight(req, ctx, None)
+    }
+
+    pub fn handle_with_preflight(
+        &self,
+        req: Request<Body>,
+        ctx: RequestContext,
+        preflight: Option<HttpPreflight>,
+    ) -> BoxFuture<Response<Body>> {
         let route = self.0.clone();
-        Box::pin(async move { route.serve(req, ctx).await })
+        Box::pin(async move { route.serve(req, ctx, preflight).await })
     }
 }
 
@@ -273,6 +297,14 @@ struct Batch<'a> {
 }
 
 impl<'a> Batch<'a> {
+    fn permits(&self, authorized: &setjoin_authz::Authorized) -> bool {
+        authorized.context().actor_id().is_none()
+            || self
+                .calls
+                .iter()
+                .all(|call| matches!(call.name.as_str(), "Email/query" | "Core/echo"))
+    }
+
     fn validate(
         using: &[String],
         calls: Option<&'a [ws_request::Call]>,
@@ -406,25 +438,42 @@ fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
 }
 
 impl JmapCommands {
-    async fn serve(&self, req: Request<Body>, ctx: RequestContext) -> Response<Body> {
-        if discovery::matches(req.method(), req.uri().path()) {
-            return self.try_http(req, &ctx).await;
-        }
-        if submission_actions::target(req.uri().path()).is_some() {
-            return self.serve_action(req, ctx).await;
-        }
-        if let Some((route, id)) = messages::target(req.method(), req.uri().path()) {
-            return self.serve_message(route, id, req, ctx).await;
-        }
-        // Auth-first: admit via shared deny policy before reading/buffering body.
-        let (mut req, authorized) = match self
-            .admission
-            .admit_http(req, &ctx, crate::ports::AdmissionScope::Member)
-            .await
-        {
+    async fn serve(
+        &self,
+        req: Request<Body>,
+        ctx: RequestContext,
+        preflight: Option<HttpPreflight>,
+    ) -> Response<Body> {
+        use crate::ports::AdmissionScope;
+        // Auth-first, including message actions and blob transfers. Only the
+        // session document supports discovery without a primary mailbox.
+        let peripheral = discovery::matches(req.method(), req.uri().path());
+        let scope = if peripheral && req.uri().path() == "/.well-known/jmap" {
+            AdmissionScope::User
+        } else {
+            AdmissionScope::Member
+        };
+        let (mut req, authorized) = match self.admission.admit_http(req, &ctx, scope).await {
             Ok(ok) => ok,
             Err(response) => return response,
         };
+        let user = if let (AdmissionScope::Member, Some(check)) = (scope, preflight) {
+            match check(&self.tx_factory, &authorized, &req, &ctx).await {
+                Ok(user) => Some(user),
+                Err(response) => return *response,
+            }
+        } else {
+            None
+        };
+        if peripheral {
+            return self.try_http(req, &ctx, authorized, user).await;
+        }
+        if submission_actions::target(req.uri().path()).is_some() {
+            return self.serve_action(req, ctx, &authorized).await;
+        }
+        if let Some((route, id)) = messages::target(req.method(), req.uri().path()) {
+            return self.serve_message(route, id, req, ctx, &authorized).await;
+        }
         let header = req.headers().get("x-request-id").cloned();
         let problem = |error: RequestError| {
             let id = reply::request_id(header.as_ref(), random_bytes().unwrap_or([0; 16]));
@@ -440,17 +489,21 @@ impl JmapCommands {
                 ))
             }
         };
-        let req = match decode_request::<HttpBatchRequest>(&bytes) {
+        let decoded = match decode_request::<HttpBatchRequest>(&bytes) {
             Ok(req) => req,
             Err(error) => return problem(error),
         };
         let batch = match Batch::validate(
-            req.using.as_deref().unwrap_or_default(),
-            req.calls.as_deref(),
+            decoded.using.as_deref().unwrap_or_default(),
+            decoded.calls.as_deref(),
         ) {
             Ok(batch) => batch,
             Err(error) => return problem(error),
         };
+        if !batch.permits(&authorized) {
+            let id = reply::request_id(header.as_ref(), random_bytes().unwrap_or_default());
+            return reply::problem_response(403, "forbidden", "", ctx.identity.proto, id);
+        }
         let client_ip = ctx.identity.client_ip.to_string();
         let (request_random, outcome) = self
             .execute_batch_verified(&authorized, &client_ip, batch, true)

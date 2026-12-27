@@ -30,3 +30,7 @@ path = "tests/suite_misc.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "ldap_filter_paging_e2e"
+path = "tests/ldap_filter_paging_e2e.rs"

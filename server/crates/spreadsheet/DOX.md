@@ -3039,6 +3039,28 @@ functions. It checks fresh evaluation, full and incremental replacement,
 dirty propagation after editing A1, saved error caches and reopen. Imported
 caches remain untrusted until recalculation under the usual C02 contract.
 
+### Entity fields (X30, #1139)
+
+Windows Excel LTSC 2024 16.0.17932 returned #FIELD! (COM -2146826239)
+for =FIELDVALUE(B1,"Name") with a non-entity input. The C15 baseline
+covers this case and the _xlfn.FIELDVALUE alias. A missing field or invalid
+dot path also gives #FIELD!. Wrong arity and non-text selectors give #VALUE!.
+
+Use Workbook::evaluate_formula_with_entities for a single expression with
+in-memory bindings keyed by sheet index and cell address. FIELDVALUE reads
+these references without installing rich values in XLSX or recalculation
+caches. The entity_fields resolver preserves nested values and date serials.
+Use a dot path such as "HQ.City" to reach a scalar in formulas. Dates evaluate
+as numbers. Null and unprojected nested values give #VALUE! in formulas.
+
+Each tree has one source, at most 256 fields across eight levels and 64 KiB
+of name and value payload. Names retain their spelling and use lowercase
+keys for lookup. Each name is limited to 255 UTF-8 bytes. SyntheticLocal
+fixtures work offline. LinkedService requires caller-attested OnlineEntitled
+access or returns #BLOCKED!. Only resolve_cached_readonly permits explicit
+offline or unentitled snapshots, flagged stale_readonly. Revocation blocks
+both paths. No provider calls or live Microsoft 365 verification are included.
+
 ### Microsoft 365 increment (X31, #1140)
 
 `src/functions_x31.rs` registers ten Microsoft 365 names separately from
@@ -3404,7 +3426,7 @@ an authorized isolated environment with active content disabled.
 ## Microsoft 365 compatibility catalog (C15, #1031)
 
 `compat_365::load` selects an exact Windows target. `LTSC_2024` (2408)
-owns independent array, lambda, lookup and text controls. `MICROSOFT_365`
+owns independent array, lambda, lookup, entity and text controls. `MICROSOFT_365`
 (Current Channel 2508, build 19127.20264) lists candidate additions,
 changed behavior and separate preview probes. `lookup` matches only listed
 names and aliases. Unknown targets and names return `None`. Use `by_class`
@@ -3418,7 +3440,7 @@ bytes only. Tests cover [X31](#microsoft-365-increment-x31-1140), offline
 refusals, regex lookup mode 3, Unicode Compatibility Version 2 probes and
 a TRIMRANGE edit across incremental and full calculation and save/reopen.
 
-**Native evidence is pending.** The proposed targets and classifications,
+**Beyond the X30 scalar observation, native evidence is pending.** The proposed targets and classifications,
 including FORMATNUMBER's preview status, need confirmation against the
 [alphabetical](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical)
 and [category](https://support.microsoft.com/en-us/excel/excel-functions-by-category)

@@ -1,4 +1,4 @@
-//! Unmounted Drive Git discovery and LFS batch helpers. The caller selects the
+//! Opt-in Drive Git discovery and LFS batch helpers. The caller selects the
 //! endpoint, bounds the body while reading it and supplies live repository access.
 //! No request field can select the authenticated actor or grant access.
 #![forbid(unsafe_code)]
@@ -104,13 +104,7 @@ impl DriveGitHandler {
         if let Err(status) = self.admit(request, access, Method::POST) {
             return refusal(status, "POST");
         }
-        let mut types = request.headers().get_all(CONTENT_TYPE).iter();
-        if !types
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(lfs_media_type)
-            || types.next().is_some()
-        {
+        if !lfs_content_type(request.headers()) {
             return refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "POST");
         }
         let Ok(Object(batch)) = parse_json::<Object<LfsBatch>>(request.body()) else {
@@ -212,7 +206,14 @@ pub struct LfsRef {
     pub name: String,
 }
 
-fn lfs_media_type(value: &str) -> bool {
+pub(crate) fn lfs_content_type(headers: &hyper::HeaderMap) -> bool {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let Some(value) = values.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
     let Some((media, param)) = value.split_once(';') else {
         return value.trim().eq_ignore_ascii_case(LFS_MEDIA_TYPE);
     };

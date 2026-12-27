@@ -11,15 +11,19 @@
 	import { logger } from '$lib/logger';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
-	import { formatDate, switchLocale, t, type Locale } from '$lib/i18n';
+	import { formatDate, t } from '$lib/i18n';
+	import NotificationSummary from './NotificationSummary.svelte';
+	import { migrationAccess } from './migration/migrationAccess';
+	import LanguagePicker from './LanguagePicker.svelte';
 	import { Card, Switch, Select, Input, Button, Badge, Avatar, showToast, Toast } from '$lib/components/ui';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import { applyTheme as applyThemeShared, applyDensity as applyDensityShared } from '$lib/theme/apply';
 	import type { OfflineCaps } from '$lib/offline/caps';
-	import { offlineReason, cappedWindow, parseOfflineCaps } from '$lib/offline/caps';
-	import type { OfflineWindow } from '$lib/offline/window';
-	import { saveOfflineWindow } from '$lib/api/offline';
+	import { offlineReason, parseOfflineCaps } from '$lib/offline/caps';
+	import { OFFLINE_WINDOWS, windowLabelKey, type OfflineWindow } from '$lib/offline/window';
+	import { WindowPreference } from './offlineWindow.svelte';
+	import WindowStatus from './WindowStatus.svelte';
 	import { isOfflineAvailable } from '$lib/offline/store';
 	import { offlineOptIn } from '$lib/admin/client';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
@@ -54,14 +58,12 @@
 
 	// ── Appearance & language state ──
 	let theme = $state('light');
-	let lang = $state('en');
 	let compact = $state(false);
 
 	// ── Mail prefs state ──
 	let undoWindow = $state('10');
 	let snoozeMorning = $state('8:00');
 	let keyboardShortcuts = $state(true);
-	let desktopNotifications = $state(false);
 
 	// ── Offline caps state ──
 	let boundDevice = $state<string | null>(null);
@@ -70,10 +72,8 @@
 	const syncProjection = $derived(parsePreviewProjection(sessionOffline));
 	const offlineCaps = $derived(__offlineCaps ?? parseOfflineCaps(sessionOffline));
 	const bridgePresent  = $derived(__bridgePresent !== undefined ? __bridgePresent : isOfflineAvailable());
-	// User's preferred window (defaults to server cap once caps load)
-	let offlineWindowDays = $derived(offlineCaps?.maxOfflineDays ?? 7);
-	// ponytail: computed once, used in two places in the settings card
-	const effectiveWindow = $derived(cappedWindow(offlineWindowDays, offlineCaps));
+	let windowPref = $state<WindowPreference>();
+	const policyDays = $derived(offlineCaps?.allowed ? offlineCaps.maxOfflineDays : 0);
 	// The device preference can be on even when administrator policy denies access.
 	let offlineOptedIn = $derived(syncProjection?.optIn ?? offlineCaps?.allowed ?? false);
 	let optInBusy    = $state(false);
@@ -278,12 +278,11 @@
 		// Read persisted prefs from localStorage
 		if (typeof window !== 'undefined') {
 			theme = localStorage.getItem('sj-theme') || 'light';
-			lang = localStorage.getItem('sj-lang') || 'en';
 			compact = localStorage.getItem('density') === 'compact';
 			undoWindow = localStorage.getItem('sj-undo-window') || '10';
 			snoozeMorning = localStorage.getItem('sj-snooze-morning') || '8:00';
 			keyboardShortcuts = localStorage.getItem('sj-keyboard-shortcuts') !== 'false';
-			desktopNotifications = localStorage.getItem('sj-desktop-notifications') === 'true';
+
 			// Prefer the saved display name from the server; fall back to the email local-part.
 			displayName = $user?.displayName || ($user?.email?.split('@')[0] ?? '');
 		}
@@ -362,12 +361,6 @@
 		showToast(t('settings.saved'));
 	}
 
-	async function applyLang(v: string) {
-		await switchLocale(v as Locale);
-		lang = v;
-		localStorage.setItem('sj-lang', v);
-		showToast(t('settings.saved'));
-	}
 
 	function applyCompact(checked: boolean) {
 		compact = checked;
@@ -380,7 +373,7 @@
 		localStorage.setItem('sj-undo-window', undoWindow);
 		localStorage.setItem('sj-snooze-morning', snoozeMorning);
 		localStorage.setItem('sj-keyboard-shortcuts', String(keyboardShortcuts));
-		localStorage.setItem('sj-desktop-notifications', String(desktopNotifications));
+
 		showToast(t('settings.saved'));
 	}
 
@@ -581,25 +574,18 @@
 		}
 	}
 
-	// ── Offline: window days — persist to server as nearest valid window string ─
-	// ponytail: snaps to nearest valid discrete window; best-effort save
-	function daysToWindowStr(days: number): OfflineWindow {
-		if (days <= 7) return '7d';
-		if (days <= 30) return '30d';
-		if (days <= 90) return '90d';
-		if (days <= 180) return '180d';
-		if (days <= 365) return '365d';
-		return 'all';
-	}
-
-	async function saveWindowDays(days: number) {
-		offlineWindowDays = days;
-		try {
-			await saveOfflineWindow(daysToWindowStr(days));
-		} catch {
-			// ponytail: best-effort pref; local state stays updated even on server fail
+	$effect(() => {
+		void $authGeneration;
+		if (!bridgePresent || !offlineCaps?.allowed || !offlineOptedIn) {
+			windowPref = undefined;
+			return;
 		}
-	}
+		let active = true;
+		const pref = new WindowPreference(() => active && !e5Active && !!offlineCaps?.allowed);
+		windowPref = pref;
+		void pref.load().catch(() => { /* loadFailed provides inline retry */ });
+		return () => { active = false; };
+	});
 
 	const enrolledDate = $derived($user?.totp_enabled_at);
 </script>
@@ -613,6 +599,7 @@
 		<Card title={t('settings.profile_card')}>
 			<div class="sj-form-row">
 				<Avatar name={userEmail} size="xl" />
+				<div class="sj-identity">{displayName}<br />{userEmail}</div>
 				<div class="sj-form-grid">
 					<Input label={t('settings.display_name')} bind:value={displayName} />
 					<Input label={t('login.email')} value={userEmail} mono disabled hint={t('settings.email_disabled_hint')} />
@@ -641,16 +628,12 @@
 					value={theme}
 					onchange={(e) => applyTheme((e.target as HTMLSelectElement).value)}
 				/>
-				<Select
-					label={t('settings.language')}
-					options={[
-						{ value: 'en', label: 'English' },
-						{ value: 'zh', label: '中文（简体）' },
-						{ value: 'de', label: 'Deutsch' }
-					]}
-					value={lang}
-					onchange={(e) => applyLang((e.target as HTMLSelectElement).value)}
-				/>
+				<LanguagePicker />
+				<nav class="sj-span-all">
+					<a href="/settings/appearance">{t('settings.appearance_density')}</a>
+					<a href="/settings/language">{t('settings.regional')}</a>
+					<a href="/settings/about">{t('shell.page.settings_about')}</a>
+				</nav>
 				<div class="sj-span-all">
 					<Switch
 						label={t('settings.compact_rows')}
@@ -686,62 +669,45 @@
 					onchange={(e) => { snoozeMorning = (e.target as HTMLSelectElement).value; saveMailPrefs(); }}
 				/>
 				<div class="sj-span-all"><Switch label={t('settings.keyboard_shortcuts')} description={t('settings.keyboard_shortcuts_desc')} checked={keyboardShortcuts} onchange={(e) => { keyboardShortcuts = e.currentTarget.checked; saveMailPrefs(); }} /></div>
-				<div class="sj-span-all"><Switch label={t('settings.desktop_notifications')} description={t('settings.desktop_notifications_desc')} checked={desktopNotifications} onchange={(e) => { desktopNotifications = e.currentTarget.checked; saveMailPrefs(); }} /></div>
 				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/signatures')}>
-						{t('settings.signatures.manage')}
-					</Button>
+					<a href="/settings/notifications">{t('shell.page.settings_notifications')}</a>
+					{#if accountIdentity && $user?.accountType !== 'guest' && !$jmapSession?.isGuest}
+						{#key $authGeneration}
+							<NotificationSummary />
+						{/key}
+					{/if}
 				</div>
-				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/automatic-replies')}>
-						{t('autoReply.manage')}
-					</Button>
-				</div>
-				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/approval-delegation')}>
-						{t('approvalDelegation.manage')}
-					</Button>
-				</div>
-				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/privacy')}>
-						{t('privacy.card_title')}
-					</Button>
-				</div>
-				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/quick-steps')}>
-						{t('quickSteps.title')}
-					</Button>
-				</div>
-				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/rules')}>
-						{t('rules.title')}
-					</Button>
-				</div>
-				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/sharing')}>
-						{t('sharing.title')}
-					</Button>
-				</div>
-				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/booking')}>
-						{t('booking.settings.title')}
-					</Button>
-				</div>
-				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/templates')}>
-						{t('templates.manage')}
-					</Button>
-				</div>
-				<div class="sj-span-all">
-					<Button variant="secondary" size="sm" onclick={() => goto('/settings/storage')}>
-						{t('settings.storage.title')}
-					</Button>
-				</div>
+				<nav>
+					<strong>{t('settings.write_group')}</strong>
+					<a href="/settings/signatures">{t('settings.signatures.manage')}</a>
+					<a href="/settings/templates">{t('templates.manage')}</a>
+				</nav>
+				<nav>
+					<strong>{t('settings.receive_group')}</strong>
+					<a href="/settings/automatic-replies">{t('autoReply.manage')}</a>
+					<a href="/settings/quick-steps">{t('quickSteps.title')}</a>
+					<a href="/settings/rules">{t('rules.title')}</a>
+					<a href="/settings/privacy">{t('privacy.card_title')}</a>
+				</nav>
+				<nav>
+					<strong>{t('settings.share_group')}</strong>
+					<a href="/settings/approval-delegation">{t('approvalDelegation.manage')}</a>
+					<a href="/settings/sharing">{t('sharing.title')}</a>
+					<a href="/settings/booking">{t('booking.settings.title')}</a>
+				</nav>
+				<nav>
+					<strong>{t('settings.capacity_group')}</strong>
+					<a href="/settings/storage">{t('settings.storage.title')}</a>
+					{#if $migrationAccess.ready && !$migrationAccess.denied && $effectiveCaps.enabledApps.includes('mail')}
+						<a href="/settings/migration">{t('shell.page.settings_migration')}</a>
+					{/if}
+				</nav>
 			</div>
 		</Card>
 
 		<!-- Security card -->
 		<Card title={t('settings.security_card')}>
+			<p class="sj-settings-hint">{t('settings.managed_help')}</p>
 			<!-- Passkey credentials -->
 			{#if passkeyState === 'loading'}
 				<p class="sj-security-row" role="status">{t('settings.passkeys.loading')}</p>
@@ -898,9 +864,9 @@
 								label={offlineCaps.allowed ? t('settings.offline.on') : t('settings.offline.off')}
 							/>
 						</div>
-						{#if effectiveWindow > 0 && offlineOptedIn}
+						{#if policyDays > 0 && offlineOptedIn}
 							<p class="sj-offline-card__caption">
-								{t('settings.offline.window_caption', { n: String(effectiveWindow) })}
+								{t('settings.offline.window_caption', { n: String(policyDays) })}
 							</p>
 						{/if}
 						<div class="sj-offline-card__controls">
@@ -910,24 +876,27 @@
 								disabled={optInBusy || !boundDevice || !syncProjection}
 								onchange={(e) => changeOptIn(e.currentTarget.checked)}
 							/>
-						{#if effectiveWindow > 0 && offlineOptedIn}
-							{#if !e5Active}
-								<!-- Pre-E5 posture (unchanged default): editable window input.
-								     E5 moves the write to /settings/storage (sole owner). -->
-								<Input
-									label={t('settings.offline.window_label')}
-									type="number"
-									min="1"
-									max={String(offlineCaps.maxOfflineDays)}
-									value={String(offlineWindowDays)}
-									onchange={(e) => { saveWindowDays(Math.max(1, Math.min(offlineCaps!.maxOfflineDays, parseInt((e.target as HTMLInputElement).value) || 1))); }}
-								/>
+							{#if !boundDevice || !syncProjection}
+								<p class="sj-offline-card__reason">{t('settings.device_unverified')}</p>
+							{/if}
+						{#if offlineOptedIn && windowPref}
+							{#if windowPref.loadFailed}
+								<p>{t('settings.window_loading_error')}</p>
+								<Button onclick={() => windowPref?.load().catch(() => {})}>{t('common.retry')} · {t('settings.offline.window_label')}</Button>
+							{:else if !windowPref.ready}
+								<p>{t('common.loading')}</p>
+							{:else if !e5Active}
+								<Select label={t('settings.offline.window_label')}
+									options={OFFLINE_WINDOWS.map(value => ({ value, label: t(windowLabelKey(value)) }))}
+									value={windowPref.selected}
+									onchange={(event) => windowPref?.choose(event.currentTarget.value as OfflineWindow)} />
+								<WindowStatus pref={windowPref} />
 							{:else}
-								<!-- E5 one-owner split: read-only effective summary + link;
+								<!-- E5 one-owner split: read-only preference + link;
 								     /settings/storage becomes the only window writer and this
 								     page no longer writes the window at all. -->
 								<p class="sj-offline-card__caption" data-testid="e5-effective-window">
-									{t('offline.e5.settings.window_effective', { n: String(effectiveWindow) })}
+									{t('offline.e5.settings.window_effective', { n: t(windowLabelKey(windowPref.saved)) })}
 									<a class="sj-e5-settings-link" href="/settings/storage" data-testid="e5-storage-link">{t('offline.e5.settings.manage_storage')}</a>
 								</p>
 							{/if}
@@ -1052,13 +1021,10 @@
 					</div>
 				{/if}
 			</Card>
+		{:else}
+			<Card title={t('settings.offline.title')}><p>{t(offlineReasonKey)}</p></Card>
 		{/if}
 
-		<!-- Advanced sections (migrated from old settings — kept as collapsible) -->
-		<details class="sj-settings-advanced">
-			<summary>Advanced settings</summary>
-			<p class="sj-settings-hint">App passwords, webhooks, IMAP visibility, and smart mute settings are now in their own pages. Visit <a href="/settings/security">Security</a> for app passwords and webhooks.</p>
-		</details>
 	</div>
 </div>
 
@@ -1100,7 +1066,7 @@
 
 	.sj-settings-hint {
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin: 8px 0;
 	}
 
@@ -1121,7 +1087,8 @@
 	.sj-form-grid {
 		container-type: inline-size;
 		display: grid;
-		grid-template-columns: 1fr 1fr;
+		min-width: 0;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: 12px;
 		flex: 1;
 	}
@@ -1185,21 +1152,20 @@
 	}
 
 	/* ── Advanced section ── */
-	.sj-settings-advanced {
-		margin-top: 8px;
-		font-size: var(--text-sm);
-		color: var(--text-secondary);
+	.sj-identity, nav {
+		overflow-wrap: anywhere;
+		min-width: 0;
 	}
-
-	.sj-settings-advanced summary {
-		cursor: pointer;
-		font-weight: 500;
-		padding: 4px 0;
+	.sj-identity { flex-basis: 100%; }
+	nav {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
 	}
+	nav a { color: var(--link); }
 
-	/* ── Responsive (container-query driven so it collapses in narrow
-	   split-view/sidebar layouts, not just at viewport width) ── */
-	@container (max-width: 460px) {
+	/* Keep profile fields readable on narrow screens. */
+	@media (max-width: 560px) {
 		.sj-form-grid {
 			grid-template-columns: 1fr;
 		}
@@ -1292,7 +1258,7 @@
 	.sj-e5-prefs__effective dt { color: var(--text-secondary); }
 	.sj-e5-prefs__effective dd { margin: 0; color: var(--text-primary); }
 	/* Must-read policy/pause text: the AA-safe caption channel (see
-	   theme/colors.css — --text-tertiary is below AA for body text) at a
+	   theme/colors.css — --text-caption is below AA for body text) at a
 	   readable size. This list is the actual-admission explanation. */
 	.sj-e5-prefs__explanation {
 		margin: 0;

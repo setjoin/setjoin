@@ -1,16 +1,16 @@
-//! Unmounted Exchange and Drive Git dispatch. The host supplies request-scoped
+//! Opt-in Exchange and Drive Git dispatch. The host supplies request-scoped
 //! grants and operations. A route match never establishes identity or access.
 #![forbid(unsafe_code)]
 
-use std::future::{ready, Future};
+use std::future::ready;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Body as _;
-use hyper::header::{HeaderValue, ALLOW, CONTENT_TYPE};
+use hyper::header::{HeaderValue, ALLOW};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::Value;
-use setjoin_authz::principals::MailboxPrincipal;
+use setjoin_authz::{auth_authority::AuthFuture, principals::MailboxPrincipal};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_http_wire::{
     autodiscover::Settings, eas_sync::DeviceState, ews_soap::Operation, input::read_body,
@@ -19,7 +19,7 @@ use setjoin_http_wire::{
 
 use crate::autodiscover_handler::AutodiscoverHandler;
 use crate::drive_git_handler::{
-    DriveGitHandler, GitRef, LfsBatch, RepositoryAccess, LFS_MEDIA_TYPE, MAX_BODY_BYTES,
+    lfs_content_type, DriveGitHandler, GitRef, LfsBatch, RepositoryAccess, MAX_BODY_BYTES,
 };
 use crate::eas_handler::{EasHandler, MailboxCommand};
 use crate::ews_handler::EwsHandler;
@@ -37,7 +37,18 @@ pub struct ProtocolSurfaceFlags {
     pub drive_git: bool,
 }
 
-#[derive(Default)]
+impl ProtocolSurfaceFlags {
+    pub const ALL: Self = Self {
+        autodiscover: true,
+        ews: true,
+        eas: true,
+        mapi_http: true,
+        oab: true,
+        drive_git: true,
+    };
+}
+
+#[derive(Clone, Default)]
 pub struct ExchangeProtocolRouter {
     pub flags: ProtocolSurfaceFlags,
 }
@@ -72,21 +83,21 @@ pub trait ProtocolHost {
         None
     }
 
-    fn ews(
-        &self,
-        _principal: &MailboxPrincipal,
+    fn ews<'a>(
+        &'a self,
+        _principal: &'a MailboxPrincipal,
         _operation: Operation,
         _body: Vec<u8>,
-    ) -> impl Future<Output = Option<Response<Body>>> + Send {
-        ready(None)
+    ) -> AuthFuture<'a, Option<Response<Body>>> {
+        Box::pin(ready(None))
     }
 
-    fn mapi(
-        &self,
-        _principal: &MailboxPrincipal,
-        _request: ValidatedRequest<'_>,
-    ) -> impl Future<Output = Result<Vec<u8>, mapi_http::Error>> + Send {
-        ready(Err(mapi_http::Error::UnsupportedRequestType))
+    fn mapi<'a>(
+        &'a self,
+        _principal: &'a MailboxPrincipal,
+        _request: ValidatedRequest<'a>,
+    ) -> AuthFuture<'a, Result<Vec<u8>, mapi_http::Error>> {
+        Box::pin(ready(Err(mapi_http::Error::UnsupportedRequestType)))
     }
 
     fn eas(&mut self) -> Option<EasSession<'_>> {
@@ -106,7 +117,7 @@ pub trait ProtocolHost {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Endpoint<'a> {
+pub enum Endpoint<'a> {
     Autodiscover,
     Ews,
     Eas,
@@ -116,31 +127,30 @@ enum Endpoint<'a> {
     LfsBatch(&'a str),
 }
 
-// Match DriveGitHandler's single LFS media type before reading the stream.
-fn lfs_content_type(headers: &hyper::HeaderMap) -> bool {
-    let mut values = headers.get_all(CONTENT_TYPE).iter();
-    let Some(value) = values.next().and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    if values.next().is_some() {
-        return false;
-    }
-    let Some((media, param)) = value.split_once(';') else {
-        return value.trim().eq_ignore_ascii_case(LFS_MEDIA_TYPE);
-    };
-    media.trim().eq_ignore_ascii_case(LFS_MEDIA_TYPE)
-        && (param.trim().eq_ignore_ascii_case("charset=utf-8")
-            || param.trim().eq_ignore_ascii_case("charset=\"utf-8\""))
-}
-
 impl ExchangeProtocolRouter {
     pub fn new(flags: ProtocolSurfaceFlags) -> Self {
         Self { flags }
     }
 
-    // Match raw path bytes once. Never decode or collapse ambiguous segments.
-    // The query is left intact for the protocol's own parser.
+    pub fn matches(&self, path: &str) -> bool {
+        self.endpoint(path).is_some()
+    }
+
     fn endpoint<'a>(&self, path: &'a str) -> Option<Endpoint<'a>> {
+        Self::recognize(path).filter(|endpoint| match endpoint {
+            Endpoint::Autodiscover => self.flags.autodiscover,
+            Endpoint::Ews => self.flags.ews,
+            Endpoint::Eas => self.flags.eas,
+            Endpoint::Mapi => self.flags.mapi_http,
+            Endpoint::Oab(_) => self.flags.oab,
+            Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => self.flags.drive_git,
+        })
+    }
+
+    /// Reserve exact paths even when disabled, so an SPA cannot claim them.
+    /// Never decode or collapse ambiguous segments.
+    /// The query is left intact for the protocol's own parser.
+    pub fn recognize(path: &str) -> Option<Endpoint<'_>> {
         let raw = path.strip_prefix('/')?;
         if raw.contains(['%', '\\'])
             || raw.split('/').any(|s| matches!(s, "." | ".."))
@@ -148,27 +158,21 @@ impl ExchangeProtocolRouter {
         {
             return None;
         }
-        let flags = self.flags;
-        if flags.eas && raw.eq_ignore_ascii_case("Microsoft-Server-ActiveSync") {
+        if raw.eq_ignore_ascii_case("Microsoft-Server-ActiveSync") {
             return Some(Endpoint::Eas);
         }
         let (surface, tail) = raw.split_once('/')?;
-        if flags.autodiscover
-            && surface.eq_ignore_ascii_case("autodiscover")
+        if surface.eq_ignore_ascii_case("autodiscover")
             && (tail.eq_ignore_ascii_case("autodiscover.xml")
                 || tail.eq_ignore_ascii_case("autodiscover.svc"))
         {
             return Some(Endpoint::Autodiscover);
         }
-        if flags.ews
-            && surface.eq_ignore_ascii_case("ews")
-            && tail.eq_ignore_ascii_case("exchange.asmx")
-        {
+        if surface.eq_ignore_ascii_case("ews") && tail.eq_ignore_ascii_case("exchange.asmx") {
             return Some(Endpoint::Ews);
         }
         // This adapter implements only the mailbox endpoint.
-        if flags.mapi_http
-            && surface.eq_ignore_ascii_case("mapi")
+        if surface.eq_ignore_ascii_case("mapi")
             && tail
                 .strip_suffix('/')
                 .unwrap_or(tail)
@@ -176,15 +180,10 @@ impl ExchangeProtocolRouter {
         {
             return Some(Endpoint::Mapi);
         }
-        if flags.oab
-            && surface.eq_ignore_ascii_case("oab")
-            && !tail.is_empty()
-            && !tail.contains('/')
-        {
+        if surface.eq_ignore_ascii_case("oab") && !tail.is_empty() && !tail.contains('/') {
             return Some(Endpoint::Oab(tail));
         }
-        if flags.drive_git
-            && surface == "git"
+        if surface == "git"
             && tail
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
@@ -208,7 +207,7 @@ impl ExchangeProtocolRouter {
         mut request: Request<Body>,
         ctx: &RequestContext,
         request_id: &str,
-        host: &mut impl ProtocolHost,
+        host: &mut (impl ProtocolHost + ?Sized),
     ) -> Response<Body> {
         let reject = |status| empty_response(status, ctx.identity.proto, request_id);
         let Some(endpoint) = self.endpoint(request.uri().path()) else {
@@ -260,6 +259,9 @@ impl ExchangeProtocolRouter {
                 let Some((handler, policy)) = host.oab() else {
                     return reject(StatusCode::NOT_FOUND);
                 };
+                if !handler.admits(policy) {
+                    return reject(StatusCode::NOT_FOUND);
+                }
                 if request.method() != Method::GET {
                     let mut reply = reject(StatusCode::METHOD_NOT_ALLOWED);
                     reply
@@ -273,6 +275,16 @@ impl ExchangeProtocolRouter {
                 let Some(repo) = host.repository(mount) else {
                     return reject(StatusCode::NOT_FOUND);
                 };
+                // A repository may have its own current grant, but cannot
+                // substitute another caller or space for the gateway session.
+                if let (Some(session), Some(key)) = (
+                    request.extensions().get::<AuthorityKey>(),
+                    repo.authenticated,
+                ) {
+                    if key.check_current(*session).is_err() {
+                        return reject(StatusCode::FORBIDDEN);
+                    }
+                }
                 let handler = DriveGitHandler {
                     enabled: true,
                     authenticated: repo.authenticated,
@@ -324,8 +336,9 @@ impl ExchangeProtocolRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drive_git_handler::LFS_MEDIA_TYPE;
     use crate::response_projection::{context, REQUEST_ID};
-    use hyper::header::{ETAG, WWW_AUTHENTICATE};
+    use hyper::header::{CONTENT_TYPE, ETAG, WWW_AUTHENTICATE};
     use serde_json::json;
     use setjoin_contracts::ids::{ActorId, Generation, SpaceId};
     use setjoin_http_wire::autodiscover::{build_get_user_settings_request, Endpoints};
@@ -480,7 +493,7 @@ mod tests {
             assert_eq!(reply.status(), 404, "{uri}");
             for flags in std::iter::once(off).chain(cases.iter().map(|c| c.0)) {
                 let reply = send(flags, unread(Method::DELETE, uri)).await;
-                if flags != *owner {
+                if flags != *owner || *uri == OAB {
                     assert_eq!(reply.status(), 404, "{uri}");
                     assert!(!reply.headers().contains_key(ALLOW));
                 } else if matches!(*uri, DISCOVERY | EWS | MAPI) {
@@ -662,6 +675,29 @@ mod tests {
             oab: true,
             ..Default::default()
         });
+        let reply = router
+            .dispatch(unread(Method::POST, OAB), &context(), REQUEST_ID, &mut host)
+            .await;
+        assert_eq!(reply.status(), 405);
+        assert_eq!(reply.headers()[ALLOW], "GET");
+        struct WrongPolicy<'a>(&'a OabHandler<'a>, i64);
+        impl ProtocolHost for WrongPolicy<'_> {
+            fn oab(&self) -> Option<(&OabHandler<'_>, i64)> {
+                Some((self.0, self.1))
+            }
+        }
+        for policy in [0, -1, 8] {
+            let reply = router
+                .dispatch(
+                    unread(Method::POST, OAB),
+                    &context(),
+                    REQUEST_ID,
+                    &mut WrongPolicy(&host.book, policy),
+                )
+                .await;
+            assert_eq!(reply.status(), 404);
+            assert!(!reply.headers().contains_key(ALLOW));
+        }
         for (uri, status) in [(OAB, 200), ("/oab/Full.lzx", 200), ("/oab/full.lzx", 404)] {
             let reply = router
                 .dispatch(
@@ -712,10 +748,20 @@ mod tests {
             generation: Generation(2),
             ..drive
         };
-        for (authenticated, current, status) in [
-            (None, drive, 401),
-            (Some(user), user, 403),
-            (Some(stale), drive, 403),
+        for (authenticated, current, session, status) in [
+            (None, drive, drive, 401),
+            (Some(user), user, user, 403),
+            (Some(stale), drive, stale, 403),
+            (Some(drive), drive, stale, 403),
+            (
+                Some(drive),
+                drive,
+                AuthorityKey {
+                    actor: ActorId::new(9).unwrap(),
+                    ..drive
+                },
+                403,
+            ),
         ] {
             let mut host = GitHost {
                 authenticated,
@@ -727,6 +773,7 @@ mod tests {
                 (Method::POST, REFS),
             ] {
                 let mut req = unread(method, uri);
+                req.extensions_mut().insert(session);
                 req.headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static(LFS_MEDIA_TYPE));
                 let reply = router

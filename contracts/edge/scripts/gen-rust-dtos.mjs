@@ -533,7 +533,15 @@ for (const p of paths) {
   const pathItem = doc.paths[p] || {};
   for (const m of HTTP_METHODS) {
     if (pathItem[m]) {
-      out.push(`    (${JSON.stringify(m.toUpperCase())}, ${JSON.stringify(p)}),`);
+      const method = JSON.stringify(m.toUpperCase());
+      const route = JSON.stringify(p);
+      const pair = `${method}, ${route}`;
+      // rustfmt's default fn_call_width also applies to tuple contents.
+      if (pair.length > 60) {
+        out.push('    (', `        ${method},`, `        ${route},`, '    ),');
+      } else {
+        out.push(`    (${pair}),`);
+      }
     }
   }
 }

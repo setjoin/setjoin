@@ -605,6 +605,7 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("GET", "/admin/dmarc/failures"),
             ("GET", "/admin/dmarc/live"),
             ("GET", "/admin/dmarc/trend"),
+            ("GET", "/admin/exchange-protocols"),
             ("GET", "/admin/link-protect/audit"),
             ("GET", "/admin/outbound-tls-policy"),
             ("PUT", "/admin/outbound-tls-policy"),

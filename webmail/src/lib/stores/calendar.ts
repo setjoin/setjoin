@@ -1,5 +1,7 @@
+import { registerAuthSessionTeardown } from '$lib/stores/auth';
 import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
-import { writable, derived } from 'svelte/store';
+import { writable, derived, get } from 'svelte/store';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
 	calendarGet,
 	calendarEventGet,
@@ -11,7 +13,6 @@ import {
 	identityGet,
 	loadSession,
 	calendarGetShared,
-	calendarEventGetShared,
 	calendarShareGet,
 	calendarShareSet,
 	calendarDelegateList,
@@ -60,15 +61,31 @@ export const visibleCalendars = derived(
 export const visibleCalendarIds = derived(visibleCalendars, ($cals) => $cals.map((c) => c.id));
 
 let calendarsLoadSeq = 0;
+let sharedRequestSeq = 0;
+const sharedRequests = new SvelteMap<string, number>();
+// Keep generations even after revocation so an older, previously unknown alias
+// cannot restore permissions after the primary address has finished refreshing.
+const permissionGeneration = new SvelteMap<string, number>();
 
 export async function loadCalendars(): Promise<void> {
 	const seq = ++calendarsLoadSeq;
 	await loadSession();
 	if (seq !== calendarsLoadSeq) return;
-	const list = await calendarGet();
+	const list = (await calendarGet()) || [];
 	if (seq !== calendarsLoadSeq) return;
-	calendars.set(list || []);
-	if (list && list.length > 0) {
+	const owners = get(sharedOwners);
+	if (owners.length) {
+		await Promise.allSettled(owners.map((owner) => refreshSharedOwner(owner, false)));
+		if (seq !== calendarsLoadSeq) return;
+		const selected = get(selectedCalendarIds);
+		// Keep owners opened while the refresh was pending.
+		const merged = mergeCalendars(list, get(calendars).filter((c) => c.isShared));
+		calendars.set(merged);
+		selectedCalendarIds.set(merged.filter((c) => selected.includes(c.id)).map((c) => c.id));
+		return;
+	}
+	calendars.set(list);
+	if (list.length > 0) {
 		const stored =
 			typeof localStorage !== 'undefined' ? localStorage.getItem('selected_calendar_ids') : null;
 		if (stored) {
@@ -81,6 +98,8 @@ export async function loadCalendars(): Promise<void> {
 
 export function reset() {
 	calendarsLoadSeq += 1;
+	sharedRequests.clear();
+	permissionGeneration.clear();
 	identitiesLoadSeq += 1;
 	calendars.set([]);
 	calendarEvents.reset();
@@ -88,10 +107,11 @@ export function reset() {
 	selectedCalendarIds.set([]);
 	viewMode.set('month');
 	identities.set([]);
-	sharedOwners.set([]);
 }
 
 let identitiesLoadSeq = 0;
+
+registerAuthSessionTeardown(reset);
 
 export async function loadIdentities(): Promise<void> {
 	const seq = ++identitiesLoadSeq;
@@ -196,7 +216,7 @@ export async function readCalendarEvent(id: string): Promise<CalendarEvent | und
 
 // Tracks which owner emails the user has opened shared calendars for, so refreshes can
 // re-merge their events alongside the user's own.
-export const sharedOwners = writable<string[]>([]);
+export const sharedOwners = calendarEvents.sharedOwners;
 
 export async function shareCalendar(
 	calendarId: string,
@@ -218,28 +238,85 @@ export async function loadShares(calendarId: string): Promise<CalendarShare[]> {
 	return (res.list as CalendarShare[]) ?? [];
 }
 
-// openSharedCalendar fetches another user's calendars + events by OWNER EMAIL only — the
-// viewer is always the authenticated user server-side; we never pass a viewer id. The
-// returned calendars/events are merged into the stores tagged read-only.
-export async function openSharedCalendar(ownerEmail: string): Promise<Calendar[]> {
-	await loadSession();
-	const sharedCals = await calendarGetShared(ownerEmail);
-	const sharedEvents = await calendarEventGetShared(ownerEmail);
-
-	if (sharedCals.length > 0) {
-		calendars.update((cs) => {
-			const existing = new Set(cs.map((c) => c.id));
-			const merged = sharedCals
-				.filter((c) => !existing.has(c.id))
-				.map((c) => ({ ...c, isShared: true, isReadOnly: true }));
-			return [...cs, ...merged];
-		});
-		calendarEvents.mergeShared(sharedEvents);
-		sharedOwners.update((owners) =>
-			owners.includes(ownerEmail) ? owners : [...owners, ownerEmail]
-		);
+function mergeCalendars(personal: Calendar[], shared: Calendar[]): Calendar[] {
+	const byId = new Map(personal.map((c) => [c.id, c]));
+	for (const calendar of shared) {
+		if (!byId.has(calendar.id)) {
+			byId.set(calendar.id, { ...calendar, isShared: true, isReadOnly: true });
+		}
 	}
-	return sharedCals;
+	return [...byId.values()];
+}
+
+// The view's next refresh fetches the events for its actual date range.
+export async function openSharedCalendar(ownerEmail: string): Promise<Calendar[]> {
+	return refreshSharedOwner(ownerEmail.trim().toLowerCase(), true);
+}
+
+async function refreshSharedOwner(owner: string, opening: boolean): Promise<Calendar[]> {
+	const request = ++sharedRequestSeq;
+	sharedRequests.set(owner, request);
+	for (const calendar of get(calendars)) {
+		if (calendar.isShared && calendar.ownerEmail === owner) {
+			permissionGeneration.set(calendar.id, request);
+		}
+	}
+	try {
+		if (opening) await loadSession();
+		if (sharedRequests.get(owner) !== request) return [];
+		const result = await calendarGetShared(owner).catch((error) => {
+			// Purge only the failed owner's grants before reconnect reloads events.
+			if (sharedRequests.get(owner) === request) applySharedCalendars(owner, [], request, opening);
+			throw error;
+		});
+		if (sharedRequests.get(owner) !== request) return [];
+		if (result.some((c) => (permissionGeneration.get(c.id) ?? 0) > request)) return [];
+		applySharedCalendars(owner, result, request, opening);
+		return result;
+	} finally {
+		if (sharedRequests.get(owner) === request) sharedRequests.delete(owner);
+	}
+}
+
+function applySharedCalendars(owner: string, result: Calendar[], request: number, opening: boolean) {
+	for (const calendar of result) permissionGeneration.set(calendar.id, request);
+	const shared = result.map((c) => ({ ...c, ownerEmail: owner }));
+	const previous = get(calendars);
+	// getShared returns the owner's full list. A matching calendar ID also
+	// identifies a previously opened address for the same owner.
+	const aliases = new SvelteSet([owner]);
+	for (const calendar of previous) {
+		if (calendar.isShared && calendar.ownerEmail && shared.some((c) => c.id === calendar.id)) {
+			aliases.add(calendar.ownerEmail);
+		}
+	}
+	for (const alias of aliases) {
+		if ((sharedRequests.get(alias) ?? request) < request) sharedRequests.delete(alias);
+	}
+	const retained = previous.filter((c) => !c.isShared || !c.ownerEmail || !aliases.has(c.ownerEmail));
+	const merged = mergeCalendars(retained, shared);
+	const ids = new Set(merged.map((c) => c.id));
+	const invalidated = new SvelteSet<string>();
+	for (const calendar of previous) {
+		if (!calendar.isShared || !calendar.ownerEmail || !aliases.has(calendar.ownerEmail)) continue;
+		permissionGeneration.set(calendar.id, request);
+		const next = shared.find((c) => c.id === calendar.id);
+		if (!next || (next.shareLevel === 'freebusy') !== (calendar.shareLevel === 'freebusy')) {
+			invalidated.add(calendar.id);
+		}
+	}
+	if (invalidated.size) calendarEvents.removeCalendars(invalidated);
+	calendars.set(merged);
+	selectedCalendarIds.update((selected) => {
+		const kept = selected.filter((id) => ids.has(id));
+		if (!opening || !shared.length) return kept;
+		if (!selected.length) return [...ids];
+		return [...new Set([...kept, ...shared.map((c) => c.id)])];
+	});
+	sharedOwners.update((owners) => {
+		const active = owners.filter((email) => !aliases.has(email) || (email === owner && shared.length));
+		return shared.length && !active.includes(owner) ? [...active, owner] : active;
+	});
 }
 
 export async function listDelegations(): Promise<Delegation[]> {

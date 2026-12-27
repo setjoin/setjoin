@@ -8,6 +8,7 @@ tags:
   - name: Rules
   - name: Delivery
   - name: Offline
+  - name: AdminExchange
   - name: AdminRoles
   - name: AdminAccessReviews
   - name: AdminGuests
@@ -1192,6 +1193,44 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Rules.AdminDlpReplayInput'
+  /api/admin/exchange-protocols:
+    get:
+      operationId: AdminExchangeApi_getExchangeProtocols
+      description: Read listener protocol status with global reports.read or mail.security permission.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Admin.ExchangeProtocolReport'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminExchange
   /api/admin/guest-profile-domains:
     get:
       operationId: AdminGuestsApi_listGuestProfileDomains
@@ -15741,6 +15780,40 @@ components:
               items:
                 type: string
             - type: 'null'
+    Admin.ExchangeProtocolReport:
+      type: object
+      required:
+        - surfaces
+      properties:
+        surfaces:
+          type: array
+          items:
+            $ref: '#/components/schemas/Admin.ExchangeProtocolStatus'
+    Admin.ExchangeProtocolStatus:
+      type: object
+      required:
+        - id
+        - enabled
+        - health
+      properties:
+        id:
+          type: string
+          enum:
+            - autodiscover
+            - ews
+            - activesync
+            - mapi-http
+            - oab-v4
+            - drive-git
+        enabled:
+          type: boolean
+        health:
+          type: string
+          enum:
+            - disabled
+            - unknown
+            - unhealthy
+            - healthy
     Admin.GuestAssignProfileRequest:
       type: object
       required:

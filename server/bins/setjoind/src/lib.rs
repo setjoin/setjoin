@@ -33,13 +33,24 @@
 //! }
 //! ```
 
+mod exchange_protocols;
+pub use exchange_protocols::{
+    parse_exchange_protocols, AuthAuthorityProtocolHost, ExchangeDenial, ExchangeHostProvider,
+    ExchangeSession,
+};
 mod router;
 pub use router::{Config, Gateway, HEALTH_PATH, PUBLIC_HEALTHZ_PATH};
 pub use routes::RouteTable;
 pub mod activation;
+pub mod admission_guard_chain;
+pub mod admission_http_adapter;
 pub mod cert_monitor;
+pub mod exchange_protocols_admin_http;
+pub mod exchange_runtime_boot;
+pub mod exchange_service_host;
 pub mod http_limits;
 pub mod imap_runtime;
+pub mod jmap_admission_hook;
 pub mod oidc_namespace;
 pub mod routes;
 pub mod runtime;

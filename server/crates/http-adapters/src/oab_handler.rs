@@ -50,13 +50,21 @@ impl<'a> OabHandler<'a> {
         }
     }
 
+    pub(crate) fn admits(&self, policy: i64) -> bool {
+        policy > 0
+            && self
+                .book
+                .as_ref()
+                .is_some_and(|book| book.list.abp_id == policy)
+    }
+
     /// Pass the current policy from the authenticated session (None if absent)
     /// and one raw filename segment. Never derive the policy from the URL.
     pub fn get(&self, authorized_abp: Option<i64>, filename: &str) -> Response<Body> {
         let Some(book) = &self.book else {
             return not_found();
         };
-        if !authorized_abp.is_some_and(|id| id > 0 && id == book.list.abp_id) {
+        if !authorized_abp.is_some_and(|id| self.admits(id)) {
             return not_found();
         }
         // Exact membership in the validated manifest is the filename allowlist.

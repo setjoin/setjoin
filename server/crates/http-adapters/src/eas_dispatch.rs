@@ -1,0 +1,1373 @@
+//! Unmounted ActiveSync endpoint. The host verifies credentials, resolves the
+//! live partnership independently and serializes it with revocations through
+//! response publication. Persist policy denials and wipes even on errors.
+//! Mailbox callbacks retain the individual adapters' authorization, atomic
+//! commit, continuation and replay contracts.
+#![forbid(unsafe_code)]
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::header::{
+    HeaderValue, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, WWW_AUTHENTICATE,
+};
+use hyper::{Method, Request, Response, StatusCode};
+use setjoin_contracts::ids::Generation;
+use setjoin_http_wire::{
+    eas_activesync_air_filter as air,
+    eas_attachment_fetch::{self as fetch, Attachment, FetchPlan},
+    eas_folder_sync::Folder,
+    eas_meeting_response::Source,
+    eas_oof_and_settings::Operation,
+    eas_policy::{DevicePolicy, DeviceState as Evidence},
+    eas_provision::{self as provision, PolicyKey, Provisioner},
+    eas_search::GalScope,
+    eas_smart_reply_mime::{AuthenticatedMailbox, ComposedMail, Owner, SourceMessage},
+    eas_sync::{DeviceState, Provision, ProvisionResponse, SyncKey},
+    eas_wbxml_vectors::{request_version, ProtocolVersion},
+    input, query,
+    response::Body,
+    wbxml::{self, Node},
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    eas_air_filter_adapter as filter, eas_attachment_fetch_adapter as attachment,
+    eas_command_adapter as command,
+    eas_handler::{EasHandler, MailboxCommand},
+    eas_oof_settings_adapter as settings, eas_smart_reply_adapter as smart,
+};
+
+const METHODS: &str = "OPTIONS, POST";
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const DENIED: StatusCode = StatusCode::FORBIDDEN;
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const POLICY_KEY: &str = "x-ms-policykey";
+
+#[derive(Default)]
+pub struct EasDispatchService {
+    pub enabled: bool,
+}
+
+/// Short-lived input to the host verifier. Never log or persist these fields.
+pub enum Credentials<'a> {
+    Basic { login: &'a str, secret: &'a str },
+    Bearer(&'a str),
+}
+
+/// Verified device grant. Re-enrollment and access revocation independently
+/// invalidate prior grants, even when owner and device ID are unchanged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Binding<'a> {
+    pub owner: Owner,
+    pub device_id: &'a str,
+    pub enrollment_generation: Generation,
+    pub revocation_generation: Generation,
+}
+
+/// One persistent instance per enrollment. Only Provisioner issues wire keys.
+/// Ping and attachment reads use the older sync API and its private key space.
+pub struct Device<'p> {
+    binding: Binding<'p>,
+    pub provisioner: Provisioner<'p>,
+    reads: DeviceState,
+    read_key: Option<PolicyKey>,
+}
+
+impl<'p> Device<'p> {
+    pub fn new(binding: Binding<'p>, policy: DevicePolicy<'p>) -> Result<Self, provision::Error> {
+        Ok(Self {
+            binding,
+            provisioner: Provisioner::new(policy)?,
+            reads: DeviceState::default(),
+            read_key: None,
+        })
+    }
+
+    // As in eas_session_engine, a revoked temporary offer can leave the
+    // two counters out of step. Never compare a client key to the private one.
+    fn finish_provision(&mut self) -> Result<(), StatusCode> {
+        self.read_key = None;
+        if self.provisioner.state() == provision::State::Active {
+            let Ok(ProvisionResponse::PolicyOffer(offer)) =
+                self.reads.provision(Provision::RequestPolicy)
+            else {
+                return Err(UNAVAILABLE);
+            };
+            let Ok(ProvisionResponse::Provisioned(key)) =
+                self.reads.provision(Provision::AckPolicy(offer))
+            else {
+                return Err(UNAVAILABLE);
+            };
+            self.read_key = Some(key);
+        }
+        Ok(())
+    }
+
+    fn authorize_read<B>(
+        &mut self,
+        request: &mut Request<B>,
+        evidence: &Evidence<'_>,
+    ) -> Result<(), StatusCode> {
+        let key = single(request, POLICY_KEY)
+            .and_then(|s| provision::parse_policy_key(s).ok())
+            .unwrap_or(PolicyKey(0));
+        self.provisioner.verify(key, evidence).map_err(|_| DENIED)?;
+        let private = self.read_key.ok_or(DENIED)?;
+        request
+            .headers_mut()
+            .insert(POLICY_KEY, HeaderValue::from(private.0));
+        Ok(())
+    }
+}
+
+pub type Reader<'a> = Box<dyn FnOnce(&FetchPlan) -> Option<Bytes> + Send + 'a>;
+
+/// Bound to the same verified owner and device as the live session.
+/// Return success only for authorized, complete operations. Resolve attachments
+/// and their one-shot readers against the same immutable blob.
+pub trait Mailbox: Sync {
+    fn command(&self, command: command::Command<'_>) -> Option<command::Reply<'_>>;
+    fn read(&self, command: MailboxCommand<'_>) -> Option<Vec<Node<'_>>>;
+    fn snapshot(&self, options: air::SyncOptions) -> Option<filter::Snapshot<'_>>;
+    fn publish(&self, next: SyncKey, cursor: Option<air::Cursor<'_>>) -> bool;
+    fn attachment(&self, mailbox_id: i64, reference: &str) -> Option<(Attachment<'_>, Reader<'_>)>;
+    fn settings(
+        &self,
+        operation: Operation<'_>,
+        session: &mut settings::Session<'_, '_>,
+    ) -> Option<settings::Reply<'_>>;
+    fn source(&self, owner: Owner, source: Source<'_>) -> Option<SourceMessage<'_>>;
+    fn submit(&self, owner: Owner, mail: ComposedMail<'_>) -> bool;
+}
+
+/// The legacy exception only permits GetAttachment on 2.5.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VersionFloor {
+    Modern(ProtocolVersion),
+    LegacyAttachment,
+}
+
+/// Supply fresh, server-resolved grants and evidence for this request.
+pub struct Session<'a, 'p> {
+    pub device: &'a mut Device<'p>,
+    /// Current authorized enrollment, independent of the cached device and
+    /// credential. Supply None for missing, quarantined or revoked access.
+    pub live_binding: Option<Binding<'a>>,
+    pub evidence: Evidence<'a>,
+    pub minimum_version: VersionFloor,
+    pub sender: &'a str,
+    pub folder_key: SyncKey,
+    pub folders: &'a [Folder<'a>],
+    pub gal_scope: Option<GalScope>,
+    pub collections: &'a [&'a str],
+    pub sync_collection: &'a str,
+    pub sync_key: SyncKey,
+    pub max_transfer_bytes: u64,
+    pub mailbox: &'a dyn Mailbox,
+}
+
+fn single<'a, B>(request: &'a Request<B>, name: &str) -> Option<&'a str> {
+    let mut values = request.headers().get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn authenticate<'a, B>(
+    request: &Request<B>,
+    verify: impl FnOnce(Credentials<'_>) -> Option<Binding<'a>>,
+) -> Option<Binding<'a>> {
+    let value = single(request, AUTHORIZATION.as_str())?;
+    if value.len() > 8192 {
+        return None;
+    }
+    let (scheme, token) = value.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("Basic") {
+        let decoded = Zeroizing::new(STANDARD.decode(token).ok()?);
+        let text = std::str::from_utf8(&decoded).ok()?;
+        let (login, secret) = text.split_once(':')?;
+        if login.trim().is_empty() || secret.is_empty() || text.chars().any(char::is_control) {
+            return None;
+        }
+        verify(Credentials::Basic { login, secret })
+    } else if scheme.eq_ignore_ascii_case("Bearer") {
+        let data = token.trim_end_matches('=');
+        if data.is_empty()
+            || !data
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+        {
+            return None;
+        }
+        verify(Credentials::Bearer(token))
+    } else {
+        None
+    }
+}
+
+fn empty(status: StatusCode) -> Response<Body> {
+    let mut response = Response::new(
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if status == StatusCode::UNAUTHORIZED {
+        headers.insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"mailserver\""),
+        );
+    }
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        headers.insert(ALLOW, HeaderValue::from_static(METHODS));
+    }
+    response
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Command,
+    Provision,
+    Sync,
+    Ping,
+    Items,
+    Legacy,
+    Settings,
+    Smart,
+}
+
+const COMMANDS: &[(&str, Route)] = &[
+    ("Sync", Route::Sync),
+    ("FolderSync", Route::Command),
+    ("FolderCreate", Route::Command),
+    ("FolderUpdate", Route::Command),
+    ("FolderDelete", Route::Command),
+    ("Ping", Route::Ping),
+    ("Provision", Route::Provision),
+    ("ItemOperations", Route::Items),
+    ("Search", Route::Command),
+    ("MeetingResponse", Route::Command),
+    ("SendMail", Route::Command),
+    ("SmartReply", Route::Smart),
+    ("SmartForward", Route::Smart),
+    ("Settings", Route::Settings),
+    ("GetAttachment", Route::Legacy),
+];
+
+fn options(minimum: VersionFloor) -> Result<Response<Body>, StatusCode> {
+    use ProtocolVersion::*;
+    use VersionFloor::*;
+    let versions = match minimum {
+        LegacyAttachment => "2.5,14.0,14.1,16.0,16.1",
+        Modern(V14_0) => "14.0,14.1,16.0,16.1",
+        Modern(V14_1) => "14.1,16.0,16.1",
+        Modern(V16_0) => "16.0,16.1",
+        Modern(V16_1) => "16.1",
+    };
+    let commands = COMMANDS
+        .iter()
+        .filter(|(_, route)| *route != Route::Legacy || minimum == LegacyAttachment)
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut response = empty(StatusCode::OK);
+    let headers = response.headers_mut();
+    headers.insert("ms-server-activesync", HeaderValue::from_static("15.2"));
+    headers.insert("ms-asprotocolversions", HeaderValue::from_static(versions));
+    headers.insert(
+        "ms-asprotocolcommands",
+        HeaderValue::from_str(&commands).map_err(|_| UNAVAILABLE)?,
+    );
+    headers.insert("public", HeaderValue::from_static(METHODS));
+    headers.insert(ALLOW, HeaderValue::from_static(METHODS));
+    Ok(response)
+}
+
+fn route<B>(request: &Request<B>, device_id: &str) -> Result<Option<Route>, StatusCode> {
+    let raw = request.uri().query();
+    if raw.is_some_and(|q| q.len() > 4096) {
+        return Err(StatusCode::URI_TOO_LONG);
+    }
+    let (pairs, malformed) = query::parse_query(raw);
+    if malformed {
+        return Err(BAD);
+    }
+    let mut fields = std::collections::HashMap::new();
+    for (name, value) in &pairs {
+        if !matches!(
+            name.as_str(),
+            "Cmd" | "DeviceId" | "User" | "DeviceType" | "AttachmentName"
+        ) || value.is_empty()
+            || value.chars().any(char::is_control)
+            || fields.insert(name.as_str(), value.as_str()).is_some()
+        {
+            return Err(BAD);
+        }
+    }
+    if let Some(id) = fields.get("DeviceId") {
+        if *id != device_id {
+            return Err(DENIED);
+        }
+    } else if request.method() == Method::POST {
+        return Err(BAD);
+    }
+    if request.method() == Method::OPTIONS {
+        if fields.contains_key("Cmd") || fields.contains_key("AttachmentName") {
+            return Err(BAD);
+        }
+        return Ok(None);
+    }
+    let cmd = fields.get("Cmd").ok_or(BAD)?;
+    let (_, route) = COMMANDS.iter().find(|(name, _)| name == cmd).ok_or(BAD)?;
+    if fields.contains_key("AttachmentName") != (*route == Route::Legacy) {
+        return Err(BAD);
+    }
+    Ok(Some(*route))
+}
+
+impl EasDispatchService {
+    /// Invoke the verifier only for one well-formed credential. The live
+    /// session must come from the host, never from User or DeviceId.
+    pub async fn handle<'a>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        verify: impl FnOnce(Credentials<'_>) -> Option<Binding<'a>>,
+        session: Option<Session<'_, '_>>,
+    ) -> Response<Body> {
+        if !self.enabled
+            || !request
+                .uri()
+                .path()
+                .eq_ignore_ascii_case("/Microsoft-Server-ActiveSync")
+        {
+            return empty(StatusCode::NOT_FOUND);
+        }
+        if !matches!(*request.method(), Method::OPTIONS | Method::POST) {
+            return empty(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let Some(grant) = authenticate(&request, verify) else {
+            return empty(StatusCode::UNAUTHORIZED);
+        };
+        let Some(session) = session else {
+            return empty(DENIED);
+        };
+        if session.live_binding != Some(grant)
+            || session.device.binding != grant
+            || session
+                .gal_scope
+                .is_some_and(|scope| scope.tenant_id != grant.owner.tenant_id)
+            || matches!(
+                session.device.provisioner.state(),
+                provision::State::Denied | provision::State::WipeAcked
+            )
+            || grant.owner.tenant_id <= 0
+            || grant.owner.user_id <= 0
+            || grant.owner.mailbox_id <= 0
+            || grant.enrollment_generation == Generation(0)
+            || grant.revocation_generation == Generation(0)
+            || !(1..=32).contains(&grant.device_id.len())
+            || !grant.device_id.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return empty(DENIED);
+        }
+        session.dispatch(request).await.unwrap_or_else(empty)
+    }
+}
+
+impl Session<'_, '_> {
+    async fn dispatch(
+        self,
+        mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+    ) -> Result<Response<Body>, StatusCode> {
+        let Some(route) = route(&request, self.device.binding.device_id)? else {
+            return options(self.minimum_version);
+        };
+        if request.headers().contains_key(CONTENT_ENCODING) {
+            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        let version = single(&request, "ms-asprotocolversion").ok_or(BAD)?;
+        let minimum_version = match self.minimum_version {
+            VersionFloor::LegacyAttachment => ProtocolVersion::V14_0,
+            VersionFloor::Modern(floor) => floor,
+        };
+        if route == Route::Legacy {
+            if self.minimum_version != VersionFloor::LegacyAttachment || version != "2.5" {
+                return Err(BAD);
+            }
+        } else {
+            request_version(&[version], minimum_version).map_err(|_| BAD)?;
+        }
+        let mailbox = self.mailbox;
+        let evidence = self.evidence;
+        let owner = self.device.binding.owner;
+        let provisioner = &mut self.device.provisioner;
+        let response = match route {
+            Route::Command | Route::Provision => {
+                let session = command::Session {
+                    provisioner,
+                    evidence,
+                    folder_key: self.folder_key,
+                    folders: self.folders,
+                    gal_scope: self.gal_scope,
+                };
+                let reply = command::EasCommandAdapter { enabled: true }
+                    .handle(request, Some(session), |op| mailbox.command(op))
+                    .await;
+                if route == Route::Provision && reply.status() == StatusCode::OK {
+                    self.device.finish_provision()?;
+                }
+                reply
+            }
+            Route::Sync => {
+                if !self.collections.contains(&self.sync_collection) {
+                    return Err(DENIED);
+                }
+                let session = filter::Session {
+                    provisioner,
+                    evidence,
+                    minimum_version,
+                    collection_id: self.sync_collection,
+                    sync_key: self.sync_key,
+                };
+                filter::EasAirFilterAdapter { enabled: true }
+                    .handle(
+                        request,
+                        Some(session),
+                        |options| mailbox.snapshot(options),
+                        |next, cursor| mailbox.publish(next, cursor),
+                    )
+                    .await
+            }
+            Route::Settings => {
+                let session = settings::Session {
+                    provisioner,
+                    evidence,
+                };
+                settings::EasOofSettingsAdapter { enabled: true }
+                    .handle(request, Some(session), |op, session| {
+                        mailbox.settings(op, session)
+                    })
+                    .await
+            }
+            Route::Smart => {
+                let session = smart::Session {
+                    provisioner,
+                    evidence,
+                    minimum_version,
+                    mailbox: AuthenticatedMailbox {
+                        owner,
+                        sender: self.sender,
+                    },
+                };
+                smart::EasSmartReplyAdapter { enabled: true }
+                    .handle(
+                        request,
+                        Some(session),
+                        |owner, source| mailbox.source(owner, source),
+                        |owner, mail| mailbox.submit(owner, mail),
+                    )
+                    .await
+            }
+            Route::Ping | Route::Items | Route::Legacy => {
+                self.device.authorize_read(&mut request, &evidence)?;
+                match route {
+                    Route::Ping => self.read(request).await,
+                    Route::Legacy => self.fetch(request).await,
+                    _ => self.items(request).await?,
+                }
+            }
+        };
+        Ok(response)
+    }
+
+    async fn read(
+        self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+    ) -> Response<Body> {
+        EasHandler {
+            enabled: true,
+            collections: self.collections,
+        }
+        .handle(request, &mut self.device.reads, |op| self.mailbox.read(op))
+        .await
+    }
+
+    async fn fetch(
+        self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+    ) -> Response<Body> {
+        let session = attachment::Session {
+            device: &self.device.reads,
+            mailbox_id: self.device.binding.owner.mailbox_id,
+            max_transfer_bytes: self.max_transfer_bytes,
+        };
+        attachment::EasAttachmentFetchAdapter { enabled: true }
+            .handle(request, Some(session), |id, reference| {
+                self.mailbox.attachment(id, reference)
+            })
+            .await
+    }
+
+    // Only ItemOperations shares a root across adapters. Any FileReference
+    // goes exclusively through attachment inspection, including mixed batches.
+    // Never retry an invalid attachment as a general mailbox operation.
+    async fn items(
+        self,
+        mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+    ) -> Result<Response<Body>, StatusCode> {
+        if !single(&request, "content-type")
+            .is_some_and(|value| value.eq_ignore_ascii_case("application/vnd.ms-sync.wbxml"))
+        {
+            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        let body = input::read_body(&mut request, fetch::MAX_REQUEST_BYTES)
+            .await
+            .map_err(|code| {
+                if code == 413 {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    BAD
+                }
+            })?;
+        let doc = wbxml::decode(&body).map_err(|_| BAD)?;
+        let attachment = doc.root.children.iter().any(|node| {
+            let Node::Element(fetch) = node else {
+                return false;
+            };
+            fetch
+                .children
+                .iter()
+                .any(|field| matches!(field, Node::Element(e) if (e.page, e.tag) == (17, 0x11)))
+        });
+        let request = request.map(|_| Full::new(Bytes::from(body)));
+        Ok(if attachment {
+            self.fetch(request).await
+        } else {
+            self.read(request).await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::StreamBody;
+    use hyper::{body::Frame, header::CONTENT_TYPE};
+    use setjoin_http_wire::{
+        eas_folder_sync::{self as folder, Command as FolderCommand},
+        eas_policy::{PinEvidence, ProvisionDoc, Software, Version, VersionRule},
+        eas_sync::ItemOperation,
+    };
+    use std::sync::Mutex;
+
+    const ON: EasDispatchService = EasDispatchService { enabled: true };
+    const PATH: &str = "/Microsoft-Server-ActiveSync";
+    const WBXML: &str = "application/vnd.ms-sync.wbxml";
+    const GRANT: Binding<'static> = Binding {
+        owner: Owner {
+            tenant_id: 1,
+            user_id: 2,
+            mailbox_id: 3,
+        },
+        device_id: "Phone7",
+        enrollment_generation: Generation(4),
+        revocation_generation: Generation(9),
+    };
+    const RULE: VersionRule<'static> = VersionRule {
+        id: "mobile",
+        minimum: Version([1, 0, 0, 0]),
+        allowed_versions: None,
+    };
+    const POLICY: DevicePolicy<'static> = DevicePolicy {
+        provision: ProvisionDoc {
+            min_pin_length: 6,
+            allow_simple_pin: false,
+            alphanumeric_min_groups: None,
+            pin_expiration_days: 90,
+            max_failed_attempts: 5,
+            require_device_encryption: true,
+            max_inactivity_seconds: 300,
+        },
+        operating_systems: &[RULE],
+        applications: &[RULE],
+    };
+    const SOFTWARE: Software<'static> = Software {
+        id: "mobile",
+        version: "1",
+    };
+    const EVIDENCE: Evidence<'static> = Evidence {
+        pin: Some(PinEvidence {
+            length: 6,
+            simple: false,
+            alphanumeric: false,
+            character_groups: 1,
+            age_days: 1,
+        }),
+        failed_attempts: Some(0),
+        encrypted: Some(true),
+        inactivity_lock_seconds: Some(60),
+        os: SOFTWARE,
+        app: SOFTWARE,
+    };
+    const PING: &[u8] = b"\x03\x01\x6a\0\0\x0d\x45\x48\x0360\0\x01\x01";
+    const FILE: &[u8] =
+        b"\x03\x01\x6a\0\0\x14\x45\x46\x47\x03Mailbox\0\x01\0\x11\x51\x03part\0\x01\x01\x01";
+    const ITEM: &[u8] = b"\x03\x01\x6a\0\0\x14\x45\x46\x47\x03Mailbox\0\x01\0\0\x52\x03in\0\x01\x4d\x032\0\x01\x01\x01";
+
+    #[derive(Default)]
+    struct Store(Mutex<Vec<&'static str>>);
+
+    impl Store {
+        fn record(&self, call: &'static str) {
+            self.0.lock().unwrap().push(call);
+        }
+
+        fn check(&self, expected: &[&str]) {
+            assert_eq!(std::mem::take(&mut *self.0.lock().unwrap()), expected);
+        }
+
+        fn session<'a>(&'a self, device: &'a mut Device<'static>) -> Session<'a, 'static> {
+            Session {
+                device,
+                live_binding: Some(GRANT),
+                evidence: EVIDENCE,
+                minimum_version: VersionFloor::Modern(ProtocolVersion::V14_0),
+                sender: "me@example.org",
+                folder_key: SyncKey(7),
+                folders: &[Folder {
+                    server_id: "in",
+                    parent_id: "0",
+                    display_name: "Mail",
+                    folder_type: 12,
+                }],
+                gal_scope: Some(GalScope {
+                    tenant_id: 1,
+                    abp_id: 4,
+                }),
+                collections: &["in"],
+                sync_collection: "in",
+                sync_key: SyncKey(0),
+                max_transfer_bytes: 5,
+                mailbox: self,
+            }
+        }
+    }
+
+    impl Mailbox for Store {
+        fn command(&self, op: command::Command<'_>) -> Option<command::Reply<'_>> {
+            use command::{Command, Reply};
+            Some(match op {
+                Command::Folder(request) => {
+                    let (name, result) = match request.command {
+                        FolderCommand::FolderSync => ("FolderSync", folder::Success::Changes(&[])),
+                        FolderCommand::FolderCreate { .. } => {
+                            ("FolderCreate", folder::Success::Created("new"))
+                        }
+                        FolderCommand::FolderUpdate { .. } => {
+                            ("FolderUpdate", folder::Success::Done)
+                        }
+                        FolderCommand::FolderDelete { .. } => {
+                            ("FolderDelete", folder::Success::Done)
+                        }
+                    };
+                    self.record(name);
+                    Reply::Folder {
+                        next: SyncKey(8),
+                        result,
+                    }
+                }
+                Command::Gal { scope, text } => {
+                    assert_eq!((scope.tenant_id, text), (1, "Ada"));
+                    self.record("Search");
+                    Reply::Gal(&[])
+                }
+                Command::MeetingResponse(answer) => {
+                    assert_eq!(answer.collection_id, "in");
+                    self.record("MeetingResponse");
+                    Reply::MeetingResponse {
+                        calendar_id: Some("event"),
+                    }
+                }
+                Command::SendMail { client_id, .. } => {
+                    assert_eq!(client_id.as_str(), "Ab9");
+                    self.record("SendMail");
+                    Reply::Sent
+                }
+            })
+        }
+
+        fn read(&self, op: MailboxCommand<'_>) -> Option<Vec<Node<'_>>> {
+            let (page, tag) = match op {
+                MailboxCommand::Ping {
+                    heartbeat_seconds: 60,
+                    ..
+                } => {
+                    self.record("Ping");
+                    (13, 7)
+                }
+                MailboxCommand::ItemOperations(items) => {
+                    assert_eq!(
+                        items,
+                        [ItemOperation::Fetch {
+                            collection_id: "in",
+                            server_id: "2"
+                        }]
+                    );
+                    self.record("ItemOperations");
+                    (20, 13)
+                }
+                _ => panic!("unexpected read"),
+            };
+            Some(vec![Node::Element(wbxml::Element {
+                page,
+                tag,
+                children: vec![Node::Text("1")],
+            })])
+        }
+
+        fn snapshot(&self, _: air::SyncOptions) -> Option<filter::Snapshot<'_>> {
+            self.record("Sync");
+            Some(filter::Snapshot {
+                changes: &[],
+                server_ids: &[],
+                now: air::UtcDateTime::new(2026, 1, 1, 0).unwrap(),
+                body_budget: 8,
+                next_key: SyncKey(8),
+            })
+        }
+
+        fn publish(&self, next: SyncKey, cursor: Option<air::Cursor<'_>>) -> bool {
+            assert_eq!(next, SyncKey(8));
+            self.record("publish");
+            cursor.is_none()
+        }
+
+        fn attachment(
+            &self,
+            mailbox_id: i64,
+            reference: &str,
+        ) -> Option<(Attachment<'_>, Reader<'_>)> {
+            assert_eq!((mailbox_id, reference), (3, "part"));
+            self.record("attachment");
+            let part = Attachment {
+                mailbox_id,
+                file_reference: "part",
+                size_bytes: 5,
+                prefix: b"hello",
+                mime_type: "text/plain",
+                zip: None,
+            };
+            Some((
+                part,
+                Box::new(|plan| {
+                    assert_eq!(plan.length, 5);
+                    self.record("read");
+                    Some(Bytes::from_static(b"hello"))
+                }),
+            ))
+        }
+
+        fn settings(
+            &self,
+            op: Operation<'_>,
+            _: &mut settings::Session<'_, '_>,
+        ) -> Option<settings::Reply<'_>> {
+            assert!(matches!(op, Operation::Set(_)));
+            self.record("Settings");
+            Some(settings::Reply::SetCommitted)
+        }
+
+        fn source(&self, owner: Owner, source: Source<'_>) -> Option<SourceMessage<'_>> {
+            assert_eq!(owner, GRANT.owner);
+            let expected = Source {
+                folder_id: "in",
+                item_id: "2",
+            };
+            assert_eq!(source, expected);
+            self.record("source");
+            Some(SourceMessage {
+                owner,
+                source: expected,
+                text: Some("original"),
+            })
+        }
+
+        fn submit(&self, owner: Owner, mail: ComposedMail<'_>) -> bool {
+            assert_eq!(owner, GRANT.owner);
+            assert_eq!(mail.sender, "me@example.org");
+            self.record("submit");
+            mail.mime.contains("original")
+        }
+    }
+
+    type Req = Request<Full<Bytes>>;
+
+    fn request(method: Method, uri: &str, body: impl Into<Bytes>) -> Req {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(AUTHORIZATION, "Bearer test-grant")
+            .header("ms-asprotocolversion", "16.1")
+            .header(CONTENT_TYPE, WBXML)
+            .header(POLICY_KEY, "2")
+            .body(Full::new(body.into()))
+            .unwrap()
+    }
+
+    fn post(cmd: &str, body: impl Into<Bytes>) -> Req {
+        request(
+            Method::POST,
+            &format!("{PATH}?DeviceId=Phone7&Cmd={cmd}"),
+            body,
+        )
+    }
+
+    fn unread(req: Req) -> Request<impl hyper::body::Body<Data = Bytes> + Unpin> {
+        req.map(|_| {
+            StreamBody::new(futures_util::stream::poll_fn(
+                |_| -> std::task::Poll<Option<Result<Frame<Bytes>, ()>>> {
+                    panic!("body polled before admission")
+                },
+            ))
+        })
+    }
+
+    fn verify(credentials: Credentials<'_>) -> Option<Binding<'static>> {
+        matches!(credentials, Credentials::Bearer("test-grant")).then_some(GRANT)
+    }
+
+    async fn check(reply: Response<Body>, status: u16) -> Bytes {
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+        if status == 401 {
+            assert_eq!(
+                reply.headers()[WWW_AUTHENTICATE],
+                "Basic realm=\"mailserver\""
+            );
+        }
+        if status != 200 {
+            assert!(!reply.headers().contains_key("ms-asprotocolcommands"));
+        }
+        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        if status != 200 {
+            assert!(bytes.is_empty());
+        }
+        bytes
+    }
+
+    async fn activate(store: &Store, device: &mut Device<'static>, offer: u32) {
+        use provision::{PolicyStatus, Request, Response};
+        for (op, expected) in [
+            (
+                Request::RequestPolicy,
+                Response::PolicyOffer(PolicyKey(offer), POLICY.provision),
+            ),
+            (
+                Request::AckPolicy(PolicyKey(offer), PolicyStatus::Applied),
+                Response::Provisioned(PolicyKey(offer + 1)),
+            ),
+        ] {
+            let req = post("Provision", op.encode().unwrap());
+            let response = ON.handle(req, verify, Some(store.session(device))).await;
+            assert_eq!(Response::decode(&check(response, 200).await), Ok(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_requires_verified_credentials_and_advertises_the_version_floor() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        let mut req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri(PATH)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let token = STANDARD.encode(b"a:b:c");
+        req.headers_mut()
+            .insert(AUTHORIZATION, format!("bAsIc {token}").parse().unwrap());
+        let reply = ON
+            .handle(
+                unread(req),
+                |auth| {
+                    assert!(matches!(
+                        auth,
+                        Credentials::Basic {
+                            login: "a",
+                            secret: "b:c"
+                        }
+                    ));
+                    Some(GRANT)
+                },
+                Some(store.session(&mut device)),
+            )
+            .await;
+        let h = reply.headers();
+        assert_eq!(h["ms-server-activesync"], "15.2");
+        assert_eq!(h["ms-asprotocolversions"], "14.0,14.1,16.0,16.1");
+        assert_eq!(h["ms-asprotocolcommands"], "Sync,FolderSync,FolderCreate,FolderUpdate,FolderDelete,Ping,Provision,ItemOperations,Search,MeetingResponse,SendMail,SmartReply,SmartForward,Settings");
+        assert_eq!(h["public"], "OPTIONS, POST");
+        assert_eq!(h[ALLOW], "OPTIONS, POST");
+        assert!(!h.contains_key(WWW_AUTHENTICATE));
+        assert!(check(reply, 200).await.is_empty());
+
+        let mut session = store.session(&mut device);
+        session.minimum_version = VersionFloor::Modern(ProtocolVersion::V16_0);
+        let reply = ON
+            .handle(request(Method::OPTIONS, PATH, ""), verify, Some(session))
+            .await;
+        assert_eq!(reply.headers()["ms-asprotocolversions"], "16.0,16.1");
+        store.check(&[]);
+    }
+
+    #[tokio::test]
+    async fn no_credentials_invalid_credentials_and_duplicate_fields_challenge_before_parsing() {
+        for method in [Method::OPTIONS, Method::POST] {
+            for auth in [
+                None,
+                Some("Basic !!!"),
+                Some("Basic YQ=="),
+                Some("Basic YTo="),
+                Some("Bearer "),
+                Some("Bearer x y"),
+                Some("Bearer x,y"),
+                Some("Negotiate x"),
+                Some("Bearer other"),
+            ] {
+                let mut req = request(method.clone(), &format!("{PATH}?Cmd=%zz"), "broken");
+                req.headers_mut().remove(AUTHORIZATION);
+                if let Some(value) = auth {
+                    req.headers_mut()
+                        .insert(AUTHORIZATION, HeaderValue::from_static(value));
+                }
+                check(
+                    ON.handle(
+                        unread(req),
+                        |credentials| {
+                            assert!(matches!(credentials, Credentials::Bearer("other")));
+                            None
+                        },
+                        None,
+                    )
+                    .await,
+                    401,
+                )
+                .await;
+            }
+            let mut req = request(method, PATH, "");
+            req.headers_mut()
+                .append(AUTHORIZATION, HeaderValue::from_static("Bearer test-grant"));
+            check(ON.handle(unread(req), verify, None).await, 401).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_wrong_path_and_method_are_not_dispatched() {
+        check(
+            EasDispatchService::default()
+                .handle(unread(post("Ping", PING)), verify, None)
+                .await,
+            404,
+        )
+        .await;
+        check(
+            ON.handle(
+                unread(request(Method::POST, "/elsewhere", "")),
+                verify,
+                None,
+            )
+            .await,
+            404,
+        )
+        .await;
+        let reply = ON
+            .handle(unread(request(Method::GET, PATH, "")), verify, None)
+            .await;
+        assert_eq!(reply.headers()[ALLOW], "OPTIONS, POST");
+        check(reply, 405).await;
+    }
+
+    #[tokio::test]
+    async fn missing_revoked_stale_or_cross_owner_partnership_never_polls_the_body() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        check(
+            ON.handle(unread(post("Ping", PING)), verify, None).await,
+            403,
+        )
+        .await;
+        for live in [
+            None,
+            Some(Binding {
+                revocation_generation: Generation(10),
+                ..GRANT
+            }),
+            Some(Binding {
+                enrollment_generation: Generation(5),
+                ..GRANT
+            }),
+            Some(Binding {
+                owner: Owner {
+                    mailbox_id: 4,
+                    ..GRANT.owner
+                },
+                ..GRANT
+            }),
+            Some(Binding {
+                device_id: "Phone8",
+                ..GRANT
+            }),
+        ] {
+            for req in [post("Provision", ""), request(Method::OPTIONS, PATH, "")] {
+                let mut session = store.session(&mut device);
+                session.live_binding = live;
+                check(ON.handle(unread(req), verify, Some(session)).await, 403).await;
+            }
+        }
+        for generation in [0, 8, 10] {
+            let grant = Binding {
+                revocation_generation: Generation(generation),
+                ..GRANT
+            };
+            let mut session = store.session(&mut device);
+            session.live_binding = Some(grant);
+            check(
+                ON.handle(unread(post("Ping", PING)), |_| Some(grant), Some(session))
+                    .await,
+                403,
+            )
+            .await;
+        }
+        assert_eq!(device.provisioner.state(), provision::State::Initial);
+        store.check(&[]);
+    }
+
+    #[tokio::test]
+    async fn provision_renewal_and_wipe_fence_both_read_adapters() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        activate(&store, &mut device, 1).await;
+        // Revoke an unacknowledged offer. The next wire key will be 5,
+        // while the private read adapter will have issued 4.
+        let offer = post(
+            "Provision",
+            provision::Request::RequestPolicy.encode().unwrap(),
+        );
+        check(
+            ON.handle(offer, verify, Some(store.session(&mut device)))
+                .await,
+            200,
+        )
+        .await;
+        device.provisioner.replace_policy(POLICY).unwrap();
+        activate(&store, &mut device, 4).await;
+        for (name, body) in [("Ping", PING), ("ItemOperations", FILE)] {
+            for bad in ["2", "4", "05", "6"] {
+                let mut req = post(name, body);
+                req.headers_mut().insert(POLICY_KEY, bad.parse().unwrap());
+                check(
+                    ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                        .await,
+                    403,
+                )
+                .await;
+            }
+            let mut req = post(name, body);
+            req.headers_mut()
+                .insert(POLICY_KEY, HeaderValue::from_static("5"));
+            check(
+                ON.handle(req, verify, Some(store.session(&mut device)))
+                    .await,
+                200,
+            )
+            .await;
+        }
+        store.check(&["Ping", "attachment", "read"]);
+        device.provisioner.request_wipe();
+        let mut req = post("Ping", PING);
+        req.headers_mut()
+            .insert(POLICY_KEY, HeaderValue::from_static("5"));
+        check(
+            ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                .await,
+            403,
+        )
+        .await;
+        let req = post(
+            "Provision",
+            provision::Request::RequestPolicy.encode().unwrap(),
+        );
+        let bytes = check(
+            ON.handle(req, verify, Some(store.session(&mut device)))
+                .await,
+            200,
+        )
+        .await;
+        assert_eq!(
+            provision::Response::decode(&bytes),
+            Ok(provision::Response::RemoteWipe)
+        );
+        store.check(&[]);
+    }
+
+    #[tokio::test]
+    async fn policy_denial_on_a_read_also_blocks_subsequent_commands() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        activate(&store, &mut device, 1).await;
+        let mut session = store.session(&mut device);
+        session.evidence.encrypted = None;
+        check(
+            ON.handle(unread(post("ItemOperations", FILE)), verify, Some(session))
+                .await,
+            403,
+        )
+        .await;
+        assert_eq!(device.provisioner.state(), provision::State::Denied);
+        check(
+            ON.handle(
+                unread(post("SendMail", "")),
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await,
+            403,
+        )
+        .await;
+        store.check(&[]);
+    }
+
+    #[tokio::test]
+    async fn routes_decoded_commands_and_preserves_wbxml_replies() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        activate(&store, &mut device, 1).await;
+        let sync = b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x03in\0\x01\x01\x01\x01";
+        let gal = b"\x03\x01\x6a\0\0\x0f\x45\x47\x48\x03GAL\0\x01\x49\x03Ada\0\x01\x4a\x4b\x030-0\0\x01\x01\x01\x01";
+        let meet = b"\x03\x01\x6a\0\0\x08\x47\x49\x4c\x031\0\x01\x46\x03in\0\x01\x48\x03invite\0\x01\x01\x01";
+        let set = b"\x03\x01\x6a\0\0\x12\x45\x49\x48\x4a\x030\0\x01\x01\x01\x01";
+        for (cmd, body, calls) in [
+            ("Ping", PING, &["Ping"][..]),
+            ("ItemOperations", ITEM, &["ItemOperations"]),
+            ("ItemOperations", FILE, &["attachment", "read"]),
+            ("Sync", sync, &["Sync", "publish"]),
+            ("Settings", set, &["Settings"]),
+            ("Search", gal, &["Search"]),
+            ("MeetingResponse", meet, &["MeetingResponse"]),
+        ] {
+            let reply = ON
+                .handle(post(cmd, body), verify, Some(store.session(&mut device)))
+                .await;
+            assert_eq!(reply.status(), 200, "{cmd}");
+            assert_eq!(reply.headers()[CONTENT_TYPE], WBXML);
+            wbxml::decode(&check(reply, 200).await).unwrap();
+            store.check(calls);
+        }
+        for (name, command) in [
+            ("FolderSync", FolderCommand::FolderSync),
+            (
+                "FolderCreate",
+                FolderCommand::FolderCreate {
+                    parent_id: "0",
+                    display_name: "Work",
+                    folder_type: 12,
+                },
+            ),
+            (
+                "FolderUpdate",
+                FolderCommand::FolderUpdate {
+                    server_id: "in",
+                    parent_id: "0",
+                    display_name: "Work",
+                },
+            ),
+            (
+                "FolderDelete",
+                FolderCommand::FolderDelete { server_id: "in" },
+            ),
+        ] {
+            let body = folder::Request {
+                sync_key: SyncKey(7),
+                command,
+            }
+            .encode()
+            .unwrap();
+            let reply = ON
+                .handle(post(name, body), verify, Some(store.session(&mut device)))
+                .await;
+            wbxml::decode(&check(reply, 200).await).unwrap();
+            store.check(&[name]);
+        }
+    }
+
+    #[tokio::test]
+    async fn send_and_smart_commands_preserve_empty_success_after_submission() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        activate(&store, &mut device, 1).await;
+        let mime = b"To: a@example.org\r\n\r\nthanks";
+        let source = b"\x4b\x4c\x03in\0\x01\x4d\x032\0\x01\x01";
+        for (cmd, tag, fields, calls) in [
+            ("SendMail", 0x45, &[][..], &["SendMail"][..]),
+            ("SmartForward", 0x46, &source[..], &["source", "submit"]),
+            ("SmartReply", 0x47, &source[..], &["source", "submit"]),
+        ] {
+            let body = [
+                &b"\x03\x01\x6a\0\0\x15"[..],
+                &[tag],
+                b"\x51\x03Ab9\0\x01",
+                fields,
+                &[0x50, 0xc3, u8::try_from(mime.len()).unwrap()],
+                mime,
+                b"\x01\x01",
+            ]
+            .concat();
+            let reply = ON
+                .handle(post(cmd, body), verify, Some(store.session(&mut device)))
+                .await;
+            assert!(check(reply, 200).await.is_empty());
+            store.check(calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_attachment_requires_explicit_admission_and_never_downgrades_modern_commands() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        activate(&store, &mut device, 1).await;
+        let legacy = |cmd| {
+            let mut req = post(cmd, "");
+            req.headers_mut()
+                .insert("ms-asprotocolversion", HeaderValue::from_static("2.5"));
+            req
+        };
+        let cmd = "GetAttachment&AttachmentName=part";
+        check(
+            ON.handle(
+                unread(legacy(cmd)),
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await,
+            400,
+        )
+        .await;
+        let mut session = store.session(&mut device);
+        session.minimum_version = VersionFloor::LegacyAttachment;
+        let reply = ON
+            .handle(request(Method::OPTIONS, PATH, ""), verify, Some(session))
+            .await;
+        assert!(reply.headers()["ms-asprotocolcommands"]
+            .to_str()
+            .unwrap()
+            .ends_with(",GetAttachment"));
+        assert!(reply.headers()["ms-asprotocolversions"]
+            .to_str()
+            .unwrap()
+            .starts_with("2.5,"));
+        let mut session = store.session(&mut device);
+        session.minimum_version = VersionFloor::LegacyAttachment;
+        check(
+            ON.handle(unread(legacy("Sync")), verify, Some(session))
+                .await,
+            400,
+        )
+        .await;
+        let mut session = store.session(&mut device);
+        session.minimum_version = VersionFloor::LegacyAttachment;
+        let reply = ON.handle(legacy(cmd), verify, Some(session)).await;
+        assert_eq!(check(reply, 200).await, "hello");
+        store.check(&["attachment", "read"]);
+    }
+
+    #[tokio::test]
+    async fn unknown_ambiguous_and_downgraded_requests_fail_before_body_read() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        activate(&store, &mut device, 1).await;
+        for (query, status) in [
+            ("Cmd=Ping", 400),
+            ("DeviceId=other&Cmd=Ping", 403),
+            ("DeviceId=Phone7&Cmd=Unknown", 400),
+            ("DeviceId=Phone7&Cmd=ping", 400),
+            ("DeviceId=Phone7&Cmd=Ping&%43md=Ping", 400),
+            ("DeviceId=Phone7&Cmd=Ping&deviceid=other", 400),
+            ("DeviceId=Phone7&Cmd=Ping&DeviceId=Phone7", 400),
+            ("DeviceId=Phone7&Cmd=Ping&User=%zz", 400),
+        ] {
+            let req = request(Method::POST, &format!("{PATH}?{query}"), "");
+            check(
+                ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                    .await,
+                status,
+            )
+            .await;
+        }
+        for (name, value, status) in [
+            ("ms-asprotocolversion", "16.1", 400),
+            ("x-ms-policykey", "2", 403),
+            ("content-encoding", "gzip", 415),
+        ] {
+            let mut req = post("Ping", PING);
+            req.headers_mut()
+                .append(name, HeaderValue::from_static(value));
+            check(
+                ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                    .await,
+                status,
+            )
+            .await;
+        }
+        let mut req = post("Ping", PING);
+        req.headers_mut()
+            .insert("ms-asprotocolversion", HeaderValue::from_static("14.1"));
+        let mut session = store.session(&mut device);
+        session.minimum_version = VersionFloor::Modern(ProtocolVersion::V16_1);
+        check(ON.handle(unread(req), verify, Some(session)).await, 400).await;
+        store.check(&[]);
+    }
+
+    #[tokio::test]
+    async fn truncated_mismatched_trailing_and_mixed_documents_never_reach_the_mailbox() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        activate(&store, &mut device, 1).await;
+        for &(name, route) in COMMANDS {
+            if route == Route::Legacy {
+                continue;
+            }
+            for body in [
+                Bytes::new(),
+                Bytes::from_static(&PING[..PING.len() - 1]),
+                Bytes::from_static(if name == "Ping" { FILE } else { PING }),
+                Bytes::from([PING, &[1]].concat()),
+            ] {
+                let req = post(name, body);
+                let reply = ON
+                    .handle(req, verify, Some(store.session(&mut device)))
+                    .await;
+                assert_eq!(reply.status(), 400, "{name}");
+                check(reply, 400).await;
+            }
+        }
+        let mixed = [&ITEM[..ITEM.len() - 1], &[0, 20], &FILE[7..]].concat();
+        wbxml::decode(&mixed).unwrap();
+        let req = post("ItemOperations", mixed);
+        check(
+            ON.handle(req, verify, Some(store.session(&mut device)))
+                .await,
+            400,
+        )
+        .await;
+        let req = post("ItemOperations", vec![0; fetch::MAX_REQUEST_BYTES + 1]);
+        check(
+            ON.handle(req, verify, Some(store.session(&mut device)))
+                .await,
+            413,
+        )
+        .await;
+        assert_eq!(device.provisioner.state(), provision::State::Active);
+        store.check(&[]);
+    }
+}

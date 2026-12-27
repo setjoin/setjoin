@@ -50,6 +50,7 @@ pub mod mapi_session_engine;
 pub mod mapi_submit_message;
 pub mod oab_binpatch;
 pub mod oab_manifest_verifier;
+pub mod outlook_ltsc_interop;
 #[cfg(feature = "wire")]
 pub mod problem;
 pub mod query;
