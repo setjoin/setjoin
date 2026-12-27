@@ -102,13 +102,152 @@ struct Db(String);
 impl Db {
     fn for_case(case: &str) -> Option<Self> {
         match std::env::var("TEST_DB_DSN") {
-            Ok(dsn) if !dsn.is_empty() => Some(Self(dsn)),
+            Ok(dsn) if !dsn.trim().is_empty() => Some(Self(dsn)),
+            _ if std::env::var_os("REQUIRE_DB").is_some() => {
+                panic!("TEST_DB_DSN is required for {case}");
+            }
             _ => {
                 eprintln!("CONFORMANCE-SKIP (reason=no-db case={case})");
                 None
             }
         }
     }
+}
+
+// Keep connection data out of argv and capture psql diagnostics, which can
+// echo connection parameters. Reject unsupported options instead of dropping them.
+fn psql(dsn: &str) -> Option<Command> {
+    fn decode(raw: &str) -> Option<String> {
+        for (i, _) in raw.match_indices('%') {
+            let tail = &raw[i + 1..];
+            if !tail.get(..2)?.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+        }
+        let value = setjoin_pg::rls_preflight::percent_decode(raw);
+        (!value.contains(['\0', '\u{fffd}'])).then_some(value)
+    }
+    let mut cmd = Command::new("psql");
+    cmd.env_remove("TEST_DB_DSN").env("PGCONNECT_TIMEOUT", "15");
+    let mut set = |key: &str, value: String| {
+        let name = match key {
+            "user" => "PGUSER",
+            "password" => "PGPASSWORD",
+            "host" => "PGHOST",
+            "hostaddr" => "PGHOSTADDR",
+            "port" => "PGPORT",
+            "dbname" => "PGDATABASE",
+            "sslmode" => "PGSSLMODE",
+            "sslrootcert" => "PGSSLROOTCERT",
+            "connect_timeout" => "PGCONNECT_TIMEOUT",
+            "application_name" => "PGAPPNAME",
+            "options" => "PGOPTIONS",
+            _ => return None,
+        };
+        cmd.env(name, value);
+        Some(())
+    };
+    if let Some(url) = dsn
+        .strip_prefix("postgresql://")
+        .or_else(|| dsn.strip_prefix("postgres://"))
+    {
+        let (url, query) = url.split_once('?').unwrap_or((url, ""));
+        let (authority, database) = url.split_once('/').unwrap_or((url, ""));
+        let host = if let Some((login, host)) = authority.rsplit_once('@') {
+            let user = if let Some((user, password)) = login.split_once(':') {
+                set("password", decode(password)?)?;
+                user
+            } else {
+                login
+            };
+            set("user", decode(user)?)?;
+            host
+        } else {
+            authority
+        };
+        let (host, port) = if let Some(ip) = host.strip_prefix('[') {
+            let (ip, rest) = ip.split_once(']')?;
+            (
+                ip,
+                if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.strip_prefix(':')?)
+                },
+            )
+        } else {
+            host.split_once(':')
+                .map_or((host, None), |(h, p)| (h, Some(p)))
+        };
+        if !host.is_empty() {
+            set("host", decode(host)?)?;
+        }
+        if let Some(port) = port {
+            set("port", port.parse::<u16>().ok()?.to_string())?;
+        }
+        if !database.is_empty() {
+            set("dbname", decode(database)?)?;
+        }
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (key, value) = pair.split_once('=')?;
+            set(key, decode(value)?)?;
+        }
+    } else {
+        // libpq allows single-quoted values and backslash escapes in both forms.
+        let mut rest = dsn.trim_start();
+        while !rest.is_empty() {
+            let (key, raw) = rest.split_once('=')?;
+            let mut chars = raw.trim_start().chars();
+            let quoted = chars.as_str().starts_with('\'');
+            if quoted {
+                chars.next();
+            }
+            let mut value = String::new();
+            loop {
+                match chars.next() {
+                    Some('\\') => value.push(chars.next()?),
+                    Some('\'') if quoted => break,
+                    Some(c) if !quoted && c.is_whitespace() => break,
+                    Some(c) => value.push(c),
+                    None if quoted => return None,
+                    None => break,
+                }
+            }
+            if quoted && chars.as_str().starts_with(|c: char| !c.is_whitespace()) {
+                return None;
+            }
+            set(key.trim_end(), value)?;
+            rest = chars.as_str().trim_start();
+        }
+    }
+    Some(cmd)
+}
+
+#[test]
+fn psql_connection_parameters_are_environment_only() {
+    for dsn in [
+        "postgresql://tester:p%40ss%20word@[::1]:5433/test_db",
+        "postgres://[::1]:5433/test_db?user=tester&password=p%40ss%20word",
+        "host=::1 port=5433 dbname=test_db user=tester password='p@ss word'",
+    ] {
+        let cmd = psql(dsn).unwrap();
+        assert_eq!(cmd.get_args().count(), 0);
+        for (key, value) in [
+            ("PGUSER", "tester"),
+            ("PGPASSWORD", "p@ss word"),
+            ("PGHOST", "::1"),
+            ("PGPORT", "5433"),
+            ("PGDATABASE", "test_db"),
+        ] {
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == key && v == Some(value.as_ref())),
+                "{key}"
+            );
+        }
+    }
+    assert!(psql("host=localhost password='unterminated").is_none());
+    assert!(psql("postgres://tester:%00@localhost/test_db").is_none());
 }
 
 #[test]
@@ -225,20 +364,11 @@ ROLLBACK;
         preview = sql::IDV2_TRANSITION_PREVIEW.sql,
         cancel = Op::Cancel.contract().sql,
     );
-    let status = Command::new("psql")
-        .args([
-            "-X",
-            "-w",
-            "-q",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-d",
-            &db.0,
-            "-c",
-            &script,
-        ])
-        .env("PGCONNECT_TIMEOUT", "15")
-        .status()?;
+    let status = psql(&db.0)
+        .expect("invalid or unsupported TEST_DB_DSN")
+        .args(["-X", "-w", "-q", "-v", "ON_ERROR_STOP=1", "-c", &script])
+        .output()?
+        .status;
     assert!(
         status.success(),
         "identity contract checks failed: {status}"

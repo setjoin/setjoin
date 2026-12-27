@@ -11,6 +11,113 @@ use setjoin_guests::guest_session_scope_guard::{
 };
 use sha2::{Digest, Sha256};
 
+// Principal minting requires the live authorization service. Compile the
+// production guard with a direct administrator fixture for issuance only.
+extern crate self as setjoin_authz;
+#[path = "../src/guest_invite_expiry_guard.rs"]
+mod expiry;
+
+mod principals {
+    use setjoin_contracts::ids::{ActorId, Generation};
+
+    pub struct UserPrincipal(pub ActorId);
+    pub type AdminPrincipal = UserPrincipal;
+
+    impl UserPrincipal {
+        pub fn user(&self) -> ActorId {
+            self.0
+        }
+        pub fn actor(&self) -> ActorId {
+            self.0
+        }
+        pub fn generation(&self) -> Generation {
+            Generation(3)
+        }
+        pub fn is_guest(&self) -> bool {
+            false
+        }
+        pub fn impersonator(&self) -> Option<ActorId> {
+            None
+        }
+        pub fn agent_grant_id(&self) -> Option<&str> {
+            None
+        }
+        pub fn enforced_domain_scope(&self) -> Option<i64> {
+            Some(7)
+        }
+        pub fn require_permission(&self, key: &str) -> Result<(), ()> {
+            (key == "guests.manage").then_some(()).ok_or(())
+        }
+    }
+}
+
+#[test]
+fn redemption_is_single_use_and_expires_at_the_issued_deadline() {
+    use expiry::{GuestInviteExpiryGuard, GuestReach, Inviter, LiveInvite, TenantPolicy};
+    use setjoin_contracts::ids::ActorId;
+
+    let principal = principals::UserPrincipal(ActorId::new(9).unwrap());
+    let live = LiveInvite {
+        binding: expiry::Binding {
+            tenant_id: BINDING.tenant_id,
+            host_domain_id: 7,
+            guest_id: 42,
+            invite_id: BINDING.invite_id,
+        },
+        email: invite().email,
+        guest_expires_at: None,
+        revoked: false,
+    };
+    let policy = TenantPolicy {
+        tenant_id: BINDING.tenant_id,
+        max_ttl_secs: POLICY.max_ttl_secs,
+        allowed_domains: POLICY.allowed_domains,
+        blocked_domains: POLICY.blocked_domains,
+    };
+    let token = "Q".repeat(43);
+    let issued = || {
+        let reach = GuestReach {
+            actor: principal.actor(),
+            generation: principal.generation(),
+            binding: live.binding,
+        };
+        let inviter = Inviter::authorize(&principal, &principal, reach).unwrap();
+        let mut guard = GuestInviteExpiryGuard::new(policy.tenant_id, 1).unwrap();
+        let expires_at = guard
+            .issue(inviter, live, &policy, 60, &token, 100)
+            .unwrap();
+        assert_eq!(expires_at, 160);
+        (guard, expires_at)
+    };
+
+    let (mut guard, end) = issued();
+    assert_eq!(guard.redeem(live, &policy, &token, end - 1), Ok(()));
+    assert_eq!(
+        guard.redeem(live, &policy, &token, end - 1),
+        Err(expiry::Denied)
+    );
+    for offset in [0, 1] {
+        let (mut guard, end) = issued();
+        assert_eq!(
+            guard.redeem(live, &policy, &token, end + offset),
+            Err(expiry::Denied)
+        );
+    }
+    let (mut guard, end) = issued();
+    let revoked = LiveInvite {
+        revoked: true,
+        ..live
+    };
+    assert_eq!(
+        guard.redeem(revoked, &policy, &token, end - 1),
+        Err(expiry::Denied)
+    );
+    assert_eq!(
+        guard.redeem(live, &policy, &token, end - 1),
+        Err(expiry::Denied)
+    );
+}
+
 const BINDING: Binding = Binding {
     tenant_id: 11,
     invite_id: 23,

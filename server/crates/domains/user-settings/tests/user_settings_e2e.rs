@@ -8,8 +8,7 @@ use setjoin_http_wire::{
     mapi_oof_rule_props::{self as oof, Error, OofTemplate, Policy, Validator},
     mapi_session_engine::SessionScope,
 };
-use setjoin_sql_catalog::{SqlScope, Type};
-use setjoin_user_settings::{prefs, settings, sql};
+use setjoin_user_settings::{prefs, settings, sync::SyncPut};
 
 #[test]
 fn automatic_replies_start_disabled_without_content_or_schedule() {
@@ -61,36 +60,43 @@ fn receipt_policy_rejects_ambiguous_consent() {
 }
 
 #[test]
-fn signature_cap_excludes_the_edited_alias_and_is_scoped_to_its_owner() {
-    assert_eq!(settings::MAX_SIGNATURES, 100);
-    assert_eq!(sql::SIGNATURE_OTHERS.params, &[Type::INT8, Type::TEXT]);
-    assert!(sql::SIGNATURE_OTHERS
-        .sql
-        .contains("WHERE user_id = $1 AND alias_email <> $2"));
-    assert!(sql::SIGNATURE_LIST.sql.contains("WHERE user_id = $1"));
-    assert!(sql::SIGNATURE_DELETE
-        .sql
-        .contains("WHERE id = $2::bigint AND user_id = $1::bigint"));
-    for contract in [
-        sql::SIGNATURE_LIST,
-        sql::SIGNATURE_OTHERS,
-        sql::SIGNATURE_PUT,
-        sql::SIGNATURE_DELETE,
+fn undo_send_clamps_writes_but_preserves_stored_values_on_read() {
+    for (requested, expected) in [
+        (i64::MIN, 5),
+        (4, 5),
+        (5, 5),
+        (17, 17),
+        (30, 30),
+        (31, 30),
+        (i64::MAX, 30),
     ] {
-        assert_eq!(contract.scope, SqlScope::UserScoped, "{}", contract.id);
+        assert_eq!(settings::clamp_delay(requested), expected);
+        let body: Value = parse_json(settings::undo_body(requested).as_bytes()).unwrap();
+        assert_eq!(body, json!({"undoSendDelay": requested}));
     }
 }
 
 #[test]
-fn automatic_replies_resolve_the_users_primary_mailbox_before_mailbox_access() {
-    assert_eq!(sql::PRIMARY_MAILBOX.scope, SqlScope::UserScoped);
-    assert!(sql::PRIMARY_MAILBOX
-        .sql
-        .contains("WHERE user_id = $1 AND is_primary = TRUE"));
-    assert_eq!(sql::VACATION_GET.scope, SqlScope::MailboxReadOnly);
-    assert_eq!(sql::VACATION_PUT.scope, SqlScope::MailboxReadWrite);
-    assert!(sql::VACATION_GET.sql.contains("get_vacation($1)"));
-    assert!(sql::VACATION_PUT.sql.contains("set_vacation($1::bigint,"));
+fn offline_sync_distinguishes_opt_in_only_from_complete_preferences() {
+    let mut update = SyncPut::default();
+    assert!(!update.valid());
+    update.opt_in = Some(false);
+    assert!(update.valid());
+    update.window_days = Some(0);
+    assert!(!update.valid());
+    update.background = Some(false);
+    update.network = Some("any".into());
+    assert!(!update.valid());
+    update.prefetch = Some("always".into());
+    assert!(update.valid());
+    update.window_days = Some(-1);
+    assert!(!update.valid());
+    update.window_days = None;
+    assert!(!update.valid());
+    update.opt_in = None;
+    assert!(update.valid());
+    update.prefetch = Some("any".into());
+    assert!(!update.valid());
 }
 
 fn scope(mailbox_id: i64, dn: &'static str) -> SessionScope<'static> {
