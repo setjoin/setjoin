@@ -663,6 +663,33 @@ Both inverses require 0 < p < 1 and an absolute CDF residual at most 1e-9
 after scaling. Invalid domains, nonfinite results, singular densities and
 failed convergence return `#NUM!`. The module's unit tests exercise these
 checks in memory. Workbook evaluation and Drive saves are unchanged.
+## XLSX statistical verifier (X18 Stage A, #1092)
+
+[`xlsx_stat_tests_verify`](src/xlsx_stat_tests_verify.rs) independently computes
+`CONFIDENCE.NORM` and `CONFIDENCE.T` half-widths and `Z.TEST`, `T.TEST`,
+`F.TEST` and `CHISQ.TEST` probabilities. Callers supply numeric slices of up
+to 8,192 values each and integer sizes and selectors. The verifier runs in
+memory and leaves [worksheet evaluation](../../spreadsheet/DOX.md#x18-statistical-functions)
+unchanged.
+
+The verifier accepts one degree of freedom. This covers `CONFIDENCE.T`
+at size two, `T.TEST` with two pairs, `F.TEST` with two observations in
+either sample and `CHISQ.TEST` on a 2×2 table or two-element vector.
+Welch retains fractional degrees, including values between one and two.
+Degrees below one give `#DIV/0!`.
+
+- Both confidence functions and `Z.TEST` return `#NUM!` for nonpositive
+  explicit sigma. `Z.TEST` returns `#DIV/0!` when the estimated variance
+  is zero, as does `F.TEST` when either sample has zero variance.
+- Paired `T.TEST` returns `#N/A` for unequal lengths. Pooled and Welch
+  samples may differ in length and one may be constant. All three tests
+  return `#DIV/0!` for insufficient observations or nonpositive standard error.
+- `CHISQ.TEST` returns `#N/A` for mismatched, empty or singleton tables.
+  A zero expected count gives `#DIV/0!` even in a singleton table.
+  Negative expected counts give `#NUM!`.
+
+Alpha outside (0, 1), non-finite inputs and exceeded limits give `#NUM!`.
+The module's unit tests cover reference values and these boundaries.
 
 ## Pinned XLSX handoff (#1067)
 
