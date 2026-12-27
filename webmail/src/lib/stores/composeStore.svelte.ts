@@ -283,6 +283,8 @@ export class ComposeStore {
 	#galTimer: ReturnType<typeof setTimeout> | null = null;
 	#galSeq = 0;
 	#recipientEdit: RecipientEdit | null = null;
+	// Equal text can represent a later edit or a different group selection.
+	#recipientGeneration: Record<RecipientField, number> = { to: 0, cc: 0, bcc: 0, replyTo: 0 };
 	#ownerToken = 0;
 	#validatedDirectoryEmails = new SvelteSet<string>();
 	#observedOrgDomains = new SvelteSet<string>();
@@ -752,6 +754,7 @@ export class ComposeStore {
 	}
 
 	onGalInput(target: RecipientField, val: string, selectionStart?: number | null) {
+		this.#recipientGeneration[target]++;
 		const caret = selectionStart ?? val.length;
 		this.galTarget = target;
 		const start = val.slice(0, caret).lastIndexOf(',') + 1;
@@ -882,7 +885,7 @@ export class ComposeStore {
 
 	// Activate the option at flat index `i` across the merged dropdown.
 	async pickAt(i: number) {
-		if (i < 0) return;
+		if (!this.galShow || i < 0) return;
 		if (i < this.groupSuggestions.length) {
 			await this.pickGroup(this.groupSuggestions[i]);
 			return;
@@ -909,25 +912,27 @@ export class ComposeStore {
 	}
 
 	appendRecipient(display: string) {
+		this.#recipientGeneration[this.galTarget]++;
 		this.#appendRecipientTo(this.galTarget, display);
 	}
 
 	#insertSuggestion(target: RecipientField, display: string, edit: RecipientEdit | null) {
-		if (edit?.target === target && this[target] === edit.value) {
+		if (edit && (edit.target !== target || this[target] !== edit.value)) return false;
+		this.#recipientGeneration[target]++;
+		if (edit && target !== 'replyTo') {
 			const prefix = edit.value.slice(0, edit.start);
 			this[target] = (prefix ? prefix + ' ' : '') + display + edit.value.slice(edit.end);
 			this.#pruneFieldMeta(target, this[target]);
 		} else {
 			this.#appendRecipientTo(target, display);
 		}
+		return true;
 	}
 
-	// A person picked from an @-mention in the body always goes to To. Force
-	// galTarget FIRST — appendRecipient writes to whatever galTarget currently is,
-	// so a stray Cc/Bcc/Reply-To focus would otherwise leak the mention into the
-	// wrong field. No-op on a person with no address (the chip is still inserted).
+	// A body mention ends the recipient search even when To already has focus.
 	mentionRecipient(label: string, email: string) {
-		this.focusRecipient('to');
+		this.#dismissGalDropdown();
+		this.galTarget = 'to';
 		if (!singleAddress(email)) return;
 		this.appendRecipient(recipientText(email, label));
 	}
@@ -941,8 +946,8 @@ export class ComposeStore {
 		const target = this.galTarget;
 		const source = this.cacheSuggestionSource(s);
 		const visibility = source === 'directory' ? 'org' : 'local';
-		if (target === 'replyTo') this.replyTo = s.email;
-		else this.#insertSuggestion(target, recipientText(s.email, s.name), this.#recipientEdit);
+		const display = target === 'replyTo' ? s.email : recipientText(s.email, s.name);
+		if (!this.#insertSuggestion(target, display, this.#recipientEdit)) return;
 		const recordedSource = this.#isValidatedDirectoryEmail(s.email) ? 'directory' : s.source;
 		this.#recordRecipientSource(norm, recordedSource);
 		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: s.name || s.email, source, visibility });
@@ -955,13 +960,15 @@ export class ComposeStore {
 		const owner = this.#ownerToken;
 		const edit = this.#recipientEdit;
 		const original = this[target];
+		const generation = ++this.#recipientGeneration[target];
 		this.#dismissGalDropdown();
 		try {
 			const recipients = await expandGroup(g.id);
-			if (this.#closed || owner !== this.#ownerToken || this[target] !== original) return;
+			if (this.#closed || owner !== this.#ownerToken) return;
+			if (generation !== this.#recipientGeneration[target] || this[target] !== original) return;
 			if (!recipients.length || recipients.some((r) => !singleAddress(r.email))) return;
 			const display = recipients.map((r) => recipientText(r.email, r.name)).join(', ');
-			this.#insertSuggestion(target, display, edit);
+			if (!this.#insertSuggestion(target, display, edit)) return;
 			for (const r of recipients) {
 				const norm = r.email.toLowerCase().trim();
 				this.#recipientMeta.set(this.#metaKey(target, norm), {
@@ -986,11 +993,14 @@ export class ComposeStore {
 
 	// Keyboard navigation for the GAL combobox (ArrowDown/Up/Enter/Escape).
 	onGalKeydown(target: RecipientField, e: KeyboardEvent) {
-		const total = this.suggestionCount();
-		if (this.galTarget !== target || !this.galShow || total === 0) {
-			if (e.key === 'Escape' && this.galShow) this.galShow = false;
+		if (!this.galShow) return;
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			this.#dismissGalDropdown();
 			return;
 		}
+		const total = this.suggestionCount();
+		if (this.galTarget !== target || total === 0) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			this.galActive = (this.galActive + 1) % total;
@@ -1000,9 +1010,6 @@ export class ComposeStore {
 		} else if (e.key === 'Enter' && this.galActive >= 0) {
 			e.preventDefault();
 			void this.pickAt(this.galActive);
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			this.galShow = false;
 		}
 	}
 
@@ -1030,8 +1037,8 @@ export class ComposeStore {
 		if (!singleAddress(addr)) return;
 		const target = this.galTarget;
 		const name = this.#contactDisplayName(c);
-		if (target === 'replyTo') this.replyTo = addr;
-		else this.#insertSuggestion(target, recipientText(addr, name), this.#recipientEdit);
+		const display = target === 'replyTo' ? addr : recipientText(addr, name);
+		if (!this.#insertSuggestion(target, display, this.#recipientEdit)) return;
 		const norm = addr.toLowerCase().trim();
 		this.#recordRecipientSource(norm, source);
 		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: name || addr, source, visibility });
