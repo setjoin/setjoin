@@ -314,8 +314,8 @@ impl<P: PkceProvider> OidcPkceChallengeGuard<P> {
     ) -> Result<(), Denial> {
         self.observe(live)?;
         let key = self.key(user, &live.binding)?;
-        let grant = Grant::observe(&mut self.grants, &key, None, now)?
-            .ok_or(Denial::InvalidBinding)?;
+        let grant =
+            Grant::observe(&mut self.grants, &key, None, now)?.ok_or(Denial::InvalidBinding)?;
         let verifier = code_verifier
             .filter(|v| valid_verifier(v))
             .ok_or(Denial::InvalidProof)?;
