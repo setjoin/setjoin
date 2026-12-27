@@ -22,8 +22,13 @@ loads the exact authorized tenant, user, mailbox, folder and item snapshot.
 Supply the [composer](src/eas_smart_reply_mime.rs) with decoded text and
 every original transfer-encoded MIME part in order, excluding the parent
 boundary and its CRLF. For partial SmartForward, confirm an empty list
-explicitly. Missing parts, unsupported entities, boundary collisions and
-overflow fail the send. The 1 MiB body budget includes multipart framing
+explicitly. Forward only leaf parts with an unambiguous media type when
+specified. Reject `multipart/*`, `message/*`, bidi controls and U+FFFE/U+FFFF
+in part headers. Allowed transfer encodings are `7bit` (ASCII body only),
+`8bit`, `quoted-printable` and `base64`. When forwarding attachments, reject
+the outer boundary token anywhere in the assembled text or a stored part,
+ignoring ASCII case. Missing parts, unsupported entities, boundary collisions
+and overflow fail the send. The 1 MiB body budget includes multipart framing
 and up to 100 parts. SmartReply quotes text only. Explicit ReplaceMime
 still requires the owned source and a complete client message with matching
 From. The client profile accepts single-part UTF-8 plain text.

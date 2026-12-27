@@ -149,6 +149,8 @@ pub fn compose<'a>(
     if !parts.is_empty() {
         mime.push_str(&format!("--{BOUNDARY}\r\n{TEXT_HEADERS}"));
     }
+    // Exclude the generated boundary parameter and opening delimiter.
+    let text_start = mime.len();
     append_text(&mut mime, limit, "", body)?;
     if !request.replace_mime {
         let text = original
@@ -159,6 +161,9 @@ pub fn compose<'a>(
         append_text(&mut mime, limit, prefix, text)?;
     }
     if !parts.is_empty() {
+        if contains_boundary(mime.get(text_start..).ok_or(Error::InvalidAttachment)?) {
+            return Err(Error::InvalidAttachment);
+        }
         append_parts(&mut mime, limit, parts)?;
     }
     Ok(ComposedMail {
@@ -196,6 +201,23 @@ fn valid_address(address: &str) -> bool {
         })
 }
 
+fn forbidden_header_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{fffe}'
+            | '\u{ffff}'
+    )
+}
+
+fn valid_text_encoding(value: &str, body: &str) -> bool {
+    value.eq_ignore_ascii_case("8bit") || (value.eq_ignore_ascii_case("7bit") && body.is_ascii())
+}
+
 #[derive(Default)]
 struct Headers<'a> {
     from: Option<&'a str>,
@@ -227,9 +249,8 @@ impl<'a> Headers<'a> {
                 _ => return Err(Error::InvalidHeader),
             };
             if slot.is_some()
-                || value.contains(['\t', '\u{061c}', '\u{200e}', '\u{200f}'])
-                || value
-                    .contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                || value.contains('\t')
+                || value.contains(forbidden_header_char)
                 || value.contains("=?")
             {
                 return Err(Error::InvalidHeader);
@@ -257,12 +278,8 @@ impl<'a> Headers<'a> {
                 return Err(Error::InvalidHeader);
             }
         }
-        if let Some(value) = self.encoding {
-            if !(value.eq_ignore_ascii_case("8bit")
-                || (value.eq_ignore_ascii_case("7bit") && body.is_ascii()))
-            {
-                return Err(Error::InvalidHeader);
-            }
+        if self.encoding.is_some_and(|v| !valid_text_encoding(v, body)) {
+            return Err(Error::InvalidHeader);
         }
         Ok(())
     }
@@ -319,6 +336,13 @@ impl<'a> Headers<'a> {
     }
 }
 
+fn contains_boundary(entity: &str) -> bool {
+    entity
+        .as_bytes()
+        .windows(BOUNDARY.len())
+        .any(|bytes| bytes.eq_ignore_ascii_case(BOUNDARY.as_bytes()))
+}
+
 fn append_parts(out: &mut String, limit: usize, parts: &[&str]) -> Result<(), Error> {
     // RFC 2046 assigns the preceding CRLF to the delimiter, even when the
     // preceding entity already ends in CRLF. Never trim the stored bytes.
@@ -329,10 +353,6 @@ fn append_parts(out: &mut String, limit: usize, parts: &[&str]) -> Result<(), Er
         .len()
         .checked_add(closing.len())
         .ok_or(Error::TooLarge)?;
-    // Only the opening delimiter of the text part may already be present.
-    if out.matches(delimiter.as_str()).count() != 1 {
-        return Err(Error::InvalidAttachment);
-    }
     for part in parts {
         end = end
             .checked_add(opening.len())
@@ -341,7 +361,7 @@ fn append_parts(out: &mut String, limit: usize, parts: &[&str]) -> Result<(), Er
         if end > limit {
             return Err(Error::TooLarge);
         }
-        validate_part(part, &delimiter)?;
+        validate_part(part)?;
         out.push_str(&opening);
         out.push_str(part);
     }
@@ -349,11 +369,28 @@ fn append_parts(out: &mut String, limit: usize, parts: &[&str]) -> Result<(), Er
     Ok(())
 }
 
-fn validate_part(part: &str, delimiter: &str) -> Result<(), Error> {
+// Require an unambiguous type/subtype before any parameters. A nested
+// delimiter can be a prefix of ours even if the full boundary never occurs.
+fn is_leaf_type(value: &str) -> bool {
+    let media_type = value.split_once(';').map_or(value, |(ty, _)| ty);
+    let Some((top, sub)) = media_type.trim_end_matches([' ', '\t']).split_once('/') else {
+        return false;
+    };
+    !top.eq_ignore_ascii_case("multipart")
+        && !top.eq_ignore_ascii_case("message")
+        && [top, sub].iter().all(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&b))
+        })
+}
+
+fn validate_part(part: &str) -> Result<(), Error> {
     let (headers, body) = part
         .split_once("\r\n\r\n")
         .ok_or(Error::InvalidAttachment)?;
-    if headers.len() > MAX_HEADER_BYTES - 4 || part.contains(delimiter) {
+    if headers.len() > MAX_HEADER_BYTES - 4 || contains_boundary(part) {
         return Err(Error::InvalidAttachment);
     }
     // Only MIME entity headers belong here. Never copy message routing fields.
@@ -370,15 +407,28 @@ fn validate_part(part: &str, delimiter: &str) -> Result<(), Error> {
     for line in headers.split("\r\n") {
         let (name, value) = line.split_once(':').ok_or(Error::InvalidAttachment)?;
         mail::validate_header(name, value).map_err(|_| Error::InvalidAttachment)?;
-        let (_, present) = FIELDS
+        let (field, present) = FIELDS
             .iter()
             .zip(&mut seen)
             .find(|(field, _)| field.eq_ignore_ascii_case(name))
             .ok_or(Error::InvalidAttachment)?;
-        if *present || value.trim().is_empty() {
+        if *present || value.trim().is_empty() || value.contains(forbidden_header_char) {
             return Err(Error::InvalidAttachment);
         }
         *present = true;
+        let value = value.trim_matches([' ', '\t']);
+        let valid = match *field {
+            "Content-Type" => is_leaf_type(value),
+            "Content-Transfer-Encoding" => {
+                valid_text_encoding(value, body)
+                    || value.eq_ignore_ascii_case("quoted-printable")
+                    || value.eq_ignore_ascii_case("base64")
+            }
+            _ => true,
+        };
+        if !valid {
+            return Err(Error::InvalidAttachment);
+        }
     }
     if !seen[0] && !seen[1] {
         return Err(Error::InvalidAttachment);
@@ -624,14 +674,16 @@ mod tests {
         };
         assert!(forward(only).unwrap().mime.contains(BINARY));
         let collision = format!("--{BOUNDARY}--");
-        assert_eq!(
-            forward(SourceMessage {
-                text: Some(&collision),
-                ..only
-            })
-            .err(),
-            Some(Error::InvalidAttachment)
-        );
+        for text in [&collision, &collision.to_ascii_lowercase()] {
+            assert_eq!(
+                forward(SourceMessage {
+                    text: Some(text),
+                    ..only
+                })
+                .err(),
+                Some(Error::InvalidAttachment)
+            );
+        }
         let injected = format!("Content-Type: text/plain\r\n\r\n{collision}");
         for bad in [
             "",
@@ -653,6 +705,98 @@ mod tests {
                 Some(Error::InvalidAttachment),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn forward_checks_client_text_for_the_boundary_only_when_multipart() {
+        let token = BOUNDARY.to_ascii_uppercase();
+        let mime = format!("To: a@example.org\r\n\r\nbefore{token}after");
+        let request = MailEnvelope {
+            mime: mime.as_bytes(),
+            ..FORWARD
+        };
+        assert!(submit(request).is_ok());
+        let original = SourceMessage {
+            attachments: Some(&[BINARY]),
+            ..ORIGINAL
+        };
+        assert_eq!(
+            compose(
+                &mut active(),
+                &DEVICE,
+                KEY,
+                MAILBOX,
+                Some(original),
+                request
+            )
+            .err(),
+            Some(Error::InvalidAttachment)
+        );
+    }
+
+    #[test]
+    fn forward_rejects_boundary_reuse_and_nested_prefixes() {
+        let nested = format!("Content-Type: multipart/mixed; boundary=\"{BOUNDARY}\"\r\n\r\nx");
+        let token = BOUNDARY.to_ascii_lowercase();
+        let filename =
+            format!("Content-Disposition: attachment; filename=\"a{token}.txt\"\r\n\r\nx");
+        let body = format!("Content-Type: text/plain\r\n\r\nbefore{token}after");
+        for part in [
+            "Content-Type: MuLtIpArT/alternative; boundary=\"=\"\r\n\r\n--=--",
+            "Content-Type: multipart (nested)/mixed; boundary=\"=\"\r\n\r\nx",
+            "Content-Type: message/rfc822\r\n\r\nx",
+            &nested,
+            &filename,
+            &body,
+        ] {
+            assert_eq!(
+                validate_part(part),
+                Err(Error::InvalidAttachment),
+                "{part:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forward_checks_transfer_encoding_and_rejects_encoded_composites() {
+        for (encoding, body, expected) in [
+            ("7Bit", "ASCII", Ok(())),
+            ("7bit", "café", Err(Error::InvalidAttachment)),
+            ("8bit", "café", Ok(())),
+            ("Quoted-Printable", "caf=C3=A9", Ok(())),
+            ("BASE64", "YQ==", Ok(())),
+            ("binary", "x", Err(Error::InvalidAttachment)),
+            ("8bit; extra", "x", Err(Error::InvalidAttachment)),
+        ] {
+            let part = format!(
+                "Content-Type: text/plain; charset=utf-8\r\ncontent-transfer-encoding: {encoding}\r\n\r\n{body}"
+            );
+            assert_eq!(validate_part(&part), expected, "{encoding}");
+        }
+        for ty in ["multipart/mixed; boundary=x", "MeSsAgE/rfc822"] {
+            for encoding in ["base64", "quoted-printable"] {
+                let part = format!(
+                    "Content-Transfer-Encoding: {encoding}\r\ncontent-type: {ty}\r\n\r\nYWJj"
+                );
+                assert_eq!(
+                    validate_part(&part),
+                    Err(Error::InvalidAttachment),
+                    "{part:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forward_rejects_bidi_controls_and_noncharacters_in_part_headers() {
+        for c in ('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{061c}', '\u{200e}', '\u{200f}', '\u{fffe}', '\u{ffff}'])
+        {
+            let part =
+                format!("Content-Disposition: attachment; filename=\"a{c}txt.exe\"\r\n\r\nx");
+            assert_eq!(validate_part(&part), Err(Error::InvalidAttachment), "{c:?}");
         }
     }
 
