@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
 	import { onMount, tick, untrack } from 'svelte';
 	import {
 		adminIdentitySources,
@@ -735,6 +736,17 @@
 		return { document: value as IdentitySourceDocument };
 	}
 
+	// The server can reorder JSON object keys. Array order and every field matter.
+	function sameJson(left: unknown, right: unknown): boolean {
+		if (left === right) return true;
+		if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+		if (Array.isArray(left) !== Array.isArray(right)) return false;
+		const keys = Object.keys(left);
+		return keys.length === Object.keys(right).length && keys.every((key) =>
+			Object.hasOwn(right, key) && sameJson(Reflect.get(left, key), Reflect.get(right, key))
+		);
+	}
+
 	function invalidateSourcePlan() {
 		// Plan/preview invalidation is scoped to the plan request. It must never
 		// reset write busy or bump the write mutation token: an in-flight apply
@@ -771,7 +783,7 @@
 				generation !== readGeneration ||
 				revision !== sourceInputRevision || requestId !== sourcePlanRequestId
 			) return;
-			if (next.sourceKey !== document.metadata.sourceKey || next.desired?.metadata?.sourceKey !== next.sourceKey ||
+			if (next.sourceKey !== document.metadata.sourceKey || !sameJson(document, next.desired) ||
 				(next.create ? next.currentGeneration !== undefined : !next.currentGeneration?.trim())) {
 				sourcePlanError = { key: 'identity.console.planMismatch' };
 				return;
@@ -1382,7 +1394,7 @@
 				snapshot.type !== (targetLinkId ? 'source_to_source' : 'directory_to_local') ||
 				(snapshot.targetLinkId ?? '') !== targetLinkId ||
 				!preview.transitionId?.trim() || !preview.previewDigest?.trim() ||
-				!preview.transitionGeneration?.trim() || !(Date.parse(preview.previewExpiresAt) > Date.now())) {
+				!preview.transitionGeneration?.trim() || !isUnexpired(preview.previewExpiresAt)) {
 				throw new Error(t('identity.console.previewMismatch'));
 			}
 			transitionPreview = preview;
@@ -1396,6 +1408,15 @@
 		} finally {
 			if (requestId === transitionPreviewRequestId) transitionPreviewBusy = false;
 		}
+	}
+
+	function isUnexpired(value: string): boolean {
+		if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return false;
+		// Round-trip the wall time before applying the offset to catch calendar rollover.
+		const wallTime = value.slice(0, 19);
+		const date = new SvelteDate(wallTime + 'Z');
+		return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 19) === wallTime &&
+			Date.parse(value) > Date.now();
 	}
 
 	function challengeTarget(action: TransitionAction): StepUpTarget | null {
@@ -1426,7 +1447,7 @@
 		const target = challengeTarget(action);
 		if (!target || !canWrite || busy || challengeBusy) return;
 		if (action === 'request' && transitionPreview &&
-			!(Date.parse(transitionPreview.previewExpiresAt) > Date.now())) {
+			!isUnexpired(transitionPreview.previewExpiresAt)) {
 			transitionPreview = null;
 			transitionError = t('identity.console.previewMismatch');
 			return;
@@ -1478,16 +1499,14 @@
 		if (!challenge) return '';
 		if (challenge.invalidated) return t('identity.console.challengeBlockedInvalidated');
 		if (challenge.completed) return t('identity.console.challengeBlockedCompleted');
-		const expiresAt = Date.parse(challenge.expiresAt);
-		if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return t('identity.console.challengeBlockedExpired');
+		if (!isUnexpired(challenge.expiresAt)) return t('identity.console.challengeBlockedExpired');
 		return '';
 	}
 
 	function challengeStateLabel(challenge: IdentityTransitionChallenge): string {
 		if (challenge.invalidated) return t('identity.console.challengeStateInvalidated');
 		if (challenge.completed) return t('identity.console.challengeStateAlreadyCompleted');
-		const expiresAt = Date.parse(challenge.expiresAt);
-		if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return t('identity.console.challengeStateExpired');
+		if (!isUnexpired(challenge.expiresAt)) return t('identity.console.challengeStateExpired');
 		return t('identity.console.challengeStateAwaiting');
 	}
 
@@ -1508,8 +1527,7 @@
 		if (elevation.invalidated || elevation.consumed || elevation.replayed) {
 			return t('identity.console.elevationUnusable');
 		}
-		const expiresAt = Date.parse(elevation.expiresAt);
-		if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+		if (!isUnexpired(elevation.expiresAt)) {
 			return t('identity.console.elevationExpired');
 		}
 		if (
@@ -1618,7 +1636,7 @@
 					throw new Error(t('identity.console.transitionNoLongerRequest', { state: stateLabel(live.state) }));
 				}
 				if (!transitionPreview || transitionPreview.previewDigest !== target.previewDigest ||
-					!(Date.parse(transitionPreview.previewExpiresAt) > Date.now())) {
+					!isUnexpired(transitionPreview.previewExpiresAt) || !isUnexpired(live.previewExpiresAt)) {
 					throw new Error(t('identity.console.reviewedPreviewChanged'));
 				}
 				updated = await adminIdentityTransitionRequest(

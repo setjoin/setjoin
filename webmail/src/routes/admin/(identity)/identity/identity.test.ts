@@ -1661,7 +1661,7 @@ describe('admin identity workflows', () => {
 			create: false,
 			changed: true,
 			currentGeneration: '7',
-			desired: changedDocument,
+			desired: { ...changedDocument, spec: { capabilities: ['provisionLifecycle'], type: 'ldap' } },
 			operations: ['update mapping'],
 		});
 		await fireEvent.click(plan);
@@ -1685,18 +1685,18 @@ describe('admin identity workflows', () => {
 	});
 
 	it('drops a late source plan response after the document has been edited', async () => {
-		const latePlan = await api.identitySourcePlan({ metadata: { sourceKey: 'corp-ldap' } });
+		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+		const textarea = await screen.findByLabelText('Source document') as HTMLTextAreaElement;
+		const latePlan = await api.identitySourcePlan(JSON.parse(textarea.value));
 		api.identitySourcePlan.mockReset();
 		let resolvePlan!: (value: typeof latePlan) => void;
 		const pendingPlan = new Promise<typeof latePlan>((resolve) => { resolvePlan = resolve; });
 		api.identitySourcePlan.mockReturnValueOnce(pendingPlan);
-		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
 		const plan = await screen.findByRole('button', { name: 'Plan source' });
 		await waitFor(() => expect(plan).toBeEnabled());
 		await fireEvent.click(plan);
 		await waitFor(() => expect(api.identitySourcePlan).toHaveBeenCalledTimes(1));
 
-		const textarea = screen.getByLabelText('Source document') as HTMLTextAreaElement;
 		await fireEvent.input(textarea, { target: { value: `${textarea.value}\n` } });
 		resolvePlan(latePlan);
 		await pendingPlan;
@@ -1710,6 +1710,19 @@ describe('admin identity workflows', () => {
 		await fireEvent.click(plan);
 		await waitFor(() => expect(api.identitySourcePlan).toHaveBeenCalledTimes(2));
 		expect(await screen.findByText('Create draft')).toBeInTheDocument();
+	});
+
+	it('rejects a plan with a different endpoint under the same source key', async () => {
+		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+		const textarea = await screen.findByLabelText('Source document') as HTMLTextAreaElement;
+		const desired = JSON.parse(textarea.value);
+		desired.spec.endpoint.host = 'other.example.test';
+		api.identitySourcePlan.mockResolvedValueOnce({
+			sourceKey: desired.metadata.sourceKey, create: true, changed: true, desired, operations: [],
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Plan source' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('source or generation');
+		expect(screen.queryByRole('button', { name: 'Save draft' })).toBeNull();
 	});
 
 	it('keeps the editor but never offers a plan returned for another source', async () => {
@@ -2098,7 +2111,7 @@ describe('admin identity workflows', () => {
 		expect(api.identityPreview).not.toHaveBeenCalled();
 	});
 
-	it('rejects a different person, wrong destination and expired preview before authorization', async () => {
+	it('rejects a different person, wrong destination, impossible timestamp and expired preview before authorization', async () => {
 		const base = await api.identityPreview('42', 'review', 'key', '9');
 		await renderIdentityConsole();
 		await screen.findByText(/alice@example\.test/);
@@ -2108,6 +2121,8 @@ describe('admin identity workflows', () => {
 		for (const reply of [
 			{ ...base, preview: { ...base.preview, personId: '43' } },
 			{ ...base, preview: { ...base.preview, targetLinkId: '8' } },
+			{ ...base, previewExpiresAt: '2099-02-30T11:00:00Z' },
+			{ ...base, previewExpiresAt: '2099-02-28T24:00:00+00:00' },
 			{ ...base, previewExpiresAt: '2000-01-01T00:00:00Z' },
 		]) {
 			api.identityPreview.mockResolvedValueOnce(reply);
@@ -2287,7 +2302,10 @@ describe('admin identity workflows', () => {
 		expect(api.identityRollback).not.toHaveBeenCalled();
 	});
 
-	it('rechecks the current transition after MFA and stops when the object changed', async () => {
+	it.each([
+		{ change: 'digest changed', patch: { previewDigest: 'f'.repeat(64) }, message: /transition changed after verification/i },
+		{ change: 'live preview expired', patch: { previewExpiresAt: '2000-01-01T00:00:00Z' }, message: /reviewed preview changed/i },
+	])('stops after MFA when the $change', async ({ patch, message }) => {
 		const previewFixture = await api.identityPreview('fixture');
 		const baseDetail = await api.identityDetail('fixture');
 		await renderIdentityConsole();
@@ -2304,10 +2322,10 @@ describe('admin identity workflows', () => {
 			...baseDetail,
 			state: 'previewed',
 			transitionGeneration: previewFixture.transitionGeneration,
-			previewDigest: 'f'.repeat(64),
+			...patch,
 		});
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'I completed MFA' }));
-		expect(await within(dialog).findByRole('alert')).toHaveTextContent(/changed after verification/i);
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent(message);
 		expect(api.identityDetail).toHaveBeenCalledWith(previewFixture.transitionId);
 		expect(api.identityRequest).not.toHaveBeenCalled();
 		expect(within(dialog).getByRole('button', { name: 'I completed MFA' })).toBeDisabled();

@@ -3922,13 +3922,15 @@ loaded rows matching local filters under the applied server query.
 
 Array reads follow empty pages until a row or end of results, failing on
 loops or after ten continuations. Source edits invalidate the planned
-document. Save requires matching source keys and the update generation
+document. Save requires matching source keys, the full planned JSON content (ignoring
+object key order) and the update generation
 when replacing a draft. Transition previews must match the person, mode
 and target link. The browser handoff opens the sign-in form at `/`.
 In isolated Chromium with a synthetic TOTP response, sign-in landed on
 `/apps` and left the original dialog open. Return manually after MFA.
 The server verifies the challenge. The console rechecks the live transition
-and elevation before submission.
+and elevation before submission. Requests require both cached and live preview
+expiries to be valid calendar timestamps in the future.
 [Component tests](src/routes/admin/(identity)/identity/identity.test.ts)
 exercise these flows with synthetic data.
 
