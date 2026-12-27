@@ -225,6 +225,7 @@
 	code {
 		font-family: var(--font-mono);
 	}
+
 	@container (max-width: 44rem) {
 		li {
 			grid-template-columns: minmax(0, 1fr) auto;
@@ -237,6 +238,7 @@
 			grid-area: 1 / 2;
 		}
 	}
+
 	@media (pointer: coarse), (max-width: 767px) {
 		li :global(.sj-switch) {
 			min-width: var(--touch-target-min);
@@ -247,6 +249,7 @@
 			min-height: var(--touch-target-min);
 		}
 	}
+
 	@media (forced-colors: active) {
 		li {
 			border-color: CanvasText;
