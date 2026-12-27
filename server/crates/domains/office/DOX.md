@@ -797,6 +797,21 @@ column limit. Operands share a one-million-cell and 16 MiB text budget per
 call. `Error::LimitExceeded` rejects the operation without a partial result.
 The unit tests run in memory. Workbook evaluation, placement and native
 Excel qualification remain outside this verifier.
+## XLSX web function policy (X28 Stage A, #1102)
+
+[`WebFunctionPolicy::verify`](src/xlsx_web_func_policy.rs) checks one decoded
+call. Pass materialized scalar strings and check nested calls separately.
+Only `ENCODEURL` and `FILTERXML` produce values. Both use fixed formulas in a
+fresh in-memory workbook with the [X28 text, XML and XPath limits](../../spreadsheet/DOX.md#web-network-and-external-add-in-formulas-x28-1102).
+Invalid local inputs return `#VALUE!`. Policy denials return `#BLOCKED!`,
+including RTD and external add-ins even with HTTPS exceptions.
+
+By default no endpoint passes. Supply exact `WEBSERVICE` URLs and a separate
+optional `STOCKHISTORY` provider from trusted configuration. Each needs a
+complete, current set of public IP addresses. `HttpsPreflight` reports only
+eligibility. Stage A performs no DNS, fetch or provider execution and leaves
+workbook recalculation unchanged. Any future transport must pin the checked
+addresses, verify TLS for the approved name and disable redirects and proxies.
 
 ## MS Compatibility gradient (#1535)
 
