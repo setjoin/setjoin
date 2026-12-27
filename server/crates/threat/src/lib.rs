@@ -3,6 +3,7 @@ pub mod attachment_hash_fence_guard;
 pub mod attachment_ole_macro_guard;
 mod denylist;
 pub mod email_homograph_punycode_guard;
+pub mod email_html_form_action_ban_guard;
 pub mod email_lnk_shortcut_block_guard;
 pub mod html_smuggling_guard;
 pub mod macro_doc_policy_guard;

@@ -30,6 +30,7 @@ pub mod wire;
 pub mod reap;
 
 pub mod runtime;
+pub mod saml_assertion_audi_pin_guard;
 pub mod saml_authn_context_guard;
 pub mod saml_slo_logout_pin_guard;
 pub mod saml_xml_sig_wrap_guard;
