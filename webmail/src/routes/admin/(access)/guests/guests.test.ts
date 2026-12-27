@@ -282,6 +282,12 @@ describe('admin guests console', () => {
 		expect(screen.getByText('Superseded')).toBeInTheDocument();
 		expect(screen.getByText('Showing the 10 most recent invitations.')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Revoke invitation' }));
+		const review = screen.getByRole('dialog', { name: 'Revoke invitation' });
+		expect(review).toHaveTextContent('pat@example.net');
+		await fireEvent.click(within(review).getByText('Cancel'));
+		expect(api.revokeGuestInvite).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Revoke invitation' }));
+		await fireEvent.click(within(screen.getByRole('dialog', { name: 'Revoke invitation' })).getByRole('button', { name: 'Revoke invitation' }));
 		expect(api.revokeGuestInvite).toHaveBeenCalledWith(17, '9007199254740993');
 	});
 
@@ -354,6 +360,19 @@ describe('admin guests console', () => {
 		expect(api.deleteGuestProfile).toHaveBeenCalledWith(4);
 	});
 
+	it('groups profile permissions by app and explains inactive settings until enabled', async () => {
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'New profile' }));
+		const drive = within(screen.getByRole('group', { name: 'Drive' }));
+		expect(drive.getByText(/only apply when this app is enabled/)).toBeInTheDocument();
+		expect(drive.getByRole('switch', { name: /Allow downloads/ })).not.toBeChecked();
+		await fireEvent.click(drive.getByRole('switch', { name: 'Drive' }));
+		expect(drive.queryByText(/only apply when this app is enabled/)).toBeNull();
+		expect(within(screen.getByRole('group', { name: 'Chat' })).getByText('Can post')).toBeInTheDocument();
+		expect(within(screen.getByRole('group', { name: 'Meet' })).getByText(/only apply when/)).toBeInTheDocument();
+		expect(within(screen.getByRole('group', { name: 'Devices' })).getByText('Allow native shell')).toBeInTheDocument();
+	});
+
 	it('can create the first profile from the first reachable domain', async () => {
 		api.listGuestProfiles.mockResolvedValue([]);
 		await renderPage();
@@ -423,8 +442,9 @@ describe('admin guests console', () => {
 
 	it('renders Feature-OFF on 404 (hiding Feature Registry link without system.config) and Service-Unavailable on 503 with Retry (EN & ZH)', async () => {
 		api.listGuests.mockRejectedValueOnce(Object.assign(new Error('not found'), { status: 404, requestId: 'req-guest-404' }));
-		const { unmount } = await renderPage(['guests.view']);
+		const { unmount } = await renderPage(['guests.view', 'guests.manage']);
 		expect(await screen.findByText('Feature disabled')).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'New profile' })).toBeNull();
 		expect(screen.queryByRole('link', { name: 'Open Feature Registry' })).not.toBeInTheDocument();
 		expect(screen.queryByText(/^not found$/i)).not.toBeInTheDocument();
 		unmount();
@@ -436,6 +456,16 @@ describe('admin guests console', () => {
 		expect(screen.getByText('req-guest-503')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: '重试' }));
 		await waitFor(() => expect(screen.getByText('Pat Guest')).toBeInTheDocument());
+	});
+
+	it('retires open guest data when view access is withdrawn', async () => {
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Pat Guest' }));
+		await screen.findByRole('dialog', { name: 'Pat Guest' });
+		jmapSession.set(null);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(screen.queryByText('Pat Guest')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'New profile' })).toBeNull();
 	});
 
 	it('renders ListSkeleton while the guest table is loading', async () => {

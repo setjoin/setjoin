@@ -5,6 +5,7 @@
 	import { Table, Dialog, Button, Select, Input, Badge, EmptyState, Spinner, showToast, Tooltip } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { adminGetRole, adminAssignMember, adminRemoveMember, type RoleMember } from '$lib/admin/roles';
+	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { sodMode } from '$lib/stores/session';
 	import { isExpiringSoon } from '$lib/rbac/memberExpiry';
 	import { adminUserList, adminDeptTree, bulkAssignRole, bulkRevokeRole, getBulkRoleJob, getAuditPolicy, adminListScopeSets, adminGetScopeSet, adminFeatureList, type AdminUser, type BulkRoleJob, type ScopeSet, type ScopeSetMember } from '$lib/admin/client';
@@ -33,7 +34,10 @@
 	let scopeMode = $state<'whole' | 'ou' | 'set'>('whole');
 	let ouScope = $state<{ scopeType: 'ou'; scopeId: number } | null>(null);
 	let setScopeIdStr = $state('');
+	const canManageSets = $derived(hasPermission($adminPermissions, 'scope_sets.manage'));
 	let scopeSets = $state<ScopeSet[]>([]);
+	let compositionStatus = $state<'loading' | 'failed' | 'ready'>('loading');
+	let compositionGeneration = 0;
 	let setMembers = $state<ScopeSetMember[]>([]);
 	// ponytail: flat dept id→name lookup for scope column labels; populated once on mount
 	let deptMap = $state<Map<number, string>>(new Map());
@@ -132,6 +136,7 @@
 		scopeMode = 'whole';
 		ouScope = null;
 		setScopeIdStr = '';
+		compositionGeneration++;
 		setMembers = [];
 		showAssign = true;
 		void searchUsers();
@@ -140,14 +145,18 @@
 	}
 
 	// Load the selected set's members for the reach preview (composition + chips).
-	async function loadSetMembers() {
+	async function loadSetMembers(id: string) {
+		const generation = ++compositionGeneration;
+		compositionStatus = 'loading';
 		setMembers = [];
-		if (setScopeIdStr === '') return;
+		if (!id) return;
 		try {
-			const full = await adminGetScopeSet(Number(setScopeIdStr));
+			const full = await adminGetScopeSet(Number(id));
+			if (generation !== compositionGeneration) return;
 			setMembers = full.members ?? [];
+			compositionStatus = 'ready';
 		} catch {
-			setMembers = [];
+			if (generation === compositionGeneration) compositionStatus = 'failed';
 		}
 	}
 
@@ -517,8 +526,10 @@
 						<span class="sj-scope-stale">{t('admin.roles.scope_dept_unavailable')}</span>
 					{/if}
 				{:else if m.scopeType === 'set'}
-					{#if m.setName}
+					{#if m.setName && canManageSets && m.scopeId != null}
 						<a class="sj-scope-set-chip" href="/admin/scope-sets?id={m.scopeId}">{t('admin.roles.scope_set_label')}: {m.setName}</a>
+					{:else if m.setName}
+						<span>{t('admin.roles.scope_set_label')}: {m.setName}</span>
 					{:else}
 						<span class="sj-scope-stale">{t('admin.roles.scope_set_unavailable')}</span>
 					{/if}
@@ -614,14 +625,20 @@
 						<div class="sj-scope-set-empty">
 							<strong>{t('admin.roles.scope_set_empty_title')}</strong>
 							<p>{t('admin.roles.scope_set_empty_body')}</p>
-							<a class="sj-scope-set-link" href="/admin/scope-sets">{t('admin.roles.scope_set_empty_cta')}</a>
+							{#if canManageSets}<a class="sj-scope-set-link" href="/admin/scope-sets">{t('admin.roles.scope_set_empty_cta')}</a>{/if}
 						</div>
 					{:else}
 						<div class="sj-scope-set-pick">
-							<Select label={t('admin.roles.scope_set_pick')} options={setOptions} bind:value={setScopeIdStr} onchange={() => void loadSetMembers()} />
-							<a class="sj-scope-set-link" href="/admin/scope-sets">{t('admin.roles.scope_set_new')}</a>
+							<Select label={t('admin.roles.scope_set_pick')} options={setOptions} bind:value={setScopeIdStr} onchange={(event) => void loadSetMembers(event.currentTarget.value)} />
+							{#if canManageSets}<a class="sj-scope-set-link" href="/admin/scope-sets">{t('admin.roles.scope_set_new')}</a>{/if}
 						</div>
 						{#if setScopeIdStr !== ''}
+							{#if compositionStatus === 'failed'}
+								<p role="alert">{t('admin.scope_sets.reach_unavailable')}</p>
+								<Button variant="secondary" onclick={() => void loadSetMembers(setScopeIdStr)}>{t('common.retry')}</Button>
+							{:else if compositionStatus === 'loading'}
+								<p role="status">{t('common.loading')}</p>
+							{:else}
 							<div class="sj-scope-set-reach" aria-live="polite">
 								<span class="sj-scope-set-reach-line">{t('admin.roles.scope_set_reach_preview', { depts: String(setReach.depts), groups: String(setReach.groups), users: String(setReach.users) })}</span>
 								<div class="sj-scope-set-chips">
@@ -641,6 +658,7 @@
 									{/if}
 								</div>
 							</div>
+							{/if}
 						{/if}
 					{/if}
 				{/if}

@@ -11,7 +11,7 @@
 	dialog shape) — see RetentionPolicyEditor.svelte / ChannelComplianceSheet.svelte.
 -->
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { Card, Button, ListSkeleton, Tabs, Badge, Input, showToast } from '$lib/components/ui';
@@ -36,7 +36,7 @@
 	import ChannelComplianceSheet from './ChannelComplianceSheet.svelte';
 	import CaseHoldsPanel from './CaseHoldsPanel.svelte';
 	import EDiscoveryPanel from './EDiscoveryPanel.svelte';
-	import { ConfirmDestructive } from '$lib/components/ui';
+	import { ConfirmDestructive, Dialog } from '$lib/components/ui';
 	import { channelDisplayName, retentionLabel } from './channels.svelte';
 
 	type TabId = 'overview' | 'policies' | 'channels' | 'holds' | 'ediscovery';
@@ -63,6 +63,7 @@
 
 	let activeTab = $state<TabId>('overview');
 
+	let readGeneration = 0;
 	let error = $state('');
 	let unavailableError = $state<unknown>(null);
 
@@ -73,30 +74,39 @@
 	let overviewPreviewLoading = $state(false);
 
 	async function loadOverview() {
+		if (!canView) return;
+		const generation = ++readGeneration;
 		overviewLoading = true;
+		overviewPreviewLoading = false;
 		error = '';
 		unavailableError = null;
 		try {
-			overview = await adminGetChatComplianceOverview();
+			const result = await adminGetChatComplianceOverview();
+			if (generation === readGeneration) overview = result;
 		} catch (e) {
+			if (generation !== readGeneration) return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			overviewLoading = false;
+			if (generation === readGeneration) overviewLoading = false;
 		}
 	}
 
 	async function loadOverviewPreview() {
+		if (!canView) return;
+		const generation = ++readGeneration;
 		overviewPreviewLoading = true;
 		try {
-			overviewPreview = await adminPreviewChatPurge();
+			const result = await adminPreviewChatPurge();
+			if (generation === readGeneration) overviewPreview = result;
 		} catch (e) {
+			if (generation !== readGeneration) return;
 			error = parseError(e).message;
 		} finally {
-			overviewPreviewLoading = false;
+			if (generation === readGeneration) overviewPreviewLoading = false;
 		}
 	}
 
@@ -112,19 +122,23 @@
 	let policyDeleteError = $state('');
 
 	async function loadPolicies() {
+		if (!canView) return;
+		const generation = ++readGeneration;
 		policiesLoading = true;
 		error = '';
 		unavailableError = null;
 		try {
-			policies = await adminListChatRetentionPolicies();
+			const result = await adminListChatRetentionPolicies();
+			if (generation === readGeneration) policies = result;
 		} catch (e) {
+			if (generation !== readGeneration) return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			policiesLoading = false;
+			if (generation === readGeneration) policiesLoading = false;
 		}
 	}
 
@@ -144,36 +158,26 @@
 		void loadPolicies();
 	}
 
-	async function requestDeletePolicy(p: ChatRetentionPolicy) {
+	function requestDeletePolicy(p: ChatRetentionPolicy) {
+		if (!canManage || policyDeleteBusy) return;
 		policyDeleteTarget = p;
 		policyDeleteError = '';
-		policyDeleteBusy = true;
-		try {
-			const conflict = await adminDeleteChatRetentionPolicy(p.id, false);
-			if (conflict) {
-				// FIX 3: refuses a delete that would shorten any channel's
-				// effective retention — open the typed-DESTROY confirm and retry.
-				policyDeleteExposed = conflict.exposedChannels;
-				policyDeleteConfirmOpen = true;
-			} else {
-				showToast(t('admin.chatCompliance.policy.deleted'));
-				policyDeleteTarget = null;
-				void loadPolicies();
-			}
-		} catch (e) {
-			error = parseError(e).message;
-			policyDeleteTarget = null;
-		} finally {
-			policyDeleteBusy = false;
-		}
+		policyDeleteConfirmOpen = false;
 	}
 
 	async function confirmDeletePolicy() {
-		if (!policyDeleteTarget) return;
+		if (!canManage || !policyDeleteTarget || policyDeleteBusy) return;
+		const target = policyDeleteTarget;
 		policyDeleteBusy = true;
 		policyDeleteError = '';
 		try {
-			await adminDeleteChatRetentionPolicy(policyDeleteTarget.id, true);
+			const conflict = await adminDeleteChatRetentionPolicy(target.id, policyDeleteConfirmOpen);
+			if (target !== policyDeleteTarget) return;
+			if (conflict) {
+				policyDeleteExposed = conflict.exposedChannels;
+				policyDeleteConfirmOpen = true;
+				return;
+			}
 			policyDeleteConfirmOpen = false;
 			policyDeleteTarget = null;
 			showToast(t('admin.chatCompliance.policy.deleted'));
@@ -200,19 +204,23 @@
 	});
 
 	async function loadChannels() {
+		if (!canView) return;
+		const generation = ++readGeneration;
 		channelsLoading = true;
 		error = '';
 		unavailableError = null;
 		try {
-			channels = await adminListChatChannels({ q: channelQuery || undefined, userId: userIdParam ?? undefined });
+			const result = await adminListChatChannels({ q: channelQuery || undefined, userId: userIdParam ?? undefined });
+			if (generation === readGeneration) channels = result;
 		} catch (e) {
+			if (generation !== readGeneration) return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			channelsLoading = false;
+			if (generation === readGeneration) channelsLoading = false;
 		}
 	}
 
@@ -227,6 +235,7 @@
 
 	// ── tab switch ────────────────────────────────────────────────────────────
 	function changeTab(id: string) {
+		readGeneration++;
 		activeTab = id as TabId;
 		error = '';
 		unavailableError = null;
@@ -240,7 +249,27 @@
 		// 'holds' / 'ediscovery' are self-loading (their own onMount).
 	}
 
-	onMount(() => loadTab(activeTab));
+	$effect(() => {
+		if (canView) {
+			untrack(() => loadTab(activeTab));
+		} else {
+			readGeneration++;
+			activeTab = 'overview';
+			sheetOpen = false;
+			overview = null;
+			overviewPreview = null;
+			policies = [];
+			channels = [];
+		}
+	});
+
+	$effect(() => {
+		if (!canManage) {
+			policyEditorOpen = false;
+			policyDeleteTarget = null;
+			policyDeleteConfirmOpen = false;
+		}
+	});
 </script>
 
 
@@ -250,7 +279,7 @@
 			<h1 class="cc-title">{t('admin.chatCompliance.title')}</h1>
 			<p class="cc-subtitle">{t('admin.chatCompliance.subtitle')}</p>
 		</div>
-		{#if canManage && activeTab === 'policies'}
+		{#if canManage && !unavailableError && !error && !policiesLoading && activeTab === 'policies'}
 			<Button variant="primary" onclick={openCreatePolicy}>
 				<Icon name="Plus" size={16} />
 				{t('admin.chatCompliance.policy.addPolicy')}
@@ -258,18 +287,16 @@
 		{/if}
 	</div>
 
+	{#if !canView}
+		<Card><p class="cc-empty">{t('admin.chatCompliance.noAccess')}</p></Card>
+	{:else}
 	<Tabs items={TABS} active={activeTab} onChange={changeTab} />
 
 	{#if unavailableError}
 		<AdminUnavailableState error={unavailableError} onRetry={() => loadTab(activeTab)} />
 	{:else if error}
 		<p class="cc-error" role="alert">{error}</p>
-	{/if}
-
-	{#if !canView}
-		<Card><p class="cc-empty">{t('admin.chatCompliance.title')}</p></Card>
-	{:else if unavailableError}
-		<!-- Handled by AdminUnavailableState above -->
+		<Button variant="secondary" onclick={() => loadTab(activeTab)}>{t('common.retry')}</Button>
 	{:else if activeTab === 'overview'}
 		{#if overviewLoading}
 			<div class="cc-loading"><ListSkeleton rows={4} variant="list" label={t('loading.admin')} /></div>
@@ -333,7 +360,8 @@
 			</Card>
 		{:else}
 			<Card flush>
-				<div class="cc-scroll">
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="cc-scroll" role="region" tabindex="0" aria-label={t('admin.chatCompliance.tab.policies')}>
 					<table class="cc-table">
 						<thead>
 							<tr>
@@ -395,7 +423,8 @@
 			<Card><p class="cc-empty">{t('admin.chatCompliance.channels.empty')}</p></Card>
 		{:else}
 			<Card flush>
-				<div class="cc-scroll">
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="cc-scroll" role="region" tabindex="0" aria-label={t('admin.chatCompliance.tab.channels')}>
 					<table class="cc-table">
 						<thead>
 							<tr>
@@ -408,19 +437,8 @@
 						</thead>
 						<tbody>
 							{#each channels as c (c.id)}
-								<tr
-									class="cc-row-clickable"
-									role="button"
-									tabindex="0"
-									onclick={() => openChannel(c)}
-									onkeydown={(e) => {
-										if (e.key === 'Enter' || e.key === ' ') {
-											e.preventDefault();
-											openChannel(c);
-										}
-									}}
-								>
-									<td>{channelDisplayName(c)}</td>
+								<tr>
+									<td><button type="button" class="cc-channel" onclick={() => openChannel(c)}>{channelDisplayName(c)}</button></td>
 									<td>{t(`admin.chatCompliance.channels.kind.${c.kind}`)}</td>
 									<td><Badge variant={c.classification === 'gxp' ? 'accent' : 'neutral'} label={t(`admin.chatCompliance.class.${c.classification}`)} /></td>
 									<td>{retentionLabel(c)}</td>
@@ -433,8 +451,10 @@
 			</Card>
 		{/if}
 	{/if}
+	{/if}
 </div>
 
+{#if canView}
 <RetentionPolicyEditor
 	open={policyEditorOpen}
 	policy={policyEditTarget}
@@ -450,10 +470,21 @@
 	onChanged={onChannelChanged}
 />
 
+{#if policyDeleteTarget && !policyDeleteConfirmOpen}
+	<Dialog open title={t('admin.chatCompliance.policy.delete')} onClose={() => { if (!policyDeleteBusy) policyDeleteTarget = null; }}>
+		<p>{t('admin.chatCompliance.policy.removeImpact', { name: policyDeleteTarget.name, id: String(policyDeleteTarget.id) })}</p>
+		{#if policyDeleteError}<p role="alert">{policyDeleteError}</p>{/if}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={policyDeleteBusy} onclick={() => policyDeleteTarget = null}>{t('common.cancel')}</Button>
+			<Button variant="danger" disabled={policyDeleteBusy} onclick={confirmDeletePolicy}>{t('admin.chatCompliance.policy.delete')}</Button>
+		{/snippet}
+	</Dialog>
+{/if}
+
 <ConfirmDestructive
 	open={policyDeleteConfirmOpen}
 	title={t('admin.chatCompliance.policy.deleteExposedTitle')}
-	message={t('admin.chatCompliance.policy.deleteExposed', { n: String(policyDeleteExposed) })}
+	message={(policyDeleteTarget?.name ?? '') + ' — ' + t('admin.chatCompliance.policy.deleteExposed', { n: String(policyDeleteExposed) })}
 	confirmWord="DESTROY"
 	confirmLabel={t('admin.chatCompliance.policy.delete')}
 	busy={policyDeleteBusy}
@@ -465,6 +496,8 @@
 	}}
 />
 
+{/if}
+
 <style>
 	.cc-page {
 		display: flex;
@@ -473,6 +506,7 @@
 		padding: var(--space-6);
 		max-width: 980px;
 	}
+	.cc-header, .cc-row { flex-wrap: wrap; }
 	.cc-header {
 		display: flex;
 		align-items: flex-start;
@@ -550,6 +584,10 @@
 		align-items: flex-end;
 		gap: var(--space-2);
 	}
+	.cc-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: var(--space-0-5); }
+	@media (forced-colors: active) {
+		.cc-scroll:focus-visible { outline-color: Highlight; }
+	}
 	.cc-scroll {
 		overflow-x: auto;
 	}
@@ -572,11 +610,13 @@
 		vertical-align: middle;
 		white-space: nowrap;
 	}
-	.cc-row-clickable {
+	.cc-channel {
 		cursor: pointer;
-	}
-	.cc-row-clickable:hover {
-		background: var(--surface-hover);
+		font: inherit;
+		border: none;
+		background: transparent;
+		color: var(--text-accent);
+		text-decoration: underline;
 	}
 	.cc-td-actions {
 		display: flex;

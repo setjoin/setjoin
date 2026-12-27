@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { jmapSession } from '$lib/stores/session';
+import { get } from 'svelte/store';
 import { tick } from 'svelte';
 import { render } from '@testing-library/svelte/svelte5';
 import { fireEvent, waitFor } from '@testing-library/svelte';
@@ -813,7 +815,15 @@ describe('RoleMembersPanel — OU scope picker on single-assign', () => {
 		const { container } = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
 		await new Promise((r) => setTimeout(r, 20));
 
+		const previous = get(jmapSession);
+		expect(container.textContent).toContain('Region East');
+		expect(container.querySelector('a.sj-scope-set-chip')).toBeNull();
+		jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: {
+			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['access'], permissions: ['scope_sets.manage'] } }
+		} } as never);
+		await tick();
 		const chip = container.querySelector('a.sj-scope-set-chip') as HTMLAnchorElement | null;
+		jmapSession.set(previous);
 		expect(chip).not.toBeNull();
 		expect(chip!.textContent).toContain('Region East');
 		expect(chip!.getAttribute('href')).toBe('/admin/scope-sets?id=7');
@@ -880,6 +890,31 @@ describe('RoleMembersPanel — OU scope picker on single-assign', () => {
 		const fieldsetInBulk = bulkDialog!.querySelector('fieldset');
 		expect(fieldsetInBulk).not.toBeNull();
 		expect(fieldsetInBulk!.querySelector('legend')?.textContent).toContain('Scope');
+	});
+
+	it('keeps a late scope read from replacing the current failure and retries only that scope', async () => {
+		const { adminListScopeSets, adminGetScopeSet } = await import('$lib/admin/client');
+		const east = { id: 1, name: 'East', description: '' };
+		const west = { id: 2, name: 'West', description: '' };
+		vi.mocked(adminListScopeSets).mockResolvedValueOnce([east, west]);
+		let finish!: (value: typeof east) => void;
+		vi.mocked(adminGetScopeSet)
+			.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+			.mockRejectedValueOnce(new Error('unavailable'))
+			.mockResolvedValueOnce({ ...west, members: [] });
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Add member'));
+		await fireEvent.click(view.container.querySelector('input[value="set"]')!);
+		const picker = await view.findByLabelText('Scope-set');
+		await fireEvent.change(picker, { target: { value: '1' } });
+		await fireEvent.change(picker, { target: { value: '2' } });
+		await view.findByText('Composition unavailable');
+		finish(east);
+		await tick();
+		expect(view.queryByText(/Reaches/)).toBeNull();
+		await fireEvent.click(view.getByText('Retry'));
+		expect(adminGetScopeSet).toHaveBeenLastCalledWith(2);
+		expect(await view.findByText(/Reaches 0 departments/)).toBeTruthy();
 	});
 
 	it('set-mode with no set selected shows an error and does NOT call adminAssignMember', async () => {

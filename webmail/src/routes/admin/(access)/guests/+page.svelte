@@ -56,6 +56,8 @@
 	let reinviteOpen = $state(false);
 	let reinviteBusy = $state(false);
 	let reinviteExpiryAt = $state('');
+	let revokeTarget = $state<{ userId: number; inviteId: string; email: string } | null>(null);
+	let revokeError = $state('');
 	let revokeBusy = $state(false);
 	let deliveryWarnings = $state<Record<number, string>>({});
 	let extendAt = $state('');
@@ -107,26 +109,32 @@
 		showToast(parseError(e).message, { variant: 'danger' });
 	}
 
+	let listGeneration = 0;
 	async function loadAll() {
+		if (!canView) return;
+		const generation = ++listGeneration;
 		loading = true;
 		error = '';
 		unavailableError = null;
 		try {
-			[guests, profiles, profileDomains] = await Promise.all([
+			const result = await Promise.all([
 				listGuests(), listGuestProfiles(), listGuestProfileDomains(),
 			]);
+			if (generation === listGeneration) [guests, profiles, profileDomains] = result;
 		} catch (e) {
+			if (generation !== listGeneration) return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			loading = false;
+			if (generation === listGeneration) loading = false;
 		}
 	}
 
 	async function openDetail(id: number) {
+		revokeTarget = null;
 		const generation = ++detailRequestGeneration;
 		detailRequestedId = id;
 		detail = null;
@@ -154,6 +162,7 @@
 	}
 
 	function closeDetail() {
+		revokeTarget = null;
 		detailRequestGeneration += 1;
 		detailRequestedId = null;
 		detailLoading = false;
@@ -207,20 +216,27 @@
 	}
 
 	async function revokeCurrentInvite() {
-		if (!detail?.pendingInvite || revokeBusy) return;
+		const target = revokeTarget;
+		if (!canManage || !target || revokeBusy || detail?.id !== target.userId ||
+			detail.pendingInvite?.inviteId !== target.inviteId) return;
+		revokeError = '';
 		revokeBusy = true;
 		try {
-			await revokeGuestInvite(detail.id, detail.pendingInvite.inviteId);
+			await revokeGuestInvite(target.userId, target.inviteId);
+			if (target !== revokeTarget) return;
+			revokeTarget = null;
 			const nextWarnings = { ...deliveryWarnings };
 			delete nextWarnings[detail.id];
 			deliveryWarnings = nextWarnings;
 			showToast(t('admin.guests.inviteRevoked'), { variant: 'success' });
 			await refreshDetail();
 		} catch (e) {
+			if (target !== revokeTarget) return;
 			if (e instanceof GuestInviteStateError) {
+				revokeTarget = null;
 				showToast(t(e.status === 409 ? 'admin.guests.inviteChanged' : 'admin.guests.inviteGone'), { variant: 'danger' });
 				await refreshDetail();
-			} else fail(e);
+			} else revokeError = parseError(e).message;
 		} finally { revokeBusy = false; }
 	}
 
@@ -340,7 +356,19 @@
 	}
 
 	$effect(() => {
-		if (canView && !loaded) {
+		if (!canView) {
+			listGeneration++;
+			loaded = false;
+			guests = [];
+			profiles = [];
+			profileDomains = [];
+			closeDetail();
+			profileEditor = null;
+			profileDelete = null;
+			lifecycle = null;
+			reinviteOpen = false;
+			transferOpen = false;
+		} else if (!loaded) {
 			loaded = true;
 			void loadAll();
 		}
@@ -354,7 +382,7 @@
 			<h1>{t('admin.guests.title')}</h1>
 			<p>{t('admin.guests.subtitle')}</p>
 		</div>
-		{#if canManage}<Button variant="primary" onclick={() => editProfile('new')}>{t('admin.guests.newProfile')}</Button>{/if}
+		{#if canManage && loaded && !loading && !unavailableError && !error}<Button variant="primary" onclick={() => editProfile('new')}>{t('admin.guests.newProfile')}</Button>{/if}
 	</header>
 
 	{#if !canView}
@@ -363,6 +391,7 @@
 		<AdminUnavailableState error={unavailableError} onRetry={loadAll} />
 	{:else if error}
 		<p class="guest-admin__error" role="alert">{error}</p>
+		<Button variant="secondary" onclick={loadAll}>{t('common.retry')}</Button>
 	{:else if loading}
 		<div class="guest-admin__loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
 	{:else}
@@ -415,6 +444,7 @@
 	{/if}
 </div>
 
+{#if canView}
 {#if detailRequestedId !== null}
 	<div class="guest-sheet-backdrop" aria-hidden="true" onclick={closeDetail}></div>
 {/if}
@@ -483,7 +513,11 @@
 						<div><dt>{t('admin.guests.inviteExpires')}</dt><dd>{formatDateTime(detail.pendingInvite.expiresAt)}</dd></div>
 						<div><dt>{t('admin.guests.inviteCreatedBy')}</dt><dd>{detail.pendingInvite.createdByEmail || t('admin.guests.creatorUnavailable')}</dd></div>
 					</dl>
-					{#if canManage}<Button variant="danger" disabled={revokeBusy} aria-busy={revokeBusy} onclick={revokeCurrentInvite}>{revokeBusy ? t('common.loading') : t('admin.guests.revokeInvite')}</Button>{/if}
+					{#if canManage}<Button variant="danger" disabled={revokeBusy} aria-busy={revokeBusy} onclick={() => {
+						if (!detail?.pendingInvite) return;
+						revokeError = '';
+						revokeTarget = { userId: detail.id, inviteId: detail.pendingInvite.inviteId, email: detail.invitedEmail };
+					}}>{revokeBusy ? t('common.loading') : t('admin.guests.revokeInvite')}</Button>{/if}
 				</div>
 			{:else}
 				<p class="guest-sheet__muted">{t('admin.guests.noCurrentInvite')}</p>
@@ -548,6 +582,18 @@
 	</div>
 {/if}
 
+{#if revokeTarget && canManage}
+	<Dialog open title={t('admin.guests.revokeInvite')} onClose={() => { if (!revokeBusy) revokeTarget = null; }}>
+		<p>{t('admin.guests.revokeImpact', { email: revokeTarget.email })}</p>
+		<code>{revokeTarget.inviteId}</code>
+		{#if revokeError}<p role="alert">{revokeError}</p>{/if}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={revokeBusy} onclick={() => revokeTarget = null}>{t('common.cancel')}</Button>
+			<Button variant="danger" disabled={revokeBusy} onclick={revokeCurrentInvite}>{t('admin.guests.revokeInvite')}</Button>
+		{/snippet}
+	</Dialog>
+{/if}
+
 <Dialog open={lifecycle !== null} title={lifecycle ? t(`admin.guests.lifecycle.${lifecycle}`) : ''} onClose={() => lifecycle = null}>
 	{#snippet children()}
 		<p>{lifecycleCopy()}</p>
@@ -607,15 +653,27 @@
 			</Select>
 			<Input label={t('admin.guests.profile.name')} bind:value={profileForm.name} maxlength={120} required />
 			<Input type="number" min="1" label={t('admin.guests.profile.defaultExpiry')} bind:value={expiryDays} />
-			<Switch label={t('admin.guests.profile.canPost')} bind:checked={profileForm.canPost} />
-			<Switch label={t('admin.guests.profile.historyFromJoin')} bind:checked={profileForm.historyFromJoin} />
-			<Switch label={t('admin.guests.profile.allowDownload')} description={t('admin.guests.profile.downloadAdvisory')} bind:checked={profileForm.allowDownload} />
-			<Switch label={t('admin.guests.profile.allowMeetCreate')} bind:checked={profileForm.allowMeetCreate} />
-			<Switch label={t('admin.guests.profile.allowMeetHost')} bind:checked={profileForm.allowMeetHost} />
-			<Switch label={t('admin.guests.profile.canInitiateDm')} bind:checked={profileForm.canInitiateDm} />
-			<Switch label={t('admin.guests.profile.allowNativeShell')} description={t('admin.guests.profile.nativeAdvisory')} bind:checked={profileForm.allowNativeShell} />
-			<fieldset><legend>{t('admin.guests.profile.apps')}</legend>
-				{#each ['chat', 'drive', 'meet'] as app (app)}<Switch label={t(`app.${app}`)} checked={profileForm.apps.includes(app as 'chat' | 'drive' | 'meet')} onchange={(event) => setProfileApp(app as 'chat' | 'drive' | 'meet', event.currentTarget.checked)} />{/each}
+			{#each ['chat', 'drive', 'meet'] as key (key)}
+				{@const app = key as 'chat' | 'drive' | 'meet'}
+				<fieldset>
+					<legend>{t(`app.${app}`)}</legend>
+					<Switch label={t(`app.${app}`)} checked={profileForm.apps.includes(app)} onchange={(event) => setProfileApp(app, event.currentTarget.checked)} />
+					{#if !profileForm.apps.includes(app)}<p>{t('admin.guests.profile.inactive')}</p>{/if}
+					{#if app === 'chat'}
+						<Switch label={t('admin.guests.profile.canPost')} bind:checked={profileForm.canPost} />
+						<Switch label={t('admin.guests.profile.historyFromJoin')} bind:checked={profileForm.historyFromJoin} />
+						<Switch label={t('admin.guests.profile.canInitiateDm')} bind:checked={profileForm.canInitiateDm} />
+					{:else if app === 'drive'}
+						<Switch label={t('admin.guests.profile.allowDownload')} description={t('admin.guests.profile.downloadAdvisory')} bind:checked={profileForm.allowDownload} />
+					{:else}
+						<Switch label={t('admin.guests.profile.allowMeetCreate')} bind:checked={profileForm.allowMeetCreate} />
+						<Switch label={t('admin.guests.profile.allowMeetHost')} bind:checked={profileForm.allowMeetHost} />
+					{/if}
+				</fieldset>
+			{/each}
+			<fieldset>
+				<legend>{t('admin.guests.profile.device')}</legend>
+				<Switch label={t('admin.guests.profile.allowNativeShell')} description={t('admin.guests.profile.nativeAdvisory')} bind:checked={profileForm.allowNativeShell} />
 			</fieldset>
 		</div>
 	{/snippet}
@@ -629,6 +687,8 @@
 	{#snippet children()}<p>{t('admin.guests.deleteProfileCopy', { name: profileDelete?.name || '' })}</p>{/snippet}
 	{#snippet footer()}<Button variant="ghost" onclick={() => profileDelete = null}>{t('common.cancel')}</Button><Button variant="danger" disabled={profileBusy} onclick={confirmProfileDelete}>{t('admin.guests.confirmDeleteProfile')}</Button>{/snippet}
 </Dialog>
+
+{/if}
 
 <style>
 	.guest-admin { display: flex; flex-direction: column; gap: var(--space-5); }

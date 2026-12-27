@@ -264,6 +264,30 @@ describe('chat compliance admin page', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it('does not request or expose compliance data without a grant', async () => {
+		const { fn } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const view = await renderAsUser(ChatCompliancePage, {}, { isAdmin: true });
+		expect(view.queryByRole('tablist')).toBeNull();
+		expect(view.getByText(/ask an administrator/i)).toBeTruthy();
+		expect(fn).not.toHaveBeenCalled();
+	});
+
+	it('requires confirmation before even a non-exposing deletion', async () => {
+		const { fn, state } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Retention policies'));
+		await fireEvent.click(await view.findByLabelText('Delete'));
+		expect(view.getByRole('dialog')).toHaveTextContent('Org default');
+		await fireEvent.click(view.getByText('Cancel'));
+		expect(state.deleteUrls).toEqual([]);
+		await fireEvent.click(view.getByLabelText('Delete'));
+		await fireEvent.click(view.getByText('Delete', { selector: 'button' }));
+		await waitFor(() => expect(state.deleteUrls).toHaveLength(1));
+		expect(state.deleteUrls[0]).not.toContain('confirm=');
+	});
+
 	it('renders policies from a mocked fetch', async () => {
 		const { fn } = makeFetchMock();
 		vi.stubGlobal('fetch', fn);
@@ -282,12 +306,27 @@ describe('chat compliance admin page', () => {
 		expect(container.querySelector('[aria-label="Edit"]')).toBeNull();
 	});
 
+	it('offers retry instead of an empty policy list when the read fails', async () => {
+		const { fn } = makeFetchMock({ policies: [] });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		fn.mockResolvedValueOnce(jsonRes({ detail: 'read failed' }, 500));
+		await fireEvent.click(view.getByText('Retention policies'));
+		const retry = await view.findByText('Retry');
+		expect(view.queryByText(en['admin.chatCompliance.policy.empty_title'])).toBeNull();
+		await fireEvent.click(retry);
+		expect(await view.findByText(en['admin.chatCompliance.policy.empty_title'])).toBeTruthy();
+	});
+
 	it('a DM row renders participant names, not an empty cell', async () => {
 		const { fn } = makeFetchMock({ channels: [DM_CHANNEL] });
 		vi.stubGlobal('fetch', fn);
 		const { getByText } = await renderPage(true);
 		await fireEvent.click(getByText('Channels'));
 		await waitFor(() => expect(getByText('Alice ↔ Bob')).toBeTruthy());
+		const trigger = getByText('Alice ↔ Bob');
+		expect(trigger.tagName).toBe('BUTTON');
+		expect(trigger.closest('tr')).not.toHaveAttribute('role');
 	});
 
 	it('a policy edit that shortens retention shows the re-arm warning and re-renders effectiveAt from the response', async () => {
@@ -319,11 +358,13 @@ describe('chat compliance admin page', () => {
 	it('a DELETE returning 409 exposedChannels opens the typed-DESTROY confirm and retries with ?confirm=DESTROY', async () => {
 		const { fn, state } = makeFetchMock({ deleteConflict: true });
 		vi.stubGlobal('fetch', fn);
-		const { getByText, getByLabelText, container } = await renderPage(true);
+		const { getByText, getByLabelText } = await renderPage(true);
 		await fireEvent.click(getByText('Retention policies'));
 		await waitFor(() => expect(getByText('Org default')).toBeTruthy());
 
-		await fireEvent.click(container.querySelector('[aria-label="Delete"]')!);
+		await fireEvent.click(getByLabelText('Delete'));
+		expect(state.deleteUrls).toEqual([]);
+		await fireEvent.click(getByText('Delete', { selector: 'button' }));
 		await waitFor(() => expect(getByText(/exposes 2 channels/)).toBeTruthy());
 
 		const confirmInput = getByLabelText(/type DESTROY to confirm/i);
