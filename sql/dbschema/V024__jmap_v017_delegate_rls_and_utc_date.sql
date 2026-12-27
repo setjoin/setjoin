@@ -37,6 +37,11 @@ BEGIN
      OR NOT pg_catalog.has_function_privilege('setjoin_app','public.jmap_email_set_create(bigint,jsonb)','EXECUTE') THEN
     RAISE EXCEPTION 'V024 requires the V017 application grants';
   END IF;
+END;
+$preflight$;
+
+DO $acl_guard$
+BEGIN
   -- A fresh catalog can precede reducer replay. Preserve narrower upgrade ACLs.
   IF EXISTS (
     SELECT 1 FROM (VALUES
@@ -50,7 +55,7 @@ BEGIN
     RAISE EXCEPTION 'V024 requires application EXECUTE on existing mail reducers';
   END IF;
 END;
-$preflight$;
+$acl_guard$;
 
 SELECT pg_catalog.set_config('search_path', 'public', true);
 -- Acquire the parent before either child, as runtime mailbox writes do.
