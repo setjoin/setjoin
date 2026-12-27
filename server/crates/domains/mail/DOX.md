@@ -228,3 +228,18 @@ The guard performs no deletion or submission. Runtime integration and isolated
 Outlook Classic comparison remain unverified.
 
 Remote verification from `server/` uses `cargo test --locked -p setjoin-mailboxes --lib shared_offline::tests`.
+
+## Personal address book and calendar sync
+
+[A15 Stage A (#1016)](src/personal_sync.rs) runs in memory as
+`setjoin_calendar::personal_sync`. Local comparisons report display and export
+differences separately for up to 64 contact groups, recurrence, one reminder
+and the original named time zone. Ambiguous or nonexistent starts fail closed.
+
+Supply a fresh scoped device grant and matching protocol for each sync operation.
+Removal closes the enrollment session. Divergent stale edits and deletes require
+review. A committed tombstone permanently blocks replacement of that item.
+
+The caller owns grant lookup, enrollment rotation and durable state. Remote unit
+lane from `server/` runs `cargo test --locked -p setjoin-calendar --lib personal_sync::`.
+Live Outlook Classic, native client and server comparisons remain unverified.
