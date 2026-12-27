@@ -67,3 +67,7 @@ tokio = { version = "=1.54.1", features = ["test-util"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "ad_lifecycle_interop"
+path = "tests/ad_lifecycle_interop.rs"

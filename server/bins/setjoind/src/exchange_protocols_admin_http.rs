@@ -1,0 +1,379 @@
+//! Read-only mail console report for GET /admin/exchange-protocols.
+#![forbid(unsafe_code)]
+
+use hyper::header::{HeaderValue, ALLOW, WWW_AUTHENTICATE};
+use hyper::{Method, Request, Response, StatusCode};
+use serde_json::json;
+use setjoin_admin_adapters::exchange_protocols_admin::{self, BackendHealth, Posture, Surface};
+use setjoin_authz::{principals::TxFactory, Authorized};
+use setjoin_contracts::ids::{ActorId, Generation};
+use setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags;
+use setjoin_http_wire::{json_line, response, response::Body};
+use setjoin_mail_security::MAIL_CONSOLE;
+use std::net::IpAddr;
+
+const ENDPOINT: &str = "/admin/exchange-protocols";
+
+/// The host resolves this independently for the current report. Never derive
+/// tenant identity from a domain restriction, header or query parameter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdminBinding {
+    pub actor: ActorId,
+    pub tenant_id: i64,
+    pub generation: Generation,
+}
+
+pub(crate) struct AdminSession {
+    authenticated: AdminBinding,
+    global_mail_grant: Option<(ActorId, Generation)>,
+}
+
+impl AdminSession {
+    /// Use the admitted session's tenant and refresh governed assignments for
+    /// this request. Signed permission claims cannot replace a failed lookup.
+    pub(crate) async fn resolve(
+        auth: &Authorized,
+        tenant_id: i64,
+        factory: &TxFactory,
+        client_ip: IpAddr,
+    ) -> Self {
+        let ctx = auth.context();
+        let key = ctx.database_scope().authority();
+        let global_mail_grant = if ctx.signed_admin() && !ctx.is_guest() && ctx.actor_id().is_none()
+        {
+            factory
+                .mint_admin_from_authorized(auth, &client_ip.to_string())
+                .await
+                .ok()
+                .and_then(|admin| admin.require_global_permission(&MAIL_CONSOLE).ok())
+                .map(|proof| (proof.actor(), proof.generation()))
+        } else {
+            None
+        };
+        Self {
+            authenticated: AdminBinding {
+                actor: key.actor,
+                tenant_id,
+                generation: key.generation,
+            },
+            global_mail_grant,
+        }
+    }
+
+    fn admits(&self, current: Option<AdminBinding>) -> bool {
+        let binding = self.authenticated;
+        binding.tenant_id > 0
+            && binding.generation != Generation(0)
+            && current == Some(binding)
+            && self.global_mail_grant == Some((binding.actor, binding.generation))
+    }
+}
+
+/// Pass the gateway's live flags and return Unavailable for missing or stale
+/// backend evidence. Only admitted, enabled surfaces reach the callback.
+pub(crate) fn handle_get_exchange_protocols<B>(
+    request: &Request<B>,
+    scheme: &str,
+    session: Option<AdminSession>,
+    current: Option<AdminBinding>,
+    flags: ProtocolSurfaceFlags,
+    health: impl Fn(Surface) -> BackendHealth,
+) -> Response<Body> {
+    let id = response::request_id(
+        request.headers().get("x-request-id"),
+        response::random_operation().unwrap_or_default(),
+    );
+    let problem = |status, detail| {
+        response::instance_problem(status, detail, ENDPOINT, Some("en"), scheme, &id)
+    };
+    if request.method() != Method::GET {
+        let mut reply = problem(405, "Method Not Allowed");
+        reply
+            .headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("GET"));
+        return reply;
+    }
+    let path = request.uri().path();
+    if path.strip_prefix("/api").unwrap_or(path) != ENDPOINT {
+        return response::status_problem(404, "Not Found", scheme, &id);
+    }
+    let Some(session) = session else {
+        let mut reply = problem(401, "Unauthorized");
+        reply.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
+        );
+        return reply;
+    };
+    if !session.admits(current) {
+        return problem(403, "Forbidden");
+    }
+
+    let surfaces =
+        exchange_protocols_admin::project_status(flags, health).map(|(surface, posture)| {
+            let id = match surface {
+                Surface::Autodiscover => "autodiscover",
+                Surface::Ews => "ews",
+                Surface::ActiveSync => "activesync",
+                Surface::MapiHttp => "mapi-http",
+                Surface::OabV4 => "oab-v4",
+                Surface::DriveGit => "drive-git",
+            };
+            let (enabled, health) = match posture {
+                Posture::Disabled => (false, "disabled"),
+                Posture::BackendUnavailable => (true, "unknown"),
+                Posture::Unhealthy => (true, "unhealthy"),
+                Posture::Healthy => (true, "healthy"),
+            };
+            json!({ "id": id, "enabled": enabled, "health": health })
+        });
+    response::json_response(
+        json_line(&json!({ "surfaces": surfaces })),
+        StatusCode::OK,
+        scheme,
+        &id,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
+    use serde_json::Value;
+    use std::cell::RefCell;
+
+    fn binding() -> AdminBinding {
+        AdminBinding {
+            actor: ActorId::new(7).unwrap(),
+            tenant_id: 12,
+            generation: Generation(3),
+        }
+    }
+
+    fn session(authenticated: AdminBinding) -> AdminSession {
+        AdminSession {
+            authenticated,
+            global_mail_grant: Some((authenticated.actor, authenticated.generation)),
+        }
+    }
+
+    fn request(method: Method) -> Request<()> {
+        Request::builder()
+            .method(method)
+            .uri("/admin/exchange-protocols")
+            .header("x-request-id", "status-test")
+            .body(())
+            .unwrap()
+    }
+
+    async fn body(reply: Response<Body>, status: StatusCode) -> Value {
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(reply.headers()["x-request-id"], "status-test");
+        let media = if status == StatusCode::OK {
+            "application/json"
+        } else {
+            "application/problem+json"
+        };
+        assert_eq!(reply.headers()[CONTENT_TYPE], media);
+        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn unexpected_health(surface: Surface) -> BackendHealth {
+        panic!("unexpected health lookup for {surface:?}")
+    }
+
+    #[tokio::test]
+    async fn default_off_reports_all_six_without_health_lookups() {
+        let reply = handle_get_exchange_protocols(
+            &request(Method::GET),
+            "https",
+            Some(session(binding())),
+            Some(binding()),
+            ProtocolSurfaceFlags::default(),
+            unexpected_health,
+        );
+        let rows = [
+            "autodiscover",
+            "ews",
+            "activesync",
+            "mapi-http",
+            "oab-v4",
+            "drive-git",
+        ]
+        .map(|id| json!({"id": id, "enabled": false, "health": "disabled"}));
+        assert_eq!(body(reply, StatusCode::OK).await, json!({"surfaces": rows}));
+    }
+
+    #[tokio::test]
+    async fn partial_rollout_keeps_missing_evidence_distinct_from_disabled() {
+        let calls = RefCell::new(Vec::new());
+        let reply = handle_get_exchange_protocols(
+            &request(Method::GET),
+            "https",
+            Some(session(binding())),
+            Some(binding()),
+            ProtocolSurfaceFlags {
+                ews: true,
+                eas: true,
+                drive_git: true,
+                ..Default::default()
+            },
+            |surface| {
+                calls.borrow_mut().push(surface);
+                match surface {
+                    Surface::Ews => BackendHealth::Unavailable,
+                    Surface::ActiveSync => BackendHealth::Unhealthy,
+                    Surface::DriveGit => BackendHealth::Healthy,
+                    _ => unexpected_health(surface),
+                }
+            },
+        );
+        assert_eq!(
+            calls.into_inner(),
+            [Surface::Ews, Surface::ActiveSync, Surface::DriveGit]
+        );
+        assert_eq!(
+            body(reply, StatusCode::OK).await,
+            json!({"surfaces": [
+                {"id": "autodiscover", "enabled": false, "health": "disabled"},
+                {"id": "ews", "enabled": true, "health": "unknown"},
+                {"id": "activesync", "enabled": true, "health": "unhealthy"},
+                {"id": "mapi-http", "enabled": false, "health": "disabled"},
+                {"id": "oab-v4", "enabled": false, "health": "disabled"},
+                {"id": "drive-git", "enabled": true, "health": "healthy"}
+            ]})
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_session_challenges_even_with_forged_identity_headers() {
+        let mut req = request(Method::GET);
+        req.headers_mut()
+            .insert("x-admin", HeaderValue::from_static("true"));
+        let reply = handle_get_exchange_protocols(
+            &req,
+            "https",
+            None,
+            Some(binding()),
+            ProtocolSurfaceFlags::ALL,
+            unexpected_health,
+        );
+        assert_eq!(
+            reply.headers()[WWW_AUTHENTICATE],
+            "Negotiate, Bearer realm=\"mailserver\""
+        );
+        let problem = body(reply, StatusCode::UNAUTHORIZED).await;
+        assert_eq!(problem["status"], 401);
+        assert!(problem.get("surfaces").is_none());
+    }
+
+    #[tokio::test]
+    async fn unprivileged_stale_or_cross_tenant_sessions_are_indistinguishable() {
+        let valid = binding();
+        let other = ActorId::new(8).unwrap();
+        let stale = Generation(2);
+        let with_grant = |global_mail_grant| AdminSession {
+            authenticated: valid,
+            global_mail_grant,
+        };
+        let other_actor = AdminBinding {
+            actor: other,
+            ..valid
+        };
+        let other_tenant = AdminBinding {
+            tenant_id: 13,
+            ..valid
+        };
+        let old = AdminBinding {
+            generation: stale,
+            ..valid
+        };
+        let invalid_tenant = AdminBinding {
+            tenant_id: 0,
+            ..valid
+        };
+        let invalid_generation = AdminBinding {
+            generation: Generation(0),
+            ..valid
+        };
+        for (caller, current) in [
+            (with_grant(None), Some(valid)),
+            (with_grant(Some((other, valid.generation))), Some(valid)),
+            (with_grant(Some((valid.actor, stale))), Some(valid)),
+            (session(valid), None),
+            (session(valid), Some(other_actor)),
+            (session(valid), Some(other_tenant)),
+            (session(old), Some(valid)),
+            (session(invalid_tenant), Some(invalid_tenant)),
+            (session(invalid_generation), Some(invalid_generation)),
+        ] {
+            let reply = handle_get_exchange_protocols(
+                &request(Method::GET),
+                "https",
+                Some(caller),
+                current,
+                ProtocolSurfaceFlags::ALL,
+                unexpected_health,
+            );
+            assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+            assert_eq!(
+                body(reply, StatusCode::FORBIDDEN).await,
+                json!({
+                    "type": "about:blank", "title": "Forbidden", "status": 403,
+                    "detail": "Forbidden", "instance": "/admin/exchange-protocols"
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_mount_accepts_only_the_report_path() {
+        for (path, expected) in [
+            ("/api/admin/exchange-protocols", StatusCode::OK),
+            (
+                "/api/admin/exchange-protocols/ews/revoke",
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let mut req = request(Method::GET);
+            *req.uri_mut() = path.parse().unwrap();
+            let reply = handle_get_exchange_protocols(
+                &req,
+                "https",
+                Some(session(binding())),
+                Some(binding()),
+                ProtocolSurfaceFlags::default(),
+                unexpected_health,
+            );
+            assert_eq!(reply.status(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_get_is_allowed_even_for_admins() {
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::HEAD,
+            Method::OPTIONS,
+        ] {
+            let reply = handle_get_exchange_protocols(
+                &request(method),
+                "https",
+                Some(session(binding())),
+                Some(binding()),
+                ProtocolSurfaceFlags::ALL,
+                unexpected_health,
+            );
+            assert_eq!(reply.headers()[ALLOW], "GET");
+            let problem = body(reply, StatusCode::METHOD_NOT_ALLOWED).await;
+            assert_eq!(problem["status"], 405);
+            assert!(problem.get("surfaces").is_none());
+        }
+    }
+}
