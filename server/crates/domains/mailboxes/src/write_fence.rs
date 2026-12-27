@@ -1,17 +1,19 @@
 //! In-memory production-write gate for one Exchange migration run. The caller
 //! supplies trusted checkpoint evidence, role assignments and time, and must
 //! commit the accepted write, journal entry and head together. This module
-//! neither persists writes nor executes inverses.
+//! neither persists writes nor executes inverses. Use `MailboxFence` for
+//! persisted, single-mailbox operation. `WriteFence` is the run-level
+//! signature and journal engine, with no tenant or holder context.
 
 use ring::signature::{UnparsedPublicKey, ED25519};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use setjoin_contracts::ids::ActorId;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Sha256Digest = [u8; 32];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Jmap,
@@ -49,6 +51,9 @@ pub enum FenceError {
     PlanTooLarge,
     JournalMismatch,
     Encoding,
+    ScopeMismatch,
+    InvalidTransition,
+    EpochOverflow,
 }
 
 impl std::fmt::Display for FenceError {
@@ -144,8 +149,8 @@ impl CutoverReceipt {
 
 /// Content-addressed object images. The caller retains the referenced bytes
 /// through the rollback window. Absence denotes a missing object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TargetWrite {
     pub authority_epoch: u64,
     pub protocol: Protocol,
@@ -167,7 +172,8 @@ impl TargetWrite {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JournalHead {
     pub sequence: u32,
     pub sha256: Sha256Digest,
@@ -187,7 +193,8 @@ impl JournalHead {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JournalRecord {
     pub head: JournalHead,
     pub write: TargetWrite,
@@ -372,15 +379,13 @@ impl WriteFence {
         Ok(journal.head())
     }
 
-    /// Supply the independently saved upper bound and a verified source
-    /// reconciliation result. Never return a partial plan or restore authority.
-    pub fn rollback_plan(
+    fn verify_rollback(
         &self,
         expected_head: JournalHead,
         now: u64,
         source_reconciled: bool,
         max_steps: usize,
-    ) -> Result<Vec<InverseStep>, FenceError> {
+    ) -> Result<(), FenceError> {
         let journal = self
             .journal
             .as_ref()
@@ -410,8 +415,21 @@ impl WriteFence {
         if head != expected_head {
             return Err(FenceError::JournalMismatch);
         }
-        Ok(journal
-            .records
+        Ok(())
+    }
+
+    /// Supply the independently saved upper bound and a verified source
+    /// reconciliation result. Never return a partial plan or restore authority.
+    pub fn rollback_plan(
+        &self,
+        expected_head: JournalHead,
+        now: u64,
+        source_reconciled: bool,
+        max_steps: usize,
+    ) -> Result<Vec<InverseStep>, FenceError> {
+        self.verify_rollback(expected_head, now, source_reconciled, max_steps)?;
+        Ok(self
+            .records()
             .iter()
             .rev()
             .map(|record| InverseStep {
@@ -424,6 +442,353 @@ impl WriteFence {
                 restore: record.write.before,
             })
             .collect())
+    }
+}
+
+/// Resolve all four IDs from trusted context, independently of stored JSON.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FenceScope {
+    pub run_id: i64,
+    pub tenant_id: i64,
+    pub mailbox_id: i64,
+    pub holder_id: i64,
+}
+
+/// Store this version independently of the replay data. Compare it under the
+/// same lock or CAS as the write, routing change and replacement checkpoint.
+/// The digest also detects competing appends within the same fence epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FenceVersion {
+    pub scope: FenceScope,
+    pub fence_epoch: u64,
+    pub sha256: Sha256Digest,
+}
+
+/// An untrusted snapshot until restored. Transition times form a contiguous
+/// prefix in execution order. Retain both freezes as evidence after rollback.
+/// The journal and original signed receipt are stored separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FenceCheckpoint {
+    pub scope: FenceScope,
+    pub fence_epoch: u64,
+    pub authority_epoch: u64,
+    pub source_frozen_at_unix: Option<u64>,
+    pub cutover_at_unix: Option<u64>,
+    pub frozen_at_unix: Option<u64>,
+    pub rolled_back_at_unix: Option<u64>,
+    pub head: Option<JournalHead>,
+}
+
+impl FenceCheckpoint {
+    fn version(&self) -> Result<FenceVersion, FenceError> {
+        Ok(FenceVersion {
+            scope: self.scope,
+            fence_epoch: self.fence_epoch,
+            sha256: digest(b"setjoin.exchange.fence/v1\0", self)?,
+        })
+    }
+
+    fn verify(&self, expected: FenceVersion) -> Result<(), FenceError> {
+        if self.scope != expected.scope {
+            return Err(FenceError::ScopeMismatch);
+        }
+        if self.fence_epoch != expected.fence_epoch {
+            return Err(FenceError::EpochMismatch);
+        }
+        if self.version()? != expected {
+            return Err(FenceError::InvalidCheckpoint);
+        }
+        Ok(())
+    }
+
+    fn next_epoch(&self) -> Result<u64, FenceError> {
+        self.fence_epoch
+            .checked_add(1)
+            .ok_or(FenceError::EpochOverflow)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SignedCutover<'a> {
+    pub checkpoint: &'a CutoverCheckpoint,
+    pub owners: &'a CutoverOwners,
+    pub receipt: &'a CutoverReceipt,
+    /// Digest of the verified evidence before binding the frozen mailbox.
+    pub evidence_sha256: Sha256Digest,
+}
+
+/// Exchange -> both frozen -> Setjoin -> both frozen -> Exchange (terminal).
+/// Each edge invalidates outstanding write permits. Only authority transfers
+/// also advance the migration shadow's authority epoch. Never expose the
+/// inner journal for unscoped mutation.
+pub struct MailboxFence {
+    saved: FenceCheckpoint,
+    gate: WriteFence,
+}
+
+impl MailboxFence {
+    /// Only for a new run. Supply the current durable epochs, never reset them.
+    pub fn new(
+        scope: FenceScope,
+        fence_epoch: u64,
+        authority_epoch: u64,
+    ) -> Result<Self, FenceError> {
+        if scope.tenant_id <= 0 || scope.mailbox_id <= 0 || scope.holder_id <= 0 || fence_epoch == 0
+        {
+            return Err(FenceError::InvalidCheckpoint);
+        }
+        Ok(Self {
+            gate: WriteFence::new(scope.run_id, authority_epoch)?,
+            saved: FenceCheckpoint {
+                scope,
+                fence_epoch,
+                authority_epoch,
+                source_frozen_at_unix: None,
+                cutover_at_unix: None,
+                frozen_at_unix: None,
+                rolled_back_at_unix: None,
+                head: None,
+            },
+        })
+    }
+
+    pub fn checkpoint(&self) -> FenceCheckpoint {
+        self.saved
+    }
+
+    pub fn version(&self) -> Result<FenceVersion, FenceError> {
+        self.saved.version()
+    }
+
+    pub fn records(&self) -> &[JournalRecord] {
+        self.gate.records()
+    }
+
+    pub fn check_source_commit(&self, expected: FenceVersion) -> Result<(), FenceError> {
+        self.saved.verify(expected)?;
+        if self.saved.source_frozen_at_unix.is_some() && self.saved.rolled_back_at_unix.is_none() {
+            return Err(FenceError::Frozen);
+        }
+        Ok(())
+    }
+
+    /// Record the drained source fence before requesting either signature.
+    pub fn freeze_source(&mut self, expected: FenceVersion, now: u64) -> Result<(), FenceError> {
+        self.saved.verify(expected)?;
+        if self.saved.source_frozen_at_unix.is_some() || now == 0 {
+            return Err(FenceError::InvalidTransition);
+        }
+        self.saved.fence_epoch = self.saved.next_epoch()?;
+        self.saved.source_frozen_at_unix = Some(now);
+        Ok(())
+    }
+
+    /// Use this value as CutoverCheckpoint.evidence_sha256. Both existing
+    /// signatures then cover the scope, holder, epochs and exact source freeze.
+    pub fn bind_evidence(&self, evidence: Sha256Digest) -> Result<Sha256Digest, FenceError> {
+        if self.saved.source_frozen_at_unix.is_none() || self.saved.cutover_at_unix.is_some() {
+            return Err(FenceError::InvalidTransition);
+        }
+        if evidence == [0; 32] {
+            return Err(FenceError::InvalidCheckpoint);
+        }
+        digest(
+            b"setjoin.exchange.frozen-source/v1\0",
+            &(self.saved, evidence),
+        )
+    }
+
+    pub fn cutover(
+        &mut self,
+        expected: FenceVersion,
+        signed: SignedCutover<'_>,
+        now: u64,
+    ) -> Result<JournalHead, FenceError> {
+        self.saved.verify(expected)?;
+        let epoch = self.saved.next_epoch()?;
+        if self.bind_evidence(signed.evidence_sha256)? != signed.checkpoint.evidence_sha256
+            || self.saved.source_frozen_at_unix.is_some_and(|at| now < at)
+        {
+            return Err(FenceError::InvalidCheckpoint);
+        }
+        // Do not open production writes if freeze or rollback would wrap.
+        if epoch.checked_add(2).is_none() || self.saved.authority_epoch.checked_add(2).is_none() {
+            return Err(FenceError::EpochOverflow);
+        }
+        let head = self.gate.cutover(
+            signed.checkpoint.clone(),
+            signed.owners,
+            signed.receipt,
+            now,
+        )?;
+        self.saved.fence_epoch = epoch;
+        self.saved.authority_epoch = self.gate.authority_epoch();
+        self.saved.cutover_at_unix = Some(now);
+        self.saved.head = Some(head);
+        Ok(head)
+    }
+
+    pub fn append(
+        &mut self,
+        expected: FenceVersion,
+        write: TargetWrite,
+    ) -> Result<JournalHead, FenceError> {
+        self.saved.verify(expected)?;
+        self.append_verified(write)
+    }
+
+    fn append_verified(&mut self, write: TargetWrite) -> Result<JournalHead, FenceError> {
+        if write.mailbox_id != self.saved.scope.mailbox_id {
+            return Err(FenceError::ScopeMismatch);
+        }
+        if write.authority_epoch != self.saved.authority_epoch {
+            return Err(FenceError::EpochMismatch);
+        }
+        if self.saved.rolled_back_at_unix.is_some() {
+            return Err(FenceError::SourceAuthoritative);
+        }
+        let head = self.gate.append(write)?;
+        self.saved.head = Some(head);
+        Ok(head)
+    }
+
+    pub fn freeze_target(
+        &mut self,
+        expected: FenceVersion,
+        now: u64,
+    ) -> Result<JournalHead, FenceError> {
+        self.saved.verify(expected)?;
+        if self.saved.cutover_at_unix.is_none_or(|at| now < at)
+            || self.saved.frozen_at_unix.is_some()
+        {
+            return Err(FenceError::InvalidTransition);
+        }
+        let epoch = self.saved.next_epoch()?;
+        let head = self.gate.freeze(self.saved.authority_epoch)?;
+        self.saved.fence_epoch = epoch;
+        self.saved.frozen_at_unix = Some(now);
+        Ok(head)
+    }
+
+    fn check_rollback(&self, expected: FenceVersion, now: u64) -> Result<(), FenceError> {
+        self.saved.verify(expected)?;
+        if self.saved.rolled_back_at_unix.is_some() {
+            return Err(FenceError::InvalidTransition);
+        }
+        if self.saved.frozen_at_unix.is_some_and(|at| now < at) {
+            return Err(FenceError::OutsideRollbackWindow);
+        }
+        Ok(())
+    }
+
+    pub fn rollback_plan(
+        &self,
+        expected: FenceVersion,
+        head: JournalHead,
+        now: u64,
+        source_reconciled: bool,
+        max_steps: usize,
+    ) -> Result<Vec<InverseStep>, FenceError> {
+        self.check_rollback(expected, now)?;
+        self.gate
+            .rollback_plan(head, now, source_reconciled, max_steps)
+    }
+
+    /// Supply the independently verified upper bound through which every
+    /// inverse has been dispositioned. Planning alone never restores writes.
+    pub fn finish_rollback(
+        &mut self,
+        expected: FenceVersion,
+        dispositioned_head: JournalHead,
+        now: u64,
+        source_reconciled: bool,
+    ) -> Result<(), FenceError> {
+        self.check_rollback(expected, now)?;
+        self.gate.verify_rollback(
+            dispositioned_head,
+            now,
+            source_reconciled,
+            self.records().len(),
+        )?;
+        let epoch = self.saved.next_epoch()?;
+        let authority = self
+            .saved
+            .authority_epoch
+            .checked_add(1)
+            .ok_or(FenceError::EpochOverflow)?;
+        self.saved.fence_epoch = epoch;
+        self.saved.authority_epoch = authority;
+        self.saved.rolled_back_at_unix = Some(now);
+        Ok(())
+    }
+
+    /// Replay through the live guards. The independently committed version
+    /// authenticates historical freeze and rollback decisions, including
+    /// reconciliation. Never derive it from the supplied snapshot.
+    pub fn restore(
+        saved: FenceCheckpoint,
+        expected: FenceVersion,
+        signed: Option<SignedCutover<'_>>,
+        records: &[JournalRecord],
+    ) -> Result<Self, FenceError> {
+        saved.verify(expected)?;
+        if saved.head.map_or(0, |head| head.sequence as usize) != records.len() {
+            return Err(FenceError::JournalMismatch);
+        }
+        let transfers = u64::from(saved.cutover_at_unix.is_some())
+            + u64::from(saved.rolled_back_at_unix.is_some());
+        let edges = transfers
+            + u64::from(saved.source_frozen_at_unix.is_some())
+            + u64::from(saved.frozen_at_unix.is_some());
+        let mut fence = Self::new(
+            saved.scope,
+            saved
+                .fence_epoch
+                .checked_sub(edges)
+                .ok_or(FenceError::InvalidCheckpoint)?,
+            saved
+                .authority_epoch
+                .checked_sub(transfers)
+                .ok_or(FenceError::InvalidCheckpoint)?,
+        )?;
+        if let Some(at) = saved.source_frozen_at_unix {
+            fence.freeze_source(fence.version()?, at)?;
+        }
+        match (saved.cutover_at_unix, signed) {
+            (Some(at), Some(signed)) => {
+                fence.cutover(fence.version()?, signed, at)?;
+            }
+            (None, None) => {}
+            _ => return Err(FenceError::InvalidCheckpoint),
+        }
+        // The pinned version covers the final head. Check every link against
+        // that chain without minting live commit versions during recovery.
+        for record in records {
+            if fence.append_verified(record.write)? != record.head {
+                return Err(FenceError::JournalMismatch);
+            }
+        }
+        if fence.saved.head != saved.head {
+            return Err(FenceError::JournalMismatch);
+        }
+        if let Some(at) = saved.frozen_at_unix {
+            fence.freeze_target(fence.version()?, at)?;
+        }
+        if let Some(at) = saved.rolled_back_at_unix {
+            fence.finish_rollback(
+                fence.version()?,
+                saved.head.ok_or(FenceError::JournalMismatch)?,
+                at,
+                true,
+            )?;
+        }
+        if fence.saved != saved {
+            return Err(FenceError::InvalidCheckpoint);
+        }
+        Ok(fence)
     }
 }
 
@@ -497,6 +862,303 @@ mod tests {
             before: None,
             after: Some([id; 32]),
         }
+    }
+
+    const SCOPE: FenceScope = FenceScope {
+        run_id: 42,
+        tenant_id: 3,
+        mailbox_id: 7,
+        holder_id: 17,
+    };
+
+    fn frozen_source(scope: FenceScope, epoch: u64) -> MailboxFence {
+        let mut fence = MailboxFence::new(scope, epoch, 7).unwrap();
+        fence.freeze_source(fence.version().unwrap(), 99).unwrap();
+        fence
+    }
+
+    fn approval(fence: &MailboxFence) -> (CutoverCheckpoint, CutoverOwners, CutoverReceipt) {
+        let mut cp = checkpoint();
+        cp.evidence_sha256 = fence.bind_evidence(cp.evidence_sha256).unwrap();
+        let (owners, receipt) = sign(&cp);
+        (cp, owners, receipt)
+    }
+
+    fn signed(
+        (checkpoint, owners, receipt): &(CutoverCheckpoint, CutoverOwners, CutoverReceipt),
+    ) -> SignedCutover<'_> {
+        SignedCutover {
+            checkpoint,
+            owners,
+            receipt,
+            evidence_sha256: [9; 32],
+        }
+    }
+
+    #[test]
+    fn persisted_scope_and_signatures_exclude_other_mailboxes_tenants_and_holders() {
+        let mut fence = frozen_source(SCOPE, 20);
+        let approval = approval(&fence);
+        let frozen = fence.version().unwrap();
+        fence.cutover(frozen, signed(&approval), 100).unwrap();
+        let current = fence.version().unwrap();
+        let write = create(1, Dav);
+        for scope in [
+            FenceScope {
+                tenant_id: 4,
+                ..SCOPE
+            },
+            FenceScope {
+                mailbox_id: 8,
+                ..SCOPE
+            },
+            FenceScope {
+                holder_id: 18,
+                ..SCOPE
+            },
+            FenceScope {
+                run_id: 43,
+                ..SCOPE
+            },
+        ] {
+            let other = FenceVersion { scope, ..current };
+            assert_eq!(fence.append(other, write), Err(ScopeMismatch));
+            assert_eq!(fence.freeze_target(other, 101), Err(ScopeMismatch));
+            assert!(matches!(
+                MailboxFence::restore(fence.checkpoint(), other, Some(signed(&approval)), &[]),
+                Err(ScopeMismatch)
+            ));
+            let mut foreign = frozen_source(scope, 20);
+            assert_eq!(
+                foreign.cutover(foreign.version().unwrap(), signed(&approval), 100),
+                Err(InvalidCheckpoint)
+            );
+        }
+        assert_eq!(
+            fence.append(
+                current,
+                TargetWrite {
+                    mailbox_id: 8,
+                    ..write
+                }
+            ),
+            Err(ScopeMismatch)
+        );
+        assert_eq!(fence.version().unwrap(), current);
+        assert!(fence.records().is_empty());
+        fence.append(current, write).unwrap();
+        assert_eq!(
+            fence.append(current, create(2, Jmap)),
+            Err(InvalidCheckpoint)
+        );
+        assert_eq!(fence.records().len(), 1);
+    }
+
+    #[test]
+    fn each_transfer_revokes_stale_commits_and_rollback_is_terminal() {
+        let mut fence = MailboxFence::new(SCOPE, 20, 7).unwrap();
+        let source = fence.version().unwrap();
+        let write = create(1, Imap);
+        assert_eq!(fence.check_source_commit(source), Ok(()));
+        assert_eq!(
+            fence.append(
+                source,
+                TargetWrite {
+                    authority_epoch: 7,
+                    ..write
+                }
+            ),
+            Err(SourceAuthoritative)
+        );
+        assert_eq!(fence.freeze_target(source, 99), Err(InvalidTransition));
+        assert_eq!(fence.bind_evidence([9; 32]), Err(InvalidTransition));
+        fence.freeze_source(source, 99).unwrap();
+        let frozen = fence.version().unwrap();
+        assert_eq!(fence.check_source_commit(source), Err(EpochMismatch));
+        assert_eq!(fence.check_source_commit(frozen), Err(Frozen));
+        let approval = approval(&fence);
+        let signed = signed(&approval);
+        assert_eq!(fence.cutover(source, signed, 100), Err(EpochMismatch));
+        let anchor = fence.cutover(frozen, signed, 100).unwrap();
+        let target = fence.version().unwrap();
+        assert_eq!(fence.check_source_commit(target), Err(Frozen));
+        assert_eq!(fence.append(frozen, write), Err(EpochMismatch));
+        assert_eq!(
+            fence.finish_rollback(target, anchor, 101, true),
+            Err(NotFrozen)
+        );
+        let head = fence.append(target, write).unwrap();
+        let live = fence.version().unwrap();
+        assert_eq!(fence.freeze_target(live, 99), Err(InvalidTransition));
+        assert_eq!(fence.freeze_target(live, 105), Ok(head));
+        let stopped = fence.version().unwrap();
+        assert_eq!(fence.append(live, write), Err(EpochMismatch));
+        assert_eq!(fence.append(stopped, write), Err(Frozen));
+        assert_eq!(fence.check_source_commit(stopped), Err(Frozen));
+        for now in [104, 200] {
+            assert_eq!(
+                fence.finish_rollback(stopped, head, now, true),
+                Err(OutsideRollbackWindow)
+            );
+        }
+        assert_eq!(
+            fence.finish_rollback(stopped, head, 106, false),
+            Err(SourceUnreconciled)
+        );
+        assert_eq!(
+            fence.finish_rollback(stopped, anchor, 106, true),
+            Err(JournalMismatch)
+        );
+        assert_eq!(
+            fence
+                .rollback_plan(stopped, head, 106, true, 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fence.version().unwrap(), stopped);
+        fence.finish_rollback(stopped, head, 107, true).unwrap();
+        let rolled = fence.version().unwrap();
+        assert_eq!(
+            [source, frozen, target, stopped, rolled].map(|v| v.fence_epoch),
+            [20, 21, 22, 23, 24]
+        );
+        assert_eq!(fence.checkpoint().authority_epoch, 9);
+        assert_eq!(fence.check_source_commit(source), Err(EpochMismatch));
+        assert_eq!(fence.check_source_commit(rolled), Ok(()));
+        assert_eq!(fence.append(live, write), Err(EpochMismatch));
+        assert_eq!(fence.append(rolled, write), Err(EpochMismatch));
+        assert_eq!(
+            fence.append(
+                rolled,
+                TargetWrite {
+                    authority_epoch: 9,
+                    ..write
+                }
+            ),
+            Err(SourceAuthoritative)
+        );
+        assert_eq!(
+            fence.finish_rollback(rolled, head, 108, true),
+            Err(InvalidTransition)
+        );
+        assert_eq!(fence.cutover(rolled, signed, 108), Err(InvalidTransition));
+        assert_eq!(fence.freeze_source(rolled, 108), Err(InvalidTransition));
+        assert_eq!(fence.version().unwrap(), rolled);
+    }
+
+    #[test]
+    fn restart_replays_signed_policy_and_journal_without_thawing_or_rewinding() {
+        let mut fence = frozen_source(SCOPE, 20);
+        let approval = approval(&fence);
+        let signed = signed(&approval);
+        let restart = |f: &MailboxFence, proof| {
+            let bytes = serde_json::to_vec(&f.checkpoint()).unwrap();
+            let saved = serde_json::from_slice(&bytes).unwrap();
+            let records: Vec<JournalRecord> =
+                serde_json::from_slice(&serde_json::to_vec(f.records()).unwrap()).unwrap();
+            let restored =
+                MailboxFence::restore(saved, f.version().unwrap(), proof, &records).unwrap();
+            assert_eq!(restored.checkpoint(), f.checkpoint());
+            assert_eq!(restored.records(), f.records());
+            restored
+        };
+        fence = restart(&fence, None);
+        fence
+            .cutover(fence.version().unwrap(), signed, 101)
+            .unwrap();
+        let write = create(1, Smtp);
+        let head = fence.append(fence.version().unwrap(), write).unwrap();
+        fence = restart(&fence, Some(signed));
+        let live = fence.version().unwrap();
+        let active = fence.checkpoint();
+        assert_eq!(fence.append(live, write), Err(DuplicateOperation));
+        assert!(matches!(
+            MailboxFence::restore(active, live, Some(signed), &[]),
+            Err(JournalMismatch)
+        ));
+        let mut corrupt = fence.records().to_vec();
+        corrupt[0].write.protocol = Jmap;
+        assert!(matches!(
+            MailboxFence::restore(active, live, Some(signed), &corrupt),
+            Err(JournalMismatch)
+        ));
+        assert!(MailboxFence::restore(active, live, None, fence.records()).is_err());
+        let mut receipt = CutoverReceipt {
+            customer_signature: signed.receipt.customer_signature,
+            release_signature: signed.receipt.release_signature,
+        };
+        receipt.release_signature[0] ^= 1;
+        let bad = SignedCutover {
+            receipt: &receipt,
+            ..signed
+        };
+        assert!(matches!(
+            MailboxFence::restore(active, live, Some(bad), fence.records()),
+            Err(InvalidSignature)
+        ));
+        fence.freeze_target(live, 110).unwrap();
+        fence = restart(&fence, Some(signed));
+        let frozen = fence.version().unwrap();
+        assert_eq!(fence.checkpoint().frozen_at_unix, Some(110));
+        assert_eq!(fence.append(frozen, create(2, Dav)), Err(Frozen));
+        let mut altered = fence.checkpoint();
+        altered.frozen_at_unix = None;
+        assert!(matches!(
+            MailboxFence::restore(altered, frozen, Some(signed), fence.records()),
+            Err(InvalidCheckpoint)
+        ));
+        fence.finish_rollback(frozen, head, 120, true).unwrap();
+        fence = restart(&fence, Some(signed));
+        let rolled = fence.version().unwrap();
+        assert_eq!(fence.check_source_commit(rolled), Ok(()));
+        assert_eq!(fence.append(live, write), Err(EpochMismatch));
+        assert!(matches!(
+            MailboxFence::restore(active, rolled, Some(signed), fence.records()),
+            Err(EpochMismatch)
+        ));
+    }
+
+    #[test]
+    fn malformed_snapshots_and_overflow_fail_closed() {
+        for scope in [
+            FenceScope {
+                mailbox_id: 0,
+                ..SCOPE
+            },
+            FenceScope {
+                tenant_id: -1,
+                ..SCOPE
+            },
+            FenceScope {
+                holder_id: 0,
+                ..SCOPE
+            },
+        ] {
+            assert!(MailboxFence::new(scope, 1, 7).is_err());
+        }
+        assert!(MailboxFence::new(SCOPE, 0, 7).is_err());
+        let mut fence = MailboxFence::new(SCOPE, u64::MAX, 7).unwrap();
+        let last = fence.version().unwrap();
+        assert_eq!(fence.freeze_source(last, 99), Err(EpochOverflow));
+        assert_eq!(fence.version().unwrap(), last);
+        let mut fence = frozen_source(SCOPE, u64::MAX - 3);
+        let approval = approval(&fence);
+        let frozen = fence.version().unwrap();
+        assert_eq!(
+            fence.cutover(frozen, signed(&approval), 100),
+            Err(EpochOverflow)
+        );
+        assert_eq!(fence.version().unwrap(), frozen);
+        let mut impossible = fence.checkpoint();
+        impossible.frozen_at_unix = Some(110);
+        assert!(matches!(
+            MailboxFence::restore(impossible, impossible.version().unwrap(), None, &[]),
+            Err(InvalidTransition)
+        ));
+        let mut json = serde_json::to_value(impossible).unwrap();
+        json["writable"] = true.into();
+        assert!(serde_json::from_value::<FenceCheckpoint>(json).is_err());
     }
 
     #[test]
