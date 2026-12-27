@@ -206,11 +206,16 @@ export class NotesStore {
 				this.notice = t(value.outcome === 'conflict_copy' ? 'notes.conflict' : 'notes.saved');
 				this.#clearPage();
 				this.members = undefined;
+				this.hits = undefined;
 				this.quick = undefined;
 				const quickPage = value.pageId && (draftQuick ||
 					(quickBook && (!value.notebookId || value.notebookId === quickBook)));
 				const changedBook = value.notebookId && value.notebookId !== book;
-				this.load(quickPage ? undefined : value.notebookId ?? book, value.pageId ?? (changedBook ? undefined : page));
+				this.load(
+					quickPage ? undefined : value.notebookId ?? book,
+					value.pageId ?? (changedBook ? undefined : page),
+					this.query
+				);
 			};
 		}, crypto.randomUUID());
 	}

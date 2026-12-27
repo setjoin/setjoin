@@ -11,6 +11,10 @@ export type Attachments = Schema['Notes.NoteAttachmentList'];
 export type Attachment = Schema['Notes.NoteAttachment'];
 export type Mutation = Schema['Notes.NoteMutation'];
 
+export function validTreeVersion(value: unknown): value is number {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 export function noteText(node: unknown): string {
 	if (!node || typeof node !== 'object') return '';
 	if ('text' in node && typeof node.text === 'string') return node.text;
@@ -33,28 +37,33 @@ export function plainDocument(text: string) {
 export function hasRichText(note: Note): boolean {
 	const blocks = note.content.content;
 	return !Array.isArray(blocks) || blocks.some(block => block.type !== 'paragraph'
-		|| block.content?.some((leaf: { marks?: unknown }) => leaf.marks));
+		|| block.content?.some((leaf: NoteNode) => leaf.marks || leaf.text?.includes('\n')));
 }
 
-// Keep node order, mark attributes and nested list structure from the
-// canonical document. Replacing text never promotes markup to HTML.
-export function textSegments(content: Record<string, unknown>) {
-	const segments: string[] = [];
-	const visit = (node: Record<string, unknown>) => {
-		if (typeof node.text === 'string') segments.push(node.text);
-		if (Array.isArray(node.content)) node.content.forEach(visit);
-	};
-	visit(content);
-	return segments;
+export type NoteNode = {
+	type: string;
+	content?: NoteNode[];
+	text?: string;
+	attrs?: { checked?: boolean; start?: number };
+	marks?: { type: string; attrs?: { href: string } }[];
+};
+
+export const MAX_NOTE_NODES = 2_000;
+
+export function nodeCount(node: NoteNode): number {
+	return 1 + (node.content?.reduce((sum, child) => sum + nodeCount(child), 0) ?? 0);
 }
 
-export function withSegments(content: Record<string, unknown>, segments: string[]) {
-	const copy = structuredClone(content);
-	let index = 0;
-	const visit = (node: Record<string, unknown>) => {
-		if (typeof node.text === 'string') node.text = segments[index++];
-		if (Array.isArray(node.content)) node.content.forEach(visit);
-	};
-	visit(copy);
-	return copy;
+export function draftDocument(content: Note['content']) {
+	return structuredClone(content) as NoteNode;
+}
+
+export function validLink(href: string) {
+	return href.length <= 2048 && /^(?:https?:\/\/[^/\s]+|mailto:.+)/i.test(href)
+		&& !/[\s\p{Cc}]/u.test(href);
+}
+
+export function linksValid(node: NoteNode): boolean {
+	return !node.marks?.some(mark => mark.type === 'link' && !validLink(mark.attrs?.href ?? ''))
+		&& (node.content?.every(linksValid) ?? true);
 }

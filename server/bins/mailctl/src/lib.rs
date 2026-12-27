@@ -11,6 +11,7 @@ mod identity;
 mod identity_checks;
 mod identity_source_doc;
 mod models;
+mod office_inspect;
 mod offline;
 mod package;
 mod part_b;
@@ -74,7 +75,8 @@ pub fn run(args: Vec<String>) -> i32 {
     if matches!(
         cmd.as_str(),
         "dane" | "exchange" | "exchange-a0" | "entitlement"
-    ) {
+    ) || (cmd == "office" && action == "inspect")
+    {
         return match offline::run(cmd, action, &args[2..]) {
             Ok(()) => 0,
             Err(e) => {

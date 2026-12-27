@@ -1,3 +1,5 @@
+<svelte:options runes={true} />
+
 <script lang="ts">
 	import { page as route } from '$app/state';
 	import { onMount } from 'svelte';
@@ -7,6 +9,7 @@
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import { NotesStore } from '$lib/notes/store.svelte';
+	import { outline } from '$lib/notes/outline';
 	import { discoveryRevision } from '$lib/stores/session';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { t } from '$lib/i18n';
@@ -117,10 +120,12 @@
 					<Button variant="secondary" disabled={locked}
 						onclick={() => store.newPage(section.id)}>{t('notes.newPage')}</Button>
 				{/if}
-				{#each section.pages as page (page.id)}
-					<Button variant="ghost" disabled={locked}
-						aria-current={store.page?.id === page.id ? 'page' : undefined}
-						onclick={() => store.load(book.id, page.id)}>{page.title}</Button>
+				{#each outline(section) as page (page.id)}
+					<div style:padding-inline-start={`calc(var(--space-3) * ${page.depth})`}>
+						<Button variant="ghost" disabled={locked}
+							aria-current={store.page?.id === page.id ? 'page' : undefined}
+							onclick={() => store.load(book.id, page.id)}>{page.title}</Button>
+					</div>
 				{/each}
 			{/each}
 		{/if}
