@@ -36,25 +36,32 @@ export function hasRichText(note: Note): boolean {
 		|| block.content?.some((leaf: { marks?: unknown }) => leaf.marks));
 }
 
-// Keep node order, mark attributes and nested list structure from the
-// canonical document. Replacing text never promotes markup to HTML.
-export function textSegments(content: Record<string, unknown>) {
-	const segments: string[] = [];
-	const visit = (node: Record<string, unknown>) => {
-		if (typeof node.text === 'string') segments.push(node.text);
-		if (Array.isArray(node.content)) node.content.forEach(visit);
-	};
-	visit(content);
-	return segments;
+export type NoteNode = {
+	type: string;
+	content?: NoteNode[];
+	text?: string;
+	attrs?: { checked?: boolean; start?: number };
+	marks?: { type: string; attrs?: { href: string } }[];
+};
+
+export function draftDocument(content: Note['content']) {
+	const doc = structuredClone(content) as NoteNode;
+	function prepare(node: NoteNode) {
+		if (node.type === 'paragraph' && !node.content?.length) {
+			node.content = [{ type: 'text', text: '' }];
+		}
+		node.content?.forEach(prepare);
+	}
+	prepare(doc);
+	return doc;
 }
 
-export function withSegments(content: Record<string, unknown>, segments: string[]) {
-	const copy = structuredClone(content);
-	let index = 0;
-	const visit = (node: Record<string, unknown>) => {
-		if (typeof node.text === 'string') node.text = segments[index++];
-		if (Array.isArray(node.content)) node.content.forEach(visit);
-	};
-	visit(copy);
-	return copy;
+export function validLink(href: string) {
+	return href.length <= 2048 && /^(?:https?:\/\/[^/\s]+|mailto:.+)/i.test(href)
+		&& !/\s/.test(href);
+}
+
+export function linksValid(node: NoteNode): boolean {
+	return !node.marks?.some(mark => mark.type === 'link' && !validLink(mark.attrs?.href ?? ''))
+		&& (node.content?.every(linksValid) ?? true);
 }

@@ -1,18 +1,25 @@
+<svelte:options runes={true} />
+
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { Button, Input, Textarea } from '$lib/components/ui';
+	import { Button, Checkbox, Input, Select, Textarea } from '$lib/components/ui';
 	import type { NotesStore } from '$lib/notes/store.svelte';
-	import { hasRichText, noteText, plainDocument, textSegments, withSegments } from '$lib/notes/types';
+	import { draftDocument, hasRichText, linksValid, noteText, plainDocument, validLink, type NoteNode } from '$lib/notes/types';
 	import { t } from '$lib/i18n';
+	import { outline, parentOptions } from '$lib/notes/outline';
+	import MoveNotePage from './MoveNotePage.svelte';
 	import ShareNoteDialog from './ShareNoteDialog.svelte';
 	import NoteAttachments from './NoteAttachments.svelte';
 
 	let { store }: { store: NotesStore } = $props();
 	const page = untrack(() => store.page);
 	const original = noteText(page?.content);
-	const rich = !!page && hasRichText(page);
-	const initial = rich && page ? textSegments(page.content) : [];
-	let segments = $state([...initial]);
+	const draft = draftDocument(page?.content ?? plainDocument(''));
+	const initial = JSON.stringify(draft);
+	let doc = $state(draft);
+	let rich = $state(!!page && hasRichText(page));
+	let parent = $state('');
+	const section = $derived(store.tree?.sections.find(s => s.id === (page?.sectionId ?? store.draftSection)));
 	let title = $state(page?.title ?? '');
 	let text = $state(original);
 	let files = $state.raw<File[]>([]);
@@ -23,20 +30,87 @@
 
 	$effect(() => {
 		store.dirty = title !== (page?.title ?? '') || text !== original || files.length > 0
-			|| segments.some((part, index) => part !== initial[index]);
+			|| !!parent || (rich && JSON.stringify(doc) !== initial);
 	});
 
+	function format() {
+		if (!rich) {
+			doc = draftDocument(plainDocument(text));
+			rich = true;
+		}
+	}
+
+	function append(kind: string) {
+		format();
+		const blocks = doc.content ??= [];
+		const paragraph = { type: 'paragraph', content: [{ type: 'text', text: '' }] };
+		if (kind === 'paragraph') blocks.push(paragraph);
+		else {
+			const list = blocks.at(-1);
+			const item = { type: kind === 'taskList' ? 'taskItem' : 'listItem',
+				content: [paragraph] };
+			if (list?.type === kind) (list.content ??= []).push(item);
+			else blocks.push({ type: kind, content: [item] });
+		}
+	}
+
+	function setLink(node: NoteNode, href: string) {
+		const marks = node.marks?.filter(mark => mark.type !== 'link') ?? [];
+		if (href) marks.push({ type: 'link', attrs: { href } });
+		if (marks.length) node.marks = marks;
+		else delete node.marks;
+	}
+
 	function save() {
-		const content = page && rich ? withSegments(page.content, segments)
+		const content = rich ? (page && JSON.stringify(doc) === initial ? page.content : $state.snapshot(doc))
 			: page && original === text ? page.content : plainDocument(text);
-		const body = { title, content };
-		const section = store.draftSection;
+		const body = { title, content, ...(parent ? { parentPageId: parent } : {}) };
+		const sectionId = store.draftSection;
 		const selected = files;
 		store.write(api => page ? api.save(page.id, {
 			...body, baseRevision: page.revision, categories: page.categories, color: page.color
-		}) : api.create(section, body, selected));
+		}) : api.create(sectionId, body, selected));
 	}
 </script>
+
+{#snippet renderNode(node: NoteNode)}
+	{#if node.type === 'text'}
+		{@const href = node.marks?.find(mark => mark.type === 'link')?.attrs?.href ?? ''}
+		{#if canEdit}
+			<Textarea label={t('notes.body')} rows={2} value={node.text ?? ''}
+				oninput={e => { node.text = e.currentTarget.value; }} disabled={store.blocked} />
+			<Input label={t('notes.link')} value={href} maxlength={2048} disabled={store.blocked}
+				error={href && !validLink(href) ? t('notes.invalidLink') : undefined}
+				oninput={e => setLink(node, e.currentTarget.value)} />
+		{:else if validLink(href)}
+			<a {href} rel="noreferrer noopener" target="_blank">{node.text}</a>
+		{:else}
+			{node.text}
+		{/if}
+	{:else}
+		{#if node.type === 'taskItem'}
+			<Checkbox label={t('notes.done')} disabled={!canEdit || store.blocked}
+				checked={node.attrs?.checked ?? false}
+				onchange={e => { node.attrs = { checked: e.currentTarget.checked }; }} />
+		{/if}
+		{#each node.content ?? [] as child, i (child)}
+			{#if child.type === 'text'}
+				{@render renderNode(child)}
+			{:else}
+				{@const item = child.type === 'listItem' || child.type === 'taskItem'}
+				<div class="block">
+					{#if node.type === 'orderedList'}{(node.attrs?.start ?? 1) + i}.
+					{:else if node.type === 'bulletList'}•{/if}
+					{@render renderNode(child)}
+					{#if canEdit && (node.type === 'doc' || (item && (node.content?.length ?? 0) > 1))}
+						<Button variant="ghost" disabled={store.blocked}
+							onclick={() => { node.content?.splice(i, 1); }}>{t('common.remove')}</Button>
+					{/if}
+				</div>
+			{/if}
+		{/each}
+	{/if}
+{/snippet}
 
 {#if page}
 	<div>
@@ -48,27 +122,40 @@
 	<Input label={t('notes.title')} bind:value={title} maxlength={200} disabled={store.blocked}/>
 	{#if rich}
 		<p>{t('notes.rich')}</p>
-		{#each segments as segment, i (i)}
-			<Textarea label={t('notes.body') + ' ' + (i + 1)} rows={2}
-				value={segment} oninput={e => { segments[i] = e.currentTarget.value; }} disabled={store.blocked}/>
-		{/each}
+		{@render renderNode(doc)}
 	{:else}
 		<Textarea label={t('notes.body')} bind:value={text} rows={12} disabled={store.blocked}/>
+		<Button variant="secondary" disabled={store.blocked} onclick={format}>{t('notes.links')}</Button>
 	{/if}
-	{#if !page}
+	<div>
+		<Button variant="secondary" disabled={store.blocked} onclick={() => append('paragraph')}>{t('notes.paragraph')}</Button>
+		<Button variant="secondary" disabled={store.blocked} onclick={() => append('bulletList')}>{t('notes.bullet')}</Button>
+		<Button variant="secondary" disabled={store.blocked} onclick={() => append('orderedList')}>{t('notes.number')}</Button>
+		<Button variant="secondary" disabled={store.blocked} onclick={() => append('taskList')}>{t('notes.task')}</Button>
+	</div>
+	{#if !page && section?.pages.length}
+		<Select label={t('notes.parent')} bind:value={parent} disabled={store.blocked || !!files.length}
+			options={parentOptions(outline(section), t('notes.root'))} />
+	{/if}
+	{#if !page && parent}
+		<p>{t('notes.subpageFiles')}</p>
+	{:else if !page}
 		<label>{t('notes.files')}
 			<input type="file" multiple disabled={store.blocked}
 				onchange={e => { files = Array.from(e.currentTarget.files ?? []); }}/>
 		</label>
 	{/if}
 	<div>
-		<Button disabled={store.blocked || !title.trim() || !store.dirty} onclick={save}>{t('common.save')}</Button>
+		<Button disabled={store.blocked || !title.trim() || !store.dirty || (rich && !linksValid(doc))} onclick={save}>{t('common.save')}</Button>
 		<Button variant="secondary" disabled={store.blocked}
 			onclick={() => store.load(store.tree?.notebook.id, page?.id)}>{t('common.cancel')}</Button>
 	</div>
 {:else}
 	<h2>{title}</h2>
-	<div class="content">{text}</div>
+	<div class="content">{#if rich}{@render renderNode(doc)}{:else}{text}{/if}</div>
+{/if}
+{#if page?.permissions.canManage && section && store.tree && section.pages.some(row => row.id === page.id)}
+	<MoveNotePage {store} {page} source={section} sections={store.tree.sections} />
 {/if}
 {#if page && store.files}
 	<NoteAttachments {store} {page} list={store.files} />
@@ -83,5 +170,6 @@
 {/if}
 
 <style>
+	.block { margin-block: var(--space-2); padding-inline-start: var(--space-2); }
 	.content { white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

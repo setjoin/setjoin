@@ -1120,6 +1120,14 @@ and Teams remain pending.
 The [Notes route](src/routes/notes/+page.svelte) requires explicit Notes access in
 the current member session. Each discovery generation owns a new in-memory
 [store](src/lib/notes/store.svelte.ts). No Notes data enters offline storage.
+The [outline](src/lib/notes/outline.ts) groups rows by parent in server order.
+Owners can create subpages and [move a subtree](src/lib/components/notes/MoveNotePage.svelte)
+within one notebook using both section versions and an optional sibling anchor.
+Add files to a subpage after creation because multipart creation has no parent field.
+The [editor](src/lib/components/notes/NotePageEditor.svelte) edits v1 paragraphs,
+ordered and bulleted lists, link marks and task status. Confirmed writes clear old
+hits and repeat the active search. See `NotePageEditor.test.ts` and `store.test.ts`.
+
 Owners create shared notebooks, select visible directory members and confirm an
 independent copy against the displayed audience and source revision. Copying
 excludes mail references. Editors preserve existing formatted text segments
@@ -4109,6 +4117,8 @@ Visual parity: check at 360/768/1024/1440px widths, light + dark theme, EN + 中
 ---
 
 ## 7. Child DOX Index
+
+- [Notes pages and sharing](#notes-sharing) covers the editor, page hierarchy and live access changes.
 
 - `DESIGN.md` — the **design contract** for this area: ratifies the M0–M9 decisions (flat-over-glass, indigo-only accent `#4A50D0`, the 4px grid, IBM Plex Sans plus system-first CJK and physically sharded self-hosted Noto fallback, the dot+colour+icon status convention, the AA `--text-caption` rule, the documented inline-style exceptions, and the token-only contract extended to spacing). The "why" behind `src/lib/theme/`.
 - [Browser evidence](e2e/DOX.md#same-revision-candidate-review) separates repeatability on one candidate from scheduled stability.

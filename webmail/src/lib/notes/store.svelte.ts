@@ -174,7 +174,8 @@ export class NotesStore {
 				this.notice = t(value.outcome === 'conflict_copy' ? 'notes.conflict' : 'notes.saved');
 				this.#clearPage();
 				this.members = undefined;
-				this.load(value.notebookId ?? book, value.pageId ?? page);
+				this.hits = undefined;
+				this.load(value.notebookId ?? book, value.pageId ?? page, this.query);
 			};
 		}, crypto.randomUUID());
 	}

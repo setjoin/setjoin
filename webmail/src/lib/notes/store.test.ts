@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { NotesStore } from './store.svelte';
-import { plainDocument, textSegments, withSegments } from './types';
+import { draftDocument, plainDocument } from './types';
 
 vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));
 const calls = vi.hoisted(() => vi.fn());
@@ -49,13 +49,27 @@ describe('Notes security epoch', () => {
 		expect(calls.mock.calls.at(-1)?.[1]).toBe(key);
 	});
 
+	it('refreshes the active search after a confirmed write', async () => {
+		const store = new NotesStore(() => true);
+		store.query = 'Agenda';
+		store.hits = { items: [], nextCursor: 'old' };
+		const search = vi.fn().mockResolvedValue({ items: [] });
+		calls.mockReturnValue({ books: async () => ({ notebooks: [] }), search });
+		store.write(async () => ({ outcome: 'saved' }));
+		await vi.waitFor(() => expect(search).toHaveBeenCalledWith('Agenda'));
+		expect(store.hits).toEqual({ items: [] });
+	});
+
 	it('keeps author formatting and leaves the original untouched', () => {
 		const doc = plainDocument('Original');
 		const content = { ...doc, content: [{ type: 'paragraph', content: [
 			{ type: 'text', marks: [{ type: 'bold' }], text: 'Original' }
 		] }] };
-		const edited = withSegments(content, ['Edited']);
-		expect(textSegments(content)).toEqual(['Original']);
+		const edited = draftDocument(content);
+		const leaf = edited.content?.[0].content?.[0];
+		if (!leaf) throw new Error('Missing paragraph text');
+		leaf.text = 'Edited';
+		expect(content.content[0].content[0].text).toBe('Original');
 		expect(edited.content).toEqual([{ type: 'paragraph', content: [
 			{ type: 'text', marks: [{ type: 'bold' }], text: 'Edited' }
 		] }]);

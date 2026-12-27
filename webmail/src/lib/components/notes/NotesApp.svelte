@@ -1,4 +1,7 @@
+<svelte:options runes={true} />
+
 <script lang="ts">
+	import { outline } from '$lib/notes/outline';
 	import { onMount } from 'svelte';
 	import { get } from 'svelte/store';
 	import { Button, Checkbox, Dialog, Input, ListSkeleton, Select } from '$lib/components/ui';
@@ -95,10 +98,12 @@
 					<Button variant="secondary" disabled={locked}
 						onclick={() => store.newPage(section.id)}>{t('notes.newPage')}</Button>
 				{/if}
-				{#each section.pages as page (page.id)}
-					<Button variant="ghost" disabled={locked}
-						aria-current={store.page?.id === page.id ? 'page' : undefined}
-						onclick={() => store.load(book.id, page.id)}>{page.title}</Button>
+				{#each outline(section) as page (page.id)}
+					<div style:padding-inline-start={`calc(var(--space-3) * ${page.depth})`}>
+						<Button variant="ghost" disabled={locked}
+							aria-current={store.page?.id === page.id ? 'page' : undefined}
+							onclick={() => store.load(book.id, page.id)}>{page.title}</Button>
+					</div>
 				{/each}
 			{/each}
 		{/if}

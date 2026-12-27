@@ -5,6 +5,9 @@ const edge = createEdgeClient({ cache: 'no-store', timeoutMs: 120_000,
 	allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 403] });
 
 type Result<T> = { data?: T; error?: unknown; response: Response };
+type PageDraft = components['schemas']['Notes.CreateAttachedPageRequest']['metadata']
+	& Pick<components['schemas']['Notes.CreatePageRequest'], 'parentPageId'>;
+
 function result<T>({ data, error, response }: Result<T>): T {
 	if (!response.ok || data === undefined) throw toEdgeProblemError(error, response);
 	return data;
@@ -56,7 +59,8 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 		createSection: (id: string, title: string) => edge.POST('/api/notes/notebooks/{id}/sections', {
 			signal, params: { path: { id }, header }, body: { title }
 		}).then(mutation),
-		create: (id: string, body: components['schemas']['Notes.CreateAttachedPageRequest']['metadata'], files: File[]) => {
+		create: (id: string, body: PageDraft, files: File[]) => {
+			if (files.length && body.parentPageId) throw new Error('Subpages require separate attachment upload');
 			const params = { path: { id }, header };
 			return (files.length
 				? edge.POST('/api/notes/sections/{id}/pages-with-attachments', {
@@ -65,6 +69,10 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 				: edge.POST('/api/notes/sections/{id}/pages', { signal, params, body })
 			).then(mutation);
 		},
+		move: (pageId: string, body: components['schemas']['Notes.MovePageRequest']) =>
+			edge.POST('/api/notes/{pageId}/move', {
+				signal, params: { path: { pageId }, header }, body
+			}).then(mutation),
 		save: (pageId: string, body: components['schemas']['Notes.SavePageRequest']) =>
 			edge.PATCH('/api/notes/{pageId}', {
 				signal, params: { path: { pageId }, header }, body
