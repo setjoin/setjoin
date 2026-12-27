@@ -243,6 +243,20 @@ against the pinned base and never consumes edits. No desktop or upload wiring.
 
 Run `cargo test --locked -p setjoin-office --lib office_offline_journal::`
 in `server/` for recovery, isolation and reconnect cases.
+## PPTX playback (D04 Stage A #1034)
+
+[`Playback`](src/pptx_playback.rs) binds one authenticated run to a tenant,
+actor, Drive node and source version. Supply the decoded basic deck with
+notes and complete review threads. It uses the [slideshow controller](../../presentation-format/DOX.md#slideshow-controller-and-dual-screen-privacy-1034)
+for keys, jumps, timer and preview. Only the [visible projection](../../presentation-format/src/presenter_notes_isolator.rs)
+goes to the audience. Effects and animations are outside this slice.
+
+On entry, every display change and exit, cancel queued frames and blank all
+surfaces before acknowledging the latest barrier. Confirm distinct private
+and audience displays explicitly. Single output is audience-only. Use
+`Screens::Off` for mirrored or uncertain layouts and to release focus on exit.
+Synthetic unit tests cover the in-memory plan. Windows dual-monitor capture
+and PowerPoint LTSC 2024 comparison remain unverified.
 
 ## Basic PPTX transitions (#1141)
 

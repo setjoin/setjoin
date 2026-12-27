@@ -1568,6 +1568,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Pivot chart refresh](crates/domains/office/DOX.md#pivot-chart-refresh-c07-stage-a-1162) checks source, pivot and chart bindings in memory.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [workbook data model policy](crates/domains/office/DOX.md#workbook-data-model-policy-c12-1163-stage-a).
 - [XLSX coauthoring policy](crates/domains/office/DOX.md#xlsx-coauthoring-policy-c16-stage-a-1173) checks edit revisions, pending drafts and comment threads in memory.
+- [D04 PPTX playback](crates/domains/office/DOX.md#pptx-playback-d04-stage-a-1034) guards in-memory display changes and focus restoration with an acknowledged blank on all surfaces.
 - [Basic PPTX transitions](crates/domains/office/DOX.md#basic-pptx-transitions-1141) validate direction and timing, then sample D06 slide layers with a reduced-motion option.
 - [PPTX version handoff](crates/domains/office/DOX.md#pptx-version-handoff-1068) covers P11 Stage A validation and the in-memory Drive head comparison.
 - [D16 deck coauthoring policy](crates/domains/office/DOX.md#d16-deck-coauthoring-policy-1146) covers shape conflicts, version checks and anchored comments in memory.
