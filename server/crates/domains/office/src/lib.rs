@@ -12,6 +12,7 @@ pub mod pdf_oracle_harness;
 pub mod pdf_sidecar;
 pub mod pptx_basic_transition;
 pub mod pptx_coauthor_policy;
+pub mod pptx_complex_transition;
 pub mod pptx_handoff;
 pub mod pptx_morph_transition;
 pub mod sidecar_admin_policy;
