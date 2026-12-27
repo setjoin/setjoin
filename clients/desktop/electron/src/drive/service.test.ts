@@ -623,6 +623,69 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		};
 	}
 
+	it.each(['membership loss', 'folder re-inclusion'])('reconciles Windows roots on %s without a content change', async (scenario) => {
+		const native = sqliteBackedNative();
+		const server = new FakeDriveServer();
+		server.addSpace(1, 'Team');
+		const create = async (name: string, kind: string, parentId: number | null) => {
+			const response = await server.fetch('/nodes', {
+				method: 'POST', body: JSON.stringify({ spaceId: 1, name, kind, parentId }),
+			});
+			return ((await response.json()) as { id: number }).id;
+		};
+		const folder = await create('docs', 'folder', null);
+		const file = await create('memo.txt', 'file', folder);
+		const bytes = new TextEncoder().encode('memo');
+		const sha = createHash('sha256').update(bytes).digest('hex');
+		await server.fetch(`/chunks/${sha}?space=1`, { method: 'PUT', body: bytes });
+		await server.fetch(`/files/${file}/versions`, {
+			method: 'POST', body: JSON.stringify({
+				contentSha256: sha, size: bytes.length, baseVersionId: null,
+				manifest: [{ sha256: sha, size: bytes.length }], deviceLabel: 'other-device',
+			}),
+		});
+		const windowsRoots = new WindowsRoots(userDataDir, {
+			choose: async () => mirrorBase, review: async () => true, failed: async () => {},
+		});
+		vi.spyOn(windowsRoots, 'select').mockResolvedValue({
+			root: mirrorBase, refresh: async () => {}, includes: () => true, check: async () => {},
+		});
+		let admitted = true;
+		const forward = wrapFakeDriveForService(server);
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, windowsRoots,
+			fetchFn: (input, init) => !admitted && new URL(input).pathname.endsWith('/spaces')
+				? Promise.resolve(jsonResponse([])) : forward(input, init),
+			deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+		});
+		const configure = async (excludes: string[]) => {
+			await svc.configure({ serverOrigin: 'https://drive.example.test',
+				spaces: [{ spaceId: 1, excludes, acceptUnmanagedAclRisk: true }] });
+			await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3600000).toISOString());
+			await svc.flushSyncCoordinator();
+		};
+		const target = path.join(mirrorBase, 'docs', 'memo.txt');
+		try {
+			if (scenario === 'folder re-inclusion') {
+				await configure(['docs']);
+				await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+				await configure([]);
+				expect(await readFile(target, 'utf8')).toBe('memo');
+			} else {
+				await configure([]);
+				expect(await readFile(target, 'utf8')).toBe('memo');
+				admitted = false;
+				await configure([]);
+				expect(svc.activeRoots()).toEqual([]);
+				await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+				expect(native.db.prepare('SELECT 1 FROM dc_mirror WHERE node_id = ?').get(file)).toBeUndefined();
+			}
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
+	});
+
 	it('reconciles a lost-response create returning BZ260 without overwriting the server node or wedging later files', async () => {
 		const native = sqliteBackedNative();
 		const server = new FakeDriveServer();

@@ -208,7 +208,7 @@ class MemContentStore implements MirrorContentStore {
 }
 
 async function makeHarness(
-	overrides: Partial<Pick<EngineDeps, 'deviceLabel' | 'todayYmd' | 'isExcluded'>> = {},
+	overrides: Partial<Pick<EngineDeps, 'deviceLabel' | 'todayYmd' | 'isExcluded' | 'includesHead'>> = {},
 	storeOverride?: MemContentStore,
 ) {
 	const db = memDb();
@@ -224,6 +224,7 @@ async function makeHarness(
 		store,
 		spaceId: 1,
 		deviceLabel: overrides.deviceLabel ?? 'bobs-laptop',
+		includesHead: overrides.includesHead,
 		isExcluded: overrides.isExcluded ?? (() => false),
 		todayYmd: overrides.todayYmd ?? (() => '2026-07-09'),
 		now: () => clock,
@@ -774,8 +775,8 @@ describe('SyncEngine — local upsert -> chunk dedup -> putVersion', () => {
 });
 
 describe('SyncEngine — ACL visibility and revocation', () => {
-	async function seedRevokedFile() {
-		const harness = await makeHarness();
+	async function seedRevokedFile(includesHead?: EngineDeps['includesHead']) {
+		const harness = await makeHarness({ includesHead });
 		const { index, store } = harness;
 		await index.setSyncState(1, { version: 2, contentState: '5', accessCursor: 'acl-old', aclEpoch: '1' });
 		await index.upsertNode(meta({ nodeId: 7, name: 'private.txt', capabilities: ['read_metadata', 'download'] }));
@@ -830,6 +831,29 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 		expect(http.putVersionCalls).toEqual([]);
 		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
 		expect((await index.issues(1)).map((issue) => issue.code)).toContain('permission-denied');
+	});
+
+	it('purges a visible metadata-only file before advancing the ACL cursor', async () => {
+		const { engine, http, index, store } = await seedRevokedFile(() => false);
+		http.accessPage = { cursor: 'new', epoch: '2', invalidations: [], hasMore: false, fullReconcile: true };
+		http.treeByParent.set(null, [meta({ nodeId: 7, name: 'private.txt', capabilities: ['read_metadata'] })]);
+		http.changesBySince.set(ANCHOR, { resync: false, newState: '6', changed: [], hasMore: false });
+		await engine.reconcileVisibility();
+		expect(store.revokeCalls).toEqual([{ nodeId: 7, forceQuarantine: true }]);
+		expect(store.manifests.has(7)).toBe(false);
+		expect(await index.getMirror(7)).toBeNull();
+		expect(await index.getNode(7)).toBeTruthy();
+		expect((await index.getSyncState(1)).accessCursor).toBe('new');
+	});
+
+	it('commits revocations even when an earlier visible head cannot fit', async () => {
+		const { engine, http, index, store } = await seedRevokedFile(() => { throw new Error('Insufficient space'); });
+		http.treeByParent.set(null, [meta({ capabilities: ['download'] })]);
+		http.changesBySince.set(ANCHOR, { resync: false, newState: '6', changed: [], hasMore: false });
+		await expect(engine.reconcileVisibility()).rejects.toThrow('Insufficient space');
+		expect(store.manifests.has(7)).toBe(false);
+		expect(await index.getMirror(7)).toBeNull();
+		expect((await index.getSyncState(1)).contentState).toBe('5');
 	});
 
 	it('quarantines pending outbound work and advances all cursors only after revoke persists', async () => {

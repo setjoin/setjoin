@@ -18,7 +18,7 @@ vi.mock('node:fs/promises', () => ({
 	readdir: (file: string) => fs.readdir(local(file)),
 	readFile: (file: string) => fs.readFile(local(file), 'utf8'),
 	writeFile: (file: string, body: string, options: { flag: string }) => fs.writeFile(local(file), body, options),
-	rename: (from: string, to: string) => fs.rename(local(from), local(to)),
+	rename: vi.fn((from: string, to: string) => fs.rename(local(from), local(to))),
 	rm: (file: string) => fs.rm(local(file), { force: true }),
 	statfs: async () => ({ bavail: 5n, bsize: 1n }),
 }));
@@ -77,6 +77,7 @@ it('pins the full binding, excludes restricted rows and checks the exact head be
 	await session!.refresh();
 	expect(session!.includes(file, file.name)).toBe(true);
 	expect(session!.includes(restricted, restricted.name)).toBe(false);
+	expect(session!.downloadRevoked?.(restricted.nodeId)).toBe(true);
 	await session!.check(2, file.name, plan);
 	await expect(session!.check(3, restricted.name, plan)).rejects.toThrow();
 	await expect(session!.check(2, file.name, { ...plan, headVersionId: 43 })).rejects.toThrow();
@@ -89,6 +90,27 @@ it('pins the full binding, excludes restricted rows and checks the exact head be
 	input.serverOrigin = 'https://second.example.test';
 	expect(await select()).toBeNull();
 	await fs.unlink(local(marker));
+	await expect(session!.check(2, file.name, plan)).rejects.toThrow();
+});
+
+it('rolls back the first marker and permits retry after a failed registry rename', async () => {
+	const { select } = fixture();
+	const { rename } = await import('node:fs/promises');
+	vi.mocked(rename).mockRejectedValueOnce(new Error('Registry unavailable'));
+	expect(await select()).toBeNull();
+	expect(await fs.readdir(local(root))).toEqual([]);
+	expect(await fs.readdir(local(profile))).toEqual([]);
+	expect((await select())?.root).toBe(root);
+});
+
+it('allows cleanup on shortfall but refuses the oversized head', async () => {
+	const { select, file, restricted, plan } = fixture();
+	const session = await select();
+	file.sizeBytes = 6;
+	await session!.refresh();
+	expect(session!.capacityShortfall).toBe(true);
+	expect(session!.includes(restricted, restricted.name)).toBe(false);
+	expect(() => session!.includes(file, file.name)).toThrow('Insufficient space');
 	await expect(session!.check(2, file.name, plan)).rejects.toThrow();
 });
 

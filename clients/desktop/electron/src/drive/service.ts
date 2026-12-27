@@ -114,6 +114,7 @@ interface SpaceRuntime {
 	lastSyncMs: number | null;
 	lastPolledAtMs: number;
 	verifyBeforeNextPass: boolean;
+	reconcileOnNextPass: boolean;
 	replayStoppedChanges: boolean;
 	watchScope: WatchScope | null;
 	manualResyncRequested: boolean;
@@ -645,7 +646,9 @@ export class MirrorService {
 				await rt.mirror.stop();
 				this.spaces.delete(id); // files stay on disk -- un-mirroring never deletes
 			} else {
-				rt.excludes = this.pendingSpaces.find((s) => s.spaceId === id)?.excludes ?? rt.excludes;
+				const next = this.pendingSpaces.find((s) => s.spaceId === id)?.excludes ?? rt.excludes;
+				if (rt.excludes.some((prefix) => !next.includes(prefix))) rt.reconcileOnNextPass = true;
+				rt.excludes = next;
 			}
 		}
 		for (const id of this.blockedSpaces.keys()) {
@@ -669,10 +672,14 @@ export class MirrorService {
 		for (const cfg of this.pendingSpaces) {
 			const remoteSpace = remoteById.get(cfg.spaceId);
 			const name = remoteSpace?.name ?? `space-${cfg.spaceId}`;
-			if (cfg.acceptUnmanagedAclRisk !== true || (this.deps.windowsRoots && (!remoteSpace ||
-				remoteSpace.classification !== 'regular' || remoteSpace.aclMode !== 'acl'))) {
+			if (cfg.acceptUnmanagedAclRisk !== true || (this.deps.windowsRoots && (
+				remoteSpace?.classification !== 'regular' || remoteSpace.aclMode !== 'acl'))) {
 				const active = this.spaces.get(cfg.spaceId);
-				if (active) {
+				if (active && !remoteSpace && this.deps.windowsRoots) {
+					await this.syncCoordinator.handleScopeRevoked({
+						scopeKind: 'space', scopeId: String(cfg.spaceId), reason: 'server_confirmed_space_revoked',
+					});
+				} else if (active) {
 					this.adapterUnsubs.get(cfg.spaceId)?.();
 					this.adapterUnsubs.delete(cfg.spaceId);
 					await active.mirror.stop();
@@ -682,7 +689,13 @@ export class MirrorService {
 				continue;
 			}
 			this.blockedSpaces.delete(cfg.spaceId);
-			if (this.spaces.has(cfg.spaceId)) continue;
+			const existing = this.spaces.get(cfg.spaceId);
+			if (existing) {
+				if (existing.reconcileOnNextPass && !this.paused) {
+					this.syncCoordinator.trigger({ kind: 'space', id: String(cfg.spaceId) }, { immediate: true });
+				}
+				continue;
+			}
 			const http = this.makeHttp();
 			let selection: RootSession | undefined;
 			if (this.deps.windowsRoots) {
@@ -727,6 +740,7 @@ export class MirrorService {
 				spaceId: cfg.spaceId,
 				deviceLabel: this.deps.deviceLabel,
 				includesHead: selection?.includes,
+				downloadRevoked: selection?.downloadRevoked,
 				isExcluded: (relPath) => (this.spaces.get(cfg.spaceId)?.excludes ?? excludes).some((ex) => relPath === ex || relPath.startsWith(`${ex}/`)),
 				todayYmd: () => new Date().toISOString().slice(0, 10),
 				now: () => Date.now(),
@@ -744,6 +758,7 @@ export class MirrorService {
 				lastSyncMs: null,
 				lastPolledAtMs: 0,
 				verifyBeforeNextPass: false,
+				reconcileOnNextPass: false,
 				replayStoppedChanges: remoteSpace !== undefined,
 				watchScope: userId === null ? null : { serverOrigin: checkedOrigin, userId, spaceId: cfg.spaceId, root },
 				manualResyncRequested: false,
@@ -972,6 +987,16 @@ export class MirrorService {
 			exec?.fence?.assertCommitAllowed();
 			await rt.selection?.refresh();
 			exec?.fence?.assertCommitAllowed();
+			if (rt.selection?.capacityShortfall || rt.reconcileOnNextPass) {
+				// Consume before awaiting so a concurrent configuration change survives.
+				rt.reconcileOnNextPass = false;
+				try {
+					await rt.engine.reconcileVisibility(exec);
+				} catch (error) {
+					rt.reconcileOnNextPass = true;
+					throw error;
+				}
+			}
 			const intake = async (change: LocalChange) => {
 				exec?.fence?.assertCommitAllowed();
 				await rt.engine.onLocalChange(change);

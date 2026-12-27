@@ -117,7 +117,9 @@ interface Registry {
 export interface RootSession {
 	root: string;
 	refresh(): Promise<void>;
+	readonly capacityShortfall?: boolean;
 	includes(meta: NodeMeta, relPath: string): boolean;
+	downloadRevoked?(nodeId: number): boolean;
 	check(nodeId: number, relPath: string, plan: DownloadPlan): Promise<void>;
 }
 
@@ -203,8 +205,8 @@ export class WindowsRoots {
 		const verify = async () => {
 			const target = await observe(root);
 			const marker = target.rootMarker;
-			const parsed = marker?.state === 'present' && parseRootMarker(marker.value);
-			if (!parsed || !parsed.ok || parsed.marker.managerId !== registry.managerId ||
+			const parsed = marker?.state === 'present' ? parseRootMarker(marker.value) : undefined;
+			if (!parsed?.ok || parsed.marker.managerId !== registry.managerId ||
 				rootBindingKey(parsed.marker.binding) !== rootBindingKey(binding) ||
 				!target.canonicalPath || windowsPathRelation(root, target.canonicalPath) !== 'same' ||
 				target.entryNames?.some((n) => n.toLowerCase() !== ROOT_MARKER_FILE_NAME && isReservedRootEntryName(n)) ||
@@ -216,20 +218,28 @@ export class WindowsRoots {
 		}
 		if (!known) {
 			if ((await fs.readdir(root)).length || !current()) throw new Error('Selection changed');
-			await fs.writeFile(path.join(root, ROOT_MARKER_FILE_NAME), serializeRootMarker(decision.marker), { flag: 'wx' });
-			await verify();
-			registry.roots.push({ path: root, managerId: registry.managerId, binding });
+			const markerPath = path.join(root, ROOT_MARKER_FILE_NAME);
+			const contents = serializeRootMarker(decision.marker);
 			const temp = this.file + '.' + randomUUID();
+			registry.roots.push({ path: root, managerId: registry.managerId, binding });
 			await fs.writeFile(temp, JSON.stringify(registry), { flag: 'wx' });
 			try {
-				await fs.rename(temp, this.file);
+				await fs.writeFile(markerPath, contents, { flag: 'wx' });
+				try {
+					await verify();
+					await fs.rename(temp, this.file);
+				} catch (error) {
+					if (await fs.readFile(markerPath, 'utf8') === contents) await fs.rm(markerPath);
+					throw error;
+				}
 			} finally {
 				await fs.rm(temp, { force: true });
 			}
 		}
 		await verify();
 		let allowed = new Map<number, PlannedDownload>();
-		let excluded = new Set<number>();
+		let excluded = new Map<number, string>();
+		let shortfall = false;
 		return {
 			root,
 			async refresh() {
@@ -238,16 +248,25 @@ export class WindowsRoots {
 				const next = await decide();
 				// A complete loss of download grants must still allow the engine
 				// to reconcile revocations, with an empty download allowlist.
-				if (next.blockers.some((b) => b.code !== 'download-not-confirmed')) {
+				if (next.blockers.some((b) => b.code !== 'download-not-confirmed' && b.code !== 'capacity-shortfall')) {
 					throw new Error('Drive preflight blocked');
 				}
-				excluded = new Set(next.excluded.map((file) => file.nodeId));
+				excluded = new Map(next.excluded.map((file) => [file.nodeId, file.reason]));
 				allowed = new Map(next.downloads.map((file) => [file.nodeId, file]));
+				shortfall = next.blockers.some((b) => b.code === 'capacity-shortfall');
+			},
+			get capacityShortfall() {
+				return shortfall;
+			},
+			downloadRevoked(nodeId) {
+				const reason = excluded.get(nodeId);
+				return reason === 'download-not-granted' || reason === 'traverse-only';
 			},
 			includes(meta, relPath) {
 				const file = allowed.get(meta.nodeId);
 				if (!file) {
 					if (excluded.has(meta.nodeId)) return false;
+					if (shortfall) throw new Error('Insufficient space');
 					throw new Error('Node outside snapshot');
 				}
 				if (meta.traverseOnly || (meta.capabilities !== undefined &&
