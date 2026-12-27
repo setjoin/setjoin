@@ -453,7 +453,10 @@ impl TotpSeedProvisionGuard {
             return Err(Denied);
         }
 
-        if !existing && self.slots.len() >= self.policy.capacity {
+        if !existing
+            && !self.slots.contains_key(&binding.user_id)
+            && self.slots.len() >= self.policy.capacity
+        {
             // Reclaim expired slots (closed or abandoned Pending) after authorize().
             self.slots.retain(|_, s| now < s.expires_at);
             if self.slots.len() >= self.policy.capacity {
