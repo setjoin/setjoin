@@ -80,6 +80,22 @@ describe('jmap client', () => {
 	});
 
 	describe('jmapCall', () => {
+		it('declares vendor mail alongside submission for isolated inline sends', async () => {
+			const mockFetch = vi.fn().mockResolvedValue({
+				ok: true, status: 200, json: async () => ({
+					methodResponses: [['EmailSubmission/set', { accountId: '71', created: { x: { id: '5' } } }, '0']],
+				}),
+			});
+			vi.stubGlobal('fetch', mockFetch);
+			const create = { x: { delegateMode: 'send_as', inlineEmail: { from: [{ email: 'shared@example.test' }] } } };
+			await emailSubmissionSet(create, '71', () => true);
+			const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+			expect(body.using).toEqual(expect.arrayContaining([
+				'urn:ietf:params:jmap:submission', 'urn:ietf:params:jmap:mail', 'urn:setjoin:params:jmap:mail',
+			]));
+			expect(body.methodCalls).toEqual([['EmailSubmission/set', { accountId: '71', create }, '0']]);
+		});
+
 		it('posts correct structure', async () => {
 			const mockFetch = vi.fn().mockResolvedValue({
 				ok: true,
@@ -580,6 +596,16 @@ describe('jmap client', () => {
 		] as const)('rejects %s without manufacturing an empty page', async (_case, fields) => {
 			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response('Email/query', fields)));
 			await expect(page()).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		it('requests follow-up times for both list and reading-pane loads', async () => {
+			const fetch = vi.fn().mockResolvedValue(response('Email/get', { list: [] }));
+			vi.stubGlobal('fetch', fetch);
+			for (const properties of [undefined, FULL_EMAIL_PROPS]) {
+				await emailGet(['7'], properties, undefined, '42');
+				const args = JSON.parse(fetch.mock.calls.at(-1)?.[1].body).methodCalls[0][1];
+				expect(args.properties).toEqual(expect.arrayContaining(['flagDueAt', 'flagReminderAt']));
+			}
 		});
 
 		it('keeps hosted decryption out of partial and unconfirmed reads', async () => {

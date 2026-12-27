@@ -365,6 +365,13 @@
 		transition: background var(--duration-fast) var(--ease-out);
 	}
 
+	@media (max-width: 767px), (pointer: coarse) {
+		.assist-suggested {
+			min-block-size: var(--touch-target-min);
+			min-inline-size: var(--touch-target-min);
+		}
+	}
+
 	.assist-suggested:hover {
 		background: var(--surface-hover);
 	}

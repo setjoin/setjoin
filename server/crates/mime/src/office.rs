@@ -31,8 +31,8 @@
 //!   targets a new version based on the supplied original version; this module
 //!   never authorizes overwriting the original.
 //!
-//! Known uncovered items (documented in the owning report): DDE/field-code
-//! analysis, arbitrary embedded formats, legacy OLE2 or ODF protection details,
+//! Word field instructions require external handling without evaluation.
+//! Known uncovered items: arbitrary embedded formats, legacy OLE2 or ODF protection details,
 //! digital signatures, full OOXML schema validation, real Office/external-app
 //! re-open evidence, and any wiring into `/office/choices`, launch, local-open,
 //! preview or search.
@@ -40,7 +40,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
-use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::events::{attributes::Attributes, BytesDecl, BytesRef, BytesStart, Event};
 use quick_xml::Reader as XmlReader;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -100,7 +100,7 @@ impl OfficeFamily {
 
 /// A caller-supplied authorization fact. This module never derives it from
 /// file metadata, feature switches, filenames or guessed ownership.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionState {
     Allowed,
@@ -117,12 +117,23 @@ pub enum PermissionState {
 ///
 /// `Unknown` is never treated as granted. `Default` is intentionally all
 /// `Unknown` so a caller cannot forget to supply authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PermissionFacts {
+    #[serde(deserialize_with = "permission_string")]
     pub read: PermissionState,
+    #[serde(deserialize_with = "permission_string")]
     pub download: PermissionState,
+    #[serde(deserialize_with = "permission_string")]
     pub edit: PermissionState,
+}
+
+// Serde also accepts externally tagged unit variants such as {"allowed":null}.
+fn permission_string<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<PermissionState, D::Error> {
+    use serde::{de::IntoDeserializer, Deserialize};
+    PermissionState::deserialize(String::deserialize(decoder)?.into_deserializer())
 }
 
 impl Default for PermissionFacts {
@@ -141,8 +152,8 @@ impl Default for PermissionFacts {
 /// `content_sha256` must be exactly 64 ASCII hex digits (case-insensitive, no
 /// surrounding whitespace), otherwise preflight blocks before inspecting
 /// content.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OriginalLocator {
     pub space_id: i64,
     pub node_id: i64,
@@ -280,6 +291,7 @@ pub enum ActiveContentKind {
     OleEmbedding,
     ExternalReference,
     AltChunk,
+    WordField,
     WebExtension,
     CustomUi,
 }
@@ -755,14 +767,12 @@ enum MimeHint {
     },
 }
 
+fn media_type_base(raw: &str) -> &str {
+    raw.split_once(';').map_or(raw, |(base, _)| base).trim()
+}
+
 fn mime_hint(declared: Option<&str>) -> Option<MimeHint> {
-    let raw = declared?;
-    let base = raw
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let base = media_type_base(declared?).to_ascii_lowercase();
     if base.is_empty() {
         return None;
     }
@@ -779,53 +789,41 @@ fn mime_hint(declared: Option<&str>) -> Option<MimeHint> {
         return Some(MimeHint::Generic);
     }
     let format = |family, shape| Some(MimeHint::Format { family, shape });
-    if base == "application/rtf" || base == "text/rtf" {
-        return format(OfficeFamily::Word, ExpectedShape::Rtf);
+    use ExpectedShape::{Csv, LegacyOle2, MacroOoxml, Ooxml, OpenDocument, Rtf};
+    use OfficeFamily::{Presentation, Sheet, Word};
+    match base.as_str() {
+        "application/rtf" | "text/rtf" => format(Word, Rtf),
+        "text/csv" | "application/csv" => format(Sheet, Csv),
+        "application/msword" => format(Word, LegacyOle2),
+        "application/vnd.ms-excel" => format(Sheet, LegacyOle2),
+        "application/vnd.ms-powerpoint" => format(Presentation, LegacyOle2),
+        "application/vnd.oasis.opendocument.text" => format(Word, OpenDocument),
+        "application/vnd.oasis.opendocument.spreadsheet" => format(Sheet, OpenDocument),
+        "application/vnd.oasis.opendocument.presentation" => format(Presentation, OpenDocument),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.template" => {
+            format(Word, Ooxml)
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.template" => {
+            format(Sheet, Ooxml)
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        | "application/vnd.openxmlformats-officedocument.presentationml.template"
+        | "application/vnd.openxmlformats-officedocument.presentationml.slideshow" => {
+            format(Presentation, Ooxml)
+        }
+        "application/vnd.ms-word.document.macroenabled.12"
+        | "application/vnd.ms-word.template.macroenabled.12" => format(Word, MacroOoxml),
+        "application/vnd.ms-excel.sheet.macroenabled.12"
+        | "application/vnd.ms-excel.template.macroenabled.12" => format(Sheet, MacroOoxml),
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12"
+        | "application/vnd.ms-powerpoint.template.macroenabled.12"
+        | "application/vnd.ms-powerpoint.slideshow.macroenabled.12" => {
+            format(Presentation, MacroOoxml)
+        }
+        _ => Some(MimeHint::Other),
     }
-    if base == "application/msword" {
-        return format(OfficeFamily::Word, ExpectedShape::LegacyOle2);
-    }
-    if base.contains("opendocument.text") {
-        return format(OfficeFamily::Word, ExpectedShape::OpenDocument);
-    }
-    if base.contains("opendocument.spreadsheet") {
-        return format(OfficeFamily::Sheet, ExpectedShape::OpenDocument);
-    }
-    if base.contains("opendocument.presentation") {
-        return format(OfficeFamily::Presentation, ExpectedShape::OpenDocument);
-    }
-    if base == "text/csv" || base == "application/csv" {
-        return format(OfficeFamily::Sheet, ExpectedShape::Csv);
-    }
-    if base.contains("wordprocessingml") || base.contains("ms-word") {
-        let shape = if base.contains("macroenabled") {
-            ExpectedShape::MacroOoxml
-        } else {
-            ExpectedShape::Ooxml
-        };
-        return format(OfficeFamily::Word, shape);
-    }
-    if base.contains("spreadsheetml") || base.contains("ms-excel") {
-        let shape = if base == "application/vnd.ms-excel" {
-            ExpectedShape::LegacyOle2
-        } else if base.contains("macroenabled") {
-            ExpectedShape::MacroOoxml
-        } else {
-            ExpectedShape::Ooxml
-        };
-        return format(OfficeFamily::Sheet, shape);
-    }
-    if base.contains("presentationml") || base.contains("ms-powerpoint") {
-        let shape = if base == "application/vnd.ms-powerpoint" {
-            ExpectedShape::LegacyOle2
-        } else if base.contains("macroenabled") {
-            ExpectedShape::MacroOoxml
-        } else {
-            ExpectedShape::Ooxml
-        };
-        return format(OfficeFamily::Presentation, shape);
-    }
-    Some(MimeHint::Other)
 }
 
 fn mime_shape_matches(
@@ -1418,7 +1416,7 @@ fn inspect_ooxml(
             evidence: format!("extension: .{}", expectation.extension),
         });
     }
-    scan_main_xml(
+    scan_document_xml(
         &main_bytes,
         family,
         &main_name,
@@ -1431,30 +1429,32 @@ fn inspect_ooxml(
     })?;
 
     if family == OfficeFamily::Word {
-        let mut settings_parts: Vec<String> = names
+        let mut word_parts: Vec<String> = names
             .iter()
+            .filter(|name| *name != &main_name)
             .filter(|name| {
                 let lower = name.to_ascii_lowercase();
-                lower == "word/settings.xml"
+                (lower.starts_with("word/") && lower.ends_with(".xml"))
                     || lower.ends_with("/settings.xml")
                     || content_types
                         .content_type_for(&lower)
                         .is_some_and(|content_type| {
                             content_type.contains("wordprocessingml.settings")
+                                || (content_type.contains("wordprocessingml.")
+                                    && media_type_base(&content_type).ends_with("+xml"))
                         })
             })
             .cloned()
             .collect();
-        settings_parts.sort();
-        settings_parts.dedup();
-        for settings_name in settings_parts {
-            let settings = read_part(archive, &settings_name, remaining, limits)?;
-            scan_word_protection(&settings, &settings_name, &mut protection).map_err(|_| {
-                Stop::Blocked {
+        word_parts.sort();
+        for name in word_parts {
+            let bytes = read_part(archive, &name, remaining, limits)?;
+            scan_document_xml(&bytes, family, &name, &mut protection, &mut active).map_err(
+                |_| Stop::Blocked {
                     integrity: Integrity::Corrupt,
                     reason: AdmissionReason::InvalidXml,
-                }
-            })?;
+                },
+            )?;
         }
     }
     if family == OfficeFamily::Sheet {
@@ -1659,44 +1659,78 @@ fn walk_elements(
     xml: &[u8],
     mut visit: impl FnMut(&[u8], &BytesStart<'_>) -> Result<(), ()>,
 ) -> Result<(), ()> {
-    let mut reader = XmlReader::from_reader(xml);
-    let mut buffer = Vec::new();
-    let mut depth: usize = 0;
-    loop {
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(element)) => {
-                depth = depth.saturating_add(1);
-                let qname = element.name();
-                let local = local_name(qname.as_ref());
-                visit(local, &element)?;
-            }
-            Ok(Event::Empty(element)) => {
-                let qname = element.name();
-                let local = local_name(qname.as_ref());
-                visit(local, &element)?;
-            }
-            Ok(Event::End(_)) => {
-                if depth == 0 {
-                    return Err(());
-                }
-                depth -= 1;
-            }
-            Ok(Event::GeneralRef(reference)) => {
-                reference_value(&reference)?;
-            }
-            Ok(Event::DocType(_)) => return Err(()),
-            Ok(Event::Eof) => {
-                if depth != 0 {
-                    return Err(());
-                }
-                break;
-            }
-            Err(_) => return Err(()),
-            _ => {}
+    walk_xml(xml, |event| {
+        if let Event::Start(element) | Event::Empty(element) = event {
+            visit(local_name(element.name().as_ref()), element)?;
         }
-        buffer.clear();
+        Ok(())
+    })
+}
+
+fn validate_declaration(decl: &BytesDecl<'_>) -> Result<(), ()> {
+    // xml_version checks only the first attribute. Check the optional
+    // encoding and standalone attributes in document order as well.
+    decl.xml_version().map_err(|_| ())?;
+    let raw = std::str::from_utf8(decl).map_err(|_| ())?;
+    // quick-xml accepts adjacent attributes. Declaration values cannot
+    // contain quotes, so each closing quote must precede whitespace or EOF.
+    for tail in raw.split(['"', '\'']).skip(2).step_by(2) {
+        if !tail.is_empty() && !tail.starts_with([' ', '\t', '\r', '\n']) {
+            return Err(());
+        }
+    }
+    for (index, attribute) in Attributes::new(raw, "xml".len()).enumerate() {
+        let attribute = attribute.map_err(|_| ())?;
+        let value = attribute.value.as_ref();
+        match attribute.key.as_ref() {
+            b"version" if index == 0 => {}
+            b"encoding"
+                if index == 1
+                    && value.first().is_some_and(u8::is_ascii_alphabetic)
+                    && value
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) => {}
+            b"standalone" if matches!(value, b"yes" | b"no") => {}
+            _ => return Err(()),
+        }
     }
     Ok(())
+}
+
+fn walk_xml(xml: &[u8], mut visit: impl FnMut(&Event<'_>) -> Result<(), ()>) -> Result<(), ()> {
+    let mut reader = XmlReader::from_reader(xml);
+    let mut depth: usize = 0;
+    let mut saw_root = false;
+    let mut first_event = true;
+    loop {
+        let event = reader.read_event().map_err(|_| ())?;
+        match &event {
+            Event::Decl(decl) if first_event => validate_declaration(decl)?,
+            Event::Decl(_) | Event::DocType(_) => return Err(()),
+            Event::PI(pi) if pi.target().eq_ignore_ascii_case(b"xml") => return Err(()),
+            Event::Start(_) | Event::Empty(_) if depth == 0 && saw_root => return Err(()),
+            Event::Text(text) if depth == 0 => {
+                let bytes: &[u8] = text.as_ref();
+                if !bytes.iter().all(u8::is_ascii_whitespace) {
+                    return Err(());
+                }
+            }
+            Event::CData(_) | Event::GeneralRef(_) if depth == 0 => return Err(()),
+            Event::Start(_) => {
+                saw_root = true;
+                depth += 1;
+            }
+            Event::Empty(_) => saw_root = true,
+            Event::End(_) => depth = depth.checked_sub(1).ok_or(())?,
+            Event::GeneralRef(reference) => {
+                reference_value(reference)?;
+            }
+            Event::Eof => return (depth == 0 && saw_root).then_some(()).ok_or(()),
+            _ => {}
+        }
+        visit(&event)?;
+        first_event = false;
+    }
 }
 
 fn parse_content_types(xml: &[u8]) -> Result<ContentTypes, ()> {
@@ -1852,29 +1886,30 @@ fn parse_ooxml_root(xml: &[u8]) -> Result<(OfficeFamily, OoxmlVersion), RootErro
             Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
-                let attrs = attributes(&element).map_err(|_| RootError::InvalidXml)?;
-                let mut family: Option<OfficeFamily> = None;
-                let mut version: Option<OoxmlVersion> = None;
-                for (_, value) in &attrs {
-                    let value = value.trim();
-                    let Some((_, found_family, found_version)) = NAMESPACES
-                        .iter()
-                        .find(|(namespace, _, _)| *namespace == value)
-                    else {
-                        continue;
-                    };
-                    match (family, version) {
-                        (None, None) => {
-                            family = Some(*found_family);
-                            version = Some(*found_version);
-                        }
-                        (Some(previous_family), Some(previous_version))
-                            if previous_family == *found_family
-                                && previous_version == *found_version => {}
-                        _ => return Err(RootError::Corrupt),
+                // Only the declaration binding the root QName identifies its format.
+                let name =
+                    std::str::from_utf8(qname.as_ref()).map_err(|_| RootError::InvalidXml)?;
+                let binding = match name.split_once(':') {
+                    Some(("" | "xml" | "xmlns", _)) => return Err(RootError::InvalidXml),
+                    Some((prefix, tail)) if !tail.contains(':') => format!("xmlns:{prefix}"),
+                    Some(_) => return Err(RootError::InvalidXml),
+                    None => "xmlns".to_owned(),
+                };
+                let mut detected = None;
+                for attribute in element.attributes() {
+                    let attribute = attribute.map_err(|_| RootError::InvalidXml)?;
+                    #[allow(deprecated)]
+                    let value = attribute
+                        .unescape_value()
+                        .map_err(|_| RootError::InvalidXml)?;
+                    if attribute.key.as_ref() == binding.as_bytes() {
+                        detected = NAMESPACES
+                            .iter()
+                            .copied()
+                            .find(|(uri, _, _)| *uri == value.as_ref());
                     }
                 }
-                let (Some(family), Some(version)) = (family, version) else {
+                let Some((_, family, version)) = detected else {
                     return Err(RootError::UnsupportedVersion);
                 };
                 let expected_local: &[u8] = match family {
@@ -1897,31 +1932,43 @@ fn parse_ooxml_root(xml: &[u8]) -> Result<(OfficeFamily, OoxmlVersion), RootErro
 }
 
 fn classify_main_content_type(content_type: &str) -> Option<(OfficeFamily, OoxmlVariant)> {
-    let base = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let family = if base.contains("wordprocessingml") || base.contains("ms-word") {
-        OfficeFamily::Word
-    } else if base.contains("spreadsheetml") || base.contains("ms-excel") {
-        OfficeFamily::Sheet
-    } else if base.contains("presentationml") || base.contains("ms-powerpoint") {
-        OfficeFamily::Presentation
-    } else {
-        return None;
-    };
-    let variant = if base.contains("macroenabled") {
-        OoxmlVariant::MacroEnabled
-    } else if base.contains("template") {
-        OoxmlVariant::Template
-    } else if base.contains("slideshow") {
-        OoxmlVariant::Slideshow
-    } else {
-        OoxmlVariant::Document
-    };
-    Some((family, variant))
+    use OfficeFamily::{Presentation, Sheet, Word};
+    use OoxmlVariant::{Document, MacroEnabled, Slideshow, Template};
+
+    // ContentTypes normalizes overrides and defaults to lowercase.
+    Some(match media_type_base(content_type) {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" => {
+            (Word, Document)
+        }
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml" => {
+            (Word, Template)
+        }
+        "application/vnd.ms-word.document.macroenabled.main+xml"
+        | "application/vnd.ms-word.template.macroenabledtemplate.main+xml" => (Word, MacroEnabled),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" => {
+            (Sheet, Document)
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml" => {
+            (Sheet, Template)
+        }
+        "application/vnd.ms-excel.sheet.macroenabled.main+xml"
+        | "application/vnd.ms-excel.template.macroenabled.main+xml" => (Sheet, MacroEnabled),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml" => {
+            (Presentation, Document)
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml" => {
+            (Presentation, Template)
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml" => {
+            (Presentation, Slideshow)
+        }
+        "application/vnd.ms-powerpoint.presentation.macroenabled.main+xml"
+        | "application/vnd.ms-powerpoint.template.macroenabled.main+xml"
+        | "application/vnd.ms-powerpoint.slideshow.macroenabled.main+xml" => {
+            (Presentation, MacroEnabled)
+        }
+        _ => return None,
+    })
 }
 
 // ── Active-content and protection scans ────────────────────────────────────
@@ -2051,19 +2098,30 @@ fn scan_names_active(names: &[String], active: &mut Vec<ActiveContentFinding>) {
     }
 }
 
-fn scan_main_xml(
+fn scan_document_xml(
     xml: &[u8],
     family: OfficeFamily,
     part: &str,
     protection: &mut Vec<ProtectionFinding>,
     active: &mut Vec<ActiveContentFinding>,
 ) -> Result<(), ()> {
+    // Instructions can span runs, hyperlinks and revisions. Never evaluate or
+    // echo their text. Bound repeated evidence to one finding per kind and part.
+    let mut markers = std::collections::BTreeSet::new();
     walk_elements(xml, |local, element| {
-        if local == b"altChunk" {
-            active.push(ActiveContentFinding {
-                kind: ActiveContentKind::AltChunk,
-                evidence: clip(part, 160),
-            });
+        let marker = match (family, local) {
+            (_, b"altChunk") => Some(ActiveContentKind::AltChunk),
+            (OfficeFamily::Word, b"fldSimple" | b"instrText" | b"delInstrText" | b"fldChar") => {
+                Some(ActiveContentKind::WordField)
+            }
+            (OfficeFamily::Word, b"object" | b"objectEmbed" | b"objectLink" | b"OLEObject") => {
+                Some(ActiveContentKind::OleEmbedding)
+            }
+            (OfficeFamily::Word, b"control") => Some(ActiveContentKind::ActiveX),
+            _ => None,
+        };
+        if let Some(kind) = marker {
+            markers.insert(kind);
             return Ok(());
         }
         match family {
@@ -2076,17 +2134,12 @@ fn scan_main_xml(
             }
         }
         Ok(())
-    })
-}
-
-fn scan_word_protection(
-    xml: &[u8],
-    part: &str,
-    protection: &mut Vec<ProtectionFinding>,
-) -> Result<(), ()> {
-    walk_elements(xml, |local, element| {
-        scan_word_protection_element(local, element, part, protection)
-    })
+    })?;
+    active.extend(markers.into_iter().map(|kind| ActiveContentFinding {
+        kind,
+        evidence: clip(part, 160),
+    }));
+    Ok(())
 }
 
 fn scan_word_protection_element(
@@ -2241,21 +2294,17 @@ fn scan_custom_properties(
     part: &str,
     protection: &mut Vec<ProtectionFinding>,
 ) -> Result<(), ()> {
-    let mut reader = XmlReader::from_reader(xml);
-    let mut buffer = Vec::new();
     let mut in_mark_as_final = false;
     let mut in_bool = false;
     let mut bool_text = String::new();
     let mut found = false;
-    let mut depth: usize = 0;
-    loop {
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(element)) => {
-                depth = depth.saturating_add(1);
+    walk_xml(xml, |event| {
+        match event {
+            Event::Start(element) => {
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
                 if local == b"property" {
-                    let attrs = attributes(&element)?;
+                    let attrs = attributes(element)?;
                     in_mark_as_final = attr(&attrs, "name") == Some("_MarkAsFinal");
                     in_bool = false;
                     bool_text.clear();
@@ -2264,36 +2313,29 @@ fn scan_custom_properties(
                     bool_text.clear();
                 }
             }
-            Ok(Event::Empty(element)) => {
+            Event::Empty(element) => {
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
                 if local == b"property" {
                     // Validate attributes, but a self-closing property has no
                     // value and must not leak `_MarkAsFinal` state.
-                    let _ = attributes(&element)?;
+                    let _ = attributes(element)?;
                 }
             }
-            Ok(Event::Text(text)) if in_bool => {
+            Event::Text(text) if in_bool => {
                 if let Ok(value) = text.decode() {
                     bool_text.push_str(&value);
                 }
             }
-            Ok(Event::CData(data)) if in_bool => {
+            Event::CData(data) if in_bool => {
                 if let Ok(value) = std::str::from_utf8(data.as_ref()) {
                     bool_text.push_str(value);
                 }
             }
-            Ok(Event::GeneralRef(reference)) => {
-                let value = reference_value(&reference)?;
-                if in_bool {
-                    bool_text.push_str(&value);
-                }
+            Event::GeneralRef(reference) if in_bool => {
+                bool_text.push_str(&reference_value(reference)?);
             }
-            Ok(Event::End(element)) => {
-                if depth == 0 {
-                    return Err(());
-                }
-                depth -= 1;
+            Event::End(element) => {
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
                 if local == b"bool" && in_bool {
@@ -2308,18 +2350,10 @@ fn scan_custom_properties(
                     bool_text.clear();
                 }
             }
-            Ok(Event::DocType(_)) => return Err(()),
-            Ok(Event::Eof) => {
-                if depth != 0 {
-                    return Err(());
-                }
-                break;
-            }
-            Err(_) => return Err(()),
             _ => {}
         }
-        buffer.clear();
-    }
+        Ok(())
+    })?;
     if found {
         protection.push(ProtectionFinding {
             kind: ProtectionKind::MarkedAsFinal,

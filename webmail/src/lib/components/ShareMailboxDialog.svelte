@@ -11,8 +11,7 @@
 
 <script lang="ts">
 	import { Dialog, Button, Input, Select, showToast } from '$lib/components/ui';
-	import { user } from '$lib/stores/auth';
-	import { jmapSession } from '$lib/stores/session';
+	import MailboxDelegates from './MailboxDelegates.svelte';
 	import { t } from '$lib/i18n';
 	import {
 		getSharingOverview,
@@ -44,9 +43,6 @@
 	let busy = $state(false);
 	let actionError = $state('');
 	let announce = $state('');
-	let mailboxLabel = $derived(
-		$user?.email?.trim() || $jmapSession?.username?.trim() || ''
-	);
 
 	$effect(() => {
 		if (open) void refresh();
@@ -80,18 +76,6 @@
 		return translated === key ? '' : translated;
 	}
 
-	function revokeDelegateLabel(d: SharingDelegate): string {
-		const permission = permissionLabel(d.permission);
-		if (mailboxLabel) {
-			return t('sharing.revoke_aria', {
-				delegate: d.email,
-				permission,
-				mailbox: mailboxLabel,
-			});
-		}
-		return [t('sharing.revoke'), d.email, permission, t('sharing.my_mailbox')].join(' — ');
-	}
-
 	async function add() {
 		const email = newEmail.trim();
 		if (!email || busy) return;
@@ -111,12 +95,12 @@
 		}
 	}
 
-	async function revoke(d: SharingDelegate) {
+	async function revoke(userId: number) {
 		if (busy) return;
 		busy = true;
 		actionError = '';
 		try {
-			await revokeDelegate(d.userId);
+			await revokeDelegate(userId);
 			announce = t('sharing.revoked_announce');
 			onChanged?.();
 			await refresh();
@@ -147,25 +131,7 @@
 		{:else if delegates.length === 0}
 			<p class="smd__empty">{t('sharing.delegates_empty')}</p>
 		{:else}
-			<ul class="smd__list">
-				{#each delegates as d (`${d.userId}-${d.permission}`)}
-					<li class="smd__row">
-						<div class="smd__person">
-							<span class="smd__email">{d.email}</span>
-							<span class="smd__level">{permissionLabel(d.permission)} <code>{d.permission}</code></span>
-						</div>
-						<Button
-							variant="ghost"
-							size="sm"
-							disabled={busy}
-							aria-label={revokeDelegateLabel(d)}
-							onclick={() => revoke(d)}
-						>
-							{t('sharing.revoke')}
-						</Button>
-					</li>
-				{/each}
-			</ul>
+			<MailboxDelegates {delegates} {busy} onRevoke={revoke} />
 		{/if}
 
 		<div class="smd__add">
@@ -203,7 +169,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-3);
-		min-width: 24rem;
+		min-width: 0;
 	}
 	.smd__intro {
 		margin: 0;
@@ -258,33 +224,6 @@
 		font-size: var(--text-sm);
 		margin: 0;
 	}
-	.smd__list {
-		list-style: none;
-		margin: 0;
-		padding: 0;
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-1);
-	}
-	.smd__row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		padding: var(--space-2) var(--space-3);
-		border: 1px solid var(--border-default);
-		border-radius: var(--radius-sm);
-	}
-	.smd__person {
-		display: flex;
-		flex-direction: column;
-	}
-	.smd__email {
-		color: var(--text-primary);
-	}
-	.smd__level {
-		font-size: var(--text-sm);
-		color: var(--text-caption);
-	}
 	.smd__add {
 		display: flex;
 		flex-direction: column;
@@ -293,6 +232,7 @@
 		padding-top: var(--space-3);
 	}
 	.smd__add-row {
+		flex-wrap: wrap;
 		display: flex;
 		gap: var(--space-2);
 		align-items: flex-end;

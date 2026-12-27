@@ -44,8 +44,14 @@ export function getMailboxQuota(): Promise<{ usedBytes: number; quotaBytes: numb
 	return offlineData(offlineEdge.GET('/api/user/quota'), 'Failed to load mailbox quota');
 }
 
-function getViewPreferences() {
-	return offlineData(offlineEdge.GET('/api/settings/view'), 'Failed to load view preferences');
+async function getViewPreferences() {
+	const message = 'Failed to load view preferences';
+	const { data, response } = await offlineResponse(offlineEdge.GET('/api/settings/view'), message);
+	// PUT replaces the entire document, so only merge a JSON object.
+	if (!data || typeof data !== 'object' || Array.isArray(data)) {
+		throw problemFromPayload(null, response, message);
+	}
+	return data;
 }
 
 export async function getOfflineWindow(): Promise<OfflineWindow> {
@@ -53,8 +59,9 @@ export async function getOfflineWindow(): Promise<OfflineWindow> {
 	return isOfflineWindow(offlineWindow) ? offlineWindow : DEFAULT_OFFLINE_WINDOW;
 }
 
-export async function saveOfflineWindow(w: OfflineWindow): Promise<void> {
+export async function saveOfflineWindow(w: OfflineWindow, current: () => boolean): Promise<void> {
 	const prefs = await getViewPreferences();
+	if (!current()) throw new DOMException('Offline preference request expired', 'AbortError');
 	await offlineResponse(
 		offlineEdge.PUT('/api/settings/view', { body: { ...prefs, offlineWindow: w }, parseAs: 'text' }),
 		'Failed to save offline window'

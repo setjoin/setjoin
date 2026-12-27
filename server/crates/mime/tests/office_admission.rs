@@ -553,6 +553,123 @@ fn report_is_json_ready_deterministic_and_never_mutates_the_input() {
 }
 
 #[test]
+fn only_the_namespace_bound_to_the_root_identifies_the_format() {
+    for xml in [
+        format!(r#"<w:document xmlns:w="urn:other" label="{WORD_NS}"/>"#),
+        format!(r#"<document xmlns:x="{WORD_NS}"/>"#),
+    ] {
+        assert_external(
+            &run("wrong.docx", &docx_with_main(xml.as_bytes())),
+            AdmissionReason::UnsupportedOoxmlVersion,
+        );
+    }
+    let valid = format!(r#"<document xmlns="{WORD_NS}" xmlns:s="{SHEET_NS}"><body/></document>"#);
+    assert_eq!(
+        run("valid.docx", &docx_with_main(valid.as_bytes())).outcome,
+        AdmissionOutcome::Editable
+    );
+    for suffix in ["<second/>", "trailing data", "<![CDATA[text]]>"] {
+        let bytes = docx_with_main(format!("{valid}{suffix}").as_bytes());
+        assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn main_part_requires_an_exact_media_type_before_parameters() {
+    let valid = docx_with_content_type(&format!("{}; charset=utf-8", WORD_CT.to_uppercase()));
+    assert_eq!(
+        run("valid.docx", &valid).outcome,
+        AdmissionOutcome::Editable
+    );
+    for content_type in [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml; charset=utf-8",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml.extra",
+        "application/xml; type=application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    ] {
+        let bytes = docx_with_content_type(content_type);
+        assert_blocked(&run("wrong.docx", &bytes), AdmissionReason::ContentTypeMismatch);
+    }
+}
+
+#[test]
+fn xml_declaration_is_only_allowed_once_at_the_start() {
+    let decl = r#"<?xml version="1.0"?>"#;
+    let root = format!(r#"<document xmlns="{WORD_NS}"><body/></document>"#);
+    let valid = docx_with_main(format!("{decl}{root}").as_bytes());
+    assert_eq!(
+        run("valid.docx", &valid).outcome,
+        AdmissionOutcome::Editable
+    );
+    for xml in [
+        format!("<?xml?>{root}"),
+        format!("<?xml encoding='UTF-8'?>{root}"),
+        format!("<?xml version='bad'?>{root}"),
+        format!("<?xml version='1.0'encoding='UTF-8'?>{root}"),
+        format!("<?xml version='1.0' standalone='maybe'?>{root}"),
+        format!("<?xml version='1.0' version='1.1'?>{root}"),
+        format!("{root}{decl}"),
+        format!("{decl}{decl}{root}"),
+        format!("<!--comment-->{decl}{root}"),
+        format!(" {decl}{root}"),
+        root.replace("<body/>", decl),
+    ] {
+        let bytes = docx_with_main(xml.as_bytes());
+        assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn custom_properties_require_one_well_formed_xml_document() {
+    for xml in [
+        "<Properties/><Properties/>",
+        "<Properties/><?xml version='1.0'?>",
+        "<Properties/>trailing",
+        "<?xml?><Properties/>",
+    ] {
+        let bytes = docx_with(&[("docProps/custom.xml", xml.as_bytes())]);
+        assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn word_fields_in_main_and_secondary_parts_never_activate() {
+    let main = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:fldSimple w:instr="DDEAUTO synthetic"/></w:body></w:document>"#
+    );
+    let header = format!(
+        r#"<w:hdr xmlns:w="{WORD_NS}"><w:r><w:instrText>DD</w:instrText></w:r><w:r><w:instrText>E synthetic</w:instrText></w:r></w:hdr>"#
+    );
+    let outside = "parts/header.xml";
+    let types = content_types(&[
+        ("word/document.xml", WORD_CT),
+        (outside, "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml ; charset=utf-8"),
+    ]);
+    for (part, bytes) in [
+        (
+            outside,
+            zip(&[
+                ("[Content_Types].xml".to_owned(), types),
+                ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+                ("word/document.xml".to_owned(), word_document()),
+                (outside.to_owned(), header.as_bytes().to_vec()),
+            ]),
+        ),
+        ("word/document.xml", docx_with_main(main.as_bytes())),
+        (
+            "word/header1.xml",
+            docx_with(&[("word/header1.xml", header.as_bytes())]),
+        ),
+    ] {
+        let report = run("field.docx", &bytes);
+        assert_external(&report, AdmissionReason::ActiveContentPresent);
+        assert_eq!(report.active_content.len(), 1);
+        assert_eq!(report.active_content[0].kind, ActiveContentKind::WordField);
+        assert_eq!(report.active_content[0].evidence, part);
+        assert_eq!(report.original.content_sha256, sha256_hex(&bytes));
+    }
+}
+
+#[test]
 fn strict_ooxml_namespace_is_recognized_as_strict() {
     let bytes = docx_with_main(&strict_document());
     let report = run("strict.docx", &bytes);
@@ -863,6 +980,22 @@ fn extension_and_declared_format_mismatches_are_blocked() {
         AdmissionOutcome::Editable,
         "{matching_mime:?}"
     );
+}
+
+#[test]
+fn declared_mime_requires_an_exact_package_type_before_parameters() {
+    let docx = docx_with(&[]);
+    for mime in [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.extra; x=y",
+        "application/x-ms-word",
+    ] {
+        let report = run_with("report.docx", Some(mime), &docx, all_allowed());
+        assert_blocked(&report, AdmissionReason::FormatMismatch);
+    }
+    let mime = "Application/vnd.openxmlformats-officedocument.wordprocessingml.document; x=y";
+    let report = run_with("report.docx", Some(mime), &docx, all_allowed());
+    assert_eq!(report.outcome, AdmissionOutcome::Editable);
 }
 
 #[test]

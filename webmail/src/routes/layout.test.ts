@@ -1393,7 +1393,7 @@ describe('main landmark ownership (#893)', () => {
 
 // ── Theme toggle persistence & sync (#693) ───────────────────────────────────
 
-describe('theme toggle persistence and sync (#693)', () => {
+describe('global navigation focus and theme persistence', () => {
 	it('toggling from AppRail persists sj-theme, never writes theme-mode, and updates dataset.theme', async () => {
 		setPathname('/inbox');
 		setAuthenticated();
@@ -1412,6 +1412,18 @@ describe('theme toggle persistence and sync (#693)', () => {
 		expect(document.documentElement.dataset.theme).toBeUndefined();
 		expect(localStorage.getItem('sj-theme')).toBe('light');
 		expect(localStorage.getItem('theme-mode')).toBeNull();
+	});
+
+	it('restores the global menu trigger when a tap did not focus it', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByRole } = render(Layout);
+		const trigger = getByRole('button', { name: 'Menu' });
+		await fireEvent.click(trigger);
+		const drawer = getByRole('dialog', { name: 'Navigation menu' });
+		expect(drawer).toHaveFocus();
+		await fireEvent.keyDown(drawer, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
 	});
 
 	it('toggling from GlobalDrawer persists sj-theme and stays in sync with rail', async () => {
@@ -1855,7 +1867,7 @@ describe('Command Palette & Keyboard Shortcuts integration (#699)', () => {
 			username: 'alice@test.local',
 			capabilities: {
 				'urn:setjoin:params:jmap:mail': {
-					admin: { consoles: ['mail', 'logs'], permissions: [] },
+					admin: { consoles: ['mail', 'logs'], permissions: ['queue.read', 'audit.read'] },
 				},
 			},
 			effectiveCapabilities: {

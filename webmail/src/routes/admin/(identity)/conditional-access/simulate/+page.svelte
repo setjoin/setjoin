@@ -262,6 +262,7 @@
 	}
 
 	function onSeedInput(value: string) {
+		invalidateRun();
 		seedCorrelation = value;
 		seedGeneration += 1;
 		seedAbort?.abort();
@@ -274,12 +275,12 @@
 
 	function extractSeedRow(value: unknown): SeedRow | null {
 		const invalid = () => new Error(t('admin.conditional_access.simulate.seed_invalid'));
-		if (!isRecord(value) || !Array.isArray(value.rows)) throw invalid();
+		if (!isRecord(value) || value.found !== true || !Array.isArray(value.rows)) throw invalid();
 		if (value.rows.length === 0) return null;
 		// why-lookup orders by occurred_at DESC: rows[0] is the newest sign-in.
 		// Fail closed when it is malformed rather than silently seeding an older row.
 		const row: unknown = value.rows[0];
-		if (!isRecord(row)) throw invalid();
+		if (!isRecord(row) || row.correlation_id !== seedCorrelation.trim()) throw invalid();
 		const id = safePositiveInt(row.id);
 		if (id === undefined) throw invalid();
 		return { id, row };
@@ -325,6 +326,7 @@
 		seedAbort?.abort();
 		const controller = new AbortController();
 		seedAbort = controller;
+		invalidateRun();
 		seedPhase = 'loading';
 		seedError = '';
 		seedInfo = null;

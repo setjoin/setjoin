@@ -38,7 +38,7 @@ export async function renderAsUser<Props extends Record<string, any>>(
 			capabilities: {
 				'urn:ietf:params:jmap:core': {},
 				'urn:setjoin:params:jmap:mail': {
-					admin: { consoles: ['mail', 'system', 'logs', 'auth'] }
+					admin: { consoles: ['mail', 'system', 'logs', 'auth'], permissions: ['queue.read'] }
 				}
 			},
 			effectiveCapabilities: {

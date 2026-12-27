@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity';
 import { EdgeProblemError } from '$lib/edge/client';
 import { notesApi, type NotesApi } from './api';
 import type { Attachment, Attachments, Hits, Members, Mutation, Note, Notebook, Tree } from './types';
@@ -15,6 +16,9 @@ export class NotesStore {
 	members = $state.raw<Members>();
 	hits = $state.raw<Hits>();
 	query = $state('');
+	quick = $state.raw<{ items: { pageId: string; title: string }[]; nextCursor?: string }>();
+	category = $state('');
+	draftQuick = $state(false);
 	draftSection = $state('');
 	dirty = $state(false);
 	busy = $state(false);
@@ -43,6 +47,7 @@ export class NotesStore {
 	#clearPage() {
 		this.page = undefined;
 		this.files = undefined;
+		this.draftQuick = false;
 		this.draftSection = '';
 		this.dirty = false;
 		this.#release();
@@ -58,6 +63,8 @@ export class NotesStore {
 		this.books = [];
 		this.tree = undefined;
 		this.members = undefined;
+		this.quick = undefined;
+		this.category = '';
 		this.hits = undefined;
 		this.query = '';
 		this.#clearPage();
@@ -107,7 +114,8 @@ export class NotesStore {
 					this.problem = t('notes.obsolete');
 					return;
 				}
-				if (e.status < 500) {
+				if (e.status >= 300 && e.status < 500
+					&& e.status !== 408 && e.status !== 429 && !e.problem.retryable) {
 					this.problem = t('notes.failed');
 					return;
 				}
@@ -135,12 +143,34 @@ export class NotesStore {
 				this.books = notebooks;
 				this.tree = tree;
 				this.members = undefined;
-				this.page = page;
+				// The editor only needs link status. Drop live mail fields before publishing state.
+				this.page = page && {
+					...page, mailRefs: page.mailRefs.map(({ id, state }) => ({ id, state }))
+				};
 				this.files = files;
 				this.query = query;
 				this.hits = hits;
 			};
 		});
+	}
+
+	listQuick(category: string, cursor?: string) {
+		const previous = cursor ? this.quick?.items ?? [] : [];
+		void this.run(async api => {
+			const { items, nextCursor } = await api.quick(category, cursor);
+			// Keep only navigation data, never mail previews or duplicate bodies.
+			const pages = new SvelteMap(previous.map(item => [item.pageId, item] as const));
+			for (const { pageId, title } of items) pages.set(pageId, { pageId, title });
+			return () => {
+				this.category = category;
+				this.quick = { items: [...pages.values()], nextCursor };
+			};
+		});
+	}
+
+	newQuick() {
+		this.#clearPage();
+		this.draftQuick = true;
 	}
 
 	search(q: string) {
@@ -168,13 +198,24 @@ export class NotesStore {
 	write(send: Write) {
 		const book = this.tree?.notebook.id;
 		const page = this.page?.id;
+		const draftQuick = this.draftQuick;
+		const quickBook = this.page?.containerKind === 'quick_notes' ? this.page.notebookId : undefined;
 		void this.run(async api => {
 			const value = await send(api);
 			return () => {
 				this.notice = t(value.outcome === 'conflict_copy' ? 'notes.conflict' : 'notes.saved');
 				this.#clearPage();
 				this.members = undefined;
-				this.load(value.notebookId ?? book, value.pageId ?? page);
+				this.hits = undefined;
+				this.quick = undefined;
+				const quickPage = value.pageId && (draftQuick ||
+					(quickBook && (!value.notebookId || value.notebookId === quickBook)));
+				const changedBook = value.notebookId && value.notebookId !== book;
+				this.load(
+					quickPage ? undefined : value.notebookId ?? book,
+					value.pageId ?? (changedBook ? undefined : page),
+					this.query
+				);
 			};
 		}, crypto.randomUUID());
 	}

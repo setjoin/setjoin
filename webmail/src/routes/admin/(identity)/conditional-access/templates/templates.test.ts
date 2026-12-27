@@ -7,10 +7,27 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import en from '$lib/i18n/en';
 import zh from '$lib/i18n/zh';
 import de from '$lib/i18n/de';
+import { renderAsUser, resetStores } from '$lib/test-utils';
 import TemplatesPage from './+page.svelte';
 import TemplateWizard from './TemplateWizard.svelte';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+describe('empty template gallery', () => {
+	afterEach(() => { resetStores(); vi.unstubAllGlobals(); });
+
+	it.each([true, false])('offers manual creation only with policy write permission (%s)', async (allowed) => {
+		stubFetchForTemplates([]);
+		await renderAsUser(TemplatesPage, {}, { isAdmin: true }, {
+			capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { permissions: allowed ? ['access.policy_write'] : [] } } },
+		});
+		expect(await screen.findByText('No policy templates are available.')).toBeVisible();
+		expect(screen.queryByRole('alert')).toBeNull();
+		const link = screen.queryByRole('link', { name: 'Add a policy' });
+		if (allowed) expect(link).toHaveAttribute('href', '/admin/conditional-access?new=1');
+		else expect(link).toBeNull();
+	});
+});
 
 function makeTemplate(overrides: Record<string, unknown> = {}) {
 	return {

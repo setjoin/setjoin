@@ -1,3 +1,4 @@
+import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { getNative, isNative, hasCapability } from '$lib/native';
 import { httpRequest, typedFetch } from '$lib/http';
 
@@ -12,7 +13,11 @@ export type PushPermissionState = 'not-asked' | 'granted' | 'denied' | 'unsuppor
 export interface PushStatus {
 	permission: PushPermissionState;
 	subscribed: boolean;
+	registered?: boolean;
 }
+
+// A browser subscription survives a failed registration and can outlive a login.
+let confirmed: { login: AbortSignal; endpoint: string } | undefined;
 
 /** Whether this browser can do Web Push at all (no SW / no PushManager / no Notification). */
 export function isPushSupported(): boolean {
@@ -67,7 +72,12 @@ export async function readPushStatus(): Promise<PushStatus> {
 	// Permission could be revoked while the subscription read was in flight.
 	const current = permissionState();
 	if (current !== 'granted') return { permission: current, subscribed: false };
-	return { permission, subscribed: subscription !== null };
+	if (!subscription) return { permission, subscribed: false };
+	return {
+		permission,
+		subscribed: true,
+		registered: confirmed?.login === mailLoginSignal() && confirmed.endpoint === subscription.endpoint
+	};
 }
 
 function urlBase64ToUint8Array(base64: string): Uint8Array {
@@ -87,6 +97,8 @@ function urlBase64ToUint8Array(base64: string): Uint8Array {
 export async function enablePushNotifications(): Promise<PushPermissionState> {
 	if (!isPushSupported()) return 'unsupported';
 
+	const login = mailLoginSignal();
+	confirmed = undefined;
 	let permission = Notification.permission;
 	if (permission === 'default') {
 		permission = await Notification.requestPermission();
@@ -111,6 +123,7 @@ export async function enablePushNotifications(): Promise<PushPermissionState> {
 	}
 
 	await httpRequest('/auth/device/register', {
+		signal: login,
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({
@@ -121,6 +134,8 @@ export async function enablePushNotifications(): Promise<PushPermissionState> {
 		onError: () => 'failed to register push subscription',
 	});
 
+	login.throwIfAborted();
+	confirmed = { login, endpoint: subscription.endpoint };
 	return 'granted';
 }
 
