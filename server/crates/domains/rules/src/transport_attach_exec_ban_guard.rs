@@ -706,7 +706,11 @@ mod tests {
         };
         for now in [-1, 2, MAX_UNIX_SECONDS + 1, i64::MAX] {
             assert_eq!(
-                guard.evaluate_with(&tight, batch(&[]), now, |_| unreachable!()),
+                guard.evaluate_with(&tight, batch(&[]), now, |_| Err(Denial::Forbidden)),
+                Err(Denial::Forbidden)
+            );
+            assert_eq!(
+                guard.evaluate_with(&tight, batch(&[]), now, |_| Ok(())),
                 Err(Denial::InvalidClock)
             );
         }
