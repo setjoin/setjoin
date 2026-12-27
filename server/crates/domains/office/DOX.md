@@ -1038,6 +1038,18 @@ units and 65,534 DBCS bytes. `UNICODE` reads the first scalar. `UNICHAR`
 rejects zero, surrogates, out-of-range codes and U+FFFE/U+FFFF with `#VALUE!`.
 `ASC` and `DBCS` fold printable ASCII, spaces, katakana and kana punctuation.
 The module tests use synthetic observations. Native Excel parity remains unverified.
+## XLSX logic and error verifier (X09, #1084)
+
+[`xlsx_logic_error_verify`](src/xlsx_logic_error_verify.rs) checks one decoded
+call against the [X09 rules](../../spreadsheet/DOX.md#conditionals-and-logical-values-x09-1084)
+in memory. Pass unevaluated handles and a resolver that distinguishes direct
+scalars, cell references and ranges or arrays. `evaluate` returns the expected
+cell value. `verify` returns that value on a mismatch. Invalid arity returns
+`#VALUE!` before the first resolver call. Logical aggregates scan at most
+1,000,000 values per call, including ignored text and blanks.
+
+The module tests check the order of resolver calls and exact Excel error
+literals. Stage A adds no workbook execution path or native Excel qualification.
 
 ## MS Compatibility gradient (#1535)
 

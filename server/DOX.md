@@ -1589,6 +1589,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [X15 Stage A statistics verifier](crates/domains/office/DOX.md#xlsx-statistics-verifier-x15-stage-a-1089) checks variance, standard deviation, percentiles, quartiles and ranks in memory.
 - [XLSX date and workday verifier](crates/domains/office/DOX.md#xlsx-date-and-workday-verifier-x13-1087) checks X13 calculations in the Excel 1900 system.
 - [X11 text verifier](crates/domains/office/DOX.md#x11-text-verifier-1085-stage-a) checks UTF-16 and East Asian byte positions, Unicode codes and width folding in memory.
+- [XLSX logic and error verifier](crates/domains/office/DOX.md#xlsx-logic-and-error-verifier-x09-1084) checks decoded X09 calls in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
