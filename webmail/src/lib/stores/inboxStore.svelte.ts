@@ -670,7 +670,9 @@ export class InboxStore {
 				.slice()
 				.sort((a, b) => new Date(a.receivedAt ?? 0).getTime() - new Date(b.receivedAt ?? 0).getTime());
 		} catch {
-			if (stillCurrent()) this.threadEmails = [email];
+			if (!stillCurrent()) return;
+			flags.apply(email);
+			this.threadEmails = [email];
 		} finally {
 			flags.close();
 		}

@@ -1136,6 +1136,29 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		expect(s.threadEmails.map((e) => e.id)).toEqual(['solo']);
 	});
 
+	it('replays a confirmed unflag on the detached fallback when the thread read fails', async () => {
+		const s = new InboxStore();
+		const opened = em('a', {
+			threadId: 'tx', keywords: { $flagged: true, $seen: true },
+			flagDueAt: '2026-06-14T17:00:00Z', flagReminderAt: '2026-06-14T16:00:00Z',
+		});
+		s.selectedEmail = opened;
+		let fail!: (error: Error) => void;
+		threadGet.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+		const read = s.loadThread(opened);
+		s.selectedEmail = { ...opened, keywords: { ...opened.keywords } };
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { updated: { a: null } } });
+		await new EmailActionStore(s).dispatch({ type: 'star', email: s.selectedEmail });
+		expect(opened.flagDueAt).toBeDefined();
+		fail(new Error('thread unavailable'));
+		await read;
+		expect(s.threadEmails).toHaveLength(1);
+		const [card] = s.threadEmails;
+		expect(card).toMatchObject({ id: 'a', keywords: { $flagged: false, $seen: true } });
+		expect(card.flagDueAt).toBeUndefined();
+		expect(card.flagReminderAt).toBeUndefined();
+	});
+
 	it('falls back to the single email when the thread fetch fails', async () => {
 		threadGet.mockRejectedValue(new Error('boom'));
 		const s = new InboxStore();

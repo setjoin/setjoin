@@ -189,7 +189,9 @@ export class EmailActionStore {
 		const id = action.type === 'cancelScheduled' ? action.emailId : action.email.id;
 		const scope = this.capture(() => allowed() && (!email || email.id === id));
 		const tag = action.type === 'toggleTag' ? action.tagId : '';
-		const key = JSON.stringify([scope.account, action.type, id, tag]);
+		// Unflagging also clears the follow-up schedule.
+		const mutation = action.type === 'followUp' ? 'star' : action.type;
+		const key = JSON.stringify([scope.account, mutation, id, tag]);
 		if (this.#active.get(key)?.()) {
 			if (action.type === 'cancelScheduled' || action.type === 'mute') return null;
 			throw new MailWriteIssue('busy');

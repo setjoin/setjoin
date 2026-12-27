@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { SvelteDate } from 'svelte/reactivity';
 import { JmapMethodError } from '$lib/jmap/client';
 import { assertQueueInput } from '$lib/offline/personalQueueRecords';
 import type { Email, Mailbox } from '$lib/types/jmap';
@@ -314,6 +315,27 @@ describe('EmailActionStore.dispatch — star', () => {
 	});
 
 	const schedule = { flagDueAt: '2026-06-14T17:00:00Z', flagReminderAt: '2026-06-14T16:00:00Z' };
+
+	it('blocks a follow-up on another copy until the unflag settles', async () => {
+		const target = em('e1', { keywords: { $flagged: true }, ...schedule });
+		const pane = em('e1', { keywords: { $flagged: true }, ...schedule });
+		const store = new EmailActionStore(makeHost({ selectedEmail: pane, emails: [target] }) as never);
+		let finish!: () => void;
+		emailSet.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; })
+			.then(() => ({ kind: 'online', response: { updated: { e1: null } } })));
+		const unflag = store.dispatch({ type: 'star', email: target });
+		await vi.waitFor(() => expect(emailSet).toHaveBeenCalledOnce());
+		const dueAt = new SvelteDate('2026-09-01T12:00:00Z');
+		const followUp = () => store.dispatch({ type: 'followUp', email: pane, dueAt, reminderAt: null });
+		await expect(followUp()).rejects.toMatchObject({ reason: 'busy' });
+		expect(emailSet).toHaveBeenCalledOnce();
+		finish();
+		await unflag;
+		await followUp();
+		for (const copy of [target, pane]) {
+			expect(copy).toMatchObject({ keywords: { $flagged: true }, flagDueAt: dueAt.toISOString() });
+		}
+	});
 
 	it('clears the follow-up schedule on unflag and does not revive it on reflag', async () => {
 		const target = em('e1', { keywords: { $flagged: true }, ...schedule });
