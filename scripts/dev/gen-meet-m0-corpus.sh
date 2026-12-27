@@ -302,9 +302,9 @@ def make_pptx(slug, slides):
         '<p:notesMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
         '<p:cSld><p:spTree>' + group + '<p:grpSpPr/>'
         '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>'
-        '<p:spPr><a:xfrm><a:off x="457200" y="4572000"/><a:ext cx="5943600" cy="4114800"/></a:xfrm></p:spPr></p:sp></p:spTree></p:cSld>'
+        '<p:spPr><a:xfrm><a:off x="457200" y="4572000"/><a:ext cx="5943600" cy="4114800"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp></p:spTree></p:cSld>'
         + color_map +
-        '<p:notesStyle/></p:notesMaster>')
+        '<p:notesStyle><a:lvl1pPr marL="0" algn="l"><a:defRPr sz="1200" kern="1200"/></a:lvl1pPr></p:notesStyle></p:notesMaster>')
 
     # DrawingML requires at least three entries in each format style list.
     font = '<a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface=""/>'
