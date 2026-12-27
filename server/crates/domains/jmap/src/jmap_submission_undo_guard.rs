@@ -709,14 +709,25 @@ mod tests {
         for now in [-1, 99, MAX_DATE + 1, i64::MAX] {
             assert_eq!(apply(&mut g, live, Dispatch, now), Err(Denial::InvalidTime));
         }
+        assert_eq!(
+            apply(
+                &mut guard(),
+                Live {
+                    policy: Policy {
+                        max_hold_secs: 9,
+                        ..p
+                    },
+                    ..live
+                },
+                Register,
+                100
+            ),
+            Err(Denial::InvalidPolicy)
+        );
         for policy in [
             Policy { tenant_id: 2, ..p },
             Policy {
                 max_hold_secs: -1,
-                ..p
-            },
-            Policy {
-                max_hold_secs: 9,
                 ..p
             },
             Policy {
