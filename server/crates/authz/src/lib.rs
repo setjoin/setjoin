@@ -33,6 +33,7 @@ pub mod profile_jwt;
 pub mod push;
 pub mod scope_token_binding_guard;
 pub mod session_denylist;
+pub mod session_idle_cap_guard;
 pub mod session_step_up_guard;
 pub mod signing_keys;
 pub mod step_up_amr_floor_guard;

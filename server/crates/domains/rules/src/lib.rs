@@ -50,6 +50,7 @@ macro_rules! encode_or_rollback {
     };
 }
 
+pub mod subject_regex_cost_guard;
 pub mod templates;
 pub mod transport_actions;
 pub use sql::SQL_CONTRACTS;

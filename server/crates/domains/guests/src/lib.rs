@@ -4,6 +4,7 @@
 pub mod guest_bulk_import_cap_guard;
 pub mod guest_external_sharing_guard;
 pub mod guest_invite_expiry_guard;
+pub mod guest_invite_rate_cap_guard;
 pub mod guest_reverify_cadence_guard;
 pub mod guest_session_scope_guard;
 pub mod guest_sponsor_transfer_guard;
