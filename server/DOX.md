@@ -1218,6 +1218,7 @@ See the listener contract for Groups, Resources, TLS and paging.
 - **Preview a personal rule (#766).** `POST /api/settings/rules/replay` checks the admitted owner's primary mailbox in a read-only transaction. See [preview and protection](crates/domains/rules/DOX.md#personal-rule-preview).
 - [Server rule delivery (A07 Stage A, #978)](crates/domains/mail/DOX.md#server-rule-delivery) plans synthetic classifications, retries and vacation replies in `setjoin-rules`.
 - [Smart Rules agent bridge (#770)](crates/domains/mail/DOX.md#smart-rules-agent-bridge) models replay, single-use human confirmation and grant narrowing in memory in `setjoin-agent`. No tools are registered.
+- [Inbox hygiene review (#768)](crates/domains/rules/DOX.md#inbox-hygiene-review) checks triage and cleanup evidence and plans confirmed actions in memory. No rule, dismissal or unsubscribe request is issued.
 - **Apply rule retroactively (#834).** `POST /settings/rules/{id}/apply` accepts a `90d`, `1y` or `all` window and returns 202 with a sweep handle. `GET /settings/rules/apply/{actionId}` reports progress and the initial message estimate. The WorkQueue consumer evaluates at most 200 messages per transaction and 5,000 per sweep. Organize-only execution suppresses forwarding rules and send-time actions. The scheduled-action dispatcher handles outstanding pre-V321 sweeps. See the [rules contract](crates/domains/rules/DOX.md).
 
 **DNS wizard**
