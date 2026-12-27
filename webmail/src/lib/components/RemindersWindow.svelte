@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Button, IconButton } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -59,7 +60,7 @@
 	// instead of being swallowed as a no-op $state write.
 	let announcementSeq = $state(0);
 	const storageKey = reminderSessionKey();
-	const announcedIds = new Set<string>();
+	const announcedIds = new SvelteSet<string>();
 	let announcedFlags: string[] = [];
 	if (storageKey) {
 		try {
