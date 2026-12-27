@@ -57,6 +57,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Directory administration](DOX.md#directory-administration-w18-908) covers account and role reviews, guest invitations and chat retention.
   - [Agent consent, delegation and approval policy](DOX.md#agent-authorization-and-approval-policy-w06-896) covers return targets, receipts and revocation scope.
   - [Personal role activation](DOX.md#admin-console-srcroutesadmin) covers eligibility, pending requests and expiry.
+  - [Role activation and conditional access](DOX.md#admin-console-srcroutesadmin) cover eligibility, risk reset receipts, coverage drafts, restores and sign-in evidence.
   - [Admin evidence review](e2e/DOX.md#evidence-review) covers selection and custody receipts
   - [Device registry and command confirmations](e2e/DOX.md#device-selection) and [offline policy authority](DOX.md#offline-policies-and-pending-approvals)
   - [Identity review](DOX.md#identity-review) covers selection, plan validity and verification.

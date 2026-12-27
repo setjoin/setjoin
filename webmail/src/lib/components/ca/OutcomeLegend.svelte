@@ -43,11 +43,11 @@
 		color: var(--text-secondary);
 	}
 
-	/* Collapse to 2-col grid under 640px (§1). */
+	/* Leave enough space for localized outcome names. */
 	@media (max-width: 640px) {
 		.outcome-legend {
 			display: grid;
-			grid-template-columns: 1fr 1fr;
+			grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
 		}
 		.outcome-legend__item {
 			white-space: normal;

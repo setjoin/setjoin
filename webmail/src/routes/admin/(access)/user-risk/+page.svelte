@@ -7,7 +7,7 @@
 	import { adminFetch } from '$lib/admin/transport';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { onDestroy, untrack } from 'svelte';
-	import { authGeneration, user } from '$lib/stores/auth';
+	import { authGeneration, user, adminPermissions, hasPermission } from '$lib/stores/auth';
 
 	interface RiskRow { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string; }
 	type View = 'loading' | 'error' | 'empty-off' | 'empty-clean' | 'ready';
@@ -31,7 +31,7 @@
 	let sortKey = $state('score');
 	let sortDir = $state<SortDir>('desc');
 	let page = $state(1);
-	const PAGE = 25;
+	let pageSize = $state(25);
 
 	const selectedKeys = new SvelteSet<string>();
 	let allMatchingSelected = $state(false);
@@ -43,6 +43,8 @@
 	let firstLoad = $state(true);
 	const receipts = new SvelteMap<number, ResetReceipt>();
 	let receiptSummary = $state<BulkSummary | null>(null);
+	const canReset = $derived(hasPermission($adminPermissions, 'access.policy_write'));
+	const completed = new SvelteMap<number, RiskRow>();
 	let accessLost = $state(false);
 	let accessEpoch = 0;
 	let loadToken = 0;
@@ -61,11 +63,13 @@
 					: (a.score - b.score) * dir;
 			})
 	);
-	const paged = $derived(filtered.slice((page - 1) * PAGE, page * PAGE));
+	const paged = $derived(filtered.slice((page - 1) * pageSize, page * pageSize));
 	const bulkTargets = $derived(
-		allMatchingSelected
-			? filtered
-			: filtered.filter((r) => selectedKeys.has(String(r.user_id)))
+		filtered.filter((row) => {
+			const prior = completed.get(row.user_id);
+			return (allMatchingSelected || selectedKeys.has(String(row.user_id))) &&
+				(!prior || !sameRiskRow(prior, row));
+		})
 	);
 
 	const COLUMNS: TableColumn[] = [
@@ -93,7 +97,7 @@
 	function classifyResetStatus(status: number): ResetResult {
 		if (status === 401 || status === 403) return { kind: 'denied', status };
 		if (status === 404) return { kind: 'not_found', status };
-		if (status === 408 || status === 425 || status === 502 || status === 503 || status === 504) {
+		if (status === 408 || status === 425 || status >= 500) {
 			return { kind: 'unknown', status };
 		}
 		if (status >= 200 && status < 300) return { kind: 'non_standard', status };
@@ -163,6 +167,7 @@
 			if (token !== loadToken) return null;
 			if (!Array.isArray(next) || next.some((r) => !r || !Number.isSafeInteger(r.user_id) || r.user_id < 1 || !Array.isArray(r.signals))) { view = 'error'; return null; }
 			rows = next;
+			page = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)));
 			accessLost = false;
 			view = rows.length === 0 ? 'empty-clean' : 'ready';
 			if (view === 'ready' && firstLoad) {
@@ -179,7 +184,7 @@
 	}
 
 	async function doReset() {
-		if (!confirmRow || resetting || accessLost) return;
+		if (!canReset || !confirmRow || resetting || accessLost) return;
 		const email = confirmRow.email;
 		const id = confirmRow.user_id;
 		const epoch = accessEpoch;
@@ -256,7 +261,7 @@
 
 	async function doBulkReset() {
 		const plan = bulkPlan;
-		if (!plan || resetting || accessLost || plan.targets.length === 0) return;
+		if (!canReset || !plan || resetting || accessLost || plan.targets.length === 0) return;
 		const runId = ++bulkRunId;
 		const epoch = accessEpoch;
 		const runReceipts = new SvelteMap<number, ResetReceipt>();
@@ -266,10 +271,18 @@
 			for (let i = 0; i < plan.targets.length; i += 1) {
 				if (runId !== bulkRunId || accessLost || epoch !== accessEpoch) return;
 				const target = plan.targets[i];
+				if (!canReset) {
+					denied = true;
+					runReceipts.set(target.user_id, { user_id: target.user_id, email: target.email, kind: 'skipped' });
+					continue;
+				}
 				const result = await postUserRiskReset(target.user_id);
 				if (runId !== bulkRunId || accessLost || epoch !== accessEpoch) return;
 				runReceipts.set(target.user_id, { user_id: target.user_id, email: target.email, ...result });
-				if (result.kind === 'success') selectedKeys.delete(String(target.user_id));
+				if (result.kind === 'success') {
+					completed.set(target.user_id, target);
+					selectedKeys.delete(String(target.user_id));
+				}
 				if (result.kind === 'denied') {
 					denied = true;
 					for (let j = i + 1; j < plan.targets.length; j += 1) {
@@ -309,7 +322,7 @@
 			if (runId !== bulkRunId || accessLost || epoch !== accessEpoch) return;
 
 			const retainedKeys = new SvelteSet<string>();
-			if (freshRows) {
+			if (freshRows && canReset) {
 				for (const target of plan.targets) {
 					const receipt = runReceipts.get(target.user_id);
 					if (!receipt || receipt.kind === 'success' || receipt.kind === 'denied' || receipt.kind === 'skipped' || receipt.kind === 'not_found') continue;
@@ -358,6 +371,7 @@
 		void $user?.email;
 		untrack(() => {
 			invalidateAccess();
+			completed.clear();
 			firstLoad = true;
 			levelFilter = 'all';
 			page = 1;
@@ -374,6 +388,9 @@
 <section class="risk-dash">
 	<h1>{t('risk.title')}</h1>
 	<p class="risk-note">{t('risk.honesty')}</p>
+	{#if view === 'ready' && rows.length >= 100}
+		<p class="risk-note">{t('risk.read_limit', { count: String(rows.length) })}</p>
+	{/if}
 	<div class="sr-only" aria-live="polite">{announce}</div>
 
 	{#if view === 'loading'}
@@ -402,7 +419,7 @@
 			sortKey={sortKey}
 			sortDir={sortDir}
 			onSort={handleSort}
-			selectable
+			selectable={canReset}
 			rowKey={(row) => String((row as unknown as RiskRow).user_id)}
 			rowLabel={(row) => (row as unknown as RiskRow).email}
 			{selectedKeys}
@@ -439,7 +456,7 @@
 				<Button
 					variant="danger"
 					size="sm"
-					disabled={accessLost}
+					disabled={accessLost || !canReset || !bulkTargets.length}
 					onclick={() => openBulkConfirm()}
 				>
 					{t('risk.bulk_reset_action')}
@@ -462,6 +479,7 @@
 						variant="ghost"
 						size="sm"
 						aria-label={t('risk.reset_for', { email: r.email })}
+						disabled={!canReset || resetting}
 						onclick={() => (confirmRow = r)}
 					>{t('risk.reset')}</Button>
 				{/if}
@@ -469,7 +487,13 @@
 			{#snippet footer()}
 				<Pagination
 					page={page}
-					pageSize={PAGE}
+					{pageSize}
+					onPageSizeChange={(size) => {
+						pageSize = size;
+						page = 1;
+						selectedKeys.clear();
+						allMatchingSelected = false;
+					}}
 					total={filtered.length}
 					onPageChange={(p) => {
 						page = p;
@@ -522,7 +546,7 @@
 	{/snippet}
 	{#snippet footer()}
 		<Button variant="ghost" onclick={() => (confirmRow = null)} disabled={resetting}>{t('common.cancel')}</Button>
-		<Button variant="danger" onclick={doReset} disabled={resetting}>{t('risk.reset_confirm')}</Button>
+		<Button variant="danger" onclick={doReset} disabled={!canReset || resetting}>{t('risk.reset_confirm')}</Button>
 	{/snippet}
 </Dialog>
 
@@ -544,16 +568,28 @@
 					: t('risk.bulk_reset_page_body', { count: String(bulkPlan.targets.length) })}
 			{/if}
 		</p>
+		<ul class="risk-receipt-list">
+			{#each bulkPlan?.targets ?? [] as target (target.user_id)}
+				<li>{target.email} (#{target.user_id})</li>
+			{/each}
+		</ul>
 	{/snippet}
 	{#snippet footer()}
 		<Button variant="ghost" onclick={closeBulkConfirm} disabled={resetting}>{t('common.cancel')}</Button>
-		<Button variant="danger" onclick={doBulkReset} disabled={resetting || !bulkPlan}>
+		<Button variant="danger" onclick={doBulkReset} disabled={!canReset || resetting || !bulkPlan}>
 			{t('risk.bulk_reset_confirm', { count: String(bulkPlan?.targets.length ?? 0) })}
 		</Button>
 	{/snippet}
 </Dialog>
 
 <style>
+	@media (max-width: 640px) {
+		.risk-dash :global(.sj-pagination),
+		.risk-dash :global(.sj-table__batch-bar) { flex-wrap: wrap; }
+		.risk-dash :global(.sj-table__toolbar-slot),
+		.risk-dash :global(.sj-table__utility-bar),
+		.risk-dash :global(.sj-table__batch-bar) { height: auto; }
+	}
 	.risk-dash { padding: var(--space-4); color: var(--text-primary); }
 	.risk-note { color: var(--text-caption); font-size: var(--text-sm); max-width: 64ch; margin-bottom: var(--space-3); }
 	.risk-center { display: flex; justify-content: center; padding: var(--space-8); }
@@ -572,7 +608,7 @@
 	.risk-receipts-scope, .risk-receipts-summary, .risk-receipt-limit { margin: 0; color: var(--text-caption); font-size: var(--text-sm); }
 	.risk-receipt-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); }
 	.risk-receipt { display: flex; flex-wrap: wrap; gap: var(--space-3); font-size: var(--text-sm); }
-	.risk-toolbar { display: flex; align-items: center; gap: var(--space-3); height: 100%; }
+	.risk-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); height: 100%; }
 	.risk-filter-label { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-primary); white-space: nowrap; }
 	.risk-count { color: var(--text-caption); font-size: var(--text-xs); white-space: nowrap; }
 	.risk-email { max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }

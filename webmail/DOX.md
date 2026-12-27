@@ -2775,15 +2775,13 @@ For strengths, read `requirement` from `auth-strengths-list` and send
 it when editing. A custom DELETE returns 204 and retains the row. Check the
 refreshed list and tell the operator when the strength remains.
 
-**W19 conditional access acceptance (#909, Stage-0)**
+**Conditional access and risk (#909)**
 
-The [pure TypeScript contract](src/lib/acceptance/webmail19ConditionalAccess.ts)
-and [synthetic cases](src/lib/acceptance/webmail19ConditionalAccess.test.ts)
-are default OFF. They preserve per-user receipts through a mid-batch denial,
-require fresh evidence for retries and lockout review, reconcile restores
-from rereads, and discard superseded simulation results. They make no
-requests and change no feature flags or permissions. Live server, UI and
-E2E verification remain pending, including localized pagination and narrow layouts.
+- Device lockdown uses numeric `user_id`. Only a completed read for the submitted ID establishes an empty result. Revoke requires HTTP 200 with the selected device_id and state revoked before announcing success and refreshing the queue and current user. The queue defaults to enrolled, so All reads each state separately. Each array is capped at 100 in the UI. Only an unfiltered, uncapped enrolled read gives a waiting count.
+- Review user IDs and addresses before a risk reset. Only 204 confirms success. In the isolated partial-reset test, 90921 succeeded and the response for 90922 was lost. Both rows returned unchanged on refresh. Only 90922 remained selected and the second confirmation submitted that ID alone. A denial stops the batch. The server checks write reach for each target.
+- Coverage links open an existing policy by ID or a disabled draft. Review the scope before saving. The policy and terms tables share [responsive records](src/routes/admin/(identity)/identity-records.css). Policy restore returns 204. Read `include_deleted=1` and require unique IDs across both lists and one active match before reporting the restored state. Location deletion requires a successful check of visible direct and trust references.
+- Why accepts a user, correlation ID or both. Keep the submitted window through retry. Numeric lookups require the resolved user ID and every row to match the submitted ID. Simulation requires the newest sign-in to carry the requested correlation ID and invalidates old conclusions on input changes. See [route tests](src/routes/admin/(identity)/conditional-access/f3.test.ts).
+- The [synthetic contract](src/lib/acceptance/webmail19ConditionalAccess.ts) and [cases](src/lib/acceptance/webmail19ConditionalAccess.test.ts) remain default OFF. They send no requests and grant no permissions. Component fixtures do not establish live backend behavior.
 
 **RoleMembersPanel** (`src/lib/components/admin/RoleMembersPanel.svelte`):
 
