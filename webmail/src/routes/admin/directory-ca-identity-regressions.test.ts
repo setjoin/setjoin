@@ -133,6 +133,7 @@ describe('Identity transition previews (#910)', () => {
 
 	it('invalidates a reviewed preview even if the operator restores the original person ID', async () => {
 		const { requests, person } = await runPreview({
+			preview: { personId: '42', type: 'directory_to_local' },
 			transitionId: '17', state: 'previewed', transitionGeneration: '2', previewDigest: 'digest-17',
 			previewExpiresAt: '2099-01-01T00:00:00Z', protected: false, recoveryReady: true,
 			sourceGeneration: '3', linkGeneration: '4', lifecycleGeneration: '5', replayed: false

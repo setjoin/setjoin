@@ -29,9 +29,10 @@
 		onSubmit: (reason: string) => void;
 		onCancel?: () => void;
 		submitLabel?: string;
+		disabled?: boolean;
 	}
 
-	let { area, onSubmit, onCancel, submitLabel }: Props = $props();
+	let { area, onSubmit, onCancel, submitLabel, disabled = false }: Props = $props();
 
 	// Pre-fill with this area's last-used reason (remember-last, area-scoped),
 	// editable. Captured once at init via the closure below — `area` is fixed
@@ -42,7 +43,7 @@
 	let reason = $state(areaInitialReason());
 
 	const trimmed = $derived(reason.trim());
-	const canSubmit = $derived(trimmed.length > 0);
+	const canSubmit = $derived(!disabled && trimmed.length > 0);
 
 	function submit() {
 		if (!canSubmit) return;

@@ -707,6 +707,20 @@ describe('preflight — approved scope and disk requirement', () => {
 });
 
 describe('preflight — capacity shortfall', () => {
+	it('charges only included heads without an exact resident object and version', () => {
+		const request = makeRequest({ nodes: [file(1, 'kept'), file(2, 'other')] });
+		const [prior] = preflightRootSelection(request).downloads;
+		const local = { excludes: ['other'], resident: new Map([[1, prior]]) };
+		request.capacity.freeBytes = 0;
+		const resumed = preflightRootSelection(request, local);
+		expect(resumed.downloads).toEqual([prior]);
+		expect(resumed.storage.requiredBytes).toBe(0);
+		local.resident.set(1, { ...prior, headVersionId: 9 });
+		const changed = preflightRootSelection(request, local);
+		expect(changed.ok).toBe(false);
+		expect(changed.storage.affectedFiles).toEqual([{ nodeId: 1, relPath: 'kept', bytes: 100 }]);
+	});
+
 	it('passes when free bytes equal the requirement and lists nothing as affected', () => {
 		const decision = preflightRootSelection(
 			makeRequest({

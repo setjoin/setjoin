@@ -53,6 +53,12 @@ function ok(method = 'Any/get', payload: unknown = {}) {
 describe('JMAP helper boundary fallbacks', () => {
 	afterEach(() => vi.unstubAllGlobals());
 
+	it('rejects invalid shared occurrence timing instead of returning an empty window', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(ok('error', { type: 'invalidArguments' })));
+		await expect(calendarEventGetShared('owner@example.test', 'bad', '2026-02-01'))
+			.rejects.toMatchObject({ jmapType: 'invalidArguments' });
+	});
+
 	it('returns deterministic empty shapes when optional server collections are absent', async () => {
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(ok()));
 		expect(await mailboxGet()).toEqual([]);
