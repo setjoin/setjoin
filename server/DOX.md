@@ -1547,6 +1547,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [DOCX complex objects](crates/domains/office/DOX.md#docx-complex-objects-b15-stage-a-1132) checks B15 editability, inert handling and round-trip identity in memory.
 - [Mail merge generation plan](crates/domains/office/DOX.md#mail-merge-generation-plan-b10-1131) checks preview bindings and policy before returning per-recipient DOCX, PDF and draft outputs.
 - [DOCX caption integrity](crates/domains/office/DOX.md#docx-caption-integrity-b06-stage-a-1130) tracks figure and table numbering and stable cross-reference IDs in memory.
+- [DOCX paragraph co-editing](crates/domains/office/DOX.md#p06-paragraph-co-authoring-1129) covers in-memory conflicts, reconnect authorization and private exit journals.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067).
 - [Pivot chart refresh](crates/domains/office/DOX.md#pivot-chart-refresh-c07-stage-a-1162) checks source, pivot and chart bindings in memory.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [workbook data model policy](crates/domains/office/DOX.md#workbook-data-model-policy-c12-1163-stage-a).
