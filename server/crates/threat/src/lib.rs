@@ -8,6 +8,7 @@ pub mod phish_lookalike_domain_guard;
 pub mod qr_phish_redirect_guard;
 pub mod quarantine_release_sod_guard;
 pub mod registry;
+pub mod svg_script_attach_guard;
 pub mod tracker;
 pub mod url_detonation_quota_guard;
 pub use denylist::AuthDenylist;

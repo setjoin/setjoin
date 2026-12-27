@@ -31,6 +31,7 @@ pub mod idle_watcher_cap_guard;
 pub mod list_pattern_dos_guard;
 pub mod list_status_guard;
 pub mod literal_plus_cap_guard;
+pub mod literal_plus_size_guard;
 mod messages;
 pub mod metadata_annot_guard;
 pub mod move_batch_cap_guard;

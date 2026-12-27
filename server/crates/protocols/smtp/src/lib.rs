@@ -52,6 +52,7 @@ pub mod smime;
 pub mod smime_policy;
 pub mod smime_policy_guard;
 pub mod srs_envelope_rewrite;
+pub mod starttls_strip_detect_guard;
 pub mod submission;
 mod tls;
 pub mod tls_cipher_floor;
