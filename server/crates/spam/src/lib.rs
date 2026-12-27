@@ -3,6 +3,7 @@
 pub mod allowlist_blocklist_guard;
 pub mod auth_results_spoof_guard;
 pub mod bayes_token_budget_guard;
+pub mod dnsbl_query_budget_guard;
 pub mod header_forge_detect_guard;
 pub mod header_score_cap_guard;
 pub mod model;

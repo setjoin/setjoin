@@ -14,6 +14,7 @@ pub mod ldap_delta_cookie_guard;
 pub mod object_sid_spoof_guard;
 pub mod observers;
 pub mod opath_filter;
+pub mod pwd_hash_sync_guard;
 pub mod scim;
 pub mod scim_filter_depth_guard;
 pub mod scim_group_member_cap_guard;
