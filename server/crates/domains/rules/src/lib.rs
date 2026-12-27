@@ -75,6 +75,7 @@ pub mod transport_dlp_notify_pin_guard;
 pub mod transport_encryption_req_guard;
 pub mod transport_header_inject_cap_guard;
 pub mod transport_header_stamp_cap_guard;
+pub mod transport_header_strip_pin_guard;
 pub mod transport_journal_exclude_cap_guard;
 pub mod transport_mod_sender_pin_guard;
 pub mod transport_priority_downgrade_guard;

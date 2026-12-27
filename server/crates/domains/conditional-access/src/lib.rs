@@ -14,6 +14,7 @@ pub mod ca_geo_impossible_travel_guard;
 pub mod ca_impossible_travel_cap_guard;
 pub mod ca_legacy_auth_block_guard;
 pub mod ca_legacy_proto_block_guard;
+pub mod ca_named_app_exclude_guard;
 pub mod ca_named_location_cidr_guard;
 pub mod ca_risky_country_block_guard;
 pub mod ca_session_risk_stepup_guard;
