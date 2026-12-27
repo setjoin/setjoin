@@ -915,9 +915,10 @@ unit families and affine temperatures. Native Excel parity remains pending.
 [`xlsx_fin_cashflow_verify`](src/xlsx_fin_cashflow_verify.rs) independently
 checks PV, FV, PMT, IPMT, PPMT, NPER, RATE, NPV, IRR, XNPV and XIRR on numeric
 inputs. Receipts are positive and payments negative. NPV starts at period one,
-IRR at zero. Dated flows use nondecreasing Excel 1900 serial days, net same-day
-amounts and discount from the first date on an actual/365 basis. The verifier
-accepts finite rates above −1, including zero and negative XNPV rates.
+IRR at zero. NPV accepts rates below −1 and returns `#DIV/0!` at −1.
+PV, FV and PMT accept negative period counts. Dated flows use Excel 1900
+serial days in any order from the first date onward, net same-day amounts
+and discount on an actual/365 basis. XNPV requires a positive rate.
 
 Inputs are limited to 8,192 flows. IRR and XIRR need both signs after netting.
 RATE, IRR and XIRR default to a 10% guess and return `#NUM!` if bounded

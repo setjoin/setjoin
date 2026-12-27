@@ -62,26 +62,17 @@ fn balance(rate: f64, n: f64, payment: f64, value: f64, timing: Timing) -> Finan
 
 /// Present value of a series of payments and a final balance.
 pub fn pv(rate: f64, n: f64, payment: f64, future: f64, timing: Timing) -> FinanceResult {
-    if n < 0.0 {
-        return Err(NUM);
-    }
     balance(rate, -n, payment, future, timing)
 }
 
 /// Future value of a series of payments and an opening balance.
 pub fn fv(rate: f64, n: f64, payment: f64, present: f64, timing: Timing) -> FinanceResult {
-    if n < 0.0 {
-        return Err(NUM);
-    }
     balance(rate, n, -payment, present, timing)
 }
 
 /// Fixed payment per period, including both interest and principal.
 pub fn pmt(rate: f64, n: f64, present: f64, future: f64, timing: Timing) -> FinanceResult {
     let growth = finite(n * log_rate(rate)?)?;
-    if n < 0.0 {
-        return Err(NUM);
-    }
     if n == 0.0 {
         return Err(DIV_ZERO);
     }
@@ -217,11 +208,14 @@ fn dated(values: &[f64], dates: &[i32]) -> Result<Vec<Flow>, &'static str> {
     if dates.len() != values.len() || first < 1 {
         return Err(NUM);
     }
+    // Group same-day amounts and keep the solver's endpoints chronological.
+    let mut pairs: Vec<_> = dates.iter().zip(values).collect();
+    pairs.sort_by_key(|&(date, _)| *date);
     let mut flows = Vec::with_capacity(values.len());
     let mut day = first;
     let mut sum = Sum::default();
-    for (&date, &value) in dates.iter().zip(values) {
-        if date < day || date > 2_958_465 {
+    for (&date, &value) in pairs {
+        if date < first || date > 2_958_465 {
             return Err(NUM);
         }
         if date != day {
@@ -235,12 +229,11 @@ fn dated(values: &[f64], dates: &[i32]) -> Result<Vec<Flow>, &'static str> {
     Ok(flows)
 }
 
-fn discounted(rate: f64, flows: impl Iterator<Item = Flow>) -> FinanceResult {
-    let x = log_rate(rate)?;
+fn discounted(flows: impl Iterator<Item = Flow>, discount: impl Fn(f64) -> f64) -> FinanceResult {
     let mut sum = Sum::default();
     for (time, value) in flows {
         if value != 0.0 {
-            sum.add(value * (-time * x).exp());
+            sum.add(value * discount(time));
         }
     }
     sum.total()
@@ -248,17 +241,27 @@ fn discounted(rate: f64, flows: impl Iterator<Item = Flow>) -> FinanceResult {
 
 /// Discount the first amount one period. Zero amounts still consume a period.
 pub fn npv(rate: f64, values: &[f64]) -> FinanceResult {
+    if rate == -1.0 {
+        return Err(DIV_ZERO);
+    }
     validate(values)?;
-    discounted(
-        rate,
-        values.iter().enumerate().map(|(i, &v)| (i as f64 + 1.0, v)),
-    )
+    let flows = values.iter().enumerate().map(|(i, &v)| (i as f64 + 1.0, v));
+    if rate < -1.0 {
+        let base = 1.0 + finite(rate)?;
+        return discounted(flows, |period| base.powf(-period));
+    }
+    let x = log_rate(rate)?;
+    discounted(flows, |period| (-period * x).exp())
 }
 
-/// Discount from the first date on an actual/365 basis. Dates are nondecreasing
-/// whole Excel 1900-system serials from 1 through 2,958,465 (9999-12-31).
+/// Discount from the first date on an actual/365 basis at a positive rate.
+/// Excel 1900 serials must be in 1..=2,958,465 and no earlier than the first.
 pub fn xnpv(rate: f64, values: &[f64], dates: &[i32]) -> FinanceResult {
-    discounted(rate, dated(values, dates)?.into_iter())
+    if rate <= 0.0 {
+        return Err(NUM);
+    }
+    let x = log_rate(rate)?;
+    discounted(dated(values, dates)?.into_iter(), |t| (-t * x).exp())
 }
 
 // Relative error is independent of currency units. Zero gross means that
@@ -455,6 +458,9 @@ mod tests {
     fn loan_receipts_and_repayments_have_opposite_signs() {
         close(pv(0.1, 2.0, 0.0, 121.0, End), -100.0);
         close(fv(0.1, 2.0, 0.0, -100.0, End), 121.0);
+        close(pv(0.1, -2.0, 0.0, 100.0, End), -121.0);
+        close(fv(0.1, -2.0, 0.0, 121.0, End), -100.0);
+        close(pmt(0.1, -2.0, 210.0, 0.0, End), 100.0);
         close(nper(0.1, 0.0, -100.0, 121.0, End), 2.0);
         close(pmt(0.01, 12.0, 1000.0, 0.0, End), -88.8487886783416);
         close(ipmt(0.01, 1, 12.0, 1000.0, 0.0, End), -10.0);
@@ -498,6 +504,9 @@ mod tests {
     fn periodic_discounting_and_guess_selection() {
         close(npv(0.1, &[110.0, 121.0]), 200.0);
         close(npv(0.0, &[1e16, 1.0, -1e16]), 1.0);
+        close(npv(-3.0, &[10.0, 12.0, 0.0, 16.0]), -1.0);
+        assert_eq!(npv(-1.0, &[1.0]), Err(DIV_ZERO));
+        assert_eq!(npv(-1.5, &[f64::MAX]), Err(NUM));
         close(irr(&[-100.0, 0.0, 121.0], None), 0.1);
         close(irr(&[0.0, -100.0, 80.0, 0.0], None), -0.2);
         close(irr(&[-100.0, 110.0], Some(1e20)), 0.1);
@@ -515,8 +524,10 @@ mod tests {
         close(r, 0.3733625335188315);
         close(xnpv(r.unwrap(), &flows, &dates), 0.0);
         close(xirr(&[-110.0, 10.0, 80.0], &[1, 1, 366], None), -0.2);
-        close(xnpv(-0.2, &[-100.0, 80.0], &[1, 366]), 0.0);
-        close(xnpv(0.0, &[-100.0, 80.0], &[1, 366]), -20.0);
+        close(xirr(&[-110.0, 80.0, 10.0], &[1, 366, 1], None), -0.2);
+        close(xnpv(0.25, &[-110.0, 80.0, 10.0], &[1, 366, 1]), -36.0);
+        assert_eq!(xnpv(-0.2, &flows, &dates), Err(NUM));
+        assert_eq!(xnpv(0.0, &flows, &dates), Err(NUM));
     }
 
     #[test]
@@ -526,7 +537,7 @@ mod tests {
             &[1, 2][..],
             &[0, 1, 2],
             &[-1, 1, 2],
-            &[1, 5, 3],
+            &[3, 5, 1],
             &[1, 5, 2_958_466],
         ] {
             assert_eq!(xnpv(0.1, &flows, days), Err(NUM));
@@ -562,10 +573,15 @@ mod tests {
             assert_eq!(pmt(r, 2.0, 1.0, 0.0, End), Err(NUM));
             assert_eq!(nper(r, -1.0, 2.0, 0.0, End), Err(NUM));
             assert_eq!(rate(2.0, -1.0, 2.0, 0.0, End, Some(r)), Err(NUM));
-            assert_eq!(npv(r, &flows), Err(NUM));
             assert_eq!(xnpv(r, &flows, &[1, 366]), Err(NUM));
             assert_eq!(irr(&flows, Some(r)), Err(NUM));
             assert_eq!(xirr(&flows, &[1, 366], Some(r)), Err(NUM));
+        }
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(npv(n, &flows), Err(NUM));
+            assert_eq!(pv(0.1, n, -1.0, 0.0, End), Err(NUM));
+            assert_eq!(fv(0.1, n, -1.0, 0.0, End), Err(NUM));
+            assert_eq!(pmt(0.1, n, 1.0, 0.0, End), Err(NUM));
         }
         assert_eq!(ipmt(0.01, 0, 12.0, 1.0, 0.0, End), Err(NUM));
         assert_eq!(ppmt(0.01, 13, 12.0, 1.0, 0.0, End), Err(NUM));
@@ -595,7 +611,7 @@ mod tests {
         assert_eq!(npv(0.0, &[]), Err(NUM));
         assert_eq!(npv(0.0, &flows), Err(NUM));
         assert_eq!(irr(&flows, None), Err(NUM));
-        assert_eq!(xnpv(0.0, &flows, &dates), Err(NUM));
+        assert_eq!(xnpv(0.1, &flows, &dates), Err(NUM));
         assert_eq!(xirr(&flows, &dates, None), Err(NUM));
     }
 }
