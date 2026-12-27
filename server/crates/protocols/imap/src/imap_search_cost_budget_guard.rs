@@ -19,6 +19,7 @@ use setjoin_authz::principals::{AdminPrincipal, MailboxPrincipal, UserPrincipal}
 use setjoin_authz::scope_token_binding_guard::{MAX_SCOPES, MAX_SCOPE_BYTES};
 use setjoin_contracts::ids::Generation;
 use sha2::{digest::CtOutput, Sha256};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 const MAX_HISTORY: usize = 1024;
