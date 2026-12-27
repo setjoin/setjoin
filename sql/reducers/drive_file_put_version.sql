@@ -210,7 +210,16 @@ BEGIN
           p_content_sha256, p_size, p_content_type, p_user_id, p_device_label, p_note)
   RETURNING id INTO v_vid;
 
-  INSERT INTO drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
+  -- Consume global claims before the manifest trigger locks shared chunks.
+  DELETE FROM public.drive_upload_claims
+   WHERE user_id = p_user_id AND scope_key = v_scope
+     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
+  DELETE FROM public.drive_upload_authorizations
+   WHERE user_id=p_user_id AND space_id=v_space AND target_node_id=p_file_node_id
+     AND scope_key=v_scope
+     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
+
+  INSERT INTO public.drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
   SELECT v_vid, (m.ord - 1)::int, v_scope, m.c->>'sha256'
     FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord);
 
@@ -254,14 +263,6 @@ BEGIN
       ARRAY(SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c),
       now() + make_interval(days => v_ret));
   END IF;
-
-  DELETE FROM drive_upload_claims
-   WHERE user_id = p_user_id AND scope_key = v_scope
-     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
-  DELETE FROM drive_upload_authorizations
-   WHERE user_id=p_user_id AND space_id=v_space AND target_node_id=p_file_node_id
-     AND scope_key=v_scope
-     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
 
   PERFORM drive_notify_change(v_space, p_file_node_id,
     CASE WHEN p_branch_id IS NULL AND v_ref_head IS NULL THEN 'create' ELSE 'update' END);

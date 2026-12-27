@@ -147,18 +147,6 @@ BEGIN
           OR NOT EXISTS (SELECT 1 FROM public.drive_spaces s WHERE 's' || s.id = scope_key));
   GET DIAGNOSTICS v_claims = ROW_COUNT;
 
-  -- Match registration order: finish claim writes before queue writes.
-  INSERT INTO public.drive_chunk_gc_queue (scope_key, sha256)
-  SELECT c.scope_key, c.sha256
-    FROM public.drive_chunks c
-   WHERE c.ref_count = 0
-     AND NOT EXISTS (
-       SELECT 1 FROM public.drive_upload_claims cl
-        WHERE cl.scope_key = c.scope_key AND cl.sha256 = c.sha256
-          AND cl.claimed_at >= now() - interval '7 days')
-  ON CONFLICT DO NOTHING;
-  GET DIAGNOSTICS v_orphan_chunks = ROW_COUNT;
-
   DELETE FROM public.drive_export_grants
    WHERE space_id = ANY(v_spaces)
      AND (consumed_at < now() - interval '30 days'
@@ -171,6 +159,18 @@ BEGIN
   -- loops + a retry-until-no-progress pass), unlike the legs above.
   SELECT p_aged, p_destroyed INTO v_aged, v_destroyed
     FROM public.drive_sweep_age_trash(v_spaces, v_bindings);
+
+  -- Trash destruction updates chunk refcounts. Queue orphans only afterwards.
+  INSERT INTO public.drive_chunk_gc_queue (scope_key, sha256)
+  SELECT c.scope_key, c.sha256
+    FROM public.drive_chunks c
+   WHERE c.ref_count = 0
+     AND NOT EXISTS (
+       SELECT 1 FROM public.drive_upload_claims cl
+        WHERE cl.scope_key = c.scope_key AND cl.sha256 = c.sha256
+          AND cl.claimed_at >= now() - interval '7 days')
+  ON CONFLICT DO NOTHING;
+  GET DIAGNOSTICS v_orphan_chunks = ROW_COUNT;
 
   RETURN jsonb_build_object('journalPruned', v_journal,
                             'accessJournalPruned',v_access_journal,'claimsPruned', v_claims,

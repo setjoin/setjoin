@@ -192,11 +192,18 @@ BEGIN
     'capabilities',p_capabilities,'propagation',p_propagation,
     'durationMinutes',p_duration_minutes,'maxUses',p_max_uses,
     'emergency',p_emergency,'reason',p_reason)::text,'sha256'),'hex');
-  SELECT d.request_id,d.request_digest,r.status INTO v_existing
-    FROM public.drive_access_request_details d
-    JOIN public.approval_requests r ON r.id=d.request_id
-   WHERE d.requester_user_id=p_actor_user_id
-     AND d.idempotency_key=p_idempotency_key FOR UPDATE;
+  -- Reserve the tree before approval audit and the details row's node FK.
+  PERFORM public.drive_tree_lock((v_preview->>'spaceId')::bigint);
+  -- A decision can already hold the request and be waiting for this tree.
+  BEGIN
+    SELECT d.request_id,d.request_digest,r.status INTO v_existing
+      FROM public.approval_requests r
+      JOIN public.drive_access_request_details d ON r.id=d.request_id
+     WHERE d.requester_user_id=p_actor_user_id
+       AND d.idempotency_key=p_idempotency_key FOR UPDATE OF r,d NOWAIT;
+  EXCEPTION WHEN lock_not_available THEN
+    RAISE EXCEPTION 'Drive access request busy during replay' USING ERRCODE='40001';
+  END;
   IF FOUND THEN
     IF v_existing.request_digest<>v_digest THEN
       RAISE EXCEPTION 'Drive access request idempotency conflict'

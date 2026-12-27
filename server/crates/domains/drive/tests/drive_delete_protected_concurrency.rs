@@ -1025,6 +1025,81 @@ async fn sweep_claim_race(a: &Client, b: &Client, owner: i64) {
     );
 }
 
+async fn sweep_global_chunk_race(a: &Client, b: &Client, owner: i64, writer: i64) {
+    let purged = file_fixture(a, owner).await;
+    let live = file_fixture(a, writer).await;
+    // The fixture derives H from the source node. Only the first space has trash.
+    run(
+        a,
+        (
+            "UPDATE drive_nodes SET deleted_at=now()-interval '80 days',
+                    purged_at=now()-interval '40 days' WHERE space_id=$1 AND id=$2",
+            &[purged.space, purged.node],
+        ),
+    )
+    .await;
+    run(
+        a,
+        (
+            "SELECT drive_chunk_register($1,$2,lpad(to_hex($3::bigint),64,'0'),13)",
+            &[writer, live.space, purged.node],
+        ),
+    )
+    .await;
+    run(
+        a,
+        (
+            "UPDATE drive_upload_claims SET claimed_at=now()-interval '9 days'
+             WHERE user_id=$1 AND scope_key='g' AND sha256=lpad(to_hex($2::bigint),64,'0')",
+            &[writer, purged.node],
+        ),
+    )
+    .await;
+    // Hold the expired claim for the sweep. If the waiting save has already
+    // incremented H, destroying the last old reference will deadlock here.
+    contend(
+        b,
+        a,
+        (
+            "SELECT 1 FROM drive_upload_claims WHERE user_id=$1 AND scope_key='g'
+               AND sha256=lpad(to_hex($2::bigint),64,'0')
+               AND claimed_at<now()-interval '7 days' FOR UPDATE",
+            &[writer, purged.node],
+        ),
+        (MAINTAIN, &[]),
+        (
+            "WITH chunk AS (SELECT lpad(to_hex($4::bigint),64,'0') AS sha)
+             SELECT drive_file_put_version($1,$2,sha,13,NULL,$3,
+               jsonb_build_array(jsonb_build_object('sha256',sha,'size',13)),NULL,NULL) FROM chunk",
+            &[writer, live.node, live.version, purged.node],
+        ),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_files f
+             JOIN drive_version_chunks vc ON vc.version_id=f.head_version_id AND vc.stream='content'
+             JOIN drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+             WHERE f.space_id=$1 AND f.node_id=$2 AND f.head_version_id<>$3
+               AND c.scope_key='g' AND c.sha256=lpad(to_hex($4::bigint),64,'0') AND c.ref_count=1
+               AND NOT EXISTS (SELECT 1 FROM drive_nodes WHERE id=$4 AND space_id=$5)
+               AND NOT EXISTS (SELECT 1 FROM drive_upload_claims WHERE user_id=$6
+                               AND scope_key='g' AND sha256=c.sha256)",
+            &[
+                live.space,
+                live.node,
+                live.version,
+                purged.node,
+                purged.space,
+                writer,
+            ]
+        )
+        .await,
+        1
+    );
+}
+
 async fn acl_file(a: &Client, owner: i64) -> File {
     let f = file_fixture(a, owner).await;
     run(
@@ -1270,6 +1345,7 @@ async fn exercise(config: Config) {
     cross_channel_purge(&a, &b, owner).await;
     prune_unlink_race(&a, &b, owner).await;
     sweep_claim_race(&a, &b, owner).await;
+    sweep_global_chunk_race(&a, &b, owner, member).await;
     upload_and_office_races(&a, &b, owner, member).await;
     revoke_races(&a, &b, owner, member).await;
     maintenance(&a, &b, owner).await;

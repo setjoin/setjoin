@@ -3825,18 +3825,6 @@ BEGIN
           OR NOT EXISTS (SELECT 1 FROM public.drive_spaces s WHERE 's' || s.id = scope_key));
   GET DIAGNOSTICS v_claims = ROW_COUNT;
 
-  -- Match registration order: finish claim writes before queue writes.
-  INSERT INTO public.drive_chunk_gc_queue (scope_key, sha256)
-  SELECT c.scope_key, c.sha256
-    FROM public.drive_chunks c
-   WHERE c.ref_count = 0
-     AND NOT EXISTS (
-       SELECT 1 FROM public.drive_upload_claims cl
-        WHERE cl.scope_key = c.scope_key AND cl.sha256 = c.sha256
-          AND cl.claimed_at >= now() - interval '7 days')
-  ON CONFLICT DO NOTHING;
-  GET DIAGNOSTICS v_orphan_chunks = ROW_COUNT;
-
   DELETE FROM public.drive_export_grants
    WHERE space_id = ANY(v_spaces)
      AND (consumed_at < now() - interval '30 days'
@@ -3849,6 +3837,18 @@ BEGIN
   -- loops + a retry-until-no-progress pass), unlike the legs above.
   SELECT p_aged, p_destroyed INTO v_aged, v_destroyed
     FROM public.drive_sweep_age_trash(v_spaces, v_bindings);
+
+  -- Trash destruction updates chunk refcounts. Queue orphans only afterwards.
+  INSERT INTO public.drive_chunk_gc_queue (scope_key, sha256)
+  SELECT c.scope_key, c.sha256
+    FROM public.drive_chunks c
+   WHERE c.ref_count = 0
+     AND NOT EXISTS (
+       SELECT 1 FROM public.drive_upload_claims cl
+        WHERE cl.scope_key = c.scope_key AND cl.sha256 = c.sha256
+          AND cl.claimed_at >= now() - interval '7 days')
+  ON CONFLICT DO NOTHING;
+  GET DIAGNOSTICS v_orphan_chunks = ROW_COUNT;
 
   RETURN jsonb_build_object('journalPruned', v_journal,
                             'accessJournalPruned',v_access_journal,'claimsPruned', v_claims,
@@ -5472,7 +5472,16 @@ BEGIN
           p_content_sha256, p_size, p_content_type, p_user_id, p_device_label, p_note)
   RETURNING id INTO v_vid;
 
-  INSERT INTO drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
+  -- Consume global claims before the manifest trigger locks shared chunks.
+  DELETE FROM public.drive_upload_claims
+   WHERE user_id = p_user_id AND scope_key = v_scope
+     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
+  DELETE FROM public.drive_upload_authorizations
+   WHERE user_id=p_user_id AND space_id=v_space AND target_node_id=p_file_node_id
+     AND scope_key=v_scope
+     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
+
+  INSERT INTO public.drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
   SELECT v_vid, (m.ord - 1)::int, v_scope, m.c->>'sha256'
     FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord);
 
@@ -5516,14 +5525,6 @@ BEGIN
       ARRAY(SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c),
       now() + make_interval(days => v_ret));
   END IF;
-
-  DELETE FROM drive_upload_claims
-   WHERE user_id = p_user_id AND scope_key = v_scope
-     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
-  DELETE FROM drive_upload_authorizations
-   WHERE user_id=p_user_id AND space_id=v_space AND target_node_id=p_file_node_id
-     AND scope_key=v_scope
-     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
 
   PERFORM drive_notify_change(v_space, p_file_node_id,
     CASE WHEN p_branch_id IS NULL AND v_ref_head IS NULL THEN 'create' ELSE 'update' END);
@@ -6900,11 +6901,18 @@ BEGIN
     'capabilities',p_capabilities,'propagation',p_propagation,
     'durationMinutes',p_duration_minutes,'maxUses',p_max_uses,
     'emergency',p_emergency,'reason',p_reason)::text,'sha256'),'hex');
-  SELECT d.request_id,d.request_digest,r.status INTO v_existing
-    FROM public.drive_access_request_details d
-    JOIN public.approval_requests r ON r.id=d.request_id
-   WHERE d.requester_user_id=p_actor_user_id
-     AND d.idempotency_key=p_idempotency_key FOR UPDATE;
+  -- Reserve the tree before approval audit and the details row's node FK.
+  PERFORM public.drive_tree_lock((v_preview->>'spaceId')::bigint);
+  -- A decision can already hold the request and be waiting for this tree.
+  BEGIN
+    SELECT d.request_id,d.request_digest,r.status INTO v_existing
+      FROM public.approval_requests r
+      JOIN public.drive_access_request_details d ON r.id=d.request_id
+     WHERE d.requester_user_id=p_actor_user_id
+       AND d.idempotency_key=p_idempotency_key FOR UPDATE OF r,d NOWAIT;
+  EXCEPTION WHEN lock_not_available THEN
+    RAISE EXCEPTION 'Drive access request busy during replay' USING ERRCODE='40001';
+  END;
   IF FOUND THEN
     IF v_existing.request_digest<>v_digest THEN
       RAISE EXCEPTION 'Drive access request idempotency conflict'
@@ -10054,7 +10062,42 @@ BEGIN
     'public.office_cohort_finish(bigint,uuid,text)'::regprocedure,
     'public.office_launch_begin(bigint,bigint,bigint,text,text,text,text,integer)'::regprocedure,
     'public.office_launch_revoke(bigint,bigint,uuid)'::regprocedure,
-    'public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)'::regprocedure
+    'public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)'::regprocedure,
+    'public.chat_space_ensure(bigint,bigint)'::regprocedure,
+    'public.drive_access_request_policy_set(bigint,bigint,bigint,bigint,bigint,text,text[],text,integer,integer,boolean,boolean)'::regprocedure,
+    'public.drive_access_request_preview(bigint,bigint,text,bigint,text[],text,integer,integer,boolean,text,text)'::regprocedure,
+    'public.drive_access_request(bigint,bigint,text,bigint,text[],text,integer,integer,boolean,text,text,text)'::regprocedure,
+    'public.drive_access_approval_decide(bigint,bigint,text,text,text[],text,timestamptz,integer,bigint)'::regprocedure,
+    'public.drive_access_use_lease_reserve(bigint,bigint,text,text)'::regprocedure,
+    'public.drive_access_use_lease_consume(bigint,uuid)'::regprocedure,
+    'public.drive_access_use_lease_abandon_due(integer)'::regprocedure,
+    'public.drive_acl_bump(bigint,text,bigint,bigint,text)'::regprocedure,
+    'public.drive_acl_bump_group(bigint,bigint,bigint,text)'::regprocedure,
+    'public.trg_drive_acl_generation_init()'::regprocedure,
+    'public.drive_acl_grant_preview(bigint,bigint,text,bigint,text,text[],text,timestamptz,timestamptz,integer,text)'::regprocedure,
+    'public.drive_acl_grant(bigint,bigint,text,bigint,text,text[],text,timestamptz,timestamptz,integer,text,bigint,text)'::regprocedure,
+    'public.drive_acl_revoke(bigint,bigint,bigint,text)'::regprocedure,
+    'public.drive_acl_inheritance_set(bigint,bigint,boolean,bigint)'::regprocedure,
+    'public.drive_acl_expire_due(bigint,integer)'::regprocedure,
+    'public.drive_acl_migrate_folder_admins(bigint,bigint,bigint)'::regprocedure,
+    'public.drive_acl_compat_folder_member_set(bigint,bigint,bigint,bigint,text)'::regprocedure,
+    'public.drive_acl_compat_folder_member_revoke(bigint,bigint,bigint,bigint)'::regprocedure,
+    'public.drive_require_node_mutation_capability(bigint,bigint,text)'::regprocedure,
+    'public.drive_require_space_root_mutation_capability(bigint,bigint,text)'::regprocedure,
+    'public.drive_acl_revoke_bound_artifacts(bigint,text,bigint,bigint,bigint,text)'::regprocedure,
+    'public.drive_chunk_upload_require(bigint,bigint)'::regprocedure,
+    'public.drive_chunk_register(bigint,bigint,text,integer)'::regprocedure,
+    'public.drive_chunk_register_bound(bigint,bigint,bigint,bigint,text,integer)'::regprocedure,
+    'public.drive_export_approval_decide(bigint,bigint,text,text)'::regprocedure,
+    'public.drive_file_unlock(bigint,bigint,boolean)'::regprocedure,
+    'public.drive_meet_history_emit(text,bigint)'::regprocedure,
+    'public.drive_member_grant(bigint,bigint,bigint,text)'::regprocedure,
+    'public.drive_node_purge_mark(bigint,bigint)'::regprocedure,
+    'public.drive_node_purge_restore(bigint,bigint)'::regprocedure,
+    'public.drive_trash_admin_list(bigint,bigint)'::regprocedure,
+    'public.drive_share_approval_decide(bigint,bigint,text,text)'::regprocedure,
+    'public.meeting_space_ensure(bigint)'::regprocedure,
+    'public.office_local_open_accept(bigint,bigint,text,text)'::regprocedure
   ] LOOP
     IF NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_proc p
@@ -10065,6 +10108,16 @@ BEGIN
       RAISE EXCEPTION 'V023 owner or definer posture mismatch for %', v_proc;
     END IF;
   END LOOP;
+  -- The propagation rank helper runs with invoker privileges.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+     WHERE p.oid = 'public.drive_access_propagation_rank(text)'::regprocedure
+       AND p.proowner = 'setjoin_worker'::regrole
+       AND p.proconfig @> ARRAY['search_path=pg_catalog, public']
+       AND NOT pg_catalog.has_function_privilege('public',p.oid,'EXECUTE')
+  ) THEN
+    RAISE EXCEPTION 'V023 propagation rank owner, search path or privileges mismatch';
+  END IF;
   -- End ownership inventory
   FOREACH v_proc IN ARRAY ARRAY[
     'public.drive_cleanup_lock_set(bigint[],bigint[],boolean,boolean,boolean)'::regprocedure,
