@@ -58,7 +58,7 @@
 	}
 
 	async function confirmUpgrade() {
-		if (!channel) return;
+		if (!canManage || !channel) return;
 		upgrading = true;
 		upgradeError = '';
 		try {
@@ -100,7 +100,7 @@
 	}
 
 	async function saveOverride() {
-		if (!channel) return;
+		if (!canManage || !channel) return;
 		overrideSaving = true;
 		overrideError = '';
 		try {
@@ -123,6 +123,14 @@
 	let releaseConfirmOpen = $state(false);
 
 	$effect(() => {
+		if (!canManage) {
+			upgradeConfirmOpen = false;
+			overrideConfirmOpen = false;
+			releaseConfirmOpen = false;
+		}
+	});
+
+	$effect(() => {
 		holdReasonStr = '';
 		releaseReasonStr = channel?.legalHoldReason ?? '';
 		holdError = '';
@@ -134,7 +142,7 @@
 	);
 
 	async function setHold() {
-		if (!channel || holdReasonStr.trim() === '') return;
+		if (!canManage || !channel || holdReasonStr.trim() === '') return;
 		holdBusy = true;
 		holdError = '';
 		try {
@@ -148,7 +156,7 @@
 	}
 
 	async function confirmRelease() {
-		if (!channel) return;
+		if (!canManage || !channel || !releaseMatches || holdBusy) return;
 		holdBusy = true;
 		holdError = '';
 		try {

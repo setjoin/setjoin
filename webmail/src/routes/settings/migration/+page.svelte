@@ -192,6 +192,7 @@
 </script>
 
 <div class="migration-page">
+	<a href="/settings">{t('shell.back_to_settings')}</a>
 	<h1>{t('settings.migration.title')}</h1>
 	<p class="migration-subtitle">{t('settings.migration.subtitle')}</p>
 

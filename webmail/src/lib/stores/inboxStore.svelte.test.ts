@@ -886,16 +886,21 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		expect(s.hasMore).toBe(true);
 	});
 
-	it('re-anchors when a concurrent move removes an earlier row (the skipped row is fetched again)', async () => {
+	it.each([
+		['q1', 'q2'],
+		[undefined, undefined],
+		['q1', undefined],
+		[undefined, 'q2'],
+	])('re-anchors after deletion of an earlier row (states %s → %s)', async (first, next) => {
 		// Page 1 was [e1, e2] of 4; another client moves e1 out, so page 2 at
 		// offset 2 is [e4] of 3. Appending would show e1 and never load e3.
 		emailQuery
-			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
-			.mockResolvedValueOnce({ ids: ['e4'], total: 3, position: 2, queryState: 'q2' })
-			.mockResolvedValueOnce({ ids: ['e2', 'e3', 'e4'], total: 3, position: 0, queryState: 'q2' });
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: first })
+			.mockResolvedValueOnce({ ids: ['e4'], total: 3, position: 2, queryState: next })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 3, position: 0, queryState: next });
 		emailGet
 			.mockResolvedValueOnce([em('e1'), em('e2')])
-			.mockResolvedValueOnce([em('e2'), em('e3'), em('e4')]);
+			.mockResolvedValueOnce([em('e2'), em('e3')]);
 		const s = new InboxStore();
 		s.mailboxes = MAILBOXES;
 		s.view = 'inbox';
@@ -904,10 +909,11 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		await s.loadEmails(false);
 
 		expect(emailQuery).toHaveBeenCalledTimes(3);
-		expect(s.emails.map((e) => e.id)).toEqual(['e2', 'e3', 'e4']);
-		expect(s.currentPosition).toBe(3);
+		expect(emailQuery.mock.calls[2][3]).toBeUndefined();
+		expect(s.emails.map((e) => e.id)).toEqual(['e2', 'e3']);
+		expect(s.currentPosition).toBe(2);
 		expect(s.totalEmails).toBe(3);
-		expect(s.hasMore).toBe(false);
+		expect(s.hasMore).toBe(true);
 	});
 
 	it('re-anchors when the server query state moved even though the total did not', async () => {
@@ -927,6 +933,89 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 
 		expect(emailQuery).toHaveBeenCalledTimes(3);
 		expect(s.emails.map((e) => e.id)).toEqual(['e0', 'e2']);
+	});
+
+	it('restarts when query state changes across a page that omitted it', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 3, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['b'], total: 3, position: 1 })
+			.mockResolvedValueOnce({ ids: ['c'], total: 3, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['d'], total: 3, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('a')])
+			.mockResolvedValueOnce([em('b')])
+			.mockResolvedValueOnce([em('d')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+		expect(s.emails.map(e => e.id)).toEqual(['a', 'b']);
+		await s.loadEmails(false);
+
+		expect(emailQuery.mock.calls.map(call => call[3])).toEqual([undefined, 1, 2, undefined]);
+		expect(s.emails.map(e => e.id)).toEqual(['d']);
+	});
+
+	it('keeps the last total for pagination and change detection when a page omits it', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 3, position: 0 })
+			.mockResolvedValueOnce({ ids: ['b'], position: 1 })
+			.mockResolvedValueOnce({ ids: ['c'], total: 4, position: 2 })
+			.mockResolvedValueOnce({ ids: ['d'], total: 4, position: 0 });
+		emailGet
+			.mockResolvedValueOnce([em('a')])
+			.mockResolvedValueOnce([em('b')])
+			.mockResolvedValueOnce([em('d')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+		expect(s.totalEmails).toBe(3);
+		expect(s.hasMore).toBe(true);
+		expect(s.emails.map(e => e.id)).toEqual(['a', 'b']);
+		await s.loadEmails(false);
+
+		expect(emailQuery.mock.calls.map(call => call[3])).toEqual([undefined, 1, 2, undefined]);
+		expect(s.emails.map(e => e.id)).toEqual(['d']);
+	});
+
+	it('stops paging when an omitted total accompanies an empty page', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 3, position: 0 })
+			.mockResolvedValueOnce({ ids: [], position: 1 });
+		emailGet.mockResolvedValueOnce([em('a')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(s.totalEmails).toBe(3);
+		expect(s.currentPosition).toBe(1);
+		expect(s.hasMore).toBe(false);
+	});
+
+	it('restarts on duplicates within a continuation and deduplicates the reset page once', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 4, position: 0 })
+			.mockResolvedValueOnce({ ids: ['b', 'b'], total: 4, position: 1 })
+			.mockResolvedValueOnce({ ids: ['c', 'a', 'c'], total: 4, position: 0 });
+		emailGet
+			.mockResolvedValueOnce([em('a')])
+			.mockResolvedValueOnce([em('a'), em('c')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery.mock.calls.map(call => call[3])).toEqual([undefined, 1, undefined]);
+		expect(emailGet.mock.calls.map(call => call[0])).toEqual([['a'], ['c', 'a']]);
+		expect(s.emails.map(e => e.id)).toEqual(['c', 'a']);
+		expect(s.currentPosition).toBe(3);
+		expect(s.hasMore).toBe(true);
 	});
 
 	it('appends a normal next page when total, query state and IDs are unchanged', async () => {
@@ -972,11 +1061,11 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		expect(s.currentPosition).toBe(2);
 	});
 
-	it('re-anchors when a page repeats an id even though total and query state are unchanged', async () => {
+	it.each(['q1', undefined])('re-anchors when a page repeats an id at the same total (query state %s)', async (queryState) => {
 		emailQuery
-			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
-			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState: 'q1' })
-			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' });
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState })
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState });
 		emailGet
 			.mockResolvedValueOnce([em('e1'), em('e2')])
 			.mockResolvedValueOnce([em('e1'), em('e2')]);
@@ -1050,14 +1139,61 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		expect(s.threadEmails.map((e) => e.id)).toEqual(['a', 'b', 'c']);
 	});
 
-	it('falls back to the opened id when Thread/get has no email ids', async () => {
-		threadGet.mockResolvedValue([{ id: 't1', emailIds: [] }]);
-		emailGet.mockResolvedValue([em('opened', { threadId: 't1' })]);
+	it.each([
+		{ id: 'wrong', emailIds: ['opened', 'b'] },
+		{ id: 't1', emailIds: ['b'] },
+		{ id: 't1', emailIds: [] },
+	])('rejects mismatched Thread/get metadata %j before fetching cards', async (thread) => {
+		threadGet.mockResolvedValue([thread]);
 		const s = new InboxStore();
 		const opened = em('opened', { threadId: 't1' });
 		s.selectedEmail = opened;
 		await s.loadThread(opened);
-		expect(emailGet.mock.calls[0][0]).toEqual(['opened']);
+		expect(emailGet).not.toHaveBeenCalled();
+		expect(s.threadEmails).toEqual([opened]);
+	});
+
+	it.each([
+		[em('b', { threadId: 't1' })],
+		[em('a', { threadId: 't1' }), em('b', { threadId: 'wrong' })],
+		[em('a', { threadId: 't1' }), em('extra', { threadId: 't1' })],
+		[em('a', { threadId: 't1' }), em('b', { threadId: 't1' }), em('b', { threadId: 't1' })],
+	])('rejects inconsistent Email/get cards (case %#)', async (...cards) => {
+		const s = new InboxStore();
+		const opened = em('a', { threadId: 't1', subject: 'Selected' });
+		s.selectedEmail = opened;
+		threadGet.mockResolvedValue([{ id: 't1', emailIds: ['a', 'b'] }]);
+		emailGet.mockResolvedValue(cards);
+		await s.loadThread(opened);
+		expect(s.threadEmails).toEqual([opened]);
+	});
+
+	it('keeps a pending conversation when an action refreshes the same selection', async () => {
+		const s = new InboxStore();
+		const opened = em('a', { threadId: 't1' });
+		s.selectedEmail = opened;
+		threadGet.mockResolvedValue([{ id: 't1', emailIds: ['a', 'b'] }]);
+		emailGet.mockResolvedValue([opened, em('b', { threadId: 't1' })]);
+
+		const pending = s.loadThread(opened);
+		s.selectedEmail = { ...opened, keywords: { $seen: true } };
+		await pending;
+
+		expect(s.selectedEmail.keywords?.$seen).toBe(true);
+		expect(s.threadEmails.map(e => e.id)).toEqual(['a', 'b']);
+	});
+
+	it.each([null, em('b')])('ignores a late read before the reopened message starts loading its thread (case %#)', async (intermediate) => {
+		const s = new InboxStore();
+		const opened = em('a');
+		s.selectedEmail = opened;
+		threadGet.mockResolvedValue([{ id: 'a', emailIds: ['a'] }]);
+		emailGet.mockResolvedValue([opened]);
+		const pending = s.loadThread(opened);
+		s.selectedEmail = intermediate;
+		s.selectedEmail = opened;
+		await pending;
+		expect(s.threadEmails).toEqual([]);
 	});
 
 	it('drops Email/get results when selection changes after Thread/get', async () => {
@@ -1073,6 +1209,36 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		resolveEmails([em('a', { threadId: 't1' })]);
 		await pending;
 		expect(s.threadEmails).toEqual([]);
+	});
+
+	it('ignores a late failure while opening another message in the same thread', async () => {
+		const s = new InboxStore();
+		const first = em('a', { threadId: 't1' });
+		s.selectedEmail = first;
+		threadGet.mockRejectedValueOnce(new Error('old read'));
+		const pending = s.loadThread(first);
+		s.selectedEmail = em('b', { threadId: 't1' });
+		await pending;
+		expect(s.threadEmails).toEqual([]);
+	});
+
+	it('keeps the refreshed conversation when an older read of the same message finishes last', async () => {
+		const s = new InboxStore();
+		const opened = em('a', { threadId: 't1' });
+		s.selectedEmail = opened;
+		let finish!: (rows: Email[]) => void;
+		threadGet
+			.mockResolvedValueOnce([{ id: 't1', emailIds: ['a', 'b'] }])
+			.mockResolvedValueOnce([{ id: 't1', emailIds: ['a'] }]);
+		emailGet
+			.mockImplementationOnce(() => new Promise<Email[]>(resolve => { finish = resolve; }))
+			.mockResolvedValueOnce([opened]);
+		const pending = s.loadThread(opened);
+		await vi.waitFor(() => expect(emailGet).toHaveBeenCalledOnce());
+		await s.loadThread(opened);
+		finish([opened, em('b', { threadId: 't1' })]);
+		await pending;
+		expect(s.threadEmails.map(email => email.id)).toEqual(['a']);
 	});
 
 	it('uses email.id as the thread id when threadId is absent (single-message thread)', async () => {

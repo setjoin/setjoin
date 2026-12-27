@@ -28,12 +28,13 @@
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { vipSenders } from '$lib/stores/vipSenders.svelte';
-	import { captureMailLogin, mailLoginGeneration, mailLoginSignal, onlineMailPrimary } from '$lib/offline/personalSession';
+	import { captureMailLogin, mailLoginGeneration, mailLoginSignal, onlineMailPrimary, personalLease } from '$lib/offline/personalSession';
 	import { MailWriteIssue, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import { EmailActionStore, sharedWriteDenied, TrashReviewError, type TrashReviewReason, type Snapshot, type EmailAction, type DispatchResult } from '$lib/stores/emailActionStore.svelte';
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
+	import { tomorrowMorning } from '$lib/stores/tagHelpers';
 	import { registerShortcut, EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
 	import { consumePendingPushAction } from '$lib/native/pushAction.svelte';
 	import { markProductInteractive, markProductReady } from '$lib/performance/marks';
@@ -45,6 +46,7 @@
 	import { buildSearchIntentPreview } from '$lib/search/searchIntent';
 	import OfflineStatus from '$lib/components/OfflineStatus.svelte';
 	import BiometricUnlock from '$lib/components/BiometricUnlock.svelte';
+	import { rememberInbox } from '$lib/offline/readpath';
 	import { offline } from '$lib/offline/state.svelte';
 	import { installIdleRelock, lockMail } from '$lib/offline/biometric';
 	import MailSidebar, { SHARED_VIEW_IDS, VIEWS, viewLabel } from '$lib/components/mail/MailSidebar.svelte';
@@ -90,6 +92,10 @@
 	/** True whenever the URL carries ?mbx=, even before sharedAccounts resolves
 	 *  (the read path must not wait — accountOverride is set immediately). */
 	let inSharedContext = $derived(!!mbxParam);
+	const localInbox = $derived(!inSharedContext && !store.accountOverride && store.view === 'inbox' &&
+		!store.tagFilter && (!store.online || offline.effectiveOffline));
+	const cacheUnavailable = $derived(localInbox && (!offline.controlsActive ||
+		offline.lockState !== 'unlocked' || !$personalLease?.isCurrent()));
 	const sharedScope = $derived(mailIdentity('shared', mbxParam ?? '', currentShared?.name ?? ''));
 	let sharedGrants = $derived(currentShared?.grants ?? []);
 	/** DANGER STATE: no send capability at all — compose/reply/forward disable. */
@@ -177,6 +183,7 @@
 	}
 
 	const emptyList = $derived.by(() => {
+		if (localInbox) return { title: t('inbox.list.local_empty') };
 		if (inSharedContext && mailWorkFilter !== 'all' && store.threadList.length) {
 			return { title: t('inbox.list.work'), action: { label: t('inbox.list.clear_work'), run: clearWorkFilter } };
 		}
@@ -287,7 +294,8 @@
 		mailWorkLoadEpoch++;
 		mailWorkByThread = {};
 		const route = routeCurrent();
-		const current = () => route() && store.accountOverride === mbx && mbxParam === mbx;
+		const attempt = readEpoch;
+		const current = () => attempt === readEpoch && route() && store.accountOverride === mbx && mbxParam === mbx;
 		paneEpoch++;
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();
@@ -328,7 +336,7 @@
 
 	// React to URL ?mbx= changes AFTER the initial mount (a sidebar click, the
 	// back-to-my-mail X, or a direct deep link navigation) — the first run is a
-	// no-op (onMount's own load handles the initial context) so context isn't
+	// no-op (startInbox handles the initial context) so context isn't
 	// loaded twice on page load.
 	let mbxInitialized = false;
 	$effect(() => {
@@ -399,6 +407,7 @@
 	// loadEmails surfaces store errors onto the page error banner (the store
 	// rethrows non-abort failures so the page owns the user-facing message).
 	async function loadEmails(reset = true) {
+		if (cacheUnavailable) return;
 		const epoch = workspaceEpoch;
 		const login = captureMailLogin();
 		const current = () => login() && epoch === workspaceEpoch && !store.accessRevoked;
@@ -413,7 +422,10 @@
 				markProductInteractive('inbox-interactive');
 			}
 		} catch (e) {
-			if (current()) store.error = parseError(e).message;
+			if (current() && localInbox) {
+				store.withdrawInbox();
+				store.listIssue = 'failed';
+			} else if (current()) store.error = parseError(e).message;
 		}
 	}
 
@@ -498,7 +510,7 @@
 
 	// #13 nudges: personal Inbox only (no tag/search) — the same personal-context gate as bundles.
 	let showNudges = $derived(
-		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
+		!localInbox && !inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
 	);
 
 	// Focused/Other split tabs (V078): plain Inbox view only (no tag/search), and only
@@ -560,11 +572,13 @@
 	}
 
 	async function openEmail(email: Email) {
+		if (cacheUnavailable) return;
 		const epoch = ++paneEpoch;
 		const login = captureMailLogin();
 		const current = () => login() && epoch === paneEpoch && !store.accessRevoked && store.selectedEmail?.id === email.id;
 		store.selectedEmail = email; // instant: list item carries metadata + preview
 		store.threadEmails = []; // clear the previous conversation; pane falls back to [selectedEmail] until loadThread
+		if (localInbox) return;
 		try {
 			const threadId = email.threadId || email.id;
 			goto(inboxUrl(threadId), { replaceState: false, keepFocus: true, noScroll: true });
@@ -617,6 +631,7 @@
 				const found = store.emails.find((e) => e.id === match.id);
 				if (found) {
 					store.selectedEmail = found;
+					if (localInbox) return;
 					store.loadThread(found); // rebuild the conversation-view stack for the deep-linked thread
 
 					// Push-action bridge (QoL #9): a native-shell "Archive" notification tap
@@ -1104,7 +1119,8 @@
 		onRemoveTag: (tagId) => toggleTag(tagId),
 		onAddTag: (tagId) => toggleTag(tagId),
 		onCreateTag: createTag,
-		onSendReply: sendReply,
+		// Delegated replies require the full composer's explicit From mode.
+		onSendReply: inSharedContext && !sharedReadOnly ? undefined : sendReply,
 		onScheduleReply: scheduleReply,
 		onRecall: recallEmail,
 		onNotSpam: notSpam,
@@ -1115,7 +1131,7 @@
 		// card the user expands). Collapsed older messages stay unread.
 		// #13: omitted entirely (never wired, never attempted) without the
 		// mutate grant — see sharedCanMutate's comment.
-		onMarkSeen: sharedCanMutate ? (email) => setRead(true, email) : undefined,
+		onMarkSeen: !localInbox && sharedCanMutate ? (email) => setRead(true, email) : undefined,
 		onSenderControlChanged: () => loadEmails(),
 	});
 
@@ -1287,8 +1303,45 @@
 		};
 	});
 
-	onMount(async () => {
-		logger.log('inbox: onMount start');
+	$effect(() => {
+		const lease = $personalLease;
+		const folders = store.primaryFolders;
+		if (lease && folders && mountedLogin()) {
+			void rememberInbox(lease, folders).catch(() => {
+				logger.warn('inbox: could not cache Inbox membership');
+			});
+		}
+	});
+
+	let readEpoch = 0;
+	let previousMode: 'blocked' | 'local' | 'online' | undefined;
+	$effect.pre(() => {
+		const mode = cacheUnavailable ? 'blocked' : localInbox ? 'local' : 'online';
+		untrack(() => {
+			if (!mountedLogin() || previousMode === mode) return;
+			const initial = previousMode === undefined;
+			previousMode = mode;
+			// Before discovery, a shared URL must retire the local page and start discovery itself.
+			if (!initial && ((inSharedContext && mbxInitialized) || store.accountOverride || store.view !== 'inbox' || store.tagFilter)) return;
+			readEpoch++;
+			if (!initial || mode !== 'online') {
+				paneEpoch++;
+				store.withdrawInbox();
+			}
+			if (mode === 'blocked') return;
+			if (!mbxInitialized) {
+				void startInbox();
+				return;
+			}
+			// A transition may have interrupted the very first folder request.
+			initialLoad = false;
+			if (mode === 'online' && !store.primaryFolders) void switchContext(null, true);
+			else void loadEmails();
+		});
+	});
+
+	async function startInbox() {
+		const attempt = readEpoch;
 		const login = captureMailLogin();
 		if (!memberMailbox) {
 			logger.log('inbox: no mailbox, redirecting to /apps');
@@ -1296,10 +1349,14 @@
 			return;
 		}
 		try {
+			if (localInbox) {
+				await loadEmails();
+				return;
+			}
 			vipSenders.load().catch(() => {});
 
-			const discovery = await loadSession();
-			if (!login() || workspaceEpoch !== 0) return;
+			const discovery = await loadSession({ signal: store.workspaceSignal });
+			if (!login() || workspaceEpoch !== 0 || attempt !== readEpoch || localInbox) return;
 			accountIdVal = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
 			void loadSharedAccounts(discovery);
 			mbxInitialized = true;
@@ -1314,17 +1371,17 @@
 			loadQuickSteps();
 
 			await initial;
-			if (!login() || workspaceEpoch !== firstWorkspace) return;
+			if (!login() || attempt !== readEpoch || workspaceEpoch !== firstWorkspace) return;
 			if (!store.listConfirmed) return;
 
 			// Deep link restore on initial load
 			restoreDeepLink();
 		} catch (e) {
-			if (login() && workspaceEpoch === 0) store.error = parseError(e).message;
+			if (login() && workspaceEpoch === 0 && attempt === readEpoch) store.error = parseError(e).message;
 		} finally {
-			initialLoad = false;
+			if (attempt === readEpoch) initialLoad = false;
 		}
-	});
+	}
 
 	onDestroy(() => {
 		workspaceEpoch++;
@@ -1378,8 +1435,7 @@
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.star, () => { if (store.selectedEmail) starEmail(); }));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.snooze, () => {
 			if (!store.selectedEmail) return;
-			const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(8, 0, 0, 0); // tomorrow 8:00 (quick snooze)
-			snoozeEmail(d);
+			snoozeEmail(tomorrowMorning());
 		}));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.search, () => {
 			const el = document.querySelector<HTMLInputElement>('input[data-mail-search]');
@@ -1579,7 +1635,7 @@
 		<SearchIntentRail
 			intent={searchIntentState.preview.intent}
 			mailboxes={store.mailboxes}
-			zeroResults={store.listConfirmed && !initialLoad && !store.loading && !store.listIssue && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
+			zeroResults={!localInbox && store.listConfirmed && !initialLoad && !store.loading && !store.listIssue && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
 			onEdit={(raw) => (store.rawSearch = raw)}
 			onApply={applySearchIntent}
 		/>
@@ -1611,6 +1667,10 @@
 		{#if offline.needsUnlock}
 			<div class="sj-inbox__locked">
 				<BiometricUnlock />
+			</div>
+		{:else if cacheUnavailable}
+			<div class="sj-inbox__access-removed" role="alert">
+				<EmptyState title={t('inbox.list.cache_unavailable')} />
 			</div>
 		{:else if store.accessRevoked}
 			<!-- #13 DANGER STATE: any denied call in shared context (grant revoked
@@ -1645,6 +1705,9 @@
 						}}
 					/>
 				</div>
+			{/if}
+			{#if localInbox}
+				<div class="sj-inbox__range" role="status">{t('inbox.list.local_scope')}</div>
 			{/if}
 			{#if store.listIssue}
 				<div class="sj-inbox__read-error" role="alert">

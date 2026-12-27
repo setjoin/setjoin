@@ -122,7 +122,7 @@ function fakeDb() {
 					.map((m) => ({ ...m, tag_ids: [...(messageTags.get(m.id as string) ?? [])].join(',') }));
 			}
 			if (/messages_fts MATCH/i.test(sql)) {
-				const q = (params[0] as string).toLowerCase();
+				const q = (params[0] as string).slice(1, -1).toLowerCase();
 				return [...fts.entries()].filter(([, t]) => t.includes(q)).map(([id]) => ({ id }));
 			}
 			// getMessage: WHERE m.id = ? (with table alias)

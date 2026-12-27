@@ -114,6 +114,7 @@
 </script>
 
 <div class="sj-about-page">
+	<a href="/settings">{t('shell.back_to_settings')}</a>
 	<h1 class="sj-page-title">{t('settings.about.title')}</h1>
 
 	<div class="sj-about-hero">
