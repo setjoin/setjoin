@@ -86,11 +86,13 @@ export class CalendarEventsStore {
 				));
 				if (!isCurrent()) return;
 				const active = get(this.sharedOwners);
-				this.mergeShared(windows.flatMap((window, index) => {
-					if (!active.includes(owners[index])) return [];
-					if (window.status === 'rejected') throw window.reason;
+				const current = windows.filter((_, index) => active.includes(owners[index]));
+				this.mergeShared(current.flatMap((window) => {
+					if (window.status === 'rejected') return [];
 					return window.value.filter((event) => !this.#invalidatedCalendars.has(event.calendarId));
 				}));
+				const failure = current.find((window) => window.status === 'rejected');
+				if (failure) throw failure.reason;
 			}
 		} catch (err) {
 			if (!isCurrent()) return;

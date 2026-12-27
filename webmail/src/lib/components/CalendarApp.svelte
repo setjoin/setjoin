@@ -108,7 +108,7 @@
 	let proposeEnd = $state('');
 	let showModal = $state(false);
 	let modalMode = $state<'create' | 'edit' | 'detail'>('create');
-	let editingEvent = $state<CalendarEvent | null>(null);
+	let editingEvent = $state.raw<CalendarEvent | null>(null);
 
 	let form = $state({
 		title: '',
@@ -780,11 +780,22 @@
 	}
 
 	$effect(() => {
-		if (!editingEvent?.isReadOnly) return;
-		const calendar = $calendars.find((c) => c.id === editingEvent?.calendarId);
+		const opened = editingEvent;
+		if (!opened?.isReadOnly) return;
+		const calendar = $calendars.find((c) => c.id === opened.calendarId);
 		if (!calendar || (calendar.shareLevel === 'freebusy') !== openedFreeBusyOnly) {
 			closeModal();
+			return;
 		}
+		// Personal rows arrive before the shared overlay. Once complete, use
+		// only the server's current details for this exact occurrence.
+		if (eventsStore.loading) return;
+		const refreshed = eventsStore.events.find((event) =>
+			event.isReadOnly && event.calendarId === opened.calendarId &&
+			event.id === opened.id && event.start === opened.start
+		);
+		if (!refreshed || refreshed.privacy !== opened.privacy) closeModal();
+		else if (refreshed !== opened) editingEvent = refreshed;
 	});
 
 	function requestClose() {

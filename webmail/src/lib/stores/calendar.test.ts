@@ -96,6 +96,24 @@ describe('calendar store — A3 actions', () => {
 		expect(calendarEvents.events.some((e) => e.id === 'e9' && e.isReadOnly)).toBe(true);
 	});
 
+	it('replaces read access and drops cached details when reopened through an alias', async () => {
+		const calendar = { id: 'c9', name: 'Alice' };
+		vi.mocked(client.calendarGetShared)
+			.mockResolvedValueOnce([{ ...calendar, shareLevel: 'read' }])
+			.mockResolvedValueOnce([{ ...calendar, shareLevel: 'freebusy' }]);
+		await openSharedCalendar('alice@x.test');
+		vi.mocked(client.calendarEventGetShared).mockResolvedValueOnce([
+			{ id: 'e9', calendarId: 'c9', start: '2026-06-15T10:00:00Z', title: 'Private details' }
+		]);
+		await calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
+		expect(calendarEvents.events[0].title).toBe('Private details');
+
+		await openSharedCalendar('alias@x.test');
+		expect(get(calendars)).toEqual([expect.objectContaining({ id: 'c9', shareLevel: 'freebusy' })]);
+		expect(get(calendarEvents.sharedOwners)).toEqual(['alias@x.test']);
+		expect(calendarEvents.events).toEqual([]);
+	});
+
 	it('clears shared calendars and cached events through production auth teardown', async () => {
 		await openSharedCalendar('alice@x.test');
 		await calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
@@ -183,6 +201,18 @@ describe('calendar store — A3 actions', () => {
 		expect(get(visibleCalendarIds)).toEqual(['b']);
 		expect(get(selectedCalendarIds)).toEqual(['b']);
 		expect(get(calendarEvents.sharedOwners)).toEqual(['bob@x.test']);
+	});
+
+	it('renders successful shared windows even when another owner returns invalidArguments', async () => {
+		await openSharedCalendar('alice@x.test');
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([{ id: 'b', name: 'Bob' }]);
+		await openSharedCalendar('bob@x.test');
+		const error = new Error('invalidArguments');
+		const event = { id: 'other', calendarId: 'b', start: '2026-06-15T10:00:00Z' };
+		vi.mocked(client.calendarEventGetShared).mockRejectedValueOnce(error).mockResolvedValueOnce([event]);
+		await expect(calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'))).rejects.toBe(error);
+		expect(calendarEvents.events).toEqual([{ ...event, isReadOnly: true }]);
+		expect(calendarEvents.loading).toBe(false);
 	});
 
 	it('propagates invalid shared timing through the event load', async () => {

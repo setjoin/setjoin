@@ -124,6 +124,7 @@ const TASK_RECONNECT: Task = {
 
 function createLifecycleHarness() {
 	let sharedAccess: 'read' | 'freebusy' | null = 'read';
+	let sharedOccurrence: 'public' | 'private' | 'removed' = 'public';
 	let currentEvents: CalendarEvent[] = [CAL_INIT_EVENT];
 	let currentContacts: ContactCard[] = [CONTACT_INIT];
 	let currentTasks: Task[] = [TASK_INIT];
@@ -209,10 +210,10 @@ function createLifecycleHarness() {
 					responses.push([name, { list }, callId]);
 				} else if (name === 'CalendarEvent/getShared') {
 					const event = { ...CAL_INIT_EVENT, id: 'other', calendarId: 'shared',
-						...(sharedAccess === 'read'
+						...(sharedAccess === 'read' && sharedOccurrence === 'public'
 							? { title: 'Shared appointment', location: 'Private room', description: 'Private notes' }
-							: { title: 'Busy' }) };
-					responses.push([name, { list: [event] }, callId]);
+							: { title: 'Busy', privacy: 'private' }) };
+					responses.push([name, { list: sharedOccurrence === 'removed' ? [] : [event] }, callId]);
 				} else if (name === 'Identity/get') {
 					responses.push([name, { list: [], state: 'i1' }, callId]);
 				} else if (name === 'Calendar/delegateList') {
@@ -386,6 +387,9 @@ function createLifecycleHarness() {
 		pendingTaskSet,
 		recordedContactFilters,
 		recordedGalQueries,
+		setSharedOccurrence(state: 'private' | 'removed') {
+			sharedOccurrence = state;
+		},
 		setSharedAccess(level: 'freebusy' | null) {
 			sharedAccess = level;
 		},
@@ -488,7 +492,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 	});
 
 	describe('CalendarApp', () => {
-		it.each(['freebusy', null] as const)('clears shared details on reconnect when access becomes %s', async (level) => {
+		it.each(['freebusy', null, 'private', 'removed'] as const)('clears shared details on reconnect after %s', async (level) => {
 			const h = createLifecycleHarness();
 			const view = render(CalendarApp);
 			await screen.findByText(/Cal Initial Event/);
@@ -499,14 +503,18 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 			expect(dialog).toHaveTextContent('Private room');
 			expect(dialog).toHaveTextContent('Private notes');
 
-			h.setSharedAccess(level);
+			if (level === 'private' || level === 'removed') h.setSharedOccurrence(level);
+			else h.setSharedAccess(level);
 			await triggerControlledReconnect();
 			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 			expect(screen.queryByText(/Shared appointment/)).toBeNull();
-			expect(calendarEvents.events).toEqual(level
+			expect(calendarEvents.events).toEqual(level && level !== 'removed'
 				? [CAL_INIT_EVENT, expect.objectContaining({ calendarId: 'shared', title: 'Busy' })]
 				: [CAL_INIT_EVENT]);
 			expect(get(calendarEvents.sharedOwners)).toEqual(level ? ['alice@example.test'] : []);
+			if (level === 'private' || level === 'removed') {
+				expect(get(calendars).find((c) => c.id === 'shared')?.shareLevel).toBe('read');
+			}
 			view.unmount();
 		});
 

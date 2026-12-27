@@ -260,12 +260,23 @@ async function refreshSharedOwner(owner: string, opening: boolean): Promise<Cale
 
 		const shared = result.map((c) => ({ ...c, ownerEmail: owner }));
 		const previous = get(calendars);
-		const retained = previous.filter((c) => !c.isShared || c.ownerEmail !== owner);
+		// getShared returns the owner's full list. A matching calendar ID also
+		// identifies a previously opened address for the same owner.
+		const aliases = new SvelteSet([owner]);
+		for (const calendar of previous) {
+			if (calendar.isShared && calendar.ownerEmail && shared.some((c) => c.id === calendar.id)) {
+				aliases.add(calendar.ownerEmail);
+			}
+		}
+		for (const alias of aliases) {
+			if ((sharedRequests.get(alias) ?? request) < request) sharedRequests.delete(alias);
+		}
+		const retained = previous.filter((c) => !c.isShared || !c.ownerEmail || !aliases.has(c.ownerEmail));
 		const merged = mergeCalendars(retained, shared);
 		const ids = new Set(merged.map((c) => c.id));
 		const invalidated = new SvelteSet<string>();
 		for (const calendar of previous) {
-			if (!calendar.isShared || calendar.ownerEmail !== owner) continue;
+			if (!calendar.isShared || !calendar.ownerEmail || !aliases.has(calendar.ownerEmail)) continue;
 			const next = shared.find((c) => c.id === calendar.id);
 			if (!next || (next.shareLevel === 'freebusy') !== (calendar.shareLevel === 'freebusy')) {
 				invalidated.add(calendar.id);
@@ -280,8 +291,8 @@ async function refreshSharedOwner(owner: string, opening: boolean): Promise<Cale
 			return [...new Set([...kept, ...shared.map((c) => c.id)])];
 		});
 		sharedOwners.update((owners) => {
-			if (!shared.length) return owners.filter((email) => email !== owner);
-			return owners.includes(owner) ? owners : [...owners, owner];
+			const active = owners.filter((email) => !aliases.has(email) || (email === owner && shared.length));
+			return shared.length && !active.includes(owner) ? [...active, owner] : active;
 		});
 		return result;
 	} finally {
