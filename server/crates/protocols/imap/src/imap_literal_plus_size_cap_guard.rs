@@ -828,6 +828,7 @@ mod tests {
     fn user_generation_is_independent_of_preauth_connection_generation() {
         let (_, live, _) = fixture();
         let b = Binding {
+            tenant_id: 7,
             generation: Generation(5),
             ..live.binding
         };
