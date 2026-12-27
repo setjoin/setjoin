@@ -349,16 +349,16 @@ impl TenantBudget {
         let user_sessions = registry
             .sessions
             .iter()
-            .filter(|s| s.binding.user_id == binding.user_id && s.expires_at > now)
+            .filter(|s| s.binding.actor == binding.actor && s.expires_at > now)
             .count();
         if user_sessions >= MAX_SESSIONS_PER_USER {
             registry
                 .sessions
-                .retain(|s| s.binding.user_id != binding.user_id || s.expires_at > now);
+                .retain(|s| s.binding.actor != binding.actor || s.expires_at > now);
             let live_for_user = registry
                 .sessions
                 .iter()
-                .filter(|s| s.binding.user_id == binding.user_id)
+                .filter(|s| s.binding.actor == binding.actor)
                 .count();
             if live_for_user >= MAX_SESSIONS_PER_USER {
                 return Err(Denial::UserLimit);
