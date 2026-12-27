@@ -22,6 +22,7 @@ pub mod messages;
 pub mod ports;
 pub mod push_state;
 pub mod push_sub_pin_guard;
+pub mod search_snippet_cap_guard;
 pub mod session;
 pub mod set_seen;
 pub mod sql;
