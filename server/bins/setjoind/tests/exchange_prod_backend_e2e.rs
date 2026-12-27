@@ -173,7 +173,9 @@ async fn exercise(
         .send().await?;
     assert_eq!(ews.status(), StatusCode::NOT_IMPLEMENTED);
     assert_eq!(ews.headers()["x-request-id"], "ews-read");
-    assert!(ews.text().await?.contains("NotImplemented"));
+    let body = ews.text().await?;
+    assert!(body.contains("<s:Fault>"));
+    assert!(body.contains("<e:ResponseCode>ErrorUnsupported</e:ResponseCode>"));
 
     // Only the authenticated mailbox DN should reach the protocol failure.
     let connect = |account: &Account| {
