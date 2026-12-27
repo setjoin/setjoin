@@ -39,6 +39,7 @@ pub mod mailbox_alias_collision_guard;
 pub mod mailbox_alias_limit_guard;
 pub mod mailbox_delegate_acl_cap_guard;
 pub mod mailbox_inbox_rule_cap_guard;
+pub mod mailbox_inbox_rule_quota_guard;
 pub mod mailbox_move_guard;
 pub mod mailbox_move_plan;
 pub mod mailbox_oof_external_ban_guard;

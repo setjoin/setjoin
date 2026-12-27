@@ -13,6 +13,7 @@ pub mod auto_expand_archive;
 pub mod chat;
 pub mod chat_export;
 pub mod compliance_archive_purge_ban_guard;
+pub mod compliance_auto_label_pin_guard;
 pub mod compliance_dlp_override_audit_guard;
 pub mod compliance_journal_encrypt_guard;
 pub mod content;
