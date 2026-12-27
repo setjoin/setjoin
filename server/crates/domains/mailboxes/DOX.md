@@ -92,6 +92,18 @@ Authority revocation stops the stream.
   65535 entries. Tests check entry order, names, header fields, CRC-32,
   sizes and uncompressed bytes independently of compression choices (ARCH-029).
 
+## Per-message Sent copy (U03 Stage A, #987)
+
+[`sent_copy_choice`](src/sent_copy_choice.rs) checks up to 4,096 folder tags
+in the sender's authorized mailbox. It pins a writable target per message
+without changing the default or [delegated copy policy](src/sent_copy_policy.rs).
+Refresh scope and rights at each handoff. Missing, deleted, revoked or reissued
+targets require reselection. An unresolved attempt blocks replay. After confirmed
+delivery and failed filing, only copy recovery is available.
+
+The unit cases use synthetic snapshots. Durable receipts, live delivery counts
+and the isolated Outlook Classic comparison remain unverified.
+
 ## Slice migration (#293)
 
 All 16 migration shapes have native adapters (`migration.rs`, `private_policy.rs`,
