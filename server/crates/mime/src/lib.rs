@@ -18,6 +18,7 @@ pub mod inline_cid_ref_cap_guard;
 pub mod inline_image_svg_guard;
 pub mod journal_envelope;
 mod media;
+pub mod mime_boundary_collision_guard;
 pub mod mime_boundary_nesting_guard;
 pub mod mime_charset_confusable_guard;
 pub mod mime_encoded_word_depth_guard;

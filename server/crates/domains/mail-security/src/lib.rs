@@ -31,6 +31,7 @@ pub mod dkim_canon_abuse_guard;
 pub mod dkim_canon_length_cap_guard;
 pub mod dkim_ed25519_key_pin_guard;
 pub mod dkim_header_oversign_guard;
+pub mod dkim_key_bits_floor_guard;
 pub mod dkim_key_length_floor_guard;
 pub mod dkim_key_rotation_plan;
 pub mod dkim_multiple_sig_tie_guard;

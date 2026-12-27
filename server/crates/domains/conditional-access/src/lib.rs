@@ -8,6 +8,7 @@
 //! Responses render in `encoding/json` field order (structs) or sorted key order (maps),
 //! HTML-escaped, with the trailing newline of Go's `Encoder`.
 #![forbid(unsafe_code)]
+pub mod ca_device_compliance_floor_guard;
 pub mod ca_device_trust_floor_guard;
 pub mod ca_geo_impossible_travel_guard;
 pub mod ca_impossible_travel_cap_guard;
@@ -16,6 +17,7 @@ pub mod ca_legacy_proto_block_guard;
 pub mod ca_named_location_cidr_guard;
 pub mod ca_session_signin_freq_guard;
 pub mod ca_token_binding_pop_guard;
+pub mod ca_token_lifetime_cap_guard;
 mod cmd;
 pub mod compliant_device_grace_guard;
 pub mod console;
