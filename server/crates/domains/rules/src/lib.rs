@@ -74,6 +74,7 @@ pub mod transport_journal_exclude_cap_guard;
 pub mod transport_mod_sender_pin_guard;
 pub mod transport_priority_order_guard;
 pub mod transport_redirect_hop_cap_guard;
+pub mod transport_subject_prepend_cap_guard;
 pub mod transport_tls_route_pin_guard;
 pub use sql::SQL_CONTRACTS;
 
