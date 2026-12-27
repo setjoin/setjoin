@@ -22,6 +22,7 @@ pub mod eas_contacts_sync_cap;
 pub mod eas_fetch_item_body_cap_guard;
 pub mod eas_folder_sync_cap;
 pub mod eas_folder_sync_cap_guard;
+pub mod eas_folder_sync_depth_cap_guard;
 pub mod eas_get_attach_cap_guard;
 pub mod eas_item_estimate_cap_guard;
 pub mod eas_item_ops_cap_guard;

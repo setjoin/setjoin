@@ -31,6 +31,7 @@ pub mod x509_ocsp_staple_fresh_guard;
 pub mod x509_path_len_const_guard;
 pub mod x509_policy_mapping_ban_guard;
 pub mod x509_san_dns_pin_guard;
+pub mod x509_san_dns_wildcard_guard;
 pub mod x509_san_wildcard_ban_guard;
 pub mod x509_subject_key_id_pin_guard;
 pub mod x509_validity_span_cap_guard;
