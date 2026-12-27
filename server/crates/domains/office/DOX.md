@@ -272,6 +272,18 @@ alt text and reading order. Each slide allows 4,096 objects, 100,000 combined
 cells and chart items, 64 KiB per text field and 4 MiB total text.
 These in-memory checks leave PPTX bytes and Drive unchanged. PowerPoint
 LTSC 2024 comparison remains unverified.
+## PPTX master edit rehearsal (#1032)
+
+[`pptx_master::plan`](src/pptx_master.rs) checks the host's tenant, node,
+source version and SHA-256 pin. It uses the [D02 engine](../../presentation-format/DOX.md#master-theme-and-layout-inheritance-1032)
+to rehearse a master title geometry change and one major theme font change
+in memory. After reopening, it reapplies the selected slide's layout and
+reopens again. Existing shapes and overrides must survive. Only missing
+editable content placeholders may be appended. The report includes inherited
+values, script runs, wrapping, missing fonts and overflow.
+
+Run `cargo test --locked -p setjoin-office --lib pptx_master::` in `server/`.
+No Drive write or rollout. Native PowerPoint LTSC 2024 comparison remains pending.
 
 ## Basic PPTX transitions (#1141)
 

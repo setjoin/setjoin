@@ -32,6 +32,7 @@ pub mod pptx_complex_transition;
 pub mod pptx_drive_handoff_guard;
 pub mod pptx_handoff;
 pub mod pptx_mask_transition;
+pub mod pptx_master;
 pub mod pptx_media_trim;
 pub mod pptx_morph_transition;
 pub mod pptx_playback;
