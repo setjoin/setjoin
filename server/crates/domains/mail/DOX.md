@@ -80,3 +80,17 @@ or conflicting integrity evidence leaves the result uncertain and originals
 untouched. [Synthetic tests](../compliance/src/mail_retention_review/tests.rs)
 cover the in-memory checks. Live enforcement, receipt storage and isolated
 Outlook Classic comparison remain unverified.
+
+## Attachments and receipts
+
+[A16 Stage A (#982)](../mail-security/src/attachment_receipt_guard.rs) lives in
+`setjoin-mail-security`. For one message generation and recipient, `plan` checks
+current access and scan results, decoded sizes, SHA-256, forwarded copies,
+filenames and inline image bindings. Any denial withholds the entire preview.
+The caller supplies the outer S/MIME verdict and authenticated reports.
+Delivery and read requests never establish display. Recipient policy and consent
+only determine eligibility for the existing receipt reducer.
+
+[Synthetic unit tests](../mail-security/src/attachment_receipt_guard/tests.rs)
+cover this offline plan. No runtime wiring or delivery. Isolated Outlook Classic
+comparison with test certificates and inboxes remains unverified.

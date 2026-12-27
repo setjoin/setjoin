@@ -15,6 +15,7 @@ pub mod arc_chain_validator;
 pub mod arc_instance_chain_cap_guard;
 pub mod arc_seal_chain_guard;
 pub mod arc_signer_policy;
+pub mod attachment_receipt_guard;
 pub mod bimi_cache_guard;
 pub mod bimi_svg_policy_guard;
 pub mod bimi_svg_tiny_ps_cap_guard;
