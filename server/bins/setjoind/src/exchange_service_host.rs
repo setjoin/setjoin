@@ -44,14 +44,16 @@ pub struct ServiceGrant<H> {
 /// Resolve the token's protocol entitlement, including scope and any device,
 /// transport or exact repository binding. Return None for missing services,
 /// denied targets or lookup failures. Never grant access from `sub` alone.
-pub trait ExchangeBackend: Send + Sync {
+/// The production implementation requires a sealed PolicyGate admission.
+/// Explicit introspection providers retain their JSON claims contract.
+pub trait ExchangeBackend<Claims = Value>: Send + Sync {
     type Host: ServiceHost;
 
     fn resolve<'a>(
         &'a self,
         endpoint: Endpoint<'a>,
         actor: ActorId,
-        claims: &'a Value,
+        claims: &'a Claims,
         ctx: &'a RequestContext,
     ) -> AuthFuture<'a, Option<ServiceGrant<Self::Host>>>;
 }
@@ -100,7 +102,7 @@ pub struct ServiceExchangeHostProvider<B> {
     backend: Option<Arc<B>>,
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
     let data = token.trim_end_matches('=');
@@ -376,22 +378,33 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
                 Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => return Err(Forbidden),
             }
             let grant = self.admit(endpoint, headers, ctx).await?;
-            let mut headers = if endpoint == Endpoint::Autodiscover {
-                HeaderMap::new()
-            } else {
-                headers.clone()
-            };
-            headers.remove(COOKIE);
-            Ok(ExchangeSession {
-                authenticated: grant.authenticated,
-                current: grant.current,
-                host: Box::new(GatewayHost {
-                    grant,
-                    headers,
-                    ctx: ctx.clone(),
-                }),
-            })
+            Ok(grant.gateway_session(endpoint, headers, ctx))
         })
+    }
+}
+
+impl<H: ServiceHost> ServiceGrant<H> {
+    pub(crate) fn gateway_session(
+        self,
+        endpoint: Endpoint<'_>,
+        headers: &HeaderMap,
+        ctx: &RequestContext,
+    ) -> ExchangeSession {
+        let mut headers = if endpoint == Endpoint::Autodiscover {
+            HeaderMap::new()
+        } else {
+            headers.clone()
+        };
+        headers.remove(COOKIE);
+        ExchangeSession {
+            authenticated: self.authenticated,
+            current: self.current,
+            host: Box::new(GatewayHost {
+                grant: self,
+                headers,
+                ctx: ctx.clone(),
+            }),
+        }
     }
 }
 
@@ -443,10 +456,8 @@ impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
     ) -> AuthFuture<'a, Option<Response<Body>>> {
         Box::pin(async move {
             let request = self.post("/EWS/Exchange.asmx", body);
-            let id = response::request_id(
-                self.headers.get("x-request-id"),
-                setjoin_http_adapters::jmap::random().unwrap_or_default(),
-            );
+            let random = setjoin_http_adapters::jmap::random()?;
+            let id = response::request_id(self.headers.get("x-request-id"), random);
             Some(
                 dispatch_ews(&self.grant.host, request, &self.ctx, &id)
                     .await

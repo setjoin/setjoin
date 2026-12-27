@@ -33,6 +33,7 @@
 //! }
 //! ```
 
+mod exchange_backend;
 mod exchange_protocols;
 pub use exchange_protocols::{
     parse_exchange_protocols, AuthAuthorityProtocolHost, ExchangeDenial, ExchangeHostProvider,

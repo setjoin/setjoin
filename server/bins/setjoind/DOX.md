@@ -38,16 +38,24 @@ Disabled endpoints stay reserved ahead of the website fallback and return 404
 after normal CSRF and IP budget checks.
 These paths have no Edge registrations. Enabled requests retain URL validation
 and IP budgets. The gateway strips cookies and requires one explicit Authorization
-credential before invoking a provider in place of the browser CSRF check.
+credential. The production policy gate checks the original method, URI and headers.
 
-The default host introspects Bearer tokens on each request. Missing, invalid,
-revoked and unsupported credentials receive the endpoint's 401 challenge.
-Active OAuth status alone receives 403. The authority cannot validate Basic
-or Negotiate here or supply protocol grants. To serve data, supply an
-`ExchangeHostProvider` via `RuntimeOptions.exchange_host_provider` or
-`Gateway::with_exchange_host_provider`. Verify credentials and live permissions
-on every call. Bind the actor, resource and generation to the
-[request host](../../crates/http-adapters/DOX.md#exchange-requests).
+For EX13-01 (#1549), [the HTTPS backend](src/exchange_backend.rs) uses the
+shared HTTP PolicyGate to verify a signed Bearer access token on every request.
+The binary supplies its `DB_DSN` transaction factory. Exchange retains only
+the `setjoin_app` pool and group resolver. Under FORCE RLS it matches the
+signed email, actor, tenant, enabled primary mailbox, lifecycle, mail entitlement
+and sole active refresh generation (family and access JTI). Missing, disabled
+and revoked sessions receive the same 401 challenge. Client selectors cannot
+grant access to another mailbox. The header-only introspection provider remains
+available to library callers and cannot authorize a mailbox from OAuth status.
+
+Autodiscover uses the mailbox directory row and the configured `HOSTNAME` FQDN
+for HTTPS URLs. EWS and MAPI recheck the binding at dispatch. MAPI isolates
+each request to its owner's mailbox and derives its DN from tenant and mailbox
+IDs. It grants no directory membership or persistent handles. Unsupported
+operations return protocol errors. EX13-02 through EX13-07 and EX13-09 through
+EX13-13 still own downstream dispatch, policy and operation support.
 
 Full-request dispatch routes Autodiscover through `AutodiscoverOabService`.
 Both it and the gateway accept POX and SOAP POSTs plus authenticated v2 JSON GETs at
@@ -89,10 +97,10 @@ share the Admin budget and return a 405 problem with `Allow: GET`.
 - `exchange_runtime_boot::ExchangeRuntimeBoot::prepare` is wired into
   `runtime::run_with_options` and runs before proxy refresh, workers and
   `READY=1`. When `SETJOIN_EXCHANGE_PROTOCOLS` and `options.exchange_protocols`
-  are all off it is a no-op; when any surface is enabled it fails closed unless
-  HTTPS, loaded TLS, `auth_authority` and a concrete `ServiceBackend` are
-  present (rejecting legacy `exchange_host_provider`-only wiring and
-  unimplemented full-request-dispatch flags). Enabled surfaces mount strictly
+  are all off it is a no-op. Enabled surfaces require HTTPS, loaded TLS and
+  `auth_authority`. The binary supplies the production factory and HTTP policy
+  gate. Library callers may supply an explicit `ServiceBackend`. Provider-only
+  wiring, EAS, OAB and Drive Git remain refused. Enabled surfaces mount strictly
   on the TLS `Gateway` clone and leave plaintext HTTP all-off. Live
   `GET /api/admin/exchange-protocols` status uses `Weak<HealthProbe>` attached
   only to that bound TLS listener (`unknown` when no probe is attached or once
@@ -109,6 +117,8 @@ exercise preflight with signed bearers and sealed principals.
 Run `cargo test --locked -p setjoind --test suite_serial_mailsec_jmap mounted_jmap_preflight_pg17`
 against disposable PostgreSQL 17 for the [mounted HTTP, WebSocket and upload cases](tests/jmap_email_oracle/preflight.rs).
 
+Run `REQUIRE_DB=1 cargo test --locked -p setjoind --test exchange_prod_backend_e2e`
+against disposable PG17 for HTTPS boot, primary mailbox isolation and revocation.
 Run `cargo test --locked -p setjoind --test exchange_protocol_mount` from
 `server/` for TCP dispatch, challenges, revocation and disabled paths.
 The fixture uses a local PostgreSQL wire peer for sealed principal issuance.
