@@ -267,6 +267,14 @@ on every call. Private originals are owner-only. Shared copies have separate
 grants. Title, preview, search text, attachments and cache hits use the same
 read check. Compare checks both versions and hides unauthorized mail IDs.
 
+For protected history, load one `ProtectedPage` per tenant and page in
+`src/protected_section_restore.rs`. Keep a `ProtectedSection` per verified
+session and section grant. Each read, diff and restore requires the current
+unlock handle, matching grant generation and fresh `UnlockedFor(actor)`
+decision. Supply monotonic time. Only successful user operations renew the
+idle deadline. Expiry, clock rollback and manual lock invalidate old handles
+even after a new unlock. Revoke the gate on session or credential loss.
+
 Restore requires the expected head, edit rights on both versions and live
 access to every source mail reference. It rejects broader grants, retention
 and legal holds. Success appends a live revision with current grants and
