@@ -19,6 +19,7 @@ pub mod spam_bayes_token_poison_guard;
 pub mod spam_dkim_replay_window_guard;
 pub mod spam_greylist_subnet_cap_guard;
 pub mod spam_reply_to_mismatch_guard;
+pub mod spam_sender_id_pra_guard;
 pub mod spam_sender_reputation_floor_guard;
 pub mod spam_spf_helo_align_guard;
 pub mod spam_uribl_redirect_guard;
