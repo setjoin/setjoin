@@ -11,6 +11,7 @@ pub mod docx_contract_pdf_gate;
 pub mod docx_drive_handoff_guard;
 pub mod docx_handoff;
 pub mod docx_mail_merge_plan;
+pub mod docx_mail_merge_preview;
 pub mod docx_notes_bibliography;
 pub mod docx_review_merge;
 pub mod docx_style_structure;

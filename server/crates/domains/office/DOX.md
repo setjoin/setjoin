@@ -724,6 +724,24 @@ requested edits to `check_round_trip`. IDs are local to that document. Ordered
 children, parents, anchors, identities, policy and untouched values must match.
 The format editor owns opaque byte preservation. Stage A adds no runtime route
 or launch permission and leaves B01 admission unchanged.
+
+## Mail merge preview (B09 Stage A #1026)
+
+[`PreviewPlan`](src/docx_mail_merge_preview.rs) pins the text template and
+source bytes by SHA-256 (16 KiB template, 4 MiB source). Supply the exact
+first-row headers and mapping. Select the CSV encoding and delimiter or
+the XLSX sheet name and formula policy. The
+[`office-docx` engine](../../office-docx/src/mail_merge/preview.rs) evaluates
+one batch of up to 1,000 rows and 64 columns. Select by source row number.
+Blocked rows expose only diagnostics.
+
+Resolve the active tenant, actor, mailbox, sender, merge ID and preview
+grant on every call. Advance the grant revision on edits and permission changes.
+Ready rows carry the pinned policy and attachment manifest version, parsed
+table digest, recipient and rendered body digest. No approval, generation or
+delivery runs here. [Synthetic tests](src/docx_mail_merge_preview/tests.rs)
+cover both formats. Word and Excel LTSC 2024 comparison remains pending.
+
 ## Mail merge generation plan (B10 #1131)
 
 [`MailMergePlan`](src/docx_mail_merge_plan.rs) wraps the in-memory
