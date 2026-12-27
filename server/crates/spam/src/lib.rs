@@ -17,6 +17,7 @@ pub mod spam_attachment_entropy_guard;
 pub mod spam_bayes_token_poison_guard;
 pub mod spam_dkim_replay_window_guard;
 pub mod spam_uribl_redirect_guard;
+pub mod spam_url_redirect_depth_guard;
 pub mod spf_dmarc_weight_guard;
 pub mod surbl_uri_extract_cap_guard;
 pub mod url_shortener_risk_guard;
