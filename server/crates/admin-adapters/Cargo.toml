@@ -71,7 +71,3 @@ workspace = true
 [[test]]
 name = "migration_cutover_e2e"
 path = "tests/migration_cutover_e2e.rs"
-
-[[test]]
-name = "h05_h11_team_file_batches"
-path = "tests/h05_h11_team_file_batches.rs"
