@@ -151,6 +151,7 @@ fn frozen_ltsc_controls_have_their_own_results() -> Result<()> {
     check_samples(
         &LTSC_2024,
         &[
+            ("FIELDVALUE", 1, &[error("#FIELD!")]),
             ("SEQUENCE", 1, &[N(1.), N(2.)]),
             ("FILTER", 1, &[N(2.), N(4.)]),
             ("SORT", 1, &[N(4.), N(2.)]),

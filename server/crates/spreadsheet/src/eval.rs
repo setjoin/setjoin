@@ -48,6 +48,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::address::CellAddr;
+use crate::entity_fields::{resolve_field_ref, EntityAccessPolicy, EntityFieldValue, EntityValue};
 use crate::formula::{
     is_unquoted_sheet_char, match_error_literal, parse_cell_ref_at, parse_qualifier_after_colon,
     parse_quoted_qualifier, parse_whole_column_range, parse_whole_row_range,
@@ -1190,7 +1191,13 @@ impl EvalBudget {
     }
 }
 
+type EntityBindings<'a> = (
+    &'a BTreeMap<(usize, CellAddr), EntityValue>,
+    EntityAccessPolicy,
+);
+
 pub(crate) struct EvalContext<'a> {
+    entities: Option<EntityBindings<'a>>,
     random: RandomStream,
     lambdas: lambda::State<'a>,
     workbook: &'a Workbook,
@@ -2310,6 +2317,7 @@ pub(crate) fn is_builtin(upper: &str) -> bool {
 }
 
 enum Builtin {
+    FieldValue,
     Microsoft365,
     Reference(std::ops::RangeInclusive<usize>),
     Lambda,
@@ -2326,6 +2334,7 @@ fn resolve_call(upper: &str) -> Option<Builtin> {
         return Some(Builtin::Reference(arity));
     }
     Some(match upper {
+        "FIELDVALUE" | "_XLFN.FIELDVALUE" => Builtin::FieldValue,
         _ if functions_x31::is_function(canonical) => Builtin::Microsoft365,
         _ if lambda::is_function(canonical) => Builtin::Lambda,
         "FILTER" | "_XLFN._XLWS.FILTER" | "_XLFN.FILTER" => Builtin::Filter,
@@ -2336,6 +2345,40 @@ fn resolve_call(upper: &str) -> Option<Builtin> {
             None => Builtin::Eager(EagerFunction::lookup(upper)?),
         },
     })
+}
+
+fn evaluate_field_value(args: &[Value], ctx: &mut EvalContext<'_>) -> Value {
+    let [input, selector] = args else {
+        return Value::error(ERR_VALUE);
+    };
+    if let Some(error) = input.error_literal().or_else(|| selector.error_literal()) {
+        return Value::error(error);
+    }
+    let selector = match selector {
+        Value::Reference(inner, _) => inner.as_ref(),
+        other => other,
+    };
+    let Value::Text(path) = selector else {
+        return Value::error(ERR_VALUE);
+    };
+    let (Value::Reference(_, Some(location)), Some((entities, policy))) = (input, ctx.entities)
+    else {
+        return Value::error("#FIELD!");
+    };
+    let Some(entity) = entities.get(location) else {
+        return Value::error("#FIELD!");
+    };
+    if !ctx.charge_text(path) {
+        return Value::error(ERR_VALUE);
+    }
+    match resolve_field_ref(entity, path, policy) {
+        Ok(EntityFieldValue::Text(text)) if ctx.charge_text(text) => Value::Text(text.clone()),
+        Ok(EntityFieldValue::Number(n) | EntityFieldValue::DateSerial(n)) => Value::Number(*n),
+        Ok(EntityFieldValue::Bool(flag)) => Value::Bool(*flag),
+        // A rich result needs another dot segment before it can become a cell scalar.
+        Ok(_) => Value::error(ERR_VALUE),
+        Err(error) => Value::error(error.literal()),
+    }
 }
 
 fn evaluate_call<'a>(
@@ -2464,6 +2507,7 @@ fn evaluate_call<'a>(
         evaluated.push(value);
     }
     let result = match call {
+        Some(Builtin::FieldValue) => evaluate_field_value(&evaluated, ctx),
         Some(Builtin::Microsoft365) => {
             functions_x31::evaluate(canonical, evaluated, sheet_index, ctx, depth)
                 .unwrap_or_else(|error| error)
@@ -3110,6 +3154,7 @@ pub(crate) fn evaluate_to_cell_value_with_budget(
     let empty_spills = BTreeMap::new();
     let empty_blocked = BTreeMap::new();
     let mut ctx = EvalContext {
+        entities: None,
         random: RandomStream::standalone(workbook),
         lambdas: lambda::State::default(),
         workbook,
@@ -3150,6 +3195,7 @@ pub(crate) fn evaluate_for_spill_with_budget(
     let anchor = location.address;
     budget.dynamic_depth = usize::from(dynamic_depths.is_some());
     let mut ctx = EvalContext {
+        entities: None,
         random: RandomStream::for_cell(run_seed, location),
         lambdas: lambda::State::default(),
         workbook,
@@ -3295,6 +3341,42 @@ pub(crate) fn evaluate_formula_text(
     current_cell: Option<CellAddr>,
     formula: &str,
 ) -> crate::error::Result<CellValue> {
+    evaluate_with_bindings(workbook, sheet_index, current_cell, formula, None)
+}
+
+impl Workbook {
+    /// Evaluate a single expression with transient FIELDVALUE bindings keyed by
+    /// (sheet index, cell). No entity or result is installed in the workbook.
+    pub fn evaluate_formula_with_entities(
+        &self,
+        sheet_index: usize,
+        formula: &str,
+        entities: &BTreeMap<(usize, CellAddr), EntityValue>,
+        policy: EntityAccessPolicy,
+    ) -> crate::Result<CellValue> {
+        if self.sheet(sheet_index).is_none() {
+            return Err(crate::Error::Invalid("unknown formula sheet".into()));
+        }
+        if formula
+            .chars()
+            .nth(crate::model::MAX_FORMULA_CHARS)
+            .is_some()
+        {
+            return Err(crate::Error::LimitExceeded(
+                "entity formula too long".into(),
+            ));
+        }
+        evaluate_with_bindings(self, sheet_index, None, formula, Some((entities, policy)))
+    }
+}
+
+fn evaluate_with_bindings(
+    workbook: &Workbook,
+    sheet_index: usize,
+    current_cell: Option<CellAddr>,
+    formula: &str,
+    entities: Option<EntityBindings<'_>>,
+) -> crate::Result<CellValue> {
     let expr = match parse_formula(formula) {
         Ok(expr) => expr,
         Err(_) => return Ok(CellValue::Error(ERR_VALUE.to_owned())),
@@ -3314,6 +3396,7 @@ pub(crate) fn evaluate_formula_text(
         MAX_NAME_CACHE_BYTES,
     );
     let mut ctx = EvalContext {
+        entities,
         random: RandomStream::standalone(wb),
         lambdas: lambda::State::default(),
         workbook: wb,
@@ -3366,6 +3449,7 @@ pub(crate) fn evaluate_list_source(
         MAX_NAME_CACHE_BYTES,
     );
     let mut ctx = EvalContext {
+        entities: None,
         random: RandomStream::standalone(wb),
         lambdas: lambda::State::default(),
         workbook: wb,
@@ -3460,6 +3544,71 @@ mod tests {
             .map(|name| (name.name, name.formula))
             .collect::<Vec<_>>();
         evaluate_formula_text_test(formula, sheet, workbook, &definitions)
+    }
+
+    #[test]
+    fn fieldvalue_ltsc_and_scoped_entities() {
+        use crate::entity_fields::{EntityField, EntitySourceKind::*};
+        use EntityAccessPolicy::*;
+        let book = workbook();
+        for (formula, error) in [
+            (r#"FIELDVALUE(42,"Name")"#, "#FIELD!"),
+            (r#"_xlfn.FIELDVALUE(B1,"Name")"#, "#FIELD!"),
+            ("FIELDVALUE()", ERR_VALUE),
+            ("FIELDVALUE(42)", ERR_VALUE),
+            ("FIELDVALUE(42,1)", ERR_VALUE),
+            (r#"FIELDVALUE(42,"x",1)"#, ERR_VALUE),
+            (r#"FIELDVALUE(1/0,"Name")"#, ERR_DIV0),
+        ] {
+            assert_eq!(
+                eval(&book, 0, formula),
+                CellValue::Error(error.into()),
+                "{formula}"
+            );
+        }
+        let make = |source| {
+            EntityValue::new(
+                source,
+                vec![EntityField {
+                    name: "Price".into(),
+                    value: EntityFieldValue::Number(42.0),
+                }],
+            )
+            .unwrap()
+        };
+        let bindings = BTreeMap::from([
+            ((0, addr("B1")), make(SyntheticLocal)),
+            ((0, addr("C1")), make(LinkedService)),
+            (
+                (0, addr("D1")),
+                EntityValue::new(
+                    SyntheticLocal,
+                    vec![EntityField {
+                        name: "Stock".into(),
+                        value: EntityFieldValue::NestedEntity(make(SyntheticLocal)),
+                    }],
+                )
+                .unwrap(),
+            ),
+        ]);
+        let run = |formula, policy| {
+            book.evaluate_formula_with_entities(0, formula, &bindings, policy)
+                .unwrap()
+        };
+        assert_eq!(
+            run(r#"_xlfn.fieldvalue(B1,"price")+1"#, Offline),
+            CellValue::Number(43.0)
+        );
+        assert_eq!(
+            run(r#"=FIELDVALUE(D1,"stock.PRICE")"#, Offline),
+            CellValue::Number(42.0)
+        );
+        let linked = r#"FIELDVALUE(C1,"Price")"#;
+        assert_eq!(run(linked, OnlineEntitled), CellValue::Number(42.0));
+        for policy in [Offline, UnentitledLtsc, Revoked] {
+            assert_eq!(run(linked, policy), CellValue::Error("#BLOCKED!".into()));
+        }
+        assert_eq!(eval(&book, 0, linked), CellValue::Error("#FIELD!".into()));
     }
 
     fn workbook() -> Workbook {
