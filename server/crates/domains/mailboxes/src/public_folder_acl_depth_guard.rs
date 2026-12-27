@@ -167,12 +167,12 @@ impl Guard {
     ) -> Result<(), Denial> {
         use Denial::*;
 
-        if let Some(reason) = self.terminal {
-            return Err(reason);
-        }
         let live = live
             .filter(|row| row.binding == self.binding)
             .ok_or(Forbidden)?;
+        if let Some(reason) = self.terminal {
+            return Err(reason);
+        }
         // Only the binding qualifies terminal evidence. Neither bad clocks
         // nor failed policy, identity or path reads can undo it on retry.
         let observed = match (live.revoked, live.legal_hold) {
@@ -563,7 +563,31 @@ mod tests {
             );
             assert_eq!(
                 guard.check(access(), None, READ_CHECK, -1, no_lookup),
+                Err(Forbidden)
+            );
+            let missing = Live {
+                revoked: None,
+                legal_hold: None,
+                snapshot: None,
+                ..live(SNAPSHOT)
+            };
+            assert_eq!(
+                guard.check(access(), Some(&missing), READ_CHECK, -1, no_lookup),
                 Err(reason)
+            );
+            let foreign = Live {
+                binding: Binding {
+                    target: Folder {
+                        tenant_id: 6,
+                        ..TARGET
+                    },
+                    ..binding()
+                },
+                ..live(SNAPSHOT)
+            };
+            assert_eq!(
+                guard.check(access(), Some(&foreign), READ_CHECK, 42, no_lookup),
+                Err(Forbidden)
             );
             let later = Live {
                 revoked: Some(true),

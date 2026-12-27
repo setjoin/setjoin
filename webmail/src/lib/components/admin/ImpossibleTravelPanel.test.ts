@@ -132,7 +132,7 @@ describe('Impossible travel', () => {
 		expect(panel).toHaveTextContent('1,234');
 		expect(button).toHaveAccessibleName('刷新报告');
 		expect(button).toHaveFocus();
-		expect(status.textContent?.trim()).toBe('即使使用受信任的网络，已撤销的会话仍无法访问。无法刷新报告。请您重试。');
+		expect(status.textContent?.trim()).toBe('部分登录因时钟偏差被阻止。即使使用受信任的网络，已撤销的会话仍无法访问。无法刷新报告。请您重试。');
 		await rerender({ report: null });
 		expect(status).toHaveTextContent('暂时无法获取不可能旅行报告。请您稍后再试。');
 		setLocale('de');
@@ -193,7 +193,7 @@ describe('Refresh', () => {
 		expect(button).toHaveAttribute('aria-disabled', 'false');
 		expect(button).toHaveAttribute('aria-busy', 'false');
 		expect(button.querySelector('.sj-spinner')).toBeNull();
-		expect(status.textContent?.trim()).toBe(revoked);
+		expect(status.textContent?.trim()).toBe('Some sign-ins were blocked for clock skew. ' + revoked);
 	});
 
 	it.each(['resolve', 'reject'] as const)('ignores stale %s after reinstating a handler', async settle => {
