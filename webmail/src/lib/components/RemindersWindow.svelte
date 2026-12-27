@@ -65,7 +65,12 @@
 		try {
 			const saved: unknown = JSON.parse(sessionStorage.getItem(storageKey) ?? '[]');
 			if (Array.isArray(saved)) {
-				for (const key of saved.slice(-500)) if (typeof key === 'string') announcedIds.add(key);
+				for (const key of saved.slice(-500)) {
+					if (typeof key !== 'string') continue;
+					// Older tabs stored the server's original offset after the numeric ID.
+					const separator = key.indexOf(':');
+					if (separator > 0) announcedIds.add(firingKey(key.slice(0, separator), key.slice(separator + 1)));
+				}
 			}
 		} catch { /* In-memory suppression still works. */ }
 	}
@@ -83,8 +88,13 @@
 		return t('reminders.title') + ': ' + items.map((r) => (r.body ? `${r.title} — ${r.body}` : r.title)).join('; ');
 	}
 
+	function firingKey(id: string, timestamp: string): string {
+		const instant = new Date(timestamp);
+		return `${id}:${Number.isNaN(instant.getTime()) ? timestamp : instant.toISOString()}`;
+	}
+
 	function reminderKey(r: Reminder): string {
-		return `${r.id}:${r.snoozedUntil ?? r.firedAt ?? r.fireAt}`;
+		return firingKey(r.id, r.snoozedUntil ?? r.firedAt ?? r.fireAt);
 	}
 
 	function publishAnnouncement(text: string) {

@@ -433,13 +433,24 @@ export class EmailActionStore {
 
 	private async star(scope: Scope, email: Email): Promise<null | PendingEdit> {
 		const wasFlagged = email.keywords?.['$flagged'] || false;
+		const { flagDueAt, flagReminderAt } = email;
 		email.keywords = { ...email.keywords, $flagged: !wasFlagged };
+		if (wasFlagged) {
+			email.flagDueAt = undefined;
+			email.flagReminderAt = undefined;
+		}
 		try {
 			await loadSession();
 			requireCurrent(scope.current);
 			if (await edit(scope, { [email.id]: { keywords: { $flagged: !wasFlagged } } })) return pendingEdit;
 		} catch (e) {
-			if (scope.current() && email.keywords?.$flagged === !wasFlagged) email.keywords = { ...email.keywords, $flagged: wasFlagged };
+			if (scope.current() && email.keywords?.$flagged === !wasFlagged) {
+				email.keywords = { ...email.keywords, $flagged: wasFlagged };
+				if (wasFlagged) {
+					email.flagDueAt = flagDueAt;
+					email.flagReminderAt = flagReminderAt;
+				}
+			}
 			throw e;
 		}
 		return null;

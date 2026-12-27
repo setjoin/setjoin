@@ -327,6 +327,34 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it.each(['completed', 'cancelled'] as const)('updates the open calendar reminder and closes it when %s', async status => {
+		const h = createHarness();
+		const reminderAt = '2026-06-15T00:15:00+08:00';
+		h.setAutoEvents(() => []);
+		h.setAutoTasks(() => [{ ...JUNE_TASK, reminderAt }]);
+		render(CalendarApp);
+		await fireEvent.click(await screen.findByText(JUNE_TASK.title));
+		const localTime = new Date(reminderAt).toLocaleTimeString('en-US', {
+			hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+		});
+		const drawer = await screen.findByRole('dialog', { name: JUNE_TASK.title });
+		expect(drawer).toHaveTextContent('Reminder');
+		expect(drawer).toHaveTextContent(localTime);
+
+		const coordinator = getWebmailSyncCoordinator('member');
+		async function refresh(seq: number) {
+			coordinator.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq, dataTypes: ['Task'] });
+			await coordinator.flush();
+		}
+		h.setAutoTasks(() => [{ ...JUNE_TASK, reminderAt: null }]);
+		await refresh(1);
+		await waitFor(() => expect(drawer).not.toHaveTextContent('Reminder'));
+		expect(drawer).toBeVisible();
+		h.setAutoTasks(() => [{ ...JUNE_TASK, status }]);
+		await refresh(2);
+		await waitFor(() => expect(screen.queryByText(JUNE_TASK.title)).toBeNull());
+	});
+
 	it('refreshes calendar deadlines on a task-only wakeup', async () => {
 		const h = createHarness();
 		h.setAutoEvents(() => [JUNE_EVENT]);

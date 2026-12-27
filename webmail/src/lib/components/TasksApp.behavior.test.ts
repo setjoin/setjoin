@@ -153,6 +153,7 @@ describe('TasksApp behavior', () => {
 		});
 		await settled();
 		expect(screen.queryByRole('button', { name: 'Open email' })).toBeNull();
+		expect(screen.getByText(parent.description, { selector: 'p' })).toBeVisible();
 	});
 
 	it('edits, completes, deletes, and offers a behavioral undo', async () => {

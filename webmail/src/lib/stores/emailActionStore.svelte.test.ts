@@ -311,15 +311,30 @@ describe('EmailActionStore.dispatch — star', () => {
 		expect(snap).toBeNull();
 	});
 
+	const schedule = { flagDueAt: '2026-06-14T17:00:00Z', flagReminderAt: '2026-06-14T16:00:00Z' };
+
+	it('clears the follow-up schedule on unflag and does not revive it on reflag', async () => {
+		const target = em('e1', { keywords: { $flagged: true }, ...schedule });
+		const store = new EmailActionStore(makeHost({ selectedEmail: target }) as never);
+		await store.dispatch({ type: 'star', email: target });
+		expect(target.flagDueAt).toBeUndefined();
+		expect(target.flagReminderAt).toBeUndefined();
+		await store.dispatch({ type: 'star', email: target });
+		expect(target.keywords?.$flagged).toBe(true);
+		expect(target.flagDueAt).toBeUndefined();
+		expect(target.flagReminderAt).toBeUndefined();
+	});
+
 	it('rolls back the optimistic flag and rethrows so the page owns the error banner', async () => {
 		emailSet.mockRejectedValueOnce(new Error('boom'));
-		const target = em('e1', { keywords: { $flagged: true } });
+		const target = em('e1', { keywords: { $flagged: true }, ...schedule });
 		const host = makeHost({ selectedEmail: target });
 		const store = new EmailActionStore(host as never);
 
 		// The store rethrows; the page's dispatch wrapper catches it into store.error.
 		await expect(store.dispatch({ type: 'star', email: target })).rejects.toThrow('boom');
 		expect(target.keywords?.$flagged).toBe(true); // rolled back to prior value
+		expect(target).toMatchObject(schedule);
 	});
 });
 
