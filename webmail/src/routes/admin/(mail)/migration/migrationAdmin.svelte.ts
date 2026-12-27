@@ -274,6 +274,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	const m365 = $state<M365Draft>({ cloud: 'global', clientId: '', clientSecret: '', tenantId: '' });
 	let authMode = $state<AuthMode | null>('impersonation');
 	let savedEws = $state<{ mode: AuthMode; url: string } | null>(null);
+	let ewsSaveTail: Promise<void> | null = null;
 	const forms = {
 		get authMode() { return authMode; },
 		imap: endpointDraft(imap, ['host', 'port', 'tlsMode'], clearCredentials),
@@ -400,7 +401,6 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				forms.ews.user = username;
 			}
 			// Secrets are redacted on GET and never bound back into editable state.
-			setAuthMode(raw.authMode === 'per_user' || raw.authMode === 'impersonation' ? raw.authMode : null);
 		} else {
 			forms.m365.clientId = typeof raw.client_id === 'string' ? raw.client_id : '';
 			forms.m365.tenantId = typeof raw.tenant_id === 'string' ? raw.tenant_id : '';
@@ -423,6 +423,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		const own = new AbortController();
 		sourceReadController = own;
 		const capturedDraft = digest(draftFor(key));
+		const ewsReadRevision = ewsSaveTail === null ? saveSeq.ews : null;
 		readStates[key] = { phase: 'loading', errorKey: null };
 		try {
 			const cfg = await deps.getSourceConfig(key, {
@@ -443,13 +444,19 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				return;
 			}
 			const raw = cfg as Record<string, unknown>;
-			if (digest(draftFor(key)) === capturedDraft) applySourceConfig(key, raw);
+			const unchanged = digest(draftFor(key)) === capturedDraft;
+			if (unchanged) applySourceConfig(key, raw);
 			if (key === 'ews') {
 				if (raw.authMode !== 'per_user' && raw.authMode !== 'impersonation') {
+					setAuthMode(null);
 					readStates[key] = { phase: 'error', errorKey: 'source.read_invalid' };
 					return;
 				}
-				savedEws = { mode: raw.authMode, url: typeof raw.serverURL === 'string' ? raw.serverURL : '' };
+				if (unchanged) setAuthMode(raw.authMode);
+				// A GET overlapping a write can describe the previous ews.global.
+				if (ewsReadRevision === saveSeq.ews) {
+					savedEws = { mode: raw.authMode, url: typeof raw.serverURL === 'string' ? raw.serverURL : '' };
+				}
 			}
 			readStates[key] = { phase: 'loaded', errorKey: null };
 		} catch (err) {
@@ -511,6 +518,12 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		return receipt;
 	}
 
+	async function writeEws(payload: Parameters<MigrationAdminDeps['saveEws']>[0], seq: number) {
+		// The previous caller handles its own failure. Only send the newest queued draft.
+		if (ewsSaveTail) await ewsSaveTail.catch(() => undefined);
+		if (!disposed && seq === saveSeq.ews) await deps.saveEws(payload);
+	}
+
 	async function saveSource(key: SourceKey = sourceKey) {
 		if (disposed) return;
 		let payload: Record<string, unknown>;
@@ -548,8 +561,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		}
 		const revision = digest(payload);
 		// Duplicate clicks for the same revision produce exactly one request.
-		// A different revision (the user edited while the first request was in
-		// flight) starts a newer request; the older response is fenced by seq.
+		// A different revision supersedes the older receipt immediately.
 		if (saveReceipts[key].phase === 'saving' && saveReceipts[key].revision === revision) return;
 		const seq = ++saveSeq[key];
 		if (key === 'ews') savedEws = null;
@@ -557,15 +569,13 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		try {
 			if (key === 'imap') await deps.saveImap(payload as { host: string; port: number; tls_mode: string });
 			else if (key === 'ews') {
-				await deps.saveEws(
-					payload as {
-						serverURL: string;
-						username: string;
-						password: string;
-						authMode: AuthMode;
-						insecureSkipVerify: boolean;
-					}
-				);
+				const write = writeEws(payload as Parameters<MigrationAdminDeps['saveEws']>[0], seq);
+				ewsSaveTail = write;
+				try {
+					await write;
+				} finally {
+					if (ewsSaveTail === write) ewsSaveTail = null;
+				}
 			} else {
 				await deps.saveM365(payload as { client_id: string; client_secret: string; cloud: string });
 			}

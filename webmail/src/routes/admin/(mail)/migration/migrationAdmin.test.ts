@@ -564,6 +564,78 @@ describe('T54 source reads and save receipts', () => {
 		expect(mocks.startMigration).not.toHaveBeenCalled();
 	});
 
+	it('clears unsupported EWS auth even when the draft changed during the read', async () => {
+		const { admin, mocks } = makeHarness();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		admin.switchSource('ews');
+		admin.forms.ews.url = 'https://draft.test/EWS/Exchange.asmx';
+		admin.forms.ews.password = 'service';
+		addTargets(admin, 1);
+		pending.resolve({ ...sourceConfigs.ews, authMode: 'future_mode' });
+		await flush();
+
+		expect(admin.sourceRead.errorKey).toBe('source.read_invalid');
+		expect(admin.forms.ews.url).toBe('https://draft.test/EWS/Exchange.asmx');
+		expect(admin.forms.ews.password).toBe('service');
+		expect(admin.forms.authMode).toBeNull();
+		expect(admin.canStart).toBe(false);
+		await admin.saveSource();
+		expect(mocks.saveEws).not.toHaveBeenCalled();
+	});
+
+	it('serializes EWS writes and blocks Start until the latest save succeeds', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('ews');
+		await flush();
+		const first = deferred<void>();
+		const latest = deferred<void>();
+		mocks.saveEws.mockReturnValueOnce(first.promise).mockReturnValueOnce(latest.promise);
+		admin.forms.ews.password = 'service';
+		admin.setAuthMode('per_user');
+		const saveA = admin.saveSource();
+		admin.setAuthMode('impersonation');
+		addTargets(admin, 1);
+		const saveB = admin.saveSource();
+		expect(mocks.saveEws).toHaveBeenCalledTimes(1);
+		expect(admin.canStart).toBe(false);
+
+		first.resolve();
+		await saveA;
+		await flush();
+		expect(mocks.saveEws).toHaveBeenNthCalledWith(2, expect.objectContaining({ authMode: 'impersonation' }));
+		expect(admin.receiptFor('ews').phase).toBe('saving');
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
+
+		latest.resolve();
+		await saveB;
+		expect(admin.receiptFor('ews').phase).toBe('saved');
+		expect(admin.canStart).toBe(true);
+	});
+
+	it('does not confirm Start from a GET overlapping a failed EWS save', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('ews');
+		await flush();
+		admin.forms.ews.password = 'service';
+		addTargets(admin, 1);
+		const pending = deferred<void>();
+		mocks.saveEws.mockReturnValueOnce(pending.promise);
+		const save = admin.saveSource();
+		const read = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(read.promise);
+		const reload = admin.loadSource();
+		pending.reject(statusError(503));
+		await save;
+		read.resolve(sourceConfigs.ews);
+		await reload;
+		expect(admin.canStart).toBe(false);
+		await admin.loadSource();
+		expect(admin.canStart).toBe(true);
+	});
+
 	it('requires the saved EWS mode and URL, including while a different draft is being saved', async () => {
 		const { admin, mocks } = makeHarness();
 		admin.switchSource('ews');
