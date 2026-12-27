@@ -6,6 +6,21 @@ translates HTTP (one `Intercept`, a method/pattern `action()` table, one `gate()
 authority stays in reducers. The actor comes from the sealed auth context; path ids, query
 strings and bodies name targets and never grant authority.
 
+## Assistant processing governance
+
+[`ai_assist`](src/ai_assist.rs) (#1008, I16 Stage A) previews one versioned
+object or byte selection (up to 512 KiB) for rewrite, translation, summary or
+analysis. Show the approved scope, location, retention and exit method before
+consent. External processing requires explicit provider and region keys.
+Offline, revoked, expired, mismatched or unconfirmed requests yield no plan.
+
+The host supplies authenticated live access, current consent, unique operation
+IDs and verified digests. Recheck at dispatch and writeback. Only an editor
+confirming the exact result can plan replacement of the original scope.
+Synthetic provider tests cover denial and result binding. This metadata-only
+module leaves [existing routes](../static/DOX.md#assist-and-translation)
+unchanged. Live enforcement, durable audit and product acceptance remain pending.
+
 ## DM migration isolation
 
 `dm_migration_boundary::verify_migration` (#1192, H12 Stage A) checks complete
