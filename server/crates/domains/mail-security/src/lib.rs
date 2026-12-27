@@ -33,6 +33,7 @@ pub mod dkim_ed25519_key_pin_guard;
 pub mod dkim_header_oversign_guard;
 pub mod dkim_key_length_floor_guard;
 pub mod dkim_key_rotation_plan;
+pub mod dkim_multiple_sig_tie_guard;
 pub mod dkim_rotation_ledger;
 pub mod dkim_rsa_sha1_ban_guard;
 pub mod dkim_selector_expiry_guard;
