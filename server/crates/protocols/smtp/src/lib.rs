@@ -1,5 +1,6 @@
 //! Inbound SMTP session. Whole-listener activation belongs to #351.
 #![forbid(unsafe_code)]
+pub mod addr_literal_policy_guard;
 mod admission;
 pub mod arc_sealing_policy;
 pub mod auth_brute_lockout_guard;

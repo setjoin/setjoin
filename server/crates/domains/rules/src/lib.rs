@@ -39,6 +39,7 @@ pub mod sender_domain_guard;
 pub mod sender_spoof_guard;
 pub mod sql;
 pub mod subject_prefix_guard;
+pub mod subject_regex_cost_guard;
 macro_rules! encode_or_rollback {
     ($json:expr) => {
         match $json {

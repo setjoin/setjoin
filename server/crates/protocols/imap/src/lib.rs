@@ -41,6 +41,7 @@ pub mod namespace_prefix_cap_guard;
 pub mod notify_event_guard;
 mod oauth;
 pub mod qresync_modseq_fence;
+pub mod qresync_param_cap_guard;
 pub mod qresync_plan;
 pub mod quota_move;
 pub mod quota_root_guard;
