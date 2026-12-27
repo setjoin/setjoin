@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn depth_includes_root_and_leaf() {
         let mut input = book();
-        for i in 5..=MAX_DEPTH {
+        for i in 6..=MAX_DEPTH {
             let id = format!("group{i}");
             input.items.last_mut().unwrap().parent_id = id.clone();
             input
