@@ -9,6 +9,7 @@
 pub mod abq_quarantine_plan;
 pub mod activesync_cert_pinning;
 pub mod client_version_policy;
+pub mod device_presence_link;
 pub mod eas_app_allowlist_guard;
 pub mod eas_attach_policy;
 pub mod eas_attachment_fetch_cap_guard;

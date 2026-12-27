@@ -69,6 +69,19 @@ only the action, reason code and optional numeric rule ID.
 Run `cargo test --locked -p setjoin-devices --lib client_version_policy`
 from `server/`.
 
+## Directory presence (G22 Stage A, #1183)
+
+[DirectoryEntry::presence](src/device_presence_link.rs) runs in memory without
+a route or storage. Supply the authenticated viewer tenant, effective visibility,
+current enrollment and wipe state, and the owner's blocking calendar slot in
+UTC Unix seconds. Hidden entries, foreign tenants and mismatched owners are
+denied before reporting any status.
+
+Only an allowed, online, managed and unlocked device with no wipe publishes
+availability. All other states return offline immediately. A slot is busy from
+its start up to but excluding its end. Busy/free access and private slots omit
+both title and location. Device identifiers never leave the projection.
+
 ## Slice mam (#311, default ON)
 
 Each [MAM write](src/mam.rs) calls one [invoker-rights reducer](../../../../sql/DOX.md#rust-mam-data-transactions-311)
