@@ -64,7 +64,7 @@ pub enum KeymapError {
 }
 
 impl Binding<'_> {
-    fn validate(&self) -> Result<(), KeymapError> {
+    pub(super) fn validate(&self) -> Result<(), KeymapError> {
         use Command::*;
 
         let shortcut = self.shortcut;

@@ -34,6 +34,7 @@ pub mod office_offline_journal;
 pub mod offline;
 pub mod pdf_oracle_harness;
 pub mod pdf_sidecar;
+pub mod pdf_wasm_viewport;
 pub mod pptx_3d_transition;
 pub mod pptx_animation_timeline;
 pub mod pptx_basic_transition;

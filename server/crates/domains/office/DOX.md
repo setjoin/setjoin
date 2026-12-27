@@ -67,6 +67,46 @@ The [service and Unix fixture tests](src/pdf_sidecar/pdf_sidecar_tests.rs)
 cover admission, confinement, argv, timeouts, limits and malformed replies.
 Compatibility with a real pdfcraft-cli release remains unverified.
 
+## PdfSet Phase B viewport (#1521)
+
+The [Stage A Rust contract](src/pdf_wasm_viewport.rs) defaults to
+`ViewportFlag::PhaseASidecar`. Explicit `WasmQualification` permits offline
+checks only. Phase A keeps rendering until [ARCH-048](../../../../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md)
+graduation and rollout approval. No browser worker, build hook or save route runs here.
+
+Pass an independently reviewed allowlist and the complete resolved WASM graph
+to [`validate_dependencies`](src/pdf_wasm_viewport/dependencies.rs) before opening
+a viewport. Each list allows 1–512 entries and each package allows up to 16
+classes. After trimming, names and classes must consist of nonempty ASCII
+alphanumeric segments separated by `-` or `_`. Compare in lowercase with
+`_` mapped to `-`. Reject exact matches for [catalog](#third-party-sidecar-catalog)
+forbidden classes, excluded AGPL apps and non-app repositories. Also reject
+`egui`, `eframe`, `winit` or `cloud` as any segment and `artcraft-account`,
+`suite-account` or `http-server` as any adjacent pair.
+Only MIT and MIT/Apache-2.0 dual expressions pass. Keep the approval with the
+exact build whose inventory the host verified.
+
+Use one isolated, network-free channel per authorized version. Discard it on
+authority changes. The host enforces at most 4,096 linear memory pages (256 MiB)
+and terminates renders at the deadline (at most 5 seconds). `begin` takes a
+one-based page, 10–800% zoom, 36–600 DPI and trusted page dimensions in points.
+Echo its sequence on every reply and interaction. Cancellation, failure or a
+new render retires the token. Only a completed tile accepts page-local hit
+tests, overlay and CJK IME rectangles, and [editor focus bindings](#editor-keyboard-navigation-p07-stage-a-1064).
+
+The [P01 sidecar](#pdfset-sidecar-p01) remains authoritative. Rejected files
+cannot open. Signed and read-only files cannot be edited. The client cannot
+replace or delete originals or change [Drive envelope and version protections](../drive/DOX.md#pdfset-envelopes-1532).
+Only a server audit of the exact burned copy with zero faux redactions and
+zero recoverable text satisfies the [redaction gate](../../../../webmail/DOX.md#pdfset).
+
+For [tile parity](src/pdf_wasm_viewport/parity.rs), pair matching Phase A and B
+captures for CJK, rotated pages, annotations and vector paths. Every group
+needs 1–4,096 tiles. Each RGBA8 tile must match dimensions (1–4,096 per axis)
+and SHA-256 equality must agree with zero changed pixels. The per-tile limit
+is 0–1,000 parts per million. [Unit tests](src/pdf_wasm_viewport/tests.rs)
+use synthetic captures. Live corpus qualification remains pending.
+
 ## PdfSet oracle qualification (#1534)
 
 [`pdf_oracle_harness::evaluate`](src/pdf_oracle_harness.rs) compares captured
