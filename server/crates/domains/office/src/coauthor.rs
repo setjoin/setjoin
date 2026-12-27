@@ -94,9 +94,8 @@ pub struct Revision {
 }
 
 impl Revision {
-    // Admission excludes u64::MAX as an editable base.
-    fn version(&self) -> u64 {
-        self.base + 1
+    fn version(&self) -> Option<u64> {
+        self.base.checked_add(1)
     }
 }
 
@@ -252,7 +251,7 @@ impl Room {
         self.connected(session, access)?;
         if let Some(head) = self.heads.get(&paragraph) {
             return Ok(Paragraph {
-                version: head.version(),
+                version: head.version().ok_or(Error::Exhausted)?,
                 text: match &head.change {
                     Change::Replace(text) => Some(text),
                     Change::Delete => None,
@@ -315,7 +314,7 @@ impl Room {
         let mut result = Merge::default();
         for proposed in journal.pending.drain(..) {
             if let Some(head) = self.heads.get(&proposed.paragraph) {
-                if head.version() != proposed.base {
+                if head.version() != Some(proposed.base) {
                     journal.conflicted.push(proposed.clone());
                     result.conflicts.push(Conflict {
                         confirmed: head.clone(),

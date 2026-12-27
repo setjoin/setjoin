@@ -150,6 +150,38 @@ fn future_bases_are_refused_and_observed_versions_can_advance() {
 }
 
 #[test]
+fn last_revision_is_readable_and_exhausted_epochs_never_replay() {
+    let (mut room, alice, bob) = pair();
+    room.heads.insert(
+        FIRST,
+        Revision {
+            author: alice.session,
+            paragraph: FIRST,
+            base: u64::MAX - 2,
+            change: replace("penultimate"),
+        },
+    );
+    alice.queue(&mut room, FIRST, replace("final"));
+    alice.publish_one(&mut room);
+    bob.assert_head(&mut room, FIRST, u64::MAX, Some("final"));
+    assert_eq!(
+        room.queue(bob.session, bob.access, FIRST, u64::MAX, Change::Delete),
+        Err(Error::Exhausted)
+    );
+
+    bob.queue(&mut room, SECOND, replace("pending"));
+    room.disconnect(bob.session, bob.access).unwrap();
+    room.serial = u64::MAX;
+    assert!(matches!(
+        room.reconnect(bob.session, bob.access),
+        Err(Error::Exhausted)
+    ));
+    alice.assert_head(&mut room, SECOND, 0, Some("second"));
+    let exit = room.safe_exit(bob.session, bob.access).unwrap();
+    assert!(matches!(exit.pending.as_slice(), [r] if r.change == replace("pending")));
+}
+
+#[test]
 fn unsupported_families_and_unqualified_regions_require_sequential_editing() {
     for family in [OfficeFamily::Sheet, OfficeFamily::Presentation] {
         assert_eq!(
