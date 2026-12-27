@@ -17,6 +17,8 @@ pub mod deploy;
 pub mod discovery;
 pub mod dns;
 pub mod domains;
+#[path = "../../mail/src/feature_flags/mod.rs"]
+pub mod feature_flags;
 pub mod features;
 pub mod federation;
 pub mod health;
