@@ -531,6 +531,20 @@ pending, including draft recovery, localization, layout and push actions.
 
 #### Inbox workflows (#902)
 
+For online Email/query paging (#977), a changed total or an ID repeated
+within or across continuation pages restarts the list at offset zero even
+if query state is missing. The first page displays each ID once and counts
+all returned positions. Each reported state and total is compared with its
+last known value since reset. A change restarts the list. An empty page
+stops pagination. Without state, disjoint pages with equal totals can still
+hide a skipped message. Closing or switching messages or starting a new
+conversation read invalidates pending reads. Updating the same selected ID
+keeps the read active. Thread/get must identify the requested thread and
+include the selection. Email/get must include the selection and return only
+requested members of that thread, each at most once. A mismatch shows the
+selected message alone. See
+[`InboxStore` tests](src/lib/stores/inboxStore.svelte.test.ts).
+
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared
 `Drawer`. At 1280 and above `MailSidebar` remains in the split view. Selection
 returns to the list. Switching accounts, folders or tags clears the old query,
