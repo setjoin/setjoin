@@ -24,6 +24,7 @@ pub mod eas_folder_sync_cap_guard;
 pub mod eas_get_attach_cap_guard;
 pub mod eas_item_estimate_cap_guard;
 pub mod eas_item_ops_cap_guard;
+pub mod eas_item_ops_export_cap_guard;
 pub mod eas_itemops_move_cap_guard;
 pub mod eas_mail_sync_window_guard;
 pub mod eas_meeting_resp_cap_guard;

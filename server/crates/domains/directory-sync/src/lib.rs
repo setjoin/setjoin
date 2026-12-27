@@ -14,6 +14,7 @@ pub mod dirsync_delta_cursor_guard;
 pub mod dirsync_delta_token_bind_guard;
 pub mod dirsync_group_cycle_cap_guard;
 pub mod dirsync_group_nesting_cap_guard;
+pub mod dirsync_group_owner_pin_guard;
 pub mod dirsync_password_hash_ttl_guard;
 pub mod dirsync_scim_filter_depth_guard;
 pub mod dirsync_soft_delete_cap_guard;

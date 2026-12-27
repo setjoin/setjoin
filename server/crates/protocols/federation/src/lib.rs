@@ -20,6 +20,7 @@ pub mod oidc_nonce_binding_guard;
 pub mod oidc_nonce_replay_guard;
 pub mod oidc_pkce_challenge_guard;
 pub mod oidc_pkce_downgrade_guard;
+pub mod oidc_pkce_method_s256_guard;
 pub mod receiver;
 pub mod saml_assertion_window_guard;
 pub mod saml_recipient_pin_guard;
