@@ -41,6 +41,7 @@ pub mod page_version_prune_guard;
 pub mod print_layout_plan;
 #[cfg(test)]
 mod proptest_test;
+pub mod protected_section_restore;
 pub mod quick_capture_parser;
 pub mod recovery;
 pub mod search_tokenizer;
