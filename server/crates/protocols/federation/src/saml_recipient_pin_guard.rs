@@ -55,6 +55,7 @@ macro_rules! saml_recipient_pin_provider {
                 owner_generation: ::setjoin_contracts::ids::Generation,
             ) -> bool {
                 user.domain_id() == Some(tenant_id)
+                    && owner_generation != ::setjoin_contracts::ids::Generation(0)
                     && user.user() == owner
                     && user.generation() == owner_generation
                     && !user.is_guest()
@@ -169,8 +170,22 @@ fn valid_acs(provider: &impl SamlProvider, raw: &str) -> bool {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             });
     };
-    let ip = host.to_canonical();
-    !ip.is_loopback() && !ip.is_unspecified()
+    match host.to_canonical() {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && v4.octets()[0] != 0
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_unicast_link_local()
+                && !v6.is_multicast()
+        }
+    }
 }
 
 impl SubjectConfirmationData<'_> {
@@ -190,10 +205,15 @@ impl SubjectConfirmationData<'_> {
                 .is_some_and(|end| now < end)
     }
 
-    fn correlated(&self, flow: Flow<'_>) -> bool {
+    fn correlated(&self, provider: &impl SamlProvider, flow: Flow<'_>) -> bool {
         match (flow, self.in_response_to) {
             (Flow::SpInitiated { request_id }, Some(actual)) => {
-                xml_id(request_id) && request_id == actual
+                if !xml_id(request_id) || !xml_id(actual) {
+                    return false;
+                }
+                let expected = provider.sha256(request_id);
+                let got = provider.sha256(actual);
+                !provider.ct_eq(expected, [0; 32]) && provider.ct_eq(expected, got)
             }
             (Flow::IdpInitiated, None) => true,
             _ => false,
@@ -204,10 +224,12 @@ impl SubjectConfirmationData<'_> {
 struct Spent {
     issuer: Hash,
     assertion: Hash,
+    expires_at: Option<i64>,
 }
 
-/// Tenant-wide, non-evicting tombstones. An issuer cannot reuse an ID by
-/// changing SP, rotating its registration or extending the assertion window.
+/// Tenant-wide replay cache. Normal consumed assertions expire at
+/// `not_on_or_after + skew` (reclaimed monotonically via `last_now`);
+/// authoritative out-of-band replay tombstones persist (`expires_at: None`).
 pub struct ReplayCache {
     tenant_id: i64,
     limit: usize,
@@ -231,11 +253,25 @@ impl ReplayCache {
         })
     }
 
-    fn record(&mut self, issuer: Hash, assertion: Hash) -> Result<(), Denied> {
+    fn reclaim(&mut self, now: i64) {
+        self.spent
+            .retain(|entry| entry.expires_at.is_none_or(|until| until > now));
+    }
+
+    fn record(
+        &mut self,
+        issuer: Hash,
+        assertion: Hash,
+        expires_at: Option<i64>,
+    ) -> Result<(), Denied> {
         if self.spent.len() >= self.limit {
             return Err(Denied);
         }
-        self.spent.push(Spent { issuer, assertion });
+        self.spent.push(Spent {
+            issuer,
+            assertion,
+            expires_at,
+        });
         Ok(())
     }
 }
@@ -294,9 +330,10 @@ impl<'a, P: RecipientProvider> SamlRecipientPinGuard<'a, P> {
                 & self.provider.ct_eq(entry.assertion, id);
         }
         if live.replayed && !seen {
-            cache.record(self.issuer, id)?;
+            cache.reclaim(cache.last_now);
+            cache.record(self.issuer, id, None)?;
         }
-        if self.revoked || seen || live.replayed || cache.spent.len() >= cache.limit {
+        if self.revoked || seen || live.replayed {
             return Err(Denied);
         }
         Ok(())
@@ -312,10 +349,10 @@ impl<'a, P: RecipientProvider> SamlRecipientPinGuard<'a, P> {
         data: &SubjectConfirmationData<'_>,
         now: i64,
     ) -> Result<(), Denied> {
+        self.observe(cache, &expected.live)?;
         if data.binding != self.binding {
             return Err(Denied);
         }
-        self.observe(cache, &expected.live)?;
         if now < 0
             || now < cache.last_now
             || !data.fresh(now, expected.skew_seconds)
@@ -327,7 +364,7 @@ impl<'a, P: RecipientProvider> SamlRecipientPinGuard<'a, P> {
                 expected.owner_generation,
             )
             || data.recipient != self.acs_url
-            || !data.correlated(expected.flow)
+            || !data.correlated(&self.provider, expected.flow)
             || !xml_id(data.assertion_id)
         {
             return Err(Denied);
@@ -338,7 +375,12 @@ impl<'a, P: RecipientProvider> SamlRecipientPinGuard<'a, P> {
         {
             return Err(Denied);
         }
-        cache.record(self.issuer, id)?;
+        let expires_at = data
+            .not_on_or_after
+            .checked_add(expected.skew_seconds)
+            .ok_or(Denied)?;
+        cache.reclaim(now);
+        cache.record(self.issuer, id, Some(expires_at))?;
         cache.last_now = now;
         Ok(())
     }
@@ -720,7 +762,7 @@ mod tests {
             assert_eq!(guard.observe(&mut cache, &live), Err(Denied));
             let data = SubjectConfirmationData { binding, ..DATA };
             let request = Expected {
-                live: terminal,
+                live,
                 ..expected()
             };
             assert_eq!(
@@ -731,7 +773,22 @@ mod tests {
         assert_eq!(guard.provider.comparisons.get(), before);
         assert!(!guard.revoked);
         assert!(cache.spent.is_empty());
-        assert_eq!(guard.observe(&mut cache, &terminal), Err(Denied));
+        // Matching authoritative evidence still latches even if assertion data binding mismatches.
+        let mismatch_data = SubjectConfirmationData {
+            binding: Binding {
+                tenant_id: 2,
+                ..BINDING
+            },
+            ..DATA
+        };
+        let matching_live = Expected {
+            live: terminal,
+            ..expected()
+        };
+        assert_eq!(
+            guard.consume(&mut cache, &USER, &matching_live, &mismatch_data, 100),
+            Err(Denied)
+        );
         assert!(guard.revoked);
         assert_eq!(cache.spent.len(), 1);
         let before = guard.provider.comparisons.get();

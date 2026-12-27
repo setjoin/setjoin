@@ -107,8 +107,8 @@ fn require_direct_user(
 ) -> Result<(), Denial> {
     if !direct
         || tenant != Some(binding.tenant_id)
+        || actor.1 == Generation(0)
         || actor != authority
-        || actor.1 != binding.generation
     {
         return Err(Denial::Forbidden);
     }
@@ -128,7 +128,7 @@ fn require_admin(
         || roles == 0
         || classes.is_some_and(|set| set.len() != 1 || !set.contains("system"))
         // Another role's unrestricted reach cannot lift an OU limit.
-        || !granted(roles > 1)
+        || !granted(roles > 1 || admin_scope.is_none())
     {
         return Err(Denial::Forbidden);
     }
@@ -786,10 +786,16 @@ mod tests {
     #[test]
     fn direct_user_must_match_tenant_actor_and_live_generation() {
         let actor = (ActorId::new(7).unwrap(), BINDING.generation);
+        let rotated = (ActorId::new(7).unwrap(), Generation(99));
         let tenant = Some(BINDING.tenant_id);
         let zero = (actor.0, Generation(0));
         assert_eq!(
             require_direct_user(BINDING, actor, tenant, true, actor),
+            Ok(())
+        );
+        // Caller session generation is independent of the folder's directory generation.
+        assert_eq!(
+            require_direct_user(BINDING, rotated, tenant, true, rotated),
             Ok(())
         );
         for (user, domain, direct, authority) in [

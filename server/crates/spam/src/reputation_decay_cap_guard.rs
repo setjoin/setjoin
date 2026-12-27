@@ -134,7 +134,6 @@ pub struct ReputationDecayCapGuard<User> {
     is_domain: fn(&str) -> bool,
     buckets: HashMap<Key, Bucket>,
     last_now: i64,
-    untracked_blocked: bool,
 }
 
 impl<User> ReputationDecayCapGuard<User> {
@@ -164,7 +163,6 @@ impl<User> ReputationDecayCapGuard<User> {
             is_domain,
             buckets,
             last_now: 0,
-            untracked_blocked: false,
         })
     }
 
@@ -230,14 +228,8 @@ impl<User> ReputationDecayCapGuard<User> {
             if bucket.blocked {
                 return Err(Denial::Blocked);
             }
-        } else if self.untracked_blocked {
-            return Err(Denial::Blocked);
         } else if terminal {
-            if self.buckets.len() >= self.capacity {
-                // No eviction. If a new ban cannot be indexed, permanently
-                // fence all untracked subjects without affecting known ones.
-                self.untracked_blocked = true;
-            } else {
+            if self.buckets.len() < self.capacity {
                 self.buckets.insert(
                     live.binding.key,
                     Bucket {
@@ -246,6 +238,8 @@ impl<User> ReputationDecayCapGuard<User> {
                     },
                 );
             }
+            // Do not set a tenant-wide block on clean untracked subjects when
+            // the table is full; callers supply durable blocklist state on each call.
             return Err(Denial::Blocked);
         }
         if matches!(live.status, Status::Unknown) {
@@ -286,7 +280,13 @@ impl<User> ReputationDecayCapGuard<User> {
         } else {
             if points > 0.0 {
                 if self.buckets.len() >= self.capacity {
-                    return Err(Denial::TableFull);
+                    // Reclaim only fully decayed unblocked buckets; never evict bans.
+                    self.buckets.retain(|_, b| {
+                        b.blocked || b.updated(policy, 0.0, now).map_or(true, |s| s > 0.0)
+                    });
+                    if self.buckets.len() >= self.capacity {
+                        return Err(Denial::TableFull);
+                    }
                 }
                 self.buckets.insert(
                     target.key,
@@ -619,8 +619,12 @@ mod tests {
             g.observe(&target, evidence(&g, Ip(V6.into()), Blocklisted)?),
             Err(Blocked)
         );
-        assert_eq!(update(&mut g, V6.into(), 0.0, 10), Err(Blocked));
+        // Overflow ban denies the banned subject without bricking clean untracked traffic.
+        assert_eq!(update(&mut g, V6.into(), 0.0, 10), Ok(0.0));
         assert_eq!(update(&mut g, V4.into(), 0.0, 10), Ok(2.0));
+        assert_eq!(g.buckets.len(), 1);
+        // Once V4 fully decays to 0.0, its unblocked slot can be reclaimed.
+        assert_eq!(update(&mut g, V6.into(), 1.0, 20_000), Ok(1.0));
         assert_eq!(g.buckets.len(), 1);
 
         let id = TENANT + 1;

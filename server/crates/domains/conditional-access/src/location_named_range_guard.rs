@@ -74,7 +74,7 @@ struct Writer<'a> {
     admin_scope: Option<i64>,
     unconfined: bool,
     roles: usize,
-    classes: &'a BTreeSet<String>,
+    classes: Option<&'a BTreeSet<String>>,
 }
 
 impl Writer<'_> {
@@ -89,8 +89,9 @@ impl Writer<'_> {
             || self.admin_scope.is_some_and(|id| id != tenant)
             || !self.unconfined
             || self.roles == 0
-            || self.classes.len() != 1
-            || !self.classes.contains("security")
+            || self
+                .classes
+                .is_some_and(|classes| classes.len() != 1 || !classes.contains("security"))
             || !permitted(WRITE)
             // An unconfined assignment cannot lift another role's OU grant.
             || ((self.roles > 1 || self.admin_scope.is_none()) && !global_any(WRITE))
@@ -202,7 +203,8 @@ impl Policy {
         match ip {
             IpAddr::V4(v4) => {
                 let contains = |a, b| net.contains(&IpAddr::V4(Ipv4Addr::new(a, b, 0, 0)));
-                !net.contains(&IpAddr::V4(Ipv4Addr::BROADCAST))
+                v4.octets()[0] != 0
+                    && !net.contains(&IpAddr::V4(Ipv4Addr::BROADCAST))
                     && (self.allow_private
                         || !(v4.is_private()
                             || contains(10, 0)
@@ -329,7 +331,7 @@ impl LocationNamedRangeGuard {
                 admin_scope: admin.enforced_domain_scope(),
                 unconfined: admin.is_unconfined(),
                 roles: admin.role_group_ids().len(),
-                classes: admin.active_sod_classes(),
+                classes: admin.sod_enforced().then(|| admin.active_sod_classes()),
             }
             .authorize(
                 tenant,
@@ -480,7 +482,7 @@ mod tests {
             admin_scope: Some(7),
             unconfined: true,
             roles: 1,
-            classes: &classes,
+            classes: Some(&classes),
         };
         let denied = |w: Writer<'_>| {
             assert_eq!(
@@ -512,11 +514,21 @@ mod tests {
             vec!["Security"],
             vec!["security", "audit"],
         ] {
+            let invalid_set = invalid.into_iter().map(str::to_owned).collect();
             denied(Writer {
-                classes: &invalid.into_iter().map(str::to_owned).collect(),
+                classes: Some(&invalid_set),
                 ..writer
             });
         }
+        // When SoD mode is disabled (`classes: None`), unclassified admins are allowed.
+        assert_eq!(
+            Writer {
+                classes: None,
+                ..writer
+            }
+            .authorize(7, actor, |keys| keys.contains(&"security.write"), |_| false),
+            Ok(())
+        );
         assert_eq!(
             writer.authorize(
                 7,
