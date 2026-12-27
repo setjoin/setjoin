@@ -351,6 +351,23 @@ It checks both refs and authors, retry counts, upload claims, ACL-only edits,
 revocation, quota and storage failures. Live object storage and Word reopen
 require separate verification.
 
+## XLSX coauthoring policy (C16 Stage A, #1173)
+
+Create one [`WorkbookPolicy`](src/xlsx_coauthor_policy.rs) per tenant and
+document epoch with the starting version and stable sheet IDs. The trusted
+host supplies live authorization and actor identity. Stage cell edits against
+the observed workbook version. Disjoint edits can commit independently.
+A competing draft returns both proposals and leaves the reservation intact.
+Only the exact staged edit can commit. Its author can withdraw the draft for
+recovery without advancing the version. A sheet-wide edit requires no pending
+cells and invalidates older cell bases on that sheet.
+
+Keep one `CommentThread` per root. Bind each action to the active workbook,
+cell, root ID and current thread revision. Resolve and reopen explicitly.
+These in-memory checks do not save files or enable live collaboration.
+Use [spreadsheet comparison](../../spreadsheet/DOX.md#offline-co-authoring-c16-1173)
+for package changes and formula dependencies.
+
 ## Pinned XLSX handoff (#1067)
 
 [`xlsx_handoff`](src/xlsx_handoff.rs) is a library entry point for the
