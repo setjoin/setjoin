@@ -204,6 +204,9 @@ fn validate(live: Live<'_>, changes: &[Change<'_>]) -> Result<(), Denial> {
     if changes.len() > MAX_CHANGES {
         return Err(TooManyChanges);
     }
+    if live.mailboxes.len() > MAX_MAILBOXES {
+        return Err(TooManyMailboxes);
+    }
     // The reducer creates before it destroys. Pending deletes grant no credit.
     let creates = changes
         .iter()
@@ -214,7 +217,7 @@ fn validate(live: Live<'_>, changes: &[Change<'_>]) -> Result<(), Denial> {
         .len()
         .checked_add(creates)
         .ok_or(TooManyMailboxes)?;
-    if peak > live.policy.max_mailboxes {
+    if peak > MAX_MAILBOXES || (creates > 0 && peak > live.policy.max_mailboxes) {
         return Err(TooManyMailboxes);
     }
     let scope = Scope {
@@ -241,9 +244,13 @@ fn validate(live: Live<'_>, changes: &[Change<'_>]) -> Result<(), Denial> {
         }
     }
     // A change must not hide a corrupt source tree.
-    check_tree(&tree, MAX_DEPTH)?;
+    let orig_depths = check_tree(&tree, MAX_DEPTH)?;
     let mut touched = HashSet::new();
     touched.try_reserve(changes.len()).map_err(|_| Capacity)?;
+    let mut parent_changed = HashSet::new();
+    parent_changed
+        .try_reserve(changes.len())
+        .map_err(|_| Capacity)?;
     for &change in changes {
         let id = match change {
             Change::Create { id, .. } | Change::Update { id, .. } | Change::Destroy { id, .. } => {
@@ -294,6 +301,9 @@ fn validate(live: Live<'_>, changes: &[Change<'_>]) -> Result<(), Denial> {
                 if let Some(name) = name {
                     check_name(name)?;
                 }
+                if parent != mailbox.parent_id {
+                    parent_changed.insert(id);
+                }
                 mailbox.parent_id = parent;
             }
             Change::Destroy { remove_emails, .. } => {
@@ -307,12 +317,27 @@ fn validate(live: Live<'_>, changes: &[Change<'_>]) -> Result<(), Denial> {
             }
         }
     }
-    check_tree(&tree, live.policy.max_depth)
+    let new_depths = check_tree(&tree, MAX_DEPTH)?;
+    for (&id, &new_depth) in &new_depths {
+        if new_depth > live.policy.max_depth {
+            let blocked = match orig_depths.get(&id) {
+                None => true,
+                Some(&orig_depth) => {
+                    new_depth > orig_depth
+                        || (parent_changed.contains(&id) && new_depth >= orig_depth)
+                }
+            };
+            if blocked {
+                return Err(TooDeep);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Walk every component, including unchanged descendants of moved mailboxes.
 /// An unfinished depth identifies a node on the current bounded path.
-fn check_tree(tree: &HashMap<i64, Mailbox>, limit: usize) -> Result<(), Denial> {
+fn check_tree(tree: &HashMap<i64, Mailbox>, limit: usize) -> Result<HashMap<i64, usize>, Denial> {
     use Denial::*;
     let mut depths: HashMap<i64, Option<usize>> = HashMap::new();
     depths.try_reserve(tree.len()).map_err(|_| Capacity)?;
@@ -341,7 +366,12 @@ fn check_tree(tree: &HashMap<i64, Mailbox>, limit: usize) -> Result<(), Denial> 
             *depths.get_mut(&id).ok_or(MissingParent)? = Some(depth);
         }
     }
-    Ok(())
+    let mut resolved = HashMap::new();
+    resolved.try_reserve(depths.len()).map_err(|_| Capacity)?;
+    for (id, depth) in depths {
+        resolved.insert(id, depth.ok_or(Cycle)?);
+    }
+    Ok(resolved)
 }
 
 fn check_name(name: &str) -> Result<(), Denial> {

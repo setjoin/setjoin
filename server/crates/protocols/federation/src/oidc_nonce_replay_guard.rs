@@ -186,15 +186,15 @@ impl Client<'_> {
         capacity: usize,
         now: i64,
     ) -> Result<(), Denial> {
+        if !provider.require_direct_user(user, session) {
+            return Err(Denial::Ineligible);
+        }
         if matches!(live.state, State::Quarantined) {
             return Err(Denial::Quarantined);
         }
         live.policy.validate(self.held_floor, capacity)?;
         if !(self.last_now..=MAX_NOW).contains(&now) {
             return Err(Denial::InvalidTime);
-        }
-        if !provider.require_direct_user(user, session) {
-            return Err(Denial::Ineligible);
         }
         // A valid authority snapshot tightens admission even if the subsequent
         // proof fails. Never reclaim evidence without advancing the clock.
@@ -333,6 +333,9 @@ impl<'a, P: LogoutProvider> OidcNonceReplayGuard<'a, P> {
                 .is_none_or(|sub| provider.ct_eq(sub, ZERO))
         {
             return Err(Denial::InvalidBinding);
+        }
+        if !provider.require_direct_user(user, &session) {
+            return Err(Denial::Ineligible);
         }
         let digest = nonce_digest(provider, nonce)?;
         let existing = client
