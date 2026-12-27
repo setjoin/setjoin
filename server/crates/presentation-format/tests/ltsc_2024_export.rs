@@ -81,7 +81,9 @@ fn add_notes(deck: &mut Fixture) {
         notes_tree("")
     );
     assert!(notes_master.starts_with(XML_DECL));
-    assert!(notes_master.contains(r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#));
+    assert!(notes_master.contains(
+        r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#
+    ));
     deck.set("ppt/notesMasters/notesMaster1.xml", notes_master);
     deck.set(
         "ppt/notesMasters/_rels/notesMaster1.xml.rels",
