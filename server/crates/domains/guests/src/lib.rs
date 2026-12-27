@@ -7,6 +7,7 @@ pub mod guest_consent_scope_guard;
 pub mod guest_consent_ttl_cap_guard;
 pub mod guest_cross_cloud_pin_guard;
 pub mod guest_cross_tenant_invite_guard;
+pub mod guest_cross_tenant_mfa_guard;
 pub mod guest_domain_expire_guard;
 pub mod guest_external_sharing_guard;
 pub mod guest_federation_trust_guard;
