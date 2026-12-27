@@ -404,6 +404,21 @@ cell, root ID and current thread revision. Resolve and reopen explicitly.
 These in-memory checks do not save files or enable live collaboration.
 Use [spreadsheet comparison](../../spreadsheet/DOX.md#offline-co-authoring-c16-1173)
 for package changes and formula dependencies.
+## XLSX lookup verification (#1164)
+
+[`xlsx_lookup_verify`](src/xlsx_lookup_verify.rs) computes independent X06
+Stage A results from decoded `CellValue` slices in memory. Scalar INDEX and
+MATCH use one-based positions. Area INDEX keeps an axis when its coordinate
+is zero. Approximate MATCH returns `#N/A` for out-of-order comparable keys.
+Linear XLOOKUP accepts unsorted keys and breaks ties in scan order. Only a
+miss selects the optional fallback. Non-finite keys give `#NUM!`.
+
+MATCH type 0 and XLOOKUP wildcard mode accept up to 255 UTF-16 units per
+pattern. The matcher uses one row of prefix states and a shared limit of
+16,777,216 state updates per search. Exceeding either limit gives `#VALUE!`.
+The module tests cover these limits and lookup results independently of
+[worksheet evaluation](../../spreadsheet/DOX.md#lookup-and-reference-functions-x06-1164).
+Native Excel comparison remains pending.
 
 ## Pinned XLSX handoff (#1067)
 
