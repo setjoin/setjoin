@@ -98,6 +98,7 @@ pub mod send_grant_revoke_fence;
 pub mod send_limit_velocity_guard;
 pub mod send_quota_window;
 pub mod send_recipient_quota;
+pub mod sent_copy_choice;
 pub mod sent_copy_policy;
 pub mod shared_archive_quota_guard;
 pub mod shared_audit_delegate_guard;

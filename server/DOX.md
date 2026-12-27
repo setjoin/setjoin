@@ -1506,6 +1506,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
   - [E13 quick capture guard](crates/domains/notes/DOX.md#capture-guard-e13-stage-a) checks destination grants and live source access, bounds in-memory receipts and lists the caller's offline failures.
 - `crates/domains/mailboxes` (`setjoin-mailboxes`, #292) — F05 slices (#293 migration); [contract](crates/domains/mailboxes/DOX.md).
   - [U10 account switch isolation](crates/domains/mail/DOX.md#account-switch-isolation) checks sender, folder, autocomplete and cache access across switches and logout in memory.
+  - [Per-message Sent copy](crates/domains/mailboxes/DOX.md#per-message-sent-copy-u03-stage-a-987) checks folder access and plans copy-only recovery in memory (U03, #987).
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
 - [Complete query results](crates/pg/DOX.md#complete-query-results-760) are required before returning a successful list.
 - `crates/config-secret` — [EK01 codec](crates/config-secret/DOX.md) and [PdfSet envelope encryption](crates/config-secret/DOX.md#pdfset-envelope-encryption-1532).
