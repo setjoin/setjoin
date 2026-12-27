@@ -926,6 +926,17 @@ iteration cannot verify a finite root. Inline tests cover reference values,
 payment identities and error cases. Stage A performs no I/O and leaves the
 [worksheet evaluator](../../spreadsheet/DOX.md#cash-flows-loans-and-rates-x20-1094)
 and Office activation unchanged.
+## X19 discrete distribution verifier (#1093)
+
+[`xlsx_stat_discrete_verify`](src/xlsx_stat_discrete_verify.rs) provides
+independent Stage A reference values for `BINOM.DIST`, `BINOM.INV`,
+`POISSON.DIST`, `HYPGEOM.DIST` and `NEGBINOM.DIST`. Pass numeric arguments
+in worksheet order and a boolean cumulative flag for the four distributions.
+The [X19 scalar domains](../../spreadsheet/DOX.md#discrete-distributions-and-probability-x19-1093)
+apply. The verifier caps truncated counts at 1,000,000, including the total
+of successes and failures for `NEGBINOM.DIST`. Invalid arguments and counts
+above the cap return `Err("#NUM!")`. Inline tests cover reference values,
+CDF monotonicity and inverse thresholds. No workbook or runtime wiring changes.
 
 ## MS Compatibility gradient (#1535)
 
