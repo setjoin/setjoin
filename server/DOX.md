@@ -1483,7 +1483,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/domains/calendar` (`setjoin-calendar`, #296–#298/#426–#427) — F17 booking and iMIP mail, contacts, DAV, HTTP and both workers. See [contract](crates/domains/calendar/DOX.md).
 - `crates/domains/drive` (`setjoin-drive`, #273) — F14 slices; [contract](crates/domains/drive/DOX.md).
 - [Administration adapters](crates/admin-adapters/DOX.md) bind HTTP requests to the [identity domain](crates/domains/admin-identity/DOX.md), including complete user reads and required nullable grantor IDs.
-- `crates/domains/directory-sync` (`setjoin-directory-sync`, #283) — [F02 AD, LDAP and SCIM](crates/domains/directory-sync/DOX.md) and [address book segmentation](crates/domains/directory-sync/DOX.md#address-book-segmentation).
+- `crates/domains/directory-sync` (`setjoin-directory-sync`, #283) — [F02 AD, LDAP and SCIM](crates/domains/directory-sync/DOX.md), [address book segmentation](crates/domains/directory-sync/DOX.md#address-book-segmentation), and [Exchange proxy addresses](crates/domains/directory-sync/DOX.md#exchange-proxy-addresses).
 - `crates/domains/meet` (`setjoin-meet`, #285) — F13 HTTP, RTC, LiveKit and supervised reconciliation. [Contract](crates/domains/meet/DOX.md).
 - `crates/domains/notes` (`setjoin-notes`, #999) — E03/V012 Notes notebooks, sections, pages, conflict copies, same-source search and `/api/notes/*` HTTP adapter; `feature.notes` defaults OFF. [Contract](crates/domains/notes/DOX.md).
   - [E11 OneNote import planning](crates/domains/notes/DOX.md#onenote-preflight-and-import-plan-e11-1114) covers permission checks, per-item losses and in-memory retries. A real parser, native parity (E12, #1149) and live server/SQL wiring remain pending.

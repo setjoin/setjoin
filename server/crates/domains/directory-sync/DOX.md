@@ -163,6 +163,15 @@ isolated database. The tests use a loopback peer and the test CA under
 cycle has independent assertions for directory operations, configuration,
 accounts, audit events, cursors and database effects.
 
+## Exchange proxy addresses
+
+[Stage A (#1554)](src/proxy_addresses.rs) works on caller-supplied snapshots
+without changing AD sync or delivery. Use `LegacyExchangeDnResolver::build` to
+reject conflicting claims before import. For existing data, `from_snapshot`
+keeps disputed current and historical X500 names ambiguous within their tenant.
+Replies require one owner and its current primary SMTP address. The Stage A
+IMCEAEX codec uses `_HH` escapes, distinct from the LDAP protocol codec.
+
 ## AD runtime (#381)
 
 Module `src/ad/` (`client`, `config`, `runtime`) over the shared `ldap::normalized` pipeline, plus
