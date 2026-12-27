@@ -82,11 +82,69 @@ fn visible(value: &str) -> bool {
     (1..=2048).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && a != 0
+                && a < 240
+                && !(a == 100 && (64..=127).contains(&b))
+                && !((a, b, c) == (192, 0, 2)
+                    || (a, b, c) == (198, 51, 100)
+                    || (a, b, c) == (203, 0, 113))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+        }
+    }
+}
+
+fn valid_https_url(p: &impl SamlProvider, value: &str) -> bool {
+    if !visible(value) || !p.valid_acs(value) {
+        return false;
+    }
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6, _)) = after_open.split_once(']') else {
+            return false;
+        };
+        v6
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => public_ip(ip),
+        Err(_) => true,
+    }
+}
+
 fn valid_entity(p: &impl SamlProvider, value: &str) -> bool {
     visible(value)
         && match value.strip_prefix("urn:") {
             Some(id) => !id.is_empty(),
-            None => p.valid_acs(value),
+            None => valid_https_url(p, value),
         }
 }
 
@@ -249,8 +307,7 @@ impl<'a, P: SloProvider> SamlSloLogoutPinGuard<'a, P> {
         if binding.tenant_id <= 0
             || binding.generation == Generation(0)
             || !valid_entity(&provider, binding.sp_entity_id)
-            || !visible(destination)
-            || !provider.valid_acs(destination)
+            || !valid_https_url(&provider, destination)
         {
             return Err(Denial::InvalidBinding);
         }
@@ -504,6 +561,20 @@ mod tests {
         for uri in [
             "https://127.1/logout",
             "https://010.0.0.1/logout",
+            "https://127.0.0.1/logout",
+            "https://[::1]/logout",
+            "https://localhost/logout",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fe80::1]/logout",
+            "https://10.0.0.1/logout",
+            "https://172.16.0.1/logout",
+            "https://192.168.1.1/logout",
+            "https://[fc00::1]/logout",
+            "https://0.0.0.0/logout",
+            "https://[::]/logout",
+            "https://224.0.0.1/logout",
+            "https://[::ffff:7f00:1]/logout",
+            "https://[::ffff:a9fe:a9fe]/logout",
             "https://user@sp.example/logout",
             "https://sp.example/logout#fragment",
             &format!("https://sp.example/{}", "x".repeat(2048)),
