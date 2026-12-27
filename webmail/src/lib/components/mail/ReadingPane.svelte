@@ -62,7 +62,7 @@
 		onRemoveTag: (tagId: string) => void;
 		onAddTag: (tagId: string) => void;
 		onCreateTag: (name: string) => void;
-		onSendReply: (text: string) => Promise<ReplyOutcome>;
+		onSendReply?: (text: string) => Promise<ReplyOutcome>;
 		onScheduleReply: (text: string) => void;
 		onNotSpam?: () => void;
 		onVoteResponse?: (option: string) => void;
@@ -464,7 +464,7 @@
 
 	async function handleSendReply() {
 		const text = replyText.trim();
-		if (!text || composeDisabled || closed) return;
+		if (!onSendReply || !text || composeDisabled || closed) return;
 		const key = replyKey;
 		const finish = beginSend(key);
 		if (!finish) return;
@@ -771,6 +771,7 @@
 		     caption when the caller only holds read-only access to this shared
 		     mailbox (see MessageCard for the per-card Reply/Reply-all/Forward
 		     buttons, gated the same way). -->
+		{#if onSendReply}
 		<div class="sj-reading-body__reply" use:replyShortcut>
 			{#if replySuggestions.length}
 				<div class="sj-reading-body__reply-chips">
@@ -830,6 +831,8 @@
 				<p class="sj-reading-body__reply-disabled-note">{composeDisabledReason}</p>
 			{/if}
 		</div>
+
+		{/if}
 
 		<!-- MAM watermark: tiled identity/timestamp over the full reading pane scroll height.
 		     pointer-events:none so it never blocks reading, selection, or clicks. -->

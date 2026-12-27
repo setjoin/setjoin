@@ -116,11 +116,11 @@
   beforeNavigate(({ to, cancel }) => {
     if (to?.url.pathname !== '/inbox' || !$composeStore.sessions.length) return;
     const target = to.url.searchParams.get('mbx') || null;
-    const conflict = composeStore.collectLiveSnapshots().findIndex(draft => draft.accountId !== target);
-    if (conflict < 0) return;
+    const conflict = composeStore.collectSessionSnapshots().find(({ draft }) => draft.accountId !== target);
+    if (!conflict) return;
     cancel();
     showToast(t('mail_scope.drafts'));
-    composeStore.restore($composeStore.sessions[conflict].id);
+    composeStore.restore(conflict.id);
   });
 
   let recoverableDraftsSnapshot = $state<DraftRecoverySnapshot | null>(null);
