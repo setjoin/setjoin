@@ -217,6 +217,14 @@ axes with each component between −1 and 1 inclusive. `for_playback` validates
 first, then selects an instant change for reduced motion or zero duration.
 Otherwise it returns the original preset and duration. Geometry stays on
 the spec. This check runs in memory and does not edit a deck or start playback.
+## PPTX mask transitions (#1142)
+
+[`MaskTransitionSpec::validate`](src/pptx_mask_transition.rs) accepts canonical
+family and variant key pairs from the [D07 catalog](../../presentation-format/DOX.md#mask-pattern-and-texture-transitions-1142).
+Each grid axis takes 1–128 cells (at most 16,384 tiles). Feather and softness
+must be finite and within `[0.0, 1.0]`. After validation, reduced motion selects
+a cut without black. Stage A returns the playback effect in memory and leaves
+the authored spec, renderer and saved slides unchanged.
 
 ## PPTX version handoff (#1068)
 
