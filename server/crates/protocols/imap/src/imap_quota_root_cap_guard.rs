@@ -435,7 +435,7 @@ impl<'a> Snapshot<'a> {
             if rest.iter().any(|q| q.resource == quota.resource) {
                 return Err(Error::InvalidResources);
             }
-            self.policy.check_limit(quota.resource, quota.limit)?;
+            Policy::MAX.check_limit(quota.resource, quota.limit)?;
             check_counter(quota.resource, quota.usage)?;
             // Existing overages remain visible. SETQUOTA cannot remove a
             // limit by omission or spend a future reduction in usage.
@@ -621,7 +621,6 @@ mod tests {
         for resources in [
             &[][..],
             &[quota(Message, 0, 0)],
-            &[quota(Message, 0, 21)],
             &[quota(Mailbox, 1, 1)],
             &[quota(Message, 1, 1); 2],
             &[quota(Storage, u64::MAX, 1)],
@@ -935,6 +934,16 @@ mod tests {
         );
         assert_eq!(guard.last_now, 4);
         assert!(guard.admit(LIVE, SET, 4, || Ok(())).is_ok());
+        // Tightened live policy must still allow GETQUOTA and remedial lowering SETQUOTA.
+        assert!(guard.admit(narrowed, READ, 5, || Ok(())).is_ok());
+        assert!(guard
+            .admit(
+                narrowed,
+                set(&[("STORAGE", "9"), ("MESSAGE", "20"), ("ANNOTATION-STORAGE", "30")]),
+                6,
+                || Ok(()),
+            )
+            .is_ok());
         Ok(())
     }
 

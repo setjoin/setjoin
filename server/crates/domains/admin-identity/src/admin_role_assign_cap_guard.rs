@@ -131,6 +131,21 @@ impl Session<'_> {
         Ok(())
     }
 
+    fn authorize_base(
+        &self,
+        binding: Binding,
+        global_any: impl Fn(&[&str]) -> bool,
+    ) -> Result<(), Denial> {
+        self.require_direct_user(binding, false)?;
+        // An unrelated unrestricted role cannot extend an OU-only grant.
+        let require_global = self.roles > 1 || self.admin_scope.is_none();
+        let [manage] = ROLES_MANAGE;
+        if !self.permissions.contains(manage) || (require_global && !global_any(&[manage])) {
+            return Err(Denial::Forbidden);
+        }
+        Ok(())
+    }
+
     fn authorize(
         &self,
         binding: Binding,
@@ -211,7 +226,7 @@ impl Live<'_> {
             .len()
             .checked_add(usize::from(global && !existing))
             .ok_or(Denial::GlobalAdminLimit)?;
-        if count > limit {
+        if global && count > limit {
             return Err(Denial::GlobalAdminLimit);
         }
         Ok(())
@@ -245,9 +260,7 @@ impl AdminRoleAssignCapGuard {
         })
     }
 
-    /// Clockless and independent of authorization. Stronger matching evidence
-    /// supersedes a weaker fence. A clear snapshot never releases one.
-    pub fn observe(&mut self, live: &Live<'_>) -> Result<(), Denial> {
+    fn observe_terminal(&mut self, live: &Live<'_>) -> Result<(), Denial> {
         if live.binding != self.binding {
             return Err(Denial::Forbidden);
         }
@@ -269,6 +282,13 @@ impl AdminRoleAssignCapGuard {
                 return Err(reason);
             }
         }
+        Ok(())
+    }
+
+    /// Clockless and independent of authorization. Stronger matching evidence
+    /// supersedes a weaker fence. A clear snapshot never releases one.
+    pub fn observe(&mut self, live: &Live<'_>) -> Result<(), Denial> {
+        self.observe_terminal(live)?;
         if live.state == State::Quarantined {
             return Err(Denial::Quarantined);
         }
@@ -284,34 +304,47 @@ impl AdminRoleAssignCapGuard {
         request: Request<'_>,
         now: i64,
     ) -> Result<(), Denial> {
-        self.check(live, request, now, |role| {
-            Session {
-                user: (user.user(), user.generation()),
-                admin: (admin.actor(), admin.generation()),
-                domain: user.domain_id(),
-                direct: !user.is_guest()
-                    && user.impersonator().is_none()
-                    && user.agent_grant_id().is_none(),
-                admin_scope: admin.enforced_domain_scope(),
-                unconfined: admin.is_unconfined(),
-                roles: admin.role_group_ids().len(),
-                classes: admin.sod_enforced().then(|| admin.active_sod_classes()),
-                permissions: admin.permissions(),
-            }
-            .authorize(request.binding, role, |keys| admin.global_any(keys))
-        })
+        let session = Session {
+            user: (user.user(), user.generation()),
+            admin: (admin.actor(), admin.generation()),
+            domain: user.domain_id(),
+            direct: !user.is_guest()
+                && user.impersonator().is_none()
+                && user.agent_grant_id().is_none(),
+            admin_scope: admin.enforced_domain_scope(),
+            unconfined: admin.is_unconfined(),
+            roles: admin.role_group_ids().len(),
+            classes: admin.sod_enforced().then(|| admin.active_sod_classes()),
+            permissions: admin.permissions(),
+        };
+        self.check_with(
+            live,
+            request,
+            now,
+            || session.authorize_base(request.binding, |keys| admin.global_any(keys)),
+            |role| session.authorize(request.binding, role, |keys| admin.global_any(keys)),
+        )
     }
 
-    fn check(
+    fn check_with(
         &mut self,
         live: &Live<'_>,
         request: Request<'_>,
         now: i64,
+        authorize_base: impl FnOnce() -> Result<(), Denial>,
         authorize: impl FnOnce(Role<'_>) -> Result<(), Denial>,
     ) -> Result<(), Denial> {
-        self.observe(live)?;
-        if request.binding != self.binding || live.target_domain_id != Some(self.binding.tenant_id)
-        {
+        let bound = request.binding == self.binding;
+        let obs = self.observe_terminal(live);
+        if !bound {
+            return Err(Denial::Forbidden);
+        }
+        obs?;
+        authorize_base()?;
+        if live.state == State::Quarantined {
+            return Err(Denial::Quarantined);
+        }
+        if live.target_domain_id != Some(self.binding.tenant_id) {
             return Err(Denial::Forbidden);
         }
         if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
@@ -324,8 +357,8 @@ impl AdminRoleAssignCapGuard {
             return Err(Denial::InvalidPolicy);
         }
         let roster = live.global_admins.ok_or(Denial::Unavailable)?;
-        if roster.len() > policy.max_global_admins {
-            return Err(Denial::GlobalAdminLimit);
+        if roster.len() > MAX_GLOBAL_ADMINS_PER_TENANT {
+            return Err(Denial::Capacity);
         }
         let role = live.validate_role(request.role)?;
         authorize(role)?;
@@ -336,6 +369,17 @@ impl AdminRoleAssignCapGuard {
         )?;
         self.last_now = now;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn check(
+        &mut self,
+        live: &Live<'_>,
+        request: Request<'_>,
+        now: i64,
+        authorize: impl FnOnce(Role<'_>) -> Result<(), Denial>,
+    ) -> Result<(), Denial> {
+        self.check_with(live, request, now, || Ok(()), authorize)
     }
 }
 
@@ -506,7 +550,8 @@ mod tests {
             let mut g = guard();
             let mut wrong = request();
             wrong.binding.tenant_id = 0;
-            assert_eq!(g.check(&bad, wrong, -1, no_lookup), Err(reason));
+            // Foreign request gets uniform Forbidden, yet matching live fence still latches.
+            assert_eq!(g.check(&bad, wrong, -1, no_lookup), Err(Denial::Forbidden));
             assert_eq!(
                 g.check(&live(), request(), i64::MAX, no_lookup),
                 Err(reason)
@@ -919,7 +964,80 @@ mod tests {
             ..known
         };
         assert_eq!(
-            g.check(&over, req, 3, no_lookup),
+            g.check(&over, req, 3, authorize),
+            Err(Denial::GlobalAdminLimit)
+        );
+    }
+
+    #[test]
+    fn unauthorized_caller_is_denied_before_non_terminal_oracles() {
+        let mut g = guard();
+        let probe = Live {
+            state: State::Quarantined,
+            target_domain_id: None,
+            policy: None,
+            global_admins: None,
+            proposed: None,
+            ..live()
+        };
+        assert_eq!(
+            g.check_with(
+                &probe,
+                request(),
+                -1,
+                || Err(Denial::Forbidden),
+                no_lookup,
+            ),
+            Err(Denial::Forbidden)
+        );
+    }
+
+    #[test]
+    fn tightened_global_cap_does_not_wedge_domain_scoped_grants_or_hide_duplicates() {
+        let classes = keys(&["security"]);
+        let permissions = keys(&["roles.manage", "users.read"]);
+        let signer = Session {
+            admin_scope: None,
+            ..session(&classes, &permissions)
+        };
+        let authorize = |role: Role<'_>| signer.authorize(binding(), role, |_| true);
+        let roster = [id(1), id(3), id(4)];
+        let dup_roster = [id(1), id(3), id(1)];
+        let mut g = AdminRoleAssignCapGuard::new(binding(), 5).unwrap();
+        let scoped_live = Live {
+            policy: Some(Policy {
+                tenant_id: 7,
+                max_global_admins: 2,
+            }),
+            global_admins: Some(&roster),
+            ..live()
+        };
+        // Domain-scoped grant adds zero global admins and must succeed under tightened cap.
+        assert_eq!(g.check(&scoped_live, request(), 1, authorize), Ok(()));
+        // Duplicate roster longer than tightened cap is Unavailable, not GlobalAdminLimit.
+        let dup_live = Live {
+            global_admins: Some(&dup_roster),
+            ..scoped_live
+        };
+        assert_eq!(
+            g.check(&dup_live, request(), 2, authorize),
+            Err(Denial::Unavailable)
+        );
+        // Global grant under the same tightened cap still fails closed with GlobalAdminLimit.
+        let global = Role {
+            domain_scope: None,
+            ..role()
+        };
+        let global_req = Request {
+            role: global,
+            ..request()
+        };
+        let global_live = Live {
+            proposed: Some(global),
+            ..scoped_live
+        };
+        assert_eq!(
+            g.check(&global_live, global_req, 3, authorize),
             Err(Denial::GlobalAdminLimit)
         );
     }
