@@ -23,6 +23,7 @@ pub mod jmap_email_import_cap_guard;
 pub mod jmap_email_parse_cap_guard;
 pub mod jmap_mailbox_set_acl_guard;
 pub mod jmap_push_subscription_cap_guard;
+pub mod jmap_query_changes_cap_guard;
 pub mod jmap_submission_undo_guard;
 pub mod jmap_vacation_reply_cap_guard;
 pub mod mailbox;
