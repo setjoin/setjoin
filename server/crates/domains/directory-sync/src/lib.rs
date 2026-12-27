@@ -11,6 +11,7 @@ pub mod delta_token_replay_guard;
 pub mod dirsync_anchor_immutable_pin_guard;
 pub mod dirsync_attr_immutable_pin_guard;
 pub mod dirsync_attr_schema_cap_guard;
+pub mod dirsync_delta_cookie_fresh_guard;
 pub mod dirsync_delta_cursor_guard;
 pub mod dirsync_delta_token_bind_guard;
 pub mod dirsync_group_cycle_cap_guard;
