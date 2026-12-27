@@ -169,8 +169,17 @@ accounts, audit events, cursors and database effects.
 without changing AD sync or delivery. Use `LegacyExchangeDnResolver::build` to
 reject conflicting claims before import. For existing data, `from_snapshot`
 keeps disputed current and historical X500 names ambiguous within their tenant.
-Replies require one owner and its current primary SMTP address. The Stage A
-IMCEAEX codec uses `_HH` escapes, distinct from the LDAP protocol codec.
+Lookups require a positive tenant ID. Replies require one owner and its
+current primary SMTP address.
+
+The IMCEAEX codec follows [MS-OXCMAIL] §2.1.3.1.2 and matches the
+[LDAP codec](../../protocols/ldap/src/proxy_address_resolver.rs). A slash
+becomes `_`, `=` stays literal and special bytes use `+HH` escapes, including
+`+5F` for `_` and `+2B` for `+`. Decoding accepts either hex case and rejects
+noncanonical escapes, controls and non-ASCII bytes. An `SMTP:IMCEAEX-` primary
+is invalid. A secondary `smtp:IMCEAEX-` contributes its decoded X500 name to
+duplicate checks and tenant-scoped resolution even when its local part exceeds
+64 bytes. The entire address must fit in 254 bytes.
 
 ## AD runtime (#381)
 
