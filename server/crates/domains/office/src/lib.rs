@@ -35,6 +35,7 @@ pub mod xlsx_lookup_verify;
 pub mod xlsx_m365_text_stats;
 pub mod xlsx_pivot_chart_bind;
 pub mod xlsx_pivot_refresh;
+pub mod xlsx_print_area;
 pub mod xlsx_rand_sequence;
 pub use sql::SQL_CONTRACTS;
 
