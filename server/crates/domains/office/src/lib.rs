@@ -19,6 +19,7 @@ pub mod pptx_mask_transition;
 pub mod pptx_morph_transition;
 pub mod sidecar_admin_policy;
 pub mod sql;
+pub mod xlsx_array_stack;
 pub mod xlsx_coauthor_policy;
 pub mod xlsx_data_model_policy;
 pub mod xlsx_entity_fields;

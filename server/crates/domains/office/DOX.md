@@ -574,6 +574,18 @@ evaluation permits at most 32 active calls (`#NUM!`), 1,000,000 shared steps,
 4,096 pending tasks or operands per stack, 65,536 binding slots and 65,536
 cells per array (`#CALC!` on exhaustion). Callers can lower the call and
 step limits. Failure discards all partial results.
+## XLSX array verifier (X08 Stage A, #1137)
+
+[`xlsx_array_stack`](src/xlsx_array_stack.rs) independently checks captured
+results for `TAKE`, `DROP`, `CHOOSEROWS`, `CHOOSECOLS`, `VSTACK`, `HSTACK`,
+`WRAPROWS` and `WRAPCOLS` against the [X08 worksheet contract](../../spreadsheet/DOX.md#array-slicing-stacking-and-reshaping-x08-1137).
+Supply rectangular row-major `CellValue` slices and integral controls.
+Pass the operation's result and the complete observed rectangle to `verify`.
+Shape, types and values must match, including error cells. The 65,536-cell
+output cap includes padding. A limit refusal cannot count as a match.
+The in-memory unit tests cover signed counts, repeated selectors, typed
+padding and size limits. Workbook evaluation and placement remain in the
+spreadsheet engine.
 
 ## MS Compatibility gradient (#1535)
 
