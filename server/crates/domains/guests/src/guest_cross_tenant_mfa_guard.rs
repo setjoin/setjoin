@@ -1121,10 +1121,7 @@ mod tests {
             ..guest()
         };
         for now in [i64::MIN, -1, MAX_UTC_SECS + 1, i64::MAX] {
-            assert_eq!(
-                g.check(restricted, home(0), now, non_guest),
-                Err(Forbidden)
-            );
+            assert_eq!(g.check(restricted, home(0), now, non_guest), Err(Forbidden));
             assert_eq!(g.check(restricted, home(0), now, guest), Err(InvalidTime));
         }
         for at in [i64::MIN, -1, 101, i64::MAX] {
