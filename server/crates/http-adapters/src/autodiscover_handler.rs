@@ -65,6 +65,9 @@ impl AutodiscoverHandler {
 }
 
 fn discovery_json(uri: &hyper::Uri, settings: &Settings<'_>) -> Result<String, StatusCode> {
+    settings
+        .validate()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let protocol =
         v2::parse_v2_request(uri.path(), uri.query().unwrap_or_default(), settings.email).map_err(
             |error| match error {
@@ -72,9 +75,6 @@ fn discovery_json(uri: &hyper::Uri, settings: &Settings<'_>) -> Result<String, S
                 _ => StatusCode::BAD_REQUEST,
             },
         )?;
-    settings
-        .validate()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let external = settings.external;
     let (name, url) = match protocol {
         Protocol::Ews => ("EWS", external.ews_url),
@@ -376,6 +376,31 @@ mod tests {
             .unwrap()
             .to_bytes()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn json_distinguishes_invalid_server_and_request_mailboxes() {
+        let get = |email: &str| {
+            Request::get(format!(
+                "/autodiscover/autodiscover.json?Email={email}&Protocol=EWS"
+            ))
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+        };
+        let mut bad = settings();
+        bad.email = "Sam@localhost";
+        for email in ["Sam%26Co%40example.org", "Sam%40localhost"] {
+            refused(
+                authorized(get(email), &bad).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+            .await;
+        }
+        refused(
+            authorized(get("Sam%40localhost"), &settings()).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-//! Opt-in, unmounted MAPI/HTTP dispatch. The host verifies integrated
-//! authentication and resolves the transport session on every request.
+//! Opt-in MAPI/HTTP dispatch. The host authenticates the caller and resolves
+//! the transport session on every request.
 //! OAB and server-local checkpoints have separate admission and framing.
 #![forbid(unsafe_code)]
 
@@ -10,12 +10,50 @@ use hyper::{header, header::HeaderValue, Request, Response, StatusCode};
 use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_http_wire::{mapi_http as mapi, mapi_rop_codec as rop};
+use tokio::sync::Mutex;
 
 pub use emsmdb::{DispatchError, Operation, Reply, Scope};
 
 #[derive(Default)]
 pub struct MapiDispatchService {
     pub enabled: bool,
+}
+
+/// The backend retains the session for this authenticated transport only.
+/// Invalidate it on revocation and disconnect. Client correlation IDs are
+/// never session identifiers.
+pub struct MapiBinding<'a> {
+    pub mailbox_dn: &'a str,
+    pub scope: Scope<'a>,
+    pub session: &'a Mutex<Session<'static>>,
+}
+
+impl MapiBinding<'_> {
+    /// The gateway already verified the singleton credential and resolved
+    /// this transport. Keep it locked through the operation and reply.
+    pub async fn dispatch(
+        self,
+        request: Request<Body>,
+        principal: &MailboxPrincipal,
+        current: AuthorityKey,
+        execute: impl AsyncFnOnce(
+            &MailboxPrincipal,
+            Scope<'_>,
+            Operation<'_>,
+        ) -> Result<Reply<'static>, DispatchError>,
+    ) -> Response<Body> {
+        let mut session = self.session.lock().await;
+        let admission = Admission {
+            principal,
+            current,
+            mailbox_dn: self.mailbox_dn,
+            scope: self.scope,
+            session: &mut session,
+        };
+        MapiDispatchService { enabled: true }
+            .dispatch(request, async move |_| Some(admission), execute)
+            .await
+    }
 }
 
 /// For one verified request. Resolve the session from the authenticated
@@ -30,13 +68,13 @@ pub struct Admission<'a, 's> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Endpoint {
+pub(crate) enum Endpoint {
     Mailbox,
     Directory,
 }
 
 impl Endpoint {
-    fn from_path(path: &str) -> Option<Self> {
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
         let path = path.strip_suffix('/').unwrap_or(path);
         if path.eq_ignore_ascii_case("/mapi/emsmdb") {
             Some(Self::Mailbox)

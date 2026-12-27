@@ -34,7 +34,8 @@ On HTTP startup, `SETJOIN_EXCHANGE_PROTOCOLS` overrides `RuntimeOptions.exchange
 Leave it unset for the all-off default. Use a comma-separated subset of
 `autodiscover`, `ews`, `eas`, `mapi_http`, `oab` and `drive_git`, or `all` alone.
 Whitespace around names is allowed. Empty, repeated and unknown names fail startup.
-Disabled endpoints return 404 for every method, including with a website installed.
+Disabled endpoints stay reserved ahead of the website fallback and return 404
+after normal CSRF and IP budget checks.
 These paths have no Edge registrations. Enabled requests retain URL validation
 and IP budgets. The gateway strips cookies and requires one explicit Authorization
 credential before invoking a provider in place of the browser CSRF check.
@@ -48,9 +49,14 @@ or Negotiate here or supply protocol grants. To serve data, supply an
 on every call. Bind the actor, resource and generation to the
 [request host](../../crates/http-adapters/DOX.md#exchange-requests).
 
-Autodiscover accepts POX and SOAP POSTs plus authenticated JSON GETs at
+Full-request dispatch routes Autodiscover through `AutodiscoverOabService`.
+Both it and the gateway accept POX and SOAP POSTs plus authenticated v2 JSON GETs at
 `/autodiscover/autodiscover.json` with `Email` or a `/v1.0/{mailbox}` suffix.
 One `Protocol` selects the authorized mailbox's external EWS, MapiHttp or OAB URL.
+
+`mapi_http` mounts `/mapi/emsmdb/` and `/mapi/nspi/` case-insensitively with
+an optional trailing slash. Both dispatch paths pass NSPI to `MapiDispatchService`
+with the transport's directory session and current address book policy.
 MAPI admission returns `X-ResponseCode: 1` on both 401 and 403. Only 401 challenges.
 
 The separate `GET /api/admin/exchange-protocols` report requires a signed
@@ -106,6 +112,8 @@ against disposable PostgreSQL 17 for the [mounted HTTP, WebSocket and upload cas
 Run `cargo test --locked -p setjoind --test exchange_protocol_mount` from
 `server/` for TCP dispatch, challenges, revocation and disabled paths.
 The fixture uses a local PostgreSQL wire peer for sealed principal issuance.
+The mount and `exchange_service_host` library tests share the independent
+[NSPI Bind, QueryRows and Unbind vectors](tests/exchange_nspi.rs).
 
 The host supplies the monotonic clock for every shutdown budget calculation.
 The positive TLS reap test fixes the elapsed samples at cooperative expiry

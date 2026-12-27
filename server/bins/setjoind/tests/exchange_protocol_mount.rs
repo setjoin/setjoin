@@ -1,6 +1,9 @@
 //! Real TCP gateway checks. All credentials and listeners are local to each test.
 #![forbid(unsafe_code)]
 
+mod exchange_nspi;
+
+use exchange_nspi::PATH as NSPI;
 use hyper::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, WWW_AUTHENTICATE};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use reqwest::{Client, RequestBuilder};
@@ -15,13 +18,14 @@ use setjoin_http_adapters::exchange_protocol_router::{
     EasSession, Endpoint, GitRepository, ProtocolHost, ProtocolSurfaceFlags,
 };
 use setjoin_http_adapters::jmap::limit::{EdgeLimit, Limiter};
+use setjoin_http_adapters::mapi_dispatch as mapi;
 use setjoin_http_adapters::mapi_http_handler::ValidatedRequest;
 use setjoin_http_adapters::oab_handler::OabHandler;
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext};
 use setjoin_http_wire::autodiscover::{build_get_user_settings_request, Endpoints, Settings};
 use setjoin_http_wire::eas_sync::DeviceState;
 use setjoin_http_wire::mapi_http::RequestType::{Connect, Disconnect, Execute};
-use setjoin_http_wire::{ews_soap, mapi_http, mapi_rop, response, wbxml};
+use setjoin_http_wire::{ews_soap, mapi_http, mapi_nspi, mapi_rop, response, wbxml};
 use setjoin_mailboxes::oab_v4::{AddressList, Download};
 use setjoind::{
     parse_exchange_protocols, Config, ExchangeDenial, ExchangeHostProvider, ExchangeSession,
@@ -34,6 +38,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 
 const POX: &str = "/Autodiscover/Autodiscover.xml";
 const SOAP: &str = "/Autodiscover/Autodiscover.svc";
@@ -46,8 +51,8 @@ const OAB: &str = "/OAB/oab.xml";
 const PATCH: &str = "/OAB/Team-3.binpatch";
 const REFS: &str = "/git/team/App.git/info/refs?service=git-upload-pack";
 const LFS: &str = "/git/team/App.git/info/lfs/objects/batch";
-const PATHS: [&str; 11] = [
-    POX, SOAP, JSON, JSON_PATH, EWS, EAS, MAPI, OAB, PATCH, REFS, LFS,
+const PATHS: [&str; 12] = [
+    POX, SOAP, JSON, JSON_PATH, EWS, EAS, MAPI, NSPI, OAB, PATCH, REFS, LFS,
 ];
 
 fn method(path: &str) -> Method {
@@ -181,7 +186,23 @@ async fn off_hides_methods_even_with_spa_and_cross_site_origin() {
             assert_eq!(reply.status(), expected, "{path}");
             assert!(!reply.headers().contains_key(ALLOW));
             assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+            assert!(!reply.headers().contains_key("x-responsecode"));
         }
+    }
+    // A same-origin POST reaches the disabled mount without a CSRF refusal.
+    for path in [MAPI, NSPI] {
+        let url = format!("http://{}{path}", server.addr);
+        let reply = server
+            .client
+            .post(url)
+            .header("origin", format!("http://{}", server.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 404, "{path}");
+        assert!(!reply.headers().contains_key(ALLOW));
+        assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+        assert!(!reply.headers().contains_key("x-responsecode"));
     }
     assert_eq!(
         server
@@ -397,15 +418,18 @@ async fn mailbox_principal() -> MailboxPrincipal {
 struct Provider {
     token: String,
     principal: MailboxPrincipal,
+    session: Arc<Mutex<mapi::Session<'static>>>,
     generation: AtomicU64,
     override_keys: Option<(AuthorityKey, AuthorityKey)>,
 }
 
 impl Provider {
     fn new(principal: MailboxPrincipal) -> Self {
+        let session = mapi::Session::new(&principal, exchange_nspi::scope()).unwrap();
         Self {
             token: token(),
             generation: AtomicU64::new(principal.generation().0),
+            session: Arc::new(Mutex::new(session)),
             principal,
             override_keys: None,
         }
@@ -457,6 +481,7 @@ impl ExchangeHostProvider for Provider {
                 current,
                 host: Box::new(Host {
                     principal: self.principal.clone(),
+                    session: self.session.clone(),
                     key: authenticated,
                     device: DeviceState::default(),
                     book: OabHandler::new(true, book()),
@@ -507,6 +532,7 @@ fn book() -> &'static AddressList<'static> {
 
 struct Host {
     principal: MailboxPrincipal,
+    session: Arc<Mutex<mapi::Session<'static>>>,
     key: AuthorityKey,
     device: DeviceState,
     book: OabHandler<'static>,
@@ -598,6 +624,26 @@ impl ProtocolHost for Host {
                 auxiliary: vec![],
             })
         })
+    }
+
+    fn nspi(&self) -> Option<(AuthorityKey, mapi::MapiBinding<'_>)> {
+        let binding = mapi::MapiBinding {
+            mailbox_dn: "/o=Team/cn=A",
+            scope: exchange_nspi::scope(),
+            session: &self.session,
+        };
+        Some((self.key, binding))
+    }
+
+    fn execute_nspi<'a>(
+        &'a self,
+        principal: &'a MailboxPrincipal,
+        scope: mapi::Scope<'a>,
+        request: mapi_nspi::Request,
+    ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
+        assert_eq!(principal, &self.principal);
+        assert!(scope == exchange_nspi::scope());
+        Box::pin(async move { exchange_nspi::reply(request) })
     }
 
     fn eas(&mut self) -> Option<EasSession<'_>> {
@@ -695,7 +741,7 @@ async fn denied(path: &str, req: RequestBuilder, status: u16) {
     } else {
         assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
     }
-    if path == MAPI {
+    if matches!(path, MAPI | NSPI) {
         assert_eq!(reply.headers()["x-responsecode"], "1");
     }
     assert!(reply.bytes().await.unwrap().is_empty());
@@ -744,8 +790,56 @@ async fn mapi_rejects_mismatched_live_grants_and_sealed_principals() {
                 .bearer_auth(&provider.token);
             denied(MAPI, mapi_request(req, kind), 403).await;
         }
+        for (req, _) in exchange_nspi::handshake(|| {
+            server
+                .request(Method::POST, NSPI)
+                .bearer_auth(&provider.token)
+        }) {
+            denied(NSPI, req, 403).await;
+        }
         server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn nspi_requires_directory_verbs_and_a_live_binding() {
+    let (provider, server) = Provider::new(mailbox_principal().await).mount().await;
+    let post = |path| server.request(Method::POST, path).bearer_auth(&provider.token);
+    let path = "/MaPi/NsPi?MailboxId=other%40example.org";
+    let reply = server
+        .request(Method::GET, path)
+        .bearer_auth(&provider.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 405);
+    assert_eq!(reply.headers()[ALLOW], "POST");
+    assert_eq!(reply.headers()["x-responsecode"], "1");
+    assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+
+    let [(bind, _), _, _] = exchange_nspi::handshake(|| post(MAPI));
+    let [_, (query, _), _] = exchange_nspi::handshake(|| post(path));
+    for (req, status) in [
+        (bind, 400),
+        (mapi_request(post(path), Connect), 400),
+        (query.try_clone().unwrap(), 403),
+    ] {
+        let reply = req.send().await.unwrap();
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.headers()["x-responsecode"], "1");
+        assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+        assert!(reply.bytes().await.unwrap().is_empty());
+    }
+    for (req, expected) in exchange_nspi::handshake(|| post(path)) {
+        let body = success(req, mapi_http::CONTENT_TYPE).await;
+        assert_eq!(body.strip_prefix(b"DONE\r\n\r\n"), Some(expected));
+    }
+    let reply = query.send().await.unwrap();
+    assert_eq!(reply.status(), 403);
+    assert_eq!(reply.headers()["x-responsecode"], "1");
+    assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+    assert!(reply.bytes().await.unwrap().is_empty());
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -889,6 +983,10 @@ async fn authenticated_tcp_round_trips_and_live_revocation() {
             }
             Disconnect => assert_eq!(bytes, &[0; 12]),
         }
+    }
+    for (req, expected) in exchange_nspi::handshake(|| request(NSPI)) {
+        let body = round_trip(NSPI, req, mapi_http::CONTENT_TYPE).await;
+        assert_eq!(body.strip_prefix(b"DONE\r\n\r\n"), Some(expected));
     }
     let body = round_trip(OAB, request(OAB), "application/xml").await;
     let manifest = std::str::from_utf8(&body).unwrap();

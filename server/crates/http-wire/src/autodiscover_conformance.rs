@@ -106,49 +106,26 @@ pub struct Verified {
     pub redirects: usize,
 }
 
-fn dns_name(name: &str) -> bool {
-    if name.len() > 253 {
-        return false;
-    }
+// Network destinations have extra restrictions beyond mailbox syntax.
+// Callers normalize DNS case before checking the destination.
+fn network_host(name: &str) -> bool {
     let Some((_, last)) = name.rsplit_once('.') else {
         return false;
     };
-    // Avoid URL parsers' legacy IPv4 interpretation, including hex and octal.
-    last.len() >= 2
-        && last.bytes().all(|b| b.is_ascii_alphabetic())
-        && !matches!(
-            last,
-            "internal" | "local" | "localdomain" | "lan" | "arpa" | "onion"
-        )
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !matches!(label, "localhost" | "metadata" | "instance-data")
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
+    autodiscover::dns_name(name)
+        && last.len() >= 2
+        && (last.starts_with("xn--") || last.bytes().all(|b| b.is_ascii_alphabetic()))
+        && !matches!(last, "lan" | "arpa" | "onion")
+        && !name
+            .split('.')
+            .any(|label| matches!(label, "localhost" | "metadata" | "instance-data"))
 }
 
 // Preserve local-part case as in the HTTP adapter's mailbox comparison.
 fn mailbox(value: &str) -> Result<(String, String), Error> {
-    if value.len() > 254 {
-        return Err(InvalidMailbox);
-    }
+    autodiscover::validate_email(value).map_err(|_| InvalidMailbox)?;
     let (user, domain) = value.split_once('@').ok_or(InvalidMailbox)?;
     let domain = domain.to_ascii_lowercase();
-    if !dns_name(&domain)
-        || user.len() > 64
-        || user.split('.').any(|part| {
-            part.is_empty()
-                || !part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_~`{|}".contains(&b))
-        })
-    {
-        return Err(InvalidMailbox);
-    }
     Ok((format!("{user}@{domain}"), domain))
 }
 
@@ -195,7 +172,7 @@ impl<'dns, F: FnMut(&str) -> &'dns [IpAddr]> Scope<'_, F> {
             return Err(InvalidUrl);
         }
         let host = raw.to_ascii_lowercase();
-        if !dns_name(&host) {
+        if !network_host(&host) {
             return Err(InvalidUrl);
         }
         if host != self.domain
@@ -300,7 +277,8 @@ pub fn is_v2_path(path: &str) -> bool {
 
 /// Bind the v1.0 path or Email query to an independently authorized mailbox.
 pub fn parse_v2_request(path: &str, query: &str, email: &str) -> Result<Protocol, Error> {
-    if path.len().saturating_add(query.len()) > MAX_URL_BYTES || !is_v2_path(path) {
+    // Include the '?' separating path and query in the request target.
+    if path.len().saturating_add(query.len()) >= MAX_URL_BYTES || !is_v2_path(path) {
         return Err(InvalidUrl);
     }
     let mut address = None;
@@ -318,7 +296,9 @@ pub fn parse_v2_request(path: &str, query: &str, email: &str) -> Result<Protocol
         match key.to_ascii_lowercase().as_str() {
             "protocol" if protocol.is_none() => protocol = Some(Protocol::parse(value)?),
             "email" if address.is_none() => {
-                address = Some(decode_query_component(value).ok_or(InvalidUrl)?);
+                // In a mailbox a literal '+' is data, even in the query form.
+                let raw = value.replace('+', "%2B");
+                address = Some(decode_query_component(&raw).ok_or(InvalidUrl)?);
             }
             _ => return Err(InvalidUrl),
         }
@@ -348,7 +328,7 @@ impl Source<'_> {
                 if port != 443
                     || target.len() > 253
                     || !owner.eq_ignore_ascii_case(&format!("_autodiscover._tcp.{domain}"))
-                    || !dns_name(&target.to_ascii_lowercase())
+                    || !network_host(&target.to_ascii_lowercase())
                 {
                     return Err(InvalidSrv);
                 }
@@ -799,6 +779,52 @@ mod tests {
 
     fn single(url: &str, reply: Reply<'_>) -> Result<Verified, Error> {
         check(Source::Direct(url), &[Hop { url, reply }])
+    }
+
+    #[test]
+    fn v2_preserves_plus_addressing_and_uses_settings_mailbox_syntax() {
+        for domain in [
+            "example.xn--0zwm56d",
+            "localhost.example.org",
+            "metadata.example.org",
+        ] {
+            let email = format!("Sam+tag@{domain}");
+            for plus in ["+", "%2B", "%2b"] {
+                let raw = format!("Sam{plus}tag%40{}", domain.to_ascii_uppercase());
+                let path = format!("{JSON}/v1.0/{raw}");
+                let query = format!("Email={raw}&Protocol=EWS");
+                assert_eq!(parse_v2_request(JSON, &query, &email), Ok(Protocol::Ews));
+                assert_eq!(
+                    parse_v2_request(&path, "Protocol=EWS", &email),
+                    Ok(Protocol::Ews)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v2_rejects_invalid_domains_missing_protocol_and_oversize_targets() {
+        for domain in [
+            "localhost",
+            "example.localhost",
+            "bad_label.example.org",
+            "a..example.org",
+            "-a.example.org",
+            "a-.example.org",
+            &format!("{}.example.org", "a".repeat(64)),
+        ] {
+            let query = format!("Email=Sam@{domain}&Protocol=EWS");
+            assert_eq!(parse_v2_request(JSON, &query, EMAIL), Err(InvalidMailbox));
+        }
+        assert_eq!(
+            parse_v2_request(JSON, "Email=Sam@example.org", EMAIL),
+            Err(ProtocolMismatch)
+        );
+        let mut query = String::from("Protocol=");
+        query.push_str(&"a".repeat(MAX_URL_BYTES - JSON.len() - query.len() - 1));
+        assert_eq!(parse_v2_request(JSON, &query, EMAIL), Err(ProtocolMismatch));
+        query.push('a');
+        assert_eq!(parse_v2_request(JSON, &query, EMAIL), Err(InvalidUrl));
     }
 
     #[test]

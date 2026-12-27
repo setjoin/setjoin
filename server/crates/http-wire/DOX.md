@@ -1,5 +1,12 @@
 # HTTP wire representations
 
+## Autodiscover
+
+POX settings and v2 requests share the SMTP mailbox validator. Compare local
+parts exactly and domains case-insensitively. Both v2 address forms preserve
+literal and percent-encoded plus signs. The offline transcript verifier applies
+additional host and public address checks to network destinations.
+
 ## Errors and JSON output
 
 The shared `problem::Problem` builder wraps [Edge `ProblemDetails`](../edge-contract/DOX.md).
