@@ -181,7 +181,7 @@ impl PresentationDocument {
             ))
         })?;
         parse_state(&revision.entries).map_err(SaveError::InvalidState)?;
-        archive::write_archive(&revision.entries).map_err(SaveError::Archive)
+        archive::write_editable(&revision.entries).map_err(SaveError::Archive)
     }
 
     /// Append a new slide after the current last slide and, when sections
@@ -765,6 +765,7 @@ impl PresentationDocument {
     }
 
     fn commit(&mut self, entries: Entries) -> Result<(), EditError> {
+        archive::check_edit_budget(&entries).map_err(EditError::InvalidEdit)?;
         let state =
             parse_state(&entries).map_err(|reason| EditError::Integrity(reason.to_string()))?;
         self.history.truncate(self.cursor + 1);
@@ -1043,6 +1044,23 @@ mod tests {
                 panic!("fixture must be editable: {:?}", read_only.reasons())
             }
         }
+    }
+
+    #[test]
+    fn over_budget_revision_preserves_the_current_package_and_redo() {
+        let mut deck = standard_document();
+        deck.add_slide().expect("add");
+        let saved = deck.to_bytes().expect("added revision");
+        assert!(deck.undo());
+        let before = deck.to_bytes().expect("original revision");
+        let mut parts = deck.current().expect("revision").entries.clone();
+        for index in parts.len()..=archive::MAX_ENTRIES {
+            parts.insert(format!("extra{index}.xml"), Vec::new());
+        }
+        assert!(matches!(deck.commit(parts), Err(EditError::InvalidEdit(_))));
+        assert_eq!(deck.to_bytes().expect("unchanged"), before);
+        assert!(deck.redo());
+        assert_eq!(deck.to_bytes().expect("restored"), saved);
     }
 
     #[test]

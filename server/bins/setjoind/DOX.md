@@ -57,11 +57,35 @@ share the Admin budget and return a 405 problem with `Allow: GET`.
 
 ## Library preflight helpers
 
-The runtime and gateway do not call these helpers. Both await caller integration.
+- [Mounted JMAP admission](src/jmap_admission_hook.rs) runs
+  `preflight_session` after HTTP authentication and before the handler reads
+  a batch, upload, message action or attachment transfer request. It also
+  covers message and blob downloads. WebSocket upgrades and each JMAP
+  Request frame share the live session check after push admission.
+  The mailbox-less session document retains its own discovery checks.
+- The verified user must match the enabled, accessible primary mailbox,
+  tenant and authority generation. A UUID family must have one unexpired,
+  unrotated, unrevoked refresh row for that user with a matching access JTI.
+  Only signed impersonation may omit the family. Malformed families, missing
+  evidence and timeouts fail closed. Impersonation forbids non-batch POSTs
+  and limits every call in a batch to `Email/query` or `Core/echo`.
+  A refusal returns 403 before dispatch. Delegated accounts still require
+  per-method authorization.
+- The single-use operation helpers `AdmissionGuardChain`, `observe_terminal`
+  and `UploadPermit` remain unwired on live HTTP traffic until the follow-up
+  slice. The refusal and permit behavior below applies to library callers.
 
-- `exchange_runtime_boot::ExchangeRuntimeBoot::prepare` checks dedicated TLS
-  service wiring. When enabled, it takes the HTTPS listener and clears the
-  gateway flags. The caller must serve it separately from plaintext HTTP.
+- `exchange_runtime_boot::ExchangeRuntimeBoot::prepare` is wired into
+  `runtime::run_with_options` and runs before proxy refresh, workers and
+  `READY=1`. When `SETJOIN_EXCHANGE_PROTOCOLS` and `options.exchange_protocols`
+  are all off it is a no-op; when any surface is enabled it fails closed unless
+  HTTPS, loaded TLS, `auth_authority` and a concrete `ServiceBackend` are
+  present (rejecting legacy `exchange_host_provider`-only wiring and
+  unimplemented full-request-dispatch flags). Enabled surfaces mount strictly
+  on the TLS `Gateway` clone and leave plaintext HTTP all-off. Live
+  `GET /api/admin/exchange-protocols` status uses `Weak<HealthProbe>` attached
+  only to that bound TLS listener (`unknown` when no probe is attached or once
+  the host stops; never falsely reports `healthy`).
 - `admission_http_adapter::evaluate_jmap_http_request` requires verified
   evidence and persistent guards. An HTTP refusal still records trusted
   revocations and holds before returning, without spending a bearer or quota.
@@ -71,6 +95,8 @@ The runtime and gateway do not call these helpers. Both await caller integration
 Run `suite_misc route_ownership::` with disposable PostgreSQL for the report.
 The `jmap_admission_hook` unit tests use a loopback PostgreSQL wire peer to
 exercise preflight with signed bearers and sealed principals.
+Run `cargo test --locked -p setjoind --test suite_serial_mailsec_jmap mounted_jmap_preflight_pg17`
+against disposable PostgreSQL 17 for the [mounted HTTP, WebSocket and upload cases](tests/jmap_email_oracle/preflight.rs).
 
 Run `cargo test --locked -p setjoind --test exchange_protocol_mount` from
 `server/` for TCP dispatch, challenges, revocation and disabled paths.
