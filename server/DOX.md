@@ -1613,6 +1613,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
 - [Edit history and restore](crates/domains/office/DOX.md#edit-history-and-restore-1061) pins Office comparisons and guards append-only restores in memory.
+- [Editor keyboard navigation](crates/domains/office/DOX.md#editor-keyboard-navigation-p07-stage-a-1064) validates focus shortcuts, toolbar and modal exits, and screen-reader announcements in memory.
 - [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages, live grants and Drive versions in memory. Native launch stays gated. [Office copy inspection](bins/mailctl/DOX.md#office-copy-inspection-992) runs offline.
 - [External editor qualification and exit](crates/domains/office/DOX.md#external-editor-qualification-and-exit-1063) keeps isolated receipts out of production and preserves the admin toggle during outages. Real WOPI provider and native Office LTSC 2024 channel parity remain pending.
 - [MS Compatibility gradient](crates/domains/office/DOX.md#ms-compatibility-gradient-1535) compares WordSet, SlideSet and GridSet revisions against supplied Office 2024 LTSC captures in memory.
