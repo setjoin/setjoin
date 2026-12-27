@@ -17,6 +17,7 @@ pub mod bimi_svg_policy_guard;
 pub mod bimi_svg_tiny_ps_guard;
 pub mod bimi_vmc_chain_guard;
 pub mod bimi_vmc_issuer_pin_guard;
+pub mod bimi_vmc_logo_pin_guard;
 pub mod bimi_vmc_policy;
 pub mod bimi_vmc_verify_guard;
 pub mod cert_pin_rotate;

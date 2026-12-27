@@ -13,6 +13,7 @@ pub mod address;
 pub mod api_key_prefix_scope_guard;
 pub mod api_token_scope_guard;
 pub mod auth_authority;
+pub mod authz_delegation_chain_cap_guard;
 pub mod basic;
 pub mod bearer_token_aud_pin_guard;
 pub mod breakglass_quorum_guard;
