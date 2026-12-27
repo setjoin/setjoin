@@ -1,3 +1,5 @@
+import { SvelteURL } from 'svelte/reactivity';
+
 // The wizard returns an empty string before the first job. On restart it
 // restores recorded steps as "resumed", without confirming remote state.
 export function deploymentPhase(status: unknown) {
@@ -22,7 +24,18 @@ export function allowsDeployment(status: unknown) {
 	return phase === 'empty' || phase === 'done' || phase === 'failed';
 }
 
+function sshEndpoint(host: string) {
+	const value = host.trim().toLowerCase();
+	try {
+		// URL parsing canonicalizes bracketed IPv6 and decimal ports.
+		const url = new SvelteURL(`ssh://${value}`);
+		return `${url.hostname}:${url.port || '22'}`;
+	} catch {
+		return value;
+	}
+}
+
 export function duplicateHost(hosts: string[]) {
-	const endpoints = hosts.map(host => host.trim().toLowerCase().replace(/:0*22$/, ''));
+	const endpoints = hosts.map(sshEndpoint);
 	return hosts.find((_, i) => endpoints.indexOf(endpoints[i]) !== i);
 }

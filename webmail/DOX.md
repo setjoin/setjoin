@@ -2971,7 +2971,8 @@ The System HA dialog and deployment wizard share the status and host rules in
 `src/routes/admin/(system)/deployment.ts`. The dialog reviews one primary and
 exactly two standbys and checks current status before submission. Closing it
 invalidates pending checks. Both reviews close on loss of `system.upgrade`.
-Compare SSH hosts case-insensitively with port 22 as the default. A conflicting
+Compare SSH hosts case-insensitively, canonicalize bracketed IPv6 addresses
+and compare ports numerically with 22 as the default. A conflicting
 start returns 409 and the wizard refreshes status. During polling, empty,
 config and unknown states cannot confirm termination. Done and failed end
 tracking. Resumed stops automatic checks and directs operators to recovery.

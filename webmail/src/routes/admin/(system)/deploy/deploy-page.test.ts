@@ -154,6 +154,23 @@ describe('deploy wizard state machine', () => {
 		unmount();
 	});
 
+	it.each([
+		['node.test', 'NODE.test:22'],
+		['node.test', 'node.test:00022'],
+		['node.test:2222', 'node.test:02222'],
+		['[2001:db8::1]:22', '[2001:0db8::1]:22']
+	])('blocks duplicate SSH endpoints %s and %s before review', async (first, second) => {
+		api.fetch.mockResolvedValueOnce(response(emptyStatus()));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(EMPTY_TEXT);
+		await fillHosts([first, second, 'third.test']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		expect(screen.getByRole('alert')).toHaveTextContent(`Duplicate host: ${second}`);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(startCalls()).toHaveLength(0);
+	});
+
 	it('refreshes the winning run when another administrator starts during review', async () => {
 		api.fetch.mockResolvedValueOnce(response(emptyStatus()))
 			.mockResolvedValueOnce({ ...response({}), ok: false, status: 409 })
@@ -161,10 +178,6 @@ describe('deploy wizard state machine', () => {
 		await renderAsUser(Page, {}, { isAdmin: true });
 		grant();
 		await screen.findByText(EMPTY_TEXT);
-		await fillHosts(['node.test', 'NODE.test:22', 'third.test']);
-		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
-		expect(screen.getByRole('alert')).toHaveTextContent('Duplicate host: NODE.test:22');
-		expect(screen.queryByRole('dialog')).toBeNull();
 		await fillHosts(['node.test', 'node.test:2222', 'third.test']);
 		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
 		await fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Confirm deployment' }));
