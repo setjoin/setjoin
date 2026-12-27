@@ -1447,8 +1447,8 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
   - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, retention, [deferred promotion](crates/domains/blobs/DOX.md#deferred-promotion) and supervised cleanup. See [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 ContactCard writes, verified first and deduplicated Email/set attachments, mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface, bundled API reader and Assist; read [DOX.md](crates/domains/static/DOX.md).
-  - `crates/domains/recording` (`setjoin-recording`) — recording publication
-    adapter over injected trusted stores; see its [DOX.md](crates/domains/recording/DOX.md).
+  - `crates/domains/recording` (`setjoin-recording`) — [recording publication](crates/domains/recording/DOX.md)
+    over injected trusted stores and [slide narration export validation](crates/domains/recording/DOX.md#slide-narration-export-1147-d17-stage-a).
   - `crates/pg` (`setjoin-pg`) — capability pools, direct listeners and standalone
     operator connections. Authz and pg tests use the private `crates/pg-mint` witness; [contract](crates/pg/DOX.md).
   - `crates/sql-catalog` (`setjoin-sql-catalog`, #541) — zero-proc-macro typed
