@@ -6,6 +6,7 @@ pub mod acme_renew_cadence_guard;
 pub mod ca_chain_depth_guard;
 pub mod certificate;
 pub mod crl_delta_freshness_guard;
+pub mod crl_issuer_pin_guard;
 pub mod crl_size_fetch_guard;
 pub mod est_enroll_policy_guard;
 pub mod hybrid_trust;
