@@ -37,6 +37,7 @@ pub mod mailbox_alias_limit_guard;
 pub mod mailbox_move_guard;
 pub mod mailbox_move_plan;
 pub mod mailbox_quota;
+pub mod mailbox_quota_warn_guard;
 pub mod mailboxes;
 pub mod migration;
 pub mod migration_batch_scheduler;
