@@ -11,6 +11,12 @@ BEGIN
     RAISE EXCEPTION 'version not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"version not found"}';
   END IF;
+  PERFORM public.drive_tree_lock(v_space);
+  IF NOT EXISTS (SELECT 1 FROM public.drive_file_versions v
+                  WHERE v.id = p_version_id AND v.space_id = v_space AND v.file_node_id = v_file) THEN
+    RAISE EXCEPTION 'version not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"version not found"}';
+  END IF;
   PERFORM public.drive_require_node_capability(p_user_id,v_file,'modify_content');
 
   v_label := btrim(COALESCE(p_label, ''));
@@ -25,9 +31,9 @@ BEGIN
   RETURNING true INTO v_ins;
 
   IF v_ins THEN   -- duplicate set is a silent no-op: no second audit row (idempotent)
+    PERFORM drive_notify_change(v_space, v_file, 'update');
     PERFORM drive_access_audit(p_user_id, v_space, 'label.set', 'version', p_version_id,
       NULL, jsonb_build_object('label', v_label), NULL, NULL);
-    PERFORM drive_notify_change(v_space, v_file, 'update');
   END IF;
 END;
 $$ LANGUAGE plpgsql;

@@ -72,8 +72,8 @@ BEGIN
   -- divergence noted there, not here).
   PERFORM drive_node_purge_mark(p_node_id, p_user_id);
 
+  PERFORM drive_notify_change(v_space, p_node_id, 'destroy');
   PERFORM drive_access_audit(p_user_id, v_space, 'node.destroy', 'node', p_node_id,
     NULL, NULL, NULL, NULL);
-  PERFORM drive_notify_change(v_space, p_node_id, 'destroy');
 END;
 $$ LANGUAGE plpgsql;

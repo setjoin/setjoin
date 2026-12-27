@@ -631,12 +631,13 @@ pub const UPLOAD_AUTHORITY_UNBOUND: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Reserve the authorized tree before taking the chunk advisory lock for promotion.
 pub const CHUNK_BOUND_UPLOAD: SqlContract = SqlContract {
     id: "drive.chunk_bound_upload",
     domain: "drive",
-    sql: "SELECT CASE WHEN s.classification='regular' THEN 'g' ELSE 's'||s.id END FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id JOIN drive_acl_generations g ON g.space_id=s.id WHERE n.id=$3 AND n.space_id=$2 AND s.acl_mode='acl' AND g.epoch=$4 AND drive_runtime_has_node_capability($1,n.id,CASE WHEN n.kind='folder' THEN 'create_child' ELSE 'modify_content' END)",
+    sql: "SELECT CASE WHEN s.classification='regular' THEN 'g' ELSE 's'||s.id END, drive_tree_lock(s.id) FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id JOIN drive_acl_generations g ON g.space_id=s.id WHERE n.id=$3 AND n.space_id=$2 AND s.acl_mode='acl' AND g.epoch=$4 AND drive_runtime_has_node_capability($1,n.id,CASE WHEN n.kind='folder' THEN 'create_child' ELSE 'modify_content' END)",
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -938,6 +939,17 @@ pub const AUDIT_QUERY: SqlContract = SqlContract {
     domain: "drive",
     sql: "SELECT drive_audit_query($1,($2::text::jsonb->>'space')::bigint,($2::text::jsonb->>'actor')::bigint,$2::text::jsonb->>'action',($2::text::jsonb->>'from')::timestamptz,($2::text::jsonb->>'to')::timestamptz,$2::text::jsonb->>'q',($2::text::jsonb->>'max')::bigint::int,($2::text::jsonb->>'beforeId')::bigint)::text",
     params: &[Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DRIVE_VERSION_SET_DELETE_PROTECTION: SqlContract = SqlContract {
+    id: "drive.version_set_delete_protection",
+    domain: "drive",
+    sql: "SELECT drive_version_set_delete_protection($1, $2, $3)::text",
+    params: &[Type::INT8, Type::INT8, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -1622,6 +1634,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     OFFICE_CHOICES,
     FILE_HISTORY,
     AUDIT_QUERY,
+    DRIVE_VERSION_SET_DELETE_PROTECTION,
     SET_LABEL,
     REMOVE_LABEL,
     RESOLVE_BRANCH,

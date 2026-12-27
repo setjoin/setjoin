@@ -927,7 +927,7 @@ repeated application. No release action is part of this fixture.
 - **G7 refcount / choke-point writes:** `drive_space_quota_charge(space_id, delta)` (atomic UPDATE — no read-then-write race, closes I-14) and `drive_chunks_extend_retention(scope, shas[], until)` (gxp `retain_until` high-water mark) are the same DEFINER-owned-by-`setjoin_worker` shape, for the same reason: an editor bumping `used_bytes`/`retain_until` has no direct UPDATE policy on `drive_spaces`/`drive_chunks`. The three `trg_drive_vc_refcount_*`/`trg_drive_chunk_zero_ref_fn` trigger functions get the identical ownership transfer (a DEFINER function NOT owned by `setjoin_worker` does NOT bypass FORCE post-flip — `setjoin_owner` is NOBYPASSRLS).
 - **Worker-ownership applicator (arch-hardening C4, [V118__worker_ownership_applicator.sql](https://github.com/setjoin/setjoin/blob/2d008a3638f2397aa47d4c6f0a70f0ddad461797/sql/dbschema/V118__worker_ownership_applicator.sql)):** `apply_worker_ownership(p_func regprocedure)` collapses the repeated inline footer above (`ALTER FUNCTION … OWNER TO setjoin_worker` + `REVOKE EXECUTE FROM PUBLIC` + `GRANT EXECUTE` to `setjoin_app`/`setjoin_owner`/`setjoin_worker`, each role-existence-guarded) into one call every DEFINER-under-FORCE-RLS drive reducer now makes at the end of its `CREATE OR REPLACE FUNCTION`. Lives in the schema layer (not `reducers/`) so it exists before any reducer that calls it loads. Generic/repo-wide name — only Drive's 12 call sites are wired so far (ponytail). pgTAP `sql/tests/worker_ownership.pg` guards that every DEFINER `drive_*` reducer is worker-owned (not just the ones caught by hand).
 - **WORM-pending generated column (arch-hardening C3, same V118):** `drive_chunks.worm_pending boolean GENERATED ALWAYS AS (retain_until IS NOT NULL AND (worm_applied_until IS NULL OR worm_applied_until < retain_until)) STORED` replaces the byte-copied predicate that used to live at 6 sites (`drive_member_grant.sql`, `drive_export_request.sql`, `drive_export_consume.sql`, `drive_worm_pending.sql`, `worker.go`, `worm_live_test.go`) — every reader now filters/reads the column instead of re-deriving it. `drive_chunks_worm_pending_idx` moved from a partial index on the old predicate to `(scope_key) WHERE worm_pending`, same key column (`drive_chunks` has no `space_id` — it's content-addressed, keyed on `scope_key`/`sha256`).
-- **Reducers** (one per file, `drive_` prefix; every mutator ends in `drive_notify_change` — Drive's `jmap_*_state`-bump analog, no `jmap_*_state` column involved — and writes its audit row via `drive_access_audit`): `drive_space_create`/`_set_classification`/`_set_policy`/`_set_quota`, `drive_member_grant`/`_revoke`, `drive_node_create`/`_rename`/`_move`/`_trash`/`_restore`/`_destroy`, `drive_chunk_register` (I-4 upload-claim proof; `drive_chunk_upload_require` locks the space classification, registration takes the shared per-chunk transaction advisory lock and invalidates a stale zero-ref GC queue verdict), `drive_file_put_version` (manifest + server-side quota/upload-limit enforcement + I-4 anti-oracle BZ144 + conflict-sibling branch, R9's `ON DELETE SET NULL` parent/conflict FKs so `drive_version_prune` can prune a chain-interior version), `drive_watch_set`/`_remove`, `drive_version_prune`, `drive_maintenance_sweep` (chunk GC + journal/claims pruning), `drive_changes_since` (JMAP-`/changes`-shaped read), `drive_policy_resolve` (§9.2 — `upload_max_bytes`/`upload_ext_deny`/`audit_reads` resolution, pulled into P1 because `put_version`/`node_create`/the content route all need it).
+- **Reducers** (one per file, `drive_` prefix; journaled changes use `drive_notify_change` — Drive's `jmap_*_state`-bump analog, no `jmap_*_state` column involved — and append audit rows via `drive_access_audit`): `drive_space_create`/`_set_classification`/`_set_policy`/`_set_quota`, `drive_member_grant`/`_revoke`, `drive_node_create`/`_rename`/`_move`/`_trash`/`_restore`/`_destroy`, `drive_chunk_register` (I-4 upload-claim proof; `drive_chunk_upload_require` locks the space classification, registration takes the shared per-chunk transaction advisory lock and invalidates a stale zero-ref GC queue verdict), `drive_file_put_version` (manifest + server-side quota/upload-limit enforcement + I-4 anti-oracle BZ144 + conflict-sibling branch, R9's `ON DELETE SET NULL` parent/conflict FKs so `drive_version_prune` can prune a chain-interior version), `drive_watch_set`/`_remove`, `drive_version_prune`, `drive_maintenance_sweep` (chunk GC + journal/claims pruning), `drive_changes_since` (JMAP-`/changes`-shaped read), `drive_policy_resolve` (§9.2 — `upload_max_bytes`/`upload_ext_deny`/`audit_reads` resolution, pulled into P1 because `put_version`/`node_create`/the content route all need it).
 - **Triggers:** `trg_drive_space_no_downgrade` (I-2 — classification/retention/worm_mode can only ever increase, BZ142), the refcount pair above (I-6).
 - **Capabilities** include a Drive access flag. `effective_capabilities` and the request gate both call `check_user_app_entitlement`.
 - **Drive share approval.** When the space requires approval, `drive_member_grant` opens a `drive.share` request. `drive_share_approval_decide` applies approved membership. R5 — the WORM Object-Lock storage call (`PutObjectRetention`) is not wired, `put_version` keeps `wormPending:false` bookkeeping only.
@@ -936,6 +936,81 @@ repeated application. No release action is part of this fixture.
 - Spec: `retired-docs:superpowers/specs/2026-07-09-drive-v1-spec.md`. Plan: `retired-docs:superpowers/plans/archive/2026-07-09-drive-P1-core.md`.
 
 ### Drive version checkouts
+
+[V023](dbschema/V023__drive_delete_protected_version.sql) adds delete protection
+to existing FORCE RLS versions. Only non-guest space owners and active
+`manager` members of ordinary spaces can change the tag, including release
+after purge. File creation and `drive.manage` confer no tag authority.
+Both the invoker and worker-owned write check the actor. The update repeats
+authorization and commits audit and notification together. Guests, unauthorized
+callers and inaccessible positive IDs receive BZ140. Missing targets for a
+privileged caller receive BZ139. Visible Chat and Meet records reject both
+tag operations with BZ175.
+
+V1 has no separate Drive Legal Hold table. The tag, unexpired gxp WORM and
+any active Chat hold independently prevent deletion. `chat_hold_active` covers
+the space binding and every message channel referencing the file, including
+cross-channel attachments. The tag writer requires an enabled owner or manager.
+Organization-wide view access alone cannot distinguish bound and unknown IDs.
+
+V023 orders transaction locks by custodian advisory key (L1), case hold row
+(L2), channel advisory keys (L3), then channel rows where membership,
+direct holds or Chat purge need them (L4). Chat purge reserves every
+candidate, bound and referencing channel row in ascending ID order. Drive-only
+cleanup uses only L3 for Chat. Drive takes tree keys (L5), ACL generations
+and grants (L5.5), then entity rows (L6). Lease writers lock the grant
+before the lease. Finish ACL invalidation and the space change sequence
+before taking the per-space audit key. Non-key channel changes use FOR NO KEY UPDATE so audit
+foreign keys can still take KEY SHARE. Reserve all IDs ascending within
+each level before advancing. Membership
+inserts take L1 and L3 before the channel FK. Only successful inserts extend
+case coverage. Releases take the custodian key before locking the hold row
+and reserve all covered channels before stamping release.
+
+Single-space cleanup reads the binding, calls `drive_version_lock_holds`
+before the tree lock, then rechecks the locked binding. A bound version or
+chunk trigger fails closed without prior worker reservation. Batch cleanup
+uses `drive_cleanup_lock_set` for L3, optional L4 and L5. The transaction-local
+`app.drive_cleanup_reserved` records the transaction ID, spaces, bindings
+and channels. `drive_cleanup_pin_spaces` verifies the reservation and held
+advisory locks, then pins space bindings FOR SHARE. A changed binding raises
+40001, requiring a fresh transaction. Maintenance includes expired access
+invalidations and both trash tiers, including parents that become leaves
+later. New spaces wait for the next tick. Chat drains reserve the candidate
+channels and attachment spaces once across all passes, then recheck hold
+and retention in a fresh READ COMMITTED statement. Dry-run preview also
+supports repeatable-read transactions and takes no write locks.
+
+Version saves, checkout, branch, folder, label and Office mutations reserve
+the tree before taking row or audit locks. Protection changes lock the
+space and version before appending to the audit chain. Chunk unlink takes
+FOR SHARE on the version. A tag writer that waited for an unlink checks
+the committed content size before accepting protection. Setting a tag on
+nonempty content requires READ COMMITTED for this check. Preview replacement
+and destruction lock the parent first and report 40001 on busy manifest rows.
+
+The maintenance worker calls `drive_alarm_evaluate()` in a separate transaction
+before `drive_maintenance_sweep()`. Global rules count hits across spaces and
+select the busiest space, breaking ties by ID. The evaluator visits resolved
+spaces in ID order. Cleanup reserves trees for trash, invalidations, expired
+exports and space-scoped claims before locking generations and pinning spaces.
+Regular upload claims are global per user and digest. Prune locks every
+eligible version by ID before deleting any. The delete trigger locks the
+parent before attempting manifest locks with NOWAIT.
+
+The directory invalidation bridge uses
+an AFTER INSERT transition table to reserve the sorted union of spaces across
+all groups. Upstream row triggers can issue several INSERTs in one transaction.
+Later invocations use nonblocking reservations and raise 40001 on contention.
+Provisioning preserves the six cleanup function restrictions and the
+worker-only chunk trigger function.
+
+Partial tier-two cleanup returns false, retains manifests and mandatory FK
+dependencies, and moves a deleted head to the newest protected version with
+its size and content type. Only deleted logical bytes are credited. Drive
+tracks chunk references separately from `public.blobs`. A shared chunk stays
+live until the final reference drops and queues it for Drive GC. See
+[protection tests](tests/drive_delete_protected_version.pg).
 
 [V016](dbschema/V016__p03_drive_version_history.sql) delivers file history
 and save receipts without new storage. The version list and history run with
@@ -1141,8 +1216,7 @@ inventory.
 - **`chat_purge_expired` stages Drive nodes into tier 2** (`deleted_at`/
   `purged_at` direct UPDATE) before `drive_node_destroy_hard` reclaims bytes
   — a deliberate, purge-only lift of the chat-attachment never-trash
-  posture (BZ175 lives in a reducer check, not a trigger, so this is legal);
-  see `mailserver/internal/AGENTS.md`'s `drive` row for the full contract.
+  posture. See [Drive cleanup and lock order](#drive-version-checkouts).
 - **Scheduled-row purge trace (pipeline-review fix F4):** `chat_purge_expired`'s
   expired-`scheduled_actions` `DELETE` (the non-pending `chat_send` bodies,
   N5's "content OUTSIDE `chat_messages`" leg) now `RETURNING id`s into a

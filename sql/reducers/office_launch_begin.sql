@@ -35,12 +35,21 @@ BEGIN
       HINT='{"type":"notFound","detail":"Office editing is unavailable"}';
   END IF;
 
+  PERFORM public.drive_require_node_capability(p_user_id,p_file_node_id,'modify_content');
+  SELECT n.space_id INTO v_space_id FROM public.drive_nodes n
+   WHERE n.id=p_file_node_id AND public.drive_runtime_has_node_capability(p_user_id,n.id,'modify_content');
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office file unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office file unavailable"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space_id);
   PERFORM public.drive_require_node_mutation_capability(p_user_id,p_file_node_id,'modify_content');
   SELECT n.space_id,s.classification,public.office_file_family(n.name)
 	INTO v_space_id,v_classification,v_family
     FROM public.drive_nodes n JOIN public.drive_files f ON f.node_id=n.id
     JOIN public.drive_spaces s ON s.id=n.space_id
-   WHERE n.id=p_file_node_id AND n.deleted_at IS NULL AND n.purged_at IS NULL;
+   WHERE n.id=p_file_node_id AND n.space_id=v_space_id
+     AND n.deleted_at IS NULL AND n.purged_at IS NULL;
   IF NOT FOUND OR NOT EXISTS (
        SELECT 1 FROM public.drive_file_versions v
         WHERE v.id=p_base_version_id AND v.file_node_id=p_file_node_id) THEN
@@ -91,10 +100,10 @@ BEGIN
   VALUES(v_session.id,v_space_id,p_file_node_id,p_user_id,p_device_id,'edit_online',p_token_hash,
          v_session.fence_generation,v_session.lease_expires_at)
   RETURNING id INTO v_launch_id;
+  PERFORM public.drive_notify_change(v_space_id,p_file_node_id,'update');
   PERFORM public.drive_access_audit(p_user_id,v_space_id,'office.launch','file',p_file_node_id,
     NULL,jsonb_build_object('launchId',v_launch_id,'sessionId',v_session.id,
       'providerId',p_provider_id,'baseVersionId',p_base_version_id),NULL,NULL);
-  PERFORM public.drive_notify_change(v_space_id,p_file_node_id,'update');
   RETURN jsonb_build_object('launchId',v_launch_id,'sessionId',v_session.id,
     'fenceGeneration',v_session.fence_generation,'expiresAt',v_session.lease_expires_at,
 	'editorUrl',v_editor_url,'wopiPublicBaseUrl',v_wopi_public_base_url,

@@ -14,6 +14,13 @@ BEGIN
     RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"file not found"}';
   END IF;
+  PERFORM public.drive_tree_lock(v_space);
+  IF NOT EXISTS (SELECT 1 FROM public.drive_nodes n
+                  WHERE n.id = p_file_node_id AND n.space_id = v_space
+                    AND n.deleted_at IS NULL AND n.purged_at IS NULL) THEN
+    RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
   PERFORM public.drive_require_node_capability(
     p_user_id,p_file_node_id,'modify_content');
 
@@ -44,10 +51,10 @@ BEGIN
       HINT='{"type":"branchError","detail":"a branch with this name already exists on this file"}';
   END;
 
+  PERFORM drive_notify_change(v_space, p_file_node_id, 'update');
   PERFORM drive_access_audit(p_user_id, v_space, 'branch.create', 'branch', v_id, NULL,
     jsonb_build_object('name', v_name, 'fileNodeId', p_file_node_id,
                        'fromVersionId', p_from_version_id), NULL, NULL);
-  PERFORM drive_notify_change(v_space, p_file_node_id, 'update');
   RETURN v_id;
 END;
 $$ LANGUAGE plpgsql;

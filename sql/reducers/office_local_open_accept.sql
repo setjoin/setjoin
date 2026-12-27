@@ -15,10 +15,18 @@ BEGIN
     RAISE EXCEPTION 'local Office open unavailable' USING ERRCODE='BZ321',
       HINT='{"type":"notFound","detail":"local Office open unavailable"}';
   END IF;
+  PERFORM public.drive_require_node_capability(p_user_id,p_file_node_id,'modify_content');
+  SELECT n.space_id INTO v_space_id FROM public.drive_nodes n
+   WHERE n.id=p_file_node_id AND n.deleted_at IS NULL AND n.purged_at IS NULL;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office file unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office file unavailable"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space_id);
   PERFORM public.drive_require_node_mutation_capability(p_user_id,p_file_node_id,'modify_content');
-  SELECT n.space_id,f.head_version_id INTO v_space_id,v_version_id
+  SELECT f.head_version_id INTO v_version_id
     FROM public.drive_nodes n JOIN public.drive_files f ON f.node_id=n.id
-   WHERE n.id=p_file_node_id AND n.deleted_at IS NULL AND n.purged_at IS NULL
+   WHERE n.id=p_file_node_id AND n.space_id=v_space_id AND n.deleted_at IS NULL AND n.purged_at IS NULL
      AND lower(n.name) ~ '\.(doc|docx|odt|rtf|xls|xlsx|ods|csv|ppt|pptx|odp)$';
   IF NOT FOUND OR v_version_id IS NULL THEN
     RAISE EXCEPTION 'Office file unavailable' USING ERRCODE='BZ321',

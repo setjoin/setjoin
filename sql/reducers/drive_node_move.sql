@@ -14,6 +14,7 @@ DECLARE
   v_old_parent   BIGINT;
   v_parent_space BIGINT;
   v_parent_kind  TEXT;
+  v_locked       INTEGER;
 BEGIN
   SELECT space_id, parent_id INTO v_space, v_old_parent
     FROM drive_nodes WHERE id = p_node_id AND deleted_at IS NULL;
@@ -22,15 +23,17 @@ BEGIN
       HINT='{"type":"notFound","detail":"node not found"}';
   END IF;
   PERFORM drive_tree_lock(v_space);
-  -- Re-read under the structural lock and hold the node row through commit.
+  PERFORM public.drive_require_node_mutation_capability(
+    p_user_id,p_node_id,'move');
+  -- A move bumps the generation even in legacy spaces.
+  PERFORM 1 FROM public.drive_acl_generations WHERE space_id=v_space FOR SHARE;
+  -- Re-read under the structural lock before validating the destination.
   SELECT space_id, parent_id INTO v_space, v_old_parent
-    FROM drive_nodes WHERE id = p_node_id AND deleted_at IS NULL FOR UPDATE;
+    FROM drive_nodes WHERE id = p_node_id AND space_id = v_space AND deleted_at IS NULL;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'node not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"node not found"}';
   END IF;
-  PERFORM public.drive_require_node_mutation_capability(
-    p_user_id,p_node_id,'move');
   IF EXISTS (SELECT 1 FROM chat_message_attachments WHERE file_node_id = p_node_id)
      OR EXISTS (SELECT 1 FROM meeting_recordings WHERE file_node_id = p_node_id) THEN
     RAISE EXCEPTION 'immutable record via Drive' USING ERRCODE='BZ175',
@@ -44,7 +47,7 @@ BEGIN
 
   IF p_new_parent_id IS NOT NULL THEN
     SELECT space_id, kind INTO v_parent_space, v_parent_kind
-      FROM drive_nodes WHERE id = p_new_parent_id AND deleted_at IS NULL FOR UPDATE;
+      FROM drive_nodes WHERE id = p_new_parent_id AND deleted_at IS NULL;
     IF NOT FOUND THEN
       RAISE EXCEPTION 'new parent not found' USING ERRCODE='BZ139',
         HINT='{"type":"notFound","detail":"new parent not found"}';
@@ -72,6 +75,15 @@ BEGIN
       p_user_id,v_space,'create_child');
   END IF;
 
+  -- Lock both live rows after authorization, never a foreign tree.
+  PERFORM n.id FROM public.drive_nodes n
+   WHERE n.space_id=v_space AND n.id IN (p_node_id,p_new_parent_id)
+     AND n.deleted_at IS NULL ORDER BY n.id FOR UPDATE;
+  GET DIAGNOSTICS v_locked = ROW_COUNT;
+  IF v_locked <> (CASE WHEN p_new_parent_id IS NULL THEN 1 ELSE 2 END) THEN
+    RAISE EXCEPTION 'node not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"node not found"}';
+  END IF;
   BEGIN
     PERFORM drive_closure_move_subtree(v_space, p_node_id, p_new_parent_id);
   EXCEPTION
@@ -80,9 +92,9 @@ BEGIN
         HINT='{"type":"nameUnavailable","detail":"name unavailable"}';
   END;
 
-  PERFORM drive_access_audit(p_user_id, v_space, 'node.move', 'node', p_node_id,
-    jsonb_build_object('parentId', v_old_parent), jsonb_build_object('parentId', p_new_parent_id), NULL, NULL);
   PERFORM drive_acl_bump(v_space, 'all', NULL, p_node_id, 'tree_move');
   PERFORM drive_notify_change(v_space, p_node_id, 'move');
+  PERFORM drive_access_audit(p_user_id, v_space, 'node.move', 'node', p_node_id,
+    jsonb_build_object('parentId', v_old_parent), jsonb_build_object('parentId', p_new_parent_id), NULL, NULL);
 END;
 $$ LANGUAGE plpgsql;

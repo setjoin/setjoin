@@ -1396,6 +1396,15 @@ See [ARCH-048](../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-c
 
 ### Drive (`src/routes/drive/+page.svelte`, P1)
 
+VersionDrawer shows independent delete protection, Legal Hold and WORM badges.
+The server grants `canSetDeleteProtection` only to non-guest owners and active
+managers of ordinary spaces. Chat and Meet versions have no tag control.
+Direct channel and case holds both display Legal Hold. WORM retention disables
+the control with an explanation. A committed receipt updates the row and
+refreshes history through the callback used by version labels. Changing
+files retires the pending request so a late receipt or failure cannot change
+the next file's controls.
+
 - **Office foundation and Drive history.** `VersionDrawer.svelte` loads `/drive/files/{id}/history` into Current, Timeline and Details. Only an absent history route (uncoded 404) falls back to the version list. A coded BZ139 or lost access clears the selected file. A 401 clears session data. Office choices are also progressive: web exposes only reducer-authorized online providers; Electron additionally asks the native bridge for installed apps after the server authorizes local-open. Online launch POSTs the short-lived token to the configured HTTPS editor, never in its URL; native local-open passes only `(spaceId,nodeId,appId)`, never a renderer path or credential. `/admin/(system)/office` is the provider task hub: configure, SSRF-safe qualify with a real synthetic save receipt, and explicit activate remain distinct `office.view`/`office.manage` actions. `/admin/(system)/apps` is the `apps.view`/`apps.manage` curated Collabora CODE test card: it requests a fixed install, polls authoritative operation state, shows digest/license/support ownership and stops at `connected_inactive`. Neither UI can directly enable an unqualified provider; every mutation requires an audit reason.
 
 Capability-gated the same way as mail/calendar/contacts/tasks (the `appForPath` route guard in `+layout.svelte`, `'drive'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.drive` (DEFAULT OFF).

@@ -24,6 +24,7 @@ BEGIN
             USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
     END IF;
     IF v_is_guest THEN
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_user_id::text));
         PERFORM guest_require_grantable(p_user_id);
         SELECT s.can_post, s.history_from_join
           INTO v_guest_can_post, v_guest_history_from_join

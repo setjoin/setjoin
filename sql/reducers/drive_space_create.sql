@@ -54,10 +54,10 @@ BEGIN
   INSERT INTO drive_space_members (space_id, user_id, role, granted_by)
   VALUES (v_id, p_user_id, 'manager', p_user_id);
 
+  PERFORM drive_notify_change(v_id, 0, 'space');   -- node_id 0 sentinel (R3)
   PERFORM drive_access_audit(p_user_id, v_id, 'space.create', 'space', v_id, NULL,
     jsonb_build_object('name', p_name, 'classification', p_classification, 'isPersonal', p_is_personal),
     NULL, NULL);
-  PERFORM drive_notify_change(v_id, 0, 'space');   -- node_id 0 sentinel (R3)
   RETURN v_id;
 EXCEPTION WHEN unique_violation THEN
   -- personal-create race under the partial unique index: converge on the winner.

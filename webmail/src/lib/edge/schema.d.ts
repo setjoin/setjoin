@@ -1652,6 +1652,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/drive/versions/{id}/delete-protection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Set the delete protection tag on a Drive file version. */
+        post: operations["DriveApi_setVersionDeleteProtection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/drive/versions/{id}/labels": {
         parameters: {
             query?: never;
@@ -5683,6 +5700,9 @@ export interface components {
         "Drive.DriveSearchResponse": {
             items: components["schemas"]["Drive.DriveSearchItem"][];
         };
+        "Drive.DriveSetDeleteProtectionRequest": {
+            deleteProtected: boolean;
+        };
         "Drive.DriveSetLabelRequest": {
             label: string;
         };
@@ -5747,6 +5767,21 @@ export interface components {
             createdAt: string;
             branchId: number | null;
             labels: string[];
+            deleteProtected: boolean;
+            deleteProtectedBy: number | null;
+            deleteProtectedAt: string | null;
+            legalHoldActive: boolean;
+            wormActive: boolean;
+            effectiveDeleteProtected: boolean;
+            canSetDeleteProtection: boolean;
+        };
+        "Drive.DriveVersionProtection": {
+            /** Format: int64 */
+            versionId: number;
+            deleteProtected: boolean;
+            legalHoldActive: boolean;
+            wormActive: boolean;
+            effectiveDeleteProtected: boolean;
         };
         "Drive.DriveWatchRow": {
             /** Format: int64 */
@@ -16576,6 +16611,95 @@ export interface operations {
             };
             /** @description Service unavailable. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    DriveApi_setVersionDeleteProtection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Drive.DriveSetDeleteProtectionRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Drive.DriveVersionProtection"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

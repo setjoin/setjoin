@@ -411,6 +411,7 @@ DECLARE
     v_req                     RECORD;
     v_identity                text;
     v_channel_id              bigint;
+    v_peek_channel            bigint;
     v_channel_change_seq      bigint;
     v_guest_can_post          boolean;
     v_guest_history_from_join boolean;
@@ -448,14 +449,24 @@ BEGIN
     -- also makes history_floor_seq an atomic boundary against a concurrent
     -- change_seq bump. A huddle bound to a pre-existing channel deliberately
     -- finds no row here and never auto-grants its chat history.
-    SELECT c.id, c.change_seq
-      INTO v_channel_id, v_channel_change_seq
-      FROM meetings m
-      JOIN chat_channels c ON c.id = m.chat_channel_id
-     WHERE m.id = v_req.meeting_id AND m.chat_channel_provisioned
-     FOR UPDATE OF c;
-
     IF v_req.user_id IS NOT NULL THEN
+        SELECT m.chat_channel_id INTO v_peek_channel FROM meetings m
+         WHERE m.id = v_req.meeting_id AND m.chat_channel_provisioned;
+        IF v_peek_channel IS NOT NULL THEN
+            PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || v_req.user_id::text));
+            PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_peek_channel::text));
+        END IF;
+        SELECT c.id, c.change_seq
+          INTO v_channel_id, v_channel_change_seq
+          FROM meetings m
+          JOIN chat_channels c ON c.id = m.chat_channel_id
+         WHERE m.id = v_req.meeting_id AND m.chat_channel_provisioned
+           AND c.id = v_peek_channel
+         FOR NO KEY UPDATE OF c;
+        IF v_channel_id IS DISTINCT FROM v_peek_channel THEN
+            RAISE EXCEPTION 'meeting channel changed during admission' USING ERRCODE='40001';
+        END IF;
+
         v_is_guest_account := is_guest_account(v_req.user_id);
         IF v_is_guest_account THEN
             PERFORM guest_require_grantable(v_req.user_id);

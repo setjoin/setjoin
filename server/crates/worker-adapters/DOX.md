@@ -90,4 +90,11 @@ the schema owner. Request and worker processes run without the owner login.
 Worker tests verify schedule registration, the exact credential for each task,
 the lease fence, transaction rollback and callback effects.
 
+Drive maintenance and Chat purge use bounded READ COMMITTED transactions.
+Each Drive tick evaluates alarms and logs the count in a separate step
+before cleanup. Each step commits independently and a failure still allows
+the next step to run. SQLSTATE 40001 starts a fresh transaction, with three attempts total.
+Scheduled purge repeats lease verification and completion inside the original
+deadline. Unknown commit outcomes and deadlocks propagate without replay.
+
 Verify `suite_serial_drain`, `worker_supervisor` and worker lifecycle cases in `setjoind` against disposable PostgreSQL. Run `check-worker-supervisor.sh` and `check-rust-family-isolation.py` after changing these bindings.

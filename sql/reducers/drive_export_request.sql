@@ -17,6 +17,7 @@ CREATE OR REPLACE FUNCTION drive_export_request(
   p_ttl_minutes int DEFAULT 60
 ) RETURNS jsonb AS $$
 DECLARE
+  v_space_id  bigint;
   v_space     drive_spaces%ROWTYPE;
   v_policy    jsonb;
   v_mode      text;
@@ -38,10 +39,19 @@ BEGIN
       HINT = '{"type":"invalidArguments","detail":"ttl_minutes must be 1..10080"}';
   END IF;
 
+  SELECT v.space_id INTO v_space_id FROM public.drive_file_versions v
+   WHERE v.id = p_version_id
+     AND public.drive_runtime_has_node_capability(p_user_id,v.file_node_id,'download');
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'not found' USING ERRCODE = 'BZ139',
+      HINT = '{"type":"notFound","detail":"version not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space_id);
+
   -- R1: version + space resolved THROUGH the caller's membership in one statement.
   SELECT s.* INTO v_space
     FROM drive_file_versions v
-    JOIN drive_spaces s ON s.id = v.space_id
+    JOIN drive_spaces s ON s.id = v.space_id AND s.id = v_space_id
    WHERE v.id = p_version_id
      AND public.drive_runtime_has_node_capability(
        p_user_id,v.file_node_id,'download');

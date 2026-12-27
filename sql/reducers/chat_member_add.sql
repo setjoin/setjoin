@@ -23,12 +23,15 @@ BEGIN
         RAISE EXCEPTION 'not available to guest accounts'
             USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
     END IF;
+    -- Membership triggers re-enter these locks before checking case coverage.
+    PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_add_id::text));
+    PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || p_channel_id::text));
     -- (2) P12 arm 1 (BZ199 genre): lock the channel row so a concurrent
     -- federation bind cannot race this add — the two arms are checked under
     -- the SAME row lock federation_room_create takes.
     SELECT kind, (federated_peer_domain IS NOT NULL OR federated_room_id IS NOT NULL), change_seq
       INTO v_kind, v_federated, v_channel_change_seq
-      FROM chat_channels WHERE id = p_channel_id FOR UPDATE;
+      FROM chat_channels WHERE id = p_channel_id FOR NO KEY UPDATE;
     -- (3) member sets are immutable for dm/group_dm — they define the
     -- channel's identity (member_key). "Add people to a DM" is a client
     -- gesture that calls chat_dm_open with the larger member set instead
@@ -41,7 +44,7 @@ BEGIN
     -- never be added to a channel with a federation binding (dm-shaped or
     -- room-shaped) — a guest's content must never leave the tenant via a
     -- federation peer (spec §4A residency promise). Checked under the SAME
-    -- FOR UPDATE row lock taken at (2).
+    -- FOR NO KEY UPDATE row lock taken at (2).
     IF v_federated AND is_guest_account(p_add_id) THEN
         RAISE EXCEPTION 'a guest account cannot join a federated channel'
             USING ERRCODE='BZ216', HINT='{"type":"forbidden","detail":"channel is federation-bound; guests are excluded (residency)"}';

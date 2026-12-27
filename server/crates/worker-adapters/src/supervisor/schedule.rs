@@ -2,7 +2,7 @@
 //!
 //! Replaces session-level advisory locks (`CronScheduler`) with `public.worker_schedules`
 //! leases, `clock_timestamp()` UTC due calculation, fenced heartbeats (`lease_secs / 3`),
-//! bounded `WorkerPool::begin_read_write_bounded(timeout)` execution with in-tx schedule
+//! bounded worker transactions with in-tx schedule
 //! lock verification + atomic `worker_schedule_complete`, and `<1s` graceful shutdown
 //! lease release.
 
@@ -98,7 +98,7 @@ pub type ScheduleCallback = Arc<
 #[derive(Clone)]
 pub enum ScheduleHandler {
     /// Fixed SQL statement from `cron_catalog::CATALOG` executed inside
-    /// `WorkerPool::begin_read_write_bounded(timeout)` with in-tx fencing and
+    /// a bounded transaction with in-tx fencing and
     /// atomic `worker_schedule_complete` (for worker-credential tasks).
     Sql {
         sql: &'static str,
@@ -834,12 +834,31 @@ async fn run_worker_sql_atomic(
     sql: &str,
     started: Instant,
 ) -> Result<AtomicSqlOutcome, String> {
+    let purge = row.task_name == "chat-purge-expired";
+    // Every attempt rechecks the lease, takes the transaction advisory lock,
+    // executes the reducer and fences completion under the original timeout.
+    let attempt = || run_worker_sql_attempt(ctx, row, sql, started, purge);
+    let result = if purge {
+        crate::retry_cleanup(attempt).await
+    } else {
+        attempt().await
+    };
+    result.map_err(|e| e.message)
+}
+
+async fn run_worker_sql_attempt(
+    ctx: &TaskCtx,
+    row: &ScheduleRow,
+    sql: &str,
+    started: Instant,
+    purge: bool,
+) -> Result<AtomicSqlOutcome, setjoin_pg::StatementFailure> {
     let timeout = Duration::from_secs(row.timeout_secs.clamp(1, 600) as u64);
-    let mut tx = ctx
-        .pool
-        .begin_read_write_bounded(timeout)
-        .await
-        .map_err(|e| e.message)?;
+    let mut tx = if purge {
+        ctx.pool.begin_read_committed_write_bounded(timeout).await?
+    } else {
+        ctx.pool.begin_read_write_bounded(timeout).await?
+    };
 
     // Non-locking fail-fast lease check: does NOT take FOR UPDATE on
     // `worker_schedules` so concurrent heartbeats update `lease_expires_at`
@@ -861,7 +880,7 @@ async fn run_worker_sql_atomic(
         Ok(rows) => rows,
         Err(err) => {
             let _ = tx.rollback().await;
-            return Err(err.message);
+            return Err(err);
         }
     };
     let Some(vrow) = verified.first() else {
@@ -888,7 +907,7 @@ async fn run_worker_sql_atomic(
             .unwrap_or(false),
         Err(err) => {
             let _ = tx.rollback().await;
-            return Err(err.message);
+            return Err(err);
         }
     };
     if !adv_ok {
@@ -898,7 +917,7 @@ async fn run_worker_sql_atomic(
 
     if let Err(err) = tx.execute(sql, &[]).await {
         let _ = tx.rollback().await;
-        return Err(err.message);
+        return Err(err);
     }
 
     let now_utc = db_now_str
@@ -924,12 +943,12 @@ async fn run_worker_sql_atomic(
         Ok(ok) => ok,
         Err(err) => {
             let _ = tx.rollback().await;
-            return Err(err.message);
+            return Err(err);
         }
     };
 
     if completed {
-        tx.commit().await.map_err(|e| e.message)?;
+        tx.commit().await?;
         Ok(AtomicSqlOutcome::Completed)
     } else {
         let _ = tx.rollback().await;

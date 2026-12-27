@@ -28,7 +28,7 @@ BEGIN
    WHERE id IN (SELECT node_id FROM drive_closure_subtree(v_space, p_node_id))
      AND deleted_at IS NULL;
 
-  PERFORM drive_access_audit(p_user_id, v_space, 'node.trash', 'node', p_node_id, NULL, NULL, NULL, NULL);
   PERFORM drive_notify_change(v_space, p_node_id, 'trash');
+  PERFORM drive_access_audit(p_user_id, v_space, 'node.trash', 'node', p_node_id, NULL, NULL, NULL, NULL);
 END;
 $$ LANGUAGE plpgsql;

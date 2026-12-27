@@ -17,6 +17,7 @@ BEGIN
       HINT='{"type":"notFound","detail":"node not found"}';
   END IF;
   IF v_acl_mode='acl' THEN
+    PERFORM public.drive_tree_lock(v_space_id);
     PERFORM 1 FROM public.drive_acl_generations
      WHERE space_id=v_space_id FOR SHARE;
     IF NOT FOUND THEN
@@ -45,6 +46,7 @@ BEGIN
     RETURN;
   END IF;
   IF v_acl_mode='acl' THEN
+    PERFORM public.drive_tree_lock(p_space_id);
     PERFORM 1 FROM public.drive_acl_generations
      WHERE space_id=p_space_id FOR SHARE;
     IF NOT FOUND THEN

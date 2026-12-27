@@ -156,6 +156,7 @@ pub(super) fn drive_problem(
         Some("BZ148") => (413, "overQuota", "quota-exceeded"),
         Some("BZ149") => (423, "conflict", "locked"),
         Some("BZ150") => (409, "conflict", "branch-error"),
+        Some("BZ175") => (403, "forbidden", "immutable-record"),
         Some("BZ260") => (409, "conflict", "name-unavailable"),
         Some("BZ321") => (404, "notFound", "office-not-found"),
         Some("BZ322") => (400, "invalidArguments", "office-invalid-arguments"),
@@ -312,6 +313,14 @@ const SIMPLE: &[Simple] = &[
         method: "GET",
         path: "/api/drive/files/{id}/branches",
         detail: "invalid file id",
+        fields: &[],
+        status: 200,
+    },
+    Simple {
+        name: "set_delete_protection",
+        method: "POST",
+        path: "/api/drive/versions/{id}/delete-protection",
+        detail: "invalid version id",
         fields: &[],
         status: 200,
     },
@@ -516,6 +525,14 @@ fn simple_spec(r: &Request<Body>) -> Option<&'static Simple> {
             && crate::routes::path_score(s.path, r.uri().path()).is_some()
     })
 }
+
+fn protection_flag(Fields(fields): Fields) -> Option<bool> {
+    match fields.as_slice() {
+        [(key, raw)] if key == "deleteProtected" => serde_json::from_str(raw.get()).ok(),
+        _ => None,
+    }
+}
+
 fn simple_match(r: &Request<Body>) -> bool {
     simple_spec(r).is_some()
 }
@@ -555,6 +572,20 @@ async fn simple(
             Err(_) => return problem(400, spec.detail, Some(path), c, id),
         }
     };
+    if spec.name == "set_delete_protection" {
+        let Some(protected) = setjoin_http_wire::input::read_json_body(&mut r, 16 << 10)
+            .await
+            .ok()
+            .and_then(protection_flag)
+        else {
+            return problem(400, "deleteProtected boolean required", Some(path), c, id);
+        };
+        let outcome = setjoin_drive::part_b::set_version_delete_protection(
+            factory, user, target, protected, operation,
+        )
+        .await;
+        return command_response(outcome, spec.status, path, c, id);
+    }
     if spec.name == "trash" && query(&r, "tier").as_deref() != Some("2") {
         return problem(
             400,
@@ -1198,6 +1229,26 @@ mod response_projection {
     use serde_json::json;
     use setjoin_pg::{CommandOutcome, Rejection};
 
+    #[test]
+    fn version_protection_requires_one_boolean_and_no_actor() {
+        let decode = |body: &str| {
+            setjoin_http_wire::input::parse_json(body.as_bytes())
+                .ok()
+                .and_then(super::protection_flag)
+        };
+        assert_eq!(decode(r#"{"deleteProtected":true}"#), Some(true));
+        assert_eq!(decode(r#"{"deleteProtected":false}"#), Some(false));
+        for body in [
+            "{}",
+            r#"{"deleteProtected":null}"#,
+            r#"{"deleteProtected":"false"}"#,
+            r#"{"deleteProtected":false,"userId":7}"#,
+            r#"{"deleteProtected":true,"deleteProtected":false}"#,
+        ] {
+            assert_eq!(decode(body), None);
+        }
+    }
+
     #[tokio::test]
     async fn drive_conflicts_and_office_results_keep_their_specific_problem_types() {
         let path = "/drive/files";
@@ -1210,6 +1261,7 @@ mod response_projection {
             ("BZ145", 409, "conflict", "immutable"),
             ("BZ147", 409, "conflict", "duplicate-name"),
             ("BZ150", 409, "conflict", "branch-error"),
+            ("BZ175", 403, "forbidden", "immutable-record"),
             ("BZ321", 404, "notFound", "office-not-found"),
             ("BZ324", 409, "stateMismatch", "office-session-stale"),
             ("BZ325", 409, "conflict", "office-lock-conflict"),

@@ -29,8 +29,8 @@ SELECT lives_ok(format($$ UPDATE drive_file_versions SET preview_status='ready',
                        repeat('c',64), :vid),
                 'rendition-only update is exempted from the WORM guard');
 
--- 4: prune skips gxp spaces entirely.
-SELECT is(drive_version_prune(:gxp_id, 0), 0, 'prune leaves the gxp version untouched (gxp is skipped entirely)');
+-- 4: prune respects the per-version retention window.
+SELECT is(drive_version_prune(:gxp_id, 0), 0, 'prune leaves the in-retention gxp version untouched');
 
 -- 5: put_version's gxp branch extends retain_until via the DEFINER helper
 -- drive_chunks_extend_retention (P1 R5, already wired -- Task 0 Step 2 found

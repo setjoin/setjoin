@@ -82,9 +82,9 @@ BEGIN
     INSERT INTO drive_files (node_id, space_id, content_type) VALUES (v_id, p_space_id, p_content_type);
   END IF;
 
+  PERFORM drive_notify_change(p_space_id, v_id, 'create');
   PERFORM drive_access_audit(p_user_id, p_space_id, 'node.create', 'node', v_id, NULL,
     jsonb_build_object('name', p_name, 'kind', p_kind, 'parentId', p_parent_id), NULL, NULL);
-  PERFORM drive_notify_change(p_space_id, v_id, 'create');
   RETURN v_id;
 END;
 $$ LANGUAGE plpgsql;

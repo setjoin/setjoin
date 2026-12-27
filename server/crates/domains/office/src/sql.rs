@@ -45,12 +45,13 @@ pub const WOPI_LOCK_APPLY: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Reserve the authorized tree before taking the chunk advisory lock for promotion.
 pub const CHUNK_SCOPE_ACL: SqlContract = SqlContract {
     id: "office.chunk_scope_acl",
     domain: "office",
-    sql: "SELECT CASE WHEN s.classification='regular' THEN 'g' ELSE 's'||s.id END FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id JOIN drive_acl_generations g ON g.space_id=s.id WHERE n.id=$3 AND n.space_id=$2 AND s.acl_mode='acl' AND g.epoch=$4 AND drive_runtime_has_node_capability($1,n.id,CASE WHEN n.kind='folder' THEN 'create_child' ELSE 'modify_content' END)",
+    sql: "SELECT CASE WHEN s.classification='regular' THEN 'g' ELSE 's'||s.id END, drive_tree_lock(s.id) FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id JOIN drive_acl_generations g ON g.space_id=s.id WHERE n.id=$3 AND n.space_id=$2 AND s.acl_mode='acl' AND g.epoch=$4 AND drive_runtime_has_node_capability($1,n.id,CASE WHEN n.kind='folder' THEN 'create_child' ELSE 'modify_content' END)",
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,

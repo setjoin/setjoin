@@ -1,17 +1,6 @@
 -- mailserver/sql/reducers/drive_maintenance_sweep.sql
--- pool). P5 Task 6 adds export-grant pruning: the durable e-sig record lives
--- in drive_audit_log forever (export.approve/deny/download), so pruning the
--- operational drive_export_grants row loses nothing. P6 Task 4 adds the
--- two-level trash cadence; P6 Task 5 adds audit-alarm evaluation (no new
--- worker — rides this same tick). Task 10 (C6 part 1) extracted the alarm
--- leg into its own drive_alarm_evaluate() reducer. Task 11 (C6 part 2)
--- measured the remaining legs against the deletion test (CONTEXT.md
--- §Measured duplication): journal/claims/grants are each a single DELETE
--- statement (grants' WHERE just wraps onto multiple lines) — a shallow
--- split, so they stay inline, ponytail-annotated below. The trash cadence
--- (age→destroy) is two loops + a computed retry-until-no-progress pass —
--- a real, independently testable body — so it moved to
--- drive_sweep_age_trash(). WORM retries + tmp-reap stay Go-side (Task 21).
+-- The worker runs audit alarms in their own transaction. Cleanup never
+-- carries an audit lock into tree, generation or entity acquisition.
 -- Chat A2 Task 6 adds the orphan-chunk reaper leg: trg_drive_chunk_zero_ref_fn
 -- (V114) only enqueues onto drive_chunk_gc_queue on an UPDATE OF ref_count,
 -- so a chunk that is registered and STAYS at ref_count=0 (an
@@ -94,12 +83,16 @@ BEGIN
   END IF;
 END $$;
 
-CREATE OR REPLACE FUNCTION drive_maintenance_sweep() RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.drive_maintenance_sweep() RETURNS JSONB
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_journal INT; v_access_journal INT; v_claims INT; v_grants_pruned INT;
   v_aged INT; v_destroyed INT;
-  v_fired INT; v_orphan_chunks INT;
+  v_orphan_chunks INT;
   v_retention_days INT; v_high_water INT;
+  v_spaces bigint[];
+  v_bindings bigint[];
+  v_acl_spaces bigint[];
 BEGIN
   v_retention_days := public.effective_journal_retention_days(90);
   v_high_water     := COALESCE(
@@ -112,23 +105,62 @@ BEGIN
   -- retention even under a concurrent offline_policies increase.
   v_retention_days := GREATEST(v_retention_days, public.effective_journal_retention_days(90));
 
+  -- Reserve all cleanup spaces before locking generations and entities.
+  SELECT space_ids, channel_bindings INTO v_spaces, v_bindings
+    FROM public.drive_cleanup_lock_set(ARRAY(
+      SELECT DISTINCT i.space_id FROM public.drive_access_invalidations i
+       WHERE i.created_at < now() - make_interval(days => v_retention_days)
+      UNION
+      SELECT g.space_id FROM public.drive_export_grants g
+       WHERE g.consumed_at < now() - interval '30 days'
+          OR (g.consumed_at IS NULL AND g.expires_at < now() - interval '7 days')
+      UNION
+      SELECT s.id FROM public.drive_spaces s
+       WHERE EXISTS (SELECT 1 FROM public.drive_upload_claims c
+                      WHERE c.scope_key = 's' || s.id AND c.claimed_at < now() - interval '7 days')
+    ), '{}', true);
+  v_acl_spaces := ARRAY(
+    SELECT g.space_id FROM public.drive_acl_generations g
+     WHERE g.space_id = ANY(v_spaces)
+     ORDER BY g.space_id FOR UPDATE OF g
+  );
+
   WITH doomed AS MATERIALIZED (
     SELECT space_id,max(cursor) AS floor FROM public.drive_access_invalidations
-     WHERE created_at<now()-make_interval(days => v_retention_days) GROUP BY space_id
+     WHERE space_id = ANY(v_acl_spaces)
+       AND created_at<now()-make_interval(days => v_retention_days) GROUP BY space_id
   ), floors AS (
     UPDATE public.drive_acl_generations g
        SET retained_after_cursor=GREATEST(g.retained_after_cursor,d.floor)
-      FROM doomed d WHERE g.space_id=d.space_id RETURNING g.space_id
+      FROM doomed d WHERE g.space_id=d.space_id RETURNING g.space_id, g.retained_after_cursor
   )
   DELETE FROM public.drive_access_invalidations i
-   USING public.drive_acl_generations g
-   WHERE i.space_id=g.space_id AND i.cursor<g.retained_after_cursor;
+   USING floors g
+   WHERE i.space_id = ANY(v_acl_spaces) AND i.space_id=g.space_id AND i.cursor<g.retained_after_cursor;
   GET DIAGNOSTICS v_access_journal=ROW_COUNT;
 
-  -- ponytail: single INSERT...SELECT, inline — reuses drive_chunk_gc_queue,
-  -- no new deletion path. Order vs. the claims DELETE below doesn't matter:
-  -- this only cares whether a NON-expired claim exists, which that DELETE
-  -- (it only removes expired ones) never changes.
+  PERFORM public.drive_cleanup_pin_spaces(v_spaces, v_bindings);
+  -- Regular ('g') claims are global per user and hash, with no space ID.
+  DELETE FROM public.drive_upload_claims
+   WHERE claimed_at < now() - interval '7 days'
+     AND (scope_key = 'g' OR scope_key IN (SELECT 's' || id FROM unnest(v_spaces) t(id))
+          OR NOT EXISTS (SELECT 1 FROM public.drive_spaces s WHERE 's' || s.id = scope_key));
+  GET DIAGNOSTICS v_claims = ROW_COUNT;
+
+  DELETE FROM public.drive_export_grants
+   WHERE space_id = ANY(v_spaces)
+     AND (consumed_at < now() - interval '30 days'
+          OR (consumed_at IS NULL AND expires_at < now() - interval '7 days'));
+  GET DIAGNOSTICS v_grants_pruned = ROW_COUNT;
+
+  -- ── two-level trash cadence (P6 Task 4, spec §3.5) ──────────────────────
+  -- Task 11: the age→destroy cadence itself now lives in
+  -- drive_sweep_age_trash() — a real, independently testable body (two
+  -- loops + a retry-until-no-progress pass), unlike the legs above.
+  SELECT p_aged, p_destroyed INTO v_aged, v_destroyed
+    FROM public.drive_sweep_age_trash(v_spaces, v_bindings);
+
+  -- Trash destruction updates chunk refcounts. Queue orphans only afterwards.
   INSERT INTO public.drive_chunk_gc_queue (scope_key, sha256)
   SELECT c.scope_key, c.sha256
     FROM public.drive_chunks c
@@ -140,30 +172,10 @@ BEGIN
   ON CONFLICT DO NOTHING;
   GET DIAGNOSTICS v_orphan_chunks = ROW_COUNT;
 
-  -- ponytail: 1-line DELETE, inline (same reasoning).
-  DELETE FROM drive_upload_claims WHERE claimed_at < now() - interval '7 days';
-  GET DIAGNOSTICS v_claims = ROW_COUNT;
-  -- ponytail: still a single DELETE statement (the WHERE just wraps across
-  -- lines for the two-branch OR) — extracting it would be a shallow split.
-  DELETE FROM drive_export_grants
-   WHERE (consumed_at IS NOT NULL AND consumed_at < now() - interval '30 days')
-      OR (consumed_at IS NULL AND expires_at < now() - interval '7 days');
-  GET DIAGNOSTICS v_grants_pruned = ROW_COUNT;
-
-  -- ── two-level trash cadence (P6 Task 4, spec §3.5) ──────────────────────
-  -- Task 11: the age→destroy cadence itself now lives in
-  -- drive_sweep_age_trash() — a real, independently testable body (two
-  -- loops + a retry-until-no-progress pass), unlike the legs above.
-  SELECT p_aged, p_destroyed INTO v_aged, v_destroyed FROM drive_sweep_age_trash();
-
-  -- ── audit-alarm evaluation (P6 Task 5, spec §9.3) ───────────────────────
-  -- Task 10: the evaluator itself now lives in drive_alarm_evaluate().
-  v_fired := drive_alarm_evaluate();
-
   RETURN jsonb_build_object('journalPruned', v_journal,
                             'accessJournalPruned',v_access_journal,'claimsPruned', v_claims,
                             'grantsPruned', v_grants_pruned,
                             'trashAged', v_aged, 'trashDestroyed', v_destroyed,
-                            'alarmsFired', v_fired, 'orphanChunksQueued', v_orphan_chunks);
+                            'orphanChunksQueued', v_orphan_chunks);
 END;
-$$ LANGUAGE plpgsql;
+$$;

@@ -2,10 +2,7 @@
 -- P6 Task 4 adds the two-level trash cadence assertions (tier-1 aging,
 -- tier-2 grace-expiry hard-destroy leaf-first, gxp-in-retention survival) to
 -- the SAME single drive_maintenance_sweep() call the journal/claims/grants
--- assertions already share below. P6 Task 5 adds a SECOND, separate
--- drive_maintenance_sweep() call for audit-alarm evaluation (needs its own
--- clean read of drive_audit_log timing, after the trash-cadence fixtures'
--- own audit rows have already landed). Chat A2 Task 6 adds the orphan-chunk
+-- assertions already share below. Alarm evaluation runs separately. Chat A2 Task 6 adds the orphan-chunk
 -- reaper assertions to the SAME first sweep call: chunk repeat('9',64) below
 -- was already an orphan (registered, never put into a version, claim aged
 -- past 7 days) — it just wasn't being asserted on beyond its claim row.
@@ -144,35 +141,26 @@ SELECT ok(((:'sweep_result')::jsonb->>'trashDestroyed')::int >= 2,
 SELECT set_config('app.capture_notify', 'on', true);
 SELECT drive_access_audit(:u, :sid3, 'export.deny', 'version', :gxp_node, NULL, NULL, NULL, NULL)
   FROM generate_series(1, 5);
-SELECT lives_ok($$ SELECT drive_maintenance_sweep() $$, 'sweep evaluates alarms without error');
+SELECT is(drive_alarm_evaluate(), 1, 'standalone evaluator fires the threshold alarm');
 SELECT is((SELECT count(*) FROM drive_audit_log WHERE action = 'alarm.fire' AND target_type = 'alarm')::int,
           1, 'alarm fired exactly once, self-recorded on the chain');
 SELECT ok((SELECT count(*) FROM _test_notify_log WHERE channel = 'drive-alarm')::int >= 1,
           'admins notified via app_notify');
--- rate limit: a second sweep inside the same window does NOT re-fire
-SELECT lives_ok($$ SELECT drive_maintenance_sweep() $$, 'second in-window sweep lives');
+SELECT is(drive_alarm_evaluate(), 0, 'no repeat inside the window');
 SELECT is((SELECT count(*) FROM drive_audit_log WHERE action = 'alarm.fire')::int, 1,
           'exactly once per rule per window');
 -- the chain stays valid with the self-recorded alarm.fire row on it (I-8 interplay)
 SELECT ok((SELECT bool_and(valid) FROM verify_drive_audit_chain(:sid3)),
           'chain verifies green with the self-recorded alarm.fire row on it');
 
--- Task 10 (C6 part 1): drive_alarm_evaluate() is the extracted evaluator the
--- sweep now delegates to — prove the extraction is behavior-identical by
--- running the FULL sweep and the standalone evaluator against the exact
--- same seeded, un-fired state (a savepoint rewinds the sweep's side effects,
--- including its own self-dedupe alarm.fire row, before the direct call).
+-- Cleanup must leave a pending alarm for the standalone worker step.
 INSERT INTO admin_role_assignments (user_id, role_group_id, granted_by) VALUES (:u, 1, :u)
   ON CONFLICT DO NOTHING;
 SELECT drive_alarm_create(:u, NULL, 'lock.*', 3, 10) AS extract_rule \gset
 SELECT drive_access_audit(:u, :sid3, 'lock.acquire', 'node', :gxp_node, NULL, NULL, NULL, NULL)
   FROM generate_series(1, 3);
-SAVEPOINT extract_equiv;
-SELECT (drive_maintenance_sweep()->>'alarmsFired')::int AS via_sweep \gset
-ROLLBACK TO SAVEPOINT extract_equiv;
-SELECT drive_alarm_evaluate() AS via_direct \gset
-SELECT is(:via_direct, :via_sweep,
-          'drive_alarm_evaluate() called directly fires the same count the sweep reports');
+SELECT drive_maintenance_sweep();
+SELECT is(drive_alarm_evaluate(), 1, 'cleanup leaves the matching rule for alarm evaluation');
 
 SELECT * FROM finish();
 ROLLBACK;

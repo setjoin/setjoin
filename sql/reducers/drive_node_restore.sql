@@ -14,14 +14,14 @@ BEGIN
       HINT='{"type":"notFound","detail":"node not found or not trashed"}';
   END IF;
   PERFORM public.drive_tree_lock(v_space);
+  PERFORM public.drive_require_node_mutation_capability(
+    p_user_id,p_node_id,'delete');
   SELECT space_id,parent_id INTO v_space,v_parent FROM public.drive_nodes
    WHERE id=p_node_id AND deleted_at IS NOT NULL FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'node not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"node not found or not trashed"}';
   END IF;
-  PERFORM public.drive_require_node_mutation_capability(
-    p_user_id,p_node_id,'delete');
   IF v_parent IS NULL THEN
     PERFORM public.drive_require_space_root_mutation_capability(
       p_user_id,v_space,'create_child');
@@ -40,7 +40,7 @@ BEGIN
         HINT='{"type":"nameUnavailable","detail":"name unavailable"}';
   END;
 
-  PERFORM drive_access_audit(p_user_id, v_space, 'node.restore', 'node', p_node_id, NULL, NULL, NULL, NULL);
   PERFORM drive_notify_change(v_space, p_node_id, 'restore');
+  PERFORM drive_access_audit(p_user_id, v_space, 'node.restore', 'node', p_node_id, NULL, NULL, NULL, NULL);
 END;
 $$ LANGUAGE plpgsql;

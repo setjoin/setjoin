@@ -24,6 +24,7 @@ CREATE OR REPLACE FUNCTION chat_org_default_set(
 ) RETURNS void AS $$
 DECLARE
     v_new_user_id bigint;
+    v_users bigint[];
     v_any_added   boolean := false;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM users WHERE id = p_admin_user_id AND is_local_admin = TRUE) THEN
@@ -47,6 +48,14 @@ BEGIN
     END IF;
 
     IF p_on THEN
+        -- org_default_channels itself has a channel FK. Reserve every
+        -- backfill user before that FK can take a channel KEY SHARE.
+        v_users := ARRAY(SELECT u.id FROM users u WHERE u.enabled
+                          AND NOT is_guest_account(u.id) ORDER BY u.id);
+        FOREACH v_new_user_id IN ARRAY v_users LOOP
+            PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || v_new_user_id::text));
+        END LOOP;
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || p_channel_id::text));
         INSERT INTO org_default_channels (channel_id) VALUES (p_channel_id)
           ON CONFLICT (channel_id) DO NOTHING;
         -- Mark → backfill-join ALL existing enabled users in one shot
@@ -62,7 +71,7 @@ BEGIN
         FOR v_new_user_id IN
             INSERT INTO chat_channel_members (channel_id, user_id, role)
               SELECT p_channel_id, u.id, 'member' FROM users u
-               WHERE u.enabled
+               WHERE u.id = ANY(v_users) AND u.enabled
                  -- Guest exclusion (spec §4.1): org-default membership is an
                  -- org-people concept; guests join only by explicit add.
                  AND NOT is_guest_account(u.id)
@@ -99,15 +108,22 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION chat_autojoin_defaults(p_user_id bigint) RETURNS void AS $$
 DECLARE
     v_channel_id bigint;
+    v_channels bigint[];
 BEGIN
     -- Guests never autojoin org defaults (spec §4.1) — silent no-op, not a
     -- raise: this runs inside provisioning seams that must not fail.
     IF is_guest_account(p_user_id) THEN
         RETURN;
     END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_user_id::text));
+    v_channels := ARRAY(SELECT channel_id FROM org_default_channels ORDER BY channel_id);
+    FOREACH v_channel_id IN ARRAY v_channels LOOP
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_channel_id::text));
+    END LOOP;
     FOR v_channel_id IN
         INSERT INTO chat_channel_members (channel_id, user_id, role)
           SELECT odc.channel_id, p_user_id, 'member' FROM org_default_channels odc
+           WHERE odc.channel_id = ANY(v_channels) ORDER BY odc.channel_id
           ON CONFLICT (channel_id, user_id) DO NOTHING
           RETURNING channel_id
     LOOP

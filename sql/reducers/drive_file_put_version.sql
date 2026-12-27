@@ -27,12 +27,23 @@ DECLARE
   v_auto_branch_id BIGINT;
   v_bname TEXT; v_candidate TEXT; v_bn INT;
 BEGIN
+  -- The first lookup only identifies the tree. Re-read the file and ACL
+  -- generation under that reservation before locking any ref or checkout.
+  SELECT n.space_id INTO v_space FROM public.drive_nodes n
+   WHERE n.id = p_file_node_id AND n.kind = 'file' AND n.deleted_at IS NULL
+     AND public.drive_user_has_space_access(p_user_id,n.space_id);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space);
   SELECT n.space_id,s.classification,s.retention_days,s.acl_mode,g.epoch,
          CASE WHEN s.classification = 'regular' THEN 'g' ELSE 's' || s.id END
     INTO v_space,v_class,v_ret,v_acl_mode,v_acl_epoch,v_scope
     FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id
     JOIN drive_acl_generations g ON g.space_id=s.id
-   WHERE n.id = p_file_node_id AND n.kind = 'file' AND n.deleted_at IS NULL;
+   WHERE n.id = p_file_node_id AND n.space_id = v_space
+     AND n.kind = 'file' AND n.deleted_at IS NULL;
   IF v_space IS NULL THEN
     RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"file not found"}';
@@ -199,7 +210,16 @@ BEGIN
           p_content_sha256, p_size, p_content_type, p_user_id, p_device_label, p_note)
   RETURNING id INTO v_vid;
 
-  INSERT INTO drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
+  -- Consume global claims before the manifest trigger locks shared chunks.
+  DELETE FROM public.drive_upload_claims
+   WHERE user_id = p_user_id AND scope_key = v_scope
+     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
+  DELETE FROM public.drive_upload_authorizations
+   WHERE user_id=p_user_id AND space_id=v_space AND target_node_id=p_file_node_id
+     AND scope_key=v_scope
+     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
+
+  INSERT INTO public.drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
   SELECT v_vid, (m.ord - 1)::int, v_scope, m.c->>'sha256'
     FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord);
 
@@ -225,9 +245,6 @@ BEGIN
             p_branch_id, p_base_version_id IS NULL)
     RETURNING id INTO v_auto_branch_id;
     UPDATE drive_file_versions SET branch_id = v_auto_branch_id WHERE id = v_vid;
-    PERFORM drive_access_audit(p_user_id, v_space, 'branch.create', 'branch', v_auto_branch_id,
-      NULL, jsonb_build_object('name', v_candidate, 'fileNodeId', p_file_node_id, 'auto', true),
-      NULL, 'auto');
     -- Fan-out (Task 8): best-effort, never unwinds the save.
     BEGIN
       PERFORM drive_notify_event('branch.conflict', p_user_id, v_space, p_file_node_id, v_auto_branch_id);
@@ -247,21 +264,18 @@ BEGIN
       now() + make_interval(days => v_ret));
   END IF;
 
-  DELETE FROM drive_upload_claims
-   WHERE user_id = p_user_id AND scope_key = v_scope
-     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
-  DELETE FROM drive_upload_authorizations
-   WHERE user_id=p_user_id AND space_id=v_space AND target_node_id=p_file_node_id
-     AND scope_key=v_scope
-     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
-
+  PERFORM drive_notify_change(v_space, p_file_node_id,
+    CASE WHEN p_branch_id IS NULL AND v_ref_head IS NULL THEN 'create' ELSE 'update' END);
+  IF v_conflict THEN
+    PERFORM drive_access_audit(p_user_id, v_space, 'branch.create', 'branch', v_auto_branch_id,
+      NULL, jsonb_build_object('name', v_candidate, 'fileNodeId', p_file_node_id, 'auto', true),
+      NULL, 'auto');
+  END IF;
   PERFORM drive_access_audit(p_user_id, v_space, 'version.create', 'version', v_vid, NULL,
     jsonb_build_object('fileNodeId', p_file_node_id, 'sha256', p_content_sha256,
                        'size', p_size, 'conflict', v_conflict,
                        'branchId', CASE WHEN v_conflict THEN v_auto_branch_id ELSE p_branch_id END),
     NULL, NULL);
-  PERFORM drive_notify_change(v_space, p_file_node_id,
-    CASE WHEN p_branch_id IS NULL AND v_ref_head IS NULL THEN 'create' ELSE 'update' END);
 
   RETURN jsonb_build_object('versionId', v_vid, 'conflict', v_conflict,
     'branchId', CASE WHEN v_conflict THEN v_auto_branch_id ELSE p_branch_id END,

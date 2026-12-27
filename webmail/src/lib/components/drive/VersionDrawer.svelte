@@ -14,7 +14,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { Badge, Button, Dialog, Drawer, IconButton, Spinner, Tabs, Tooltip, type DrawerMode } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
-	import { editorErrorKey, isUnauthorizedError, isAccessLostError } from '$lib/drive/errors';
+	import { editorErrorKey, isUnauthorizedError, isAccessLostError, isUnknownOutcomeError } from '$lib/drive/errors';
 	import CompareView from './CompareView.svelte';
 	import ExportRequestButton from './ExportRequestButton.svelte';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
@@ -58,7 +58,7 @@
 		/** Opens the in-app SecureViewer (P3) for a secure/gxp version — regular
 		 *  spaces keep the plain download link instead (spec §8.1). */
 		onView: (version: DriveVersion) => void;
-		/** Fired after a label add/remove so the parent can re-fetch versions. */
+		/** Refresh version metadata after label or protection changes. */
 		onLabelsChanged?: () => void;
 		/** Retry callback when loading the version list failed. */
 		onRetryVersions?: () => void;
@@ -460,6 +460,52 @@
 		group?.querySelector<HTMLButtonElement>('.vd__add button')?.focus();
 	}
 
+	let protectionBusy = $state<number | null>(null);
+	let protectionRequest: symbol | undefined;
+	$effect(() => {
+		void fileId;
+		protectionRequest = undefined;
+		protectionBusy = null;
+	});
+	type ProtectionReceipt = Awaited<ReturnType<typeof api.setVersionDeleteProtection>>;
+	let protectionReceipts = $state<Partial<Record<number, ProtectionReceipt>>>({});
+	$effect(() => {
+		void versions;
+		void fileId;
+		protectionReceipts = {};
+	});
+
+	async function toggleProtection(version: DriveVersion) {
+		const target = fileId;
+		const state = protectionReceipts[version.id] ?? version;
+		if (version.canSetDeleteProtection !== true || protectionBusy !== null || state.legalHoldActive || state.wormActive) return;
+		const request = Symbol();
+		protectionRequest = request;
+		protectionBusy = version.id;
+		try {
+			const receipt = await api.setVersionDeleteProtection(version.id, !state.deleteProtected);
+			if (target !== fileId || request !== protectionRequest) return;
+			if (receipt.versionId !== version.id || receipt.deleteProtected !== !state.deleteProtected) {
+				reject('protection-' + version.id, null);
+			} else {
+				protectionReceipts[version.id] = receipt;
+				notice = { action: 'protection-' + version.id, message: 'drive.protection.saved' };
+			}
+			onLabelsChanged?.();
+		} catch (error) {
+			if (target !== fileId || request !== protectionRequest) return;
+			reject('protection-' + version.id, error);
+			if (isUnauthorizedError(error)) onSessionExpired?.();
+			else if (isAccessLostError(error)) onAccessLost?.(error);
+			else if (isUnknownOutcomeError(error)) onLabelsChanged?.();
+		} finally {
+			if (request === protectionRequest) {
+				protectionRequest = undefined;
+				protectionBusy = null;
+			}
+		}
+	}
+
 	async function submitLabel(versionId: number): Promise<void> {
 		const target = node.id;
 		const label = labelValue.trim();
@@ -818,6 +864,8 @@
 				<ol class="vd__list">
 					{#each lane.versions as version (version.id)}
 						{@const isCurrent = version.id === node.headVersionId}
+						{@const protection = protectionReceipts[version.id] ?? version}
+						{@const retained = protection.legalHoldActive || protection.wormActive}
 						<li class="vd__row" aria-current={isCurrent ? 'true' : undefined} aria-label={t('drive.office.version', { id: String(version.id) })}>
 							<div class="vd__row-head">
 								<strong>{t('drive.office.version', { id: String(version.id) })}</strong>
@@ -838,6 +886,33 @@
 								<span class="vd__size">{formatBytes(version.size)}</span>
 								{#if version.note}<span class="vd__note">{version.note}</span>{/if}
 							</div>
+							{#if protection.effectiveDeleteProtected || protection.deleteProtected || retained || version.canSetDeleteProtection}
+								<div class="vd__labels" data-version-protection={version.id}>
+									{#if protection.deleteProtected}
+										<Badge variant="accent" label={t('drive.protection.tag')} />
+									{/if}
+									{#if protection.legalHoldActive}
+										<Badge variant="warning" label={t('drive.protection.hold')} />
+									{/if}
+									{#if protection.wormActive}
+										<Badge variant="warning" label={t('drive.protection.worm')} />
+									{/if}
+									{#if version.canSetDeleteProtection === true && !protection.legalHoldActive}
+										<Button variant="secondary" size="sm" data-toggle-protection={version.id}
+											disabled={protectionBusy !== null || retained}
+											aria-busy={protectionBusy === version.id}
+											aria-describedby={description('protection-' + version.id, retained ? 'retained-' + version.id : undefined)}
+											onclick={() => toggleProtection(version)}
+										>{t(protection.deleteProtected ? 'drive.protection.remove' : 'drive.protection.add')}</Button>
+									{/if}
+									{#if retained}
+										<span class="vd__hint" id={uid + '-retained-' + version.id}>
+											{#if protection.legalHoldActive}{t('drive.protection.chatHeld')}{/if}
+											{#if protection.wormActive}{t('drive.protection.retained')}{/if}
+										</span>
+									{/if}
+								</div>
+							{/if}
 							{#if version.labels.length > 0 || canWrite}
 								<div class="vd__labels">
 									{#each version.labels as label (label)}

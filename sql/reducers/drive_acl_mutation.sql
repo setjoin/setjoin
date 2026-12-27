@@ -314,6 +314,7 @@ CREATE OR REPLACE FUNCTION drive_acl_expire_due(
 ) RETURNS integer LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
 DECLARE v_grant drive_acl_grants%ROWTYPE; v_count integer:=0; v_bump record;
+  v_due public.drive_acl_grants[];
 BEGIN
   IF p_limit NOT BETWEEN 1 AND 5000 THEN
     RAISE EXCEPTION 'invalid Drive ACL expiry limit' USING ERRCODE='BZ252',
@@ -321,11 +322,13 @@ BEGIN
   END IF;
   PERFORM public.drive_tree_lock(p_space_id);
   PERFORM 1 FROM public.drive_acl_generations WHERE space_id=p_space_id FOR UPDATE;
-  FOR v_grant IN
-    SELECT * FROM public.drive_acl_grants
+  -- Lock the bounded grant batch before invalidating any bound artifacts.
+  v_due := ARRAY(
+    SELECT g FROM public.drive_acl_grants g
      WHERE space_id=p_space_id AND state='active' AND expires_at<=now()
      ORDER BY expires_at,id FOR UPDATE SKIP LOCKED LIMIT p_limit
-  LOOP
+  );
+  FOREACH v_grant IN ARRAY v_due LOOP
     UPDATE public.drive_acl_grants SET state='expired' WHERE id=v_grant.id;
     IF v_grant.subject_kind='group' THEN
       SELECT * INTO v_bump FROM public.drive_acl_bump_group(
@@ -334,10 +337,12 @@ BEGIN
       SELECT * INTO v_bump FROM public.drive_acl_bump(
         p_space_id,'user',v_grant.subject_user_id,v_grant.node_id,'expire');
     END IF;
+    v_count:=v_count+1;
+  END LOOP;
+  FOREACH v_grant IN ARRAY v_due LOOP
     PERFORM public.drive_access_audit(v_grant.created_by,p_space_id,'acl.expire',
       'acl_grant',v_grant.id,jsonb_build_object('state','active'),
       jsonb_build_object('state','expired'),NULL,'automatic bounded expiry');
-    v_count:=v_count+1;
   END LOOP;
   RETURN v_count;
 END;
@@ -349,8 +354,11 @@ CREATE OR REPLACE FUNCTION drive_acl_migrate_folder_admins(
   p_actor_user_id bigint,p_space_id bigint,p_expected_epoch bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
-DECLARE v_row record; v_epoch bigint; v_migrated int:=0; v_dropped int:=0; v_bump record;
+DECLARE v_row public.drive_folder_admins%ROWTYPE; v_epoch bigint; v_migrated int:=0; v_dropped int:=0; v_bump record;
   v_key text; v_digest text;
+  v_rows public.drive_folder_admins[] := '{}';
+  v_stale boolean[] := '{}';
+  v_index integer := 0;
 BEGIN
   IF NOT public.drive_runtime_has_space_root_capability(
        p_actor_user_id,p_space_id,'manage_acl')
@@ -369,12 +377,11 @@ BEGIN
   FOR v_row IN SELECT fa.* FROM public.drive_folder_admins fa
     WHERE fa.space_id=p_space_id ORDER BY fa.node_id,fa.user_id FOR UPDATE
   LOOP
-    IF NOT public.drive_user_has_space_access(v_row.user_id,p_space_id) THEN
+    v_rows := array_append(v_rows,v_row);
+    v_stale := array_append(v_stale,NOT public.drive_user_has_space_access(v_row.user_id,p_space_id));
+    IF v_stale[cardinality(v_stale)] THEN
       DELETE FROM public.drive_folder_admins
        WHERE node_id=v_row.node_id AND user_id=v_row.user_id;
-      PERFORM public.drive_access_audit(p_actor_user_id,p_space_id,'folderadmin.revoke',
-        'node',v_row.node_id,jsonb_build_object('userId',v_row.user_id::text),NULL,
-        NULL,'stale folder-admin dropped during ACL migration');
       v_dropped:=v_dropped+1;
       CONTINUE;
     END IF;
@@ -389,9 +396,6 @@ BEGIN
     ON CONFLICT(space_id,idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING;
     DELETE FROM public.drive_folder_admins
      WHERE node_id=v_row.node_id AND user_id=v_row.user_id;
-    PERFORM public.drive_access_audit(p_actor_user_id,p_space_id,'folderadmin.grant',
-      'node',v_row.node_id,NULL,jsonb_build_object('userId',v_row.user_id::text,
-      'source','legacy_folder_admin'),NULL,'migrated to scoped ACL grant');
     v_migrated:=v_migrated+1;
   END LOOP;
   IF v_migrated+v_dropped>0 THEN
@@ -399,6 +403,19 @@ BEGIN
       p_space_id,'all',NULL,NULL,'full_reconcile');
     v_epoch:=v_bump.epoch;
   END IF;
+  -- Preserve audit order and payloads, after the final epoch bump.
+  FOREACH v_row IN ARRAY v_rows LOOP
+    v_index := v_index+1;
+    IF v_stale[v_index] THEN
+      PERFORM public.drive_access_audit(p_actor_user_id,p_space_id,'folderadmin.revoke',
+        'node',v_row.node_id,jsonb_build_object('userId',v_row.user_id::text),NULL,
+        NULL,'stale folder-admin dropped during ACL migration');
+    ELSE
+      PERFORM public.drive_access_audit(p_actor_user_id,p_space_id,'folderadmin.grant',
+        'node',v_row.node_id,NULL,jsonb_build_object('userId',v_row.user_id::text,
+        'source','legacy_folder_admin'),NULL,'migrated to scoped ACL grant');
+    END IF;
+  END LOOP;
   RETURN jsonb_build_object('spaceId',p_space_id::text,'migrated',v_migrated,
     'droppedStale',v_dropped,'epoch',v_epoch::text);
 END;

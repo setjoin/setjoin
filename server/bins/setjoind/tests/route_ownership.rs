@@ -199,7 +199,7 @@ fn every_registration_has_one_listener_and_owner() {
         (13, Nested(Meet), LocalRust, 39),
         (14, Outer, LocalRust, 10),
         (14, Scope::App(Drive), LocalRust, 1),
-        (14, Nested(Drive), LocalRust, 68),
+        (14, Nested(Drive), LocalRust, 69),
         (15, Outer, LocalRust, 9),
         (16, Outer, LocalRust, 3),
         (17, Outer, LocalRust, 16),

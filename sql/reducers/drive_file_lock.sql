@@ -37,17 +37,23 @@ BEGIN
     RAISE EXCEPTION 'not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"file not found"}';
   END IF;
+  PERFORM public.drive_require_node_capability(p_user_id,p_node_id,'modify_content');
+  PERFORM public.drive_tree_lock(v_space_id);
   PERFORM public.drive_require_node_mutation_capability(
     p_user_id,p_node_id,'modify_content');
+  PERFORM 1 FROM public.drive_files f JOIN public.drive_nodes n ON n.id = f.node_id
+   WHERE f.node_id = p_node_id AND f.space_id = v_space_id AND n.space_id = v_space_id
+     AND n.deleted_at IS NULL AND n.purged_at IS NULL
+   FOR UPDATE OF f;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
   IF p_branch_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM drive_file_branches b
        WHERE b.id = p_branch_id AND b.file_node_id = p_node_id AND b.status IN ('open','review')) THEN
     RAISE EXCEPTION 'unknown branch' USING ERRCODE='BZ150',
       HINT='{"type":"branchError","detail":"branch not open on this file"}';
   END IF;
-
-  -- Serialize (batch-1 #1): every concurrent drive_file_lock call for this
-  -- exact node_id blocks here until this call's transaction ends.
-  PERFORM 1 FROM drive_files WHERE node_id = p_node_id FOR UPDATE;
 
   v_version_id := COALESCE(p_version_id,
     (SELECT COALESCE(b.head_version_id, f.head_version_id)

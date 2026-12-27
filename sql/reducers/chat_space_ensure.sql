@@ -83,10 +83,10 @@ BEGIN
     RETURN v_space_id;
   END IF;
 
+  PERFORM drive_notify_change(v_space_id, 0, 'space');  -- node_id 0 sentinel (R3), drive_space_create parity
   PERFORM drive_access_audit(p_user_id, v_space_id, 'space.create', 'space', v_space_id, NULL,
     jsonb_build_object('name', v_name, 'classification', v_class, 'chatChannelId', p_channel_id),
     NULL, NULL);
-  PERFORM drive_notify_change(v_space_id, 0, 'space');  -- node_id 0 sentinel (R3), drive_space_create parity
   RETURN v_space_id;
 END;
 $$;

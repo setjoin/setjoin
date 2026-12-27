@@ -21,6 +21,15 @@ DECLARE
   v_class  TEXT;
   v_policy JSONB := COALESCE(p_export_policy, '{}'::jsonb);
 BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.drive_spaces s WHERE s.id=p_space_id
+       AND (public.drive_runtime_has_space_root_capability(p_user_id,s.id,'manage_acl')
+            OR public.drive_has_admin_perm(p_user_id, 'drive.manage'))
+  ) THEN
+    RAISE EXCEPTION 'space not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"space not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(p_space_id);
   IF NOT public.drive_runtime_has_space_root_capability(
        p_user_id,p_space_id,'manage_acl')
      AND NOT drive_has_admin_perm(p_user_id, 'drive.manage') THEN
@@ -91,8 +100,8 @@ BEGIN
       HINT='{"type":"notFound","detail":"space not found"}';
   END IF;
 
+  PERFORM drive_notify_change(p_space_id, 0, 'space');
   PERFORM drive_access_audit(p_user_id, p_space_id, 'policy.change', 'space', p_space_id,
     jsonb_build_object('exportPolicy', v_old), jsonb_build_object('exportPolicy', v_policy), NULL, NULL);
-  PERFORM drive_notify_change(p_space_id, 0, 'space');
 END;
 $$ LANGUAGE plpgsql;

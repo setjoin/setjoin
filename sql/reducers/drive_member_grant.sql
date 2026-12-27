@@ -55,6 +55,9 @@ BEGIN
       USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"guest accounts cannot receive direct Drive grants"}';
   END IF;
 
+  PERFORM public.drive_tree_lock(p_space_id);
+  PERFORM public.drive_require_space_root_mutation_capability(
+    p_user_id,p_space_id,'manage_acl');
   SELECT * INTO v_space FROM public.drive_spaces WHERE id = p_space_id;
 
   -- BZ175 belt (DES-009 D2, meeting-space parity Meet B2): chat-bound and
@@ -97,27 +100,24 @@ BEGIN
       v_match.winner_policy_id, v_resolved.kind, v_resolved.ref,
       coalesce((SELECT (value)::int FROM public.system_config WHERE key = 'approval.request_ttl_minutes'), 2880));
 
-    PERFORM public.drive_access_audit(p_user_id, p_space_id, 'share.requested', 'member', p_grantee, NULL,
-      jsonb_build_object('userId', p_grantee, 'role', p_role, 'requestId', v_req_id), NULL, NULL);
-    RETURN jsonb_build_object('status', 'pending', 'requestId', v_req_id);
+  ELSE
+    INSERT INTO public.drive_space_members (space_id, user_id, role, granted_by)
+    VALUES (p_space_id, p_grantee, p_role, p_user_id)
+    ON CONFLICT (space_id, user_id) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by;
+
+    IF v_space.acl_mode='acl' THEN
+      SELECT * INTO v_bump FROM public.drive_acl_bump(
+        p_space_id,'user',p_grantee,NULL,'member_grant');
+    END IF;
+    PERFORM public.drive_notify_change(p_space_id, 0, 'member');
+    PERFORM public.drive_access_audit(p_user_id, p_space_id, 'member.grant', 'member', p_grantee, NULL,
+      jsonb_build_object('userId', p_grantee, 'role', p_role), NULL, NULL);
+    RETURN jsonb_build_object('status', 'granted');
   END IF;
 
-  PERFORM public.drive_tree_lock(p_space_id);
-  PERFORM public.drive_require_space_root_mutation_capability(
-    p_user_id,p_space_id,'manage_acl');
-
-  INSERT INTO public.drive_space_members (space_id, user_id, role, granted_by)
-  VALUES (p_space_id, p_grantee, p_role, p_user_id)
-  ON CONFLICT (space_id, user_id) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by;
-
-  PERFORM public.drive_access_audit(p_user_id, p_space_id, 'member.grant', 'member', p_grantee, NULL,
-    jsonb_build_object('userId', p_grantee, 'role', p_role), NULL, NULL);
-  IF v_space.acl_mode='acl' THEN
-    SELECT * INTO v_bump FROM public.drive_acl_bump(
-      p_space_id,'user',p_grantee,NULL,'member_grant');
-  END IF;
-  PERFORM public.drive_notify_change(p_space_id, 0, 'member');
-  RETURN jsonb_build_object('status', 'granted');
+  PERFORM public.drive_access_audit(p_user_id, p_space_id, 'share.requested', 'member', p_grantee, NULL,
+    jsonb_build_object('userId', p_grantee, 'role', p_role, 'requestId', v_req_id), NULL, NULL);
+  RETURN jsonb_build_object('status', 'pending', 'requestId', v_req_id);
 END;
 $$ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public;
 

@@ -50,11 +50,11 @@ BEGIN
     RETURN v_space_id;
   END IF;
 
+  PERFORM drive_notify_change(v_space_id, 0, 'space');
   PERFORM drive_access_audit(v_owner, v_space_id, 'space.create', 'space', v_space_id, NULL,
     jsonb_build_object('name', 'Meeting — ' || COALESCE(v_title, p_meeting_id::text),
                        'classification', 'regular', 'meetingId', p_meeting_id),
     NULL, NULL);
-  PERFORM drive_notify_change(v_space_id, 0, 'space');
   RETURN v_space_id;
 END;
 $$;

@@ -15,15 +15,25 @@ CREATE OR REPLACE FUNCTION drive_export_consume(
 ) RETURNS jsonb AS $$
 DECLARE
   v_grant record;
+  v_space_id bigint;
 BEGIN
   IF p_token_hash !~ '^[0-9a-f]{64}$' THEN
     RAISE EXCEPTION 'export grant invalid' USING ERRCODE = 'BZ146',
       HINT = '{"type":"invalidGrant","detail":"token malformed"}';
   END IF;
 
+  SELECT g.space_id INTO v_space_id FROM public.drive_export_grants g
+   WHERE g.token_hash = p_token_hash AND g.grantee = p_user_id
+     AND g.consumed_at IS NULL AND g.revoked_at IS NULL AND g.expires_at > now();
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'export grant invalid' USING ERRCODE = 'BZ146',
+      HINT = '{"type":"invalidGrant","detail":"grant unknown, expired, consumed, or not yours"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space_id);
+
   SELECT g.id, g.version_id, g.space_id, g.action INTO v_grant
     FROM drive_export_grants g
-    JOIN drive_spaces s ON s.id = g.space_id
+    JOIN drive_spaces s ON s.id = g.space_id AND s.id = v_space_id
     JOIN drive_file_versions v ON v.id=g.version_id
    WHERE g.token_hash = p_token_hash AND g.grantee = p_user_id
      AND g.consumed_at IS NULL AND g.revoked_at IS NULL AND g.expires_at > now()
@@ -51,7 +61,7 @@ BEGIN
       HINT = '{"type":"invalidGrant","detail":"grant unknown, expired, consumed, or not yours"}';
   END IF;
 
-  UPDATE drive_export_grants SET consumed_at = now() WHERE id = v_grant.id;
+  UPDATE drive_export_grants SET consumed_at = now() WHERE id = v_grant.id AND grantee = p_user_id AND space_id = v_space_id;
 
   PERFORM drive_access_audit(p_user_id, v_grant.space_id,
                              CASE v_grant.action WHEN 'print' THEN 'export.print' ELSE 'export.download' END,

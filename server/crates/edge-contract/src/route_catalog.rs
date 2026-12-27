@@ -1380,6 +1380,7 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("GET", "/drive/spaces/{id}/trash"),
             ("GET", "/drive/spaces/{id}/tree"),
             ("GET", "/drive/versions/{id}/content"),
+            ("POST", "/drive/versions/{id}/delete-protection"),
             ("POST", "/drive/versions/{id}/labels"),
             ("DELETE", "/drive/versions/{id}/labels/{label}"),
             ("GET", "/drive/versions/{id}/preview"),

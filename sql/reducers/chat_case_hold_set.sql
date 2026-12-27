@@ -22,7 +22,8 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_status  TEXT;
   v_hold_id BIGINT;
-  v_ch      RECORD;
+  v_channels bigint[];
+  v_channel bigint;
 BEGIN
   IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.chat_compliance'), FALSE) THEN
     RAISE EXCEPTION 'chat compliance is disabled' USING ERRCODE='BZ197',
@@ -52,7 +53,7 @@ BEGIN
       HINT='{"type":"invalidArguments","detail":"channel not found"}';
   END IF;
 
-  -- L4 both-miss race lock, BEFORE the idempotence check and the snapshot.
+  -- Serialize the custodian snapshot with membership and release at L1.
   IF p_custodian_user_id IS NOT NULL THEN
     PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_custodian_user_id::text));
   ELSE
@@ -69,14 +70,14 @@ BEGIN
   VALUES (p_case_id, p_custodian_user_id, p_channel_id, p_reason, p_admin_user_id)
   RETURNING id INTO v_hold_id;
 
-  -- Coverage snapshot (L4): memberships UNION authored channels, or the one
+  -- Coverage snapshot: memberships UNION authored channels, or the one
   -- channel for scope B. UNION (not UNION ALL) dedups across the legs.
   -- review F3: the authored-channels leg is index-only on
   -- chat_messages_author_idx (author_id, channel_id) — V128 — so this DISTINCT
   -- scan stays cheap while running INSIDE the txn that holds the custodian's
   -- chat_hold_user_ advisory lock (a full seq scan here would serialize every
   -- concurrent hold-set/join on that custodian behind it).
-  FOR v_ch IN
+  v_channels := ARRAY(
     SELECT cm.channel_id FROM chat_channel_members cm
      WHERE p_custodian_user_id IS NOT NULL AND cm.user_id = p_custodian_user_id
     UNION
@@ -84,12 +85,18 @@ BEGIN
      WHERE p_custodian_user_id IS NOT NULL AND m.author_id = p_custodian_user_id
     UNION
     SELECT p_channel_id WHERE p_channel_id IS NOT NULL
-  LOOP
+    ORDER BY channel_id
+  );
+  -- Freeze the whole set at L3 before any mapping FK takes L4.
+  FOREACH v_channel IN ARRAY v_channels LOOP
+    PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_channel::text));
+  END LOOP;
+  FOREACH v_channel IN ARRAY v_channels LOOP
     INSERT INTO chat_case_hold_channels (hold_id, channel_id, source)
-    VALUES (v_hold_id, v_ch.channel_id, 'snapshot')
+    VALUES (v_hold_id, v_channel, 'snapshot')
     ON CONFLICT DO NOTHING;
-    PERFORM chat_access_audit(p_admin_user_id, v_ch.channel_id, 'hold.set', 'channel',
-      v_ch.channel_id, NULL,
+    PERFORM chat_access_audit(p_admin_user_id, v_channel, 'hold.set', 'channel',
+      v_channel, NULL,
       jsonb_build_object('caseId', p_case_id, 'holdId', v_hold_id,
                          'scope', CASE WHEN p_custodian_user_id IS NULL
                                        THEN 'channel' ELSE 'custodian' END),

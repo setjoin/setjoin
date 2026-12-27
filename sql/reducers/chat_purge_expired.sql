@@ -12,14 +12,33 @@
 -- (existing drive rail).
 -- Spec: retired-docs:superpowers/plans/archive/2026-07-12-chat-A4a-records-lifecycle.md Task 6/7;
 -- retired-docs:superpowers/plans/archive/2026-07-17-pillar-C2-rooms-presence-federation.md Task 8.
-CREATE OR REPLACE FUNCTION chat_purge_expired(
+CREATE OR REPLACE FUNCTION public.chat_purge_expired(
   p_batch_size INT DEFAULT 1000,
   p_dry_run    BOOLEAN DEFAULT FALSE
 ) RETURNS TABLE(channel_id BIGINT, purged_count INT, id_from BIGINT, id_to BIGINT,
                 retention_days INT)
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+BEGIN
+  RETURN QUERY SELECT * FROM public.chat_purge_expired(p_batch_size, p_dry_run, false);
+END;
+$$;
+
+-- The cron drain and single-pass entry share one lock plan per invocation.
+-- Never rediscover channels or spaces between batches of the same drain.
+CREATE OR REPLACE FUNCTION public.chat_purge_expired(
+  p_batch_size integer, p_dry_run boolean, p_drain boolean
+) RETURNS TABLE(channel_id bigint, purged_count int, id_from bigint, id_to bigint,
+                retention_days int)
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_ch RECORD; v_total INT := 0; v_ret INT;
+  v_candidates bigint[];
+  v_spaces bigint[];
+  v_bindings bigint[];
+  v_deadline timestamptz := clock_timestamp() + interval '90 seconds';
+  v_channels int := 0;
+  v_messages int := 0;
+  v_enabled boolean;
   v_n INT; v_from BIGINT; v_to BIGINT; v_seq_max BIGINT; v_resync_seq BIGINT; v_elems JSONB;
   v_nodes BIGINT[];
   -- F4 (pipeline review fix): the scheduled_actions DELETE below had no
@@ -35,16 +54,51 @@ DECLARE
   -- scrub's match key (see federation_outbox_redact_purged.sql).
   v_fed_origin_keys jsonb;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles
-                   WHERE key='feature.chat_compliance'), FALSE) THEN
-    RETURN;
+  IF p_dry_run IS NOT TRUE AND current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Chat purge requires READ COMMITTED' USING ERRCODE='25001';
   END IF;
+  v_enabled := COALESCE((SELECT enabled FROM public.feature_toggles
+                          WHERE key='feature.chat_compliance'), false);
+  IF p_dry_run IS NOT TRUE AND v_enabled THEN
+    PERFORM public.work_queue_require_worker();
+    -- No row locks during discovery. Include scheduled-only channels.
+    v_candidates := ARRAY(
+      SELECT c.id FROM public.chat_channels c
+       WHERE c.classification = 'regular' AND NOT public.chat_hold_active(c.id)
+         AND public.chat_effective_retention(c.id) IS NOT NULL
+         AND (EXISTS (
+           SELECT 1 FROM public.chat_messages m WHERE m.channel_id = c.id
+             AND m.created_at + make_interval(days => public.chat_effective_retention(c.id)) <= now())
+           OR EXISTS (
+           SELECT 1 FROM public.scheduled_actions a WHERE a.action_kind = 'chat_send'
+             AND (a.payload->>'channelId')::bigint = c.id AND a.status NOT IN ('pending','enqueued')
+             AND a.created_at + make_interval(days => public.chat_effective_retention(c.id)) <= now()))
+       ORDER BY c.id);
+    -- Include every referenced space and its own binding (which can differ
+    -- from the message channel) in the sorted L3 -> L4 -> L5 reservation.
+    SELECT space_ids, channel_bindings INTO v_spaces, v_bindings
+      FROM public.drive_cleanup_lock_set(ARRAY(
+        SELECT DISTINCT n.space_id FROM public.chat_message_attachments a
+          JOIN public.chat_messages m ON m.id = a.message_id
+          JOIN public.drive_nodes n ON n.id = a.file_node_id
+         WHERE m.channel_id = ANY(v_candidates)
+           AND m.created_at + make_interval(days => public.chat_effective_retention(m.channel_id)) <= now()
+         ORDER BY n.space_id
+      ), v_candidates, false, p_lock_channels => true);
+    PERFORM public.drive_cleanup_pin_spaces(v_spaces, v_bindings);
+  END IF;
+  -- Fresh READ COMMITTED snapshot after the lock waits. Preview bypasses
+  -- all write locks and never enters the mutation path or run audit.
+  WHILE v_enabled LOOP
+  v_total := 0;
   FOR v_ch IN
     SELECT c.id, chat_effective_retention(c.id) AS ret
       FROM chat_channels c
-     WHERE c.classification = 'regular'        -- 1: gxp is never destroyed by a cron
+     WHERE (p_dry_run OR c.id = ANY(v_candidates))
+       AND c.classification = 'regular'        -- 1: gxp is never destroyed by a cron
        AND NOT chat_hold_active(c.id)          -- 2: hold, single-homed predicate
        AND chat_effective_retention(c.id) IS NOT NULL
+     ORDER BY c.id
   LOOP
     v_ret := v_ch.ret;
     BEGIN
@@ -69,6 +123,10 @@ BEGIN
         JOIN chat_messages m ON m.id = a.message_id
        WHERE m.channel_id = v_ch.id
          AND m.created_at + make_interval(days => v_ret) <= now();
+      IF EXISTS (SELECT 1 FROM public.drive_nodes n WHERE n.id = ANY(v_nodes)
+                  AND NOT (n.space_id = ANY(v_spaces))) THEN
+        RAISE EXCEPTION 'purge attachment space changed' USING ERRCODE='40001';
+      END IF;
 
       -- risk 5 (verify N5 — BLOCKER in v2): message content OUTSIDE chat_messages.
       -- THIS DELETE RUNS BEFORE THE `CONTINUE WHEN v_n = 0` BELOW, DELIBERATELY.
@@ -164,10 +222,7 @@ BEGIN
       -- zero-message path.
       CONTINUE WHEN v_n = 0 AND v_sched_n = 0;
 
-      -- Node destroy loop AFTER the message DELETE (Task 7 — the A2 storage-
-      -- reclamation deferral). drive_node_destroy_hard is the tier-2 trash
-      -- sweeper: it returns false (never raises) unless purged_at IS NOT NULL
-      -- (drive_node_destroy_hard.sql:45-47). A chat-attached node is
+      -- Stage only unreferenced nodes in pinned spaces. A chat-attached node is
       -- permanently LIVE (BZ175 blocks trashing it through Drive — the very
       -- immutability guard A2 built), so calling it on a live node destroys
       -- nothing. This is a deliberate, purge-only lift of the never-trash
@@ -179,20 +234,19 @@ BEGIN
       -- this run) — its OWN version/chunk-link stays alive even though the
       -- underlying chunk's ref_count still drops when a to-be-destroyed
       -- sibling version releases its own drive_version_chunks row.
-      -- drive_node_destroy_hard already deletes chat_message_attachments rows
-      -- itself (:71) — defense in depth, since the CASCADE above already
-      -- cleared them — so no ordering dance around the link rows is needed.
       IF v_nodes IS NOT NULL THEN
-        UPDATE drive_nodes
-           SET deleted_at = COALESCE(deleted_at, now()),
-               purged_at  = COALESCE(purged_at, now())
-         WHERE id = ANY(v_nodes)
-           AND NOT EXISTS (SELECT 1 FROM chat_message_attachments a
-                            WHERE a.file_node_id = drive_nodes.id);
-        PERFORM drive_node_destroy_hard(n)
-           FROM unnest(v_nodes) AS n
-          WHERE NOT EXISTS (SELECT 1 FROM chat_message_attachments a
-                             WHERE a.file_node_id = n);
+        WITH staged AS (
+          UPDATE public.drive_nodes n
+             SET deleted_at = COALESCE(n.deleted_at, now()),
+                 purged_at  = COALESCE(n.purged_at, now())
+           WHERE n.id = ANY(v_nodes) AND n.space_id = ANY(v_spaces)
+             AND NOT EXISTS (SELECT 1 FROM public.chat_message_attachments a
+                              WHERE a.file_node_id = n.id)
+          RETURNING n.id
+        )
+        SELECT array_agg(id ORDER BY id) INTO v_nodes FROM staged;
+        PERFORM public.drive_node_destroy_hard(t.id) FROM unnest(v_nodes) t(id)
+         WHERE NOT EXISTS (SELECT 1 FROM public.chat_message_attachments a WHERE a.file_node_id = t.id);
         v_nodes := NULL;
       END IF;
 
@@ -257,12 +311,13 @@ BEGIN
       -- The TABLE-returning summary row (purged_count/id_from/id_to) and the
       -- batch-size bookkeeping stay scoped to an ACTUAL message purge — a
       -- scheduled-only channel gets its act (above) but never a summary row
-      -- of purged_count=0 (unchanged caller contract: chat_purge_run's
+      -- of purged_count=0 (unchanged caller contract: the drain's
       -- SUM(purged_count)/batch-exit logic and chat_purge.pg's "no run row"
       -- assertions for a message-free channel both stay correct).
       IF v_n > 0 THEN
         channel_id := v_ch.id; purged_count := v_n; id_from := v_from;
         id_to := v_to; retention_days := v_ret; RETURN NEXT;
+        v_channels := v_channels + 1;
         v_total := v_total + v_n;
         EXIT WHEN v_total >= p_batch_size;
       END IF;
@@ -274,6 +329,15 @@ BEGIN
       NULL;
     END;
   END LOOP;
+  v_messages := v_messages + v_total;
+  EXIT WHEN p_drain IS NOT TRUE OR p_dry_run OR v_total = 0 OR clock_timestamp() >= v_deadline;
+  END LOOP;
+  IF p_drain AND p_dry_run IS NOT TRUE THEN
+    PERFORM public.work_queue_require_worker();
+    PERFORM public.audit_write(NULL, 'chat.purge_run', 'chat', NULL, NULL,
+      jsonb_build_object('channels', v_channels, 'messages', v_messages, 'source', 'cron',
+                         'drained', v_total = 0), NULL, NULL, 'core');
+  END IF;
 END $$;
 
 -- chat_purge_run() DRAINS — it does not nibble (verify N7, decided: drain, not
@@ -282,26 +346,15 @@ END $$;
 -- timeout that rolls back and makes ZERO progress forever.
 -- ponytail: flat batch + wall-clock budget. If a deployment ever needs faster
 -- drain, raise the batch — do not build a scheduler.
-CREATE OR REPLACE FUNCTION chat_purge_run() RETURNS INT
-LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION public.chat_purge_run() RETURNS INT
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
-  v_deadline timestamptz := clock_timestamp() + interval '90 seconds';
-  v_pass_ch INT; v_pass_msg INT; v_channels INT := 0; v_messages INT := 0;
+  v_messages int;
 BEGIN
-  LOOP
-    SELECT count(*)::int, COALESCE(sum(purged_count), 0)::int
-      INTO v_pass_ch, v_pass_msg
-      FROM chat_purge_expired(5000, FALSE);
-    v_channels := v_channels + v_pass_ch;
-    v_messages := v_messages + v_pass_msg;
-    EXIT WHEN v_pass_msg = 0 OR clock_timestamp() >= v_deadline;
-  END LOOP;
-  -- audit_write(p_actor, p_action, p_target_type, p_target_id, p_before, p_after,
-  --             p_ip, p_notes, p_tier) — verified audit_write.sql:4-7; p_tier is
-  --             'core'|'routine' and is NOT optional.
-  PERFORM audit_write(NULL, 'chat.purge_run', 'chat', NULL, NULL,
-    jsonb_build_object('channels', v_channels, 'messages', v_messages, 'source', 'cron',
-                       'drained', v_pass_msg = 0),
-    NULL, NULL, 'core');
+  SELECT COALESCE(sum(purged_count), 0)::int INTO v_messages
+    FROM public.chat_purge_expired(5000, false, true);
   RETURN v_messages;
 END $$;
+REVOKE ALL ON FUNCTION public.chat_purge_expired(integer,boolean,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.chat_purge_expired(integer,boolean,boolean)
+  TO setjoin_app, setjoin_worker, setjoin_owner;

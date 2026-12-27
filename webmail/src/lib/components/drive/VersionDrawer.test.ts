@@ -9,6 +9,7 @@ const history = vi.fn();
 const officeChoices = vi.fn();
 const officeLaunch = vi.fn();
 const setLabel = vi.fn();
+const setVersionDeleteProtection = vi.fn();
 const removeLabel = vi.fn();
 const setWatch = vi.fn();
 const removeWatch = vi.fn();
@@ -23,6 +24,7 @@ vi.mock('$lib/drive/api', async () => {
 		officeChoices: (...a: unknown[]) => officeChoices(...a),
 		officeLaunch: (...a: unknown[]) => officeLaunch(...a),
 		setLabel: (...a: unknown[]) => setLabel(...a),
+		setVersionDeleteProtection: (...a: unknown[]) => setVersionDeleteProtection(...a),
 		removeLabel: (...a: unknown[]) => removeLabel(...a),
 		setWatch: (...a: unknown[]) => setWatch(...a),
 		removeWatch: (...a: unknown[]) => removeWatch(...a),
@@ -118,6 +120,7 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		listBranches.mockReset();
 		history.mockReset();
 		setLabel.mockReset();
+		setVersionDeleteProtection.mockReset();
 		removeLabel.mockReset();
 		setWatch.mockReset();
 		removeWatch.mockReset();
@@ -135,6 +138,125 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		checkOut.mockReset();
 		closeLock.mockReset();
 		mockMode = null;
+	});
+
+	function protectionDrawer(overrides: Partial<DriveVersion>) {
+		listBranches.mockResolvedValue([]);
+		const refresh = vi.fn();
+		const { container, rerender } = render(VersionDrawer, {
+			node: node({ name: 'file.txt' }),
+			versions: [version({ deleteProtected: false, ...overrides })],
+			loading: false, classification: 'regular', canWrite: true,
+			onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+			onLabelsChanged: refresh,
+		});
+		const row = container.querySelector('[data-version-protection="20"]');
+		const toggle = container.querySelector<HTMLButtonElement>('[data-toggle-protection="20"]');
+		return { row, toggle, refresh, container, rerender };
+	}
+
+	it('does not let an old protection request finish a newer file’s request', async () => {
+		let finishFirst: () => void = noop;
+		let finishSecond: () => void = noop;
+		const receipt = { deleteProtected: true, legalHoldActive: false, wormActive: false, effectiveDeleteProtected: true };
+		setVersionDeleteProtection
+			.mockReturnValueOnce(new Promise((resolve) => {
+				finishFirst = () => resolve({ ...receipt, versionId: 20 });
+			}))
+			.mockReturnValueOnce(new Promise((resolve) => {
+				finishSecond = () => resolve({ ...receipt, versionId: 21 });
+			}));
+		const { toggle, container, rerender, refresh } = protectionDrawer({ canSetDeleteProtection: true });
+		if (!toggle) throw new Error('Missing protection button');
+		await fireEvent.click(toggle);
+		expect(toggle.disabled).toBe(true);
+		await rerender({
+			node: node({ id: 6, name: 'other.txt', headVersionId: 21 }),
+			versions: [version({ id: 21, deleteProtected: false, canSetDeleteProtection: true })],
+		});
+		const next = container.querySelector<HTMLButtonElement>('[data-toggle-protection="21"]');
+		if (!next) throw new Error('Missing second protection button');
+		expect(next.disabled).toBe(false);
+		await fireEvent.click(next);
+		finishFirst();
+		await Promise.resolve();
+		await fireEvent.click(next);
+		expect(next.disabled).toBe(true);
+		expect(setVersionDeleteProtection).toHaveBeenCalledTimes(2);
+		expect(refresh).not.toHaveBeenCalled();
+		finishSecond();
+		await vi.waitFor(() => expect(next.disabled).toBe(false));
+		expect(refresh).toHaveBeenCalledOnce();
+	});
+
+	it('shows the tag to an editor without granting the owner action', () => {
+		const { row, toggle } = protectionDrawer({ deleteProtected: true, canSetDeleteProtection: false });
+		expect(row).toHaveTextContent('Delete-protected');
+		expect(toggle).toBeNull();
+	});
+
+	it('sets and clears only the chosen version tag using committed receipts', async () => {
+		const { row, toggle, refresh } = protectionDrawer({ canSetDeleteProtection: true });
+		if (!toggle) throw new Error('Missing protection button');
+		const receipt = { versionId: 20, legalHoldActive: false, wormActive: false };
+		setVersionDeleteProtection
+			.mockResolvedValueOnce({ ...receipt, deleteProtected: true, effectiveDeleteProtected: true })
+			.mockResolvedValueOnce({ ...receipt, deleteProtected: false, effectiveDeleteProtected: false });
+		await fireEvent.click(toggle);
+		expect(setVersionDeleteProtection).toHaveBeenCalledWith(20, true);
+		await vi.waitFor(() => expect(row).toHaveTextContent('Delete-protected'));
+		await fireEvent.click(toggle);
+		expect(setVersionDeleteProtection).toHaveBeenLastCalledWith(20, false);
+		await vi.waitFor(() => expect(row).not.toHaveTextContent('Delete-protected'));
+		expect(refresh).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([false, true])('shows Chat holds without a toggle, including stale permission %s', (allowed) => {
+		const { row, toggle } = protectionDrawer({
+			canSetDeleteProtection: allowed, legalHoldActive: true, effectiveDeleteProtected: true,
+		});
+		expect(row).toHaveTextContent('Legal Hold');
+		expect(row).toHaveTextContent('channel hold');
+		expect(row).toHaveTextContent('case hold');
+		expect(toggle).toBeNull();
+	});
+
+	it('shows overlapping tag and hold badges without offering a bound-space edit', () => {
+		const { row, toggle } = protectionDrawer({
+			deleteProtected: true, legalHoldActive: true, canSetDeleteProtection: false,
+		});
+		expect(row).toHaveTextContent('Delete-protected');
+		expect(row).toHaveTextContent('Legal Hold');
+		expect(toggle).toBeNull();
+	});
+
+	it('explains and disables changes while WORM retention continues', async () => {
+		const { row, toggle } = protectionDrawer({
+			canSetDeleteProtection: true, wormActive: true, effectiveDeleteProtected: true,
+		});
+		if (!toggle) throw new Error('Missing protection button');
+		expect(row).toHaveTextContent('WORM');
+		expect(row).toHaveTextContent('even without the tag');
+		expect(row).not.toHaveTextContent('channel hold');
+		expect(row).not.toHaveTextContent('Delete-protected');
+		expect(toggle.disabled).toBe(true);
+		await fireEvent.click(toggle);
+		expect(setVersionDeleteProtection).not.toHaveBeenCalled();
+	});
+
+	it('keeps protection visible on a rejected change and prevents duplicate submits', async () => {
+		const { row, toggle, refresh } = protectionDrawer({ canSetDeleteProtection: true, deleteProtected: true });
+		if (!toggle) throw new Error('Missing protection button');
+		let fail: (reason: unknown) => void = noop;
+		setVersionDeleteProtection.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+		await fireEvent.click(toggle);
+		expect(toggle.disabled).toBe(true);
+		await fireEvent.click(toggle);
+		expect(setVersionDeleteProtection).toHaveBeenCalledOnce();
+		fail({ status: 403 });
+		await vi.waitFor(() => expect(toggle.disabled).toBe(false));
+		expect(row).toHaveTextContent('Delete-protected');
+		expect(refresh).not.toHaveBeenCalled();
 	});
 
 	it('discovers an available web editor and submits the WOPI launch form without exposing the token in the URL', async () => {

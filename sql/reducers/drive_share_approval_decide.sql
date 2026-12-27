@@ -24,11 +24,22 @@ DECLARE
   v_acl_mode text;
   v_bump record;
 BEGIN
+  -- approval_decide takes the global audit lock. Reserve the reviewed
+  -- space first, then verify that the locked decision still names it.
+  SELECT (r.payload->>'space_id')::bigint INTO v_space_id
+    FROM public.approval_requests r
+   WHERE r.id=p_request_id AND r.consumer_type='drive.share' AND r.status='pending'
+     AND ((r.approver_kind='user' AND r.approver_ref=p_actor)
+       OR (r.approver_kind='role_group' AND EXISTS (
+         SELECT 1 FROM public.admin_role_assignments a
+          WHERE a.user_id=p_actor AND a.role_group_id=r.approver_ref)));
+  IF FOUND THEN PERFORM public.drive_tree_lock(v_space_id); END IF;
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
   SELECT requester_user_id, payload INTO v_req
     FROM public.approval_requests
    WHERE id = p_request_id AND consumer_type = 'drive.share'
+     AND (payload->>'space_id')::bigint = v_space_id
      AND status = v_status AND decided_by_user_id = p_actor;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'approval request does not match drive.share' USING ERRCODE = 'BZ108';
@@ -39,10 +50,8 @@ BEGIN
       RAISE EXCEPTION 'invalid role in payload' USING ERRCODE = 'BZ141',
         HINT = '{"type":"invalidArguments","detail":"role must be manager|editor|viewer"}';
     END IF;
-    v_space_id:=(v_req.payload->>'space_id')::bigint;
     v_grantee:=(v_req.payload->>'grantee')::bigint;
     SELECT acl_mode INTO v_acl_mode FROM public.drive_spaces WHERE id=v_space_id;
-    PERFORM public.drive_tree_lock(v_space_id);
     INSERT INTO drive_space_members (space_id, user_id, role, granted_by)
     VALUES (v_space_id, v_grantee,
             v_req.payload->>'role', v_req.requester_user_id)
@@ -59,12 +68,12 @@ BEGIN
     IF NOT FOUND THEN
       RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
     END IF;
+    PERFORM drive_notify_change(v_space_id, 0, 'member');
     PERFORM drive_access_audit(p_actor, v_space_id, 'share.approved',
                                'user', v_grantee,
                                NULL, jsonb_build_object('role', v_req.payload->>'role',
                                                         'request_id', p_request_id),
                                NULL, p_comment);
-    PERFORM drive_notify_change(v_space_id, 0, 'member');
     RETURN 'applied';
   END IF;
 

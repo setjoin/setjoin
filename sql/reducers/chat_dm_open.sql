@@ -27,6 +27,11 @@ BEGIN
     SELECT array_agg(DISTINCT u ORDER BY u) INTO v_all
       FROM unnest(array_append(COALESCE(p_other_ids, '{}'::bigint[]), p_user_id)) u;
     v_caller_is_guest := is_guest_account(p_user_id);
+    -- Prelock the distinct sorted roster before any guest FOR SHARE,
+    -- matching transfer's custodian-before-satellite order.
+    FOREACH v_uid IN ARRAY v_all LOOP
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || v_uid::text));
+    END LOOP;
     -- Serialize the guest caller itself before policy evaluation or any
     -- founding membership insert. Disable either sweeps a completed DM or
     -- wins first and refuses it; profile updates cannot leave stale policy.
