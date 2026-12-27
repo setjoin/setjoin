@@ -45,6 +45,7 @@
 	import { buildSearchIntentPreview } from '$lib/search/searchIntent';
 	import OfflineStatus from '$lib/components/OfflineStatus.svelte';
 	import BiometricUnlock from '$lib/components/BiometricUnlock.svelte';
+	import { rememberInbox } from '$lib/offline/readpath';
 	import { offline } from '$lib/offline/state.svelte';
 	import { installIdleRelock, lockMail } from '$lib/offline/biometric';
 	import MailSidebar, { SHARED_VIEW_IDS, VIEWS, viewLabel } from '$lib/components/mail/MailSidebar.svelte';
@@ -292,7 +293,8 @@
 		mailWorkLoadEpoch++;
 		mailWorkByThread = {};
 		const route = routeCurrent();
-		const current = () => route() && store.accountOverride === mbx && mbxParam === mbx;
+		const attempt = readEpoch;
+		const current = () => attempt === readEpoch && route() && store.accountOverride === mbx && mbxParam === mbx;
 		paneEpoch++;
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();
@@ -333,7 +335,7 @@
 
 	// React to URL ?mbx= changes AFTER the initial mount (a sidebar click, the
 	// back-to-my-mail X, or a direct deep link navigation) — the first run is a
-	// no-op (onMount's own load handles the initial context) so context isn't
+	// no-op (startInbox handles the initial context) so context isn't
 	// loaded twice on page load.
 	let mbxInitialized = false;
 	$effect(() => {
@@ -1299,28 +1301,44 @@
 		};
 	});
 
-	let waitingForCache = false;
+	$effect(() => {
+		const lease = $personalLease;
+		const folders = store.primaryFolders;
+		if (lease && folders && mountedLogin()) {
+			void rememberInbox(lease, folders).catch(() => {
+				logger.warn('inbox: could not cache Inbox membership');
+			});
+		}
+	});
+
+	let readEpoch = 0;
+	let previousMode: 'blocked' | 'local' | 'online' | undefined;
 	$effect.pre(() => {
-		const unavailable = cacheUnavailable;
+		const mode = cacheUnavailable ? 'blocked' : localInbox ? 'local' : 'online';
 		untrack(() => {
-			if (!mountedLogin()) return;
-			if (unavailable) {
-				waitingForCache = true;
+			if (!mountedLogin() || previousMode === mode) return;
+			const initial = previousMode === undefined;
+			previousMode = mode;
+			if (!initial && (inSharedContext || store.accountOverride || store.view !== 'inbox' || store.tagFilter)) return;
+			readEpoch++;
+			if (!initial || mode !== 'online') {
 				paneEpoch++;
 				store.withdrawInbox();
-			} else if (waitingForCache) {
-				waitingForCache = false;
-				if (inSharedContext || store.view !== 'inbox' || store.tagFilter) return;
-				if (mbxInitialized) void loadEmails();
-				else void startInbox();
 			}
+			if (mode === 'blocked') return;
+			if (!mbxInitialized) {
+				void startInbox();
+				return;
+			}
+			// A transition may have interrupted the very first folder request.
+			initialLoad = false;
+			if (mode === 'online' && !store.primaryFolders) void switchContext(null, true);
+			else void loadEmails();
 		});
 	});
 
-	onMount(() => { if (!cacheUnavailable) void startInbox(); });
-
 	async function startInbox() {
-		logger.log('inbox: onMount start');
+		const attempt = readEpoch;
 		const login = captureMailLogin();
 		if (!memberMailbox) {
 			logger.log('inbox: no mailbox, redirecting to /apps');
@@ -1328,10 +1346,14 @@
 			return;
 		}
 		try {
+			if (localInbox) {
+				await loadEmails();
+				return;
+			}
 			vipSenders.load().catch(() => {});
 
-			const discovery = await loadSession();
-			if (!login() || workspaceEpoch !== 0 || cacheUnavailable) return;
+			const discovery = await loadSession({ signal: store.workspaceSignal });
+			if (!login() || workspaceEpoch !== 0 || attempt !== readEpoch || localInbox) return;
 			accountIdVal = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
 			void loadSharedAccounts(discovery);
 			mbxInitialized = true;
@@ -1346,15 +1368,15 @@
 			loadQuickSteps();
 
 			await initial;
-			if (!login() || workspaceEpoch !== firstWorkspace) return;
+			if (!login() || attempt !== readEpoch || workspaceEpoch !== firstWorkspace) return;
 			if (!store.listConfirmed) return;
 
 			// Deep link restore on initial load
 			restoreDeepLink();
 		} catch (e) {
-			if (login() && workspaceEpoch === 0) store.error = parseError(e).message;
+			if (login() && workspaceEpoch === 0 && attempt === readEpoch) store.error = parseError(e).message;
 		} finally {
-			initialLoad = false;
+			if (attempt === readEpoch) initialLoad = false;
 		}
 	}
 

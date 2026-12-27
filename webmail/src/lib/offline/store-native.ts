@@ -538,6 +538,20 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
       return rows.map(rowToMessage);
     },
 
+    async listInbox(tagId, limit, offset, search) {
+      // Filter membership and FTS in the same snapshot, before pagination.
+      const rows = await db.query<MsgRow>(
+        A,
+        `SELECT m.*, t.tag_id AS tag_ids
+         FROM message_tags t JOIN messages m ON m.id = t.message_id
+         WHERE t.tag_id = ?
+         ${search ? "AND m.id IN (SELECT id FROM messages_fts WHERE messages_fts MATCH ?)" : ""}
+         ORDER BY m.received_at DESC, m.id LIMIT ? OFFSET ?`,
+        search ? [tagId, search, limit, offset] : [tagId, limit, offset],
+      );
+      return rows.map(rowToMessage);
+    },
+
     async listExpiredMessageIds(cutoffMs, limit) {
       const rows = await db.query<{ id: string }>(A,
         "SELECT id FROM messages WHERE received_at < ? ORDER BY received_at, id LIMIT ?", [cutoffMs, limit]);

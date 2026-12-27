@@ -855,7 +855,7 @@ impl OfflineCore {
             let stale: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM a01_messages
                   WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3
-                    AND (version, synced_at) > (?4, ?5))",
+                    AND (version, synced_at) >= (?4, ?5))",
                 params![
                     msg.owner_id,
                     msg.account_id,
@@ -983,7 +983,7 @@ impl OfflineCore {
                    text_body = excluded.text_body,
                    inline_refs = excluded.inline_refs,
                    downloaded_at = excluded.downloaded_at
-                 WHERE excluded.downloaded_at >= a01_bodies.downloaded_at",
+                 WHERE excluded.downloaded_at > a01_bodies.downloaded_at",
                 params![
                     body.owner_id,
                     body.account_id,

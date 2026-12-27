@@ -99,6 +99,7 @@ function loadSortPref(): { property: string; ascending: boolean } {
 export class InboxStore {
 	// ── $state (the ~23 inbox vars formerly in +page.svelte) ──
 	mailboxes = $state<Mailbox[]>([]);
+	primaryFolders = $state.raw<Mailbox[] | null>(null);
 	emails = $state<Email[]>([]);
 	threads = $state<Map<string, InboxThread>>(new Map());
 	selectedEmail = $state<Email | null>(null);
@@ -293,6 +294,7 @@ export class InboxStore {
 		this.selectedEmail = null;
 		this.threadEmails = [];
 		this.mailboxes = [];
+		this.primaryFolders = null;
 		this.mutedTagId = null;
 		this.scheduledMap = {};
 		this.bundles = [];
@@ -318,6 +320,7 @@ export class InboxStore {
 		this.#cancelReads();
 		this.#workspace = new AbortController();
 		this.#clearList();
+		this.listIssue = null;
 		this.selectedEmail = null;
 		this.threadEmails = [];
 		this.bundles = [];
@@ -446,39 +449,19 @@ export class InboxStore {
 				this.currentPosition = (subResult.position ?? this.currentPosition) + subIds.length;
 				this.totalEmails = subResult.total ?? 0;
 				this.hasMore = this.currentPosition < this.totalEmails;
-			} else if (offline.effectiveOffline && !this.tagFilter && this.view === 'inbox' && !this.accountOverride) {
-				// ponytail: shared-mailbox browsing is online-only (no native offline
-				// cache for a delegated mailbox) — falls through to the standard
-				// Email/query path below, which threads accountOverride.
-				// ponytail: offline read-path — routes through the offline selector (loadList/
-				// searchList) which returns from SQLCipher cache. Only inbox+no-tag-filter is
-				// supported offline (Scheduled/Snoozed views require JMAP state). Ceiling: add
-				// per-view offline slices in #1b when offline cache coverage expands.
+			} else if ((!this.online || offline.effectiveOffline) && !this.tagFilter && this.view === 'inbox' && !this.accountOverride) {
+				// Only the unfiltered personal Inbox has local membership data.
 				this.#emailState = null;
 				this.#mailboxState = null;
 				const offset = reset ? 0 : this.currentPosition;
-				let fetched: Email[];
-				if (this.rawSearch.trim()) {
-					// searchList returns ListRow[] from the cache — no network call.
-					const rows = await searchList(this.rawSearch.trim(), 50);
-					fetched = rows.map((r) => ({
-						id: r.id,
-						mailboxIds: {},
-						receivedAt: new Date(r.receivedAt).toISOString(),
-						subject: r.subject,
-						from: r.from ? [{ email: r.from, name: r.from }] : undefined,
-					} satisfies Email));
-				} else {
-					const rows = await loadList({ limit: 50, offset });
-					// Map ListRow → minimal Email for the list view. Full body fetch on open.
-					fetched = rows.map((r) => ({
-						id: r.id,
-						mailboxIds: {},
-						receivedAt: new Date(r.receivedAt).toISOString(),
-						subject: r.subject,
-						from: r.from ? [{ email: r.from, name: r.from }] : undefined,
-					} satisfies Email));
-				}
+				const rows = query ? await searchList(query, 50) : await loadList({ limit: 50, offset });
+				const fetched = rows.map((r) => ({
+					id: r.id,
+					mailboxIds: {},
+					receivedAt: new Date(r.receivedAt).toISOString(),
+					subject: r.subject,
+					from: r.from ? [{ email: r.from, name: r.from }] : undefined,
+				} satisfies Email));
 				if (!current()) return;
 				syncExec?.fence?.assertCommitAllowed();
 				this.emails = reset ? fetched : [...this.emails, ...fetched];
@@ -673,7 +656,10 @@ export class InboxStore {
 		const current = () => login() && account === this.accountOverride && ticket === this.#foldersGen;
 		try {
 			const mailboxes = await mailboxGet(undefined, account, signal);
-			if (current()) this.mailboxes = mailboxes;
+			if (current()) {
+				this.mailboxes = mailboxes;
+				if (!account) this.primaryFolders = mailboxes;
+			}
 		} catch (e) {
 			if (!current()) return;
 			if (account) {

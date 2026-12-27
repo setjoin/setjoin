@@ -744,6 +744,13 @@ fn reconnect_cannot_restore_evicted_bodies_or_replace_newer_search_hits() {
     late.downloaded_at = SYNC_AT + 5;
     core.a01_store_body(&late).unwrap();
 
+    // A replay at the original sync stamp must preserve the body and Inbox tag.
+    page.synced_at = SYNC_AT;
+    core.a01_upsert_message(&page).unwrap();
+    // The existing download wins a tie with conflicting text.
+    late.downloaded_at = SYNC_AT + 10;
+    core.a01_store_body(&late).unwrap();
+
     page.id = "c2".into();
     page.subject = "预算".into();
     page.tag_ids = vec![inbox];

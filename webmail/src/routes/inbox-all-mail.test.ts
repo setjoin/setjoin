@@ -5,13 +5,17 @@ import { authenticated, authInitializing, user } from '$lib/stores/auth';
 import { jmapSession } from '$lib/stores/session';
 import { InboxStore } from '$lib/stores/inboxStore.svelte';
 import { loadSession, resetJmapAuthContext } from '$lib/jmap/client';
-import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
+import { endMailLogin, personalLease, updateMailIdentity } from '$lib/offline/personalSession';
 import { offline } from '$lib/offline/state.svelte';
 import { BRIDGE_VERSION } from '$lib/native/types';
 import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from '$lib/sync/webmail/runtime.svelte';
 import { resetStores } from '$lib/test-utils';
 import type { Email, JmapSession, Mailbox } from '$lib/types/jmap';
 import InboxPage from './inbox/+page.svelte';
+
+vi.hoisted(() => {
+	if (!window.matchMedia) vi.stubGlobal('matchMedia', () => new EventTarget());
+});
 
 vi.mock('$app/stores', async (original) => {
 	const { writable } = await import('svelte/store');
@@ -94,6 +98,8 @@ interface Args {
 }
 
 function gateway() {
+	let discoveries = 0;
+	let emailSignal: AbortSignal | null | undefined;
 	const calls: { method: string; args: Args }[] = [];
 	const requests = (method: string) => calls.filter(call => call.method === method).map(call => call.args);
 	const faults = { nextQuery: '', vanished: '' };
@@ -158,12 +164,13 @@ function gateway() {
 
 	vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
-		if (url.pathname === '/.well-known/jmap') return Response.json(session);
+		if (url.pathname === '/.well-known/jmap') { discoveries++; return Response.json(session); }
 		if (url.pathname !== '/jmap') return Response.json({});
 		const body = JSON.parse(String(init?.body)) as { methodCalls: [string, Args, string][] };
+		if (body.methodCalls.some(([method]) => method === 'Email/get')) emailSignal = init?.signal;
 		return Response.json({ methodResponses: await Promise.all(body.methodCalls.map(reply)) });
 	});
-	return { requests, faults, hold };
+	return { requests, faults, hold, emailSignal: () => emailSignal, discoveries: () => discoveries };
 }
 
 beforeEach(() => {
@@ -182,6 +189,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup();
+	vi.restoreAllMocks();
 	resetWebmailSyncRuntimeForTests();
 	offline.setWorkOffline(false);
 	endMailLogin();
@@ -210,6 +218,59 @@ async function personalList() {
 
 // Use the mounted view for navigation and rendered counts. Browser layout and
 // pointer hit targets are checked separately at real breakpoints.
+function admitCache() {
+	const lease = { origin: location.origin, userId: 7, mailboxId: '200', isCurrent: () => true };
+	vi.spyOn(personalLease, 'subscribe').mockImplementation(run => {
+		run(lease);
+		return () => {};
+	});
+	vi.spyOn(offline, 'controlsActive', 'get').mockReturnValue(true);
+	const db = {
+		exec: vi.fn(async () => 1),
+		query: vi.fn(async () => [{ value: '11', id: '102', received_at: 500, subject: 'Local copy' }]),
+	};
+	vi.stubGlobal('setjoinNative', { version: BRIDGE_VERSION, capabilities: ['mailDb'], db });
+	return db;
+}
+
+describe('personal Inbox with an admitted cache', () => {
+	it('starts locally before discovery and retires pending detail reads on the next disconnect', async () => {
+		const api = gateway();
+		const db = admitCache();
+		offline.setWorkOffline(true);
+		render(InboxPage);
+		await screen.findByText('Local copy');
+		expect(api.discoveries()).toBe(0);
+		expect(api.requests('Mailbox/get')).toHaveLength(0);
+		expect(api.requests('Email/query')).toHaveLength(0);
+		offline.setWorkOffline(false);
+		const online = await screen.findByText('Inbox control');
+		expect(screen.queryByText('Local copy')).not.toBeInTheDocument();
+		expect(db.exec).toHaveBeenCalled();
+		const queries = api.requests('Email/query').length;
+		const details = api.requests('Email/get').length;
+		const resume = api.hold('Email/get');
+		await fireEvent.click(online);
+		await waitFor(() => expect(api.requests('Email/get')).toHaveLength(details + 1));
+		const pending = api.emailSignal();
+		expect(pending?.aborted).toBe(false);
+		const link = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+		window.dispatchEvent(new Event('offline'));
+		await screen.findByText('Local copy');
+		expect(pending?.aborted).toBe(true);
+		resume();
+		await fireEvent.click(screen.getByText('Local copy'));
+		expect(screen.queryByText('Inbox control')).not.toBeInTheDocument();
+		expect(api.requests('Thread/get')).toHaveLength(0);
+		expect(api.requests('Email/get')).toHaveLength(details + 1);
+		link.mockReturnValue(true);
+		window.dispatchEvent(new Event('online'));
+		await screen.findByText('Inbox control');
+		expect(api.requests('Email/query').length).toBeGreaterThan(queries);
+		expect(screen.queryByText('Local copy')).not.toBeInTheDocument();
+	});
+});
+
 describe('personal Inbox without an admitted cache', () => {
 	it('keeps a disconnected start and search unconfirmed until reconnect', async () => {
 		const api = gateway();
@@ -490,8 +551,7 @@ describe('All Mail in the inbox', () => {
 		await screen.findByText('Harbor archive');
 		const reads = () => ['Email/query', 'Email/get', 'SearchSnippet/get'].map(name => api.requests(name).length);
 		const before = reads();
-		const db = { query: vi.fn(async () => []) };
-		vi.stubGlobal('setjoinNative', { version: BRIDGE_VERSION, capabilities: ['mailDb'], db });
+		const db = admitCache();
 		offline.setWorkOffline(true);
 		// Positive control for this bridge. The personal Inbox still reads its cache.
 		const inbox = new InboxStore();
