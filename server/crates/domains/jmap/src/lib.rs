@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod blob;
 pub mod blob_copy_quota_guard;
+pub mod blob_upload_rate_guard;
 pub mod connections;
 pub mod email_batch;
 pub mod email_changes;
