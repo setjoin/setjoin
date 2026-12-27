@@ -7,6 +7,7 @@
 //! authority. Permissions and domain scope are resolved live per request via `TxFactory`.
 //! The HTTP wire crate defines input validation and Problem Details.
 #![forbid(unsafe_code)]
+pub mod arc_chain_depth_guard;
 pub mod arc_chain_seal_guard;
 pub mod arc_chain_validator;
 pub mod arc_seal_chain_guard;
@@ -24,6 +25,7 @@ pub mod dane_tlsa_rollover_guard;
 pub mod dane_tlsa_verify_guard;
 pub mod dkim_body_hash_cap_guard;
 pub mod dkim_canon_abuse_guard;
+pub mod dkim_header_oversign_guard;
 pub mod dkim_key_length_floor_guard;
 pub mod dkim_key_rotation_plan;
 pub mod dkim_rotation_ledger;
@@ -32,6 +34,7 @@ pub mod dkim_selector_guard;
 pub mod dlp;
 pub mod dmarc;
 pub mod dmarc_align_policy_guard;
+pub mod dmarc_forensic_redact_guard;
 pub mod dmarc_pct_enforcement_guard;
 pub mod dmarc_report_quota;
 pub mod dmarc_rua_parser;

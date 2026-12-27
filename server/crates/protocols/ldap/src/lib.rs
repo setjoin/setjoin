@@ -25,6 +25,7 @@ mod filter;
 pub mod filter_ast_depth_guard;
 pub mod gal_filter;
 pub mod group_nesting_cap;
+pub mod ldap_channel_binding_guard;
 pub mod memberof_backlink_eval;
 pub mod moddn_scope_acl_guard;
 pub mod modify_dn_scope_guard;

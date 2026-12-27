@@ -3,11 +3,13 @@
 
 pub mod cross_tenant_b2b_guard;
 pub mod guest_bulk_import_cap_guard;
+pub mod guest_consent_scope_guard;
 pub mod guest_cross_cloud_pin_guard;
 pub mod guest_domain_expire_guard;
 pub mod guest_external_sharing_guard;
 pub mod guest_invite_expiry_guard;
 pub mod guest_invite_rate_cap_guard;
+pub mod guest_mailbox_isolation_guard;
 pub mod guest_reverify_cadence_guard;
 pub mod guest_session_scope_guard;
 pub mod guest_sponsor_transfer_guard;

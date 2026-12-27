@@ -17,6 +17,7 @@ pub use denylist::AuthDenylist;
 mod watchers;
 pub use watchers::Watchers;
 mod gate;
+pub mod ole_cfb_fat_loop_guard;
 mod suppressed;
 pub use gate::{
     bounded_name, cap_agent, fingerprint, ip_rule_blocked, mask_ip, refusal_budget,
