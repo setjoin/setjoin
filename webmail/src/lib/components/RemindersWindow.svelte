@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Button, IconButton } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -54,12 +55,14 @@
 	// current set once, later loads announce only keys not seen before, and a
 	// same-key refresh never rewrites the region (so it is not read twice).
 	let liveAnnouncement = $state('');
+	// Reconnecting can dismiss the offline inbox gate without unlocking the vault.
+	const locked = $derived(offline.lockState !== 'unlocked');
 	// Each new announcement bumps the sequence so a re-fired reminder with the
 	// same title/body replaces the keyed text node inside the persistent region
 	// instead of being swallowed as a no-op $state write.
 	let announcementSeq = $state(0);
 	const storageKey = reminderSessionKey();
-	const announcedIds = new Set<string>();
+	const announcedIds = new SvelteSet<string>();
 	let announcedFlags: string[] = [];
 	if (storageKey) {
 		try {
@@ -72,6 +75,10 @@
 
 	function clearAnnouncements() {
 		announcedIds.clear();
+		withdrawAnnouncements();
+	}
+
+	function withdrawAnnouncements() {
 		announcedFlags = [];
 		liveAnnouncement = '';
 		if (storageKey) {
@@ -94,10 +101,10 @@
 
 	$effect(() => {
 		const list = store.list;
-		// Privacy lock: never expose reminder titles/bodies to assistive tech
-		// (or remember them as announced) while the offline view is locked.
-		if (offline.needsUnlock) {
-			clearAnnouncements();
+		if (locked) {
+			// Keep only the in-memory firing keys for deduplication on unlock.
+			// Reminders arriving during lock are still new at that point.
+			withdrawAnnouncements();
 			return;
 		}
 		if (list.length === 0) {
@@ -111,18 +118,21 @@
 		const fresh = list.filter((r) => !announcedIds.has(reminderKey(r)));
 		if (!fresh.length) return;
 		for (const row of fresh) announcedIds.add(reminderKey(row));
-		if (storageKey) {
-			try { sessionStorage.setItem(storageKey, JSON.stringify([...announcedIds].slice(-500))); }
-			catch { /* Storage unavailable. */ }
-		}
 		announcedFlags = fresh.filter(row => row.sourceType === 'flag').map(reminderKey);
 		publishAnnouncement(reminderAnnouncement(fresh));
 	});
+
+	// Unlock restores the tab's firing history even when there is nothing to announce.
+	$effect(() => {
+		if (locked || !storageKey || !announcedIds.size || storageKey !== reminderSessionKey()) return;
+		try { sessionStorage.setItem(storageKey, JSON.stringify([...announcedIds].slice(-500))); }
+		catch { /* Storage unavailable. */ }
+	});
 </script>
 
-<div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{#key announcementSeq}{liveAnnouncement}{/key}</div>
+<div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{#key announcementSeq}{locked ? '' : liveAnnouncement}{/key}</div>
 
-{#if store.list.length > 0 && !offline.needsUnlock}
+{#if store.list.length > 0 && !locked}
 	<section class="reminders-window" aria-label={t('reminders.title')}>
 		<header class="rw-header">
 			<h2 class="rw-title">{t('reminders.title')}</h2>

@@ -74,6 +74,8 @@ test.describe('Mailbox delegation — grant, review, revoke @user', () => {
       { timeout: 10000 },
     );
     await mailRow.getByRole('button', { name: 'Remove access' }).click();
+    await expect(dialog).toContainText(`all delegate permissions for ${TEST_USERS.bob.email}`);
+    await dialog.getByRole('button', { name: 'Remove access', exact: true }).click();
     expect((await revokeAck).status()).toBe(204);
     leakedDelegateId = 0; // revoked in-test; teardown has nothing to do
 

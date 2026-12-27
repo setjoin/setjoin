@@ -99,3 +99,19 @@ describe('useKeyboard', () => {
 		cleanup();
 	});
 });
+
+it('checks the mail preference at dispatch without registering twice', async () => {
+	const { registerShortcut, EMAIL_SHORTCUTS } = await import('./useKeyboard.svelte');
+	const archive = vi.fn();
+	cleanups.push(registerShortcut(EMAIL_SHORTCUTS.archive, archive));
+	try {
+		localStorage.setItem('sj-keyboard-shortcuts', 'false');
+		press('e');
+		expect(archive).not.toHaveBeenCalled();
+		localStorage.setItem('sj-keyboard-shortcuts', 'true');
+		press('e');
+		expect(archive).toHaveBeenCalledTimes(1);
+	} finally {
+		localStorage.removeItem('sj-keyboard-shortcuts');
+	}
+});

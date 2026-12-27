@@ -25,3 +25,7 @@ path = "tests/suite_serial_tls.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "tls_policy_downgrade_e2e"
+path = "tests/tls_policy_downgrade_e2e.rs"

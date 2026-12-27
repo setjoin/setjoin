@@ -2,10 +2,11 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { SvelteDate } from 'svelte/reactivity';
 	import { Button, Checkbox, Input, Select, Textarea } from '$lib/components/ui';
 	import type { NotesStore } from '$lib/notes/store.svelte';
 	import { draftDocument, hasRichText, linksValid, MAX_NOTE_NODES, nodeCount, noteText, plainDocument, validLink, type NoteNode } from '$lib/notes/types';
-	import { t } from '$lib/i18n';
+	import { localeCode, t } from '$lib/i18n';
 	import { outline, parentOptions } from '$lib/notes/outline';
 	import MoveNotePage from './MoveNotePage.svelte';
 	import ShareNoteDialog from './ShareNoteDialog.svelte';
@@ -13,6 +14,12 @@
 
 	let { store }: { store: NotesStore } = $props();
 	const page = untrack(() => store.page);
+	const quick = untrack(() => store.draftQuick || page?.containerKind === 'quick_notes');
+	const initialCategories = page?.categories.join('\n') ?? '';
+	let categories = $state(initialCategories);
+	let color = $state(page?.color ?? '');
+	const colors = ['yellow', 'green', 'blue', 'pink', 'purple', 'white'];
+	const date = new Intl.DateTimeFormat(localeCode(), { dateStyle: 'medium', timeStyle: 'medium', hour12: false });
 	const original = noteText(page?.content);
 	const draft = draftDocument(page?.content ?? plainDocument(''));
 	const initial = JSON.stringify(draft);
@@ -25,12 +32,13 @@
 	const remaining = $derived(MAX_NOTE_NODES - nodeCount(rich ? doc : plainDocument(text)));
 	let files = $state.raw<File[]>([]);
 	let sharing = $state(false);
-	const canEdit = $derived(page ? page.permissions.canEdit : !!store.draftSection);
+	const canEdit = $derived(page ? page.permissions.canEdit : quick || !!store.draftSection);
 	const destinations = $derived(store.books.filter(book =>
 		book.isShared && book.role === 'owner' && book.id !== page?.notebookId));
 
 	$effect(() => {
 		store.dirty = title !== (page?.title ?? '') || text !== original || files.length > 0
+			|| categories !== initialCategories || color !== (page?.color ?? '')
 			|| !!parent || (rich && JSON.stringify(doc) !== initial);
 	});
 
@@ -79,11 +87,14 @@
 		const content = rich ? (page && JSON.stringify(doc) === initial ? page.content : $state.snapshot(doc))
 			: page && original === text ? page.content : plainDocument(text);
 		const body = { title, content, ...(parent ? { parentPageId: parent } : {}) };
+		const metadata = quick
+			? { categories: categories.split('\n').map(item => item.trim()).filter(Boolean), color: color || null }
+			: { categories: page?.categories ?? [], color: page?.color ?? null };
 		const sectionId = store.draftSection;
 		const selected = files;
 		store.write(api => page ? api.save(page.id, {
-			...body, baseRevision: page.revision, categories: page.categories, color: page.color
-		}) : api.create(sectionId, body, selected));
+			...body, ...metadata, baseRevision: page.revision
+		}) : quick ? api.createQuick({ ...body, ...metadata }) : api.create(sectionId, body, selected));
 	}
 </script>
 
@@ -131,6 +142,15 @@
 		{t('notes.creator')} {page.createdBy?.displayName ?? t('notes.unavailable')}
 		· {t('notes.lastEdit')} {page.updatedBy?.displayName ?? t('notes.unavailable')}
 	</div>
+	{#if quick}
+		<div>
+			{t('notes.created')} <time datetime={page.createdAt}>{date.format(new SvelteDate(page.createdAt))}</time>
+			· {t('notes.modified')} <time datetime={page.updatedAt}>{date.format(new SvelteDate(page.updatedAt))}</time>
+		</div>
+	{/if}
+	{#each page.mailRefs as ref (ref.id)}
+		<p>{t(ref.state === 'available' ? 'notes.linked' : 'notes.inaccessible')}</p>
+	{/each}
 {/if}
 {#if canEdit}
 	<Input label={t('notes.title')} bind:value={title} maxlength={200} disabled={store.blocked}/>
@@ -147,11 +167,16 @@
 		<Button variant="secondary" disabled={!canAppend('orderedList')} onclick={() => append('orderedList')}>{t('notes.number')}</Button>
 		<Button variant="secondary" disabled={!canAppend('taskList')} onclick={() => append('taskList')}>{t('notes.task')}</Button>
 	</div>
-	{#if !page && section?.pages.length}
+	{#if !quick && !page && section?.pages.length}
 		<Select label={t('notes.parent')} bind:value={parent} disabled={store.blocked || !!files.length}
 			options={parentOptions(outline(section), t('notes.root'))} />
 	{/if}
-	{#if !page && parent}
+	{#if quick}
+		<Textarea label={t('notes.categories')} bind:value={categories} rows={2} disabled={store.blocked}/>
+		<Select label={t('notes.color')} bind:value={color} disabled={store.blocked}
+			options={[{ value: '', label: t('notes.noColor') },
+				...colors.map(value => ({ value, label: t('notes.color.' + value) }))]}/>
+	{:else if !page && parent}
 		<p>{t('notes.subpageFiles')}</p>
 	{:else if !page}
 		<label>{t('notes.files')}
@@ -160,9 +185,10 @@
 		</label>
 	{/if}
 	<div>
-		<Button disabled={store.blocked || !title.trim() || !store.dirty || remaining < 0 || (rich && !linksValid(doc))} onclick={save}>{t('common.save')}</Button>
+		<Button disabled={store.blocked || (!quick && !title.trim()) || !store.dirty || remaining < 0 || (rich && !linksValid(doc))}
+			onclick={save}>{t('common.save')}</Button>
 		<Button variant="secondary" disabled={store.blocked}
-			onclick={() => store.load(store.tree?.notebook.id, page?.id)}>{t('common.cancel')}</Button>
+			onclick={() => store.load(quick ? undefined : store.tree?.notebook.id, page?.id)}>{t('common.cancel')}</Button>
 	</div>
 {:else}
 	<h2>{title}</h2>

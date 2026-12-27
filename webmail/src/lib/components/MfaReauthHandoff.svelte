@@ -148,15 +148,20 @@
 	{/if}
 
 	{#if selected === 'webauthn_uv'}
-		<Button
-			variant="primary"
-			size="sm"
-			data-testid="mfa-reauth-passkey"
-			onclick={submit}
-			disabled={proving}
-		>
-			{proving ? t('security.reauth.passkey_waiting') : t('security.reauth.method_webauthn')}
-		</Button>
+		<div class="sj-reauth-row">
+			<Button variant="secondary" size="sm" onclick={oncancel} disabled={proving}>
+				{t('common.cancel')}
+			</Button>
+			<Button
+				variant="primary"
+				size="sm"
+				data-testid="mfa-reauth-passkey"
+				onclick={submit}
+				disabled={proving}
+			>
+				{proving ? t('security.reauth.passkey_waiting') : t('security.reauth.method_webauthn')}
+			</Button>
+		</div>
 	{:else if selected === 'totp'}
 		<Input
 			size="md"

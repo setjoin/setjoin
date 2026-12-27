@@ -652,7 +652,7 @@ fn account_switch_lock_license_and_owner_wipe_fail_closed_cover_w02() {
     reopened
         .a01_set_offline_license(&owner_b, "8", now + 30 * DAY_MS, true, now + 1)
         .unwrap();
-    assert!(session.is_unlocked());
+    assert!(!session.is_unlocked());
     let revoked = session.search("预算", 50, 0, now).unwrap();
     assert_eq!(revoked.access, A01AccessState::LicenseRevoked);
     assert_eq!(revoked.state, A01SearchState::Denied);
@@ -717,6 +717,71 @@ fn account_switch_lock_license_and_owner_wipe_fail_closed_cover_w02() {
     let mut missing = A01Session::open(reopened.clone(), owner_c.as_str(), "9");
     assert_eq!(missing.unlock(now).unwrap(), A01AccessState::LicenseMissing);
     assert!(missing.search("预算", 50, 0, now).unwrap().hits.is_empty());
+}
+
+#[test]
+fn reconnect_cannot_restore_evicted_bodies_or_replace_newer_search_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = SYNC_AT + 5_000;
+    let core = open_core(&dir, "reconnect");
+    let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", now);
+    for id in ["c1", "c2"] {
+        cached_inbox_message(
+            &core, &owner, "7", &inbox, id, "预算", "sender", "preview", "current", SYNC_AT,
+        );
+    }
+    let mut page = A01MessageRecord::new(
+        &owner,
+        "7",
+        "c1",
+        "old",
+        A01CacheState::MetadataOnly,
+        SYNC_AT,
+    );
+    page.synced_at = SYNC_AT - 1;
+    core.a01_upsert_message(&page).unwrap();
+    let mut late = A01BodyRecord::new(&owner, "7", "c1", "obsolete");
+    late.downloaded_at = SYNC_AT + 5;
+    core.a01_store_body(&late).unwrap();
+
+    // A replay at the original sync stamp must preserve the body and Inbox tag.
+    page.synced_at = SYNC_AT;
+    core.a01_upsert_message(&page).unwrap();
+    // The existing download wins a tie with conflicting text.
+    late.downloaded_at = SYNC_AT + 10;
+    core.a01_store_body(&late).unwrap();
+
+    page.id = "c2".into();
+    page.subject = "预算".into();
+    page.tag_ids = vec![inbox];
+    page.version = 1;
+    page.synced_at = SYNC_AT + 20;
+    core.a01_upsert_message(&page).unwrap();
+    late.message_id = "c2".into();
+    core.a01_store_body(&late).unwrap();
+    drop(core);
+
+    let core = open_core(&dir, "reconnect");
+    // The eviction timestamp must survive reopening even without a body row.
+    late.downloaded_at = page.synced_at;
+    core.a01_store_body(&late).unwrap();
+    let mut session = A01Session::open(core, &owner, "7");
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+    let hits = session.search("预算", 10, 0, now).unwrap();
+    assert_eq!(hits.total, 1);
+    assert_eq!(hits.hits[0].id, "c1");
+    assert_eq!(hits.coverage.metadata_only, 1);
+    assert_eq!(
+        session.get_body("c1", now).unwrap().body.unwrap().text_body,
+        "current"
+    );
+    assert_eq!(
+        session.get_body("c2", now).unwrap().state,
+        A01BodyState::MetadataOnly
+    );
+    let miss = session.search("obsolete", 10, 0, now).unwrap();
+    assert_eq!(miss.state, A01SearchState::NoLocalMatchWithUncached);
+    assert!(miss.uncached_notice.is_some());
 }
 
 #[test]
@@ -949,6 +1014,24 @@ fn replacement_lock_and_expiry_retire_open_readers_even_if_the_license_is_renewe
         current.get_body("c1", now).unwrap().body.unwrap().text_body,
         "bob body"
     );
+    // Neither a different owner's denial nor a stale revoke retires B.
+    core.a01_set_offline_license(&a, "7", now + DAY_MS, true, now + 1)
+        .unwrap();
+    core.a01_set_offline_license(&b, "7", now + DAY_MS, true, now - 1)
+        .unwrap();
+    assert!(current.is_unlocked());
+    core.a01_set_offline_license(&a, "7", now + 30 * DAY_MS, false, now + 2)
+        .unwrap();
+    // No read occurs between the denial and the fresh grant.
+    core.a01_set_offline_license(&b, "7", now + DAY_MS, true, now + 1)
+        .unwrap();
+    core.a01_set_offline_license(&b, "7", now + DAY_MS, false, now + 2)
+        .unwrap();
+    assert_hidden(&current, A01AccessState::LicenseRevoked);
+    assert_eq!(current.unlock(now + 2).unwrap(), A01AccessState::Allowed);
+    core.a01_set_offline_license(&b, "7", now + 2 * DAY_MS, false, now + DAY_MS)
+        .unwrap();
+    assert_hidden(&current, A01AccessState::LicenseExpired);
     current.switch_account(&a, "7");
     assert_hidden(&current, A01AccessState::Locked);
     assert_eq!(current.unlock(now).unwrap(), A01AccessState::Allowed);

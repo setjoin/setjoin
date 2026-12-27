@@ -355,12 +355,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(mail)/rules/+page.svelte": {
-		"occurrences": [
-			"{#each dlpTestResults as r}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(mail)/storage/+page.svelte": {
 		"occurrences": [
 			"{#each s.pools as pool}",
@@ -385,12 +379,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		"occurrences": [
 			"{#each featureControls as f}",
 			"{#each wizardSteps as item}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/settings/language/+page.svelte": {
-		"occurrences": [
-			"{#each locales as lang}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
@@ -712,7 +700,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/lib/stores/inboxStore.svelte.ts": {
 		"occurrences": [
 			"new Date(r.receivedAt)",
-			"new Date(r.receivedAt)",
 			"new Date(b.receivedAt!)",
 			"new Date(a.receivedAt!)",
 			"new Date(a.receivedAt ?? 0)",
@@ -818,7 +805,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	},
 	"src/routes/inbox/+page.svelte": {
 		"occurrences": [
-			"new Date()",
 			"new URLSearchParams()",
 			"new URLSearchParams()"
 		],

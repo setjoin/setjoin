@@ -61,6 +61,7 @@ pub enum Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Disabled,
+    ClientOnly,
     Unmatched,
     Excepted,
     Applied,
@@ -257,7 +258,9 @@ fn ordered(rules: &[ExchangeRule]) -> Result<Vec<&ExchangeRule>, Error> {
     for kind in [TransportRule, InboxRule] {
         let mut tier = BTreeMap::new();
         for r in rules.iter().filter(|r| r.kind == kind) {
-            if !valid_text(&r.name, 200)
+            if r.client_only.is_none()
+                || (kind == TransportRule && r.client_only == Some(true))
+                || !valid_text(&r.name, 200)
                 || !(0..=100).contains(&r.priority)
                 || !matches!(
                     (kind, r.mode.as_deref()),
@@ -540,10 +543,12 @@ pub fn evaluate<'a>(
         if stopped == Some(rule.kind) {
             continue;
         }
-        let mut outcome = if rule.enabled {
-            decision(rule, message, &result.headers, &mut budget)?
-        } else {
+        let mut outcome = if !rule.enabled {
             Outcome::Disabled
+        } else if rule.client_only == Some(true) {
+            Outcome::ClientOnly
+        } else {
+            decision(rule, message, &result.headers, &mut budget)?
         };
         if matches!(outcome, Outcome::Applied | Outcome::Stopped)
             && apply(rule, &message.delivery, policy, &mut result)?
@@ -574,7 +579,7 @@ mod tests {
         serde_json::from_value(json!({
             "Name": "private rule", "Kind": kind, "Priority": priority, "Enabled": true,
             "Mode": (kind == TransportRule).then_some("Enforce"),
-            "StopProcessingRules": true, "Predicates": predicates, "Actions": actions,
+            "ClientOnly": false, "StopProcessingRules": true, "Predicates": predicates, "Actions": actions,
         }))
         .unwrap()
     }
@@ -692,6 +697,36 @@ mod tests {
         ] {
             assert!(!trace.contains(secret));
         }
+    }
+
+    #[test]
+    fn unclassified_rules_cannot_run_on_the_server() {
+        for kind in [InboxRule, TransportRule] {
+            let mut unknown = rule(kind, 1, json!([]), json!([]));
+            unknown.client_only = None;
+            assert_eq!(
+                run(&[unknown], &message(&[])).err(),
+                Some(Error::InvalidRule)
+            );
+        }
+    }
+
+    #[test]
+    fn client_only_stop_is_visible_but_cannot_act_or_block_server_rules() {
+        let mut local = rule(
+            InboxRule,
+            1,
+            json!([]),
+            json!([{"Name":"MarkAsRead","Value":true}]),
+        );
+        local.client_only = Some(true);
+        let rules = [local, rule(InboxRule, 2, json!([]), json!([]))];
+        let result = run(&rules, &message(&[])).unwrap();
+        assert!(result.effects.is_empty());
+        assert_eq!(
+            result.audit.iter().map(|t| t.outcome).collect::<Vec<_>>(),
+            [ClientOnly, Stopped]
+        );
     }
 
     #[test]

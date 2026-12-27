@@ -2,17 +2,96 @@
 #![forbid(unsafe_code)]
 
 use hyper::header::{HeaderValue, ALLOW, WWW_AUTHENTICATE};
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use serde_json::json;
 use setjoin_admin_adapters::exchange_protocols_admin::{self, BackendHealth, Posture, Surface};
-use setjoin_authz::{policy_gate::GateAdmission, principals::TxFactory};
+use setjoin_authz::policy_gate::{BoxFuture as GateFuture, GateAdmission, ProtocolSurface};
+use setjoin_authz::principals::TxFactory;
 use setjoin_contracts::ids::{ActorId, Generation};
 use setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags;
-use setjoin_http_adapters::{http_gate, BoxFuture, Intercept, RequestContext};
+use setjoin_http_adapters::{http_gate, BoxFuture, ClientIdentity, Intercept, RequestContext};
 use setjoin_http_wire::{json_line, response, response::Body};
 use setjoin_pg::Type;
+use std::sync::{Arc, Weak};
 
 pub(crate) const ENDPOINT: &str = "/admin/exchange-protocols";
+
+pub(crate) type HealthProbe = dyn Fn(Surface) -> BackendHealth + Send + Sync;
+
+struct ReportBinding {
+    flags: ProtocolSurfaceFlags,
+    probe: Weak<HealthProbe>,
+}
+
+impl ReportBinding {
+    /// Only the TLS copy carries the exact nonempty flags from preflight.
+    fn attach<B>(&self, req: &mut Request<B>) {
+        if req.extensions().get::<ProtocolSurfaceFlags>() == Some(&self.flags) {
+            req.extensions_mut().insert(self.probe.clone());
+        }
+    }
+}
+
+/// The router supplies listener flags before admission. Carry the matching
+/// host's probe through the same request without a process-wide registry.
+struct ReportGate {
+    inner: Arc<dyn http_gate::HttpPolicyGate>,
+    binding: ReportBinding,
+}
+
+pub(crate) fn bind_probe(
+    routes: &mut crate::RouteTable,
+    flags: ProtocolSurfaceFlags,
+    probe: Weak<HealthProbe>,
+) {
+    if let Some(inner) = routes.policy_gate.take() {
+        routes.policy_gate = Some(Arc::new(ReportGate {
+            inner,
+            binding: ReportBinding { flags, probe },
+        }));
+    }
+}
+
+impl http_gate::HttpPolicyGate for ReportGate {
+    fn initialize(&self) -> GateFuture<'_, ()> {
+        self.inner.initialize()
+    }
+
+    fn shutdown(&self) -> GateFuture<'_, ()> {
+        self.inner.shutdown()
+    }
+
+    fn check_optional_guest_belt<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+        method: &'a str,
+        path: &'a str,
+        surface: ProtocolSurface,
+        identity: &'a ClientIdentity,
+    ) -> GateFuture<'a, Option<Response<Body>>> {
+        self.inner
+            .check_optional_guest_belt(headers, method, path, surface, identity)
+    }
+
+    fn admit_http<'a>(
+        &'a self,
+        req: &'a mut Request<Body>,
+        ctx: &'a RequestContext,
+        surface: ProtocolSurface,
+        requires_session: bool,
+    ) -> GateFuture<'a, Result<Option<GateAdmission>, Response<Body>>> {
+        self.binding.attach(req);
+        self.inner.admit_http(req, ctx, surface, requires_session)
+    }
+}
+
+fn backend_health<B>(request: &Request<B>, surface: Surface) -> BackendHealth {
+    request
+        .extensions()
+        .get::<Weak<HealthProbe>>()
+        .and_then(Weak::upgrade)
+        .map_or(BackendHealth::Unavailable, |probe| probe(surface))
+}
 
 #[derive(Default)]
 pub(crate) struct Report(pub(crate) Option<TxFactory>);
@@ -49,9 +128,14 @@ impl Intercept for Report {
                     (Some(session), Some(current))
                 }
             };
-            handle_get_exchange_protocols(&req, ctx.identity.proto, session, current, flags, |_| {
-                BackendHealth::Unavailable
-            })
+            handle_get_exchange_protocols(
+                &req,
+                ctx.identity.proto,
+                session,
+                current,
+                flags,
+                |surface| backend_health(&req, surface),
+            )
         })
     }
 }
@@ -278,6 +362,56 @@ mod tests {
 
     fn unexpected_health(surface: Surface) -> BackendHealth {
         panic!("unexpected health lookup for {surface:?}")
+    }
+
+    #[tokio::test]
+    async fn live_report_tracks_only_the_bound_surface_and_expires_with_the_host() {
+        // A service channel exposes both a live receiver and a stopped one.
+        let (sender, receiver) = tokio::sync::mpsc::channel::<()>(1);
+        let probe: Arc<HealthProbe> = Arc::new(move |surface| match surface {
+            Surface::Ews if sender.is_closed() => BackendHealth::Unhealthy,
+            Surface::Ews => BackendHealth::Healthy,
+            Surface::MapiHttp => BackendHealth::Unavailable,
+            other => unexpected_health(other),
+        });
+        let flags = ProtocolSurfaceFlags {
+            ews: true,
+            mapi_http: true,
+            ..Default::default()
+        };
+        let report = ReportBinding {
+            flags,
+            probe: Arc::downgrade(&probe),
+        };
+        let mut req = request(Method::GET);
+        req.extensions_mut().insert(ProtocolSurfaceFlags::default());
+        report.attach(&mut req);
+        assert_eq!(
+            backend_health(&req, Surface::Ews),
+            BackendHealth::Unavailable
+        );
+        req.extensions_mut().insert(flags);
+        let read = |req: &Request<()>| {
+            handle_get_exchange_protocols(
+                req,
+                "https",
+                Some(session(binding())),
+                Some(binding()),
+                flags,
+                |surface| backend_health(req, surface),
+            )
+        };
+        let missing = body(read(&req), StatusCode::OK).await;
+        assert_eq!(missing["surfaces"][1]["health"], "unknown");
+        report.attach(&mut req);
+        let live = body(read(&req), StatusCode::OK).await;
+        assert_eq!(live["surfaces"][1]["health"], "healthy");
+        assert_eq!(live["surfaces"][3]["health"], "unknown");
+        drop(receiver);
+        let stopped = body(read(&req), StatusCode::OK).await;
+        assert_eq!(stopped["surfaces"][1]["health"], "unhealthy");
+        drop(probe);
+        assert_eq!(body(read(&req), StatusCode::OK).await, missing);
     }
 
     #[tokio::test]
