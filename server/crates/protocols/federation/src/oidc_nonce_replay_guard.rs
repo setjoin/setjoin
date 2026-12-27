@@ -1127,4 +1127,26 @@ mod tests {
         );
         assert!(g.issue(&second, &live, s, "more", 0).is_ok());
     }
+
+    #[test]
+    fn unauthorized_caller_gets_ineligible_before_spent_nonce_or_live_oracles() {
+        let mut g = guard();
+        let ticket = issue(&mut g, "spent-nonce", 10).unwrap();
+        assert_eq!(submit(&mut g, &ticket, claims("spent-nonce"), 11), Ok(()));
+        let bad_user = (Some(1), 99, USER.2);
+        assert_eq!(
+            g.issue(&bad_user, &LIVE, session(A), "spent-nonce", 12)
+                .err(),
+            Some(Denial::Ineligible)
+        );
+        let quarantined = LiveClient {
+            state: State::Quarantined,
+            ..LIVE
+        };
+        assert_eq!(
+            g.issue(&bad_user, &quarantined, session(A), "fresh", 0)
+                .err(),
+            Some(Denial::Ineligible)
+        );
+    }
 }

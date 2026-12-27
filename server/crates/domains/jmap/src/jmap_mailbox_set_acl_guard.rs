@@ -883,4 +883,24 @@ mod tests {
             Err(InvalidName)
         );
     }
+
+    #[test]
+    fn tightened_limits_still_allow_cleanup_and_depth_reduction() {
+        let rows = [mailbox(1, None), mailbox(2, Some(1)), mailbox(3, Some(2))];
+        let mut tight = live(&rows);
+        tight.policy.max_mailboxes = 2;
+        tight.policy.max_depth = 2;
+        let destroy = Change::Destroy {
+            id: 3,
+            remove_emails: false,
+        };
+        assert_eq!(run(tight, &[destroy]), Ok(()));
+        assert_eq!(run(tight, &[create(4, None)]), Err(TooManyMailboxes));
+        let mut depth_tight = live(&rows);
+        depth_tight.policy.max_mailboxes = 4;
+        depth_tight.policy.max_depth = 2;
+        assert_eq!(run(depth_tight, &[reparent(3, Some(1))]), Ok(()));
+        assert_eq!(run(depth_tight, &[create(4, Some(3))]), Err(TooDeep));
+        assert_eq!(run(depth_tight, &[reparent(2, Some(1))]), Ok(()));
+    }
 }
