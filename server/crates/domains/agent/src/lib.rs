@@ -41,6 +41,7 @@ pub mod framing;
 pub mod grants;
 pub mod mail;
 pub mod mcp;
+pub mod monthly_report_resume;
 pub mod oauth;
 pub mod recommendations;
 pub mod sql;
