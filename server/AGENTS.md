@@ -2,8 +2,8 @@
 
 ## Purpose
 
-Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go server deleted in `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md), closing the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md)). PL/pgSQL reducers (`sql/reducers/`) remain business authority; each request has one writer. The [setjoind host](bins/setjoind/DOX.md) composes the HTTP, auth, protocol and worker subsystems. JMAP ignores its retired pilot flags; see the [family contract](crates/domains/jmap/DOX.md).
-[DOX.md](DOX.md) is the detailed provenance, startup/protocol contract, and qualification reference for the workspace (deployment/installer contracts live in [`deploy/AGENTS.md`](../deploy/AGENTS.md)).
+Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) completed Go-free spec `#25` and the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md). PL/pgSQL reducers (`sql/reducers/`) remain business authority; each request has one writer. [setjoind](bins/setjoind/DOX.md) composes HTTP, auth, protocols and workers. [JMAP](crates/domains/jmap/DOX.md) ignores retired pilot flags.
+[DOX.md](DOX.md) covers provenance, startup/protocol contracts and qualification. Deployment and installer contracts are in [`deploy/AGENTS.md`](../deploy/AGENTS.md).
 
 ## Layout and ownership
 
@@ -14,7 +14,8 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
   - [Identity self-service](crates/domains/identity/DOX.md#mailserver-self-service-494) covers the [latest migration receipt](crates/domains/identity/SELF_SERVICE.md#latest-migration-receipt).
   - [HTTP adapters](crates/http-adapters/DOX.md) bind requests to domain interfaces. [Administration](crates/admin-adapters/DOX.md) supplies account, directory and platform handlers and [mail migration and Exchange](crates/domains/mailboxes/RUNNER_EXCHANGE.md). [Workers](crates/worker-adapters/DOX.md) bind leased jobs and worker stores. Keep route order and process lifetime in `bins/setjoind`.
   - `crates/` (foundations `authz`, `contracts`, `http-wire`, `db`, `pg`, `pg-mint`, `schema`, `sql-catalog`, `config-secret`, `boot`, `threat`, `tls`, `push`, `backup`, `workqueue`, `search`, `edge-contract`, `mime`, `spam`, `certificates`, `calendar-format`, `office-docx`, `presentation-format`, `spreadsheet`; `domains/*`; `protocols/*`).
-  - [Office DOCX slice](crates/office-docx/DOX.md) (`setjoin-office-docx`, #993) — pure paragraph/run/whitespace round trip plus paragraph/run insertion, deletion and explicit mixed-run rewrites, unsupported content read-only before edit, independent copy save; no runtime wiring; native Word reopen unverified.
+  - [Office DOCX slice](crates/office-docx/DOX.md) (`setjoin-office-docx`, #993) — paragraph/run/whitespace round trip, insertion, deletion and explicit mixed-run rewrites. Unsupported content opens read-only. Copy saves enforce compressed and expanded sizes. No runtime wiring. Native Word reopen unverified.
+  - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067).
   - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
   - [Schema](crates/schema/DOX.md) embeds the canonical migration catalog for mailctl and setjoind. [Calendar upgrade checks](bins/mailctl/tests/calendar_schedule_upgrade.py) cover V008 and V009. [Boot](crates/boot/DOX.md) and [locked package admission](bins/mailctl/DOX.md#package-verification-and-schema-handoff-778) check the current schema generation, complete ledger and clean switch registry.
   - [Blobs](crates/domains/blobs/DOX.md) owns HTTP, S3, retention, [deferred promotion](crates/domains/blobs/DOX.md#deferred-promotion) and GC. [Meet](crates/domains/meet/DOX.md) owns HTTP, RTC, LiveKit and reconciliation. The host binds verified identities, worker credentials and supervision.
@@ -23,7 +24,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
   - [Conformance](tests/conformance/DOX.md) and `tests/sql-contracts` — live protocol assertions, shared fixtures and PostgreSQL verification (`DOX.md#conformance-harness-contract`).
 - `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).
 - `tools/bench-mark-read/` — standalone benchmark package; see [benchmark details](DOX.md#benchmark-details).
-- Full per-crate/per-binary ownership catalog and companion `DOX.md` links: [DOX.md](DOX.md#workspace-layout-and-crate-ownership).
+- [Crate and binary ownership and DOX links](DOX.md#workspace-layout-and-crate-ownership).
 
 ## Local contracts
 
@@ -49,7 +50,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 - Family isolation and licence policy: [dependency guards](DOX.md#family-dependency-guards).
 - Time (`jiff`): use `setjoin_contracts::rfc3339::parse_strict` (not `DateTimeParser::parse_pieces`, banned by `server/clippy.toml`), `checked_add`/`checked_sub` on dynamic offsets, and handle pre-1970 negative `subsec_nanosecond()`.
 - Workspace lints & panic ratchet: `server/Cargo.toml` `[workspace.lints.clippy]` denies `await_holding_lock`, `await_holding_refcell_ref`, `todo`, `unimplemented`, `dbg_macro`; `server/clippy.toml` bans `std::thread::sleep`; `scripts/guards/check-rust-unwrap-ratchet.sh` + `config/rust-unwrap-ratchet-baseline.json` ratchet non-test `.unwrap()`/`.expect()`/`panic!()`.
-- Presentation format (`crates/presentation-format`, #996) is the pure PPTX slice ([contract](crates/presentation-format/DOX.md)) with no DB/auth/runtime wiring; native PowerPoint acceptance remains 未验. Covers [embedded media](crates/presentation-format/DOX.md#embedded-media-1107), [local review](crates/presentation-format/DOX.md#local-review-and-version-comparison-1146), and [offline courseware](crates/presentation-format/DOX.md#offline-courseware-1147-d17).
+- Presentation format (#996) has a [PPTX engine](crates/presentation-format/DOX.md) and [local copy editor](crates/presentation-format/DOX.md#local-copy-editor) without DB/auth/runtime wiring. Native PowerPoint acceptance remains 未验. Covers [embedded media](crates/presentation-format/DOX.md#embedded-media-1107), [local review](crates/presentation-format/DOX.md#local-review-and-version-comparison-1146), and [offline courseware](crates/presentation-format/DOX.md#offline-courseware-1147-d17).
 
 - Reducers own business authority until switched; database rules R1–R4; never `SET ROLE` on a shared pool.
 - Driver (owner decision): `tokio-postgres` + `SetjoinPool` (`deadpool`) with unnamed/simple

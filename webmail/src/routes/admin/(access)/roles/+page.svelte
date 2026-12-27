@@ -34,6 +34,20 @@
 	let domains = $state<{ id: number; name: string }[]>([]);
 	let loading = $state(true);
 	let error = $state('');
+	let overflowing = $state(false);
+	let searchField = $state<HTMLInputElement>();
+
+	function measureTable(host: HTMLElement) {
+		const table = host.querySelector('table');
+		if (!table || typeof ResizeObserver === 'undefined') return;
+		const observer = new ResizeObserver(() => {
+			overflowing = table.scrollWidth > host.clientWidth;
+		});
+		observer.observe(host);
+		observer.observe(table);
+		return { destroy: () => observer.disconnect() };
+	}
+
 	let search = $state('');
 	let activeTab = $state('roles');
 	let previewUserId = $state<number | null>(null);
@@ -116,6 +130,8 @@
 		error = '';
 		try {
 			roles = await adminListRoles();
+			compareA = roles.find((role) => role.id === compareA?.id) ?? null;
+			compareB = roles.find((role) => role.id === compareB?.id) ?? null;
 		} catch (e) {
 			error = parseError(e).message;
 		} finally {
@@ -188,25 +204,43 @@
 		<input
 			class="sj-search"
 			type="search"
+			bind:this={searchField}
+			aria-label={t('admin.roles.search')}
 			placeholder={t('admin.roles.search')}
 			bind:value={search}
 		/>
+		<div class="sj-comparison" role="group" aria-label={t('admin.roles.compare')}>
+			<strong>{t('admin.roles.compare')}</strong>
+			<span>A · {compareA?.name ?? '—'}</span>
+			<span>B · {compareB?.name ?? '—'}</span>
+		</div>
 		<Card flush={true}>
 			{#if loading}
 				<ListSkeleton rows={5} variant="table" label={t('common.loading')} />
+			{:else if error && !roles.length}
+				<Button variant="secondary" onclick={loadRoles}>{t('common.retry')}</Button>
+			{:else if !filtered.length && roles.length}
+				<div class="sj-comparison">
+					<p role="status">{t('admin.roles.unmatched', { query: search })}</p>
+					<Button variant="secondary" onclick={() => { search = ''; searchField?.focus(); }}>{t('inbox.list.clear_search')}</Button>
+				</div>
 			{:else if filtered.length === 0}
 				<EmptyState title={t('admin.roles.none')} />
 			{:else}
 				{@const rows = filtered as unknown as Record<string, unknown>[]}
-				<Table columns={COLUMNS} {rows}>
+				<div use:measureTable>
+				{#if overflowing}<p class="sj-muted">{t('admin.roles.scroll')}</p>{/if}
+				<Table columns={COLUMNS} {rows} scrollLabel={t('admin.roles.title')}>
 					{#snippet cell(row, col)}
 						{@const r = row as unknown as AdminRole}
 						{#if col.key === 'name'}
+							<div class="sj-role-info">
 							<strong>{r.name}</strong>
 							{#if r.isBuiltin}
 								<Badge variant="neutral" label={t('admin.roles.builtin')} />
 							{/if}
 							<div class="sj-muted">{r.description}</div>
+							</div>
 						{:else if col.key === 'sodClass'}
 							<RoleClassBadge sodClass={r.sodClass} />
 						{:else if col.key === 'permissions'}
@@ -244,6 +278,7 @@
 								>
 							{/if}
 							<Button
+								aria-pressed={compareA?.id === r.id}
 								variant={compareA?.id === r.id ? 'primary' : 'ghost'}
 								size="sm"
 								aria-label={t('admin.roles.pin_compare_a', { name: r.name })}
@@ -254,6 +289,7 @@
 								}}>A</Button
 							>
 							<Button
+								aria-pressed={compareB?.id === r.id}
 								variant={compareB?.id === r.id ? 'primary' : 'ghost'}
 								size="sm"
 								aria-label={t('admin.roles.pin_compare_b', { name: r.name })}
@@ -266,6 +302,7 @@
 						{/if}
 					{/snippet}
 				</Table>
+				</div>
 			{/if}
 		</Card>
 
@@ -341,7 +378,20 @@
 {/if}
 
 <style>
+	.sj-comparison {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-3);
+		align-items: center;
+		overflow-wrap: anywhere;
+	}
+	.sj-role-info, .sj-cat-chips {
+		white-space: normal;
+		overflow-wrap: anywhere;
+		width: clamp(12rem, 20vw, 20rem);
+	}
 	.sj-admin-page {
+		min-width: 0;
 		padding: var(--space-4);
 		display: flex;
 		flex-direction: column;

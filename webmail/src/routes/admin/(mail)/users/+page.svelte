@@ -1163,6 +1163,7 @@
 			<EmptyState title="No users found." />
 		{:else}
 			{@const rows = users as unknown as Record<string, unknown>[]}
+			<div class="sj-accounts">
 			<Table columns={COLUMNS} rows={rows} scrollLabel={t('admin.users.table_label')}>
 				{#snippet cell(row, col)}
 					{@const u = row as unknown as AdminUser}
@@ -1191,14 +1192,17 @@
 							{/if}
 						</div>
 					{:else if col.key === 'department'}
+						<span class="sj-cell-label">{t('directory.department')}</span>
 						{flatDeptList.find(d => d.id === u.departmentId)?.name || '—'}
 					{:else if col.key === 'enabled'}
+						<span class="sj-cell-label">{t(u.enabled ? 'admin.common.enabled' : 'admin.common.disabled')}</span>
 						<Switch checked={u.enabled} aria-label={t('admin.users.account_enabled', { email: u.email })} disabled={!hasPermission($adminPermissions, 'users.suspend') || !u.manageable || u.isSelf} onchange={() => toggleEnabled(u)} />
 					{:else if col.key === 'isLocalAdmin'}
 						<!-- Gate parity (S19): the Admin switch enforces the same
 						     manageable/isSelf predicates as the enabled switch and the
 						     lifecycle action — protected rows and the admin's own
 						     account are not flippable from this table. -->
+						<span class="sj-cell-label">{t('admin.users.form.is_admin')}</span>
 						<Switch bind:checked={adminSwitchValues[u.id]} aria-label={t('admin.users.local_admin', { email: u.email })} disabled={!hasPermission($adminPermissions, 'users.suspend') || !u.manageable || u.isSelf} onchange={(e) => requestToggleAdmin(u, e.currentTarget)} />
 					{:else if col.key === 'actions'}
 						<div class="sj-actions">
@@ -1230,6 +1234,7 @@
 					{/if}
 				{/snippet}
 			</Table>
+			</div>
 		{/if}
 	</Card>
 
@@ -1727,6 +1732,43 @@
 	.sj-filter-bar {
 		margin-bottom: 12px;
 		max-width: 320px;
+	}
+	.sj-cell-label { display: none; }
+	@media (max-width: 767px) {
+		.sj-accounts :global(thead) {
+			position: absolute;
+			width: 1px; overflow: hidden; clip-path: inset(50%);
+		}
+		.sj-accounts :global(table), .sj-accounts :global(tbody), .sj-accounts :global(tr) {
+			display: block;
+		}
+		.sj-accounts :global(tr) {
+			padding: var(--space-3);
+			border-bottom: 1px solid var(--border-default);
+		}
+		.sj-accounts :global(.sj-table td) {
+			display: flex;
+			align-items: center;
+			flex-wrap: wrap;
+			gap: var(--space-2);
+			padding: var(--space-1) 0;
+			height: auto;
+			border: none;
+			white-space: normal;
+			overflow-wrap: anywhere;
+		}
+		.sj-user-cell, .sj-action-group, .sj-action-buttons, .sj-actions {
+			min-width: 0;
+			max-width: 100%;
+			flex-wrap: wrap;
+		}
+		.sj-user-meta { flex: 1 1 10rem; }
+		.sj-cell-label, .sj-action-group-label {
+			display: inline;
+			font-size: var(--text-sm);
+			color: var(--text-secondary);
+		}
+		.sj-action-group-label { flex-basis: 100%; }
 	}
 	.sj-user-cell {
 		display: flex;
