@@ -1341,6 +1341,21 @@ and within ±2⁵³. Decimal draws exclude the upper bound unless both bounds
 are equal. The verifier returns `#VALUE!` for zero dimensions or invalid
 arguments and `#CALC!` for overflow, excess cells, allocation failure or
 non-finite results. It never opens or modifies a workbook.
+
+## XLSX automation review (I15 Stage A, #1052)
+
+[`xlsx_automation_review`](src/xlsx_automation_review.rs) classifies each
+script, cloud connector or Python calculation as workbook-only, dependent on
+a tenant service ID or unsupported. Supply fresh approval for the actor,
+workbook revision, item and synthetic sample. Pin independent copies, builds,
+workbook and operation digests, role, language, region and settings.
+
+Keep the redacted captures with the trigger, input, typed output, retry,
+offline, replay and revocation differences. Missing approval, evidence or
+required service keeps the original tool. Transfers and system access fail
+review. Stage A executes nothing. Matches apply only to the synthetic sample.
+Native and service verification remain pending.
+
 ## External refresh policy (C11 Stage A, #1134)
 
 [`xlsx_external_refresh`](src/xlsx_external_refresh.rs) is an in-memory gate
