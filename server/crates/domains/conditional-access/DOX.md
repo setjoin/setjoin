@@ -16,6 +16,27 @@ Private DMs have two local members or a group of at least three. Federated
 threads need both local and external members. Each thread retains its kind,
 exact mapped membership and message count. Public channels, shared destinations
 and overflowing batch totals fail verification. No route or write is enabled.
+## Collaboration acceptance evidence (G03 Stage 0, #1122)
+
+[`collab_evidence_ledger`](src/collab_evidence_ledger.rs) evaluates a pilot in
+memory. The host supplies authenticated actors, verified receipt digests,
+nondecreasing Unix seconds, the live tenant build and flag snapshot, and the
+full list of required scenario and role pairs. Only the latest submission
+for each pair counts. Every pair needs an unexpired, independently approved
+pass. Empty lists, missing evidence and exceptions cannot qualify a pilot.
+
+The ledger retains up to 4,096 receipts including closed ones. Checklists
+allow up to 256 pairs. Build, flag, scenario and role labels each allow
+up to 128 UTF-8 bytes. Receipts expire within 365 days of submission. The
+ledger rejects times after Unix second 253402300799. Invalid tenant IDs and
+missing receipts leave the clock unchanged on review or withdrawal.
+
+Each digest identifies one immutable submission across tenants and outcomes.
+Withdrawal, expiry and configuration mismatch preserve the review history.
+Run `pilot_readiness` on every build or flag change. It marks mismatched
+receipts for that tenant as needing re-verification, even after rollback.
+The module's unit tests cover lifecycle, isolation and readiness. Stage 0
+adds no routes, storage or rollout approval.
 
 ## Route ownership
 

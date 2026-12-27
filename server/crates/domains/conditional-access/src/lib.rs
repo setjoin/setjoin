@@ -25,6 +25,7 @@ pub mod ca_token_binding_pop_guard;
 pub mod ca_token_lifetime_cap_guard;
 pub mod ca_token_replay_jti_guard;
 mod cmd;
+pub mod collab_evidence_ledger;
 pub mod compliant_device_grace_guard;
 pub mod console;
 pub mod continuous_access_eval_guard;
