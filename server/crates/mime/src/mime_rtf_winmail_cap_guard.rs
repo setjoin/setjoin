@@ -1131,6 +1131,6 @@ mod tests {
         wrong_ver[16] = 2;
         wrong_ver[19] = 3;
         assert_eq!(check(&wrong_ver), Err(Error::InvalidAttribute));
-        assert_eq!(check(VERSION), Ok(()));
+        assert!(check(VERSION).is_ok());
     }
 }
