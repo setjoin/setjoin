@@ -18,14 +18,15 @@ fn finite(x: f64) -> StatResult {
 }
 
 fn positive(x: f64) -> StatResult {
-    if x == 0.0 {
-        return Err(DIV_ZERO);
-    }
     (x.is_finite() && x > 0.0).then_some(x).ok_or(NUM)
 }
 
+fn positive_variance(x: f64) -> StatResult {
+    (finite(x)? > 0.0).then_some(x).ok_or(DIV_ZERO)
+}
+
 fn degrees(df: f64) -> StatResult {
-    if finite(df)? < 2.0 {
+    if finite(df)? < 1.0 {
         return Err(DIV_ZERO);
     }
     Ok(df)
@@ -117,7 +118,8 @@ impl Sample {
         if self.n < 2.0 {
             return Err(DIV_ZERO);
         }
-        positive(self.m2 / (self.n - 1.0))
+        // A constant sample can still contribute to a pooled or Welch test.
+        finite(self.m2 / (self.n - 1.0))
     }
 }
 
@@ -130,7 +132,7 @@ pub fn z_test(values: &[f64], x: f64, sigma: Option<f64>) -> StatResult {
     let sample = Sample::collect(values.iter().copied())?;
     let sd = match sigma {
         Some(s) => positive(s)?,
-        None => sample.variance()?.sqrt(),
+        None => positive_variance(sample.variance()?)?.sqrt(),
     };
     let diff = (sample.origin - finite(x)?) + sample.offset;
     let z = finite(diff / sd * sample.n.sqrt())?;
@@ -146,7 +148,7 @@ pub fn t_test(a: &[f64], b: &[f64], tails: u8, kind: u8) -> StatResult {
     }
     let (diff, variance, df) = if kind == 1 {
         if a.len() != b.len() {
-            return Err(DIV_ZERO);
+            return Err(NA);
         }
         let d = Sample::collect(a.iter().zip(b).map(|(x, y)| x - y))?;
         (d.origin + d.offset, d.variance()? / d.n, d.n - 1.0)
@@ -161,13 +163,13 @@ pub fn t_test(a: &[f64], b: &[f64], tails: u8, kind: u8) -> StatResult {
             (diff, pooled * (a.n.recip() + b.n.recip()), df)
         } else {
             let (u, v) = (va / a.n, vb / b.n);
-            let sum = positive(u + v)?;
+            let sum = positive_variance(u + v)?;
             // Normalized weights avoid squaring the scale of the variances.
             let df = ((u / sum).powi(2) / (a.n - 1.0) + (v / sum).powi(2) / (b.n - 1.0)).recip();
             (diff, sum, df)
         }
     };
-    let t = finite(diff.abs() / positive(variance)?.sqrt())?;
+    let t = finite(diff.abs() / positive_variance(variance)?.sqrt())?;
     Ok(student_tails(t, degrees(df)?)?.0 * (f64::from(tails) / 2.0))
 }
 
@@ -179,7 +181,7 @@ pub fn f_test(a: &[f64], b: &[f64]) -> StatResult {
     let d2 = degrees(b.n - 1.0)?;
     // F * d1 / d2 simplifies to the ratio of centered sums of squares.
     // Put the smaller sum first to avoid overflowing the ratio.
-    let (s1, s2) = (positive(a.m2)?, positive(b.m2)?);
+    let (s1, s2) = (positive_variance(a.m2)?, positive_variance(b.m2)?);
     let (left, right) = if s1 <= s2 {
         beta_tails(d1 / 2.0, d2 / 2.0, s1 / s2)?
     } else {
@@ -206,8 +208,16 @@ pub fn chisq_test_table(
     bounded(observed.len())?;
     let mut statistic = 0.0;
     for (&actual, &target) in observed.iter().zip(expected) {
-        let delta = finite(actual)? - positive(target)?;
+        let actual = finite(actual)?;
+        if target == 0.0 {
+            return Err(DIV_ZERO);
+        }
+        let delta = actual - positive(target)?;
         statistic += delta * (delta / target);
+    }
+    // A zero expected count takes precedence even in a singleton table.
+    if observed.len() < 2 {
+        return Err(NA);
     }
     let df = if rows <= 1 || columns <= 1 {
         observed.len() as f64 - 1.0
@@ -421,6 +431,37 @@ mod tests {
     }
 
     #[test]
+    fn one_degree_of_freedom_and_fractional_welch_below_two() {
+        let a = [0.0, 2.0];
+        let b = [0.0, 4.0];
+        close(confidence_t(0.5, 2.0_f64.sqrt(), 2), 1.0);
+        close(t_test(&a, &b, 2, 1), 0.5);
+        // Welch has |t| = 1/sqrt(5) and df = 25/17.
+        close(t_test(&a, &b, 2, 3), 0.7117227912336652);
+        close(f_test(&a, &b), 0.590334470601733);
+        close(chisq_test(&a, &[1.0; 2]), 0.15729920705028513);
+        close(chisq_test_table(&a, &[1.0; 2], 2, 1), 0.15729920705028513);
+        close(
+            chisq_test_table(&[3.0, 1.0, 3.0, 1.0], &[2.0; 4], 2, 2),
+            0.15729920705028513,
+        );
+        assert_eq!(degrees(0.99), Err("#DIV/0!"));
+    }
+
+    #[test]
+    fn independent_t_tests_require_positive_combined_standard_error() {
+        let constant = [0.0; 2];
+        let varying = [0.0, 2.0];
+        // Both have |t| = 1, with df = 2 for pooled and df = 1 for Welch.
+        for (kind, expected) in [(2, 1.0 - 1.0 / 3.0_f64.sqrt()), (3, 0.5)] {
+            close(t_test(&constant, &varying, 2, kind), expected);
+            close(t_test(&varying, &constant, 2, kind), expected);
+            assert_eq!(t_test(&constant, &[1.0; 2], 2, kind), Err("#DIV/0!"));
+            assert_eq!(t_test(&varying, &[1.0], 2, kind), Err("#DIV/0!"));
+        }
+    }
+
+    #[test]
     fn f_test_is_two_sided_and_invariant_under_translation_and_swap() {
         let shifted = [1.0, 2.0, 4.0, 8.0].map(|x| x + 1e12);
         close(f_test(A, B), 0.6220740899919361);
@@ -450,10 +491,8 @@ mod tests {
             assert_eq!(confidence_norm(alpha, 1.0, 4), Err("#NUM!"));
             assert_eq!(confidence_t(alpha, 1.0, 4), Err("#NUM!"));
         }
-        assert_eq!(confidence_norm(0.05, -1.0, 4), Err("#NUM!"));
         assert_eq!(confidence_norm(0.05, 1.0, 0), Err("#NUM!"));
         assert_eq!(z_test(&[], 0.0, None), Err("#N/A"));
-        assert_eq!(z_test(A, 0.0, Some(-1.0)), Err("#NUM!"));
         assert_eq!(t_test(A, B, 0, 2), Err("#NUM!"));
         assert_eq!(t_test(A, B, 3, 2), Err("#NUM!"));
         assert_eq!(t_test(A, B, 2, 4), Err("#NUM!"));
@@ -462,29 +501,34 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_pairs_and_frequency_arrays_have_distinct_errors() {
-        assert_eq!(t_test(A, B, 2, 1), Err("#DIV/0!"));
+    fn nonpositive_explicit_sigma_returns_num() {
+        for sigma in [-1.0, 0.0] {
+            assert_eq!(confidence_norm(0.05, sigma, 4), Err("#NUM!"));
+            assert_eq!(confidence_t(0.05, sigma, 4), Err("#NUM!"));
+            assert_eq!(z_test(A, 0.0, Some(sigma)), Err("#NUM!"));
+        }
+    }
+
+    #[test]
+    fn unequal_pairs_and_invalid_frequency_shapes_return_na() {
+        assert_eq!(t_test(A, B, 2, 1), Err("#N/A"));
+        assert_eq!(chisq_test(&[], &[]), Err("#N/A"));
+        assert_eq!(chisq_test_table(&[1.0], &[1.0], 1, 1), Err("#N/A"));
+        assert_eq!(chisq_test(&[1.0], &[0.0]), Err("#DIV/0!"));
         assert_eq!(chisq_test(A, B), Err("#N/A"));
         assert_eq!(chisq_test_table(A, A, 2, 3), Err("#N/A"));
         assert_eq!(chisq_test_table(A, A, usize::MAX, 2), Err("#N/A"));
     }
 
     #[test]
-    fn zero_variance_or_fewer_than_two_degrees_returns_div_zero() {
-        assert_eq!(confidence_t(0.05, 1.0, 2), Err("#DIV/0!"));
-        assert_eq!(confidence_norm(0.05, 0.0, 3), Err("#DIV/0!"));
-        assert_eq!(z_test(A, 0.0, Some(0.0)), Err("#DIV/0!"));
+    fn insufficient_samples_or_zero_denominators_return_div_zero() {
+        assert_eq!(confidence_t(0.05, 1.0, 1), Err("#DIV/0!"));
         assert_eq!(z_test(&[1.0], 1.0, None), Err("#DIV/0!"));
         assert_eq!(z_test(&[1.0; 3], 0.0, None), Err("#DIV/0!"));
         assert_eq!(t_test(A, A, 2, 1), Err("#DIV/0!"));
-        assert_eq!(t_test(&A[..2], &B[..2], 2, 1), Err("#DIV/0!"));
-        assert_eq!(t_test(&A[..2], &B[..2], 2, 3), Err("#DIV/0!"));
-        for kind in [2, 3] {
-            assert_eq!(t_test(A, &[1.0; 3], 2, kind), Err("#DIV/0!"));
-        }
+        assert_eq!(t_test(&[1.0], &[2.0], 2, 1), Err("#DIV/0!"));
         assert_eq!(f_test(A, &[1.0; 4]), Err("#DIV/0!"));
-        assert_eq!(f_test(&A[..2], B), Err("#DIV/0!"));
-        assert_eq!(chisq_test_table(A, A, 2, 2), Err("#DIV/0!"));
+        assert_eq!(f_test(&[1.0], B), Err("#DIV/0!"));
     }
 
     #[test]
