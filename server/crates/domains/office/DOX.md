@@ -173,6 +173,19 @@ The [tests](src/offline/offline_tests.rs) simulate failures. There is no
 filesystem, upload, SQL or desktop integration here. Feature defaults stay
 OFF. Real Windows desktop crash, disk-full and reconnect parity remain **pending**.
 
+## Basic PPTX transitions (#1141)
+
+`pptx_basic_transition::TransitionSpec::new` validates the 30 Stage A variants
+from the [D06 catalog](../../presentation-format/DOX.md#basic-transition-variants-and-keyframeocclusion-model-1141).
+Fade and Cut take no direction. Push and Wipe take cardinal directions.
+Cover and Uncover also accept diagonals. Split pairs horizontal or vertical
+orientation with in or out. Other pairs return `UnsupportedDirection`.
+
+Durations are 1–60,000 ms, with zero allowed for an instant Cut. A timed Cut
+switches at its midpoint. `evaluate` clamps elapsed progress, applies cubic
+smoothstep and returns the engine's slide layers. Reduced motion immediately
+shows the incoming slide using Cut. Sampling leaves the deck unchanged.
+
 ## PPTX version handoff (#1068)
 
 `pptx_handoff` is a library entry point for [D01 edits](../../presentation-format/DOX.md) and P02 saves.
