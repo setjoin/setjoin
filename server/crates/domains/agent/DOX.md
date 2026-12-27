@@ -80,6 +80,20 @@ draft fields. An unchanged plain draft staged before V322 can still be sent.
 An older unbound reply requires fresh confirmation. See the
 [SQL contract](../../../../sql/DOX.md#rule-attribution-and-rescue).
 
+## Collaboration app and bot admission
+
+The [Stage A gate](src/collab_bot_policy.rs) (#1168, G20) has no runtime
+callers. Each tenant pins its app and bot installations and exact action
+scopes. Deletion and external egress require a claimed human approval for
+the same request. The dispatcher must resolve targets, costs and payload
+digests and check live permissions before dispatch.
+
+Serialize admission and admin revocation through one gate per tenant.
+Successful admissions charge both rolling budgets. Revoking an installation
+preserves its tenant charges. The tenant kill switch clears the allowlist.
+Restore authority and unexpired charges after state loss or fail closed.
+The module's unit tests cover these decisions without storage or transport.
+
 ## Grant review evidence
 
 [The classifier](src/recommendations.rs) evaluates one trusted in-memory snapshot
