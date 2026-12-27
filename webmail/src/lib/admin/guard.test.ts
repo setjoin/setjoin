@@ -1,8 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { consoleForPath, allowedPath, firstConsolePath } from './guard';
-import type { ConsoleId } from './consoles';
+import { consoleForPath, adminNavigation } from './guard';
 
 describe('consoleForPath', () => {
+	it('accounts for every admin page, including deep links outside the sidebar', () => {
+		const pages = Object.keys(import.meta.glob('/src/routes/admin/**/+page.svelte'));
+		expect(pages.length).toBeGreaterThan(0);
+		for (const page of pages) {
+			const path = page.replace('/src/routes', '').replace('/+page.svelte', '')
+				.replace(/\/\([^)]+\)/g, '').replace(/\[[^\]]+\]/g, '42');
+			expect(consoleForPath(path), page).not.toBeNull();
+		}
+	});
+
 	it('maps /admin/threats to logs', () => {
 		expect(consoleForPath('/admin/threats')).toBe('logs');
 	});
@@ -52,73 +61,54 @@ describe('consoleForPath', () => {
 	});
 });
 
-describe('allowedPath', () => {
-	it('allows /admin root regardless of consoles', () => {
-		expect(allowedPath('/admin', [])).toBe(true);
+describe('adminNavigation', () => {
+	it('requires both the console and the page grant, including on child paths', () => {
+		const nav = adminNavigation(['auth'], ['identity.write', 'queue.read']);
+		expect(nav.allowedPath('/admin')).toBe(false);
+		expect(nav.allowedPath('/admin/queue')).toBe(false);
+		expect(nav.allowedPath('/admin/users/42')).toBe(false);
+		expect(nav.allowedPath('/admin/identity')).toBe(true);
+		expect(nav.allowedPath('/admin/xyz')).toBe(false);
+		expect(nav.allowedPath('/admin/identity/unknown')).toBe(false);
+		expect(nav.allowedPath('/admin/identity/people/42')).toBe(true);
+		expect(nav.firstPath).toBe('/admin/identity');
+		expect(adminNavigation(['auth'], ['users.read']).allowedPath('/admin/users/42')).toBe(true);
 	});
 
-	it('allows when console is in user set', () => {
-		expect(allowedPath('/admin/users', ['auth'])).toBe(true);
+	it('checks console and page grants for deep links without adding them to the sidebar', () => {
+		const path = '/admin/mdm-compliance';
+		expect(adminNavigation(['auth'], ['mam.read']).allowedPath(path)).toBe(false);
+		expect(adminNavigation(['mail'], ['queue.read']).allowedPath(path)).toBe(false);
+		const nav = adminNavigation(['mail'], ['mam.read']);
+		expect(nav.allowedPath(path)).toBe(true);
+		expect(nav.consoles.flatMap(c => c.items.map(item => item.path))).not.toContain(path);
+		expect(adminNavigation(['access'], ['federation.manage']).allowedPath('/admin/guest-federation')).toBe(true);
+		const grants = ['exchange.assessment.read'];
+		expect(adminNavigation(['mail'], grants).allowedPath('/admin/exchange-migration')).toBe(false);
+		expect(adminNavigation(['mail', 'system'], grants).allowedPath('/admin/exchange-migration')).toBe(true);
 	});
 
-	it('rejects when console is NOT in user set', () => {
-		expect(allowedPath('/admin/users', ['mail'])).toBe(false);
+	it('requires a Mail read grant for Background Jobs', () => {
+		const path = '/admin/background-jobs';
+		for (const grant of ['domains.read', 'queue.read', 'reports.read', 'mail.pipeline', 'mail.security']) {
+			expect(adminNavigation(['mail'], [grant]).allowedPath(path)).toBe(true);
+		}
+		const nav = adminNavigation(['mail'], ['queue.write', 'exchange.assessment.read']);
+		expect(nav.allowedPath(path)).toBe(false);
+		expect(nav.consoles.flatMap(c => c.items.map(item => item.path))).not.toContain(path);
 	});
 
-	it('allows unknown paths (no false lockout)', () => {
-		expect(allowedPath('/admin/xyz', [])).toBe(true);
+	it('uses rail order and skips consoles without known destinations', () => {
+		const nav = adminNavigation(['auth', 'mail', 'logs'], ['identity.write', 'audit.read']);
+		expect(nav.firstPath).toBe('/admin/audit');
+		expect(nav.destinations.map(c => c.path)).toEqual(['/admin/audit', '/admin/identity']);
+		expect(adminNavigation(['access'], []).firstPath).toBeNull();
+		expect(adminNavigation([], []).firstPath).toBeNull();
 	});
 
-	it('allows non-admin paths (no false lockout)', () => {
-		expect(allowedPath('/inbox', [])).toBe(true);
-	});
-
-	it('allows sub-path when user has the right console', () => {
-		expect(allowedPath('/admin/users/42', ['auth'])).toBe(true);
-	});
-
-	it('rejects sub-path when user lacks the console', () => {
-		expect(allowedPath('/admin/users/42', ['logs'])).toBe(false);
-	});
-
-	it('allows when user has multiple consoles', () => {
-		expect(allowedPath('/admin/queue', ['mail', 'system'])).toBe(true);
-	});
-
-	it('rejects when user has different consoles only', () => {
-		expect(allowedPath('/admin/queue', ['auth', 'logs'])).toBe(false);
-	});
-});
-
-describe('firstConsolePath', () => {
-	it('returns /admin for mail console (first item is dashboard)', () => {
-		expect(firstConsolePath(['mail'])).toBe('/admin');
-	});
-
-	it('returns first system item when user has only system', () => {
-		expect(firstConsolePath(['system'])).toBe('/admin/system');
-	});
-
-	it('returns first logs item when user has only logs', () => {
-		expect(firstConsolePath(['logs'])).toBe('/admin/threats');
-	});
-
-	it('returns first auth item when user has only auth', () => {
-		expect(firstConsolePath(['auth'])).toBe('/admin/users');
-	});
-
-	it('returns /apps when user has no consoles', () => {
-		expect(firstConsolePath([])).toBe('/apps');
-	});
-
-	it('respects input order (which is the declared order from the server)', () => {
-		// When server returns consoles in declared order [mail, auth], we pick
-		// the first in that list (mail, not auth).
-		expect(firstConsolePath(['mail', 'auth'])).toBe('/admin');
-	});
-
-	it('returns /apps for empty array (not undefined)', () => {
-		const empty: ConsoleId[] = [];
-		expect(firstConsolePath(empty)).toBe('/apps');
+	it('prefers the rail page over other granted pages', () => {
+		expect(adminNavigation(['mail'], ['exchange.assessment.read', 'queue.read']).firstPath).toBe('/admin');
+		expect(adminNavigation(['system'], ['system.config']).firstPath).toBe('/admin/system');
+		expect(adminNavigation(['auth'], ['users.read', 'identity.write']).firstPath).toBe('/admin/users');
 	});
 });

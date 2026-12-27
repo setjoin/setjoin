@@ -30,7 +30,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Dependency policy](DOX.md#dependency-policy)
   - [Commit discipline](DOX.md#commit-discipline)
 - [4. Features / Capabilities](DOX.md#4-features--capabilities)
-  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — app and console menus, focus return, Assist and guest Meet discovery
+  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — [app and console menus](DOX.md#global-navigation-and-admin-menus-w03-893), focus return, Assist and guest Meet discovery
   - [Login and first-boot setup](DOX.md#login-srcroutespagesvelte) — hints, verification, support and readiness
   - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte) covers [session and mailbox isolation](DOX.md#mail-session-isolation-989), All Mail scope, virtual list keyboard navigation and sender actions, [navigation, search, draft exit and notification archive](DOX.md#inbox-workflows-902)
   - [Deleted mail recovery](DOX.md#deleted-mail-recovery), [quarantine decisions](DOX.md#quarantine-decisions) and [retention settings](DOX.md#retention-settings) — mailbox scope, permissions, confirmation and receipts
