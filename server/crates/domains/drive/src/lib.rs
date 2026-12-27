@@ -44,6 +44,7 @@ pub mod lfs_pointer;
 pub mod part_b;
 pub mod part_c;
 pub mod pdf_envelope;
+pub mod photo_scan_index;
 pub mod quarantine_batch_resume;
 pub mod quota_ledger_plan;
 pub mod sql;

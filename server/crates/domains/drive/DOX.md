@@ -132,6 +132,19 @@ Recheck grants and file state before applying any proposal.
 The `sync_offline_replay::tests` cases use synthetic observations. As with the
 [client planner](../../../../webmail/src/lib/drive/sync/reconcile.ts), native
 watcher integration and isolated two-device OneDrive comparison remain unverified.
+## Photo and scan index (F15 Stage A, #1004)
+
+[`photo_scan_index`](src/photo_scan_index.rs) checks up to 1,024 sources per
+snapshot. Supply authorized album references and fresh grants for the member,
+generation, tenant, space, node and version. References carry no rights.
+The timeline uses a half-open UTC interval and sorts newest capture first,
+falling back to import time. Search matches literal names or permitted OCR.
+Recheck access before opening a preview or writing a derivative.
+
+Scan plans retain up to 100 ordered originals even on failure. Outputs require
+a separate node. Only local processors qualify and no location data leaves
+the planner. The synthetic `photo_scan_index::tests` cases cover in-memory
+decisions only. Live integration and OneDrive comparison remain unverified.
 
 ## Sync diagnostics (F16 Stage A, #1121)
 
