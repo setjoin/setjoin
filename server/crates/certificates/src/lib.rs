@@ -24,6 +24,7 @@ pub mod x509_crl_delta_fresh_guard;
 pub mod x509_crl_freshness_pin_guard;
 pub mod x509_eku_chain_intersect_guard;
 pub mod x509_eku_purpose_pin_guard;
+pub mod x509_key_len_rsa_floor_guard;
 pub mod x509_key_usage_strict_guard;
 pub mod x509_name_constraints_guard;
 pub mod x509_name_constraints_pin_guard;
