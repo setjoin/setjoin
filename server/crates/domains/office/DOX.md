@@ -219,6 +219,20 @@ save and a close. Call `review` on changes and expiry. A draining writer can
 only flush the original. Lost write access forces read-only. Revocation,
 scope changes and invalid evidence evict. Recovery requires a fresh launch.
 The host still enforces routing, entitlement and atomic write authority.
+## Windows COM and VSTO boundary (I11 Stage A, #1051)
+
+[`com_vsto_boundary::plan_trial`](src/com_vsto_boundary.rs) checks one isolated
+synthetic run against live approval for the original sample, tenant and user.
+It hashes up to 64 MiB and checks package version, Office app, build, process
+bitness, per-user registration, runtime versions and copy access. Supply trusted
+host observations of Authenticode for native COM or both signed manifests for
+VSTO. Refusals stop at inventory.
+
+Keep the plan for `verify_exit` on every exit. It checks the same run and sample,
+process shutdown, scratch cleanup, restoration to the pinned profile digest and
+confirmation that production was untouched. [Synthetic tests](src/com_vsto_boundary/tests.rs)
+exercise only the in-memory checks. Native signature verification, Windows
+execution, restoration and Office comparison remain pending. No runtime is enabled.
 
 ## Editor keyboard navigation (P07 Stage A, #1064)
 

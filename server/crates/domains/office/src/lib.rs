@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod coauthor;
+pub mod com_vsto_boundary;
 pub mod craft_sidecar_catalog;
 pub mod desktop_handoff;
 pub mod docx_caption_xref;
