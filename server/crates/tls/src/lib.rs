@@ -28,6 +28,7 @@ pub mod tls_early_data_replay_guard;
 pub mod tls_ffdhe_group_floor_guard;
 pub mod tls_key_share_group_floor_guard;
 pub mod tls_key_update_cap_guard;
+pub mod tls_key_update_rate_cap_guard;
 pub mod tls_key_update_rate_guard;
 pub mod tls_ocsp_must_staple_guard;
 pub mod tls_post_handshake_auth_guard;

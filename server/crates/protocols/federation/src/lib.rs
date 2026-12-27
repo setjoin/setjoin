@@ -37,6 +37,7 @@ pub mod reap;
 
 pub mod runtime;
 pub mod saml_assertion_audi_pin_guard;
+pub mod saml_audience_restrict_pin_guard;
 pub mod saml_authn_context_guard;
 pub mod saml_relay_state_pin_guard;
 pub mod saml_slo_logout_pin_guard;
