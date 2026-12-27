@@ -27,3 +27,7 @@ proptest.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "contracts_edge_cases_e2e"
+path = "tests/contracts_edge_cases_e2e.rs"

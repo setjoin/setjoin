@@ -101,6 +101,12 @@ describe('admin DMARC monitor page', () => {
 		const { container } = render(DmarcPage);
 		await screen.findByText('example.com');
 
+		for (const name of ['DMARC summary', 'recent failures']) {
+			const region = await screen.findByRole('region', { name });
+			expect(region).toHaveAttribute('tabindex', '0');
+			expect(within(region).getByRole('table')).toBeInTheDocument();
+		}
+
 		// Live aggregate counters.
 		expect(screen.getByText('12')).toBeInTheDocument();
 		expect(screen.getByText('4')).toBeInTheDocument();

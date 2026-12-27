@@ -35,17 +35,10 @@ impl JmapCommands {
         &self,
         req: Request<Body>,
         ctx: RequestContext,
+        authorized: &setjoin_authz::Authorized,
     ) -> Response<Body> {
-        let (req, authorized) = match self
-            .admission
-            .admit_http(req, &ctx, crate::ports::AdmissionScope::Member)
-            .await
-        {
-            Ok(ok) => ok,
-            Err(response) => return response,
-        };
         let (parts, _) = req.into_parts();
-        self.try_action(&parts, &ctx, &authorized).await
+        self.try_action(&parts, &ctx, authorized).await
     }
     async fn try_action(
         &self,

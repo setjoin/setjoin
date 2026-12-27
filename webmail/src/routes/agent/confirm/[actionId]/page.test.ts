@@ -32,6 +32,7 @@ const mocks = await vi.hoisted(async () => {
 		},
 		user: writable<AuthUser | null>(alice),
 		authenticated: writable(true),
+		firstEnabledApp: writable('/inbox'),
 		authInitializing: writable(false),
 		authGeneration: writable(1),
 		authIdentity: (v: Pick<AuthUser, 'email' | 'userId'>): string =>
@@ -41,6 +42,11 @@ const mocks = await vi.hoisted(async () => {
 
 vi.mock('$app/state', () => ({
 	page: mocks.page,
+}));
+
+vi.mock('$lib/stores/session', async (original) => ({
+	...await original<typeof import('$lib/stores/session')>(),
+	firstEnabledApp: mocks.firstEnabledApp,
 }));
 
 vi.mock('$app/navigation', () => ({
@@ -153,6 +159,7 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 	beforeEach(() => {
 		localStorage.setItem('locale', 'en');
 		mocks.goto.mockReset();
+		mocks.firstEnabledApp.set('/inbox');
 		mocks.clearLocalAuthSession.mockReset();
 		mocks.httpRequest.mockReset();
 		mocks.page.params = { actionId: mocks.actionId };
@@ -213,7 +220,7 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Back to Inbox' }));
 
-		expect(mocks.goto).toHaveBeenCalledWith('/');
+		expect(mocks.goto).toHaveBeenCalledWith('/inbox');
 		expect(getCount).toBe(1);
 	});
 
@@ -407,14 +414,15 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
 	});
 
-	it('treats a transport failure during approval as unknown and restores actions only after a fresh pending status', async () => {
+	it.each(['offline', 'timeout', 502, 504])('locks both decisions on %s during approval', async (reason) => {
 		let getCount = 0;
 		const http: HttpRequestMock = async (_path, opts) => {
 			if (isGet(opts)) {
 				getCount += 1;
 				return json(pendingAction());
 			}
-			throw new Error('network connection lost');
+			if (typeof reason === 'number') return problem(reason, 'Gateway failure');
+			throw reason === 'timeout' ? new DOMException('timeout', 'AbortError') : new TypeError('offline');
 		};
 		mocks.httpRequest.mockImplementation(http);
 
@@ -429,6 +437,7 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 			expect(screen.getByTestId('agent-confirm-outcome-unknown')).toBeInTheDocument();
 		});
 		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
+		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeDisabled();
 		expect(screen.queryByTestId('agent-confirm-submit-error')).not.toBeInTheDocument();
 
 		await fireEvent.click(screen.getByTestId('agent-confirm-refresh-btn'));
@@ -439,6 +448,46 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(getCount).toBe(2);
 		expect(screen.queryByTestId('agent-confirm-outcome-unknown')).not.toBeInTheDocument();
 		expect(screen.getByTestId('agent-confirm-status-badge')).toHaveTextContent('Pending confirmation');
+	});
+
+	it.each<[string, string, number | Record<string, unknown>]>([
+		['approve', 'empty 200', 200],
+		['reject', 'empty 204', 204],
+		['approve', 'another action', { actionId: 'abcdef01-2345-4678-9abc-def012345678' }],
+		['approve', 'pending status', { status: 'pending' }],
+		['approve', 'unknown status', { status: 'unexpected' }],
+		['approve', 'rejection receipt', { status: 'rejected' }],
+		['reject', 'execution receipt', { status: 'executed' }],
+		['approve', 'malformed summary', { resultSummary: [] }],
+	])('locks both decisions after %s returns %s until a fresh preview', async (decision, _label, reply) => {
+		let posts = 0;
+		const http: HttpRequestMock = async (_path, opts) => {
+			if (isGet(opts)) return json(pendingAction());
+			posts += 1;
+			if (typeof reply === 'number') return new Response(null, { status: reply });
+			return json({
+				actionId: mocks.actionId,
+				status: 'executed',
+				decidedAt: '2026-12-24T09:00:00Z',
+				resultSummary: { sentMessageId: 'unverified-message-896' },
+				errorDetail: 'unverified-error-896',
+				...reply,
+			});
+		};
+		mocks.httpRequest.mockImplementation(http);
+		render(ConfirmPage);
+
+		await fireEvent.click(await screen.findByTestId(`agent-confirm-${decision}-btn`));
+		await screen.findByTestId('agent-confirm-outcome-unknown');
+		expect(document.body).not.toHaveTextContent(/unverified-message-896|unverified-error-896/);
+		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
+		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeDisabled();
+		expect(screen.queryByTestId('agent-confirm-submit-error')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByTestId('agent-confirm-refresh-btn'));
+		await waitFor(() => expect(screen.getByTestId('agent-confirm-approve-btn')).toBeEnabled());
+		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeEnabled();
+		expect(posts).toBe(1);
 	});
 
 	it('reloads the current server status after a 409 conflict instead of keeping the stale decision', async () => {
@@ -473,15 +522,19 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
 	});
 
-	it('submits a single approval, shows the executed receipt, and offers a status refresh', async () => {
+	it.each(['lowercase', 'uppercase'])('approves once with %s UUID casing and shows the executed receipt', async (format) => {
+		const actionId = 'abcdef01-2345-4678-9abc-def012345678';
+		const routeId = format === 'uppercase' ? actionId.toUpperCase() : actionId;
+		mocks.page.params = { actionId: routeId };
+		mocks.page.url = new URL(`https://mail.example/agent/confirm/${routeId}`);
 		let postCount = 0;
 		let submitted: { decision?: string; reason?: string } | null = null;
 		const http: HttpRequestMock = async (_path, opts) => {
-			if (isGet(opts)) return json(pendingAction());
+			if (isGet(opts)) return json(pendingAction({ actionId }));
 			postCount += 1;
 			submitted = JSON.parse(opts?.body ?? '{}') as { decision?: string; reason?: string };
 			return json({
-				actionId: mocks.actionId,
+				actionId,
 				status: 'executed',
 				decidedAt: new Date().toISOString(),
 				resultSummary: { sentMessageId: '900456' },
@@ -545,6 +598,42 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeDisabled();
 	});
 
+	it('shows recipients before technical identifiers and excludes unreviewed fields', async () => {
+		mocks.httpRequest.mockResolvedValue(json(pendingAction({
+			payload: { to: ['recipient@example.test'], privateNote: 'hidden-test-value' },
+		})));
+		render(ConfirmPage);
+		const payload = await screen.findByTestId('agent-confirm-payload');
+		expect(payload).toHaveTextContent('recipient@example.test');
+		expect(payload.compareDocumentPosition(screen.getByTestId('agent-confirm-meta')))
+			.toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+		expect(document.body).not.toHaveTextContent('hidden-test-value');
+	});
+
+	it('refuses a mismatched preview and offers the enabled application when mail is unavailable', async () => {
+		mocks.firstEnabledApp.set('/calendar');
+		mocks.httpRequest.mockResolvedValue(json(pendingAction({ actionId: 'other' })));
+		render(ConfirmPage);
+		await fireEvent.click(await screen.findByRole('button', { name: /calendar/i }));
+		expect(mocks.goto).toHaveBeenCalledWith('/calendar');
+		expect(screen.queryByTestId('agent-confirm-approve-btn')).toBeNull();
+	});
+
+	it('checks expiry at click time even before the countdown ticks', async () => {
+		const expiry = Date.now() + 60000;
+		mocks.httpRequest.mockResolvedValue(json(pendingAction({ expiresAt: new Date(expiry).toISOString() })));
+		render(ConfirmPage);
+		const approve = await screen.findByTestId('agent-confirm-approve-btn');
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(expiry);
+		try {
+			await fireEvent.click(approve);
+			expect(approve).toBeDisabled();
+			expect(mocks.httpRequest).toHaveBeenCalledTimes(1);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
 	it('renders calendar_propose_mutate with its action, event target, time, location and attendees', async () => {
 		const http: HttpRequestMock = async () =>
 			json(
@@ -580,12 +669,14 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-digest')).toHaveTextContent('a'.repeat(64));
 	});
 
-	it('falls back to the raw immutable payload for unknown tools without inventing fields', async () => {
+	it('withholds unrecognized payloads and prevents approving an unverifiable action', async () => {
 		const http: HttpRequestMock = async () =>
 			json(
 				pendingAction({
 					toolName: 'synthetic_unknown_tool',
 					requiredScope: 'drive:read',
+					resultSummary: { sentMessageId: 'hidden-message-896' },
+					errorDetail: 'hidden-error-896',
 					payload: {
 						targetId: 'unknown-target-896',
 						note: 'raw-payload-only',
@@ -600,10 +691,13 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 			expect(screen.getByTestId('agent-confirm-payload')).toBeInTheDocument();
 		});
 		const text = screen.getByTestId('agent-confirm-payload').textContent ?? '';
-		expect(text).toContain('unknown-target-896');
-		expect(text).toContain('raw-payload-only');
-		expect(text).not.toContain('sentMessageId');
-		expect(text).not.toContain('errorDetail');
+		expect(text).toContain('cannot be previewed safely');
+		expect(text).not.toContain('unknown-target-896');
+		expect(text).not.toContain('raw-payload-only');
+		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
+		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeEnabled();
+		expect(document.body).not.toHaveTextContent('hidden-message-896');
+		expect(document.body).not.toHaveTextContent('hidden-error-896');
 	});
 
 	it.each([

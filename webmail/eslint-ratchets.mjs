@@ -355,12 +355,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(mail)/rules/+page.svelte": {
-		"occurrences": [
-			"{#each dlpTestResults as r}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(mail)/storage/+page.svelte": {
 		"occurrences": [
 			"{#each s.pools as pool}",
@@ -711,7 +705,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	},
 	"src/lib/stores/inboxStore.svelte.ts": {
 		"occurrences": [
-			"new Date(r.receivedAt)",
 			"new Date(r.receivedAt)",
 			"new Date(b.receivedAt!)",
 			"new Date(a.receivedAt!)",

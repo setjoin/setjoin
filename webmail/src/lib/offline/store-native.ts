@@ -15,6 +15,13 @@ import { createNativeMailPageCommit } from "./mailPagePersistence";
 // Opening and upgrading a mail store is a native transaction. Older shells
 // cannot safely infer the disposition of legacy bytes from renderer SQL.
 
+// MATCH parses bound parameters as FTS5 expressions. Keep implicit AND across
+// words while treating punctuation, quotes and operators as search text.
+function literalMatch(query: string): string {
+  return query.replaceAll("\0", " ").trim().split(/\s+/)
+    .map(word => '"' + word.replaceAll('"', '""') + '"').join(" ");
+}
+
 interface MsgRow {
   id: string;
   thread_id: string;
@@ -538,6 +545,20 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
       return rows.map(rowToMessage);
     },
 
+    async listInbox(tagId, limit, offset, search) {
+      // Filter membership and FTS in the same snapshot, before pagination.
+      const rows = await db.query<MsgRow>(
+        A,
+        `SELECT m.*, t.tag_id AS tag_ids
+         FROM message_tags t JOIN messages m ON m.id = t.message_id
+         WHERE t.tag_id = ?
+         ${search ? "AND m.id IN (SELECT id FROM messages_fts WHERE messages_fts MATCH ?)" : ""}
+         ORDER BY m.received_at DESC, m.id LIMIT ? OFFSET ?`,
+        search ? [tagId, literalMatch(search), limit, offset] : [tagId, limit, offset],
+      );
+      return rows.map(rowToMessage);
+    },
+
     async listExpiredMessageIds(cutoffMs, limit) {
       const rows = await db.query<{ id: string }>(A,
         "SELECT id FROM messages WHERE received_at < ? ORDER BY received_at, id LIMIT ?", [cutoffMs, limit]);
@@ -580,7 +601,7 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
       const rows = await db.query<{ id: string }>(
         A,
         `SELECT id FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?`,
-        [q, limit],
+        [literalMatch(q), limit],
       );
       return rows.map((r) => r.id);
     },

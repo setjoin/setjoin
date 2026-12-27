@@ -239,7 +239,10 @@ export class DriveHttp {
 	): Promise<VisibilityPage> {
 		const qs = new URLSearchParams({ space: String(spaceId), after, max: String(max) });
 		if (expectedEpoch != null) qs.set('epoch', expectedEpoch);
-		return okJson<VisibilityPage>(await this.fetchFn(this.url(`/visibility-snapshot?${qs.toString()}`)));
+		const res = await this.fetchFn(this.url(`/visibility-snapshot?${qs.toString()}`));
+		// Even a syntactically valid 206 page cannot prove a node is absent.
+		if (res.status !== 200) return throwProblem(res);
+		return okJson<VisibilityPage>(res);
 	}
 
 	async nodesMeta(ids: number[]): Promise<NodeMeta[]> {

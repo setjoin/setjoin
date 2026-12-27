@@ -514,6 +514,7 @@ fn archive_compression_ratio_and_entry_count_limits_are_read_only() {
     for index in 0..=MAX_ENTRIES {
         many.insert(format!("part{index:04}.bin"), Vec::new());
     }
+    assert!(crate::archive::write_editable(&many).is_err());
     let archive = write_archive(&many).expect("write many-entry archive");
     let read_only = assert_code(archive, ReadOnlyCode::LimitExceeded);
     assert!(

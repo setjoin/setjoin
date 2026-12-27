@@ -176,6 +176,16 @@ describe('Mail to Notes', () => {
 });
 
 describe('MessageCard external identity label', () => {
+	it.each([true, false])('shows the recipient both identities only for a distinct Sender (expanded %s)', async expanded => {
+		const email = makeEmail('<p>hi</p>');
+		const props = { email, expanded, onToggle: noop, onReply: noop, onForward: noop };
+		const view = render(MessageCard, props);
+		expect(view.getByText('Sender')).toBeVisible();
+		expect(view.queryByText(/On behalf of/)).toBeNull();
+		await view.rerender({ ...props, email: { ...email, sender: [{ email: 'agent@example.test' }] } });
+		expect(view.getByText('agent@example.test · On behalf of Sender')).toBeVisible();
+	});
+
 	it('labels an external sender in the expanded identity block and keeps the warning banner', () => {
 		setExternalLabels(true);
 		const email = { ...makeEmail('<p>hi</p>'), isExternal: true };

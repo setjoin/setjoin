@@ -6,7 +6,9 @@
 // directly and by CalendarActionStore through its `CalendarActionHost` seam
 // (mirroring how InboxStore backs EmailActionStore's ActionHost).
 
-import { calendarEventQuery, calendarEventGet } from '$lib/jmap/client';
+import { SvelteSet } from 'svelte/reactivity';
+import { get, writable } from 'svelte/store';
+import { calendarEventQuery, calendarEventGet, calendarEventGetShared } from '$lib/jmap/client';
 import type { CalendarEvent } from '$lib/types/jmap';
 
 export interface PatchEventTimesGuard {
@@ -17,6 +19,7 @@ export interface PatchEventTimesGuard {
 }
 
 export class CalendarEventsStore {
+	readonly sharedOwners = writable<string[]>([]);
 	events = $state.raw<CalendarEvent[]>([]);
 	loading = $state(false);
 
@@ -24,6 +27,7 @@ export class CalendarEventsStore {
 	// one) can resolve OUT OF ORDER, letting a query that STARTED pre-commit land last
 	// and overwrite the store with stale results. Only the newest load may write.
 	#loadSeq = 0;
+	#invalidatedCalendars = new SvelteSet<string>();
 	#dataVersion = 0;
 	#lastRange: { start: Date; end: Date } | null = null;
 	#loadedRangeKey: string | null = null;
@@ -68,9 +72,28 @@ export class CalendarEventsStore {
 			if (!isCurrent()) return; // superseded or caller unmounted
 			const list = ids && ids.length > 0 ? (await calendarEventGet(ids)) || [] : [];
 			if (!isCurrent()) return; // superseded or caller unmounted
-			this.events = list;
+			// iTIP series cancellation retains attendee rows with a terminal status.
+			this.events = list.filter((event) => event.status !== 'cancelled');
 			this.#loadedRangeKey = rangeKey;
 			this.#dataVersion += 1;
+			// Both bounds are required for server-side occurrence expansion. Replace
+			// the previous overlay even when the new window is empty or revoked.
+			const owners = get(this.sharedOwners);
+			if (owners.length) {
+				this.#invalidatedCalendars.clear();
+				const windows = await Promise.allSettled(owners.map((owner) =>
+					calendarEventGetShared(owner, filter.after, filter.before)
+				));
+				if (!isCurrent()) return;
+				const active = get(this.sharedOwners);
+				const current = windows.filter((_, index) => active.includes(owners[index]));
+				this.mergeShared(current.flatMap((window) => {
+					if (window.status === 'rejected') return [];
+					return window.value.filter((event) => !this.#invalidatedCalendars.has(event.calendarId));
+				}));
+				const failure = current.find((window) => window.status === 'rejected');
+				if (failure) throw failure.reason;
+			}
 		} catch (err) {
 			if (!isCurrent()) return;
 			throw err;
@@ -126,19 +149,33 @@ export class CalendarEventsStore {
 		return patched;
 	}
 
-	/** Merge another owner's shared events, deduped by id and tagged read-only. */
+	/** Expanded occurrences share a master id. Keep each distinct start once. */
 	mergeShared(shared: CalendarEvent[]): void {
 		const existing = new Set(this.events.map((e) => e.id));
+		const seen = new SvelteSet<string>();
 		const merged = shared
-			.filter((e) => !existing.has(e.id))
+			.filter((e) => {
+				const key = `${e.id}/${e.start}`;
+				if (existing.has(e.id) || seen.has(key)) return false;
+				seen.add(key);
+				return true;
+			})
 			.map((e) => ({ ...e, isReadOnly: true }));
 		if (merged.length > 0) {
 			this.events = [...this.events, ...merged];
 		}
 	}
 
+	removeCalendars(ids: ReadonlySet<string>): void {
+		// Fence only stale occurrences in the current window. Other calendars still load.
+		for (const id of ids) this.#invalidatedCalendars.add(id);
+		this.events = this.events.filter((event) => !ids.has(event.calendarId));
+	}
+
 	reset(): void {
 		this.#loadSeq++; // invalidate any in-flight load so it can't resurrect cleared events
+		this.sharedOwners.set([]);
+		this.#invalidatedCalendars.clear();
 		this.#dataVersion++;
 		this.#lastRange = null;
 		this.#loadedRangeKey = null;
@@ -148,5 +185,5 @@ export class CalendarEventsStore {
 	}
 }
 
-// Module singleton — shared by CalendarApp, calendar.ts's openSharedCalendar merge, and reset().
+// Module singleton shared by CalendarApp and the calendar actions.
 export const calendarEvents = new CalendarEventsStore();

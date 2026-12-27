@@ -2,6 +2,8 @@
 
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { firstEnabledApp } from '$lib/stores/session';
+	import { homeLabelFor } from '$lib/nav/pageTitle';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
@@ -49,6 +51,7 @@
 	let outcomeUnknown = $state(false);
 	let outcomeUnknownDetail = $state('');
 	let uvPasskeyEnrolled = $state(false);
+	let receipt = $state<'approved' | 'denied' | 'cancelled' | null>(null);
 	let reauthOpen = $state(false);
 	let lastIdentityKey = '';
 	let lastLoadedKey = '';
@@ -96,20 +99,14 @@
 		};
 	}
 
-	function isAbortError(error: unknown): boolean {
-		return (
-			error !== null &&
-			typeof error === 'object' &&
-			'name' in error &&
-			(error as { name?: unknown }).name === 'AbortError'
-		);
-	}
-
 	function isUnknownOutcomeProblem(
 		response: Response,
 		problem: Record<string, unknown> | undefined
 	): boolean {
+		// A gateway can lose the response after the upstream decision commits.
+		if (response.status === 502 || response.status === 504) return true;
 		if (response.status !== 503) return false;
+		if (problem?.error_description === 'operation outcome unknown') return true;
 		const detail = typeof problem?.detail === 'string' ? problem.detail : '';
 		const title = typeof problem?.title === 'string' ? problem.title : '';
 		const code = typeof problem?.code === 'string' ? problem.code : '';
@@ -118,6 +115,10 @@
 		if (/unknown[_-]?(?:outcome|effect|execution)/i.test(`${code} ${type}`)) return true;
 		return Boolean(response.headers.get('x-operation-id'));
 	}
+
+	const returnLabel = $derived(
+		$firstEnabledApp === '/inbox' ? t('agent.confirm.back_to_inbox') : homeLabelFor($firstEnabledApp)
+	);
 
 	function signInHref(): string {
 		const url = page.url;
@@ -134,7 +135,8 @@
 
 	function goToSignIn() {
 		clearLocalAuthSession();
-		void goto(signInHref());
+		const href = signInHref();
+		void goto(href === '/' ? '/?returnInvalid=1' : href);
 	}
 
 	onDestroy(() => {
@@ -153,6 +155,7 @@
 		const controller = new AbortController();
 		activeAbort = controller;
 		loading = true;
+		receipt = null;
 		submitting = null;
 		allowDelegatedMailboxes = false;
 		errorState = 'none';
@@ -219,8 +222,8 @@
 				errorState = 'error';
 				errorMessage = oauthDesc || t('agent.oauth.load_error');
 			}
-		} catch (error) {
-			if (generation !== viewGeneration || controller.signal.aborted || isAbortError(error)) {
+		} catch {
+			if (generation !== viewGeneration || controller.signal.aborted) {
 				return;
 			}
 			errorState = 'error';
@@ -281,10 +284,15 @@
 		}
 	});
 
+	const decisionLocked = $derived(
+		reauthOpen || submitting !== null || outcomeUnknown || receipt === 'approved' || receipt === 'denied'
+	);
+
 	async function submitApprove(reauthToken?: string): Promise<void> {
-		if (!preview || submitting !== null || outcomeUnknown) return;
+		if (!preview || decisionLocked) return;
 		// Guard against a store update that has not flushed into the effect yet.
-		if (identityKey !== lastIdentityKey) return;
+		if (lastLoadedKey !== `${page.url.search}|${identityKey}`) return;
+		receipt = null;
 		const submittedPreview = preview;
 		const requestGeneration = viewGeneration;
 		const requestIdentity = identityKey;
@@ -326,6 +334,7 @@
 			if (data?.redirectTo) {
 				reauthOpen = false;
 				window.location.assign(data.redirectTo);
+				receipt = 'approved';
 				return;
 			}
 			if (response.status === 401) {
@@ -353,9 +362,10 @@
 			}
 
 			const errObj = error as Record<string, unknown> | undefined;
-			if (isUnknownOutcomeProblem(response, errObj)) {
+			if (response.ok || isUnknownOutcomeProblem(response, errObj)) {
 				outcomeUnknown = true;
-				outcomeUnknownDetail = typeof errObj?.detail === 'string' ? errObj.detail : '';
+				const detail = errObj?.error_description ?? errObj?.detail;
+				outcomeUnknownDetail = typeof detail === 'string' ? detail : '';
 				return;
 			}
 			submitError =
@@ -364,16 +374,15 @@
 					: typeof errObj?.detail === 'string'
 						? errObj.detail
 						: t('agent.oauth.approve_error');
-		} catch (error) {
+		} catch {
 			if (
 				requestGeneration !== viewGeneration ||
 				requestIdentity !== identityKey ||
-				controller.signal.aborted ||
-				isAbortError(error)
+				controller.signal.aborted
 			) {
 				return;
 			}
-			submitError = t('agent.oauth.approve_error');
+			outcomeUnknown = true;
 		} finally {
 			if (submitAbort === controller) submitAbort = null;
 			if (requestGeneration === viewGeneration) submitting = null;
@@ -393,8 +402,11 @@
 	}
 
 	function handleDeny(): void {
-		if (!preview || submitting !== null || outcomeUnknown || identityKey !== lastIdentityKey) return;
+		if (!preview || decisionLocked || lastLoadedKey !== `${page.url.search}|${identityKey}`) return;
 		submitting = 'deny';
+		receipt = null;
+		reauthOpen = false;
+		submitError = '';
 		try {
 			const target = new URL(preview.redirectUri);
 			target.searchParams.set('error', 'access_denied');
@@ -402,6 +414,8 @@
 				target.searchParams.set('state', preview.state);
 			}
 			window.location.assign(target.toString());
+			receipt = 'denied';
+			submitting = null;
 		} catch {
 			submitError = t('agent.oauth.invalid_body');
 			submitting = null;
@@ -446,8 +460,8 @@
 						icon="Shield"
 					>
 						{#snippet action()}
-							<Button variant="secondary" onclick={() => goto('/')}>
-								{t('agent.confirm.back_to_inbox')}
+							<Button variant="secondary" onclick={() => goto($firstEnabledApp)}>
+								{returnLabel}
 							</Button>
 						{/snippet}
 					</EmptyState>
@@ -470,8 +484,8 @@
 										{t('common.retry')}
 									</Button>
 								{/if}
-								<Button variant="secondary" onclick={() => goto('/')}>
-									{t('agent.confirm.back_to_inbox')}
+								<Button variant="secondary" onclick={() => goto($firstEnabledApp)}>
+									{returnLabel}
 								</Button>
 							</div>
 						{/snippet}
@@ -553,7 +567,7 @@
 						id="agent-oauth-delegated-toggle"
 						label={t('agent.oauth.delegated_label')}
 						bind:checked={allowDelegatedMailboxes}
-						disabled={submitting !== null || outcomeUnknown}
+						disabled={decisionLocked}
 					/>
 				</div>
 			</Card>
@@ -562,6 +576,9 @@
 				<div class="oauth-actions">
 					<p class="oauth-hint">{t('agent.oauth.stepup_hint')}</p>
 
+					{#if receipt}
+						<p role="status">{t(`agent.oauth.${receipt}`)}</p>
+					{/if}
 					{#if outcomeUnknown}
 						<div
 							class="oauth-alert oauth-alert--warning"
@@ -590,6 +607,7 @@
 							methods={reauthMethods}
 							onproof={handleReauthProof}
 							oncancel={() => {
+								receipt = 'cancelled';
 								reauthOpen = false;
 							}}
 						/>
@@ -598,7 +616,7 @@
 					<div class="oauth-actions__buttons">
 						<Button
 							variant="primary"
-							disabled={submitting !== null || outcomeUnknown}
+							disabled={decisionLocked}
 							onclick={() => void submitApprove()}
 							data-testid="agent-oauth-approve-btn"
 						>
@@ -606,14 +624,14 @@
 						</Button>
 						<Button
 							variant="danger"
-							disabled={submitting !== null || outcomeUnknown}
+							disabled={decisionLocked}
 							onclick={handleDeny}
 							data-testid="agent-oauth-deny-btn"
 						>
 							{submitting === 'deny' ? t('agent.oauth.denying') : t('agent.oauth.deny')}
 						</Button>
-						<Button variant="ghost" onclick={() => goto('/')}>
-							{t('agent.confirm.back_to_inbox')}
+						<Button variant="ghost" onclick={() => goto($firstEnabledApp)}>
+							{returnLabel}
 						</Button>
 					</div>
 				</div>
@@ -625,6 +643,7 @@
 <style>
 	.oauth-page {
 		min-height: 100%;
+		overflow-wrap: anywhere;
 		padding: var(--space-6) var(--space-4);
 		background: var(--surface-page);
 	}
@@ -738,6 +757,7 @@
 		gap: var(--space-3);
 	}
 	.oauth-scope-group {
+		min-width: 0;
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-2);
@@ -773,7 +793,7 @@
 		max-width: 100%;
 		min-width: 0;
 	}
-	.oauth-scope-unknown :global(.badge) {
+	.oauth-page :global(.badge) {
 		height: auto;
 		min-height: var(--space-5);
 		max-width: 100%;
@@ -817,8 +837,14 @@
 			grid-template-columns: minmax(0, 1fr);
 			gap: var(--space-1);
 		}
-		.oauth-actions__buttons > :global(button) {
+		.oauth-actions__buttons > :global(button),
+		.oauth-error-actions > :global(button) {
 			flex: 1 1 auto;
+			max-width: 100%;
+			height: auto;
+			min-height: var(--control-height);
+			padding-block: var(--space-2);
+			white-space: normal;
 		}
 	}
 </style>

@@ -1946,6 +1946,8 @@ export interface IdentityTransitionPreview {
   targetLinkGeneration?: string;
   preview?: {
     type?: "directory_to_local" | "source_to_source";
+    personId?: string;
+    oldSourceId?: string;
     targetSourceId?: string;
     targetLinkId?: string;
   };
@@ -1967,6 +1969,7 @@ export interface IdentityTransitionDetail {
   correlationId: string;
   personId: string;
   type: string;
+  targetLinkId?: string | null;
   state: string;
   transitionGeneration: string;
   previewVersion: string;
@@ -2097,7 +2100,18 @@ async function identityV2List<T>(
   kind: "sources" | "people" | "conflicts" | "transitions" | "events",
   params?: Record<string, string | undefined>,
 ): Promise<T[]> {
-  return (await identityV2ListPage<T>(kind, params)).items;
+  // Array callers use an empty result to offer setup or report zero matches.
+  // Keep the first populated page contract, even across sparse pages.
+  let page = await identityV2ListPage<T>(kind, params);
+  const seen = new Set<string>();
+  while (!page.items.length && page.nextCursor) {
+    if (seen.has(page.nextCursor) || seen.size >= 10) {
+      throw new Error("Incomplete identity list response");
+    }
+    seen.add(page.nextCursor);
+    page = await identityV2ListPage<T>(kind, { ...params, cursor: page.nextCursor });
+  }
+  return page.items;
 }
 
 export const adminIdentitySources = (filter?: string) =>
@@ -3639,7 +3653,7 @@ export async function adminGetScopeSet(id: number): Promise<ScopeSet> {
     set: ScopeSet;
     members: ScopeSetMember[];
   };
-  return { ...data.set, members: data.members ?? [] };
+  return { ...data.set, members: data.members };
 }
 
 export async function adminCreateScopeSet(
@@ -4208,9 +4222,16 @@ export async function adminDeleteChatRetentionPolicy(
     allowStatuses: [409],
     onError: problemDetail,
   });
-  if (res.status === 409)
-    return (await res.json()) as ChatPolicyExposureConflict;
-  return null;
+  if (res.status !== 409) return null;
+  const conflict = (await res.json()) as ChatPolicyExposureConflict | null;
+  if (
+    conflict?.code !== "exposure" ||
+    !Number.isSafeInteger(conflict.exposedChannels) ||
+    conflict.exposedChannels <= 0
+  ) {
+    throw new Error(translateWithFallback("errors.generic", "Something went wrong"));
+  }
+  return conflict;
 }
 
 /** GET /admin/chat-channels?q=&userId=&limit=&offset= — participant-projecting (verify C3). */
