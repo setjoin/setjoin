@@ -1666,6 +1666,23 @@ within `1e-10 * max(1, abs(expected))` and requires exact error literals.
 The module's unit tests use synthetic data. Workbook recalculation, spill
 placement and native Excel qualification remain separate.
 
+## VBA and legacy macro audit (I05 Stage A, #1049)
+
+[`vba_macro_audit::audit`](src/vba_macro_audit.rs) inventories syntax, object
+model, UDF and cross-process dependencies for up to 64 named samples per
+tenant and review. Supply redacted labels, a trusted scope and separate
+approvals. Only isolated Windows Excel or Word and candidate captures on
+distinct copies of the approved synthetic input qualify for comparison.
+Both must match the pinned SHA-256, steps, lab, builds, role, language,
+region and configuration. The collector attests provenance and isolation.
+
+Findings retain ordered arguments, returns, triggers and differences.
+An exception must cite a decision covering the exact pair. Missing evidence,
+unknown scope, unexplained differences and outstanding cross-process, server,
+second-device, peripheral or license dependencies keep the original environment.
+User submissions stay inventory-only. The [synthetic tests](src/vba_macro_audit/tests.rs)
+run no macros. Native comparison and end-to-end qualification remain pending.
+
 ## MS Compatibility gradient (#1535)
 
 [`evaluate_gradient`](src/office_compat_oracle.rs) accepts WordSet (`wordcraft`),
