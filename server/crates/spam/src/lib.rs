@@ -13,6 +13,7 @@ pub mod model;
 pub mod rbl_dnsbl_timeout_guard;
 pub mod received_hop_trust_guard;
 pub mod reputation_decay_cap_guard;
+pub mod spam_dkim_replay_window_guard;
 pub mod spf_dmarc_weight_guard;
 pub mod surbl_uri_extract_cap_guard;
 pub mod url_shortener_risk_guard;
