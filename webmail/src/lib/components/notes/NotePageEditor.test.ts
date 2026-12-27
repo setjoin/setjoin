@@ -102,11 +102,24 @@ describe('Note editor', () => {
 		expect(done).toBeDisabled();
 	});
 
+	it.each(['\u0001', '\u007f', '\u0080'])('blocks a link containing control character %j', async control => {
+		const { store } = fixture('editor');
+		render(NotePageEditor, { store });
+		await click('Edit links');
+		await fireEvent.input(screen.getByLabelText('Link URL'), {
+			target: { value: 'https://example.test/' + control }
+		});
+		expect(store.dirty).toBe(true);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+	});
+
 	it('renders and edits direct list and task text without wrapping or dropping marks', async () => {
 		const marks = [{ type: 'link', attrs: { href: 'https://example.test' } }];
+		const list = { type: 'text', text: 'List', marks };
+		const task = { type: 'text', text: 'Task' };
 		const content = { type: 'doc', content: [
-			{ type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'text', text: 'List', marks }] }] },
-			{ type: 'taskList', content: [{ type: 'taskItem', content: [{ type: 'text', text: 'Task' }] }] }
+			{ type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'paragraph' }, list] }] },
+			{ type: 'taskList', content: [{ type: 'taskItem', content: [{ type: 'paragraph' }, task] }] }
 		] };
 		const reader = fixture('viewer').store;
 		reader.page = { ...reader.page!, content };
@@ -119,13 +132,27 @@ describe('Note editor', () => {
 		store.page = { ...store.page!, content };
 		const save = vi.spyOn(api, 'save').mockResolvedValue({ outcome: 'saved' });
 		render(NotePageEditor, { store });
-		for (const block of content.content) {
-			const leaf = block.content[0].content[0];
+		for (const leaf of [list, task]) {
 			await fireEvent.input(screen.getByDisplayValue(leaf.text), { target: { value: leaf.text + ' edited' } });
 			leaf.text += ' edited';
 		}
 		await click('Save');
 		expect(save).toHaveBeenCalledWith('page', expect.objectContaining({ content }));
+	});
+
+	it('keeps embedded newlines in one text node when editing a page', async () => {
+		const { store, api } = fixture('editor');
+		const text = 'x\n'.repeat(1000);
+		const content = (value: string) => ({ type: 'doc', content: [
+			{ type: 'paragraph', content: [{ type: 'text', text: value }] }
+		] });
+		store.page = { ...store.page!, content: content(text) };
+		const save = vi.spyOn(api, 'save').mockResolvedValue({ outcome: 'saved' });
+		render(NotePageEditor, { store });
+		const edited = text + 'Updated';
+		await fireEvent.input(screen.getByLabelText('Page text'), { target: { value: edited } });
+		await click('Save');
+		expect(save).toHaveBeenCalledWith('page', expect.objectContaining({ content: content(edited) }));
 	});
 
 	it('blocks a new leaf at 2,000 nodes but permits editing existing leaves', async () => {
@@ -219,6 +246,21 @@ describe('Note editor', () => {
 		expect(screen.getByRole('button', { name: 'Move page' })).toBeDisabled();
 	});
 
+	it.each([
+		{ targetSectionId: 'other', targetParentPageId: null },
+		{ targetSectionId: 'section', targetParentPageId: 'first' }
+	])('rejects unchanged when the move changes section or parent %o', async target => {
+		const { store, api } = fixture('owner');
+		vi.mocked(httpRequest).mockResolvedValueOnce(Response.json({
+			outcome: 'unchanged', pageId: 'page', notebookId: 'book',
+			sectionId: target.targetSectionId, parentPageId: target.targetParentPageId,
+			sourceTreeVersion: 5, targetTreeVersion: 5
+		}));
+		await expect(api.move(store.page!, {
+			...target, beforePageId: null, expectedSourceTreeVersion: 5, expectedTargetTreeVersion: 5
+		})).rejects.toThrow('Invalid note move receipt');
+	});
+
 	it('recovers from a move conflict by reloading the current page and tree', async () => {
 		const { store } = fixture('owner');
 		vi.mocked(store.write).mockRestore();
@@ -276,7 +318,7 @@ describe('Note editor', () => {
 		}
 		await select('Insert before', cross ? 'anchor' : 'first');
 		await click('Move page');
-		expect(move).toHaveBeenCalledWith('page', 'book', {
+		expect(move).toHaveBeenCalledWith(store.page, {
 			targetSectionId: cross ? 'other' : 'section', targetParentPageId: cross ? 'destination' : null,
 			beforePageId: cross ? 'anchor' : 'first', expectedSourceTreeVersion: 5,
 			expectedTargetTreeVersion: cross ? 9 : 5

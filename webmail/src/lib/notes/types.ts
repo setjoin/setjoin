@@ -37,7 +37,7 @@ export function plainDocument(text: string) {
 export function hasRichText(note: Note): boolean {
 	const blocks = note.content.content;
 	return !Array.isArray(blocks) || blocks.some(block => block.type !== 'paragraph'
-		|| block.content?.some((leaf: { marks?: unknown }) => leaf.marks));
+		|| block.content?.some((leaf: NoteNode) => leaf.marks || leaf.text?.includes('\n')));
 }
 
 export type NoteNode = {
@@ -60,7 +60,7 @@ export function draftDocument(content: Note['content']) {
 
 export function validLink(href: string) {
 	return href.length <= 2048 && /^(?:https?:\/\/[^/\s]+|mailto:.+)/i.test(href)
-		&& !/\s/.test(href);
+		&& !/[\s\p{Cc}]/u.test(href);
 }
 
 export function linksValid(node: NoteNode): boolean {

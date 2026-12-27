@@ -1,10 +1,11 @@
 import { EDGE_DEFAULT_ALLOW_STATUSES, createEdgeClient, toEdgeProblemError, type components } from '$lib/edge/client';
-import { validTreeVersion, type Attachment, type Mutation } from './types';
+import { validTreeVersion, type Attachment, type Mutation, type Note } from './types';
 
 const edge = createEdgeClient({ cache: 'no-store', timeoutMs: 120_000,
 	allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 403] });
 
 type Result<T> = { data?: T; error?: unknown; response: Response };
+type MoveSource = Pick<Note, 'id' | 'notebookId' | 'sectionId' | 'parentPageId'>;
 type PageDraft = components['schemas']['Notes.CreateAttachedPageRequest']['metadata']
 	& Pick<components['schemas']['Notes.CreatePageRequest'], 'parentPageId'>;
 
@@ -74,12 +75,15 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 				: edge.POST('/api/notes/sections/{id}/pages', { signal, params, body })
 			).then(mutation);
 		},
-		move: async (pageId: string, notebookId: string, body: components['schemas']['Notes.MovePageRequest']) => {
+		move: async (source: MoveSource, body: components['schemas']['Notes.MovePageRequest']) => {
+			const { id: pageId, notebookId, sectionId, parentPageId } = source;
 			const receipt = result<Mutation>(await edge.POST('/api/notes/{pageId}/move', {
 				signal, params: { path: { pageId }, header }, body
 			}));
 			const moved = receipt?.outcome === 'moved';
-			if ((!moved && receipt?.outcome !== 'unchanged')
+			const unchanged = receipt?.outcome === 'unchanged' && sectionId === body.targetSectionId
+				&& (parentPageId ?? null) === (body.targetParentPageId ?? null);
+			if ((!moved && !unchanged)
 				|| !notebookId || receipt.notebookId !== notebookId
 				|| !matchesVersion(receipt.sourceTreeVersion, body.expectedSourceTreeVersion, moved)
 				|| !matchesVersion(receipt.targetTreeVersion, body.expectedTargetTreeVersion, moved)

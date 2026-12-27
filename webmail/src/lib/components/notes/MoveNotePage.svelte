@@ -37,7 +37,7 @@
 			expectedSourceTreeVersion: source.treeVersion,
 			expectedTargetTreeVersion: target.treeVersion
 		};
-		store.write(api => api.move(page.id, page.notebookId, body));
+		store.write(api => api.move(page, body));
 	}
 </script>
 
