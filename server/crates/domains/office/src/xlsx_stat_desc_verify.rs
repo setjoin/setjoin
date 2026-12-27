@@ -114,6 +114,7 @@ pub fn evaluate(name: &str, args: &[Argument<'_>]) -> Result<f64, Error> {
 
 fn range_function(name: &str, args: &[Argument<'_>]) -> Result<f64, Error> {
     match (name, args) {
+        ("COUNTBLANK", [Argument::Scalar(CellValue::Error(e))]) => Err(Error::Excel(e.clone())),
         ("COUNTBLANK", [Argument::Range { cells, .. }]) => Ok(cells
             .iter()
             .filter(|c| match c {
@@ -160,6 +161,7 @@ fn descriptive(name: &str, args: &[Argument<'_>]) -> Result<f64, Error> {
             let value = match cell {
                 CellValue::Error(_) if name == "COUNT" && !direct => continue,
                 CellValue::Error(e) => return Err(Error::Excel(e.clone())),
+                CellValue::Empty if direct && name != "COUNT" => Some(0.0),
                 CellValue::Boolean(b) if direct => Some(if *b { 1.0 } else { 0.0 }),
                 CellValue::Text(s) if direct => match numeric_text(s) {
                     None if name != "COUNT" => return Err(value_error()),
@@ -480,6 +482,30 @@ mod tests {
             evaluate("COUNT", &[Scalar(CellError("#REF!".into()))]),
             excel("#REF!")
         );
+    }
+
+    #[test]
+    fn countblank_propagates_scalar_errors() {
+        assert_eq!(
+            evaluate("COUNTBLANK", &[Scalar(CellError("#REF!".into()))]),
+            excel("#REF!")
+        );
+    }
+
+    #[test]
+    fn statistics_coerce_direct_blanks_to_zero_and_ignore_range_blanks() {
+        let direct = [Scalar(Number(10.0)), Scalar(Empty)];
+        assert_eq!(evaluate("AVERAGE", &direct), Ok(5.0));
+        assert_eq!(evaluate("COUNT", &direct), Ok(1.0));
+        let blanks = [Scalar(Empty), Scalar(Empty)];
+        assert_eq!(evaluate("MEDIAN", &blanks), Ok(0.0));
+        assert_eq!(evaluate("MODE.SNGL", &blanks), Ok(0.0));
+
+        let cells = [Number(10.0), Empty, Empty];
+        let range = [column(&cells)];
+        assert_eq!(evaluate("AVERAGE", &range), Ok(10.0));
+        assert_eq!(evaluate("MEDIAN", &range), Ok(10.0));
+        assert_eq!(evaluate("MODE.SNGL", &range), excel("#N/A"));
     }
 
     #[test]
