@@ -2596,10 +2596,9 @@ English, Chinese and German for every console and link.
 
 The Identity console uses `IdentityModelConsole.svelte` with dedicated
 `identity/{sources,people,conflicts,transitions,audit}` list/detail routes. A
-detail route loads only its owning inventory and stable ID. The cross-domain
-overview fails closed if any required normalized evidence inventory is
-unavailable, so partial evidence cannot be mistaken for a zero-result success;
-the owning section offers a deterministic retry. Identity-v2 client calls opt
+detail route loads only its owning inventory and stable ID. The overview
+keeps successful sections visible and retries each unavailable inventory
+independently. See [identity review](#identity-review) for selection and preview rules. Identity-v2 client calls opt
 into the [RFC 9457 body](../docs/standards/API_ERROR_SHAPE.md) and preserve safe `code`, `remediation`, and `retryable`
 evidence in the operator error instead of discarding the BZ next action.
 
@@ -3911,6 +3910,28 @@ approver and scopes covered by the active grant, client and policy. Missing
 evidence denies review. Rollout stays OFF by default. Live server enforcement,
 UI integration and browser E2E checks for T10, T31 and T36 remain pending.
 
+#### Identity review
+
+The [console](src/lib/components/admin/identity/IdentityModelConsole.svelte)
+and the compact task selector share [section links](src/lib/components/admin/identity/sections.ts).
+The bare root opens authentication methods. `?section=overview` opens the model.
+A route change starts a fresh read even on return to the same ID. Conflict
+opinions belong to that selection. A failed decision retains evidence and
+blocks another decision until a successful recheck. Audit export uses the
+loaded rows matching local filters under the applied server query.
+
+Array reads follow empty pages until a row or end of results, failing on
+loops or after ten continuations. Source edits invalidate the planned
+document. Save requires matching source keys and the update generation
+when replacing a draft. Transition previews must match the person, mode
+and target link. The browser handoff opens the sign-in form at `/`.
+In isolated Chromium with a synthetic TOTP response, sign-in landed on
+`/apps` and left the original dialog open. Return manually after MFA.
+The server verifies the challenge. The console rechecks the live transition
+and elevation before submission.
+[Component tests](src/routes/admin/(identity)/identity/identity.test.ts)
+exercise these flows with synthetic data.
+
 #### Identity sources, people and conflicts (W20, #910)
 
 [`webmail20IdentitySources.ts`](src/lib/acceptance/webmail20IdentitySources.ts)
@@ -3920,8 +3941,8 @@ bind details, failed-decision rechecks, source plans and transition handoffs.
 The model blocks ambiguous UPN/email matches and requires explicit approval
 for the reviewed link candidate. It also separates loaded audit rows from
 pending queries and retirement from pause or resume. Identity flags stay
-default-OFF. Live server and browser handoff verification, localized UI,
-accessibility, responsive layouts and E2E checks remain pending.
+default-OFF. The [console](#identity-review) has separate UI coverage.
+Live MFA and production rollout remain outside the synthetic checks.
 
 #### Controlled acceptance requests by scenario (J06, #1056)
 

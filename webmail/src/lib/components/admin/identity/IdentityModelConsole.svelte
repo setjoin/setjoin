@@ -57,7 +57,7 @@
 		Badge, Button, Card, Dialog, EmptyState, Input, Spinner, Textarea, showToast,
 	} from '$lib/components/ui';
 
-	type Section = 'overview' | 'sources' | 'people' | 'conflicts' | 'transitions' | 'audit';
+	import { identitySections, type Section } from './sections';
 	type OverviewSection = 'sources' | 'people' | 'conflicts' | 'transitions' | 'events';
 	type TransitionAction = 'request' | 'approve' | 'deny' | 'execute' | 'rollback';
 	type OverviewLoadState = { loading: boolean; loaded: boolean; error: string };
@@ -77,6 +77,7 @@
 	};
 	type SourceValidationDescriptor = {
 		key:
+			| 'identity.console.planMismatch'
 			| 'identity.console.sourceDocumentInvalidJson'
 			| 'identity.console.sourceDocumentMustObject'
 			| 'identity.console.sourceDocumentMissingFields';
@@ -108,14 +109,7 @@
 		headingLevel?: 1 | 2;
 	} = $props();
 
-	const sections = $derived<Array<{ id: Section; label: string; href: string }>>([
-		{ id: 'overview', label: t('identity.console.overview'), href: '/admin/identity' },
-		{ id: 'sources', label: t('identity.console.sources'), href: '/admin/identity/sources' },
-		{ id: 'people', label: t('identity.console.people'), href: '/admin/identity/people' },
-		{ id: 'conflicts', label: t('identity.console.conflicts'), href: '/admin/identity/conflicts' },
-		{ id: 'transitions', label: t('identity.console.transitions'), href: '/admin/identity/transitions' },
-		{ id: 'audit', label: t('identity.console.audit'), href: '/admin/identity/audit' },
-	]);
+	const sections = $derived(identitySections());
 
 	let loading = $state(true);
 	let sectionError = $state('');
@@ -777,6 +771,11 @@
 				generation !== readGeneration ||
 				revision !== sourceInputRevision || requestId !== sourcePlanRequestId
 			) return;
+			if (next.sourceKey !== document.metadata.sourceKey || next.desired?.metadata?.sourceKey !== next.sourceKey ||
+				(next.create ? next.currentGeneration !== undefined : !next.currentGeneration?.trim())) {
+				sourcePlanError = { key: 'identity.console.planMismatch' };
+				return;
+			}
 			sourcePlan = next;
 			sourcePlanDocument = document;
 			sourcePlanRevision = revision;
@@ -796,7 +795,7 @@
 		const plan = sourcePlan;
 		const document = sourcePlanDocument;
 		if (
-			!canWrite || !plan || !document || !reason.trim() ||
+			!canWrite || busy || !plan?.changed || !document || !reason.trim() ||
 			sourcePlanRevision !== sourceInputRevision || plan.sourceKey !== document.metadata.sourceKey
 		) return;
 		const generation = readGeneration;
@@ -1142,10 +1141,13 @@
 	}
 
 	function transitionSourceLabel(transitionId: string, personId: string): string {
-		const row = transitions.find((item) => item.id === transitionId);
+		const row = transitions.find((item) => item.id === transitionId && item.userId === personId);
 		if (row?.sourceKey) return row.sourceKey;
 		const person = findTransitionPerson(personId);
 		if (person?.sourceKey) return person.sourceKey;
+		if (transitionPreview?.transitionId === transitionId && transitionPreview.preview?.oldSourceId) {
+			return transitionPreview.preview.oldSourceId;
+		}
 		if (person) return t('identity.console.setjoinLocal');
 		return t('identity.console.notReported');
 	}
@@ -1375,6 +1377,14 @@
 				requestId !== transitionPreviewRequestId || revision !== transitionInputRevision ||
 				generation !== readGeneration
 			) return;
+			const snapshot = preview.preview;
+			if (preview.state !== 'previewed' || snapshot?.personId !== userId ||
+				snapshot.type !== (targetLinkId ? 'source_to_source' : 'directory_to_local') ||
+				(snapshot.targetLinkId ?? '') !== targetLinkId ||
+				!preview.transitionId?.trim() || !preview.previewDigest?.trim() ||
+				!preview.transitionGeneration?.trim() || !(Date.parse(preview.previewExpiresAt) > Date.now())) {
+				throw new Error(t('identity.console.previewMismatch'));
+			}
 			transitionPreview = preview;
 		} catch (error) {
 			if (
@@ -1415,6 +1425,12 @@
 	async function beginStepUp(action: TransitionAction) {
 		const target = challengeTarget(action);
 		if (!target || !canWrite || busy || challengeBusy) return;
+		if (action === 'request' && transitionPreview &&
+			!(Date.parse(transitionPreview.previewExpiresAt) > Date.now())) {
+			transitionPreview = null;
+			transitionError = t('identity.console.previewMismatch');
+			return;
+		}
 		const context = buildStepUpContext(action, target);
 		if (!context) return;
 		const generation = readGeneration;
@@ -1577,6 +1593,9 @@
 			// and state to still match before issuing the sensitive command.
 			const live = await adminIdentityTransitionDetail(target.transitionId);
 			if (!current()) return;
+			if (!canWrite || stepUpContext !== context || transitionChallenge !== challenge) return;
+			const recheckError = verifyElevation(elevation, challenge, target);
+			if (recheckError) throw new Error(recheckError);
 			if (live.transitionId !== target.transitionId) {
 				throw new Error(t('identity.console.refreshedTransitionMismatch'));
 			}
@@ -1598,7 +1617,8 @@
 				if (live.state !== 'previewed') {
 					throw new Error(t('identity.console.transitionNoLongerRequest', { state: stateLabel(live.state) }));
 				}
-				if (!transitionPreview || transitionPreview.previewDigest !== target.previewDigest) {
+				if (!transitionPreview || transitionPreview.previewDigest !== target.previewDigest ||
+					!(Date.parse(transitionPreview.previewExpiresAt) > Date.now())) {
 					throw new Error(t('identity.console.reviewedPreviewChanged'));
 				}
 				updated = await adminIdentityTransitionRequest(
@@ -1903,7 +1923,7 @@
 		{/if}
 	</header>
 
-	<div class="identity-tabs" role="tablist" aria-label={t('identity.console.sections')}>
+	<div class="identity-tabs" class:embedded={headingLevel === 2} role="tablist" aria-label={t('identity.console.sections')}>
 		{#each sections as item, index (item.id)}
 			<a
 				id={sectionTabId(item.id)}
@@ -2277,7 +2297,7 @@
 				<Card title={t('identity.console.authenticationLinks')}>
 					{#snippet children()}
 						{#if detail.links.length === 0}<EmptyState title={t('identity.console.noIdentityLinks')} />{:else}
-							<ul class="record-list">{#each detail.links as link, i (`${link.sourceKey}-${link.subjectFingerprint}-${i}`)}<li><Badge variant={statusVariant(link.state)} label={stateLabel(link.state)} /><strong>{link.sourceKey}</strong><span>{link.purposes.join(', ')} · {t('identity.console.generationInline', { generation: link.generation })}</span><small>{t('identity.console.subjectFingerprint')} <code>{link.subjectFingerprint}</code></small></li>{/each}</ul>
+							<ul class="record-list auth-links">{#each detail.links as link, i (`${link.sourceKey}-${link.subjectFingerprint}-${i}`)}<li><Badge variant={statusVariant(link.state)} label={stateLabel(link.state)} /><strong>{link.sourceKey}</strong><span>{link.purposes.join(', ')} · {t('identity.console.generationInline', { generation: link.generation })}</span><small>{t('identity.console.subjectFingerprint')} <code>{link.subjectFingerprint}</code></small></li>{/each}</ul>
 						{/if}
 					{/snippet}
 				</Card>
@@ -2695,7 +2715,7 @@
 </section>
 
 <style>
-	.identity-console { display: grid; gap: var(--space-4); min-width: 0; }
+	.identity-console { display: grid; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; gap: var(--space-4); min-width: 0; }
 	.identity-heading, .detail-head, .section-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
 	.identity-heading h1, .identity-heading h2, .detail-head h2, .section-toolbar h2 { margin: 0; font-size: var(--text-xl); }
 	.identity-heading p, .detail-head p, .section-toolbar p { margin: var(--space-1) 0 0; color: var(--text-secondary); }
@@ -2740,10 +2760,12 @@
 	th { color: var(--text-caption); font-weight: var(--weight-medium); }
 	td small, .record-list small, .master-list span, .master-list small { display: block; margin-top: var(--space-1); color: var(--text-caption); }
 	code, pre { font-family: var(--font-mono); overflow-wrap: anywhere; }
-	pre { margin: 0; padding: var(--space-3); max-height: 420px; overflow: auto; background: var(--surface-sunken); border: 1px solid var(--border-default); border-radius: var(--radius-sm); font-size: var(--text-sm); }
+	pre { white-space: pre-wrap; margin: 0; padding: var(--space-3); max-height: 420px; overflow: auto; background: var(--surface-sunken); border: 1px solid var(--border-default); border-radius: var(--radius-sm); font-size: var(--text-sm); }
 	.record-list { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--space-3); }
 	.record-list li { display: grid; grid-template-columns: max-content 1fr; gap: var(--space-1) var(--space-2); align-items: start; }
 	.record-list li small { grid-column: 2; }
+	.auth-links li { grid-template-columns: auto minmax(0, 1fr); user-select: text; }
+	.auth-links li span { grid-column: 2; }
 	.master-list { display: grid; border: 1px solid var(--border-default); border-radius: var(--radius-md); overflow: hidden; }
 	.master-list > a { display: grid; gap: var(--space-1); min-height: 64px; padding: var(--space-3); color: var(--text-primary); text-decoration: none; border-bottom: 1px solid var(--border-default); }
 	.master-list > a:last-child { border-bottom: 0; }
@@ -2796,6 +2818,9 @@
 
 	@media (max-width: 680px) {
 		.identity-heading, .detail-head, .section-toolbar { display: grid; }
+		.identity-tabs.embedded { display: none; }
+		.auth-links li { grid-template-columns: minmax(0, 1fr); justify-items: start; }
+		.auth-links li span, .auth-links li small { grid-column: 1; }
 		.identity-tabs { flex-wrap: wrap; overflow-x: visible; scroll-snap-type: none; }
 		.flag-strip, .overview-grid, .overview-lists, .form-grid, .audit-filters { grid-template-columns: 1fr; }
 		.wizard-progress { display: none; }
