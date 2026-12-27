@@ -84,3 +84,7 @@ tokio-postgres = "0.7.18"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "exchange_se_conformance"
+path = "tests/exchange_se_conformance.rs"
