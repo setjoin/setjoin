@@ -20,6 +20,7 @@ pub mod dn_depth_guard;
 pub mod dynamic_dl_eval;
 pub mod extended_dn_guard;
 mod filter;
+pub mod extop_allowlist_guard;
 pub mod filter_ast_depth_guard;
 pub mod gal_filter;
 pub mod group_nesting_cap;

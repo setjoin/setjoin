@@ -9,6 +9,7 @@ pub mod content_type_param_guard;
 mod date;
 pub mod encoded_word_charset_guard;
 pub mod header_folding_abuse_guard;
+pub mod header_param_inject_guard;
 pub mod inline_image_svg_guard;
 pub mod journal_envelope;
 mod media;
