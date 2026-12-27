@@ -62,6 +62,24 @@ Local results leave server, second-device, peripheral and license checks
 pending. Missing prerequisites, simulations and unknown platforms cannot
 qualify. Limits are 64 targets, 14 observations and 14 approvals per target,
 and 128 bytes per label. Original comparisons remain untested. No rollout.
+## First-round candidate audit
+
+[`first_round_candidate_audit::verify_roster`](src/first_round_candidate_audit.rs)
+(J01 Stage A, #1010) checks exactly 68 distinct original IDs across apps in
+one tenant. The host supplies the authenticated tenant, audit day, existing
+Classic dates and owner attestations independently of the supplement. IDs,
+app names and versions allow 128 bytes each. Other text and HTTPS citations
+allow 2,048 bytes each. Source dates use `YYYY-MM-DD` through the audit day.
+Malformed provenance, repeated IDs and foreign records reject the whole batch.
+
+As in the [Stage 0 review](../../../../webmail/DOX.md#first-round-candidate-review-j01-1010),
+unsigned or changed proposals, pending device checks, unverified evidence and
+Classic lifecycle conflicts stay at `NeedsDecision`. Disputed dates remain
+in the recorded difference. The audit returns the original retirement and
+deprecation dates unchanged. A matching owner review can recommend `Merge`
+with a distinct target, `KeepAsEvidence` or `ProposeNew`. No disposition
+adopts a requirement or authorizes an implementation ticket. Unit tests use
+synthetic records. The verifier performs no I/O or rollout.
 
 ## DM migration isolation
 

@@ -1684,6 +1684,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - Setjoin spreadsheet slice: `cargo test --locked --offline -p setjoin-spreadsheet` in `server/`; see [contract](crates/spreadsheet/DOX.md#verification).
 
 ## Stage A feature index
+- [First-round candidate audit](crates/domains/conditional-access/DOX.md#first-round-candidate-audit) checks provenance for 68 supplemental candidates and preserves Classic lifecycle dates (J01, #1010).
 
 - [Admin applicability](crates/domains/conditional-access/DOX.md#admin-applicability) (J04, #1013) checks tenant access and reports five independent evidence conclusions per app, platform, version and workflow in memory.
 - [Self-hosted extension approval](crates/domains/conditional-access/DOX.md#self-hosted-extension-approval) (#1050, I06) checks package, session and object permissions in memory and closes stale or revoked reviews.
