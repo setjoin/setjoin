@@ -12,6 +12,7 @@ use reqwest::{Client, RequestBuilder};
 use serde_json::json;
 use setjoin_authz::{
     auth_authority::RemoteAuthAuthority,
+    policy_gate::{DenylistView, GateCredential, GateRequest, PolicyGate, ProtocolSurface},
     principals::{MutateCapability, TxFactory},
 };
 use setjoin_contracts::ids::{MailboxId, SpaceId};
@@ -28,7 +29,8 @@ use setjoin_http_adapters::{
     ews_delegate_ops_adapter as delegate, ews_folder_perms_adapter as folder,
     ews_oof_adapter::{DispatchError, EwsRequest},
     ews_streaming_notify_adapter as streaming,
-    exchange_protocol_router::ProtocolSurfaceFlags,
+    exchange_protocol_router::{EasSession, GitRepository, ProtocolSurfaceFlags},
+    oab_handler::OabHandler,
 };
 use setjoin_http_wire::{
     autodiscover::{build_get_user_settings_request, Endpoints},
@@ -40,6 +42,7 @@ use setjoin_http_wire::{
         DevicePolicy, DeviceState as Evidence, PinEvidence, ProvisionDoc, Software, Version,
         VersionRule,
     },
+    eas_search::GalScope,
     eas_smart_reply_mime::{ComposedMail, Owner, SourceMessage},
     eas_sync::{DeviceState, SyncKey},
     eas_wbxml_vectors::ProtocolVersion,
@@ -77,13 +80,16 @@ struct Server {
 }
 
 impl Server {
-    async fn start(gateway: Gateway) -> Self {
+    async fn start<F>(
+        serve: impl FnOnce(TcpListener, tokio::sync::oneshot::Receiver<()>) -> F,
+    ) -> Self
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(gateway.serve_until(listener, async {
-            let _ = done.await;
-        }));
+        let task = tokio::spawn(serve(listener, done));
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -117,10 +123,97 @@ fn token() -> String {
     format!("{:032x}", u128::from_le_bytes(bytes))
 }
 
-// Script the two read-only transactions used by TxFactory. The only row is a
-// live owner mailbox. The membership queries return no groups. This keeps the
-// principal sealed without requiring a database or adding a test mint API.
-async fn mailbox_principal() -> MailboxPrincipal {
+#[derive(Clone, Copy, Debug)]
+enum Principal {
+    Owner,
+    Delegate(&'static str),
+    Impersonated,
+    Agent,
+}
+
+// Use the real HTTP admission and mint paths for the two forms of owner
+// attribution that a capability-only principal cannot carry.
+async fn attributed_owner(factory: &TxFactory, kind: Principal) -> MailboxPrincipal {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use setjoin_authz::{es256::VerifyingKey, token::KeySource};
+
+    struct Keys(VerifyingKey);
+    impl KeySource for Keys {
+        async fn key(&self, kid: &str) -> Option<VerifyingKey> {
+            (kid == "fixture").then_some(self.0)
+        }
+    }
+    struct NoRevocations;
+    impl DenylistView for NoRevocations {
+        fn loaded(&self) -> bool {
+            true
+        }
+        fn is_revoked(&self, _: i64, _: &str, _: &str, _: i64) -> bool {
+            false
+        }
+    }
+
+    let rng = ring::rand::SystemRandom::new();
+    let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+    let der = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(alg, der.as_ref(), &rng).unwrap();
+    let keys = Keys(VerifyingKey::from_sec1(key.public_key().as_ref()).unwrap());
+    let issuer = "https://auth.example.org";
+    let mut claims = json!({
+        "iss": issuer, "aud": "mailserver-gateway", "typ": "access",
+        "uid": 1, "sub": "1", "email": "a@example.org", "iat": 100, "exp": 400,
+    });
+    if matches!(kind, Principal::Impersonated) {
+        claims["act"] = json!(9);
+    }
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"fixture"}"#);
+    let message = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    let signature = key.sign(&rng, message.as_bytes()).unwrap();
+    let jwt = format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref()));
+    let gate = PolicyGate::from_tx_factory(factory.clone(), Arc::new(keys), issuer)
+        .with_denylist(Arc::new(NoRevocations));
+    let admission = gate
+        .admit(&GateRequest {
+            surface: ProtocolSurface::Http,
+            credential: GateCredential::Jwt {
+                token: &jwt,
+                from_cookie: false,
+            },
+            client_ip: Ipv4Addr::LOCALHOST.into(),
+            user_agent: "fixture",
+            scheme: "https",
+            method: "GET",
+            path: "/",
+            headers: None,
+            body: None,
+            tls_active: true,
+            require_tls: true,
+            production: false,
+            allowed_origin_host: "mail.example.org",
+            required_app: None,
+            drive_path: false,
+            now_secs: Some(200.0),
+        })
+        .await
+        .unwrap();
+    let target = MailboxId::new(2).unwrap();
+    if matches!(kind, Principal::Agent) {
+        let p = admission
+            .mint_mailbox_for_agent_action(factory, target, "fixture")
+            .await
+            .unwrap();
+        assert_eq!(p.agent_grant_id(), Some("fixture"));
+        p
+    } else {
+        let p = admission.mint_mailbox(factory, target).await.unwrap();
+        assert_eq!(p.impersonator(), Some(ActorId::new(9).unwrap()));
+        p
+    }
+}
+
+// Script read-only PolicyGate and TxFactory queries on an isolated wire peer.
+async fn mailbox_principal(kind: Principal) -> MailboxPrincipal {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -146,9 +239,8 @@ async fn mailbox_principal() -> MailboxPrincipal {
         frame(&mut out, b'R', &[0; 4]);
         frame(&mut out, b'Z', b"I");
         stream.write_all(&out).await.unwrap();
-        let mut commits = 0;
-        let mut mailbox = false;
-        while commits < 2 {
+        let mut query = String::new();
+        loop {
             let tag = stream.read_u8().await.unwrap();
             let len = stream.read_u32().await.unwrap() as usize;
             let mut payload = vec![0; len - 4];
@@ -157,9 +249,6 @@ async fn mailbox_principal() -> MailboxPrincipal {
             match tag {
                 b'Q' => {
                     let commit = payload == b"COMMIT\0";
-                    if commit {
-                        commits += 1;
-                    }
                     frame(
                         &mut out,
                         b'C',
@@ -168,36 +257,54 @@ async fn mailbox_principal() -> MailboxPrincipal {
                     frame(&mut out, b'Z', if commit { b"I" } else { b"T" });
                 }
                 b'P' => {
-                    mailbox = String::from_utf8_lossy(&payload)
-                        .contains("mailbox_lifecycle_access_allowed");
+                    query = String::from_utf8_lossy(&payload).into_owned();
                     continue;
                 }
                 b'B' | b'D' | b'E' => continue,
                 b'S' => {
                     frame(&mut out, b'1', b"");
                     frame(&mut out, b'2', b"");
-                    if mailbox {
-                        let mut columns = vec![0, 2];
-                        for (name, oid, len) in [("user_id", 20u32, 8u16), ("enabled", 16, 1)] {
+                    let owner = if matches!(kind, Principal::Delegate(_)) {
+                        9i64
+                    } else {
+                        1
+                    };
+                    let owner = owner.to_be_bytes();
+                    let fields: &[(&str, u32, u16, &[u8])] = if query
+                        .contains("SELECT user_id, enabled AND mailbox_lifecycle_access_allowed")
+                    {
+                        &[("user_id", 20, 8, &owner), ("enabled", 16, 1, &[1])]
+                    } else if query.contains("FROM mailbox_delegates") {
+                        let Principal::Delegate(permission) = kind else {
+                            panic!("unexpected delegate lookup")
+                        };
+                        &[("permission", 25, u16::MAX, permission.as_bytes())]
+                    } else if query.contains("FROM session_revocations") {
+                        &[("exists", 16, 1, &[0])]
+                    } else {
+                        &[]
+                    };
+                    if !fields.is_empty() {
+                        let mut columns = (fields.len() as u16).to_be_bytes().to_vec();
+                        let mut row = columns.clone();
+                        for &(name, oid, len, data) in fields {
                             columns.extend_from_slice(name.as_bytes());
                             columns.extend_from_slice(&[0; 7]);
                             columns.extend_from_slice(&oid.to_be_bytes());
                             columns.extend_from_slice(&len.to_be_bytes());
                             columns.extend_from_slice(&[255, 255, 255, 255, 0, 1]);
+                            row.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                            row.extend_from_slice(data);
                         }
                         frame(&mut out, b'T', &columns);
-                        frame(
-                            &mut out,
-                            b'D',
-                            &[0, 2, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1],
-                        );
+                        frame(&mut out, b'D', &row);
                     } else {
                         frame(&mut out, b'n', b"");
                     }
                     frame(
                         &mut out,
                         b'C',
-                        if mailbox {
+                        if !fields.is_empty() {
                             b"SELECT 1\0"
                         } else {
                             b"SELECT 0\0"
@@ -211,15 +318,25 @@ async fn mailbox_principal() -> MailboxPrincipal {
         }
     };
     let factory = TxFactory::new(pool);
-    let mint = factory.mint_capability_mailbox(
-        ActorId::new(1).unwrap(),
-        MailboxId::new(2).unwrap(),
-        "a@example.org",
-        "localhost",
-    );
+    let mint = async {
+        match kind {
+            Principal::Owner | Principal::Delegate(_) => factory
+                .mint_capability_mailbox(
+                    ActorId::new(1).unwrap(),
+                    MailboxId::new(2).unwrap(),
+                    "a@example.org",
+                    "localhost",
+                )
+                .await
+                .unwrap(),
+            Principal::Impersonated | Principal::Agent => attributed_owner(&factory, kind).await,
+        }
+    };
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (principal, ()) = tokio::join!(mint, peer);
-        principal.unwrap()
+        tokio::select! {
+            principal = mint => principal,
+            _ = peer => panic!("wire peer stopped before principal issuance"),
+        }
     })
     .await
     .unwrap()
@@ -303,22 +420,41 @@ fn scope() -> mapi::Scope<'static> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DeviceCase {
+    Valid,
+    Revoked,
+    WipePending,
+    Mismatched,
+    InvalidId(&'static str),
+    OtherTenant,
+}
+
+impl DeviceCase {
+    fn binding(self) -> Binding<'static> {
+        match self {
+            Self::InvalidId(device_id) => Binding { device_id, ..GRANT },
+            _ => GRANT,
+        }
+    }
+}
+
 struct Store {
     principal: MailboxPrincipal,
     grant_actor: ActorId,
     issued: Generation,
-    device_revoked: bool,
+    device_case: DeviceCase,
     current: Arc<AtomicU64>,
     session: Arc<Mutex<mapi::Session<'static>>>,
 }
 
 impl Store {
     async fn new() -> Self {
-        let principal = mailbox_principal().await;
+        let principal = mailbox_principal(Principal::Owner).await;
         Self {
             grant_actor: principal.actor(),
             issued: principal.generation(),
-            device_revoked: false,
+            device_case: DeviceCase::Valid,
             current: Arc::new(AtomicU64::new(principal.generation().0)),
             session: Arc::new(Mutex::new(mapi::Session::new(&principal, scope()).unwrap())),
             principal,
@@ -335,7 +471,7 @@ struct Host {
     oab: OabHandler<'static>,
     state: DeviceState,
     device: Device<'static>,
-    device_revoked: bool,
+    device_case: DeviceCase,
     heads: BTreeMap<String, ObjectId>,
 }
 impl Host {
@@ -371,6 +507,21 @@ impl ExchangeBackend for Store {
                 scope,
                 generation: self.issued,
             };
+            let mut device = Device::new(
+                if matches!(self.device_case, DeviceCase::Mismatched) {
+                    Binding {
+                        enrollment_generation: Generation(3),
+                        ..GRANT
+                    }
+                } else {
+                    self.device_case.binding()
+                },
+                POLICY,
+            )
+            .unwrap();
+            if matches!(self.device_case, DeviceCase::WipePending) {
+                device.provisioner.request_wipe();
+            }
             let host = Host {
                 principal: self.principal.clone(),
                 key,
@@ -379,8 +530,8 @@ impl ExchangeBackend for Store {
                 book: PublishedBook::new(1, book()),
                 oab: OabHandler::new(true, book()),
                 state: DeviceState::default(),
-                device: Device::new(GRANT, POLICY).unwrap(),
-                device_revoked: self.device_revoked,
+                device,
+                device_case: self.device_case,
                 heads: BTreeMap::new(),
             };
             Some(ServiceGrant {
@@ -465,17 +616,23 @@ impl ServiceHost for Host {
         })
     }
     fn device(&mut self) -> Option<DeviceBinding<'_>> {
+        let binding = self.device_case.binding();
         Some((
-            GRANT,
+            binding,
             eas_dispatch::Session {
                 device: &mut self.device,
-                live_binding: (!self.device_revoked).then_some(GRANT),
+                live_binding: (!matches!(self.device_case, DeviceCase::Revoked)).then_some(binding),
                 evidence: EVIDENCE,
                 minimum_version: VersionFloor::Modern(ProtocolVersion::V16_1),
                 sender: "a@example.org",
                 folder_key: SyncKey(1),
                 folders: &[],
-                gal_scope: None,
+                gal_scope: matches!(self.device_case, DeviceCase::OtherTenant).then_some(
+                    GalScope {
+                        tenant_id: 2,
+                        abp_id: 7,
+                    },
+                ),
                 collections: &[],
                 sync_collection: "in",
                 sync_key: SyncKey(1),
@@ -687,20 +844,68 @@ impl Authority {
     }
 }
 
-async fn start(provider: Arc<ServiceExchangeHostProvider<Store>>) -> Server {
-    Server::start(
-        Gateway::new(
-            Config {
-                trusted_proxies: Default::default(),
-                upstream_header_timeout: Duration::from_secs(5),
-                edge_limit: None,
-            },
-            RouteTable::default(),
-        )
-        .unwrap()
-        .with_exchange_protocols(ProtocolSurfaceFlags::ALL)
-        .with_exchange_host_provider(provider),
+fn context() -> RequestContext {
+    RequestContext {
+        identity: setjoin_authz::clientip::ClientIdentity {
+            client_ip: Ipv4Addr::LOCALHOST.into(),
+            proto: "http",
+        },
+    }
+}
+
+async fn start_gateway(provider: Arc<ServiceExchangeHostProvider<Store>>) -> Server {
+    let gateway = Gateway::new(
+        Config {
+            trusted_proxies: Default::default(),
+            upstream_header_timeout: Duration::from_secs(5),
+            edge_limit: None,
+        },
+        RouteTable::default(),
     )
+    .unwrap()
+    .with_exchange_protocols(ProtocolSurfaceFlags::ALL)
+    .with_exchange_host_provider(provider);
+    Server::start(move |listener, done| {
+        gateway.serve_until(listener, async {
+            let _ = done.await;
+        })
+    })
+    .await
+}
+
+// Exercise the full request path over HTTP, including the original query.
+async fn start_dispatch(provider: Arc<ServiceExchangeHostProvider<Store>>) -> Server {
+    use hyper::{server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    Server::start(move |listener, mut done| async move {
+        let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
+        let ctx = context();
+        loop {
+            let (stream, _) = tokio::select! {
+                _ = &mut done => break,
+                next = listener.accept() => next.unwrap(),
+            };
+            let service = service_fn(|request: Request<hyper::body::Incoming>| async {
+                let request = request.map(|body| body.map_err(Into::into).boxed());
+                let reply = provider
+                    .dispatch(&router, request, &ctx, "fixture")
+                    .await
+                    .unwrap_or_else(|denial| {
+                        let status = match denial {
+                            Unauthorized => StatusCode::UNAUTHORIZED,
+                            Forbidden => StatusCode::FORBIDDEN,
+                        };
+                        response::empty_response(status, ctx.identity.proto, "fixture")
+                    });
+                Ok::<_, std::convert::Infallible>(reply)
+            });
+            http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        }
+    })
     .await
 }
 
@@ -725,7 +930,7 @@ async fn tcp_requires_one_explicit_credential_and_both_backends() {
             403,
         ),
     ] {
-        let server = start(Arc::new(ServiceExchangeHostProvider::new(auth, None))).await;
+        let server = start_gateway(Arc::new(ServiceExchangeHostProvider::new(auth, None))).await;
         for path in PATHS {
             let request = || server.request(Method::POST, path);
             for denied in [
@@ -733,12 +938,27 @@ async fn tcp_requires_one_explicit_credential_and_both_backends() {
                 request()
                     .bearer_auth(&authority.bearer)
                     .bearer_auth(&authority.bearer),
-                request().header(AUTHORIZATION, format!("Negotiate {}", token())),
-                request().header(AUTHORIZATION, format!("Basic {}", token())),
             ] {
                 let reply = denied.send().await.unwrap();
                 assert_eq!(reply.status(), 401, "{path}");
                 assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
+            }
+            let dispatch_only = matches!(path, EAS | OAB | REFS | LFS);
+            for scheme in ["Negotiate", "Basic"] {
+                let reply = request()
+                    .header(AUTHORIZATION, format!("{scheme} {}", token()))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    reply.status(),
+                    if dispatch_only { 403 } else { 401 },
+                    "{path}"
+                );
+                assert_eq!(
+                    reply.headers().contains_key(WWW_AUTHENTICATE),
+                    !dispatch_only
+                );
             }
             assert_eq!(
                 request()
@@ -747,13 +967,13 @@ async fn tcp_requires_one_explicit_credential_and_both_backends() {
                     .await
                     .unwrap()
                     .status(),
-                status,
+                if dispatch_only { 403 } else { status },
                 "{path}"
             );
         }
         server.shutdown().await;
     }
-    assert_eq!(authority.calls.load(Ordering::SeqCst), PATHS.len() as u64);
+    assert_eq!(authority.calls.load(Ordering::SeqCst), 3);
     authority.shutdown().await;
 }
 
@@ -766,9 +986,9 @@ async fn tcp_rejects_wrong_actor_zero_generation_and_revoked_device() {
     zero.issued = Generation(0);
     zero.current.store(0, Ordering::SeqCst);
     let mut revoked = Store::new().await;
-    revoked.device_revoked = true;
+    revoked.device_case = DeviceCase::Revoked;
     for (store, path) in [(wrong_actor, REFS), (zero, REFS), (revoked, EAS)] {
-        let server = start(Arc::new(ServiceExchangeHostProvider::new(
+        let server = start_dispatch(Arc::new(ServiceExchangeHostProvider::new(
             Some(authority.remote.clone()),
             Some(Arc::new(store)),
         )))
@@ -791,26 +1011,80 @@ async fn tcp_rejects_wrong_actor_zero_generation_and_revoked_device() {
 }
 
 #[tokio::test]
-async fn tcp_services_and_revocation() {
+async fn eas_dispatch_requires_direct_owner_and_matching_device() {
     let authority = Authority::start().await;
-    let store = Arc::new(Store::new().await);
-    let provider = Arc::new(ServiceExchangeHostProvider::new(
-        Some(authority.remote.clone()),
-        Some(store.clone()),
-    ));
-    let server = start(provider).await;
-    let request = |path| {
-        server
-            .request(
-                if matches!(path, OAB | REFS) {
-                    Method::GET
-                } else {
-                    Method::POST
-                },
-                path,
-            )
-            .bearer_auth(&authority.bearer)
+    let server_for = |store| {
+        start_dispatch(Arc::new(ServiceExchangeHostProvider::new(
+            Some(authority.remote.clone()),
+            Some(Arc::new(store)),
+        )))
     };
+    // A valid OPTIONS request succeeds without reading a body, so a 403
+    // cannot be explained by an invalid command, version or policy key.
+    let path = "/Microsoft-Server-ActiveSync";
+    for kind in [
+        Principal::Owner,
+        Principal::Delegate("manage_calendar"),
+        Principal::Delegate("full_access"),
+        Principal::Impersonated,
+        Principal::Agent,
+    ] {
+        let mut store = Store::new().await;
+        let principal = mailbox_principal(kind).await;
+        assert_eq!(principal.actor(), store.grant_actor);
+        assert_eq!(principal.generation(), store.issued);
+        assert_eq!(principal.mailbox().get(), GRANT.owner.mailbox_id);
+        assert_eq!(
+            principal.require_read().is_ok(),
+            !matches!(kind, Principal::Delegate("manage_calendar"))
+        );
+        assert_eq!(
+            principal.require_owner().is_ok(),
+            !matches!(kind, Principal::Delegate(_))
+        );
+        store.principal = principal;
+        let server = server_for(store).await;
+        let reply = server
+            .request(Method::OPTIONS, path)
+            .bearer_auth(&authority.bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.status(),
+            if matches!(kind, Principal::Owner) {
+                200
+            } else {
+                403
+            },
+            "{kind:?}"
+        );
+        server.shutdown().await;
+    }
+    for case in [
+        DeviceCase::WipePending,
+        DeviceCase::Mismatched,
+        DeviceCase::InvalidId(""),
+        DeviceCase::InvalidId("phone-7"),
+        DeviceCase::InvalidId("123456789012345678901234567890123"),
+        DeviceCase::OtherTenant,
+    ] {
+        let mut store = Store::new().await;
+        store.device_case = case;
+        let server = server_for(store).await;
+        let reply = server
+            .request(Method::OPTIONS, path)
+            .bearer_auth(&authority.bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 403, "{case:?}");
+        server.shutdown().await;
+    }
+    authority.shutdown().await;
+}
+
+async fn check_xml_services(server: &Server, bearer: &str) {
     let soap = build_get_user_settings_request(
         "a@example.org",
         "https://mail.example.org/Autodiscover/Autodiscover.svc",
@@ -822,24 +1096,18 @@ async fn tcp_services_and_revocation() {
         (EWS, ews, "<m:ResponseCode>NoError</m:ResponseCode>"),
     ] {
         let body = success(
-            request(path)
+            server
+                .request(Method::POST, path)
+                .bearer_auth(bearer)
                 .header(CONTENT_TYPE, "text/xml")
                 .body(xml.to_owned()),
         )
         .await;
         assert!(std::str::from_utf8(&body).unwrap().contains(expected));
     }
-    let provision = b"\x03\x01\x6a\x00\x00\x0e\x45\x46\x47\x48\x03MS-EAS-Provisioning-WBXML\x00\x01\x01\x01\x01";
-    let body = success(
-        request(EAS)
-            .header(CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
-            .header("ms-asprotocolversion", "16.1")
-            .body(provision.as_slice()),
-    )
-    .await;
-    let root = wbxml::decode(&body).unwrap().root;
-    assert_eq!((root.page, root.tag), (14, 5));
+}
 
+async fn check_mapi(server: &Server, bearer: &str, chunked: bool) {
     for (kind, op) in [
         (
             "Connect",
@@ -858,16 +1126,28 @@ async fn tcp_services_and_revocation() {
             auxiliary: vec![],
         })
         .unwrap();
-        let body = success(
-            request(MAPI)
-                .header(CONTENT_TYPE, mapi_http::CONTENT_TYPE)
-                .header("x-requesttype", kind)
-                .header("x-clientinfo", "{00112233-4455-6677-8899-aabbccddeeff}:1")
-                .header("x-requestid", "{12345678-9ABC-DEF0-1234-56789ABCDEF0}:23")
-                .header("x-clientapplication", "Outlook/16.0.1234.5678")
-                .body(frame),
-        )
-        .await;
+        let request = server
+            .request(Method::POST, MAPI)
+            .bearer_auth(bearer)
+            .header(CONTENT_TYPE, mapi_http::CONTENT_TYPE)
+            .header("x-requesttype", kind)
+            .header("x-clientinfo", "{00112233-4455-6677-8899-aabbccddeeff}:1")
+            .header("x-requestid", "{12345678-9ABC-DEF0-1234-56789ABCDEF0}:23")
+            .header("x-clientapplication", "Outlook/16.0.1234.5678");
+        let request = if chunked {
+            // Unknown length forces HTTP/1.1 chunk framing. The inner
+            // EMSMDB adapter rejects any forwarded Transfer-Encoding.
+            let (mut sender, body) = http_body_util::channel::Channel::<Bytes>::new(1);
+            sender.send_data(Bytes::from(frame)).await.unwrap();
+            drop(sender);
+            request
+                .version(hyper::Version::HTTP_11)
+                .header(TRANSFER_ENCODING, "chunked")
+                .body(reqwest::Body::wrap(body))
+        } else {
+            request.body(frame)
+        };
+        let body = success(request).await;
         let payload = body.strip_prefix(b"DONE\r\n\r\n").unwrap();
         if kind == "Connect" {
             let parsed =
@@ -880,11 +1160,129 @@ async fn tcp_services_and_revocation() {
             assert_eq!(payload, &[0; 12]);
         }
     }
+}
+
+#[test]
+fn mapi_denials_are_distinct_from_unsupported_requests_and_limits() {
+    use mapi_http::Error;
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        assert_eq!(mapi_error(status), Error::InvalidStatus);
+    }
+    assert_eq!(
+        mapi_error(StatusCode::METHOD_NOT_ALLOWED),
+        Error::UnsupportedRequestType
+    );
+    assert_eq!(
+        mapi_error(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        Error::InvalidHeader
+    );
+    assert_eq!(
+        mapi_error(StatusCode::PAYLOAD_TOO_LARGE),
+        Error::LimitExceeded
+    );
+    assert_eq!(
+        mapi_error(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE),
+        Error::LimitExceeded
+    );
+}
+
+#[tokio::test]
+async fn gateway_rejects_dispatch_only_endpoints_and_accepts_chunked_mapi() {
+    let authority = Authority::start().await;
+    let provider = Arc::new(ServiceExchangeHostProvider::new(
+        Some(authority.remote.clone()),
+        Some(Arc::new(Store::new().await)),
+    ));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", authority.bearer).parse().unwrap(),
+    );
+    let ctx = context();
+    for endpoint in [
+        Endpoint::Eas,
+        Endpoint::Oab("oab.xml"),
+        Endpoint::InfoRefs(MOUNT),
+        Endpoint::LfsBatch(MOUNT),
+    ] {
+        assert!(
+            matches!(
+                provider.authenticate(endpoint, &headers, &ctx).await,
+                Err(Forbidden)
+            ),
+            "{endpoint:?}"
+        );
+    }
+    assert_eq!(authority.calls.load(Ordering::SeqCst), 0);
+
+    let grant = provider
+        .admit(Endpoint::Mapi, &headers, &ctx)
+        .await
+        .ok()
+        .unwrap();
+    headers.insert(TRANSFER_ENCODING, "chunked".parse().unwrap());
+    headers.insert(CONTENT_LENGTH, "99".parse().unwrap());
+    let post = GatewayHost {
+        grant,
+        headers,
+        ctx,
+    }
+    .post(MAPI, vec![1]);
+    assert!(!post.headers().contains_key(TRANSFER_ENCODING));
+    assert!(!post.headers().contains_key(CONTENT_LENGTH));
+    assert!(post.headers().contains_key(AUTHORIZATION));
+
+    let server = start_gateway(provider).await;
+    check_xml_services(&server, &authority.bearer).await;
+    check_mapi(&server, &authority.bearer, true).await;
+    server.shutdown().await;
+    authority.shutdown().await;
+}
+
+#[tokio::test]
+async fn tcp_services_and_revocation() {
+    let authority = Authority::start().await;
+    let store = Arc::new(Store::new().await);
+    let provider = Arc::new(ServiceExchangeHostProvider::new(
+        Some(authority.remote.clone()),
+        Some(store.clone()),
+    ));
+    let server = start_dispatch(provider).await;
+    let request = |path| {
+        server
+            .request(
+                if matches!(path, OAB | REFS) {
+                    Method::GET
+                } else {
+                    Method::POST
+                },
+                path,
+            )
+            .bearer_auth(&authority.bearer)
+    };
+    check_xml_services(&server, &authority.bearer).await;
+    let provision = b"\x03\x01\x6a\x00\x00\x0e\x45\x46\x47\x48\x03MS-EAS-Provisioning-WBXML\x00\x01\x01\x01\x01";
+    let body = success(
+        request(EAS)
+            .header(CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
+            .header("ms-asprotocolversion", "16.1")
+            .body(provision.as_slice()),
+    )
+    .await;
+    let root = wbxml::decode(&body).unwrap().root;
+    assert_eq!((root.page, root.tag), (14, 5));
+
+    check_mapi(&server, &authority.bearer, false).await;
     let manifest = success(request(OAB)).await;
     assert!(std::str::from_utf8(&manifest).unwrap().contains("Full.lzx"));
-    assert!(success(request(REFS))
-        .await
-        .starts_with(b"001e# service=git-upload-pack\n0000"));
+    assert_eq!(
+        success(request(REFS)).await.as_ref(),
+        b"000eversion 2\n000cls-refs\n000afetch\n0019object-format=sha256\n0000"
+    );
     let denied = request(LFS)
         .header(CONTENT_TYPE, LFS_MEDIA_TYPE)
         .body(upload())
@@ -938,12 +1336,7 @@ async fn full_request_services_preserve_policy_and_git_version() {
     let store = Arc::new(Store::new().await);
     let provider = ServiceExchangeHostProvider::new(Some(authority.remote.clone()), Some(store));
     let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
-    let ctx = RequestContext {
-        identity: setjoin_authz::clientip::ClientIdentity {
-            client_ip: Ipv4Addr::LOCALHOST.into(),
-            proto: "http",
-        },
-    };
+    let ctx = context();
     let soap = build_get_user_settings_request(
         "a@example.org",
         "https://mail.example.org/Autodiscover/Autodiscover.svc",

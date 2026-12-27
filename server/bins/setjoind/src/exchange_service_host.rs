@@ -1,13 +1,12 @@
-//! Request-scoped Exchange and Drive Git services. The gateway's ProtocolHost
-//! interface supplies decoded EWS and MAPI requests and data callbacks for the
-//! other protocols. The full HTTP entry point preserves the original stream.
+//! Request-scoped Exchange and Drive Git services. The gateway supports
+//! Autodiscover, EWS and MAPI. All other services require full HTTP dispatch.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{AUTHORIZATION, COOKIE};
+use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE, TRANSFER_ENCODING};
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use serde_json::Value;
 use setjoin_authz::auth_authority::{AuthAuthority, AuthFuture};
@@ -21,12 +20,9 @@ use setjoin_http_adapters::{
     drive_git_service::DriveGitService,
     eas_dispatch::{self, EasDispatchService},
     ews_dispatch::{EwsDispatchService, EwsHost},
-    exchange_protocol_router::{
-        EasSession, Endpoint, ExchangeProtocolRouter, GitRepository, ProtocolHost,
-    },
+    exchange_protocol_router::{Endpoint, ExchangeProtocolRouter, ProtocolHost},
     mapi_dispatch::{self as mapi, MapiDispatchService},
     mapi_http_handler::ValidatedRequest,
-    oab_handler::OabHandler,
     Body, RequestContext,
 };
 use setjoin_http_wire::{
@@ -76,8 +72,7 @@ pub type DeviceBinding<'a> = (
 
 /// Supply only the admitted endpoint's operations. Recheck operation targets
 /// in their owning transactions. Keep the device locked through publication.
-/// ProtocolHost views must use the same device, publication and repository
-/// snapshots as the services and allow repeated lookups before execution.
+/// Keep the admitted principal and service bindings stable across lookups.
 pub trait ServiceHost: ProtocolHost + Send + Sync + 'static {
     type Ews: EwsHost;
     type Git: Repository + Sync;
@@ -216,13 +211,23 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
                             .ok_or(Forbidden)?;
                         key.check_current(live).map_err(|_| Forbidden)?;
                     }
-                    Endpoint::Mapi
-                        if host.transport().ok_or(Forbidden)?.mailbox_dn.is_empty()
-                            || p.require_read().is_err() =>
-                    {
-                        return Err(Forbidden);
+                    Endpoint::Eas => {
+                        if p.require_read().is_err()
+                            || p.require_owner().is_err()
+                            || p.impersonator().is_some()
+                            || p.agent_grant_id().is_some()
+                        {
+                            return Err(Forbidden);
+                        }
                     }
-                    _ => {}
+                    Endpoint::Mapi => {
+                        if host.transport().ok_or(Forbidden)?.mailbox_dn.is_empty()
+                            || p.require_read().is_err()
+                        {
+                            return Err(Forbidden);
+                        }
+                    }
+                    Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => return Err(Forbidden),
                 }
             }
         }
@@ -291,15 +296,22 @@ fn checked_device(
     key: AuthorityKey,
 ) -> Result<DeviceBinding<'_>, ExchangeDenial> {
     let (binding, session) = host.device().ok_or(Forbidden)?;
+    // Device::binding is private. EasDispatchService::handle compares it to
+    // this exact binding before parsing the query or dispatching any command.
     if !matches!(key.scope, ResourceScope::Mailbox(m) if m.get() == binding.owner.mailbox_id)
         || key.actor.get() != binding.owner.user_id
         || binding.owner.tenant_id <= 0
+        || !(1..=32).contains(&binding.device_id.len())
+        || !binding.device_id.bytes().all(|b| b.is_ascii_alphanumeric())
         || binding.enrollment_generation == Generation(0)
         || binding.revocation_generation == Generation(0)
         || session.live_binding != Some(binding)
+        || session
+            .gal_scope
+            .is_some_and(|scope| scope.tenant_id != binding.owner.tenant_id)
         || matches!(
             session.device.provisioner.state(),
-            State::Denied | State::WipeAcked
+            State::Denied | State::WipePending | State::WipeAcked
         )
     {
         return Err(Forbidden);
@@ -368,26 +380,25 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
         ctx: &'a RequestContext,
     ) -> AuthFuture<'a, Result<ExchangeSession, ExchangeDenial>> {
         Box::pin(async move {
-            let mut grant = self.admit(endpoint, headers, ctx).await?;
             match endpoint {
-                Endpoint::Eas => {
-                    checked_device(&mut grant.host, grant.current)?;
-                    grant.host.eas().ok_or(Forbidden)?;
-                }
-                Endpoint::Oab(_) => {
-                    let (_, policy) = grant.host.oab().ok_or(Forbidden)?;
-                    if Some(policy) != grant.host.directory().ok_or(Forbidden)?.abp_id {
-                        return Err(Forbidden);
-                    }
-                }
-                Endpoint::InfoRefs(mount) | Endpoint::LfsBatch(mount) => {
-                    grant.gateway_repository(mount).ok_or(Forbidden)?;
-                }
-                _ => {}
+                Endpoint::Ews | Endpoint::Mapi | Endpoint::Autodiscover => {}
+                // These protocols must use ServiceExchangeHostProvider::dispatch.
+                // Only EasDispatchService sees DeviceId and enforces device
+                // policy, evidence, wipe state and the version floor together.
+                Endpoint::Eas => return Err(Forbidden),
+                // AutodiscoverOabService calls PublishedBook::download to
+                // enforce both tenant_id and abp_id.
+                Endpoint::Oab(_) => return Err(Forbidden),
+                // DriveGitService and DriveGitRepoAdapter recheck revocation
+                // after buffering and before publication, validate SHA-256
+                // ref OIDs and enforce the LFS batch checks.
+                Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => return Err(Forbidden),
             }
-            let mut headers = match endpoint {
-                Endpoint::Ews | Endpoint::Mapi => headers.clone(),
-                _ => HeaderMap::new(),
+            let grant = self.admit(endpoint, headers, ctx).await?;
+            let mut headers = if endpoint == Endpoint::Autodiscover {
+                HeaderMap::new()
+            } else {
+                headers.clone()
             };
             headers.remove(COOKIE);
             Ok(ExchangeSession {
@@ -403,29 +414,36 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
     }
 }
 
-impl<H: ServiceHost> ServiceGrant<H> {
-    fn gateway_repository(&self, mount: &str) -> Option<GitRepository<'_>> {
-        let repo = self.host.repository_backend()?;
-        let live = repo.live_grant()?.access;
-        let view = self.host.repository(mount)?;
-        (repo.mount() == mount
-            && view.authenticated == Some(self.authenticated)
-            && view.access.current == self.current
-            && live.current == self.current
-            && (!view.access.can_write || live.can_write))
-            .then_some(view)
-    }
-}
-
 impl<H: ServiceHost> GatewayHost<H> {
-    // These callbacks run only after the router has validated the POST and
-    // bounded the entity. Keep all original framing and correlation headers.
+    // The router has dechunked the entity and MAPI can re-encode it. The
+    // buffered body supplies its own length. Preserve correlation headers.
     fn post(&self, path: &'static str, body: Vec<u8>) -> Request<Body> {
+        let mut headers = self.headers.clone();
+        headers.remove(TRANSFER_ENCODING);
+        headers.remove(CONTENT_LENGTH);
         let mut request = Request::new(full(body));
         *request.method_mut() = hyper::Method::POST;
         *request.uri_mut() = hyper::Uri::from_static(path);
-        *request.headers_mut() = self.headers.clone();
+        *request.headers_mut() = headers;
         request
+    }
+}
+
+// The wire error has no authorization variant. Denials and unexpected
+// statuses fail as InvalidStatus. MapiHttpHandler returns HTTP 500 for any
+// callback error and never publishes the rejected payload.
+fn mapi_error(status: StatusCode) -> mapi_http::Error {
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE => {
+            mapi_http::Error::LimitExceeded
+        }
+        StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            mapi_http::Error::InvalidHeader
+        }
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+            mapi_http::Error::UnsupportedRequestType
+        }
+        _ => mapi_http::Error::InvalidStatus,
     }
 }
 
@@ -435,15 +453,6 @@ impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
     }
     fn autodiscover(&self) -> Option<Settings<'_>> {
         Some(self.grant.host.directory()?.discovery)
-    }
-    fn oab(&self) -> Option<(&OabHandler<'_>, i64)> {
-        self.grant.host.oab()
-    }
-    fn eas(&mut self) -> Option<EasSession<'_>> {
-        self.grant.host.eas()
-    }
-    fn repository(&self, mount: &str) -> Option<GitRepository<'_>> {
-        self.grant.gateway_repository(mount)
     }
     fn ews<'a>(
         &'a self,
@@ -479,9 +488,9 @@ impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
             let post = self.post("/mapi/emsmdb/", mapi_http::encode_request(&request.frame)?);
             let reply = dispatch_mapi(&self.grant.host, self.grant.current, post)
                 .await
-                .map_err(|_| mapi_http::Error::UnsupportedRequestType)?;
+                .map_err(|_| mapi_http::Error::InvalidStatus)?;
             if !reply.status().is_success() {
-                return Err(mapi_http::Error::UnsupportedRequestType);
+                return Err(mapi_error(reply.status()));
             }
             let bytes = reply
                 .into_body()
