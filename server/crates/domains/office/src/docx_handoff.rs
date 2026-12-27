@@ -274,6 +274,27 @@ impl<'a> DocxHandoff<'a> {
         if operation_key.is_empty() || operation_key.len() > 200 || operation_key.contains('\0') {
             return Err(DocxError::InvalidKey);
         }
+        let (bytes, sha) = self.checked_bytes()?;
+        // V013 keys are shared by a whole cohort. Include the authenticated
+        // writer and a separator illegal in WOPI HTTP headers so a replay
+        // can never attribute another writer's receipt to this actor.
+        let key = format!(
+            "docx\u{1f}{}:{}",
+            self.actor.get(),
+            token_hash(operation_key)
+        );
+        Ok(DocxSave {
+            launch: self.launch,
+            actor: self.actor,
+            base: self.base,
+            key,
+            sha,
+            bytes,
+        })
+    }
+
+    // Shared with independent copies. Only prepare can mint a Drive save.
+    pub(super) fn checked_bytes(&self) -> Result<(Vec<u8>, String), DocxError> {
         if !self.document.is_modified() {
             return Err(DocxError::Unmodified);
         }
@@ -297,22 +318,7 @@ impl<'a> DocxHandoff<'a> {
         {
             return Err(DocxError::RoundTripMismatch);
         }
-        // V013 keys are shared by a whole cohort. Include the authenticated
-        // writer and a separator illegal in WOPI HTTP headers so a replay
-        // can never attribute another writer's receipt to this actor.
-        let key = format!(
-            "docx\u{1f}{}:{}",
-            self.actor.get(),
-            token_hash(operation_key)
-        );
-        Ok(DocxSave {
-            launch: self.launch,
-            actor: self.actor,
-            base: self.base,
-            key,
-            sha,
-            bytes,
-        })
+        Ok((bytes, sha))
     }
 }
 

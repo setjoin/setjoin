@@ -665,6 +665,20 @@ allow 16,384 rows, 16,384 pages, 512 figures and 262,144 fragments including
 header copies. Unit tests cover malformed layouts and budget exhaustion.
 This check leaves DOCX parsing, rendering and Drive handoffs unchanged.
 
+## DOCX independent copies (B01 Stage A, #993)
+
+[`docx_roundtrip::CopyPlan`](src/docx_roundtrip.rs) checks the active owner,
+selected file, version and SHA-256 against the [handoff](#native-docx-version-handoff-1066)
+and returns read-only reasons before editing. Supply one text per run of one
+paragraph (one for an empty paragraph), up to 1,024 runs and 256 KiB total.
+Preparation requires a fresh export and create grant for a distinct vacant
+node in the same account and space. It reopens the output before release.
+`verify_readback` checks both identities, the original digest and exact copy
+bytes. The host owns atomic create-only storage. Stage A performs no writes.
+
+Synthetic checks use `cargo test --locked -p setjoin-office --lib docx_roundtrip::`
+from `server/`. Word LTSC 2024 comparison remains unverified.
+
 ## Native DOCX version handoff (#1066)
 
 `docx_handoff` is a domain API for callers that already have a P02
