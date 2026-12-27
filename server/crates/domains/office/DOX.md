@@ -1091,10 +1091,12 @@ exponent, step and every generated exponent have an absolute limit of
 
 `MMULT`, `MDETERM` and `MINVERSE` require nonempty rectangular matrices up to
 64 by 64. Shape errors yield `#VALUE!`. Oversized matrices and non-finite
-numbers yield `#NUM!`. The verifier rejects singular inputs for both
-`MDETERM` and `MINVERSE` with `#NUM!`. The [worksheet evaluator](../../spreadsheet/DOX.md#x04-worksheet-functions)
-retains its zero determinant for singular inputs. After row normalization,
-pivots must exceed 1e-12 times the original normalized column maximum.
+numbers yield `#NUM!`. For singular matrices, `MDETERM` returns zero and
+`MINVERSE` returns `#NUM!`, matching the [worksheet evaluator](../../spreadsheet/DOX.md#x04-worksheet-functions).
+After row normalization, let `c` be the original normalized column maximum
+and `n` the matrix order. A zero row or a pivot magnitude at or below
+`n * f64::EPSILON * c` indicates singularity. For nonsingular matrices, both
+functions return `#NUM!` if any pivot magnitude is at or below `1e-12 * c`.
 Every entry of `MMULT(A, MINVERSE(A))` must match the identity within 1e-12
 absolute error before the verifier returns the inverse.
 

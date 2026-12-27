@@ -1,5 +1,5 @@
 //! X04 Stage A (#1083). Independent checks on evaluated numeric arguments.
-//! MDETERM and MINVERSE both reject singular inputs.
+//! For singular inputs MDETERM returns zero and MINVERSE returns #NUM!.
 #![forbid(unsafe_code)]
 
 use std::fmt;
@@ -167,8 +167,15 @@ struct Lu {
     sign: f64,
 }
 
+fn swap_pivot<T>(items: &mut [T], k: usize, pivot: usize) -> Result<(), Error> {
+    let [a, b] = items.get_disjoint_mut([k, pivot]).map_err(|_| Error::Value)?;
+    std::mem::swap(a, b);
+    Ok(())
+}
+
 impl Lu {
-    fn factor(a: &[Vec<f64>]) -> Result<Self, Error> {
+    // None denotes a singular matrix. Validation and arithmetic errors propagate.
+    fn factor(a: &[Vec<f64>]) -> Result<Option<Self>, Error> {
         let (n, cols) = shape(a)?;
         if n != cols {
             return Err(Error::Value);
@@ -185,7 +192,7 @@ impl Lu {
         for row in &mut rows {
             let scale = row.iter().fold(0.0_f64, |s, x| s.max(x.abs()));
             if scale == 0.0 {
-                return Err(Error::Num);
+                return Ok(None);
             }
             scales.push(scale);
             for (column, x) in columns.iter_mut().zip(row) {
@@ -194,63 +201,74 @@ impl Lu {
             }
         }
 
+        let mut small_pivot = false;
         for (k, column) in columns.into_iter().enumerate() {
             let mut pivot = k;
             let mut best = 0.0;
             for (r, row) in rows.iter().enumerate().skip(k) {
-                let ratio = row[k].abs();
+                let ratio = row.get(k).ok_or(Error::Value)?.abs();
                 if ratio > best {
                     best = ratio;
                     pivot = r;
                 }
             }
-            if best <= PIVOT_TOLERANCE * column {
-                return Err(Error::Num);
+            if best <= f64::EPSILON * n as f64 * column {
+                return Ok(None);
             }
+            // A later pivot can still establish singularity under the X04 threshold.
+            small_pivot |= best <= PIVOT_TOLERANCE * column;
             if pivot != k {
-                rows.swap(k, pivot);
-                order.swap(k, pivot);
+                swap_pivot(&mut rows, k, pivot)?;
+                swap_pivot(&mut order, k, pivot)?;
                 sign = -sign;
             }
-            let (top, remaining) = rows.split_at_mut(k + 1);
-            let diagonal = &top[k];
+            let (top, remaining) = rows.split_at_mut_checked(k + 1).ok_or(Error::Value)?;
+            let diagonal = top.last().ok_or(Error::Value)?;
+            let divisor = *diagonal.get(k).ok_or(Error::Value)?;
             for row in remaining {
-                let factor = finite(row[k] / diagonal[k])?;
-                row[k] = factor;
-                for j in k + 1..n {
-                    row[j] = finite(row[j] - factor * diagonal[j])?;
+                let entry = row.get_mut(k).ok_or(Error::Value)?;
+                let factor = finite(*entry / divisor)?;
+                *entry = factor;
+                for (cell, &value) in row.iter_mut().zip(diagonal).skip(k + 1) {
+                    *cell = finite(*cell - factor * value)?;
                 }
             }
         }
-        Ok(Self {
+        if small_pivot {
+            return Err(Error::Num);
+        }
+        Ok(Some(Self {
             rows,
             order,
             scales,
             sign,
-        })
+        }))
     }
 
     // Solve L Y = P, then U X = Y. Recover A^-1 = X D^-1.
     fn inverse(&self) -> Result<Matrix, Error> {
         let n = self.rows.len();
         let mut result = vec![vec![0.0; n]; n];
+        let mut solution = Vec::with_capacity(n);
         for (col, &scale) in self.scales.iter().enumerate() {
-            for (i, row) in self.rows.iter().enumerate() {
-                let mut x = if self.order[i] == col { 1.0 } else { 0.0 };
-                for j in 0..i {
-                    x -= row[j] * result[j][col];
+            solution.clear();
+            for (row, &origin) in self.rows.iter().zip(&self.order) {
+                let mut x = if origin == col { 1.0 } else { 0.0 };
+                for (&coefficient, &value) in row.iter().zip(&solution) {
+                    x -= coefficient * value;
                 }
-                result[i][col] = finite(x)?;
+                solution.push(finite(x)?);
             }
             for (i, row) in self.rows.iter().enumerate().rev() {
-                let mut x = result[i][col];
-                for j in i + 1..n {
-                    x -= row[j] * result[j][col];
+                let (head, solved) = solution.split_at_mut_checked(i + 1).ok_or(Error::Value)?;
+                let x = head.last_mut().ok_or(Error::Value)?;
+                for (&coefficient, &value) in row.iter().skip(i + 1).zip(solved.iter()) {
+                    *x -= coefficient * value;
                 }
-                result[i][col] = finite(x / row[i])?;
+                *x = finite(*x / row.get(i).ok_or(Error::Value)?)?;
             }
-            for row in &mut result {
-                row[col] = finite(row[col] / scale)?;
+            for (row, &value) in result.iter_mut().zip(&solution) {
+                *row.get_mut(col).ok_or(Error::Value)? = finite(value / scale)?;
             }
         }
         Ok(result)
@@ -258,11 +276,15 @@ impl Lu {
 }
 
 pub fn mdeterm(a: &[Vec<f64>]) -> Result<f64, Error> {
-    let lu = Lu::factor(a)?;
+    let Some(lu) = Lu::factor(a)? else {
+        return Ok(0.0);
+    };
     // Balance small and large pivots so their order alone cannot overflow
     // or underflow a representable determinant.
     let mut pivots = lu.scales;
-    pivots.extend(lu.rows.iter().enumerate().map(|(i, row)| row[i]));
+    for (i, row) in lu.rows.iter().enumerate() {
+        pivots.push(*row.get(i).ok_or(Error::Value)?);
+    }
     pivots.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
     let mut pivots = pivots.into_iter();
     let mut det = lu.sign;
@@ -278,7 +300,7 @@ pub fn mdeterm(a: &[Vec<f64>]) -> Result<f64, Error> {
 
 /// Return an inverse only after verifying its product against the original input.
 pub fn minverse(a: &[Vec<f64>]) -> Result<Matrix, Error> {
-    let inverse = Lu::factor(a)?.inverse()?;
+    let inverse = Lu::factor(a)?.ok_or(Error::Num)?.inverse()?;
     let product = mmult(a, &inverse)?;
     for (i, row) in product.iter().enumerate() {
         for (j, &value) in row.iter().enumerate() {
@@ -440,12 +462,27 @@ mod tests {
             assert_eq!(mdeterm(&a), Err(Error::Num));
             assert_eq!(minverse(&a), Err(Error::Num));
         }
+    }
+
+    #[test]
+    fn singular_matrices_have_zero_determinant_and_no_inverse() {
         for a in [
             vec![vec![0.0]],
             vec![vec![1.0, 2.0], vec![2.0, 4.0]],
             vec![vec![1e200, 1e200], vec![1e-200, 1e-200]],
+            vec![
+                vec![1.0, 2.0, 3.0],
+                vec![4.0, 5.0, 6.0],
+                vec![7.0, 8.0, 9.0],
+            ],
+            // The second pivot is small, but the third is zero.
+            vec![
+                vec![1.0, 1.0, 0.0],
+                vec![1.0, 1.0 + 1e-14, 0.0],
+                vec![1.0, 1.0, 0.0],
+            ],
         ] {
-            assert_eq!(mdeterm(&a), Err(Error::Num));
+            assert_eq!(mdeterm(&a), Ok(0.0));
             assert_eq!(minverse(&a), Err(Error::Num));
         }
     }
