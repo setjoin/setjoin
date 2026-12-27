@@ -475,6 +475,9 @@ postcommit mail, notifications and LiveKit calls across both principals.
 F14 sharing-watch routes are native. Select the shared notification worker
 with `RUST_WORKERS_ON=drive-watch`. See [Drive](crates/domains/drive/DOX.md).
 
+[F10 share link audience](crates/domains/drive/DOX.md#share-link-audience-f10-stage-a-1001)
+checks access, owner resends and revocation in memory.
+
 ## JMAP second command (#216)
 
 The [JMAP domain](crates/domains/jmap/DOX.md) handles `Email/query` and

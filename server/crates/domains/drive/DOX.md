@@ -368,6 +368,19 @@ and matching operations receive events on `drive-watch:<uid>`. A process
 suppresses repeats for the same user, node and operation for 60 seconds.
 Verify `drive_watch::` and `drive_watch_startup::` in `setjoind --test suite_misc`.
 
+## Share link audience (F10 Stage A, #1001)
+
+[`ShareLink`](src/share_link_audience.rs) models one named file or folder link
+in memory. Supply verified member or guest identities, nondecreasing server
+time and fresh grants for the exact target and generation. The owner sees
+expiry and download rights separately for direct, inherited and link access.
+Each resend rotates the generation and can only narrow the current audience
+and terms within live grants. Each link visit and download requires a matching
+grant. Revocation leaves independent ACLs and downloaded plaintext intact.
+
+The [synthetic tests](src/share_link_audience/tests.rs) cover these decisions.
+Delivery, persistence and isolated OneDrive comparison remain unverified.
+
 ## Mailbox-less guest admission (#188)
 
 Guest admission requires live guest proof and route approval. A mailbox-less
