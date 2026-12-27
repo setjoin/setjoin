@@ -1518,6 +1518,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
   - [Mail retention review](crates/domains/mail/DOX.md#mail-retention-review) (A17 Stage A, #983) compares recovery and hold evidence and checks each exported item against its grant and audit receipt in memory.
 - `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, [link notices](crates/domains/mail-security/DOX.md#link-notices), scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
 - [Mail sensitivity labels](crates/domains/mail-security/DOX.md#mail-sensitivity-labels) (U01 Stage A, #985) distinguish advisory labels from enforced restrictions and check recipient grants in memory.
+  - The [attachment and receipt guard](crates/domains/mail/DOX.md#attachments-and-receipts) (A16 Stage A, #982) checks preview access, file integrity and signature policy in memory. It keeps delivery and read reports separate.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, curated-app and Office responses, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, synchronization, profile and native `suite_settings` checks.
   - [Quick commands](crates/domains/mail/DOX.md#quick-commands) (U13 Stage A, #991) plan personal pin edits in memory and check current access on activation.
