@@ -44,6 +44,7 @@ pub mod xlsx_fin_depr_verify;
 pub mod xlsx_handoff;
 pub mod xlsx_info_funcs_verify;
 pub mod xlsx_lambda_eval;
+pub mod xlsx_legacy_stats_verify;
 pub mod xlsx_lookup_verify;
 pub mod xlsx_m365_text_stats;
 pub mod xlsx_pivot_chart_bind;

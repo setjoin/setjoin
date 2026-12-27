@@ -690,6 +690,16 @@ Degrees below one give `#DIV/0!`.
 
 Alpha outside (0, 1), non-finite inputs and exceeded limits give `#NUM!`.
 The module's unit tests cover reference values and these boundaries.
+## XLSX legacy statistics verifier (#1101)
+
+[`xlsx_legacy_stats_verify::verify`](src/xlsx_legacy_stats_verify.rs) compares
+the 40 [X27 calls](../../spreadsheet/DOX.md#legacy-statistics-and-rounding-x27-1101)
+with their successors on an isolated sheet. Stage A accepts scalar literals
+and single-column ranges, up to 255 arguments and 65,536 referenced cells.
+Inspect both results or call `agrees()`. It compares worksheet errors, ranks,
+modes, integer quantiles and rounding exactly. Other numbers use a relative
+tolerance of 2e-11, tightened to 1e-12 outside 1e-100 through 1e100 in magnitude.
+No file access, runtime switch or native Excel qualification is involved.
 
 ## Pinned XLSX handoff (#1067)
 
