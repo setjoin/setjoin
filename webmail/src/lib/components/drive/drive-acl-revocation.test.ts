@@ -25,7 +25,7 @@ it('removes rows and write controls on space revocation even if a folder page ar
 		rootCapabilities: ['traverse', 'list_children', 'read_metadata', 'create_child'],
 	}]);
 	vi.spyOn(api, 'listWatches').mockResolvedValue([]);
-	vi.spyOn(api, 'tree').mockResolvedValue([file]);
+	vi.spyOn(api, 'tree').mockResolvedValue([file, { ...file, id: 42, kind: 'folder', name: 'Private folder' }]);
 	vi.spyOn(api, 'changesPage').mockResolvedValue({
 		changed: [{ seq: 3 }], newState: 3, hasMore: false, bytes: 80,
 	});
@@ -33,6 +33,7 @@ it('removes rows and write controls on space revocation even if a folder page ar
 	const page = vi.spyOn(api, 'treePage').mockReturnValue(late.promise);
 	render(DriveApp);
 	await screen.findByText(file.name);
+	await screen.findByRole('treeitem', { name: /Private folder/ });
 	const actions = ['Upload', 'New folder'];
 	for (const name of actions) expect(screen.getByRole('button', { name })).toBeInTheDocument();
 
@@ -40,6 +41,7 @@ it('removes rows and write controls on space revocation even if a folder page ar
 	coordinator.handleWakeup({ scopeKind: 'space', scopeId: '7', seq: 3 });
 	await vi.waitFor(() => expect(page).toHaveBeenCalledOnce());
 	function expectRevoked() {
+		expect(screen.queryByText('Private folder')).toBeNull();
 		expect(screen.queryByText(file.name)).toBeNull();
 		for (const name of actions) expect(screen.queryByRole('button', { name })).toBeNull();
 	}

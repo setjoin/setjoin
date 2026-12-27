@@ -56,6 +56,7 @@
 	let governanceEnabled = $derived(spaces.some((space) => space.accessGovernanceEnabled));
 	let quickView = $state<'shared' | 'shares' | 'requests' | null>(null);
 	let quickItems = $state<api.DriveQuickViewItem[]>([]);
+	let quickGeneration = 0;
 	let quickLoading = $state(false);
 	let quickError = $state('');
 	let virtualAnchor = $state<api.DriveQuickViewItem | null>(null);
@@ -69,7 +70,8 @@
 		trail: Array<{ id: number; name: string }>;
 	} | null>(null);
 	let folderNavError = $state('');
-	let canCreate = $derived(currentFolderCapabilities.includes('create_child'));
+	let folderAccessLost = $state(false);
+	let canCreate = $derived(!folderAccessLost && currentFolderCapabilities.includes('create_child'));
 	let deletedView = $state(false);
 	let listing = $state<DriveNode[]>([]);
 	let listingLoading = $state(false);
@@ -125,7 +127,16 @@
 		driveSearch.query(searchQuery, { spaceId: searchScope === 'current' ? selectedSpaceId : null });
 	}
 
-	function handleSessionExpired() {
+	function clearFolderAccess() {
+		folderAccessLost = true;
+		quickGeneration++;
+		quickView = null;
+		quickItems = [];
+		virtualAnchor = null;
+		searchQuery = '';
+		driveSearch.clear();
+		showNewFolderDialog = false;
+		folderAdminsFor = null;
 		void focusAccessError();
 		fileTrigger = null;
 		listingGen += 1;
@@ -146,6 +157,10 @@
 		destroyError = '';
 		exitAsOf();
 		bannerNotice = '';
+	}
+
+	function handleSessionExpired() {
+		clearFolderAccess();
 		bannerError = t('drive.errors.sessionExpired');
 	}
 
@@ -180,7 +195,7 @@
 		versionsError = '';
 		listing = [];
 		deletedView = false;
-		asOfMode = false;
+		exitAsOf();
 		try {
 			if (item.kind === 'folder') {
 				await navigateToFolder(item.id, item.name, [{ id: item.id, name: item.name }]);
@@ -205,6 +220,7 @@
 				pendingFolderTarget = null;
 				folderNavError = '';
 				listing = nextListing;
+				folderAccessLost = false;
 				const found = listing.find((n) => n.id === item.id);
 				if (found) await selectFile(found);
 				else accessNode = null;
@@ -221,15 +237,7 @@
 			}
 			const status = (e as { status?: unknown } | null)?.status;
 			if (status === 403 || status === 404) {
-				listing = [];
-				currentFolderCapabilities = [];
-				selectedFile = null;
-				versions = [];
-				versionsError = '';
-				accessNode = null;
-				pendingFolderTarget = null;
-				folderNavError = '';
-				destroyTarget = null;
+				clearFolderAccess();
 			}
 			bannerError = driveErrorMessage(e);
 		} finally {
@@ -246,27 +254,34 @@
 	let asOfMode = $state(false);
 	let asOfAt = $state<string | null>(null);
 	let asOfItems = $state<api.DriveAsOfItem[]>([]);
+	let asOfGeneration = 0;
 	let asOfLoading = $state(false);
 
 	async function applyAsOf(at: string) {
 		if (selectedSpaceId === null || !at) return;
+		const generation = ++asOfGeneration;
 		showAsOfDialog = false;
 		asOfLoading = true;
 		try {
 			const iso = new Date(at).toISOString();
 			const res = await api.spaceAsOf(selectedSpaceId, iso);
+			if (generation !== asOfGeneration) return;
 			asOfItems = res.items;
 			asOfAt = iso;
 			asOfMode = true;
 			selectedFile = null;
+			accessNode = null;
 		} catch (e) {
+			if (generation !== asOfGeneration) return;
 			bannerError = driveErrorMessage(e);
 		} finally {
-			asOfLoading = false;
+			if (generation === asOfGeneration) asOfLoading = false;
 		}
 	}
 
 	function exitAsOf() {
+		asOfGeneration++;
+		asOfLoading = false;
 		asOfMode = false;
 		asOfAt = null;
 		asOfItems = [];
@@ -365,6 +380,7 @@
 	}
 
 	function selectSpace(id: number) {
+		quickGeneration++;
 		fileTrigger = null;
 		fileVersionGen += 1;
 		quickView = null;
@@ -398,15 +414,26 @@
 
 	async function loadQuickView() {
 		if (!quickView) return;
+		const generation = ++quickGeneration;
 		quickLoading = true;
+		quickItems = [];
 		quickError = '';
-		try { quickItems = await api.listDriveQuickView(quickView); }
-		catch (e) { quickError = driveErrorMessage(e); }
-		finally { quickLoading = false; }
+		try {
+			const items = await api.listDriveQuickView(quickView);
+			if (generation === quickGeneration) quickItems = items;
+		} catch (e) {
+			if (generation === quickGeneration) quickError = driveErrorMessage(e);
+		} finally {
+			if (generation === quickGeneration) quickLoading = false;
+		}
 	}
 
 	function selectQuickView(view: 'shared' | 'shares' | 'requests') {
 		fileTrigger = null;
+		listingGen++;
+		exitAsOf();
+		searchQuery = '';
+		driveSearch.clear();
 		quickView = view;
 		virtualAnchor = null;
 		selectedFile = null;
@@ -422,8 +449,18 @@
 			return;
 		}
 		fileTrigger = null;
+		const generation = ++listingGen;
+		const stale = () => generation !== listingGen || selectedSpaceId !== spaceId || virtualAnchor?.nodeId !== item.nodeId;
 		selectedSpaceId = spaceId;
+		sinceSeq = spaces.find(space => space.id === spaceId)?.changeSeq ?? 0;
 		quickView = null;
+		listing = [];
+		listingLoading = false;
+		currentFolderId = null;
+		currentFolderCapabilities = [];
+		confirmedFolderTrail = [];
+		pendingFolderTarget = null;
+		folderNavError = '';
 		virtualAnchor = item;
 		selectedFile = null;
 		accessNode = null;
@@ -431,15 +468,15 @@
 		try {
 			if (item.nodeKind === 'folder') {
 				const detail = await api.getNodeAccess(nodeId);
-				if (selectedSpaceId !== spaceId || virtualAnchor?.nodeId !== item.nodeId) return;
+				if (stale()) return;
+				if (detail.nodeId !== item.nodeId || detail.spaceId !== item.spaceId) throw new Error(t('drive.quick.invalidItem'));
 				currentFolderId = nodeId;
+				confirmedFolderTrail = [{ id: nodeId, name: detail.nodeName || item.name }];
 				currentFolderCapabilities = detail.capabilities;
 				await loadListing();
 			} else {
-				currentFolderId = null;
-				currentFolderCapabilities = spaces.find((space) => space.id === spaceId)?.rootCapabilities ?? [];
 				const meta = await sharedFileMeta(nodeId, spaceId);
-				if (selectedSpaceId !== spaceId || virtualAnchor?.nodeId !== item.nodeId) return;
+				if (stale()) return;
 				await selectFile({
 					id: nodeId, parentId: meta.parentId, kind: 'file', name: meta.name,
 					headVersionId: meta.headVersionId ?? undefined, branchCount: meta.branchCount,
@@ -447,7 +484,7 @@
 				});
 			}
 		} catch (e) {
-			if (selectedSpaceId !== spaceId || virtualAnchor?.nodeId !== item.nodeId) return;
+			if (stale()) return;
 			if (isUnauthorizedError(e)) return handleSessionExpired();
 			quickView = item.kind === 'share' ? 'shares' : item.kind === 'request' ? 'requests' : 'shared';
 			virtualAnchor = null;
@@ -472,6 +509,7 @@
 	}
 
 	function replaceListing(nodes: DriveNode[]) {
+		folderAccessLost = false;
 		listing = nodes;
 		if (!selectedFile) return;
 		const fresh = nodes.find(node => node.id === selectedFile?.id);
@@ -508,18 +546,7 @@
 				return;
 			}
 			if (status === 403 || status === 404) {
-				// Revoked folder / subtree: never leave stale revoked rows or write
-				// capabilities visible (#555, #903).
-				if (selectedFile) void focusAccessError();
-				listing = [];
-				currentFolderCapabilities = [];
-				selectedFile = null;
-				versions = [];
-				versionsError = '';
-				accessNode = null;
-				pendingFolderTarget = null;
-				folderNavError = '';
-				destroyTarget = null;
+				clearFolderAccess();
 			}
 			bannerError = driveErrorMessage(e);
 		} finally {
@@ -570,12 +597,7 @@
 						return;
 					}
 					if (capStatus === 403 || capStatus === 404) {
-						if (selectedFile) void focusAccessError();
-						listing = [];
-						currentFolderCapabilities = [];
-						selectedFile = null;
-						accessNode = null;
-						pendingFolderTarget = null;
+						clearFolderAccess();
 						bannerError = driveErrorMessage(capErr);
 						return;
 					}
@@ -592,6 +614,7 @@
 			pendingFolderTarget = null;
 			folderNavError = '';
 			listing = nextListing;
+			folderAccessLost = false;
 			selectedFile = null;
 			versions = [];
 			versionsError = '';
@@ -606,16 +629,7 @@
 				return;
 			}
 			if (status === 403 || status === 404) {
-				if (selectedFile) void focusAccessError();
-				listing = [];
-				currentFolderCapabilities = [];
-				selectedFile = null;
-				versions = [];
-				versionsError = '';
-				accessNode = null;
-				pendingFolderTarget = null;
-				folderNavError = '';
-				destroyTarget = null;
+				clearFolderAccess();
 				bannerError = driveErrorMessage(e);
 				return;
 			}
@@ -850,25 +864,16 @@
 					fetchChanges: api.changesPage,
 					fetchTree: (offset, budget, signal) => api.treePage(spaceId, currentFolderId, deletedView, offset, budget, signal),
 					replaceListing: (nodes: DriveNode[]) => {
+						// A shared anchor has no confirmed folder while access is pending.
+						if (selectedSpaceId !== spaceId || listingLoading || (virtualAnchor && currentFolderId === null)) return false;
 						listingGen++;
-						listingLoading = false;
 						replaceListing(nodes);
+						return true;
 					},
 					requestRefresh: () => coord.trigger({ kind: 'space', id: String(spaceId) }, {consumerId: 'drive-online:' + spaceId}),
 					clearSpaceView: () => {
 						bumpSpaceRevocationEpoch(spaceId);
-						fileVersionGen += 1;
-						listingLoading = false;
-						listing = [];
-						currentFolderCapabilities = [];
-						confirmedFolderTrail = [];
-						pendingFolderTarget = null;
-						folderNavError = '';
-						selectedFile = null;
-						versions = [];
-						versionsError = '';
-						accessNode = null;
-						destroyTarget = null;
+						if (selectedSpaceId === spaceId) clearFolderAccess();
 					},
 				}),
 			),
@@ -1078,7 +1083,7 @@
 
 	async function submitNewFolder() {
 		const name = newFolderName.trim();
-		if (!name || selectedSpaceId === null || creatingFolder) return;
+		if (!name || !canCreate || selectedSpaceId === null || creatingFolder) return;
 		const targetSpaceId = selectedSpaceId;
 		creatingFolder = true;
 		newFolderError = '';
@@ -1449,7 +1454,7 @@
 								{/if}
 							</div>
 						{:else}
-							{#if !virtualAnchor}<DriveTree spaceId={selectedSpace.id} selectedFolderId={currentFolderId} onSelect={selectFolderFromTree} />{/if}
+							{#if !virtualAnchor && !folderAccessLost}<DriveTree spaceId={selectedSpace.id} selectedFolderId={currentFolderId} onSelect={selectFolderFromTree} />{/if}
 							<FileList
 								nodes={listing}
 								loading={listingLoading}
@@ -1521,7 +1526,7 @@
 	onLeft={() => void loadSpaces()}
 />
 
-<Dialog open={showNewSpaceDialog} title={t('drive.space.create')} onClose={() => { newSpaceError = ''; showNewSpaceDialog = false; }}>
+<Dialog open={showNewSpaceDialog} title={t('drive.space.create')} onClose={() => { if (creatingSpace) return; newSpaceError = ''; showNewSpaceDialog = false; }}>
 	<div class="ns-form">
 		<Input label={t('drive.space.name')} bind:value={newSpaceName} />
 		<Select
@@ -1544,11 +1549,11 @@
 		<Button variant="primary" disabled={creatingSpace || !newSpaceName.trim()} onclick={submitNewSpace}>
 			{creatingSpace ? t('common.loading') : t('drive.space.create')}
 		</Button>
-		<Button variant="secondary" onclick={() => { newSpaceError = ''; showNewSpaceDialog = false; }}>{t('common.cancel')}</Button>
+		<Button variant="secondary" disabled={creatingSpace} onclick={() => { newSpaceError = ''; showNewSpaceDialog = false; }}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
 
-<Dialog open={showNewFolderDialog} title={t('drive.tree.newFolder')} onClose={() => { newFolderError = ''; showNewFolderDialog = false; }}>
+<Dialog open={showNewFolderDialog} title={t('drive.tree.newFolder')} onClose={() => { if (creatingFolder) return; newFolderError = ''; showNewFolderDialog = false; }}>
 	<div class="ns-form">
 		<Input label={t('drive.tree.newFolder')} bind:value={newFolderName} />
 		{#if newFolderError}

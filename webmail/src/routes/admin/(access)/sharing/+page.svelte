@@ -36,8 +36,8 @@
 
 	interface DeleteDefaultTarget {
 		row: SharingDefaultAdminRow;
-		context: 'defaults' | 'user';
-		userId?: number;
+		// Undefined while unverified, null when no matching rule remains.
+		fallback: SharingDefaultAdminRow | null | undefined;
 		userEmail?: string;
 	}
 
@@ -134,15 +134,37 @@
 		if (oversight) await selectUser(oversight.userId, oversight.email);
 	}
 
-	function requestDeleteDefault(row: SharingDefaultAdminRow, context: 'defaults' | 'user', user?: { userId: number; email: string }) {
-		if (!canManage) return;
+	function sameRule(row: SharingDefaultAdminRow, current: SharingDefaultAdminRow) {
+		return current.id === row.id && current.resource === row.resource && current.level === row.level &&
+			current.ownerScope === row.ownerScope && current.ownerRef === row.ownerRef &&
+			current.audience === row.audience && current.audienceRef === row.audienceRef;
+	}
+
+	async function requestDeleteDefault(row: SharingDefaultAdminRow, owner?: SharingUserOversight) {
+		if (!canManage || deleteBusy) return;
 		deleteError = '';
+		const rules = row.ownerScope === 'user' ? owner?.defaults : defaults;
 		deleteTarget = {
-			row,
-			context,
-			userId: user?.userId,
-			userEmail: user?.email
+			row: { ...row },
+			fallback: rules ? fallbackRule(row, rules) : undefined,
+			userEmail: owner?.email
 		};
+		// The global list does not describe this owner's group memberships.
+		const target = deleteTarget;
+		if (target.fallback === undefined) {
+			try {
+				const current = await adminSharingUserOversight(row.ownerRef);
+				if (deleteTarget !== target) return;
+				if (current.userId !== row.ownerRef || !current.defaults.some(r => sameRule(target.row, r))) {
+					deleteError = t('admin.sharing.rule_changed');
+					return;
+				}
+				target.fallback = fallbackRule(target.row, current.defaults);
+				target.userEmail = current.email;
+			} catch (e) {
+				if (deleteTarget === target) deleteError = parseError(e).message;
+			}
+		}
 	}
 
 	function cancelDeleteDefault() {
@@ -151,52 +173,91 @@
 		deleteError = '';
 	}
 
-	function countRemainingMatching(rows: SharingDefaultAdminRow[], deleted: SharingDefaultAdminRow): number {
-		return rows.filter(
-			(r) =>
-				r.resource === deleted.resource &&
-				r.ownerScope === deleted.ownerScope &&
-				r.ownerRef === deleted.ownerRef
-		).length;
+	// Only compare rules for this exact audience. Viewer-specific grants and
+	// overlapping audiences are resolved by the server.
+	function fallbackRule(row: SharingDefaultAdminRow, rules: SharingDefaultAdminRow[]) {
+		const scopes = ['user', 'group', 'ou', 'org'];
+		const levels = ['read', 'freebusy', 'none'];
+		const [next] = rules.filter(r => r.id !== row.id && r.resource === row.resource &&
+			r.audience === row.audience && r.audienceRef === row.audienceRef &&
+			(row.ownerScope === 'user' || (r.ownerScope === row.ownerScope && r.ownerRef === row.ownerRef)))
+			.sort((a, b) => scopes.indexOf(a.ownerScope) - scopes.indexOf(b.ownerScope) ||
+				levels.indexOf(a.level) - levels.indexOf(b.level));
+		return next ? { ...next } : null;
+	}
+
+	function sameFallback(reviewed: SharingDefaultAdminRow | null, current: SharingDefaultAdminRow | null) {
+		return reviewed && current ? sameRule(reviewed, current) : reviewed === current;
+	}
+
+	function fallbackLabel(next: SharingDefaultAdminRow | null) {
+		if (next) return scopeLabel(next) + ' · ' + t('sharing.level.' + next.level);
+		return t('sharing.level.none');
 	}
 
 	async function confirmDeleteDefault() {
 		const target = deleteTarget;
-		if (!target || !canManage || deleteBusy) return;
+		if (!target || target.fallback === undefined || !canManage || deleteBusy) return;
 		deleteBusy = true;
 		deleteError = '';
+		const row = target.row;
+		const reviewed = target.fallback;
+		let submitted = false;
 		try {
-			await adminDeleteSharingDefault(target.row.id);
+			const owner = row.ownerScope === 'user' ? await adminSharingUserOversight(row.ownerRef) : null;
+			const current = owner ? owner.defaults : await adminListSharingDefaults();
+			if (target !== deleteTarget || !canManage) return;
+			if ((row.ownerScope === 'user' && owner?.userId !== row.ownerRef) ||
+				!current.some(r => sameRule(row, r))) {
+				target.fallback = undefined;
+				deleteError = t('admin.sharing.rule_changed');
+				return;
+			}
+			const currentFallback = fallbackRule(row, current);
+			if (!sameFallback(reviewed, currentFallback)) {
+				target.fallback = currentFallback;
+				deleteError = t('admin.sharing.fallback_review', {
+					reviewed: fallbackLabel(reviewed), fallback: fallbackLabel(currentFallback)
+				});
+				return;
+			}
+			submitted = true;
+			await adminDeleteSharingDefault(row.id);
 			const defSeq = ++defaultsQuerySeq;
 			const refreshedDefaults = await adminListSharingDefaults().catch(() => null);
 			if (refreshedDefaults !== null && defSeq === defaultsQuerySeq) defaults = refreshedDefaults;
-			const targetUserId = target.context === 'user' ? target.userId : oversight?.userId;
+			const targetUserId = target.row.ownerScope === 'user' ? target.row.ownerRef : oversight?.userId;
 			let refreshedOversight: SharingUserOversight | null = null;
 			if (targetUserId !== undefined) {
 				const ovSeq = ++oversightQuerySeq;
 				refreshedOversight = await adminSharingUserOversight(targetUserId).catch(() => null);
-				if (refreshedOversight !== null && ovSeq === oversightQuerySeq && oversight?.userId === targetUserId) {
+				if (ovSeq !== oversightQuerySeq || refreshedOversight?.userId !== targetUserId) refreshedOversight = null;
+				if (ovSeq === oversightQuerySeq && oversight?.userId === targetUserId) {
 					oversight = refreshedOversight;
 				}
 			}
-			const rereadOk =
-				target.context === 'user' ? refreshedOversight !== null : refreshedDefaults !== null;
-			if (!rereadOk) {
+			const rules = row.ownerScope === 'user' ? refreshedOversight?.defaults : refreshedDefaults;
+			if (!refreshedDefaults || !rules || defSeq !== defaultsQuerySeq) {
 				showToast(t('admin.sharing.deleted_reread_failed'));
+			} else if (refreshedDefaults.some(r => r.id === row.id) || rules.some(r => r.id === row.id)) {
+				showToast(t('admin.sharing.unverified'));
+			} else if (row.ownerScope === 'org' || row.ownerScope === 'user') {
+				const actual = fallbackRule(row, rules);
+				const audience = audienceLabel(row);
+				const fallback = fallbackLabel(actual);
+				if (!sameFallback(reviewed, actual)) {
+					showToast(t('admin.sharing.fallback_changed', {
+						audience, reviewed: fallbackLabel(reviewed), fallback
+					}), { variant: 'danger' });
+				} else {
+					showToast(t('admin.sharing.deleted_reread', { audience, fallback }));
+				}
 			} else {
-				const remaining =
-					target.context === 'user' && refreshedOversight
-						? refreshedOversight.defaults.length
-						: countRemainingMatching(refreshedDefaults!, target.row);
-				showToast(
-					remaining > 0
-						? t('admin.sharing.deleted_reread', { count: String(remaining) })
-						: t('admin.sharing.deleted_reread_none')
-				);
+				showToast(t('admin.sharing.removed'));
 			}
 			deleteTarget = null;
 		} catch (e) {
-			if (isUnknownOutcomeError(e)) {
+			if (submitted && isUnknownOutcomeError(e)) {
 				await loadDefaults();
 				if (oversight) await selectUser(oversight.userId, oversight.email);
 				deleteError = t('drive.errors.unknownOutcome');
@@ -336,12 +397,12 @@
 
 	function scopeLabel(row: SharingDefaultAdminRow): string {
 		const scope = t(`admin.sharing.scope.${row.ownerScope}`);
-		return row.ownerLabel ? `${scope} — ${row.ownerLabel}` : scope;
+		return row.ownerLabel ? `${scope} — ${row.ownerLabel}` : scope + ' #' + row.ownerRef;
 	}
 
 	function audienceLabel(row: SharingDefaultAdminRow): string {
 		const aud = t(`admin.sharing.audience.${row.audience}`);
-		return row.audienceLabel ? `${aud} — ${row.audienceLabel}` : aud;
+		return row.audienceLabel ? `${aud} — ${row.audienceLabel}` : aud + ' #' + row.audienceRef;
 	}
 </script>
 
@@ -405,7 +466,7 @@
 											type="button"
 											class="shc-icon-btn shc-icon-btn--danger"
 											aria-label={t('admin.sharing.delete')}
-											onclick={() => requestDeleteDefault(row, 'defaults')}
+											onclick={() => requestDeleteDefault(row)}
 										>
 											<Icon name="Trash2" size={16} />
 										</button>
@@ -473,7 +534,7 @@
 											type="button"
 											class="shc-icon-btn shc-icon-btn--danger"
 											aria-label={t('admin.sharing.delete')}
-											onclick={() => requestDeleteDefault(d, 'user', oversight ? { userId: oversight.userId, email: oversight.email } : undefined)}
+											onclick={() => requestDeleteDefault(d, oversight ?? undefined)}
 										>
 											<Icon name="Trash2" size={16} />
 										</button>
@@ -622,6 +683,11 @@
 					id: String(deleteTarget.row.id)
 				})}
 			</p>
+			{#if deleteTarget.fallback === undefined && !deleteError}
+				<p role="status">{t('common.loading')}</p>
+			{:else if deleteTarget.fallback !== undefined && (deleteTarget.row.ownerScope === 'org' || deleteTarget.row.ownerScope === 'user')}
+				<p>{t('admin.sharing.fallback', { fallback: fallbackLabel(deleteTarget.fallback) })}</p>
+			{/if}
 			{#if deleteTarget.userEmail}
 				<p class="shc-muted">{t('admin.sharing.delete_confirm_user_note', { email: deleteTarget.userEmail })}</p>
 			{/if}
@@ -637,7 +703,7 @@
 	{/if}
 	{#snippet footer()}
 		<Button variant="secondary" disabled={deleteBusy} onclick={cancelDeleteDefault}>{t('common.cancel')}</Button>
-		<Button variant="danger" disabled={deleteBusy} onclick={confirmDeleteDefault}>
+		<Button variant="danger" disabled={deleteBusy || deleteTarget?.fallback === undefined} onclick={confirmDeleteDefault}>
 			{#if deleteBusy}<Spinner size={16} />{/if}
 			{t('admin.sharing.delete_confirm_action')}
 		</Button>

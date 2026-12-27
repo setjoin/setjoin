@@ -56,7 +56,7 @@ Read the owning child `AGENTS.md` for subtree details and DOX links:
 - [CI runners](.github/CI-RUNNERS.md) — x86_64 builds, optional Beta builds, weekly database plans.
 - [Server](server/AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, workers, Exchange, and conformance.
 - [SQL](sql/AGENTS.md) — schema, migrations, PL/pgSQL reducers, RLS, pgTAP, and [auth reducers](sql/DOX.md#authentication-and-threat-reducers).
-- [Webmail](webmail/AGENTS.md) — SvelteKit UI, inbox/admin/settings/calendar/tasks/offline workflows, and [Playwright e2e](webmail/e2e/AGENTS.md).
+- [Webmail](webmail/AGENTS.md) — SvelteKit UI, inbox/admin/settings/calendar/tasks/offline workflows, Drive operations and sharing, and [Playwright e2e](webmail/e2e/AGENTS.md).
 - [Deploy](deploy/AGENTS.md) — systemd, OCI Compose, install/upgrade, signed packages, lifecycle controller, and monitoring.
 - [Clients](clients/AGENTS.md) — Electron desktop shell, shared Rust crates, and dependency checks.
 - [Docs](docs/AGENTS.md) — documentation taxonomy, owners, GA evidence, and recovery guides.

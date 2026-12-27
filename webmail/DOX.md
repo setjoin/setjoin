@@ -1414,6 +1414,29 @@ capabilities, named grants and explicit link recipients. Lock selection, audit
 identity and sharing fallback checks use current observations.
 
 Drive stays default-OFF. This model performs no writes or cache deletion.
+
+In the UI, `DriveApp` discards late shared and historical listings on navigation.
+Background sync cannot replace a listing during folder navigation or install
+root rows while shared access is pending. If the view declines a listing, sync
+defers the wakeup without advancing the cursor and retries from the last
+committed cursor on the next wakeup or poll.
+`NodeAccessDrawer` checks the grant preview against the node, space, recipient,
+preset, scope and validity bounds. A draft edit or access reload invalidates
+the review. Submission uses the reviewed inputs and original ACL epoch.
+Inheritance changes require matching node, space, ACL epoch and inheritance
+state, a real change in the requested direction and nonnegative safe integer
+impact counts. Count Unicode code points after trimming the access request reason.
+Admin Drive rereads locks before breaking an active checkout and requires the
+same node, holder and acquisition time. The unlock reducer has no atomic
+holder or acquisition precondition, so a replacement after this read can still
+be released. Admin Sharing rechecks rule identity, owner, resource, audience,
+level and the same-audience fallback before deletion. A changed fallback
+requires renewed confirmation. A further change detected after deletion
+triggers a warning.
+Personal rules use the owner's oversight projection. Organization rules show the
+domain baseline. Other audiences and explicit grants still require server resolution.
+The DriveApp, NodeAccessDrawer, drive-admin and sharing-admin component tests
+cover these transitions.
 Live server authorization, revocation and fallback behavior, UI integration,
 keyboard and touch access, narrow layouts and browser E2E verification remain pending.
 

@@ -40,7 +40,7 @@
 	let loading = $state(false);
 	let error = $state('');
 	let locksError = $state('');
-	let breakUnknownNotice = $state('');
+	let breakNotice = $state('');
 	let locksVerified = $state(false);
 	let unavailableError = $state<unknown>(null);
 	let locksUnavailableError = $state<unknown>(null);
@@ -117,6 +117,7 @@
 			locksError = '';
 			locksUnavailableError = null;
 			if (unavailableSource === 'locks') unavailableSource = 'spaces';
+			return requestId;
 		} catch (e) {
 			if (requestId !== lockRequestSeq || spaceId !== targetSpaceId) return;
 			locks = [];
@@ -189,20 +190,40 @@
 		unavailableError = null;
 		unavailableSource = 'spaces';
 		error = '';
-		breakUnknownNotice = '';
+		breakNotice = '';
 		clearLockState();
 		void loadLocks();
+	}
+
+	function activeLock(lock: DriveLockRow) {
+		const now = Date.now();
+		return Number.isSafeInteger(lock.nodeId) && lock.nodeId > 0 &&
+			Number.isSafeInteger(lock.holderId) && lock.holderId > 0 &&
+			Date.parse(lock.acquiredAt) <= now && now < Date.parse(lock.expiresAt);
 	}
 
 	async function confirmBreak() {
 		const target = breakTarget;
 		if (!canView || !canManage || !target || loading || !locksVerified || locksError || locksUnavailableError || unavailableError) return;
 		if (selectedSpace === null || spaceId === null || selectedSpace.id !== spaceId) return;
-		if (!locks.some((lock) => lock.nodeId === target.nodeId)) return;
+		if (!locks.includes(target) || !activeLock(target)) {
+			await loadLocks();
+			return;
+		}
 		const targetSpaceId = spaceId;
-		const generation = lockRequestSeq;
-		breakTarget = null;
-		breakUnknownNotice = '';
+		breakNotice = '';
+		const generation = await loadLocks();
+		if (generation !== lockRequestSeq || spaceId !== targetSpaceId || !locksVerified ||
+			!canView || !canManage || unavailableError || selectedSpace?.id !== targetSpaceId) return;
+		const matches = locks.filter(lock => lock.nodeId === target.nodeId);
+		const fresh = matches[0];
+		if (matches.length !== 1 || fresh.holderId !== target.holderId ||
+			fresh.acquiredAt !== target.acquiredAt || !activeLock(fresh) || !activeLock(target)) {
+			breakNotice = t('drive.admin.lockList.changed');
+			return;
+		}
+		// drive_file_unlock has no holder/acquiredAt compare-and-swap precondition.
+		loading = true;
 		try {
 			await api.unlockFile(target.nodeId, { break: true });
 			if (canView && generation === lockRequestSeq && spaceId === targetSpaceId) await loadLocks();
@@ -211,7 +232,7 @@
 				if (isUnknownOutcomeError(e)) {
 					await loadLocks();
 					if (spaceId === targetSpaceId && !locksError && !locksUnavailableError) {
-						breakUnknownNotice = t('drive.errors.unknownOutcome');
+						breakNotice = t('drive.errors.unknownOutcome');
 					}
 				} else {
 					locks = [];
@@ -220,6 +241,8 @@
 					locksError = driveErrorMessage(e);
 				}
 			}
+		} finally {
+			if (generation === lockRequestSeq) loading = false;
 		}
 	}
 
@@ -320,8 +343,8 @@
 
 				<Card flush={true}>
 					<h2 class="drive-admin__subtitle">{t('drive.admin.lockList.title')}</h2>
-					{#if breakUnknownNotice && !loading && !locksError && !locksUnavailableError}
-						<p class="drive-admin__error" role="alert">{breakUnknownNotice}</p>
+					{#if breakNotice && !loading && !locksError && !locksUnavailableError}
+						<p class="drive-admin__error" role="alert">{breakNotice}</p>
 					{/if}
 					{#if loading}
 						<div class="drive-admin__loading"><ListSkeleton rows={4} variant="table" label={t('loading.admin')} /></div>
@@ -351,7 +374,7 @@
 									{formatDateTime(lock.expiresAt)}
 								{:else if col.key === 'actions'}
 									{#if canManage}
-										<Button variant="ghost" size="sm" onclick={() => (breakTarget = lock)}>
+										<Button variant="ghost" size="sm" disabled={!activeLock(lock)} onclick={() => (breakTarget = lock)}>
 											{t('drive.admin.lockList.break')}
 										</Button>
 									{/if}
@@ -372,6 +395,7 @@
 
 <Dialog open={breakTarget !== null} title={t('drive.admin.lockList.break')} onClose={() => (breakTarget = null)}>
 	<p>{t('drive.admin.lockList.confirmBreak', { name: breakTarget?.name ?? '' })}</p>
+	<p>{t('drive.admin.lockList.race')}</p>
 	{#snippet footer()}
 		<Button variant="danger" onclick={confirmBreak}>{t('drive.admin.lockList.break')}</Button>
 		<Button variant="secondary" onclick={() => (breakTarget = null)}>{t('common.cancel')}</Button>
