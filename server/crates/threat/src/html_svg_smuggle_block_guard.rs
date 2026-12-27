@@ -86,6 +86,7 @@ pub fn inspect(bytes: &[u8], limits: Limits) -> Result<(), Denial> {
             if body.starts_with(['>', '-']) || body.contains("--") || body.contains('<') {
                 return Err(MalformedHtml);
             }
+            check_part(body, &mut scratch, Part::Text)?;
             rest = tail;
         } else if let Some(declaration) = tag.strip_prefix('!') {
             let (kind, tail) = declaration.split_once('>').ok_or(MalformedHtml)?;
@@ -177,6 +178,9 @@ fn check_element(local: &str, svg: bool) -> Result<(), Denial> {
     if local.eq_ignore_ascii_case("foreignObject") {
         return Err(Denial::ForeignObject);
     }
+    if local.eq_ignore_ascii_case("style") {
+        return Err(Denial::ActiveSvg);
+    }
     // SMIL can replace an initially local reference after inspection.
     if svg
         && one_of(
@@ -187,7 +191,6 @@ fn check_element(local: &str, svg: bool) -> Result<(), Denial> {
                 "animateColor",
                 "animateMotion",
                 "animateTransform",
-                "style",
             ],
         )
     {
@@ -775,6 +778,25 @@ mod tests {
         for end in 0..html.len() {
             assert!(inspect(html.split_at(end).0, LIMITS).is_err());
         }
+    }
+
+    #[test]
+    fn denies_style_and_rawtext_comment_uri_or_blob_bypass() {
+        for html in [
+            "<style>body{color:red}</style>",
+            "<STYLE><!-- body { background: url(data:image/svg+xml;base64,PHN2Zz4=); } --></STYLE>",
+            "<style><!-- @import url(data:text/css,x); --></style>",
+        ] {
+            assert_eq!(check(html), Err(Denial::ActiveSvg));
+        }
+        assert_eq!(
+            check("<!-- data:image/svg+xml,x -->"),
+            Err(Denial::UnsafeUri)
+        );
+        assert_eq!(
+            check("<textarea><!-- URL.createObjectURL(new Blob([atob(x)])) --></textarea>"),
+            Err(Denial::BlobDownload)
+        );
     }
 
     #[test]
