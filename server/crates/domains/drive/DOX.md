@@ -86,6 +86,21 @@ the internal admission flag. A subsequent membership revocation can empty
 the fresh manifest read, while the admitted open remains auditable.
 Unconfigured preview storage returns 503 before writing an audit event.
 
+## Sync diagnostics (F16 Stage A, #1121)
+
+[`sync_fault_diagnosis`](src/sync_fault_diagnosis.rs) plans in memory for one
+device root. The host supplies the deployment ID, current actor grant and
+normalized snapshot independently. Admin reads require `drive.view`, the
+enforced domain scope and an exact managed root grant. Reports contain only
+opaque device and root IDs, acknowledgement time, counts and failure class.
+Access denial overrides network and local errors.
+
+Only the owner can plan recovery. After index quarantine, explicit confirmation
+requires a newer observation of the same corrupt revision and a known empty
+upload queue at both checks. Keep files, journal and the quarantined index.
+Revalidate under the device lock before acting. The module performs no I/O.
+See the [client recovery model](../../../../clients/DOX.md#f16-drive-sync-diagnostics-1121).
+
 ## Sub-router B (#275)
 
 [`src/part_b.rs`](src/part_b.rs) runs projections and commands under
