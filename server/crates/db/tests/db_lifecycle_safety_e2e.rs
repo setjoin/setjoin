@@ -1,0 +1,240 @@
+#![forbid(unsafe_code)]
+//! Standalone cross-crate tests. From server/ with the default target directory:
+//! ```sh
+//! cargo build --locked -p setjoin-contracts -p setjoin-db -p setjoin-pg
+//! rustc --edition 2021 --test crates/db/tests/db_lifecycle_safety_e2e.rs \
+//!   -L dependency=target/debug/deps --out-dir target/debug \
+//!   --extern setjoin_contracts=target/debug/libsetjoin_contracts.rlib \
+//!   --extern setjoin_db=target/debug/libsetjoin_db.rlib \
+//!   --extern setjoin_pg=target/debug/libsetjoin_pg.rlib
+//! ./target/debug/db_lifecycle_safety_e2e
+//! ```
+
+use setjoin_contracts::{
+    authority::{AuthorityKey, ResourceScope},
+    command::{CommandEnvelope, CommitObservation},
+    error::ContractError,
+    ids::{ActorId, Digest, Generation, MailboxId, OperationId},
+};
+use setjoin_db::lifecycle::{
+    accepted_contract, ConnectionDisposition, LifecycleError, Phase, RollbackObservation,
+    TransactionLifecycle,
+};
+use setjoin_pg::{
+    commit_failure_observation, pg_version_allows_prepared_rls,
+    rls_preflight::{redact_dsn, DsnRoleSummary},
+    workers::DirectListener,
+    AppPool, PgBouncerAttestation,
+};
+use std::time::{Duration, Instant};
+
+const APP: &str = "postgresql://setjoin_app@db.example.org/mail";
+const WORKER: &str = "host=db.example.org user=setjoin_worker dbname=mail";
+const OWNER: &str = "postgres://db.example.org/mail?user=setjoin_owner";
+
+#[test]
+fn role_separation_uses_decoded_identity_across_dsn_formats() {
+    for dsn in [APP, WORKER, OWNER] {
+        DirectListener::validate_dsn(dsn).unwrap();
+    }
+    assert!(AppPool::from_dsn(APP, 2).is_ok());
+    let roles = DsnRoleSummary::from_dsns(Some(APP), Some(WORKER), Some(OWNER));
+    assert_eq!(roles.app_role.as_deref(), Some("setjoin_app"));
+    assert_eq!(roles.worker_role.as_deref(), Some("setjoin_worker"));
+    assert_eq!(roles.owner_role.as_deref(), Some("setjoin_owner"));
+    assert!(roles.distinct_roles);
+
+    let alias = "postgres://setjoin%5Fapp@other.example.org/jobs";
+    for (worker, owner) in [(alias, OWNER), (WORKER, alias), (WORKER, WORKER)] {
+        let roles = DsnRoleSummary::from_dsns(Some(APP), Some(worker), Some(owner));
+        assert!(!roles.distinct_roles);
+    }
+}
+
+#[test]
+fn ambient_role_does_not_prove_separation() {
+    let roles = DsnRoleSummary::from_dsns(Some(APP), Some("host=db.example.org"), Some("  "));
+    assert!(roles.worker_dsn_configured);
+    assert!(!roles.owner_dsn_configured);
+    assert_eq!(roles.worker_role, None);
+    assert!(!roles.distinct_roles);
+}
+
+#[test]
+fn invalid_port_is_rejected_without_disclosing_userinfo() {
+    let marker = "REDACTION%40CANARY";
+    let raw = format!("postgresql://setjoin_app:{marker}@db.example.org:invalid/mail");
+    let listener_error = DirectListener::validate_dsn(&raw).unwrap_err();
+    let Err(pool_error) = AppPool::from_dsn(&raw, 2) else {
+        panic!("pool accepted a nonnumeric port");
+    };
+    let roles = DsnRoleSummary::from_dsns(Some(&raw), Some(WORKER), None);
+    for diagnostic in [
+        format!("{listener_error} {listener_error:?}"),
+        format!("{pool_error} {pool_error:?}"),
+        format!("{roles:?}"),
+    ] {
+        assert!(!diagnostic.contains("CANARY"));
+    }
+    assert_eq!(
+        redact_dsn(&format!("failed ({raw})")),
+        "failed (postgresql://setjoin_app:***@db.example.org:invalid/mail)"
+    );
+}
+
+#[test]
+fn prepared_statements_require_safe_proxy_and_patched_server() {
+    assert!(PgBouncerAttestation::new(199, false, 1).is_err());
+    assert!(PgBouncerAttestation::new(200, true, 1).is_err());
+    assert!(PgBouncerAttestation::new(200, false, 0).is_err());
+    let attestation = PgBouncerAttestation::new(200, false, usize::MAX).unwrap();
+    assert_eq!(attestation.effective_cap(), 184);
+
+    for (vulnerable, patched) in [(170010, 170011), (180005, 180006)] {
+        assert!(!pg_version_allows_prepared_rls(vulnerable));
+        assert!(pg_version_allows_prepared_rls(patched));
+    }
+}
+
+#[test]
+fn runtime_preflight_promotes_warnings_and_flags_implicit_role_reuse() {
+    use setjoin_pg::rls_preflight::{
+        BootPosture, CurrentRolePosture, EnforcementMode::*, PostureContext, RlsPreflightReport,
+    };
+
+    // Both DSNs omit a user, so both fall back to the runtime role.
+    let report = RlsPreflightReport {
+        context: PostureContext::RuntimeApp,
+        server_version_num: 170011,
+        server_version: "17.11".into(),
+        pg_version_ok: true,
+        current_role: CurrentRolePosture {
+            name: "setjoin_app".into(),
+            rolsuper: false,
+            rolbypassrls: false,
+            rolcreaterole: false,
+        },
+        roles: vec![],
+        owner_has_worker_membership: false,
+        owns_forced_rls_tables: vec![],
+        app_owns_forced_rls_tables: vec![],
+        policy_tables_rls_disabled: vec![],
+        scope_helpers_drifted: vec![],
+        other_secdef_drifted: vec![],
+        dsn_roles: Some(DsnRoleSummary::from_dsns(
+            Some("postgres://db.example.org/mail"),
+            Some("host=worker.example.org dbname=mail"),
+            None,
+        )),
+        hard_errors: vec![],
+        warnings: vec!["runtime role shared with worker".into()],
+    };
+    assert_eq!(report.exit_code(WarnReleaseN), 2);
+    assert_eq!(report.exit_code(FailClosedReleaseNPlus1), 1);
+    assert_eq!(report.fail_closed_errors(), report.warnings);
+    let posture = BootPosture::from_report(report, FailClosedReleaseNPlus1);
+    assert!(posture.admin_checks().iter().any(|check| {
+        check.status == "error"
+            && check
+                .details
+                .contains("DB_DSN and DB_WORKER_DSN share a role")
+    }));
+}
+
+fn request() -> CommandEnvelope<()> {
+    CommandEnvelope {
+        operation: OperationId([1; 16]),
+        authority: AuthorityKey {
+            actor: ActorId::new(7).unwrap(),
+            scope: ResourceScope::Mailbox(MailboxId::new(11).unwrap()),
+            generation: Generation(3),
+        },
+        binding: accepted_contract(),
+        payload_digest: Digest([8; 32]),
+        command: (),
+    }
+}
+
+#[test]
+fn commit_rechecks_authority_and_deadline_before_releasing_the_lease() {
+    let request = request();
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let mut changed = request.authority;
+    changed.generation = Generation(4);
+    for (key, at, error) in [
+        (
+            changed,
+            now,
+            LifecycleError::Contract(ContractError::StaleAuthority),
+        ),
+        (request.authority, deadline, LifecycleError::DeadlineElapsed),
+    ] {
+        let mut tx = TransactionLifecycle::new(&request, deadline).unwrap();
+        tx.check_current_key(request.authority, now).unwrap();
+        assert_eq!(tx.request_commit(key, at), Err(error));
+        assert_eq!(tx.phase(), Phase::RollbackPending);
+        assert_eq!(
+            tx.request_commit(request.authority, at),
+            Err(LifecycleError::InvalidTransition)
+        );
+        assert_eq!(tx.connection_disposition(), ConnectionDisposition::Retain);
+        tx.observe_rollback(RollbackObservation::Acknowledged)
+            .unwrap();
+        assert_eq!(tx.phase(), Phase::Terminal(CommitObservation::RolledBack));
+        assert_eq!(
+            tx.connection_disposition(),
+            ConnectionDisposition::VerifyDriverReset
+        );
+    }
+}
+
+#[test]
+fn commit_failure_only_allows_reset_after_definite_abort() {
+    use CommitObservation::{RolledBack, Unknown};
+    use ConnectionDisposition::{Quarantine, VerifyDriverReset};
+    let request = request();
+    let now = Instant::now();
+    for (state, outcome, disposition) in [
+        (Some("40001"), RolledBack, VerifyDriverReset),
+        (Some("23505"), RolledBack, VerifyDriverReset),
+        (Some("40"), Unknown, Quarantine),
+        (Some("08006"), Unknown, Quarantine),
+        (Some("57014"), Unknown, Quarantine),
+        (None, Unknown, Quarantine),
+    ] {
+        let mut tx = TransactionLifecycle::new(&request, now + Duration::from_secs(1)).unwrap();
+        tx.request_commit(request.authority, now).unwrap();
+        assert_eq!(tx.connection_disposition(), ConnectionDisposition::Retain);
+        tx.observe_commit(commit_failure_observation(state))
+            .unwrap();
+        assert_eq!(tx.phase(), Phase::Terminal(outcome), "{state:?}");
+        assert_eq!(tx.connection_disposition(), disposition, "{state:?}");
+        tx.connection_lost();
+        assert_eq!(tx.phase(), Phase::Terminal(outcome));
+        assert_eq!(tx.connection_disposition(), Quarantine);
+    }
+}
+
+#[test]
+fn cancellation_after_commit_intent_cannot_be_reversed_by_late_success() {
+    let request = request();
+    let now = Instant::now();
+    let mut tx = TransactionLifecycle::new(&request, now + Duration::from_secs(1)).unwrap();
+    tx.request_commit(request.authority, now).unwrap();
+    assert_eq!(tx.phase(), Phase::CommitPending);
+    tx.cancel().unwrap();
+    assert_eq!(
+        tx.observe_commit(CommitObservation::Committed),
+        Err(LifecycleError::InvalidTransition)
+    );
+    assert_eq!(
+        tx.request_rollback(),
+        Err(LifecycleError::InvalidTransition)
+    );
+    assert_eq!(tx.phase(), Phase::Terminal(CommitObservation::Unknown));
+    assert_eq!(
+        tx.connection_disposition(),
+        ConnectionDisposition::Quarantine
+    );
+}
