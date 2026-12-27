@@ -1230,6 +1230,26 @@ Stage A is a standalone library check. The [pinned handoff](#pinned-xlsx-handoff
 retains its tighter package limits. Syntax, expression evaluation and runtime
 budgets remain with the spreadsheet engine. The Office library tests under
 `xlsx_scale_limits::tests` cover boundaries, overflow and cumulative charges.
+## XLSX what-if analysis (C13 Stage A, #1079)
+
+[`xlsx_what_if_verify`](src/xlsx_what_if_verify.rs) uses the
+[spreadsheet engine](../../spreadsheet/DOX.md#what-if-analysis-c13-1079)
+in memory. `data_table` takes the first result cell, excluding headers.
+The first input varies down rows. Columns hold up to 32 formulas or vary a
+second input for one formula. The preview checks the 4,096-cell limit and
+worksheet edges. It rejects cycles, overlap with inputs or formula dependencies
+(including referenced blanks), and unresolved dependencies in the output path.
+It never writes the grid.
+
+`ScenarioManager` admits 32 changing cells and 64 named scenarios plus
+`Original`. Compare scenarios or inspect a Goal Seek proposal before calling
+`apply` or `confirm`. Goal Seek requires finite bounds and target and a
+positive finite absolute output tolerance. An unreachable target or exhausted
+search returns `NonConvergence`. Each run allows up to 65,536 iterations and
+16,000,000 engine work units. Failed operations preserve the previous state.
+`rollback` or dropping the manager restores the original workbook. Only
+`commit` retains edits in memory. The module's unit tests use synthetic
+workbooks. No runtime route, persistence or native Excel qualification is added.
 
 ## MS Compatibility gradient (#1535)
 
