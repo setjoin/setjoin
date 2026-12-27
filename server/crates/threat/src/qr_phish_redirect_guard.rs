@@ -534,7 +534,10 @@ mod tests {
                 inspect_message(POLICY, &[raw.as_bytes()]),
                 Err(Denial::InvalidUrl)
             );
-            assert_eq!(check_egress(raw.as_bytes(), &[PUBLIC]), Err(Denial::InvalidUrl));
+            assert_eq!(
+                check_egress(raw.as_bytes(), &[PUBLIC]),
+                Err(Denial::InvalidUrl)
+            );
         }
         assert_eq!(
             inspect_message(
