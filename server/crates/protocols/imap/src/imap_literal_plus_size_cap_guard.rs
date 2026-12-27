@@ -831,28 +831,28 @@ mod tests {
             generation: Generation(5),
             ..live.binding
         };
-        let valid = Actor {
+        let valid = || Actor {
             domain_id: Some(7),
             generation: Generation(99),
             direct: true,
         };
-        assert_eq!(valid.require_direct_user(b), Ok(()));
+        assert_eq!(valid().require_direct_user(b), Ok(()));
         for bad in [
             Actor {
                 domain_id: Some(8),
-                ..valid
+                ..valid()
             },
             Actor {
                 domain_id: None,
-                ..valid
+                ..valid()
             },
             Actor {
                 generation: Generation(0),
-                ..valid
+                ..valid()
             },
             Actor {
                 direct: false,
-                ..valid
+                ..valid()
             },
         ] {
             assert_eq!(bad.require_direct_user(b), Err(Error::AccessDenied));
