@@ -1,7 +1,8 @@
 //! Exchange authentication policy and client qualification (#1552, Stage A of #1548).
 //! The host selects the tenant and protocol from trusted routing, verifies
 //! credentials (including expiry), and supplies fresh authority state on every
-//! use. A successful check applies only to this operation.
+//! use. Cap waits at session expiry and recheck with fresh time and authority
+//! state on each wake or heartbeat. A successful check covers one operation.
 #![forbid(unsafe_code)]
 
 use http::StatusCode;
@@ -99,23 +100,28 @@ pub struct Request {
     pub transport: Transport,
 }
 
-/// Bind the original verified issuance to the live user. For non-bearer
-/// mechanisms use the session issuance time, never the time of a replay.
+/// For non-bearer mechanisms use the original session ID, issuance and
+/// expiry. A replay or heartbeat cannot extend the verified lifetime.
 /// All timestamps use Unix seconds.
 #[derive(Clone, Copy)]
-pub struct VerifiedSession {
+pub struct VerifiedSession<'a> {
     pub tenant_id: i64,
     pub user_id: ActorId,
+    /// Verified token ID (jti) or server-issued session ID.
+    pub session_id: &'a str,
     pub mechanism: AuthMechanism,
     pub token_issued_at: u64,
+    pub expires_at: u64,
 }
 
 /// Read for this exact session and protocol. Supply no principal if any
 /// required lookup fails. Optional timestamps mean confirmed absence only.
 #[derive(Clone, Copy)]
-pub struct LivePrincipal {
+pub struct LivePrincipal<'a> {
     pub tenant_id: i64,
     pub user_id: ActorId,
+    /// ID returned by the live authority for the checked session.
+    pub session_id: &'a str,
     pub protocol: ExchangeProtocol,
     pub account_enabled: bool,
     pub protocol_enabled: bool,
@@ -154,18 +160,17 @@ impl<'a> AuthProfile<'a> {
     pub fn authorize(
         &self,
         request: Request,
-        session: Option<&VerifiedSession>,
-        live: Option<&LivePrincipal>,
+        session: Option<&VerifiedSession<'_>>,
+        live: Option<&LivePrincipal<'_>>,
         now: u64,
     ) -> Result<(), StatusCode> {
         if self.tenant_id <= 0
             || !self.tenant_enabled
             || !self.protocol_enabled
             || self.protocol != request.protocol
+            || request.transport != Transport::VerifiedTls12OrLater
             || self.evidence(request.mechanism).is_none()
-            || (request.mechanism == AuthMechanism::BasicOverTls
-                && (!self.allow_legacy_basic
-                    || request.transport != Transport::VerifiedTls12OrLater))
+            || (request.mechanism == AuthMechanism::BasicOverTls && !self.allow_legacy_basic)
         {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -176,12 +181,15 @@ impl<'a> AuthProfile<'a> {
             || session.mechanism != request.mechanism
             || live.tenant_id != self.tenant_id
             || live.user_id != session.user_id
+            || session.session_id.trim().is_empty()
+            || live.session_id != session.session_id
             || live.protocol != request.protocol
             || !live.account_enabled
             || !live.protocol_enabled
             || live.conditional_access_blocked
             || live.session_revoked_at.is_some()
             || session.token_issued_at > now
+            || now >= session.expires_at
             || session.token_issued_at <= live.revocation_watermark
             || live
                 .password_changed_at
@@ -201,19 +209,22 @@ mod tests {
 
     const NOW: u64 = 120;
     const ISSUED: u64 = 100;
+    const EXPIRES: u64 = 150;
+    const MECHANISMS: [AuthMechanism; 3] = [OAuth2Bearer, BasicOverTls, NegotiateNtlm];
     const UNAUTHORIZED: Result<(), StatusCode> = Err(StatusCode::UNAUTHORIZED);
     const FORBIDDEN: Result<(), StatusCode> = Err(StatusCode::FORBIDDEN);
 
     struct Fixture {
         profile: AuthProfile<'static>,
         request: Request,
-        session: VerifiedSession,
-        live: LivePrincipal,
+        session: VerifiedSession<'static>,
+        live: LivePrincipal<'static>,
     }
 
     impl Fixture {
         fn new(protocol: ExchangeProtocol, mechanism: AuthMechanism) -> Result<Self, InvalidId> {
             let user_id = ActorId::new(7)?;
+            let session_id = "session-1";
             Ok(Self {
                 profile: AuthProfile {
                     tenant_enabled: true,
@@ -229,12 +240,15 @@ mod tests {
                 session: VerifiedSession {
                     tenant_id: 1,
                     user_id,
+                    session_id,
                     mechanism,
                     token_issued_at: ISSUED,
+                    expires_at: EXPIRES,
                 },
                 live: LivePrincipal {
                     tenant_id: 1,
                     user_id,
+                    session_id,
                     protocol,
                     account_enabled: true,
                     protocol_enabled: true,
@@ -246,27 +260,57 @@ mod tests {
             })
         }
 
-        fn check(&self) -> Result<(), StatusCode> {
+        fn enabled(
+            protocol: ExchangeProtocol,
+            mechanism: AuthMechanism,
+        ) -> Result<Self, InvalidId> {
+            let mut f = Self::new(protocol, mechanism)?;
+            f.profile.allow_legacy_basic = true;
+            f.profile.basic_over_tls = Some(ClientEvidence::default());
+            f.profile.negotiate_ntlm = Some(ClientEvidence::default());
+            Ok(f)
+        }
+
+        fn check_at(&self, now: u64) -> Result<(), StatusCode> {
             self.profile
-                .authorize(self.request, Some(&self.session), Some(&self.live), NOW)
+                .authorize(self.request, Some(&self.session), Some(&self.live), now)
+        }
+
+        fn check(&self) -> Result<(), StatusCode> {
+            self.check_at(NOW)
         }
     }
 
     #[test]
-    fn basic_requires_listing_tenant_opt_in_and_verified_modern_tls() -> Result<(), InvalidId> {
+    fn every_mechanism_requires_verified_tls12_before_authentication() -> Result<(), InvalidId> {
+        for protocol in ExchangeProtocol::ALL {
+            for mechanism in MECHANISMS {
+                let mut f = Fixture::enabled(protocol, mechanism)?;
+                assert_eq!(f.check(), Ok(()));
+                for transport in [
+                    Transport::PlaintextOrUnverified,
+                    Transport::VerifiedBelowTls12,
+                ] {
+                    f.request.transport = transport;
+                    assert_eq!(
+                        f.check(),
+                        FORBIDDEN,
+                        "{protocol:?} {mechanism:?} {transport:?}"
+                    );
+                    assert_eq!(f.profile.authorize(f.request, None, None, NOW), FORBIDDEN);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn basic_requires_listing_and_tenant_opt_in() -> Result<(), InvalidId> {
         for protocol in ExchangeProtocol::ALL {
             let mut f = Fixture::new(protocol, BasicOverTls)?;
             f.profile.basic_over_tls = Some(ClientEvidence::default());
             assert_eq!(f.check(), FORBIDDEN);
             f.profile.allow_legacy_basic = true;
-            for transport in [
-                Transport::PlaintextOrUnverified,
-                Transport::VerifiedBelowTls12,
-            ] {
-                f.request.transport = transport;
-                assert_eq!(f.check(), FORBIDDEN);
-            }
-            f.request.transport = Transport::VerifiedTls12OrLater;
             assert_eq!(f.check(), Ok(()));
             f.profile.basic_over_tls = None;
             assert_eq!(f.check(), FORBIDDEN);
@@ -305,11 +349,8 @@ mod tests {
     #[test]
     fn live_denials_match_missing_accounts_on_every_protocol() -> Result<(), InvalidId> {
         for protocol in ExchangeProtocol::ALL {
-            for mechanism in [OAuth2Bearer, BasicOverTls, NegotiateNtlm] {
-                let mut f = Fixture::new(protocol, mechanism)?;
-                f.profile.allow_legacy_basic = true;
-                f.profile.basic_over_tls = Some(ClientEvidence::default());
-                f.profile.negotiate_ntlm = Some(ClientEvidence::default());
+            for mechanism in MECHANISMS {
+                let mut f = Fixture::enabled(protocol, mechanism)?;
                 assert_eq!(f.check(), Ok(()));
 
                 let missing = f.profile.authorize(f.request, Some(&f.session), None, NOW);
@@ -320,6 +361,10 @@ mod tests {
                 );
                 let live = f.live;
                 for denied in [
+                    LivePrincipal {
+                        session_id: "session-2",
+                        ..live
+                    },
                     LivePrincipal {
                         account_enabled: false,
                         ..live
@@ -368,6 +413,30 @@ mod tests {
                     f.live = denied;
                     assert_eq!(f.check(), missing, "{protocol:?} {mechanism:?}");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matching_blank_session_ids_do_not_grant_access() -> Result<(), InvalidId> {
+        let mut f = Fixture::new(ExchangeProtocol::Ews, OAuth2Bearer)?;
+        for id in ["", "  "] {
+            f.session.session_id = id;
+            f.live.session_id = id;
+            assert_eq!(f.check(), UNAUTHORIZED);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_checks_deny_at_and_after_session_expiry() -> Result<(), InvalidId> {
+        for protocol in ExchangeProtocol::ALL {
+            for mechanism in MECHANISMS {
+                let f = Fixture::enabled(protocol, mechanism)?;
+                assert_eq!(f.check_at(EXPIRES - 1), Ok(()));
+                assert_eq!(f.check_at(EXPIRES), UNAUTHORIZED);
+                assert_eq!(f.check_at(EXPIRES + 1), UNAUTHORIZED);
             }
         }
         Ok(())

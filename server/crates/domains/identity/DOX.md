@@ -187,6 +187,17 @@ An uncertain refresh returns 401 without disclosing credentials or an
 operation ID. Refresh anchors and revocation state remain authoritative.
 The independent auth event is written before COMMIT on another pool lease.
 
+## Exchange authentication profile (#1552)
+
+[`AuthProfile::authorize`](src/exchange_auth_profile.rs) requires verified TLS
+1.2 or later for every protocol and mechanism. Basic also requires tenant
+opt-in. Route and transport denials return 403 before checking credentials.
+The verified token or session ID must be nonblank and match the ID returned
+by the live authority for the same tenant and user. A mismatch or
+`now >= expires_at` returns 401. Hosts must bound waits by the original expiry
+and reauthorize with current Unix seconds and fresh state on each wake or
+heartbeat.
+
 ## Credential writes (#332)
 
 `password::change` validates policy, common-password, email and history checks,
