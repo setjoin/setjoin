@@ -586,6 +586,18 @@ output cap includes padding. A limit refusal cannot count as a match.
 The in-memory unit tests cover signed counts, repeated selectors, typed
 padding and size limits. Workbook evaluation and placement remain in the
 spreadsheet engine.
+## XLSX array verifier (X05 Stage A, #1135)
+
+[`xlsx_rand_sequence`](src/xlsx_rand_sequence.rs) generates reference arrays
+from decoded `SEQUENCE` or seeded `RANDARRAY` arguments. `Array::verify`
+compares the shape and all row-major values exactly. It uses the
+[X05](../../spreadsheet/DOX.md#random-and-sequence-functions-x05-1135)
+65,536-cell limit and standalone SplitMix64 seed. Workbook recalculation
+derives a separate stream per cell. Integer endpoints must be integral
+and within ±2⁵³. Decimal draws exclude the upper bound unless both bounds
+are equal. The verifier returns `#VALUE!` for zero dimensions or invalid
+arguments and `#CALC!` for overflow, excess cells, allocation failure or
+non-finite results. It never opens or modifies a workbook.
 
 ## MS Compatibility gradient (#1535)
 
