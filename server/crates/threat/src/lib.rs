@@ -2,6 +2,7 @@ pub mod archive_bomb_guard;
 pub mod attachment_hash_fence_guard;
 pub mod attachment_ole_macro_guard;
 mod denylist;
+pub mod email_archive_bomb_ratio_guard;
 pub mod email_homograph_punycode_guard;
 pub mod email_html_form_action_ban_guard;
 pub mod email_ics_invite_spoof_guard;
