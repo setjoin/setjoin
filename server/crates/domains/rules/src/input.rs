@@ -4,9 +4,9 @@ use setjoin_edge_contract::generated::{
     RuleTemplateParameter, RunOn,
 };
 
-const PERSONAL_PROGRAM_BYTES: usize = 16 << 10;
-const MAX_ENTRIES: usize = 20;
-const MAX_DEPTH: usize = 8;
+pub(crate) const PERSONAL_PROGRAM_BYTES: usize = 16 << 10;
+pub(crate) const MAX_ENTRIES: usize = 20;
+pub(crate) const MAX_DEPTH: usize = 8;
 
 /// Condition fields accepted by the Rust pre-validator and the SQL reducer.
 pub const CONDITION_FIELDS: [&str; 9] = [
@@ -111,7 +111,7 @@ pub fn validate_name(name: Option<&str>, personal: bool) -> Result<(), &'static 
     Ok(())
 }
 
-fn validate_leaf(leaf: &RuleConditionLeaf, personal: bool) -> Result<(), &'static str> {
+pub(crate) fn validate_leaf(leaf: &RuleConditionLeaf, personal: bool) -> Result<(), &'static str> {
     if leaf.field == "protected" {
         return if personal && leaf.op == "is_true" && leaf.value.is_none() {
             Ok(())

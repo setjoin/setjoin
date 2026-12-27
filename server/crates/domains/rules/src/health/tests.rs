@@ -1,5 +1,7 @@
 use super::*;
+use cleanup::{offers, plan, Action, Dismissal, Offer, Plan, Rejection, Scope, Snapshot};
 use serde_json::json;
+use setjoin_contracts::ids::ActorId;
 
 fn mailbox() -> MailboxId {
     MailboxId::new(7).unwrap()
@@ -143,7 +145,6 @@ fn subset_proof_handles_nested_conjunctions_without_guessing_other_operators() {
         json!({"operator":"OR", "conditions":[sender,subject]}),
         json!({"operator":"NOT", "conditions":[sender]}),
         json!({"field":"protected","op":"is_true"}),
-        json!({"field":"list_id","op":"equals","value":""}),
         json!({"field":"from_addr","op":"matches_regex","value":"["}),
     ] {
         let other = serde_json::from_value(ambiguous).unwrap();
@@ -246,4 +247,338 @@ fn invalid_or_oversized_snapshots_fail_as_a_unit() {
     assert!(diagnose(mailbox(), &rows).unwrap().is_empty());
     rows.push(rule(101, &conditions));
     assert!(diagnose(mailbox(), &rows).is_err());
+    for row in &mut rows {
+        row.mailbox = MailboxId::new(8).unwrap();
+    }
+    assert!(diagnose(mailbox(), &rows).is_err());
+}
+
+fn scope() -> Scope {
+    Scope {
+        tenant_id: 1,
+        owner: ActorId::new(2).unwrap(),
+        mailbox: mailbox(),
+    }
+}
+
+fn snapshot<'a>(rules: &'a [PersonalRule<'a>]) -> Snapshot<'a> {
+    Snapshot {
+        scope: scope(),
+        revision: 7,
+        rules,
+        dismissals: &[],
+    }
+}
+
+fn offer(finding: Finding, action: Action) -> Offer {
+    Offer {
+        scope: scope(),
+        revision: 7,
+        finding,
+        action,
+    }
+}
+
+#[test]
+fn offers_follow_delivery_order_and_only_confirm_the_exact_cleanup() {
+    let conditions = all_mail();
+    let mut first = rule(9, &conditions);
+    first.priority = 0;
+    first.stop_processing = true;
+    first.match_count = 30;
+    first.rescue_count = 3;
+    let mut later = rule(1, &conditions);
+    later.enabled_for = Some(Duration::from_secs(60 * 86_400));
+    let rows = [later, first];
+    let current = snapshot(&rows);
+    let regret = Finding::HighRegret { rule_id: 9 };
+    let dead = Finding::Dead { rule_id: 1 };
+    let shadow = Finding::Shadowed { rule_id: 1, by: 9 };
+    let expected = [
+        offer(regret, Action::Narrow),
+        offer(regret, Action::ExcludeProtected),
+        offer(regret, Action::Dismiss),
+        offer(dead, Action::Disable),
+        offer(dead, Action::Delete),
+        offer(dead, Action::Dismiss),
+        offer(shadow, Action::Reorder),
+        offer(shadow, Action::Merge),
+        offer(shadow, Action::Dismiss),
+    ];
+    assert_eq!(offers(scope(), &current).unwrap(), expected);
+    for item in expected {
+        assert_eq!(
+            plan(scope(), &current, item, None),
+            Err(Rejection::Unconfirmed)
+        );
+        if item.action != Action::Dismiss {
+            assert_eq!(
+                plan(scope(), &current, item, Some(item)),
+                Ok(Plan::Change(item))
+            );
+        }
+    }
+    let delete = offer(dead, Action::Delete);
+    assert_eq!(
+        plan(
+            scope(),
+            &current,
+            delete,
+            Some(offer(dead, Action::Disable))
+        ),
+        Err(Rejection::Unconfirmed)
+    );
+    for forged in [
+        offer(regret, Action::Delete),
+        offer(dead, Action::Merge),
+        offer(shadow, Action::Narrow),
+        offer(Finding::Shadowed { rule_id: 1, by: 5 }, Action::Merge),
+        offer(Finding::Dead { rule_id: 9 }, Action::Delete),
+        Offer {
+            revision: 6,
+            ..delete
+        },
+    ] {
+        assert_eq!(
+            plan(scope(), &current, forged, Some(forged)),
+            Err(Rejection::Unavailable)
+        );
+    }
+}
+
+#[test]
+fn reloaded_dismissal_hides_all_findings_for_one_rule_and_preserves_its_stop() {
+    let conditions = all_mail();
+    let mut first = rule(1, &conditions);
+    first.stop_processing = true;
+    first.enabled_for = Some(Duration::MAX);
+    let mut second = first.clone();
+    second.id = 2;
+    let rows = [second, first];
+    let current = snapshot(&rows);
+    let dismiss = offer(Finding::Dead { rule_id: 1 }, Action::Dismiss);
+    let key = Dismissal {
+        scope: scope(),
+        rule_id: 1,
+    };
+    assert_eq!(
+        plan(scope(), &current, dismiss, Some(dismiss)),
+        Ok(Plan::Dismiss(key))
+    );
+    let saved = [key];
+    let reloaded = Snapshot {
+        dismissals: &saved,
+        ..snapshot(&rows)
+    };
+    let shadow = Finding::Shadowed { rule_id: 2, by: 1 };
+    let visible = offers(scope(), &reloaded).unwrap();
+    assert_eq!(visible.len(), 6);
+    assert!(visible.contains(&offer(shadow, Action::Merge)));
+    assert!(visible.contains(&offer(Finding::Dead { rule_id: 2 }, Action::Disable)));
+    assert_eq!(
+        plan(scope(), &reloaded, dismiss, Some(dismiss)),
+        Err(Rejection::Unavailable)
+    );
+
+    let hide_second = offer(shadow, Action::Dismiss);
+    let second_key = Dismissal {
+        scope: scope(),
+        rule_id: 2,
+    };
+    assert_eq!(
+        plan(scope(), &reloaded, hide_second, Some(hide_second)),
+        Ok(Plan::Dismiss(second_key))
+    );
+    let both = [key, second_key];
+    let next = Snapshot {
+        revision: 8,
+        dismissals: &both,
+        ..snapshot(&rows)
+    };
+    assert!(offers(scope(), &next).unwrap().is_empty());
+    assert!(rows.iter().all(|row| !row.dismissed));
+}
+
+#[test]
+fn confirmation_rechecks_live_reachability_and_scope() {
+    let conditions = all_mail();
+    let mut first = rule(1, &conditions);
+    first.stop_processing = true;
+    let later = rule(2, &conditions);
+    let rows = [first.clone(), later.clone()];
+    let current = snapshot(&rows);
+    let merge = offer(Finding::Shadowed { rule_id: 2, by: 1 }, Action::Merge);
+    assert!(offers(scope(), &current).unwrap().contains(&merge));
+    for foreign in [
+        Scope {
+            tenant_id: 2,
+            ..scope()
+        },
+        Scope {
+            owner: ActorId::new(3).unwrap(),
+            ..scope()
+        },
+        Scope {
+            mailbox: MailboxId::new(8).unwrap(),
+            ..scope()
+        },
+    ] {
+        assert_eq!(offers(foreign, &current), Err(InvalidSnapshot));
+        let forged = Offer {
+            scope: foreign,
+            ..merge
+        };
+        assert_eq!(
+            plan(scope(), &current, forged, Some(forged)),
+            Err(Rejection::Unavailable)
+        );
+        let keys = [Dismissal {
+            scope: foreign,
+            rule_id: 2,
+        }];
+        let mixed = Snapshot {
+            dismissals: &keys,
+            ..snapshot(&rows)
+        };
+        assert_eq!(offers(scope(), &mixed), Err(InvalidSnapshot));
+    }
+    first.stop_processing = false;
+    let changed = [first, later.clone()];
+    assert_eq!(
+        plan(scope(), &snapshot(&changed), merge, Some(merge)),
+        Err(Rejection::Unavailable)
+    );
+    let mut foreign = rule(3, &conditions);
+    foreign.mailbox = MailboxId::new(8).unwrap();
+    let mixed = [later, foreign];
+    assert_eq!(
+        plan(scope(), &snapshot(&mixed), merge, Some(merge)),
+        Err(Rejection::InvalidSnapshot)
+    );
+}
+
+#[test]
+fn invalid_state_or_dismissal_inventory_rejects_the_snapshot() {
+    let conditions = all_mail();
+    let rows = [rule(1, &conditions)];
+    let invalid = Scope {
+        tenant_id: 0,
+        ..scope()
+    };
+    assert_eq!(
+        offers(
+            invalid,
+            &Snapshot {
+                scope: invalid,
+                ..snapshot(&rows)
+            }
+        ),
+        Err(InvalidSnapshot)
+    );
+    assert_eq!(
+        offers(
+            scope(),
+            &Snapshot {
+                revision: 0,
+                ..snapshot(&rows)
+            }
+        ),
+        Err(InvalidSnapshot)
+    );
+    let key = Dismissal {
+        scope: scope(),
+        rule_id: 1,
+    };
+    for keys in [
+        vec![key, key],
+        vec![Dismissal { rule_id: 2, ..key }],
+        vec![key; 101],
+    ] {
+        assert_eq!(
+            offers(
+                scope(),
+                &Snapshot {
+                    dismissals: &keys,
+                    ..snapshot(&rows)
+                }
+            ),
+            Err(InvalidSnapshot)
+        );
+    }
+}
+
+#[test]
+fn full_inventory_accepts_one_dismissal_per_rule() {
+    let conditions = all_mail();
+    let rows = (1..=100)
+        .map(|id| {
+            let mut row = rule(id, &conditions);
+            row.enabled_for = Some(Duration::MAX);
+            row.stop_processing = true;
+            row
+        })
+        .collect::<Vec<_>>();
+    let keys = (1..=100)
+        .map(|rule_id| Dismissal {
+            scope: scope(),
+            rule_id,
+        })
+        .collect::<Vec<_>>();
+    // All rules are dead and the first stop shadows the 99 successors.
+    assert_eq!(offers(scope(), &snapshot(&rows)).unwrap().len(), 597);
+    let current = Snapshot {
+        dismissals: &keys,
+        ..snapshot(&rows)
+    };
+    assert!(offers(scope(), &current).unwrap().is_empty());
+}
+
+#[test]
+fn malformed_operands_in_hidden_rows_block_the_whole_review() {
+    let conditions = all_mail();
+    let mut dead = rule(1, &conditions);
+    dead.enabled_for = Some(Duration::MAX);
+    let check = |program: &RuleConditionProgram| {
+        let mut hidden = rule(2, program);
+        hidden.enabled = false;
+        hidden.dismissed = true;
+        let rows = [dead.clone(), hidden];
+        assert_eq!(offers(scope(), &snapshot(&rows)), Err(InvalidSnapshot));
+    };
+    check(&serde_json::from_value(json!({"field":"list_id","op":"equals","value":""})).unwrap());
+    for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        check(&RuleConditionProgram::RuleConditionNodeArray(vec![
+            RuleConditionNode::RuleConditionLeaf(RuleConditionLeaf {
+                field: "spam_score".into(),
+                op: "gt".into(),
+                value: Some(RuleConditionValue::Float64(number)),
+            }),
+        ]));
+    }
+}
+
+#[test]
+fn condition_budgets_include_group_roots_and_escaped_json_bytes() {
+    let check = |value| {
+        let program = serde_json::from_value(value).unwrap();
+        diagnose(mailbox(), &[rule(1, &program)])
+    };
+    let leaf = json!({"field":"subject","op":"equals","value":"x"});
+    let mut nested = leaf.clone();
+    for _ in 0..8 {
+        nested = json!({"conditions":[nested]});
+    }
+    assert!(check(nested.clone()).is_ok());
+    assert_eq!(check(json!({"conditions":[nested]})), Err(InvalidSnapshot));
+    assert!(check(json!({"conditions":vec![leaf.clone(); 19]})).is_ok());
+    assert_eq!(
+        check(json!({"conditions":vec![leaf; 20]})),
+        Err(InvalidSnapshot)
+    );
+    let subject = |text: &str| json!({"field":"subject","op":"equals","value":text});
+    let room = 16_384 - serde_json::to_vec(&subject("")).unwrap().len();
+    assert!(check(subject(&"x".repeat(room))).is_ok());
+    assert_eq!(check(subject(&"x".repeat(room + 1))), Err(InvalidSnapshot));
+    assert_eq!(check(subject(&"\n".repeat(room))), Err(InvalidSnapshot));
+    assert_eq!(check(subject("a\0b")), Err(InvalidSnapshot));
 }
