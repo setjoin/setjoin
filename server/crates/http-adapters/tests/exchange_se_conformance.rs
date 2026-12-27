@@ -66,11 +66,11 @@
 //! ~~~
 #![forbid(unsafe_code)]
 
-use crate::drive_git_handler::{RepositoryAccess, LFS_MEDIA_TYPE};
-use crate::exchange_protocol_router::{
+use setjoin_http_adapters::drive_git_handler::{RepositoryAccess, LFS_MEDIA_TYPE};
+use setjoin_http_adapters::exchange_protocol_router::{
     ExchangeProtocolRouter, GitRepository, ProtocolHost, ProtocolSurfaceFlags,
 };
-use crate::{Body, BoxError, ClientIdentity, RequestContext};
+use setjoin_http_adapters::{Body, BoxError, ClientIdentity, RequestContext};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, StreamBody};
 use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, HOST, WWW_AUTHENTICATE};
