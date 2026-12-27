@@ -196,7 +196,7 @@ impl Access<'_> {
         // A second assignment could contribute OU reach to a confined grant.
         if !self.direct
             || self.user != self.admin
-            || self.user.1 != binding.generation
+            || self.user.1 == Generation(0)
             || self.domain != Some(tenant)
             || self.admin_scope != Some(tenant)
             || self.roles != 1
@@ -828,6 +828,16 @@ mod tests {
             permissions: &grants,
         };
         assert_eq!(valid.require_direct_user(b), Ok(()));
+        let other_gen = (actor.0, Generation(b.generation.0.saturating_add(1)));
+        assert_eq!(
+            Access {
+                user: other_gen,
+                admin: other_gen,
+                ..valid
+            }
+            .require_direct_user(b),
+            Ok(())
+        );
         assert_eq!(
             Access {
                 permissions: &set(SYSTEM_PERMISSIONS),
