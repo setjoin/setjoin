@@ -598,6 +598,28 @@ per formula, 4096 per MDX string, 256 per member and 128 per connection name.
 Four call levels share 254 members and 128 set items. Ranks run from 1 to 128.
 The module's unit tests cover scope, availability, syntax and bounds. It opens
 no connection and leaves workbook evaluation and XLSX handoff unchanged.
+## XLSX database functions (X26 Stage A, #1100)
+
+[`xlsx_db_funcs_verify`](src/xlsx_db_funcs_verify.rs) evaluates `DSUM`,
+`DAVERAGE`, `DCOUNT`, `DGET`, `DMIN` and `DMAX` on decoded cell grids in
+memory. `verify` compares the result with an independent typed observation,
+including the exact Excel error. Admission and engine failures return `Err`.
+The module has no route, storage access or feature activation.
+
+Each rectangular grid includes a header and at least one further row. Office
+requires unique, nonblank, case-insensitive database labels even for a
+one-based field index. Criteria may repeat a label to intersect bounds.
+The [spreadsheet engine](../../spreadsheet/DOX.md#database-functions-x26-1100)
+applies all tests within a row and accepts any matching row once. Missing
+fields and empty `DGET` selections give `#VALUE!`. Multiple `DGET` matches
+give `#NUM!` even when the first target is an error. `DAVERAGE` without
+numeric matches gives `#DIV/0!`.
+
+Limits include headers. Both grids allow 128 columns. The database allows
+4,096 rows and 8,192 cells, and criteria allow 256 rows and 4,096 cells.
+The field and both grids share a 4 MiB UTF-8 text budget. Run the synthetic
+cases with `cargo test --locked -p setjoin-office --lib xlsx_db_funcs_verify`
+in `server/`. Native Excel qualification remains pending.
 
 ## Pinned XLSX handoff (#1067)
 
