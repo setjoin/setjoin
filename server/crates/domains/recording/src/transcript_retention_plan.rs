@@ -1,11 +1,11 @@
-//! Retention preview for one completed Meet recording and its transcript.
+//! Retention previews for Meet recordings, transcripts and compliance records.
 //! Supply a complete, trusted snapshot, including current grants, consent and
-//! all applicable holds. Recheck these facts and the exact recording and
-//! transcript versions at use time, under the writer's fence for mutations.
+//! all applicable holds. Recheck these facts and the exact artifact versions
+//! at use time, under the writer's fence for mutations.
 //! This module accepts no transcript text and performs no storage operations.
 #![forbid(unsafe_code)]
 
-use setjoin_contracts::ids::{ActorId, RecordingId};
+use setjoin_contracts::ids::{ActorId, Digest, RecordingId};
 use std::collections::BTreeMap;
 
 pub const MAX_PARTICIPANTS: usize = 500;
@@ -17,7 +17,8 @@ pub enum LegalHold {
     Unknown,
     /// Every applicable hold has been checked and none is active.
     Clear,
-    /// Any active hold protects both originals.
+    /// Protects both originals in a playback snapshot, or the specified artifact
+    /// in a migration inventory.
     Active,
 }
 
@@ -60,19 +61,19 @@ pub enum Retention {
 }
 
 impl Retention {
-    fn action(self, snapshot: &RecordingSnapshot<'_>, now_secs: i64) -> Result<Action, PlanError> {
+    fn action(self, start_secs: i64, hold: LegalHold, now_secs: i64) -> Result<Action, PlanError> {
         let expired = match self {
             Self::Indefinite => false,
             Self::Days(days) if days <= 0 => return Err(PlanError::InvalidRetention),
             Self::Days(days) => {
                 let deadline = days
                     .checked_mul(SECONDS_PER_DAY)
-                    .and_then(|secs| snapshot.ended_at_secs.checked_add(secs))
+                    .and_then(|secs| start_secs.checked_add(secs))
                     .ok_or(PlanError::TimestampOverflow)?;
                 now_secs >= deadline
             }
         };
-        match snapshot.hold {
+        match hold {
             LegalHold::Unknown => Err(PlanError::UnknownHold),
             LegalHold::Active => Ok(Action::Hold),
             LegalHold::Clear if expired => Ok(Action::Purge),
@@ -179,8 +180,9 @@ pub fn plan_transcript_retention(
     if segment_count > MAX_SEGMENTS {
         return Err(PlanError::TooManySegments);
     }
-    let mut recording = policy.recording.action(&snapshot, now_secs)?;
-    let mut transcript = policy.transcript.action(&snapshot, now_secs)?;
+    let action = |period: Retention| period.action(snapshot.ended_at_secs, snapshot.hold, now_secs);
+    let mut recording = action(policy.recording)?;
+    let mut transcript = action(policy.transcript)?;
 
     let mut roster = BTreeMap::new();
     for &participant in snapshot.participants {
@@ -240,6 +242,126 @@ pub fn plan_transcript_retention(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactClass {
+    Recording,
+    Transcript,
+    ComplianceRecord,
+}
+
+/// Named slots require a complete inventory, even for identical content.
+#[derive(Clone, Copy)]
+pub struct MigrationArtifacts<T> {
+    pub recording: T,
+    pub transcript: T,
+    pub compliance_record: T,
+}
+
+/// Trusted inventory entry. Include inherited holds on each applicable artifact.
+#[derive(Clone, Copy)]
+pub struct ArtifactSnapshot {
+    pub tenant_id: i64,
+    pub recording: RecordingId,
+    pub class: ArtifactClass,
+    pub sha256: Digest,
+    pub hold: LegalHold,
+}
+
+#[derive(Clone, Copy)]
+pub struct ArtifactMigration {
+    pub source: ArtifactSnapshot,
+    /// Independently measured destination. Use None for failed or missing copies.
+    pub destination: Option<ArtifactSnapshot>,
+    /// Original policy clock in Unix seconds. Migration never restarts it.
+    pub retention_start_secs: i64,
+    pub retention: Retention,
+}
+
+#[derive(Clone, Copy)]
+pub struct MigrationDecision {
+    /// Exact identity with the union of source and destination holds.
+    pub artifact: ArtifactSnapshot,
+    pub action: Action,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationError {
+    MissingDestination(ArtifactClass),
+    ScopeMismatch(ArtifactClass),
+    ClassMismatch(ArtifactClass),
+    InvalidChecksum(ArtifactClass),
+    Retention(ArtifactClass, PlanError),
+}
+
+/// Preview logical retention for one authenticated tenant and recording.
+/// Any failed verification rejects the entire preview with the affected slot.
+/// A hold stays with its own artifact and vetoes purge across the inventory.
+/// Recheck every binding, hold and policy under the writer's fence before use.
+pub fn plan_migration_retention(
+    tenant_id: i64,
+    recording: RecordingId,
+    artifacts: &MigrationArtifacts<ArtifactMigration>,
+    now_secs: i64,
+) -> Result<MigrationArtifacts<MigrationDecision>, MigrationError> {
+    let plan = |class, migration: &ArtifactMigration| {
+        let source = migration.source;
+        let destination = migration
+            .destination
+            .ok_or(MigrationError::MissingDestination(class))?;
+        for entry in [source, destination] {
+            if tenant_id <= 0 || entry.tenant_id != tenant_id || entry.recording != recording {
+                return Err(MigrationError::ScopeMismatch(class));
+            }
+            if entry.class != class {
+                return Err(MigrationError::ClassMismatch(class));
+            }
+        }
+        if source.sha256.0 == [0; 32] || destination.sha256 != source.sha256 {
+            return Err(MigrationError::InvalidChecksum(class));
+        }
+        if !(0..=now_secs).contains(&migration.retention_start_secs) {
+            return Err(MigrationError::Retention(
+                class,
+                PlanError::InvalidRecordingTime,
+            ));
+        }
+        let hold = match (source.hold, destination.hold) {
+            (LegalHold::Active, _) | (_, LegalHold::Active) => LegalHold::Active,
+            (LegalHold::Clear, LegalHold::Clear) => LegalHold::Clear,
+            _ => LegalHold::Unknown,
+        };
+        let action = migration
+            .retention
+            .action(migration.retention_start_secs, hold, now_secs)
+            .map_err(|error| MigrationError::Retention(class, error))?;
+        Ok(MigrationDecision {
+            artifact: ArtifactSnapshot { hold, ..source },
+            action,
+        })
+    };
+    let mut decisions = MigrationArtifacts {
+        recording: plan(ArtifactClass::Recording, &artifacts.recording)?,
+        transcript: plan(ArtifactClass::Transcript, &artifacts.transcript)?,
+        compliance_record: plan(
+            ArtifactClass::ComplianceRecord,
+            &artifacts.compliance_record,
+        )?,
+    };
+    let slots = [
+        &mut decisions.recording,
+        &mut decisions.transcript,
+        &mut decisions.compliance_record,
+    ];
+    if slots.iter().any(|slot| slot.action == Action::Hold) {
+        for slot in slots {
+            if slot.action == Action::Purge {
+                slot.action = Action::Retain;
+            }
+        }
+    }
+    Ok(decisions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +401,213 @@ mod tests {
             hold: LegalHold::Clear,
             participants,
             segments,
+        }
+    }
+
+    fn migrations() -> MigrationArtifacts<ArtifactMigration> {
+        let entry = |class, byte, retention_start_secs, retention| {
+            let source = ArtifactSnapshot {
+                tenant_id: 7,
+                recording: RecordingId::new(71).unwrap(),
+                class,
+                sha256: Digest([byte; 32]),
+                hold: LegalHold::Clear,
+            };
+            ArtifactMigration {
+                source,
+                destination: Some(source),
+                retention_start_secs,
+                retention,
+            }
+        };
+        MigrationArtifacts {
+            recording: entry(ArtifactClass::Recording, 1, 100, Days(2)),
+            transcript: entry(ArtifactClass::Transcript, 2, 100, Days(1)),
+            compliance_record: entry(ArtifactClass::ComplianceRecord, 3, 200, Days(2)),
+        }
+    }
+
+    fn migrate(
+        artifacts: &MigrationArtifacts<ArtifactMigration>,
+        now: i64,
+    ) -> Result<MigrationArtifacts<MigrationDecision>, MigrationError> {
+        plan_migration_retention(7, RecordingId::new(71).unwrap(), artifacts, now)
+    }
+
+    #[test]
+    fn migration_uses_each_original_clock_policy_and_checksum() -> Result<(), MigrationError> {
+        let mut entries = migrations();
+        for (now, expected) in [
+            (86_499, [Retain, Retain, Retain]),
+            (86_500, [Retain, Purge, Retain]),
+            (172_900, [Purge, Purge, Retain]),
+            (173_000, [Purge, Purge, Purge]),
+        ] {
+            let plan = migrate(&entries, now)?;
+            let slots = [plan.recording, plan.transcript, plan.compliance_record];
+            assert_eq!(slots.map(|slot| slot.action), expected);
+            assert_eq!(
+                slots.map(|slot| slot.artifact.sha256),
+                [1, 2, 3].map(|b| Digest([b; 32]))
+            );
+        }
+        entries.compliance_record.retention = Indefinite;
+        assert_eq!(
+            migrate(&entries, i64::MAX)?.compliance_record.action,
+            Retain
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn every_migration_hold_vetoes_purge_without_transferring_holds() -> Result<(), MigrationError>
+    {
+        use LegalHold::{Active, Clear};
+        // Two bits per class, one for each side of the migration.
+        for mask in 0..64 {
+            let mut entries = migrations();
+            let set_holds = |entry: &mut ArtifactMigration, bits: i32| {
+                entry.source.hold = if bits & 1 != 0 { Active } else { Clear };
+                entry.destination.as_mut().unwrap().hold =
+                    if bits & 2 != 0 { Active } else { Clear };
+            };
+            set_holds(&mut entries.recording, mask);
+            set_holds(&mut entries.transcript, mask >> 2);
+            set_holds(&mut entries.compliance_record, mask >> 4);
+            let plan = migrate(&entries, i64::MAX)?;
+            for (slot, bits) in [
+                (plan.recording, 0b000011),
+                (plan.transcript, 0b001100),
+                (plan.compliance_record, 0b110000),
+            ] {
+                let held = mask & bits != 0;
+                assert_eq!(slot.artifact.hold, if held { Active } else { Clear });
+                let expected = if held {
+                    Hold
+                } else if mask == 0 {
+                    Purge
+                } else {
+                    Retain
+                };
+                assert_eq!(slot.action, expected, "hold mask {mask}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migration_requires_positive_authenticated_scope_on_both_copies() {
+        let recording = RecordingId::new(71).unwrap();
+        let mut entries = migrations();
+        for tenant in [0, -1, 8] {
+            let mut inventory = migrations();
+            if tenant <= 0 {
+                inventory.recording.source.tenant_id = tenant;
+                inventory.recording.destination = Some(inventory.recording.source);
+            }
+            assert_eq!(
+                plan_migration_retention(tenant, recording, &inventory, i64::MAX).err(),
+                Some(MigrationError::ScopeMismatch(ArtifactClass::Recording))
+            );
+        }
+        let wrong_scope = Some(MigrationError::ScopeMismatch(ArtifactClass::Transcript));
+        entries.transcript.source.tenant_id = 8;
+        assert_eq!(migrate(&entries, i64::MAX).err(), wrong_scope);
+        entries = migrations();
+        entries.transcript.destination.as_mut().unwrap().tenant_id = 8;
+        assert_eq!(migrate(&entries, i64::MAX).err(), wrong_scope);
+        entries = migrations();
+        entries.transcript.destination.as_mut().unwrap().recording = RecordingId::new(72).unwrap();
+        assert_eq!(migrate(&entries, i64::MAX).err(), wrong_scope);
+    }
+
+    #[test]
+    fn failed_migration_never_borrows_another_class_or_checksum() {
+        use ArtifactClass::{ComplianceRecord, Recording, Transcript};
+        for class in [Recording, Transcript, ComplianceRecord] {
+            let mut entries = migrations();
+            let slot = match class {
+                Recording => &mut entries.recording,
+                Transcript => &mut entries.transcript,
+                ComplianceRecord => &mut entries.compliance_record,
+            };
+            slot.destination = None;
+            assert_eq!(
+                migrate(&entries, i64::MAX).err(),
+                Some(MigrationError::MissingDestination(class))
+            );
+        }
+        let mut entries = migrations();
+        // Identical bytes still cannot satisfy another class's migration.
+        entries.compliance_record.destination = Some(ArtifactSnapshot {
+            class: Transcript,
+            ..entries.compliance_record.source
+        });
+        assert_eq!(
+            migrate(&entries, i64::MAX).err(),
+            Some(MigrationError::ClassMismatch(ComplianceRecord))
+        );
+        entries = migrations();
+        entries.transcript.destination.as_mut().unwrap().sha256 = entries.recording.source.sha256;
+        assert_eq!(
+            migrate(&entries, i64::MAX).err(),
+            Some(MigrationError::InvalidChecksum(Transcript))
+        );
+        entries = migrations();
+        entries.recording.source.sha256 = Digest([0; 32]);
+        entries.recording.destination = Some(entries.recording.source);
+        assert_eq!(
+            migrate(&entries, i64::MAX).err(),
+            Some(MigrationError::InvalidChecksum(Recording))
+        );
+    }
+
+    #[test]
+    fn migration_hold_requires_two_clear_facts_or_preserves_an_active_hold(
+    ) -> Result<(), MigrationError> {
+        use LegalHold::{Active, Clear, Unknown};
+        for (source, destination) in [(Unknown, Clear), (Clear, Unknown), (Unknown, Unknown)] {
+            let mut entries = migrations();
+            entries.transcript.source.hold = source;
+            entries.transcript.destination.as_mut().unwrap().hold = destination;
+            assert_eq!(
+                migrate(&entries, i64::MAX).err(),
+                Some(MigrationError::Retention(
+                    ArtifactClass::Transcript,
+                    PlanError::UnknownHold
+                ))
+            );
+        }
+        for (source, destination) in [(Active, Unknown), (Unknown, Active)] {
+            let mut entries = migrations();
+            entries.transcript.source.hold = source;
+            entries.transcript.destination.as_mut().unwrap().hold = destination;
+            assert_eq!(migrate(&entries, i64::MAX)?.transcript.action, Hold);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migration_rejects_invalid_windows_even_when_held() {
+        let error = |reason| {
+            Some(MigrationError::Retention(
+                ArtifactClass::ComplianceRecord,
+                reason,
+            ))
+        };
+        let mut entries = migrations();
+        entries.compliance_record.source.hold = LegalHold::Active;
+        for (start, days, now, reason) in [
+            (-1, 1, 200, PlanError::InvalidRecordingTime),
+            (201, 1, 200, PlanError::InvalidRecordingTime),
+            (200, 0, 200, PlanError::InvalidRetention),
+            (200, -1, 200, PlanError::InvalidRetention),
+            (200, i64::MAX, 200, PlanError::TimestampOverflow),
+            (i64::MAX, 1, i64::MAX, PlanError::TimestampOverflow),
+        ] {
+            entries.compliance_record.retention_start_secs = start;
+            entries.compliance_record.retention = Days(days);
+            assert_eq!(migrate(&entries, now).err(), error(reason));
         }
     }
 
