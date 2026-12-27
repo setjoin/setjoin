@@ -109,7 +109,7 @@ pub(crate) trait ExchangeService: Send + Sync {
         endpoint: Endpoint<'a>,
         request: Request<Body>,
         ctx: &'a RequestContext,
-        id: &'a str,
+        id: String,
     ) -> AuthFuture<'a, Result<Response<Body>, ExchangeDenial>>;
 }
 
@@ -259,7 +259,9 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
             ));
         };
         request.headers_mut().remove(COOKIE);
-        let reply = self.dispatch_request(endpoint, request, ctx, id).await?;
+        let reply = self
+            .dispatch_request(endpoint, request, ctx, id.to_owned())
+            .await?;
         Ok(crate::exchange_protocols::with_request_id(reply, id))
     }
 }
@@ -270,7 +272,7 @@ impl<B: ExchangeBackend> ExchangeService for ServiceExchangeHostProvider<B> {
         endpoint: Endpoint<'a>,
         request: Request<Body>,
         ctx: &'a RequestContext,
-        id: &'a str,
+        id: String,
     ) -> AuthFuture<'a, Result<Response<Body>, ExchangeDenial>> {
         Box::pin(async move {
             let grant = self.admit(endpoint, request.headers(), ctx).await?;
@@ -285,7 +287,7 @@ impl<H: ServiceHost> ServiceGrant<H> {
         endpoint: Endpoint<'_>,
         mut request: Request<Body>,
         ctx: &RequestContext,
-        id: &str,
+        id: String,
     ) -> Result<Response<Body>, ExchangeDenial> {
         request.extensions_mut().insert(self.authenticated);
         let host = &mut self.host;
@@ -293,10 +295,10 @@ impl<H: ServiceHost> ServiceGrant<H> {
             Endpoint::Autodiscover | Endpoint::Oab(_) => {
                 let settings = host.directory().ok_or(Forbidden)?;
                 AutodiscoverOabService { enabled: true }
-                    .handle(request, host.mailbox(), ctx, id, |_| Some(settings))
+                    .handle(request, host.mailbox(), ctx, &id, |_| Some(settings))
                     .await
             }
-            Endpoint::Ews => dispatch_ews(host, request, ctx, id).await?,
+            Endpoint::Ews => dispatch_ews(host, request, ctx, &id).await?,
             Endpoint::Mapi => dispatch_mapi(host, self.current, request).await?,
             Endpoint::Eas => {
                 let (binding, session) = checked_device(host, self.current)?;

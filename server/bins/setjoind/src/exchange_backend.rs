@@ -22,7 +22,7 @@ use setjoin_http_adapters::{
     autodiscover_scp_adapter,
     drive_git_repo_adapter::{Grant, Repository},
     ews_batch_item_ops_adapter as batch, ews_delegate_ops_adapter as delegate,
-    ews_dispatch::EwsHost,
+    ews_dispatch::{EwsHost, MailboxScope},
     ews_folder_perms_adapter as folder,
     ews_oof_adapter::{DispatchError, EwsRequest},
     ews_streaming_notify_adapter as streaming,
@@ -113,7 +113,7 @@ impl ProductionExchangeBackend {
         endpoint: Endpoint<'_>,
         mut request: Request<Body>,
         ctx: &RequestContext,
-        id: &str,
+        id: String,
     ) -> Result<Response<Body>, ExchangeDenial> {
         use ExchangeDenial::{Forbidden, Unauthorized};
         if ctx.identity.proto != "https" || bearer(request.headers()).is_none() {
@@ -138,7 +138,7 @@ impl ProductionExchangeBackend {
             return Ok(response::empty_response(
                 StatusCode::NOT_IMPLEMENTED,
                 ctx.identity.proto,
-                id,
+                &id,
             ));
         }
         grant.dispatch(endpoint, request, ctx, id).await
@@ -471,6 +471,23 @@ impl Repository for NoRepository {
 }
 
 impl EwsHost for AccountHost {
+    fn mailbox_scope(&self, principal: &MailboxPrincipal) -> Option<MailboxScope> {
+        let key = self.account.key;
+        if principal != &self.principal
+            || key.actor != principal.actor()
+            || key.scope != ResourceScope::Mailbox(principal.mailbox())
+            || key.generation != principal.generation()
+            || self.account.tenant <= 0
+            || self.session.user.domain_id()? != self.account.tenant
+        {
+            return None;
+        }
+        Some(MailboxScope {
+            tenant_id: self.account.tenant,
+            mailbox: self.principal.mailbox(),
+        })
+    }
+
     async fn current_authority(&self, principal: &MailboxPrincipal) -> Option<AuthorityKey> {
         if principal != &self.principal {
             return None;

@@ -174,21 +174,25 @@ pub(super) async fn dispatch(
     let Some(endpoint) = ExchangeProtocolRouter::recognize(uri.path()) else {
         return reject(StatusCode::NOT_FOUND);
     };
-    let challenge = match endpoint {
+    let challenge = HeaderValue::from_static(match endpoint {
         Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => "Basic realm=\"setjoin-drive-git\"",
         Endpoint::Eas if matches!(provider, BoundProvider::Mailbox(_)) => {
             "Bearer realm=\"mailserver\""
         }
         Endpoint::Eas => "Basic realm=\"mailserver\"",
         _ => "Negotiate, Bearer realm=\"mailserver\"",
-    };
+    });
     let mapi = matches!(endpoint, Endpoint::Mapi);
     let result = match provider {
         BoundProvider::Mailbox(backend) => match gate {
-            Some(gate) => backend.dispatch(gate, endpoint, req, ctx, &id).await,
+            Some(gate) => backend.dispatch(gate, endpoint, req, ctx, id.clone()).await,
             None => Err(ExchangeDenial::Unauthorized),
         },
-        BoundProvider::Service(service) => service.dispatch_request(endpoint, req, ctx, &id).await,
+        BoundProvider::Service(service) => {
+            service
+                .dispatch_request(endpoint, req, ctx, id.clone())
+                .await
+        }
         BoundProvider::Explicit(provider) if credential(req.headers()).is_some() => {
             match provider.authenticate(endpoint, req.headers(), ctx).await {
                 Ok(mut session) if session.admits(endpoint) => {
@@ -208,9 +212,7 @@ pub(super) async fn dispatch(
     };
     if reply.status() == StatusCode::UNAUTHORIZED {
         reply.headers_mut().remove(ALLOW);
-        reply
-            .headers_mut()
-            .insert(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
+        reply.headers_mut().insert(WWW_AUTHENTICATE, challenge);
     }
     if mapi
         && matches!(

@@ -4,7 +4,7 @@
 
 use std::future::Future;
 
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Collected, Full, Limited};
 use hyper::body::Body as _;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
@@ -15,7 +15,7 @@ use setjoin_http_wire::ews_soap::{self, SoapError};
 use setjoin_http_wire::{input, response};
 
 use crate::ews_dispatch::NotificationStream;
-use crate::{Body, RequestContext};
+use crate::{Body, BoxError, RequestContext};
 
 #[derive(Default)]
 pub struct EwsHandler {
@@ -159,6 +159,14 @@ pub(super) fn refusal(
     reply
 }
 
+// Resolve Limited's boxed-error conversion for the concrete HTTP body before
+// the collector becomes part of either dispatch future.
+fn collect_response(
+    body: Body,
+) -> impl Future<Output = Result<Collected<bytes::Bytes>, BoxError>> + Send {
+    Limited::new(body, ews_soap::MAX_BODY_BYTES).collect()
+}
+
 /// An unavailable callback, missing result or wrong operation must never
 /// become a successful SOAP response. Keep live notifications streaming.
 pub(super) async fn finish(
@@ -188,7 +196,7 @@ pub(super) async fn finish(
         }
     } else {
         let body = std::mem::take(reply.body_mut());
-        let Ok(collected) = Limited::new(body, ews_soap::MAX_BODY_BYTES).collect().await else {
+        let Ok(collected) = collect_response(body).await else {
             return internal();
         };
         let bytes = collected.to_bytes();
