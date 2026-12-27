@@ -1243,15 +1243,15 @@ mod tests {
 
     #[test]
     fn disjoint_internal_domains_reject_without_wedging_floor_or_clock() -> Result<(), Denial> {
-        let ceiling = PolicySpec {
+        let ceiling = Policy {
             internal_domains: &["home.test", "branch.test"],
             ..POLICY
         };
-        let home_only = PolicySpec {
+        let home_only = Policy {
             internal_domains: &["home.test"],
             ..ceiling
         };
-        let branch_only = PolicySpec {
+        let branch_only = Policy {
             internal_domains: &["branch.test"],
             ..ceiling
         };
