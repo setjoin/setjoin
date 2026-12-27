@@ -27,6 +27,7 @@ pub mod ink_undo_oplog;
 pub mod note_audio_anchor;
 pub mod note_canvas_layout;
 pub mod note_dual_sync;
+pub mod note_offline_merge;
 pub mod notebook_export_cap;
 pub mod notebook_share_cap;
 pub mod notebook_share_link_guard;
