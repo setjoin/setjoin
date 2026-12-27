@@ -834,6 +834,19 @@ complete, current set of public IP addresses. `HttpsPreflight` reports only
 eligibility. Stage A performs no DNS, fetch or provider execution and leaves
 workbook recalculation unchanged. Any future transport must pin the checked
 addresses, verify TLS for the approved name and disable redirects and proxies.
+## XLSX information verifier (X25, #1099)
+
+[`xlsx_info_funcs_verify::Verifier`](src/xlsx_info_funcs_verify.rs) checks
+resolved calls against the [X25 contract](../../spreadsheet/DOX.md#information-and-sheet-attributes-x25-1099)
+in memory. Pass a workbook, formula location, typed arguments and the observed
+result to `verify`. Recalculate before reading formula values. Stale or circular
+references fail verification separately from Excel errors. Check predicates
+element by element. `TYPE` accepts a whole array and `CELL` uses the upper-left
+cell of a range.
+
+`INFO` exposes only worksheet count and calculation mode. `CELL` exposes
+coordinates, contents, type and format classification. The filename is always
+empty. Neither function reads host metadata. Stage A adds no runtime wiring.
 
 ## MS Compatibility gradient (#1535)
 
