@@ -27,6 +27,7 @@ pub enum PdfReadOnlyReason {
     XfaForm,
     EmbeddedFiles,
     RichMedia,
+    CompressedObjectStream,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,7 @@ pub struct PdfRiskFlags {
     pub xfa_form: bool,
     pub embedded_files: bool,
     pub rich_media: bool,
+    pub compressed_object_stream: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,15 +110,19 @@ impl PdfRiskFlags {
                 .iter()
                 .position(|&b| whitespace(b) || b"()<>[]{}%".contains(&b));
             let name = &tail[..end.unwrap_or(tail.len())];
-            let mut decoded = [0; b"EmbeddedFiles".len()];
+            let mut decoded = [0; b"FileAttachment".len()];
             match decode_name(name, &mut decoded) {
                 Some(b"Encrypt") => flags.encrypted = true,
                 Some(b"JavaScript" | b"JS") => flags.javascript = true,
                 Some(b"Launch") => flags.launch_action = true,
                 Some(b"OpenAction") => flags.open_action = true,
                 Some(b"XFA") => flags.xfa_form = true,
-                Some(b"EmbeddedFiles") => flags.embedded_files = true,
+                Some(b"EmbeddedFiles" | b"EmbeddedFile" | b"EF" | b"FileAttachment" | b"AF") => {
+                    flags.embedded_files = true
+                }
                 Some(b"RichMedia") => flags.rich_media = true,
+                // The byte scan cannot inspect names inside compressed objects.
+                Some(b"ObjStm") => flags.compressed_object_stream = true,
                 _ => {}
             }
         }
@@ -133,6 +139,7 @@ impl PdfRiskFlags {
             (self.xfa_form, XfaForm),
             (self.embedded_files, EmbeddedFiles),
             (self.rich_media, RichMedia),
+            (self.compressed_object_stream, CompressedObjectStream),
         ]
         .into_iter()
         .filter_map(|(found, reason)| found.then_some(reason))
@@ -141,18 +148,23 @@ impl PdfRiskFlags {
 }
 
 // PDF names may escape individual bytes as #xx. Bound scratch space by the
-// longest recognized name and never match a truncated prefix.
+// longest recognized name and reject overflow instead of truncating.
 fn decode_name<'a>(name: &[u8], buf: &'a mut [u8]) -> Option<&'a [u8]> {
     let mut bytes = name.iter().copied();
     let mut len = 0;
     while let Some(byte) = bytes.next() {
-        *buf.get_mut(len)? = if byte == b'#' {
+        let decoded = if byte == b'#' {
             let hi = char::from(bytes.next()?).to_digit(16)?;
             let lo = char::from(bytes.next()?).to_digit(16)?;
             (hi * 16 + lo) as u8
         } else {
             byte
         };
+        // PDF forbids #00, but C-string readers may interpret the prefix.
+        if decoded == 0 {
+            break;
+        }
+        *buf.get_mut(len)? = decoded;
         len += 1;
     }
     buf.get(..len)
@@ -260,7 +272,13 @@ mod tests {
             ("OpenAction", OpenAction),
             ("XFA", XfaForm),
             ("EmbeddedFiles", EmbeddedFiles),
+            ("EmbeddedFile", EmbeddedFiles),
+            ("EF", EmbeddedFiles),
+            ("FileAttachment", EmbeddedFiles),
+            ("AF", EmbeddedFiles),
             ("RichMedia", RichMedia),
+            ("ObjStm", CompressedObjectStream),
+            ("Obj#53tm", CompressedObjectStream),
             ("J#53", JavaScript),
             ("#4aavaScript", JavaScript),
         ] {
@@ -276,10 +294,25 @@ mod tests {
     }
 
     #[test]
+    fn escaped_nul_terminates_even_a_full_length_name() {
+        for (name, reason) in [
+            ("JS#00", JavaScript),
+            ("JS#00suffix", JavaScript),
+            ("ObjStm#00", CompressedObjectStream),
+            ("FileAttachment#00suffix", EmbeddedFiles),
+        ] {
+            let pdf = format!("%PDF-2.0\n/{name}\n%%EOF");
+            assert_eq!(inspect(pdf.as_bytes()), ReadOnly(vec![reason]));
+        }
+    }
+
+    #[test]
     fn flags_deduplicate_aliases_and_report_in_policy_order() {
-        let pdf = b"%PDF-1.7\n/RichMedia[/JS/JavaScript]/XFA%comment\n/EmbeddedFiles<</OpenAction/Launch/Encrypt\0/JS\n%%EOF";
+        let pdf = b"%PDF-1.7\n/ObjStm/RichMedia[/JS/JavaScript]/XFA%comment\n\
+                    /EmbeddedFiles/EF<</OpenAction/Launch/Encrypt\0/JS/Obj#53tm\n%%EOF";
         let report = inspect_pdf_package(pdf, PdfAdmissionLimits::default());
         assert!(report.flags.javascript && report.flags.encrypted);
+        assert!(report.flags.embedded_files && report.flags.compressed_object_stream);
         assert_eq!(
             report.outcome,
             ReadOnly(vec![
@@ -289,7 +322,8 @@ mod tests {
                 OpenAction,
                 XfaForm,
                 EmbeddedFiles,
-                RichMedia
+                RichMedia,
+                CompressedObjectStream
             ])
         );
     }

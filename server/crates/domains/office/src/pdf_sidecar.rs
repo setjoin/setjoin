@@ -154,7 +154,11 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
     fn output(&self, path: &Path) -> PdfResult<PathBuf> {
         let leaf = path.file_name().ok_or(PdfSidecarError::PathOutsideRoot)?;
         let parent = path.parent().ok_or(PdfSidecarError::PathOutsideRoot)?;
-        let out = self.resolve(parent)?.join(leaf);
+        let parent = self.resolve(parent)?;
+        if !parent.is_dir() {
+            return Err(PdfSidecarError::PathOutsideRoot);
+        }
+        let out = parent.join(leaf);
         match out.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(out),
             Err(e) => Err(e.into()),
@@ -237,7 +241,19 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
 pub struct PdfcraftCliSidecar {
     pub binary_path: Option<PathBuf>,
     pub timeout: Duration,
-    pub max_output_bytes: usize,
+    pub max_stdout_bytes: usize,
+    pub max_output_file_bytes: usize,
+}
+
+impl Default for PdfcraftCliSidecar {
+    fn default() -> Self {
+        Self {
+            binary_path: None,
+            timeout: Duration::from_secs(5),
+            max_stdout_bytes: 64 * 1024,
+            max_output_file_bytes: 64 * 1024 * 1024,
+        }
+    }
 }
 
 impl PdfcraftCliSidecar {
@@ -272,7 +288,7 @@ impl PdfcraftCliSidecar {
             .stdout
             .take()
             .ok_or(PdfSidecarError::Io(io::ErrorKind::BrokenPipe))?;
-        let limit = (self.max_output_bytes as u64).saturating_add(1);
+        let limit = (self.max_stdout_bytes as u64).saturating_add(1);
         let (send, receive) = mpsc::channel();
         // A descendant may retain the pipe after the child exits. Never join
         // a blocked reader on the timeout path.
@@ -289,7 +305,7 @@ impl PdfcraftCliSidecar {
                     PdfSidecarError::Io(io::ErrorKind::BrokenPipe)
                 }
             })??;
-        if bytes.len() > self.max_output_bytes {
+        if bytes.len() > self.max_stdout_bytes {
             return Err(PdfSidecarError::OutputLimitExceeded);
         }
         // EOF can precede exit. Keep the same deadline even for a child
@@ -317,18 +333,23 @@ impl PdfcraftCliSidecar {
             .ok_or(PdfSidecarError::MalformedOutput)
     }
 
-    fn produce(&self, command: &mut Command, out: &Path) -> PdfResult<PdfOutput> {
+    fn produce(&self, command: &mut Command, out: &Path, work_root: &Path) -> PdfResult<PdfOutput> {
         self.run(command)?;
         let metadata = fs::symlink_metadata(out).map_err(|_| PdfSidecarError::MalformedOutput)?;
+        // symlink_metadata checks the leaf but follows intermediate symlinks.
+        let canonical = out
+            .canonicalize()
+            .map_err(|_| PdfSidecarError::PathOutsideRoot)?;
+        if canonical != out || !canonical.starts_with(work_root) {
+            return Err(PdfSidecarError::PathOutsideRoot);
+        }
         if !metadata.is_file() || metadata.len() == 0 {
             return Err(PdfSidecarError::MalformedOutput);
         }
-        if metadata.len() > self.max_output_bytes as u64 {
+        if metadata.len() > self.max_output_file_bytes as u64 {
             return Err(PdfSidecarError::OutputLimitExceeded);
         }
-        Ok(PdfOutput {
-            path: out.to_owned(),
-        })
+        Ok(PdfOutput { path: canonical })
     }
 }
 
@@ -354,7 +375,7 @@ impl PdfEngineSidecar for PdfcraftCliSidecar {
             .arg(request.dpi.to_string())
             .arg("--out")
             .arg(&request.out);
-        self.produce(&mut command, &request.out)
+        self.produce(&mut command, &request.out, admitted.work_root())
     }
 
     fn edit_pages(&self, admitted: &Admitted<PdfEditRequest>) -> PdfResult<PdfOutput> {
@@ -369,14 +390,14 @@ impl PdfEngineSidecar for PdfcraftCliSidecar {
                 }
             };
         }
-        self.produce(&mut command, &request.out)
+        self.produce(&mut command, &request.out, admitted.work_root())
     }
 
     fn combine(&self, admitted: &Admitted<PdfCombineRequest>) -> PdfResult<PdfOutput> {
         let mut command = self.command(admitted, "combine")?;
         let request = admitted.request();
         command.args(&request.files).arg("--out").arg(&request.out);
-        self.produce(&mut command, &request.out)
+        self.produce(&mut command, &request.out, admitted.work_root())
     }
 
     fn audit_redactions(&self, admitted: &Admitted<PdfFileRequest>) -> PdfResult<PdfAuditResponse> {

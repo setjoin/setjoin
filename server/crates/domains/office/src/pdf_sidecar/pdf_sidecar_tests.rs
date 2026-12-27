@@ -153,13 +153,26 @@ fn read_only_allows_inspection_but_blocks_every_write() -> PdfResult<()> {
 }
 
 #[test]
+fn object_streams_block_edits_and_combines_before_dispatch() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let service = workspace.service(Spy::default())?;
+    let blocked = || AdmissionReadOnly(vec![PdfReadOnlyReason::CompressedObjectStream]);
+    for (version, name) in [("1.5", "ObjStm"), ("2.0", "Obj#53tm")] {
+        let pdf = format!("%PDF-{version}\n<</Type/{name}>>\n%%EOF");
+        fs::write(workspace.0.join(RISKY), pdf)?;
+        assert_eq!(service.edit_pages(edit(RISKY, "copy.pdf")), Err(blocked()));
+        assert_eq!(service.combine(combine(&[SAFE, RISKY])), Err(blocked()));
+    }
+    assert_eq!(service.engine.0.get(), 0);
+    Ok(())
+}
+
+#[test]
 fn disabled_cli_still_requires_admission() -> PdfResult<()> {
     let workspace = Workspace::new()?;
-    let mut service = workspace.service(PdfcraftCliSidecar {
-        binary_path: None,
-        timeout: Duration::from_secs(2),
-        max_output_bytes: 100,
-    })?;
+    let mut service = workspace.service(PdfcraftCliSidecar::default())?;
+    assert_eq!(service.engine.max_stdout_bytes, 64 * 1024);
+    assert_eq!(service.engine.max_output_file_bytes, 64 * 1024 * 1024);
     assert_eq!(service.info(file(SAFE)), Err(Disabled));
     assert_eq!(
         service.info(file("absent.pdf")),
@@ -170,6 +183,16 @@ fn disabled_cli_still_requires_admission() -> PdfResult<()> {
         service.info(file(SAFE)),
         Err(AdmissionRejected(PdfRejectionReason::Oversized))
     );
+    Ok(())
+}
+
+#[test]
+fn regular_file_cannot_be_an_output_parent() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let service = workspace.service(Spy::default())?;
+    let out = Path::new(SAFE).join("copy.pdf");
+    assert_eq!(service.edit_pages(edit(SAFE, out)), Err(PathOutsideRoot));
+    assert_eq!(service.engine.0.get(), 0);
     Ok(())
 }
 
@@ -225,9 +248,28 @@ mod cli {
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
         workspace.service(PdfcraftCliSidecar {
             binary_path: Some(binary),
-            timeout: Duration::from_secs(5),
-            max_output_bytes: 128,
+            ..PdfcraftCliSidecar::default()
         })
+    }
+
+    #[test]
+    fn rejects_output_directory_swapped_for_a_symlink_even_within_root() -> PdfResult<()> {
+        let outside = Workspace::new()?;
+        for escape in [true, false] {
+            let workspace = Workspace::new()?;
+            let output = workspace.0.join("output");
+            fs::create_dir(&output)?;
+            let target = if escape { &outside } else { &workspace };
+            let target = target.0.canonicalize()?;
+            std::os::unix::fs::symlink(&target, workspace.0.join("redirect"))?;
+            // Both targets contain a regular file that would pass a leaf-only check.
+            let swap = "/bin/mv output original\n/bin/mv redirect output";
+            let service = cli(&workspace, swap)?;
+            let out = Path::new("output").join(SAFE);
+            assert_eq!(service.edit_pages(edit(SAFE, out)), Err(PathOutsideRoot));
+            assert_eq!(output.canonicalize()?, target);
+        }
+        Ok(())
     }
 
     #[test]
@@ -313,17 +355,41 @@ mod cli {
     fn enforces_exit_and_output_limits() -> PdfResult<()> {
         let workspace = Workspace::new()?;
         let mut service = cli(&workspace, r#"printf '{"page_count":1}'"#)?;
-        service.engine.max_output_bytes = br#"{"page_count":1}"#.len();
+        service.engine.max_stdout_bytes = br#"{"page_count":1}"#.len();
         assert_eq!(service.info(file(SAFE))?.page_count, 1);
-        service.engine.max_output_bytes -= 1;
+        service.engine.max_stdout_bytes -= 1;
         assert_eq!(service.info(file(SAFE)), Err(OutputLimitExceeded));
         let service = cli(&workspace, "exit 23")?;
         assert_eq!(service.info(file(SAFE)), Err(NonZeroExit(Some(23))));
         let service = cli(&workspace, "exit 0")?;
         assert_eq!(service.render_page(render(SAFE)), Err(MalformedOutput));
         let mut service = cli(&workspace, r#"printf abcd > "$8""#)?;
-        service.engine.max_output_bytes = 3;
+        service.engine.max_output_file_bytes = 3;
         assert_eq!(service.render_page(render(SAFE)), Err(OutputLimitExceeded));
+        Ok(())
+    }
+
+    #[test]
+    fn stdout_and_output_file_limits_are_independent_and_inclusive() -> PdfResult<()> {
+        let workspace = Workspace::new()?;
+        let mut service = cli(&workspace, r#"printf abcdef > "$4"; printf abcd"#)?;
+        service.engine.max_stdout_bytes = 4;
+        service.engine.max_output_file_bytes = 6;
+        let copy = service.edit_pages(edit(SAFE, "copy.pdf"))?;
+        assert_eq!(fs::read(copy.path)?, b"abcdef");
+
+        service.engine.max_stdout_bytes = 3;
+        service.engine.max_output_file_bytes = 8;
+        assert_eq!(
+            service.edit_pages(edit(SAFE, "stdout.pdf")),
+            Err(OutputLimitExceeded)
+        );
+        service.engine.max_stdout_bytes = 8;
+        service.engine.max_output_file_bytes = 5;
+        assert_eq!(
+            service.edit_pages(edit(SAFE, "file.pdf")),
+            Err(OutputLimitExceeded)
+        );
         Ok(())
     }
 

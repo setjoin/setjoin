@@ -139,12 +139,16 @@ a missing `%PDF-` marker, versions outside 1.0–1.7 and 2.0, and a missing
 `%%EOF` after the header. Defaults allow 64 MiB and require the complete
 markers within the first and last 1,024 bytes respectively.
 
-The byte scan matches entire PDF names, including `#xx` escapes. Encryption,
-JavaScript (`/JS` or `/JavaScript`), Launch, OpenAction, XFA, EmbeddedFiles
-and RichMedia force read-only access in that order, once per reason.
-Rejected inputs skip this scan. Markers in comments or strings can cause a
-conservative match. Compressed objects and PDF structure are outside this
-check. `SafeEditable` only qualifies the input for the
+The byte scan decodes `#xx` escapes and matches whole PDF names. It treats
+the forbidden `#00` as a terminator to catch names seen by C-string readers.
+Encryption, JavaScript (`/JS` or `/JavaScript`), Launch, OpenAction, XFA,
+embedded files (`/EmbeddedFiles`, `/EmbeddedFile`, `/EF`, `/FileAttachment`,
+`/AF`), RichMedia and compressed object streams force `ReadOnly` in that
+order, once per reason. The scan flags `/ObjStm` (including `/Obj#53tm`)
+because it cannot inspect compressed objects.
+
+Rejected inputs skip the scan. It does not parse PDF structure, so names in
+comments or strings can also match. `SafeEditable` only qualifies the input for the
 [Office sidecar](../domains/office/DOX.md#pdfset-sidecar-p01).
 
 ## Verification
