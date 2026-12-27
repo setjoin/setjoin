@@ -269,6 +269,7 @@ test.describe('Network resilience @user-parallel', () => {
     const dialog = await openNewTaskModal(page, title, description);
 
     let postCount = 0;
+    let sawBoardQuery = false;
     let markInFlight!: () => void;
     let releaseMutation!: () => void;
     const inFlight = new Promise<void>((resolve) => {
@@ -279,42 +280,52 @@ test.describe('Network resilience @user-parallel', () => {
     });
 
     const slowHandler = async (route: Route) => {
-      if (isTaskSetRequest(route.request())) {
+      const req = route.request();
+      if (isTaskSetRequest(req)) {
         postCount += 1;
         markInFlight();
         await mutationGate;
         await route.continue();
         return;
       }
+      if (req.method() === 'POST' && req.postData()?.includes('"Task/query"')) {
+        sawBoardQuery = true;
+      }
       await route.fallback();
     };
     await page.route(isJmapUrl, slowHandler);
 
-    const ackPromise = waitForTaskSetResponse(page, 15000);
-
-    await dialog.getByRole('button', { name: 'Save', exact: true }).click();
-    await inFlight;
-
-    const savingBtn = dialog.getByRole('button', { name: 'Saving...' });
-    await expect(savingBtn).toBeVisible();
-    await expect(savingBtn).toBeDisabled();
-
-    // Attempt a duplicate form submission via Enter while Task/set is in flight.
-    await dialog.getByLabel('Title').press('Enter');
-    expect(postCount).toBe(1);
-
-    releaseMutation();
     // Keep the route active through the board refresh. Removing the last
     // route at receipt time can race the page's next discovery request.
     try {
-      const ack = await ackPromise;
-      createdTaskIds.push(await extractCreatedTaskId(ack));
+      const ackPromise = waitForTaskSetResponse(page, 15000);
+      await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+      await inFlight;
+
+      let createdId: string;
+      try {
+        const savingBtn = dialog.getByRole('button', { name: 'Saving...' });
+        await expect(savingBtn).toBeVisible();
+        await expect(savingBtn).toBeDisabled();
+
+        // Attempt a duplicate form submission via Enter while Task/set is in flight.
+        await dialog.getByLabel('Title').press('Enter');
+        expect(postCount).toBe(1);
+      } finally {
+        // Exclude initial reads and capture the ID for cleanup even on failure.
+        sawBoardQuery = false;
+        releaseMutation();
+        createdId = await extractCreatedTaskId(await ackPromise);
+        createdTaskIds.push(createdId);
+      }
 
       expect(postCount).toBe(1);
       await expect(dialog).toBeHidden({ timeout: 10000 });
-      await expect(page.locator('.task-card', { hasText: title })).toHaveCount(1, {
-        timeout: 10000,
-      });
+      const card = page.locator('.task-card', { hasText: title });
+      await expect(card).toHaveCount(1, { timeout: 10000 });
+      expect(sawBoardQuery).toBe(true);
+      await expect(card).toHaveAttribute('data-task-id', createdId);
+      await expect(card).toBeVisible();
       expect(postCount).toBe(1);
     } finally {
       await page.unroute(isJmapUrl, slowHandler);
