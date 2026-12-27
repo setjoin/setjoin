@@ -45,6 +45,7 @@ pub mod sql;
 pub mod xlsx_array_stack;
 pub mod xlsx_calc_mode;
 pub mod xlsx_coauthor_policy;
+pub mod xlsx_cross_sheet_recalc;
 pub mod xlsx_cube_verify;
 pub mod xlsx_data_model_policy;
 pub mod xlsx_date_workday_verify;

@@ -956,6 +956,19 @@ body. Omitted default, first and even slots inherit independently. Each span
 has at least one page and continues from the preceding span or explicitly
 restarts at a positive number. Package admission and pagination stay upstream.
 
+## XLSX cross-sheet recalculation (C02 Stage A, #1028)
+
+[`xlsx_cross_sheet_recalc::verify`](src/xlsx_cross_sheet_recalc.rs) binds a
+synthetic case to the host's tenant, workbook and revision. It imports a
+deliberately stale manual-mode cache and uses the [C02 engine](../../spreadsheet/DOX.md#formula-evaluation-and-recalculation-c02-1028)
+to check each input edit, row insertion and formula copy against the expected
+dirty cells, formula text and typed results. Independent full calculation and
+in-memory XLSX save, reopen and recalculation must agree on every cell and name.
+
+Cases allow 2–8 sheets, 256 cells, 16 names and 16 edits. Comparisons are
+exact, with integer cents in the monthly fixture. Cycles, volatile calls and
+spills are refused. No runtime wiring. Native Excel LTSC 2024 parity is pending.
+
 ## Pinned XLSX handoff (#1067)
 
 [`xlsx_handoff`](src/xlsx_handoff.rs) is a library entry point for the
