@@ -161,3 +161,20 @@ session generation and current permissions. Dropping a review cancels it.
   to confirm status. Use synthetic data in the [unit tests](src/feature_flags/tests.rs).
 
 This module adds no route, persistence, UI change or rollout.
+
+## Webmail 15 Stage A (#905)
+
+[webmail15](src/lib.rs) is a source module of [setjoin-user-settings](../user-settings/src/lib.rs).
+It consumes decoded fixtures with positive tenant, user, mailbox and unique
+editor session IDs. Supply current grants independently of the rows.
+[Editor](src/editor.rs) retains cached rows and drafts across failed reads
+and matches receipts by scope, sequence, operation, kind and target. Lists
+hold up to 256 rows or 100 signatures. Name and alias upserts require a new
+synthetic ID for a new key.
+
+[Item checks](src/items.rs) separate flat rule editing from verified recovery,
+preserve opaque programs, filter organizing previews and check signature HTML
+against edited text. [Welcome mail](src/welcome.rs) checks locale and revision,
+UTF-16 selections, inert previews, simulated receipts and measured control edges.
+Only a matching save can clear edits. [Unit tests](src/tests.rs) use synthetic
+data. No routes, database calls, browser measurements, rule execution or delivery.

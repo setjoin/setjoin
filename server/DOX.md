@@ -1526,6 +1526,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
   - [Feature flags and external integrations](crates/domains/mail/DOX.md#feature-flags-and-external-integrations) (#913, W23 Stage A) checks switch previews, Office activation and webhook receipts in memory.
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, synchronization, profile and native `suite_settings` checks.
   - [Quick commands](crates/domains/mail/DOX.md#quick-commands) (U13 Stage A, #991) plan personal pin edits in memory and check current access on activation.
+  - [Webmail 15 Stage A](crates/domains/mail/DOX.md#webmail-15-stage-a-905) checks draft protection, rule recovery, signature fidelity and welcome mail receipts in memory.
 - [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk, console operations and the [Web collaboration pilot](crates/domains/conditional-access/DOX.md#web-collaboration-pilot-1152-g04-stage-a).
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, [collaboration accessibility](crates/domains/user-settings/DOX.md#collaboration-accessibility), synchronization, profile and native `suite_settings` checks.
 - The [collaboration authorization matrix](crates/domains/conditional-access/DOX.md#collaboration-authorization-matrix) checks synthetic Stage 0 expectations for six entry families in memory (#1005).

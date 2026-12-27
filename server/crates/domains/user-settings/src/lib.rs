@@ -10,6 +10,8 @@ pub mod security;
 pub mod settings;
 pub mod sql;
 pub mod sync;
+#[path = "../../mail/src/lib.rs"]
+pub mod webmail15;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{MutateCapability, UserPrincipal};
