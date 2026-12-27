@@ -987,6 +987,25 @@ apply. The verifier caps truncated counts at 1,000,000, including the total
 of successes and failures for `NEGBINOM.DIST`. Invalid arguments and counts
 above the cap return `Err("#NUM!")`. Inline tests cover reference values,
 CDF monotonicity and inverse thresholds. No workbook or runtime wiring changes.
+## XLSX statistics verifier (X15 Stage A, #1089)
+
+[`xlsx_stat_spread_verify`](src/xlsx_stat_spread_verify.rs) independently
+checks up to 8,192 resolved numbers in memory. `Statistic::evaluate` returns
+the expected value or worksheet error. `Statistic::verify` compares errors
+exactly and finite numbers within `1e-12 * max(1, abs(expected))`, following
+the [X15 fixtures](../../spreadsheet/DOX.md#statistics-x15-1089).
+This library has no workbook or runtime integration.
+
+- `VAR.S` and `STDEV.S` require two observations. `VAR.P` and `STDEV.P`
+  require one. Insufficient observations give `#DIV/0!`.
+- `PERCENTILE.INC` admits both endpoints of `[0, 1]`. Stage A requires
+  `1/(n+1) < k < n/(n+1)` for `PERCENTILE.EXC`, excluding both endpoints
+  that the workbook engine accepts. `QUARTILE.INC` and `QUARTILE.EXC`
+  apply the same rules to `trunc(q)/4` after rejecting negative arguments.
+  Empty percentile inputs, invalid bounds, over-budget samples and
+  non-finite arguments or results give `#NUM!`.
+- `RANK.EQ` returns the first tied position and `RANK.AVG` the mean tied
+  position. Zero order ranks largest first. Missing numbers give `#N/A`.
 
 ## MS Compatibility gradient (#1535)
 

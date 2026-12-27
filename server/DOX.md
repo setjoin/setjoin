@@ -1586,6 +1586,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [X17 continuous distribution verifier](crates/domains/office/DOX.md#x17-continuous-distribution-verifier-1091) checks scalar densities, CDFs and normal quantiles in memory.
 - [X18 statistical verifier](crates/domains/office/DOX.md#xlsx-statistical-verifier-x18-stage-a-1092) checks confidence margins and significance tests on bounded numeric samples.
 - [XLSX legacy statistics verifier](crates/domains/office/DOX.md#xlsx-legacy-statistics-verifier-1101) compares X27 calls and their successors in memory.
+- [X15 Stage A statistics verifier](crates/domains/office/DOX.md#xlsx-statistics-verifier-x15-stage-a-1089) checks variance, standard deviation, percentiles, quartiles and ranks in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
