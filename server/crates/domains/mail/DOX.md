@@ -296,3 +296,17 @@ bound primary. Storage tiers and Archive tags cannot supply the archive entry.
 
 Synthetic unit coverage only. UI, live search, writes and isolated Outlook
 Classic and Exchange protocol comparison remain unverified.
+
+## Protected mail (U14 Stage A #1022)
+
+[`protected_mail_guard`](../mail-security/src/protected_mail_guard.rs) lives in
+[`setjoin-mail-security`](../mail-security/DOX.md) and reuses its
+[outbound preflight](../mail-security/src/exchange_smime_facade.rs).
+A plan checks S/MIME or exact OME rights. Release requires a current grant
+and verified output for the same tenant, actor, mailbox, message, input,
+credential revision and operation. Preview, body, individual attachments and
+export require separate grants. Do-Not-Forward blocks plaintext export.
+Failures stop sending or leave ciphertext opaque.
+
+Synthetic checks model provider evidence only. Live encryption, decryption,
+delivery and isolated Outlook Classic comparison remain unverified.
