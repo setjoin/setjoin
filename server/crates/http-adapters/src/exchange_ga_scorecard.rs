@@ -16,11 +16,12 @@ pub const OPEN_SPEC_REFERENCES: [&str; 8] = [
     "[MS-OXWSCORE]",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 pub enum ExchangeClient {
     Outlook2024Ltsc,
     AndroidOutlook,
     IosOutlook,
+    #[serde(alias = "IosMail")]
     IosMailProbe,
 }
 
@@ -61,7 +62,7 @@ impl Journey {
 }
 
 /// NSPI needs its own revocation observation even though it shares MAPI/HTTP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
 pub enum ExchangeProtocol {
     Autodiscover,
     Ews,

@@ -69,6 +69,7 @@ pub mod ews_streaming_notify_adapter;
 pub mod exchange;
 pub mod exchange_deletion;
 pub mod exchange_evidence_bundle;
+pub mod exchange_ga2;
 pub mod exchange_ga_scorecard;
 pub mod exchange_protocol_router;
 pub mod f15;
