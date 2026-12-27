@@ -204,6 +204,20 @@ references after locking blob and GC state. A failed batch creates no page.
 The download handler resolves again after registration and before headers.
 Session loss or a membership reduction interrupts pending object reads.
 
+### Shared notebook guard (E04 Stage A, #1037)
+
+[`shared_notebook_guard`](src/shared_notebook_guard.rs) plans owner changes
+for internal members. Supply fresh membership and page access on every call.
+Reads expose only directory-visible author labels. Edits credit the actor
+and preserve ownership. Snippets accept only the matching shared copy.
+Downloads recheck the actor, page, attachment and member ACL revision, so
+regranting access leaves old entries invalid.
+
+For a new page in an open section, the owner gets a plan only after the
+whole batch passes quota, digest and stored-size checks. This in-memory
+model leaves live grant IDs and atomic publication to V018. Isolated
+OneNote comparison remains pending.
+
 ## Offline page edits (E06, #1110)
 
 `src/note_offline_merge.rs` models one client's queue in memory for one

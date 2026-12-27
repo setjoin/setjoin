@@ -57,6 +57,7 @@ pub mod section_move_guard;
 pub mod section_password_lock;
 pub mod section_template_safe_guard;
 pub mod shared_copy_acl_guard;
+pub mod shared_notebook_guard;
 pub mod sharing;
 pub mod sql;
 pub mod tag_taxonomy_cap_guard;
