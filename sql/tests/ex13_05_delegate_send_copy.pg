@@ -1,0 +1,337 @@
+-- EX13-05 (#1553). V017 dispatch stays worker-only even for authorized delegates.
+BEGIN;
+SELECT plan(64);
+INSERT INTO domains(name,is_local) VALUES ('ex13-other.test',true) RETURNING id AS other_domain \gset
+INSERT INTO users(username,email,display_name,domain_id)
+VALUES ('ex13-other','other@ex13-other.test','Other',:other_domain) RETURNING id AS outsider \gset
+INSERT INTO mailboxes(user_id,email,display_name,domain_id,is_primary)
+VALUES (:outsider,'other@ex13-other.test','Other',:other_domain,true);
+
+-- Exercise the production policy trigger with an authorized sharing administrator.
+CREATE FUNCTION pg_temp.copy_flags(p_admin bigint,p_target bigint,p_as boolean,p_behalf boolean)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+  v_user text := current_setting('app.current_user_id',true);
+  v_admin text := current_setting('app.mail_policy_actor',true);
+BEGIN
+  PERFORM set_config('app.current_user_id',p_admin::text,true);
+  PERFORM set_config('app.mail_policy_actor',p_admin::text,true);
+  UPDATE public.mailboxes SET message_copy_for_sent_as_enabled=p_as,
+    message_copy_for_send_on_behalf_enabled=p_behalf
+  WHERE id=p_target AND public.mail_delegation_admin_allowed(p_admin,id);
+  IF NOT FOUND THEN RAISE EXCEPTION 'missing policy authority'; END IF;
+  PERFORM set_config('app.mail_policy_actor',COALESCE(v_admin,''),true);
+  PERFORM set_config('app.current_user_id',v_user,true);
+END;
+$$;
+
+CREATE FUNCTION pg_temp.try_send(p_user bigint,p_target bigint,p_from text)
+RETURNS bigint LANGUAGE sql AS $$
+  SELECT public.send(p_user,p_target,E'From: old@mk.test\n\nbody','<'||gen_random_uuid()||'@mk.test>',p_from,
+    '[{"email":"out@outside.example"}]','[]','[]','EX13 auth',NULL,NULL,'body',NULL,50,false)
+$$;
+
+CREATE FUNCTION pg_temp.confirm_action(p_actor bigint,p_grant uuid,p_target bigint,
+  p_tool text,p_scope text,p_payload jsonb)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+  v_action uuid;
+BEGIN
+  v_action := (public.agent_pending_action_stage(p_actor,p_grant,'personal_token',p_tool,p_scope,
+    p_target,p_payload,encode(sha256(convert_to(p_payload::text,'UTF8')),'hex'),p_tool)->>'actionId')::uuid;
+  RETURN public.agent_pending_action_claim_and_execute(p_actor,v_action);
+END;
+$$;
+
+-- Submit with both grants present. All three destinations must refer to the
+-- same stored attachment, with one metadata row per retained message.
+CREATE FUNCTION pg_temp.copy_counts(p_admin bigint,p_actor bigint,p_target bigint,p_personal bigint,
+  p_recipient bigint,p_mode text,p_as boolean,p_behalf boolean)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+  v_mid text := format('<ex13-%s-%s-%s@mk.test>',p_mode,p_as,p_behalf);
+  v_shared text := (SELECT email FROM public.mailboxes WHERE id=p_target);
+  v_personal text := (SELECT email FROM public.mailboxes WHERE id=p_personal AND user_id=p_actor);
+  v_from text := CASE WHEN p_mode='send_as' THEN v_shared ELSE v_personal END;
+  v_to jsonb := (SELECT jsonb_build_array(jsonb_build_object('email',email))
+                  FROM public.mailboxes WHERE id=p_recipient);
+  v_source bigint;
+  v_at timestamptz;
+  v_sent bigint;
+BEGIN
+  PERFORM pg_temp.copy_flags(p_admin,p_target,p_as,p_behalf);
+  INSERT INTO public.messages(mailbox_id,folder_id,message_id,from_addr,to_addrs,thread_id,
+    raw_ref,is_draft,has_attachments)
+  VALUES(p_target,public.get_tag_id('Drafts',p_target),v_mid,v_from,v_to,v_mid,
+    E'From: old@mk.test\n\nbody',true,true) RETURNING id,received_at INTO v_source,v_at;
+  INSERT INTO public.message_attachments(message_id,received_at,blob_sha256,content_type,size_bytes)
+  VALUES(v_source,v_at,repeat('e5',32),'text/plain',1);
+  v_sent := public.send(p_actor,p_target,E'From: old@mk.test\n\nbody',v_mid,v_from,v_to,'[]','[]',
+    'EX13 matrix',NULL,NULL,'body',NULL,50,true,NULL,false,false,v_source,v_at,p_mode,'{}');
+  RETURN (
+    SELECT jsonb_build_array(
+      count(*) FILTER (WHERE m.mailbox_id=p_target),
+      count(*) FILTER (WHERE m.mailbox_id=p_personal),
+      count(*) FILTER (WHERE m.mailbox_id=p_recipient),
+      bool_and(m.mailbox_id=p_recipient OR
+        (m.folder_id=public.get_tag_id('Sent',m.mailbox_id) AND m.submission_handed_off)),
+      bool_and(m.from_addr=v_shared AND m.sender_addr IS NOT DISTINCT FROM
+        CASE WHEN p_mode='send_on_behalf' THEN v_personal END),
+      bool_and((SELECT count(*)=1 AND min(a.blob_sha256)=repeat('e5',32)
+        FROM public.message_attachments a WHERE (a.message_id,a.received_at)=(m.id,m.received_at))),
+      count(DISTINCT m.raw_ref),
+      max(m.mailbox_id) FILTER (WHERE m.id=v_sent))
+    FROM public.messages m WHERE m.mailbox_id IN (p_target,p_personal,p_recipient)
+      AND m.message_id=v_mid AND (m.id,m.received_at)<>(v_source,v_at)
+  );
+END;
+$$;
+
+\ir _a03_shared.sql
+SELECT ok((SELECT message_copy_for_sent_as_enabled AND message_copy_for_send_on_behalf_enabled
+  FROM mailboxes WHERE id=:s),'both target copy flags default to true');
+SELECT throws_ok($q$SELECT public.mail_sent_policy(NULL::public.mailboxes,'send_as')$q$,
+  'BZ003',NULL,'a missing target has no Sent destination');
+SELECT throws_ok($q$SELECT public.mail_sent_policy(jsonb_populate_record(NULL::public.mailboxes,
+  '{"delegated_sent_policy":"both","message_copy_for_send_on_behalf_enabled":true}'),'send_as')$q$,
+  'BZ003',NULL,'a missing Send As flag cannot select personal Sent');
+SELECT throws_ok($q$SELECT public.mail_sent_policy(jsonb_populate_record(NULL::public.mailboxes,
+  '{"delegated_sent_policy":"both","message_copy_for_sent_as_enabled":true}'),'send_on_behalf')$q$,
+  'BZ003',NULL,'a missing Send on Behalf flag cannot select personal Sent');
+SELECT throws_ok($q$SELECT public.mail_sent_policy(jsonb_populate_record(NULL::public.mailboxes,
+  '{"message_copy_for_sent_as_enabled":false}'),'send_as')$q$,
+  'BZ003',NULL,'a disabled flag cannot mask a missing Sent policy');
+SELECT throws_ok($q$SELECT public.mail_sent_policy(jsonb_populate_record(NULL::public.mailboxes,
+  '{"delegated_sent_policy":"invalid","message_copy_for_sent_as_enabled":true}'),'send_as')$q$,
+  'BZ003',NULL,'an enabled flag cannot pass through an unknown Sent policy');
+
+SELECT throws_ok(format($q$INSERT INTO public.mailboxes(domain_id,email,display_name,message_copy_for_sent_as_enabled)
+  VALUES (%s,'ex13-as@mk.test','EX13 As',false)$q$,:domain),
+  '42501','mailboxes must be created with the default Sent policy','INSERT cannot disable Send As copies');
+SELECT throws_ok(format($q$INSERT INTO public.mailboxes(domain_id,email,display_name,message_copy_for_send_on_behalf_enabled)
+  VALUES (%s,'ex13-behalf@mk.test','EX13 Behalf',false)$q$,:domain),
+  '42501','mailboxes must be created with the default Sent policy','INSERT cannot disable behalf copies');
+SELECT set_config('app.current_user_id',:reviewer::text,true);
+SET LOCAL app.mail_policy_actor = '';
+SELECT throws_ok(format('UPDATE public.mailboxes SET message_copy_for_sent_as_enabled=false WHERE id=%s',:s),
+  '42501','administrator policy command required','worker UPDATE requires the policy actor even for a manager');
+SELECT set_config('app.current_user_id',:actor::text,true);
+
+INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type)
+VALUES(repeat('e5',32),'ex13-attachment',1,'text/plain');
+INSERT INTO aliases(mailbox_id,email,domain_id) VALUES (:s,'ex13-alias@mk.test',:domain);
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:s,:actor,'full_access',:reviewer),(:r,:actor,'full_access',:reviewer);
+SELECT get_tag_id('Inbox',:s) AS inbox \gset
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref)
+VALUES (:s,:inbox,'<ex13-read@mk.test>',:'recipient','read','ex13-read') RETURNING id AS msg \gset
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,is_draft,to_addrs)
+VALUES (:s,get_tag_id('Drafts',:s),'<ex13-draft@mk.test>',:'shared','draft',E'From: old@mk.test\n\nbody',true,
+  jsonb_build_array(jsonb_build_object('email',:'recipient')))
+RETURNING id AS draft,received_at AS draft_at \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_mailbox_id',:s::text,true);
+SELECT ok((SELECT NOT rolsuper AND NOT rolbypassrls AND NOT pg_has_role(current_user,'setjoin_worker','MEMBER')
+  FROM pg_roles WHERE rolname=current_user AND rolname='setjoin_app'),'application role is isolated');
+SELECT is(jmap_email_get(:s,ARRAY[:msg]::bigint[])#>>'{list,0,id}',:msg::text,'FullAccess can read Inbox');
+SELECT jmap_mailbox_get(:s,ARRAY[:inbox]::bigint[])#>'{list,0,myRights}' AS rights \gset
+SELECT ok(:'rights'::jsonb @> '{"mayReadItems":true,"mayAddItems":true,"mayRemoveItems":true,
+  "maySetKeywords":true,"mayCreateChild":true,"maySubmit":false}','management rights exclude submission');
+SELECT jmap_mailbox_set_create(:s,'{"t":{"name":"EX13 label"}}')#>>'{created,t,id}' AS label \gset
+SELECT is(jmap_mailbox_set_destroy(:s,ARRAY[:label]::bigint[])#>>'{destroyed,0}',:label::text,
+  'FullAccess can create and delete a user label');
+SELECT throws_ok(format('SELECT pg_temp.try_send(%s,%s,%L)',:actor,:s,:'shared'),
+  'BZ002',NULL,'FullAccess cannot send from the app pool');
+SELECT throws_ok(format('SELECT mail_submit_identity(%s,%s,%L,NULL,false)',:actor,:s,:'shared'),
+  '42501',NULL,'identity resolver stays worker-only');
+SELECT throws_ok(format('SELECT jmap_email_submission_set(%s,%s,''{}'')',:s,:actor),
+  '42501',NULL,'app cannot invoke worker submission');
+SELECT throws_ok(format('UPDATE mailboxes SET message_copy_for_sent_as_enabled=false WHERE id=%s',:s),
+  '42501',NULL,'FullAccess cannot change Send As placement');
+SELECT throws_ok(format('UPDATE mailboxes SET message_copy_for_send_on_behalf_enabled=false WHERE id=%s',:s),
+  '42501',NULL,'FullAccess cannot change behalf placement');
+SELECT throws_ok(format($q$INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+  VALUES (%s,%s,'send_as',%s)$q$,:s,:actor,:actor),'42501',NULL,'no self-grant');
+SELECT set_config('app.current_mailbox_id',:r::text,true);
+SELECT is(jmap_mailbox_get(:r,ARRAY[get_tag_id('Inbox',:r)])#>>'{list,0,myRights,maySubmit}',
+  'false','a selected personal target does not confer its owner identity');
+SELECT throws_ok(format($q$SELECT calendar_enqueue_imip(%s,'ex13',%L,ARRAY[%L],%L,'{"method":"REQUEST"}')$q$,
+  :actor,:'recipient',:'personal','imip/'||repeat('a',64)||'.eml'),'42501',NULL,
+  'FullAccess cannot queue an invitation as the target owner');
+SELECT set_config('app.current_mailbox_id',:s::text,true);
+SELECT set_config('app.current_user_id',:outsider::text,true);
+SELECT throws_ok(format('SELECT jmap_mailbox_get(%s)',:s),'BZ006',NULL,'ungranted tenant cannot borrow selection');
+SELECT throws_ok(format('SELECT pg_temp.try_send(%s,%s,%L)',:outsider,:s,:'shared'),
+  'BZ002',NULL,'ungranted tenant cannot send');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format('SELECT mail_submit_identity(%s,%s,%L,NULL,true)',:outsider,:s,:'shared'),
+  'BZ003',NULL,'worker rechecks ungranted foreign actor');
+SELECT set_config('app.current_user_id',:actor::text,true);
+SELECT throws_ok(format('SELECT pg_temp.try_send(%s,%s,%L)',:actor,:s,:'shared'),
+  'BZ002',NULL,'FullAccess alone fails the worker send gate');
+SELECT throws_ok(format('SELECT mail_submit_identity(%s,%s,%L,''send_as'',true)',:actor,:s,:'shared'),
+  'BZ003',NULL,'FullAccess cannot resolve Send As');
+SELECT throws_ok(format('SELECT mail_submit_identity(%s,%s,%L,''send_on_behalf'',true)',:actor,:s,:'personal'),
+  'BZ003',NULL,'FullAccess cannot resolve Send on Behalf');
+SELECT mail_draft_session_open(:s,:actor,gen_random_uuid(),:draft,:'draft_at',:'shared',repeat('1',64))
+  ->>'id' AS lease \gset
+SELECT throws_ok(format('SELECT mail_draft_submission_authorize(%s,%s,%L,1,1,%s,%L)',
+  :s,:actor,:'lease',:draft,:'draft_at'),'BZ005',NULL,'FullAccess may open a draft but cannot submit it');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))#>>'{notCreated,x,type}',
+  'forbidden','JMAP also denies FullAccess-only inline submission');
+SELECT is((SELECT sending_sent_today FROM mailboxes WHERE id=:s),0,'denials charge no sending quota');
+INSERT INTO calendars(mailbox_id,name) VALUES (:d,'EX13') RETURNING id AS cal \gset
+SELECT is(jmap_calendar_event_set_create(:d,:actor,:'personal',jsonb_build_object('x',
+  jsonb_build_object('calendarId',:cal::text,'delegatedFrom',:'recipient')))#>>'{notCreated,x,type}',
+  'forbidden','FullAccess cannot name the target owner as a delegated organizer');
+
+UPDATE public.feature_toggles SET enabled=true WHERE key='feature.agent_access';
+INSERT INTO public.agent_grants(user_id,name,token_hash,token_prefix,scopes,allow_delegated_mailboxes,expires_at)
+VALUES (:actor,'EX13 delegate',repeat('5',64),'sja_5555',ARRAY['mail:act','calendar:act'],true,now()+interval '1 day')
+RETURNING id AS agent_grant \gset
+SET LOCAL app.current_agent_grant_id = :'agent_grant';
+SELECT jsonb_build_object('mailboxId',:s,'fromAddr',:'shared','subject','EX13 agent send','bodyText','body',
+  'to',jsonb_build_array(jsonb_build_object('email',:'recipient'))) AS agent_mail \gset
+SELECT ok(pg_temp.confirm_action(:actor,:'agent_grant',:s,'mail_send','mail:act',:'agent_mail')
+  @> '{"status":"failed","resultSummary":{"sqlstate":"BZ002"}}',
+  'agent mail_send denies FullAccess alone even with delegated mailboxes enabled');
+
+-- The actor may edit this calendar. Only the organizer authority changes between confirmations.
+INSERT INTO public.calendars(mailbox_id,name) VALUES (:r,'EX13 delegated') RETURNING id AS delegated_cal \gset
+INSERT INTO public.calendar_events(calendar_id,uid,title,start_at,end_at)
+VALUES (:delegated_cal,'ex13-event','Original',now()+interval '1 day',now()+interval '25 hours')
+RETURNING id AS event_id \gset
+SELECT jsonb_build_object('action','update','eventId',:event_id,'mailboxId',:r,'title','Confirmed',
+  'delegatedFrom',:'recipient','organizer',jsonb_build_object('name','Untrusted','email',:'personal'),
+  'attendees',jsonb_build_array(jsonb_build_object('email',:'personal'))) AS agent_update \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_mailbox_id',:r::text,true);
+SELECT ok(pg_temp.confirm_action(:actor,:'agent_grant',:r,'calendar_propose_mutate','calendar:act',:'agent_update')
+  @> '{"status":"failed","resultSummary":{"sqlstate":"BZ002"}}',
+  'FullAccess cannot update a meeting as the delegatedFrom organizer');
+SELECT ok((SELECT title='Original' AND organizer_email IS NULL FROM public.calendar_events
+  WHERE calendar_id=:delegated_cal AND id=:event_id),'denied confirmation leaves the event unchanged');
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO public.mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:r,:actor,'send_as',:reviewer);
+SET LOCAL ROLE setjoin_app;
+SELECT ok(pg_temp.confirm_action(:actor,:'agent_grant',:r,'calendar_propose_mutate','calendar:act',
+  :'agent_update'::jsonb || '{"delegatedFrom":"unknown@mk.test"}')
+  @> '{"status":"failed","resultSummary":{"sqlstate":"BZ002"}}',
+  'Send As on the calendar mailbox cannot authorize an unresolved organizer');
+SELECT pg_temp.confirm_action(:actor,:'agent_grant',:r,'calendar_propose_mutate','calendar:act',:'agent_update')
+  AS confirmed \gset
+SELECT ok(:'confirmed'::jsonb->>'status'='executed'
+  AND :'confirmed'::jsonb#>>'{resultSummary,imipPayload,organizerEmail}'=:'recipient'
+  AND :'confirmed'::jsonb#>>'{resultSummary,imipPayload,organizerName}'='a03recipient',
+  'Send As permits the update and the invitation names the resolved organizer');
+SELECT set_config('app.current_mailbox_id',:d::text,true);
+SELECT pg_temp.confirm_action(:actor,:'agent_grant',:d,'calendar_propose_mutate','calendar:act',
+  jsonb_build_object('action','create','calendarId',:cal,'delegatedFrom',:'personal','title','Own event'))
+  AS self_event \gset
+SELECT ok(:'self_event'::jsonb->>'status'='executed' AND EXISTS (
+  SELECT 1 FROM public.calendar_events WHERE calendar_id=:cal
+    AND id=(:'self_event'::jsonb#>>'{resultSummary,eventId}')::bigint AND organizer_email=:'personal'),
+  'the resolved owner can create an event without a self-grant');
+SET LOCAL ROLE setjoin_worker;
+SELECT set_config('app.current_mailbox_id',:s::text,true);
+SET LOCAL app.current_agent_grant_id = '';
+
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:s,:actor,'send_as',:reviewer);
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_mailbox_get(:s,ARRAY[:inbox]::bigint[])->'list' @> '[{"myRights":{"maySubmit":true}}]'
+  AND jsonb_array_length(jmap_mailbox_get(:s,ARRAY[:inbox]::bigint[])->'list')=1,true,
+  'two grants yield one submittable Inbox');
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(pg_temp.try_send(:actor,:s,:'shared') IS NOT NULL,'FullAccess plus Send As uses the primary');
+SELECT ok(pg_temp.try_send(:actor,:s,'ex13-alias@mk.test') IS NOT NULL,'FullAccess plus Send As uses a target alias');
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor AND permission='send_as';
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:s,:actor,'send_on_behalf',:reviewer);
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_mailbox_get(:s,ARRAY[:inbox]::bigint[])#>>'{list,0,myRights,maySubmit}',
+  'true','behalf permission also enables submission');
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format('SELECT mail_draft_submission_authorize(%s,%s,%L,1,1,%s,%L)',
+  :s,:actor,:'lease',:draft,:'draft_at'),'BZ003',NULL,'behalf cannot consume a lease for the shared primary');
+SELECT throws_ok(format('SELECT pg_temp.try_send(%s,%s,%L)',:actor,:s,:'shared'),
+  'BZ003',NULL,'behalf plus FullAccess cannot impersonate the primary');
+SELECT throws_ok(format('SELECT pg_temp.try_send(%s,%s,%L)',:actor,:s,'ex13-alias@mk.test'),
+  'BZ003',NULL,'behalf plus FullAccess cannot impersonate a target alias');
+SELECT ok(pg_temp.try_send(:actor,:s,:'personal') IS NOT NULL,'behalf plus FullAccess uses the delegate identity');
+
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:s,:actor,'send_as',:reviewer);
+SELECT is(pg_temp.copy_counts(:reviewer,:actor,:s,:d,:r,mode,as_flag,behalf_flag),
+  jsonb_build_array(keep_target::int,1,1,true,true,true,1,CASE WHEN keep_target THEN :s ELSE :d END),
+  format('%s flags (%s,%s) exact Sent, recipient, identity, attachment and canonical copy',mode,as_flag,behalf_flag))
+FROM (VALUES (true,true),(true,false),(false,true),(false,false)) flags(as_flag,behalf_flag)
+CROSS JOIN LATERAL (VALUES ('send_as',as_flag),('send_on_behalf',behalf_flag)) modes(mode,keep_target);
+
+SELECT pg_temp.copy_flags(:reviewer,:s,false,false);
+SET LOCAL app.current_agent_grant_id = :'agent_grant';
+SELECT pg_temp.confirm_action(:actor,:'agent_grant',:s,'mail_send','mail:act',:'agent_mail') AS agent_sent \gset
+SET LOCAL app.current_agent_grant_id = '';
+SELECT ok(:'agent_sent'::jsonb->>'status'='executed'
+  AND :'agent_sent'::jsonb->'resultSummary'=jsonb_build_object('mailboxId',:s),
+  'agent mail_send conceals the personal Sent ID when the Send As copy is disabled');
+SELECT ok((SELECT count(*)=1 AND bool_and(mailbox_id=:d AND folder_id=get_tag_id('Sent',:d) AND submission_handed_off)
+  FROM public.messages WHERE mailbox_id IN (:s,:d) AND subject='EX13 agent send'),
+  'the confirmed agent send retained only the personal Sent copy');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',jsonb_build_object(
+  'emailId',:draft::text,'draftSessionId',:'lease','draftLeaseEpoch',1,'draftRevision',1,
+  'delegateMode','send_as')))#>>'{created,x,id}',:draft::text,
+  'a private draft submission returns the target draft id instead of the personal Sent id');
+SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb)) AS private_result \gset
+SELECT ok(:'private_result'::jsonb#>'{created,x,emailId}'='null'::jsonb
+  AND NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:s AND subject='A03 test'),
+  'inline JMAP conceals the private survivor and creates no target copy');
+UPDATE mailboxes SET litigation_hold=true WHERE id=:s;
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))#>>'{notCreated,x,type}',
+  'forbidden','disabled target copy cannot bypass a hold');
+UPDATE mailboxes SET litigation_hold=false WHERE id=:s;
+SELECT mail_delegation_policy_set(:reviewer,:s,'shared_only','EX13 conflict');
+SELECT throws_ok(format('SELECT pg_temp.try_send(%s,%s,%L)',:actor,:s,:'shared'),
+  'BZ003',NULL,'shared-only cannot silently create a forbidden personal copy');
+SELECT pg_temp.copy_flags(:reviewer,:d,false,false);
+SELECT pg_temp.try_send(:actor,:d,:'personal') AS owner_sent \gset
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:d AND id=:owner_sent
+  AND folder_id=get_tag_id('Sent',:d)),1::bigint,'owner keeps Sent with both flags off');
+
+-- V017 could record mode=send_as with the live FullAccess grant instance.
+-- Keep real scheduling and approval evidence, replacing only the grant used for authority.
+SELECT pg_temp.copy_flags(:reviewer,:s,true,true);
+SELECT mail_delegation_policy_set(:reviewer,:s,'both','EX13 replay');
+SELECT mail_submit_identity(:actor,:s,:'shared','send_as',false)
+  || jsonb_build_object('permission',permission,'grant_instance',grant_instance) AS old_authority
+FROM public.mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor AND permission='full_access' \gset
+SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('x',
+  (:'item'::jsonb #- '{inlineEmail,bcc}') || '{"onSendUndoWindowSeconds":60}'))#>>'{created,x,id}' AS staged \gset
+UPDATE public.scheduled_actions SET fire_at=now(),payload=jsonb_set(payload,'{authority}',:'old_authority'::jsonb)
+WHERE mailbox_id=:s AND action_kind='send' AND payload->>'message_id'=:'staged'
+RETURNING id AS job \gset
+
+UPDATE public.feature_toggles SET enabled=true WHERE key='approval.mail_external';
+INSERT INTO public.approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+VALUES ('mail.external_send','EX13 approval',1,'{"external":true,"recipient_domain":"outside.example"}',
+  true,jsonb_build_object('kind','named','user_id',:reviewer)) RETURNING id AS policy \gset
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))#>>'{created,x,heldForApproval}',
+  'true','the external submission was held before replay');
+-- Approval evidence is immutable. Create a separate request with the V017 authority in both snapshots.
+SELECT public.approval_request_create(consumer_type,requester_user_id,subject,
+  jsonb_set(jsonb_set(payload,'{authority}',:'old_authority'::jsonb),'{evidence,authority}',:'old_authority'::jsonb),
+  policy_id,approver_kind,approver_ref,60) AS request_id
+FROM public.approval_requests WHERE requester_user_id=:actor AND policy_id=:policy AND status='pending' \gset
+DELETE FROM public.mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor
+  AND permission IN ('send_as','send_on_behalf');
+SELECT sending_sent_today AS before_replay FROM public.mailboxes WHERE id=:s \gset
+SELECT is((SELECT public.scheduled_action_send(a) FROM public.scheduled_actions a WHERE a.id=:'job' AND a.mailbox_id=:s),
+  '{"status":"permanent_fail","note":"send authority unavailable"}'::jsonb,
+  'scheduled dispatch rejects a still-current V017 FullAccess-only grant');
+SELECT is(public.mail_external_approval_decide(:request_id,:reviewer,'approve','EX13 review'),
+  'apply_failed','approval replay rejects the same FullAccess-only grant');
+SELECT ok((SELECT send_handed_off_at IS NULL FROM public.scheduled_actions WHERE id=:'job' AND mailbox_id=:s)
+  AND (SELECT sending_sent_today=:before_replay FROM public.mailboxes WHERE id=:s),
+  'neither denied replay commits a handoff or charges quota');
+SELECT * FROM finish();
+ROLLBACK;

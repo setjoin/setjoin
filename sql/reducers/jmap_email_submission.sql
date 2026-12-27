@@ -122,6 +122,7 @@ BEGIN
          lower(btrim(v_sub#>>'{envelope,mailFrom,email}')) IS DISTINCT FROM v_identity->>'envelope_from') THEN
         RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
       END IF;
+      -- Full access controls draft editing only. The identity check above authorizes sending.
       v_full := v_identity->>'mode'='owner' OR EXISTS (SELECT 1 FROM public.mailbox_delegates
         WHERE mailbox_id=p_mailbox_id AND user_id=p_user_id AND permission='full_access');
       v_lease := EXISTS (SELECT 1 FROM public.mail_draft_collaboration
@@ -150,8 +151,8 @@ BEGIN
       END IF;
       v_is_enc := COALESCE((p_is_encrypted ->> v_creation_id)::BOOLEAN,FALSE);
       v_preserve_source := v_identity->>'mode'<>'owner' AND NOT v_is_enc;
-      SELECT v_identity->>'mode'<>'owner' AND delegated_sent_policy='delegate_only'
-        INTO v_private FROM public.mailboxes WHERE id=p_mailbox_id;
+      SELECT public.mail_sent_policy(mb,v_identity->>'mode')='delegate_only'
+        INTO v_private FROM public.mailboxes mb WHERE mb.id=p_mailbox_id;
       IF jsonb_typeof(v_prepared)='object' THEN
         IF v_prepared->'authority' IS DISTINCT FROM v_identity OR v_prepared->>'source' IS DISTINCT FROM
            public.mail_source_fingerprint(p_mailbox_id,v_email_id,v_msg.received_at) THEN
@@ -470,6 +471,15 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- V017 execution boundary (also enforced after role provisioning).
+ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) TO setjoin_worker;
+
+-- V024: resolve the worker's unqualified names and scheduled timestamps consistently.
+ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) SET search_path = pg_catalog, public, pg_temp;
+ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) SET timezone = 'UTC';
+
 -- jmap_email_submission_get: return pending submissions (Scheduled view).
 -- A "submission" maps to a pending `send` scheduled_action (A6 deferred-action
 -- infrastructure). sendAt = the action's fire_at; undoSendBefore = fire_at when
@@ -639,12 +649,3 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
-
--- V017 execution boundary (also enforced after role provisioning).
-ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) FROM PUBLIC, setjoin_app;
-GRANT EXECUTE ON FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) TO setjoin_worker;
-
--- V024: resolve the worker's unqualified names and scheduled timestamps consistently.
-ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) SET search_path = pg_catalog, public, pg_temp;
-ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) SET timezone = 'UTC';

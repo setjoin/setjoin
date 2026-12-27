@@ -19,34 +19,50 @@ CREATE OR REPLACE FUNCTION jmap_mailbox_get(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[] DEFAULT NULL,
   p_properties TEXT[]   DEFAULT NULL
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
+  v_actor     BIGINT := NULLIF(current_setting('app.current_user_id',true),'')::bigint;
+  v_owner     BIGINT;
   v_result    JSONB := '[]'::JSONB;
   v_obj       JSONB;
   v_row       RECORD;
   v_state     BIGINT;
   v_found     TEXT[] := ARRAY[]::TEXT[];
 BEGIN
-  -- Verify account exists and fetch state
-  SELECT jmap_mailbox_state INTO v_state
-  FROM mailboxes WHERE id = p_mailbox_id;
+  -- Only legacy mailbox-only calls derive the actor from the selected account.
+  SELECT user_id INTO v_owner FROM account_scope(p_mailbox_id);
+  SELECT mb.jmap_mailbox_state INTO v_state
+  FROM public.mailboxes mb
+  WHERE mb.id=p_mailbox_id AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id)
+    AND ((v_actor IS NULL AND mb.user_id IS NOT NULL)
+      OR (EXISTS (SELECT 1 FROM public.users u WHERE u.id=v_actor AND u.enabled)
+        AND (mb.user_id=v_actor OR EXISTS (
+          SELECT 1 FROM public.mailbox_delegates d WHERE d.mailbox_id=mb.id AND d.user_id=v_actor
+            AND d.permission IN ('read','full_access','send_as','send_on_behalf')))));
   IF v_state IS NULL THEN
     RAISE EXCEPTION 'Account not found'
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
   END IF;
+  v_actor := COALESCE(v_actor,v_owner);
 
   FOR v_row IN
-    SELECT t.*, mb.display_name AS mailbox_name, md.permission AS share_permission
+    SELECT t.*,
+      (mb.user_id IS NOT DISTINCT FROM v_actor OR COALESCE(md.full_access,false)) AS can_manage,
+      (mb.user_id IS NOT DISTINCT FROM v_actor OR COALESCE(md.can_submit,false)) AS can_submit,
+      COALESCE(md.send_as,false) AS send_as
     FROM tags t
     JOIN mailboxes mb ON mb.id = t.mailbox_id
-    LEFT JOIN mailbox_delegates md ON md.mailbox_id = mb.id AND md.user_id = (
-      -- The user behind the caller's mailbox via the one resolver seam (ADR-003),
-      -- not a hand-join of `mailboxes` (which re-introduces the user_id/mailbox_id
-      -- confusion + the shared-mailbox NULL edge). NULL user_id (shared mailbox)
-      -- yields no delegate match — identical to the prior hand-join.
-      SELECT user_id FROM account_scope(p_mailbox_id)
-    )
-    WHERE (t.mailbox_id = p_mailbox_id OR md.permission IS NOT NULL)
+    LEFT JOIN (
+      SELECT mailbox_id, bool_or(permission='full_access') AS full_access,
+        bool_or(permission='send_as') AS send_as,
+        bool_or(permission IN ('send_as','send_on_behalf')) AS can_submit
+      FROM public.mailbox_delegates
+      WHERE user_id=v_actor AND permission IN ('read','full_access','send_as','send_on_behalf')
+      GROUP BY mailbox_id
+    ) md ON md.mailbox_id=mb.id
+    WHERE ((t.mailbox_id=p_mailbox_id AND mb.user_id=v_actor)
+      OR (md.mailbox_id IS NOT NULL AND (t.mailbox_id=p_mailbox_id OR v_owner=v_actor)))
+      AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id)
       AND (p_ids IS NULL OR t.id = ANY(p_ids))
     ORDER BY t.sort_order, t.name
   LOOP
@@ -74,14 +90,14 @@ BEGIN
       'unreadThreads', v_row.unread_count,
       'myRights', jsonb_build_object(
         'mayReadItems', true,
-        'mayAddItems', v_row.share_permission IS NULL OR v_row.share_permission IN ('full_access','send_as','send_on_behalf'),
-        'mayRemoveItems', v_row.share_permission IS NULL OR v_row.share_permission = 'full_access',
+        'mayAddItems', v_row.can_manage OR v_row.can_submit,
+        'mayRemoveItems', v_row.can_manage,
         'maySetSeen', true,
-        'maySetKeywords', v_row.share_permission IS NULL OR v_row.share_permission IN ('full_access','send_as'),
-        'mayCreateChild', v_row.share_permission IS NULL,
-        'mayRename', v_row.share_permission IS NULL AND v_row.tag_type = 'user',
-        'mayDelete', v_row.share_permission IS NULL AND v_row.tag_type = 'user',
-        'maySubmit', v_row.share_permission IS NULL OR v_row.share_permission IN ('send_as','send_on_behalf','full_access')
+        'maySetKeywords', v_row.can_manage OR v_row.send_as,
+        'mayCreateChild', v_row.can_manage,
+        'mayRename', v_row.can_manage AND v_row.tag_type = 'user',
+        'mayDelete', v_row.can_manage AND v_row.tag_type = 'user',
+        'maySubmit', v_row.can_submit
       ),
       'isSubscribed', v_row.imap_expose
     );
@@ -105,6 +121,9 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_mailbox_get(bigint,bigint[],text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_mailbox_get(bigint,bigint[],text[]) TO setjoin_app, setjoin_worker;
 
 -- jmap_mailbox_changes: return mailbox ids that changed since p_since_state.
 CREATE OR REPLACE FUNCTION jmap_mailbox_changes(

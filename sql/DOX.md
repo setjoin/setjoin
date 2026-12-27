@@ -577,8 +577,8 @@ and cascade on page deletion. See [pgTAP](tests/notes_e02.pg) and the
 
 ### Outbound sending
 
-- **`send()`** (`reducers/send.sql`) — full outbound pipeline: NULL-safe mailbox ownership check (shared mailboxes have `user_id NULL`), send delegation (`mailbox_delegates` with `send_as`/`send_on_behalf`/`full_access`), exact from-address authorization by grant, daily sending quota (reset by cron), pre-approval blocking DLP check (runs before external-send approval hold after mailbox/from/quota checks; rejects via `BZ005` with zero hold/notification/Sent/quota/queue side effects and snapshots `dlp_attachments` onto `approval_requests.payload`), per-identity signature injection, per-identity auto-BCC, per-identity reply-to, current-policy DLP evaluation after Sent insert and upon approval release (`dlp_check_outbound()`, resolving attachments from snapshotted payload, mailbox-bound draft rows, or privileged `app.smtp_dlp_attachments` GUC while keeping ordinary approvals free of DLP override authority), outbound transport rules (`apply_rules()` outbound side), retention tagging, journaling, saves Sent copy, local-recipient short-circuit (direct `deliver()` instead of SMTP round-trip — passes `p_source_message_id`/`p_source_received_at` through so the delivered copy inherits the draft's `message_attachments` rows; both DEFAULT NULL, supplied by `jmap_email_submission_set` and carried in the external-send approval replay payload), queues external recipients to `outbound_queue_hot` (immediate) or `outbound_queue` (scheduled/deferred), quota increment, and a single `notify_state_change(mailbox_id, Sent_tag_id)` (bumps email + tag state, pushes on `tag:{mailbox_id}`).
-- **Send-as delegation** — `mailbox_delegates` table; every non-system caller targeting a non-owned/NULL-owned mailbox needs `send_as`, `send_on_behalf`, or `full_access`. A `send_as`/`full_access` delegate may use the selected shared mailbox's primary address or any alias on that same mailbox. A `send_on_behalf`-only delegate may submit through the shared account only with their own canonical address or an alias on their enabled primary mailbox; it cannot impersonate the shared primary address or aliases. `tests/send_authz.pg` proves no-grant shared sends fail BZ002 and pins both grant paths.
+- **`send()`** (`reducers/send.sql`) — full outbound pipeline: NULL-safe mailbox ownership check (shared mailboxes have `user_id NULL`), send delegation (`mailbox_delegates` with `send_as` or `send_on_behalf`), exact from-address authorization by grant, daily sending quota (reset by cron), pre-approval blocking DLP check (runs before external-send approval hold after mailbox/from/quota checks; rejects via `BZ005` with zero hold/notification/Sent/quota/queue side effects and snapshots `dlp_attachments` onto `approval_requests.payload`), per-identity signature injection, per-identity auto-BCC, per-identity reply-to, current-policy DLP evaluation after Sent insert and upon approval release (`dlp_check_outbound()`, resolving attachments from snapshotted payload, mailbox-bound draft rows, or privileged `app.smtp_dlp_attachments` GUC while keeping ordinary approvals free of DLP override authority), outbound transport rules (`apply_rules()` outbound side), retention tagging, journaling, saves Sent copy, local-recipient short-circuit (direct `deliver()` instead of SMTP round-trip — passes `p_source_message_id`/`p_source_received_at` through so the delivered copy inherits the draft's `message_attachments` rows; both DEFAULT NULL, supplied by `jmap_email_submission_set` and carried in the external-send approval replay payload), queues external recipients to `outbound_queue_hot` (immediate) or `outbound_queue` (scheduled/deferred), quota increment, and one `notify_state_change` per retained Sent copy (bumps email + tag state, pushes on `tag:{mailbox_id}`).
+- **Send delegation** uses the [V025 authority and Sent rules](#delegated-send-v017). [Authorization tests](tests/send_authz.pg) cover the shared primary, aliases and missing grants.
 - **Per-identity settings** — `aliases` table holds `signature` (auto-appended to body), `reply_to` (auto-BCC alias), `bcc_send` (auto-BCC address); all applied in `send()` steps 2.5+.
 - **Daily sending quota** — `mailboxes.sending_quota_day` / `sending_sent_today`; reset daily; enforced before message is enqueued.
 - **DLP check** — `dlp_check()` (`reducers/dlp_check.sql`, wrapped by `reducers/dlp_check_outbound.sql`, V337; originally `schema/047_dlp_consolidate.sql`, wired by V075) evaluates all enabled `dlp_policies` (regex + keyword + attachment filetype/size, per-domain or global, priority-ordered). Returns `(violated, policy_id, action, reason)`. Actions: `block` (`BZ005` → rejects pre-hold or rolls back send/release), `quarantine` (moves Sent copy to `Spam` on commit/release), `notify_admin` (flags `spam_headers.dlp_flag` on commit/release). Nonblocking verdicts log to `dlp_violations` only when committed (`p_message_id IS NOT NULL`). Enforces a cooperative 500ms wall-clock budget via `clock_timestamp()` checks between and after operations (raising `57014` without altering caller `statement_timeout`, whose command-level deadline remains owned by the caller/executor).
@@ -607,6 +607,33 @@ and cascade on page deletion. See [pgTAP](tests/notes_e02.pg) and the
 - [V005](#v005-retired-entry-points) drops the historical backfill. Use `message_snooze` and `message_schedule` for explicit writes. A tag alone does not authorize creating work.
 
 ### Delegated send (V017)
+
+[V025 / EX13-05](dbschema/V025__ex13_05_delegate_send_decouple_and_sent_copy_flags.sql)
+separates mailbox management from submission. FullAccess permits reading,
+organizing mail and editing shared drafts. Sending as the target primary or
+one of its aliases requires `send_as`. With `send_on_behalf`, select the
+delegate's address or an alias on their enabled primary mailbox. The wire
+uses the target as From and the delegate as Sender. Mailbox/get combines the
+authenticated actor's grants once per tag. Only ownership or either explicit
+send permission enables `maySubmit`. A grant that previously relied on
+FullAccess needs an explicit send permission, including for deferred delivery.
+
+At confirmation, agent calendar actions resolve `delegatedFrom` independently
+of calendar write access. Only the resolved owner or a delegate with
+`send_as` on that person's enabled primary mailbox can act as the organizer.
+The resolved identity supplies the organizer name. Denials record `BZ002`.
+
+The target's `message_copy_for_sent_as_enabled` and
+`message_copy_for_send_on_behalf_enabled` both default to true. The V017
+administrative policy trigger protects both columns. At handoff,
+[`mail_sent_policy`](reducers/mail_sent_policy.sql) selects the flag for the
+verified mode. A missing target, missing or unknown policy, or null flag for
+the selected mode raises `BZ003`. An enabled flag preserves existing placement.
+A disabled flag changes `both` to `delegate_only` for that mode. An existing `delegate_only`
+policy stays private. With `shared_only` and a disabled flag, no destination
+is permitted and submission fails with `BZ003`. Owners always keep their copy.
+JMAP and agent responses omit personal Sent IDs on private handoffs.
+See [authority, placement and attachment tests](tests/ex13_05_delegate_send_copy.pg).
 
 The [migration](dbschema/V017__a03_shared_send.sql) requires exactly versions 1 through 16.
 It adds Sent policy, Sender, grant UUID and the durable action handoff timestamp.
@@ -863,7 +890,8 @@ precedence. Share reductions emit revocation before the grant changes.
 JMAP create, replacement and update reject invalid named zones with
 `invalidArguments` before changing the event or deleting a replacement.
 [Queue admission](reducers/calendar_enqueue_imip.sql) rechecks shared access
-and locks each revision key. The deduplication column has no dedicated
+and locks each revision key. Using another mailbox's identity for a delegated
+organizer or invitation sender requires explicit `send_as`. The deduplication column has no dedicated
 index. Filter by the actor's indexed mailbox ID in the same probe.
 
 [Shared scheduling](tests/calendar_shared_schedule.pg) and [SMTP](tests/rust_smtp_imip.pg)
