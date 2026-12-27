@@ -10,6 +10,7 @@
 //! checks remain with each route family.
 
 pub mod address;
+pub mod api_key_prefix_scope_guard;
 pub mod api_token_scope_guard;
 pub mod auth_authority;
 pub mod basic;
