@@ -25,6 +25,7 @@ pub mod agent_secret_redact_egress_guard;
 pub mod agent_tool_allowlist_guard;
 pub mod agent_tool_allowlist_pin_guard;
 pub mod agent_tool_rate_budget_guard;
+pub mod agent_tool_rate_burst_guard;
 pub mod agent_tool_scope_pin_guard;
 pub mod agent_webhook_egress_guard;
 pub mod agent_webhook_sign_pin_guard;

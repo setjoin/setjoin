@@ -24,6 +24,7 @@ pub mod mime_charset_confusable_guard;
 pub mod mime_cte_smuggle_ban_guard;
 pub mod mime_encoded_word_depth_guard;
 pub mod mime_encoded_word_len_guard;
+pub mod mime_encoded_word_spoof_guard;
 pub mod mime_filename_spoof_ext_guard;
 pub mod mime_filename_spoof_rlo_guard;
 pub mod mime_header_line_fold_guard;
