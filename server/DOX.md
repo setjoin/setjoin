@@ -1577,6 +1577,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 - [VBA and legacy macro audit](crates/domains/office/DOX.md#vba-and-legacy-macro-audit-i05-stage-a-1049) inventories dependencies and compares approved synthetic captures in memory without running macros.
 - [Windows COM and VSTO boundary](crates/domains/office/DOX.md#windows-com-and-vsto-boundary-i11-stage-a-1051) checks isolated original add-in eligibility and exit evidence in memory.
+- [VSTO runtime evidence](crates/domains/office/DOX.md#vsto-runtime-evidence-i13-stage-a-1126) compares synthetic lifecycle, isolation and uninstall observations in memory.
 - [DOCX Drive handoff guard](crates/domains/office/DOX.md#docx-drive-handoff-guard-p09-stage-a) checks immutable version advances in memory.
 - [Office DOCX slice](crates/office-docx/DOX.md) (`setjoin-office-docx`, #993) — paragraph/run/whitespace round trip, insertion, deletion and explicit mixed-run rewrites. Unsupported content opens read-only. Copy saves enforce compressed and expanded sizes. No runtime wiring. Native Word reopen unverified.
 - [DOCX contract pagination](crates/domains/office/DOX.md#docx-contract-pagination-b02-stage-a-1024) checks synthetic CJK/Latin reflow, paragraph placement and physical print ranges in memory.
