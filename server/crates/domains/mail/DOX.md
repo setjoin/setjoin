@@ -94,3 +94,21 @@ only determine eligibility for the existing receipt reducer.
 [Synthetic unit tests](../mail-security/src/attachment_receipt_guard/tests.rs)
 cover this offline plan. No runtime wiring or delivery. Isolated Outlook Classic
 comparison with test certificates and inboxes remains unverified.
+
+## Standard client mail
+
+[A14 Stage A (#981)](src/standard_client_mail.rs) runs in memory under
+[`setjoin-mailboxes`](../mailboxes/src/lib.rs). It checks effective IMAP,
+POP3 and SMTP submission settings and compares one redacted operation across
+independent copies of the same scoped synthetic sample. POP3 has no flag or
+folder sync. Its delete count requires a committed QUIT. SMTP submission
+and mailbox bounce retrieval are separate steps.
+
+The IMAP reconnect case compares 2–8 clients per copy against the reference
+flags, folder and subscription digest, counts and one owner Sent copy.
+Authentication and quota failures require corrective action. An uncertain
+commit requires reconciliation before retry. Missing evidence stays pending.
+Live clients, server delivery and Outlook Classic comparison remain unverified.
+
+Remote unit lane from `server/` runs
+`cargo test --locked -p setjoin-mailboxes --lib standard_client_mail`.
