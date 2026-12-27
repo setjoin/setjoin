@@ -41,6 +41,7 @@ pub mod git_version_graph;
 pub mod lfs_gc_sweep_guard;
 pub mod lfs_multipart_plan;
 pub mod lfs_pointer;
+pub mod onedrive_preflight;
 pub mod part_b;
 pub mod part_c;
 pub mod pdf_envelope;
