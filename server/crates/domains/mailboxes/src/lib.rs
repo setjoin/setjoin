@@ -42,6 +42,7 @@ pub mod mailbox_delegate_acl_cap_guard;
 pub mod mailbox_delegate_audit_pin_guard;
 pub mod mailbox_delegate_sendas_cap_guard;
 pub mod mailbox_folder_acl_inherit_guard;
+pub mod mailbox_imap_folder_depth_guard;
 pub mod mailbox_inbox_rule_cap_guard;
 pub mod mailbox_inbox_rule_quota_guard;
 pub mod mailbox_move_guard;

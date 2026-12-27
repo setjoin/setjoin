@@ -65,6 +65,7 @@ pub mod transport_attach_exec_ban_guard;
 pub mod transport_attach_size_cap_guard;
 pub mod transport_auto_fwd_block_guard;
 pub mod transport_bcc_copy_cap_guard;
+pub mod transport_cc_count_cap_guard;
 pub mod transport_disclaimer_cap_guard;
 pub mod transport_disclaimer_dup_ban_guard;
 pub mod transport_disclaimer_dup_guard;

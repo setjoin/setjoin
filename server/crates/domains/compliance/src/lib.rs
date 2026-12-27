@@ -25,6 +25,7 @@ pub mod compliance_edisc_export_cap_guard;
 pub mod compliance_edisc_hold_sync_guard;
 pub mod compliance_export_watermark_guard;
 pub mod compliance_hold_expiry_lock_guard;
+pub mod compliance_hold_notice_ack_guard;
 pub mod compliance_hold_notice_pin_guard;
 pub mod compliance_immutable_audit_gap_guard;
 pub mod compliance_journal_drop_ban_guard;
