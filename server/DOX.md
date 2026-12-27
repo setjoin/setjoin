@@ -477,6 +477,8 @@ with `RUST_WORKERS_ON=drive-watch`. See [Drive](crates/domains/drive/DOX.md).
 
 [F10 share link audience](crates/domains/drive/DOX.md#share-link-audience-f10-stage-a-1001)
 checks access, owner resends and revocation in memory.
+[Webmail Drive operations and sharing](crates/domains/drive/DOX.md#webmail-drive-operations-and-sharing-w13-stage-a-903)
+checks selection changes, action reviews and receipts in memory for #903.
 
 ## JMAP second command (#216)
 

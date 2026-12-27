@@ -380,6 +380,18 @@ grant. Revocation leaves independent ACLs and downloaded plaintext intact.
 
 The [synthetic tests](src/share_link_audience/tests.rs) cover these decisions.
 Delivery, persistence and isolated OneDrive comparison remain unverified.
+## Webmail Drive operations and sharing (W13 Stage A, #903)
+
+[`webmail_drive`](src/webmail_drive.rs) binds each read, preview and receipt
+to one tenant, actor and selection. Navigation clears the panel, retries get
+fresh tickets and revocation discards the view. Inputs are capped at 512 rows
+per collection and 1,000 UTF-8 bytes per text field.
+
+The [unit tests](src/webmail_drive/tests.rs) cover folder and version changes,
+trash confirmation, ACL review, pending 60-minute file download requests,
+lock rereads, audit identity and sharing fallback verification. Callers supply
+authorized observations and live permission and retention decisions. The model
+performs no I/O and cannot make a lock reread and unlock atomic.
 
 ## Mailbox-less guest admission (#188)
 

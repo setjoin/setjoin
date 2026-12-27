@@ -60,6 +60,7 @@ pub mod sync_revocation;
 pub mod sync_root_relocation;
 pub mod transfer_bandwidth_policy;
 pub mod watch;
+pub mod webmail_drive;
 pub use sql::SQL_CONTRACTS;
 
 use serde_json::{json, Value};
