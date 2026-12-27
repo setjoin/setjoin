@@ -256,6 +256,7 @@ impl Guard {
         if !(0..=MAX_UNIX_SECONDS).contains(&now) || now < self.last_now {
             return Err(Denial::InvalidClock);
         }
+        authorize(self.binding.tenant_id)?;
         if live.quarantined {
             return Err(Denial::Quarantined);
         }
@@ -285,15 +286,15 @@ impl Guard {
                 }
             }
         }
-        authorize(self.binding.tenant_id)?;
 
         // Retain valid tightenings even if they exclude the current inventory.
         self.held_floor.max_rules = self.held_floor.max_rules.min(policy.max_rules);
-        self.last_now = now;
         if rules.len() > self.held_floor.max_rules {
             return Err(Denial::RuleLimit);
         }
-        resolve(rules, matches)
+        let decision = resolve(rules, matches)?;
+        self.last_now = now;
+        Ok(decision)
     }
 }
 
@@ -472,7 +473,7 @@ mod tests {
                     rows,
                     99,
                     |_| unreachable!(),
-                    |_| unreachable!()
+                    |_| Ok(())
                 ),
                 Err(error)
             );
@@ -582,7 +583,7 @@ mod tests {
                 ..live
             };
             assert_eq!(
-                guard.evaluate_with(&bad, &rules, 999, |_| unreachable!(), |_| unreachable!()),
+                guard.evaluate_with(&bad, &rules, 999, |_| unreachable!(), |_| Ok(())),
                 Err(InvalidPolicy)
             );
         }
@@ -606,6 +607,65 @@ mod tests {
             Err(InvalidClock)
         );
         assert_eq!(guard.last_now, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn unauthorized_caller_is_denied_before_quarantine_policy_and_inventory() -> Result<(), Denial> {
+        let mut guard = Guard::new(BINDING, Policy::MAX)?;
+        let dup = [rule(1, Allow), rule(1, DlpBlock)];
+        let quarantined = Snapshot {
+            quarantined: true,
+            policy: None,
+            ..snapshot(0)
+        };
+        assert_eq!(
+            guard.evaluate_with(
+                &quarantined,
+                &dup,
+                0,
+                |_| unreachable!(),
+                |_| Err(Forbidden),
+            ),
+            Err(Forbidden)
+        );
+        assert_eq!(
+            guard.evaluate_with(
+                &snapshot(2),
+                &dup,
+                0,
+                |_| unreachable!(),
+                |_| Err(Forbidden),
+            ),
+            Err(Forbidden)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rule_limit_and_resolve_failures_do_not_advance_last_now() -> Result<(), Denial> {
+        let mut guard = Guard::new(BINDING, Policy::MAX)?;
+        let pair = [rule(0, Allow), rule(1, DlpBlock)];
+        let tight = Snapshot {
+            policy: Some(Policy { max_rules: 1 }),
+            ..snapshot(2)
+        };
+        assert_eq!(
+            guard.evaluate_with(&tight, &pair, 50, |_| unreachable!(), |_| Ok(())),
+            Err(RuleLimit)
+        );
+        assert_eq!(guard.last_now, 0);
+        let one = [rule(0, Allow)];
+        assert_eq!(
+            guard.evaluate_with(&snapshot(1), &one, 60, |_| None, |_| Ok(())),
+            Err(IndeterminateMatch)
+        );
+        assert_eq!(guard.last_now, 0);
+        assert_eq!(
+            guard.evaluate_with(&snapshot(1), &one, 70, |_| Some(false), |_| Ok(())),
+            Err(NoMatch)
+        );
+        assert_eq!(guard.last_now, 0);
         Ok(())
     }
 
@@ -668,7 +728,7 @@ mod tests {
                 &rules,
                 9,
                 |_| unreachable!(),
-                |_| unreachable!()
+                |_| Ok(())
             ),
             Err(Quarantined)
         );
