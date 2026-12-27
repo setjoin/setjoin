@@ -59,6 +59,7 @@ pub mod xlsx_drive_handoff_guard;
 pub mod xlsx_eng_base_verify;
 pub mod xlsx_eng_complex_verify;
 pub mod xlsx_entity_fields;
+pub mod xlsx_exchange;
 pub mod xlsx_external_refresh;
 pub mod xlsx_filter_sort;
 pub mod xlsx_fin_bonds_verify;
