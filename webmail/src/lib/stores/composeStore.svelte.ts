@@ -556,6 +556,7 @@ export class ComposeStore {
 		undoWindowSeconds: number,
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
+		delegation?: { mode: 'send_as' | 'send_on_behalf'; submitOnly: boolean },
 	): Promise<{ emailId: string; held: boolean; copy?: SentCopy } | { emailId: string; queued: true }> {
 		this.#checkProtection();
 		if (this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
@@ -565,15 +566,23 @@ export class ComposeStore {
 		}
 		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(allowed);
 		const account = copy?.accountId ?? sender;
-		const options = copy || this.encryptionMode !== 'standard' ? { current, onlineOnly: true } : { current };
+		const inline = delegation?.submitOnly;
+		const options = inline || copy || this.encryptionMode !== 'standard' ? { current, onlineOnly: true } : { current };
 		let staged: string | null = null;
 		try {
 			await loadSession();
 			requireCurrent(current);
-			if (!this.getDraftsId()) throw new Error('Drafts folder not found');
+			if (delegation && (!sender || sender !== account || !this.fromEmail)) throw new MailWriteIssue('stale');
+			if (!inline && !this.getDraftsId()) throw new Error('Drafts folder not found');
 			const msg = this.buildMsg(editor, userEmail);
-			let emailId: string;
-			if (account && shared) {
+			let emailId = '';
+			if (inline) {
+				// V017 accepts a narrow message shape. Never discard requested
+				// protection, delivery options or a pre-existing draft.
+				if (draft || shared || copy || this.priority !== 'normal' || this.sensitivity !== 'normal' ||
+					this.readReceipt || this.replyTo || msg.voteOptions || msg.voteResponse || this.sendTags.length ||
+					this.smimeSign || this.encryptionMode !== 'standard') throw new MailWriteIssue('rejected');
+			} else if (account && shared) {
 				const next = await mailDraftReplace({ accountId: account, session: shared, draft: msg });
 				setDraft(next.messageId, next);
 				emailId = next.messageId;
@@ -594,14 +603,20 @@ export class ComposeStore {
 			}
 
 			// A second window can open this server ID while submission is in flight.
-			trackDraft?.(emailId);
+			if (!inline) trackDraft?.(emailId);
 			const submission = this.buildSubmission(emailId, userEmail, scheduleMode, undoWindowSeconds);
+			if (delegation) submission.delegateMode = delegation.mode;
+			if (inline) {
+				delete submission.emailId;
+				const { from, to, cc, bcc, subject, bodyValues, attachments } = msg;
+				submission.inlineEmail = { from, to, cc, bcc, subject, bodyValues, attachments };
+			}
 			let held = false;
 			try {
 				if (copy) await copy.verify(current);
 				requireCurrent(current);
 				const sent = await emailSubmissionSet({ 'sub-1': submission }, account, options);
-				if (sent.kind === 'queued' && sent.operation === 'submission') {
+				if (!inline && sent.kind === 'queued' && sent.operation === 'submission') {
 					if (!current()) throw new MailWriteIssue('unknown');
 					this.pendingStageId = emailId;
 					// Only the staged payload describes what will be sent. The editor
@@ -620,7 +635,13 @@ export class ComposeStore {
 				checkAccount(sent.response, account);
 				const receipt = createdItem(sent.response, 'sub-1', 'Unconfirmed submission',
 					entry => new SubmissionMarkerError(entry.type, entry.addresses));
-				if (receipt.emailId !== undefined && receipt.emailId !== emailId) throw new MailWriteIssue('unknown');
+				if (inline) {
+					// A held submission has no cancel target. Pending undo and
+					// scheduled sends must return the shared message ID.
+					if (sent.response.accountId !== sender || (receipt.heldForApproval !== true &&
+						(typeof receipt.emailId !== 'string' || !receipt.emailId.trim()))) throw new MailWriteIssue('unknown');
+					emailId = receipt.emailId ?? receipt.id;
+				} else if (receipt.emailId !== undefined && receipt.emailId !== emailId) throw new MailWriteIssue('unknown');
 				requireCurrent(current);
 				held = receipt.heldForApproval === true;
 				if (!held && copy?.custom) {

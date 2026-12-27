@@ -708,7 +708,24 @@ impl OfflineCore {
     ) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
             ensure_owner_account(conn, owner_id, account_id)?;
-            conn.execute(
+            // A revoke and a new grant can both arrive between two reads.
+            // Under the same lock order as read(), check continuity across
+            // the update before the old license is lost.
+            let mut active = self
+                .a01_workspace
+                .0
+                .lock()
+                .map_err(|_| OfflineError::Database("workspace lock poisoned".into()))?;
+            let reader = active.as_mut().filter(|(id, state)| {
+                id.as_ref() == owner_id && *state == A01AccessState::Allowed
+            });
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let prior = if reader.is_some() {
+                evaluate_access(&tx, owner_id, account_id, true, updated_at)?
+            } else {
+                A01AccessState::Locked
+            };
+            let changed = tx.execute(
                 "INSERT INTO a01_offline_licenses
                    (owner_id, account_id, expires_at, revoked, updated_at)
                  VALUES (?1,?2,?3,?4,?5)
@@ -731,6 +748,11 @@ impl OfflineCore {
                     updated_at
                 ],
             )?;
+            if let Some((_, state)) = reader.filter(|_| changed != 0) {
+                let next = evaluate_access(&tx, owner_id, account_id, true, updated_at)?;
+                *state = if next == A01AccessState::Allowed { prior } else { next };
+            }
+            tx.commit()?;
             Ok(())
         })
     }
@@ -829,6 +851,23 @@ impl OfflineCore {
                 ));
             }
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            // A delayed page must not evict a newer body or replace its tags.
+            let stale: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM a01_messages
+                  WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3
+                    AND (version, synced_at) >= (?4, ?5))",
+                params![
+                    msg.owner_id,
+                    msg.account_id,
+                    msg.id,
+                    msg.version,
+                    msg.synced_at
+                ],
+                |r| r.get(0),
+            )?;
+            if stale {
+                return Ok(());
+            }
             if msg.cache_state == A01CacheState::BodyCached {
                 let has_body: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM a01_bodies
@@ -919,16 +958,22 @@ impl OfflineCore {
                 body.text_body.clone()
             };
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM a01_messages
-                   WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3)",
-                params![body.owner_id, body.account_id, body.message_id],
-                |r| r.get(0),
-            )?;
-            if !exists {
+            let synced_at: Option<i64> = tx
+                .query_row(
+                    "SELECT synced_at FROM a01_messages
+                   WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3",
+                    params![body.owner_id, body.account_id, body.message_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(synced_at) = synced_at else {
                 return Err(OfflineError::Integrity(
                     "cannot cache body for unknown message".into(),
                 ));
+            };
+            // Eviction removes the body row. Its metadata sync still fences replays.
+            if body.downloaded_at <= synced_at {
+                return Ok(());
             }
             tx.execute(
                 "INSERT INTO a01_bodies
@@ -938,7 +983,8 @@ impl OfflineCore {
                    html_body = excluded.html_body,
                    text_body = excluded.text_body,
                    inline_refs = excluded.inline_refs,
-                   downloaded_at = excluded.downloaded_at",
+                   downloaded_at = excluded.downloaded_at
+                 WHERE excluded.downloaded_at > a01_bodies.downloaded_at",
                 params![
                     body.owner_id,
                     body.account_id,
@@ -2185,6 +2231,7 @@ mod tests {
         message.tag_ids.push("folder".into());
         writer.a01_upsert_message(&message).unwrap();
         let mut body = A01BodyRecord::new(&owner, "7", "m", "");
+        body.downloaded_at = 1;
         body.html_body = "<div>预<b>算</b><br/>Q&#49; &#x672C;月</div>".into();
         writer.a01_store_body(&body).unwrap();
         let mut session = A01Session::open(reader.clone(), &owner, "7");
@@ -2206,6 +2253,7 @@ mod tests {
                         )
                     {
                         evicted = true;
+                        message.synced_at = 2;
                         message.cache_state = A01CacheState::NotDownloaded;
                         writer.a01_upsert_message(&message).unwrap();
                     }

@@ -427,7 +427,12 @@ describe('Settings -> Connected Agents page', () => {
 		await fireEvent.click(revokeBtn);
 
 		const dialog = await screen.findByRole('dialog');
-		await fireEvent.click(within(dialog).getByTestId('agent-grant-revoke-confirm'));
+		expect(dialog).toHaveTextContent(ACTIVE_GRANT.clientId);
+		expect(dialog).toHaveTextContent(ACTIVE_GRANT.id);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(revoked).toBe(false);
+		await fireEvent.click(revokeBtn);
+		await fireEvent.click(await screen.findByTestId('agent-grant-revoke-confirm'));
 
 		await waitFor(() => {
 			expect(agentPendingStore.pendingCount).toBe(0);
