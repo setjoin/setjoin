@@ -1840,3 +1840,178 @@ fn a02_reused_queue_id_requires_fresh_lookup_after_another_core_wipes_owner() {
         A02OutboxState::Queued
     );
 }
+
+struct RetiringTransport<'a> {
+    retire: &'a dyn Fn(),
+    deny_verify: bool,
+    deny_lookup: bool,
+}
+
+impl A02Transport for RetiringTransport<'_> {
+    fn verify_send_auth(&self, _: &str, _: &str, _: &str) -> Result<bool, TransportError> {
+        if self.deny_verify {
+            (self.retire)();
+        }
+        Ok(!self.deny_verify)
+    }
+
+    fn lookup_receipt(&self, _: &str, _: &str, _: &str, _: &str) -> ReceiptLookup {
+        if self.deny_lookup {
+            (self.retire)();
+            ReceiptLookup::AuthDenied
+        } else {
+            ReceiptLookup::Absent
+        }
+    }
+
+    fn submit(&self, _: &A02SubmitRequest) -> SubmitOutcome {
+        assert!(!self.deny_verify && !self.deny_lookup);
+        (self.retire)();
+        SubmitOutcome::UnknownLostResponse
+    }
+}
+
+#[test]
+fn a02_denial_survives_editor_retirement_during_verify_or_lookup() {
+    for (reconcile, deny_verify) in [(false, true), (false, false), (true, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(&dir, "a02-retire");
+        let (owner, session) = stage_sample(core.clone());
+        session.queue_send("sample", "q", NOW_MS).unwrap();
+        if reconcile {
+            session
+                .attempt_send_queued("q", &SyntheticInbox::default(), NOW_MS)
+                .unwrap();
+        }
+        let editor = Mutex::new(open_unlocked_session(core.clone(), &owner, "101", NOW_MS));
+        let retire = || {
+            let mut editor = editor.lock().unwrap();
+            if deny_verify {
+                editor.lock();
+            } else {
+                editor.switch_account("other", "202");
+            }
+        };
+        let transport = RetiringTransport {
+            retire: &retire,
+            deny_verify,
+            deny_lookup: !deny_verify,
+        };
+        let result = if reconcile {
+            session.reconcile_unconfirmed("q", &transport, NOW_MS + 1)
+        } else {
+            session.attempt_send_queued("q", &transport, NOW_MS + 1)
+        };
+        assert_eq!(result, Err(A02Error::AuthRevoked));
+        assert!(!session.is_unlocked());
+
+        let fresh = open_unlocked_session(core, &owner, "101", NOW_MS + 2);
+        let item = fresh.get_outbox("q", NOW_MS + 2).unwrap().unwrap();
+        assert_eq!(item.last_error.as_deref(), Some("auth_revoked"));
+        assert_eq!(
+            item.state,
+            if reconcile {
+                A02OutboxState::Unconfirmed
+            } else {
+                A02OutboxState::Rejected
+            }
+        );
+        assert_eq!(
+            fresh.queue_send("sample", "again", NOW_MS + 2),
+            Err(A02Error::AuthRevoked)
+        );
+    }
+}
+
+#[test]
+fn a02_lock_before_claim_blocks_submit_and_lock_after_claim_allows_only_settlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a02-claim");
+    let (owner, session) = stage_sample(core.clone());
+    session.queue_send("sample", "q", NOW_MS).unwrap();
+    let editor = Mutex::new(open_unlocked_session(core.clone(), &owner, "101", NOW_MS));
+    let lock = || editor.lock().unwrap().lock();
+    let inbox = SyntheticInbox {
+        during_lookup: Some(&lock),
+        ..Default::default()
+    };
+    let locked = Err(A02Error::AccessDenied(A01AccessState::Locked));
+    assert_eq!(session.attempt_send_queued("q", &inbox, NOW_MS), locked);
+    assert!(inbox.deliveries.lock().unwrap().is_empty());
+
+    let session = open_unlocked_session(core.clone(), &owner, "101", NOW_MS);
+    editor.lock().unwrap().unlock(NOW_MS).unwrap();
+    let after_claim = || {
+        let mut other = editor.lock().unwrap();
+        assert_eq!(
+            other.get_outbox("q", NOW_MS).unwrap().unwrap().state,
+            A02OutboxState::Submitting
+        );
+        other.lock();
+    };
+    let transport = RetiringTransport {
+        retire: &after_claim,
+        deny_verify: false,
+        deny_lookup: false,
+    };
+    assert_eq!(session.attempt_send_queued("q", &transport, NOW_MS), locked);
+    let fresh = open_unlocked_session(core, &owner, "101", NOW_MS);
+    assert_eq!(
+        fresh.get_outbox("q", NOW_MS).unwrap().unwrap().state,
+        A02OutboxState::Unconfirmed
+    );
+}
+
+#[test]
+fn a02_settlement_never_returns_a_replacement_operation() {
+    for (reconcile, committed) in [(false, true), (false, false), (true, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = stage_sample(open_core(&dir, "a02-replaced"));
+        let original = session.queue_send("sample", "q", NOW_MS).unwrap();
+        if reconcile {
+            session
+                .attempt_send_queued("q", &SyntheticInbox::default(), NOW_MS)
+                .unwrap();
+        }
+        // Force replacement between the settlement UPDATE and protected read
+        // without depending on another writer winning a scheduling race.
+        let raw = open_raw_sqlcipher(&dir, "a02-replaced");
+        raw.execute_batch(
+            "CREATE TRIGGER replace_operation AFTER UPDATE OF updated_at ON a02_outbox_items
+             WHEN NEW.state <> 'submitting'
+             BEGIN
+               UPDATE a02_outbox_items SET operation_id = 'replacement', subject = 'private'
+                WHERE owner_id = NEW.owner_id AND account_id = NEW.account_id
+                  AND queue_id = NEW.queue_id AND operation_id = NEW.operation_id;
+             END;",
+        )
+        .unwrap();
+        let transport = MockTransport::new(None);
+        transport.push_verify(Ok(true));
+        if committed {
+            transport.push_lookup(ReceiptLookup::Committed {
+                receipt_id: "receipt".into(),
+                attachment_digest: original.attachment_digest,
+            });
+        } else {
+            transport.push_lookup(ReceiptLookup::Absent);
+            if !reconcile {
+                transport.push_submit(SubmitOutcome::UnknownLostResponse);
+            }
+        }
+        let result = if reconcile {
+            session.reconcile_unconfirmed("q", &transport, NOW_MS + 1)
+        } else {
+            session.attempt_send_queued("q", &transport, NOW_MS + 1)
+        };
+        assert_eq!(result, Err(A02Error::NotFound));
+        assert_eq!(
+            session
+                .get_outbox("q", NOW_MS + 1)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "replacement"
+        );
+    }
+}

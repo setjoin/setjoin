@@ -915,12 +915,19 @@ impl A02Session {
     }
 
     pub fn is_unlocked(&self) -> bool {
-        self.lifetime.as_ref().is_some_and(|token| {
-            self.core
-                .a02_owner
-                .lock()
-                .is_ok_and(|active| active.as_ref().is_some_and(|id| Arc::ptr_eq(id, token)))
-        })
+        self.unlocked_guard().is_ok()
+    }
+
+    // Acquire after the store lock. Never carry this guard across transport calls.
+    fn unlocked_guard(&self) -> Result<std::sync::MutexGuard<'_, Option<Arc<str>>>, A02Error> {
+        let denied = || A02Error::AccessDenied(self.denied_state.unwrap_or(A01AccessState::Locked));
+        let token = self.lifetime.as_ref().ok_or_else(denied)?;
+        let active = self.core.a02_owner.lock().map_err(|_| denied())?;
+        if active.as_ref().is_some_and(|id| Arc::ptr_eq(id, token)) {
+            Ok(active)
+        } else {
+            Err(denied())
+        }
     }
 
     pub fn lock(&mut self) {
@@ -963,13 +970,7 @@ impl A02Session {
     }
 
     fn require_unlocked(&self) -> Result<(), A02Error> {
-        if self.is_unlocked() {
-            Ok(())
-        } else {
-            Err(A02Error::AccessDenied(
-                self.denied_state.unwrap_or(A01AccessState::Locked),
-            ))
-        }
+        self.unlocked_guard().map(drop)
     }
 
     fn with_conn<T>(
@@ -1001,6 +1002,30 @@ impl A02Session {
             return Err(A02Error::NotFound);
         }
         Ok(tx)
+    }
+
+    // Settlement is already durable. Recheck identity, access and all item
+    // data in one snapshot, even if another core has reused the queue ID.
+    fn read_settlement(
+        &self,
+        conn: &Connection,
+        queue_id: &str,
+        operation_id: &str,
+        now_ms: i64,
+        required_sender: Option<&str>,
+    ) -> Result<A02OutboxItem, A02Error> {
+        let _active = self.unlocked_guard()?;
+        let tx = self.operation_tx(conn, queue_id, operation_id)?;
+        check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
+        if let Some(sender) = required_sender {
+            if !has_send_right(&tx, &self.owner_id, &self.account_id, sender)? {
+                return Err(A02Error::AuthRevoked);
+            }
+        }
+        let item = read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
+            .ok_or(A02Error::NotFound)?;
+        tx.commit()?;
+        Ok(item)
     }
 
     fn with_store<T>(
@@ -1362,33 +1387,34 @@ impl A02Session {
             Ok((sender_mailbox_id, operation_id, attachment_digest))
         })?;
 
+        // An authoritative denial outlives the editor, but not the operation.
+        let revoke = || {
+            self.with_store(|conn| {
+                let tx = self.operation_tx(conn, queue_id, &operation_id)?;
+                persist_revoked_send_right(
+                    &tx,
+                    &self.owner_id,
+                    &self.account_id,
+                    &sender_mailbox_id,
+                    now_ms,
+                )?;
+                let _ = tx.execute(
+                    "UPDATE a02_outbox_items
+                        SET state = 'rejected', last_error = 'auth_revoked', updated_at = ?1
+                      WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
+                        AND state = 'queued'",
+                    params![now_ms, self.owner_id, self.account_id, queue_id],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })?;
+            Err(A02Error::AuthRevoked)
+        };
+
         // Step 2: No DB lock held — live send-auth verification.
         match transport.verify_send_auth(&self.owner_id, &self.account_id, &sender_mailbox_id) {
             Ok(true) => {}
-            Ok(false) => {
-                // Persist revocation unconditionally even if another caller
-                // concurrently moved the row out of `queued`.
-                self.with_conn(|conn| {
-                    let tx = self.operation_tx(conn, queue_id, &operation_id)?;
-                    persist_revoked_send_right(
-                        &tx,
-                        &self.owner_id,
-                        &self.account_id,
-                        &sender_mailbox_id,
-                        now_ms,
-                    )?;
-                    let _ = tx.execute(
-                        "UPDATE a02_outbox_items
-                            SET state = 'rejected', last_error = 'auth_revoked', updated_at = ?1
-                          WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
-                            AND state = 'queued'",
-                        params![now_ms, self.owner_id, self.account_id, queue_id],
-                    )?;
-                    tx.commit()?;
-                    Ok(())
-                })?;
-                return Err(A02Error::AuthRevoked);
-            }
+            Ok(false) => return revoke(),
             Err(err) => return Err(A02Error::Transport(err.message)),
         }
 
@@ -1419,11 +1445,7 @@ impl A02Session {
                         )?;
                         assert_single_change(changed, "attempt_send_queued pre-submit confirm")?;
                         tx.commit()?;
-                        check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
-                        let item =
-                            read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)?
-                                .ok_or(A02Error::NotFound)?;
-                        Ok(item)
+                        self.read_settlement(conn, queue_id, &operation_id, now_ms, None)
                     } else {
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
@@ -1445,28 +1467,7 @@ impl A02Session {
                     }
                 });
             }
-            ReceiptLookup::AuthDenied => {
-                self.with_conn(|conn| {
-                    let tx = self.operation_tx(conn, queue_id, &operation_id)?;
-                    persist_revoked_send_right(
-                        &tx,
-                        &self.owner_id,
-                        &self.account_id,
-                        &sender_mailbox_id,
-                        now_ms,
-                    )?;
-                    let _ = tx.execute(
-                        "UPDATE a02_outbox_items
-                            SET state = 'rejected', last_error = 'auth_revoked', updated_at = ?1
-                          WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
-                            AND state = 'queued'",
-                        params![now_ms, self.owner_id, self.account_id, queue_id],
-                    )?;
-                    tx.commit()?;
-                    Ok(())
-                })?;
-                return Err(A02Error::AuthRevoked);
-            }
+            ReceiptLookup::AuthDenied => return revoke(),
             ReceiptLookup::Unavailable { reason } => {
                 return Err(A02Error::Transport(reason));
             }
@@ -1492,7 +1493,8 @@ impl A02Session {
             )? {
                 return Err(A02Error::AuthRevoked);
             }
-            self.require_unlocked()?;
+            // Lock and account retirement must serialize with the durable claim.
+            let _active = self.unlocked_guard()?;
             let changed = tx.execute(
                 "UPDATE a02_outbox_items
                     SET state = 'submitting', updated_at = ?1
@@ -1583,11 +1585,7 @@ impl A02Session {
                 }
             }
             tx.commit()?;
-            self.require_unlocked()?;
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
-            let item = read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)?
-                .ok_or(A02Error::NotFound)?;
-            Ok(item)
+            self.read_settlement(conn, queue_id, &operation_id, now_ms, None)
         })
     }
 
@@ -1652,33 +1650,34 @@ impl A02Session {
             Err(confirmed_item) => return Ok(confirmed_item),
         };
 
+        // An authoritative denial outlives the editor, but not the operation.
+        let revoke = || {
+            self.with_store(|conn| {
+                let tx = self.operation_tx(conn, queue_id, &operation_id)?;
+                persist_revoked_send_right(
+                    &tx,
+                    &self.owner_id,
+                    &self.account_id,
+                    &sender_mailbox_id,
+                    now_ms,
+                )?;
+                let _ = tx.execute(
+                    "UPDATE a02_outbox_items
+                        SET last_error = 'auth_revoked', updated_at = ?1
+                      WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
+                        AND state IN ('unconfirmed', 'returned_to_draft')",
+                    params![now_ms, self.owner_id, self.account_id, queue_id],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })?;
+            Err(A02Error::AuthRevoked)
+        };
+
         // Step 2: No DB lock held — verify send auth FIRST.
         match transport.verify_send_auth(&self.owner_id, &self.account_id, &sender_mailbox_id) {
             Ok(true) => {}
-            Ok(false) => {
-                // Persist revocation unconditionally even if another caller
-                // concurrently changed the row's state.
-                self.with_conn(|conn| {
-                    let tx = self.operation_tx(conn, queue_id, &operation_id)?;
-                    persist_revoked_send_right(
-                        &tx,
-                        &self.owner_id,
-                        &self.account_id,
-                        &sender_mailbox_id,
-                        now_ms,
-                    )?;
-                    let _ = tx.execute(
-                        "UPDATE a02_outbox_items
-                            SET last_error = 'auth_revoked', updated_at = ?1
-                          WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
-                            AND state IN ('unconfirmed', 'returned_to_draft')",
-                        params![now_ms, self.owner_id, self.account_id, queue_id],
-                    )?;
-                    tx.commit()?;
-                    Ok(())
-                })?;
-                return Err(A02Error::AuthRevoked);
-            }
+            Ok(false) => return revoke(),
             Err(err) => return Err(A02Error::Transport(err.message)),
         }
 
@@ -1691,29 +1690,15 @@ impl A02Session {
             &operation_id,
         );
 
+        if matches!(lookup, ReceiptLookup::AuthDenied) {
+            return revoke();
+        }
+
         // Step 4: Under DB lock, apply receipt outcome strictly while
         // `unconfirmed` or `returned_to_draft`.
         self.with_conn(|conn| {
             let tx = self.operation_tx(conn, queue_id, &operation_id)?;
             match lookup {
-                ReceiptLookup::AuthDenied => {
-                    persist_revoked_send_right(
-                        &tx,
-                        &self.owner_id,
-                        &self.account_id,
-                        &sender_mailbox_id,
-                        now_ms,
-                    )?;
-                    let _ = tx.execute(
-                        "UPDATE a02_outbox_items
-                            SET last_error = 'auth_revoked', updated_at = ?1
-                          WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
-                            AND state IN ('unconfirmed', 'returned_to_draft')",
-                        params![now_ms, self.owner_id, self.account_id, queue_id],
-                    )?;
-                    tx.commit()?;
-                    return Err(A02Error::AuthRevoked);
-                }
                 ReceiptLookup::Committed {
                     receipt_id,
                     attachment_digest,
@@ -1730,16 +1715,13 @@ impl A02Session {
                     )?;
                     assert_single_change(changed, "reconcile_unconfirmed confirm")?;
                     tx.commit()?;
-                    // Commit settled receipt first so mid-flight revocation never
-                    // loses confirmation, then fail closed before returning data.
-                    check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
-                    if !has_send_right(conn, &self.owner_id, &self.account_id, &sender_mailbox_id)?
-                    {
-                        return Err(A02Error::AuthRevoked);
-                    }
-                    let item = read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)?
-                        .ok_or(A02Error::NotFound)?;
-                    return Ok(item);
+                    return self.read_settlement(
+                        conn,
+                        queue_id,
+                        &operation_id,
+                        now_ms,
+                        Some(&sender_mailbox_id),
+                    );
                 }
                 other => {
                     check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
@@ -1801,11 +1783,7 @@ impl A02Session {
                 }
             }
             tx.commit()?;
-            self.require_unlocked()?;
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
-            let item = read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)?
-                .ok_or(A02Error::NotFound)?;
-            Ok(item)
+            self.read_settlement(conn, queue_id, &operation_id, now_ms, None)
         })
     }
 
