@@ -92,6 +92,7 @@ function makeHarness() {
 			response({ ids: ['101'], status: 'pending' }, 201)
 		),
 		now: () => now,
+		onCredentialsCleared: vi.fn(),
 		onAcceptedAll: vi.fn(),
 	};
 	const admin = createMigrationAdmin(mocks as unknown as MigrationAdminDeps);
@@ -519,6 +520,79 @@ describe('T54 source reads and save receipts', () => {
 			imap_ssl: false,
 			tls_mode: 'none',
 		});
+	});
+
+	it('invalidates credentials on IMAP endpoint edits and reloads, including edits reverted before Start', async () => {
+		const { admin, mocks } = makeHarness();
+		await admin.loadSource();
+		addTargets(admin, 1);
+		await admin.loadSource();
+		expect(admin.canStart).toBe(true);
+		for (const change of [
+			() => { admin.forms.imap.host = 'other.test'; },
+			() => { admin.forms.imap.port = 143; },
+			() => { admin.forms.imap.tlsMode = 'none'; },
+			() => admin.loadSource(),
+		]) {
+			mocks.onCredentialsCleared.mockClear();
+			await change();
+			expect(mocks.onCredentialsCleared).toHaveBeenCalled();
+			expect(admin.targets).toEqual([{ sourceEmail: 'source1@test', targetEmail: 'target1@test' }]);
+			expect(admin.canStart).toBe(false);
+			await admin.startMigration();
+			expect(mocks.startMigration).not.toHaveBeenCalled();
+			admin.targets[0].password = 'replacement';
+		}
+		admin.forms.imap.host = 'other.test';
+		admin.forms.imap.host = 'imap.source.test';
+		expect(admin.canStart).toBe(false);
+	});
+
+	it.each(['future_mode', '', undefined, null, 1])('rejects unsupported saved EWS auth mode %s', async authMode => {
+		const { admin, mocks } = makeHarness();
+		mocks.getSourceConfig.mockResolvedValueOnce({ ...sourceConfigs.ews, authMode });
+		admin.switchSource('ews');
+		await flush();
+		expect(admin.sourceRead.phase).toBe('error');
+		expect(admin.forms.authMode).toBeNull();
+		admin.forms.ews.password = 'service';
+		addTargets(admin, 1);
+		expect(admin.canStart).toBe(false);
+		await admin.saveSource();
+		await admin.startMigration();
+		expect(mocks.saveEws).not.toHaveBeenCalled();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
+	});
+
+	it('requires the saved EWS mode and URL, including while a different draft is being saved', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('ews');
+		await flush();
+		admin.setAuthMode('per_user');
+		addTargets(admin, 1);
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		admin.forms.ews.password = 'service';
+		const saving = deferred<void>();
+		mocks.saveEws.mockReturnValueOnce(saving.promise);
+		const save = admin.saveSource();
+		admin.setAuthMode('impersonation');
+		await admin.startMigration();
+		saving.resolve();
+		await save;
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
+
+		admin.setAuthMode('per_user');
+		admin.targets[0].password = 'replacement';
+		expect(admin.canStart).toBe(true);
+		admin.forms.ews.url = 'https://other.test/EWS/Exchange.asmx';
+		expect(admin.forms.ews.password).toBe('');
+		expect(admin.targets[0].password).toBeUndefined();
+		admin.targets[0].password = 'other';
+		await admin.startMigration();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
 	});
 
 	it('does not overwrite input edited while a source read was in flight', async () => {
@@ -952,8 +1026,8 @@ describe('T54 start command state machine', () => {
 		const { admin, mocks } = makeHarness();
 		mocks.readJobs.mockResolvedValueOnce(response([job(1)]));
 		await admin.refreshJobs();
-		addTargets(admin, 3);
 		admin.forms.imap.host = 'imap.start.test';
+		addTargets(admin, 3);
 		const pending = deferred<Response>();
 		mocks.startMigration.mockReturnValueOnce(pending.promise);
 
@@ -1196,7 +1270,7 @@ describe('T54 start command state machine', () => {
 		expect(admin.start.errorKey).toBeNull();
 		expect(admin.lastAccepted).toBeNull();
 		expect(admin.targets).toHaveLength(2);
-		expect(admin.canStart).toBe(true);
+		expect(admin.canStart).toBe(false);
 		expect(mocks.startMigration).toHaveBeenCalledTimes(1);
 	});
 

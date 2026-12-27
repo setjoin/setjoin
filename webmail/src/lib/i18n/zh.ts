@@ -3849,6 +3849,7 @@ const zh: Record<string, string> = {
   "admin.migration_admin.source.saved": "已保存",
   "admin.migration_admin.source.rejected": "已拒绝——设置未保存。请检查填写内容后重试。",
   "admin.migration_admin.source.unconfirmed": "未确认——保存结果未知。已保留输入，请重试确认。",
+  "admin.migration_admin.source.ews_save_required": "请先选择身份验证模式并保存 EWS 配置，再开始迁移。",
   "admin.migration_admin.source.ews_password_required": "已拒绝——请输入服务账户密码后再保存，否则会清空已保存的凭据。",
   "admin.migration_admin.source.test_connected": "已连接：连接成功",
   "admin.migration_admin.source.test_failed": "失败：连接失败——请检查设置后重试。",

@@ -20,9 +20,7 @@
     } from '$lib/admin/client';
     import {
         createMigrationAdmin,
-        type AuthMode,
         type SaveReceipt,
-        type SourceKey,
     } from './migrationAdmin.svelte';
     import {
         MAX_CSV_CHARS,
@@ -68,6 +66,13 @@
                 body: JSON.stringify(payload),
                 signal,
             }),
+        onCredentialsCleared: () => {
+            newPassword = '';
+            resetCsvDraft();
+            testSeq += 1;
+            testingConnection = false;
+            connectionResult = null;
+        },
         onAcceptedAll: () => {
             resetCsvDraft();
         },
@@ -186,26 +191,6 @@
         cancel.destroy();
     });
 
-    function switchSource(key: SourceKey) {
-        if (key === admin.sourceKey) return;
-        // Late connection-test results from the previous tab are discarded.
-        testSeq += 1;
-        testingConnection = false;
-        connectionResult = null;
-        resetCsvDraft();
-        newPassword = '';
-        admin.switchSource(key);
-    }
-
-    function setAuthMode(mode: AuthMode) {
-        if (mode === admin.forms.authMode) return;
-        // Per-user mode changes whether a CSV needs a password column, so a
-        // preview parsed under the previous mode can no longer be confirmed.
-        resetCsvDraft();
-        newPassword = '';
-        admin.setAuthMode(mode);
-    }
-
     function retryLoad() {
         void admin.retryJobs();
         void admin.loadSource();
@@ -216,7 +201,7 @@
     }
 
     async function testConnection() {
-        if (testingConnection) return;
+        if (testingConnection || admin.targetAuthMode === null) return;
         const key = admin.sourceKey;
         const seq = ++testSeq;
         testingConnection = true;
@@ -293,6 +278,7 @@
     }
 
     function csvContext() {
+        if (admin.targetAuthMode === null) return null;
         return {
             sourceType: admin.sourceKey,
             authMode: admin.targetAuthMode,
@@ -321,7 +307,9 @@
             return;
         }
         if (seq !== csvFileSeq) return;
-        const result = validateCsv(text, { ...csvContext(), fileName: file.name });
+        const context = csvContext();
+        if (!context) return;
+        const result = validateCsv(text, { ...context, fileName: file.name });
         if (!result.ok) {
             csvError = result.error;
             return;
@@ -342,7 +330,8 @@
         if (!preview) return;
         // Re-check identity at confirmation time; a preview that no longer
         // matches the current source/auth mode/target list can never be applied.
-        if (!previewMatchesContext(preview, csvContext())) {
+        const context = csvContext();
+        if (!context || !previewMatchesContext(preview, context)) {
             csvPreview = null;
             csvError = { code: 'stale' };
             return;
@@ -611,9 +600,9 @@
 
         <!-- Tabs -->
         <div class="tabs">
-            <button id="migration-source-tab-imap" type="button" class="tab" class:active={admin.sourceKey === 'imap'} aria-pressed={admin.sourceKey === 'imap'} onclick={() => switchSource('imap')}>IMAP</button>
-            <button id="migration-source-tab-ews" type="button" class="tab" class:active={admin.sourceKey === 'ews'} aria-pressed={admin.sourceKey === 'ews'} onclick={() => switchSource('ews')}>Exchange EWS</button>
-            <button id="migration-source-tab-m365" type="button" class="tab" class:active={admin.sourceKey === 'm365'} aria-pressed={admin.sourceKey === 'm365'} onclick={() => switchSource('m365')}>Microsoft 365</button>
+            <button id="migration-source-tab-imap" type="button" class="tab" class:active={admin.sourceKey === 'imap'} aria-pressed={admin.sourceKey === 'imap'} onclick={() => admin.switchSource('imap')}>IMAP</button>
+            <button id="migration-source-tab-ews" type="button" class="tab" class:active={admin.sourceKey === 'ews'} aria-pressed={admin.sourceKey === 'ews'} onclick={() => admin.switchSource('ews')}>Exchange EWS</button>
+            <button id="migration-source-tab-m365" type="button" class="tab" class:active={admin.sourceKey === 'm365'} aria-pressed={admin.sourceKey === 'm365'} onclick={() => admin.switchSource('m365')}>Microsoft 365</button>
         </div>
 
         {#if admin.sourceRead.phase === 'loading'}
@@ -743,20 +732,23 @@
                 </legend>
                 <div style="display:flex;gap:var(--space-4)">
                     <label style="display:flex;align-items:center;gap:var(--space-1);cursor:pointer;font-weight:var(--weight-regular);font-size:var(--text-md)">
-                        <input type="radio" checked={admin.forms.authMode === 'impersonation'} onchange={() => { setAuthMode('impersonation'); }} /> Service Account (Impersonation)
+                        <input type="radio" checked={admin.forms.authMode === 'impersonation'} onchange={() => { admin.setAuthMode('impersonation'); }} /> Service Account (Impersonation)
                     </label>
                     <label style="display:flex;align-items:center;gap:var(--space-1);cursor:pointer;font-weight:var(--weight-regular);font-size:var(--text-md)">
-                        <input type="radio" checked={admin.forms.authMode === 'per_user'} onchange={() => { setAuthMode('per_user'); }} /> Per-User Credentials
+                        <input type="radio" checked={admin.forms.authMode === 'per_user'} onchange={() => { admin.setAuthMode('per_user'); }} /> Per-User Credentials
                     </label>
                 </div>
             </fieldset>
+            {#if admin.ewsStartBlocked && admin.sourceRead.phase !== 'loading'}
+                <p role="status" class="small source-read-state">{t('admin.migration_admin.source.ews_save_required')}</p>
+            {/if}
 
             <!-- Action bar -->
             <div style="display:flex;gap:var(--space-2);align-items:center;margin-bottom:var(--space-3);flex-wrap:wrap">
-                <button class="btn btn--secondary" onclick={() => admin.saveSource('ews')} disabled={ewsReceipt.phase === 'saving' || !hasPermission($adminPermissions, 'mail.pipeline')} aria-describedby={ewsReceipt.phase === 'rejected' || ewsReceipt.phase === 'unconfirmed' ? 'source-save-receipt-ews' : undefined}>
+                <button class="btn btn--secondary" onclick={() => admin.saveSource('ews')} disabled={admin.forms.authMode === null || ewsReceipt.phase === 'saving' || !hasPermission($adminPermissions, 'mail.pipeline')} aria-describedby={ewsReceipt.phase === 'rejected' || ewsReceipt.phase === 'unconfirmed' ? 'source-save-receipt-ews' : undefined}>
                     {ewsReceipt.phase === 'saving' ? 'Saving...' : 'Save EWS Config'}
                 </button>
-                <button class="btn btn--primary" onclick={testConnection} disabled={testingConnection}>
+                <button class="btn btn--primary" onclick={testConnection} disabled={testingConnection || admin.forms.authMode === null}>
                     {testingConnection ? 'Testing...' : 'Test Connection'}
                 </button>
                 <button class="btn btn--ghost btn--sm" onclick={() => showPermGuide = !showPermGuide}>
@@ -941,7 +933,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{admin.forms.m3
                 <label class="btn btn--secondary btn--sm csv-file-label" style="cursor:pointer">
                     {t('admin.migration_t55.csv.file_input')}
                     <input type="file" accept=".csv" class="sr-only"
-                           aria-label={t('admin.migration_t55.csv.file_input')}
+                           disabled={admin.targetAuthMode === null} aria-label={t('admin.migration_t55.csv.file_input')}
                            onchange={onCsvFileChange} />
                 </label>
                 <button class="btn btn--ghost btn--sm" onclick={downloadTemplate}>

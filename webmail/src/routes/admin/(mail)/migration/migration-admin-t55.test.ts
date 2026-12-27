@@ -199,6 +199,26 @@ describe('T55 CSV validation and confirmation', () => {
 		});
 	});
 
+	it('discards imported, pending and preview passwords on IMAP host changes', async () => {
+		installFetch({ jobs: () => [] });
+		const { container } = await renderPage();
+		const host = await screen.findByDisplayValue('imap.source.test');
+		await addTargetRow('old@x.test', 'old@y.test');
+		await fireEvent.click(screen.getByRole('button', { name: '+ Add User' }));
+		const pending = screen.getByPlaceholderText('User password');
+		await fireEvent.input(pending, { target: { value: 'pending' } });
+		await uploadCsv(container, 'source_email,target_email,password\na@x.test,b@x.test,secret\n');
+		await screen.findByText('CSV Preview: targets.csv');
+		await fireEvent.input(host, { target: { value: 'other.test' } });
+		expect(screen.queryByText('CSV Preview: targets.csv')).not.toBeInTheDocument();
+		expect(pending).toHaveValue('');
+		const rowPassword = screen.getByLabelText('Password old@x.test');
+		await fireEvent.input(rowPassword, { target: { value: 'uncommitted' } });
+		await fireEvent.input(host, { target: { value: 'another.test' } });
+		expect(screen.getByLabelText('Password old@x.test')).toHaveValue('');
+		expect(screen.getByRole('button', { name: 'Start Migration (1 user)' })).toBeDisabled();
+	});
+
 	it('P4/P5: reconciles every data row, imports only valid rows, clears the file input and can re-read the same file', async () => {
 		installFetch({ jobs: () => [job(1, 'pending', 5, 'imap')] });
 		const { container } = await renderPage();
@@ -297,7 +317,10 @@ describe('T55 CSV validation and confirmation', () => {
 		const start = screen.getByRole('button', { name: 'Start Migration (1 user)' });
 		expect(start).toBeDisabled();
 		await fireEvent.change(screen.getByLabelText('Password other@x.test'), { target: { value: 'replacement' } });
-		expect(start).toBeEnabled();
+		expect(start).toBeDisabled();
+		await fireEvent.input(screen.getByPlaceholderText('Service account password'), { target: { value: 'service' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save EWS Config' }));
+		await waitFor(() => expect(start).toBeEnabled());
 
 		// A file error while a preview was open clears the old preview.
 		await uploadCsv(container, 'source_email,target_email,password\na@x.test,b@x.test,pw\n');

@@ -4003,6 +4003,7 @@ const de: Record<string, string> = {
   "admin.migration_admin.source.saved": "Gespeichert",
   "admin.migration_admin.source.rejected": "Abgelehnt — die Einstellungen wurden nicht gespeichert. Prüfen Sie die Werte und versuchen Sie es erneut.",
   "admin.migration_admin.source.unconfirmed": "Nicht bestätigt — das Speicherergebnis ist unbekannt. Ihre Eingaben bleiben erhalten; versuchen Sie es erneut, um es zu bestätigen.",
+  "admin.migration_admin.source.ews_save_required": "Wählen Sie einen Authentifizierungsmodus und speichern Sie die EWS-Konfiguration vor dem Start der Migration.",
   "admin.migration_admin.source.ews_password_required": "Abgelehnt — geben Sie das Dienstkontopasswort ein, um zu speichern. Speichern ohne Passwort würde die gespeicherten Zugangsdaten löschen.",
   "admin.migration_admin.source.test_connected": "Verbunden: Verbindung erfolgreich",
   "admin.migration_admin.source.test_failed": "Fehlgeschlagen: Verbindung fehlgeschlagen — prüfen Sie die Einstellungen und versuchen Sie es erneut.",

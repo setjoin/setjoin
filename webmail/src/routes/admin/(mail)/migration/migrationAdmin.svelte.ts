@@ -138,6 +138,7 @@ export interface MigrationAdminDeps {
 	deleteSource(key: SourceKey): Promise<void>;
 	readJobs(request: { signal: AbortSignal; allowStatuses: number[] }): Promise<Response>;
 	startMigration(payload: Record<string, unknown>, signal: AbortSignal): Promise<Response>;
+	onCredentialsCleared?: () => void;
 	onAcceptedAll?: () => void;
 	now?: () => number;
 }
@@ -257,12 +258,34 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	// ── Source selection and drafts ────────────────────────────────────────
 	let sourceKey = $state<SourceKey>('imap');
 	let sourceEpoch = 0;
-	const forms = $state({
-		authMode: 'impersonation' as AuthMode,
-		imap: { host: '', port: 993, tlsMode: 'tls' } as ImapDraft,
-		ews: { url: '', domain: '', user: '', password: '' } as EwsDraft,
-		m365: { cloud: 'global' as 'global' | 'china', clientId: '', clientSecret: '', tenantId: '' } as M365Draft,
-	});
+	// Intercept both form writes and config reloads synchronously, before a
+	// caller can submit or confirm a CSV against the changed endpoint.
+	function endpointDraft<T extends object>(draft: T, fields: (keyof T)[], reset: () => void): T {
+		return new Proxy(draft, {
+			set(target, field, value) {
+				if (fields.includes(field as keyof T) && target[field as keyof T] !== value) reset();
+				return Reflect.set(target, field, value);
+			},
+		});
+	}
+
+	const imap = $state<ImapDraft>({ host: '', port: 993, tlsMode: 'tls' });
+	const ews = $state<EwsDraft>({ url: '', domain: '', user: '', password: '' });
+	const m365 = $state<M365Draft>({ cloud: 'global', clientId: '', clientSecret: '', tenantId: '' });
+	let authMode = $state<AuthMode | null>('impersonation');
+	let savedEws = $state<{ mode: AuthMode; url: string } | null>(null);
+	const forms = {
+		get authMode() { return authMode; },
+		imap: endpointDraft(imap, ['host', 'port', 'tlsMode'], clearCredentials),
+		ews: endpointDraft(ews, ['url'], () => {
+			ews.password = '';
+			clearCredentials();
+		}),
+		m365: endpointDraft(m365, ['cloud'], () => {
+			m365.clientSecret = '';
+			clearCredentials();
+		}),
+	};
 
 	let sourceReadSeq = 0;
 	let sourceReadController: AbortController | null = null;
@@ -377,7 +400,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				forms.ews.user = username;
 			}
 			// Secrets are redacted on GET and never bound back into editable state.
-			setAuthMode(raw.authMode === 'per_user' ? 'per_user' : 'impersonation');
+			setAuthMode(raw.authMode === 'per_user' || raw.authMode === 'impersonation' ? raw.authMode : null);
 		} else {
 			forms.m365.clientId = typeof raw.client_id === 'string' ? raw.client_id : '';
 			forms.m365.tenantId = typeof raw.tenant_id === 'string' ? raw.tenant_id : '';
@@ -410,6 +433,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			if (disposed || seq !== sourceReadSeq || epoch !== sourceEpoch || key !== sourceKey || own !== sourceReadController) {
 				return;
 			}
+			if (key === 'ews') savedEws = null;
 			if (cfg === null || cfg === undefined) {
 				readStates[key] = { phase: 'empty', errorKey: null };
 				return;
@@ -418,7 +442,15 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				readStates[key] = { phase: 'error', errorKey: 'source.read_invalid' };
 				return;
 			}
-			if (digest(draftFor(key)) === capturedDraft) applySourceConfig(key, cfg as Record<string, unknown>);
+			const raw = cfg as Record<string, unknown>;
+			if (digest(draftFor(key)) === capturedDraft) applySourceConfig(key, raw);
+			if (key === 'ews') {
+				if (raw.authMode !== 'per_user' && raw.authMode !== 'impersonation') {
+					readStates[key] = { phase: 'error', errorKey: 'source.read_invalid' };
+					return;
+				}
+				savedEws = { mode: raw.authMode, url: typeof raw.serverURL === 'string' ? raw.serverURL : '' };
+			}
 			readStates[key] = { phase: 'loaded', errorKey: null };
 		} catch (err) {
 			if (disposed || seq !== sourceReadSeq || epoch !== sourceEpoch || key !== sourceKey || own !== sourceReadController) {
@@ -434,28 +466,35 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	// The IMAP runner always logs in as the source mailbox. Only EWS
 	// supports the service-account choice in the configuration form.
 	const targetAuthMode = $derived(sourceKey === 'imap' ? 'per_user' : sourceKey === 'ews' ? forms.authMode : 'impersonation');
-	const needsPassword = $derived(requiresPassword(sourceKey, targetAuthMode));
+	const needsPassword = $derived(targetAuthMode !== null && requiresPassword(sourceKey, targetAuthMode));
+	// The runner resolves the endpoint and auth mode from ews.global.
+	const ewsStartBlocked = $derived(sourceKey === 'ews' && (
+		readStates.ews.phase !== 'loaded' || saveReceipts.ews.phase === 'saving' ||
+		!savedEws?.url || savedEws.mode !== authMode || savedEws.url !== forms.ews.url
+	));
 	const credentialsMissing = $derived(needsPassword && targets.some(entry => !entry.password));
 
-	function clearTargetPasswords() {
-		for (const entry of targets) delete entry.password;
+	function clearCredentials() {
+		// Rows are keyed by entry. Replace them so an uncommitted password
+		// still in an input cannot be applied on blur after a reload.
+		targets = targets.map(({ sourceEmail, targetEmail }) => ({ sourceEmail, targetEmail }));
+		deps.onCredentialsCleared?.();
+		onContextChanged();
 	}
 
-	function setAuthMode(mode: AuthMode) {
-		if (forms.authMode === mode) return;
-		clearTargetPasswords();
-		forms.authMode = mode;
-		onContextChanged();
+	function setAuthMode(mode: AuthMode | null) {
+		if (authMode === mode) return;
+		authMode = mode;
+		clearCredentials();
 	}
 
 	function switchSource(next: SourceKey) {
 		if (disposed || next === sourceKey) return;
-		clearTargetPasswords();
+		clearCredentials();
 		sourceKey = next;
 		sourceEpoch += 1;
 		sourceReadController?.abort();
 		sourceReadController = null;
-		onContextChanged();
 		void loadSource(next);
 	}
 
@@ -476,6 +515,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		if (disposed) return;
 		let payload: Record<string, unknown>;
 		if (key === 'ews') {
+			if (authMode === null) return;
 			if (!forms.ews.password.trim()) {
 				// Supersede any in-flight save for an older revision; its late
 				// response must not overwrite this local rejection.
@@ -512,6 +552,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		// flight) starts a newer request; the older response is fenced by seq.
 		if (saveReceipts[key].phase === 'saving' && saveReceipts[key].revision === revision) return;
 		const seq = ++saveSeq[key];
+		if (key === 'ews') savedEws = null;
 		saveReceipts[key] = { phase: 'saving', revision, errorKey: null, status: null };
 		try {
 			if (key === 'imap') await deps.saveImap(payload as { host: string; port: number; tls_mode: string });
@@ -529,6 +570,15 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				await deps.saveM365(payload as { client_id: string; client_secret: string; cloud: string });
 			}
 			if (disposed || seq !== saveSeq[key]) return;
+			if (key === 'ews') {
+				// A concurrent GET may still describe the pre-save mode.
+				if (sourceKey === key) {
+					sourceReadSeq += 1;
+					sourceReadController?.abort();
+				}
+				savedEws = { mode: payload.authMode as AuthMode, url: payload.serverURL as string };
+				readStates.ews = { phase: 'loaded', errorKey: null };
+			}
 			saveReceipts[key] = { phase: 'saved', revision, errorKey: null, status: 200 };
 			if (readStates[key].phase !== 'loading') readStates[key] = { phase: 'loaded', errorKey: null };
 			// Keep the tenant id picked up by the OAuth consent callback fresh,
@@ -537,6 +587,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		} catch (err) {
 			if (disposed || seq !== saveSeq[key]) return;
 			const status = statusOf(err);
+			if (key === 'ews') savedEws = null;
 			const rejected = status !== null && status >= 400 && status < 500;
 			saveReceipts[key] = {
 				phase: rejected ? 'rejected' : 'unconfirmed',
@@ -783,7 +834,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	}
 
 	async function startMigration() {
-		if (disposed || targets.length === 0 || credentialsMissing || start.phase === 'submitting') return;
+		if (disposed || targets.length === 0 || credentialsMissing || ewsStartBlocked || start.phase === 'submitting') return;
 		if (retryGate !== 'none' && !retryArmed) return;
 		const key = sourceKey;
 		if (key === 'imap' && !imapTlsModeValid()) {
@@ -967,6 +1018,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 
 	return {
 		setAuthMode,
+		get ewsStartBlocked() { return ewsStartBlocked; },
 		get targetAuthMode() { return targetAuthMode; },
 		get needsPassword() { return needsPassword; },
 		get sourceKey() {
@@ -1036,7 +1088,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		},
 		get canStart() {
 			return (
-				targets.length > 0 && !credentialsMissing &&
+				targets.length > 0 && !credentialsMissing && !ewsStartBlocked &&
 				start.phase !== 'submitting' &&
 				(retryGate === 'none' || retryArmed) &&
 				(sourceKey !== 'imap' || imapTlsModeValid())
