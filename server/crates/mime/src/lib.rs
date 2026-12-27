@@ -24,6 +24,7 @@ pub mod mime_charset_confusable_guard;
 pub mod mime_encoded_word_depth_guard;
 pub mod mime_encoded_word_len_guard;
 pub mod mime_filename_spoof_ext_guard;
+pub mod mime_filename_spoof_rlo_guard;
 pub mod mime_nested_rfc822_depth_guard;
 pub mod mime_rtf_winmail_cap_guard;
 pub mod mime_transfer_enc_downgrade_guard;
