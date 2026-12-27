@@ -425,7 +425,7 @@ mod tests {
         );
         assert!(check(raw).is_ok());
         let header_end = crate::bytes::find(raw.as_bytes(), b"\r\n\r\n").unwrap();
-        let ct = crate::header_value(&raw.as_bytes()[..header_end], b"content-type").unwrap();
+        let ct = crate::header_value(&raw.as_bytes()[..header_end], "content-type");
         let (_, crate_params) = crate::parse_media_type(&ct).unwrap();
         assert_eq!(
             crate_params.get(b"boundary".as_slice()).map(Vec::as_slice),
