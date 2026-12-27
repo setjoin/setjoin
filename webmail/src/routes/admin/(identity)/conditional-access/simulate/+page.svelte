@@ -280,7 +280,7 @@
 		// why-lookup orders by occurred_at DESC: rows[0] is the newest sign-in.
 		// Fail closed when it is malformed rather than silently seeding an older row.
 		const row: unknown = value.rows[0];
-		if (!isRecord(row) || (row.correlation_id !== undefined && row.correlation_id !== seedCorrelation.trim())) throw invalid();
+		if (!isRecord(row) || row.correlation_id !== seedCorrelation.trim()) throw invalid();
 		const id = safePositiveInt(row.id);
 		if (id === undefined) throw invalid();
 		return { id, row };

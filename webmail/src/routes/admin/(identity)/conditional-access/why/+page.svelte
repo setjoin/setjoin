@@ -79,6 +79,8 @@
 		if (!Array.isArray(rows)) throw invalid();
 		const service = isRecord(value) && 'rows' in value;
 		const resolvedUser = service && request.user ? safePositiveInt(value.user_id) : undefined;
+		if (service && request.user && resolvedUser === undefined) throw invalid();
+		if (/^\d+$/.test(request.user) && resolvedUser !== Number(request.user)) throw invalid();
 		const seen = new SvelteSet<string>();
 		return rows.map((row): SignInRecord => {
 			if (!isRecord(row)) throw invalid();

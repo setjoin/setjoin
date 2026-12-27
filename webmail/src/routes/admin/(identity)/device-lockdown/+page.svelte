@@ -149,10 +149,14 @@
 		revoking = true;
 		revokeError = '';
 		try {
-			await adminFetch(`/admin/devices/${revokeTarget.id}/revoke`, {
+			const res = await adminFetch(`/admin/devices/${target.id}/revoke`, {
 				method: 'POST',
 				body: JSON.stringify({ reason: revokeReason }),
 			});
+			const receipt = res.status === 200 ? await res.json() : null;
+			if (!Number.isSafeInteger(target.id) || receipt?.device_id !== target.id || receipt.state !== 'revoked') {
+				throw new Error(t('errors.request_failed'));
+			}
 			const device = target.device_name || String(target.id);
 			const refreshUser = submittedUser === String(target.user_id) && submittedUser === byUserQuery.trim();
 			if (!refreshUser) submittedUser = '';

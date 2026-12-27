@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import '../identity-records.css';
 	import { onMount } from 'svelte';
 	import { parseError } from '$lib/errors';
@@ -434,6 +435,10 @@
 			const res = await adminFetch('/admin/conditional-access/policies?include_deleted=1');
 			if (!res.ok) throw new Error(String(res.status));
 			const all: Policy[] = await res.json();
+			// Active and deleted policies share one ID space. Reject ambiguous snapshots.
+			if (new SvelteSet(all.map((row) => row.id)).size !== all.length) {
+				throw new Error(t('errors.request_failed'));
+			}
 			policies = all.filter((p) => !p.deleted_at);
 			deletedPolicies = all.filter((p) => p.deleted_at);
 		} catch (e) {

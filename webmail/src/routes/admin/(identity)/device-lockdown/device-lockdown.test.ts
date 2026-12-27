@@ -101,13 +101,29 @@ describe('device lockdown admin page', () => {
 		expect(screen.queryByText(/No devices match/)).toBeNull();
 	});
 
+	it.each([
+		response(null, 204),
+		response({ device_id: 11, state: 'revoked' }),
+		response({ device_id: 12, state: 'approved' }),
+	])('keeps an unverified revoke open for review (%#)', async (receipt) => {
+		render(DeviceLockdownPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Revoke Bob Laptop' }));
+		client.adminFetch.mockResolvedValueOnce(receipt);
+		await fireEvent.input(screen.getByLabelText('Reason (required)'), { target: { value: 'Lost device' } });
+		await fireEvent.input(screen.getByLabelText(/type revoke/i), { target: { value: 'REVOKE' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Revoke & wipe' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Request failed');
+		expect(screen.getByRole('dialog')).toBeVisible();
+		expect(client.adminFetch).toHaveBeenCalledTimes(2);
+	});
+
 	it('rereads both views after revoking by ID', async () => {
 		let revoked = false;
 		client.adminFetch.mockImplementation(async (path: string) => {
 			if (path.includes('queue?')) return response(revoked ? [] : [rows[0]]);
 			if (path.endsWith('/11/revoke')) {
 				revoked = true;
-				return response(null, 204);
+				return response({ device_id: 11, state: 'revoked' });
 			}
 			return response([{ id: 11, user_id: 42, device_name: 'Mac', enroll_state: revoked ? 'revoked' : 'enrolled' }]);
 		});

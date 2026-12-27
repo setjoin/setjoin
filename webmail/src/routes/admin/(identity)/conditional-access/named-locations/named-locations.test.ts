@@ -228,6 +228,20 @@ describe('named-locations page — SOFT-DELETE', () => {
 		expect(screen.getByTestId('nl-delete-dialog')).toBeTruthy();
 	});
 
+	it('blocks deletion when policy references cannot be verified', async () => {
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([makeLocation()]))
+			.mockRejectedValueOnce(new Error('Policies unavailable'));
+		vi.stubGlobal('fetch', fetchMock);
+		render(NamedLocationsPage);
+		await fireEvent.click(await screen.findByTestId('nl-delete-btn-1'));
+		expect(await screen.findByText('Could not verify policy references.')).toBeVisible();
+		const confirm = screen.getByTestId('nl-delete-confirm-btn');
+		expect(confirm).toBeDisabled();
+		await fireEvent.click(confirm);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
 	it('reloads deleted locations after DELETE and keeps same-name rows separately restorable', async () => {
 		const old = makeLocation({ id: 2, deleted_at: '2026-01-01T12:00:00Z' });
 		const fetchMock = vi.fn<typeof fetch>()

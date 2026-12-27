@@ -44,16 +44,20 @@
 	let deleteError = $state('');
 	let references = $state<string[] | null>(null);
 	let checking = $state(false);
+	let reviewGeneration = 0;
+	const deleteBlocked = $derived(deleting || checking || references === null || !!listError);
 
 	async function reviewDelete(loc: NamedLocation) {
+		const generation = ++reviewGeneration;
 		deleteTarget = loc;
 		deleteError = '';
 		references = null;
 		checking = true;
 		try {
 			const res = await adminFetch('/admin/conditional-access/policies');
+			if (!res.ok) return;
 			const policies: { name: string; conditions: { location_in?: number; location_trusted?: boolean } }[] = await res.json();
-			if (deleteTarget?.id !== loc.id) return;
+			if (generation !== reviewGeneration || deleteTarget?.id !== loc.id) return;
 			references = policies.filter(({ conditions }) =>
 				conditions.location_in === loc.id ||
 				(loc.is_trusted && typeof conditions.location_trusted === 'boolean')
@@ -61,7 +65,7 @@
 		} catch {
 			// A failed reference read cannot establish that no policies use the location.
 		} finally {
-			if (deleteTarget?.id === loc.id) checking = false;
+			if (generation === reviewGeneration) checking = false;
 		}
 	}
 
@@ -155,7 +159,7 @@
 	}
 
 	async function confirmDelete() {
-		if (!deleteTarget || deleting || checking) return;
+		if (!deleteTarget || deleteBlocked) return;
 		const target = deleteTarget;
 		deleting = true;
 		deleteError = '';
@@ -390,7 +394,7 @@
 		{#snippet footer()}
 			<Button
 				variant="danger"
-				disabled={deleting || checking || !!listError}
+				disabled={deleteBlocked}
 				onclick={confirmDelete}
 				data-testid="nl-delete-confirm-btn"
 			>

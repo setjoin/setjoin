@@ -162,6 +162,17 @@ describe('conditional access policy page', () => {
 		expect(screen.queryByTestId('trash-row')).toBeNull();
 	});
 
+	it('withholds restoration when the policy is both active and deleted', async () => {
+		await renderPage();
+		await fireEvent.click(within(screen.getByTestId('trash-section')).getByText('Deleted policies'));
+		const restore = await screen.findByTestId('trash-restore-btn');
+		api.fetch.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockResolvedValueOnce(response([...policies, { ...policies[0], deleted_at: '2026-07-23' }]));
+		await fireEvent.click(restore);
+		expect(await screen.findByText(/Could not verify the result/)).toBeVisible();
+		expect(screen.queryByText(/Restored Block risky/)).toBeNull();
+	});
+
 	it('fails visibly on initial load and recovers through retry', async () => {
 		let listFailed = false;
 		api.fetch.mockImplementation(async (path: string) => {
