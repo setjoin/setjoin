@@ -81,6 +81,7 @@ pub mod mfa_otp_drift_cap_guard;
 pub mod mfa_push_number_match_guard;
 pub mod mfa_recovery_code_cap_guard;
 pub mod passkey_resident_cap_guard;
+pub mod passkey_uv_required_guard;
 pub mod password_hibp_k_anon_guard;
 pub mod password_spray_bucket_guard;
 pub mod password_spray_subnet_guard;

@@ -15,6 +15,7 @@ pub mod ca_impossible_travel_cap_guard;
 pub mod ca_legacy_auth_block_guard;
 pub mod ca_legacy_proto_block_guard;
 pub mod ca_named_location_cidr_guard;
+pub mod ca_risky_country_block_guard;
 pub mod ca_session_signin_freq_guard;
 pub mod ca_token_binding_pop_guard;
 pub mod ca_token_lifetime_cap_guard;
