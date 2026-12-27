@@ -57,6 +57,18 @@ notifications. It bounds generated timestamps by the database clock around
 the request. Filter by `mailsec_<slice>::` in that suite. A blocked-read test
 releases the lock after the error and repeats the request through the same pool.
 
+## Mail sensitivity labels
+
+[U01 Stage A (#985)](src/sensitivity_label_guard.rs) checks an author's
+selection against up to 128 organization policies for one message revision.
+Ordinary and advisory entries impose no action limits. Enforced entries require
+protected copies and confirmed controls for every resolved recipient (1–1,000).
+Missing or mismatched grants reject the whole plan. `Plan::check` verifies
+recipient, scope and copy mode for delivery, forwarding, download, export
+(same rule as download) and printing. Replan new forward destinations.
+This in-memory guard rejects Purview claims. Live enforcement, export behavior
+and Outlook Classic comparisons remain unverified.
+
 ## Monthly report PDF draft
 
 [I01 Stage A (#1178)](src/pdf_draft_guard.rs) takes a trusted monthly report
