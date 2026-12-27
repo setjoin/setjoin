@@ -7,13 +7,83 @@
 //! This module performs no storage operations or message submission.
 #![forbid(unsafe_code)]
 
-use crate::ews_soap::{self, Operation, SoapError};
+use crate::ews_soap::{self, SoapError};
 use crate::{
     ews_availability as availability, ews_conversation as conversation, ews_create_item as item,
     ews_sync_hierarchy as hierarchy,
 };
 
 pub use crate::ews_soap::MAX_BODY_BYTES;
+
+/// Each route has one exhaustive adapter arm. A route never confers authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route {
+    Read,
+    Batch,
+    Delegate,
+    Folder,
+    Oof,
+    Streaming,
+}
+
+// Declare every accepted Body spelling alongside its adapter. Aliases share
+// the same typed operation and response stem.
+macro_rules! operations {
+    ($($op:ident $(| $alias:literal)? => $route:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum Operation { $($op),+ }
+
+        impl Operation {
+            pub const ELEMENTS: &'static [(&'static str, Self)] = &[
+                $((stringify!($op), Self::$op), $(($alias, Self::$op),)?)+
+            ];
+
+            pub(crate) fn from_element(local: &str) -> Result<Self, SoapError> {
+                match local {
+                    $(stringify!($op) $(| $alias)? => Ok(Self::$op),)+
+                    _ => Err(SoapError::UnsupportedOperation),
+                }
+            }
+
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$op => stringify!($op),)+ }
+            }
+
+            pub fn route(self) -> Route {
+                match self { $(Self::$op => Route::$route,)+ }
+            }
+        }
+    };
+}
+
+operations! {
+    FindFolder => Read,
+    FindItem => Read,
+    GetItem => Read,
+    SyncFolderHierarchy => Read,
+    SyncFolderItems => Read,
+    MoveItem => Batch,
+    CopyItem => Batch,
+    DeleteItem => Batch,
+    UpdateItem => Batch,
+    GetDelegate => Delegate,
+    AddDelegate => Delegate,
+    UpdateDelegate => Delegate,
+    RemoveDelegate => Delegate,
+    GetFolder => Folder,
+    UpdateFolder => Folder,
+    GetUserAvailability | "GetUserAvailabilityRequest" => Oof,
+    GetUserOofSettings | "GetUserOofSettingsRequest" => Oof,
+    SetUserOofSettings | "SetUserOofSettingsRequest" => Oof,
+    FindConversation => Oof,
+    GetConversationItems => Oof,
+    CreateItem => Oof,
+    SendItem => Oof,
+    Subscribe => Oof,
+    Unsubscribe => Oof,
+    GetEvents => Oof,
+    GetStreamingEvents => Streaming,
+}
 
 /// The strictest request depth, counting the Envelope, Header and empty tags.
 pub const MAX_DEPTH: usize = hierarchy::MAX_DEPTH;
@@ -67,8 +137,18 @@ pub struct Dispatch<'body, 'key> {
     request: Request<'body>,
 }
 
-/// Route a single complete request. SOAP operations with no field decoder
-/// (FindItem, GetItem and SyncFolderItems) remain unsupported.
+/// Classify one complete document for a pre-bound mailbox. The separate
+/// impersonation profile has its own authorization and cannot enter here.
+pub fn classify(body: &[u8]) -> Result<Operation, Error> {
+    let envelope = ews_soap::parse_envelope(body, MAX_DEPTH).map_err(Error::Soap)?;
+    if envelope.identity_override {
+        return Err(Error::MailboxScope);
+    }
+    Operation::from_element(envelope.local).map_err(Error::Soap)
+}
+
+/// Decode the subset with local field codecs. The host owns the remaining
+/// reads and the dedicated adapters own their own operation fields.
 pub fn dispatch<'body, 'key>(
     body: &'body [u8],
     mailbox_id: i64,
@@ -76,98 +156,30 @@ pub fn dispatch<'body, 'key>(
 ) -> Result<Dispatch<'body, 'key>, Error> {
     let hierarchy =
         hierarchy::HierarchyCodec::new(mailbox_id, key).map_err(|_| Error::MailboxScope)?;
-    // The shared classifier checks the byte bound before reading any XML.
-    // It stops at an unknown Body child, so only that error may continue to
-    // an extended codec, which must validate the entire original document.
-    let operation = match ews_soap::classify_request(body) {
-        Ok(op) => Some(op),
-        Err(SoapError::UnsupportedOperation) => None,
-        Err(err) => return Err(Error::Soap(err)),
-    };
-    let request = match (operation, check_scope_and_depth(body)?) {
-        (Some(Operation::FindFolder | Operation::SyncFolderHierarchy), _) => {
+    use Operation::*;
+    let request = match classify(body)? {
+        FindFolder | SyncFolderHierarchy => {
             Request::Hierarchy(hierarchy.parse_request(body).map_err(Error::Hierarchy)?)
         }
-        (Some(Operation::GetUserAvailability), _) => {
+        GetUserAvailability => {
             Request::Availability(availability::decode_request(body).map_err(Error::Availability)?)
         }
-        (None, "FindConversation" | "GetConversationItems") => {
+        FindConversation | GetConversationItems => {
             Request::Conversation(conversation::decode_request(body).map_err(Error::Conversation)?)
         }
-        (None, "CreateItem" | "SendItem") => {
-            Request::Item(item::decode_request(body).map_err(Error::Item)?)
+        CreateItem | SendItem => Request::Item(item::decode_request(body).map_err(Error::Item)?),
+        FindItem | GetItem | SyncFolderItems | MoveItem | CopyItem | DeleteItem | UpdateItem
+        | GetDelegate | AddDelegate | UpdateDelegate | RemoveDelegate | GetFolder
+        | UpdateFolder | GetUserOofSettings | SetUserOofSettings | Subscribe | Unsubscribe
+        | GetEvents | GetStreamingEvents => {
+            return Err(Error::Soap(SoapError::UnsupportedOperation))
         }
-        _ => return Err(Error::Soap(SoapError::UnsupportedOperation)),
     };
     Ok(Dispatch {
         mailbox_id,
         hierarchy,
         request,
     })
-}
-
-// The classifier has excluded DTDs, comments, CDATA and all processing
-// instructions except a leading XML declaration. Literal '<' cannot occur in
-// attributes or text. Count tags without allocating a second tree. Local names
-// only select a candidate decoder; that decoder checks the expanded names.
-fn check_scope_and_depth(body: &[u8]) -> Result<&str, Error> {
-    use SoapError::{InvalidEnvelope, InvalidXml, TooDeep};
-
-    let xml = std::str::from_utf8(body).map_err(|_| Error::Soap(InvalidXml))?;
-    let mut depth = 0usize;
-    let mut in_body = false;
-    let mut operation = None;
-    for tag in xml.split('<').skip(1) {
-        if tag.starts_with('?') {
-            continue;
-        }
-        if tag.starts_with('/') {
-            depth = depth.checked_sub(1).ok_or(Error::Soap(InvalidXml))?;
-            continue;
-        }
-        let level = depth.checked_add(1).ok_or(Error::Soap(TooDeep))?;
-        if level > MAX_DEPTH {
-            return Err(Error::Soap(TooDeep));
-        }
-        let start = start_tag(tag).ok_or(Error::Soap(InvalidXml))?;
-        let name = start
-            .split_ascii_whitespace()
-            .next()
-            .ok_or(Error::Soap(InvalidXml))?;
-        let name = name.strip_suffix('/').unwrap_or(name);
-        let local = name.rsplit_once(':').map_or(name, |(_, local)| local);
-        if level == 2 {
-            in_body = local == "Body";
-        } else if in_body && level == 3 {
-            if operation.replace(local).is_some() {
-                return Err(Error::Soap(InvalidEnvelope));
-            }
-        } else if !in_body && matches!(local, "ExchangeImpersonation" | "SerializedSecurityContext")
-        {
-            return Err(Error::MailboxScope);
-        }
-        if !start.ends_with('/') {
-            depth = level;
-        }
-    }
-    if depth != 0 {
-        return Err(Error::Soap(InvalidXml));
-    }
-    operation.ok_or(Error::Soap(InvalidEnvelope))
-}
-
-// A quoted '>' or '/>' must not affect the nesting count.
-fn start_tag(tag: &str) -> Option<&str> {
-    let mut quote = None;
-    for (index, ch) in tag.char_indices() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            None if matches!(ch, '"' | '\'') => quote = Some(ch),
-            None if ch == '>' => return tag.get(..index),
-            _ => {}
-        }
-    }
-    None
 }
 
 impl<'body> Dispatch<'body, '_> {

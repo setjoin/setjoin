@@ -4,12 +4,17 @@
 
 use std::future::Future;
 
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Body as _;
 use hyper::header::{self, HeaderValue};
-use hyper::{HeaderMap, Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use setjoin_authz::principals::MailboxPrincipal;
-use setjoin_http_wire::ews_soap::{self, Operation, SoapError};
+use setjoin_contracts::ids::Generation;
+use setjoin_http_wire::ews_dispatch::{self, Operation, Route};
+use setjoin_http_wire::ews_soap::{self, SoapError};
 use setjoin_http_wire::{input, response};
 
+use crate::ews_dispatch::NotificationStream;
 use crate::{Body, RequestContext};
 
 #[derive(Default)]
@@ -43,6 +48,9 @@ impl EwsHandler {
             );
             return reply;
         };
+        if principal.generation() == Generation(0) || principal.require_read().is_err() {
+            return refusal(StatusCode::FORBIDDEN, ctx, request_id);
+        }
         handle_authenticated(request, ctx, request_id, |operation, body| {
             dispatch(principal, operation, body)
         })
@@ -50,21 +58,150 @@ impl EwsHandler {
     }
 }
 
-fn soap_content_type(headers: &HeaderMap) -> bool {
-    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
-    let Some(value) = values.next().and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    if values.next().is_some() {
-        return false;
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+
+/// Both HTTP entry points validate the same framing before routing.
+pub(super) async fn read_operation(
+    request: &mut Request<Body>,
+) -> Result<(Operation, Vec<u8>), StatusCode> {
+    if request.method() != Method::POST {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    let Some((media, parameter)) = value.split_once(';') else {
-        return value.trim().eq_ignore_ascii_case("text/xml");
+    let headers = request.headers();
+    let unsupported = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let media = types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .ok_or(unsupported)?;
+    let (mime, parameter) = media
+        .split_once(';')
+        .map_or((media, None), |(mime, param)| (mime, Some(param.trim())));
+    if headers.contains_key(header::CONTENT_ENCODING)
+        || types.next().is_some()
+        || !mime.trim().eq_ignore_ascii_case("text/xml")
+        || parameter.is_some_and(|v| {
+            !v.eq_ignore_ascii_case("charset=utf-8") && !v.eq_ignore_ascii_case("charset=\"utf-8\"")
+        })
+    {
+        return Err(unsupported);
+    }
+    let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
+    let length = if let Some(raw) = lengths.next() {
+        let text = raw.to_str().map_err(|_| BAD)?;
+        if lengths.next().is_some()
+            || headers.contains_key(header::TRANSFER_ENCODING)
+            || text.is_empty()
+            || !text.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(BAD);
+        }
+        Some(
+            text.parse::<usize>()
+                .ok()
+                .filter(|&n| n <= ews_soap::MAX_BODY_BYTES)
+                .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?,
+        )
+    } else {
+        None
     };
-    let parameter = parameter.trim();
-    media.trim().eq_ignore_ascii_case("text/xml")
-        && (parameter.eq_ignore_ascii_case("charset=utf-8")
-            || parameter.eq_ignore_ascii_case("charset=\"utf-8\""))
+    let body = input::read_body(request, ews_soap::MAX_BODY_BYTES)
+        .await
+        .map_err(|status| {
+            if status == 413 {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                BAD
+            }
+        })?;
+    if length.is_some_and(|n| n != body.len()) {
+        return Err(BAD);
+    }
+    let operation = ews_dispatch::classify(&body).map_err(|error| match error {
+        ews_dispatch::Error::MailboxScope => StatusCode::FORBIDDEN,
+        ews_dispatch::Error::Soap(SoapError::UnsupportedOperation) => StatusCode::NOT_IMPLEMENTED,
+        ews_dispatch::Error::Soap(SoapError::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
+        ews_dispatch::Error::Soap(_) => BAD,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    })?;
+    Ok((operation, body))
+}
+
+pub(super) fn refusal(
+    status: StatusCode,
+    ctx: &RequestContext,
+    request_id: &str,
+) -> Response<Body> {
+    let (class, code) = match status {
+        StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED | StatusCode::CONFLICT => {
+            ("Client", "ErrorUnsupported")
+        }
+        StatusCode::FORBIDDEN => ("Client", "ErrorAccessDenied"),
+        status if status.is_server_error() => ("Server", "ErrorInternalServerError"),
+        _ => {
+            let mut reply = response::empty_response(status, ctx.identity.proto, request_id);
+            if status == StatusCode::METHOD_NOT_ALLOWED {
+                reply
+                    .headers_mut()
+                    .insert(header::ALLOW, HeaderValue::from_static("POST"));
+            }
+            return reply;
+        }
+    };
+    let xml = format!(
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors"><s:Body><s:Fault><faultcode>s:{class}</faultcode><faultstring>{code}</faultstring><detail><e:ResponseCode>{code}</e:ResponseCode></detail></s:Fault></s:Body></s:Envelope>"#
+    );
+    let mut reply = response::plain_response(xml, status, ctx.identity.proto, request_id);
+    reply.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/xml; charset=utf-8"),
+    );
+    reply
+}
+
+/// An unavailable callback, missing result or wrong operation must never
+/// become a successful SOAP response. Keep live notifications streaming.
+pub(super) async fn finish(
+    operation: Operation,
+    mut reply: Response<Body>,
+    ctx: &RequestContext,
+    request_id: &str,
+) -> Response<Body> {
+    let internal = || refusal(StatusCode::INTERNAL_SERVER_ERROR, ctx, request_id);
+    reply
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    match reply.status() {
+        StatusCode::OK => {}
+        StatusCode::UNAUTHORIZED => return reply,
+        StatusCode::NOT_FOUND => return refusal(StatusCode::NOT_IMPLEMENTED, ctx, request_id),
+        status if status.is_client_error() || status.is_server_error() => {
+            return refusal(status, ctx, request_id);
+        }
+        _ => return internal(),
+    }
+    if operation.route() == Route::Streaming
+        && reply.extensions().get::<NotificationStream>().is_some()
+    {
+        if reply.body().is_end_stream() {
+            return internal();
+        }
+    } else {
+        let body = std::mem::take(reply.body_mut());
+        let Ok(collected) = Limited::new(body, ews_soap::MAX_BODY_BYTES).collect().await else {
+            return internal();
+        };
+        let bytes = collected.to_bytes();
+        if ews_soap::validate_response(&bytes, operation).is_err() {
+            return internal();
+        }
+        *reply.body_mut() = Full::new(bytes).map_err(|never| match never {}).boxed();
+    }
+    reply.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/xml; charset=utf-8"),
+    );
+    reply
 }
 
 async fn handle_authenticated<F>(
@@ -76,50 +213,11 @@ async fn handle_authenticated<F>(
 where
     F: Future<Output = Response<Body>>,
 {
-    let reject = |status| response::empty_response(status, ctx.identity.proto, request_id);
-    if request.method() != Method::POST {
-        let mut reply = reject(StatusCode::METHOD_NOT_ALLOWED);
-        reply
-            .headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("POST"));
-        return reply;
-    }
-    if !soap_content_type(request.headers()) {
-        return reject(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
-    let body = match input::read_body(&mut request, ews_soap::MAX_BODY_BYTES).await {
-        Ok(body) => body,
-        Err(413) => return reject(StatusCode::PAYLOAD_TOO_LARGE),
-        Err(_) => return reject(StatusCode::BAD_REQUEST),
+    let (operation, body) = match read_operation(&mut request).await {
+        Ok(input) => input,
+        Err(status) => return refusal(status, ctx, request_id),
     };
-    let operation = match ews_soap::classify_request(&body) {
-        Ok(operation) => operation,
-        Err(SoapError::UnsupportedOperation) => {
-            let mut reply = response::plain_response(
-                concat!(
-                    "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">",
-                    "<s:Body><s:Fault><faultcode>s:Client</faultcode>",
-                    "<faultstring>NotImplemented</faultstring></s:Fault></s:Body></s:Envelope>"
-                )
-                .into(),
-                StatusCode::NOT_IMPLEMENTED,
-                ctx.identity.proto,
-                request_id,
-            );
-            reply.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/xml; charset=utf-8"),
-            );
-            return reply;
-        }
-        Err(SoapError::TooLarge) => return reject(StatusCode::PAYLOAD_TOO_LARGE),
-        Err(_) => return reject(StatusCode::BAD_REQUEST),
-    };
-    let mut reply = dispatch(operation, body).await;
-    reply
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    reply
+    finish(operation, dispatch(operation, body).await, ctx, request_id).await
 }
 
 #[cfg(test)]
@@ -127,7 +225,7 @@ mod tests {
     use super::*;
     use crate::response_projection::{context, REQUEST_ID};
     use bytes::Bytes;
-    use http_body_util::{BodyExt, Full, StreamBody};
+    use http_body_util::StreamBody;
     use hyper::body::Frame;
 
     fn envelope(name: &str) -> String {
@@ -214,14 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatches_the_body_operation_and_prevents_caching() {
-        for (name, operation) in [
-            ("FindFolder", Operation::FindFolder),
-            ("FindItem", Operation::FindItem),
-            ("GetItem", Operation::GetItem),
-            ("SyncFolderHierarchy", Operation::SyncFolderHierarchy),
-            ("SyncFolderItems", Operation::SyncFolderItems),
-            ("GetUserAvailabilityRequest", Operation::GetUserAvailability),
-        ] {
+        for &(name, operation) in Operation::ELEMENTS {
             let xml = envelope(name);
             let mut request = post(xml.clone());
             request.headers_mut().insert(
@@ -232,7 +323,11 @@ mod tests {
                 handle_authenticated(request, &context(), REQUEST_ID, |op, body| async move {
                     assert_eq!(op, operation);
                     assert_eq!(body, xml.as_bytes());
-                    let mut reply = Response::new(Body::default());
+                    let stem = op.name();
+                    let xml = envelope("Reply").replace("<m:Reply/>", &format!(
+                        "<m:{stem}Response><m:ResponseCode>NoError</m:ResponseCode></m:{stem}Response>"
+                    ));
+                    let mut reply = response::plain_response(xml, StatusCode::OK, "https", REQUEST_ID);
                     reply
                         .headers_mut()
                         .insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
@@ -245,21 +340,108 @@ mod tests {
 
     #[tokio::test]
     async fn distinguishes_invalid_soap_from_unsupported_operations() {
-        refused(
-            post(envelope("GetItem") + "trailing"),
-            StatusCode::BAD_REQUEST,
+        let xml = envelope("CreateItem");
+        for bad in [
+            format!("{xml}trailing"),
+            "<!DOCTYPE x>".to_owned(),
+            xml.replace("<m:CreateItem/>", ""),
+            xml.replace("<m:CreateItem/>", "<m:CreateItem><m:Items></m:CreateItem>"),
+            xml.replace("<m:CreateItem/>", "<m:CreateItem/><m:GetItem/>"),
+            xml.replace("<m:CreateItem/>", "<m:CreateItem xmlns:m='urn:spoof'/>"),
+            xml.replace("2006/messages", "2006/types"),
+            xml.replace("soap/envelope/", "soap/other/"),
+            xml.replace(
+                "<m:CreateItem/>",
+                &format!(
+                    "<m:CreateItem>{}{}</m:CreateItem>",
+                    "<m:x>".repeat(ews_dispatch::MAX_DEPTH),
+                    "</m:x>".repeat(ews_dispatch::MAX_DEPTH)
+                ),
+            ),
+        ] {
+            let reply = refused(post(bad), BAD).await;
+            assert_fault(reply, "ErrorUnsupported").await;
+        }
+        let reply = refused(
+            post(envelope("HiddenOperation")),
+            StatusCode::NOT_IMPLEMENTED,
         )
         .await;
-        refused(post("<!DOCTYPE x>"), StatusCode::BAD_REQUEST).await;
-        let reply = refused(post(envelope("DeleteItem")), StatusCode::NOT_IMPLEMENTED).await;
+        assert_fault(reply, "ErrorUnsupported").await;
+        let spoof = xml.replace(
+            "<s:Body>",
+            "<s:Header><m:AccountId>42</m:AccountId></s:Header><s:Body>",
+        );
+        assert_fault(
+            refused(post(spoof), StatusCode::FORBIDDEN).await,
+            "ErrorAccessDenied",
+        )
+        .await;
+    }
+
+    async fn assert_fault(reply: Response<Body>, code: &str) {
         assert_eq!(
             reply.headers()[header::CONTENT_TYPE],
             "text/xml; charset=utf-8"
         );
         let body = reply.into_body().collect().await.unwrap().to_bytes();
         let xml = std::str::from_utf8(&body).unwrap();
-        assert!(xml.contains("<faultstring>NotImplemented</faultstring>"));
-        assert!(!xml.contains("DeleteItem"));
+        assert!(xml.contains("<s:Fault>"));
+        assert!(xml.contains(&format!("<faultstring>{code}</faultstring>")));
+        assert!(xml.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
+        assert!(!xml.contains("HiddenOperation"));
+        assert!(!xml.contains("NoError"));
+    }
+
+    #[tokio::test]
+    async fn empty_wrong_or_unavailable_results_never_report_success() {
+        for &(name, _) in Operation::ELEMENTS {
+            let reply =
+                handle_authenticated(post(envelope(name)), &context(), REQUEST_ID, |_, _| async {
+                    Response::new(Body::default())
+                })
+                .await;
+            assert_status(&reply, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_fault(reply, "ErrorInternalServerError").await;
+        }
+        for xml in [
+            "OK".to_owned(),
+            envelope("Reply").replace(
+                "<m:Reply/>",
+                "<m:GetItemResponse><m:ResponseMessages/></m:GetItemResponse>",
+            ),
+            envelope("GetItemResponse"),
+            ews_soap::response_envelope(Operation::FindItem, "NoError", None).unwrap(),
+            "x".repeat(ews_soap::MAX_BODY_BYTES + 1),
+        ] {
+            let reply =
+                handle_authenticated(
+                    post(envelope("GetItem")),
+                    &context(),
+                    REQUEST_ID,
+                    |_, _| async move {
+                        response::plain_response(xml, StatusCode::OK, "https", REQUEST_ID)
+                    },
+                )
+                .await;
+            assert_status(&reply, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_fault(reply, "ErrorInternalServerError").await;
+        }
+        for (status, code) in [
+            (StatusCode::NOT_IMPLEMENTED, "ErrorUnsupported"),
+            (StatusCode::FORBIDDEN, "ErrorAccessDenied"),
+            (StatusCode::SERVICE_UNAVAILABLE, "ErrorInternalServerError"),
+        ] {
+            let reply = handle_authenticated(
+                post(envelope("GetItem")),
+                &context(),
+                REQUEST_ID,
+                |_, _| async move { response::empty_response(status, "https", REQUEST_ID) },
+            )
+            .await;
+            assert_status(&reply, status);
+            assert_fault(reply, code).await;
+        }
     }
 
     #[tokio::test]

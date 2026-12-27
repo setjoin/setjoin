@@ -851,7 +851,7 @@ mod tests {
         ] {
             assert_eq!(
                 check(&request(&imp, &format!("<m:{operation}/>"))),
-                Err(Error::Soap(SoapError::UnsupportedOperation))
+                Err(AccessDenied)
             );
         }
         assert!(check(&request(&imp, "<m:GetItem/><m:FindItem/>")).is_err());

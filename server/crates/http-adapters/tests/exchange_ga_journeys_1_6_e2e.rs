@@ -36,7 +36,7 @@ use setjoin_http_adapters::{
     eas_attachment_fetch_adapter as attachment,
     eas_handler::MailboxCommand,
     ews_batch_item_ops_adapter as batch, ews_delegate_ops_adapter as delegate,
-    ews_dispatch::{EwsDispatchService, EwsHost},
+    ews_dispatch::{EwsDispatchService, EwsHost, MailboxScope},
     ews_folder_perms_adapter as folder,
     ews_oof_adapter::{DispatchError, EwsRequest},
     ews_streaming_notify_adapter as streaming,
@@ -601,10 +601,18 @@ async fn mail_read(
     reply
 }
 
-// The full EWS dispatcher admits CreateItem in addition to gateway reads.
+// Exercise CreateItem through the full EWS dispatcher.
 // Keep the original sealed principal through revocation, and let the service
 // check it against a fresh app-pool grant on both sides of the body read.
 impl EwsHost for Lab {
+    fn mailbox_scope(&self, principal: &MailboxPrincipal) -> Option<MailboxScope> {
+        // Both the primary and delegated fixtures live in this tenant.
+        Some(MailboxScope {
+            tenant_id: self.account.domain,
+            mailbox: principal.mailbox(),
+        })
+    }
+
     async fn current_authority(&self, p: &MailboxPrincipal) -> Option<AuthorityKey> {
         if !self.active(&self.credential).await {
             return None;

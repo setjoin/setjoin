@@ -24,41 +24,7 @@ const TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Operation {
-    FindFolder,
-    FindItem,
-    GetItem,
-    SyncFolderHierarchy,
-    SyncFolderItems,
-    GetUserAvailability,
-}
-
-impl Operation {
-    fn from_element(local: &str) -> Result<Self, SoapError> {
-        match local {
-            "FindFolder" => Ok(Self::FindFolder),
-            "FindItem" => Ok(Self::FindItem),
-            "GetItem" => Ok(Self::GetItem),
-            "SyncFolderHierarchy" => Ok(Self::SyncFolderHierarchy),
-            "SyncFolderItems" => Ok(Self::SyncFolderItems),
-            "GetUserAvailabilityRequest" | "GetUserAvailability" => Ok(Self::GetUserAvailability),
-            _ => Err(SoapError::UnsupportedOperation),
-        }
-    }
-
-    /// EWS operation name, also the stem of its response element.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::FindFolder => "FindFolder",
-            Self::FindItem => "FindItem",
-            Self::GetItem => "GetItem",
-            Self::SyncFolderHierarchy => "SyncFolderHierarchy",
-            Self::SyncFolderItems => "SyncFolderItems",
-            Self::GetUserAvailability => "GetUserAvailability",
-        }
-    }
-}
+pub use crate::ews_dispatch::Operation;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SoapError {
@@ -74,6 +40,28 @@ pub enum SoapError {
 /// Require a single SOAP Envelope, an optional Header followed by one Body,
 /// and exactly one direct EWS messages child of that Body.
 pub fn classify_request(body: &[u8]) -> Result<Operation, SoapError> {
+    Operation::from_element(parse_envelope(body, MAX_DEPTH)?.local)
+}
+
+/// Require a complete, nonempty response for the operation actually invoked.
+/// Streaming responses have their own frame codec and lifetime.
+pub fn validate_response(body: &[u8], operation: Operation) -> Result<(), SoapError> {
+    let envelope = parse_envelope(body, MAX_DEPTH)?;
+    if !envelope.has_response_code
+        || envelope.local.strip_suffix("Response") != Some(operation.name())
+    {
+        return Err(SoapError::InvalidEnvelope);
+    }
+    Ok(())
+}
+
+pub(crate) struct Envelope<'a> {
+    pub local: &'a str,
+    pub identity_override: bool,
+    has_response_code: bool,
+}
+
+pub(crate) fn parse_envelope(body: &[u8], max_depth: usize) -> Result<Envelope<'_>, SoapError> {
     if body.len() > MAX_BODY_BYTES {
         return Err(SoapError::TooLarge);
     }
@@ -87,6 +75,8 @@ pub fn classify_request(body: &[u8]) -> Result<Operation, SoapError> {
     let mut reader = Reader {
         rest: text.strip_prefix('\u{feff}').unwrap_or(text),
         stack: Vec::new(),
+        max_depth,
+        identity_override: false,
     };
     // An XML declaration is legal only at the very start of the document.
     if reader.consume("<?xml") {
@@ -137,13 +127,31 @@ struct Tag<'a> {
 struct Reader<'a> {
     rest: &'a str,
     stack: Vec<Tag<'a>>,
+    max_depth: usize,
+    identity_override: bool,
+}
+
+fn identity_selector(local: &str) -> bool {
+    matches!(
+        local,
+        "ExchangeImpersonation"
+            | "SerializedSecurityContext"
+            | "ConnectingSID"
+            | "TenantId"
+            | "AccountId"
+            | "MailboxId"
+            | "tenant_id"
+            | "account_id"
+            | "mailbox_id"
+    )
 }
 
 impl<'a> Reader<'a> {
-    fn envelope(&mut self) -> Result<Operation, SoapError> {
+    fn envelope(&mut self) -> Result<Envelope<'a>, SoapError> {
         let mut header = false;
         let mut body = false;
         let mut operation = None;
+        let mut has_response_code = false;
         self.whitespace();
         loop {
             if self.consume("</") {
@@ -156,6 +164,7 @@ impl<'a> Reader<'a> {
             } else {
                 self.require("<")?;
                 let (ns, local, empty) = self.start_tag()?;
+                self.identity_override |= identity_selector(local);
                 match (self.stack.len(), ns, local) {
                     (1, SOAP, "Envelope") => {}
                     (2, SOAP, "Header") if !header && !body => header = true,
@@ -164,9 +173,15 @@ impl<'a> Reader<'a> {
                         return Err(SoapError::InvalidEnvelope);
                     }
                     (3, MESSAGES, _) if body && operation.is_none() => {
-                        operation = Some(Operation::from_element(local)?);
+                        operation = Some(local);
                     }
                     (3, _, _) if body => return Err(SoapError::InvalidEnvelope),
+                    (_, MESSAGES, "ResponseCode") if body && !empty => {
+                        has_response_code |=
+                            self.rest.split_once('<').is_some_and(|(code, tail)| {
+                                !code.trim().is_empty() && tail.starts_with('/')
+                            });
+                    }
                     _ => {}
                 }
                 if empty {
@@ -178,7 +193,11 @@ impl<'a> Reader<'a> {
                 if !self.rest.is_empty() {
                     return Err(SoapError::InvalidXml);
                 }
-                return operation.ok_or(SoapError::InvalidEnvelope);
+                return Ok(Envelope {
+                    local: operation.ok_or(SoapError::InvalidEnvelope)?,
+                    identity_override: self.identity_override,
+                    has_response_code,
+                });
             }
             let text = self.take_until(|c| c == '<');
             if text.contains("]]>") || !valid_references(text) {
@@ -192,7 +211,7 @@ impl<'a> Reader<'a> {
 
     /// Resolve names after reading every declaration on the current tag.
     fn start_tag(&mut self) -> Result<(&'a str, &'a str, bool), SoapError> {
-        if self.stack.len() >= MAX_DEPTH {
+        if self.stack.len() >= self.max_depth {
             return Err(SoapError::TooDeep);
         }
         let name = self.name()?;
@@ -246,6 +265,7 @@ impl<'a> Reader<'a> {
             } else {
                 ("", key)
             };
+            self.identity_override |= identity_selector(expanded.1);
             if !seen.insert(expanded) {
                 return Err(SoapError::InvalidXml);
             }
@@ -359,6 +379,13 @@ pub fn response_envelope(
     response_code: &str,
     message: Option<&str>,
 ) -> Result<String, SoapError> {
+    // Extended operations require their own result codecs. A generic
+    // NoError response cannot stand in for a confirmed mutation.
+    if !matches!(operation.route(), crate::ews_dispatch::Route::Read)
+        && operation != Operation::GetUserAvailability
+    {
+        return Err(SoapError::UnsupportedOperation);
+    }
     let message = message.unwrap_or_default();
     if response_code.len().saturating_add(message.len()) > MAX_BODY_BYTES {
         return Err(SoapError::TooLarge);
@@ -484,7 +511,29 @@ mod tests {
             Err(SoapError::InvalidEnvelope)
         );
         assert_eq!(
-            classify_request(request("<m:DeleteItem/>").as_bytes()),
+            classify_request(request("<m:Unknown/>").as_bytes()),
+            Err(SoapError::UnsupportedOperation)
+        );
+    }
+
+    #[test]
+    fn only_a_matching_response_with_a_messages_status_is_admitted() {
+        let xml = response_envelope(Operation::GetItem, "NoError", None).unwrap();
+        assert_eq!(
+            validate_response(xml.as_bytes(), Operation::GetItem),
+            Ok(())
+        );
+        for bad in [
+            xml.replace("GetItem", "FindItem"),
+            xml.replace("NoError", " "),
+            xml.replace("m:ResponseCode", "t:ResponseCode"),
+            xml.replace("m:GetItemResponse", "t:GetItemResponse"),
+            format!("{xml}{xml}"),
+        ] {
+            assert!(validate_response(bad.as_bytes(), Operation::GetItem).is_err());
+        }
+        assert_eq!(
+            response_envelope(Operation::DeleteItem, "NoError", None),
             Err(SoapError::UnsupportedOperation)
         );
     }

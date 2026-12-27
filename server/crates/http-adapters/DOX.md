@@ -46,6 +46,18 @@ Verify listener behavior through `setjoind` integration suites, including `suite
 
 ## Exchange requests
 
+Both EWS entry points use the [wire operation table](../http-wire/DOX.md#ews-soap-dispatch).
+The [dispatcher](src/ews_dispatch.rs) checks the live actor, mailbox and
+generation and the host's trusted tenant and mailbox binding before and after
+reading the entity. Supply `EwsHost::mailbox_scope` independently of SOAP.
+Recheck targets and grants in the owning transaction. Only the notification
+adapter can return a live stream. Other HTTP 200 replies require a bounded
+SOAP response for the requested operation with an EWS response code.
+Unsupported or malformed operations, access denials and missing or invalid
+results produce SOAP faults. Missing or revoked credentials retain the HTTP
+401 challenge. Verify the operation manifest and refusals in `ews_dispatch`
+and `ews_handler` and the host boundary in `ews_dispatch_e2e`.
+
 [setjoind](../../bins/setjoind/DOX.md#exchange-http) selects exact raw paths
 for the optional Exchange and Drive Git router. The request host supplies a
 sealed mailbox principal for Autodiscover, EWS and MAPI, authorized device

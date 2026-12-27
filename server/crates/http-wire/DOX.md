@@ -1,5 +1,15 @@
 # HTTP wire representations
 
+## EWS SOAP dispatch
+
+The [operation table](src/ews_dispatch.rs) owns all SOAP Body names, aliases,
+response stems and adapter routes (#1551). The [framing reader](src/ews_soap.rs)
+resolves namespaces and checks the entire document before classifying a single
+messages child. Mailbox dispatch limits input to 1 MiB and 16 levels including
+empty tags, and refuses identity overrides. Only the separate impersonation
+profile can authorize impersonation headers. Field decoding and target
+authorization remain with the selected codec and host.
+
 ## Autodiscover
 
 POX settings and v2 requests share the SMTP mailbox validator. Compare local

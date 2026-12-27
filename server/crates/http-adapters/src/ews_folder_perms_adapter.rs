@@ -245,11 +245,11 @@ const TYPES: &[u8] = b"http://schemas.microsoft.com/exchange/services/2006/types
 const MAX_ATTRIBUTES: usize = 64;
 
 fn decode(body: &[u8]) -> Result<(FolderId, Action<'_>)> {
-    // The classifier stops at the first unrecognized operation. Require
-    // the entire fixed-depth grammar below, including the end of the body.
     match ews_soap::classify_request(body) {
-        Err(ews_soap::SoapError::UnsupportedOperation) => {}
-        Ok(_) => return Err(StatusCode::NOT_IMPLEMENTED),
+        Ok(ews_soap::Operation::GetFolder | ews_soap::Operation::UpdateFolder) => {}
+        Ok(_) | Err(ews_soap::SoapError::UnsupportedOperation) => {
+            return Err(StatusCode::NOT_IMPLEMENTED)
+        }
         Err(ews_soap::SoapError::TooLarge) => return Err(StatusCode::PAYLOAD_TOO_LARGE),
         Err(_) => return Err(BAD),
     }
