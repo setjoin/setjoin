@@ -311,14 +311,15 @@ impl GuestReverifyCadenceGuard {
             self.state = State::Suspended;
             return Err(Denial::Suspended);
         }
-        if let Some(end) = live.expires_at_secs {
-            if !(0..=MAX_UTC_SECS).contains(&end) {
-                return Err(Denial::InvalidTime);
-            }
-            self.expires_at_secs = Some(self.expires_at_secs.map_or(end, |old| old.min(end)));
-        }
-        if !(self.last_seen_secs..=MAX_UTC_SECS).contains(&now) {
+        if !(self.last_seen_secs..=MAX_UTC_SECS).contains(&now)
+            || live
+                .expires_at_secs
+                .is_some_and(|end| !(0..=MAX_UTC_SECS).contains(&end))
+        {
             return Err(Denial::InvalidTime);
+        }
+        if let Some(end) = live.expires_at_secs {
+            self.expires_at_secs = Some(self.expires_at_secs.map_or(end, |old| old.min(end)));
         }
         Ok(())
     }
