@@ -248,10 +248,11 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
             let denylist = common::loaded_denylist(&db).await?;
             let commands = Arc::new({
                 let __tx_app = common::patient_exec(db.app.as_deref().ok_or("DB_APP_DSN required")?, 4)?;
+                let __tx_worker = Some(common::patient_worker(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?, 4)?);
                 JmapCommands {
-                    tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+                    tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
                     services: None,
-                    worker: None,
+                    worker: __tx_worker,
                     exec: __tx_app,
                     keys: common::recovery_keys(),
                     issuer: "mailserver".into(),
