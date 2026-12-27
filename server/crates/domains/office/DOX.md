@@ -555,6 +555,20 @@ and comments. P01 package inspection and B01 edit restrictions still apply.
 This guard performs no storage or database writes. Drive must check the live
 grant and base atomically when saving. The `docx_drive_handoff_guard` unit
 tests cover competing writers, rejected inputs and head preservation.
+## DOCX outline and TOC (B05 Stage A, #1070)
+
+Pass the [DOCX engine's](../../office-docx/DOX.md#b05-heading-navigation-and-tocs-1070)
+current paginated headings to [`build_outline`](src/docx_toc_outline.rs) in
+global paragraph order. Each heading needs a unique paired `_Toc` bookmark.
+Level jumps are reported. Navigation uses the nearest earlier heading of
+lower level as the parent. Limits are 10,000 headings, nine levels,
+1,000,000 heading text bytes and 20,000 cached entries.
+
+Rebuild after an edit, move or deletion. `Outline::toc` yields the replacement
+text, anchor, level and displayed page for every heading. `verify_toc` checks
+one complete, unfiltered field including its PAGEREFs and optional hyperlinks.
+`verify_navigation` checks the ordered nodes and parent indices. These checks
+run in memory. The engine retains responsibility for pagination and DOCX edits.
 
 ## XLSX coauthoring policy (C16 Stage A, #1173)
 

@@ -1556,6 +1556,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [DOCX review merge](crates/domains/office/DOX.md#docx-review-merge-1074) checks scoped B17 inputs and retains both reviews in unresolved paragraph conflicts.
 - [Contract PDF gate](crates/domains/office/DOX.md#contract-pdf-gate-b08-stage-a-1072) checks review disclosures, pagination, embedded fonts and revision binding in memory.
 - [DOCX styles and sections](crates/domains/office/DOX.md#docx-styles-and-sections-b14-stage-a-1073) checks template inheritance, header and footer bindings and page numbering in memory.
+- [DOCX outline and TOC](crates/domains/office/DOX.md#docx-outline-and-toc-b05-stage-a-1070) checks cached entries and navigation trees against paginated headings in memory.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067).
 - [P10 XLSX handoff guard](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) validates prepared bytes, write grants and version changes in memory.
 - [Pivot chart refresh](crates/domains/office/DOX.md#pivot-chart-refresh-c07-stage-a-1162) checks source, pivot and chart bindings in memory.
