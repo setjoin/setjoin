@@ -88,6 +88,32 @@ targets. Unknowns stay pending. Isolation, evidence, licenses, thresholds
 and stop lines await sign-off. Teams and Skype for Business comparisons
 remain untested. This module performs no I/O and grants no pilot approval.
 
+## Restricted collaboration pilot approval
+
+[`collab_pilot_gate::verify`](src/collab_pilot_gate.rs) (G02 Stage A, #1043)
+checks one operation against the current organization decision. SP-0 covers
+evidence submission, review, withdrawal and expiry. SP-A separately covers
+synthetic internal Web text reads and posts. Neither permits sharing files,
+attachments, real phone numbers or emergency routing takeover. Both phone
+and emergency operations must appear on the explicit forbidden list.
+
+The host verifies the signers and computes the manifest digest over the pilot,
+tenant, stage, site, version, flag snapshot, grants, prohibitions, handling
+plan, positive retention period in days and licensing inventory. Supply one
+current decision each for organization approval, data handling, retention,
+licensing and independent review. The reviewer must be outside the pilot
+accounts and other signers. Supply missing, stale or unverifiable decisions
+as absent. Never fall back to an older approval.
+
+Use the authenticated tenant, account, role and server-selected operation.
+The gate accepts up to 256 distinct grants and 10 distinct prohibitions.
+Site, version and role are case-sensitive ASCII identifiers of 1–128 bytes
+starting with a letter or digit and allowing `.`, `_`, `-` and `+`.
+Missing evidence, denial, invalid scope or inability to enforce the limits
+returns `RetainExistingSystem`. Desktop visibility confers no authority.
+This in-memory check leaves G03 evidence, G04 enrollment, live ACLs and
+rollout decisions separate. It adds no route, storage or feature switch.
+
 ## Collaboration acceptance evidence (G03 Stage 0, #1122)
 
 [`collab_evidence_ledger`](src/collab_evidence_ledger.rs) evaluates a pilot in

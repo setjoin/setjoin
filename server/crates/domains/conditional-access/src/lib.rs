@@ -29,6 +29,7 @@ pub mod ca_token_replay_jti_guard;
 mod cmd;
 pub mod collab_authz_matrix;
 pub mod collab_evidence_ledger;
+pub mod collab_pilot_gate;
 pub mod compliant_device_grace_guard;
 pub mod console;
 pub mod continuous_access_eval_guard;
