@@ -155,6 +155,18 @@ pub(super) async fn worker_mailbox_read(
 /// The route-table entry; cheap to clone.
 pub struct JmapRoute(pub Arc<JmapCommands>);
 
+/// Host check on the verified HTTP session. The same admission covers every
+/// method in a validated batch. Account grants are still resolved per method.
+pub type HttpPreflight = for<'a> fn(
+    &'a setjoin_authz::principals::TxFactory,
+    &'a setjoin_authz::Authorized,
+    &'a Request<Body>,
+    &'a RequestContext,
+) -> crate::ports::BoxFuture<
+    'a,
+    Result<setjoin_authz::principals::UserPrincipal, Box<Response<Body>>>,
+>;
+
 impl JmapRoute {
     pub fn matches(&self, req: &Request<Body>) -> bool {
         (req.method() == Method::POST
@@ -165,8 +177,17 @@ impl JmapRoute {
     }
 
     pub fn handle(&self, req: Request<Body>, ctx: RequestContext) -> BoxFuture<Response<Body>> {
+        self.handle_with_preflight(req, ctx, None)
+    }
+
+    pub fn handle_with_preflight(
+        &self,
+        req: Request<Body>,
+        ctx: RequestContext,
+        preflight: Option<HttpPreflight>,
+    ) -> BoxFuture<Response<Body>> {
         let route = self.0.clone();
-        Box::pin(async move { route.serve(req, ctx).await })
+        Box::pin(async move { route.serve(req, ctx, preflight).await })
     }
 }
 
@@ -406,9 +427,14 @@ fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
 }
 
 impl JmapCommands {
-    async fn serve(&self, req: Request<Body>, ctx: RequestContext) -> Response<Body> {
+    async fn serve(
+        &self,
+        req: Request<Body>,
+        ctx: RequestContext,
+        preflight: Option<HttpPreflight>,
+    ) -> Response<Body> {
         if discovery::matches(req.method(), req.uri().path()) {
-            return self.try_http(req, &ctx).await;
+            return self.try_http(req, &ctx, preflight).await;
         }
         if submission_actions::target(req.uri().path()).is_some() {
             return self.serve_action(req, ctx).await;
@@ -440,17 +466,22 @@ impl JmapCommands {
                 ))
             }
         };
-        let req = match decode_request::<HttpBatchRequest>(&bytes) {
+        let decoded = match decode_request::<HttpBatchRequest>(&bytes) {
             Ok(req) => req,
             Err(error) => return problem(error),
         };
         let batch = match Batch::validate(
-            req.using.as_deref().unwrap_or_default(),
-            req.calls.as_deref(),
+            decoded.using.as_deref().unwrap_or_default(),
+            decoded.calls.as_deref(),
         ) {
             Ok(batch) => batch,
             Err(error) => return problem(error),
         };
+        if let Some(check) = preflight {
+            if let Err(reply) = check(&self.tx_factory, &authorized, &req, &ctx).await {
+                return *reply;
+            }
+        }
         let client_ip = ctx.identity.client_ip.to_string();
         let (request_random, outcome) = self
             .execute_batch_verified(&authorized, &client_ip, batch, true)

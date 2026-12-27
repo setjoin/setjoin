@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::jmap::{
     jwks::Jwks,
     limit::{EdgeLimit, Limiter},
-    JmapCommands, JmapRoute,
+    JmapCommands,
 };
 use crate::RouteTable;
 use setjoin_authz::auth_authority::{AuthAuthority, AuthKeySource};
@@ -848,7 +848,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         .with(event_source)
         .with(push)
         .with(presence)
-        .with(JmapRoute::new(commands));
+        .with(crate::jmap_admission_hook::route(commands));
     table = table
         .with(compliance)
         .with(chat_compliance)

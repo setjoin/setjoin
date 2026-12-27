@@ -33,6 +33,7 @@ pub(super) struct Session {
     pub user: UserPrincipal,
     pub mailbox: MailboxPrincipal,
     admin: Option<AdminPrincipal>,
+    headers: HeaderMap,
 }
 
 struct Keys(VerifyingKey);
@@ -42,38 +43,48 @@ impl KeySource for Keys {
     }
 }
 
-pub(super) async fn session(admin: bool) -> Session {
+fn credential(admin: bool) -> (Keys, HeaderMap, String) {
+    let rng = ring::rand::SystemRandom::new();
+    let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+    let der = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(alg, der.as_ref(), &rng).unwrap();
+    let keys = Keys(VerifyingKey::from_sec1(key.public_key().as_ref()).unwrap());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jti = format!("{:x}", Sha256::digest(key.public_key().as_ref()))[..32].to_owned();
+    let claims = json!({
+        "iss":ISSUER, "aud":AUDIENCE, "typ":"access", "uid":if admin {3} else {2},
+        "admin":admin, "fam":"9adf612c-db2d-4db8-a5f0-12a70cd8c683", "iat":now, "auth_time":now, "nbf":now, "exp":now+100,
+        "acr":"aal2","amr":["pwd","otp"], "jti":jti,
+    });
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"fixture"}"#);
+    let message = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    let signature = key.sign(&rng, message.as_bytes()).unwrap();
+    let bearer = format!(
+        "Bearer {message}.{}",
+        URL_SAFE_NO_PAD.encode(signature.as_ref())
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", bearer.parse().unwrap());
+    (keys, headers, jti)
+}
+
+async fn listener() -> (TcpListener, String) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let pool = setjoin_pg::AppPool::from_dsn(
-        &format!("host=127.0.0.1 port={port} user=fixture sslmode=disable"),
-        1,
+    (
+        listener,
+        format!("host=127.0.0.1 port={port} user=fixture sslmode=disable"),
     )
-    .unwrap();
+}
+
+pub(super) async fn session(admin: bool) -> Session {
+    let (listener, dsn) = listener().await;
+    let pool = setjoin_pg::AppPool::from_dsn(&dsn, 1).unwrap();
     let mint = async {
-        let rng = ring::rand::SystemRandom::new();
-        let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
-        let der = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
-        let key = EcdsaKeyPair::from_pkcs8(alg, der.as_ref(), &rng).unwrap();
-        let keys = Keys(VerifyingKey::from_sec1(key.public_key().as_ref()).unwrap());
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let claims = json!({
-            "iss":ISSUER, "aud":AUDIENCE, "typ":"access", "uid":if admin {3} else {2},
-            "admin":admin, "iat":now, "auth_time":now, "nbf":now, "exp":now+100,
-            "acr":"aal2","amr":["pwd","otp"], "jti":URL_SAFE_NO_PAD.encode(key.public_key().as_ref()),
-        });
-        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"fixture"}"#);
-        let message = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
-        let signature = key.sign(&rng, message.as_bytes()).unwrap();
-        let bearer = format!(
-            "Bearer {message}.{}",
-            URL_SAFE_NO_PAD.encode(signature.as_ref())
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", bearer.parse().unwrap());
+        let (keys, headers, _) = credential(admin);
         let auth =
             setjoin_authz::authorize_console_request(&pool, &keys, ISSUER, &headers, "https")
                 .await
@@ -94,16 +105,91 @@ pub(super) async fn session(admin: bool) -> Session {
             user,
             mailbox,
             admin,
+            headers,
         }
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             session = mint => session,
-            _ = peer(listener) => panic!("fixture disconnected"),
+            _ = peer(listener, 7, "") => panic!("fixture disconnected"),
         }
     })
     .await
     .unwrap()
+}
+
+pub(super) async fn mounted(tenant: i64, stale: bool) -> Vec<hyper::Response<setjoin_jmap::Body>> {
+    use http_body_util::{BodyExt, Full};
+    use setjoin_authz::session_denylist::SessionDenylist;
+    use setjoin_http_adapters::{ClientIdentity, Intercept, RequestContext};
+    use std::sync::Arc;
+
+    let (app, dsn) = listener().await;
+    let (worker, worker_dsn) = listener().await;
+    let (keys, headers, jti) = credential(false);
+    let dispatch = async {
+        let exec = setjoin_pg::AppPool::from_dsn(&dsn, 1).unwrap();
+        let denylist =
+            SessionDenylist::new(setjoin_pg::AdminWorkerPool::from_dsn(&worker_dsn, 1).unwrap());
+        denylist.refresh_once().await.unwrap();
+        let route = super::route(Arc::new(crate::jmap::JmapCommands {
+            tx_factory: TxFactory::new(exec.clone()),
+            exec,
+            services: None,
+            worker: None,
+            denylist: Some(Arc::new(denylist)),
+            issuer: ISSUER.into(),
+            keys,
+        }));
+        let ctx = RequestContext {
+            identity: ClientIdentity {
+                client_ip: "127.0.0.1".parse().unwrap(),
+                proto: "https",
+            },
+        };
+        let batch = r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Core/echo",{"n":1},"a"],["Core/echo",{"n":2},"b"]]}"#;
+        let post = |body: &'static str| {
+            hyper::Request::post("/jmap")
+                .header("x-request-id", "request-7")
+                .body(
+                    Full::new(bytes::Bytes::from_static(body.as_bytes()))
+                        .map_err(|e| match e {})
+                        .boxed(),
+                )
+                .unwrap()
+        };
+        let bearer = |body| {
+            let mut req = post(body);
+            req.headers_mut()
+                .insert("authorization", headers["authorization"].clone());
+            req
+        };
+        let mut ambiguous = bearer(batch);
+        ambiguous
+            .headers_mut()
+            .append("sec-fetch-site", "same-origin".parse().unwrap());
+        ambiguous
+            .headers_mut()
+            .append("sec-fetch-site", "cross-site".parse().unwrap());
+        let mut cookie = post(batch);
+        let token = setjoin_authz::token::extract(&headers).unwrap();
+        cookie
+            .headers_mut()
+            .insert("cookie", format!("access_token={token}").parse().unwrap());
+        let mut replies = Vec::new();
+        for req in [bearer("{"), ambiguous, bearer(batch), cookie] {
+            assert!(route.matches(&req));
+            replies.push(route.handle(req, ctx.clone()).await);
+        }
+        replies
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            replies = dispatch => replies,
+            _ = peer(app, tenant, if stale { "rotated" } else { &jti }) => panic!("app disconnected"),
+            _ = peer(worker, 7, "") => panic!("worker disconnected"),
+        }
+    }).await.unwrap()
 }
 
 fn frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
@@ -112,7 +198,7 @@ fn frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-fn result(out: &mut Vec<u8>, query: &str) {
+fn result(out: &mut Vec<u8>, query: &str, tenant: i64, jti: &str) {
     let int = |n: i64| (20u32, Some(n.to_be_bytes().to_vec()));
     let flag = |value: bool| (16, Some(vec![u8::from(value)]));
     let fields = if query.contains("feature_toggle_registry_state") {
@@ -133,6 +219,8 @@ fn result(out: &mut Vec<u8>, query: &str) {
         vec![int(1); 3]
     } else if query.contains("SELECT domain_id FROM users") {
         vec![int(7)]
+    } else if query.contains("oauth_tokens") {
+        vec![int(5), int(tenant), (25, Some(jti.as_bytes().to_vec()))]
     } else if query.contains("mailbox_lifecycle_access_allowed") {
         vec![int(2), flag(true)]
     } else if query.contains("FROM admin_role_assignments") {
@@ -176,7 +264,7 @@ fn result(out: &mut Vec<u8>, query: &str) {
     frame(out, b'C', b"SELECT 1\0");
 }
 
-async fn peer(listener: TcpListener) {
+async fn peer(listener: TcpListener, tenant: i64, jti: &str) {
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut startup = vec![0; stream.read_u32().await.unwrap() as usize - 4];
     stream.read_exact(&mut startup).await.unwrap();
@@ -208,7 +296,7 @@ async fn peer(listener: TcpListener) {
             b'S' => {
                 frame(&mut out, b'1', b"");
                 frame(&mut out, b'2', b"");
-                result(&mut out, &query);
+                result(&mut out, &query, tenant, jti);
                 frame(&mut out, b'Z', b"T");
             }
             _ => panic!("unexpected PostgreSQL message {tag}"),
@@ -254,7 +342,7 @@ pub(super) fn with_chain<R>(
     let actor = user.user();
     let generation = user.generation();
     let now = authorized.issued_at();
-    let mut headers = HeaderMap::new();
+    let mut headers = context.headers.clone();
     headers.insert("x-request-id", "request-7".parse().unwrap());
     let session = || idle::Binding::new(7, actor, [1; 16], generation).unwrap();
     let pin = policy::Binding {

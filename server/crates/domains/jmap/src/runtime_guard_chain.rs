@@ -97,17 +97,14 @@ pub struct JmapRuntimeGuardChain<'a> {
 }
 
 impl JmapRuntimeGuardChain<'_> {
-    /// Supply the current executor binding or None on unavailable authority.
-    /// Check the HTTP boundary and envelope before any operation can spend
-    /// quota or take a concurrency slot.
-    pub fn evaluate<'a>(
+    /// Check the HTTP boundary and executor independently of the credential
+    /// lifetime. A reusable session can cover a whole batch of operations.
+    pub fn check_binding(
         &self,
         headers: &HeaderMap,
         scheme: &str,
         current: Option<acl::Binding>,
-        operation: Operation<'a>,
-        now: i64,
-    ) -> Result<Admission<'a>, Denial> {
+    ) -> Result<acl::Binding, Denial> {
         if !csrf::allows(headers, scheme) {
             return Err(Denial::Csrf);
         }
@@ -126,7 +123,20 @@ impl JmapRuntimeGuardChain<'_> {
                 generation: binding.generation,
             })
             .map_err(Denial::Authority)?;
+        Ok(binding)
+    }
 
+    /// Check the HTTP boundary and envelope before any operation can spend
+    /// quota or take a concurrency slot.
+    pub fn evaluate<'a>(
+        &self,
+        headers: &HeaderMap,
+        scheme: &str,
+        current: Option<acl::Binding>,
+        operation: Operation<'a>,
+        now: i64,
+    ) -> Result<Admission<'a>, Denial> {
+        let binding = self.check_binding(headers, scheme, current)?;
         match operation {
             Operation::EmailQuery { access, args } => {
                 if access

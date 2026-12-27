@@ -47,6 +47,7 @@ impl JmapCommands {
         &self,
         req: Request<Body>,
         ctx: &RequestContext,
+        preflight: Option<super::HttpPreflight>,
     ) -> Response<Body> {
         let scope = if req.uri().path() == "/.well-known/jmap" {
             crate::ports::AdmissionScope::User
@@ -83,7 +84,9 @@ impl JmapCommands {
                 .await;
         }
         if req.uri().path().starts_with("/jmap/upload/") {
-            return self.upload(&mut req, ctx, &auth, &authorized, &id).await;
+            return self
+                .upload(&mut req, ctx, &auth, &authorized, &id, preflight)
+                .await;
         }
         if req.uri().path().starts_with("/jmap/download/") {
             return self.download(&req, ctx, &auth, &authorized, &id).await;

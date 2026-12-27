@@ -16,6 +16,7 @@ impl JmapCommands {
         auth: &JmapScope,
         authorized: &setjoin_authz::Authorized,
         id: &str,
+        preflight: Option<super::HttpPreflight>,
     ) -> Response<Body> {
         let fail = |s, k, d| problem(s, k, d, ctx, id);
         let Some(services) = self.services.as_ref() else {
@@ -30,11 +31,18 @@ impl JmapCommands {
             return fail(400, "accountNotFound", "invalid accountId");
         };
         let tx = &self.tx_factory;
-        let Ok(user) = tx
-            .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
-            .await
-        else {
-            return fail(500, "serverFail", "upload failed");
+        let user = match preflight {
+            Some(check) => match check(tx, authorized, req, ctx).await {
+                Ok(user) => user,
+                Err(response) => return *response,
+            },
+            None => match tx
+                .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
+                .await
+            {
+                Ok(user) => user,
+                Err(_) => return fail(500, "serverFail", "upload failed"),
+            },
         };
         let primary_mailbox = auth.mailbox_optional().map(|m| m.get());
         if !crate::http_blob::account_read(tx, &user, primary_mailbox, account_id)

@@ -1,15 +1,112 @@
-//! HTTP preflight for one resolved JMAP operation on a verified single-use bearer.
+//! HTTP preflight for verified JMAP sessions and resolved single-use operations.
 #![forbid(unsafe_code)]
 
 use crate::admission_guard_chain::{AdmissionGuardChain, Denial};
 use hyper::{HeaderMap, Response};
-use setjoin_authz::runtime_guard_chain::{Request, Target};
+use setjoin_authz::{
+    principals::UserPrincipal,
+    runtime_guard_chain::{Request, Target},
+    Authorized,
+};
+use setjoin_contracts::ids::{parse_uuid, MailboxId};
 use setjoin_jmap::{
     http::{random, reply},
     jmap_mailbox_set_acl_guard::Binding,
-    runtime_guard_chain::{Admission, Operation},
-    Body,
+    ports::{BoxFuture, JmapScope},
+    runtime_guard_chain::{Admission, JmapRuntimeGuardChain, Operation},
+    Body, RequestContext, TxFactory,
 };
+use setjoin_pg::Type;
+
+pub(crate) fn route<K: setjoin_authz::token::KeySource + 'static>(
+    commands: std::sync::Arc<crate::jmap::JmapCommands<K>>,
+) -> crate::jmap::JmapRoute {
+    crate::jmap::JmapRoute::new(commands).with_preflight(preflight_session)
+}
+
+/// PolicyGate sessions may be reused across requests and across methods in a
+/// batch. Check the primary session here, leaving delegated selectors and
+/// result references to the ordered executor. Never spend a session as a JTI.
+fn preflight_session<'a>(
+    factory: &'a TxFactory,
+    authorized: &'a Authorized,
+    req: &'a hyper::Request<Body>,
+    ctx: &'a RequestContext,
+) -> BoxFuture<'a, Result<UserPrincipal, Box<Response<Body>>>> {
+    Box::pin(async move {
+        let headers = req.headers();
+        let scheme = ctx.identity.proto;
+        let checked = crate::admission_http_adapter::check_session_http(
+            req.method(),
+            req.uri().path(),
+            headers,
+        );
+        if checked.is_err() {
+            return wire(headers, scheme, Err(Denial::WrongTarget));
+        }
+        let scope = JmapScope::from_authorized(authorized);
+        let evidence = tokio::time::timeout(
+            setjoin_authz::precheck_timeout(),
+            current_session(factory, authorized, ctx),
+        )
+        .await
+        .ok()
+        .flatten();
+        let decision = evidence
+            .ok_or(Denial::WrongTarget)
+            .and_then(|(user, current)| {
+                let tenant_id = user.domain_id().ok_or(Denial::WrongTarget)?;
+                JmapRuntimeGuardChain {
+                    tenant_id,
+                    scope: &scope,
+                }
+                .check_binding(headers, scheme, Some(current))
+                .map(|_| user)
+                .map_err(Denial::Jmap)
+            });
+        wire(headers, scheme, decision)
+    })
+}
+
+async fn current_session(
+    factory: &TxFactory,
+    authorized: &Authorized,
+    ctx: &RequestContext,
+) -> Option<(UserPrincipal, Binding)> {
+    let user = factory
+        .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
+        .await
+        .ok()?;
+    // AuthServer binds access JTIs to a refresh generation. Other supported
+    // issuers can supply opaque family labels without a local refresh row.
+    let family = parse_uuid(authorized.token_family());
+    let rows = factory
+        .run_user_read_pipelined(
+            &user,
+            "SELECT m.id, m.domain_id, left(encode(sha256(t.token_hash), 'hex'), 32)
+               FROM mailboxes m
+               LEFT JOIN oauth_tokens t ON t.user_id = m.user_id
+                AND t.family_id = $2::text::uuid AND t.token_type = 'refresh'
+                AND t.revoked_at IS NULL AND t.rotated_at IS NULL AND t.expires_at > now()
+              WHERE m.user_id = $1 AND m.is_primary AND m.enabled
+                AND mailbox_lifecycle_access_allowed(m.id)
+              LIMIT 2",
+            &[(&user.user().get(), Type::INT8), (&family, Type::TEXT)],
+        )
+        .await
+        .ok()?;
+    let [row] = rows.as_slice() else { return None };
+    if family.is_some() && row.try_get::<_, &str>(2).ok()? != authorized.token_id() {
+        return None;
+    }
+    let current = Binding {
+        tenant_id: row.try_get(1).ok()?,
+        user_id: user.user(),
+        account_id: MailboxId::new(row.try_get(0).ok()?).ok()?,
+        generation: user.generation(),
+    };
+    Some((user, current))
+}
 
 /// Supply live server evidence and the executor's independent binding. Keep the
 /// guards across requests and serialize admission and use with revocation.
@@ -25,6 +122,11 @@ pub fn preflight<'op>(
     now: i64,
 ) -> Result<Admission<'op>, Box<Response<Body>>> {
     let (headers, scheme) = (request.headers, request.scheme);
+    if crate::admission_http_adapter::check_headers(headers, false).is_err() {
+        let mut operation = operation;
+        crate::admission_guard_chain::observe_terminal(&mut operation, current);
+        return wire(headers, scheme, Err(Denial::WrongTarget));
+    }
     let impersonating = matches!(target, Target::Impersonate { .. });
     // Always evaluate, even for missing bindings or disallowed targets. The
     // chain delivers terminal fences before returning an early refusal.
@@ -94,6 +196,40 @@ mod tests {
                 readable_mailbox_ids: &[11],
             }),
             args,
+        }
+    }
+
+    #[tokio::test]
+    async fn mounted_dispatch_preserves_batch_errors_and_reusable_sessions() {
+        let mut replies = fixture::mounted(7, false).await.into_iter();
+        let invalid = replies.next().unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let bytes = invalid.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["type"],
+            "urn:ietf:params:jmap:error:notJSON"
+        );
+        forbidden(Box::new(replies.next().unwrap())).await;
+        assert_eq!(replies.len(), 2);
+        for reply in replies {
+            assert_eq!(reply.status(), StatusCode::OK);
+            let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["methodResponses"],
+                json!([["Core/echo", {"n":1}, "a"], ["Core/echo", {"n":2}, "b"]])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mounted_dispatch_refuses_cross_tenant_and_rotated_sessions() {
+        for (tenant, stale) in [(8, false), (7, true)] {
+            let mut replies = fixture::mounted(tenant, stale).await.into_iter();
+            assert_eq!(replies.next().unwrap().status(), StatusCode::BAD_REQUEST);
+            assert_eq!(replies.len(), 3);
+            for reply in replies {
+                forbidden(Box::new(reply)).await;
+            }
         }
     }
 
@@ -242,6 +378,15 @@ mod tests {
 
     #[tokio::test]
     async fn preflight_delivers_import_fences_even_on_an_early_denial() {
+        check_import_fences(false).await;
+    }
+
+    #[tokio::test]
+    async fn malformed_http_latches_both_import_fences_and_leaves_the_bearer_unspent() {
+        check_import_fences(true).await;
+    }
+
+    async fn check_import_fences(malformed: bool) {
         let binding = mime::Binding {
             tenant_id: 7,
             owner: ActorId::new(2).unwrap(),
@@ -292,34 +437,54 @@ mod tests {
             },
         };
         let denied = with_chain(&context, |chain, mut request, target, now| {
-            request.session = None;
-            preflight(
-                chain,
-                request,
-                target,
-                Some(current()),
-                Operation::EmailImport {
-                    principals: jmap::Principals {
-                        user: &context.user,
-                        mailbox: &context.mailbox,
-                    },
-                    mime: &mut guard,
-                    live: mime::Live {
-                        legal_hold: true,
-                        ..live
-                    },
-                    quota: &mut budget,
-                    budget: quota::Live {
-                        fence: Some(quota::Fence::Held),
-                        ..limits
-                    },
-                    request: mime::Request {
-                        account_id: binding.account_id,
-                        emails: &[],
-                    },
+            let operation = Operation::EmailImport {
+                principals: jmap::Principals {
+                    user: &context.user,
+                    mailbox: &context.mailbox,
                 },
-                now,
-            )
+                mime: &mut guard,
+                live: mime::Live {
+                    legal_hold: true,
+                    ..live
+                },
+                quota: &mut budget,
+                budget: quota::Live {
+                    fence: Some(quota::Fence::Held),
+                    ..limits
+                },
+                request: mime::Request {
+                    account_id: binding.account_id,
+                    emails: &[],
+                },
+            };
+            if malformed {
+                let (bearer, issuer, claims) =
+                    (request.bearer, request.verified_issuer, request.claims);
+                let mut ambiguous = request.headers.clone();
+                ambiguous.append("authorization", "Bearer other".parse().unwrap());
+                let denied = preflight(
+                    chain,
+                    Request {
+                        headers: &ambiguous,
+                        ..request
+                    },
+                    target,
+                    Some(current()),
+                    operation,
+                    now,
+                );
+                assert_eq!(
+                    chain
+                        .authz
+                        .bearer
+                        .check(bearer, &context.user, issuer, claims, now),
+                    Ok(())
+                );
+                denied
+            } else {
+                request.session = None;
+                preflight(chain, request, target, Some(current()), operation, now)
+            }
         });
         forbidden(denied.err().unwrap()).await;
         assert_eq!(guard.observe(live), Err(mime::Denial::LegalHold));
