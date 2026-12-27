@@ -43,6 +43,7 @@ pub mod impersonation;
 pub mod issuance;
 
 pub mod drive_token;
+pub mod exchange_auth_profile;
 pub mod fido2_attestation_fmt_guard;
 pub mod session;
 
