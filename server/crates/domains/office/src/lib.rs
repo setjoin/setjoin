@@ -32,6 +32,7 @@ pub mod xlsx_array_stack;
 pub mod xlsx_coauthor_policy;
 pub mod xlsx_cube_verify;
 pub mod xlsx_data_model_policy;
+pub mod xlsx_db_funcs_verify;
 pub mod xlsx_entity_fields;
 pub mod xlsx_external_refresh;
 pub mod xlsx_filter_sort;
