@@ -3,6 +3,7 @@
 pub mod chat_attachment_revoke;
 pub mod collab_save_conflict;
 pub mod core;
+pub mod file_api;
 pub mod files_on_demand_policy;
 pub mod git_archive_cap;
 pub mod git_blob_gc_plan;

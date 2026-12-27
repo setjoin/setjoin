@@ -1638,6 +1638,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 ### Drive and sync
 
+  - The [F17 file API guard](crates/domains/drive/DOX.md#file-api-and-change-hints-f17-stage-a-1042) checks external app scopes and plans journal reconciliation in memory.
   - [Files-On-Demand](crates/domains/drive/DOX.md#files-on-demand-f08-stage-a-1151) models verified hydration, pinning and local eviction in memory.
   - [Quarantine batch resume](crates/domains/drive/DOX.md#quarantine-batch-resume-h05-1123) verifies isolated file histories and receipts in memory.
   - [Sync diagnostics](crates/domains/drive/DOX.md#sync-diagnostics-f16-stage-a-1121) scope reports to one managed root and reserve recovery planning for its owner.

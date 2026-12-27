@@ -86,6 +86,21 @@ the internal admission flag. A subsequent membership revocation can empty
 the fresh manifest read, while the admitted open remains auditable.
 Unconfigured preview storage returns 503 before writing an audit event.
 
+## File API and change hints (F17 Stage A, #1042)
+
+[`FileApi`](src/file_api.rs) checks list, download and new-version scopes
+independently against the resolved Drive target and its ACL. Bind each grant
+to the tenant, space, actor, approved app and epoch. Supply fresh authority
+on every call. Expiry, invalid credentials, revocation, throttling or grant
+drift close the guard. Reauthorize with a new epoch before resuming.
+
+Hints only schedule a list-authorized check. Poll independently and retry
+from the last accepted checkpoint. Validate up to 64 scanned changes per
+page, including the server cursor when ACLs hide rows. Lost history requires
+a fresh snapshot. The host owns persistence and atomic rechecks at save.
+The `file_api::tests` cases are synthetic. No routes or delivery are enabled,
+downloaded plaintext stays outside revocation, and live comparison is pending.
+
 ## Sync diagnostics (F16 Stage A, #1121)
 
 [`sync_fault_diagnosis`](src/sync_fault_diagnosis.rs) plans in memory for one
