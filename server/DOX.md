@@ -1672,6 +1672,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Legacy extension inventory](crates/domains/office/DOX.md#legacy-extension-inventory-i03-stage-a-1007) compares approved synthetic metadata without running macros or loading plug-ins.
 - [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages, live grants and Drive versions in memory. Native launch stays gated. [Office copy inspection](bins/mailctl/DOX.md#office-copy-inspection-992) runs offline.
 - [External editor channel guard](crates/domains/office/DOX.md#external-editor-channel-guard-p05-stage-a) (#1063) checks provider evidence and plans launch-bound exits in memory. Real WOPI and native Office parity remain pending.
+- [Office.js sample](crates/domains/office/DOX.md#officejs-sample-i08-stage-a-1155) checks synthetic host events, save retries and reopened objects per add-in and host.
 - [MS Compatibility gradient](crates/domains/office/DOX.md#ms-compatibility-gradient-1535) compares WordSet, SlideSet and GridSet revisions against supplied Office 2024 LTSC captures in memory.
 - [PPTX Morph transition](crates/domains/office/DOX.md#pptx-morph-transition-1145) matches slide objects and interpolates transforms in memory.
 - [PPTX transition validation](crates/domains/office/DOX.md#pptx-transition-validation-1143) checks D08 geometry and timing and resolves reduced motion for Dynamic Content and 3D presets.
