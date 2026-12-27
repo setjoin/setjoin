@@ -4555,9 +4555,7 @@ impl WorkerPool {
             .dsn
             .as_deref()
             .ok_or_else(|| "worker pool has no DSN configured".to_owned())?;
-        let config: tokio_postgres::Config = dsn
-            .parse()
-            .map_err(|e: tokio_postgres::Error| e.to_string())?;
+        let config = crate::pool::connection_config(dsn).map_err(|e| e.to_string())?;
         let (client, connection) = config
             .connect(tokio_postgres::NoTls)
             .await

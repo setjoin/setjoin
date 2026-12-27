@@ -11,6 +11,21 @@ use std::time::Duration;
 use tokio_postgres::types::{private::BytesMut, IsNull, ToSql, Type};
 
 #[test]
+fn startup_options_preserve_dsn_settings_and_pin_utc_last() {
+    let config = crate::pool::connection_config("host=localhost").expect("valid DSN");
+    assert_eq!(config.get_options(), Some("-c TimeZone=UTC"));
+
+    let config = crate::pool::connection_config(
+        "host=localhost options='-c statement_timeout=5000 -c TimeZone=Asia/Shanghai'",
+    )
+    .expect("valid DSN with options");
+    assert_eq!(
+        config.get_options(),
+        Some("-c statement_timeout=5000 -c TimeZone=Asia/Shanghai -c TimeZone=UTC")
+    );
+}
+
+#[test]
 fn ordinary_scoped_statements_are_admitted() {
     for sql in [
         "SELECT id FROM messages WHERE mailbox_id = $1",

@@ -45,7 +45,7 @@ impl OperatorConnection {
 
     /// Restore credentials arrive separately from the credential-free child DSN.
     pub async fn connect_password(dsn: &str, password: &str) -> Result<Self, String> {
-        let mut config: tokio_postgres::Config = dsn.parse().map_err(error)?;
+        let mut config = crate::pool::connection_config(dsn).map_err(error)?;
         if !password.is_empty() {
             config.password(password);
         } else if config.get_password().is_none_or(|p| p.is_empty()) {

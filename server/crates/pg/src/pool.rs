@@ -219,6 +219,19 @@ pub enum PlanCacheHint {
     ForceCustomPlan,
 }
 
+/// Pin timestamptz output at startup. PgBouncer tracks TimeZone across
+/// transaction pool hops. Put UTC last so it wins over any DSN default.
+pub(crate) fn connection_config(dsn: &str) -> Result<Config, tokio_postgres::Error> {
+    const UTC: &str = "-c TimeZone=UTC";
+    let mut config: Config = dsn.parse()?;
+    let options = match config.get_options() {
+        Some(existing) if !existing.is_empty() => format!("{existing} {UTC}"),
+        _ => UTC.to_owned(),
+    };
+    config.options(&options);
+    Ok(config)
+}
+
 /// Apply standard Setjoin TCP keepalive (and Linux `TCP_USER_TIMEOUT`) socket
 /// defaults so dead TCP peers surface promptly under `RecyclingMethod::Fast`.
 pub(crate) fn apply_pool_socket_defaults(config: &mut Config) {
@@ -448,9 +461,7 @@ impl SetjoinPool {
         prepared_mode: PreparedStatementMode,
         plan_cache_hint: PlanCacheHint,
     ) -> Result<Self, ConfigError> {
-        let mut pg_config: Config = dsn
-            .parse()
-            .map_err(|e: tokio_postgres::Error| ConfigError(e.to_string()))?;
+        let mut pg_config = connection_config(dsn).map_err(|e| ConfigError(e.to_string()))?;
         apply_pool_socket_defaults(&mut pg_config);
         let manager = SetjoinManager {
             pg_config,

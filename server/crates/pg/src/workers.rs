@@ -87,7 +87,8 @@ impl DirectListener {
             )
             .into());
         }
-        let (client, mut connection) = tokio_postgres::connect(direct_dsn, NoTls).await?;
+        let config = crate::pool::connection_config(direct_dsn)?;
+        let (client, mut connection) = config.connect(NoTls).await?;
         let (send, notifications) = mpsc::unbounded_channel();
         let disconnect = DisconnectGuard {
             state,
