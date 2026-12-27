@@ -28,6 +28,7 @@ pub mod note_audio_anchor;
 pub mod note_canvas_layout;
 pub mod note_dual_sync;
 pub mod note_offline_merge;
+pub mod note_share_copy;
 pub mod notebook_export_cap;
 pub mod notebook_import_preflight;
 pub mod notebook_share_cap;

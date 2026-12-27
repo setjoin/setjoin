@@ -221,6 +221,18 @@ the complete local conflict copy with its source, actor, sequence and revisions.
 Stage A has no live wiring. Keep durable drafts until the reducer confirms
 the save or sibling creation under current permissions and the expected head.
 `feature.notes` stays OFF.
+## Sticky note sharing (E05, #1109)
+
+Stage A in `src/note_share_copy.rs` plans a new shared page from a committed
+private Quick Note. Supply the verified direct owner of both notebooks, a
+current destination write grant and fresh snapshots in the same tenant.
+Confirm both notebooks, the source page and revision, target section and
+ACL version. Only canonical title, body and explicitly publishable categories
+cross the boundary. Personal tags, local drafts and mail references stay private.
+
+Keep `CopyPlan::provenance()` owner-only and separate from `CopyPlan::page()`.
+The plan leaves the original intact and performs no writes. A future writer
+must recheck access, versions and the fresh page ID in the insert transaction.
 
 ## Freeform canvas (E07, #1111)
 

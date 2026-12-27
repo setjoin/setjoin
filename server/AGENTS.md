@@ -55,6 +55,7 @@ Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) co
 - [Notes](crates/domains/notes/DOX.md) (`setjoin-notes`) owns notebooks, sections, pages, search, conflict copies, sharing, receipts, authorship, atomic attachments and [Outlook imports](crates/domains/notes/DOX.md#outlook-imports). Keep `feature.notes` OFF. Verify the crate, schema, pgTAP, RLS, concurrency, [revocation](crates/domains/jmap/DOX.md) and [download cancellation](crates/http-adapters/DOX.md) on disposable PostgreSQL.
   - [Protected page recovery](crates/domains/notes/DOX.md#page-recovery-and-protected-sections-e10-1113) checks the session unlock and live grants on each in-memory history operation.
   - [Offline page edits](crates/domains/notes/DOX.md#offline-page-edits-e06-1110) require fresh permission and session checks before in-memory replay or conflict recovery.
+  - [Sticky note sharing](crates/domains/notes/DOX.md#sticky-note-sharing-e05-1109) plans a new shared page in memory and keeps source provenance private.
   - [OneNote preflight and retries](crates/domains/notes/DOX.md#onenote-preflight-and-import-plan-e11-1114) run in memory on decoded inventories. Native parsing and live writes remain pending.
   - The [cross-system reference verifier](crates/domains/notes/DOX.md#cross-system-references-h07-stage-a-1190) checks tenant-bound mappings and explicit share reissues in memory.
   - [Quick Notes convergence](crates/domains/notes/DOX.md#quick-notes-convergence-e14-1115) verifies two devices in memory and preserves offline edits that race a soft delete.
