@@ -316,7 +316,7 @@ impl<'a> ElevatedPimWindowGuard<'a> {
         {
             return Err(Denial::InvalidPolicy);
         }
-        if now < self.last_now {
+        if now < self.last_now || now.checked_add(step_up::MAX_AGE_SECS).is_none() {
             return Err(Denial::InvalidTime);
         }
         if let Some(w) = &self.window {

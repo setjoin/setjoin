@@ -274,26 +274,56 @@ impl GuestDomainExpireGuard {
         {
             return Err(Denied);
         }
-        let existing = match self.partners.get_mut(&partner) {
-            Some(Record::Terminal(reason)) => return Err(*reason),
+        let rank = |d: Denial| -> u8 {
+            match d {
+                Denial::LegalHold => 5,
+                Denial::Immutable => 4,
+                Denial::Locked => 3,
+                Denial::Revoked => 2,
+                Denial::Expired => 1,
+                _ => 0,
+            }
+        };
+        let incoming = match live.state {
+            State::LegalHold => Some(Denial::LegalHold),
+            State::Immutable => Some(Denial::Immutable),
+            State::Locked => Some(Denial::Locked),
+            _ if live.revoked => Some(Denial::Revoked),
+            State::Expired => Some(Denial::Expired),
+            State::Quarantined => None,
+            State::Active => None,
+        };
+        match self.partners.get_mut(&partner) {
+            Some(Record::Terminal(current)) => {
+                if let Some(next) = incoming {
+                    if rank(next) > rank(*current) {
+                        *current = next;
+                    }
+                }
+                return Err(*current);
+            }
             None if self.reject_untracked => return Err(Denied),
-            other => other,
-        };
-        let reason = match live.state {
-            State::LegalHold => Denial::LegalHold,
-            State::Immutable => Denial::Immutable,
-            State::Locked => Denial::Locked,
-            _ if live.revoked => Denial::Revoked,
-            State::Expired => Denial::Expired,
-            State::Quarantined => return Err(Denied),
-            State::Active => return Ok(()),
-        };
-        if let Some(record) = existing {
-            *record = Record::Terminal(reason);
-        } else {
-            self.insert_new(partner, Record::Terminal(reason))?;
+            Some(record) => {
+                if let Some(reason) = incoming {
+                    *record = Record::Terminal(reason);
+                    return Err(reason);
+                }
+                if live.state == State::Quarantined {
+                    return Err(Denied);
+                }
+                Ok(())
+            }
+            None => {
+                if let Some(reason) = incoming {
+                    self.insert_new(partner, Record::Terminal(reason))?;
+                    return Err(reason);
+                }
+                if live.state == State::Quarantined {
+                    return Err(Denied);
+                }
+                Ok(())
+            }
         }
-        Err(reason)
     }
 
     // Never evict a tombstone. If a new fence cannot be represented, deny

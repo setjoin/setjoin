@@ -197,12 +197,18 @@ impl AuthPlainTlsGateGuard {
         // Compute the entire charge before updating either floor. A policy
         // refresh may tighten the cap but never refill this connection.
         let new_attempt = matches!(input, Input::Auth(_));
+        if !new_attempt && self.pending.is_none() {
+            return Err(Rejection::InvalidSequence);
+        }
         let limit = self.attempt_limit.min(policy.max_attempts);
         let attempts = self
             .attempts
             .checked_add(u8::from(new_attempt))
             .ok_or(Rejection::AttemptsExhausted)?;
         let early = new_attempt && now_ms < self.retry_at_ms;
+        if !early && now_ms.checked_add(policy.base_tarpit_ms).is_none() {
+            return Err(Rejection::InvalidTime);
+        }
         if new_attempt && attempts <= limit && !early {
             self.retry_at_ms = policy.deadline(now_ms, self.attempts)?;
             self.attempts = attempts;

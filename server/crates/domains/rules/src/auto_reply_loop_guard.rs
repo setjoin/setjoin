@@ -148,26 +148,39 @@ impl Guard {
         if live.binding != self.binding {
             return Err(Denial::BindingMismatch);
         }
-        if let Some(reason) = self.terminal {
-            return Err(reason);
-        }
-        let reason = if live.legal_hold {
-            Denial::LegalHold
-        } else if live.immutable {
-            Denial::Immutable
-        } else if live.locked {
-            Denial::Locked
-        } else {
-            match live.state {
-                Some(State::Revoked) => Denial::Revoked,
-                Some(State::Wiped) => Denial::Wiped,
-                Some(State::Cloned) => Denial::Cloned,
-                Some(State::Replay) => Denial::Replay,
-                Some(State::Enabled | State::Quarantined | State::Disabled) | None => return Ok(()),
+        let rank = |d: Denial| -> u8 {
+            match d {
+                Denial::LegalHold => 4,
+                Denial::Immutable => 3,
+                Denial::Locked => 2,
+                Denial::Revoked | Denial::Wiped | Denial::Cloned | Denial::Replay => 1,
+                _ => 0,
             }
         };
-        self.terminal = Some(reason);
-        Err(reason)
+        let incoming = if live.legal_hold {
+            Some(Denial::LegalHold)
+        } else if live.immutable {
+            Some(Denial::Immutable)
+        } else if live.locked {
+            Some(Denial::Locked)
+        } else {
+            match live.state {
+                Some(State::Revoked) => Some(Denial::Revoked),
+                Some(State::Wiped) => Some(Denial::Wiped),
+                Some(State::Cloned) => Some(Denial::Cloned),
+                Some(State::Replay) => Some(Denial::Replay),
+                Some(State::Enabled | State::Quarantined | State::Disabled) | None => None,
+            }
+        };
+        if let Some(reason) = incoming {
+            if self.terminal.is_none_or(|cur| rank(reason) > rank(cur)) {
+                self.terminal = Some(reason);
+            }
+        }
+        match self.terminal {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
     }
 
     /// Reserve exactly one reply using fresh sealed principals and Unix seconds.

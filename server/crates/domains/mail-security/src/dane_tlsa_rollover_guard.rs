@@ -287,7 +287,7 @@ impl<'a> RolloverGuard<'a> {
         now: i64,
     ) -> Result<Matched, Denial> {
         self.observe(live)?;
-        if now < 0 {
+        if now < 0 || now.checked_add(i64::from(dane::MAX_TTL_SECS)).is_none() {
             return Err(Denial::InvalidClock);
         }
         if now < self.last_now {
@@ -298,13 +298,27 @@ impl<'a> RolloverGuard<'a> {
             .observed_at
             .checked_add(i64::from(live.answer.ttl_secs))
             .ok_or(Denial::DeadlineOverflow)?;
-        self.held_floor.max_ttl_secs = self.held_floor.max_ttl_secs.min(live.policy.max_ttl_secs);
-        self.held_floor.min_overlap_secs = self
+        let next_max_ttl = self.held_floor.max_ttl_secs.min(live.policy.max_ttl_secs);
+        let next_min_overlap = self
             .held_floor
             .min_overlap_secs
             .max(live.policy.min_overlap_secs);
-        self.last_now = now;
+        if live.answer.observed_at < 0 || live.answer.observed_at > now {
+            return Err(Denial::InvalidClock);
+        }
+        if live.answer.ttl_secs == 0 || live.answer.ttl_secs > next_max_ttl {
+            return Err(Denial::InvalidPolicy);
+        }
+        if !live.mx_authenticated
+            || live.answer.dnssec != Dnssec::Secure
+            || !live.answer.authenticated_data
+        {
+            return Err(Denial::Verification(dane::Rejection::DnssecRequired));
+        }
         self.check_pins(live.answer.records, now)?;
+        self.held_floor.max_ttl_secs = next_max_ttl;
+        self.held_floor.min_overlap_secs = next_min_overlap;
+        self.last_now = now;
         dane::verify(
             dane::Policy {
                 tenant_id: self.binding.tenant_id,
