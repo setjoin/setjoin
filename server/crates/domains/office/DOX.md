@@ -635,6 +635,21 @@ Use `verify` with `Precision::Cents` for amounts rounded to cents or
 `max(1e-10, abs(expected) * 1e-12)`. The module's unit tests run with the
 Office library tests. [Worksheet coercion and errors](../../spreadsheet/DOX.md#depreciation-and-currency-conversion-x22-1096)
 remain separate.
+## X21 bond and security verifier (#1095)
+
+[`xlsx_fin_bonds_verify`](src/xlsx_fin_bonds_verify.rs) independently
+recomputes numeric `PRICE`, `YIELD`, `ACCRINT`, `DURATION`, `MDURATION`,
+`DISC`, `INTRATE` and `RECEIVED` calls. Pass `evaluate` whole date serials
+in the workbook's date system and numeric arguments in worksheet order.
+Supply explicit par for `ACCRINT`. Basis defaults to 0 and its calculation
+method defaults to 1. The verifier checks exact bases 0–4 and frequencies
+1, 2 or 4 before applying the [X21 day counts](../../spreadsheet/DOX.md#x21-securities-functions-1095).
+
+`YIELD` uses at most 64 bracket probes and 100 Newton or bisection steps.
+It returns `#NUM!` if no nonnegative yield reprices within `1e-13` of
+the target in relative terms. `verify` compares a numeric observation
+within `1e-10 * max(1, abs(expected))` and propagates calculation errors.
+Stage A runs in memory with no workbook writes or runtime registration.
 
 ## Pinned XLSX handoff (#1067)
 
