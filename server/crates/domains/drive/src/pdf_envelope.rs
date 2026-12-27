@@ -3,10 +3,10 @@
 //! V023 protection decision. No PDF parser, sidecar or Drive write runs here.
 #![forbid(unsafe_code)]
 
-use crate::part_b;
+use crate::sql;
 use serde_json::Value;
 use setjoin_authz::{
-    pdf_envelope_key::{PdfEnvelopeKey, SignedPdf},
+    pdf_envelope_key::{PdfEnvelopeKey, SignedPdf, MAX_ENVELOPE_PAYLOAD_BYTES},
     principals::{TxFactory, UserPrincipal},
 };
 use setjoin_contracts::ids::{Digest, NodeId, SpaceId, VersionId};
@@ -81,91 +81,124 @@ fn sha256(bytes: &[u8]) -> Digest {
     Digest(Sha256::digest(bytes).into())
 }
 
-/// A single-use projection. Load immediately before each operation. This
-/// proves internal content access, never permission to export an original,
-/// mutate a Drive file or change a tag.
+struct ModifyContent;
+struct Delete;
+
+/// Load immediately before each operation. Read access alone permits opening
+/// the signed PDF. Additional grants apply only to this in-memory slot and
+/// never authorize export, Drive file mutation or tag changes.
 pub struct AuthorizedVersion {
     scope: VersionScope,
     payload_sha256: Digest,
     size: u64,
     protection: Protection,
+    modify_content: Option<ModifyContent>,
+    delete: Option<Delete>,
 }
 
 impl AuthorizedVersion {
-    /// Resolve the tenant from the sealed principal and require both download
-    /// admission for the version and its presence in this file's V023 list.
+    /// Bind the sealed principal and the space owner to the same tenant.
+    /// Read live node grants and V023 history in the same scoped statement.
     pub async fn load(
         factory: &TxFactory,
         user: &UserPrincipal,
         scope: VersionScope,
     ) -> Result<Self, EnvelopeError> {
         scope.require_tenant(user.domain_id())?;
-        let content = part_b::content(factory, user, scope.version_id.get())
+        // Keep Drive's guest download gate ahead of any target lookup.
+        let actor = user.user().get();
+        factory
+            .run_user_read_contract(user, &sql::CONTENT_DOWNLOAD_REQUIRE, &[&actor])
             .await
-            .map_err(|_| AccessDenied)?
-            .ok_or(AccessDenied)?;
-        let versions = part_b::simple_read(
-            factory,
-            user,
-            "list_versions",
-            scope.file_id.get(),
-            &Value::Null,
-        )
-        .await
-        .map_err(|_| AccessDenied)?;
-        Self::from_drive(scope, &content, &versions)
+            .map_err(|_| AccessDenied)?;
+        let rows = factory
+            .run_user_read_contract(
+                user,
+                &sql::PDF_ENVELOPE_VERSION,
+                &[
+                    &actor,
+                    &scope.file_id.get(),
+                    &scope.space_id.get(),
+                    &scope.version_id.get(),
+                    &scope.tenant_id,
+                ],
+            )
+            .await
+            .map_err(|_| AccessDenied)?;
+        let [row] = rows.as_slice() else {
+            return Err(AccessDenied);
+        };
+        let raw: String = row.try_get(0).map_err(|_| AccessDenied)?;
+        let evidence = serde_json::from_str(&raw).map_err(|_| AccessDenied)?;
+        Self::from_drive(scope, user.is_guest(), &evidence)
     }
 
     fn from_drive(
         scope: VersionScope,
-        content: &Value,
-        versions: &Value,
+        is_guest: bool,
+        evidence: &Value,
     ) -> Result<Self, EnvelopeError> {
-        if content["spaceId"].as_i64() != Some(scope.space_id.get()) {
+        scope.require_tenant(evidence.get("ownerDomainId").and_then(Value::as_i64))?;
+        let content = evidence.get("content").ok_or(AccessDenied)?;
+        if content.get("spaceId").and_then(Value::as_i64) != Some(scope.space_id.get()) {
             return Err(AccessDenied);
         }
-        let mut matches = versions
-            .as_array()
+        let mut matches = evidence
+            .get("versions")
+            .and_then(Value::as_array)
             .ok_or(InvalidVersion)?
             .iter()
-            .filter(|row| row["id"].as_i64() == Some(scope.version_id.get()));
+            .filter(|row| row.get("id").and_then(Value::as_i64) == Some(scope.version_id.get()));
         let row = matches.next().ok_or(AccessDenied)?;
-        let size = row["size"].as_u64().ok_or(InvalidVersion)?;
+        let size = row
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or(InvalidVersion)?;
+        if matches.next().is_some() || size == 0 || size > MAX_ENVELOPE_PAYLOAD_BYTES as u64 {
+            return Err(InvalidVersion);
+        }
         // The second snapshot in rust_drive_content_meta can lose manifest
         // visibility after admission. Never use cached bytes in that case.
-        let manifest_size = content["manifest"]
-            .as_array()
+        let manifest_size = content
+            .get("manifest")
+            .and_then(Value::as_array)
             .ok_or(AccessDenied)?
             .iter()
             .try_fold(0u64, |total, chunk| {
-                total.checked_add(chunk["size"].as_u64()?)
+                total.checked_add(chunk.get("size")?.as_u64()?)
             });
         if manifest_size != Some(size) {
             return Err(AccessDenied);
         }
-        if matches.next().is_some()
-            || size == 0
-            || content["size"].as_u64() != Some(size)
-            || row["contentType"].as_str() != Some("application/pdf")
-            || content["contentType"] != row["contentType"]
+        if content.get("size").and_then(Value::as_u64) != Some(size)
+            || row.get("contentType").and_then(Value::as_str) != Some("application/pdf")
+            || content.get("contentType") != row.get("contentType")
         {
             return Err(InvalidVersion);
         }
-        let payload_sha256 = Digest::from_hex(row["sha256"].as_str().ok_or(InvalidVersion)?)
-            .map_err(|_| InvalidVersion)?;
+        let digest = row
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or(InvalidVersion)?;
+        let payload_sha256 = Digest::from_hex(digest).map_err(|_| InvalidVersion)?;
+        let flag = |name: &str| row.get(name).and_then(Value::as_bool).ok_or(InvalidVersion);
         let protection = Protection {
-            delete_protected: row["deleteProtected"].as_bool().ok_or(InvalidVersion)?,
-            legal_hold: row["legalHoldActive"].as_bool().ok_or(InvalidVersion)?,
-            worm: row["wormActive"].as_bool().ok_or(InvalidVersion)?,
+            delete_protected: flag("deleteProtected")?,
+            legal_hold: flag("legalHoldActive")?,
+            worm: flag("wormActive")?,
         };
-        if row["effectiveDeleteProtected"].as_bool() != Some(protection.effective()) {
+        if flag("effectiveDeleteProtected")? != protection.effective() {
             return Err(InvalidVersion);
         }
+        let granted = |name: &str| evidence.get(name).and_then(Value::as_bool) == Some(true);
+        let mutable = !is_guest && granted("unbound");
         Ok(Self {
             scope,
             payload_sha256,
             size,
             protection,
+            modify_content: (mutable && granted("modifyContent")).then_some(ModifyContent),
+            delete: (mutable && granted("delete")).then_some(Delete),
         })
     }
 
@@ -220,6 +253,9 @@ impl WrappedPdf {
         version: &AuthorizedVersion,
         key: Option<&PdfEnvelopeKey>,
     ) -> Result<(), EnvelopeError> {
+        if self.metadata.scope != version.scope {
+            return Err(AccessDenied);
+        }
         // The snapshot is lineage only. Holds can start or end after sealing.
         if version.protection.effective() {
             return Err(Protected);
@@ -254,6 +290,7 @@ impl EnvelopeSlot {
         key_id: &str,
         key: Option<&PdfEnvelopeKey>,
     ) -> Result<(), EnvelopeError> {
+        version.modify_content.as_ref().ok_or(AccessDenied)?;
         if let Some(existing) = &self.0 {
             existing.require_destructible(&version, key)?;
         }
@@ -291,6 +328,7 @@ impl EnvelopeSlot {
         version: AuthorizedVersion,
         key: Option<&PdfEnvelopeKey>,
     ) -> Result<(), EnvelopeError> {
+        version.delete.as_ref().ok_or(AccessDenied)?;
         self.0
             .as_ref()
             .ok_or(InvalidEnvelope)?
@@ -324,7 +362,7 @@ mod tests {
         PdfEnvelopeKey::load(11, KEY_ID, &MATERIAL, sha256(&MATERIAL).0).unwrap()
     }
 
-    fn projection(bits: u8) -> (Value, Value) {
+    fn projection(bits: u8) -> Value {
         let content = json!({
             "spaceId": 22, "contentType": "application/pdf", "size": PDF.len(),
             "manifest": [{"key": "chunk", "size": PDF.len()}]
@@ -337,12 +375,14 @@ mod tests {
             "wormActive": bits & 4 != 0,
             "effectiveDeleteProtected": bits != 0
         }]);
-        (content, versions)
+        json!({
+            "ownerDomainId": 11, "unbound": true, "modifyContent": true, "delete": true,
+            "content": content, "versions": versions
+        })
     }
 
     fn version(bits: u8) -> AuthorizedVersion {
-        let (content, versions) = projection(bits);
-        AuthorizedVersion::from_drive(scope(), &content, &versions).unwrap()
+        AuthorizedVersion::from_drive(scope(), false, &projection(bits)).unwrap()
     }
 
     fn sealed(bits: u8) -> EnvelopeSlot {
@@ -368,12 +408,36 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_or_inconsistent_drive_evidence_denies_access() {
+    fn principal_and_space_owner_must_match_the_positive_tenant() {
         assert_eq!(scope().require_tenant(Some(11)), Ok(()));
         for tenant in [None, Some(12)] {
             assert_eq!(scope().require_tenant(tenant), Err(AccessDenied));
+            let mut evidence = projection(0);
+            evidence["ownerDomainId"] = json!(tenant);
+            assert_eq!(
+                AuthorizedVersion::from_drive(scope(), false, &evidence).err(),
+                Some(AccessDenied)
+            );
         }
-        let (content, versions) = projection(1);
+        for tenant_id in [-1, 0] {
+            let invalid = VersionScope {
+                tenant_id,
+                ..scope()
+            };
+            assert_eq!(invalid.require_tenant(Some(tenant_id)), Err(AccessDenied));
+            let mut evidence = projection(0);
+            evidence["ownerDomainId"] = json!(tenant_id);
+            assert_eq!(
+                AuthorizedVersion::from_drive(invalid, false, &evidence).err(),
+                Some(AccessDenied)
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_or_inconsistent_drive_evidence_denies_access() {
+        let evidence = projection(1);
+        let admit = |data: &Value| AuthorizedVersion::from_drive(scope(), false, data);
         for field in [
             "deleteProtected",
             "legalHoldActive",
@@ -384,27 +448,100 @@ mod tests {
             "size",
             "contentType",
         ] {
-            let mut bad = versions.clone();
-            bad[0][field] = Value::Null;
-            assert!(AuthorizedVersion::from_drive(scope(), &content, &bad).is_err());
+            let mut bad = evidence.clone();
+            bad["versions"][0][field] = Value::Null;
+            assert!(admit(&bad).is_err());
         }
-        let mut bad = versions.clone();
-        bad[0]["effectiveDeleteProtected"] = json!(false);
-        assert!(AuthorizedVersion::from_drive(scope(), &content, &bad).is_err());
-        let duplicate = json!([versions[0], versions[0]]);
-        assert!(AuthorizedVersion::from_drive(scope(), &content, &duplicate).is_err());
+        let mut bad = evidence.clone();
+        bad["versions"][0]["effectiveDeleteProtected"] = json!(false);
+        assert!(admit(&bad).is_err());
+        let mut duplicate = evidence.clone();
+        let row = &evidence["versions"][0];
+        duplicate["versions"] = json!([row, row]);
+        assert!(admit(&duplicate).is_err());
         for manifest in [
             json!([]),
             json!([{"size": 1}]),
             json!([{"size": u64::MAX}, {"size": 1}]),
         ] {
-            let mut bad = content.clone();
-            bad["manifest"] = manifest;
-            assert!(AuthorizedVersion::from_drive(scope(), &bad, &versions).is_err());
+            let mut bad = evidence.clone();
+            bad["content"]["manifest"] = manifest;
+            assert!(admit(&bad).is_err());
         }
-        let mut bad = content.clone();
-        bad["spaceId"] = json!(23);
-        assert!(AuthorizedVersion::from_drive(scope(), &bad, &versions).is_err());
+        let mut bad = evidence;
+        bad["content"]["spaceId"] = json!(23);
+        assert_eq!(admit(&bad).err(), Some(AccessDenied));
+    }
+
+    #[test]
+    fn drive_size_limit_is_checked_before_sealing() {
+        let admit = |size: usize| {
+            let mut evidence = projection(0);
+            evidence["versions"][0]["size"] = json!(size);
+            evidence["content"]["size"] = json!(size);
+            evidence["content"]["manifest"][0]["size"] = json!(size);
+            AuthorizedVersion::from_drive(scope(), false, &evidence)
+        };
+        assert!(admit(MAX_ENVELOPE_PAYLOAD_BYTES).is_ok());
+        assert_eq!(
+            admit(MAX_ENVELOPE_PAYLOAD_BYTES + 1).err(),
+            Some(InvalidVersion)
+        );
+        assert_eq!(admit(0).err(), Some(InvalidVersion));
+    }
+
+    #[test]
+    fn viewers_guests_and_bound_spaces_can_only_read() {
+        for (guest, unbound, granted) in [
+            (false, true, false),
+            (true, true, true),
+            (false, false, true),
+        ] {
+            let mut evidence = projection(0);
+            evidence["unbound"] = json!(unbound);
+            evidence["modifyContent"] = json!(granted);
+            evidence["delete"] = json!(granted);
+            let read = || AuthorizedVersion::from_drive(scope(), guest, &evidence).unwrap();
+            let mut slot = sealed(0);
+            let original = slot.stored(&read()).unwrap().1.to_vec();
+            assert_eq!(
+                EnvelopeSlot::default().wrap_signed_pdf(read(), PDF, KEY_ID, Some(&key())),
+                Err(AccessDenied)
+            );
+            assert_eq!(
+                slot.wrap_signed_pdf(read(), PDF, KEY_ID, Some(&key())),
+                Err(AccessDenied)
+            );
+            assert_eq!(slot.delete(read(), Some(&key())), Err(AccessDenied));
+            assert_eq!(slot.stored(&read()).unwrap().1, original.as_slice());
+            assert_eq!(
+                slot.unwrap_signed_pdf(read(), Some(&key()))
+                    .unwrap()
+                    .as_ref(),
+                PDF
+            );
+        }
+    }
+
+    #[test]
+    fn modify_content_and_delete_grants_are_independent() {
+        let without = |grant: &str| {
+            let mut evidence = projection(0);
+            evidence[grant] = Value::Null;
+            AuthorizedVersion::from_drive(scope(), false, &evidence).unwrap()
+        };
+        let mut slot = EnvelopeSlot::default();
+        slot.wrap_signed_pdf(without("delete"), PDF, KEY_ID, Some(&key()))
+            .unwrap();
+        assert_eq!(
+            slot.delete(without("delete"), Some(&key())),
+            Err(AccessDenied)
+        );
+        assert_eq!(
+            slot.wrap_signed_pdf(without("modifyContent"), PDF, KEY_ID, Some(&key())),
+            Err(AccessDenied)
+        );
+        slot.delete(without("modifyContent"), Some(&key())).unwrap();
     }
 
     #[test]
@@ -427,21 +564,23 @@ mod tests {
                 ..scope()
             },
         ] {
-            let foreign = || AuthorizedVersion {
+            let foreign = |bits| AuthorizedVersion {
                 scope: other,
-                ..version(0)
+                ..version(bits)
             };
             let mut slot = sealed(0);
-            assert_eq!(slot.stored(&foreign()).err(), Some(AccessDenied));
-            assert_eq!(
-                slot.unwrap_signed_pdf(foreign(), Some(&key())).err(),
-                Some(AccessDenied)
-            );
-            assert_eq!(
-                slot.wrap_signed_pdf(foreign(), PDF, KEY_ID, Some(&key())),
-                Err(AccessDenied)
-            );
-            assert_eq!(slot.delete(foreign(), Some(&key())), Err(AccessDenied));
+            for bits in 0..=7 {
+                assert_eq!(slot.stored(&foreign(bits)).err(), Some(AccessDenied));
+                assert_eq!(
+                    slot.unwrap_signed_pdf(foreign(bits), Some(&key())).err(),
+                    Some(AccessDenied)
+                );
+                assert_eq!(
+                    slot.wrap_signed_pdf(foreign(bits), PDF, KEY_ID, Some(&key())),
+                    Err(AccessDenied)
+                );
+                assert_eq!(slot.delete(foreign(bits), Some(&key())), Err(AccessDenied));
+            }
 
             // Relabeling both the record and the key cannot change the AAD.
             slot.0.as_mut().unwrap().metadata.scope = other;
@@ -449,7 +588,7 @@ mod tests {
                 PdfEnvelopeKey::load(other.tenant_id, KEY_ID, &MATERIAL, sha256(&MATERIAL).0)
                     .unwrap();
             assert_eq!(
-                slot.unwrap_signed_pdf(foreign(), Some(&relabeled)).err(),
+                slot.unwrap_signed_pdf(foreign(0), Some(&relabeled)).err(),
                 Some(InvalidEnvelope)
             );
         }

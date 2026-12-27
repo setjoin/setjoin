@@ -1143,6 +1143,45 @@ pub const CONTENT_METADATA: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// users_app_select exposes only the caller. For shared spaces resolve the
+// visible owner's address back to the same user ID and authoritative domain.
+pub const PDF_ENVELOPE_VERSION: SqlContract = SqlContract {
+    id: "drive.pdf_envelope_version",
+    domain: "drive",
+    sql: r#"SELECT jsonb_build_object(
+              'ownerDomainId', space_owner.domain_id,
+              'unbound', s.chat_channel_id IS NULL AND s.meeting_id IS NULL,
+              'modifyContent', drive_runtime_has_node_capability($1,n.id,'modify_content'),
+              'delete', drive_runtime_has_node_capability($1,n.id,'delete'),
+              'content', rust_drive_content_meta($1,v.id),
+              'versions', drive_file_versions_list($1,n.id)
+            )::text
+            FROM drive_nodes n
+            JOIN drive_spaces s ON s.id=n.space_id
+            JOIN drive_file_versions v ON v.file_node_id=n.id AND v.space_id=s.id
+            JOIN users actor ON actor.id=$1 AND actor.domain_id=$5
+            JOIN LATERAL (
+              SELECT u.domain_id FROM users u
+               WHERE u.id=s.owner_user_id AND u.id=$1
+              UNION ALL
+              SELECT r.domain_id
+                FROM mailboxes caller
+                CROSS JOIN LATERAL directory_visible_users(caller.id) d
+                CROSS JOIN LATERAL resolve_identity(d.email) r
+               WHERE s.owner_user_id<>$1 AND caller.user_id=$1 AND caller.is_primary
+                 AND d.id=s.owner_user_id AND r.user_id=s.owner_user_id
+            ) space_owner ON space_owner.domain_id=actor.domain_id
+            WHERE n.id=$2 AND s.id=$3 AND v.id=$4
+              AND n.deleted_at IS NULL AND n.purged_at IS NULL
+              AND drive_runtime_has_node_capability($1,n.id,'download')
+              AND drive_runtime_has_node_capability($1,n.id,'read_metadata')"#,
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const EXPORT_NAME: SqlContract = SqlContract {
     id: "drive.export_name",
     domain: "drive",
@@ -1652,6 +1691,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CONSUME_EXPORT,
     CONTENT_DOWNLOAD_REQUIRE,
     CONTENT_METADATA,
+    PDF_ENVELOPE_VERSION,
     EXPORT_NAME,
     AUDIT_VIEW,
     WORM_CONFIG,
