@@ -324,6 +324,18 @@ no player integration. Unit tests live in `pptx_transition_timing.rs`.
 
 ## PPTX version handoff (#1068)
 
+For P11 Stage A, [`pptx_drive_handoff_guard::validate`](src/pptx_drive_handoff_guard.rs)
+checks a finished export against a trusted Drive head. Pin the tenant, space,
+file, name, PPTX MIME type, base version, actor and positive write grant epoch
+when editing starts. Supply the export's byte count and lowercase SHA-256
+independently of the received bytes. Only a complete D01-editable package
+and a strictly newer Drive version ID yield an immutable candidate.
+
+`ValidatedVersion::compare_and_swap` rechecks the binding and grant on the
+shared in-memory head. A stale writer leaves the head unchanged. Stage A
+performs no I/O. Durable publication still requires an atomic Drive check
+after all bytes are stored. The existing P02 conflict path is unchanged.
+
 `pptx_handoff` is a library entry point for [D01 edits](../../presentation-format/DOX.md) and P02 saves.
 No route or provider is enabled by this change. The host still gates access
 through `wopi_enabled`. Office features stay default-OFF. Playback, DOCX and
