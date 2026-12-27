@@ -415,7 +415,11 @@ impl Guard {
         }
         let policy = live
             .policy
-            .filter(|p| p.tenant_id == self.binding.tenant_id && p.rp_hash == self.rp_hash)
+            .filter(|p| {
+                p.tenant_id == self.binding.tenant_id
+                    && p.rp_hash == self.rp_hash
+                    && (self.held_floor.formats & p.floor.formats) != 0
+            })
             .ok_or(Denial::InvalidPolicy)?;
         if !(0..=MAX_UNIX_SECONDS).contains(&now) || now < self.last_now {
             return Err(Denial::InvalidClock);
@@ -1188,5 +1192,46 @@ mod tests {
         };
         assert_eq!(check(&mut g, l, later, MAX_TTL_SECS + 1), Ok(()));
         assert_eq!(g.spent.len(), 1);
+    }
+
+    #[test]
+    fn disjoint_live_formats_reject_without_wedging_floor_or_clock() {
+        let initial = policy(&["packed", "tpm"], 4);
+        let narrowed = policy(&["packed"], 4);
+        let disjoint = policy(&["tpm"], 4);
+        let mut g = Guard::new(binding(), &initial).unwrap();
+        assert_eq!(check(&mut g, live(&narrowed), request(), 5), Ok(()));
+        let before_formats = g.held_floor.formats;
+        let before_now = g.last_now;
+        assert_eq!(
+            check(
+                &mut g,
+                live(&disjoint),
+                Request {
+                    credential_id: &[9],
+                    challenge_sha256: [9; 32],
+                    issued_at: 6,
+                    ..request()
+                },
+                10
+            ),
+            Err(InvalidPolicy)
+        );
+        assert_eq!(g.held_floor.formats, before_formats);
+        assert_eq!(g.last_now, before_now);
+        assert_eq!(
+            check(
+                &mut g,
+                live(&initial),
+                Request {
+                    credential_id: &[10],
+                    challenge_sha256: [10; 32],
+                    issued_at: 6,
+                    ..request()
+                },
+                6
+            ),
+            Ok(())
+        );
     }
 }

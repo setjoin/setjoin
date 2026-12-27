@@ -354,6 +354,14 @@ impl<'a> Guard<'a> {
             .ok_or(Denial::InvalidClock)?;
         let policy = live.policy.ok_or(Denial::InvalidPolicy)?;
         policy.validate_against(self.ceiling)?;
+        if !self
+            .held_floor
+            .internal
+            .iter()
+            .any(|name| listed(name, policy.internal_domains))
+        {
+            return Err(Denial::InvalidPolicy);
+        }
 
         // A valid tightening survives a denied batch. Invalid policy or time
         // cannot change the floor, advance the clock or evict replay keys.
@@ -1230,6 +1238,60 @@ mod tests {
         assert_eq!(g.deliveries.len(), MAX_REPLAYS);
         assert_eq!(reserve(&mut g, LIVE, REQUEST, WINDOW_SECONDS), Err(Replay));
         assert_eq!(g.deliveries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_internal_domains_reject_without_wedging_floor_or_clock() -> Result<(), Denial> {
+        let ceiling = PolicySpec {
+            internal_domains: &["home.test", "branch.test"],
+            ..POLICY
+        };
+        let home_only = PolicySpec {
+            internal_domains: &["home.test"],
+            ..ceiling
+        };
+        let branch_only = PolicySpec {
+            internal_domains: &["branch.test"],
+            ..ceiling
+        };
+        let mut g = Guard::new(ceiling)?;
+        reserve(
+            &mut g,
+            Snapshot {
+                policy: Some(home_only),
+                ..LIVE
+            },
+            REQUEST,
+            5,
+        )?;
+        let before_internal = g.held_floor.internal.clone();
+        let before_now = g.last_now;
+        assert_eq!(
+            reserve(
+                &mut g,
+                Snapshot {
+                    policy: Some(branch_only),
+                    delivery_digest: Some([9; 32]),
+                    ..LIVE
+                },
+                REQUEST,
+                10,
+            ),
+            Err(InvalidPolicy)
+        );
+        assert_eq!(g.held_floor.internal, before_internal);
+        assert_eq!(g.last_now, before_now);
+        reserve(
+            &mut g,
+            Snapshot {
+                policy: Some(ceiling),
+                delivery_digest: Some([10; 32]),
+                ..LIVE
+            },
+            REQUEST,
+            6,
+        )?;
         Ok(())
     }
 }
