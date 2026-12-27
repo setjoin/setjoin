@@ -20,6 +20,7 @@ pub mod delegate_acl;
 pub mod delegate_booking_audit;
 pub mod delegate_window_cap;
 pub mod delegated_series_edit_guard;
+pub mod dm_meeting_policy;
 pub mod freebusy_cache_guard;
 pub mod freebusy_horizon_guard;
 pub mod freebusy_publish_scope_guard;
