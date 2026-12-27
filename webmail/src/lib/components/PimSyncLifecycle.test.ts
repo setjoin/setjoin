@@ -5,7 +5,7 @@ import CalendarApp from './CalendarApp.svelte';
 import ContactsApp from './ContactsApp.svelte';
 import TasksApp from './TasksApp.svelte';
 import { Toast, clearToasts } from '$lib/components/ui';
-import { calendars, reset as resetCalendar, selectedDate, viewMode as calViewMode } from '$lib/stores/calendar';
+import { calendars, openSharedCalendar, reset as resetCalendar, selectedDate, viewMode as calViewMode } from '$lib/stores/calendar';
 import { calendarEvents } from '$lib/stores/calendarEvents.svelte';
 import { addressBooks, reset as resetContacts } from '$lib/stores/contacts';
 import { resetGroups } from '$lib/stores/contactGroups';
@@ -123,6 +123,7 @@ const TASK_RECONNECT: Task = {
 };
 
 function createLifecycleHarness() {
+	let sharedAccess = true;
 	let currentEvents: CalendarEvent[] = [CAL_INIT_EVENT];
 	let currentContacts: ContactCard[] = [CONTACT_INIT];
 	let currentTasks: Task[] = [TASK_INIT];
@@ -203,6 +204,12 @@ function createLifecycleHarness() {
 					} else {
 						responses.push([name, { list: [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }], state: 'c1' }, callId]);
 					}
+				} else if (name === 'Calendar/getShared') {
+					const list = sharedAccess ? [{ id: 'shared', name: 'Shared' }] : [];
+					responses.push([name, { list }, callId]);
+				} else if (name === 'CalendarEvent/getShared') {
+					const event = { ...CAL_INIT_EVENT, id: 'other', calendarId: 'shared', title: 'Shared appointment' };
+					responses.push([name, { list: [event] }, callId]);
 				} else if (name === 'Identity/get') {
 					responses.push([name, { list: [], state: 'i1' }, callId]);
 				} else if (name === 'Calendar/delegateList') {
@@ -376,6 +383,9 @@ function createLifecycleHarness() {
 		pendingTaskSet,
 		recordedContactFilters,
 		recordedGalQueries,
+		revokeCalendar() {
+			sharedAccess = false;
+		},
 		holdCalendarInitOnce() {
 			holdNextCalendarGet = true;
 		},
@@ -475,6 +485,24 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 	});
 
 	describe('CalendarApp', () => {
+		it('removes revoked details and printable occurrences on reconnect', async () => {
+			const h = createLifecycleHarness();
+			const view = render(CalendarApp);
+			await screen.findByText(/Cal Initial Event/);
+			await openSharedCalendar('alice@example.test');
+			await calendarEvents.reload();
+			await fireEvent.click(await screen.findByText(/Shared appointment/));
+			expect(await screen.findByRole('dialog')).toBeInTheDocument();
+
+			h.revokeCalendar();
+			await triggerControlledReconnect();
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(screen.queryByText(/Shared appointment/)).toBeNull();
+			expect(calendarEvents.events).toEqual([CAL_INIT_EVENT]);
+			expect(get(calendarEvents.sharedOwners)).toEqual([]);
+			view.unmount();
+		});
+
 		it('reconciles the same attendee copy on reconnect after a move and a retained cancellation', async () => {
 			const h = createLifecycleHarness();
 			const view = render(CalendarApp);

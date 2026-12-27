@@ -6,6 +6,7 @@
 // directly and by CalendarActionStore through its `CalendarActionHost` seam
 // (mirroring how InboxStore backs EmailActionStore's ActionHost).
 
+import { SvelteSet } from 'svelte/reactivity';
 import { get, writable } from 'svelte/store';
 import { calendarEventQuery, calendarEventGet, calendarEventGetShared } from '$lib/jmap/client';
 import type { CalendarEvent } from '$lib/types/jmap';
@@ -141,7 +142,7 @@ export class CalendarEventsStore {
 	/** Expanded occurrences share a master id. Keep each distinct start once. */
 	mergeShared(shared: CalendarEvent[]): void {
 		const existing = new Set(this.events.map((e) => e.id));
-		const seen = new Set<string>();
+		const seen = new SvelteSet<string>();
 		const merged = shared
 			.filter((e) => {
 				const key = `${e.id}/${e.start}`;
@@ -153,6 +154,13 @@ export class CalendarEventsStore {
 		if (merged.length > 0) {
 			this.events = [...this.events, ...merged];
 		}
+	}
+
+	removeCalendars(ids: ReadonlySet<string>): void {
+		// A pending occurrence window may still contain the revoked calendars.
+		this.#loadSeq++;
+		this.loading = false;
+		this.events = this.events.filter((event) => !ids.has(event.calendarId));
 	}
 
 	reset(): void {

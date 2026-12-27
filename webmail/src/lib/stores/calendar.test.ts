@@ -3,6 +3,7 @@ import { get } from 'svelte/store';
 
 // Mock the JMAP client so the store actions can be asserted against the right helpers.
 vi.mock('$lib/jmap/client', () => ({
+	resetJmapAuthContext: vi.fn(),
 	loadSession: vi.fn(async () => ({})),
 	calendarGet: vi.fn(async () => []),
 	calendarEventQuery: vi.fn(async () => []),
@@ -26,6 +27,7 @@ vi.mock('$lib/jmap/client', () => ({
 	calendarEventRsvpOnBehalf: vi.fn(async () => ({}))
 }));
 
+import { clearLocalAuthSession } from '$lib/stores/auth';
 import * as client from '$lib/jmap/client';
 import {
 	shareCalendar,
@@ -91,6 +93,76 @@ describe('calendar store — A3 actions', () => {
 		const cals = get(calendars);
 		expect(cals.some((c) => c.id === 'c9' && c.isReadOnly)).toBe(true);
 		expect(calendarEvents.events.some((e) => e.id === 'e9' && e.isReadOnly)).toBe(true);
+	});
+
+	it('clears shared calendars and cached events through production auth teardown', async () => {
+		await openSharedCalendar('alice@x.test');
+		await calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
+		expect(calendarEvents.events).toHaveLength(1);
+		clearLocalAuthSession();
+		expect(get(calendarEvents.sharedOwners)).toEqual([]);
+		expect(get(calendars)).toEqual([]);
+		expect(calendarEvents.events).toEqual([]);
+		await calendarEvents.reload();
+		expect(client.calendarEventGetShared).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['reopen', 'refresh'])('removes revoked calendars and cached details on %s', async (action) => {
+		const owner = 'alice@x.test';
+		await openSharedCalendar(owner);
+		await calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
+		expect(calendarEvents.events).toHaveLength(1);
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
+		if (action === 'refresh') await loadCalendars();
+		else await openSharedCalendar(owner);
+		expect(get(calendarEvents.sharedOwners)).toEqual([]);
+		expect(get(calendars)).toEqual([]);
+		expect(get(selectedCalendarIds)).toEqual([]);
+		expect(calendarEvents.events).toEqual([]);
+	});
+
+	it('discards occurrences still in flight at revocation', async () => {
+		const owner = 'alice@x.test';
+		await openSharedCalendar(owner);
+		let release!: () => void;
+		vi.mocked(client.calendarEventGetShared).mockImplementationOnce(() => new Promise((resolve) => {
+			release = () => resolve([{ id: 'old', calendarId: 'c9', start: '2026-06-10T10:00:00Z' }]);
+		}));
+		const loading = calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
+		await vi.waitFor(() => expect(client.calendarEventGetShared).toHaveBeenCalledOnce());
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
+		await openSharedCalendar(owner);
+		release();
+		await loading;
+		expect(calendarEvents.events).toEqual([]);
+		expect(calendarEvents.loading).toBe(false);
+	});
+
+	it('keeps a newer owner and rejects a stale grant after revocation', async () => {
+		await openSharedCalendar('alice@x.test');
+		let release!: () => void;
+		vi.mocked(client.calendarGetShared).mockImplementationOnce(() => new Promise((resolve) => {
+			release = () => resolve([{ id: 'c9', name: 'Alice' }]);
+		}));
+		const refreshing = loadCalendars();
+		await vi.waitFor(() => expect(client.calendarGetShared).toHaveBeenCalledTimes(2));
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([{ id: 'b', name: 'Bob' }]);
+		await openSharedCalendar('bob@x.test');
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
+		await openSharedCalendar('alice@x.test');
+		release();
+		await refreshing;
+		expect(get(visibleCalendarIds)).toEqual(['b']);
+		expect(get(selectedCalendarIds)).toEqual(['b']);
+		expect(get(calendarEvents.sharedOwners)).toEqual(['bob@x.test']);
+	});
+
+	it('propagates invalid shared timing through the event load', async () => {
+		await openSharedCalendar('alice@x.test');
+		const error = new Error('invalidArguments');
+		vi.mocked(client.calendarEventGetShared).mockRejectedValueOnce(error);
+		await expect(calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'))).rejects.toBe(error);
+		expect(calendarEvents.loading).toBe(false);
 	});
 
 	it('refreshes shared occurrences after a move and cancellation without replaying invitations', async () => {

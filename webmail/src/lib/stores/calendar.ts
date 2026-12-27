@@ -1,3 +1,4 @@
+import { registerAuthSessionTeardown } from '$lib/stores/auth';
 import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { writable, derived, get } from 'svelte/store';
 import {
@@ -59,6 +60,8 @@ export const visibleCalendars = derived(
 export const visibleCalendarIds = derived(visibleCalendars, ($cals) => $cals.map((c) => c.id));
 
 let calendarsLoadSeq = 0;
+let sharedRequestSeq = 0;
+const sharedRequests = new Map<string, number>();
 
 export async function loadCalendars(): Promise<void> {
 	const seq = ++calendarsLoadSeq;
@@ -68,10 +71,11 @@ export async function loadCalendars(): Promise<void> {
 	if (seq !== calendarsLoadSeq) return;
 	const owners = get(sharedOwners);
 	if (owners.length) {
-		const shared = await Promise.all(owners.map((owner) => calendarGetShared(owner)));
+		await Promise.all(owners.map((owner) => refreshSharedOwner(owner, false)));
 		if (seq !== calendarsLoadSeq) return;
 		const selected = get(selectedCalendarIds);
-		const merged = mergeCalendars(list, shared.flat());
+		// Keep owners opened while the refresh was pending.
+		const merged = mergeCalendars(list, get(calendars).filter((c) => c.isShared));
 		calendars.set(merged);
 		selectedCalendarIds.set(merged.filter((c) => selected.includes(c.id)).map((c) => c.id));
 		return;
@@ -90,6 +94,7 @@ export async function loadCalendars(): Promise<void> {
 
 export function reset() {
 	calendarsLoadSeq += 1;
+	sharedRequests.clear();
 	identitiesLoadSeq += 1;
 	calendars.set([]);
 	calendarEvents.reset();
@@ -100,6 +105,8 @@ export function reset() {
 }
 
 let identitiesLoadSeq = 0;
+
+registerAuthSessionTeardown(reset);
 
 export async function loadIdentities(): Promise<void> {
 	const seq = ++identitiesLoadSeq;
@@ -238,23 +245,40 @@ function mergeCalendars(personal: Calendar[], shared: Calendar[]): Calendar[] {
 
 // The view's next refresh fetches the events for its actual date range.
 export async function openSharedCalendar(ownerEmail: string): Promise<Calendar[]> {
-	const seq = calendarsLoadSeq;
-	await loadSession();
-	if (seq !== calendarsLoadSeq) return [];
-	const sharedCals = await calendarGetShared(ownerEmail);
-	if (seq !== calendarsLoadSeq) return [];
+	return refreshSharedOwner(ownerEmail.trim().toLowerCase(), true);
+}
 
-	if (sharedCals.length > 0) {
-		calendars.update((cs) => mergeCalendars(cs, sharedCals));
-		selectedCalendarIds.update((ids) => {
-			if (!ids.length) return get(calendars).map((c) => c.id);
-			return [...new Set([...ids, ...sharedCals.map((c) => c.id)])];
+async function refreshSharedOwner(owner: string, opening: boolean): Promise<Calendar[]> {
+	const request = ++sharedRequestSeq;
+	sharedRequests.set(owner, request);
+	try {
+		if (opening) await loadSession();
+		if (sharedRequests.get(owner) !== request) return [];
+		const result = await calendarGetShared(owner);
+		if (sharedRequests.get(owner) !== request) return [];
+
+		const shared = result.map((c) => ({ ...c, ownerEmail: owner }));
+		const previous = get(calendars);
+		const retained = previous.filter((c) => !c.isShared || c.ownerEmail !== owner);
+		const merged = mergeCalendars(retained, shared);
+		const ids = new Set(merged.map((c) => c.id));
+		const removed = new Set(previous.filter((c) => !ids.has(c.id)).map((c) => c.id));
+		if (removed.size) calendarEvents.removeCalendars(removed);
+		calendars.set(merged);
+		selectedCalendarIds.update((selected) => {
+			const kept = selected.filter((id) => ids.has(id));
+			if (!opening || !shared.length) return kept;
+			if (!selected.length) return [...ids];
+			return [...new Set([...kept, ...shared.map((c) => c.id)])];
 		});
-		sharedOwners.update((owners) =>
-			owners.includes(ownerEmail) ? owners : [...owners, ownerEmail]
-		);
+		sharedOwners.update((owners) => {
+			if (!shared.length) return owners.filter((email) => email !== owner);
+			return owners.includes(owner) ? owners : [...owners, owner];
+		});
+		return result;
+	} finally {
+		if (sharedRequests.get(owner) === request) sharedRequests.delete(owner);
 	}
-	return sharedCals;
 }
 
 export async function listDelegations(): Promise<Delegation[]> {

@@ -21,7 +21,7 @@
 	import { t, locale, localeCode } from '$lib/i18n';
 	import {
 		calendars, selectedDate, selectedCalendarIds, viewMode,
-		visibleCalendarIds, loadCalendars, toggleCalendarVisibility,
+		visibleCalendarIds, sharedOwners, loadCalendars, toggleCalendarVisibility,
 		getViewRange, findFreeSlots, identities, loadIdentities,
 		openSharedCalendar, listDelegations, rsvpOnBehalf,
 		sendMeetingUpdate, proposeNewTime, importEvents, readCalendarEvent, readCalendarAvailability, searchCalendarPeople
@@ -409,6 +409,8 @@
 					refresh: async () => {
 						if (!alive) return;
 						if (showSchedulingModal) resetScheduleResults();
+						if ($sharedOwners.length) await refreshCalendarList();
+						if (!alive) return;
 						await refreshEvents();
 						if (!alive) return;
 						// Re-fetch subscription status too — a webcal sync (async first
@@ -773,6 +775,12 @@
 		dialogError = '';
 		showModal = true;
 	}
+
+	$effect(() => {
+		if (editingEvent?.isReadOnly && !$calendars.some((c) => c.id === editingEvent?.calendarId)) {
+			closeModal();
+		}
+	});
 
 	function requestClose() {
 		if (writeBusy) return;
