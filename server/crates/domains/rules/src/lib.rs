@@ -62,6 +62,7 @@ macro_rules! encode_or_rollback {
 pub mod templates;
 pub mod transport_actions;
 pub mod transport_attach_exec_ban_guard;
+pub mod transport_bcc_copy_cap_guard;
 pub mod transport_disclaimer_cap_guard;
 pub mod transport_disclaimer_dup_guard;
 pub mod transport_disclaimer_html_cap_guard;
