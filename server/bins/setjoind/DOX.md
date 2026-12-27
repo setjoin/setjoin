@@ -57,11 +57,17 @@ share the Admin budget and return a 405 problem with `Allow: GET`.
 
 ## Library preflight helpers
 
-The runtime and gateway do not call these helpers. Both await caller integration.
-
-- `exchange_runtime_boot::ExchangeRuntimeBoot::prepare` checks dedicated TLS
-  service wiring. When enabled, it takes the HTTPS listener and clears the
-  gateway flags. The caller must serve it separately from plaintext HTTP.
+- `exchange_runtime_boot::ExchangeRuntimeBoot::prepare` is wired into
+  `runtime::run_with_options` and runs before proxy refresh, workers and
+  `READY=1`. When `SETJOIN_EXCHANGE_PROTOCOLS` and `options.exchange_protocols`
+  are all off it is a no-op; when any surface is enabled it fails closed unless
+  HTTPS, loaded TLS, `auth_authority` and a concrete `ServiceBackend` are
+  present (rejecting legacy `exchange_host_provider`-only wiring and
+  unimplemented full-request-dispatch flags). Enabled surfaces mount strictly
+  on the TLS `Gateway` clone and leave plaintext HTTP all-off. Live
+  `GET /api/admin/exchange-protocols` status uses `Weak<HealthProbe>` attached
+  only to that bound TLS listener (`unknown` when no probe is attached or once
+  the host stops; never falsely reports `healthy`).
 - `admission_http_adapter::evaluate_jmap_http_request` requires verified
   evidence and persistent guards. An HTTP refusal still records trusted
   revocations and holds before returning, without spending a bearer or quota.
