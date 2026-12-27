@@ -8,6 +8,7 @@ pub mod ad;
 pub mod ad_diff_planner;
 pub mod ad_uac_sync_guard;
 pub mod ldap;
+pub mod ldap_delta_cookie_guard;
 pub mod observers;
 pub mod opath_filter;
 pub mod scim;

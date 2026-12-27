@@ -28,6 +28,7 @@ pub const SQL_CONTRACTS: &[setjoin_sql_catalog::SqlContract] = sql::CONTRACTS;
 
 pub mod login;
 
+pub mod backup_code_consume_guard;
 pub mod bootstrap;
 pub mod device_trust;
 pub mod impersonation;
@@ -46,6 +47,7 @@ pub mod totp_replay_window_guard;
 pub mod push_delivery;
 
 pub mod recovery;
+pub mod recovery_email_verify_guard;
 
 pub mod webauthn;
 pub mod webauthn_sign_count_guard;
