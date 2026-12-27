@@ -206,6 +206,19 @@ Session loss or a membership reduction interrupts pending object reads.
 
 ## Freeform canvas (E07, #1111)
 
+`src/note_canvas_layout.rs` provides a separate Stage A preflight for one
+authorized page. `validate_layout` checks finite document rectangles within
+the canvas, unique object IDs and z-orders, and up to 2,000 objects. Canvas
+sides and absolute edge coordinates are limited to 16,384 units. At most
+64 tables share 16,384 grid slots. Each table permits 256 rows and 64 columns.
+Rows omit slots covered by spans and must fill the grid exactly once.
+
+Supply current, independently verified attachment IDs, lowercase SHA-256
+digests and page counts. Each printout must contain every source page once,
+including blanks, with the exact file digest and bounds inside its object.
+All printouts share a 128-page limit. The result lists objects by top, left,
+then ID, expanding each printout in ascending source page order.
+
 `src/canvas.rs` reopens a trusted in-memory layout containing document
 coordinates, layers, links, viewport and source IDs. Never send a snapshot
 to a reader. Keyboard traversal, screen readers and export use top, left,
