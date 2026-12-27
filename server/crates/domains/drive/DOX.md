@@ -159,6 +159,20 @@ file supplies the original parent. Summaries, thumbnails and previews share
 one preview check. Synthetic unit cases cover the planner only. Live wiring
 and OneDrive comparisons remain unverified. Downloaded plaintext is outside
 revocation control.
+## Retention and holds (F14 Stage A, #1003)
+
+[`retention_hold`](src/retention_hold.rs) previews one subject's rights in
+memory. Bind the `drive.view` reviewer and subject to fresh grants for each
+file and version. Trash keeps versions. Pruning and post-grace disposal
+require eligible, unprotected revisions. Restore preserves the source and
+respects the recovery deadline. A hold requires investigation authority for
+export. One denied item blocks the entire export plan (1–256 versions).
+
+Audit previews contain actor and target IDs, action and outcome only.
+Retirement requires verified coverage of the same source inventory.
+Recheck grants and protection in the [reducers](#sub-router-b-275) before
+acting. Plans neither certify destruction nor recall downloaded plaintext.
+The unit cases use synthetic inputs. OneDrive comparison remains pending.
 
 ## Sync diagnostics (F16 Stage A, #1121)
 

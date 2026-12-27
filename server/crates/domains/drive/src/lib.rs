@@ -48,6 +48,7 @@ pub mod photo_scan_index;
 pub mod quarantine_batch_resume;
 pub mod quota_ledger_plan;
 pub mod recent_shared_favorites;
+pub mod retention_hold;
 pub mod share_link_audience;
 pub mod sql;
 pub mod sync_conflict_policy;
