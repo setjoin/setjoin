@@ -802,6 +802,20 @@ Ready rows carry the pinned policy and attachment manifest version, parsed
 table digest, recipient and rendered body digest. No approval, generation or
 delivery runs here. [Synthetic tests](src/docx_mail_merge_preview/tests.rs)
 cover both formats. Word and Excel LTSC 2024 comparison remains pending.
+## Document exchange (B16 Stage A, #1027)
+
+[`docx_exchange`](src/docx_exchange.rs) binds the [format preview and policy](../../office-docx/DOX.md#document-exchange-b16--1027)
+to the selected tenant, actor, Drive space, node, version and SHA-256. Show
+font, field, content-control and protection findings before confirming import,
+conversion to a separate DOCX or opaque preservation. Recheck the authorized
+selection at execution. Detected protection, signatures or macros allow only
+preservation. The engine never decrypts or executes content.
+
+Supply distinct node and version IDs in the same space for conversion. Retain
+the `Record` and pass fresh original and copy snapshots to `verify_copy` for
+identity checks and deterministic replay. Synthetic unit tests cover this
+in-memory contract. Storage, native Word LTSC 2024 and remote licensing remain
+unverified. No route or feature switch changes.
 
 ## Mail merge generation plan (B10 #1131)
 
