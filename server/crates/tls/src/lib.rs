@@ -10,6 +10,7 @@ pub mod mtls_client_san_guard;
 mod policy;
 mod reloading_pem;
 pub mod sni_hostname_policy_guard;
+pub mod tls_session_ticket_key_guard;
 
 pub use policy::{
     aes_gcm_hardware, classical_client_provider, client_provider, client_provider_with_pqc,
