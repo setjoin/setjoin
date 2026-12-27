@@ -56,6 +56,15 @@ Invalid percent-encoded UTF-8 fails in the router. The adapters require a litera
 
 Conversation listing includes the live Drive capability. Channel roster, mention search, pins and read watermarks check membership. The Chat feature gate and unavailable preview ownership return an opaque 404. An application entitlement denial returns 403 and independently calls `audit_write` at routine tier with the authenticated actor and trusted peer IP. Audit policy controls suppression. Audit failure or an unknown outcome neither changes the denial nor triggers another attempt.
 
+## Team channel membership (G05 Stage A, #1166)
+
+[`channel_membership_policy`](src/channel_membership_policy.rs) evaluates one
+team in memory. Supply a trusted channel catalog, active roster and authorized
+private grants. Standard channels follow the roster. Team removal drops all
+private grants and rejects removal of the last owner. For visibility and
+access, `visible_channel` returns `None` for missing or hidden channels, even
+for team owners. Stage A changes no live routes or persistence.
+
 ## History and synchronization
 
 The coordinator opts into bounded message replay with `limit` (1–64) and `maxBytes` (3–2097152) on `GET /api/chat/channels/{id}/messages/since`. The body contains an ascending prefix of visible rows. `X-Setjoin-Chat-More: 1` limits the cursor to the last returned row or the input cursor for an oversized first row. The final page carries the same-snapshot high-water mark, including guest-hidden changes. Supplying both budgets on the latest `/messages` list requests a newest-first root snapshot. Older roots outside that window remain available through ordinary history pagination. Unpaged callers retain their existing array and high-water response.
