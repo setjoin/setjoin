@@ -65,6 +65,8 @@ pub mod signing_keys;
 pub mod step_up_amr_floor_guard;
 pub mod token;
 
+pub use principals::CollaborateCapability;
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hyper::header::HeaderMap;

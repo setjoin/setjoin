@@ -1,7 +1,7 @@
 //! EmailSubmission and REST undo/recall (#317). Reducers own their effects.
 //!
 //! Submission mutations (`cancel`, `undo`) require [`SubmitCapability`]
-//! (`Owner | full_access | send_as | send_on_behalf`, distinct from
+//! (`Owner | send_as | send_on_behalf`, distinct from
 //! [`setjoin_authz::principals::MutateCapability`]). `recall` requires
 //! [`OwnerCapability`] and runs on `AppPool` via worker-owned `SECURITY DEFINER`
 //! `recall_message`. Local-recipient fan-out (`SUBMISSION_SET*`) and cross-mailbox

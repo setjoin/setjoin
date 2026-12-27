@@ -1363,7 +1363,7 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         "urn:ietf:params:jmap:error:forbidden"
     );
 
-    // 4. Grant = "full_access": Email/set succeeds, Identity/set STILL forbidden (Gate::Personal).
+    // 4. Replacing send_on_behalf with full_access permits mutation but revokes submission.
     e.grant(e.b.mailbox, e.a.user, e.b.user, "full_access")
         .await;
     let (status, body, hit) = e
@@ -1378,6 +1378,28 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         "Email/set"
     );
     assert!(e.is_read(e.b.inbox_only).await);
+
+    for (method, args) in [
+        ("EmailSubmission/get", json!({"accountId": target_mb})),
+        (
+            "EmailSubmission/set",
+            json!({"accountId": target_mb, "create": {"s1": {"emailId": e.b.inbox_only.to_string()}}}),
+        ),
+    ] {
+        let (status, body, hit) = e
+            .post(
+                &delegate_token,
+                &call(&["urn:ietf:params:jmap:submission"], method, args),
+            )
+            .await;
+        assert_eq!((status, hit), (200, false), "{method}");
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(doc["methodResponses"][0][0], "error", "{method}: {body}");
+        assert_eq!(
+            doc["methodResponses"][0][1]["type"],
+            "urn:ietf:params:jmap:error:forbidden"
+        );
+    }
 
     let (_, body, hit) = e
         .post(

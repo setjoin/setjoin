@@ -288,8 +288,19 @@ impl MailboxAuthority {
         }
     }
 
-    /// `Gate::Submit` / `Gate::Collaborate`: `Owner | full_access | send_as | send_on_behalf`.
+    /// `Gate::Submit` requires `Owner | send_as | send_on_behalf` (V025).
     pub fn can_submit(&self) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Delegated(set) => {
+                set.contains(&DelegatePermission::SendAs)
+                    || set.contains(&DelegatePermission::SendOnBehalf)
+            }
+        }
+    }
+
+    /// `Gate::Collaborate` allows `Owner | full_access | send_as | send_on_behalf`.
+    pub fn can_collaborate(&self) -> bool {
         match self {
             Self::Owner => true,
             Self::Delegated(set) => {
@@ -300,14 +311,11 @@ impl MailboxAuthority {
         }
     }
 
-    /// Send-As identity authority: `Owner | full_access | send_as`.
+    /// Send-As identity authority requires `Owner | send_as` (V025).
     pub fn can_send_as(&self) -> bool {
         match self {
             Self::Owner => true,
-            Self::Delegated(set) => {
-                set.contains(&DelegatePermission::FullAccess)
-                    || set.contains(&DelegatePermission::SendAs)
-            }
+            Self::Delegated(set) => set.contains(&DelegatePermission::SendAs),
         }
     }
 
@@ -383,8 +391,26 @@ impl MutateCapability {
     }
 }
 
-/// Distinct narrow capability proof for `Gate::Submit` / `Gate::Collaborate`
+/// Distinct capability proof for `Gate::Collaborate`
 /// (`Owner | full_access | send_as | send_on_behalf`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollaborateCapability {
+    verified: VerifiedMailbox,
+}
+
+impl CollaborateCapability {
+    pub const fn actor(&self) -> ActorId {
+        self.verified.actor()
+    }
+    pub const fn mailbox(&self) -> MailboxId {
+        self.verified.mailbox()
+    }
+    pub(crate) fn verified(&self) -> &VerifiedMailbox {
+        &self.verified
+    }
+}
+
+/// Distinct capability proof for `Gate::Submit` (`Owner | send_as | send_on_behalf`).
 ///
 /// Intentionally a distinct type from [`MutateCapability`] so a `send_as` or
 /// `send_on_behalf` delegate cannot accidentally satisfy `Gate::Mutate`.
@@ -409,7 +435,7 @@ impl SubmitCapability {
     }
 }
 
-/// Capability proof for Send-As (`Owner | full_access | send_as`).
+/// Capability proof for Send-As (`Owner | send_as`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendAsCapability {
     verified: VerifiedMailbox,
@@ -425,7 +451,7 @@ impl SendAsCapability {
 }
 
 /// Capability proof for calendar delegation (`Owner | full_access | manage_calendar`).
-/// Cannot satisfy any mail gate (`Read`, `Mutate`, `Submit`, `Personal`).
+/// Cannot satisfy any mail gate (`Read`, `Mutate`, `Collaborate`, `Submit`, `Personal`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalendarCapability {
     verified: VerifiedMailbox,
@@ -571,7 +597,20 @@ impl MailboxPrincipal {
         }
     }
 
-    /// `Gate::Submit` / `Gate::Collaborate`: requires `Owner | full_access | send_as | send_on_behalf`.
+    /// `Gate::Collaborate` covers shared drafts and mail work without authorizing submission.
+    pub fn require_collaborate(&self) -> Result<CollaborateCapability, PrincipalError> {
+        if self.authority.can_collaborate() {
+            Ok(CollaborateCapability {
+                verified: self.verified_mailbox(),
+            })
+        } else {
+            Err(PrincipalError::Forbidden(
+                "mailbox collaborate delegation required",
+            ))
+        }
+    }
+
+    /// `Gate::Submit` requires `Owner | send_as | send_on_behalf`.
     /// Returns a distinct [`SubmitCapability`] that cannot satisfy `Gate::Mutate`.
     pub fn require_submit(&self) -> Result<SubmitCapability, PrincipalError> {
         if self.authority.can_submit() {
@@ -586,7 +625,7 @@ impl MailboxPrincipal {
         }
     }
 
-    /// Send-As identity grant: requires `Owner | full_access | send_as`.
+    /// Send-As identity requires `Owner | send_as`.
     pub fn require_send_as(&self) -> Result<SendAsCapability, PrincipalError> {
         if self.authority.can_send_as() {
             Ok(SendAsCapability {
@@ -594,7 +633,7 @@ impl MailboxPrincipal {
             })
         } else {
             Err(PrincipalError::Forbidden(
-                "mailbox owner, full_access, or send_as grant required",
+                "mailbox owner or send_as grant required",
             ))
         }
     }
@@ -1953,8 +1992,8 @@ SELECT ra.role_group_id, \
             .await
     }
 
-    /// Run an interactive `MailboxTx<ReadWrite>` strictly on submission/collaborate
-    /// paths using a [`SubmitCapability`] (`Owner | full_access | send_as | send_on_behalf`).
+    /// Run an interactive submission with a [`SubmitCapability`]
+    /// (`Owner | send_as | send_on_behalf`).
     pub async fn run_mailbox_submit<C, T, E, F>(
         &self,
         cap: &SubmitCapability,
@@ -1970,7 +2009,8 @@ SELECT ra.role_group_id, \
             .await
     }
 
-    /// Run a 1-RTT pipelined submission contract from a [`SubmitCapability`].
+    /// Run a 1-RTT submission contract with an owner or explicit send grant
+    /// proven by a [`SubmitCapability`].
     pub async fn run_mailbox_submit_contract_pipelined<C, T, P>(
         &self,
         cap: &SubmitCapability,
@@ -2020,7 +2060,51 @@ SELECT ra.role_group_id, \
             .await
     }
 
-    /// Run a 1-RTT pipelined submission write from a [`SubmitCapability`].
+    /// Run a 1-RTT collaboration contract with a [`CollaborateCapability`].
+    pub async fn run_mailbox_collaborate_contract_pipelined<C, T, P>(
+        &self,
+        cap: &CollaborateCapability,
+        envelope: &CommandEnvelope<C>,
+        deadline: Instant,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+        project: P,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
+    {
+        self.pool
+            .run_mailbox_write_contract_pipelined(
+                envelope,
+                cap.verified(),
+                deadline,
+                contract,
+                values,
+                project,
+            )
+            .await
+    }
+
+    /// Run a 1-RTT collaboration write with a [`CollaborateCapability`].
+    pub async fn run_mailbox_collaborate_pipelined<C, T, P>(
+        &self,
+        cap: &CollaborateCapability,
+        envelope: &CommandEnvelope<C>,
+        deadline: Instant,
+        sql: &'static str,
+        params: &[Param<'_>],
+        project: P,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
+    {
+        self.pool
+            .run_mailbox_write_pipelined(envelope, cap.verified(), deadline, sql, params, project)
+            .await
+    }
+
+    /// Run a 1-RTT submission write with a [`SubmitCapability`]
+    /// (`Owner | send_as | send_on_behalf`).
     pub async fn run_mailbox_submit_pipelined<C, T, P>(
         &self,
         cap: &SubmitCapability,
@@ -2097,9 +2181,24 @@ SELECT ra.role_group_id, \
             .await
     }
 
-    /// Run a bounded mailbox submission effect write strictly from a
-    /// [`SubmitCapability`] (`Owner | full_access | send_as | send_on_behalf`),
-    /// keeping submission separate from [`MutateCapability`] (#546a).
+    /// Run a bounded collaboration effect write with a [`CollaborateCapability`].
+    pub async fn run_mailbox_collaborate_effect_write<C, T, F>(
+        &self,
+        cap: &CollaborateCapability,
+        envelope: &CommandEnvelope<C>,
+        deadline: Instant,
+        body: F,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        F: AsyncFnOnce(&mut MailboxTx<ReadWrite>) -> Result<T, StatementFailure>,
+    {
+        self.pool
+            .run_mailbox_effect_write(envelope, cap.verified(), deadline, body)
+            .await
+    }
+
+    /// Run a bounded submission effect write with a [`SubmitCapability`]
+    /// (`Owner | send_as | send_on_behalf`).
     pub async fn run_mailbox_submit_effect_write<C, T, F>(
         &self,
         cap: &SubmitCapability,
@@ -2154,7 +2253,15 @@ SELECT ra.role_group_id, \
     }
 
     /// Resolve a JMAP submission after re-establishing submit authority.
-    /// An unrelated read or mutate capability does not permit this lookup.
+    /// Read, mutation and collaboration capabilities cannot authorize this lookup.
+    ///
+    /// ```compile_fail
+    /// use setjoin_authz::principals::{CollaborateCapability, TxFactory};
+    /// use setjoin_contracts::ids::OperationId;
+    /// async fn collaborate_only(factory: &TxFactory, cap: &CollaborateCapability, op: OperationId) {
+    ///     let _ = factory.lookup_submission(cap, op).await;
+    /// }
+    /// ```
     ///
     /// ```compile_fail
     /// use setjoin_authz::principals::{ReadCapability, TxFactory};
@@ -2645,6 +2752,7 @@ mod tests {
         assert!(owner.require_owner().is_ok());
         assert!(owner.require_read().is_ok());
         assert!(owner.require_mutate().is_ok());
+        assert!(owner.require_collaborate().is_ok());
         assert!(owner.require_submit().is_ok());
         assert!(owner.require_send_as().is_ok());
         assert!(owner.require_manage_calendar().is_ok());
@@ -2655,8 +2763,9 @@ mod tests {
         assert!(full.require_owner().is_err());
         assert!(full.require_read().is_ok());
         assert!(full.require_mutate().is_ok());
-        assert!(full.require_submit().is_ok());
-        assert!(full.require_send_as().is_ok());
+        assert!(full.require_collaborate().is_ok());
+        assert!(full.require_submit().is_err());
+        assert!(full.require_send_as().is_err());
         assert!(full.require_manage_calendar().is_ok());
 
         let send_as = principal_with(MailboxAuthority::Delegated(BTreeSet::from([
@@ -2665,6 +2774,7 @@ mod tests {
         assert!(send_as.require_owner().is_err());
         assert!(send_as.require_read().is_ok());
         assert!(send_as.require_mutate().is_err());
+        assert!(send_as.require_collaborate().is_ok());
         assert!(send_as.require_submit().unwrap().can_send_as());
         assert!(send_as.require_send_as().is_ok());
         assert!(send_as.require_manage_calendar().is_err());
@@ -2675,9 +2785,19 @@ mod tests {
         assert!(send_on_behalf.require_owner().is_err());
         assert!(send_on_behalf.require_read().is_ok());
         assert!(send_on_behalf.require_mutate().is_err());
+        assert!(send_on_behalf.require_collaborate().is_ok());
         assert!(!send_on_behalf.require_submit().unwrap().can_send_as());
         assert!(send_on_behalf.require_send_as().is_err());
         assert!(send_on_behalf.require_manage_calendar().is_err());
+
+        let full_on_behalf = principal_with(MailboxAuthority::Delegated(BTreeSet::from([
+            DelegatePermission::FullAccess,
+            DelegatePermission::SendOnBehalf,
+        ])));
+        assert!(full_on_behalf
+            .require_submit()
+            .is_ok_and(|cap| !cap.can_send_as()));
+        assert!(full_on_behalf.require_send_as().is_err());
 
         let read = principal_with(MailboxAuthority::Delegated(BTreeSet::from([
             DelegatePermission::Read,
@@ -2685,6 +2805,7 @@ mod tests {
         assert!(read.require_owner().is_err());
         assert!(read.require_read().is_ok());
         assert!(read.require_mutate().is_err());
+        assert!(read.require_collaborate().is_err());
         assert!(read.require_submit().is_err());
         assert!(read.require_send_as().is_err());
         assert!(read.require_manage_calendar().is_err());
@@ -2695,6 +2816,7 @@ mod tests {
         assert!(cal.require_owner().is_err());
         assert!(cal.require_read().is_err());
         assert!(cal.require_mutate().is_err());
+        assert!(cal.require_collaborate().is_err());
         assert!(cal.require_submit().is_err());
         assert!(cal.require_send_as().is_err());
         assert!(cal.require_manage_calendar().is_ok());

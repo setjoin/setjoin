@@ -291,12 +291,25 @@ async fn scoped_write(
     bindings.extend(params.iter().map(|(value, ty)| (*value, ty.clone())));
     let deadline = Instant::now() + crate::http::COMMAND_DEADLINE;
     let outcome = match cx.method.gate {
-        Gate::Submit | Gate::Collaborate => {
+        Gate::Submit => {
             let cap = principal.require_submit().map_err(|_| forbidden())?;
             tx_factory
                 .run_mailbox_submit_pipelined(&cap, &envelope, deadline, sql, &bindings, |rows| {
                     first_text(&rows)
                 })
+                .await
+        }
+        Gate::Collaborate => {
+            let cap = principal.require_collaborate().map_err(|_| forbidden())?;
+            tx_factory
+                .run_mailbox_collaborate_pipelined(
+                    &cap,
+                    &envelope,
+                    deadline,
+                    sql,
+                    &bindings,
+                    |rows| first_text(&rows),
+                )
                 .await
         }
         Gate::Personal => {
@@ -464,10 +477,16 @@ pub(crate) async fn set_batch(
         Ok(parts)
     };
     let outcome = match cx.method.gate {
-        Gate::Submit | Gate::Collaborate => {
+        Gate::Submit => {
             let cap = principal.require_submit().map_err(|_| forbidden())?;
             tx_factory
                 .run_mailbox_submit_effect_write(&cap, &envelope, deadline, body)
+                .await
+        }
+        Gate::Collaborate => {
+            let cap = principal.require_collaborate().map_err(|_| forbidden())?;
+            tx_factory
+                .run_mailbox_collaborate_effect_write(&cap, &envelope, deadline, body)
                 .await
         }
         Gate::Personal => {

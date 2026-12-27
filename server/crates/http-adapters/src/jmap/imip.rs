@@ -16,10 +16,9 @@ use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The sender resolves (ADR-004, any address) to the caller, or to a mailbox
-/// the caller holds `send_as`/`full_access` on: the reducer's own
-/// `delegatedFrom` rule (jmap_calendar.sql:113). `$1` is the session user.
-const SENDER: &str = "SELECT EXISTS (SELECT 1 FROM resolve_identity($2) ri WHERE ri.user_id = $1 OR EXISTS (SELECT 1 FROM mailbox_delegates d WHERE d.mailbox_id = ri.primary_mailbox AND d.user_id = $1 AND d.permission IN ('send_as','full_access')))";
+/// Under V025 the session user (`$1`) must own the resolved sender identity
+/// or hold an explicit `send_as` grant on its primary mailbox.
+const SENDER: &str = "SELECT EXISTS (SELECT 1 FROM resolve_identity($2) ri WHERE ri.user_id = $1 OR EXISTS (SELECT 1 FROM mailbox_delegates d WHERE d.mailbox_id = ri.primary_mailbox AND d.user_id = $1 AND d.permission = 'send_as'))";
 
 const ENQUEUE_IMIP: &str = "SELECT calendar_enqueue_imip($1,$2,$3,$4,$5,$6::text::jsonb)";
 
@@ -339,7 +338,7 @@ mod db {
                 ("manage_calendar", false),
                 ("send_on_behalf", false),
                 ("send_as", true),
-                ("full_access", true),
+                ("full_access", false),
             ] {
                 grant(&owner, f.mailbox, a.user, f.user, permission).await;
                 assert_eq!(allowed(foreign.clone()).await, expected, "{permission}");

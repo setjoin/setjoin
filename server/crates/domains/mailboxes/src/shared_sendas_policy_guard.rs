@@ -281,7 +281,7 @@ impl SharedSendAsPolicyGuard {
         if live.delegate.guest || live.delegate.agent {
             return Err(Denial::Forbidden);
         }
-        // The broad submission capability also admits Owner and FullAccess.
+        // A submission proof alone does not establish the selected delegation mode.
         let permission = match self.mode {
             SendMode::SendAs => DelegatePermission::SendAs,
             SendMode::SendOnBehalf => DelegatePermission::SendOnBehalf,
