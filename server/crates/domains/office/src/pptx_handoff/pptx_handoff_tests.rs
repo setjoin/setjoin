@@ -229,23 +229,47 @@ fn actor_scoped_retry_and_receipt_validation() {
 }
 
 #[test]
-fn save_rejects_a_revision_that_would_reopen_read_only() {
+fn save_stores_repetitive_text_and_rejects_over_ratio_input() {
     let bytes = deck(None);
     let p = launch(&bytes);
     let mut e = editor(&p, &bytes);
-    // The edit is valid XML. Recompression exceeds D01's 100:1 ZIP ratio.
+    let text = "x".repeat(128 * 1024);
     e.document()
-        .set_paragraph_text(SlideId(256), ObjectId(2), 0, &"x".repeat(128 * 1024))
+        .set_paragraph_text(SlideId(256), ObjectId(2), 0, &text)
         .unwrap();
-    let encoded = e.document().to_bytes().unwrap();
-    assert!(pptx::open(encoded)
-        .into_read_only()
-        .unwrap()
-        .has_code(ReadOnlyCode::LimitExceeded));
-    assert!(matches!(e.prepare(), Err(Error::Integrity)));
+    let save = e.prepare().unwrap();
+    let snapshot = editor(&launch(save.bytes()), save.bytes())
+        .document()
+        .snapshot();
+    assert_eq!(snapshot.slides[0].shapes[0].paragraphs[0].text, text);
     assert_eq!(e.document().original_bytes(), bytes);
     assert!(e.document().undo());
     assert!(e.prepare().is_ok());
+
+    // D01 stores the edited slide because deflating it would exceed 100:1.
+    let mut archive = zip::ZipArchive::new(Cursor::new(save.bytes())).unwrap();
+    let method = archive
+        .by_name("ppt/slides/slide1.xml")
+        .unwrap()
+        .compression();
+    assert_eq!(method, zip::CompressionMethod::Stored);
+
+    // Force Deflate on the same package to exercise the reader's ratio limit.
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for i in 0..archive.len() {
+        let mut part = archive.by_index(i).unwrap();
+        zip.start_file(part.name().unwrap().into_owned(), options)
+            .unwrap();
+        std::io::copy(&mut part, &mut zip).unwrap();
+    }
+    let deflated = zip.finish().unwrap().into_inner();
+    let pin = launch(&deflated);
+    let Opened::ReadOnly(r) = open(&pin, 7, &deflated).unwrap() else {
+        panic!("over-ratio slide reopened editable")
+    };
+    assert!(r.has_code(ReadOnlyCode::LimitExceeded));
 }
 
 #[test]

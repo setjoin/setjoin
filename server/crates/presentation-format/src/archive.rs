@@ -10,7 +10,7 @@ pub(crate) type Entries = BTreeMap<String, Vec<u8>>;
 
 /// Compressed input bound. Synthetic slice decks are a few tens of KiB; the
 /// generous bound still caps central-directory work on hostile input.
-pub(crate) const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 /// Shared decompressed budget across every entry in one archive.
 pub(crate) const MAX_TOTAL_UNCOMPRESSED: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_ENTRIES: usize = 1024;
@@ -113,10 +113,7 @@ pub(crate) fn read_archive(bytes: &[u8]) -> Result<Entries, ReadOnlyReason> {
                 format!("declared decompressed size exceeds {MAX_TOTAL_UNCOMPRESSED} bytes"),
             ));
         }
-        if declared_size > RATIO_MIN_BYTES
-            && (compressed_size == 0
-                || declared_size > compressed_size.saturating_mul(MAX_COMPRESSION_RATIO))
-        {
+        if excessive_ratio(declared_size, compressed_size) {
             return Err(ro(
                 ReadOnlyCode::LimitExceeded,
                 format!("ZIP entry {name} exceeds the {MAX_COMPRESSION_RATIO}:1 compression ratio"),
@@ -168,17 +165,65 @@ pub(crate) fn read_archive(bytes: &[u8]) -> Result<Entries, ReadOnlyReason> {
     Ok(entries)
 }
 
-/// Write a deterministic OPC archive: sorted part names, fixed 1980-01-01
-/// timestamps and deflate. Only bytes are emitted; no temporary files.
+fn excessive_ratio(size: u64, compressed: u64) -> bool {
+    size > RATIO_MIN_BYTES && size > compressed.saturating_mul(MAX_COMPRESSION_RATIO)
+}
+
+pub(crate) fn check_edit_budget(entries: &Entries) -> Result<(), String> {
+    if entries.len() > MAX_ENTRIES
+        || entries.values().map(Vec::len).sum::<usize>() > MAX_TOTAL_UNCOMPRESSED
+    {
+        return Err("edited package exceeds the entry or expanded size limit".into());
+    }
+    Ok(())
+}
+
+/// A valid edit can grow the package or make a part compress far more
+/// efficiently than the original. Keep the reader's limits intact.
+pub(crate) fn write_editable(entries: &Entries) -> Result<Vec<u8>, String> {
+    check_edit_budget(entries)?;
+    let mut bytes = write_archive(entries)?;
+    if entries
+        .values()
+        .any(|part| part.len() as u64 > RATIO_MIN_BYTES)
+    {
+        let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).map_err(|e| e.to_string())?;
+        let mut stored = BTreeSet::new();
+        for index in 0..archive.len() {
+            let part = archive.by_index_raw(index).map_err(|e| e.to_string())?;
+            if excessive_ratio(part.size(), part.compressed_size()) {
+                stored.insert(part.name().map_err(|e| e.to_string())?.into_owned());
+            }
+        }
+        drop(archive);
+        if !stored.is_empty() {
+            bytes = encode(entries, &stored)?;
+        }
+    }
+    if bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err("edited package exceeds the archive size limit".into());
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn write_archive(entries: &Entries) -> Result<Vec<u8>, String> {
+    encode(entries, &BTreeSet::new())
+}
+
+fn encode(entries: &Entries, stored: &BTreeSet<String>) -> Result<Vec<u8>, String> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .last_modified_time(zip::DateTime::default())
         .unix_permissions(0o644);
     for (name, data) in entries {
+        let part_options = if stored.contains(name) {
+            options.compression_method(zip::CompressionMethod::Stored)
+        } else {
+            options
+        };
         writer
-            .start_file(name.as_str(), options)
+            .start_file(name.as_str(), part_options)
             .map_err(|error| format!("ZIP entry {name}: {error}"))?;
         writer
             .write_all(data)

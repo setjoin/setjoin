@@ -13,6 +13,7 @@ export interface RecoveredDraft {
 	bcc?: string;
 	from?: string;
 	accountId?: string;
+	delegateMode?: ComposeLiveSnapshot['delegateMode'];
 	replyToAddr?: string;
 	subject?: string;
 	body?: string;
@@ -110,6 +111,7 @@ function toRecoveredDraft(live: ComposeLiveSnapshot): RecoveredDraft | null {
 	if (live.bcc.trim()) draft.bcc = live.bcc;
 	if (live.from.trim()) draft.from = live.from;
 	if (live.accountId) draft.accountId = live.accountId;
+	if (live.accountId && live.delegateMode) draft.delegateMode = live.delegateMode;
 	if (live.replyToAddr.trim()) draft.replyToAddr = live.replyToAddr;
 	if (live.subject.trim()) draft.subject = live.subject;
 	if (hasBody) draft.body = cleanedBody;
@@ -149,6 +151,9 @@ function sanitizeStoredDraft(raw: unknown): RecoveredDraft | null {
 	if (bcc.trim()) draft.bcc = bcc;
 	if (typeof item.from === 'string' && item.from.trim()) draft.from = item.from;
 	if (typeof item.accountId === 'string' && item.accountId) draft.accountId = item.accountId;
+	if (draft.accountId && (item.delegateMode === 'send_as' || item.delegateMode === 'send_on_behalf')) {
+		draft.delegateMode = item.delegateMode;
+	}
 	if (typeof item.replyToAddr === 'string' && item.replyToAddr.trim()) draft.replyToAddr = item.replyToAddr;
 	if (subject.trim()) draft.subject = subject;
 	if (hasBody) draft.body = cleanedBody;

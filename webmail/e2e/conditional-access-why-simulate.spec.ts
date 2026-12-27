@@ -896,6 +896,7 @@ test.describe('Conditional access trace and simulator (mocked built SPA) @admin'
 						rows: [
 							{
 								id: 13,
+								correlation_id: 'CA-abc',
 								occurred_at: '2026-09-15T11:00:00Z',
 								user_id: 71,
 								protocol: 'imap',

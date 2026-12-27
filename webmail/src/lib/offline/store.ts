@@ -45,6 +45,7 @@ export interface OfflineStore {
 	upsertMessage(m: StoredMessage): Promise<void>;
 	getMessage(id: string): Promise<StoredMessage | null>;
 	listByReceivedDesc(limit: number, offset?: number): Promise<StoredMessage[]>;
+	listInbox?(tagId: string, limit: number, offset: number, search?: string): Promise<StoredMessage[]>;
 	listExpiredMessageIds?(cutoffMs: number, limit: number): Promise<string[]>;
 	deleteOutOfWindow(cutoffMs: number): Promise<number>;
 	/** Single-id evict (messages+tags+bodies+fts) — #3 delta destroyed-ids. */

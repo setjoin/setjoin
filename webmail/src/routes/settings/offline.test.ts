@@ -8,6 +8,11 @@ import type { JmapSession } from '$lib/types/jmap';
 import { get } from 'svelte/store';
 import * as client from '$lib/admin/client';
 
+vi.mock('$lib/api/offline', () => ({
+	getOfflineWindow: vi.fn().mockResolvedValue('30d'),
+	saveOfflineWindow: vi.fn().mockResolvedValue(undefined)
+}));
+
 function deviceCaps(allowed: boolean, optIn: boolean) {
 	return {
 		...caps({ allowed, approvalState: 'approved', requireApproval: false }),
@@ -52,13 +57,33 @@ const caps = (o: Partial<OfflineCaps> = {}): OfflineCaps => ({
 });
 
 describe('settings offline storage card', () => {
-	it('ALLOWED (native+approved+optin): success badge + capped-window caption', () => {
-		const { getByText } = render(SettingsPage, {
+	it('ALLOWED (native+approved+optin): success badge + policy limit', async () => {
+		const { getByText, findByText } = render(SettingsPage, {
 			__offlineCaps: caps({ allowed: true, approvalState: 'approved' }),
 			__bridgePresent: true,
 		} as never);
 		expect(getByText(/offline mail on/i)).toBeTruthy();
-		expect(getByText(/caching the last 7 days/i)).toBeTruthy();
+		expect(await findByText(/up to 7 days/i)).toBeTruthy();
+	});
+
+	it('loads the saved stop below the policy cap and restores it until retry succeeds', async () => {
+		jmapSession.set(null); // Pre-E5 editor, with the injected policy below.
+		const offline = await import('$lib/api/offline');
+		vi.mocked(offline.saveOfflineWindow).mockRejectedValueOnce(new Error('offline'));
+		const page = render(SettingsPage, {
+			__offlineCaps: caps({ allowed: true, approvalState: 'approved', maxOfflineDays: 90 }),
+			__bridgePresent: true
+		} as never);
+		const control = await page.findByLabelText('Preferred offline window');
+		expect(control).toHaveValue('30d');
+		await fireEvent.change(control, { target: { value: '90d' } });
+		expect(await page.findByRole('alert')).toHaveTextContent('Saved window: 1mo');
+		expect(control).toHaveValue('30d');
+		expect(page.getByText(/up to 90 days/i)).toBeVisible();
+		await fireEvent.click(page.getByRole('button', { name: 'Retry' }));
+		await vi.waitFor(() => expect(page.queryByRole('alert')).toBeNull());
+		expect(page.getByText(/up to 90 days/i)).toBeVisible();
+		expect(control).toHaveValue('90d');
 	});
 
 	it('shows the cache controls when the policy allows access without approval', async () => {

@@ -399,7 +399,7 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 
 		await expect(deleteRule(12)).rejects.toThrow('Rule request failed (503)');
 
-		await expect(saveOfflineWindow('90d')).rejects.toThrow('Failed to save offline window');
+		await expect(saveOfflineWindow('90d', () => true)).rejects.toThrow('Failed to save offline window');
 	});
 
 	it('preserves openapi-fetch onRequest middleware header mutations', async () => {

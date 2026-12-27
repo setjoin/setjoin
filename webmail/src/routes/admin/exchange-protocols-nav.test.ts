@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, mount, unmount } from 'svelte';
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
-import { allowedPath, consoleForPath } from '$lib/admin/guard';
+import { adminNavigation, consoleForPath } from '$lib/admin/guard';
 import { authenticated, authInitializing, user } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { resetStores } from '$lib/test-utils';
@@ -53,7 +53,7 @@ afterEach(() => {
 describe('Exchange protocols navigation', () => {
 	it('requires the Mail console for direct entry', () => {
 		expect(consoleForPath(path)).toBe('mail');
-		expect(allowedPath(path, ['system'])).toBe(false);
+		expect(adminNavigation(['system'], ['reports.read']).allowedPath(path)).toBe(false);
 	});
 
 	it.each(['reports.read', 'mail.security'])('shows the current Mail item for %s', async permission => {
@@ -66,7 +66,8 @@ describe('Exchange protocols navigation', () => {
 
 	it('hides the item for an unrelated Mail permission', async () => {
 		open('queue.read');
-		await screen.findByRole('navigation');
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/admin'));
+		expect(screen.queryByRole('navigation')).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Exchange Protocols' })).toBeNull();
 	});
 

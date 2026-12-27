@@ -1,6 +1,6 @@
 //! Bounded deployment request decoder and lifecycle adapter.
 use super::{Body, RequestContext};
-use crate::deploy::{Node, Wizard};
+use crate::deploy::{Node, StartError, Wizard};
 use hyper::{Request, Response};
 use setjoin_http_wire::input::{parse_json, Object};
 use setjoin_http_wire::response::status_problem;
@@ -48,14 +48,12 @@ pub async fn serve(
     if let Err(detail) = crate::deploy::validate(&nodes) {
         return status_problem(400, detail, c.scheme, id);
     }
-    wizard.reset().await;
-    if wizard.begin(nodes, user, admin).await.is_err() {
-        return status_problem(
-            500,
-            "Deploy failed. Check the server logs for details.",
-            c.scheme,
-            id,
-        );
+    if let Err(error) = wizard.begin(nodes, user, admin).await {
+        let (status, detail) = match error {
+            StartError::Active => (409, "Deployment already in progress."),
+            StartError::Fenced => (500, "Deploy failed. Check the server logs for details."),
+        };
+        return status_problem(status, detail, c.scheme, id);
     }
     setjoin_http_wire::response::json_response(
         "{\"status\":\"deploying\"}\n".into(),

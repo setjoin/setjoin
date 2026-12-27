@@ -3,6 +3,7 @@ use crate::client::Failure;
 
 pub fn run(cmd: &str, action: &str, args: &[String]) -> Result<(), Failure> {
     match (cmd, action) {
+        ("office", "inspect") => crate::office_inspect::run(args),
         ("dane", "generate") => {
             let f = crate::flags::parse(
                 "dane generate",

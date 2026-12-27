@@ -75,6 +75,34 @@ fn normal_and_boundary_prefixes_round_trip_text_breaks_and_tabs() {
 }
 
 #[test]
+fn prepare_rejects_output_that_would_fail_reopen_preflight() {
+    let bytes = package(BODY, None);
+    let p = launch(&bytes, 1);
+    let mut session = DocxHandoff::open(&p, &bytes).unwrap();
+    session.set_text(0, None, &"a".repeat(128 * 1024)).unwrap();
+    let candidate = session.document().save().unwrap();
+    assert!(editable(&candidate).is_ok());
+    for result in [
+        DocxHandoff::open(&launch(&candidate, 1), &candidate).map(|_| ()),
+        session.prepare("compressed").map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(DocxError::Preflight(reasons)) if reasons.contains(&AdmissionReason::ZipCompressionRatioExceeded)
+        ));
+    }
+
+    session.set_text(0, None, "revised").unwrap();
+    let saved = session.prepare("revised").unwrap();
+    let next = launch(saved.bytes(), 1);
+    let reopened = DocxHandoff::open(&next, saved.bytes()).unwrap();
+    assert_eq!(
+        reopened.document().paragraphs().unwrap()[0].text(),
+        "revised"
+    );
+}
+
+#[test]
 fn prefix_cost_and_original_xml_share_one_atomic_budget() {
     let prefix = "x".repeat(64);
     let xml =
@@ -97,6 +125,17 @@ fn prefix_cost_and_original_xml_share_one_atomic_budget() {
     assert_eq!(before - session.remaining, 2 * first_charge);
     assert!(first_charge >= 3 * prefix.len() + 40);
     session.prepare("small").unwrap();
+}
+
+#[test]
+fn marked_final_original_never_enters_the_edit_session() {
+    let properties = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property></Properties>"#;
+    let bytes = package(BODY, Some(("docProps/custom.xml", properties)));
+    let p = launch(&bytes, 1);
+    assert!(matches!(
+        DocxHandoff::open(&p, &bytes),
+        Err(DocxError::Preflight(reasons)) if reasons.contains(&AdmissionReason::ProtectionPresent)
+    ));
 }
 
 #[test]
@@ -195,13 +234,23 @@ fn b01_never_flattens_review_markup_anchors_or_unknown_parts() {
 #[test]
 fn corrupt_truncated_and_oversized_packages_are_never_editable() {
     let large_xml = package(&" ".repeat(LIMITS.max_document_xml_bytes), None);
-    for bytes in [vec![1, 2, 3], package("<w:p>", None), large_xml] {
+    // B01 has its own XML limit, but P01 must report the compression limit first.
+    assert!(matches!(editable(&large_xml), Err(DocxError::Open(_))));
+    for (bytes, reason) in [
+        (vec![1, 2, 3], AdmissionReason::FormatMismatch),
+        (package("<w:p>", None), AdmissionReason::InvalidXml),
+        (large_xml, AdmissionReason::ZipCompressionRatioExceeded),
+    ] {
         assert!(matches!(
             DocxHandoff::open(&launch(&bytes, 1), &bytes),
-            Err(DocxError::Open(_))
+            Err(DocxError::Preflight(reasons)) if reasons.contains(&reason)
         ));
     }
     let bytes = vec![0; LIMITS.max_package_bytes + 1];
+    assert!(matches!(
+        DocxHandoff::open(&launch(&bytes, 1), &bytes),
+        Err(DocxError::Preflight(reasons)) if reasons.contains(&AdmissionReason::InputTooLarge)
+    ));
     assert!(matches!(
         DocxHandoff::open(&launch(&[], 1), &bytes),
         Err(DocxError::SourceMismatch)

@@ -135,6 +135,216 @@ fn cross_sheet_recalculation_ignores_forged_cache_and_preserves_types() {
 }
 
 #[test]
+fn structural_edits_keep_the_source_pin_and_publish_the_reopened_sheet_order() {
+    let bytes = sample();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    let source = edit.pin().clone();
+    let blank = CellAddr::from_a1("B2").unwrap();
+    let format = CellFormat::general()
+        .with_bold()
+        .with_number_format("0.00%");
+    edit.set_format(0, blank, &format).unwrap();
+    edit.set_active_sheet(1).unwrap();
+    assert_eq!(edit.insert_sheet(0, "Cover").unwrap(), 0);
+    assert_eq!(edit.copy_sheet(1, Some("Backup")).unwrap(), 2);
+    assert_eq!(edit.move_sheet(3, 1).unwrap(), 1);
+    assert_eq!(edit.pin(), &source);
+    let saved = edit.prepare().unwrap();
+    let expected = json!({"sheetCount":4,"sheets":[
+        {"sheetId":3,"name":"Cover"},{"sheetId":2,"name":"Summary"},
+        {"sheetId":1,"name":"Input data"},{"sheetId":4,"name":"Backup"}
+    ]});
+    let manifest: Value = serde_json::from_str(&saved.manifest).unwrap();
+    assert_eq!(manifest[0]["xlsx"], expected);
+    let receipt = saved
+        .receipt(json!({"versionId":43,"conflict":false,"branchId":null,
+            "responseClass":"accepted","replayed":false}))
+        .unwrap();
+    assert_eq!(receipt.sheets, expected);
+    let mut next = launch(saved.bytes());
+    next.0["versionId"] = json!(43);
+    next.0["actorUserId"] = json!(18);
+    let mut colleague = Edit::open(&next, 43, saved.bytes()).unwrap();
+    assert_eq!(colleague.pin().sheets, expected);
+    assert_eq!(colleague.workbook().active_sheet_index(), 1);
+    assert!(colleague.workbook().sheets()[3]
+        .cells()
+        .eq(edit.workbook().sheets()[2].cells()));
+    let copied = colleague.workbook().cell_format(3, blank).unwrap();
+    assert!(copied.bold);
+    assert_eq!(copied.number_format, "0.00%");
+    assert_eq!(
+        colleague.workbook().cell(3, blank).unwrap().value,
+        CellValue::Empty
+    );
+    colleague
+        .set_value(2, a1(), CellValue::Number(11.0))
+        .unwrap();
+    let second = colleague.prepare().unwrap();
+    let book = Workbook::from_bytes(second.bytes()).unwrap();
+    assert_eq!(
+        book.evaluate_cell(1, a1()).unwrap(),
+        CellValue::Number(22.0)
+    );
+    assert_eq!(book.cell(3, a1()).unwrap().value, CellValue::Number(7.0));
+}
+
+fn revenue_book() -> Workbook {
+    let mut book = Workbook::with_sheet_name("Data").unwrap();
+    book.add_sheet("Report").unwrap();
+    book.add_sheet("Plain").unwrap();
+    for (addr, value) in [
+        ("A1", CellValue::Text("Region".into())),
+        ("B1", CellValue::Text("Sales".into())),
+        ("A2", CellValue::Text("East".into())),
+        ("B2", CellValue::Number(7.0)),
+    ] {
+        book.set_cell_value(0, CellAddr::from_a1(addr).unwrap(), value)
+            .unwrap();
+    }
+    book.add_table(
+        0,
+        "Revenue",
+        a1(),
+        CellAddr::from_a1("B2").unwrap(),
+        1,
+        0,
+        false,
+    )
+    .unwrap();
+    book
+}
+
+#[test]
+fn copying_a_pivot_report_with_its_chart_elsewhere_is_atomic() {
+    use setjoin_spreadsheet::{
+        charts::{ChartDefinition, ChartSource},
+        pivot::{PivotDefinition, PivotSource},
+        TotalsRowFunction::Sum,
+    };
+
+    let mut book = revenue_book();
+    let mut pivot = PivotDefinition::new(
+        "Totals",
+        PivotSource::Table("Revenue".into()),
+        "Report",
+        a1(),
+    );
+    pivot.rows.push("Region".into());
+    pivot.values.push(("Sales".into(), Sum));
+    book.add_pivot(pivot).unwrap();
+    book.add_chart(ChartDefinition::new(
+        "By region",
+        "Plain",
+        a1(),
+        ChartSource::Pivot("Totals".into()),
+    ))
+    .unwrap();
+    book.recalculate().unwrap();
+    let bytes = book.to_bytes().unwrap();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    // Compare without prepare(), whose recalculation advances pivot revisions.
+    let good = edit.workbook().to_bytes().unwrap();
+    assert!(edit.workbook().pivot("Totals").is_some());
+    assert_eq!(edit.copy_sheet(1, None), Err(Refusal::Unfaithful));
+    assert_eq!(edit.workbook().to_bytes().unwrap(), good);
+    assert_eq!(edit.prepare().unwrap().sheets, edit.pin().sheets);
+}
+
+#[test]
+fn copying_a_table_or_chart_sheet_is_atomic() {
+    use setjoin_spreadsheet::charts::{
+        ChartDefinition, ChartRange, ChartSeries, ChartSource, SeriesName,
+    };
+
+    let mut book = revenue_book();
+    book.add_chart(ChartDefinition::new(
+        "Sales",
+        "Report",
+        a1(),
+        ChartSource::Ranges(vec![ChartSeries {
+            name: SeriesName::Cell(ChartRange::parse("Data!B1").unwrap()),
+            categories: ChartRange::parse("Data!A2").unwrap(),
+            values: ChartRange::parse("Data!B2").unwrap(),
+        }]),
+    ))
+    .unwrap();
+    book.recalculate().unwrap();
+    let bytes = book.to_bytes().unwrap();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    assert_eq!(edit.copy_sheet(2, Some("Another")), Ok(3));
+    let good = edit.prepare().unwrap();
+    for source in [0, 1] {
+        assert_eq!(edit.copy_sheet(source, None), Err(Refusal::Unfaithful));
+        assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+    }
+}
+
+#[test]
+fn oversized_format_inputs_and_style_part_leave_the_previous_version_intact() {
+    let bytes = sample();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    let good = edit.prepare().unwrap();
+    for format in [
+        CellFormat::general().with_font_name("a".repeat(MAX_FONT_NAME_BYTES + 1)),
+        CellFormat::number_format("0".repeat(MAX_NUMBER_FORMAT_BYTES + 1)),
+    ] {
+        assert_eq!(edit.set_format(0, a1(), &format), Err(Refusal::Limit));
+        assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+    }
+
+    let padded = fill_style_part(&bytes);
+    let mut edit = Edit::open(&launch(&padded), 42, &padded).unwrap();
+    let good = edit.prepare().unwrap();
+    let format = CellFormat::general().with_font_name("New Font");
+    assert_eq!(edit.set_format(0, a1(), &format), Err(Refusal::Limit));
+    assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+}
+
+fn fill_style_part(bytes: &[u8]) -> Vec<u8> {
+    let part = "xl/styles.xml";
+    let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let size = archive.by_name(part).unwrap().size() as usize;
+    let end = "</styleSheet>";
+    rewrite(
+        bytes,
+        part,
+        end,
+        &(" ".repeat(LIMITS.max_part_bytes - size) + end),
+    )
+}
+
+#[test]
+fn value_derived_styles_cannot_overflow_the_style_part() {
+    let mut book = Workbook::with_sheet_name("Data").unwrap();
+    book.set_cell_value(0, a1(), CellValue::Number(7.0))
+        .unwrap();
+    let bytes = fill_style_part(&book.to_bytes().unwrap());
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    edit.set_value(0, a1(), CellValue::Number(8.0)).unwrap();
+    let good = edit.prepare().unwrap();
+    let date = CellValue::Date(ExcelDate::from_ymd(2024, 6, 15).unwrap());
+    assert_eq!(edit.set_value(0, a1(), date), Err(Refusal::Limit));
+    assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+}
+
+#[test]
+fn rejected_sheet_changes_leave_the_last_good_version_intact() {
+    let bytes = sample();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    edit.move_sheet(0, 1).unwrap();
+    let good = edit.prepare().unwrap();
+    assert!(edit.copy_sheet(1, Some("Summary")).is_err());
+    assert!(edit.insert_sheet(3, "Missing").is_err());
+    assert!(edit.move_sheet(0, 2).is_err());
+    assert!(edit.set_active_sheet(2).is_err());
+    assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+    edit.workbook.move_sheet(1, 0).unwrap();
+    assert_eq!(edit.insert_sheet(0, "Cover"), Err(Refusal::Unfaithful));
+    assert_eq!(edit.prepare().err(), Some(Refusal::Unfaithful));
+}
+
+#[test]
 fn authentic_projection_must_match_pin_and_exact_original_bytes() {
     let bytes = sample();
     for (key, value, reason) in [
@@ -230,9 +440,15 @@ fn enforce_package_directory_expansion_and_sheet_limits() {
     );
     assert!(matches!(read(&expanded), Err(Refusal::Limit)));
     let mut w = Workbook::new();
-    for i in 0..LIMITS.max_sheets {
+    for i in 1..LIMITS.max_sheets {
         w.add_sheet(&format!("t{i}")).unwrap();
     }
+    let full = w.to_bytes().unwrap();
+    let mut edit = Edit::open(&launch(&full), 42, &full).unwrap();
+    assert_eq!(edit.copy_sheet(0, None), Err(Refusal::Limit));
+    assert_eq!(edit.workbook().sheet_count(), LIMITS.max_sheets);
+    edit.prepare().unwrap();
+    w.add_sheet("Overflow").unwrap();
     assert_eq!(
         checked_bytes(&mut w, &Value::Null).err(),
         Some(Refusal::Limit)
