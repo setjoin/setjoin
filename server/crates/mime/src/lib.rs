@@ -16,6 +16,7 @@ pub mod inline_cid_ref_cap_guard;
 pub mod inline_image_svg_guard;
 pub mod journal_envelope;
 mod media;
+pub mod multipart_boundary_cap_guard;
 pub mod nested_multipart_depth_guard;
 pub mod office;
 mod rewrite;

@@ -6,6 +6,7 @@ pub mod audit;
 pub mod audit_export_hmac_guard;
 pub mod audit_hash_chain;
 pub mod audit_hash_chain_guard;
+pub mod audit_log_tamper_fence_guard;
 pub mod audit_seal_guard;
 pub mod audit_search_scope_guard;
 pub mod auto_expand_archive;

@@ -7,6 +7,7 @@
 //! authority. Permissions and domain scope are resolved live per request via `TxFactory`.
 //! The HTTP wire crate defines input validation and Problem Details.
 #![forbid(unsafe_code)]
+pub mod arc_chain_depth_guard;
 pub mod arc_chain_seal_guard;
 pub mod arc_chain_validator;
 pub mod arc_seal_chain_guard;
