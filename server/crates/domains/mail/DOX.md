@@ -243,3 +243,16 @@ review. A committed tombstone permanently blocks replacement of that item.
 The caller owns grant lookup, enrollment rotation and durable state. Remote unit
 lane from `server/` runs `cargo test --locked -p setjoin-calendar --lib personal_sync::`.
 Live Outlook Classic, native client and server comparisons remain unverified.
+
+## vCard exchange (U05 Stage A #1018)
+
+[Calendar’s in-memory planner](../calendar/src/vcard_exchange.rs) checks one
+tenant, mailbox, address book and contact. A public UID and selected name,
+company, title, phone list and caller-verified photo reference round-trip
+through the [contacts reader](../calendar/src/http/contacts_vcard.rs).
+Chinese and English previews supply empty labels and photo descriptions.
+Private notes stay out. Replacements and clears require per-field choices.
+
+No uploads, image fetches, writes or delivery. Outlook Classic comparison
+remains unverified. Focused lane from `server/` is
+`cargo test --locked -p setjoin-calendar --lib vcard_exchange::tests`.

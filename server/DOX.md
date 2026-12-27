@@ -1682,6 +1682,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Shared mailbox offline access](crates/domains/mail/DOX.md#shared-mailbox-offline-access) covers A13 (#1015) grant expiry, residual copies and reconnect checks in memory.
 - [Personal address book and calendar sync](crates/domains/mail/DOX.md#personal-address-book-and-calendar-sync) checks synthetic projections, offline conflicts, deletion and account removal in memory (A15, #1016).
 - [Policy archive and controlled export](crates/domains/compliance/DOX.md#policy-archive-and-controlled-export) covers U04 (#1017) server copy previews, hold checks and scoped manifest verification in memory.
+- [vCard exchange](crates/domains/mail/DOX.md#vcard-exchange-u05-stage-a-1018) checks bilingual previews, selected fields and import conflicts in memory.
 - [Channel history import](crates/domains/platform/DOX.md#channel-history-import) checks scope, sequence, retries and notification suppression in memory.
 - [Mail merge dispatch](crates/domains/rules/DOX.md#mail-merge-dispatch) models B12 confirmation and pause/resume in memory.
 - [Journal delivery policy](crates/domains/compliance/DOX.md#journal-delivery-failures) covers Stage A dead letters, alerts, participant checks and mailbox-specific replay receipts.
