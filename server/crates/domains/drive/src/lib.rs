@@ -48,6 +48,7 @@ pub mod quota_ledger_plan;
 pub mod sql;
 pub mod sync_conflict_policy;
 pub mod sync_fault_diagnosis;
+pub mod sync_rename_conflict;
 pub mod sync_restore_history;
 pub mod sync_root_relocation;
 pub mod transfer_bandwidth_policy;
