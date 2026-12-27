@@ -1005,6 +1005,36 @@ impl A02Session {
         Ok(tx)
     }
 
+    fn authorized_operation_tx<'a>(
+        &self,
+        conn: &'a Connection,
+        queue_id: &str,
+        operation_id: &str,
+        now_ms: i64,
+        sender: &str,
+    ) -> Result<Transaction<'a>, A02Error> {
+        let tx = self.operation_tx(conn, queue_id, operation_id)?;
+        check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
+        if !has_send_right(&tx, &self.owner_id, &self.account_id, sender)? {
+            return Err(A02Error::AuthRevoked);
+        }
+        Ok(tx)
+    }
+
+    fn recheck_before_lookup(
+        &self,
+        queue_id: &str,
+        operation_id: &str,
+        now_ms: i64,
+        sender: &str,
+    ) -> Result<(), A02Error> {
+        self.with_conn(|conn| {
+            self.authorized_operation_tx(conn, queue_id, operation_id, now_ms, sender)?
+                .commit()?;
+            Ok(())
+        })
+    }
+
     // Settlement is already durable. Recheck identity, access and all item
     // data in one snapshot, even if another core has reused the queue ID.
     fn read_settlement(
@@ -1013,16 +1043,10 @@ impl A02Session {
         queue_id: &str,
         operation_id: &str,
         now_ms: i64,
-        required_sender: Option<&str>,
+        sender: &str,
     ) -> Result<A02OutboxItem, A02Error> {
         let _active = self.unlocked_guard()?;
-        let tx = self.operation_tx(conn, queue_id, operation_id)?;
-        check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
-        if let Some(sender) = required_sender {
-            if !has_send_right(&tx, &self.owner_id, &self.account_id, sender)? {
-                return Err(A02Error::AuthRevoked);
-            }
-        }
+        let tx = self.authorized_operation_tx(conn, queue_id, operation_id, now_ms, sender)?;
         let item = read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
             .ok_or(A02Error::NotFound)?;
         tx.commit()?;
@@ -1419,7 +1443,7 @@ impl A02Session {
             Err(err) => return Err(A02Error::Transport(err.message)),
         }
 
-        self.require_unlocked()?;
+        self.recheck_before_lookup(queue_id, &operation_id, now_ms, &sender_mailbox_id)?;
         // Step 2.5: No DB lock held — pre-submit receipt lookup prevents double-sends.
         match transport.lookup_receipt(
             &self.owner_id,
@@ -1446,7 +1470,13 @@ impl A02Session {
                         )?;
                         assert_single_change(changed, "attempt_send_queued pre-submit confirm")?;
                         tx.commit()?;
-                        self.read_settlement(conn, queue_id, &operation_id, now_ms, None)
+                        self.read_settlement(
+                            conn,
+                            queue_id,
+                            &operation_id,
+                            now_ms,
+                            &sender_mailbox_id,
+                        )
                     } else {
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
@@ -1584,7 +1614,7 @@ impl A02Session {
                 }
             }
             tx.commit()?;
-            self.read_settlement(conn, queue_id, &operation_id, now_ms, None)
+            self.read_settlement(conn, queue_id, &operation_id, now_ms, &sender_mailbox_id)
         })
     }
 
@@ -1680,7 +1710,7 @@ impl A02Session {
             Err(err) => return Err(A02Error::Transport(err.message)),
         }
 
-        self.require_unlocked()?;
+        self.recheck_before_lookup(queue_id, &operation_id, now_ms, &sender_mailbox_id)?;
         // Step 3: No DB lock held — lookup receipt by immutable operation_id.
         let lookup = transport.lookup_receipt(
             &self.owner_id,
@@ -1719,7 +1749,7 @@ impl A02Session {
                         queue_id,
                         &operation_id,
                         now_ms,
-                        Some(&sender_mailbox_id),
+                        &sender_mailbox_id,
                     );
                 }
                 other => {
@@ -1783,7 +1813,7 @@ impl A02Session {
                     tx.commit()?;
                 }
             }
-            self.read_settlement(conn, queue_id, &operation_id, now_ms, None)
+            self.read_settlement(conn, queue_id, &operation_id, now_ms, &sender_mailbox_id)
         })
     }
 

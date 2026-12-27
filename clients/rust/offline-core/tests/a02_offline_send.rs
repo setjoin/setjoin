@@ -1841,6 +1841,80 @@ fn a02_reused_queue_id_requires_fresh_lookup_after_another_core_wipes_owner() {
     );
 }
 
+struct ChangeDuringAuth<'a>(&'a dyn Fn());
+
+impl A02Transport for ChangeDuringAuth<'_> {
+    fn verify_send_auth(&self, _: &str, _: &str, _: &str) -> Result<bool, TransportError> {
+        (self.0)();
+        Ok(true)
+    }
+
+    fn lookup_receipt(&self, _: &str, _: &str, _: &str, _: &str) -> ReceiptLookup {
+        panic!("stale authorization reached receipt lookup")
+    }
+
+    fn submit(&self, _: &A02SubmitRequest) -> SubmitOutcome {
+        panic!("stale authorization reached submission")
+    }
+}
+
+#[test]
+fn a02_send_and_reconcile_recheck_local_authority_before_lookup() {
+    for reconcile in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(&dir, "a02-auth");
+        let (owner, session) = stage_sample(core.clone());
+        session.queue_send("sample", "q", NOW_MS).unwrap();
+        if reconcile {
+            session
+                .attempt_send_queued("q", &SyntheticInbox::default(), NOW_MS)
+                .unwrap();
+        }
+        let attempt = |change: &dyn Fn(), now| {
+            let transport = ChangeDuringAuth(change);
+            if reconcile {
+                session.reconcile_unconfirmed("q", &transport, now)
+            } else {
+                session.attempt_send_queued("q", &transport, now)
+            }
+        };
+        let revoke = || {
+            core.a02_set_send_right(&owner, "101", "mbox-1", false, NOW_MS + 1)
+                .unwrap();
+        };
+        assert_eq!(attempt(&revoke, NOW_MS + 1), Err(A02Error::AuthRevoked));
+
+        core.a02_set_send_right(&owner, "101", "mbox-1", true, NOW_MS + 2)
+            .unwrap();
+        let revoke_license = || {
+            core.a01_set_offline_license(&owner, "101", NOW_MS + DAY_MS, true, NOW_MS + 3)
+                .unwrap();
+        };
+        assert_eq!(
+            attempt(&revoke_license, NOW_MS + 3),
+            Err(A02Error::AccessDenied(A01AccessState::LicenseRevoked))
+        );
+    }
+}
+
+#[test]
+fn a02_replaced_operation_during_auth_never_reaches_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, session) = stage_sample(open_core(&dir, "a02-auth-reuse"));
+    let original = session.queue_send("sample", "q", NOW_MS).unwrap();
+    let replace = || {
+        let second = open_core(&dir, "a02-auth-reuse");
+        second.a01_wipe_owner(&owner).unwrap();
+        let (_, editor) = stage_sample(second);
+        let new = editor.queue_send("sample", "q", NOW_MS).unwrap();
+        assert_ne!(new.operation_id, original.operation_id);
+    };
+    assert_eq!(
+        session.attempt_send_queued("q", &ChangeDuringAuth(&replace), NOW_MS),
+        Err(A02Error::NotFound)
+    );
+}
+
 struct RetiringTransport<'a> {
     retire: &'a dyn Fn(),
     deny_verify: bool,
@@ -1868,6 +1942,41 @@ impl A02Transport for RetiringTransport<'_> {
         assert!(!self.deny_verify && self.retire_on_lookup.is_none());
         (self.retire)();
         SubmitOutcome::UnknownLostResponse
+    }
+}
+
+#[test]
+fn a02_send_right_revocation_withholds_mail_but_preserves_settlement() {
+    for during_lookup in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(&dir, "a02-settlement");
+        let (owner, session) = stage_sample(core.clone());
+        let original = session.queue_send("sample", "q", NOW_MS).unwrap();
+        let revoke = || {
+            core.a02_set_send_right(&owner, "101", "mbox-1", false, NOW_MS + 1)
+                .unwrap();
+        };
+        let transport = RetiringTransport {
+            retire: &revoke,
+            deny_verify: false,
+            retire_on_lookup: during_lookup.then_some(ReceiptLookup::Committed {
+                receipt_id: "received".into(),
+                attachment_digest: original.attachment_digest,
+            }),
+        };
+        assert_eq!(
+            session.attempt_send_queued("q", &transport, NOW_MS + 1),
+            Err(A02Error::AuthRevoked)
+        );
+        let item = session.get_outbox("q", NOW_MS + 2).unwrap().unwrap();
+        assert_eq!(item.operation_id, original.operation_id);
+        if during_lookup {
+            assert_eq!(item.state, A02OutboxState::Confirmed);
+            assert_eq!(item.receipt_id.as_deref(), Some("received"));
+        } else {
+            assert_eq!(item.state, A02OutboxState::Unconfirmed);
+            assert_eq!(item.last_error.as_deref(), Some("lost_response"));
+        }
     }
 }
 
