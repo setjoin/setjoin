@@ -541,6 +541,7 @@ mod tests {
         calls: Vec<Vec<String>>,
         quarantine: Vec<(String, u32, QuarantineReason)>,
         reject_commit: bool,
+        lose_commit_ack: bool,
         wrong_id: bool,
     }
 
@@ -610,7 +611,7 @@ mod tests {
                     .iter()
                     .map(|q| (q.id.to_owned(), q.failed_attempts, q.reason)),
             );
-            true
+            !std::mem::take(&mut self.lose_commit_ack)
         }
     }
 
@@ -1114,6 +1115,85 @@ mod tests {
         );
         engine.apply(key, Step::Rollback(None)).unwrap();
         assert_eq!(engine.current().phase, Rollback);
+    }
+
+    #[test]
+    fn lost_final_page_ack_and_post_mx_retry_preserve_every_message_once() {
+        let (mut engine, mut budget, mut peer) = fixture(&[FOLDER]);
+        for (sequence, phase, id) in [(1, InitialSync, "old"), (2, IncrementalDelta, "new")] {
+            advance(&mut engine, phase);
+            drain(
+                &mut engine,
+                &mut budget,
+                &mut peer,
+                FOLDER,
+                page(sequence, true, &[(id, 1)]),
+            );
+        }
+        advance(&mut engine, Freeze);
+        advance(&mut engine, FinalSync);
+        let final_sync = engine.current();
+        // Two batches with a repeated source ID and a single-item tail.
+        peer.page = Some(page(3, true, &[("a", 2), ("b", 2), ("a", 3), ("c", 1)]));
+        peer.lose_commit_ack = true;
+        for _ in 0..3 {
+            assert_eq!(
+                engine.sync_next(final_sync, FOLDER, &mut budget, &mut peer),
+                Ok(SyncStatus::Pending)
+            );
+        }
+        assert_eq!(
+            engine.sync_next(final_sync, FOLDER, &mut budget, &mut peer),
+            Err(EngineError::CommitUnconfirmed)
+        );
+        assert_eq!(peer.saved[FOLDER], "secret-state-3");
+        assert_eq!(engine.checkpoint(FOLDER).unwrap().progress().sequence, 2);
+        assert_eq!(
+            engine.apply(final_sync, AdvanceTo(Cutover)),
+            Err(EngineError::SyncIncomplete)
+        );
+        let retry = engine.apply(final_sync, Step::Retry).unwrap();
+        assert_eq!(retry.sync.applied, 2);
+        assert!(matches!(
+            engine.sync_next(engine.current(), FOLDER, &mut budget, &mut peer),
+            Ok(SyncStatus::Committed { last: true, .. })
+        ));
+        let committed = advance(&mut engine, Cutover);
+        let checkpoint = engine.checkpoint(FOLDER).unwrap().encode();
+        assert_eq!(engine.checkpoint(FOLDER).unwrap().progress().sequence, 3);
+
+        // MX changed, but the worker failed before reporting completion.
+        let cutover = engine.current();
+        engine.confirm_mx_flip(cutover).unwrap();
+        let recovery = engine.apply(cutover, Step::Retry).unwrap();
+        assert!(recovery.cutover.mx_flip_confirmed);
+        let resumed = engine.current();
+        assert_eq!(
+            engine.sync_next(resumed, FOLDER, &mut budget, &mut peer),
+            Err(EngineError::Cutover(CutoverError::InvalidTransition))
+        );
+        let done = advance(&mut engine, Completed);
+        assert_eq!(engine.apply(cutover, Step::Retry), Ok(recovery));
+        assert_eq!(engine.apply(resumed, AdvanceTo(Completed)), Ok(done));
+        assert_eq!(engine.current().phase, Completed);
+        assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), checkpoint);
+        assert_eq!(
+            done.sync,
+            SyncTotals {
+                pages: 3,
+                applied: 5,
+                quarantined: 0
+            }
+        );
+        assert_eq!(committed.sync, done.sync);
+        assert_eq!(recovery.sync, done.sync);
+        // Every GetItem in this case succeeds. Compare IDs as well as totals
+        // so a duplicate cannot mask a missing message.
+        assert_eq!(
+            peer.calls,
+            [vec!["old"], vec!["new"], vec!["a", "b"], vec!["c"]]
+        );
+        assert!(peer.quarantine.is_empty());
     }
 
     #[test]

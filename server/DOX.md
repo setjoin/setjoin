@@ -1536,6 +1536,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 - [Office DOCX slice](crates/office-docx/DOX.md) (`setjoin-office-docx`, #993) — paragraph/run/whitespace round trip, insertion, deletion and explicit mixed-run rewrites. Unsupported content opens read-only. Copy saves enforce compressed and expanded sizes. No runtime wiring. Native Word reopen unverified.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067).
+- [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
 - [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages, live grants and Drive versions in memory. Native launch stays gated. [Office copy inspection](bins/mailctl/DOX.md#office-copy-inspection-992) runs offline.
 - [External editor qualification and exit](crates/domains/office/DOX.md#external-editor-qualification-and-exit-1063) keeps isolated receipts out of production and preserves the admin toggle during outages. Real WOPI provider and native Office LTSC 2024 channel parity remain pending.
