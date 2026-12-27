@@ -8,6 +8,7 @@ pub mod email_homograph_punycode_guard;
 pub mod email_html_form_action_ban_guard;
 pub mod email_html_meta_refresh_guard;
 pub mod email_ics_invite_spoof_guard;
+pub mod email_lnk_shortcut_ban_guard;
 pub mod email_lnk_shortcut_block_guard;
 pub mod email_qr_code_phish_cap_guard;
 pub mod email_qr_redirect_chain_guard;
