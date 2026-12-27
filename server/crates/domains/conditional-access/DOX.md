@@ -99,6 +99,29 @@ stay `PendingVerification`. Only an owner receipt for the exact current
 approval target can admit original or reduced scope. Coverage and adoption
 grant no product pass or rollout. J02 stays OFF. [Unit tests](src/j02_candidate_audit/tests.rs)
 use synthetic records.
+## Rolling candidate audit
+
+[`rolling_candidate_audit::verify_roster`](src/rolling_candidate_audit.rs)
+(J03 Stage A, #1012) checks slots 1 through 68 in memory. The host supplies
+the authenticated tenant, final round, UTC cutoff and a separately verified
+record for each slot. Each submission must match its record exactly. The
+host verifies source authenticity and applicability before calling. Publication
+must precede or equal verification, which cannot exceed the cutoff. All three
+dates use `YYYY-MM-DD`.
+
+Product, scope, change and version IDs allow 1–128 ASCII bytes. Each starts
+with a letter or digit and permits `._+-` thereafter. Versions must differ.
+Within a source class, repeated product, scope and change IDs with the same
+version pair fail the whole audit, even across rounds. Duplicate checks fold
+ASCII case for those three IDs and preserve version case. Each canonical
+source reference identifies a notice or section in 1–512 visible ASCII bytes,
+includes a letter or digit and can have only one class.
+
+Preview, retired and inapplicable entries stay excluded. Tenant announcements
+remain observations in every round. Applicable official public documents
+can yield leads for owner review only before the final two observation rounds.
+No result creates a requirement, commits a lead or enables a route. Unit tests
+use synthetic records. The original roster and owner sign-off remain unverified.
 
 ## DM migration isolation
 

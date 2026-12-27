@@ -53,6 +53,7 @@ pub mod policy;
 pub mod risk;
 pub mod risk_score_policy_guard;
 pub mod risk_signin_stepup_guard;
+pub mod rolling_candidate_audit;
 pub mod session_lifetime_cap_guard;
 pub mod signin_freq_window_guard;
 pub mod sql;
