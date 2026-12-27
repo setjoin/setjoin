@@ -61,6 +61,7 @@ pub mod smtp_chunking_bdat_cap_guard;
 pub mod smtp_dane_tlsa_floor_guard;
 pub mod smtp_dsn_envid_guard;
 pub mod smtp_dsn_ret_envid_guard;
+pub mod smtp_etrn_reject_audit_guard;
 pub mod smtp_etrn_turn_ban_guard;
 pub mod smtp_max_rcpt_tarpit_guard;
 pub mod smtp_pipelining_order_guard;
