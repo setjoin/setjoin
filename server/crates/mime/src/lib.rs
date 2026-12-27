@@ -20,6 +20,8 @@ pub mod journal_envelope;
 mod media;
 pub mod mime_boundary_nesting_guard;
 pub mod mime_encoded_word_len_guard;
+pub mod mime_filename_spoof_ext_guard;
+pub mod mime_rtf_winmail_cap_guard;
 pub mod mime_transfer_enc_downgrade_guard;
 pub mod multipart_boundary_cap_guard;
 pub mod nested_multipart_depth_guard;

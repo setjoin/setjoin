@@ -62,7 +62,10 @@ macro_rules! encode_or_rollback {
 pub mod templates;
 pub mod transport_actions;
 pub mod transport_disclaimer_cap_guard;
+pub mod transport_dlp_notify_cap_guard;
 pub mod transport_header_stamp_cap_guard;
+pub mod transport_priority_order_guard;
+pub mod transport_redirect_hop_cap_guard;
 pub mod transport_tls_route_pin_guard;
 pub use sql::SQL_CONTRACTS;
 
