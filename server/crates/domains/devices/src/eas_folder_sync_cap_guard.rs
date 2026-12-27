@@ -488,9 +488,8 @@ mod tests {
 
     #[test]
     fn first_terminal_fact_survives_invalid_caller_clock_policy_key_and_later_events() {
-        use Denial::{Quarantined, Revoked, WipeFenced};
+        use Denial::{Revoked, WipeFenced};
         for (state, remote_wipe, reason) in [
-            (Some(State::Quarantined), RemoteWipe::None, Quarantined),
             (Some(State::Revoked), RemoteWipe::None, Revoked),
             (
                 Some(State::WipeRequested(None)),
@@ -536,6 +535,17 @@ mod tests {
             assert_eq!(g.admit(access(), POLICY, SYNC, KEY, &[], 1), Err(reason));
             assert_eq!(g.current, KEY);
         }
+        // Quarantined is recoverable on the same enrollment and never latches closed.
+        let mut g = guard();
+        let mut quarantined = access();
+        quarantined.device.state = Some(State::Quarantined);
+        assert_eq!(g.observe(quarantined.device), Ok(()));
+        assert_eq!(
+            g.admit(quarantined, POLICY, SYNC, KEY, &[], 0),
+            Err(Denial::Quarantined)
+        );
+        assert_eq!(g.closed, None);
+        assert_eq!(g.admit(access(), POLICY, SYNC, KEY, &[], 1), Ok(SyncKey(8)));
     }
 
     #[test]

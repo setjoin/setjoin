@@ -244,7 +244,6 @@ impl Guard<'_> {
             return Err(Error::AccessDenied);
         }
         if now >= live.expires_at {
-            self.last_now.fetch_max(now, Ordering::AcqRel);
             return Err(Error::AccessDenied);
         }
         let (cost, items) = request.validate(self.binding, live.policy)?;

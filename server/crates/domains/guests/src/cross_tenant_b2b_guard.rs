@@ -269,6 +269,7 @@ impl CrossTenantB2bGuard {
                     self.reject_untracked = true;
                 }
             }
+            None if self.reject_untracked => return Err(Denied),
             _ => {}
         }
         if self.blocked || live.revoked {

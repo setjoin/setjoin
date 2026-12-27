@@ -352,17 +352,7 @@ impl TenantBudget {
             .filter(|s| s.binding.actor == binding.actor && s.expires_at > now)
             .count();
         if user_sessions >= MAX_SESSIONS_PER_USER {
-            registry
-                .sessions
-                .retain(|s| s.binding.actor != binding.actor || s.expires_at > now);
-            let live_for_user = registry
-                .sessions
-                .iter()
-                .filter(|s| s.binding.actor == binding.actor)
-                .count();
-            if live_for_user >= MAX_SESSIONS_PER_USER {
-                return Err(Denial::UserLimit);
-            }
+            return Err(Denial::UserLimit);
         }
         if registry.sessions.len() == MAX_SESSIONS_PER_TENANT {
             registry.sessions.retain(|s| s.expires_at > now);
@@ -756,6 +746,7 @@ mod tests {
             .sessions
             .resize(MAX_SESSIONS_PER_TENANT, again.0.clone());
         let other = Proof {
+            actor: ActorId::new(9).unwrap(),
             jti: "fresh",
             expires_at: Some(200),
             ..proof()
@@ -1002,6 +993,7 @@ mod tests {
     fn checked_ping_deadlines_and_stream_counts_never_wrap() {
         let budget = budget();
         let p = Proof {
+            issued_at: i64::MAX - 60,
             expires_at: Some(i64::MAX),
             ..proof()
         };
@@ -1011,12 +1003,15 @@ mod tests {
             guard.acquire(live(&b), REQUEST, i64::MAX - 1, &p).err(),
             Some(InvalidTime)
         );
-        let lease = guard.acquire(live(&b), REQUEST, 0, &p).unwrap();
+        let lease = guard.acquire(live(&b), REQUEST, i64::MAX - 60, &p).unwrap();
         assert_eq!(lease.check(live(&b), i64::MAX - 1, &p), Err(InvalidTime));
-        assert_eq!(lease.check(live(&b), 1, &p), Ok(Some(16)));
+        assert_eq!(
+            lease.check(live(&b), i64::MAX - 59, &p),
+            Ok(Some(i64::MAX - 44))
+        );
         budget.usage.lock().unwrap().total = usize::MAX;
         assert_eq!(
-            guard.acquire(live(&b), REQUEST, 2, &p).err(),
+            guard.acquire(live(&b), REQUEST, i64::MAX - 58, &p).err(),
             Some(Capacity)
         );
         assert_eq!(budget.usage.lock().unwrap().by_user.get(&p.actor), Some(&1));
