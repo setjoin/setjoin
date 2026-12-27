@@ -648,7 +648,7 @@
 		} catch (error) {
 			if (!current()) return;
 			if (statusOf(error) === 401) return expireSession();
-			if (statusOf(error) === 403) joins = {};
+			// A refused browse hides the rows but cannot settle a pending join.
 			browseError = true;
 		} finally {
 			if (current()) browseLoading = false;
