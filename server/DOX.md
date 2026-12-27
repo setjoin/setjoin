@@ -1577,6 +1577,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [P10 XLSX handoff guard](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) validates prepared bytes, write grants and version changes in memory.
 - [XLSX cross-sheet recalculation](crates/domains/office/DOX.md#xlsx-cross-sheet-recalculation-c02-stage-a-1028) checks stale caches and typed incremental, full and reopened results on synthetic workbooks.
 - [Protected workbook exchange](crates/domains/office/DOX.md#protected-workbook-exchange-c14-stage-a-1030) checks C14 copy scope and reports format, risk and protection differences in memory.
+- [XLSX round trip (C01)](crates/domains/office/DOX.md#xlsx-round-trip-c01-stage-a-994) stages edits by sheet ID and verifies references before returning a handoff payload.
 - [Pivot chart refresh](crates/domains/office/DOX.md#pivot-chart-refresh-c07-stage-a-1162) checks source, pivot and chart bindings in memory.
 - [Print area PDF](crates/domains/office/DOX.md#print-area-pdf-c08-stage-a-1029) checks CSV previews, visible print ranges and version-bound report replacement in memory.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [workbook data model policy](crates/domains/office/DOX.md#workbook-data-model-policy-c12-1163-stage-a).
