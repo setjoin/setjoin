@@ -581,6 +581,23 @@ PDF and draft. Later calls retry failed rows and preserve edited drafts.
 A draft appearing for a previously failed row blocks the retry. The plan
 has no persistence, approval or delivery authority. Unit tests in the
 module use synthetic CSV rows and review templates.
+## XLSX CUBE verification (X29 Stage A, #1103)
+
+[`verify_cube_formula`](src/xlsx_cube_verify.rs) checks one literal formula
+for the seven [X29 functions](../../spreadsheet/DOX.md#offline-olap-and-cube-functions-x29-1103).
+Supply the authenticated tenant and trusted grants for this workbook. All
+nested calls must use the same exact connection name. `CUBESETCOUNT`
+inherits that binding from a nested `CUBESET`. Missing, ambiguous, out-of-scope
+and offline grants yield `#N/A`. Only an authorized pending retrieval yields
+`#GETTING_DATA`. Success identifies the function without computing a value.
+
+The verifier accepts bracketed member paths, keys, tuples, named sets and
+finite set literals. It rejects unresolved references, dynamic MDX, malformed
+arguments and exceeded limits with `#VALUE!`. Limits are 8192 UTF-8 bytes
+per formula, 4096 per MDX string, 256 per member and 128 per connection name.
+Four call levels share 254 members and 128 set items. Ranks run from 1 to 128.
+The module's unit tests cover scope, availability, syntax and bounds. It opens
+no connection and leaves workbook evaluation and XLSX handoff unchanged.
 
 ## Pinned XLSX handoff (#1067)
 
