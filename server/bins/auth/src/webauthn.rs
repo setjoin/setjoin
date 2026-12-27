@@ -310,7 +310,7 @@ impl AuthServer {
             }
         };
         let family = uuid::Uuid::new_v4().to_string();
-        let (Ok(jti), Ok(refresh_jti)) = (login::random_jti(), login::random_jti()) else {
+        let Ok(refresh_jti) = login::random_jti() else {
             return Self::failure(500, "token issue failed", &path);
         };
         let now = std::time::SystemTime::now()
@@ -320,7 +320,7 @@ impl AuthServer {
         let factors = vec!["hwk".to_owned()];
         let mut claims = user.claims(
             "access",
-            &jti,
+            "",
             &family,
             &self.config.issuer,
             now,
@@ -363,7 +363,7 @@ impl AuthServer {
             device_claim.as_ref(),
             sif,
         );
-        let (Ok(access), Ok(refresh)) = (self.sign(&claims), self.sign(&refresh_claims)) else {
+        let Ok((access, refresh, jti)) = self.sign_session(claims, &refresh_claims) else {
             return Self::failure(500, "token issue failed", &path);
         };
         match proof

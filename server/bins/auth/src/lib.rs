@@ -1561,8 +1561,7 @@ impl AuthServer {
             if !claims["sif"].is_null() && claims["auth_time"].is_null() {
                 claims["auth_time"] = json!(now);
             }
-            let (Ok(refresh_jti), Ok(access_jti)) = (login::random_jti(), login::random_jti())
-            else {
+            let Ok(refresh_jti) = login::random_jti() else {
                 return Self::failure(401, "invalid or revoked refresh token", &path);
             };
             claims["jti"] = json!(refresh_jti);
@@ -1570,7 +1569,8 @@ impl AuthServer {
                 Ok(t) => t,
                 Err(_) => return Self::failure(401, "invalid or revoked refresh token", &path),
             };
-            claims["jti"] = json!(access_jti);
+            let new_hash = Sha256::digest(refresh.as_bytes()).to_vec();
+            claims["jti"] = json!(Self::access_jti(&new_hash));
             claims["typ"] = json!("access");
             claims["exp"] = json!(now + self.config.access_seconds);
             if context["admin"] == true {
@@ -1586,7 +1586,6 @@ impl AuthServer {
                 Ok(t) => t,
                 Err(_) => return Self::failure(401, "invalid or revoked refresh token", &path),
             };
-            let new_hash = Sha256::digest(refresh.as_bytes()).to_vec();
             match session
                 .refresh(
                     &self.auth_db,
@@ -1857,6 +1856,25 @@ impl AuthServer {
             expires_in: ttl_secs,
         })
     }
+    // Bind the signed access JTI to one refresh generation without exposing
+    // the stored token hash. Preserve the 32-hex-character JTI wire format.
+    fn access_jti(refresh_hash: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(refresh_hash))[..32].to_owned()
+    }
+
+    fn sign_session(
+        &self,
+        mut access: Value,
+        refresh: &Value,
+    ) -> Result<(String, String, String), String> {
+        use sha2::{Digest, Sha256};
+        let refresh = self.sign(refresh)?;
+        let jti = Self::access_jti(&Sha256::digest(refresh.as_bytes()));
+        access["jti"] = json!(jti);
+        Ok((self.sign(&access)?, refresh, jti))
+    }
+
     fn sign(&self, claims: &Value) -> Result<String, String> {
         let text = claims.to_string();
         if self.config.effective_signing_alg() == "SM2" {
@@ -2128,14 +2146,13 @@ impl AuthServer {
             Err(reply) => return reply,
         };
         let family = uuid::Uuid::new_v4().to_string();
-        let (jti, refresh_jti) = match (login::random_jti(), login::random_jti()) {
-            (Ok(a), Ok(r)) => (a, r),
-            _ => return Self::failure(500, "token issue failed", &path),
+        let Ok(refresh_jti) = login::random_jti() else {
+            return Self::failure(500, "token issue failed", &path);
         };
         let mut access_claims = login::claims(
             &proof,
             "access",
-            &jti,
+            "",
             &family,
             &self.config.issuer,
             now,
@@ -2176,9 +2193,8 @@ impl AuthServer {
             device_claim.as_ref(),
             sif,
         );
-        let (access, refresh) = match (self.sign(&access_claims), self.sign(&refresh_claims)) {
-            (Ok(a), Ok(r)) => (a, r),
-            _ => return Self::failure(500, "token issue failed", &path),
+        let Ok((access, refresh, jti)) = self.sign_session(access_claims, &refresh_claims) else {
+            return Self::failure(500, "token issue failed", &path);
         };
         match login::mint(
             &self.auth_db,

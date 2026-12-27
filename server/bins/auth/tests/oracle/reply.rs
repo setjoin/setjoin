@@ -143,9 +143,13 @@ impl Scenario<'_> {
                 let doc: Value = serde_json::from_str(&raw)?;
                 let access = self.claims(&doc["access_token"], expected, "access", started)?;
                 let refresh = self.claims(&doc["refresh_token"], expected, "refresh", started)?;
+                use sha2::{Digest, Sha256};
+                let hash = Sha256::digest(doc["refresh_token"].as_str().ok_or("missing refresh")?);
+                let expected_jti = format!("{:x}", Sha256::digest(hash));
                 if access["fam"] != refresh["fam"]
                     || access["iat"] != refresh["iat"]
                     || access["jti"] == refresh["jti"]
+                    || access["jti"] != &expected_jti[..32]
                 {
                     return Err("inconsistent token pair".into());
                 }
