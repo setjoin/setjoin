@@ -28,5 +28,6 @@ pub mod reap;
 
 pub mod runtime;
 pub mod saml_authn_context_guard;
+pub mod saml_slo_logout_pin_guard;
 pub mod saml_xml_sig_wrap_guard;
 pub mod ws_fed_realm_pin_guard;

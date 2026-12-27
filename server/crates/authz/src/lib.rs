@@ -10,6 +10,7 @@
 //! checks remain with each route family.
 
 pub mod address;
+pub mod api_key_prefix_scope_guard;
 pub mod api_token_scope_guard;
 pub mod auth_authority;
 pub mod basic;
@@ -30,6 +31,7 @@ pub mod kerberos;
 pub mod mailbox;
 pub mod mfa_stepup_freshness_guard;
 pub mod numeric_date;
+pub mod oauth_scope_narrow_guard;
 pub mod password;
 pub mod policy_gate;
 pub mod policy_runtime;

@@ -3,6 +3,7 @@
 pub mod attachment_ext_block_guard;
 pub mod attachment_sandbox_gate;
 pub mod authority;
+pub mod auto_forward_external_cap_guard;
 pub mod auto_reply_loop_guard;
 pub mod auto_reply_suppression_guard;
 pub mod connector_tls_pin_guard;
@@ -60,6 +61,7 @@ macro_rules! encode_or_rollback {
 
 pub mod templates;
 pub mod transport_actions;
+pub mod transport_disclaimer_cap_guard;
 pub mod transport_tls_route_pin_guard;
 pub use sql::SQL_CONTRACTS;
 
