@@ -15,6 +15,7 @@ pub mod chat_export;
 pub mod compliance_archive_legal_tag_guard;
 pub mod compliance_archive_purge_ban_guard;
 pub mod compliance_audit_export_sign_guard;
+pub mod compliance_audit_tamper_seal_guard;
 pub mod compliance_auto_label_pin_guard;
 pub mod compliance_dlp_override_audit_guard;
 pub mod compliance_dlp_regex_cost_guard;
