@@ -1,7 +1,8 @@
-//! HTTP boundary for one resolved, single-use JMAP operation.
+//! Library adapter for one resolved, single-use JMAP operation. The live
+//! gateway does not call it. Callers supply verified evidence and shared guards.
 #![forbid(unsafe_code)]
 
-use crate::admission_guard_chain::{AdmissionGuardChain, Denial};
+use crate::admission_guard_chain::{observe_terminal, AdmissionGuardChain, Denial};
 use hyper::{
     header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
     HeaderMap, Method, Response, StatusCode,
@@ -39,7 +40,26 @@ pub fn evaluate_jmap_http_request<'op>(
     operation: Operation<'op>,
     now: i64,
 ) -> Result<Admission<'op>, Box<Response<Body>>> {
-    let scheme = request.scheme;
+    dispatch_http(
+        method,
+        path,
+        request.headers,
+        request.scheme,
+        current,
+        operation,
+        |operation| chain.evaluate(request, target, current, operation, now),
+    )
+}
+
+fn dispatch_http<'op>(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    scheme: &str,
+    current: Option<acl::Binding>,
+    mut operation: Operation<'op>,
+    evaluate: impl FnOnce(Operation<'op>) -> Result<Admission<'op>, Denial>,
+) -> Result<Admission<'op>, Box<Response<Body>>> {
     let upload = match &operation {
         Operation::Upload { request, .. } => Some(request),
         Operation::EmailQuery { .. }
@@ -47,9 +67,11 @@ pub fn evaluate_jmap_http_request<'op>(
         | Operation::MailboxSet { .. }
         | Operation::EmailImport { .. } => None,
     };
-    check_http(method, path, request.headers, upload).map_err(|status| refusal(status, scheme))?;
-    let decision = chain.evaluate(request, target, current, operation, now);
-    http_decision(decision, scheme)
+    if let Err(status) = check_http(method, path, headers, upload) {
+        observe_terminal(&mut operation, current);
+        return Err(refusal(status, scheme));
+    }
+    http_decision(evaluate(operation), scheme)
 }
 
 fn http_decision<'op>(
@@ -173,7 +195,10 @@ mod tests {
     use http_body_util::BodyExt;
     use jmap::Denial as J;
     use serde_json::json;
-    use setjoin_contracts::{error::ContractError, ids::MailboxId};
+    use setjoin_contracts::{
+        error::ContractError,
+        ids::{ActorId, Generation, MailboxId},
+    };
     use setjoin_jmap::email_query_budget_guard as query;
 
     fn headers() -> HeaderMap {
@@ -181,6 +206,65 @@ mod tests {
         headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer example"));
         headers.insert("host", HeaderValue::from_static("mail.example.com"));
         headers
+    }
+
+    #[test]
+    fn malformed_http_latches_terminal_status_without_spending_bearer_or_quota() {
+        let binding = acl::Binding {
+            tenant_id: 7,
+            user_id: ActorId::new(2).unwrap(),
+            account_id: MailboxId::new(5).unwrap(),
+            generation: Generation(4),
+        };
+        let active = acl::Status {
+            writable: true,
+            revoked: false,
+            legal_hold: false,
+        };
+        let mut ambiguous = headers();
+        ambiguous.append(AUTHORIZATION, HeaderValue::from_static("Bearer other"));
+        for (status, denial) in [
+            (
+                acl::Status {
+                    revoked: true,
+                    ..active
+                },
+                acl::Denial::Revoked,
+            ),
+            (
+                acl::Status {
+                    legal_hold: true,
+                    ..active
+                },
+                acl::Denial::LegalHold,
+            ),
+        ] {
+            let mut guard = acl::MailboxSetAclGuard::new(binding).unwrap();
+            assert_eq!(guard.observe(binding, active), Ok(()));
+            let operation = Operation::MailboxSet {
+                principals: None,
+                guard: &mut guard,
+                status,
+                snapshot: None,
+                request: acl::Request {
+                    account_id: binding.account_id,
+                    changes: &[],
+                },
+            };
+            let reply = dispatch_http(
+                &Method::POST,
+                "/jmap",
+                &ambiguous,
+                "https",
+                Some(binding),
+                operation,
+                |_| panic!("HTTP refusal must precede bearer consumption and quota reservation"),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(guard.observe(binding, active), Err(denial));
+        }
     }
 
     #[test]
@@ -301,7 +385,7 @@ mod tests {
         assert_eq!(check(path, &headers, &upload), Err(StatusCode::FORBIDDEN));
     }
 
-    // The host cannot mint sealed principals or JMAP scopes. Exercise the
+    // The host cannot mint sealed principals. Exercise the
     // decision boundary with the domain's query validator and denial types.
     #[test]
     fn allowed_query_preserves_the_guarded_page() {

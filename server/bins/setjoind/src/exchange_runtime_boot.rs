@@ -1,6 +1,11 @@
-//! HTTP preflight for the Exchange service host. Run after TLS activation and
-//! certificate loading, before moving the activated sockets out of RuntimeOptions.
-//! Serve the returned listener alongside the ordinary, Exchange-free HTTP gateway.
+//! Optional library preflight for a dedicated TLS Exchange service host.
+//! The live runtime does not call this helper. It resolves protocol flags for
+//! the shared gateway without enforcing this helper's service requirements.
+//!
+//! An integrating caller must use `prepare` in place of the runtime flag override
+//! after TLS activation and certificate loading. On success with enabled flags
+//! it takes the HTTPS listener and clears the options' flags. The caller must
+//! serve that listener separately and keep Exchange off the plaintext gateway.
 #![forbid(unsafe_code)]
 
 use std::env::VarError;

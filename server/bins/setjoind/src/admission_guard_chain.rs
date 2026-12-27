@@ -61,6 +61,11 @@ enum Route<'a> {
     Impersonate(impersonation::Target),
 }
 
+/// Deliver trusted evidence on an HTTP refusal without entering either chain.
+pub(super) fn observe_terminal(operation: &mut Operation<'_>, current: Option<acl::Binding>) {
+    Pending::from(operation).observe_terminal(current);
+}
+
 // Retain only the evidence needed to deliver fences on an early denial.
 // These observations can neither reserve quota nor acquire an upload permit.
 enum Pending<'a> {

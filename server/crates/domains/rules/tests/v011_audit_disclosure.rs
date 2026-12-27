@@ -1,9 +1,10 @@
-//! Offline #754 regression. PostgreSQL builds the success snapshots, so check
-//! their value expressions as well as the keys in both installation paths.
+//! Offline #754 regression. Exercise rule validation and denial metadata directly.
+//! Structural contract guards cover the SQL executed by PostgreSQL, including
+//! the snapshot expressions in both installation paths.
 #![forbid(unsafe_code)]
 
 use serde_json::json;
-use setjoin_edge_contract::generated::{RuleAction, RuleConditionProgram};
+use setjoin_edge_contract::generated::{AdminRuleUpdateInput, RuleAction, RuleConditionProgram};
 use setjoin_rules::{
     authority::DeniedOperation,
     input,
@@ -12,7 +13,30 @@ use setjoin_rules::{
 use setjoin_sql_catalog::{SqlAuditPosture, SqlScope, Type};
 
 #[test]
-fn update_audits_only_scope_enabled_and_priority_after_a_successful_write() {
+fn admin_update_refusals_do_not_echo_private_program_fields() {
+    let validate = |field: &str, action: &str| {
+        let update: AdminRuleUpdateInput = serde_json::from_value(json!({
+            "name": "private-rule-marker",
+            "conditions": {"field": field, "op": "contains", "value": "private-subject-marker"},
+            "actions": [{"type": action, "params": {"address": "private-target@example.test"}}]
+        }))
+        .expect("admin rule update");
+        input::validate_name(update.name.as_deref(), false)?;
+        input::validate_programs(update.conditions.as_ref(), update.actions.as_deref(), false)
+    };
+    assert_eq!(validate("subject", "forward_to"), Ok(()));
+    assert_eq!(
+        validate("private-field-marker", "forward_to"),
+        Err("unknown rule condition field")
+    );
+    assert_eq!(
+        validate("subject", "private-action-marker"),
+        Err("unknown rule action type")
+    );
+}
+
+#[test]
+fn structural_contract_update_audits_only_scope_enabled_and_priority_after_write() {
     assert_eq!(ADMIN_UPDATE.scope, SqlScope::AdminWrite);
     assert_eq!(ADMIN_UPDATE.audit, SqlAuditPosture::ReducerWritesCoreAudit);
     assert_eq!(
@@ -64,7 +88,7 @@ fn update_audits_only_scope_enabled_and_priority_after_a_successful_write() {
 }
 
 #[test]
-fn console_denials_bind_only_actor_and_closed_operation_labels() {
+fn structural_contract_console_denials_bind_only_actor_and_operation_labels() {
     let denied = AUTHORITY_DENIED_AUDIT;
     assert_eq!(denied.scope, SqlScope::UserScoped);
     assert_eq!(denied.audit, SqlAuditPosture::Standard);
@@ -77,6 +101,10 @@ fn console_denials_bind_only_actor_and_closed_operation_labels() {
             "NULL,NULL,NULL,'core')::text"
         )
     );
+}
+
+#[test]
+fn console_denials_project_only_closed_operation_labels() {
     assert_eq!(
         DeniedOperation::ALL.map(DeniedOperation::metadata),
         [

@@ -48,6 +48,17 @@ or Negotiate here or supply protocol grants. To serve data, supply an
 on every call. Bind the actor, resource and generation to the
 [request host](../../crates/http-adapters/DOX.md#exchange-requests).
 
+## Library preflight helpers
+
+The runtime and gateway do not call these helpers. Both await caller integration.
+
+- `exchange_runtime_boot::ExchangeRuntimeBoot::prepare` checks dedicated TLS
+  service wiring. When enabled, it takes the HTTPS listener and clears the
+  gateway flags. The caller must serve it separately from plaintext HTTP.
+- `admission_http_adapter::evaluate_jmap_http_request` requires verified
+  evidence and persistent guards. An HTTP refusal still records trusted
+  revocations and holds before returning, without spending a bearer or quota.
+
 ## Verification
 
 Run `cargo test --locked -p setjoind --test exchange_protocol_mount` from

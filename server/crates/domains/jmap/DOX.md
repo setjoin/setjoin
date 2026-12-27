@@ -29,6 +29,8 @@ in the ordered response and preserve earlier successful changes.
 Request identity comes from verified admission. The domain compares
 an account ID with the admitted mailbox or resolves a delegated grant.
 `JmapScope` carries actor, mailbox and generation for operation envelopes.
+Callers can derive this metadata from a verified mailbox owner with
+`JmapScope::from_owner`. Raw ID constructors stay crate-private.
 Queries still need a matching principal or capability.
 
 The [injected services](src/ports.rs) connect the host's front door, object

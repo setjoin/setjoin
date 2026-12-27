@@ -6,34 +6,13 @@ use setjoin_authz::principals::{MailboxPrincipal, UserPrincipal};
 use setjoin_conformance::{fixture, harness};
 use setjoin_contracts::ids::ActorId;
 use setjoin_jmap::{
-    blob, blob_upload_rate_guard, email_import_mime_cap_guard, email_query_budget_guard,
-    email_set_batch_cap_guard, jmap_mailbox_set_acl_guard, mailbox_import_quota_guard,
-    mailbox_set_acl_guard, sql, Failure,
+    blob_upload_rate_guard as upload, email_import_mime_cap_guard as mime,
+    jmap_mailbox_set_acl_guard as acl, mailbox_import_quota_guard as quota,
+    mailbox_set_acl_guard as folders,
+    ports::JmapScope,
+    runtime_guard_chain::{Admission, Denial, JmapRuntimeGuardChain, Operation, Principals},
 };
 use std::panic::AssertUnwindSafe;
-
-// JmapScope constructors are crate-private. Compile the production scope and
-// evaluator together, including the local OwnedBlobs trait implemented by ports.
-#[allow(dead_code)] // Only the ports dependency is exercised in this target.
-#[path = "../src/http"]
-pub mod http {
-    pub use setjoin_jmap::{http::ws_request, Body};
-    pub mod blob;
-    pub mod envelope;
-    pub mod reply;
-}
-#[allow(dead_code)] // The other transports are outside this test.
-#[path = "../src/ports.rs"]
-pub mod ports;
-#[path = "../src/runtime_guard_chain.rs"]
-pub mod runtime_guard_chain;
-
-use blob_upload_rate_guard as upload;
-use email_import_mime_cap_guard as mime;
-use jmap_mailbox_set_acl_guard as acl;
-use mailbox_import_quota_guard as quota;
-use mailbox_set_acl_guard as folders;
-use runtime_guard_chain::{Admission, Denial, JmapRuntimeGuardChain, Operation, Principals};
 
 struct Owner {
     user: UserPrincipal,
@@ -53,7 +32,7 @@ impl Owner {
         let b = self.binding;
         JmapRuntimeGuardChain {
             tenant_id: b.tenant_id,
-            scope: &ports::JmapScope::for_mailbox(b.user_id, b.account_id, b.generation),
+            scope: &JmapScope::from_owner(&self.mailbox).expect("verified mailbox owner"),
         }
         .evaluate(&HeaderMap::new(), "https", Some(b), operation, now)
     }
