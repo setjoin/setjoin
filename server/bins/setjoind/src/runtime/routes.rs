@@ -789,7 +789,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         denylist: Some(policy_runtime.denylist().clone()),
         tx_factory: tx_factory.clone(),
     });
-    let mut push = crate::jmap::push::WebSocketRoute::new(
+    let mut push = crate::jmap_admission_hook::websocket_route(
         commands.clone(),
         env("DB_DIRECT_DSN").unwrap_or_default(),
     )

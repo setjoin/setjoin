@@ -16,9 +16,12 @@ impl JmapCommands {
         auth: &JmapScope,
         authorized: &setjoin_authz::Authorized,
         id: &str,
-        preflight: Option<super::HttpPreflight>,
+        user: Option<setjoin_authz::principals::UserPrincipal>,
     ) -> Response<Body> {
         let fail = |s, k, d| problem(s, k, d, ctx, id);
+        if authorized.context().actor_id().is_some() {
+            return fail(403, "forbidden", "");
+        }
         let Some(services) = self.services.as_ref() else {
             return fail(500, "serverFail", "upload failed");
         };
@@ -31,11 +34,8 @@ impl JmapCommands {
             return fail(400, "accountNotFound", "invalid accountId");
         };
         let tx = &self.tx_factory;
-        let user = match preflight {
-            Some(check) => match check(tx, authorized, req, ctx).await {
-                Ok(user) => user,
-                Err(response) => return *response,
-            },
+        let user = match user {
+            Some(user) => user,
             None => match tx
                 .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
                 .await

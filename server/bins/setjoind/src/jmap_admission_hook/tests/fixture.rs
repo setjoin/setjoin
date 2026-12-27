@@ -176,9 +176,21 @@ pub(super) async fn mounted(tenant: i64, stale: bool) -> Vec<hyper::Response<set
         cookie
             .headers_mut()
             .insert("cookie", format!("access_token={token}").parse().unwrap());
+        let oversized = bearer("").map(|_| {
+            Full::new(bytes::Bytes::from(vec![0; 10_000_001]))
+                .map_err(|e| match e {})
+                .boxed()
+        });
         let mut replies = Vec::new();
-        for req in [bearer("{"), ambiguous, bearer(batch), cookie] {
+        for req in [bearer("{"), oversized, ambiguous, bearer(batch), cookie] {
             assert!(route.matches(&req));
+            let req = req.map(|body| {
+                body.map_frame(move |frame| {
+                    assert!(tenant == 7 && !stale, "denied session polled the body");
+                    frame
+                })
+                .boxed()
+            });
             replies.push(route.handle(req, ctx.clone()).await);
         }
         replies

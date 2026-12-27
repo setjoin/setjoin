@@ -108,6 +108,15 @@ impl JmapRuntimeGuardChain<'_> {
         if !csrf::allows(headers, scheme) {
             return Err(Denial::Csrf);
         }
+        self.check_current_binding(current)
+    }
+
+    /// The WebSocket gate enforces origin policy at upgrade. Recheck the
+    /// executor binding on later frames without retaining HTTP credentials.
+    pub fn check_current_binding(
+        &self,
+        current: Option<acl::Binding>,
+    ) -> Result<acl::Binding, Denial> {
         let binding = current.ok_or(Denial::MissingBinding)?;
         if self.tenant_id <= 0
             || binding.tenant_id != self.tenant_id

@@ -18,10 +18,19 @@ use setjoin_jmap::{
 };
 use setjoin_pg::Type;
 
-pub(crate) fn route<K: setjoin_authz::token::KeySource + 'static>(
+pub fn route<K: setjoin_authz::token::KeySource + 'static>(
     commands: std::sync::Arc<crate::jmap::JmapCommands<K>>,
 ) -> crate::jmap::JmapRoute {
     crate::jmap::JmapRoute::new(commands).with_preflight(preflight_session)
+}
+
+pub fn websocket_route<K: setjoin_authz::token::KeySource + 'static>(
+    commands: std::sync::Arc<crate::jmap::JmapCommands<K>>,
+    direct_dsn: String,
+) -> crate::jmap::push::WebSocketRoute<K> {
+    let mut route = crate::jmap::push::WebSocketRoute::new(commands, direct_dsn);
+    route.preflight = Some(verified_session);
+    route
 }
 
 /// PolicyGate sessions may be reused across requests and across methods in a
@@ -41,30 +50,41 @@ fn preflight_session<'a>(
             req.uri().path(),
             headers,
         );
-        if checked.is_err() {
+        // Only a batch can prove that every POST operation is read-only.
+        if checked.is_err()
+            || !setjoin_authz::csrf::allows(headers, scheme)
+            || (authorized.context().actor_id().is_some()
+                && req.method() == hyper::Method::POST
+                && req.uri().path() != "/jmap")
+        {
             return wire(headers, scheme, Err(Denial::WrongTarget));
         }
-        let scope = JmapScope::from_authorized(authorized);
-        let evidence = tokio::time::timeout(
+        let decision = verified_session(factory, authorized, ctx)
+            .await
+            .ok_or(Denial::WrongTarget);
+        wire(headers, scheme, decision)
+    })
+}
+
+fn verified_session<'a>(
+    factory: &'a TxFactory,
+    authorized: &'a Authorized,
+    ctx: &'a RequestContext,
+) -> BoxFuture<'a, Option<UserPrincipal>> {
+    Box::pin(async move {
+        let (user, current) = tokio::time::timeout(
             setjoin_authz::precheck_timeout(),
             current_session(factory, authorized, ctx),
         )
         .await
-        .ok()
-        .flatten();
-        let decision = evidence
-            .ok_or(Denial::WrongTarget)
-            .and_then(|(user, current)| {
-                let tenant_id = user.domain_id().ok_or(Denial::WrongTarget)?;
-                JmapRuntimeGuardChain {
-                    tenant_id,
-                    scope: &scope,
-                }
-                .check_binding(headers, scheme, Some(current))
-                .map(|_| user)
-                .map_err(Denial::Jmap)
-            });
-        wire(headers, scheme, decision)
+        .ok()??;
+        JmapRuntimeGuardChain {
+            tenant_id: user.domain_id()?,
+            scope: &JmapScope::from_authorized(authorized),
+        }
+        .check_current_binding(Some(current))
+        .ok()?;
+        Some(user)
     })
 }
 
@@ -73,13 +93,16 @@ async fn current_session(
     authorized: &Authorized,
     ctx: &RequestContext,
 ) -> Option<(UserPrincipal, Binding)> {
+    // Only explicit impersonation issues a family-less, read-only token.
+    // A supplied family must always identify a live refresh generation.
+    let family = match authorized.token_family() {
+        "" if authorized.context().actor_id().is_some() => None,
+        raw => Some(parse_uuid(raw)?),
+    };
     let user = factory
         .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
         .await
         .ok()?;
-    // AuthServer binds access JTIs to a refresh generation. Other supported
-    // issuers can supply opaque family labels without a local refresh row.
-    let family = parse_uuid(authorized.token_family());
     let rows = factory
         .run_user_read_pipelined(
             &user,
@@ -209,6 +232,13 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap()["type"],
             "urn:ietf:params:jmap:error:notJSON"
         );
+        let oversized = replies.next().unwrap();
+        assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
+        let bytes = oversized.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["limit"],
+            "maxSizeRequest"
+        );
         forbidden(Box::new(replies.next().unwrap())).await;
         assert_eq!(replies.len(), 2);
         for reply in replies {
@@ -224,9 +254,8 @@ mod tests {
     #[tokio::test]
     async fn mounted_dispatch_refuses_cross_tenant_and_rotated_sessions() {
         for (tenant, stale) in [(8, false), (7, true)] {
-            let mut replies = fixture::mounted(tenant, stale).await.into_iter();
-            assert_eq!(replies.next().unwrap().status(), StatusCode::BAD_REQUEST);
-            assert_eq!(replies.len(), 3);
+            let replies = fixture::mounted(tenant, stale).await;
+            assert_eq!(replies.len(), 5);
             for reply in replies {
                 forbidden(Box::new(reply)).await;
             }

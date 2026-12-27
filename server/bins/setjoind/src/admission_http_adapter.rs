@@ -87,10 +87,12 @@ pub(super) fn check_session_http(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<(), StatusCode> {
-    let upload = path.starts_with("/jmap/upload/")
-        && setjoin_jmap::http::discovery::matches(method, path)
-        && headers.get_all(CONTENT_TYPE).iter().nth(1).is_none();
-    if method != Method::POST || !(path == "/jmap" || upload) {
+    use setjoin_jmap::http::{discovery, matches_command};
+    if !(matches_command(method, path)
+        || (path != "/.well-known/jmap" && discovery::matches(method, path)))
+        || (path.starts_with("/jmap/upload/")
+            && headers.get_all(CONTENT_TYPE).iter().nth(1).is_some())
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     check_headers(headers, true)
@@ -286,6 +288,33 @@ mod tests {
             .unwrap();
             assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
             assert_eq!(guard.observe(binding, active), Err(denial));
+        }
+    }
+
+    #[test]
+    fn member_preflight_accepts_exact_sibling_routes() {
+        let headers = headers();
+        for path in [
+            "/jmap",
+            "/jmap/upload/5",
+            "/api/mail/attachment-transfer-token",
+            "/api/messages/9/undo",
+            "/api/messages/9/recall",
+            "/api/messages/9/focus",
+            "/api/messages/9/unsubscribe",
+        ] {
+            assert_eq!(check_session_http(&Method::POST, path, &headers), Ok(()));
+            assert!(check_session_http(&Method::GET, path, &headers).is_err());
+        }
+        for path in [
+            "/jmap/download/5/blob/name",
+            "/api/messages/9/download",
+            "/api/messages/9/attachments.zip",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(check_session_http(&method, path, &headers), Ok(()));
+            }
+            assert!(check_session_http(&Method::POST, path, &headers).is_err());
         }
     }
 

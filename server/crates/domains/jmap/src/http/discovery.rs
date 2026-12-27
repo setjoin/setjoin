@@ -45,19 +45,11 @@ pub fn matches(method: &Method, path: &str) -> bool {
 impl JmapCommands {
     pub(super) async fn try_http(
         &self,
-        req: Request<Body>,
+        mut req: Request<Body>,
         ctx: &RequestContext,
-        preflight: Option<super::HttpPreflight>,
+        authorized: setjoin_authz::Authorized,
+        user: Option<setjoin_authz::principals::UserPrincipal>,
     ) -> Response<Body> {
-        let scope = if req.uri().path() == "/.well-known/jmap" {
-            crate::ports::AdmissionScope::User
-        } else {
-            crate::ports::AdmissionScope::Member
-        };
-        let (mut req, authorized) = match self.admission.admit_http(req, ctx, scope).await {
-            Ok(ok) => ok,
-            Err(response) => return response,
-        };
         let Ok(rand_bytes) = super::random_bytes() else {
             let fallback_id = reply::request_id(req.headers().get("x-request-id"), [0; 16]);
             return problem(500, "serverFail", "internal error", ctx, &fallback_id);
@@ -85,7 +77,7 @@ impl JmapCommands {
         }
         if req.uri().path().starts_with("/jmap/upload/") {
             return self
-                .upload(&mut req, ctx, &auth, &authorized, &id, preflight)
+                .upload(&mut req, ctx, &auth, &authorized, &id, user)
                 .await;
         }
         if req.uri().path().starts_with("/jmap/download/") {
