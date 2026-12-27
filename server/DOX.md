@@ -1523,6 +1523,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - [Mail sensitivity labels](crates/domains/mail-security/DOX.md#mail-sensitivity-labels) (U01 Stage A, #985) distinguish advisory labels from enforced restrictions and check recipient grants in memory.
   - The [attachment and receipt guard](crates/domains/mail/DOX.md#attachments-and-receipts) (A16 Stage A, #982) checks preview access, file integrity and signature policy in memory. It keeps delivery and read reports separate.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, curated-app and Office responses, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
+  - [Feature flags and external integrations](crates/domains/mail/DOX.md#feature-flags-and-external-integrations) (#913, W23 Stage A) checks switch previews, Office activation and webhook receipts in memory.
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, synchronization, profile and native `suite_settings` checks.
   - [Quick commands](crates/domains/mail/DOX.md#quick-commands) (U13 Stage A, #991) plan personal pin edits in memory and check current access on activation.
 - [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk, console operations and the [Web collaboration pilot](crates/domains/conditional-access/DOX.md#web-collaboration-pilot-1152-g04-stage-a).

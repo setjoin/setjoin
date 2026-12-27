@@ -145,3 +145,19 @@ forward, vacation reply or `rule.match` event. Audit details contain only
 [Unit cases](../rules/src/server_delivery/tests.rs) mirror the
 [synthetic fixture](../../../../sql/tests/rules_a07.pg). No runtime wiring,
 persistence or delivery. Outlook Classic comparison remains unverified.
+
+## Feature flags and external integrations
+
+[`setjoin_platform::feature_flags`](src/feature_flags/mod.rs) (#913, W23 Stage A)
+checks bounded, decoded snapshots in memory. Supply trusted tenant, actor,
+session generation and current permissions. Dropping a review cancels it.
+
+- [Switches](src/feature_flags/switches.rs) require a complete registry, separate
+  stored and gateway values, and verify confirmed changes against readback.
+- [Office](src/feature_flags/office.rs) keeps drafts editable, checks the saved
+  revision and unexpired qualification, then verifies activation and routing.
+- [Webhooks](src/feature_flags/webhooks.rs) bind requests to one console, guard
+  creator-only changes and release successful secrets once. Reload after create
+  to confirm status. Use synthetic data in the [unit tests](src/feature_flags/tests.rs).
+
+This module adds no route, persistence, UI change or rollout.
