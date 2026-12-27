@@ -15,6 +15,7 @@ pub mod admin_audit_sink_pin_guard;
 pub mod admin_breakglass_alert_pin_guard;
 pub mod admin_consent_grant_pin_guard;
 pub mod admin_emergency_rotate_guard;
+pub mod admin_jit_approval_ttl_guard;
 pub mod admin_jit_elevation_cap_guard;
 pub mod admin_jit_elevation_ttl_guard;
 pub mod admin_role_assign_cap_guard;

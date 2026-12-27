@@ -23,6 +23,7 @@ pub mod spam_reply_to_mismatch_guard;
 pub mod spam_sender_id_pra_guard;
 pub mod spam_sender_reputation_floor_guard;
 pub mod spam_spf_helo_align_guard;
+pub mod spam_spf_void_lookup_cap_guard;
 pub mod spam_uribl_redirect_guard;
 pub mod spam_url_redirect_depth_guard;
 pub mod spf_dmarc_weight_guard;
