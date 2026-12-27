@@ -978,7 +978,8 @@ impl A02Session {
         run: impl FnOnce(&Connection) -> Result<T, A02Error>,
     ) -> Result<T, A02Error> {
         self.with_store(|conn| {
-            self.require_unlocked()?;
+            // Serialize the whole protected operation, including commit, with retirement.
+            let _active = self.unlocked_guard()?;
             run(conn)
         })
     }
@@ -1430,7 +1431,7 @@ impl A02Session {
                 receipt_id,
                 attachment_digest,
             } => {
-                return self.with_conn(|conn| {
+                return self.with_store(|conn| {
                     let tx = self.operation_tx(conn, queue_id, &operation_id)?;
                     if !receipt_id.trim().is_empty() && attachment_digest == expected_digest {
                         let changed = tx.execute(
@@ -1493,8 +1494,6 @@ impl A02Session {
             )? {
                 return Err(A02Error::AuthRevoked);
             }
-            // Lock and account retirement must serialize with the durable claim.
-            let _active = self.unlocked_guard()?;
             let changed = tx.execute(
                 "UPDATE a02_outbox_items
                     SET state = 'submitting', updated_at = ?1
@@ -1696,7 +1695,7 @@ impl A02Session {
 
         // Step 4: Under DB lock, apply receipt outcome strictly while
         // `unconfirmed` or `returned_to_draft`.
-        self.with_conn(|conn| {
+        self.with_store(|conn| {
             let tx = self.operation_tx(conn, queue_id, &operation_id)?;
             match lookup {
                 ReceiptLookup::Committed {
@@ -1724,6 +1723,7 @@ impl A02Session {
                     );
                 }
                 other => {
+                    let _active = self.unlocked_guard()?;
                     check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
                     if !has_send_right(&tx, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
                         let changed = tx.execute(
@@ -1780,9 +1780,9 @@ impl A02Session {
                         }
                         ReceiptLookup::AuthDenied => unreachable!("handled above"),
                     }
+                    tx.commit()?;
                 }
             }
-            tx.commit()?;
             self.read_settlement(conn, queue_id, &operation_id, now_ms, None)
         })
     }
@@ -1864,5 +1864,106 @@ impl A02Session {
             tx.commit()?;
             Ok(draft)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::a01::A01OwnerRecord;
+    use guard_core::GuardCore;
+    use std::sync::{mpsc, TryLockError};
+
+    // SQLite invokes this after the UPDATE, before making the write durable.
+    // Attempt the same retirement as lock() without blocking the committing
+    // thread. Report outside the callback so SQLite cannot swallow a panic.
+    fn retire_at_next_commit(session: &A02Session) -> mpsc::Receiver<bool> {
+        let core = Arc::downgrade(&session.core);
+        let (send, result) = mpsc::channel();
+        session
+            .with_store(|conn| {
+                let mut once = Some(send);
+                conn.commit_hook(Some(move || {
+                    if let Some(send) = once.take() {
+                        let core = core.upgrade().unwrap();
+                        let blocked = match core.a02_owner.try_lock() {
+                            Ok(mut active) => {
+                                *active = None;
+                                false
+                            }
+                            Err(err) => matches!(err, TryLockError::WouldBlock),
+                        };
+                        let _ = send.send(blocked);
+                    }
+                    false
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+        result
+    }
+
+    struct ClaimProbe<'a>(&'a A02Session);
+
+    impl A02Transport for ClaimProbe<'_> {
+        fn verify_send_auth(&self, _: &str, _: &str, _: &str) -> Result<bool, TransportError> {
+            Ok(true)
+        }
+
+        fn lookup_receipt(&self, _: &str, _: &str, _: &str, _: &str) -> ReceiptLookup {
+            ReceiptLookup::Absent
+        }
+
+        fn submit(&self, _: &A02SubmitRequest) -> SubmitOutcome {
+            assert_eq!(
+                self.0.get_outbox("q", 2).unwrap().unwrap().state,
+                A02OutboxState::Submitting
+            );
+            SubmitOutcome::UnknownLostResponse
+        }
+    }
+
+    #[test]
+    fn a02_retirement_is_blocked_through_queue_and_claim_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let guard = GuardCore::new_with_key(path("guard.db"), [7; 32]).unwrap();
+        let core = OfflineCore::for_shell(guard);
+        core.open_store("mail".into(), path("mail.db"), "standard".into())
+            .unwrap();
+        let owner = core
+            .a01_register_owner(&A01OwnerRecord::new(
+                "https://mail.example.test",
+                1,
+                "7",
+                "a@example.test",
+                1,
+                1,
+            ))
+            .unwrap();
+        core.a01_set_offline_license(&owner, "7", 100, false, 1)
+            .unwrap();
+        core.a02_set_send_right(&owner, "7", "sender", true, 1)
+            .unwrap();
+        let mut session = A02Session::open(core, owner, "7");
+        assert_eq!(session.unlock(2).unwrap(), A01AccessState::Allowed);
+        let draft = A02DraftInput {
+            draft_id: "draft".into(),
+            sender_mailbox_id: "sender".into(),
+            to_addrs: vec!["recipient@example.test".into()],
+            subject: "test".into(),
+            body_text: "body".into(),
+            attachments: vec![],
+        };
+        session.save_draft(&draft, 2).unwrap();
+        let queue = retire_at_next_commit(&session);
+        session.queue_send("draft", "q", 2).unwrap();
+        assert!(queue.try_recv().unwrap());
+
+        let claim = retire_at_next_commit(&session);
+        session
+            .attempt_send_queued("q", &ClaimProbe(&session), 2)
+            .unwrap();
+        assert!(claim.try_recv().unwrap());
     }
 }

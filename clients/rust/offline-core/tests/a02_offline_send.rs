@@ -1844,7 +1844,7 @@ fn a02_reused_queue_id_requires_fresh_lookup_after_another_core_wipes_owner() {
 struct RetiringTransport<'a> {
     retire: &'a dyn Fn(),
     deny_verify: bool,
-    deny_lookup: bool,
+    retire_on_lookup: Option<ReceiptLookup>,
 }
 
 impl A02Transport for RetiringTransport<'_> {
@@ -1856,16 +1856,16 @@ impl A02Transport for RetiringTransport<'_> {
     }
 
     fn lookup_receipt(&self, _: &str, _: &str, _: &str, _: &str) -> ReceiptLookup {
-        if self.deny_lookup {
+        if let Some(result) = &self.retire_on_lookup {
             (self.retire)();
-            ReceiptLookup::AuthDenied
+            result.clone()
         } else {
             ReceiptLookup::Absent
         }
     }
 
     fn submit(&self, _: &A02SubmitRequest) -> SubmitOutcome {
-        assert!(!self.deny_verify && !self.deny_lookup);
+        assert!(!self.deny_verify && self.retire_on_lookup.is_none());
         (self.retire)();
         SubmitOutcome::UnknownLostResponse
     }
@@ -1895,7 +1895,7 @@ fn a02_denial_survives_editor_retirement_during_verify_or_lookup() {
         let transport = RetiringTransport {
             retire: &retire,
             deny_verify,
-            deny_lookup: !deny_verify,
+            retire_on_lookup: (!deny_verify).then_some(ReceiptLookup::AuthDenied),
         };
         let result = if reconcile {
             session.reconcile_unconfirmed("q", &transport, NOW_MS + 1)
@@ -1920,6 +1920,41 @@ fn a02_denial_survives_editor_retirement_during_verify_or_lookup() {
             fresh.queue_send("sample", "again", NOW_MS + 2),
             Err(A02Error::AuthRevoked)
         );
+    }
+}
+
+#[test]
+fn a02_committed_lookup_survives_retirement_without_returning_mail() {
+    for reconcile in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(&dir, "a02-late-receipt");
+        let (owner, session) = stage_sample(core.clone());
+        let original = session.queue_send("sample", "q", NOW_MS).unwrap();
+        if reconcile {
+            session
+                .attempt_send_queued("q", &SyntheticInbox::default(), NOW_MS)
+                .unwrap();
+        }
+        let editor = Mutex::new(open_unlocked_session(core.clone(), &owner, "101", NOW_MS));
+        let transport = RetiringTransport {
+            retire: &|| editor.lock().unwrap().lock(),
+            deny_verify: false,
+            retire_on_lookup: Some(ReceiptLookup::Committed {
+                receipt_id: "received".into(),
+                attachment_digest: original.attachment_digest,
+            }),
+        };
+        let result = if reconcile {
+            session.reconcile_unconfirmed("q", &transport, NOW_MS + 1)
+        } else {
+            session.attempt_send_queued("q", &transport, NOW_MS + 1)
+        };
+        assert_eq!(result, Err(A02Error::AccessDenied(A01AccessState::Locked)));
+        let fresh = open_unlocked_session(core, &owner, "101", NOW_MS + 2);
+        let item = fresh.get_outbox("q", NOW_MS + 2).unwrap().unwrap();
+        assert_eq!(item.operation_id, original.operation_id);
+        assert_eq!(item.state, A02OutboxState::Confirmed);
+        assert_eq!(item.receipt_id.as_deref(), Some("received"));
     }
 }
 
@@ -1952,7 +1987,7 @@ fn a02_lock_before_claim_blocks_submit_and_lock_after_claim_allows_only_settleme
     let transport = RetiringTransport {
         retire: &after_claim,
         deny_verify: false,
-        deny_lookup: false,
+        retire_on_lookup: None,
     };
     assert_eq!(session.attempt_send_queued("q", &transport, NOW_MS), locked);
     let fresh = open_unlocked_session(core, &owner, "101", NOW_MS);
