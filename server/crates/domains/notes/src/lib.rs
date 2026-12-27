@@ -24,6 +24,7 @@ pub mod ink_pdf_export_plan;
 pub mod ink_stroke_model;
 pub mod ink_undo_oplog;
 pub mod notebook_export_cap;
+pub mod notebook_import_preflight;
 pub mod notebook_share_cap;
 pub mod notebook_share_link_guard;
 pub mod notebook_trash_purge_guard;
