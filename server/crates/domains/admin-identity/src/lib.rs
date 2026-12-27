@@ -20,6 +20,8 @@ pub mod admin_jit_elevation_ttl_guard;
 pub mod admin_role_assign_cap_guard;
 pub mod admin_role_elevation_quorum_guard;
 pub mod admin_role_expiry_guard;
+pub mod admin_role_expiry_sweep_guard;
+pub mod admin_session_geo_pin_guard;
 pub mod admin_session_idle_pin_guard;
 pub mod api_key_rotation_guard;
 pub mod api_key_scope_floor_guard;

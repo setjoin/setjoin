@@ -16,6 +16,8 @@ pub mod reputation_decay_cap_guard;
 pub mod spam_arc_seal_override_guard;
 pub mod spam_attachment_entropy_guard;
 pub mod spam_bayes_token_poison_guard;
+pub mod spam_bimi_selector_pin_guard;
+pub mod spam_dkim_canonical_cap_guard;
 pub mod spam_dkim_replay_window_guard;
 pub mod spam_greylist_subnet_cap_guard;
 pub mod spam_list_unsub_spoof_guard;
