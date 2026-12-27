@@ -1169,6 +1169,20 @@ followers and dependent values change together.
 already calculated in automatic mode appear in the input. This library
 does not change the pinned handoff's formula error policy or save files.
 Verify with `cargo test --locked -p setjoin-office --lib xlsx_spill_recovery`.
+## XLSX calculation controller (C03 Stage A, #1075)
+
+[`CalculationController`](src/xlsx_calc_mode.rs) uses the spreadsheet engine's
+[calculation modes and limits](../../spreadsheet/DOX.md#calculation-modes-c03-1075)
+in memory. It invalidates incoming formula caches. Manual edits keep stale
+display values marked dirty until a successful calculation. Both automatic
+modes refresh formulas on edit. Callers use `calculates_on_edit` to schedule
+what-if data table previews only in `Automatic`.
+
+The controller publishes a candidate only after every reported cycle has
+converged within the sweep count and finite change tolerance. A cycle with
+iteration disabled, missing diagnostics or a failed sweep leaves the prior
+workbook intact. The pinned XLSX handoff still refuses cycles. The unit tests
+cover mode changes, stale dependents, rollback and convergence boundaries.
 
 ## MS Compatibility gradient (#1535)
 
