@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use setjoin_spreadsheet::CellValue;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Matches the spreadsheet engine's dense spill budget, including padding.
@@ -79,11 +80,12 @@ impl<'a> Spill<'a> {
         if size == 0 {
             return Err(ArrayError::Calc);
         }
+        let pad = displayed(pad)?;
         let mut cells = Vec::new();
         cells
             .try_reserve_exact(size)
             .map_err(|_| ArrayError::LimitExceeded)?;
-        cells.resize(size, displayed(pad));
+        cells.resize(size, pad);
         Ok(Self { rows, cols, cells })
     }
 
@@ -95,26 +97,45 @@ impl<'a> Spill<'a> {
             .cells
             .get_mut(row * self.cols + col)
             .ok_or(ArrayError::Value)?;
-        *slot = displayed(cell);
+        *slot = displayed(cell)?;
         Ok(())
     }
 }
 
-fn displayed(cell: &CellValue) -> &CellValue {
-    match cell {
+fn displayed(cell: &CellValue) -> Result<&CellValue, ArrayError> {
+    check_finite(cell)?;
+    Ok(match cell {
         CellValue::Empty => &ZERO,
         _ => cell,
+    })
+}
+
+// Keep the spill borrowed, but compare dates as worksheet numbers.
+fn comparable(cell: &CellValue) -> Cow<'_, CellValue> {
+    match cell {
+        CellValue::Date(date) => Cow::Owned(CellValue::Number(date.serial())),
+        _ => Cow::Borrowed(cell),
     }
+}
+
+fn check_finite(cell: &CellValue) -> Result<(), ArrayError> {
+    if matches!(comparable(cell).as_ref(), CellValue::Number(n) if !n.is_finite()) {
+        return Err(ArrayError::Num);
+    }
+    Ok(())
 }
 
 /// Compare a complete capture, including the single error cell for a failed
 /// formula. Text that looks like an error never matches an error cell.
 pub fn verify(expected: Outcome<'_>, observed: Array<'_>) -> Result<bool, ArrayError> {
+    // Validate the whole capture before shape or value comparisons can short-circuit.
+    observed.cells.iter().try_for_each(check_finite)?;
     let literal = match expected {
         Ok(spill) => {
+            let cells = spill.cells.into_iter().map(comparable);
             return Ok(spill.rows == observed.rows
                 && spill.cols == observed.cols
-                && spill.cells.into_iter().eq(observed.cells));
+                && cells.eq(observed.cells.iter().map(comparable)));
         }
         Err(ArrayError::Value) => "#VALUE!",
         Err(ArrayError::Calc) => "#CALC!",
@@ -496,6 +517,36 @@ mod tests {
         assert_eq!(wrapcols(vector, 3, None), Err(LimitExceeded));
         assert_eq!(wraprows(vector, isize::MAX, None), Err(LimitExceeded));
         assert_eq!(Spill::padded(usize::MAX, 2, &Empty), Err(LimitExceeded));
+    }
+
+    #[test]
+    fn non_finite_numbers_fail_in_selected_cells_padding_and_captures() {
+        let cells = numbers(2);
+        let a = grid(2, &cells);
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let invalid = [Number(0.), Number(n)];
+            let b = grid(2, &invalid);
+            check(choosecols(b, &[1]), 1, &[Number(0.)]);
+            assert_eq!(choosecols(b, &[2]), Err(Num));
+            assert_eq!(wraprows(a, 3, Some(&Number(n))), Err(Num));
+            assert_eq!(verify(take(a, Some(1), None), b), Err(Num));
+            assert_eq!(verify(Err(Num), grid(1, &[Number(n)])), Err(Num));
+        }
+    }
+
+    #[test]
+    fn dates_compare_as_numeric_serials_in_sources_padding_and_captures() {
+        let date = CellValue::Date(setjoin_spreadsheet::ExcelDate::from_serial(42.5).unwrap());
+        let dates = grid(1, std::slice::from_ref(&date));
+        let cells = [Number(42.5), Number(42.5)];
+        let serials = grid(2, &cells);
+        assert_eq!(verify(wraprows(dates, 2, Some(&date)), serials), Ok(true));
+        assert_eq!(verify(choosecols(serials, &[1]), dates), Ok(true));
+        let truncated = [Number(42.)];
+        assert_eq!(
+            verify(choosecols(dates, &[1]), grid(1, &truncated)),
+            Ok(false)
+        );
     }
 
     #[test]
