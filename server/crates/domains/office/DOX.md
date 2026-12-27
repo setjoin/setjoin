@@ -700,6 +700,21 @@ Inspect both results or call `agrees()`. It compares worksheet errors, ranks,
 modes, integer quantiles and rounding exactly. Other numbers use a relative
 tolerance of 2e-11, tightened to 1e-12 outside 1e-100 through 1e100 in magnitude.
 No file access, runtime switch or native Excel qualification is involved.
+## X12 text verification (#1086)
+
+[`xlsx_text_format_verify`](src/xlsx_text_format_verify.rs) computes expected
+text or `#VALUE!` from already-coerced values in memory. Stage A takes flattened
+cells for `CONCAT` and `TEXTJOIN`, a single delimiter, and signed integer
+counts and positions. Inputs and outputs are limited to 32,767 UTF-16 units.
+Both joins and `REPT` check the complete length before allocating the result.
+`REPLACE` counts Unicode scalars from one. `SUBSTITUTE` matches literal,
+non-overlapping occurrences. `TRIM` collapses only ASCII spaces and `CLEAN`
+removes only C0 controls.
+
+`TEXT` checks finite numbers against the [X12 numeric formats](../../spreadsheet/DOX.md#x12-text-functions)
+with decimal ties rounded away from zero. It accepts up to 255 UTF-16 units
+of format text. Date and time formats and workbook evaluation are outside
+this verifier. The module's unit tests cover the limits and error cases.
 
 ## Pinned XLSX handoff (#1067)
 
