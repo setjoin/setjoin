@@ -661,6 +661,10 @@ mod tests {
             Some(match op {
                 Command::Folder(request) => {
                     let (name, result) = match request.command {
+                        FolderCommand::FolderSync if request.sync_key == SyncKey(0) => (
+                            "FolderSync",
+                            folder::Success::Changes(&[folder::Change::Add("in")]),
+                        ),
                         FolderCommand::FolderSync => ("FolderSync", folder::Success::Changes(&[])),
                         FolderCommand::FolderCreate { .. } => {
                             ("FolderCreate", folder::Success::Created("new"))
@@ -674,7 +678,11 @@ mod tests {
                     };
                     self.record(name);
                     Reply::Folder {
-                        next: SyncKey(8),
+                        next: if request.sync_key == SyncKey(0) {
+                            SyncKey(7)
+                        } else {
+                            SyncKey(8)
+                        },
                         result,
                     }
                 }
@@ -1136,6 +1144,148 @@ mod tests {
         )
         .await;
         store.check(&[]);
+    }
+
+    #[tokio::test]
+    async fn ascmd_mobile_lifecycle_dispatches_only_after_policy_ack() {
+        // [MS-ASCMD] and [MS-ASWBXML]. Independent wire fixtures for pages
+        // 14 (Provision), 7, 0, 13, 8 and 21. No client captures or encoder.
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        let mut options = request(Method::OPTIONS, PATH, "");
+        options.headers_mut().remove(POLICY_KEY);
+        let reply = ON
+            .handle(options, verify, Some(store.session(&mut device)))
+            .await;
+        let commands = reply.headers()["ms-asprotocolcommands"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(commands.split(',').any(|cmd| cmd == "Provision"));
+        assert!(check(reply, 200).await.is_empty());
+
+        let offer =
+            b"\x03\x01\x6a\0\0\x0e\x45\x46\x47\x48\x03MS-EAS-Provisioning-WBXML\0\x01\x01\x01\x01";
+        let ack = b"\x03\x01\x6a\0\0\x0e\x45\x46\x47\x48\x03MS-EAS-Provisioning-WBXML\0\x01\
+                    \x49\x031\0\x01\x4b\x031\0\x01\x01\x01\x01";
+        for (body, expected) in [
+            (
+                offer.as_slice(),
+                provision::Response::PolicyOffer(PolicyKey(1), POLICY.provision),
+            ),
+            (
+                ack.as_slice(),
+                provision::Response::Provisioned(PolicyKey(2)),
+            ),
+        ] {
+            let mut req = post("Provision", body);
+            req.headers_mut().remove(POLICY_KEY);
+            let reply = ON
+                .handle(req, verify, Some(store.session(&mut device)))
+                .await;
+            assert_eq!(
+                provision::Response::decode(&check(reply, 200).await),
+                Ok(expected)
+            );
+            if matches!(expected, provision::Response::PolicyOffer(..)) {
+                assert_eq!(device.provisioner.state(), provision::State::TempPolicyKey);
+                let mut req = post("Sync", "");
+                req.headers_mut()
+                    .insert(POLICY_KEY, HeaderValue::from_static("1"));
+                check(
+                    ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                        .await,
+                    403,
+                )
+                .await;
+            }
+        }
+        assert_eq!(device.provisioner.state(), provision::State::Active);
+        store.check(&[]);
+
+        let folders = b"\x03\x01\x6a\0\0\x07\x56\x52\x030\0\x01\x01";
+        let inbox = b"\x03\x01\x6a\0\0\x07\x56\x4c\x031\0\x01\x52\x037\0\x01\x4e\x57\x031\0\x01\
+                      \x4f\x48\x03in\0\x01\x49\x030\0\x01\x47\x03Mail\0\x01\x4a\x0312\0\x01\x01\x01\x01";
+        let sync = b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x03in\0\x01\x01\x01\x01";
+        let synced =
+            b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x038\0\x01\x52\x03in\0\x01\x4e\x031\0\x01\x01\x01\x01";
+        let idle = b"\x03\x01\x6a\0\0\x0d\x45\x47\x031\0\x01\x01";
+        let meet =
+            b"\x03\x01\x6a\0\0\x08\x47\x49\x4c\x031\0\x01\x46\x03in\0\x01\x48\x03inv\0\x01\x01\x01";
+        let accepted = b"\x03\x01\x6a\0\0\x08\x47\x4a\x48\x03inv\0\x01\x4b\x031\0\x01\x45\x03event\0\x01\x01\x01";
+        let smart =
+            b"\x03\x01\x6a\0\0\x15\x47\x51\x03R9\0\x01\x4b\x4c\x03in\0\x01\x4d\x032\0\x01\x01\
+                      \x50\xc3\x1bTo: a@example.org\r\n\r\nthanks\x01\x01";
+        for (cmd, body, expected, calls) in [
+            (
+                "FolderSync",
+                folders.as_slice(),
+                inbox.as_slice(),
+                &["FolderSync"][..],
+            ),
+            ("Sync", sync, synced, &["Sync", "publish"]),
+            ("Ping", PING, idle, &["Ping"]),
+            ("MeetingResponse", meet, accepted, &["MeetingResponse"]),
+            ("SmartReply", smart, b"", &["source", "submit"]),
+        ] {
+            assert!(commands.split(',').any(|name| name == cmd), "{cmd}");
+            let mut session = store.session(&mut device);
+            if cmd == "FolderSync" {
+                session.folder_key = SyncKey(0);
+            }
+            let reply = ON.handle(post(cmd, body), verify, Some(session)).await;
+            if !expected.is_empty() {
+                assert_eq!(reply.headers()[CONTENT_TYPE], WBXML);
+            }
+            assert_eq!(check(reply, 200).await.as_ref(), expected, "{cmd}");
+            store.check(calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn ascmd_rejects_ambiguous_or_stale_keys_and_revoked_grants_before_body_read() {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).unwrap();
+        activate(&store, &mut device, 1).await;
+        activate(&store, &mut device, 3).await;
+        // Key 2 was valid before renewal. Only 4 is current.
+        for cmd in [
+            "FolderSync",
+            "Sync",
+            "Ping",
+            "MeetingResponse",
+            "SmartReply",
+        ] {
+            for keys in [
+                &[][..],
+                &["0"],
+                &["2"],
+                &["3"],
+                &["04"],
+                &["invalid"],
+                &["4", "2"],
+                &["2", "4"],
+            ] {
+                let mut req = post(cmd, "");
+                req.headers_mut().remove(POLICY_KEY);
+                for &key in keys {
+                    req.headers_mut()
+                        .append(POLICY_KEY, HeaderValue::from_static(key));
+                }
+                let reply = ON
+                    .handle(unread(req), verify, Some(store.session(&mut device)))
+                    .await;
+                check(reply, 403).await;
+            }
+            let mut req = post(cmd, "");
+            req.headers_mut()
+                .insert(POLICY_KEY, HeaderValue::from_static("4"));
+            let mut session = store.session(&mut device);
+            session.live_binding = None;
+            check(ON.handle(unread(req), verify, Some(session)).await, 403).await;
+            store.check(&[]);
+        }
+        assert_eq!(device.provisioner.state(), provision::State::Active);
     }
 
     #[tokio::test]

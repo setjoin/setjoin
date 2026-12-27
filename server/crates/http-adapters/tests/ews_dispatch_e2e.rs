@@ -1,4 +1,5 @@
-//! Exercise public SOAP dispatch with conformance accounts and live mailbox grants.
+//! [MS-OXWSCORE] SOAP dispatch with hand-authored envelopes, conformance
+//! accounts and live mailbox grants. The host fixture records draft writes.
 #![forbid(unsafe_code)]
 
 use std::panic::{resume_unwind, AssertUnwindSafe};
@@ -22,8 +23,8 @@ use setjoin_http_adapters::{
 use setjoin_http_wire::{
     ews_batch_item_ops as items,
     ews_conversation::FolderId,
-    ews_delegate_ops as delegates, ews_dispatch as wire, ews_folder_perms as acl,
-    ews_oof_settings as oof,
+    ews_create_item as item, ews_delegate_ops as delegates, ews_dispatch as wire,
+    ews_folder_perms as acl, ews_oof_settings as oof,
     ews_soap::{Operation, SoapError},
     ews_sync_hierarchy as hierarchy, response,
 };
@@ -43,6 +44,7 @@ fn envelope(operation: &str) -> String {
 struct Host {
     tx: TxFactory,
     principal: MailboxPrincipal,
+    caller: delegates::Principal,
     email: String,
     vacation_enabled: bool,
     delegate_addresses: Vec<String>,
@@ -50,9 +52,14 @@ struct Host {
     inbox: FolderId,
     account: fixture::Account,
     reads: Mutex<Vec<(Operation, Vec<u8>)>>,
+    drafts: Mutex<Vec<(ActorId, MailboxId, String)>>,
 }
 
 async fn with_host(label: &str, check: impl AsyncFnOnce(&Host)) {
+    with_fixture(label, async |host, _| check(host).await).await;
+}
+
+async fn with_fixture(label: &str, check: impl AsyncFnOnce(&mut Host, &tokio_postgres::Client)) {
     let db = harness::Db::for_case(label).expect("requires a disposable conformance database");
     let tx = harness::request_tx(db.app_dsn(), 2).unwrap();
     let owner = db.connect().await.unwrap();
@@ -80,24 +87,27 @@ async fn with_host(label: &str, check: impl AsyncFnOnce(&Host)) {
             )
             .await
             .unwrap();
-        check(&Host {
+        let caller = delegates::Principal {
+            tenant_id: account.domain,
+            user_id: account.user,
+        };
+        let mut host = Host {
             tx,
             principal,
+            caller,
             email,
             vacation_enabled: row.get(1),
             delegate_addresses: row.get(2),
             directory: [acl::Account {
-                principal: acl::Principal {
-                    tenant_id: account.domain,
-                    user_id: account.user,
-                },
+                principal: caller,
                 sid: "S-1-5-21-1-2-3-1001",
             }],
             inbox: FolderId::Folder(account.inbox.to_string()),
             account: account.clone(),
             reads: Mutex::default(),
-        })
-        .await;
+            drafts: Mutex::default(),
+        };
+        check(&mut host, &owner).await;
     })
     .catch_unwind()
     .await;
@@ -108,6 +118,40 @@ async fn with_host(label: &str, check: impl AsyncFnOnce(&Host)) {
 }
 
 impl Host {
+    async fn grant_delegate(
+        &mut self,
+        db: &tokio_postgres::Client,
+        actor: &Host,
+        permission: &str,
+    ) {
+        let target = &self.account;
+        let inserted = db
+            .execute(
+                "INSERT INTO mailbox_delegates (mailbox_id, user_id, granted_by, permission)
+             VALUES ($1, $2, $3, $4)",
+                &[
+                    &target.mailbox,
+                    &actor.account.user,
+                    &target.user,
+                    &permission,
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted, 1);
+        self.principal = self
+            .tx
+            .mint_capability_mailbox(
+                actor.principal.actor(),
+                MailboxId::new(target.mailbox).unwrap(),
+                &actor.email,
+                IP,
+            )
+            .await
+            .unwrap();
+        self.caller = actor.caller;
+    }
+
     async fn post(
         &self,
         principal: &MailboxPrincipal,
@@ -154,7 +198,7 @@ impl EwsHost for Host {
             .mint_capability_mailbox(
                 self.principal.actor(),
                 self.principal.mailbox(),
-                &self.email,
+                &self.principal.audit_meta().email,
                 IP,
             )
             .await
@@ -206,6 +250,37 @@ impl EwsHost for Host {
         request: EwsRequest<'_>,
     ) -> Result<String, DispatchError> {
         assert_eq!(p, &self.principal);
+        if let EwsRequest::CreateItem(ref op) = request {
+            let item::Request::CreateItem {
+                disposition: item::MessageDisposition::SaveOnly,
+                saved_item_folder_id: Some(item::FolderId::Folder(folder)),
+                messages,
+            } = op
+            else {
+                panic!("expected a SaveOnly draft with an explicit destination")
+            };
+            let [message] = messages.as_slice() else {
+                panic!("expected one draft")
+            };
+            let from = message.from.as_ref().expect("explicit sender");
+            if p.require_mutate().is_err()
+                || folder.id != self.account.label.to_string()
+                || !from.email_address.eq_ignore_ascii_case(&self.email)
+            {
+                return Err(DispatchError::Forbidden);
+            }
+            self.drafts.lock().unwrap().push((
+                p.actor(),
+                p.mailbox(),
+                message.subject.clone().expect("draft subject"),
+            ));
+            let saved = item::ItemId {
+                id: "draft-1".into(),
+                change_key: Some("v1".into()),
+            };
+            return item::encode_response(op, &[item::ItemResult::Saved(&saved)])
+                .map_err(|_| DispatchError::Internal);
+        }
         let EwsRequest::Oof(oof::Request::GetUserOofSettings { mailbox }) = request else {
             panic!("unexpected OOF operation")
         };
@@ -236,7 +311,7 @@ impl EwsHost for Host {
         assert_eq!(p, &self.principal);
         let owner = self.directory[0];
         Some((
-            owner.principal,
+            self.caller,
             delegates::Mailbox {
                 owner: owner.principal,
                 mailbox_id: self.account.mailbox,
@@ -338,28 +413,48 @@ impl EwsHost for Host {
 const SYNC: &str = "<m:SyncFolderItems><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>\
     <m:SyncFolderId><t:DistinguishedFolderId Id='inbox'/></m:SyncFolderId>\
     <m:SyncState>YWJj</m:SyncState><m:MaxChangesReturned>25</m:MaxChangesReturned></m:SyncFolderItems>";
+const GET: &str = "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>\
+    <m:ItemIds><t:ItemId Id='aXRlbTE='/></m:ItemIds></m:GetItem>";
 const FIND: &str =
     "<m:FindFolder Traversal='Shallow'><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape>\
     </m:FolderShape><m:ParentFolderIds><t:DistinguishedFolderId Id='msgfolderroot'/>\
     </m:ParentFolderIds></m:FindFolder>";
 
 #[tokio::test]
-async fn read_operations_replay_the_complete_original_envelope_once() {
+async fn mailbox_lifecycle_replays_each_read_once_and_attributes_the_draft() {
     with_host("ewsread", async |host| {
-        // Dispatch admits SyncFolderItems even though the field codec has no implementation.
-        host.post(&host.principal, SYNC, StatusCode::NOT_IMPLEMENTED)
-            .await;
         let xml = host.post(&host.principal, FIND, StatusCode::OK).await;
         assert!(xml.contains("<m:FindFolderResponse>"));
         for id in [host.account.inbox, host.account.label] {
             assert!(xml.contains(&format!(r#"<t:FolderId Id="{id}"/>"#)));
         }
+        // Both operations reach the host. The field codec currently supports
+        // neither and must not return a successful empty sync or item.
+        for operation in [SYNC, GET] {
+            let body = host
+                .post(&host.principal, operation, StatusCode::NOT_IMPLEMENTED)
+                .await;
+            assert!(body.is_empty());
+        }
         assert_eq!(
             *host.reads.lock().unwrap(),
             [
-                (Operation::SyncFolderItems, envelope(SYNC).into_bytes()),
                 (Operation::FindFolder, envelope(FIND).into_bytes()),
+                (Operation::SyncFolderItems, envelope(SYNC).into_bytes()),
+                (Operation::GetItem, envelope(GET).into_bytes()),
             ]
+        );
+        let draft = create_draft(host.account.label, &host.email);
+        let xml = host.post(&host.principal, &draft, StatusCode::OK).await;
+        assert!(xml.contains(r#"<m:CreateItemResponseMessage ResponseClass="Success">"#));
+        assert!(xml.contains(r#"<t:ItemId Id="draft-1" ChangeKey="v1"/>"#));
+        assert_eq!(
+            *host.drafts.lock().unwrap(),
+            [(
+                host.principal.actor(),
+                host.principal.mailbox(),
+                "Trip & notes".to_owned()
+            )]
         );
     })
     .await;
@@ -375,6 +470,16 @@ fn get_oof(email: &str) -> String {
 fn get_delegate(email: &str) -> String {
     format!("<m:GetDelegate IncludePermissions='true'><m:Mailbox><t:EmailAddress>{email}</t:EmailAddress>\
         </m:Mailbox></m:GetDelegate>")
+}
+
+fn create_draft(folder: i64, from: &str) -> String {
+    format!(
+        "<m:CreateItem MessageDisposition='SaveOnly'>\
+        <m:SavedItemFolderId><t:FolderId Id='{folder}'/></m:SavedItemFolderId>\
+        <m:Items><t:Message><t:Subject>Trip &amp; notes</t:Subject>\
+        <t:From><t:Mailbox><t:EmailAddress>{from}</t:EmailAddress></t:Mailbox></t:From>\
+        </t:Message></m:Items></m:CreateItem>"
+    )
 }
 
 #[tokio::test]
@@ -415,10 +520,23 @@ async fn folder_adapter_evaluates_owner_permissions_without_delegated_send() {
 async fn rejects_another_mailbox_in_the_session_or_soap_target() {
     with_host("ewsowner", async |owner| {
         with_host("ewsother", async |other| {
-            owner
-                .post(&other.principal, FIND, StatusCode::UNAUTHORIZED)
-                .await;
+            let draft = create_draft(owner.account.label, &owner.email);
+            let settings = get_oof(&owner.email);
+            for operation in [FIND, SYNC, GET, &draft, &settings] {
+                owner
+                    .post(&other.principal, operation, StatusCode::UNAUTHORIZED)
+                    .await;
+            }
             assert!(owner.reads.lock().unwrap().is_empty());
+            for foreign in [
+                create_draft(other.account.label, &owner.email),
+                create_draft(owner.account.label, &other.email),
+            ] {
+                owner
+                    .post(&owner.principal, &foreign, StatusCode::FORBIDDEN)
+                    .await;
+            }
+            assert!(owner.drafts.lock().unwrap().is_empty());
             owner
                 .post(
                     &owner.principal,
@@ -433,6 +551,71 @@ async fn rejects_another_mailbox_in_the_session_or_soap_target() {
                     StatusCode::FORBIDDEN,
                 )
                 .await;
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn read_delegate_keeps_actor_and_target_distinct_until_revocation() {
+    with_fixture("ewstarget", async |host, db| {
+        with_host("ewsreader", async |reader| {
+            let owner = host.principal.clone();
+            let actor = reader.principal.actor();
+            let mailbox = owner.mailbox();
+            host.grant_delegate(db, reader, "read").await;
+            assert_eq!(host.principal.actor(), actor);
+            assert_eq!(host.principal.mailbox(), mailbox);
+            assert!(host.principal.require_owner().is_err());
+
+            // Neither the same mailbox under its owner nor the same actor
+            // in their personal mailbox identifies this delegated session.
+            for wrong in [&owner, &reader.principal] {
+                host.post(wrong, FIND, StatusCode::UNAUTHORIZED).await;
+            }
+            let xml = host.post(&host.principal, FIND, StatusCode::OK).await;
+            assert!(xml.contains(&format!(r#"<t:FolderId Id="{}"/>"#, host.account.inbox)));
+            host.post(
+                &host.principal,
+                &get_delegate(&host.email),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            let draft = create_draft(host.account.label, &host.email);
+            host.post(&host.principal, &draft, StatusCode::FORBIDDEN)
+                .await;
+            assert!(host.drafts.lock().unwrap().is_empty());
+            host.post(
+                &host.principal,
+                &get_oof(&reader.email),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+
+            assert_eq!(
+                db.execute(
+                    "DELETE FROM mailbox_delegates WHERE mailbox_id = $1 AND user_id = $2
+                     AND granted_by = $3 AND permission = 'read'",
+                    &[&mailbox.get(), &actor.get(), &owner.actor().get()],
+                )
+                .await
+                .unwrap(),
+                1
+            );
+            host.post(&host.principal, FIND, StatusCode::UNAUTHORIZED)
+                .await;
+            // A fresh calendar-only grant resolves the same actor and mailbox
+            // but cannot reach any of the generic mail read callbacks.
+            host.grant_delegate(db, reader, "manage_calendar").await;
+            for operation in [FIND, SYNC, GET] {
+                host.post(&host.principal, operation, StatusCode::FORBIDDEN)
+                    .await;
+            }
+            assert_eq!(
+                *host.reads.lock().unwrap(),
+                [(Operation::FindFolder, envelope(FIND).into_bytes())]
+            );
         })
         .await;
     })
