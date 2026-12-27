@@ -1,11 +1,12 @@
 //! Single-attachment ActiveSync ItemOperations and legacy GetAttachment.
 //!
-//! Resolve the opaque reference within the authenticated mailbox. Supply the
-//! prefix and inspection results from the same immutable blob as the read.
-//! Serialize each plan and read with device changes. Never cache a plan across
-//! requests or reuse it after a policy change or remote wipe.
+//! Use `FetchRequest::plan_for` to resolve a reference with fresh mailbox
+//! authority. Supply the prefix and inspection results from the same immutable
+//! blob as the read. Serialize each plan and read with grant and device changes.
+//! Never cache a plan across requests or reuse it after revocation.
 #![forbid(unsafe_code)]
 
+use crate::eas_smart_reply_mime::Owner;
 use crate::eas_sync::{self, DeviceState, ItemOperation, PolicyKey};
 use crate::wbxml::{self, Document, Node};
 
@@ -55,6 +56,29 @@ pub struct Attachment<'a> {
     pub zip: Option<ZipSummary>,
 }
 
+/// The grantee binds tenant, authenticated user and represented mailbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedGrant {
+    pub grantee: Owner,
+    pub can_read_attachments: bool,
+    pub revoked: bool,
+}
+
+/// Classify the mailbox from storage. A missing shared grant must never
+/// fall back to personal mailbox access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MailboxAccess {
+    Personal { owner_user_id: i64 },
+    Shared { grant: Option<SharedGrant> },
+}
+
+/// All fields come from the same lookup of the stored FileReference.
+pub struct ResolvedAttachment<'a> {
+    pub tenant_id: i64,
+    pub access: MailboxAccess,
+    pub attachment: Attachment<'a>,
+}
+
 /// Read exactly length bytes at offset. Header values apply to the attachment
 /// part or raw download. The outer ItemOperations response remains WBXML.
 #[derive(Debug, Eq, PartialEq)]
@@ -72,7 +96,7 @@ pub struct FetchPlan {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FetchRequest<'a> {
     file_reference: &'a str,
-    /// Zero-based inclusive endpoints.
+    /// Zero-based offset and checked byte count.
     range: Option<(u64, u64)>,
 }
 
@@ -91,18 +115,28 @@ fn parse_range(value: &str) -> Result<(u64, u64), Error> {
     }
     let (start, end) = value.split_once('-').ok_or(Error::InvalidRange)?;
     let (start, end) = (index(start)?, index(end)?);
-    if end < start || end >= MAX_ATTACHMENT_BYTES {
+    if end >= MAX_ATTACHMENT_BYTES {
         return Err(Error::InvalidRange);
     }
-    Ok((start, end))
+    let length = end
+        .checked_sub(start)
+        .and_then(|delta| delta.checked_add(1))
+        .ok_or(Error::InvalidRange)?;
+    if length > MAX_TRANSFER_BYTES {
+        return Err(Error::TransferTooLarge);
+    }
+    Ok((start, length))
 }
 
 impl<'a> FetchRequest<'a> {
     /// Decoded FileReference and optional ItemOperations Range ("first-last").
     pub fn item_operations(file_reference: &'a str, range: Option<&str>) -> Result<Self, Error> {
-        if file_reference.is_empty()
-            || file_reference.len() > MAX_REFERENCE_BYTES
-            || file_reference.contains(|c: char| c.is_control() || c.is_whitespace())
+        // Issued references are one opaque ASCII token. No path syntax,
+        // percent escapes, normalization or second round of URL decoding.
+        if !(1..=MAX_REFERENCE_BYTES).contains(&file_reference.len())
+            || !file_reference
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         {
             return Err(Error::InvalidReference);
         }
@@ -127,8 +161,35 @@ impl<'a> FetchRequest<'a> {
         self.file_reference
     }
 
-    /// Supply live device state and mailbox ID from authentication. A zero
-    /// server budget disables downloads. Never silently truncate a request.
+    /// Resolve every chunk under the authenticated tenant, user and target
+    /// mailbox. The resolver must read the current grant even on retries.
+    pub fn plan_for<'file>(
+        &self,
+        device: &DeviceState,
+        policy: PolicyKey,
+        actor: Owner,
+        max_transfer_bytes: u64,
+        resolve: impl FnOnce(Owner, &str) -> Option<ResolvedAttachment<'file>>,
+    ) -> Result<FetchPlan, Error> {
+        self.check_device(device, policy)?;
+        if actor.tenant_id <= 0 || actor.user_id <= 0 || actor.mailbox_id <= 0 {
+            return Err(Error::AccessDenied);
+        }
+        let file = resolve(actor, self.file_reference).ok_or(Error::AccessDenied)?;
+        let authorized = match file.access {
+            MailboxAccess::Personal { owner_user_id } => owner_user_id == actor.user_id,
+            MailboxAccess::Shared { grant } => {
+                grant.is_some_and(|g| g.grantee == actor && g.can_read_attachments && !g.revoked)
+            }
+        };
+        if file.tenant_id != actor.tenant_id || !authorized {
+            return Err(Error::AccessDenied);
+        }
+        self.plan_bytes(actor.mailbox_id, &file.attachment, max_transfer_bytes)
+    }
+
+    /// Lower-level planner for adapters that have already authorized the
+    /// tenant and mailbox grant before supplying the attachment.
     pub fn plan(
         &self,
         device: &DeviceState,
@@ -137,12 +198,25 @@ impl<'a> FetchRequest<'a> {
         attachment: &Attachment<'_>,
         max_transfer_bytes: u64,
     ) -> Result<FetchPlan, Error> {
+        self.check_device(device, policy)?;
+        self.plan_bytes(mailbox_id, attachment, max_transfer_bytes)
+    }
+
+    fn check_device(&self, device: &DeviceState, policy: PolicyKey) -> Result<(), Error> {
         let operation = ItemOperation::FetchAttachment {
             file_reference: self.file_reference,
         };
         device
             .item_operations(policy, &[operation])
-            .map_err(Error::Sync)?;
+            .map_err(Error::Sync)
+    }
+
+    fn plan_bytes(
+        &self,
+        mailbox_id: i64,
+        attachment: &Attachment<'_>,
+        max_transfer_bytes: u64,
+    ) -> Result<FetchPlan, Error> {
         if mailbox_id <= 0
             || mailbox_id != attachment.mailbox_id
             || self.file_reference != attachment.file_reference
@@ -154,17 +228,10 @@ impl<'a> FetchRequest<'a> {
         if !(1..=MAX_ATTACHMENT_BYTES).contains(&total) {
             return Err(Error::InvalidSize);
         }
-        let (offset, length) = match self.range {
-            None => (0, total),
-            Some((start, end)) if end < total => {
-                let length = end
-                    .checked_sub(start)
-                    .and_then(|delta| delta.checked_add(1))
-                    .ok_or(Error::InvalidRange)?;
-                (start, length)
-            }
-            Some(_) => return Err(Error::InvalidRange),
-        };
+        let (offset, length) = self.range.unwrap_or((0, total));
+        if length == 0 || offset.checked_add(length).is_none_or(|end| end > total) {
+            return Err(Error::InvalidRange);
+        }
         if length > max_transfer_bytes.min(MAX_TRANSFER_BYTES) {
             return Err(Error::TransferTooLarge);
         }
@@ -333,6 +400,11 @@ mod tests {
 
     const ACTIVE: PolicyKey = PolicyKey(2);
     const MAILBOX: i64 = 17;
+    const ACTOR: Owner = Owner {
+        tenant_id: 7,
+        user_id: 11,
+        mailbox_id: MAILBOX,
+    };
 
     fn device() -> DeviceState {
         let mut device = DeviceState::default();
@@ -395,10 +467,20 @@ mod tests {
 
     #[test]
     fn wbxml_rejects_ambiguous_fetches_and_bad_pages() {
+        let traversal = b"\x03\x01\x6a\x05../x\0\0\x14\x45\x46\x47\x03Mailbox\0\x01\
+            \0\x11\x51\x83\0\x01\x01\x01";
+        assert_eq!(
+            decode_item_operations(traversal),
+            Err(Error::InvalidReference)
+        );
         let start = b"\x03\x01\x6a\0\0\x14\x45\x46\x47\x03Mailbox\0\x01\0\x11\x51\x03part\0\x01";
         let decode =
             |tail: &[u8]| decode_item_operations(&[start.as_slice(), tail].concat()).map(|_| ());
         assert_eq!(decode(b"\x01\x01"), Ok(()));
+        assert_eq!(
+            decode(b"\0\x14\x48\x49\x030-8388608\0\x01\x01\x01\x01"),
+            Err(Error::TransferTooLarge)
+        );
         for bad in [
             &b"\x48\x49\x031-3\0\x01\x01\x01\x01"[..], // wrong page
             b"\0\x14\x48\x49\x030-1\0\x01\x49\x032-3\0\x01\x01\x01\x01",
@@ -465,14 +547,32 @@ mod tests {
 
     #[test]
     fn positive_mailbox_and_opaque_reference_must_match_exactly() {
+        let limit = "a".repeat(MAX_REFERENCE_BYTES);
+        assert!(FetchRequest::item_operations(&limit, None).is_ok());
+        assert!(FetchRequest::item_operations("Part_7-ref", None).is_ok());
         for bad in [
             "",
             " ",
+            ".",
+            "..",
+            "../part",
+            "part/../file",
+            r"..\part",
+            "/part",
+            "part:stream",
+            "%2e%2e%2fpart",
+            "%252E%252E%255Cpart",
+            "part\u{202e}",
+            "pa\u{7f}rt",
             "part\0",
             "part\r\n",
             " part",
             &"x".repeat(MAX_REFERENCE_BYTES + 1),
         ] {
+            assert_eq!(
+                FetchRequest::item_operations(bad, None),
+                Err(Error::InvalidReference)
+            );
             assert_eq!(
                 FetchRequest::get_attachment(bad, None),
                 Err(Error::InvalidReference)
@@ -492,6 +592,147 @@ mod tests {
         for reference in ["Part", "par", "part2", "%70art"] {
             file.file_reference = reference;
             assert_eq!(plan(&file, None, 10), Err(Error::AccessDenied));
+        }
+    }
+
+    #[test]
+    fn scoped_fetch_binds_the_resolved_tenant_user_mailbox_and_reference() {
+        let request = FetchRequest::item_operations("part", None).unwrap();
+        let device = device();
+        let resolve = || ResolvedAttachment {
+            tenant_id: ACTOR.tenant_id,
+            access: MailboxAccess::Personal {
+                owner_user_id: ACTOR.user_id,
+            },
+            attachment: attachment(),
+        };
+        let check = |file| {
+            request.plan_for(&device, ACTIVE, ACTOR, 5, |owner, reference| {
+                assert_eq!((owner, reference), (ACTOR, "part"));
+                file
+            })
+        };
+        assert!(check(Some(resolve())).is_ok());
+        assert_eq!(check(None), Err(Error::AccessDenied));
+        let mut wrong = resolve();
+        wrong.tenant_id += 1;
+        assert_eq!(check(Some(wrong)), Err(Error::AccessDenied));
+        let mut wrong = resolve();
+        wrong.attachment.mailbox_id += 1;
+        assert_eq!(check(Some(wrong)), Err(Error::AccessDenied));
+        let mut wrong = resolve();
+        wrong.attachment.file_reference = "Part";
+        assert_eq!(check(Some(wrong)), Err(Error::AccessDenied));
+        let mut wrong = resolve();
+        wrong.access = MailboxAccess::Personal { owner_user_id: 12 };
+        assert_eq!(check(Some(wrong)), Err(Error::AccessDenied));
+        for actor in [
+            Owner {
+                tenant_id: 0,
+                ..ACTOR
+            },
+            Owner {
+                mailbox_id: -1,
+                ..ACTOR
+            },
+            Owner {
+                user_id: 0,
+                ..ACTOR
+            },
+        ] {
+            assert_eq!(
+                request.plan_for(&device, ACTIVE, actor, 5, |_, _| unreachable!()),
+                Err(Error::AccessDenied)
+            );
+        }
+        assert_eq!(
+            request.plan_for(&device, PolicyKey(0), ACTOR, 5, |_, _| unreachable!()),
+            Err(Error::Sync(eas_sync::Error::InvalidPolicyKey))
+        );
+    }
+
+    #[test]
+    fn shared_reads_recheck_the_exact_grant_for_every_chunk_and_retry() {
+        let device = device();
+        let live = SharedGrant {
+            grantee: ACTOR,
+            can_read_attachments: true,
+            revoked: false,
+        };
+        let fetch = |range, grant| {
+            FetchRequest::item_operations("part", Some(range))?.plan_for(
+                &device,
+                ACTIVE,
+                ACTOR,
+                2,
+                |_, _| {
+                    Some(ResolvedAttachment {
+                        tenant_id: ACTOR.tenant_id,
+                        access: MailboxAccess::Shared { grant },
+                        attachment: attachment(),
+                    })
+                },
+            )
+        };
+        assert!(fetch("0-1", Some(live)).is_ok());
+        for range in ["0-1", "2-3", "5-6"] {
+            for grant in [
+                None,
+                Some(SharedGrant {
+                    revoked: true,
+                    ..live
+                }),
+                Some(SharedGrant {
+                    can_read_attachments: false,
+                    ..live
+                }),
+            ] {
+                assert_eq!(fetch(range, grant), Err(Error::AccessDenied));
+            }
+        }
+        for grantee in [
+            Owner {
+                tenant_id: 8,
+                ..ACTOR
+            },
+            Owner {
+                mailbox_id: 18,
+                ..ACTOR
+            },
+            Owner {
+                user_id: 12,
+                ..ACTOR
+            },
+        ] {
+            assert_eq!(
+                fetch("2-3", Some(SharedGrant { grantee, ..live })),
+                Err(Error::AccessDenied)
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_limits_apply_before_lookup_and_offsets_cannot_wrap() {
+        let exact = format!("0-{}", MAX_TRANSFER_BYTES - 1);
+        assert!(FetchRequest::item_operations("part", Some(&exact)).is_ok());
+        let too_long = format!("0-{MAX_TRANSFER_BYTES}");
+        assert_eq!(
+            FetchRequest::item_operations("part", Some(&too_long)),
+            Err(Error::TransferTooLarge)
+        );
+        assert_eq!(
+            FetchRequest::get_attachment("part", Some(&format!("bytes={too_long}"))),
+            Err(Error::TransferTooLarge)
+        );
+        for range in [(u64::MAX, 1), (1, u64::MAX), (0, 0)] {
+            let request = FetchRequest {
+                file_reference: "part",
+                range: Some(range),
+            };
+            assert_eq!(
+                request.plan(&device(), ACTIVE, MAILBOX, &attachment(), u64::MAX),
+                Err(Error::InvalidRange)
+            );
         }
     }
 

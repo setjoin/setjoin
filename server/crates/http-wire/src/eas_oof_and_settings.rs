@@ -1,4 +1,5 @@
-//! Server-side ActiveSync Settings, restricted to one Oof Get or Set.
+//! Server-side ActiveSync Settings, one Oof Get/Set, DeviceInformation Set
+//! or UserInformation Get per request.
 //! Serialize access with the authenticated mailbox's device partnership and
 //! persist denial/wipe transitions even on error. The host owns mailbox access,
 //! reply sanitization and committing Set before acknowledging it.
@@ -7,6 +8,7 @@
 //! independent of the per-message Enabled flags, including while disabled.
 #![forbid(unsafe_code)]
 
+use crate::autodiscover::validate_email;
 use crate::eas_policy::DeviceState;
 use crate::eas_provision::{self, PolicyKey, Provisioner};
 use crate::ews_oof_settings::OofSettings;
@@ -15,6 +17,10 @@ use crate::wbxml::{self, Document, Element, Node};
 
 /// Three full replies plus WBXML framing and scalar fields, including any table.
 pub const MAX_SETTINGS_BYTES: usize = 3 * MAX_REPLY_BYTES + 1024;
+pub const MAX_MODEL_BYTES: usize = 256;
+pub const MAX_OS_BYTES: usize = 128;
+pub const MAX_PHONE_BYTES: usize = 16;
+pub const MAX_USER_ADDRESSES: usize = 32;
 
 // MS-ASWBXML Settings code page, without the content bit.
 const PAGE: u8 = 0x12;
@@ -33,6 +39,18 @@ const APPLIES_TO_EXTERNAL_UNKNOWN: u8 = 0x10;
 const ENABLED: u8 = 0x11;
 const REPLY_MESSAGE: u8 = 0x12;
 const BODY_TYPE: u8 = 0x13;
+const DEVICE_INFORMATION: u8 = 0x16;
+const MODEL: u8 = 0x17;
+const IMEI: u8 = 0x18;
+const FRIENDLY_NAME: u8 = 0x19;
+const OS: u8 = 0x1a;
+const OS_LANGUAGE: u8 = 0x1b;
+const PHONE_NUMBER: u8 = 0x1c;
+const USER_INFORMATION: u8 = 0x1d;
+const EMAIL_ADDRESSES: u8 = 0x1e;
+const SMTP_ADDRESS: u8 = 0x1f;
+const USER_AGENT: u8 = 0x20;
+const MOBILE_OPERATOR: u8 = 0x22;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -43,6 +61,9 @@ pub enum Error {
     InvalidState,
     InvalidDuration,
     InvalidAudience,
+    ExternalReplyDenied,
+    InvalidDeviceInformation,
+    InvalidUserInformation,
     InvalidBodyType,
     InvalidReply,
     ReplyTooLarge,
@@ -78,6 +99,28 @@ pub struct Set<'a> {
 }
 
 impl Set<'_> {
+    /// Validate the complete replacement against the live tenant ceiling.
+    /// Even when Oof is off, enabled external slots could be activated later.
+    pub fn validate(&self, max_external: ExternalAudience) -> Result<(), Error> {
+        check_duration(self.state, self.duration)?;
+        for message in [self.internal, self.external_known, self.external_unknown]
+            .into_iter()
+            .flatten()
+        {
+            match message.reply {
+                Some(Reply::Text(text) | Reply::HtmlNeedsSanitization(text)) => check_reply(text)?,
+                None if message.enabled => return Err(Error::InvalidReply),
+                None => {}
+            }
+        }
+        match (max_external, self.external_audience()?) {
+            (_, ExternalAudience::None)
+            | (ExternalAudience::All, _)
+            | (ExternalAudience::Known, ExternalAudience::Known) => Ok(()),
+            _ => Err(Error::ExternalReplyDenied),
+        }
+    }
+
     /// EWS has one external body. Never widen unknown-only to All or silently
     /// discard a distinct enabled message. Disabled drafts do not grant access.
     pub fn external_audience(&self) -> Result<ExternalAudience, Error> {
@@ -92,10 +135,26 @@ impl Set<'_> {
     }
 }
 
+/// Self-reported inventory only. Never use it to establish device identity,
+/// provisioning compliance or authority to send SMS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceInformation<'a> {
+    pub model: &'a str,
+    pub os: &'a str,
+    pub imei: Option<&'a str>,
+    pub friendly_name: Option<&'a str>,
+    pub os_language: Option<&'a str>,
+    pub phone_number: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+    pub mobile_operator: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation<'a> {
     Get(BodyType),
     Set(Set<'a>),
+    DeviceInformationSet(DeviceInformation<'a>),
+    UserInformationGet,
 }
 
 /// Only a verified request can produce a success response.
@@ -110,6 +169,8 @@ pub struct Request<'a> {
 pub enum GetResponse<'a> {
     Text(OofSettings<'a>),
     SanitizedHtml(OofSettings<'a>),
+    /// Server-resolved SMTP addresses of the authenticated mailbox only.
+    UserInformation(&'a [&'a str]),
 }
 
 // Match the EWS UTC profile, including equivalent fractional spellings.
@@ -235,7 +296,6 @@ fn parse_message<'a>(doc: &Document<'a>, node: &Node<'a>, set: &mut Set<'a>) -> 
         [] if !enabled => None,
         [text, kind] => {
             let text = scalar(doc, text, REPLY_MESSAGE)?;
-            check_reply(text)?;
             Some(match body_type(doc, kind)? {
                 BodyType::Text => Reply::Text(text),
                 BodyType::Html => Reply::HtmlNeedsSanitization(text),
@@ -257,7 +317,11 @@ fn parse_message<'a>(doc: &Document<'a>, node: &Node<'a>, set: &mut Set<'a>) -> 
     Ok(())
 }
 
-fn parse_set<'a>(doc: &Document<'a>, fields: &[Node<'a>]) -> Result<Set<'a>, Error> {
+fn parse_set<'a>(
+    doc: &Document<'a>,
+    fields: &[Node<'a>],
+    max_external: ExternalAudience,
+) -> Result<Set<'a>, Error> {
     let [state, rest @ ..] = fields else {
         return Err(Error::InvalidState);
     };
@@ -277,7 +341,6 @@ fn parse_set<'a>(doc: &Document<'a>, fields: &[Node<'a>]) -> Result<Set<'a>, Err
         }
         _ => (None, rest),
     };
-    check_duration(state, duration)?;
     if messages.len() > 3 {
         return Err(Error::InvalidAudience);
     }
@@ -291,17 +354,82 @@ fn parse_set<'a>(doc: &Document<'a>, fields: &[Node<'a>]) -> Result<Set<'a>, Err
     for message in messages {
         parse_message(doc, message, &mut set)?;
     }
-    set.external_audience()?;
+    set.validate(max_external)?;
     Ok(set)
 }
 
-/// Verify fresh trusted device evidence and the final X-MS-PolicyKey before
-/// reading any WBXML. The body cannot select a mailbox or supply a policy key.
+fn parse_device<'a>(
+    doc: &Document<'a>,
+    fields: &[Node<'a>],
+) -> Result<DeviceInformation<'a>, Error> {
+    use Error::InvalidDeviceInformation;
+    let (mut model, mut os, mut imei, mut friendly_name) = (None, None, None, None);
+    let (mut os_language, mut phone_number, mut user_agent, mut mobile_operator) =
+        (None, None, None, None);
+    for field in fields {
+        let Node::Element(element) = field else {
+            return Err(InvalidDeviceInformation);
+        };
+        let (slot, limit) = match element.tag {
+            MODEL => (&mut model, MAX_MODEL_BYTES),
+            OS => (&mut os, MAX_OS_BYTES),
+            IMEI => (&mut imei, 15),
+            FRIENDLY_NAME => (&mut friendly_name, 256),
+            OS_LANGUAGE => (&mut os_language, 35),
+            PHONE_NUMBER => (&mut phone_number, MAX_PHONE_BYTES),
+            USER_AGENT => (&mut user_agent, 256),
+            MOBILE_OPERATOR => (&mut mobile_operator, 128),
+            _ => return Err(InvalidDeviceInformation),
+        };
+        let text = scalar(doc, field, element.tag)?;
+        if text.is_empty()
+            || text.len() > limit
+            || text.trim() != text
+            || text.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            || slot.replace(text).is_some()
+        {
+            return Err(InvalidDeviceInformation);
+        }
+    }
+    if let Some(phone) = phone_number {
+        let digits = phone.strip_prefix('+').unwrap_or(phone);
+        if !(1..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(InvalidDeviceInformation);
+        }
+    }
+    if imei.is_some_and(|id| id.len() != 15 || !id.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(InvalidDeviceInformation);
+    }
+    Ok(DeviceInformation {
+        model: model.ok_or(InvalidDeviceInformation)?,
+        os: os.ok_or(InvalidDeviceInformation)?,
+        imei,
+        friendly_name,
+        os_language,
+        phone_number,
+        user_agent,
+        mobile_operator,
+    })
+}
+
+/// Without an explicit tenant policy, never enable external replies.
 pub fn decode_request<'a>(
     bytes: &'a [u8],
     provisioner: &mut Provisioner<'_>,
     key: PolicyKey,
     device: &DeviceState<'_>,
+) -> Result<Request<'a>, Error> {
+    decode_request_with_policy(bytes, provisioner, key, device, ExternalAudience::None)
+}
+
+/// Verify fresh trusted device evidence and the final X-MS-PolicyKey before
+/// reading any WBXML. Serialize the tenant policy check with the Set commit.
+pub fn decode_request_with_policy<'a>(
+    bytes: &'a [u8],
+    provisioner: &mut Provisioner<'_>,
+    key: PolicyKey,
+    device: &DeviceState<'_>,
+    max_external: ExternalAudience,
 ) -> Result<Request<'a>, Error> {
     provisioner.verify(key, device).map_err(Error::Provision)?;
     if bytes.len() > MAX_SETTINGS_BYTES {
@@ -311,15 +439,22 @@ pub fn decode_request<'a>(
     if (doc.root.page, doc.root.tag) != (PAGE, SETTINGS) {
         return Err(Error::Malformed);
     }
-    let [oof] = doc.root.children.as_slice() else {
+    let [Node::Element(section)] = doc.root.children.as_slice() else {
         return Err(Error::Malformed);
     };
-    let [Node::Element(command)] = children(oof, OOF)? else {
+    let [Node::Element(command)] = section.children.as_slice() else {
         return Err(Error::Malformed);
     };
-    let operation = match (command.page, command.tag, command.children.as_slice()) {
-        (PAGE, GET, [kind]) => Operation::Get(body_type(&doc, kind)?),
-        (PAGE, SET, fields) => Operation::Set(parse_set(&doc, fields)?),
+    if section.page != PAGE || command.page != PAGE {
+        return Err(Error::Malformed);
+    }
+    let operation = match (section.tag, command.tag, command.children.as_slice()) {
+        (OOF, GET, [kind]) => Operation::Get(body_type(&doc, kind)?),
+        (OOF, SET, fields) => Operation::Set(parse_set(&doc, fields, max_external)?),
+        (DEVICE_INFORMATION, SET, fields) => {
+            Operation::DeviceInformationSet(parse_device(&doc, fields)?)
+        }
+        (USER_INFORMATION, GET, []) => Operation::UserInformationGet,
         _ => return Err(Error::Malformed),
     };
     Ok(Request { key, operation })
@@ -337,15 +472,15 @@ fn value(tag: u8, text: &str) -> Node<'_> {
     node(tag, vec![Node::Text(text)])
 }
 
-fn success(get: Option<Node<'_>>) -> Result<Vec<u8>, Error> {
-    let mut oof = vec![value(STATUS, "1")];
-    oof.extend(get);
+fn success(section: u8, get: Option<Node<'_>>) -> Result<Vec<u8>, Error> {
+    let mut result = vec![value(STATUS, "1")];
+    result.extend(get);
     let bytes = wbxml::encode(&Document {
         string_table: "",
         root: Element {
             page: PAGE,
             tag: SETTINGS,
-            children: vec![value(STATUS, "1"), node(OOF, oof)],
+            children: vec![value(STATUS, "1"), node(section, result)],
         },
     })
     .map_err(Error::Wire)?;
@@ -419,15 +554,31 @@ impl<'a> Request<'a> {
             .verify(self.key, device)
             .map_err(Error::Provision)?;
         let (settings, kind) = match (self.operation, response) {
+            (Operation::UserInformationGet, GetResponse::UserInformation(addresses)) => {
+                if !(1..=MAX_USER_ADDRESSES).contains(&addresses.len()) {
+                    return Err(Error::InvalidUserInformation);
+                }
+                let mut fields = Vec::with_capacity(addresses.len());
+                for &address in addresses {
+                    if address.len() > 254 || validate_email(address).is_err() {
+                        return Err(Error::InvalidUserInformation);
+                    }
+                    fields.push(value(SMTP_ADDRESS, address));
+                }
+                return success(
+                    USER_INFORMATION,
+                    Some(node(GET, vec![node(EMAIL_ADDRESSES, fields)])),
+                );
+            }
             (Operation::Get(BodyType::Text), GetResponse::Text(s)) => (s, "TEXT"),
             (Operation::Get(BodyType::Html), GetResponse::SanitizedHtml(s)) => (s, "HTML"),
             (Operation::Get(_), _) => return Err(Error::InvalidBodyType),
             _ => return Err(Error::Malformed),
         };
-        success(Some(get_fields(settings, kind)?))
+        success(OOF, Some(get_fields(settings, kind)?))
     }
 
-    /// A successful Set returns only the command and Oof status codes.
+    /// A successful Set returns only the command and section status codes.
     pub fn encode_set_response(
         self,
         provisioner: &mut Provisioner<'_>,
@@ -436,10 +587,11 @@ impl<'a> Request<'a> {
         provisioner
             .verify(self.key, device)
             .map_err(Error::Provision)?;
-        if !matches!(self.operation, Operation::Set(_)) {
-            return Err(Error::Malformed);
+        match self.operation {
+            Operation::Set(_) => success(OOF, None),
+            Operation::DeviceInformationSet(_) => success(DEVICE_INFORMATION, None),
+            _ => Err(Error::Malformed),
         }
-        success(None)
     }
 }
 
@@ -524,7 +676,14 @@ mod tests {
     }
 
     fn parse(bytes: &[u8]) -> Result<Operation<'_>, Error> {
-        Ok(decode_request(bytes, &mut active(), ACTIVE, &DEVICE)?.operation())
+        Ok(decode_request_with_policy(
+            bytes,
+            &mut active(),
+            ACTIVE,
+            &DEVICE,
+            ExternalAudience::All,
+        )?
+        .operation())
     }
 
     fn get(settings: OofSettings<'_>) -> Result<Vec<u8>, Error> {
@@ -536,16 +695,20 @@ mod tests {
         )
     }
 
-    fn request(commands: Vec<Node<'_>>) -> Vec<u8> {
+    fn section_request(section: u8, commands: Vec<Node<'_>>) -> Vec<u8> {
         wbxml::encode(&Document {
             root: Element {
                 page: PAGE,
                 tag: SETTINGS,
-                children: vec![node(OOF, commands)],
+                children: vec![node(section, commands)],
             },
             string_table: "",
         })
         .unwrap()
+    }
+
+    fn request(commands: Vec<Node<'_>>) -> Vec<u8> {
+        section_request(OOF, commands)
     }
 
     fn set(fields: Vec<Node<'_>>) -> Vec<u8> {
@@ -611,7 +774,9 @@ mod tests {
             message(APPLIES_TO_EXTERNAL_UNKNOWN, "0", "draft", "TEXT"),
         ]);
         let mut p = active();
-        let request = decode_request(&bytes, &mut p, ACTIVE, &DEVICE).unwrap();
+        let request =
+            decode_request_with_policy(&bytes, &mut p, ACTIVE, &DEVICE, ExternalAudience::Known)
+                .unwrap();
         let Operation::Set(s) = request.operation() else {
             panic!("expected Set")
         };
@@ -643,7 +808,210 @@ mod tests {
         let [_, result] = children(oof, OOF).unwrap() else {
             panic!("missing Get")
         };
-        parse_set(&doc, children(result, GET).unwrap()).unwrap()
+        parse_set(&doc, children(result, GET).unwrap(), ExternalAudience::All).unwrap()
+    }
+
+    #[test]
+    fn external_replies_require_explicit_tenant_permission_even_while_off() {
+        let known = message(APPLIES_TO_EXTERNAL_KNOWN, "1", "away", "TEXT");
+        let unknown = message(APPLIES_TO_EXTERNAL_UNKNOWN, "1", "away", "TEXT");
+        let mut p = active();
+        for state in ["0", "1", "2"] {
+            let mut fields = vec![value(OOF_STATE, state)];
+            if state == "2" {
+                fields.push(value(START_TIME, "2026-01-01T00:00:00Z"));
+                fields.push(value(END_TIME, "2026-01-01T00:00:01Z"));
+            }
+            fields.push(known.clone());
+            let known_only = set(fields.clone());
+            fields.push(unknown.clone());
+            let all = set(fields);
+            for bytes in [&known_only, &all] {
+                assert_eq!(
+                    decode_request(bytes, &mut p, ACTIVE, &DEVICE),
+                    Err(Error::ExternalReplyDenied)
+                );
+                assert!(parse(bytes).is_ok());
+            }
+            assert!(decode_request_with_policy(
+                &known_only,
+                &mut p,
+                ACTIVE,
+                &DEVICE,
+                ExternalAudience::Known
+            )
+            .is_ok());
+            assert_eq!(
+                decode_request_with_policy(&all, &mut p, ACTIVE, &DEVICE, ExternalAudience::Known),
+                Err(Error::ExternalReplyDenied)
+            );
+        }
+        let internal = set(vec![
+            value(OOF_STATE, "1"),
+            message(APPLIES_TO_INTERNAL, "1", "staff", "TEXT"),
+            message(APPLIES_TO_EXTERNAL_KNOWN, "0", "draft", "HTML"),
+        ]);
+        assert!(decode_request(&internal, &mut p, ACTIVE, &DEVICE).is_ok());
+    }
+
+    #[test]
+    fn direct_set_validation_checks_utc_order_and_saved_drafts() {
+        let start = "2028-02-29T00:00:00.01Z";
+        let mut settings = Set {
+            state: OofState::Scheduled,
+            duration: None,
+            internal: None,
+            external_known: None,
+            external_unknown: None,
+        };
+        let check = |s: Set<'_>| s.validate(ExternalAudience::None);
+        assert_eq!(check(settings), Err(Error::InvalidDuration));
+        for end in [
+            start,
+            "2028-02-29T00:00:00.0100Z",
+            "2028-02-29T00:00:00Z",
+            "2028-03-01T00:00:00+00:00",
+            "2028-02-30T00:00:00Z",
+        ] {
+            settings.duration = Some(Duration { start, end });
+            assert_eq!(check(settings), Err(Error::InvalidDuration));
+        }
+        settings.duration = Some(Duration {
+            start,
+            end: "2028-02-29T00:00:00.010000001Z",
+        });
+        assert_eq!(check(settings), Ok(()));
+        settings.internal = Some(Message {
+            enabled: true,
+            reply: None,
+        });
+        assert_eq!(check(settings), Err(Error::InvalidReply));
+        settings.internal = None;
+        let over = "é".repeat(MAX_REPLY_BYTES / 2 + 1);
+        settings.external_unknown = Some(Message {
+            enabled: false,
+            reply: Some(Reply::HtmlNeedsSanitization(&over)),
+        });
+        assert_eq!(check(settings), Err(Error::ReplyTooLarge));
+    }
+
+    #[test]
+    fn device_information_has_bounded_unique_inventory_fields() {
+        fn report(fields: Vec<Node<'_>>) -> Vec<u8> {
+            section_request(DEVICE_INFORMATION, vec![node(SET, fields)])
+        }
+        let model = "é".repeat(MAX_MODEL_BYTES / 2);
+        let os = "x".repeat(MAX_OS_BYTES);
+        let fields = vec![value(MODEL, &model), value(OS, &os)];
+        let mut good = fields.clone();
+        good.push(value(PHONE_NUMBER, "+123456789012345"));
+        good.push(value(IMEI, "123456789012345"));
+        let bytes = report(good);
+        let mut p = active();
+        let command = decode_request(&bytes, &mut p, ACTIVE, &DEVICE).unwrap();
+        let Operation::DeviceInformationSet(info) = command.operation() else {
+            panic!("expected device report")
+        };
+        assert_eq!(info.model, model);
+        assert_eq!(info.os, os);
+        assert_eq!(info.phone_number, Some("+123456789012345"));
+        assert_eq!(
+            command
+                .encode_set_response(&mut p, &DEVICE)
+                .unwrap()
+                .as_slice(),
+            b"\x03\x01\x6a\0\0\x12\x45\x46\x031\0\x01\x56\x46\x031\0\x01\x01\x01"
+        );
+        for bad in [
+            vec![],
+            vec![value(MODEL, "phone")],
+            vec![value(OS, "os")],
+            vec![value(MODEL, ""), value(OS, "os")],
+            vec![value(MODEL, &format!("{model}x")), value(OS, "os")],
+            vec![value(MODEL, "phone"), value(OS, &format!("{os}x"))],
+        ] {
+            assert!(parse(&report(bad)).is_err());
+        }
+        for (tag, text) in [
+            (MODEL, "duplicate"),
+            (IMEI, "12345678901234a"),
+            (PHONE_NUMBER, "1234567890123456"),
+            (PHONE_NUMBER, "+"),
+            (USER_AGENT, "a\r\nb"),
+            (FRIENDLY_NAME, "   "),
+            (OS_LANGUAGE, &"a".repeat(36)),
+            (MOBILE_OPERATOR, &"a".repeat(129)),
+            (SMTP_ADDRESS, "other@example.org"),
+            (0x21, "1"), // EnableOutboundSMS is outside the inventory profile.
+        ] {
+            let mut bad = fields.clone();
+            bad.push(value(tag, text));
+            assert!(parse(&report(bad)).is_err());
+        }
+        assert!(parse(&section_request(
+            DEVICE_INFORMATION,
+            vec![node(GET, vec![])]
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn user_information_only_accepts_empty_get_and_bounded_server_addresses() {
+        const GET_USER: &[u8] = b"\x03\x01\x6a\0\0\x12\x45\x5d\x07\x01\x01";
+        assert_eq!(parse(GET_USER), Ok(Operation::UserInformationGet));
+        for command in [
+            node(SET, vec![]),
+            node(GET, vec![value(SMTP_ADDRESS, "other@example.org")]),
+        ] {
+            assert!(parse(&section_request(USER_INFORMATION, vec![command])).is_err());
+        }
+        let encode = |addresses: &[&str]| {
+            let mut p = active();
+            decode_request(GET_USER, &mut p, ACTIVE, &DEVICE)?.encode_get_response(
+                &mut p,
+                &DEVICE,
+                GetResponse::UserInformation(addresses),
+            )
+        };
+        let address = "u@example.org";
+        let bytes = encode(&[address; MAX_USER_ADDRESSES]).unwrap();
+        let doc = wbxml::decode(&bytes).unwrap();
+        let [_, section] = doc.root.children.as_slice() else {
+            panic!()
+        };
+        let [_, result] = children(section, USER_INFORMATION).unwrap() else {
+            panic!()
+        };
+        let [list] = children(result, GET).unwrap() else {
+            panic!()
+        };
+        let values = children(list, EMAIL_ADDRESSES).unwrap();
+        assert_eq!(values.len(), MAX_USER_ADDRESSES);
+        assert!(values
+            .iter()
+            .all(|v| scalar(&doc, v, SMTP_ADDRESS) == Ok(address)));
+        let invalid = Err(Error::InvalidUserInformation);
+        assert_eq!(encode(&[]), invalid);
+        assert_eq!(encode(&[address; MAX_USER_ADDRESSES + 1]), invalid);
+        let exact = format!(
+            "{}@{}.{}.{}.org",
+            "a".repeat(64),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(57)
+        );
+        assert_eq!(exact.len(), 254);
+        assert!(encode(&[&exact]).is_ok());
+        assert_eq!(encode(&[&format!("{exact}x")]), invalid);
+        for bad in ["", "a\r\n@example.org", "x", &"a".repeat(255)] {
+            assert_eq!(encode(&[address, bad]), invalid);
+        }
+        let mut p = active();
+        let request = decode_request(GET_USER, &mut p, ACTIVE, &DEVICE).unwrap();
+        assert_eq!(
+            request.encode_set_response(&mut p, &DEVICE),
+            Err(Error::Malformed)
+        );
     }
 
     #[test]
@@ -707,6 +1075,16 @@ mod tests {
             ],
         );
         let bytes = set(vec![value(OOF_STATE, "0"), both]);
+        assert_eq!(
+            decode_request_with_policy(
+                &bytes,
+                &mut active(),
+                ACTIVE,
+                &DEVICE,
+                ExternalAudience::Known
+            ),
+            Err(Error::ExternalReplyDenied)
+        );
         let Operation::Set(s) = parse(&bytes).unwrap() else {
             panic!()
         };
