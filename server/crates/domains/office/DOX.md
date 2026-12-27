@@ -419,3 +419,11 @@ in-memory store for the object bytes. It exercises simultaneous saves,
 both refs, retries, reopen and further editing, quota, failed storage,
 permission revocation, fencing and lock rejection. It does not qualify S3
 or a native spreadsheet application.
+
+## Third-party sidecar catalog
+
+[`craft_sidecar_catalog`](src/craft_sidecar_catalog.rs) records the 20 default-OFF
+Apache-2.0 `storytold` apps in [ARCH-048](../../../../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md).
+Four core engines and 15 third-party sidecars are eligible for server use.
+`boxcraft` is operator-desktop-only. AGPL-3.0 `tokencraft` is excluded.
+Validation checks metadata only and never starts or enables an engine.

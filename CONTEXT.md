@@ -4,11 +4,44 @@ Use these terms consistently. The [decision index](docs/README.md#decisions) exp
 
 ## Product name
 
-The platform's official names are **setjoin** (English, /ˈsɛt dʒɔɪn/) and **集合** (Chinese, *Jí Hé* — 集 gather/collect/set + 合 join/unite). Company and product share the name. Primary domain: **setjoin.com** (no `.cn` — the product is self-hosted, ICP filing is the customer's).
+The company and product share the English name **setjoin** / **Setjoin** (/ˈsɛt dʒɔɪn/) and the Chinese name **合集集** (*Hé Jí Jí*). The user chose 合集集 as a playful nod to Microsoft. **集合** (*Jí Hé*) is the historical form. The primary domain is **setjoin.com**. Self-hosting customers handle their own ICP filings. There is no `.cn` domain.
 
 The reverse domain **`com.setjoin`** is **frozen**: it is the root prefix every client identifier derives from — iOS/Android bundle IDs & package names (`com.setjoin.mail`, `com.setjoin.guard`), the iOS Keychain access group (`com.setjoin.shared`) and App Group (`group.com.setjoin.shared`), the JMAP capability URN prefix (`urn:setjoin:`), and the deep-link scheme (`setjoin://`). These are embedded in App Store records, Keychain, APNs topics, and installer GUIDs — changing them after first release forces an uninstall/reinstall (local cache loss).
 
 - _Avoid_: the superseded codenames **Prism** (2025 dev codename), **Lumio** / **聚办**, and **Atlumio** / `atlumio.com` / `com.atlumio` (all retired 2026-05-31).
+
+### 10-App Naming Table (Scheme B)
+
+The English app family uses the `*Set` suffix. Formal Chinese names use the shorter prefix 合集. In the UI and sidebar, pair two-character labels (or `PDF`) with Microsoft Office/Fluent-style icons depicting the content. Never use a single Hanzi as a logo. See [ARCH-048](docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md).
+
+| English (`*Set`) | Formal Chinese (Scheme B) | Normal UI / Sidebar label |
+| --- | --- | --- |
+| `MailSet` | 合集邮件 | 邮件 |
+| `WordSet` | 合集文档 | 文档 |
+| `GridSet` | 合集表格 | 表格 |
+| `SlideSet` | 合集演示 | 演示 |
+| `PdfSet` | 合集 PDF | PDF |
+| `NoteSet` | 合集笔记 | 笔记 |
+| `DriveSet` | 合集云盘 | 云盘 |
+| `MeetSet` | 合集会议 | 会议 |
+| `MigrateSet` | 合集迁移 | 迁移 |
+| `FlowSet` | 合集流程 | 流程 |
+
+## PdfSet
+
+The suite's tenth app. P01 fails closed with three outcomes — `SafeEditable`, `ReadOnly` or `Rejected`. Only `SafeEditable` permits editing. Signed, encrypted, scripted, XFA and `/ObjStm` PDFs downgrade to `ReadOnly`. Saving a redacted copy requires a successful `audit` with zero faux redactions (covered content that remains recoverable).
+
+## Envelope Encryption
+
+An outer encryption layer around an already-signed PDF. Decryption restores the exact signed bytes, preserving the validity of the original signature.
+
+## Delete-Protected Version
+
+A Drive version tagged by its owner or a space admin to prevent deletion. Protection applies if **any** of the tag, Legal Hold or WORM is active. Clearing the tag cannot override either retention rule. Deleting the file removes only unprotected versions. Protected versions retain strong SHA-256 references tracked by [the blob reference manifest](config/blob-reference-manifest.json).
+
+## Third-Party Sidecar App
+
+An isolated, headless Apache-2.0 engine registered default-OFF in the [Office catalog](server/crates/domains/office/src/craft_sidecar_catalog.rs). Its dependency graph must contain zero account, cloud, GUI or HTTP-server crates. AGPL-3.0 apps are excluded.
 
 ## ScheduledAction
 

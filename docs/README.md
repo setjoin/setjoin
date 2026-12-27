@@ -56,6 +56,7 @@ For durable technical decisions, follow the [ADR directory](adr/). Both records 
 | [ARCH-012 · offline-core: one app-agnostic encrypted-store substrate (guard-core stays security-only)](adr/ARCH-012-offline-core-app-agnostic-store.md) | The native offline storage boundary |
 | [ARCH-019 · Transactional updater and recovery](adr/ARCH-019-transactional-updater-recovery-boundary.md) | Superseded by [ARCH-042](adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md). Check [W4](https://github.com/setjoin/setjoin/issues/801) for delivery. |
 | [ARCH-039 · Agent Access Door](adr/ARCH-039-agent-access-door.md) | Delegated actions, confirmation and auditing |
+| [ARCH-048 · Ten-App Suite, Sidecar Engines and Exchange Clean Room](adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md) | Scheme B naming, PdfSet safeguards, Office engine qualification, the default-OFF catalog and Exchange GA evidence |
 | [DES-005 · SMTP Outbound Auth](adr/DES-005-smtp-outbound-auth.md) | Accepted |
 
 ### Historical issue numbers
