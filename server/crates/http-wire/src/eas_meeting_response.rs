@@ -1,7 +1,10 @@
 //! Bounded validation of decoded ActiveSync MeetingResponse and ComposeMail
-//! requests. The caller authorizes the referenced items and commits each send
-//! and its ClientId receipt together for the authenticated mailbox and device.
+//! requests. Bind meeting answers to a live invitation with `validate_for`.
+//! The caller consumes the pending invitation atomically with the response
+//! and commits each ComposeMail send with its ClientId receipt.
 #![forbid(unsafe_code)]
+
+use crate::eas_smart_reply_mime::Owner;
 
 pub const MAX_ID_BYTES: usize = 256;
 pub const MAX_CLIENT_ID_BYTES: usize = 40;
@@ -17,6 +20,8 @@ pub enum Error {
     InvalidRequestId,
     InvalidUserResponse,
     InvalidProposedTime,
+    AccessDenied,
+    InvalidTransition,
     InvalidClientId,
     InvalidSource,
     InvalidReplaceMime,
@@ -55,6 +60,23 @@ pub struct MeetingResponse<'a> {
     pub proposed_end_ms: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvitationState {
+    Pending,
+    Answered(UserResponse),
+    Cancelled,
+    Superseded,
+}
+
+/// The current attendee copy from the store, independent of the wire fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Invitation<'a> {
+    pub owner: Owner,
+    pub collection_id: &'a str,
+    pub request_id: &'a str,
+    pub state: InvitationState,
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() <= MAX_ID_BYTES
         && !id.is_empty()
@@ -63,8 +85,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl MeetingResponse<'_> {
-    /// A tentative or declining attendee can propose a different time.
-    /// Both endpoints must be present and the end must follow the start.
+    /// Wire syntax only. This profile does not support proposing a new time.
     pub fn validate(&self) -> Result<UserResponse, Error> {
         if !valid_id(self.collection_id) {
             return Err(Error::InvalidCollectionId);
@@ -73,13 +94,33 @@ impl MeetingResponse<'_> {
             return Err(Error::InvalidRequestId);
         }
         let response = UserResponse::try_from(self.user_response)?;
-        match (self.proposed_start_ms, self.proposed_end_ms) {
-            (None, None) => Ok(response),
-            (Some(start), Some(end)) if response != UserResponse::Accept && start < end => {
-                Ok(response)
-            }
-            _ => Err(Error::InvalidProposedTime),
+        if self.proposed_start_ms.is_some() || self.proposed_end_ms.is_some() {
+            return Err(Error::InvalidProposedTime);
         }
+        Ok(response)
+    }
+
+    /// Check the authenticated mailbox before revealing invitation state.
+    /// A changed answer needs a fresh request, even for the same meeting.
+    pub fn validate_for(
+        &self,
+        actor: Owner,
+        invitation: &Invitation<'_>,
+    ) -> Result<UserResponse, Error> {
+        let response = self.validate()?;
+        if actor.tenant_id <= 0
+            || actor.user_id <= 0
+            || actor.mailbox_id <= 0
+            || invitation.owner != actor
+            || invitation.collection_id != self.collection_id
+            || invitation.request_id != self.request_id
+        {
+            return Err(Error::AccessDenied);
+        }
+        if invitation.state != InvitationState::Pending {
+            return Err(Error::InvalidTransition);
+        }
+        Ok(response)
     }
 }
 
@@ -230,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn only_tentative_and_decline_allow_increasing_proposals() {
+    fn proposals_are_rejected_even_for_tentative_and_decline() {
         let proposal = |user_response, proposed_start_ms, proposed_end_ms| {
             MeetingResponse {
                 user_response,
@@ -241,16 +282,120 @@ mod tests {
             .validate()
         };
         let invalid = Err(Error::InvalidProposedTime);
-        assert_eq!(proposal(1, Some(1), Some(2)), invalid);
-        for code in [2, 3] {
+        for code in 1..=3 {
             assert_eq!(proposal(code, None, Some(1)), invalid);
             assert_eq!(proposal(code, Some(1), None), invalid);
             assert_eq!(proposal(code, Some(1), Some(1)), invalid);
             assert_eq!(proposal(code, Some(2), Some(1)), invalid);
+            assert_eq!(proposal(code, Some(1), Some(2)), invalid);
+        }
+    }
+
+    const ACTOR: Owner = Owner {
+        tenant_id: 7,
+        user_id: 11,
+        mailbox_id: 17,
+    };
+    const INVITATION: Invitation<'static> = Invitation {
+        owner: ACTOR,
+        collection_id: MEETING.collection_id,
+        request_id: MEETING.request_id,
+        state: InvitationState::Pending,
+    };
+
+    #[test]
+    fn only_the_exact_attendee_copy_can_be_answered() {
+        for owner in [
+            Owner {
+                tenant_id: 8,
+                ..ACTOR
+            },
+            Owner {
+                mailbox_id: 18,
+                ..ACTOR
+            },
+            Owner {
+                user_id: 12,
+                ..ACTOR
+            },
+        ] {
+            let other = Invitation {
+                owner,
+                ..INVITATION
+            };
             assert_eq!(
-                proposal(code, Some(1), Some(2)),
+                MEETING.validate_for(ACTOR, &other),
+                Err(Error::AccessDenied)
+            );
+        }
+        for owner in [
+            Owner {
+                tenant_id: 0,
+                ..ACTOR
+            },
+            Owner {
+                mailbox_id: -1,
+                ..ACTOR
+            },
+            Owner {
+                user_id: 0,
+                ..ACTOR
+            },
+        ] {
+            let invalid = Invitation {
+                owner,
+                ..INVITATION
+            };
+            assert_eq!(
+                MEETING.validate_for(owner, &invalid),
+                Err(Error::AccessDenied)
+            );
+        }
+        for other in [
+            Invitation {
+                collection_id: "Calendar",
+                ..INVITATION
+            },
+            Invitation {
+                request_id: "5:420",
+                state: InvitationState::Cancelled,
+                ..INVITATION
+            },
+        ] {
+            assert_eq!(
+                MEETING.validate_for(ACTOR, &other),
+                Err(Error::AccessDenied)
+            );
+        }
+    }
+
+    #[test]
+    fn only_pending_invitations_can_transition_once() {
+        for code in 1..=3 {
+            let request = MeetingResponse {
+                user_response: code,
+                ..MEETING
+            };
+            assert_eq!(
+                request.validate_for(ACTOR, &INVITATION),
                 UserResponse::try_from(code)
             );
+            for state in [
+                InvitationState::Answered(UserResponse::Accept),
+                InvitationState::Answered(UserResponse::Tentative),
+                InvitationState::Answered(UserResponse::Decline),
+                InvitationState::Cancelled,
+                InvitationState::Superseded,
+            ] {
+                let stored = Invitation {
+                    state,
+                    ..INVITATION
+                };
+                assert_eq!(
+                    request.validate_for(ACTOR, &stored),
+                    Err(Error::InvalidTransition)
+                );
+            }
         }
     }
 

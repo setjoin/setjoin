@@ -91,6 +91,18 @@ and Problem instances. A path plus sign stays literal. Byte-oriented helpers
 preserve opaque octets. The [Edge router](../edge-contract/DOX.md) owns the
 shared percent decoder.
 
+### ActiveSync secondary commands (#1562)
+
+MeetingResponse rejects either proposed time, including on tentative replies.
+ItemOperations and GetAttachment accept only opaque ASCII references matching
+`[A-Za-z0-9_-]+`. Once both endpoints pass validation, a span exceeding the
+wire transfer limit fails before lookup with `TransferTooLarge`.
+See [device admission](../domains/devices/DOX.md#activesync-attachment-admission-1562).
+
+Settings rejects controls, line and paragraph separators, U+FFFE, U+FFFF,
+and bidirectional formatting characters U+202A–U+202E and U+2066–U+2069
+in every DeviceInformation field.
+
 ## Responses
 
 Gateway response builders apply the listener security headers, request ID and cache policy. On HTTP/1, GET responses up to 2048 bytes carry Content-Length and larger responses use chunked transfer. HEAD responses suppress the body. The separate replacement-body helper keeps fixed-length framing.

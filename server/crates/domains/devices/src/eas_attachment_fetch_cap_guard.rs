@@ -57,6 +57,17 @@ pub enum Denial {
     Capacity,
 }
 
+impl Denial {
+    fn from_wire(error: wire::Error) -> Self {
+        match error {
+            wire::Error::InvalidReference => Self::InvalidReference,
+            wire::Error::InvalidRange => Self::InvalidRange,
+            wire::Error::TransferTooLarge => Self::TooLarge,
+            _ => Self::ContentBlocked,
+        }
+    }
+}
+
 // Audit column of admin-identity's private PERM_CLASSES, including shared reads.
 const AUDIT: &[&str] = &[
     "users.read",
@@ -255,8 +266,8 @@ impl Request<'_> {
         if self.range.is_some() && !policy.allow_ranges {
             return Err(Denial::InvalidRange);
         }
-        let fetch = FetchRequest::get_attachment(self.reference, self.range)
-            .map_err(|_| Denial::InvalidRange)?;
+        let fetch =
+            FetchRequest::get_attachment(self.reference, self.range).map_err(Denial::from_wire)?;
         let file = resolve(self.binding, self.reference).ok_or(Denial::InvalidReference)?;
         let attachment = file.attachment;
         if file.binding != self.binding
@@ -289,11 +300,7 @@ impl Request<'_> {
                 &attachment,
                 policy.max_range_bytes,
             )
-            .map_err(|error| match error {
-                wire::Error::InvalidRange => Denial::InvalidRange,
-                wire::Error::TransferTooLarge => Denial::TooLarge,
-                _ => Denial::ContentBlocked,
-            })?;
+            .map_err(Denial::from_wire)?;
         if plan.offset > policy.max_offset
             || plan.length == 0
             || plan
@@ -983,6 +990,16 @@ mod tests {
         let sync = provisioned();
         let mut g = guard();
         let mut facts = live(&sync, 1);
+        let oversized = format!("bytes=0-{MAX_TRANSFER_BYTES}");
+        let req = Request {
+            range: Some(&oversized),
+            ..request()
+        };
+        assert_eq!(
+            g.admit(access(), facts, req, 1, |_, _| unreachable!())
+                .err(),
+            Some(TooLarge)
+        );
         for range in [
             "bytes=0-6",
             "bytes=6-6",

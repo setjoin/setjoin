@@ -45,6 +45,13 @@ Run `suite_admin` with the `devices::` and `mam::` groups against PostgreSQL.
 These tests check both steps of retries, scoped access, HEAD framing,
 side effects and the outcome of lost commit acknowledgements.
 
+### ActiveSync attachment admission (#1562)
+
+Both attachment capability guards map [wire](../../http-wire/DOX.md#activesync-secondary-commands-1562)
+`TransferTooLarge` to `Denial::TooLarge` during parsing and transfer planning.
+Malformed ranges and ranges outside the object return `Denial::InvalidRange`.
+Reject spans above the wire transfer limit before invoking the attachment resolver.
+
 ### EAS and MDM client versions
 
 [ClientVersionPolicy](src/client_version_policy.rs) evaluates an effective
