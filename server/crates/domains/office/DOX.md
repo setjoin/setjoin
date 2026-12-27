@@ -1080,6 +1080,25 @@ The profile covers `AVERAGE`, `AVERAGEIF`, `AVERAGEIFS`, `COUNT`, `COUNTA`,
 allows 255 UTF-16 units. A call shares 4 MiB of text and four million wildcard
 steps. Exceeding a resource budget refuses verification. Misaligned ranges
 give `#VALUE!`. The module's synthetic tests leave native Excel parity pending.
+## X04 numeric verifier (#1083)
+
+[`xlsx_math_matrix_verify`](src/xlsx_math_matrix_verify.rs) checks numeric
+arguments in memory. Stage A adds no runtime wiring. `FACT`, `COMBIN`,
+`COMBINA` and `PERMUT` truncate nonnegative inputs below 2^53 toward zero.
+`SERIESSUM` takes 1 to 65,536 coefficients in row-major order. The initial
+exponent, step and every generated exponent have an absolute limit of
+1,000,000. Zero raised to a negative power yields `#DIV/0!`.
+
+`MMULT`, `MDETERM` and `MINVERSE` require nonempty rectangular matrices up to
+64 by 64. Shape errors yield `#VALUE!`. Oversized matrices and non-finite
+numbers yield `#NUM!`. For singular matrices, `MDETERM` returns zero and
+`MINVERSE` returns `#NUM!`, matching the [worksheet evaluator](../../spreadsheet/DOX.md#x04-worksheet-functions).
+After row normalization, let `c` be the original normalized column maximum
+and `n` the matrix order. A zero row or a pivot magnitude at or below
+`n * f64::EPSILON * c` indicates singularity. For nonsingular matrices, both
+functions return `#NUM!` if any pivot magnitude is at or below `1e-12 * c`.
+Every entry of `MMULT(A, MINVERSE(A))` must match the identity within 1e-12
+absolute error before the verifier returns the inverse.
 
 ## MS Compatibility gradient (#1535)
 
