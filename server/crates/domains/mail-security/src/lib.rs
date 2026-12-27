@@ -33,6 +33,7 @@ pub mod dkim_key_rotation_plan;
 pub mod dkim_rotation_ledger;
 pub mod dkim_selector_expiry_guard;
 pub mod dkim_selector_guard;
+pub mod dkim_selector_rot_cap_guard;
 pub mod dlp;
 pub mod dmarc;
 pub mod dmarc_align_policy_guard;

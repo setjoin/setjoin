@@ -20,6 +20,7 @@ pub use watchers::Watchers;
 mod gate;
 pub mod html_meta_refresh_guard;
 pub mod ole_cfb_fat_loop_guard;
+pub mod pdf_js_action_block_guard;
 mod suppressed;
 pub mod zip_slip_archive_path_guard;
 pub use gate::{
