@@ -204,6 +204,24 @@ references after locking blob and GC state. A failed batch creates no page.
 The download handler resolves again after registration and before headers.
 Session loss or a membership reduction interrupts pending object reads.
 
+## Offline page edits (E06, #1110)
+
+`src/note_offline_merge.rs` models one client's queue in memory for one
+tenant, user and nonzero session epoch. Enqueue canonical page-save fields
+with the observed server revision and a positive, strictly increasing client
+sequence. A full queue rejects the new edit without evicting earlier drafts.
+
+On each reconnect supply a fresh verified session, effective edit permission
+for the exact page and a trusted head. Process edits in order within each
+page. Denial, stale sessions, a head behind the base and revision overflow
+leave the queue and head intact. Matching revisions advance the head and
+return its previous fields. A newer head stays intact and the result carries
+the complete local conflict copy with its source, actor, sequence and revisions.
+
+Stage A has no live wiring. Keep durable drafts until the reducer confirms
+the save or sibling creation under current permissions and the expected head.
+`feature.notes` stays OFF.
+
 ## Freeform canvas (E07, #1111)
 
 `src/note_canvas_layout.rs` provides a separate Stage A preflight for one
