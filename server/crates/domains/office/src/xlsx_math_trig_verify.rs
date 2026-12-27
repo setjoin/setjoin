@@ -11,7 +11,8 @@ fn finite(value: f64) -> Result<f64, &'static str> {
 }
 
 /// Evaluate a canonical uppercase worksheet name with Excel argument order.
-/// A wrong argument count yields `#VALUE!`. Domain checks use no tolerance.
+/// Unknown names yield `#NAME?` before argument checks. Wrong arity yields
+/// `#VALUE!`. Domain checks use no tolerance.
 pub fn evaluate(name: &str, args: &[f64]) -> Result<f64, &'static str> {
     if name == "ATAN2" {
         let &[x, y] = args else {
@@ -27,31 +28,34 @@ pub fn evaluate(name: &str, args: &[f64]) -> Result<f64, &'static str> {
         return finite(y.atan2(x));
     }
 
+    let unary: fn(f64) -> f64 = match name {
+        "SIN" => f64::sin,
+        "COS" => f64::cos,
+        "TAN" => f64::tan,
+        "ASIN" => f64::asin,
+        "ACOS" => f64::acos,
+        "ATAN" => f64::atan,
+        "SINH" => f64::sinh,
+        "COSH" => f64::cosh,
+        "TANH" => f64::tanh,
+        "ASINH" => f64::asinh,
+        "ACOSH" => f64::acosh,
+        // Preserve precision near -1 on Windows by using the positive branch.
+        "ATANH" => |x| x.abs().atanh().copysign(x),
+        "RADIANS" => f64::to_radians,
+        "DEGREES" => f64::to_degrees,
+        _ => return Err("#NAME?"),
+    };
     let &[x] = args else {
         return Err("#VALUE!");
     };
     finite(x)?;
-    finite(match name {
-        "ASIN" | "ACOS" if x.abs() > 1.0 => return Err("#NUM!"),
-        "ACOSH" if x < 1.0 => return Err("#NUM!"),
-        "ATANH" if x.abs() >= 1.0 => return Err("#NUM!"),
-        "SIN" => x.sin(),
-        "COS" => x.cos(),
-        "TAN" => x.tan(),
-        "ASIN" => x.asin(),
-        "ACOS" => x.acos(),
-        "ATAN" => x.atan(),
-        "SINH" => x.sinh(),
-        "COSH" => x.cosh(),
-        "TANH" => x.tanh(),
-        "ASINH" => x.asinh(),
-        "ACOSH" => x.acosh(),
-        // Preserve precision near -1 on Windows by using the positive branch.
-        "ATANH" => x.abs().atanh().copysign(x),
-        "RADIANS" => x.to_radians(),
-        "DEGREES" => x.to_degrees(),
-        _ => return Err("#NAME?"),
-    })
+    match name {
+        "ASIN" | "ACOS" if x.abs() > 1.0 => Err("#NUM!"),
+        "ACOSH" if x < 1.0 => Err("#NUM!"),
+        "ATANH" if x.abs() >= 1.0 => Err("#NUM!"),
+        _ => finite(unary(x)),
+    }
 }
 
 /// Check a supplied X03 reference result. Errors must match exactly. A finite
@@ -94,7 +98,18 @@ mod tests {
             assert_eq!(evaluate(name, &[]), Err("#VALUE!"));
             assert_eq!(evaluate(name, &[x, x]), Err("#VALUE!"));
         }
+    }
+
+    #[test]
+    fn unknown_name_takes_precedence_over_arity() {
+        assert_eq!(evaluate("UNKNOWN", &[]), Err("#NAME?"));
         assert_eq!(evaluate("UNKNOWN", &[1.0]), Err("#NAME?"));
+        assert_eq!(evaluate("UNKNOWN", &[1.0, 2.0]), Err("#NAME?"));
+    }
+
+    #[test]
+    fn unknown_name_takes_precedence_over_non_finite_argument() {
+        assert_eq!(evaluate("UNKNOWN", &[f64::NAN]), Err("#NAME?"));
     }
 
     #[test]
