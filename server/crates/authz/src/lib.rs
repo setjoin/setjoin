@@ -15,6 +15,7 @@ pub mod auth_authority;
 pub mod basic;
 pub mod clientip;
 pub mod csrf;
+pub mod delegated_consent_scope_guard;
 pub mod device_cache;
 pub mod es256;
 pub mod gates;
