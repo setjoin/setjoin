@@ -9,6 +9,7 @@ pub mod agent_egress_allow_pin_guard;
 pub mod agent_egress_domain_pin_guard;
 pub mod agent_grant_scope_cap_guard;
 pub mod agent_memory_tenant_fence_guard;
+pub mod agent_memory_tenant_pin_guard;
 pub mod agent_oauth_consent_guard;
 pub mod agent_prompt_bound_guard;
 pub mod agent_prompt_inject_fence_guard;
