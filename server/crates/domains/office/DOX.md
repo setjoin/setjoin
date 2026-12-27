@@ -241,6 +241,17 @@ and live object storage remain **pending**. D01 rejects unsupported media,
 pictures, macros, charts and OLE before editing. Synthetic reopen tests
 cannot establish native parity.
 
+## PPTX Morph transition (#1145)
+
+D10 Stage A runs in memory. Supply two consecutive slides in paint order to
+`pptx_morph_transition::match_objects` with up to 4096 objects per slide,
+unique nonzero shape IDs and names of at most 512 UTF-8 bytes. Exact
+`!!name` keys take priority. Repeated keys reserve equal IDs first, then
+pair in paint order. Unkeyed objects match only by ID. Unmatched objects
+fade in place. `MorphTrack::interpolate` accepts progress in `[0, 1]` and
+interpolates fractional coordinates, signed rotation and opacity linearly.
+This API leaves PPTX parsing, playback and version handoffs unchanged.
+
 ## Qualified adapters
 
 `OfficeRoute` covers CheckFileInfo, chunk-stream GetFile, WOPI locks and PutFile.
