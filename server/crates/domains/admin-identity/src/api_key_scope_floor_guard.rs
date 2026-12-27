@@ -527,8 +527,10 @@ mod tests {
             &["roles.manage"],
             &[READ, READ],
             &[READ; roles::ALL_PERMISSIONS.len() + 1],
-            &[READ, "users.read"],
-            &["mam.read", "audit.export"],
+            &["users.impersonate"],
+            &[READ, "users.create"],
+            &["users.suspend", "users.create"],
+            &["mam.read", "mam.write"],
             &["users.create", "audit.read"],
         ] {
             assert_eq!(check_subset(bad, &[READ]), Err(Denial::InvalidScopes));
