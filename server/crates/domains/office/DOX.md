@@ -562,6 +562,22 @@ WOPI routing splits escaped URI segments before decoding the file ID.
 An encoded slash stays inside that ID and fails numeric parsing. Check for
 400 with no storage read or dispatch to the contents route.
 
+## DOCX review relay (B04 Stage A, #1025)
+
+Open one [`ReviewRelay`](src/docx_review_relay.rs) per tenant and document
+epoch with two distinct actors and author labels. The host supplies live
+access and UTC time. Each edit, decision or handoff requires the active
+reviewer's current base and advances the sequence. The [review model](../../office-docx/DOX.md#dual-author-review-slice-b04--1025)
+tracks raw Unicode scalar ranges, moves, formatting and thread anchors.
+Reply to an open root. Resolve or reopen the whole thread by root ID.
+Accept or reject one revision or all pending revisions by one named author.
+The relay refuses a decision that would also remove an unselected revision.
+
+Limits are 64 paragraphs, 8,192 raw UTF-8 bytes, 64 pending revisions and
+64 comments including replies. Run the [synthetic tests](src/docx_review_relay/tests.rs)
+with `cargo test --locked -p setjoin-office --lib docx_review_relay::` from
+`server/`. Package writes and Word LTSC 2024 comparison remain pending.
+
 ## DOCX caption integrity (B06 Stage A, #1130)
 
 [`CaptionEngine`](src/docx_caption_xref.rs) numbers figures and tables in

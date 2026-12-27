@@ -1557,6 +1557,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Mail merge preview](crates/domains/office/DOX.md#mail-merge-preview-b09-stage-a-1026) checks scoped CSV and XLSX selections and returns isolated previews or row diagnostics in memory.
 - [Mail merge generation plan](crates/domains/office/DOX.md#mail-merge-generation-plan-b10-1131) checks preview bindings and policy before returning per-recipient DOCX, PDF and draft outputs.
 - [DOCX caption integrity](crates/domains/office/DOX.md#docx-caption-integrity-b06-stage-a-1130) tracks figure and table numbering and stable cross-reference IDs in memory.
+- [DOCX review relay](crates/domains/office/DOX.md#docx-review-relay-b04-stage-a-1025) checks two reviewers’ turns, anchored discussions and author-scoped revision decisions in memory.
 - [DOCX paragraph co-editing](crates/domains/office/DOX.md#p06-paragraph-co-authoring-1129) covers in-memory conflicts, reconnect authorization and private exit journals.
 - [DOCX notes and bibliography](crates/domains/office/DOX.md#docx-notes-and-bibliography-b07-stage-a-1071) checks note pairs and citation keys and plans renumbering in memory.
 - [DOCX review merge](crates/domains/office/DOX.md#docx-review-merge-1074) checks scoped B17 inputs and retains both reviews in unresolved paragraph conflicts.
