@@ -24,6 +24,20 @@ checks configuration, permissions, audits and provider qualification.
 [office_recorded](../../../bins/setjoind/tests/office_recorded.rs) exercises
 live WOPI sessions with HTTPS discovery, storage and Drive revisions.
 
+## COM add-in comparison (I12 Stage A, #1125)
+
+[`com_addin::review`](src/com_addin.rs) checks two independent synthetic
+copies against an approved procedure, scope, distinct builds, sample, original
+package, CLSID and bitness. Each trace covers startup, discovery, load, one command,
+one object's calls, properties and ordered events, release and unload. The
+limits are 64 steps and 96 bytes per identifier. After failure only required
+cleanup may follow. The review compares HRESULTs, outputs and final sessions
+and distinguishes matching failures from successful operations.
+
+Missing prerequisites stay pending. Crashes, overreach, Office.js and rewrites
+block comparison. The [unit tests](src/com_addin/tests.rs) use synthetic traces.
+No add-in runs here. Isolated Windows Office verification remains pending.
+
 ## PdfSet sidecar (P01)
 
 [`PdfSidecarService`](src/pdf_sidecar.rs) checks each input with
