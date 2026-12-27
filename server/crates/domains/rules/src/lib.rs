@@ -68,6 +68,7 @@ pub mod transport_disclaimer_dup_guard;
 pub mod transport_disclaimer_html_cap_guard;
 pub mod transport_dlp_incident_cap_guard;
 pub mod transport_dlp_notify_cap_guard;
+pub mod transport_encryption_req_guard;
 pub mod transport_header_inject_cap_guard;
 pub mod transport_header_stamp_cap_guard;
 pub mod transport_journal_exclude_cap_guard;

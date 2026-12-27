@@ -73,6 +73,7 @@ pub mod spf_include_cycle_guard;
 pub mod spf_lookup_budget_guard;
 pub mod spf_macro_expansion_cap_guard;
 pub mod spf_macro_guard;
+pub mod spf_ptr_deprecated_ban_guard;
 pub mod spf_ptr_lookup_ban_guard;
 pub mod spf_redirect_loop_guard;
 pub mod sql;
