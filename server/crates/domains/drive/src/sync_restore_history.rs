@@ -53,6 +53,26 @@ pub struct Protection {
     pub strong_reference: Option<BlobDigest>,
 }
 
+impl Protection {
+    /// ARCH-048 applies independently to each version, even for shared bytes.
+    pub(crate) fn verified_retention(
+        &self,
+        sha256: BlobDigest,
+        now_secs: u64,
+    ) -> Result<bool, RestoreError> {
+        let protected = self.delete_protected
+            || self.legal_hold
+            || self.worm_until_secs.is_some_and(|end| now_secs < end);
+        if self
+            .strong_reference
+            .map_or(protected, |digest| digest != sha256)
+        {
+            return Err(RestoreError::InvalidProtectedReference);
+        }
+        Ok(protected)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestoreSource {
     pub file: FileScope,
@@ -134,16 +154,7 @@ impl RestoreSource {
         if deadline.is_some_and(|at| now_secs >= at) {
             return Err(RestoreError::Expired);
         }
-        let protection = self.protection;
-        let protected = protection.delete_protected
-            || protection.legal_hold
-            || protection.worm_until_secs.is_some_and(|end| now_secs < end);
-        if protection
-            .strong_reference
-            .map_or(protected, |digest| digest != self.sha256)
-        {
-            return Err(RestoreError::InvalidProtectedReference);
-        }
+        self.protection.verified_retention(self.sha256, now_secs)?;
         Ok(())
     }
 }
