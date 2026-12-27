@@ -6,6 +6,7 @@
 // increasing request token *and* by the context (source key, input revision,
 // target snapshot) that produced it, so a late response can neither mark a
 // newer input as saved nor show an old receipt on the currently selected source.
+import { requiresPassword } from './migrationCsv';
 import { createResponseStatusError, getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 
 export type SourceKey = 'imap' | 'ews' | 'm365';
@@ -376,7 +377,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				forms.ews.user = username;
 			}
 			// Secrets are redacted on GET and never bound back into editable state.
-			forms.authMode = raw.authMode === 'per_user' ? 'per_user' : 'impersonation';
+			setAuthMode(raw.authMode === 'per_user' ? 'per_user' : 'impersonation');
 		} else {
 			forms.m365.clientId = typeof raw.client_id === 'string' ? raw.client_id : '';
 			forms.m365.tenantId = typeof raw.tenant_id === 'string' ? raw.tenant_id : '';
@@ -430,8 +431,26 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		}
 	}
 
+	// The IMAP runner always logs in as the source mailbox. Only EWS
+	// supports the service-account choice in the configuration form.
+	const targetAuthMode = $derived(sourceKey === 'imap' ? 'per_user' : sourceKey === 'ews' ? forms.authMode : 'impersonation');
+	const needsPassword = $derived(requiresPassword(sourceKey, targetAuthMode));
+	const credentialsMissing = $derived(needsPassword && targets.some(entry => !entry.password));
+
+	function clearTargetPasswords() {
+		for (const entry of targets) delete entry.password;
+	}
+
+	function setAuthMode(mode: AuthMode) {
+		if (forms.authMode === mode) return;
+		clearTargetPasswords();
+		forms.authMode = mode;
+		onContextChanged();
+	}
+
 	function switchSource(next: SourceKey) {
 		if (disposed || next === sourceKey) return;
+		clearTargetPasswords();
 		sourceKey = next;
 		sourceEpoch += 1;
 		sourceReadController?.abort();
@@ -722,11 +741,11 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	function startPayload(key: SourceKey, snapshot: TargetEntry[]): Record<string, unknown> {
 		const payload: Record<string, unknown> = {
 			source_type: key,
-			auth_mode: forms.authMode,
+			auth_mode: targetAuthMode,
 			targets: snapshot.map((entry) => ({
 				source_email: entry.sourceEmail,
 				target_email: entry.targetEmail,
-				password: entry.password || '',
+				password: needsPassword ? entry.password : '',
 			})),
 		};
 		if (key === 'imap') {
@@ -764,7 +783,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	}
 
 	async function startMigration() {
-		if (disposed || targets.length === 0 || start.phase === 'submitting') return;
+		if (disposed || targets.length === 0 || credentialsMissing || start.phase === 'submitting') return;
 		if (retryGate !== 'none' && !retryArmed) return;
 		const key = sourceKey;
 		if (key === 'imap' && !imapTlsModeValid()) {
@@ -947,6 +966,9 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	}
 
 	return {
+		setAuthMode,
+		get targetAuthMode() { return targetAuthMode; },
+		get needsPassword() { return needsPassword; },
 		get sourceKey() {
 			return sourceKey;
 		},
@@ -1014,7 +1036,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		},
 		get canStart() {
 			return (
-				targets.length > 0 &&
+				targets.length > 0 && !credentialsMissing &&
 				start.phase !== 'submitting' &&
 				(retryGate === 'none' || retryArmed) &&
 				(sourceKey !== 'imap' || imapTlsModeValid())

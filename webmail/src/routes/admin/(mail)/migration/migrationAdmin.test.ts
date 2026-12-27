@@ -109,7 +109,7 @@ function makeHarness() {
 
 function addTargets(admin: ReturnType<typeof createMigrationAdmin>, count: number) {
 	for (let i = 1; i <= count; i += 1) {
-		admin.addTarget({ sourceEmail: `source${i}@test`, targetEmail: `target${i}@test` });
+		admin.addTarget({ sourceEmail: `source${i}@test`, targetEmail: `target${i}@test`, password: `fixture-${i}` });
 	}
 }
 
@@ -932,6 +932,22 @@ describe('T54 M365 disconnect and recheck', () => {
 });
 
 describe('T54 start command state machine', () => {
+	it('never forwards an IMAP password to another source', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.addTarget({ sourceEmail: 'one@test', targetEmail: 'two@test', password: 'fixture-only' });
+		admin.switchSource('m365');
+		mocks.startMigration.mockResolvedValueOnce(response({}, 400));
+		await admin.startMigration();
+		expect(mocks.startMigration.mock.calls[0][0]).toMatchObject({
+			source_type: 'm365',
+			targets: [{ source_email: 'one@test', target_email: 'two@test', password: '' }],
+		});
+		admin.switchSource('imap');
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledTimes(1);
+	});
+
 	it('St1: double submit sends one POST; full 201 reports accepted ids, clears the list, and survives a failed jobs refresh', async () => {
 		const { admin, mocks } = makeHarness();
 		mocks.readJobs.mockResolvedValueOnce(response([job(1)]));
@@ -952,9 +968,9 @@ describe('T54 start command state machine', () => {
 			imap_port: 993,
 			imap_ssl: true,
 			targets: [
-				{ source_email: 'source1@test', target_email: 'target1@test', password: '' },
-				{ source_email: 'source2@test', target_email: 'target2@test', password: '' },
-				{ source_email: 'source3@test', target_email: 'target3@test', password: '' },
+				{ source_email: 'source1@test', target_email: 'target1@test', password: 'fixture-1' },
+				{ source_email: 'source2@test', target_email: 'target2@test', password: 'fixture-2' },
+				{ source_email: 'source3@test', target_email: 'target3@test', password: 'fixture-3' },
 			],
 		});
 

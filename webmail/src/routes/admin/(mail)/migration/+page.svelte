@@ -193,6 +193,7 @@
         testingConnection = false;
         connectionResult = null;
         resetCsvDraft();
+        newPassword = '';
         admin.switchSource(key);
     }
 
@@ -201,7 +202,8 @@
         // Per-user mode changes whether a CSV needs a password column, so a
         // preview parsed under the previous mode can no longer be confirmed.
         resetCsvDraft();
-        admin.forms.authMode = mode;
+        newPassword = '';
+        admin.setAuthMode(mode);
     }
 
     function retryLoad() {
@@ -247,7 +249,7 @@
 
     function addTarget() {
         if (!newSourceEmail || !newTargetEmail) return;
-        const needsPassword = requiresPassword(admin.sourceKey, admin.forms.authMode);
+        const needsPassword = admin.needsPassword;
         if (needsPassword && !newPassword) return;
         admin.addTarget({
             sourceEmail: newSourceEmail.trim(),
@@ -267,7 +269,7 @@
     }
 
     function downloadTemplate() {
-        const headers = requiresPassword(admin.sourceKey, admin.forms.authMode)
+        const headers = admin.needsPassword
             ? 'source_email,target_email,password'
             : 'source_email,target_email';
         const blob = new Blob([headers + '\n'], { type: 'text/csv' });
@@ -293,7 +295,7 @@
     function csvContext() {
         return {
             sourceType: admin.sourceKey,
-            authMode: admin.forms.authMode,
+            authMode: admin.targetAuthMode,
             existingTargets: admin.targets,
         };
     }
@@ -960,13 +962,13 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{admin.forms.m3
                         <label for="add-target">Target Email</label>
                         <input id="add-target" class="input" type="email" bind:value={newTargetEmail} placeholder="user@target.com" />
                     </div>
-                    {#if requiresPassword(admin.sourceKey, admin.forms.authMode)}
+                    {#if admin.needsPassword}
                         <div class="form-group" style="flex:1;min-width:180px">
                             <label for="add-password">Password</label>
                             <input id="add-password" class="input" type="password" bind:value={newPassword} placeholder="User password" />
                         </div>
                     {/if}
-                    <button class="btn btn--primary btn--sm" onclick={addTarget}>Add</button>
+                    <button class="btn btn--primary btn--sm" disabled={admin.needsPassword && !newPassword} onclick={addTarget}>Add</button>
                 </div>
             </div>
         {/if}
@@ -1097,16 +1099,29 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{admin.forms.m3
                         <th style="width:40px"></th>
                         <th>Source Email</th>
                         <th>Target Email</th>
-                        {#if requiresPassword(admin.sourceKey, admin.forms.authMode)}<th>Password</th>{/if}
+                        {#if admin.needsPassword}<th>Password</th>{/if}
                         <th style="width:60px"></th>
                     </tr></thead>
                     <tbody>
-                        {#each admin.targets as t, i (t)}
+                        {#each admin.targets as entry, i (entry)}
                             <tr>
                                 <td><span class="small" style="color:var(--text-caption)">{i + 1}</span></td>
-                                <td>{t.sourceEmail}</td>
-                                <td>{t.targetEmail}</td>
-                                {#if requiresPassword(admin.sourceKey, admin.forms.authMode)}<td>****</td>{/if}
+                                <td>{entry.sourceEmail}</td>
+                                <td>{entry.targetEmail}</td>
+                                {#if admin.needsPassword}
+                                    <td>
+                                        {#if entry.password}
+                                            {t('admin.migration_t55.csv.password_masked')}
+                                        {:else}
+                                            <label>
+                                                {t('admin.migration_t55.csv.reason.missing_password')}
+                                                <input type="password" class="input" autocomplete="off"
+                                                    aria-label={t('admin.migration_t55.csv.table.password') + ' ' + entry.sourceEmail}
+                                                    onchange={(event) => { entry.password = event.currentTarget.value; resetCsvDraft(); }} />
+                                            </label>
+                                        {/if}
+                                    </td>
+                                {/if}
                                 <td>
                                     <button class="btn btn--ghost btn--sm" style="color:var(--danger-solid)"
                                             onclick={() => removeTarget(i)}>Remove</button>
