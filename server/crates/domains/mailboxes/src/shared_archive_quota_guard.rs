@@ -217,6 +217,7 @@ impl SharedArchiveQuotaGuard {
         authorize: impl FnOnce(Binding) -> Result<(), Denial>,
     ) -> Result<Decision, Denial> {
         self.observe(live)?;
+        authorize(self.binding)?;
         if !(self.last_now..=MAX_TIME).contains(&now) {
             return Err(Denial::InvalidTime);
         }
@@ -261,6 +262,8 @@ impl SharedArchiveQuotaGuard {
             .checked_add(held_floor)
             .and_then(|used| used.checked_add(added))
             .ok_or(Denial::Overflow)?;
+        self.held_floor = held_floor;
+        self.last_now = now;
         if archive_quota_bytes < held_floor {
             return Err(Denial::HeldUsage);
         }
@@ -270,9 +273,6 @@ impl SharedArchiveQuotaGuard {
         if projected_automapped > policy.automap_cap {
             return Err(Denial::AutomapCap);
         }
-        authorize(self.binding)?;
-        self.held_floor = held_floor;
-        self.last_now = now;
         Ok(Decision {
             projected_archive_bytes,
             archive_quota_bytes,
@@ -537,7 +537,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                g.check(&bad, Operation::Automap, 9, no_lookup),
+                g.check(&bad, Operation::Automap, 9, allow),
                 Err(Denial::Unavailable)
             );
         }
@@ -563,11 +563,11 @@ mod tests {
             (Operation::SetQuota { bytes: 79 }, Denial::ArchiveQuota),
             (SHRINK, Denial::HeldUsage),
         ] {
-            assert_eq!(g.check(&live(), op, 2, no_lookup), Err(reason));
+            assert_eq!(g.check(&live(), op, 2, allow), Err(reason));
         }
         for bytes in [80, 120] {
             assert_eq!(
-                g.check(&live(), Operation::SetQuota { bytes }, 1, allow)
+                g.check(&live(), Operation::SetQuota { bytes }, 2, allow)
                     .unwrap()
                     .archive_quota_bytes,
                 bytes
@@ -575,7 +575,7 @@ mod tests {
         }
         let mut s = live();
         assert_eq!(
-            g.check(&s, Operation::Automap, 1, allow)
+            g.check(&s, Operation::Automap, 2, allow)
                 .unwrap()
                 .projected_automapped,
             2
@@ -593,7 +593,7 @@ mod tests {
                 automapped: count,
                 ..USAGE
             });
-            assert_eq!(g.check(&s, Operation::Automap, 2, no_lookup), Err(reason));
+            assert_eq!(g.check(&s, Operation::Automap, 2, allow), Err(reason));
         }
         s = live();
         s.usage = Some(Usage {
@@ -601,10 +601,10 @@ mod tests {
             ..USAGE
         });
         assert_eq!(
-            g.check(&s, Operation::Automap, 2, no_lookup),
+            g.check(&s, Operation::Automap, 2, allow),
             Err(Denial::Overflow)
         );
-        assert_eq!((g.held_floor, g.last_now), (20, 1));
+        assert_eq!((g.held_floor, g.last_now), (20, 2));
     }
 
     #[test]
@@ -621,7 +621,7 @@ mod tests {
         };
         for now in [-1, 3, i64::MAX] {
             assert_eq!(
-                g.check(&larger, op, now, no_lookup),
+                g.check(&larger, op, now, allow),
                 Err(Denial::InvalidTime)
             );
         }
@@ -641,13 +641,13 @@ mod tests {
             }),
         ] {
             assert_eq!(
-                g.check(&Snapshot { policy, ..larger }, op, MAX_TIME, no_lookup),
+                g.check(&Snapshot { policy, ..larger }, op, MAX_TIME, allow),
                 Err(Denial::InvalidPolicy)
             );
         }
         for bytes in [0, 121, u64::MAX] {
             assert_eq!(
-                g.check(&larger, Operation::SetQuota { bytes }, MAX_TIME, no_lookup),
+                g.check(&larger, Operation::SetQuota { bytes }, MAX_TIME, allow),
                 Err(Denial::InvalidPolicy)
             );
         }
@@ -659,14 +659,26 @@ mod tests {
             ..larger
         };
         assert_eq!(
-            g.check(&foreign, op, MAX_TIME, no_lookup),
+            g.check(&foreign, op, MAX_TIME, allow),
+            Err(Denial::Forbidden)
+        );
+        // Unauthorized caller fails closed before inspecting state, clock, or quotas.
+        assert_eq!(
+            g.check(&larger, SHRINK, -1, |_| Err(Denial::Forbidden)),
             Err(Denial::Forbidden)
         );
         assert_eq!(
-            g.check(&larger, op, MAX_TIME, |_| Err(Denial::Forbidden)),
+            g.check(&Snapshot { state: State::Unavailable, ..larger }, SHRINK, MAX_TIME, |_| Err(Denial::Forbidden)),
             Err(Denial::Forbidden)
         );
         assert_eq!((g.held_floor, g.last_now), (20, 4));
+        // Authorized quota/held-usage denial still ratchets held_floor and last_now
+        // so a later stale snapshot cannot shrink below the observed held bytes.
+        assert_eq!(
+            g.check(&larger, Operation::SetQuota { bytes: 25 }, 5, allow),
+            Err(Denial::HeldUsage)
+        );
+        assert_eq!((g.held_floor, g.last_now), (30, 5));
         let stale = Snapshot {
             usage: Some(Usage {
                 active_bytes: 0,
@@ -676,14 +688,18 @@ mod tests {
             ..live()
         };
         assert_eq!(
-            g.check(&stale, SHRINK, 4, no_lookup),
+            g.check(&stale, SHRINK, 5, allow),
             Err(Denial::HeldUsage)
         );
         assert_eq!(
-            g.check(&stale, Operation::SetQuota { bytes: 20 }, 4, allow)
+            g.check(&stale, Operation::SetQuota { bytes: 25 }, 5, allow),
+            Err(Denial::HeldUsage)
+        );
+        assert_eq!(
+            g.check(&stale, Operation::SetQuota { bytes: 30 }, 5, allow)
                 .unwrap()
                 .projected_archive_bytes,
-            20
+            30
         );
     }
 
