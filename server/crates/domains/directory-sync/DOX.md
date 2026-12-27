@@ -22,6 +22,19 @@ All 31 F02 inventory entries belong to exactly one of four slices.
   `GET health`) and the `ldap-sync` worker, moved together (see LDAP runtime below).
 - **`scim` (#375, 12 routes, ON):** the root-pinned `/scim/v2/*` routes (see SCIM below).
 
+## Address book segmentation
+
+[`AbpSegment`](src/abp_segmentation.rs) evaluates a trusted snapshot in memory
+(EX13-18 Stage A, #1566, refs #1548). No protocol handlers are wired in this stage.
+Resolve the viewer's authenticated tenant and current policy assignment before
+search, counts, paging or export. A resolution error must stop the operation.
+
+Only visible members of the enabled tenant-local GAL qualify. Room, address
+and offline lists additionally require membership in the selected enabled list.
+Room lists admit only rooms. OPATH and literal country and custom attribute
+filters can narrow membership. Check each OAB candidate against the trusted
+publication's tenant, policy and book ID.
+
 ## Authority
 
 Resolve permissions and domain scope from current `admin_role_assignments`
