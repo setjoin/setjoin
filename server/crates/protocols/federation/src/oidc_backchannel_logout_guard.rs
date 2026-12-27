@@ -1082,7 +1082,10 @@ mod tests {
         let mut b2 = claims(PRIMARY, "b2");
         b2["iat"] = json!(300);
         b2["exp"] = json!(600);
-        assert_eq!(consume(&mut sealed_obs, PRIMARY, b2, first_until), Err(Denied));
+        assert_eq!(
+            consume(&mut sealed_obs, PRIMARY, b2, first_until),
+            Err(Denied)
+        );
         assert_eq!(consume(&mut g, ROTATED, claims(ROTATED, "id"), 200), Ok(()));
         assert_eq!(consume(&mut g, OTHER, claims(OTHER, "id"), 100), Ok(()));
     }
