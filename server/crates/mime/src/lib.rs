@@ -28,6 +28,7 @@ pub mod mime_filename_spoof_ext_guard;
 pub mod mime_filename_spoof_rlo_guard;
 pub mod mime_header_line_fold_guard;
 pub mod mime_inline_cid_spoof_guard;
+pub mod mime_nested_multipart_depth_guard;
 pub mod mime_nested_rfc822_depth_guard;
 pub mod mime_rtf_winmail_cap_guard;
 pub mod mime_transfer_enc_downgrade_guard;
