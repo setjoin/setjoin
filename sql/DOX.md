@@ -618,12 +618,18 @@ authenticated actor's grants once per tag. Only ownership or either explicit
 send permission enables `maySubmit`. A grant that previously relied on
 FullAccess needs an explicit send permission, including for deferred delivery.
 
+At confirmation, agent calendar actions resolve `delegatedFrom` independently
+of calendar write access. Only the resolved owner or a delegate with
+`send_as` on that person's enabled primary mailbox can act as the organizer.
+The resolved identity supplies the organizer name. Denials record `BZ002`.
+
 The target's `message_copy_for_sent_as_enabled` and
 `message_copy_for_send_on_behalf_enabled` both default to true. The V017
 administrative policy trigger protects both columns. At handoff,
 [`mail_sent_policy`](reducers/mail_sent_policy.sql) selects the flag for the
-verified mode. An enabled flag preserves existing placement. A disabled flag
-changes `both` to `delegate_only` for that mode. An existing `delegate_only`
+verified mode. A missing target, missing or unknown policy, or null flag for
+the selected mode raises `BZ003`. An enabled flag preserves existing placement.
+A disabled flag changes `both` to `delegate_only` for that mode. An existing `delegate_only`
 policy stays private. With `shared_only` and a disabled flag, no destination
 is permitted and submission fails with `BZ003`. Owners always keep their copy.
 JMAP and agent responses omit personal Sent IDs on private handoffs.

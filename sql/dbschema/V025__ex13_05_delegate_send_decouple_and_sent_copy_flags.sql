@@ -12,7 +12,8 @@ BEGIN
      NOT BETWEEN 1 AND 5000 THEN
     PERFORM pg_catalog.set_config('lock_timeout','5s',true);
   END IF;
-  IF NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21841) THEN
+  IF NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21840)
+     OR NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21841) THEN
     RAISE EXCEPTION 'V025 operator lock unavailable';
   END IF;
   LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE;
@@ -134,13 +135,19 @@ SET search_path = pg_catalog, public AS $$
 DECLARE
   v_copy boolean;
 BEGIN
+  IF p_target IS NULL OR NOT COALESCE(
+      p_target.delegated_sent_policy IN ('both','shared_only','delegate_only'), false) THEN
+    RAISE EXCEPTION 'Invalid Sent policy' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
   CASE p_mode
     WHEN 'owner' THEN RETURN 'shared_only';
     WHEN 'send_as' THEN v_copy := p_target.message_copy_for_sent_as_enabled;
     WHEN 'send_on_behalf' THEN v_copy := p_target.message_copy_for_send_on_behalf_enabled;
     ELSE RAISE EXCEPTION 'Unknown sending mode' USING ERRCODE='BZ003';
   END CASE;
-  IF v_copy THEN
+  IF v_copy IS NULL THEN
+    RAISE EXCEPTION 'Missing Sent copy flag' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  ELSIF v_copy THEN
     RETURN p_target.delegated_sent_policy;
   END IF;
   -- A shared-only policy forbids moving the sole copy into a personal mailbox.
@@ -2609,6 +2616,7 @@ BEGIN
         v_cal_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'calendarId', '')), '')::BIGINT;
         v_ev_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'eventId', '')), '')::BIGINT;
         v_delegated_from TEXT := NULLIF(btrim(COALESCE(v_payload->>'delegatedFrom', '')), '');
+        v_delegator_id BIGINT;
         v_cal_mb_id BIGINT := v_mb_id;
         v_cal_audit_mb_id BIGINT := v_mb_id;
         v_cal_owner_uid BIGINT;
@@ -2680,6 +2688,34 @@ BEGIN
             ) THEN
               RAISE EXCEPTION 'calendar write permission denied' USING ERRCODE = 'BZ330';
             END IF;
+          END IF;
+        END IF;
+
+        -- Calendar write access alone never grants the organizer's identity.
+        IF v_delegated_from IS NOT NULL THEN
+          -- Under application RLS the delegate can read the primary mailbox,
+          -- while the delegator's users row may be invisible.
+          SELECT ri.user_id, COALESCE(u.display_name, mb.display_name, '')
+            INTO v_delegator_id, v_org_name
+            FROM public.resolve_identity(v_delegated_from) ri
+            JOIN public.mailboxes mb ON mb.id = ri.primary_mailbox
+              AND mb.user_id = ri.user_id AND mb.is_primary AND mb.enabled
+            LEFT JOIN public.users u ON u.id = ri.user_id
+           WHERE ri.user_id = p_user_id OR EXISTS (
+             SELECT 1 FROM public.mailbox_delegates d
+              WHERE d.mailbox_id = ri.primary_mailbox AND d.user_id = p_user_id
+                AND d.permission = 'send_as'
+           );
+          IF NOT FOUND THEN
+            RAISE EXCEPTION 'Organizer identity unavailable'
+              USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden"}';
+          END IF;
+          -- An organizer patch must not override the verified identity.
+          v_payload := v_payload - 'organizer';
+          IF v_cal_action = 'create' AND v_delegator_id = p_user_id THEN
+            -- JMAP treats delegatedFrom as a request for a third-party grant.
+            v_payload := (v_payload - 'delegatedFrom') || jsonb_build_object(
+              'organizer', jsonb_build_object('email', v_org_email, 'name', v_org_name));
           END IF;
         END IF;
 
