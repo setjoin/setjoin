@@ -12,6 +12,7 @@
 //!   helpers (`reauthorize_mail_candidates`, `reauthorize_chat_candidates`,
 //!   `reauthorize_drive_candidates`) + bounded overfetch pagination (`<= 1500` candidates).
 
+pub mod chat_message_followup;
 pub mod config;
 pub mod ediscovery;
 pub mod exchange_search_facade;
