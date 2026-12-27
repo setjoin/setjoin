@@ -6,7 +6,7 @@ import { setLocale, t } from '$lib/i18n';
 import { readPushStatus } from '$lib/push/subscribe';
 import type { JmapSession } from '$lib/types/jmap';
 import NotificationSummary from './NotificationSummary.svelte';
-import { DEFAULT_EDIT, canReceiveMail, isNotificationPrefsResponse } from './notifications/preferences';
+import { DEFAULT_EDIT, mailDeliveryMessage, isNotificationPrefsResponse } from './notifications/preferences';
 import Page from './+page.svelte';
 
 vi.mock('$lib/push/subscribe', () => ({ readPushStatus: vi.fn() }));
@@ -37,7 +37,8 @@ describe('effective preferences on the settings home page', () => {
 	});
 
 	it('never claims delivery for an unknown mail scope', () => {
-		expect(canReceiveMail({ ...DEFAULT_EDIT, mail_notifications: 'unknown' }, 'granted', true)).toBe(false);
+		expect(mailDeliveryMessage({ ...DEFAULT_EDIT, mail_notifications: 'unknown' },
+			{ permission: 'granted', subscribed: true, registered: true })).toBe(t('settings.push_status_cannot_receive'));
 	});
 
 	it.each(['zh', 'de'] as const)('uses the active %s locale even with stale local settings', lang => {
@@ -64,6 +65,10 @@ describe('effective preferences on the settings home page', () => {
 		expect(await screen.findByRole('link', { name: 'Migration settings' })).toHaveAttribute('href', '/settings/migration');
 		expect(await screen.findByText(/Important only/)).toHaveTextContent("This device can't receive mail notifications.");
 		vi.mocked(readPushStatus).mockResolvedValue({ permission: 'granted', subscribed: true });
+		await fireEvent.focus(window);
+		expect(await screen.findByText(/server registration is unconfirmed/)).toBeVisible();
+		expect(screen.queryByText(/This device can receive mail notifications/)).toBeNull();
+		vi.mocked(readPushStatus).mockResolvedValue({ permission: 'granted', subscribed: true, registered: true });
 		await fireEvent.focus(window);
 		expect(await screen.findByText(/This device can receive mail notifications/)).toBeVisible();
 	});

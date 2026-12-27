@@ -20,8 +20,8 @@
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import { applyTheme as applyThemeShared, applyDensity as applyDensityShared } from '$lib/theme/apply';
 	import type { OfflineCaps } from '$lib/offline/caps';
-	import { offlineReason, cappedWindow, parseOfflineCaps } from '$lib/offline/caps';
-	import { OFFLINE_WINDOWS, windowLabelKey, windowDays, type OfflineWindow } from '$lib/offline/window';
+	import { offlineReason, parseOfflineCaps } from '$lib/offline/caps';
+	import { OFFLINE_WINDOWS, windowLabelKey, type OfflineWindow } from '$lib/offline/window';
 	import { WindowPreference } from './offlineWindow.svelte';
 	import WindowStatus from './WindowStatus.svelte';
 	import { isOfflineAvailable } from '$lib/offline/store';
@@ -73,9 +73,7 @@
 	const offlineCaps = $derived(__offlineCaps ?? parseOfflineCaps(sessionOffline));
 	const bridgePresent  = $derived(__bridgePresent !== undefined ? __bridgePresent : isOfflineAvailable());
 	let windowPref = $state<WindowPreference>();
-	const effectiveWindow = $derived(windowPref?.ready && offlineCaps
-		? cappedWindow(windowDays(windowPref.saved) ?? offlineCaps.maxOfflineDays, offlineCaps)
-		: 0);
+	const policyDays = $derived(offlineCaps?.allowed ? offlineCaps.maxOfflineDays : 0);
 	// The device preference can be on even when administrator policy denies access.
 	let offlineOptedIn = $derived(syncProjection?.optIn ?? offlineCaps?.allowed ?? false);
 	let optInBusy    = $state(false);
@@ -866,9 +864,9 @@
 								label={offlineCaps.allowed ? t('settings.offline.on') : t('settings.offline.off')}
 							/>
 						</div>
-						{#if effectiveWindow > 0 && offlineOptedIn}
+						{#if policyDays > 0 && offlineOptedIn}
 							<p class="sj-offline-card__caption">
-								{t('settings.offline.window_caption', { n: String(effectiveWindow) })}
+								{t('settings.offline.window_caption', { n: String(policyDays) })}
 							</p>
 						{/if}
 						<div class="sj-offline-card__controls">
@@ -894,11 +892,11 @@
 									onchange={(event) => windowPref?.choose(event.currentTarget.value as OfflineWindow)} />
 								<WindowStatus pref={windowPref} />
 							{:else}
-								<!-- E5 one-owner split: read-only effective summary + link;
+								<!-- E5 one-owner split: read-only preference + link;
 								     /settings/storage becomes the only window writer and this
 								     page no longer writes the window at all. -->
 								<p class="sj-offline-card__caption" data-testid="e5-effective-window">
-									{t('offline.e5.settings.window_effective', { n: String(effectiveWindow) })}
+									{t('offline.e5.settings.window_effective', { n: t(windowLabelKey(windowPref.saved)) })}
 									<a class="sj-e5-settings-link" href="/settings/storage" data-testid="e5-storage-link">{t('offline.e5.settings.manage_storage')}</a>
 								</p>
 							{/if}

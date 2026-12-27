@@ -1298,6 +1298,7 @@ const en: Record<string, string> = {
   "settings.push_status_not_asked": "Notifications are not enabled on this device yet.",
   "settings.push_status_not_subscribed":
     "This browser allows notifications, but this device isn't subscribed yet.",
+  "settings.push_registration_unconfirmed": "This browser is subscribed, but server registration is unconfirmed.",
   "settings.push_status_can_receive": "This device can receive mail notifications.",
   "settings.push_status_cannot_receive": "This device can't receive mail notifications.",
   "settings.push_subscribe_denied":
@@ -5602,7 +5603,7 @@ const en: Record<string, string> = {
   "offline.e5.saveall.unavailable": "{n} attachments unavailable",
   "offline.e5.saveall.announce":
     "{completed} of {total} downloaded. {failed} failed, {cancelled} cancelled, {expired} expired.",
-  "offline.e5.settings.window_effective": "Offline window: the last {n} days",
+  "offline.e5.settings.window_effective": "Saved preference: {n}",
   "offline.e5.settings.manage_storage": "Manage storage and offline window",
   "offline.e5.settings.background_sync": "Background sync",
   "offline.e5.settings.refresh_label": "Automatic mail refresh (metadata and bodies)",
@@ -6255,10 +6256,9 @@ const en: Record<string, string> = {
   "settings.offline.on": "Offline mail on",
   "settings.offline.awaiting": "Awaiting approval",
   "settings.offline.not_available": "Not available",
-  "settings.offline.window_caption":
-    "Caching the last {n} days of mail on this device.",
+  "settings.offline.window_caption": "Device policy allows up to {n} days of offline mail.",
   "settings.offline.opt_in_label": "Cache mail on this device",
-  "settings.offline.window_label": "Days of mail to keep offline",
+  "settings.offline.window_label": "Preferred offline window",
   "settings.offline.request_approval": "Request approval",
   "settings.offline.requested":
     "Approval requested — your administrator has been notified.",

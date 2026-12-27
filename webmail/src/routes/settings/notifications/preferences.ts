@@ -1,5 +1,5 @@
 import { t } from '$lib/i18n';
-import type { PushPermissionState } from '$lib/push/subscribe';
+import type { PushStatus } from '$lib/push/subscribe';
 
 interface NotificationPrefs {
 	device_fingerprint?: string;
@@ -111,18 +111,22 @@ export function toEdit(rows: NotificationPrefs[]): NotificationEdit {
 	};
 }
 
-export function deviceMessage(pushState: PushPermissionState, pushSubscribed: boolean, pushStatusLoading: boolean) {
-	if (pushState === 'unsupported') return t('settings.push_subscribe_unsupported');
-	if (pushState === 'denied') return t('settings.push_subscribe_denied');
-	if (pushStatusLoading) return t('common.loading');
-	if (pushState === 'granted') {
-		return pushSubscribed
+export function deviceMessage({ permission, subscribed, registered }: PushStatus, loading: boolean) {
+	if (permission === 'unsupported') return t('settings.push_subscribe_unsupported');
+	if (permission === 'denied') return t('settings.push_subscribe_denied');
+	if (loading) return t('common.loading');
+	if (permission === 'granted') {
+		if (subscribed && !registered) return t('settings.push_registration_unconfirmed');
+		return subscribed
 			? t('settings.push_subscribe_granted')
 			: t('settings.push_status_not_subscribed');
 	}
 	return t('settings.push_status_not_asked');
 }
 
-export function canReceiveMail(account: NotificationEdit, permission: PushPermissionState, subscribed: boolean) {
-	return account.push_enabled && (account.mail_notifications === 'all' || account.mail_notifications === 'important') && permission === 'granted' && subscribed;
+export function mailDeliveryMessage(account: NotificationEdit, { permission, subscribed, registered }: PushStatus) {
+	if (!account.push_enabled || (account.mail_notifications !== 'all' && account.mail_notifications !== 'important')
+		|| permission !== 'granted' || !subscribed) return t('settings.push_status_cannot_receive');
+	// The device message already explains an unconfirmed registration.
+	return registered ? t('settings.push_status_can_receive') : '';
 }

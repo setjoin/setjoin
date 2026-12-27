@@ -57,13 +57,13 @@ const caps = (o: Partial<OfflineCaps> = {}): OfflineCaps => ({
 });
 
 describe('settings offline storage card', () => {
-	it('ALLOWED (native+approved+optin): success badge + capped-window caption', async () => {
+	it('ALLOWED (native+approved+optin): success badge + policy limit', async () => {
 		const { getByText, findByText } = render(SettingsPage, {
 			__offlineCaps: caps({ allowed: true, approvalState: 'approved' }),
 			__bridgePresent: true,
 		} as never);
 		expect(getByText(/offline mail on/i)).toBeTruthy();
-		expect(await findByText(/caching the last 7 days/i)).toBeTruthy();
+		expect(await findByText(/up to 7 days/i)).toBeTruthy();
 	});
 
 	it('loads the saved stop below the policy cap and restores it until retry succeeds', async () => {
@@ -74,14 +74,15 @@ describe('settings offline storage card', () => {
 			__offlineCaps: caps({ allowed: true, approvalState: 'approved', maxOfflineDays: 90 }),
 			__bridgePresent: true
 		} as never);
-		const control = await page.findByLabelText('Days of mail to keep offline');
+		const control = await page.findByLabelText('Preferred offline window');
 		expect(control).toHaveValue('30d');
 		await fireEvent.change(control, { target: { value: '90d' } });
 		expect(await page.findByRole('alert')).toHaveTextContent('Saved window: 1mo');
 		expect(control).toHaveValue('30d');
-		expect(page.getByText(/caching the last 30 days/i)).toBeVisible();
+		expect(page.getByText(/up to 90 days/i)).toBeVisible();
 		await fireEvent.click(page.getByRole('button', { name: 'Retry' }));
-		expect(await page.findByText(/caching the last 90 days/i)).toBeVisible();
+		await vi.waitFor(() => expect(page.queryByRole('alert')).toBeNull());
+		expect(page.getByText(/up to 90 days/i)).toBeVisible();
 		expect(control).toHaveValue('90d');
 	});
 

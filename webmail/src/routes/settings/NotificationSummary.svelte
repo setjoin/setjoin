@@ -4,7 +4,7 @@
 	import { t } from '$lib/i18n';
 	import { typedFetch } from '$lib/http';
 	import { readPushStatus } from '$lib/push/subscribe';
-	import { canReceiveMail, deviceMessage, isNotificationPrefsResponse, toEdit, type NotificationEdit } from './notifications/preferences';
+	import { mailDeliveryMessage, deviceMessage, isNotificationPrefsResponse, toEdit, type NotificationEdit } from './notifications/preferences';
 
 	const lifecycle = new AbortController();
 	let account = $state<NotificationEdit>();
@@ -50,10 +50,9 @@
 		{t('common.loading')}
 	{/if}
 	{#if device}
-		{deviceMessage(device.permission, device.subscribed, false)}
+		{deviceMessage(device, false)}
 		{#if account}
-			{t(canReceiveMail(account, device.permission, device.subscribed)
-				? 'settings.push_status_can_receive' : 'settings.push_status_cannot_receive')}
+			{mailDeliveryMessage(account, device)}
 		{/if}
 	{/if}
 </div>

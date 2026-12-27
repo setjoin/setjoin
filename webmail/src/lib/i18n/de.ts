@@ -1333,6 +1333,7 @@ const de: Record<string, string> = {
     "Benachrichtigungen sind auf diesem Gerät noch nicht aktiviert.",
   "settings.push_status_not_subscribed":
     "Dieser Browser erlaubt Benachrichtigungen, aber dieses Gerät ist noch nicht abonniert.",
+  "settings.push_registration_unconfirmed": "Dieser Browser hat ein Abonnement, aber die Registrierung beim Server ist unbestätigt.",
   "settings.push_status_can_receive":
     "Dieses Gerät kann E-Mail-Benachrichtigungen empfangen.",
   "settings.push_status_cannot_receive":
@@ -5667,7 +5668,7 @@ const de: Record<string, string> = {
   "offline.e5.saveall.unavailable": "{n} Anhänge nicht verfügbar",
   "offline.e5.saveall.announce":
     "{completed} von {total} geladen. {failed} fehlgeschlagen, {cancelled} abgebrochen, {expired} abgelaufen.",
-  "offline.e5.settings.window_effective": "Offline-Fenster: die letzten {n} Tage",
+  "offline.e5.settings.window_effective": "Gespeicherte Einstellung: {n}",
   "offline.e5.settings.manage_storage": "Speicher und Offline-Fenster verwalten",
   "offline.e5.settings.background_sync": "Hintergrund-Synchronisierung",
   "offline.e5.settings.refresh_label": "Automatische Mail-Aktualisierung (Kopfdaten und Texte)",
@@ -6358,11 +6359,9 @@ const de: Record<string, string> = {
   "settings.offline.off": "Offline-Mail deaktiviert",
   "settings.offline.awaiting": "Wartet auf Genehmigung",
   "settings.offline.not_available": "Nicht verfügbar",
-  "settings.offline.window_caption":
-    "Die letzten {n} Tage E-Mails werden auf diesem Gerät zwischengespeichert.",
+  "settings.offline.window_caption": "Die Geräterichtlinie erlaubt bis zu {n} Tage Offline-E-Mails.",
   "settings.offline.opt_in_label": "E-Mails auf diesem Gerät zwischenspeichern",
-  "settings.offline.window_label":
-    "Tage der E-Mails, die offline gespeichert werden sollen",
+  "settings.offline.window_label": "Bevorzugter Offline-Zeitraum",
   "settings.offline.request_approval": "Genehmigung anfordern",
   "settings.offline.requested":
     "Genehmigung angefordert — Ihr Administrator wurde benachrichtigt.",

@@ -11,12 +11,12 @@
 		permissionState,
 		readPushStatus,
 		enablePushNotifications,
-		type PushPermissionState
+		type PushStatus
 	} from '$lib/push/subscribe';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
-	import { DEFAULT_EDIT, canReceiveMail, deviceMessage, isNotificationPrefsResponse, toEdit, type NotificationEdit } from './preferences';
+	import { DEFAULT_EDIT, mailDeliveryMessage, deviceMessage, isNotificationPrefsResponse, toEdit, type NotificationEdit } from './preferences';
 
 	function snapshot(value: NotificationEdit): string {
 		return JSON.stringify(value);
@@ -31,7 +31,8 @@
 		});
 	}
 	const dayNames = $derived(weekNames($locale));
-	const dayMasks = [1, 2, 4, 8, 16, 32, 64];
+	// Monday-first labels, PostgreSQL DOW bits (Sunday = bit 0).
+	const dayMasks = [2, 4, 8, 16, 32, 64, 1];
 
 	let edit = $state<NotificationEdit>({ ...DEFAULT_EDIT });
 	// Last loaded/saved version. The form is dirty whenever it differs from this.
@@ -68,24 +69,20 @@
 	// prompts. The prompt fires ONLY from enablePush() below, itself only ever
 	// called from the button's onclick.
 	const initialPushPermission = permissionState();
-	let pushState = $state<PushPermissionState>(initialPushPermission);
-	let pushSubscribed = $state(false);
+	let device = $state<PushStatus>({ permission: initialPushPermission, subscribed: false });
 	let pushStatusLoading = $state(initialPushPermission === 'granted');
 	let pushBusy = $state(false);
 	let pushStatusEl = $state<HTMLElement | undefined>(undefined);
 	let pushStatusSeq = 0;
 
-	const canReceive = $derived(
-		canReceiveMail(saved, pushState, pushSubscribed)
-	);
-	const pushDeviceMessage = $derived(deviceMessage(pushState, pushSubscribed, pushStatusLoading));
+	const deliveryMessage = $derived(mailDeliveryMessage(saved, device));
+	const pushDeviceMessage = $derived(deviceMessage(device, pushStatusLoading));
 
 	async function refreshPushStatus() {
 		const seq = ++pushStatusSeq;
 		const status = await readPushStatus();
 		if (seq !== pushStatusSeq || lifecycle.signal.aborted) return;
-		pushState = status.permission;
-		pushSubscribed = status.subscribed;
+		device = status;
 		pushStatusLoading = false;
 	}
 
@@ -143,17 +140,14 @@
 		try {
 			const next = await enablePushNotifications();
 			if (seq !== pushStatusSeq || lifecycle.signal.aborted) return;
-			pushState = next;
-			pushSubscribed = next === 'granted';
+			device = { permission: next, subscribed: next === 'granted', registered: next === 'granted' };
 			pushStatusLoading = false;
 			if (next === 'granted') showToast(t('settings.push_subscribe_enabled_toast'));
 		} catch (e) {
 			if (lifecycle.signal.aborted) return;
 			logger.error('settings/notifications: push subscribe failed', e);
-			pushState = permissionState();
-			pushSubscribed = false;
-			pushStatusLoading = false;
 			showToast(t('settings.push_subscribe_error'));
+			await refreshPushStatus();
 		} finally {
 			pushBusy = false;
 		}
@@ -254,7 +248,7 @@
 				<p
 					bind:this={pushStatusEl}
 					class="sj-push-hint"
-					class:sj-push-hint-warn={pushState === 'denied'}
+					class:sj-push-hint-warn={device.permission === 'denied'}
 					role="status"
 					aria-live="polite"
 					tabindex="-1"
@@ -262,16 +256,14 @@
 				>
 					{pushDeviceMessage}
 				</p>
-				{#if !pushStatusLoading && (pushState === 'not-asked' || (pushState === 'granted' && !pushSubscribed))}
+				{#if !pushStatusLoading && (device.permission === 'not-asked' || (device.permission === 'granted' && !device.registered))}
 					<Button variant="secondary" size="sm" disabled={pushBusy} onclick={enablePush}>
 						{t('settings.push_subscribe_enable')}
 					</Button>
 				{/if}
-				<p class="sj-push-hint" data-testid="push-receive-state">
-					{canReceive
-						? t('settings.push_status_can_receive')
-						: t('settings.push_status_cannot_receive')}
-				</p>
+				{#if deliveryMessage}
+					<p class="sj-push-hint" data-testid="push-receive-state">{deliveryMessage}</p>
+				{/if}
 			</div>
 			<Switch label={t('settings.notif_enable_push')} checked={edit.push_enabled} onchange={(e) => { edit.push_enabled = e.currentTarget.checked; }} />
 			<Switch label={t('settings.notif_stop_desktop')} checked={edit.stop_push_when_desktop_online} onchange={(e) => { edit.stop_push_when_desktop_online = e.currentTarget.checked; }} />

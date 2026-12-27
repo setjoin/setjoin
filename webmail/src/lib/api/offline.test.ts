@@ -36,6 +36,15 @@ describe('offline api', () => {
 		expect(await getOfflineWindow()).toBe('30d');
 	});
 
+	it.each([null, [], true, 42, 'invalid'].map(body => ({ body })))(
+		'rejects malformed view preferences $body without a PUT',
+		async ({ body }) => {
+			mockFetchOnce(body);
+			await expect(saveOfflineWindow('90d', () => true)).rejects.toThrow('Failed to load view preferences');
+			expect(fetch).toHaveBeenCalledTimes(1);
+		}
+	);
+
 	it('saves the window by merging into existing view prefs', async () => {
 		mockFetchOnce({ defaultView: 'flat', smartMute: true }); // GET (read)
 		mockFetchOnce({ status: 'ok' }); // PUT (merge)

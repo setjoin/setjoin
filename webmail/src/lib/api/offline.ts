@@ -44,8 +44,14 @@ export function getMailboxQuota(): Promise<{ usedBytes: number; quotaBytes: numb
 	return offlineData(offlineEdge.GET('/api/user/quota'), 'Failed to load mailbox quota');
 }
 
-function getViewPreferences() {
-	return offlineData(offlineEdge.GET('/api/settings/view'), 'Failed to load view preferences');
+async function getViewPreferences() {
+	const message = 'Failed to load view preferences';
+	const { data, response } = await offlineResponse(offlineEdge.GET('/api/settings/view'), message);
+	// PUT replaces the entire document, so only merge a JSON object.
+	if (!data || typeof data !== 'object' || Array.isArray(data)) {
+		throw problemFromPayload(null, response, message);
+	}
+	return data;
 }
 
 export async function getOfflineWindow(): Promise<OfflineWindow> {
