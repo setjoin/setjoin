@@ -201,6 +201,9 @@ impl Authority<'_> {
             return Err(Denial::Forbidden);
         }
         // One unrestricted assignment cannot lift another role's OU-only grant.
+        if scopes.len() > ALL_PERMISSIONS.len() {
+            return Err(Denial::Forbidden);
+        }
         let require_global = self.roles > 1 || self.admin_scope.is_none();
         for permission in std::iter::once(WRITE).chain(scopes.iter().copied()) {
             if !self.permissions.contains(permission)
@@ -501,16 +504,23 @@ impl AdminApiKeyScopeCapGuard {
         now: i64,
         authorize: impl FnOnce(Binding, &[&str]) -> Result<(), Denial>,
     ) -> Result<Receipt, Denial> {
-        self.observe(tenant, live.evidence)?;
+        let observation = self.observe(tenant, live.evidence);
         if request.binding != self.binding {
             return Err(Denial::Forbidden);
         }
+        if matches!(
+            observation,
+            Err(Denial::Compromised | Denial::Revoked | Denial::Forbidden)
+        ) {
+            return Err(observation.unwrap_err());
+        }
+        authorize(self.binding, request.scopes)?;
+        observation?;
         tenant.validate(live.policy, now)?;
         let scopes = Scopes::requested(request.scopes, live.granted_scopes)?;
         if request.verifier == &CtOutput::new([0; 32].into()) {
             return Err(Denial::InvalidVerifier);
         }
-        authorize(self.binding, request.scopes)?;
 
         let (terms, rotating) = match request.action {
             Action::Check { peer } => {
@@ -863,9 +873,17 @@ mod tests {
         };
         assert_eq!(
             g.admit_with(&mut t, facts, bad, -1, |_, _| unreachable!()),
-            Err(Denial::Revoked)
+            Err(Denial::Forbidden)
         );
         assert!(t.entries.is_empty());
+        let matching_revoked = Request {
+            binding: b,
+            ..bad
+        };
+        assert_eq!(
+            g.admit_with(&mut t, facts, matching_revoked, -1, |_, _| unreachable!()),
+            Err(Denial::Revoked)
+        );
         for other in [
             binding(2),
             Binding {
@@ -904,6 +922,27 @@ mod tests {
         assert_eq!(
             g.observe(&mut t, live(b).evidence),
             Err(Denial::Compromised)
+        );
+        let mut fresh = AdminApiKeyScopeCapGuard::new(b).unwrap();
+        let mut ft = TenantKeys::new(7, POLICY).unwrap();
+        let mut q = live(b);
+        q.evidence.state = State::Quarantined;
+        q.policy.max_active_keys = 0;
+        let zero_req = Request {
+            binding: b,
+            verifier: &CtOutput::new([0; 32].into()),
+            scopes: READ,
+            action: Action::Issue(TERMS),
+        };
+        assert_eq!(
+            fresh.admit_with(&mut ft, q, zero_req, -1, |_, _| Err(Denial::Forbidden)),
+            Err(Denial::Forbidden)
+        );
+        let mut open = live(b);
+        open.granted_scopes = &[];
+        assert_eq!(
+            fresh.admit_with(&mut ft, open, zero_req, -1, |_, _| Err(Denial::Forbidden)),
+            Err(Denial::Forbidden)
         );
         assert_eq!((t.last_now, t.held_floor), (2, 60));
         let mut other = AdminApiKeyScopeCapGuard::new(binding(2)).unwrap();

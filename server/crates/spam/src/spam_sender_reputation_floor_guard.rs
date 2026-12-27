@@ -322,15 +322,20 @@ impl<User, Admin> SenderReputationFloorGuard<User, Admin> {
     }
 
     fn authorize(&mut self, budget: &TenantBudget, user: &User, live: Live) -> Result<i64, Denial> {
-        self.observe(live)?;
+        let observation = self.observe(live);
         if budget.tenant_id != self.binding.tenant_id
             || budget.generation != self.binding.generation
         {
             return Err(Denial::InvalidBinding);
         }
-        (self.require_direct_user)(user, budget.tenant_id)
+        if matches!(observation, Err(Denial::Revoked)) {
+            return Err(Denial::Revoked);
+        }
+        let user_id = (self.require_direct_user)(user, budget.tenant_id)
             .filter(|id| *id > 0)
-            .ok_or(Denial::Forbidden)
+            .ok_or(Denial::Forbidden)?;
+        observation?;
+        Ok(user_id)
     }
 
     /// Add or renew for one window, or remove immediately. Duplicate grants
@@ -345,10 +350,10 @@ impl<User, Admin> SenderReputationFloorGuard<User, Admin> {
         now: i64,
     ) -> Result<(), Denial> {
         self.authorize(budget, user, live)?;
-        let expires_at = budget.expiry(live.policy, now)?;
         if !(self.security_writer)(user, admin, budget.tenant_id) {
             return Err(Denial::Forbidden);
         }
+        let expires_at = budget.expiry(live.policy, now)?;
         let hash = self.binding.sender_hash;
         let keep = |g: &Grant| g.expires_at > now && !(self.same_digest)(g.hash, hash);
         let retained = budget.grants.iter().filter(|g| keep(g)).count();
@@ -937,6 +942,42 @@ mod tests {
         assert_eq!(score(&mut guard(OTHER)?, &mut b, 4.0, 600), Ok(4.0));
         assert_eq!(b.scores.len(), 1);
         assert_eq!(score(&mut g, &mut b, 1.0, 601), Err(Revoked));
+        Ok(())
+    }
+
+    #[test]
+    fn authz_and_binding_precede_policy_clock_and_quarantine_oracles() -> Result<(), Denial> {
+        let mut g = guard(BINDING)?;
+        let mut b = budget()?;
+        let bad_policy = Live {
+            policy: Policy {
+                max_allowlist_entries: 0,
+                ..POLICY
+            },
+            ..LIVE
+        };
+        assert_eq!(
+            g.set_allowlisted(&mut b, &1, &false, bad_policy, true, -1),
+            Err(Forbidden)
+        );
+        let quarantined = Live {
+            state: State::Quarantined,
+            ..LIVE
+        };
+        assert_eq!(
+            g.evaluate(&mut b, &0, quarantined, CLEAN, 0),
+            Err(Forbidden)
+        );
+        let mut wrong_budget = TenantBudget::new(8, 2, POLICY)?;
+        let revoked = Live {
+            state: State::Revoked,
+            ..LIVE
+        };
+        assert_eq!(
+            g.evaluate(&mut wrong_budget, &1, revoked, CLEAN, 0),
+            Err(InvalidBinding)
+        );
+        assert_eq!(g.evaluate(&mut b, &1, LIVE, CLEAN, 0), Err(Revoked));
         Ok(())
     }
 }

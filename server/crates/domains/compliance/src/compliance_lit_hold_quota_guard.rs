@@ -254,6 +254,7 @@ impl LitigationHoldQuotaGuard {
         authorize: impl FnOnce(i64) -> Result<(), Denial>,
     ) -> Result<Decision, Denial> {
         self.observe(live)?;
+        authorize(self.binding.tenant_id)?;
         if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(Denial::InvalidTime);
         }
@@ -286,7 +287,6 @@ impl LitigationHoldQuotaGuard {
             return Err(Denial::InvalidUsage);
         }
         let projection = operation.try_reserve(used)?;
-        authorize(self.binding.tenant_id)?;
         if usage.held_bytes < self.held_floor || usage.held_versions < self.version_floor {
             return Err(Denial::HeldVersionLoss);
         }
@@ -564,7 +564,8 @@ mod tests {
                 ..live()
             },
         ] {
-            assert_eq!(g.check(&l, COPY, 99, unexpected), Err(Unavailable));
+            assert_eq!(g.check(&l, COPY, 99, |_| Err(Forbidden)), Err(Forbidden));
+            assert_eq!(g.check(&l, COPY, 99, allow), Err(Unavailable));
         }
         assert_eq!(
             g.check(&live(), COPY, 99, |_| Err(Forbidden)),
@@ -592,7 +593,8 @@ mod tests {
             ..live()
         };
         for now in [-1, 3, MAX_UNIX_SECONDS + 1, i64::MAX] {
-            assert_eq!(g.check(&l, COPY, now, unexpected), Err(InvalidTime));
+            assert_eq!(g.check(&l, COPY, now, |_| Err(Forbidden)), Err(Forbidden));
+            assert_eq!(g.check(&l, COPY, now, allow), Err(InvalidTime));
         }
         for invalid in [
             None,
@@ -621,7 +623,8 @@ mod tests {
             }),
         ] {
             l.policy = invalid;
-            assert_eq!(g.check(&l, COPY, 99, unexpected), Err(InvalidPolicy));
+            assert_eq!(g.check(&l, COPY, 99, |_| Err(Forbidden)), Err(Forbidden));
+            assert_eq!(g.check(&l, COPY, 99, allow), Err(InvalidPolicy));
         }
         assert_eq!((g.held_floor, g.last_now), (30, 4));
         assert_eq!(g.check(&live(), COPY, 5, allow), Ok(AdmitReservation));
@@ -652,11 +655,13 @@ mod tests {
                 usage: Some(usage),
                 ..live()
             };
-            assert_eq!(g.check(&l, COPY, 12, unexpected), Err(InvalidUsage));
+            assert_eq!(g.check(&l, COPY, 12, |_| Err(Forbidden)), Err(Forbidden));
+            assert_eq!(g.check(&l, COPY, 12, allow), Err(InvalidUsage));
         }
         for bytes in [0, MAX_QUOTA_BYTES + 1, u64::MAX] {
             for op in [ReserveHeld { bytes }, ReserveOther { bytes }] {
-                assert_eq!(g.check(&live(), op, 12, unexpected), Err(InvalidSize));
+                assert_eq!(g.check(&live(), op, 12, |_| Err(Forbidden)), Err(Forbidden));
+                assert_eq!(g.check(&live(), op, 12, allow), Err(InvalidSize));
             }
         }
         assert_eq!((g.held_floor, g.version_floor, g.last_now), (0, 0, 0));
