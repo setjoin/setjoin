@@ -20,6 +20,7 @@ pub mod delegate_inbox_guard;
 pub mod delegate_send_audit;
 pub mod delegate_send_on_behalf_guard;
 pub mod delegate_send_policy;
+pub mod delegate_sent_items_guard;
 pub mod delegation_drift_diff;
 pub mod distribution_group;
 pub mod exchange;
