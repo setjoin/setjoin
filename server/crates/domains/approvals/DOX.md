@@ -48,6 +48,19 @@ at least one successful member delivery. An empty or failed distribution
 returns HTTP 503 (`BZ333`) and keeps the link retryable. A missing receipt
 rolls back the delivery. A lost commit returns 503 without replay. Include `X-Operation-ID` only for an uncertain release.
 
+## File migration freeze and cutover
+
+The [H08 Stage A gate](src/file_freeze_gate.rs) (#1154) checks one migration
+attempt in memory. Pin the tenant, space, batch, manifest SHA-256 and positive
+epoch when preparing. Use a fresh epoch for each attempt. Check the live
+binding under the batch lock for every transition and ordinary write.
+
+Freeze blocks writes through reconciliation and cutover approval. Two
+distinct reviewers other than the requester must approve the same binding.
+Only an approved cutover can complete or roll back. Either outcome releases
+the freeze and ends the attempt. The caller verifies reviewer authority and
+enforces the result at the writer. Stage A adds no live consumer or storage.
+
 ## Global policies
 
 The six editable consumer types are the personal list above excluding

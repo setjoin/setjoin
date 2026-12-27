@@ -1,6 +1,7 @@
 //! Approvals family (F10). Reducers own business authority.
 #![forbid(unsafe_code)]
 pub mod email;
+pub mod file_freeze_gate;
 pub mod notify;
 pub mod sql;
 pub use sql::SQL_CONTRACTS;
