@@ -1756,6 +1756,19 @@ restore its own baseline, remove registration and restart cleanly. Missing
 probes stay pending. COM, Office.js and rewrites cannot substitute for VSTO.
 No add-in runs here. Native acceptance remains pending.
 Run `cargo test --locked -p setjoin-office --lib vsto_runtime` from `server/`.
+## Office.js sample (I08 Stage A, #1155)
+
+Retain one [`office_js_sample::Comparison`](src/office_js_sample.rs) per approved
+isolated original package, host and build pair. The collector supplies independent
+synthetic copies, matching input, script and environment, and fresh permissions.
+`prepare` checks selection, read, edit and trigger order for a Word range, Excel
+area or PowerPoint shape. It reserves one save per copy. Failed receipts close
+the attempt and unknown outcomes keep the reservation. `settle` checks the next
+revision, live file and reopened object. `review` compares both records exactly.
+
+The [unit tests](src/office_js_sample/tests.rs) cover this in-memory guard only.
+Native add-in runs, service and second-device checks, and licensing remain
+unverified. There is no runtime write path or API compatibility claim.
 
 ## MS Compatibility gradient (#1535)
 

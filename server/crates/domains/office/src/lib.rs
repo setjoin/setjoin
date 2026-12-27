@@ -28,6 +28,7 @@ pub mod office_addon_inventory;
 pub mod office_compat_oracle;
 pub mod office_history_restore;
 pub mod office_js_caps;
+pub mod office_js_sample;
 pub mod office_offline_journal;
 pub mod offline;
 pub mod pdf_oracle_harness;
