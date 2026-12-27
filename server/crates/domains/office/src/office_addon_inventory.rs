@@ -215,6 +215,26 @@ impl<'a> Profile<'a> {
     }
 }
 
+struct ValidatedEvidence<'a>(Evidence<'a>);
+
+fn validate_static_evidence(
+    evidence: Evidence<'_>,
+) -> Result<ValidatedEvidence<'_>, InventoryError> {
+    if let Evidence::StaticInventory {
+        record_id,
+        actual,
+        unknown_capabilities,
+    } = evidence
+    {
+        if record_id == 0 {
+            return Err(InventoryError::InvalidReference);
+        }
+        actual.validate()?;
+        validate_labels(unknown_capabilities)?;
+    }
+    Ok(ValidatedEvidence(evidence))
+}
+
 impl<'a> Review<'a> {
     // Each of the twelve fixed fields contributes at most one finding.
     fn record(&mut self, field: Field, equal: Option<bool>) {
@@ -243,10 +263,7 @@ impl<'a> Review<'a> {
         }
     }
 
-    fn assess(
-        requirement: Requirement<'a>,
-        evidence: Option<Evidence<'a>>,
-    ) -> Result<Self, InventoryError> {
+    fn assess(requirement: Requirement<'a>, evidence: Option<ValidatedEvidence<'a>>) -> Self {
         let mut review = Self {
             requirement,
             evidence: None,
@@ -258,24 +275,19 @@ impl<'a> Review<'a> {
             plugin_compatibility: PluginCompatibility::Untested,
         };
         if requirement.synthetic_approval_id.is_none() {
-            return Ok(review);
+            return review;
         }
         review.original_retention = OriginalRetention::RecommendPreservingUnchanged;
-        review.evidence = evidence;
+        review.evidence = evidence.map(|validated| validated.0);
         let Some(Evidence::StaticInventory {
-            record_id,
             actual,
             unknown_capabilities,
-        }) = evidence
+            ..
+        }) = review.evidence
         else {
             review.status = Status::PendingEvidence;
-            return Ok(review);
+            return review;
         };
-        if record_id == 0 {
-            return Err(InventoryError::InvalidReference);
-        }
-        actual.validate()?;
-        validate_labels(unknown_capabilities)?;
         review.compare(actual);
         review.status = if !review.unknown_fields.is_empty() || !unknown_capabilities.is_empty() {
             Status::PendingDetails
@@ -289,12 +301,13 @@ impl<'a> Review<'a> {
             };
             Status::StaticMatch
         };
-        Ok(review)
+        review
     }
 }
 
 /// Return the entire roster in manifest order, including missing observations.
 /// Foreign, duplicate or stale bindings invalidate the whole batch.
+/// Invalid static evidence also rejects the batch, even when approval is pending.
 pub fn inventory<'a>(
     scope: Scope,
     manifest: &[Requirement<'a>],
@@ -340,17 +353,15 @@ pub fn inventory<'a>(
         if sample != &binding.sample_sha256 {
             return Err(InventoryError::SampleMismatch);
         }
-        if records
-            .insert(binding.extension_id, observation.evidence)
-            .is_some()
-        {
+        let evidence = validate_static_evidence(observation.evidence)?;
+        if records.insert(binding.extension_id, evidence).is_some() {
             return Err(InventoryError::DuplicateObservation);
         }
     }
-    manifest
+    Ok(manifest
         .iter()
         .map(|&entry| Review::assess(entry, records.remove(&entry.binding.extension_id)))
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -386,6 +397,10 @@ mod tests {
         synthetic_approval_id: Some(17),
         expected: &EXPECTED,
         replacement_operations: &["group rows", "sum amounts"],
+    };
+    const UNAPPROVED: Requirement<'static> = Requirement {
+        synthetic_approval_id: None,
+        ..ENTRY
     };
 
     fn capture<'a>(actual: &'a Profile<'a>, gaps: Labels<'a>) -> Observation<'a> {
@@ -522,11 +537,7 @@ mod tests {
 
     #[test]
     fn unapproved_or_weak_evidence_never_supports_comparison() {
-        let entry = Requirement {
-            synthetic_approval_id: None,
-            ..ENTRY
-        };
-        let row = single(entry, &[capture(&EXPECTED, &[])]);
+        let row = single(UNAPPROVED, &[capture(&EXPECTED, &[])]);
         assert_eq!(row.status, Status::PendingApproval);
         assert_eq!(row.original_retention, OriginalRetention::PendingApproval);
         assert_eq!(row.evidence, None);
@@ -583,10 +594,7 @@ mod tests {
 
     #[test]
     fn rejects_foreign_or_stale_bindings_even_without_approval() {
-        let entry = Requirement {
-            synthetic_approval_id: None,
-            ..ENTRY
-        };
+        let entry = UNAPPROVED;
         for scope in [
             Scope {
                 tenant_id: 2,
@@ -655,6 +663,10 @@ mod tests {
             inventory(SCOPE, &[entry], &[]),
             Err(InventoryError::InvalidReference)
         );
+    }
+
+    #[test]
+    fn rejects_zero_record_id_even_without_approval() {
         let observed = Observation {
             binding: BINDING,
             evidence: Evidence::StaticInventory {
@@ -663,9 +675,31 @@ mod tests {
                 unknown_capabilities: &[],
             },
         };
+        for entry in [ENTRY, UNAPPROVED] {
+            assert_eq!(
+                inventory(SCOPE, &[entry], &[observed]),
+                Err(InventoryError::InvalidReference)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_profile_labels_without_approval() {
+        let actual = Profile {
+            events: Some(&["open", "open"]),
+            ..EXPECTED
+        };
         assert_eq!(
-            inventory(SCOPE, &[ENTRY], &[observed]),
-            Err(InventoryError::InvalidReference)
+            inventory(SCOPE, &[UNAPPROVED], &[capture(&actual, &[])]),
+            Err(InventoryError::DuplicateLabel)
+        );
+    }
+
+    #[test]
+    fn rejects_empty_unknown_capability_without_approval() {
+        assert_eq!(
+            inventory(SCOPE, &[UNAPPROVED], &[capture(&EXPECTED, &[""])]),
+            Err(InventoryError::InvalidLabel)
         );
     }
 
