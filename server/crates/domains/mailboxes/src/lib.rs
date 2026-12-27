@@ -35,6 +35,7 @@ pub mod inbox_quota_warn_guard;
 pub mod inbox_rule_quota;
 pub mod journal_envelope_integ;
 pub mod lifecycle;
+pub mod mailbox_alias_collision_guard;
 pub mod mailbox_alias_limit_guard;
 pub mod mailbox_delegate_acl_cap_guard;
 pub mod mailbox_inbox_rule_cap_guard;
