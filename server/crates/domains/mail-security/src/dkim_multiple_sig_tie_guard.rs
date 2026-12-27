@@ -576,7 +576,7 @@ mod tests {
 
     #[test]
     fn quarantined_state_does_not_leak_before_scope_authz() {
-        let mut guard = guard();
+        let mut guard = Guard::new(BINDING, LIVE.policy).unwrap();
         let quarantined = Live {
             state: State::Quarantined,
             ..LIVE
