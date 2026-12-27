@@ -19,6 +19,7 @@ mod watchers;
 pub use watchers::Watchers;
 mod gate;
 pub mod html_meta_refresh_guard;
+pub mod html_svg_smuggle_block_guard;
 pub mod ole_cfb_fat_loop_guard;
 mod suppressed;
 pub mod zip_slip_archive_path_guard;
