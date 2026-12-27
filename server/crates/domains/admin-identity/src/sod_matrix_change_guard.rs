@@ -152,6 +152,7 @@ struct Session<'a> {
     admin_scope: Option<i64>,
     unconfined: bool,
     role_count: usize,
+    sod_enforced: bool,
     classes: &'a BTreeSet<String>,
 }
 
@@ -166,6 +167,7 @@ impl Session<'_> {
             || self.admin_scope.is_some_and(|id| id != tenant)
             || !self.unconfined
             || self.role_count == 0
+            || !self.sod_enforced
             || self.classes.len() != 1
             || !self.classes.contains("security")
         {
@@ -204,6 +206,7 @@ impl Signer<'_> {
             admin_scope: admin.enforced_domain_scope(),
             unconfined: admin.is_unconfined(),
             role_count: admin.role_group_ids().len(),
+            sod_enforced: admin.sod_enforced(),
             classes: admin.active_sod_classes(),
         }
         .authorize(tenant, permission, |key, require_global| {
@@ -333,6 +336,7 @@ mod tests {
             admin_scope: Some(7),
             unconfined: true,
             role_count: 1,
+            sod_enforced: true,
             classes,
         }
     }
@@ -434,6 +438,10 @@ mod tests {
             },
             Session {
                 role_count: 0,
+                ..base()
+            },
+            Session {
+                sod_enforced: false,
                 ..base()
             },
         ] {

@@ -251,6 +251,10 @@ fn hidden_field(line: &str, rest: &str) -> bool {
         "ORGANIZER",
         "ATTENDEE",
         "RRULE",
+        "URL",
+        "ACTION",
+        "TRIGGER",
+        "Subject",
         "Bcc",
         "Cc",
         "From",
@@ -263,18 +267,23 @@ fn hidden_field(line: &str, rest: &str) -> bool {
     // Folds in parameters or the scheme can look like a new field
     // ("PARTICIPANT:mailto:..." or "To:..."). In an address property
     // the strict mailto parser checks the entire reassembled value.
-    let address = ["ATTENDEE", "ORGANIZER"].iter().any(|key| {
-        line.get(..key.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(key))
-    });
+    let outside_quotes = line.bytes().filter(|&b| b == b'"').count() % 2 == 0;
+    let address = outside_quotes
+        && ["ATTENDEE", "ORGANIZER"].iter().any(|key| {
+            line.get(..key.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(key))
+        });
     let before_scheme = value
         .get(..7)
-        .is_some_and(|v| v.eq_ignore_ascii_case("mailto:"));
+        .is_some_and(|v| v.eq_ignore_ascii_case("mailto:"))
+        && !value.contains('"')
+        && value.get(7..).is_some_and(|v| !v.contains(':'));
     let mut suffix = head.bytes().rev().chain(line.bytes().rev());
-    let in_scheme = b":mailto"
-        .iter()
-        .rev()
-        .all(|b| suffix.next().is_some_and(|v| v.eq_ignore_ascii_case(b)));
+    let in_scheme = !value.contains(['"', ':'])
+        && b":mailto"
+            .iter()
+            .rev()
+            .all(|b| suffix.next().is_some_and(|v| v.eq_ignore_ascii_case(b)));
     !(address && (before_scheme || in_scheme))
 }
 

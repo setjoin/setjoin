@@ -219,7 +219,7 @@ fn attributes<'a>(
 }
 
 fn forbidden(c: char) -> bool {
-    (c.is_control() && !c.is_ascii_whitespace())
+    (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
         || matches!(c,
             '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
             | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
@@ -348,11 +348,22 @@ fn reference(input: &str) -> Result<(char, &str), Denial> {
         ("NewLine;", '\n'),
         ("nbsp;", ' '),
         ("ZeroWidthSpace;", '\u{200b}'),
+        ("NegativeThinSpace;", '\u{200b}'),
+        ("NegativeMediumSpace;", '\u{200b}'),
+        ("NegativeThickSpace;", '\u{200b}'),
+        ("NegativeVeryThinSpace;", '\u{200b}'),
         ("zwnj;", '\u{200c}'),
         ("zwj;", '\u{200d}'),
         ("lrm;", '\u{200e}'),
         ("rlm;", '\u{200f}'),
-        ("shy;", '\u{ad}'),
+        ("NoBreak;", '\u{2060}'),
+        ("ApplyFunction;", '\u{2061}'),
+        ("af;", '\u{2061}'),
+        ("InvisibleTimes;", '\u{2062}'),
+        ("it;", '\u{2062}'),
+        ("InvisibleComma;", '\u{2063}'),
+        ("ic;", '\u{2063}'),
+        ("shy", '\u{ad}'),
         ("lpar;", '('),
         ("period;", '.'),
         ("sol;", '/'),
@@ -366,6 +377,14 @@ fn reference(input: &str) -> Result<(char, &str), Denial> {
             continue;
         }
         if forbidden(c) {
+            if name == "shy"
+                && tail
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'=')
+            {
+                continue;
+            }
             return Err(Denial::Obfuscation);
         }
         if matches!(c, '<' | '&') {
