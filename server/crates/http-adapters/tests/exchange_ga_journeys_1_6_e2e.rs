@@ -879,7 +879,7 @@ async fn attachments(lab: &Lab, to: &str) {
     assert!(!lab.search("absent").await.contains("<t:ItemId "));
     let (id, data) = lab.fetch("report").await;
     assert_eq!(data.as_slice(), content);
-    let reference = format!("{id}:1");
+    let reference = format!("{id}-1");
     let fetch = wbxml(
         20,
         5,
