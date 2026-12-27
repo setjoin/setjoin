@@ -24,6 +24,7 @@ pub mod playback_seek_acl_guard;
 pub mod playback_token_guard;
 pub mod retention_auto_purge_guard;
 pub mod retention_gc_planner;
+pub mod screenshare_control;
 pub mod segment_crypto_meta;
 pub mod slide_overlay_plan;
 pub mod thumbnail_acl_guard;
