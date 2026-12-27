@@ -12,6 +12,11 @@ pub const ROP_SUBMIT_MESSAGE: u8 = 0x32;
 pub const MAX_RECIPIENTS: usize = 1_000;
 pub const MAX_DELAY_SECONDS: u32 = 31_536_000;
 pub const MAX_ADDRESS_BYTES: usize = 254;
+/// Count inline parts too. The count and logical message limits match Email/set.
+pub const MAX_ATTACHMENTS: usize = 100;
+pub const MAX_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_FILENAME_BYTES: usize = 255;
 
 const TICKS_PER_SECOND: u64 = 10_000_000;
 /// Last 100 ns tick of 9999-12-31 UTC, measured from 1601-01-01 UTC.
@@ -26,9 +31,16 @@ pub enum Error {
     WrongMailbox,
     SendAsDenied,
     SendOnBehalfDenied,
+    InvalidOriginator,
+    WrongOriginator,
     NoRecipients,
     TooManyRecipients,
     InvalidRecipient,
+    TooManyAttachments,
+    AttachmentTooLarge,
+    MessageTooLarge,
+    InvalidFilename,
+    DigestMismatch,
     InvalidClock,
     InvalidDeferredSendTime,
     NotInFuture,
@@ -85,15 +97,27 @@ pub struct SubmitPolicy {
 
 /// Server evidence for this open message. Never take rights, sender identity,
 /// clock or encryption status from client-controlled message properties.
-pub struct SubmitContext {
+pub struct SubmitContext<'a> {
     pub logon_id: u8,
     pub input_handle_index: u8,
     /// Personal mailbox of the authenticated actor, distinct from the user ID.
     pub sender_mailbox_id: i64,
+    /// Live directory identities of the actor and the represented mailbox.
+    pub actor_address: &'a str,
+    pub represented_address: &'a str,
     pub rights: MailboxRights,
     pub policy: SubmitPolicy,
     pub now_utc_filetime: u64,
     pub encryption_verified: bool,
+}
+
+/// Immutable bytes and the expected content address from the staging record.
+/// The adapter must recompute SHA-256 after preflight and before dispatch.
+#[derive(Clone, Copy)]
+pub struct StagedAttachment<'a> {
+    pub filename: &'a str,
+    pub content: &'a [u8],
+    pub sha256: [u8; 32],
 }
 
 /// Snapshot of the resolved message. Use bare SMTP addresses after directory
@@ -102,9 +126,16 @@ pub struct SubmitContext {
 pub struct Message<'a> {
     pub represented_mailbox_id: i64,
     pub mode: SendMode,
+    /// Exactly one From and at most one Sender. Reject duplicate properties
+    /// during resolution. Only a genuinely absent Sender maps to None.
+    pub from: &'a str,
+    pub sender: Option<&'a str>,
     pub to: &'a [&'a str],
     pub cc: &'a [&'a str],
     pub bcc: &'a [&'a str],
+    /// Resolved header, body and framing bytes excluding staged file payloads.
+    pub non_attachment_content: &'a [u8],
+    pub attachments: &'a [StagedAttachment<'a>],
     /// PidTagDeferredSendTime (0x3FEF0040), UTC FILETIME.
     pub deferred_send_time: Option<&'a PropertyValue<'a>>,
     /// PidTagSensitivity (0x00360003), PtypInteger32.
@@ -128,7 +159,7 @@ pub struct SubmitPlan {
 pub fn validate_submit_message(
     request: &[u8],
     message: &Message<'_>,
-    context: &SubmitContext,
+    context: &SubmitContext<'_>,
 ) -> Result<SubmitPlan, Error> {
     let &[ROP_SUBMIT_MESSAGE, logon_id, index, flags] = request else {
         return Err(Error::InvalidRequest);
@@ -156,8 +187,10 @@ pub fn validate_submit_message(
         SendMode::Owner | SendMode::SendAs | SendMode::SendOnBehalf => {}
     }
 
+    validate_originator(message, context)?;
     let policy = &context.policy;
     let recipient_count = validate_recipients(message, policy.max_recipients)?;
+    validate_attachments(message)?;
     let deferred_send_time_utc = validate_deferred_send(
         message.deferred_send_time,
         context.now_utc_filetime,
@@ -193,6 +226,79 @@ pub fn validate_submit_message(
         deferred_send_time_utc,
         sent_mailbox_ids,
     })
+}
+
+fn same_address(left: &str, right: &str) -> bool {
+    let (Some((local, domain)), Some((other_local, other_domain))) =
+        (left.split_once('@'), right.split_once('@'))
+    else {
+        return false;
+    };
+    local == other_local && domain.eq_ignore_ascii_case(other_domain)
+}
+
+fn validate_originator(message: &Message<'_>, context: &SubmitContext<'_>) -> Result<(), Error> {
+    let actor = context.actor_address;
+    let represented = context.represented_address;
+    if !valid_address(actor)
+        || !valid_address(represented)
+        || !valid_address(message.from)
+        || message.sender.is_some_and(|sender| !valid_address(sender))
+    {
+        return Err(Error::InvalidOriginator);
+    }
+    let own = context.sender_mailbox_id == message.represented_mailbox_id;
+    if own != same_address(actor, represented) || !same_address(message.from, represented) {
+        return Err(Error::WrongOriginator);
+    }
+    let matches_mode = match message.mode {
+        SendMode::Owner | SendMode::SendAs => message
+            .sender
+            .is_none_or(|sender| same_address(sender, represented)),
+        SendMode::SendOnBehalf => {
+            !own && message
+                .sender
+                .is_some_and(|sender| same_address(sender, actor))
+        }
+    };
+    if !matches_mode {
+        return Err(Error::WrongOriginator);
+    }
+    Ok(())
+}
+
+fn add_attachment_bytes(total: usize, size: usize) -> Result<usize, Error> {
+    if size > MAX_ATTACHMENT_BYTES {
+        return Err(Error::AttachmentTooLarge);
+    }
+    total
+        .checked_add(size)
+        .filter(|&bytes| bytes <= MAX_MESSAGE_BYTES)
+        .ok_or(Error::MessageTooLarge)
+}
+
+fn validate_attachments(message: &Message<'_>) -> Result<(), Error> {
+    if message.attachments.len() > MAX_ATTACHMENTS {
+        return Err(Error::TooManyAttachments);
+    }
+    let mut total = message.non_attachment_content.len();
+    if total > MAX_MESSAGE_BYTES {
+        return Err(Error::MessageTooLarge);
+    }
+    for file in message.attachments {
+        total = add_attachment_bytes(total, file.content.len())?;
+        let name = file.filename;
+        if name.is_empty()
+            || name.len() > MAX_FILENAME_BYTES
+            || name.trim() != name
+            || name.ends_with('.')
+            || name.contains(['/', '\\', ':', '\u{2028}', '\u{2029}'])
+            || name.contains(char::is_control)
+        {
+            return Err(Error::InvalidFilename);
+        }
+    }
+    Ok(())
 }
 
 fn validate_recipients(message: &Message<'_>, limit: usize) -> Result<usize, Error> {
@@ -280,12 +386,16 @@ mod tests {
     const ROP: &[u8] = &[0x32, 7, 2, 0];
     const NOW: u64 = 134_000_000_000_000_000;
     const ADDRESS: &str = "a.b+tag@mx-1.example.test";
+    const ACTOR: &str = "actor@example.test";
+    const SHARED: &str = "shared@example.test";
 
-    fn context() -> SubmitContext {
+    fn context() -> SubmitContext<'static> {
         SubmitContext {
             logon_id: 7,
             input_handle_index: 2,
             sender_mailbox_id: 11,
+            actor_address: ACTOR,
+            represented_address: SHARED,
             rights: MailboxRights {
                 mailbox_id: 22,
                 full_access: false,
@@ -308,9 +418,13 @@ mod tests {
         Message {
             represented_mailbox_id: 22,
             mode: SendMode::SendAs,
+            from: SHARED,
+            sender: None,
             to: &[ADDRESS],
             cc: &[],
             bcc: &[],
+            non_attachment_content: b"body",
+            attachments: &[],
             deferred_send_time: None,
             sensitivity: None,
         }
@@ -365,7 +479,11 @@ mod tests {
                         ),
                         (SendMode::Owner, false, Error::WrongMailbox),
                     ] {
-                        let msg = Message { mode, ..message() };
+                        let msg = Message {
+                            mode,
+                            sender: (mode == SendMode::SendOnBehalf).then_some(ACTOR),
+                            ..message()
+                        };
                         let result = validate_submit_message(ROP, &msg, &ctx);
                         if allowed {
                             assert_eq!(result.map(|p| p.mode), Ok(mode));
@@ -376,6 +494,164 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn full_access_alone_cannot_send_as_the_represented_mailbox() {
+        let mut ctx = context();
+        ctx.rights.full_access = true;
+        ctx.rights.send_as = false;
+        assert_eq!(
+            validate_submit_message(ROP, &message(), &ctx),
+            Err(Error::SendAsDenied)
+        );
+    }
+
+    #[test]
+    fn originators_must_match_the_requested_mode_even_with_both_grants() {
+        let mut ctx = context();
+        ctx.rights.send_on_behalf = true;
+        for (mode, from, sender) in [
+            (SendMode::SendAs, SHARED, Some(ACTOR)),
+            (SendMode::SendAs, ACTOR, None),
+            (SendMode::SendAs, "Shared@example.test", None),
+            (SendMode::SendOnBehalf, SHARED, None),
+            (SendMode::SendOnBehalf, SHARED, Some(SHARED)),
+            (SendMode::SendOnBehalf, SHARED, Some(ADDRESS)),
+            (SendMode::SendOnBehalf, ADDRESS, Some(ACTOR)),
+        ] {
+            let msg = Message {
+                mode,
+                from,
+                sender,
+                ..message()
+            };
+            assert_eq!(
+                validate_submit_message(ROP, &msg, &ctx),
+                Err(Error::WrongOriginator)
+            );
+        }
+        for bad in [
+            "",
+            " ",
+            "a@x.test\r\nBcc:b@y.test",
+            "a@x.test\0",
+            "a@x.test,b@y.test",
+        ] {
+            for msg in [
+                Message {
+                    from: bad,
+                    ..message()
+                },
+                Message {
+                    sender: Some(bad),
+                    ..message()
+                },
+            ] {
+                assert_eq!(
+                    validate_submit_message(ROP, &msg, &ctx),
+                    Err(Error::InvalidOriginator)
+                );
+            }
+        }
+        let mut msg = message();
+        msg.sender = Some("shared@EXAMPLE.TEST");
+        assert!(validate_submit_message(ROP, &msg, &ctx).is_ok());
+        ctx.actor_address = SHARED;
+        assert_eq!(
+            validate_submit_message(ROP, &msg, &ctx),
+            Err(Error::WrongOriginator)
+        );
+    }
+
+    const FILE: StagedAttachment<'static> = StagedAttachment {
+        filename: "report.pdf",
+        content: b"x",
+        sha256: [0; 32],
+    };
+
+    #[test]
+    fn attachment_count_and_logical_bytes_include_every_part() {
+        let check = |attachments: &[StagedAttachment<'_>]| {
+            let msg = Message {
+                attachments,
+                ..message()
+            };
+            validate_submit_message(ROP, &msg, &context()).map(|_| ())
+        };
+        assert_eq!(check(&[FILE; MAX_ATTACHMENTS]), Ok(()));
+        assert_eq!(
+            check(&[FILE; MAX_ATTACHMENTS + 1]),
+            Err(Error::TooManyAttachments)
+        );
+
+        let bytes = vec![0; MAX_MESSAGE_BYTES + 1];
+        let oversized = Message {
+            non_attachment_content: &bytes,
+            ..message()
+        };
+        assert_eq!(
+            validate_submit_message(ROP, &oversized, &context()),
+            Err(Error::MessageTooLarge)
+        );
+        let file = |size: usize| StagedAttachment {
+            content: &bytes[..size],
+            ..FILE
+        };
+        assert_eq!(
+            check(&[file(MAX_ATTACHMENT_BYTES + 1)]),
+            Err(Error::AttachmentTooLarge)
+        );
+        let first = file(MAX_ATTACHMENT_BYTES);
+        let rest =
+            MAX_MESSAGE_BYTES - MAX_ATTACHMENT_BYTES - message().non_attachment_content.len();
+        assert_eq!(check(&[first, file(rest)]), Ok(()));
+        assert_eq!(check(&[first, file(rest + 1)]), Err(Error::MessageTooLarge));
+        assert_eq!(
+            add_attachment_bytes(usize::MAX, 1),
+            Err(Error::MessageTooLarge)
+        );
+        assert_eq!(
+            add_attachment_bytes(0, usize::MAX),
+            Err(Error::AttachmentTooLarge)
+        );
+    }
+
+    #[test]
+    fn filenames_are_bounded_single_components_on_both_platforms() {
+        let check = |filename: &str| {
+            let msg = Message {
+                attachments: &[StagedAttachment { filename, ..FILE }],
+                ..message()
+            };
+            validate_submit_message(ROP, &msg, &context()).map(|_| ())
+        };
+        for name in [
+            "",
+            "  ",
+            ".",
+            "..",
+            "../a",
+            r"..\a",
+            "a/b",
+            r"C:\a",
+            "C:a",
+            "a:stream",
+            "a\r\nBcc: x",
+            "a\0b",
+            "a\tb",
+            "a\u{85}b",
+            "a\u{2028}b",
+            "a. ",
+        ] {
+            assert_eq!(check(name), Err(Error::InvalidFilename));
+        }
+        assert_eq!(check(&"a".repeat(MAX_FILENAME_BYTES)), Ok(()));
+        assert_eq!(
+            check(&"a".repeat(MAX_FILENAME_BYTES + 1)),
+            Err(Error::InvalidFilename)
+        );
+        assert_eq!(check("report..final.pdf"), Ok(()));
     }
 
     #[test]
@@ -413,13 +689,18 @@ mod tests {
             ctx.policy.sent_copy = policy;
             for mode in [SendMode::SendAs, SendMode::SendOnBehalf] {
                 ctx.rights.send_on_behalf = true;
-                let msg = Message { mode, ..message() };
+                let msg = Message {
+                    mode,
+                    sender: (mode == SendMode::SendOnBehalf).then_some(ACTOR),
+                    ..message()
+                };
                 let plan = validate_submit_message(ROP, &msg, &ctx)?;
                 assert_eq!(plan.sent_mailbox_ids, ids);
             }
             let mut own = context();
             own.policy.sent_copy = policy;
             own.sender_mailbox_id = 22;
+            own.actor_address = SHARED;
             own.rights.send_as = false;
             let msg = Message {
                 mode: SendMode::Owner,
