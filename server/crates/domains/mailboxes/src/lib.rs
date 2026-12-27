@@ -79,6 +79,7 @@ pub mod sent_copy_policy;
 pub mod shared_automap_guard;
 pub mod shared_delegation_depth_guard;
 pub mod shared_mailbox_automap;
+pub mod shared_send_on_behalf_guard;
 pub mod shared_sendas_policy;
 pub mod shared_sendas_policy_guard;
 pub mod sql;
