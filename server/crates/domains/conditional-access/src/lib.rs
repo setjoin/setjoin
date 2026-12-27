@@ -14,6 +14,7 @@ pub mod device_trust_floor_guard;
 pub mod exchange;
 pub mod impossible_travel_guard;
 pub mod ip_geo_fence_guard;
+pub mod legacy_auth_block_guard;
 pub mod locations;
 pub mod policies;
 pub mod policy;
