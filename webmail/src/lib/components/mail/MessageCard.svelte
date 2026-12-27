@@ -381,7 +381,7 @@
 			const { notesApi } = await import('$lib/notes/api');
 			if (!current()) return;
 			const api = notesApi(lifetime.signal, key);
-			pageId ??= (await api.fromMail(ref)).pageId;
+			pageId ??= (await api.fromMail(ref)).pageId || undefined;
 			if (!current()) return;
 			if (!pageId) throw new Error('Missing note ID');
 			const page = await api.page(pageId);
@@ -395,7 +395,8 @@
 			pendingNote = undefined;
 		} catch (error) {
 			if (!current()) return;
-			if (error instanceof EdgeProblemError && error.status < 500) {
+			if (error instanceof EdgeProblemError && error.status < 500
+				&& error.status !== 408 && error.status !== 429 && !error.problem.retryable) {
 				pendingNote = undefined;
 				showToast(t('notes.failed'), { variant: 'danger' });
 			} else {

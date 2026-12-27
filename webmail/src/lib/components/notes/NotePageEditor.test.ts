@@ -46,7 +46,7 @@ describe('Note editor', () => {
 		});
 	});
 
-	it.each(['editor', 'viewer'] as const)('keeps attachment rights independent for %s', role => {
+	it.each(['editor', 'viewer'] as const)('shows mail status and keeps attachment rights independent for %s', role => {
 		const store = new NotesStore(() => true);
 		store.page = {
 			id: 'page', notebookId: 'book', sectionId: 'section', role,
@@ -59,10 +59,13 @@ describe('Note editor', () => {
 			parentPageId: null, position: 1, title: 'A note', content: plainDocument('Visible'),
 			contentSchemaVersion: 1, revision: 2, treeVersion: 1, createdAt: '', updatedAt: '',
 			categories: [], color: null, conflictOfPageId: null, conflictBaseRevision: null,
-			copiedFromPageId: null, containerKind: 'standard', mailRefs: []
+			copiedFromPageId: null, containerKind: 'standard',
+			mailRefs: [{ id: 'first', state: 'available' }, { id: 'second', state: 'inaccessible' }]
 		};
 		render(NotePageEditor, { store });
 		expect(screen.getByText(/Unavailable.*Lee/)).toBeInTheDocument();
+		expect(screen.getByText('Linked email')).toBeInTheDocument();
+		expect(screen.getByText('Linked email unavailable')).toBeInTheDocument();
 		expect(screen.queryByText('Attachments')).not.toBeInTheDocument();
 		const save = screen.queryByRole('button', { name: 'Save' });
 		if (role === 'viewer') {

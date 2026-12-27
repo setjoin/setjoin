@@ -53,12 +53,12 @@
 		{t('notes.creator')} {page.createdBy?.displayName ?? t('notes.unavailable')}
 		· {t('notes.lastEdit')} {page.updatedBy?.displayName ?? t('notes.unavailable')}
 	</div>
-{/if}
-{#if page && quick}
-	<div>
-		{t('notes.created')} <time datetime={page.createdAt}>{date.format(new Date(page.createdAt))}</time>
-		· {t('notes.modified')} <time datetime={page.updatedAt}>{date.format(new Date(page.updatedAt))}</time>
-	</div>
+	{#if quick}
+		<div>
+			{t('notes.created')} <time datetime={page.createdAt}>{date.format(new Date(page.createdAt))}</time>
+			· {t('notes.modified')} <time datetime={page.updatedAt}>{date.format(new Date(page.updatedAt))}</time>
+		</div>
+	{/if}
 	{#each page.mailRefs as ref (ref.id)}
 		<p>{t(ref.state === 'available' ? 'notes.linked' : 'notes.inaccessible')}</p>
 	{/each}

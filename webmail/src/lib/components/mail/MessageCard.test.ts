@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { render, fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { goto } from '$app/navigation';
+import { toEdgeProblemError } from '$lib/edge/client';
 import { user } from '$lib/stores/auth';
 import MessageCard from './MessageCard.svelte';
 import type { Email } from '$lib/types/jmap';
@@ -109,6 +110,31 @@ describe('Mail to Notes', () => {
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
 		expect(notesApi.mock.calls[1][1]).toBe(key);
 		expect(fromMail.mock.calls[1][0]).toBe(fromMail.mock.calls[0][0]);
+	});
+
+	it('retries an empty page ID with the original request and key', async () => {
+		fromMail.mockResolvedValueOnce({ pageId: '' }).mockResolvedValue({ pageId });
+		await openNote();
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(page).not.toHaveBeenCalled();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(fromMail).toHaveBeenCalledTimes(2);
+		expect(fromMail.mock.calls[1][0]).toBe(fromMail.mock.calls[0][0]);
+		expect(notesApi.mock.calls[1][1]).toBe(notesApi.mock.calls[0][1]);
+	});
+
+	it.each([429, 408, 503])('retries only verification with the original key after HTTP %i', async status => {
+		fromMail.mockResolvedValue({ pageId });
+		page.mockRejectedValueOnce(toEdgeProblemError(null, new Response(null, { status })));
+		await openNote();
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(goto).not.toHaveBeenCalled();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(fromMail).toHaveBeenCalledTimes(1);
+		expect(page.mock.calls).toEqual([[pageId], [pageId]]);
+		expect(notesApi.mock.calls[1][1]).toBe(notesApi.mock.calls[0][1]);
 	});
 
 	it('blocks an unverified destination and retries only the read', async () => {
