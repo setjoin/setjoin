@@ -1451,6 +1451,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 ContactCard writes, verified first and deduplicated Email/set attachments, mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
     - The [organization template planner](crates/domains/mail/DOX.md#organization-templates-u02-stage-a-986) (#986) checks scoped saves and builds insert, reply and plain-text previews in memory.
     - [A18 notifications and accessibility](crates/domains/mail/DOX.md#cross-terminal-notifications-and-accessibility) (#984) checks synthetic keyboard paths, preview privacy, duplicate delivery and click access in memory.
+    - [Mail follow-up tasks (A08, #979)](crates/domains/mail/DOX.md#mail-follow-up-tasks) model task and calendar views, owner-only mail references and reminder retries in memory.
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface, bundled API reader and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — [recording publication](crates/domains/recording/DOX.md)
     over injected trusted stores and [slide narration export validation](crates/domains/recording/DOX.md#slide-narration-export-1147-d17-stage-a).
