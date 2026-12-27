@@ -41,6 +41,7 @@ pub mod extension_approval;
 pub mod first_round_candidate_audit;
 pub mod impossible_travel_guard;
 pub mod ip_geo_fence_guard;
+pub mod j02_candidate_audit;
 pub mod legacy_auth_block_guard;
 pub mod location_named_range_guard;
 pub mod locations;

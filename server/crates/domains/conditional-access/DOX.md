@@ -80,6 +80,25 @@ deprecation dates unchanged. A matching owner review can recommend `Merge`
 with a distinct target, `KeepAsEvidence` or `ProposeNew`. No disposition
 adopts a requirement or authorizes an implementation ticket. Unit tests use
 synthetic records. The verifier performs no I/O or rollout.
+## Twelve-round candidate audit
+
+[`j02_candidate_audit::verify`](src/j02_candidate_audit.rs) (J02 Stage A, #1011)
+checks the [Stage 0 dossier](../../../../webmail/src/lib/governance/twelveRoundFamilyAdjudication.ts)
+in memory. The host supplies authenticated tenant and owner IDs, trusted
+originals and checklists, and verified approvals. Each of 65 distinct IDs
+from rounds 1–12 must occur in the baseline or Round 1. Both lists must be
+nonempty. They may overlap. Each of 17 original downgrade proposals must
+match a candidate. `pending_downgrades` returns the intersection with the
+pending checklist. IDs retain leading zeroes. Each list allows 4,096 IDs,
+each ID 128 bytes and each text field 4,096 UTF-8 bytes.
+
+Version and license footnotes, duplicates and Round-1 matches add no
+standalone features. The audit retains evidence and disagreements verbatim.
+Open disputes, missing comparisons, hardware holds and listed pending items
+stay `PendingVerification`. Only an owner receipt for the exact current
+approval target can admit original or reduced scope. Coverage and adoption
+grant no product pass or rollout. J02 stays OFF. [Unit tests](src/j02_candidate_audit/tests.rs)
+use synthetic records.
 
 ## DM migration isolation
 
