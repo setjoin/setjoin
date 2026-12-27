@@ -6,6 +6,7 @@ pub mod error;
 pub mod flags;
 pub mod log;
 pub mod oauth_dpop_proof_guard;
+pub mod oauth_jar_request_guard;
 pub mod oidc_backchannel_logout_guard;
 pub mod oidc_discovery_pin_guard;
 pub mod oidc_pkce_challenge_guard;
