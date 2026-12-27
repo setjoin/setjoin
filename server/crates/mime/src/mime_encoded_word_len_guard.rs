@@ -132,7 +132,10 @@ fn check_placement(field: &str) -> Result<(), Error> {
                 '"' => quoted = !quoted,
                 '\\' if quoted => {
                     // A quoted-pair may escape a quote, a backslash or WSP.
-                    chars.next();
+                    // Refuse escaped '=' followed by raw or escaped '?' too.
+                    if chars.next() == Some('=') && chars.as_str().starts_with("\\?") {
+                        return Err(Error::InvalidWord);
+                    }
                 }
                 '=' if quoted && chars.as_str().starts_with("\\?") => {
                     return Err(Error::InvalidWord);
@@ -360,6 +363,8 @@ mod tests {
             r#""before =?UTF-8?Q?a?= after""#,
             r#""before \" =?UTF-8?B?YQ==?= after""#,
             r#""before =\?UTF-8?Q?a?= after""#,
+            r#""before \=\?UTF-8?Q?a?= after""#,
+            r#""before \\\=\?UTF-8?Q?a?= after""#,
             r#""unfinished =?UTF-8?Q?a?="#,
             r#"prefix=?UTF-8?Q?a?="#,
         ] {
