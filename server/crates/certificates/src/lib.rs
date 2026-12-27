@@ -2,11 +2,13 @@
 #![forbid(unsafe_code)]
 pub mod acme_account_key_guard;
 pub mod acme_challenge_token_guard;
+pub mod ca_chain_depth_guard;
 pub mod certificate;
 pub mod crl_delta_freshness_guard;
 pub mod hybrid_trust;
 pub mod key_usage_constraint_guard;
 pub mod ocsp_staple_freshness_guard;
+pub mod pkcs12_import_budget_guard;
 pub mod self_signed;
 pub mod trust;
 use base64::Engine as _;

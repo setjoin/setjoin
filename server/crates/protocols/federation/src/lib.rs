@@ -19,3 +19,4 @@ pub mod wire;
 pub mod reap;
 
 pub mod runtime;
+pub mod ws_fed_realm_pin_guard;

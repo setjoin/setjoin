@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod blob;
+pub mod blob_copy_quota_guard;
 pub mod connections;
 pub mod email_batch;
 pub mod email_changes;
@@ -26,6 +27,7 @@ pub mod sql;
 pub mod submission;
 pub mod submission_rate_guard;
 pub mod sync_hub;
+pub mod vacation_response_guard;
 
 pub use email_batch::{email_batch, nudge_dismiss, read_paged, BatchOp, EmailBatch, Paged};
 pub use email_changes::{email_changes, ChangesError};

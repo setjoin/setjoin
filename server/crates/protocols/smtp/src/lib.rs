@@ -53,6 +53,7 @@ mod tls;
 pub mod tls_cipher_floor;
 pub mod tls_dane_policy_guard;
 pub mod tls_downgrade_ledger;
+pub mod tls_rpt_parse_guard;
 pub mod tlsrpt_dispatch_budget;
 pub mod tnef_summary;
 pub mod verp_bounce_classifier;

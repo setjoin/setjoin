@@ -15,6 +15,7 @@ pub mod auth_authority;
 pub mod basic;
 pub mod clientip;
 pub mod csrf;
+pub mod delegated_consent_scope_guard;
 pub mod device_cache;
 pub mod es256;
 pub mod gates;
@@ -34,6 +35,7 @@ pub mod scope_token_binding_guard;
 pub mod session_denylist;
 pub mod session_step_up_guard;
 pub mod signing_keys;
+pub mod step_up_amr_floor_guard;
 pub mod token;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
