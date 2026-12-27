@@ -20,6 +20,7 @@ import { get } from 'svelte/store';
 import { clearToasts, toasts } from '$lib/components/ui';
 import ComposeScreen from './ComposeScreen.svelte';
 import ComposeDock from './ComposeDock.svelte';
+import SignaturesPage from '../../routes/settings/signatures/+page.svelte';
 
 const usableCert = { isDefault: false, issuedAt: '2024-06-14', expiresAt: '2024-06-16' };
 
@@ -2764,6 +2765,44 @@ describe('ComposeScreen — default_for auto-selection', () => {
 		stubSignaturesFetch();
 	});
 	afterEach(() => vi.unstubAllGlobals());
+
+	it('inserts the reopened signature text in both new mail and replies after editing rich HTML', async () => {
+		const row = {
+			id: 7, alias_email: 'me@corp.test', default_for: 'both', is_default: true,
+			signature_text: 'Old plain', signature_html: '<p><strong>Old rich</strong></p>',
+		};
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+			if (url === '/api/settings/signatures-list') return Response.json([row]);
+			if (url === '/api/settings/signatures' && init?.method === 'PUT') {
+				const body = JSON.parse(String(init.body));
+				Object.assign(row, body, { is_default: body.is_default === 'true' });
+				return new Response('{"status":"ok"}');
+			}
+			return Response.json({ delegates: [], email: row.alias_email });
+		}));
+
+		const settings = render(SignaturesPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		const text = 'Research & Development\n<Support>';
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: text } });
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		expect(await screen.findByText('Research & Development <Support>')).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+		expect(screen.getByLabelText('Signature')).toHaveValue(text);
+		settings.unmount();
+
+		for (const options of [{}, { replyTo: 'msg-1' }]) {
+			openCompose(options);
+			const compose = render(ComposeScreen);
+			await waitFor(() => {
+				const editor = compose.container.querySelector('.ProseMirror');
+				expect(editor?.innerHTML).toContain('Research &amp; Development<br>&lt;Support&gt;');
+				expect(editor?.textContent).not.toContain('Old rich');
+			});
+			compose.unmount();
+			closeCompose();
+		}
+	});
 
 	it('auto-selects the default_for==="new" signature on a fresh compose', async () => {
 		openCompose();

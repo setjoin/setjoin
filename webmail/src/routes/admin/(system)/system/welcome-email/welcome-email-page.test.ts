@@ -33,9 +33,9 @@ const config = {
 	}
 };
 
-function grant() {
+function grant(permissions = ['system.config']) {
 	jmapSession.set({ accounts: {}, primaryAccounts: {}, branding: { name: 'Setjoin Test' }, capabilities: {
-		'urn:setjoin:params:jmap:mail': { admin: { consoles: ['system'], permissions: ['system.config'] } }
+		'urn:setjoin:params:jmap:mail': { admin: { consoles: ['system'], permissions } }
 	} } as never);
 }
 
@@ -120,11 +120,17 @@ describe('admin welcome email page', () => {
 		expect(field.selectionStart).toBe(caret + '{{OrgName}}'.length);
 		expect(field.selectionEnd).toBe(field.selectionStart);
 
+		const preview = () => screen.getByRole('region', { name: /preview/i });
+		const rendered = before + 'sample@example.testExample Organization' + after;
+		expect(preview().textContent).toContain(rendered);
 		await fireEvent.click(screen.getByRole('tab', { name: /^English/ }));
+		expect(preview().textContent).toContain(config.locales.en.body_html);
+		expect(preview().textContent).not.toContain(rendered);
 		expect(screen.getByLabelText('Subject')).toHaveValue(config.locales.en.subject);
 		expect(screen.getByLabelText('Body (plain text)')).toHaveValue(config.locales.en.body_text);
 		expect(screen.getByLabelText('Body (HTML, optional)')).toHaveValue(config.locales.en.body_html);
 		await fireEvent.click(german);
+		expect(preview().textContent).toContain(rendered);
 		expect(screen.getByLabelText('Subject')).toHaveValue(label === 'Subject' ? updated : 'Willkommen');
 		expect(screen.getByLabelText('Body (plain text)')).toHaveValue(
 			label === 'Body (plain text)' ? updated : 'Hallo'
@@ -132,6 +138,25 @@ describe('admin welcome email page', () => {
 		expect(screen.getByLabelText('Body (HTML, optional)')).toHaveValue(
 			label === 'Body (HTML, optional)' ? updated : ''
 		);
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
+	});
+
+	it('keeps the draft and blocks test send and Ctrl+S after losing system.config', async () => {
+		await renderPage();
+		const subject = screen.getByLabelText('Subject');
+		await fireEvent.input(subject, { target: { value: 'Unsubmitted welcome' } });
+		const save = screen.getByRole('button', { name: 'Save' });
+		const send = screen.getByRole('button', { name: 'Send test to me' });
+		expect(save).toBeEnabled();
+		expect(send).toBeEnabled();
+
+		grant([]);
+		await waitFor(() => expect(save).toBeDisabled());
+		expect(send).toBeDisabled();
+		await fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+		expect(screen.getByText('You do not have permission to change welcome email settings.')).toBeVisible();
+		expect(subject).toHaveValue('Unsubmitted welcome');
 		expect(api.put).not.toHaveBeenCalled();
 		expect(api.send).not.toHaveBeenCalled();
 	});
