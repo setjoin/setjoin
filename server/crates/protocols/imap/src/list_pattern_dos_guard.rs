@@ -409,6 +409,7 @@ mod tests {
     fn guard() -> Guard {
         Guard {
             scope: SCOPE,
+            last_now: 0,
             closed: None,
         }
     }
