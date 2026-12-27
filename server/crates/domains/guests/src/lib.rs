@@ -4,6 +4,7 @@
 pub mod cross_tenant_b2b_guard;
 pub mod guest_bulk_import_cap_guard;
 pub mod guest_consent_scope_guard;
+pub mod guest_consent_ttl_cap_guard;
 pub mod guest_cross_cloud_pin_guard;
 pub mod guest_cross_tenant_invite_guard;
 pub mod guest_domain_expire_guard;

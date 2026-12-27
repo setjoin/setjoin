@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod admin;
+pub mod agent_delegated_scope_cap_guard;
 pub mod agent_delegation_depth_guard;
 pub mod agent_egress_allow_pin_guard;
 pub mod agent_grant_scope_cap_guard;
