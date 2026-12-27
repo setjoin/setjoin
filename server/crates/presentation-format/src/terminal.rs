@@ -1,7 +1,10 @@
 //! Local, line-oriented editor for the PPTX slice. The caller owns both files.
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use crate::{open, EditError, ObjectId, OpenOutcome, PresentationDocument, SlideId};
+
+pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RUNS: usize = 1024;
 
 const HELP: &str = "add | copy ID | move ID POSITION | hide ID | show ID
 text ID OBJECT PARAGRAPH TEXT | runs ID OBJECT PARAGRAPH TAB-SEPARATED-TEXTS
@@ -79,7 +82,11 @@ fn change(deck: &mut PresentationDocument, line: &str) -> Result<(), EditError> 
             if fields[0] == "text" {
                 deck.set_paragraph_text(slide, object, paragraph, value)?;
             } else {
-                let runs = value.split('\t').collect::<Vec<_>>();
+                let runs = value.split('\t');
+                if runs.clone().nth(MAX_RUNS).is_some() {
+                    return Err(EditError::InvalidEdit(format!("At most {MAX_RUNS} runs")));
+                }
+                let runs = runs.collect::<Vec<_>>();
                 deck.set_paragraph_runs(slide, object, paragraph, &runs)?;
             }
         }
@@ -93,10 +100,17 @@ fn change(deck: &mut PresentationDocument, line: &str) -> Result<(), EditError> 
 
 /// Return bytes only after an explicit save. Unsupported originals never enter
 /// the command loop. Retain the source file for recovery in every outcome.
-pub fn edit(
+pub fn edit(bytes: Vec<u8>, input: impl BufRead, out: impl Write) -> io::Result<Option<Vec<u8>>> {
+    edit_with_save(bytes, input, out, |_| Ok(()))
+}
+
+/// Keep the deck and history live until the caller persists a complete copy.
+/// EOF returns the last save error unless the user explicitly discards it.
+pub fn edit_with_save(
     bytes: Vec<u8>,
-    input: impl BufRead,
+    mut input: impl BufRead,
     mut out: impl Write,
+    mut persist: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<Option<Vec<u8>>> {
     let mut deck = match open(bytes) {
         OpenOutcome::ReadOnly(original) => {
@@ -115,22 +129,53 @@ pub fn edit(
     writeln!(out, "Source SHA-256 {}", deck.original_sha256())?;
     writeln!(out, "{HELP}")?;
     list(&deck, &mut out)?;
-    let mut lines = input.lines();
+    let mut pending_error = None;
+    let mut line = Vec::new();
     loop {
         write!(out, "Revision {} > ", deck.revision())?;
         out.flush()?;
-        let Some(line) = lines.next().transpose()? else {
-            return Ok(None);
-        };
-        match line.as_str() {
+        line.clear();
+        // Allow CRLF at the limit. Check bytes before decoding so a split
+        // multibyte character in an oversized command cannot abort recovery.
+        let mut reader = input.by_ref().take(MAX_LINE_BYTES as u64 + 2);
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return pending_error.map_or(Ok(None), Err);
+        }
+        let terminated = line.ends_with(b"\n");
+        if terminated {
+            line.pop();
+            if line.ends_with(b"\r") {
+                line.pop();
+            }
+        }
+        if line.len() > MAX_LINE_BYTES {
+            if !terminated {
+                input.skip_until(b'\n')?;
+            }
+            writeln!(out, "Unchanged. Command exceeds {MAX_LINE_BYTES} bytes.")?;
+            continue;
+        }
+        let command = std::str::from_utf8(&line)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        match command {
             "quit" => return Ok(None),
             "help" => writeln!(out, "{HELP}")?,
-            "save" => match deck.to_bytes() {
+            "save" => match deck.to_bytes().map_err(io::Error::other).and_then(|bytes| {
+                persist(&bytes)?;
+                Ok(bytes)
+            }) {
                 Ok(bytes) => return Ok(Some(bytes)),
-                Err(error) => writeln!(out, "Cannot save. Undo or quit. {:?}", error.to_string())?,
+                Err(error) => {
+                    writeln!(
+                        out,
+                        "Cannot save. Retry, undo or quit. {:?}",
+                        error.to_string()
+                    )?;
+                    pending_error = Some(error);
+                }
             },
             "list" => list(&deck, &mut out)?,
-            _ => match change(&mut deck, &line) {
+            _ => match change(&mut deck, command) {
                 Ok(()) => list(&deck, &mut out)?,
                 Err(error) => writeln!(out, "Unchanged. {:?}", error.to_string())?,
             },

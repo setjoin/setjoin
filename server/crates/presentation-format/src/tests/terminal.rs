@@ -94,3 +94,64 @@ fn repetitive_text_round_trips_without_weakening_zip_admission() {
     assert_eq!(saved, deck.to_bytes().expect("deterministic save"));
     assert_eq!(stable(editable(saved).snapshot()), stable(deck.snapshot()));
 }
+
+#[test]
+fn failed_save_preserves_undo_and_redo_for_retry() {
+    let mut attempts = 0;
+    let mut transcript = Vec::new();
+    let saved = terminal::edit_with_save(
+        Fixture::placeholders().bytes(),
+        &b"show 257\nhide 258\nundo\nsave\nundo\nredo\nredo\nsave\n"[..],
+        &mut transcript,
+        |copy| {
+            attempts += 1;
+            if attempts == 1 {
+                assert!(!editable(copy.to_vec()).snapshot().slides[2].hidden);
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(())
+        },
+    )
+    .expect("retry")
+    .expect("saved");
+    assert_eq!(attempts, 2);
+    let transcript = String::from_utf8(transcript).expect("UTF-8");
+    assert!(transcript.contains("Cannot save"));
+    assert!(!transcript.contains("Unchanged"), "{transcript}");
+    let slides = editable(saved).snapshot().slides;
+    assert!(!slides[1].hidden);
+    assert!(slides[2].hidden);
+}
+
+#[test]
+fn unresolved_save_failure_survives_edits_until_eof_or_explicit_quit() {
+    let run = |commands: &str| {
+        terminal::edit_with_save(
+            Fixture::placeholders().bytes(),
+            commands.as_bytes(),
+            std::io::sink(),
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+        )
+    };
+    for commands in ["save", "add\nsave\nundo\nlist\n"] {
+        assert_eq!(
+            run(commands).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    assert!(run("save\nquit\n").expect("discard").is_none());
+}
+
+#[test]
+fn oversized_commands_preserve_redo_and_discard_the_entire_line() {
+    let prefix = "text 256 2 1 ";
+    let value = "x".repeat(terminal::MAX_LINE_BYTES - prefix.len());
+    let tabs = "\t".repeat(terminal::MAX_RUNS);
+    let commands = format!("{prefix}{value}\r\nshow 257\nundo\n{prefix}{value}x\n{prefix}{value}x界quit\nruns 256 3 2 {tabs}\nredo\nsave\n");
+    let (saved, transcript) = session(Fixture::placeholders().bytes(), &commands);
+    assert_eq!(transcript.matches("Command exceeds").count(), 2);
+    assert!(transcript.contains(&format!("At most {} runs", terminal::MAX_RUNS)));
+    let slides = editable(saved.expect("saved")).snapshot().slides;
+    assert_eq!(slides[0].shapes[0].paragraphs[0].text, value);
+    assert!(!slides[1].hidden);
+}

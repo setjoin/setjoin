@@ -41,14 +41,18 @@ The `pptx_edit` example runs the engine on a local synthetic input. From
 in an approved environment. Only the example accesses files. It reads up to
 32 MiB plus one byte to detect overflow. Unsupported inputs show a read-only
 notice before the first command. Recover the original at the input path.
-Only `save` requests a new file. An existing destination fails exclusive
-creation. A filesystem error after creation can leave a partial copy.
-Quit or EOF discards unsaved work. The Drive web preview stays read-only.
+Only `save` requests a new file. The example writes and syncs a temporary
+file in the destination directory before publishing without overwrite.
+Failed saves retain undo and redo for retry. EOF reports an unresolved
+save error. Otherwise EOF and explicit quit discard unsaved work.
+The Drive web preview stays read-only.
 
 The terminal lists slide IDs, hidden state, sections, object IDs and text.
 Use `help` for commands. Positions and paragraph numbers start at one.
 `text` takes the rest of the line verbatim. For `runs`, separate the
 replacement strings with literal tabs, preserving one value per run.
+Commands accept up to 64 KiB excluding LF or CRLF and up to 1,024 run
+values. Oversized commands are discarded without changing history.
 Whole-package history is intended for small decks.
 
 ### D01 comparison record
