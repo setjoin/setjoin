@@ -34,6 +34,7 @@ pub mod ldap_filter_ast_depth_guard;
 pub mod ldap_filter_depth_cap_guard;
 pub mod ldap_modify_dn_depth_guard;
 pub mod ldap_modify_dn_move_guard;
+pub mod ldap_paged_cookie_bind_guard;
 pub mod ldap_paged_cookie_cap_guard;
 pub mod ldap_paged_size_floor_guard;
 pub mod ldap_sync_cookie_cap_guard;

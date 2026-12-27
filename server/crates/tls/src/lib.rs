@@ -31,6 +31,7 @@ pub mod tls_ocsp_must_staple_guard;
 pub mod tls_post_handshake_auth_guard;
 pub mod tls_session_ticket_key_guard;
 pub mod tls_session_ticket_rot_guard;
+pub mod tls_sig_alg_floor_guard;
 pub mod tls_ticket_key_rotation_guard;
 
 pub use policy::{

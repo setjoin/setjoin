@@ -29,6 +29,7 @@ pub mod eas_mail_sync_window_guard;
 pub mod eas_meeting_resp_cap_guard;
 pub mod eas_mime_trunc_guard;
 pub mod eas_move_items_cap_guard;
+pub mod eas_oof_schedule_cap_guard;
 pub mod eas_oof_schedule_guard;
 pub mod eas_oof_settings_guard;
 pub mod eas_ping_backoff_guard;

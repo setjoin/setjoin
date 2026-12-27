@@ -24,6 +24,7 @@ pub mod x509_crl_freshness_pin_guard;
 pub mod x509_eku_chain_intersect_guard;
 pub mod x509_eku_purpose_pin_guard;
 pub mod x509_name_constraints_guard;
+pub mod x509_name_constraints_pin_guard;
 pub mod x509_ocsp_staple_fresh_guard;
 pub mod x509_path_len_const_guard;
 pub mod x509_san_dns_pin_guard;
