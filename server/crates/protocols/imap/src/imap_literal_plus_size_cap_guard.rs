@@ -86,16 +86,36 @@ pub enum Error {
     Framing(FramingError),
 }
 
-fn require_direct_user(user: &UserPrincipal, binding: Binding) -> Result<(), Error> {
-    if user.domain_id() != Some(binding.tenant_id)
-        || user.generation() != binding.generation
-        || user.is_guest()
-        || user.impersonator().is_some()
-        || user.agent_grant_id().is_some()
-    {
-        return Err(Error::AccessDenied);
+struct Actor {
+    domain_id: Option<i64>,
+    generation: Generation,
+    direct: bool,
+}
+
+impl Actor {
+    fn from_principal(user: &UserPrincipal) -> Self {
+        Self {
+            domain_id: user.domain_id(),
+            generation: user.generation(),
+            direct: !user.is_guest()
+                && user.impersonator().is_none()
+                && user.agent_grant_id().is_none(),
+        }
     }
-    Ok(())
+
+    fn require_direct_user(self, binding: Binding) -> Result<(), Error> {
+        if self.domain_id != Some(binding.tenant_id)
+            || self.generation == Generation(0)
+            || !self.direct
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+}
+
+fn require_direct_user(user: &UserPrincipal, binding: Binding) -> Result<(), Error> {
+    Actor::from_principal(user).require_direct_user(binding)
 }
 
 // The shared framer also accepts padded and synchronizing markers. Restrict
@@ -802,5 +822,40 @@ mod tests {
             Err(Framing(FramingError::Overflow))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn user_generation_is_independent_of_preauth_connection_generation() {
+        let b = Binding {
+            tenant_id: 7,
+            conn_id: 11,
+            generation: Generation(5),
+        };
+        let valid = Actor {
+            domain_id: Some(7),
+            generation: Generation(99),
+            direct: true,
+        };
+        assert_eq!(valid.require_direct_user(b), Ok(()));
+        for bad in [
+            Actor {
+                domain_id: Some(8),
+                ..valid
+            },
+            Actor {
+                domain_id: None,
+                ..valid
+            },
+            Actor {
+                generation: Generation(0),
+                ..valid
+            },
+            Actor {
+                direct: false,
+                ..valid
+            },
+        ] {
+            assert_eq!(bad.require_direct_user(b), Err(Error::AccessDenied));
+        }
     }
 }
