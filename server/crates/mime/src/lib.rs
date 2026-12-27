@@ -15,9 +15,9 @@ pub mod journal_envelope;
 mod media;
 pub mod nested_multipart_depth_guard;
 pub mod office;
-pub mod transfer_enc_smuggle_guard;
 mod rewrite;
 mod transfer;
+pub mod transfer_enc_smuggle_guard;
 mod walk;
 
 pub use addr::{parse_address, parse_address_list as parse_address_list_raw, Address};
