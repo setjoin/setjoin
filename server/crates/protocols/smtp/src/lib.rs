@@ -56,6 +56,7 @@ pub mod size_ext_param_guard;
 pub mod smime;
 pub mod smime_policy;
 pub mod smime_policy_guard;
+pub mod smtp_auth_mech_floor_guard;
 pub mod smtp_dsn_envid_guard;
 pub mod smtp_dsn_ret_envid_guard;
 pub mod smtp_pipelining_order_guard;
