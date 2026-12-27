@@ -6,11 +6,12 @@
 // (featureEnabled + capsAllowed + nativeAvailable), lock arc, aria-live channel,
 // and auto-merge quiet confirmation (UI-UX-PRO-MAX 2026-06-23).
 import { untrack } from 'svelte';
-import { createSubscriber } from 'svelte/reactivity';
 import { get } from 'svelte/store';
 import { isOfflineAvailable } from './store';
 import { personalIssueView, personalLease, readPersonalIssues, setMailLock } from './personalSession';
 import type { PersonalLease } from './personalQueue';
+
+const ONLINE_CLEANUP_KEY = Symbol.for('setjoin.offline.onlineListenerCleanup');
 
 export type LockState = 'unlocked' | 'locked' | 'unlocking' | 'failed' | 'cancelled';
 export type SyncPhase = 'idle' | 'provisioning' | 'syncing' | 'stale' | 'error';
@@ -63,21 +64,25 @@ class OfflineState {
 	lockState = $state<LockState>('unlocked');
 	enrolled = $state(false); // biometric/passphrase set up — first-time vs return
 
-	#subscribeOnline = createSubscriber((update) => {
+	#browserOnline = $state(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
+
+	constructor() {
 		if (typeof window === 'undefined') return;
-		window.addEventListener('online', update);
-		window.addEventListener('offline', update);
-		return () => {
-			window.removeEventListener('online', update);
-			window.removeEventListener('offline', update);
+		const host = globalThis as Record<symbol, (() => void) | undefined>;
+		host[ONLINE_CLEANUP_KEY]?.();
+		const syncOnline = () => {
+			this.#browserOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
 		};
-	});
+		window.addEventListener('online', syncOnline);
+		window.addEventListener('offline', syncOnline);
+		host[ONLINE_CLEANUP_KEY] = () => {
+			window.removeEventListener('online', syncOnline);
+			window.removeEventListener('offline', syncOnline);
+		};
+	}
 
 	controlsActive = $derived(this.featureEnabled && this.capsAllowed && this.nativeAvailable);
-	effectiveOffline = $derived.by(() => {
-		this.#subscribeOnline();
-		return this.workOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
-	});
+	effectiveOffline = $derived(this.workOffline || !this.#browserOnline);
 	// BiometricUnlock blocks the inbox iff offline-active and not yet unlocked.
 	needsUnlock = $derived(
 		this.controlsActive && this.effectiveOffline && this.lockState !== 'unlocked'

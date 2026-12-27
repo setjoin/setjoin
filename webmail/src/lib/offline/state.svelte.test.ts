@@ -1,5 +1,40 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { flushSync } from 'svelte';
+import { offline as staticOffline } from './state.svelte';
+
+describe('offline state ($effect reactivity)', () => {
+	it('effectiveOffline notifies Svelte $effect subscribers on browser online/offline events', () => {
+		const originalOnLineDescriptor = Object.getOwnPropertyDescriptor(navigator, 'onLine');
+		let onLine = true;
+		Object.defineProperty(navigator, 'onLine', { get: () => onLine, configurable: true });
+		staticOffline.workOffline = false;
+		const observed: boolean[] = [];
+		const stop = $effect.root(() => {
+			$effect(() => {
+				observed.push(staticOffline.effectiveOffline);
+			});
+		});
+		try {
+			flushSync();
+			expect(observed).toEqual([false]);
+			onLine = false;
+			window.dispatchEvent(new Event('offline'));
+			flushSync();
+			expect(observed).toEqual([false, true]);
+			onLine = true;
+			window.dispatchEvent(new Event('online'));
+			flushSync();
+			expect(observed).toEqual([false, true, false]);
+		} finally {
+			stop();
+			if (originalOnLineDescriptor) {
+				Object.defineProperty(navigator, 'onLine', originalOnLineDescriptor);
+			} else {
+				delete (navigator as unknown as { onLine?: boolean }).onLine;
+			}
+		}
+	});
+});
 
 describe('offline state', () => {
 	let offline: typeof import('./state.svelte').offline;
@@ -31,34 +66,22 @@ describe('offline state', () => {
 		let onLine: boolean | undefined = undefined;
 		Object.defineProperty(window, 'matchMedia', { value: undefined, configurable: true, writable: true });
 		Object.defineProperty(navigator, 'onLine', { get: () => onLine, configurable: true });
-		let stop: (() => void) | undefined;
 		try {
 			vi.resetModules();
 			const fresh = (await import('./state.svelte')).offline;
 			fresh.workOffline = false;
-			const observed: boolean[] = [];
-			stop = $effect.root(() => {
-				$effect(() => {
-					observed.push(fresh.effectiveOffline);
-				});
-			});
-			flushSync();
 			// Absent navigator.onLine must NOT be misclassified as offline.
-			expect(observed).toEqual([false]);
+			expect(fresh.effectiveOffline).toBe(false);
 			onLine = true;
 			window.dispatchEvent(new Event('online'));
-			flushSync();
-			expect(observed).toEqual([false]);
+			expect(fresh.effectiveOffline).toBe(false);
 			onLine = false;
 			window.dispatchEvent(new Event('offline'));
-			flushSync();
-			expect(observed).toEqual([false, true]);
+			expect(fresh.effectiveOffline).toBe(true);
 			onLine = true;
 			window.dispatchEvent(new Event('online'));
-			flushSync();
-			expect(observed).toEqual([false, true, false]);
+			expect(fresh.effectiveOffline).toBe(false);
 		} finally {
-			stop?.();
 			if (originalMatchMediaDescriptor) {
 				Object.defineProperty(window, 'matchMedia', originalMatchMediaDescriptor);
 			} else {
