@@ -853,21 +853,18 @@ mod tests {
 
     #[test]
     fn unauthorized_caller_gets_forbidden_before_transient_device_state() {
+        let sync = provisioned();
         let bad_access = Access {
-            direct: false,
+            direct_owner: false,
             ..access()
         };
         for state in [None, Some(State::Quarantined), Some(State::Blocked)] {
             let mut g = guard();
-            let device = Device { state, ..DEVICE };
-            let live = Live {
-                device,
-                sync: &Sync::default(),
-                policy: POLICY,
-            };
+            let mut snap = live(&sync);
+            snap.device.state = state;
             assert_eq!(
-                g.admit(live, bad_access, REQUEST, 0, |_, _| panic!("resolve")),
-                Err(Denial::Forbidden)
+                g.admit(snap, bad_access, REQUEST, 0, |_, _| unreachable!()),
+                Err(Forbidden)
             );
         }
     }
