@@ -277,17 +277,17 @@ impl<K: PageKey> LdapSyncCookieCapGuard<K> {
         let owner = actor()
             .ok_or(AccessDenied)?
             .require_direct_user(live.binding)?;
+        let id = live.binding.consumer_id;
+        let consumer = self.consumers.get_mut(&id).ok_or(InvalidBinding)?;
+        if owner != consumer.owner {
+            return Err(AccessDenied);
+        }
         let policy = live.policy;
         policy.validate(self.ceiling)?;
         if now < 0 || now < self.last_now {
             return Err(InvalidClock);
         }
         let expires_at = now.checked_add(policy.ttl_seconds).ok_or(InvalidClock)?;
-        let id = live.binding.consumer_id;
-        let consumer = self.consumers.get_mut(&id).ok_or(InvalidBinding)?;
-        if owner != consumer.owner {
-            return Err(AccessDenied);
-        }
 
         // Reclaim only after validating trusted evidence. A reduced tenant
         // TTL can retire a pin early. A later increase cannot resurrect it.
@@ -615,7 +615,31 @@ mod tests {
                 Some(AccessDenied)
             );
         }
-        advance(&mut guard, LIVE, batch(Some(&cookie), 2), 0)?;
+        let wrong_owner = Some(Actor {
+            user_id: 20,
+            ..MEMBER
+        });
+        let over_ceiling = Live {
+            policy: Policy {
+                max_sync_entries: POLICY.max_sync_entries + 1,
+                ..POLICY
+            },
+            ..LIVE
+        };
+        assert_eq!(
+            guard
+                .advance_as(|| wrong_owner, over_ceiling, batch(Some(&cookie), 2), 100)
+                .err(),
+            Some(AccessDenied)
+        );
+        let advanced = advance(&mut guard, LIVE, batch(Some(&cookie), 2), 50)?;
+        assert_eq!(
+            guard
+                .advance_as(|| wrong_owner, LIVE, batch(Some(&advanced), 3), 10)
+                .err(),
+            Some(AccessDenied)
+        );
+        advance(&mut guard, LIVE, batch(Some(&advanced), 3), 50)?;
         Ok(())
     }
 

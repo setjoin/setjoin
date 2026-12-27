@@ -140,6 +140,14 @@ impl Guard {
     /// Feed committed evidence even without a clock or principal. Pass an
     /// empty slice for device-only events. A stronger fence always wins.
     pub fn observe(&mut self, device: Device, moves: &[Move<'_>]) -> Result<(), Denial> {
+        self.observe_device(device, moves)?;
+        if moves.len() > MAX_NODES {
+            return Err(Denial::TooManyItems);
+        }
+        Ok(())
+    }
+
+    fn observe_device(&mut self, device: Device, moves: &[Move<'_>]) -> Result<(), Denial> {
         use Denial::{Immutable, LegalHold, Revoked, WipePending};
         if device.binding != self.binding {
             return Err(Denial::BindingMismatch);
@@ -176,9 +184,6 @@ impl Guard {
         if let Some(reason) = self.closed {
             return Err(reason);
         }
-        if moves.len() > MAX_NODES {
-            return Err(Denial::TooManyItems);
-        }
         match device.state {
             Some(State::Allowed) => Ok(()),
             Some(State::Quarantined) => Err(Denial::Quarantined),
@@ -195,7 +200,7 @@ impl Guard {
         moves: &[Move<'_>],
         now: i64,
     ) -> Result<(), Denial> {
-        self.observe(device, moves)?;
+        self.observe_device(device, moves)?;
         access.require_direct_user(self.binding)?;
         if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(Denial::InvalidClock);
@@ -641,6 +646,32 @@ mod tests {
             assert_eq!(admit(&mut g, &[item("a")], 0), Err(reason));
             assert_eq!(g.last_now, 0);
         }
+    }
+
+    #[test]
+    fn oversize_move_batch_does_not_bypass_device_state_or_authz() {
+        let mut g = Guard::new(binding()).unwrap();
+        let moves = vec![item("a"); MAX_NODES + 1];
+        for (state, expected) in [
+            (Some(State::Quarantined), Denial::Quarantined),
+            (Some(State::Blocked), Denial::DeviceNotAllowed),
+            (None, Denial::DeviceNotAllowed),
+        ] {
+            let dev = Device { state, ..device() };
+            assert_eq!(g.observe(dev, &moves), Err(expected));
+            assert_eq!(g.admit(dev, access(), POLICY, &moves, 1), Err(expected));
+        }
+        let bad_actor = Access {
+            direct_owner: false,
+            ..access()
+        };
+        assert_eq!(
+            g.admit(device(), bad_actor, POLICY, &moves, 1),
+            Err(Denial::Forbidden)
+        );
+        assert_eq!(g.observe(device(), &moves), Err(Denial::TooManyItems));
+        assert_eq!(admit(&mut g, &moves, 1), Err(Denial::TooManyItems));
+        assert_eq!(g.last_now, 0);
     }
 
     #[test]
