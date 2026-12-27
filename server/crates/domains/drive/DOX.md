@@ -199,6 +199,20 @@ Guest admission requires live guest proof and route approval. A mailbox-less
 guest uses the principal's user scope. Keep mirror, node and space checks in
 force. A preview lookup alone confers no S3 grant. Members keep mailbox scope.
 
+## Quarantine batch resume (H05, #1123)
+
+[`dry_run`](src/quarantine_batch_resume.rs) plans an isolated batch in memory.
+Use a server-assigned batch ID within the verified tenant and space. Each file
+starts at revision and content version one. Renames advance the revision and
+preserve the content version unless they also change the versioned content.
+
+On resume, supply fresh authority, the saved checkpoint and complete target
+history with independently computed SHA-256 digests. A matching readback can
+recover a lost acknowledgement. A missing previously verified revision,
+changed manifest or conflicting target identity stops reconciliation. Only
+`verify_complete` accepts a fully matched batch. Stage A performs no storage
+writes or release from quarantine.
+
 ## Verification
 
 Use the assigned disposable database and [lane wrapper](../../../DOX.md#parallel-full-lane-550)
