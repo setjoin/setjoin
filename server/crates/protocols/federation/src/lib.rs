@@ -9,6 +9,7 @@ pub mod oauth_client_assert_jti_guard;
 pub mod oauth_device_code_cap_guard;
 pub mod oauth_dpop_proof_guard;
 pub mod oauth_jar_request_guard;
+pub mod oauth_par_request_uri_guard;
 pub mod oauth_pkce_downgrade_ban_guard;
 pub mod oauth_refresh_reuse_ban_guard;
 pub mod oauth_refresh_rot_cap_guard;

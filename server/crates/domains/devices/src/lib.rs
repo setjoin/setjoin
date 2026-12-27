@@ -47,6 +47,7 @@ pub mod eas_smart_fwd_loop_cap_guard;
 pub mod eas_smart_reply_cap_guard;
 pub mod eas_smartforward_mime_guard;
 pub mod eas_sync_folder_cap;
+pub mod eas_sync_heart_beat_cap_guard;
 pub mod eas_sync_window_cap_guard;
 pub mod eas_sync_window_guard;
 pub mod eas_task_sync_cap;
