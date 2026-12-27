@@ -34,6 +34,7 @@ pub mod idle_session_cap_guard;
 pub mod idle_watcher_cap_guard;
 pub mod imap_condstore_modseq_guard;
 pub mod imap_id_param_cap_guard;
+pub mod imap_idle_conn_cap_guard;
 pub mod imap_literal_plus_size_cap_guard;
 pub mod imap_move_uidplus_cap_guard;
 pub mod imap_quota_root_cap_guard;

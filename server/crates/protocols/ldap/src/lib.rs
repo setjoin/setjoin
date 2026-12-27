@@ -29,6 +29,7 @@ pub mod ldap_bind_dn_syntax_guard;
 pub mod ldap_bind_mech_floor_guard;
 pub mod ldap_channel_binding_guard;
 pub mod ldap_compare_rate_cap_guard;
+pub mod ldap_deref_alias_ban_guard;
 pub mod ldap_deref_alias_cap_guard;
 pub mod ldap_filter_ast_depth_guard;
 pub mod ldap_filter_depth_cap_guard;

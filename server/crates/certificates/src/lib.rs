@@ -20,6 +20,7 @@ pub mod pkcs12_import_budget_guard;
 pub mod scep_csr_policy_guard;
 pub mod self_signed;
 pub mod trust;
+pub mod x509_crl_delta_fresh_guard;
 pub mod x509_crl_freshness_pin_guard;
 pub mod x509_eku_chain_intersect_guard;
 pub mod x509_eku_purpose_pin_guard;

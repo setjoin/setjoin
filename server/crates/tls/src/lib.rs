@@ -24,6 +24,7 @@ pub mod tls_client_auth_eku_guard;
 pub mod tls_client_cert_eku_guard;
 pub mod tls_client_cert_verify_guard;
 pub mod tls_early_data_replay_guard;
+pub mod tls_ffdhe_group_floor_guard;
 pub mod tls_key_share_group_floor_guard;
 pub mod tls_key_update_cap_guard;
 pub mod tls_key_update_rate_guard;
