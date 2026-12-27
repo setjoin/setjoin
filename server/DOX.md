@@ -1626,6 +1626,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [X16 forecast verifier](crates/domains/office/DOX.md#x16-forecast-verifier-1090-stage-a) checks single-predictor regression and forecast results in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
+- [Office version relay](crates/domains/office/DOX.md#current-version-relay-p02-stage-a-1023) verifies P02 opens, locks, replay receipts and conflict branches in memory.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
 - [Edit history and restore](crates/domains/office/DOX.md#edit-history-and-restore-1061) pins Office comparisons and guards append-only restores in memory.
 - [Editor keyboard navigation](crates/domains/office/DOX.md#editor-keyboard-navigation-p07-stage-a-1064) validates focus shortcuts, toolbar and modal exits, and screen-reader announcements in memory.

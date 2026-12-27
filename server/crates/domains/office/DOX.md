@@ -85,6 +85,21 @@ and head check. No route or storage integration is enabled.
 
 The module's unit tests cover scope, integrity, revocation, conflicts and
 append-only restoration.
+## Current version relay (P02 Stage A, #1023)
+
+Use one [`VersionRelay`](src/version_relay.rs) per tenant, space and file
+for an ordered synthetic trace starting at the verified Drive main version.
+Supply fresh grants, sealed projections, nondecreasing time and file-wide lock
+observations. `open` pins the current version, size, digest and writer. Retain
+that edit across retries. Reopen after a lock change.
+
+`verify_save` compares the submitted bytes, confirmed [V013 result](../../../../sql/reducers/office_save_accept.sql)
+and observed main head. Stale bases and soft conflicts require a distinct
+Drive branch and unchanged main. Lock expiry blocks new writes. Replay
+checks live authority and returns only the recorded result. Unknown commits
+change neither main nor receipts. At 256 saves the verifier accepts only
+replays. The [unit tests](src/version_relay/tests.rs)
+use synthetic evidence. Isolated Drive and Office LTSC 2024 reopen checks remain pending.
 
 ## Desktop handoff (#1062)
 
