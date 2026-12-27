@@ -253,6 +253,22 @@ requests for speaker notes. Kick revokes that admission and end revokes all
 admissions permanently. No transport, persistence or route is enabled.
 
 Run `cargo test --locked -p setjoin-office --lib pptx_remote_present::` from `server/`.
+## PPTX animation timeline (#1106 D12 Stage A)
+
+Pass one slide's object IDs and authored effects to
+[`validate_timeline`](src/pptx_animation_timeline.rs). Object and effect IDs
+must be unique within their respective sets and nonzero. `With` and `After`
+reference effect IDs, including forward references. Each inherits the root's
+entry, numbered slide click or shape click. Dispatch only the matching group.
+Reduced motion applies final values in completion order at zero elapsed time
+within each group. The caller owns click consumption.
+
+The validator accepts up to 512 objects, 256 effects and 32 effects per
+dependency chain. Linear paths have 2–129 points in the unit square. Delays
+are 0–3,600,000 ms and durations are 0–600,000 ms. Zero duration is permitted
+for instantaneous changes in this in-memory plan. The [format engine's
+timing codec](../../presentation-format/DOX.md#object-animations-motion-paths-and-triggers-1106)
+still requires positive authored durations. Stage A adds no playback or save wiring.
 
 ## PPTX version handoff (#1068)
 
