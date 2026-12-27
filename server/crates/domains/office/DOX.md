@@ -462,6 +462,21 @@ requested edits to `check_round_trip`. IDs are local to that document. Ordered
 children, parents, anchors, identities, policy and untouched values must match.
 The format editor owns opaque byte preservation. Stage A adds no runtime route
 or launch permission and leaves B01 admission unchanged.
+## Mail merge generation plan (B10 #1131)
+
+[`MailMergePlan`](src/docx_mail_merge_plan.rs) wraps the in-memory
+[`office-docx` generator](../../office-docx/src/mail_merge/generate.rs).
+Supply the pinned template, source and parsed table digests, one preview
+binding per source row, and the policy and version in force at preview.
+Each attempt checks current policy and drafts. A recipient, body digest or
+ordered attachment mismatch withholds the entire attempt without advancing
+retry state.
+
+Keep one plan per merge. Only newly generated rows expose a DOCX, clean
+PDF and draft. Later calls retry failed rows and preserve edited drafts.
+A draft appearing for a previously failed row blocks the retry. The plan
+has no persistence, approval or delivery authority. Unit tests in the
+module use synthetic CSV rows and review templates.
 
 ## Pinned XLSX handoff (#1067)
 
