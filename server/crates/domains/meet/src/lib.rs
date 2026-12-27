@@ -36,6 +36,7 @@ pub mod screen_share_policy_guard;
 pub mod sql;
 pub mod waiting_room_cap_guard;
 pub mod waiting_room_guard;
+pub mod webinar_policy;
 pub mod whiteboard_op_guard;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
