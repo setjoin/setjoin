@@ -577,6 +577,21 @@ Limits are 64 paragraphs, 8,192 raw UTF-8 bytes, 64 pending revisions and
 64 comments including replies. Run the [synthetic tests](src/docx_review_relay/tests.rs)
 with `cargo test --locked -p setjoin-office --lib docx_review_relay::` from
 `server/`. Package writes and Word LTSC 2024 comparison remain pending.
+## DOCX contract pagination (B02 Stage A, #1024)
+
+[`docx_cjk_pagination::plan`](src/docx_cjk_pagination.rs) checks tenant,
+document epoch, revision and ordered paragraph IDs before calling the
+[B02 engine](../../office-docx/DOX.md#b02-deterministic-cjklatin-pagination-engine-1024)
+with synthetic metrics. Replan after each edit. Paragraph and print ranges
+use inclusive physical pages starting at one, even across numbering restarts.
+Limits include 16 sections, 512 paragraphs, 2,048 runs, 32 KiB of body text
+and 512 output pages.
+
+`Plan::verify` checks the full layout, including line metrics, page breaks,
+headers, footers and diagnostics outside the print range. Manual page breaks
+are rejected. Missing fonts allow preview with warnings and block verification.
+[Synthetic tests](src/docx_cjk_pagination/tests.rs) cover reflow and rejection
+cases. Word LTSC 2024 glyph rendering and print comparison remain unverified.
 
 ## DOCX caption integrity (B06 Stage A, #1130)
 
