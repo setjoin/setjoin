@@ -269,6 +269,22 @@ are 0–3,600,000 ms and durations are 0–600,000 ms. Zero duration is permitte
 for instantaneous changes in this in-memory plan. The [format engine's
 timing codec](../../presentation-format/DOX.md#object-animations-motion-paths-and-triggers-1106)
 still requires positive authored durations. Stage A adds no playback or save wiring.
+## PPTX Zoom path validation (#1105)
+
+[`pptx_zoom_nav::validate_show_path`](src/pptx_zoom_nav.rs) checks all links
+against a host-supplied Drive space, node and live presentation snapshot.
+Each source must have distinct resolved destinations across summary, section
+and slide links. Hidden slides default to excluded. Missing and excluded
+endpoints yield the same error without IDs or partial history.
+
+Stage A replays explicit steps through the [D11 navigator](../../presentation-format/DOX.md#zoom-and-nonlinear-navigation-1105)
+using only identities and visibility. Returns pop one level. One-way jumps
+clear the stack. Steps that stall or enter a pending return slide fail.
+Limits are 1,000 slides, sections and links each, 32 return levels and
+4,096 history entries including the start. Revalidate after edits or policy
+changes. This library has no route, persistence or display integration.
+
+Run `cargo test --locked -p setjoin-office --lib pptx_zoom_nav` in `server/`.
 
 ## PPTX version handoff (#1068)
 

@@ -24,6 +24,7 @@ pub mod pptx_mask_transition;
 pub mod pptx_media_trim;
 pub mod pptx_morph_transition;
 pub mod pptx_remote_present;
+pub mod pptx_zoom_nav;
 pub mod sidecar_admin_policy;
 pub mod sql;
 pub mod xlsx_array_stack;
