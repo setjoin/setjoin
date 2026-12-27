@@ -1,4 +1,4 @@
-//! Unmounted MS-OXCMAPIHTTP mailbox adapter. The host authenticates the
+//! Opt-in MS-OXCMAPIHTTP mailbox adapter. The host authenticates the
 //! caller and binds the mailbox and session before dispatch.
 #![forbid(unsafe_code)]
 

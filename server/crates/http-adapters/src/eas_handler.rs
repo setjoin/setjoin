@@ -1,4 +1,4 @@
-//! Unmounted ActiveSync POST helper. The host authenticates the device and
+//! Opt-in ActiveSync POST helper. The host authenticates the device and
 //! mailbox, serializes requests and commits staged state with mailbox effects.
 //! Never derive the device or the collection grant list from query parameters.
 //! A reset response advertises key zero. Recovery requires the host to call

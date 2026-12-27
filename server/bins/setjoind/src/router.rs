@@ -1,6 +1,9 @@
 //! Own HTTP transports and ordered dispatch. Concrete handlers live in the adapter crates.
 
-use crate::{http_limits, unmatched, RouteTable};
+use crate::{exchange_protocols, http_limits, unmatched, ExchangeHostProvider, RouteTable};
+use setjoin_http_adapters::exchange_protocol_router::{
+    ExchangeProtocolRouter, ProtocolSurfaceFlags,
+};
 use setjoin_http_adapters::{
     catchall, configuration, forwarded, http_gate, jmap, metrics, problem, proxy, rtc,
     search_facade, served_stats, surface, Body, ClientIdentity, RequestContext, TrustedProxies,
@@ -55,18 +58,21 @@ pub struct Config {
     pub edge_limit: Option<jmap::limit::EdgeLimit>,
 }
 
+#[derive(Clone)]
 struct Shared {
+    exchange_router: ExchangeProtocolRouter,
+    exchange_host: Option<Arc<dyn ExchangeHostProvider>>,
     rust_auth_upstream: Option<Upstream>,
     auth_authority: Option<Arc<dyn setjoin_authz::auth_authority::AuthAuthority>>,
     upstream_header_timeout: Duration,
     trusted: configuration::ProxyRules,
     routes: RouteTable,
-    edge_limit: Option<jmap::limit::EdgeLimit>,
+    edge_limit: Option<Arc<jmap::limit::EdgeLimit>>,
     http_limits: http_limits::HttpLimits,
     connections: Arc<tokio::sync::Semaphore>,
     // Both listeners use the same routes. Keep them live until every listener
     // stopped accepting and every admitted transport began its first request.
-    listeners: tokio::sync::Mutex<std::sync::Weak<Listeners>>,
+    listeners: Arc<tokio::sync::Mutex<std::sync::Weak<Listeners>>>,
     search_runtime: Option<Arc<setjoin_search::SearchRuntime>>,
     search_facade: Option<Arc<search_facade::GatewaySearchFacade>>,
 }
@@ -100,12 +106,14 @@ impl Gateway {
         setjoin_tls::install_default_provider();
         Ok(Self {
             shared: Arc::new(Shared {
+                exchange_router: ExchangeProtocolRouter::default(),
+                exchange_host: None,
                 rust_auth_upstream: None,
                 auth_authority: None,
                 upstream_header_timeout: config.upstream_header_timeout,
                 trusted: configuration::ProxyRules::new(config.trusted_proxies),
                 routes,
-                edge_limit: config.edge_limit,
+                edge_limit: config.edge_limit.map(Arc::new),
                 http_limits: http_limits::HttpLimits::default(),
                 connections: Arc::new(tokio::sync::Semaphore::new(
                     http_limits::HttpLimits::default().max_connections,
@@ -115,6 +123,16 @@ impl Gateway {
                 search_facade: None,
             }),
         })
+    }
+
+    pub fn with_exchange_protocols(mut self, flags: ProtocolSurfaceFlags) -> Self {
+        Arc::make_mut(&mut self.shared).exchange_router = ExchangeProtocolRouter::new(flags);
+        self
+    }
+
+    pub fn with_exchange_host_provider(mut self, provider: Arc<dyn ExchangeHostProvider>) -> Self {
+        Arc::make_mut(&mut self.shared).exchange_host = Some(provider);
+        self
     }
 
     /// Attach the optional two-tier search runtime (#556; default OFF).
@@ -542,12 +560,17 @@ async fn handle(
             &id,
         );
     }
+    // Reserve disabled protocol paths before the SPA and method-specific browser gates.
+    // Enabled protocols authenticate exclusively via the Authorization header.
+    let exchange = ExchangeProtocolRouter::recognize(req.uri().path()).is_some();
+    let exchange_enabled =
+        exchange && !auth_listener && shared.exchange_router.matches(req.uri().path());
     let mut csrf_verified = false;
     // Owner-approved security fix 2026-11-05 (#491): the global CSRF gate runs
     // before the over-budget branch. An over-budget request that is not answered
     // here used to skip it entirely (and the later gate only runs without an edge
     // limiter), so a cross-site mutation reached the routes unchecked.
-    if shared.edge_limit.is_some() && !auth_listener {
+    if shared.edge_limit.is_some() && !auth_listener && !exchange_enabled {
         if let Some(response) = csrf_denial(&req, &identity) {
             return response;
         }
@@ -560,7 +583,8 @@ async fn handle(
         // Go's coreLimit answers every over-budget request with its own 429 (#357).
         if !limit.limiter.allow(identity.client_ip, now) {
             return jmap::limit::rate_limited(req.headers().get("x-request-id"));
-        } else {
+        }
+        if !exchange {
             // Go mailserver's global CSRF gate runs before route-specific buckets.
             // Rejections are final before any route bucket or authentication.
 
@@ -668,19 +692,33 @@ async fn handle(
                     );
                 }
             }
-            if !limit.allow_route(req.method(), req.uri().path(), identity.client_ip, now) {
-                return jmap::limit::route_rate_limited(
-                    req.headers().get("x-request-id"),
-                    identity.proto,
-                );
-            }
         }
+        if !limit.allow_route(req.method(), req.uri().path(), identity.client_ip, now) {
+            return jmap::limit::route_rate_limited(
+                req.headers().get("x-request-id"),
+                identity.proto,
+            );
+        }
+    }
+    if exchange_enabled {
+        let default =
+            exchange_protocols::AuthAuthorityProtocolHost::new(shared.auth_authority.clone());
+        return exchange_protocols::dispatch(
+            &shared.exchange_router,
+            shared.exchange_host.as_deref().unwrap_or(&default),
+            req,
+            &request_context(identity),
+        )
+        .await;
     }
     if !auth_listener && shared.edge_limit.is_none() && (auth_target || matched.is_some()) {
         if let Some(response) = csrf_denial(&req, &identity) {
             return response;
         }
         csrf_verified = true;
+    }
+    if exchange {
+        return catchall::not_found(&req, &request_context(identity));
     }
     if blocked_auth {
         return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
