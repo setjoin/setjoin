@@ -49,6 +49,19 @@ when restoring earlier values. Serialize rechecks with those changes.
 This in-memory guard produces no Office.js reply or delivery. Comparison
 with Outlook Classic, an isolated mailbox and an approved original remains
 unverified.
+## Platform comparison
+
+[`platform_comparison::verify`](src/platform_comparison.rs) (J05 Stage A,
+#1055) plans Web, Windows, Mac, mobile, virtual desktop and isolated network
+checks. The host supplies trusted synthetic scope, provenance and decisions.
+Each device needs distinct copies of the same sample and matching procedures.
+The verifier keeps installation, workload and user denials distinct. An
+intentional difference requires an exact decision for both runs and values.
+
+Local results leave server, second-device, peripheral and license checks
+pending. Missing prerequisites, simulations and unknown platforms cannot
+qualify. Limits are 64 targets, 14 observations and 14 approvals per target,
+and 128 bytes per label. Original comparisons remain untested. No rollout.
 
 ## DM migration isolation
 
