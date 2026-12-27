@@ -283,3 +283,16 @@ order. Missing originals, mixed scopes and backward dates reject the plan.
 The synthetic unit cases cover up to 4,096 input tasks and local midnight
 across DST. No persistence, cloud dependency or Microsoft To Do sync claim.
 Outlook Classic and separately authorized To Do comparisons remain unverified.
+
+## Online archive (U12 Stage A, #1021)
+
+[`setjoin_mailboxes::online_archive`](../mailboxes/src/online_archive.rs)
+plans one owner-scoped search in the primary or an active, independent archive.
+It checks the exact query (up to 512 bytes) and complete results (up to 256
+distinct messages) before exposing a source and count. Refresh access on each
+display, open and restore. Revocation or a changed binding discards cached
+results. Restore requires the current revision and permission to copy to the
+bound primary. Storage tiers and Archive tags cannot supply the archive entry.
+
+Synthetic unit coverage only. UI, live search, writes and isolated Outlook
+Classic and Exchange protocol comparison remain unverified.

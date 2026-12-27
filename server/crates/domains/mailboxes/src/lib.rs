@@ -67,6 +67,7 @@ pub mod migration_batch_scheduler;
 pub mod migration_shadow;
 pub mod move_throttle_budget;
 pub mod oab_v4;
+pub mod online_archive;
 pub mod oof_engine;
 pub mod oof_external_scope_guard;
 pub mod oof_forward_conflict_guard;
