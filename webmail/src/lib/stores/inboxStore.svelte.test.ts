@@ -886,16 +886,21 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		expect(s.hasMore).toBe(true);
 	});
 
-	it('re-anchors when a concurrent move removes an earlier row (the skipped row is fetched again)', async () => {
+	it.each([
+		['q1', 'q2'],
+		[undefined, undefined],
+		['q1', undefined],
+		[undefined, 'q2'],
+	])('re-anchors after deletion of an earlier row (states %s → %s)', async (first, next) => {
 		// Page 1 was [e1, e2] of 4; another client moves e1 out, so page 2 at
 		// offset 2 is [e4] of 3. Appending would show e1 and never load e3.
 		emailQuery
-			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
-			.mockResolvedValueOnce({ ids: ['e4'], total: 3, position: 2, queryState: 'q2' })
-			.mockResolvedValueOnce({ ids: ['e2', 'e3', 'e4'], total: 3, position: 0, queryState: 'q2' });
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: first })
+			.mockResolvedValueOnce({ ids: ['e4'], total: 3, position: 2, queryState: next })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 3, position: 0, queryState: next });
 		emailGet
 			.mockResolvedValueOnce([em('e1'), em('e2')])
-			.mockResolvedValueOnce([em('e2'), em('e3'), em('e4')]);
+			.mockResolvedValueOnce([em('e2'), em('e3')]);
 		const s = new InboxStore();
 		s.mailboxes = MAILBOXES;
 		s.view = 'inbox';
@@ -904,10 +909,11 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		await s.loadEmails(false);
 
 		expect(emailQuery).toHaveBeenCalledTimes(3);
-		expect(s.emails.map((e) => e.id)).toEqual(['e2', 'e3', 'e4']);
-		expect(s.currentPosition).toBe(3);
+		expect(emailQuery.mock.calls[2][3]).toBeUndefined();
+		expect(s.emails.map((e) => e.id)).toEqual(['e2', 'e3']);
+		expect(s.currentPosition).toBe(2);
 		expect(s.totalEmails).toBe(3);
-		expect(s.hasMore).toBe(false);
+		expect(s.hasMore).toBe(true);
 	});
 
 	it('re-anchors when the server query state moved even though the total did not', async () => {
@@ -1050,14 +1056,45 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		expect(s.threadEmails.map((e) => e.id)).toEqual(['a', 'b', 'c']);
 	});
 
-	it('falls back to the opened id when Thread/get has no email ids', async () => {
-		threadGet.mockResolvedValue([{ id: 't1', emailIds: [] }]);
-		emailGet.mockResolvedValue([em('opened', { threadId: 't1' })]);
+	it.each([
+		{ id: 'wrong', emailIds: ['opened', 'b'] },
+		{ id: 't1', emailIds: ['b'] },
+		{ id: 't1', emailIds: [] },
+	])('rejects mismatched Thread/get metadata %j before fetching cards', async (thread) => {
+		threadGet.mockResolvedValue([thread]);
 		const s = new InboxStore();
 		const opened = em('opened', { threadId: 't1' });
 		s.selectedEmail = opened;
 		await s.loadThread(opened);
-		expect(emailGet.mock.calls[0][0]).toEqual(['opened']);
+		expect(emailGet).not.toHaveBeenCalled();
+		expect(s.threadEmails).toEqual([opened]);
+	});
+
+	it.each([
+		[em('b', { threadId: 't1' })],
+		[em('a', { threadId: 't1' }), em('b', { threadId: 'wrong' })],
+		[em('a', { threadId: 't1' }), em('extra', { threadId: 't1' })],
+	])('rejects inconsistent Email/get cards (case %#)', async (...cards) => {
+		const s = new InboxStore();
+		const opened = em('a', { threadId: 't1', subject: 'Selected' });
+		s.selectedEmail = opened;
+		threadGet.mockResolvedValue([{ id: 't1', emailIds: ['a', 'b'] }]);
+		emailGet.mockResolvedValue(cards);
+		await s.loadThread(opened);
+		expect(s.threadEmails).toEqual([opened]);
+	});
+
+	it.each([null, em('b'), em('a')])('ignores a late read before the reopened message starts loading its thread (case %#)', async (intermediate) => {
+		const s = new InboxStore();
+		const opened = em('a');
+		s.selectedEmail = opened;
+		threadGet.mockResolvedValue([{ id: 'a', emailIds: ['a'] }]);
+		emailGet.mockResolvedValue([opened]);
+		const pending = s.loadThread(opened);
+		s.selectedEmail = intermediate;
+		s.selectedEmail = opened;
+		await pending;
+		expect(s.threadEmails).toEqual([]);
 	});
 
 	it('drops Email/get results when selection changes after Thread/get', async () => {
