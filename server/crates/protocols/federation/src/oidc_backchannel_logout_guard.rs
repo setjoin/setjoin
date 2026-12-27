@@ -357,12 +357,12 @@ impl<'a, P: LogoutProvider> OidcBackchannelLogoutGuard<'a, P> {
         let capacity = self.capacity;
         let skew = self.skew;
         let (provider, bucket) = self.bucket(id.key)?;
-        if bucket.is_sealed(now) {
+        let confirmed = matches!(observation, Observation::Replayed);
+        if !confirmed && bucket.is_sealed(now) {
             return Err(Denied);
         }
         let valid_now = bucket.valid_clock(now);
         let last_now = bucket.last_now;
-        let confirmed = matches!(observation, Observation::Replayed);
         if let Some(entry) = bucket
             .entries
             .iter_mut()
@@ -1064,6 +1064,25 @@ mod tests {
         recovered["iat"] = json!(temp_until);
         recovered["exp"] = json!(temp_until + 100);
         assert_eq!(consume(&mut temp, PRIMARY, recovered, temp_until), Ok(()));
+        // Confirmed Observation::Replayed arriving during an active seal must not be dropped.
+        let mut sealed_obs = guard(1);
+        assert_eq!(
+            consume(&mut sealed_obs, PRIMARY, claims(PRIMARY, "t0"), 100),
+            Ok(())
+        );
+        assert_eq!(
+            sealed_obs.observe(evidence(PRIMARY, "b1"), Observation::Replayed, 150),
+            Err(Denied)
+        );
+        let first_until = sealed_obs.buckets[0].sealed_until.unwrap();
+        assert_eq!(
+            sealed_obs.observe(evidence(PRIMARY, "b2"), Observation::Replayed, 300),
+            Err(Denied)
+        );
+        let mut b2 = claims(PRIMARY, "b2");
+        b2["iat"] = json!(300);
+        b2["exp"] = json!(600);
+        assert_eq!(consume(&mut sealed_obs, PRIMARY, b2, first_until), Err(Denied));
         assert_eq!(consume(&mut g, ROTATED, claims(ROTATED, "id"), 200), Ok(()));
         assert_eq!(consume(&mut g, OTHER, claims(OTHER, "id"), 100), Ok(()));
     }
