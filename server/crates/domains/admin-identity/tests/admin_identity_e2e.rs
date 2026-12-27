@@ -128,7 +128,13 @@ fn psql(dsn: &str) -> Option<Command> {
         (!value.contains(['\0', '\u{fffd}'])).then_some(value)
     }
     let mut cmd = Command::new("psql");
-    cmd.env_remove("TEST_DB_DSN").env("PGCONNECT_TIMEOUT", "15");
+    cmd.env_remove("TEST_DB_DSN")
+        .env_remove("PGSERVICE")
+        .env_remove("PGSERVICEFILE")
+        .env_remove("PGHOSTADDR")
+        .env_remove("PGPASSFILE")
+        .env_remove("PGOPTIONS")
+        .env("PGCONNECT_TIMEOUT", "15");
     let mut set = |key: &str, value: String| {
         let name = match key {
             "user" => "PGUSER",
@@ -232,6 +238,19 @@ fn psql_connection_parameters_are_environment_only() {
     ] {
         let cmd = psql(dsn).unwrap();
         assert_eq!(cmd.get_args().count(), 0);
+        for key in [
+            "TEST_DB_DSN",
+            "PGSERVICE",
+            "PGSERVICEFILE",
+            "PGHOSTADDR",
+            "PGPASSFILE",
+            "PGOPTIONS",
+        ] {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "{key}"
+            );
+        }
         for (key, value) in [
             ("PGUSER", "tester"),
             ("PGPASSWORD", "p@ss word"),
