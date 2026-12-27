@@ -81,6 +81,7 @@ pub mod mfa_recovery_code_cap_guard;
 pub mod passkey_resident_cap_guard;
 pub mod password_spray_bucket_guard;
 pub mod password_spray_subnet_guard;
+pub mod totp_backup_code_entropy_guard;
 pub mod totp_skew_replay_burn_guard;
 pub mod webauthn_sign_count_clone_guard;
 
