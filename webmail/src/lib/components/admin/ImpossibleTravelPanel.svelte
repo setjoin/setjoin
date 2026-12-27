@@ -34,6 +34,7 @@
 		clockSkewDenials: 'Sign-ins blocked for clock skew',
 		trustedEgressExemptions: 'Trusted egress exemptions',
 		latchedSessionRevocations: 'Latched session revocations',
+		skew: 'Some sign-ins were blocked for clock skew.',
 		revoked: 'Revoked sessions remain blocked even on trusted networks.',
 		clear: 'No latched session revocations.',
 		unavailable: 'The impossible travel report is unavailable. Please try again later.',
@@ -48,6 +49,7 @@
 			clockSkewDenials: '因时钟偏差而被阻止的登录次数',
 			trustedEgressExemptions: '受信任网络出口的豁免次数',
 			latchedSessionRevocations: '持续生效的会话撤销数',
+			skew: '部分登录因时钟偏差被阻止。',
 			revoked: '即使使用受信任的网络，已撤销的会话仍无法访问。',
 			clear: '当前没有持续生效的会话撤销。',
 			unavailable: '暂时无法获取不可能旅行报告。请您稍后再试。',
@@ -60,6 +62,7 @@
 			clockSkewDenials: 'Wegen Zeitabweichung blockierte Anmeldungen',
 			trustedEgressExemptions: 'Ausnahmen für vertrauenswürdige Netzwerkausgänge',
 			latchedSessionRevocations: 'Dauerhaft widerrufene Sitzungen',
+			skew: 'Einige Anmeldungen wurden wegen Zeitabweichung blockiert.',
 			revoked: 'Widerrufene Sitzungen bleiben auch in vertrauenswürdigen Netzwerken gesperrt.',
 			clear: 'Keine dauerhaft widerrufenen Sitzungen.',
 			unavailable: 'Der Bericht zu unmöglichen Reisen ist nicht verfügbar. Versuchen Sie es später erneut.',
@@ -89,6 +92,7 @@
 	let phase = $state<'pending' | 'requested' | 'failed'>();
 	const busy = $derived(phase === 'pending');
 	const status = $derived(view ? [
+		view.clockSkewDenials > 0 && copy.skew,
 		view.latchedSessionRevocations > 0 ? copy.revoked : copy.clear,
 		phase && copy[phase]
 	].filter(Boolean).join($locale === "zh" ? "" : " ") : copy.unavailable);

@@ -49,6 +49,8 @@ describe('Impossible travel', () => {
 		expect(status).toHaveTextContent(revoked);
 		await rerender({ report: { ...report, latchedSessionRevocations: -0 } });
 		expect(values()).toEqual(['1,234', '3', '8', '0']);
+		expect(status).toHaveTextContent(/^Some sign-ins were blocked for clock skew\. No latched session revocations\.$/);
+		await rerender({ report: { ...report, clockSkewDenials: 0, latchedSessionRevocations: 0 } });
 		expect(status).toHaveTextContent(/^No latched session revocations\.$/);
 	});
 
