@@ -731,6 +731,23 @@ deletion even if uncited. The two note kinds share an 8,192-note limit.
 Citation occurrences, sources and bibliography entries each have a separate
 8,192-item limit. Keys are at most 128 UTF-8 bytes. Package parsing and
 writing remain outside this verifier.
+## DOCX review merge (#1074)
+
+[`docx_review_merge::plan_merge`](src/docx_review_merge.rs) compares two
+independent B04 reviews against a trusted base in memory. Bind each snapshot
+to its immutable Drive version. Both branches must match the base tenant,
+space, document and base revision. Supply a live read check for all three
+versions that denies access if any grant is unknown.
+
+The [B17 engine](../../office-docx/DOX.md#three-way-review-merge-b17--1074)
+checks ancestry and preserves source-local revision IDs, attribution and
+comment threads. A paragraph changed on both branches is an unresolved
+hunk with the base and both alternatives, even if the accepted text agrees.
+`automatic()` and `conflicts()` share zero-based paragraph indices.
+`merged()` requires a conflict-free plan. Stage A enables no route, package
+write or Drive publication.
+
+Run `cargo test --locked -p setjoin-office --lib docx_review_merge::` from `server/`.
 
 ## Pinned XLSX handoff (#1067)
 

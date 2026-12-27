@@ -1552,6 +1552,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [DOCX caption integrity](crates/domains/office/DOX.md#docx-caption-integrity-b06-stage-a-1130) tracks figure and table numbering and stable cross-reference IDs in memory.
 - [DOCX paragraph co-editing](crates/domains/office/DOX.md#p06-paragraph-co-authoring-1129) covers in-memory conflicts, reconnect authorization and private exit journals.
 - [DOCX notes and bibliography](crates/domains/office/DOX.md#docx-notes-and-bibliography-b07-stage-a-1071) checks note pairs and citation keys and plans renumbering in memory.
+- [DOCX review merge](crates/domains/office/DOX.md#docx-review-merge-1074) checks scoped B17 inputs and retains both reviews in unresolved paragraph conflicts.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067).
 - [Pivot chart refresh](crates/domains/office/DOX.md#pivot-chart-refresh-c07-stage-a-1162) checks source, pivot and chart bindings in memory.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [workbook data model policy](crates/domains/office/DOX.md#workbook-data-model-policy-c12-1163-stage-a).
