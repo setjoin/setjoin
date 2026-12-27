@@ -1713,6 +1713,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
   - [Retention and holds](crates/domains/drive/DOX.md#retention-and-holds-f14-stage-a-1003) cover per-version lifecycle decisions, export grants and source governance checks in memory.
   - [Files-On-Demand](crates/domains/drive/DOX.md#files-on-demand-f08-stage-a-1151) models verified hydration, pinning and local eviction in memory.
+  - [OneDrive preflight](crates/domains/drive/DOX.md#onedrive-preflight-h02-1045) checks scoped cloud histories, desktop visibility, effective shares and cursor retries in memory.
   - [Quarantine batch resume](crates/domains/drive/DOX.md#quarantine-batch-resume-h05-1123) verifies isolated file histories and receipts in memory.
   - [Sync diagnostics](crates/domains/drive/DOX.md#sync-diagnostics-f16-stage-a-1121) scope reports to one managed root and reserve recovery planning for its owner.
   - [Collaborative saves](crates/domains/drive/DOX.md#collaborative-saves-f13-stage-a-1120) model session locks and conflict copies in memory.

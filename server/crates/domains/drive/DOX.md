@@ -413,6 +413,28 @@ Guest admission requires live guest proof and route approval. A mailbox-less
 guest uses the principal's user scope. Keep mirror, node and space checks in
 force. A preview lookup alone confers no S3 grant. Members keep mailbox scope.
 
+## OneDrive preflight (H02, #1045)
+
+Pass [`preflight`](src/onedrive_preflight.rs) a trusted tenant, drive,
+approved subtree and snapshot ID. The caller authenticates the source,
+resolves aliases to canonical decoded absolute paths and supplies complete
+oldest-first histories, source SHA-256 digests and effective grants including
+inherited access. Current and previous paths must stay inside the subtree.
+Use opaque grant IDs and keep link secrets out of the inventory.
+
+Start with no request cursor and follow each continuation to a terminal
+page. Exact retries and matching overlapping objects produce one row per
+stable ID. A gap, cycle, changed retry, conflicting record or exceeded limit
+fails the whole scan. Retries count toward the page and observation limits.
+Never substitute empty results for failed or partial source reads.
+
+The desktop set includes visible placeholders. Undownloaded and blocked
+files remain live in the cloud inventory. Only explicit source tombstones
+mark deletion. Review unknown protection, external link grants and retention
+or hold conflicts independently. The `onedrive_preflight::tests` fixtures
+exercise Stage A in memory. Live enumeration, content hashing, permission
+resolution and migration writes are outside this verifier.
+
 ## Quarantine batch resume (H05, #1123)
 
 [`dry_run`](src/quarantine_batch_resume.rs) plans an isolated batch in memory.
