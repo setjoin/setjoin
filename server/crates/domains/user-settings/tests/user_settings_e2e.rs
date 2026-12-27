@@ -74,31 +74,8 @@ fn undo_send_clamps_writes_but_preserves_stored_values_on_read() {
         let body: Value = parse_json(settings::undo_body(requested).as_bytes()).unwrap();
         assert_eq!(body, json!({"undoSendDelay": requested}));
     }
-
-    let dsn = std::env::var("TEST_DB_DSN").unwrap_or_default();
-    if dsn.trim().is_empty() {
-        assert!(
-            std::env::var_os("REQUIRE_DB").is_none(),
-            "TEST_DB_DSN is required"
-        );
-        eprintln!("CONFORMANCE-SKIP (reason=no-db case=undo_get)");
-        return;
-    }
-    // The authenticated HTTP fixtures seed -3 and i64::MAX and check undo_get() replies.
-    let output = std::process::Command::new(env!("CARGO"))
-        .args(["test", "--locked", "--offline", "-p", "setjoind"])
-        .args(["--test", "suite_settings", "--", "--exact"])
-        .arg("settings_a::undo_get_negative")
-        .arg("settings_a::undo_get_max_integer")
-        .env("REQUIRE_DB", "1")
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .unwrap();
-    let report = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && report.contains("2 passed;"),
-        "{report}"
-    );
+    // Note: full HTTP GET round-trip coverage for undo_get() lives in setjoind's suite_settings
+    // (settings_a::undo_get_negative / settings_a::undo_get_max_integer); avoid nested cargo calls here.
 }
 
 #[test]
