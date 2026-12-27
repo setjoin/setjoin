@@ -104,6 +104,20 @@ consumer reducer. Expiration is floored to seconds and never extended.
 A replay has no second effect. Do not log signed paths or return them in
 errors.
 
+## Team migration freeze gate
+
+[H09 Stage A](src/team_freeze_gate.rs) (#1191) runs in memory. Keep one gate
+per batch and supply the current tenant, batch, manifest SHA-256 and epoch on
+every operation. Finish synchronous dual-writes in `Preparing`. Freeze closes
+that path for the rest of the attempt. Begin reconciliation before presenting
+two distinct authorized reviewers' decisions together. Both decisions must
+match the original binding. Only `ApprovedCutover` can complete or roll back.
+Both outcomes are terminal. Use a fresh epoch for a new attempt.
+
+The caller verifies reviewer identity and authority. Stage A adds no live
+consumer or durable write. The module's unit tests cover transition order,
+write exclusion, binding checks, dual control and terminal outcomes.
+
 ## Verification
 
 Run the `approvals` and `guests` modules of `suite_admin`, the

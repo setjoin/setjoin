@@ -4,6 +4,7 @@ pub mod email;
 pub mod file_freeze_gate;
 pub mod notify;
 pub mod sql;
+pub mod team_freeze_gate;
 pub use sql::SQL_CONTRACTS;
 
 use serde::Serialize;
