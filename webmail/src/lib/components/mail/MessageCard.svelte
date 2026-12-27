@@ -28,7 +28,10 @@
 	import { addressBooks, loadAddressBooks } from '$lib/stores/contacts';
 	import { t } from '$lib/i18n';
 	import type { Email, Attachment } from '$lib/types/jmap';
-	import { effectiveCaps } from '$lib/stores/session';
+	import { goto } from '$app/navigation';
+	import { onDestroy } from 'svelte';
+	import { user } from '$lib/stores/auth';
+	import { discoveryRevision, effectiveCaps, jmapSession } from '$lib/stores/session';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
 	import { e5TransferDisplay } from '$lib/offline/e5.uiProjection';
 	import { httpRequest, typedFetch } from '$lib/http';
@@ -343,8 +346,39 @@
 
 	const shortDate = $derived(email.receivedAt ? new Date(email.receivedAt).toLocaleDateString() : '');
 
-	const moreMenuItems: MenuItem[] = [{ id: 'inspect-delivery', label: 'Inspect delivery' }];
+	const canOpenNote = $derived($user?.accountType === 'member' && $jmapSession?.username === $user.email
+		&& $effectiveCaps.enabledApps.includes('notes') && !access.error && !isCiphertext(source)
+		&& !!email.receivedAt && [accountId, email.id].every(id => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))));
+	let openingNote = $state(false);
+	const lifetime = new AbortController();
+	onDestroy(() => lifetime.abort());
+
+	async function openNote() {
+		if (!canOpenNote || openingNote || !email.receivedAt) return;
+		const generation = $discoveryRevision;
+		const ref = { mailboxId: Number(accountId), messageId: Number(email.id), receivedAt: email.receivedAt };
+		const current = () => !lifetime.signal.aborted && generation === get(discoveryRevision) && canOpenNote
+			&& ref.mailboxId === Number(accountId) && ref.messageId === Number(email.id) && ref.receivedAt === email.receivedAt;
+		openingNote = true;
+		try {
+			const { notesApi } = await import('$lib/notes/api');
+			if (!current()) return;
+			const { pageId } = await notesApi(lifetime.signal).fromMail(ref);
+			if (!pageId) throw new Error('Missing note ID');
+			if (current()) await goto('/notes?page=' + encodeURIComponent(pageId));
+		} catch {
+			if (current()) showToast(t('notes.failed'), { variant: 'danger' });
+		} finally {
+			openingNote = false;
+		}
+	}
+
+	const moreMenuItems = $derived<MenuItem[]>([
+		{ id: 'inspect-delivery', label: 'Inspect delivery' },
+		...(canOpenNote ? [{ id: 'private-note', label: t('notes.openQuick'), disabled: openingNote }] : [])
+	]);
 	function handleMoreMenuSelect(id: string) {
+		if (id === 'private-note') void openNote();
 		if (id === 'inspect-delivery') showDelivery = true;
 	}
 

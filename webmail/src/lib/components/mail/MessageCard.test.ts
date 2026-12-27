@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { render, fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { goto } from '$app/navigation';
+import { user } from '$lib/stores/auth';
 import MessageCard from './MessageCard.svelte';
 import type { Email } from '$lib/types/jmap';
 import { jmapSession } from '$lib/stores/session';
@@ -20,6 +22,10 @@ vi.mock('$lib/stores/contacts', async (importOriginal) => {
 		},
 	};
 });
+
+const fromMail = vi.hoisted(() => vi.fn());
+vi.mock('$lib/notes/api', () => ({ notesApi: () => ({ fromMail }) }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 
 // U3 Item A: tracker-image detection + count + load-but-strip banner.
 
@@ -57,6 +63,36 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+});
+
+describe('Mail to private Notes', () => {
+	afterEach(() => {
+		user.set(null);
+		jmapSession.set(null);
+		vi.mocked(goto).mockClear();
+		fromMail.mockReset();
+	});
+
+	it.each([false, true])('sends only the mail key and fences navigation on session change %s', async changed => {
+		const username = 'member@example.test';
+		user.set({ email: username, accountType: 'member', isAdmin: false, hasMailbox: true });
+		jmapSession.set({ username, effectiveCapabilities: { apps: { notes: true } } } as never);
+		const email = { ...makeEmail('<p>private mail</p>'), id: '998' };
+		const pageId = '11111111-1111-4111-8111-111111111111';
+		let resolve!: (value: { pageId: string }) => void;
+		fromMail.mockReturnValue(new Promise(done => { resolve = done; }));
+		render(MessageCard, { email, accountId: '42', expanded: true, onToggle: noop, onReply: noop, onForward: noop });
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Open private note' }));
+		await waitFor(() => expect(fromMail).toHaveBeenCalledWith({
+			mailboxId: 42, messageId: 998, receivedAt: email.receivedAt
+		}));
+		if (changed) jmapSession.set(null);
+		resolve({ pageId });
+		await tick();
+		if (changed) expect(goto).not.toHaveBeenCalled();
+		else await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+	});
 });
 
 describe('MessageCard external identity label', () => {

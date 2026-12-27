@@ -34,6 +34,13 @@ function parts(metadata: object, files: File[]) {
 export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 	const header = { 'Idempotency-Key': key };
 	return {
+		quick: (category: string, cursor?: string) => edge.GET('/api/notes/quick', {
+			signal, params: { query: { category: category || undefined, cursor } }
+		}).then(result<components['schemas']['Notes.NoteQuickList']>),
+		createQuick: (body: components['schemas']['Notes.CreateQuickPageRequest']) =>
+			edge.POST('/api/notes/quick', { signal, params: { header }, body }).then(mutation),
+		fromMail: (body: components['schemas']['Notes.QuickPageFromMailRequest']) =>
+			edge.POST('/api/notes/quick/from-mail', { signal, params: { header }, body }).then(mutation),
 		books: () => edge.GET('/api/notes/notebooks', { signal }).then(result<components['schemas']['Notes.NoteNotebookList']>),
 		tree: (id: string) => edge.GET('/api/notes/notebooks/{id}/tree', {
 			signal, params: { path: { id } }
