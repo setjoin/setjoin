@@ -3917,8 +3917,9 @@ The existing [agent routes](src/routes/agent/) resume only a preview. A
 mismatched action ID or expired request cannot be submitted. OAuth handoff
 distinguishes approval, denial, cancelled verification and unknown results.
 Users can cancel verification after dismissing a passkey prompt. Both decision
-pages lock submissions after transport timeouts. OAuth also locks on the
-headerless unknown-outcome 503.
+pages lock submissions after transport timeouts, HTTP 502 or 504, or an
+explicit unknown-outcome 503, including the headerless OAuth response.
+Confirmation compares the route UUID in lowercase with the canonical preview ID.
 [Connected Agents](src/routes/settings/connected-agents/+page.svelte) identifies
 the client and grant ID before revocation. [Sharing](src/routes/settings/sharing/+page.svelte)
 identifies calendar IDs and group or department references. Both mailbox

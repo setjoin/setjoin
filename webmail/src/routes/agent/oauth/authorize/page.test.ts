@@ -289,9 +289,15 @@ describe('/agent/oauth/authorize consent page', () => {
 		expect(mocks.httpRequest).not.toHaveBeenCalled();
 	});
 
-	it.each(['offline', 'timeout'])('locks both decisions on %s during approval', async (reason) => {
-		const failure = reason === 'timeout' ? new DOMException('timeout', 'AbortError') : new TypeError('offline');
-		mocks.httpRequest.mockResolvedValueOnce(json(PREVIEW_OK)).mockRejectedValueOnce(failure);
+	it.each(['offline', 'timeout', 502, 504])('locks both decisions on %s during approval', async (reason) => {
+		mocks.httpRequest.mockResolvedValueOnce(json(PREVIEW_OK));
+		if (typeof reason === 'number') {
+			mocks.httpRequest.mockResolvedValueOnce(problem(reason, 'Gateway failure'));
+		} else {
+			mocks.httpRequest.mockRejectedValueOnce(
+				reason === 'timeout' ? new DOMException('timeout', 'AbortError') : new TypeError('offline'),
+			);
+		}
 		render(OAuthAuthorizePage);
 		await fireEvent.click(await screen.findByTestId('agent-oauth-approve-btn'));
 		expect(await screen.findByTestId('agent-oauth-outcome-unknown')).toBeVisible();

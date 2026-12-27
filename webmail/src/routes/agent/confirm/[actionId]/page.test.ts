@@ -414,15 +414,15 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
 	});
 
-	it.each(['offline', 'timeout'])('locks both decisions on %s during approval', async (reason) => {
-		const failure = reason === 'timeout' ? new DOMException('timeout', 'AbortError') : new TypeError('offline');
+	it.each(['offline', 'timeout', 502, 504])('locks both decisions on %s during approval', async (reason) => {
 		let getCount = 0;
 		const http: HttpRequestMock = async (_path, opts) => {
 			if (isGet(opts)) {
 				getCount += 1;
 				return json(pendingAction());
 			}
-			throw failure;
+			if (typeof reason === 'number') return problem(reason, 'Gateway failure');
+			throw reason === 'timeout' ? new DOMException('timeout', 'AbortError') : new TypeError('offline');
 		};
 		mocks.httpRequest.mockImplementation(http);
 
@@ -482,15 +482,19 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
 	});
 
-	it('submits a single approval, shows the executed receipt, and offers a status refresh', async () => {
+	it.each(['lowercase', 'uppercase'])('approves once with %s UUID casing and shows the executed receipt', async (format) => {
+		const actionId = 'abcdef01-2345-4678-9abc-def012345678';
+		const routeId = format === 'uppercase' ? actionId.toUpperCase() : actionId;
+		mocks.page.params = { actionId: routeId };
+		mocks.page.url = new URL(`https://mail.example/agent/confirm/${routeId}`);
 		let postCount = 0;
 		let submitted: { decision?: string; reason?: string } | null = null;
 		const http: HttpRequestMock = async (_path, opts) => {
-			if (isGet(opts)) return json(pendingAction());
+			if (isGet(opts)) return json(pendingAction({ actionId }));
 			postCount += 1;
 			submitted = JSON.parse(opts?.body ?? '{}') as { decision?: string; reason?: string };
 			return json({
-				actionId: mocks.actionId,
+				actionId,
 				status: 'executed',
 				decidedAt: new Date().toISOString(),
 				resultSummary: { sentMessageId: '900456' },

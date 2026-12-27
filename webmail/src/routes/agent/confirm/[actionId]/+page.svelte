@@ -32,7 +32,7 @@
 	type ConfirmDecision = components['schemas']['Agent.AgentConfirmDecisionResponse'];
 	type BadgeVariant = 'neutral' | 'success' | 'warning' | 'danger' | 'info' | 'accent';
 
-	let actionId = $derived(page.params.actionId ?? '');
+	let actionId = $derived(page.params.actionId?.toLowerCase() ?? '');
 	let loading = $state(true);
 	let errorState = $state<'none' | 'disabled' | 'not_found' | 'auth_required' | 'error'>('none');
 	let errorMessage = $state('');
@@ -178,6 +178,8 @@
 		response: Response,
 		problem: Record<string, unknown> | undefined
 	): boolean {
+		// A gateway can lose the response after the upstream decision commits.
+		if (response.status === 502 || response.status === 504) return true;
 		if (response.status !== 503) return false;
 		const detail = typeof problem?.detail === 'string' ? problem.detail : '';
 		const title = typeof problem?.title === 'string' ? problem.title : '';

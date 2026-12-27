@@ -103,6 +103,8 @@
 		response: Response,
 		problem: Record<string, unknown> | undefined
 	): boolean {
+		// A gateway can lose the response after the upstream decision commits.
+		if (response.status === 502 || response.status === 504) return true;
 		if (response.status !== 503) return false;
 		if (problem?.error_description === 'operation outcome unknown') return true;
 		const detail = typeof problem?.detail === 'string' ? problem.detail : '';
