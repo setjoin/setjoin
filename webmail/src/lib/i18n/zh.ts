@@ -560,6 +560,7 @@ const zh: Record<string, string> = {
   "compose.toolbar.delete_column": "删除列",
   "compose.toolbar.delete_table": "删除表格",
   "compose.scheduled_send": "定时发送",
+  "compose.reselect_sender": "请重新选择发件人",
   "compose.from_label": "发件人",
   // #13 共享邮箱使用界面 — 发件人下拉框的共享邮箱选项 + 说明文字。
   "compose.on_behalf_of": "代表 {name}",

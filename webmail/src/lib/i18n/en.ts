@@ -590,6 +590,7 @@ const en: Record<string, string> = {
   "compose.toolbar.delete_column": "Delete column",
   "compose.toolbar.delete_table": "Delete table",
   "compose.scheduled_send": "Schedule send",
+  "compose.reselect_sender": "Choose a sender again",
   "compose.from_label": "From",
   // #13 shared-mailbox use-surface — From Select shared-mailbox rows + caption.
   "compose.on_behalf_of": "On behalf of {name}",

@@ -1524,6 +1524,27 @@ describe('ComposeScreen', () => {
 				expect(create['sub-1']).not.toHaveProperty('envelope');
 			}
 
+			it.each([
+				['removed@example.test', 'send_as'],
+				[member.email, 'send_on_behalf'],
+				['team@example.test', 'send_on_behalf'],
+			])('requires explicit reselection for recovered %s (%s)', async (address, delegateMode) => {
+				openCompose({ to: 'recipient@example.test', accountId: '9200', from: address,
+					delegateMode, isRecoveredSnapshot: true, subject: 'Recovered' });
+				unmount = render(ComposeScreen).unmount;
+				await screen.findByRole('option', { name: 'team@example.test' });
+				vi.useFakeTimers();
+				expect(from()).toHaveValue('');
+				expect(send()).toBeDisabled();
+				await edit('Still here');
+				await advance(5000);
+				expect(emailSetMock).not.toHaveBeenCalled();
+				expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+				expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ from: address, delegateMode });
+				await select('s:9200:as');
+				await submitAs('9200', 'team@example.test');
+			});
+
 			it('keeps both granted modes and restores the transient editor on Undo', async () => {
 				getDelegatedAccountsMock.mockResolvedValueOnce([{
 					id: '9300', name: 'support@example.test', isReadOnly: true,
@@ -1543,7 +1564,16 @@ describe('ComposeScreen', () => {
 				} });
 				await advance();
 				expect(composeStore.collectLiveSnapshots()).toHaveLength(0);
+				const pending = deferred<JmapMethodResponse>();
+				vi.mocked(emailSubmissionCancel).mockReturnValueOnce(pending.promise);
 				await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+				expect(screen.getByLabelText('Close')).toBeDisabled();
+				const id = get(composeStore).sessions[0].id;
+				composeStore.requestClose(id);
+				await fireEvent.keyDown(window, { key: 'Escape' });
+				await advance(15000);
+				expect(get(composeStore).sessions[0]?.id).toBe(id);
+				pending.resolve({ cancelled: true });
 				await advance();
 				expect(emailSubmissionCancel).toHaveBeenCalledWith('713', '9300');
 				expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
@@ -1560,7 +1590,7 @@ describe('ComposeScreen', () => {
 				await select('s:9300:onbehalf');
 				await submitAs('9300', member.email);
 				receipt.resolve({ kind: 'online', response: {
-					accountId: '9300', notCreated: { 'sub-1': { type: 'forbidden' } },
+					accountId: '9300', notCreated: { 'sub-1': { type: 'forbidden', description: 'Grant revoked' } },
 				} });
 				await advance();
 				expect(screen.getByText(t('compose.send_failed'))).toBeVisible();
@@ -1672,24 +1702,34 @@ describe('ComposeScreen', () => {
 				expect(draftCalls()).toHaveLength(0);
 			});
 
-			it.each(['own', 'alias'])('keeps a shared lease in its mailbox when selecting %s', async (choice) => {
+			it.each(['own', 'alias', 'behalf'])('pins the shared sender when selecting %s after autosave', async (choice) => {
+				getDelegatedAccountsMock.mockResolvedValueOnce([{
+					id: '9200', name: 'team@example.test', isReadOnly: false,
+					grants: ['full_access', 'send_on_behalf'], sendAsAliases: ['sales@example.test'],
+				}]);
 				await mount();
 				await advance();
 				const alias = screen.getByRole('option', { name: 'sales@example.test' }) as HTMLOptionElement;
 				await select('s:9200:as');
 				expect(from()).toHaveValue('s:9200:as');
 				const session = {
-					id: 'shared-session', messageId: 'saved-1', receivedAt: '2030-01-01T00:00:00Z',
+					id: 'shared-session', finalSenderAddress: 'team@example.test', messageId: 'saved-1', receivedAt: '2030-01-01T00:00:00Z',
 					contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z',
 				};
 				const next = { ...session, messageId: 'saved-2', contentRevision: '2' };
 				vi.mocked(emailGet).mockResolvedValueOnce([{
 					id: session.messageId, receivedAt: session.receivedAt, mailboxIds: {},
 				}]);
-				vi.mocked(jmapCall).mockImplementation(async ([[method, , id]]): Promise<JmapResponse> => {
+				vi.mocked(jmapCall).mockImplementation(async ([[method, args, id]]): Promise<JmapResponse> => {
 					if (method === 'EmailTemplate/list') return { methodResponses: [[method, { list: [] }, id]] };
 					if (method === 'MailDraft/open') return { methodResponses: [[method, session, id]] };
-					if (method === 'MailDraft/replace') return { methodResponses: [[method, next, id]] };
+					if (method === 'MailDraft/replace') {
+						const { draft } = args as { draft: { from: { email: string }[] } };
+						if (draft.from[0].email.toLowerCase() !== session.finalSenderAddress) {
+							return { methodResponses: [[method, { type: 'forbidden' }, id]] };
+						}
+						return { methodResponses: [[method, next, id]] };
+					}
 					throw new Error('Unexpected compose method: ' + method);
 				});
 				await edit('New shared draft');
@@ -1698,17 +1738,19 @@ describe('ComposeScreen', () => {
 				expect(draftCalls()[0]).toMatchObject([
 					'MailDraft/open', { accountId: '9200', messageId: session.messageId }, expect.any(String),
 				]);
-				await select(choice === 'own' ? 'own' : alias.value);
+				expect(from()).toBeDisabled();
+				expect(from().querySelector('option[value="s:9200:onbehalf"]')).toBeDisabled();
+				await select(choice === 'own' ? 'own' : choice === 'alias' ? alias.value : 's:9200:onbehalf');
 				await edit('Keep this shared');
 				await advance(5000);
 				expect(emailSetMock).toHaveBeenCalledOnce();
 				expect(emailSetMock.mock.calls[0][3]).toBe('9200');
-				expect(from()).toHaveValue(choice === 'own' ? 's:9200:as' : alias.value);
+				expect(from()).toHaveValue('s:9200:as');
 				expect(draftCalls()).toHaveLength(2);
 				expect(draftCalls()[1]).toMatchObject([
 					'MailDraft/replace', {
 						accountId: '9200', id: session.id, expectedEpoch: '1', baseRevision: '1',
-						draft: { subject: 'Keep this shared', from: [{ email: choice === 'own' ? 'team@example.test' : 'sales@example.test' }] },
+						draft: { subject: 'Keep this shared', from: [{ email: 'team@example.test' }] },
 					}, expect.any(String),
 				]);
 				expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe(next.messageId);

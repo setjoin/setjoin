@@ -16,6 +16,7 @@ export interface ComposeOpts {
 	cc?: string;
 	bcc?: string;
 	from?: string;
+	delegateMode?: 'send_as' | 'send_on_behalf';
 	/** #13 shared-mailbox use-surface: the delegated mailbox's accountId when
 	 *  composing FROM a shared-mailbox workspace — threads through ComposeStore
 	 *  to scope mailbox reads and submission. The server determines Sent
@@ -52,6 +53,7 @@ export interface ComposeLiveSnapshot {
 	cc: string;
 	bcc: string;
 	from: string;
+	delegateMode?: ComposeOpts['delegateMode'];
 	accountId: string | null;
 	replyToAddr: string;
 	subject: string;
@@ -109,6 +111,7 @@ function createComposeStore() {
 			cc: opts.cc ?? '',
 			bcc: opts.bcc ?? '',
 			from: opts.from ?? '',
+			delegateMode: opts.delegateMode,
 			accountId: opts.accountId ?? null,
 			replyToAddr: opts.replyToAddr ?? '',
 			subject: opts.subject ?? '',
@@ -124,6 +127,16 @@ function createComposeStore() {
 			voteResponse: opts.voteResponse ?? '',
 			editingDraftId: opts.draftId ?? null
 		};
+	}
+
+	// A pending inline submission can suppress its snapshot. Keep the ID
+	// alongside the draft so navigation still restores the correct editor.
+	function collectSessionSnapshots() {
+		return get(store).sessions.flatMap(session => {
+			const reader = snapshotReaders.get(session.id);
+			const draft = reader ? reader() : snapshotFromOpts(session.opts);
+			return draft ? [{ id: session.id, draft }] : [];
+		});
 	}
 
 	// Ignore a late request for a closed editor instead of minimizing its peers.
@@ -191,13 +204,10 @@ function createComposeStore() {
 				}
 			};
 		},
+		collectSessionSnapshots,
 		/** Collect live snapshots across all open compose sessions (maximized + minimized). */
 		collectLiveSnapshots(): ComposeLiveSnapshot[] {
-			const sessions = get(store).sessions;
-			return sessions.flatMap((session) => {
-				const reader = snapshotReaders.get(session.id);
-				return reader ? reader() ?? [] : snapshotFromOpts(session.opts);
-			});
+			return collectSessionSnapshots().map(({ draft }) => draft);
 		},
 		/** Minimize a session to the dock. No id → minimize the current maximized one. */
 		minimize(id?: number) {

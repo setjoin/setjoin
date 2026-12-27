@@ -612,6 +612,7 @@ const de: Record<string, string> = {
   "compose.toolbar.delete_column": "Spalte löschen",
   "compose.toolbar.delete_table": "Tabelle löschen",
   "compose.scheduled_send": "Geplant senden",
+  "compose.reselect_sender": "Absender erneut auswählen",
   "compose.from_label": "Von",
   // #13 Freigegebene-Postfächer-Nutzungsoberfläche — From-Select-Zeilen + Hinweistext.
   "compose.on_behalf_of": "Im Auftrag von {name}",
