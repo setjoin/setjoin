@@ -10,6 +10,7 @@ pub mod email_html_meta_refresh_guard;
 pub mod email_ics_invite_spoof_guard;
 pub mod email_lnk_shortcut_block_guard;
 pub mod email_qr_code_phish_cap_guard;
+pub mod email_qr_redirect_chain_guard;
 pub mod email_svg_script_smuggle_guard;
 pub mod html_smuggling_guard;
 pub mod macro_doc_policy_guard;
