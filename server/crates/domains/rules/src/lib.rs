@@ -12,6 +12,7 @@ pub mod dlp_pattern_gate;
 pub mod encrypt_policy_gate;
 pub mod exchange_rule_migrator;
 pub mod exchange_transport_rules;
+pub mod ext_sender_banner_guard;
 pub mod forward_target_guard;
 pub mod header_mod_allowlist;
 pub mod header_size_cap_guard;

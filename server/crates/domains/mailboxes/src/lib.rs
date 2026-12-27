@@ -17,6 +17,7 @@ pub mod cutover_receipt;
 pub mod delegate_calendar_acl_guard;
 pub mod delegate_inbox_guard;
 pub mod delegate_send_audit;
+pub mod delegate_send_on_behalf_guard;
 pub mod delegate_send_policy;
 pub mod delegation_drift_diff;
 pub mod distribution_group;
