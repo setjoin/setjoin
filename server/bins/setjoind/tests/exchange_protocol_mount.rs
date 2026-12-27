@@ -249,6 +249,8 @@ async fn url_checks_and_edge_budget_survive_only_the_protocol_csrf_exception() {
             .status(),
         403
     );
+    // Disabled protocol paths match unknown paths: cross-site POST hits CSRF (403)
+    // and disabled GET returns 404 with security headers while consuming edge_limit.
     assert_eq!(
         server
             .request(Method::POST, EAS)
@@ -256,7 +258,7 @@ async fn url_checks_and_edge_budget_survive_only_the_protocol_csrf_exception() {
             .await
             .unwrap()
             .status(),
-        404
+        403
     );
     for status in [401, 429] {
         assert_eq!(
@@ -269,6 +271,16 @@ async fn url_checks_and_edge_budget_survive_only_the_protocol_csrf_exception() {
             status
         );
     }
+    // Once over budget, disabled paths also return 429 (no path oracle).
+    assert_eq!(
+        server
+            .request(Method::GET, EAS)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
     server.shutdown().await;
 }
 

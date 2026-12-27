@@ -159,6 +159,9 @@ pub(super) async fn dispatch(
     );
     let reject = |status| empty_response(status, ctx.identity.proto, &id);
     req.headers_mut().remove(COOKIE);
+    if !router.matches(req.uri().path()) {
+        return reject(StatusCode::NOT_FOUND);
+    }
     let Some(endpoint) = ExchangeProtocolRouter::recognize(req.uri().path()) else {
         return reject(StatusCode::NOT_FOUND);
     };

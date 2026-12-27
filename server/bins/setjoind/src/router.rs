@@ -563,15 +563,14 @@ async fn handle(
     // Reserve disabled protocol paths before the SPA and method-specific browser gates.
     // Enabled protocols authenticate exclusively via the Authorization header.
     let exchange = ExchangeProtocolRouter::recognize(req.uri().path()).is_some();
-    if exchange && (auth_listener || !shared.exchange_router.matches(req.uri().path())) {
-        return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
-    }
+    let exchange_enabled =
+        exchange && !auth_listener && shared.exchange_router.matches(req.uri().path());
     let mut csrf_verified = false;
     // Owner-approved security fix 2026-11-05 (#491): the global CSRF gate runs
     // before the over-budget branch. An over-budget request that is not answered
     // here used to skip it entirely (and the later gate only runs without an edge
     // limiter), so a cross-site mutation reached the routes unchecked.
-    if shared.edge_limit.is_some() && !auth_listener && !exchange {
+    if shared.edge_limit.is_some() && !auth_listener && !exchange_enabled {
         if let Some(response) = csrf_denial(&req, &identity) {
             return response;
         }
@@ -702,6 +701,9 @@ async fn handle(
         }
     }
     if exchange {
+        if !exchange_enabled {
+            return catchall::not_found(&req, &request_context(identity));
+        }
         let default =
             exchange_protocols::AuthAuthorityProtocolHost::new(shared.auth_authority.clone());
         return exchange_protocols::dispatch(
