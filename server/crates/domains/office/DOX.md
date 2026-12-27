@@ -1099,6 +1099,17 @@ and `n` the matrix order. A zero row or a pivot magnitude at or below
 functions return `#NUM!` if any pivot magnitude is at or below `1e-12 * c`.
 Every entry of `MMULT(A, MINVERSE(A))` must match the identity within 1e-12
 absolute error before the verifier returns the inverse.
+## X03 math verifier (#1082 Stage A)
+
+[`xlsx_math_trig_verify`](src/xlsx_math_trig_verify.rs) checks individual
+calls in memory using uppercase names and numeric arguments. It covers
+`SIN`, `COS`, `TAN`, their inverses and hyperbolic counterparts, `ATAN2(x, y)`,
+`RADIANS` and `DEGREES`. Angles use radians. `evaluate` returns a finite
+number or a worksheet error. `verify` checks errors exactly and accepts
+numeric differences up to `max(1e-15, 2e-14 * abs(expected))` per the
+[X03 contract](../../spreadsheet/DOX.md#x03-trigonometric-and-hyperbolic-functions).
+The module's unit tests use synthetic references. Stage A adds no workbook
+or runtime integration.
 
 ## MS Compatibility gradient (#1535)
 
