@@ -174,6 +174,20 @@ The [tests](src/external_editor/external_editor_tests.rs) use synthetic callback
 No SQL or runtime wiring changes. Real WOPI provider and native Office LTSC 2024
 channel parity remain **pending**.
 
+## Legacy extension inventory (I03 Stage A, #1007)
+
+[`office_addon_inventory::inventory`](src/office_addon_inventory.rs) compares
+decoded VBA, XLM, Office Scripts, COM, VSTO and Office.js metadata in memory.
+The caller verifies the tenant, manifest revision, synthetic approvals, sample
+hashes and static records. Limits are 128 extensions, 32 labels per list and
+160 UTF-8 bytes per label. Reports list host, version and workflow differences
+and flag each unknown capability. Missing approval or evidence leaves a row
+pending. Native rebuild candidates and original retention advice are separate.
+The verifier never runs sample code or loads plug-ins. Compatibility stays untested.
+
+From `server/`, the focused synthetic lane is
+`cargo test --locked -p setjoin-office --lib office_addon_inventory`.
+
 ## Editor keyboard navigation (P07 Stage A, #1064)
 
 [`office_a11y_keymap::Keymap`](src/office_a11y_keymap.rs) validates a complete
