@@ -64,6 +64,7 @@ pub mod public_folder_post_rate_guard;
 pub mod public_folder_quota_guard;
 pub mod recoverable_items;
 pub mod recoverable_items_quota_guard;
+pub mod recoverable_purges_cap_guard;
 pub mod recoverable_quota_guard;
 pub mod recovery_deleted_items;
 pub mod retention_archive_move_guard;
