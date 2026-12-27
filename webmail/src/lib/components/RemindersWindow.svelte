@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Button, IconButton } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -61,7 +62,7 @@
 	// instead of being swallowed as a no-op $state write.
 	let announcementSeq = $state(0);
 	const storageKey = reminderSessionKey();
-	const announcedIds = new Set<string>();
+	const announcedIds = new SvelteSet<string>();
 	let announcedFlags: string[] = [];
 	if (storageKey) {
 		try {
@@ -117,12 +118,15 @@
 		const fresh = list.filter((r) => !announcedIds.has(reminderKey(r)));
 		if (!fresh.length) return;
 		for (const row of fresh) announcedIds.add(reminderKey(row));
-		if (storageKey) {
-			try { sessionStorage.setItem(storageKey, JSON.stringify([...announcedIds].slice(-500))); }
-			catch { /* Storage unavailable. */ }
-		}
 		announcedFlags = fresh.filter(row => row.sourceType === 'flag').map(reminderKey);
 		publishAnnouncement(reminderAnnouncement(fresh));
+	});
+
+	// Unlock restores the tab's firing history even when there is nothing to announce.
+	$effect(() => {
+		if (locked || !storageKey || !announcedIds.size || storageKey !== reminderSessionKey()) return;
+		try { sessionStorage.setItem(storageKey, JSON.stringify([...announcedIds].slice(-500))); }
+		catch { /* Storage unavailable. */ }
 	});
 </script>
 

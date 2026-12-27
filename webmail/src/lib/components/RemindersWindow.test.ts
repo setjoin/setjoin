@@ -288,6 +288,32 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		expect(screen.queryByRole('button', { name: /Prepare launch/ })).toBeNull();
 	});
 
+	it.each(['unchanged', 'empty'])('keeps seen reminders silent after unlock with an %s list and same-user remount', async state => {
+		updateMailIdentity({ email: 'seen@example.test', userId: 85, hasMailbox: true }, true, false);
+		const view = render(RemindersWindow);
+		await screen.findByText(first.title);
+		await settled();
+		expect(screen.getByRole('status')).toHaveTextContent(first.title);
+
+		setPrivacyLock(true);
+		await settled();
+		expect(sessionStorage.getItem('setjoin.reminders.seen.85')).toBeNull();
+		if (state === 'empty') {
+			h.reminderGet.mockResolvedValueOnce([]);
+			await h.refresh!();
+		}
+		offline.setLockState('unlocked');
+		await settled();
+		expect(screen.getByRole('status').textContent).toBe('');
+
+		view.unmount();
+		render(RemindersWindow);
+		await screen.findByText(first.title);
+		await settled();
+		expect(screen.getByRole('status').textContent).toBe('');
+		endMailLogin();
+	});
+
 	it('keeps task reminders private across reconnect and announces only new firings after unlock', async () => {
 		h.reminderGet.mockResolvedValue([first]);
 		render(RemindersWindow);
