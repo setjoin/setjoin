@@ -1550,6 +1550,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX coauthoring policy](crates/domains/office/DOX.md#xlsx-coauthoring-policy-c16-stage-a-1173) checks edit revisions, pending drafts and comment threads in memory.
 - [Basic PPTX transitions](crates/domains/office/DOX.md#basic-pptx-transitions-1141) validate direction and timing, then sample D06 slide layers with a reduced-motion option.
 - [D16 deck coauthoring policy](crates/domains/office/DOX.md#d16-deck-coauthoring-policy-1146) covers shape conflicts, version checks and anchored comments in memory.
+- [XLSX lookup verification](crates/domains/office/DOX.md#xlsx-lookup-verification-1164) checks INDEX, MATCH and XLOOKUP on decoded cells in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
