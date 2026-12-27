@@ -328,6 +328,17 @@ describe('/admin/conditional-access/why page', () => {
 		expect(document.querySelector('.why-record--highlight')).toBeNull();
 	});
 
+	it('rejects service evidence for another correlation instead of showing an unrelated sign-in', async () => {
+		pageMock.search = '?correlation_id=expected';
+		api.adminFetch.mockResolvedValue(res({ found: true, user_id: 0, rows: [{
+			id: 14, occurred_at: '2026-09-15T11:05:00Z', user_id: 71,
+			correlation_id: 'unrelated', decision: 'allow', evaluated: []
+		}] }));
+		render(WhyPage);
+		expect(await screen.findByTestId('error-state')).toBeVisible();
+		expect(screen.queryByTestId('signin-record')).toBeNull();
+	});
+
 	it('deep-link resolving to zero records shows the zero-signins state', async () => {
 		pageMock.search = '?correlation_id=c-quiet';
 		api.adminFetch.mockResolvedValue(res([]));
@@ -619,7 +630,7 @@ describe('/admin/conditional-access/why page', () => {
 		api.adminFetch.mockResolvedValueOnce(res({
 			found: true, user_id: 71,
 			rows: [{
-				id: 20, occurred_at: '2026-09-15T11:35:00Z', user_id: 71,
+				id: 20, occurred_at: '2026-09-15T11:35:00Z', user_id: 71, correlation_id: 'c-20',
 				matched_policy_id: null, decision: 'allow', report_only: false, evaluated: []
 			}]
 		}));

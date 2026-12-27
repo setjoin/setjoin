@@ -40,6 +40,30 @@
 
 	let deletedLocations: NamedLocation[] = $state([]);
 	let restoring = $state(false);
+	let restored = $state<NamedLocation | null>(null);
+	let deleteError = $state('');
+	let references = $state<string[] | null>(null);
+	let checking = $state(false);
+
+	async function reviewDelete(loc: NamedLocation) {
+		deleteTarget = loc;
+		deleteError = '';
+		references = null;
+		checking = true;
+		try {
+			const res = await adminFetch('/admin/conditional-access/policies');
+			const policies: { name: string; conditions: { location_in?: number; location_trusted?: boolean } }[] = await res.json();
+			if (deleteTarget?.id !== loc.id) return;
+			references = policies.filter(({ conditions }) =>
+				conditions.location_in === loc.id ||
+				(loc.is_trusted && typeof conditions.location_trusted === 'boolean')
+			).map(({ name }) => name);
+		} catch {
+			// A failed reference read cannot establish that no policies use the location.
+		} finally {
+			if (deleteTarget?.id === loc.id) checking = false;
+		}
+	}
 
 	// ── CIDR validation ──
 	// ponytail: inline regex, not a lib — the two CIDR patterns are simple enough.
@@ -131,31 +155,38 @@
 	}
 
 	async function confirmDelete() {
-		if (!deleteTarget || deleting) return;
+		if (!deleteTarget || deleting || checking) return;
 		const target = deleteTarget;
 		deleting = true;
+		deleteError = '';
 		try {
-			await adminFetch(`/admin/conditional-access/named-locations/${target.id}`, { method: 'DELETE' });
+			await adminFetch(`/admin/conditional-access/named-locations/${target.id}`, { method: 'DELETE', onError: problemDetail });
 			await load();
 			if (!listError && deletedLocations.some((loc) => loc.id === target.id)) {
 				showToast(t('admin.conditional_access.named_location.deleted_toast', { name: target.name }));
+				deleteTarget = null;
+				restored = null;
+			} else {
+				deleteError = t('admin.ca.unverified', { name: target.name });
 			}
 		} catch (e) {
-			listError = parseError(e).message;
+			deleteError = parseError(e).message;
 		} finally {
 			deleting = false;
-			deleteTarget = null;
 		}
 	}
 
 	async function restore(loc: NamedLocation) {
 		if (restoring) return;
 		restoring = true;
+		restored = null;
 		try {
 			await adminFetch(`/admin/conditional-access/named-locations/${loc.id}/restore`, {
 				method: 'POST', onError: problemDetail
 			});
 			await load();
+			if (!listError) restored = locations.find((row) => row.id === loc.id) ?? null;
+			if (!restored) showToast(t('admin.ca.unverified', { name: loc.name }), { variant: 'danger' });
 		} catch (e) {
 			showToast(parseError(e).message, { variant: 'danger' });
 		} finally {
@@ -175,6 +206,9 @@
 			</Button>
 		</div>
 	</header>
+	{#if restored}
+		<p role="status"><a href={'#location-' + restored.id}>{t('admin.ca.location_restored', { name: restored.name })}</a></p>
+	{/if}
 
 	{#if loading}
 		<div aria-busy="true" data-testid="nl-loading">
@@ -206,7 +240,7 @@
 		<div class="nl-grid">
 			{#each locations as loc (loc.id)}
 				<Card>
-					<div class="nl-card" data-testid="nl-card-{loc.id}">
+					<div id="location-{loc.id}" tabindex="-1" class="nl-card" data-testid="nl-card-{loc.id}">
 						<div class="nl-card-head">
 							<span
 								class="nl-name"
@@ -236,7 +270,7 @@
 							<Button
 								variant="ghost"
 								size="sm"
-								onclick={() => (deleteTarget = loc)}
+								onclick={() => reviewDelete(loc)}
 								data-testid="nl-delete-btn-{loc.id}"
 							>
 								{t('admin.common.delete')}
@@ -337,24 +371,33 @@
 	<Dialog
 		open={!!deleteTarget}
 		title={t('admin.conditional_access.named_location.delete_title', { name: deleteTarget.name })}
-		onClose={() => (deleteTarget = null)}
+		onClose={deleting ? undefined : () => (deleteTarget = null)}
 	>
 		{#snippet children()}
 			<div data-testid="nl-delete-dialog">
-				<p>{t('admin.conditional_access.named_location.delete_title', { name: deleteTarget!.name })}</p>
+				<p>{t('admin.ca.location_impact')}</p>
+				{#if checking}
+					<p role="status">{t('common.loading')}</p>
+				{:else if references}
+					<p>{t('admin.ca.references', { count: String(references.length) })}</p>
+					<ul>{#each references as name, i (i)}<li>{name}</li>{/each}</ul>
+				{:else}
+					<p>{t('admin.ca.references_error')}</p>
+				{/if}
+				{#if deleteError}<p role="alert">{deleteError}</p>{/if}
 			</div>
 		{/snippet}
 		{#snippet footer()}
 			<Button
-				variant="primary"
-				disabled={deleting}
+				variant="danger"
+				disabled={deleting || checking || !!listError}
 				onclick={confirmDelete}
 				data-testid="nl-delete-confirm-btn"
 			>
 				{#if deleting}<Spinner size={16} />{/if}
 				{t('admin.common.delete')}
 			</Button>
-			<Button variant="secondary" onclick={() => (deleteTarget = null)}>{t('common.cancel')}</Button>
+			<Button variant="secondary" disabled={deleting} onclick={() => (deleteTarget = null)}>{t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 {/if}

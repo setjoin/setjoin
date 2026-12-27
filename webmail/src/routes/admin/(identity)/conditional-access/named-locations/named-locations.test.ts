@@ -232,6 +232,7 @@ describe('named-locations page — SOFT-DELETE', () => {
 		const old = makeLocation({ id: 2, deleted_at: '2026-01-01T12:00:00Z' });
 		const fetchMock = vi.fn<typeof fetch>()
 			.mockResolvedValueOnce(Response.json([makeLocation(), old]))
+			.mockResolvedValueOnce(Response.json([{ name: 'Office gate', conditions: { location_in: 1 } }]))
 			.mockResolvedValueOnce(new Response(null, { status: 204 }))
 			.mockResolvedValueOnce(Response.json([
 				makeLocation({ deleted_at: '2026-01-02T00:00:00Z' }), old
@@ -240,11 +241,12 @@ describe('named-locations page — SOFT-DELETE', () => {
 		render(NamedLocationsPage);
 		await waitFor(() => expect(screen.getByTestId('nl-card-1')).toBeTruthy());
 		await fireEvent.click(screen.getByTestId('nl-delete-btn-1'));
+		expect(await screen.findByText('Office gate')).toBeVisible();
 		await fireEvent.click(screen.getByTestId('nl-delete-confirm-btn'));
 		await screen.findByTestId('nl-empty');
-		expect(fetchMock.mock.calls[1][0]).toBe('/api/admin/conditional-access/named-locations/1');
-		expect(fetchMock.mock.calls[1][1]?.method).toBe('DELETE');
-		expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/admin/conditional-access/named-locations?include_deleted=1');
+		expect(fetchMock.mock.calls[2][0]).toBe('/api/admin/conditional-access/named-locations/1');
+		expect(fetchMock.mock.calls[2][1]?.method).toBe('DELETE');
+		expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/admin/conditional-access/named-locations?include_deleted=1');
 		await fireEvent.click(screen.getByTestId('nl-trash-toggle'));
 		expect(screen.getByTestId('nl-restore-btn-1')).toBeInTheDocument();
 		expect(screen.getByTestId('nl-restore-btn-2')).toBeInTheDocument();
@@ -283,6 +285,7 @@ describe('named-locations page — SOFT-DELETE', () => {
 		expect(fetchMock.mock.calls[1][1]?.method).toBe('POST');
 		expect((await screen.findByTestId('nl-card-1')).textContent).toContain('10.0.0.0/8');
 		expect(screen.getByTestId('nl-trusted-badge-1')).toBeTruthy();
+		expect(screen.getByRole('link', { name: 'Restored Corporate HQ' })).toHaveAttribute('href', '#location-1');
 		expect(screen.queryByTestId('nl-trash-toggle')).toBeNull();
 	});
 });

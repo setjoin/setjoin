@@ -977,6 +977,17 @@ describe('Simulate page', () => {
 		expect(urls.some((url) => url.includes('/conditional-access/why?'))).toBe(false);
 	});
 
+	it('rejects a sign-in seed belonging to another correlation', async () => {
+		mockFetch.mockResolvedValueOnce(Response.json({ found: true, user_id: 0, rows: [
+			{ id: 12, user_id: 71, correlation_id: 'other' }
+		] }));
+		render(SimulatePage, {});
+		await fireEvent.input(screen.getByLabelText(en['admin.conditional_access.simulate.seed_correlation_label']), { target: { value: 'expected' } });
+		await fireEvent.click(screen.getByTestId('seed-btn'));
+		expect(await screen.findByTestId('seed-error')).toBeVisible();
+		expect(screen.queryByTestId('seed-success')).toBeNull();
+	});
+
 	it('fails closed when why-lookup rows[0] is malformed instead of seeding a later row', async () => {
 		mockFetch.mockResolvedValueOnce({
 			ok: true,
@@ -1104,9 +1115,9 @@ describe('Coverage page', () => {
 			ok: true,
 			json: async () => ({
 				gaps: [
+					{ kind: 'client_type', detail: 'mobile', severity: 'warning' },
 					{ kind: 'client_type', detail: 'imap', severity: 'danger' },
 					{ kind: 'client_type', detail: 'smtp', severity: 'danger' },
-					{ kind: 'client_type', detail: 'mobile', severity: 'warning' },
 					{ kind: 'scope', detail: 'role', severity: 'warning' },
 				],
 				shadowed: [],

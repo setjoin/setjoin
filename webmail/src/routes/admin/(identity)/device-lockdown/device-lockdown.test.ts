@@ -7,7 +7,7 @@ vi.mock('$lib/admin/client', () => client);
 
 const rows = [
 	{
-		id: 11,
+		id: 11, user_id: 42,
 		user_email: 'alice@example.test',
 		user_display_name: 'Alice',
 		enroll_state: 'enrolled',
@@ -16,7 +16,7 @@ const rows = [
 		device_name: 'Alice Mac',
 	},
 	{
-		id: 12,
+		id: 12, user_id: 43,
 		user_email: 'bob@example.test',
 		enroll_state: 'approved',
 		platform: 'Linux',
@@ -35,7 +35,7 @@ describe('device lockdown admin page', () => {
 		vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
 		client.adminFetch.mockImplementation(async (path: string) => {
 			if (path.startsWith('/admin/devices/queue?')) return response(rows);
-			if (path.startsWith('/admin/devices?user_id=')) return response([rows[1]]);
+			if (path.startsWith('/admin/devices?user_id=')) return response([{ ...rows[1], user_id: 42 }]);
 			return response({});
 		});
 	});
@@ -73,9 +73,64 @@ describe('device lockdown admin page', () => {
 	it('drills into a user, encodes the lookup, and shows their device', async () => {
 		render(DeviceLockdownPage);
 		await fireEvent.click(await screen.findByRole('button', { name: "View Alice's devices" }));
-		await waitFor(() => expect(client.adminFetch).toHaveBeenCalledWith('/admin/devices?user_id=alice%40example.test'));
+		await waitFor(() => expect(client.adminFetch).toHaveBeenCalledWith('/admin/devices?user_id=42'));
 		expect(screen.getByRole('tab', { name: 'By user' })).toHaveAttribute('aria-selected', 'true');
 		expect(screen.getByText('Bob Laptop')).toBeInTheDocument();
+	});
+
+	it('only declares no matches for the submitted ID and keeps errors distinct', async () => {
+		render(DeviceLockdownPage);
+		await fireEvent.click(await screen.findByRole('tab', { name: 'By user' }));
+		const input = screen.getByLabelText('User ID');
+		const lookup = screen.getByRole('button', { name: 'Look up' });
+		expect(lookup).toBeDisabled();
+		await fireEvent.input(input, { target: { value: '42' } });
+		expect(screen.queryByText(/No devices match/)).toBeNull();
+		const pending = Promise.withResolvers<ReturnType<typeof response>>();
+		client.adminFetch.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(lookup);
+		expect(lookup).toBeDisabled();
+		expect(screen.queryByText(/No devices match/)).toBeNull();
+		pending.resolve(response([]));
+		expect(await screen.findByText(/No devices match/)).toBeVisible();
+		await fireEvent.input(input, { target: { value: '43' } });
+		expect(screen.queryByText(/No devices match/)).toBeNull();
+		client.adminFetch.mockRejectedValueOnce(new Error('Lookup unavailable'));
+		await fireEvent.click(lookup);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Lookup unavailable');
+		expect(screen.queryByText(/No devices match/)).toBeNull();
+	});
+
+	it('rereads both views after revoking by ID', async () => {
+		let revoked = false;
+		client.adminFetch.mockImplementation(async (path: string) => {
+			if (path.includes('queue?')) return response(revoked ? [] : [rows[0]]);
+			if (path.endsWith('/11/revoke')) {
+				revoked = true;
+				return response(null, 204);
+			}
+			return response([{ id: 11, user_id: 42, device_name: 'Mac', enroll_state: revoked ? 'revoked' : 'enrolled' }]);
+		});
+		render(DeviceLockdownPage);
+		await fireEvent.click(await screen.findByRole('button', { name: "View Alice's devices" }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Revoke Mac' }));
+		await fireEvent.input(screen.getByLabelText('Reason (required)'), { target: { value: 'Lost device' } });
+		await fireEvent.input(screen.getByLabelText(/type revoke/i), { target: { value: 'REVOKE' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Revoke & wipe' }));
+		expect(await screen.findByText('Revoked')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Revoke Mac' })).toBeNull();
+		await fireEvent.click(screen.getAllByRole('tab')[0]);
+		expect(await screen.findByText(/all caught up/i)).toBeVisible();
+	});
+
+	it('labels filtered counts as matches', async () => {
+		render(DeviceLockdownPage);
+		await screen.findByText('2 devices waiting');
+		await fireEvent.input(screen.getByLabelText('Search'), { target: { value: 'Alice' } });
+		client.adminFetch.mockResolvedValueOnce(response([rows[0]]));
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		expect(await screen.findByText('Current matches: 1')).toBeVisible();
+		expect(screen.queryByText(/read limit/)).toBeNull();
 	});
 
 	it('shows caught-up and failure states with working recovery actions', async () => {
@@ -83,6 +138,6 @@ describe('device lockdown admin page', () => {
 		render(DeviceLockdownPage);
 		expect(await screen.findByText(/all caught up/i)).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Show all devices' }));
-		await waitFor(() => expect(client.adminFetch).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(client.adminFetch).toHaveBeenCalledTimes(5));
 	});
 });

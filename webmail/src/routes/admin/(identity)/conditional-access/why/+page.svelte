@@ -69,7 +69,7 @@
 		lastRequest ? [lastRequest.user, lastRequest.correlationId].filter(Boolean).join(' · ') : ''
 	);
 
-	function readRecords(value: unknown): SignInRecord[] {
+	function readRecords(value: unknown, request: LookupRequest): SignInRecord[] {
 		// The gateway supplies { found, user_id, rows }. Older clients also pass
 		// the normalized list or { records }. A missing list is not an empty one.
 		const invalid = () => new Error(t('admin.conditional_access.why.invalid_response'));
@@ -77,9 +77,13 @@
 			? ('rows' in value ? (value.found === true ? value.rows : null) : value.records)
 			: null;
 		if (!Array.isArray(rows)) throw invalid();
+		const service = isRecord(value) && 'rows' in value;
+		const resolvedUser = service && request.user ? safePositiveInt(value.user_id) : undefined;
 		const seen = new SvelteSet<string>();
 		return rows.map((row): SignInRecord => {
 			if (!isRecord(row)) throw invalid();
+			if (service && request.correlationId && row.correlation_id !== request.correlationId) throw invalid();
+			if (resolvedUser && row.user_id !== resolvedUser) throw invalid();
 			const id = typeof row.id === 'string' ? row.id :
 				typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0 ? String(row.id) : '';
 			const timestamp = row.occurred_at ?? row.timestamp;
@@ -208,7 +212,7 @@
 			if (!res.ok) throw new Error(String(res.status));
 			const data: unknown = await res.json();
 			if (generation !== requestGeneration) return;
-			records = readRecords(data);
+			records = readRecords(data, request);
 			phase = records.length ? 'result' : 'zero_signins';
 			if (!correlationId) return;
 			const match = records.find(row => row.correlation_id === correlationId);
