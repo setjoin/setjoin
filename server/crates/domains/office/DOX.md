@@ -51,6 +51,19 @@ The [service and Unix fixture tests](src/pdf_sidecar/pdf_sidecar_tests.rs)
 cover admission, confinement, argv, timeouts, limits and malformed replies.
 Compatibility with a real pdfcraft-cli release remains unverified.
 
+## PdfSet oracle qualification (#1534)
+
+[`pdf_oracle_harness::evaluate`](src/pdf_oracle_harness.rs) compares captured
+pdfcraft output with PDF24, Stirling PDF and Acrobat Pro in memory. Supply the
+original fixture bytes and one observation per engine with its version, input
+SHA-256 and execution time. Missing evidence grades `Incomplete`. A pdfcraft
+token leak in extracted text or decoded object streams always grades
+`FailCriticalFauxRedaction`. Envelope probes compare the recovered plaintext
+and its SHA-256 with the original signed PDF. Record each verdict once with
+`Scorecard::record` and export the counts with `to_json`.
+
+The unit tests use synthetic observations. Live engine qualification remains pending.
+
 ## Desktop handoff (#1062)
 
 [`desktop_handoff`](src/desktop_handoff.rs) is a pure P04 library contract.
