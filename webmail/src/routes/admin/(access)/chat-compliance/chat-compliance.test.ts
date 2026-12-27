@@ -355,6 +355,22 @@ describe('chat compliance admin page', () => {
 		await waitFor(() => expect(getByText(/Takes effect on 2026-01-08/)).toBeTruthy());
 	});
 
+	it.each([
+		null, { code: 'other', exposedChannels: 2 }, { code: 'exposure' },
+		...[0, -1, 1.5, '2', Number.MAX_SAFE_INTEGER + 1].map(exposedChannels => ({ code: 'exposure', exposedChannels })),
+	])('rejects an unexpected policy deletion conflict %j', async (payload) => {
+		const { fn } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Retention policies'));
+		await fireEvent.click(await view.findByLabelText('Delete'));
+		fn.mockResolvedValueOnce(jsonRes(payload, 409));
+		await fireEvent.click(view.getByText('Delete', { selector: 'button' }));
+		expect(await view.findByText(en['errors.generic'])).toBeTruthy();
+		expect(view.queryByLabelText(/type DESTROY to confirm/i)).toBeNull();
+		expect(view.getByText('Org default')).toBeTruthy();
+	});
+
 	it('a DELETE returning 409 exposedChannels opens the typed-DESTROY confirm and retries with ?confirm=DESTROY', async () => {
 		const { fn, state } = makeFetchMock({ deleteConflict: true });
 		vi.stubGlobal('fetch', fn);
@@ -369,9 +385,19 @@ describe('chat compliance admin page', () => {
 
 		const confirmInput = getByLabelText(/type DESTROY to confirm/i);
 		await fireEvent.input(confirmInput, { target: { value: 'DESTROY' } });
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const fetchRequest = fn.getMockImplementation()!;
+		fn.mockImplementationOnce(async (...args) => {
+			await pending;
+			state.policies = [];
+			return fetchRequest(...args);
+		});
 		await fireEvent.click(getByText('Delete', { selector: 'button' }));
-
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		finish();
 		await waitFor(() => expect(state.deleteUrls.some((u) => u.includes('confirm=DESTROY'))).toBe(true));
+		await waitFor(() => expect(getByText(en['admin.chatCompliance.policy.empty_title'])).toBeTruthy());
 	});
 
 	it('the purge confirm says destruction runs nightly until the backlog is cleared, never implying one night', async () => {
@@ -396,6 +422,26 @@ describe('hold toggle posts the right body, including the matter on release', ()
 		channelCache.reset();
 	});
 	afterEach(() => vi.unstubAllGlobals());
+
+	it('keeps a pending policy read alive when a channel hold release finishes late', async () => {
+		const { fn } = makeFetchMock({ channels: [HELD_CHANNEL] });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Channels'));
+		await fireEvent.click(await view.findByText('general'));
+		await fireEvent.click(await view.findByText('Release hold', { selector: 'button' }));
+		await fireEvent.input(view.getByLabelText(/type DESTROY to confirm/i), { target: { value: 'DESTROY' } });
+		let release!: () => void;
+		fn.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(noContent); }));
+		await fireEvent.click(view.getAllByText('Release hold', { selector: 'button' }).at(-1)!);
+		let finishRead!: () => void;
+		fn.mockImplementationOnce(() => new Promise(resolve => { finishRead = () => resolve(jsonRes(POLICIES)); }));
+		await fireEvent.click(view.getByText('Retention policies'));
+		release();
+		await waitFor(() => expect(view.queryByLabelText(/type DESTROY to confirm/i)).toBeNull());
+		finishRead();
+		expect(await view.findByText('Org default')).toBeTruthy();
+	});
 
 	it('release includes the matter (legalHoldReason) in the request body', async () => {
 		const { fn, state } = makeFetchMock({ channels: [HELD_CHANNEL] });

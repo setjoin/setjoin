@@ -175,7 +175,7 @@
 	}
 
 	async function assignProfile() {
-		if (!detail || assignBusy) return;
+		if (!canManage || !detail || assignBusy) return;
 		assignBusy = true;
 		try {
 			await assignGuestProfile(detail.id, assignedProfile ? Number(assignedProfile) : null);
@@ -191,7 +191,7 @@
 	}
 
 	async function confirmReinvite() {
-		if (!detail || reinviteBusy) return;
+		if (!canManage || !detail || reinviteBusy) return;
 		if (reinviteNeedsExpiry && (!reinviteExpiryAt || reinviteExpiryError)) {
 			showToast(t('admin.guests.reinviteExpiryRequired'), { variant: 'danger' });
 			return;
@@ -241,7 +241,7 @@
 	}
 
 	async function confirmLifecycle() {
-		if (!detail || !lifecycle) return;
+		if (!canManage || !detail || !lifecycle) return;
 		if (lifecycle === 'extend' && (!extendAt || extendError)) return;
 		lifecycleBusy = true;
 		try {
@@ -272,7 +272,7 @@
 	}
 
 	async function confirmTransfer() {
-		if (!detail || !selectedSponsor || transferBusy) return;
+		if (!canManage || !detail || !selectedSponsor || transferBusy) return;
 		transferBusy = true;
 		try {
 			const result = await transferGuest(detail.id, Number(selectedSponsor));
@@ -305,7 +305,7 @@
 	}
 
 	async function saveProfile() {
-		if (!profileEditor || !profileForm.name.trim() || Number(hostDomainId) <= 0) return;
+		if (!canManage || !profileEditor || !profileForm.name.trim() || Number(hostDomainId) <= 0) return;
 		profileBusy = true;
 		try {
 			const input = { ...profileForm, hostDomainId: Number(hostDomainId), name: profileForm.name.trim(), defaultExpiryDays: expiryDays ? Number(expiryDays) : null };
@@ -319,7 +319,7 @@
 	}
 
 	async function confirmProfileDelete() {
-		if (!profileDelete) return;
+		if (!canManage || !profileDelete) return;
 		profileBusy = true;
 		try {
 			await deleteGuestProfile(profileDelete.id);
@@ -363,14 +363,20 @@
 			profiles = [];
 			profileDomains = [];
 			closeDetail();
+		} else if (!loaded) {
+			loaded = true;
+			void loadAll();
+		}
+	});
+
+	$effect(() => {
+		if (!canManage) {
+			revokeTarget = null;
 			profileEditor = null;
 			profileDelete = null;
 			lifecycle = null;
 			reinviteOpen = false;
 			transferOpen = false;
-		} else if (!loaded) {
-			loaded = true;
-			void loadAll();
 		}
 	});
 </script>
@@ -582,7 +588,8 @@
 	</div>
 {/if}
 
-{#if revokeTarget && canManage}
+{#if canManage}
+{#if revokeTarget}
 	<Dialog open title={t('admin.guests.revokeInvite')} onClose={() => { if (!revokeBusy) revokeTarget = null; }}>
 		<p>{t('admin.guests.revokeImpact', { email: revokeTarget.email })}</p>
 		<code>{revokeTarget.inviteId}</code>
@@ -687,6 +694,7 @@
 	{#snippet children()}<p>{t('admin.guests.deleteProfileCopy', { name: profileDelete?.name || '' })}</p>{/snippet}
 	{#snippet footer()}<Button variant="ghost" onclick={() => profileDelete = null}>{t('common.cancel')}</Button><Button variant="danger" disabled={profileBusy} onclick={confirmProfileDelete}>{t('admin.guests.confirmDeleteProfile')}</Button>{/snippet}
 </Dialog>
+{/if}
 
 {/if}
 

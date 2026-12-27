@@ -38,6 +38,7 @@
 	let scopeSets = $state<ScopeSet[]>([]);
 	let compositionStatus = $state<'loading' | 'failed' | 'ready'>('loading');
 	let compositionGeneration = 0;
+	const previewBlocked = $derived(scopeMode === 'set' && setScopeIdStr !== '' && compositionStatus !== 'ready');
 	let setMembers = $state<ScopeSetMember[]>([]);
 	// ponytail: flat dept id→name lookup for scope column labels; populated once on mount
 	let deptMap = $state<Map<number, string>>(new Map());
@@ -153,7 +154,11 @@
 		try {
 			const full = await adminGetScopeSet(Number(id));
 			if (generation !== compositionGeneration) return;
-			setMembers = full.members ?? [];
+			if (full.id !== Number(id) || !Array.isArray(full.members)) {
+				compositionStatus = 'failed';
+				return;
+			}
+			setMembers = full.members;
 			compositionStatus = 'ready';
 		} catch {
 			if (generation === compositionGeneration) compositionStatus = 'failed';
@@ -183,6 +188,7 @@
 			return;
 		}
 		// Guard: incomplete scope selection must not silently fall through to whole-org grant.
+		if (previewBlocked) return;
 		if (scopeMode === 'set' && !setScopeIdStr) {
 			error = t('admin.roles.pick_scope_set');
 			return;
@@ -698,11 +704,12 @@
 				<!-- ponytail: reason prompt only when policy requires it -->
 				<ReasonPrompt
 					area="roles"
+					disabled={previewBlocked}
 					onSubmit={(r) => handleAssign(r)}
 					submitLabel={t('admin.roles.assign')}
 				/>
 			{:else}
-				<Button variant="primary" onclick={() => handleAssign()}>{t('admin.roles.assign')}</Button>
+				<Button variant="primary" disabled={previewBlocked} onclick={() => handleAssign()}>{t('admin.roles.assign')}</Button>
 			{/if}
 		</div>
 	{/snippet}

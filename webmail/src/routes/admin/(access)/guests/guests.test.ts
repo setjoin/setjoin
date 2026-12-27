@@ -458,6 +458,20 @@ describe('admin guests console', () => {
 		await waitFor(() => expect(screen.getByText('Pat Guest')).toBeInTheDocument());
 	});
 
+	it('retires the profile editor immediately when only guest management is revoked', async () => {
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit Partner' }));
+		const save = screen.getByRole('button', { name: 'Save profile' });
+		setAdminSession(['guests.view']);
+		save.click();
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(api.updateGuestProfile).not.toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: 'Pat Guest' })).toBeInTheDocument();
+		setAdminSession(['guests.view', 'guests.manage']);
+		await screen.findByRole('button', { name: 'Edit Partner' });
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
 	it('retires open guest data when view access is withdrawn', async () => {
 		await renderPage();
 		await fireEvent.click(await screen.findByRole('button', { name: 'Pat Guest' }));

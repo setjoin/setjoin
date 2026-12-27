@@ -63,7 +63,12 @@
 
 	let activeTab = $state<TabId>('overview');
 
-	let readGeneration = 0;
+	// Each tab owns its reads. A late mutation only refreshes its own visible tab.
+	const reads = { overview: 0, policies: 0, channels: 0 };
+
+	function invalidateTab(tab: TabId) {
+		if (tab === 'overview' || tab === 'policies' || tab === 'channels') reads[tab]++;
+	}
 	let error = $state('');
 	let unavailableError = $state<unknown>(null);
 
@@ -75,38 +80,38 @@
 
 	async function loadOverview() {
 		if (!canView) return;
-		const generation = ++readGeneration;
+		const generation = ++reads.overview;
 		overviewLoading = true;
 		overviewPreviewLoading = false;
 		error = '';
 		unavailableError = null;
 		try {
 			const result = await adminGetChatComplianceOverview();
-			if (generation === readGeneration) overview = result;
+			if (generation === reads.overview) overview = result;
 		} catch (e) {
-			if (generation !== readGeneration) return;
+			if (generation !== reads.overview) return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			if (generation === readGeneration) overviewLoading = false;
+			if (generation === reads.overview) overviewLoading = false;
 		}
 	}
 
 	async function loadOverviewPreview() {
 		if (!canView) return;
-		const generation = ++readGeneration;
+		const generation = ++reads.overview;
 		overviewPreviewLoading = true;
 		try {
 			const result = await adminPreviewChatPurge();
-			if (generation === readGeneration) overviewPreview = result;
+			if (generation === reads.overview) overviewPreview = result;
 		} catch (e) {
-			if (generation !== readGeneration) return;
+			if (generation !== reads.overview) return;
 			error = parseError(e).message;
 		} finally {
-			if (generation === readGeneration) overviewPreviewLoading = false;
+			if (generation === reads.overview) overviewPreviewLoading = false;
 		}
 	}
 
@@ -122,23 +127,23 @@
 	let policyDeleteError = $state('');
 
 	async function loadPolicies() {
-		if (!canView) return;
-		const generation = ++readGeneration;
+		if (!canView || activeTab !== 'policies') return;
+		const generation = ++reads.policies;
 		policiesLoading = true;
 		error = '';
 		unavailableError = null;
 		try {
 			const result = await adminListChatRetentionPolicies();
-			if (generation === readGeneration) policies = result;
+			if (generation === reads.policies) policies = result;
 		} catch (e) {
-			if (generation !== readGeneration) return;
+			if (generation !== reads.policies) return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			if (generation === readGeneration) policiesLoading = false;
+			if (generation === reads.policies) policiesLoading = false;
 		}
 	}
 
@@ -172,8 +177,8 @@
 		policyDeleteError = '';
 		try {
 			const conflict = await adminDeleteChatRetentionPolicy(target.id, policyDeleteConfirmOpen);
-			if (target !== policyDeleteTarget) return;
 			if (conflict) {
+				if (target !== policyDeleteTarget) return;
 				policyDeleteExposed = conflict.exposedChannels;
 				policyDeleteConfirmOpen = true;
 				return;
@@ -204,23 +209,23 @@
 	});
 
 	async function loadChannels() {
-		if (!canView) return;
-		const generation = ++readGeneration;
+		if (!canView || activeTab !== 'channels') return;
+		const generation = ++reads.channels;
 		channelsLoading = true;
 		error = '';
 		unavailableError = null;
 		try {
 			const result = await adminListChatChannels({ q: channelQuery || undefined, userId: userIdParam ?? undefined });
-			if (generation === readGeneration) channels = result;
+			if (generation === reads.channels) channels = result;
 		} catch (e) {
-			if (generation !== readGeneration) return;
+			if (generation !== reads.channels) return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			if (generation === readGeneration) channelsLoading = false;
+			if (generation === reads.channels) channelsLoading = false;
 		}
 	}
 
@@ -235,7 +240,7 @@
 
 	// ── tab switch ────────────────────────────────────────────────────────────
 	function changeTab(id: string) {
-		readGeneration++;
+		invalidateTab(activeTab);
 		activeTab = id as TabId;
 		error = '';
 		unavailableError = null;
@@ -253,7 +258,7 @@
 		if (canView) {
 			untrack(() => loadTab(activeTab));
 		} else {
-			readGeneration++;
+			invalidateTab(activeTab);
 			activeTab = 'overview';
 			sheetOpen = false;
 			overview = null;
@@ -491,6 +496,7 @@
 	error={policyDeleteError}
 	onConfirm={confirmDeletePolicy}
 	onCancel={() => {
+		if (policyDeleteBusy) return;
 		policyDeleteConfirmOpen = false;
 		policyDeleteTarget = null;
 	}}

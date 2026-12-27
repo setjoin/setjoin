@@ -2761,13 +2761,18 @@ Live authorization and audit evidence are outside these fixtures.
 The admin pages use the existing server capabilities independently of those
 fixtures. Chat compliance reads require view or management access. Confirm
 the named policy before DELETE. A shorter retention period still requires
-the separate typed DESTROY step after an exposure conflict. Guest profile
+the separate typed DESTROY step after an exposure conflict with a positive
+integer channel count. Each tab refreshes its own data. An in-flight confirmed
+deletion keeps its target until settlement. Guest profile
 creation requires a successful registry read. App settings remain editable
-while inactive. Revocation reviews the recipient and exact pending invite.
+while inactive. Losing guest management closes mutation dialogs and blocks
+submissions even if view access remains. Revocation reviews the recipient
+and exact pending invite.
 
 Role search distinguishes a missing match from an empty directory. Compare
 slots track role IDs across refreshes. Scope previews retry the selected set
-and ignore earlier responses. Narrow account and peer rows keep controls
+and ignore earlier responses. Assigning a scope-set requires a successful
+preview of that set. Narrow account and peer rows keep controls
 with their targets. Account dialogs, department assignments and saved
 address-policy jobs have component coverage in `users-account-review.test.ts`,
 `departments.test.ts` and `email-address-policies-review.test.ts`.
