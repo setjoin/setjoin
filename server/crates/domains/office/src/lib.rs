@@ -10,6 +10,7 @@ pub mod office_compat_oracle;
 pub mod offline;
 pub mod pdf_oracle_harness;
 pub mod pdf_sidecar;
+pub mod pptx_basic_transition;
 pub mod pptx_handoff;
 pub mod sidecar_admin_policy;
 pub mod sql;
