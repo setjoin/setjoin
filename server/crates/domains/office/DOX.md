@@ -1210,6 +1210,26 @@ converged within the sweep count and finite change tolerance. A cycle with
 iteration disabled, missing diagnostics or a failed sweep leaves the prior
 workbook intact. The pinned XLSX handoff still refuses cycles. The unit tests
 cover mode changes, stale dependents, rollback and convergence boundaries.
+## XLSX scale limits (C09 Stage A, #1078)
+
+Call [`xlsx_scale_limits::classify`](src/xlsx_scale_limits.rs) on the complete
+proposed workbook before allocating cells or parsing formulas. Supply measured
+sheet extents, explicit cell counts including styled blanks, every decoded
+formula and additional planned bytes for expanded values, caches and scratch
+space. The classifier adds cell storage and raw UTF-8 formula bytes. Gaps in
+a sparse sheet cost no cells.
+
+The [C09 profile](../../spreadsheet/src/limits.rs) allows 1,048,576 rows and
+16,384 columns per sheet, 1,000,000 explicit cells and 256 MiB of estimated
+storage per workbook. Each formula admits 8,192 Unicode characters after
+trimming and removing one optional leading `=`, and 64 nested calls.
+On any refusal keep the complete input. Diagnostics identify the zero-based
+sheet and optional formula position without including source text.
+
+Stage A is a standalone library check. The [pinned handoff](#pinned-xlsx-handoff-1067)
+retains its tighter package limits. Syntax, expression evaluation and runtime
+budgets remain with the spreadsheet engine. The Office library tests under
+`xlsx_scale_limits::tests` cover boundaries, overflow and cumulative charges.
 
 ## MS Compatibility gradient (#1535)
 
