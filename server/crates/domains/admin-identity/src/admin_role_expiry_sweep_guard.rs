@@ -140,12 +140,11 @@ impl<'a> Operator<'a> {
         }
     }
 
-    fn require_direct_user(&self, binding: Binding) -> Result<(), Denial> {
+    fn require_direct_user(&self, tenant: i64) -> Result<(), Denial> {
         if !self.direct
-            || self.domain != Some(binding.tenant_id)
+            || self.domain != Some(tenant)
             || self.user != self.admin
             || self.user.1 == Generation(0)
-            || self.user.1 != binding.generation
         {
             return Err(Denial::Forbidden);
         }
@@ -153,8 +152,8 @@ impl<'a> Operator<'a> {
     }
 
     fn authorize(&self, request: Request<'_>) -> Result<u64, Denial> {
-        self.require_direct_user(request.binding)?;
         let tenant = request.binding.tenant_id;
+        self.require_direct_user(tenant)?;
         let [manage] = ROLES_MANAGE;
         // A permission union cannot prove which assignment supplies OU reach.
         if self.admin_scope != Some(tenant)
@@ -716,11 +715,6 @@ mod tests {
                 ..op
             },
             Operator {
-                admin: (id(1), Generation(4)),
-                user: (id(1), Generation(4)),
-                ..op
-            },
-            Operator {
                 admin_scope: None,
                 ..op
             },
@@ -782,6 +776,16 @@ mod tests {
             ..request(0)
         };
         assert!(g.sweep(op, &LIVE, exact, 1).is_ok());
+        let other_gen = Operator {
+            admin: (id(1), Generation(4)),
+            user: (id(1), Generation(4)),
+            ..op
+        };
+        let next = Request {
+            permissions: &["roles.manage", "users.read", "security.write"],
+            ..request(1)
+        };
+        assert!(g.sweep(other_gen, &LIVE, next, 2).is_ok());
     }
 
     #[test]

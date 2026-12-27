@@ -190,13 +190,11 @@ struct Access<'a> {
 }
 
 impl Access<'_> {
-    fn require_direct_user(self, binding: Binding) -> Result<(), Denial> {
-        let tenant = binding.tenant_id;
+    fn require_direct_user(self, tenant: i64) -> Result<(), Denial> {
         // An unrelated unconfined role must never widen an OU-only grant.
         if !self.direct
             || self.user != self.admin
             || self.user.1 == Generation(0)
-            || self.user.1 != binding.generation
             || self.domain != Some(tenant)
             || self.admin_scope != Some(tenant)
             || self.roles != 1
@@ -219,7 +217,7 @@ impl Access<'_> {
     }
 }
 
-fn authorize(binding: Binding, user: &UserPrincipal, admin: &AdminPrincipal) -> Result<(), Denial> {
+fn authorize(tenant: i64, user: &UserPrincipal, admin: &AdminPrincipal) -> Result<(), Denial> {
     Access {
         user: (user.user(), user.generation()),
         admin: (admin.actor(), admin.generation()),
@@ -234,7 +232,7 @@ fn authorize(binding: Binding, user: &UserPrincipal, admin: &AdminPrincipal) -> 
         classes: admin.sod_enforced().then(|| admin.active_sod_classes()),
         permissions: admin.permissions(),
     }
-    .require_direct_user(binding)
+    .require_direct_user(tenant)
 }
 
 fn nonzero(digest: Digest) -> Result<CtOutput<Sha256>, Denial> {
@@ -394,8 +392,8 @@ impl ComplianceHoldNoticePinGuard {
         request: Request,
         now: i64,
     ) -> Result<Decision, Denial> {
-        self.check(live, request, now, |binding| {
-            authorize(binding, user, admin)
+        self.check(live, request, now, |tenant| {
+            authorize(tenant, user, admin)
         })
     }
 
@@ -404,13 +402,13 @@ impl ComplianceHoldNoticePinGuard {
         live: &Live,
         request: Request,
         now: i64,
-        authorize: impl FnOnce(Binding) -> Result<(), Denial>,
+        authorize: impl FnOnce(i64) -> Result<(), Denial>,
     ) -> Result<Decision, Denial> {
         if request.binding != self.binding {
             return Err(Denial::BindingMismatch);
         }
         self.observe(live)?;
-        authorize(self.binding)?;
+        authorize(self.binding.tenant_id)?;
         if live.state == Some(State::Quarantined) {
             return Err(Denial::Quarantined);
         }
@@ -1236,8 +1234,18 @@ mod tests {
             classes: Some(&classes),
             permissions: &all,
         };
-        assert_eq!(access.require_direct_user(BINDING), Ok(()));
-        let stale = (session.0, Generation(12));
+        assert_eq!(access.require_direct_user(BINDING.tenant_id), Ok(()));
+        let other_gen = (session.0, Generation(12));
+        assert_eq!(
+            Access {
+                user: other_gen,
+                admin: other_gen,
+                ..access
+            }
+            .require_direct_user(BINDING.tenant_id),
+            Ok(())
+        );
+        let zero_gen = (session.0, Generation(0));
         for bad in [
             Access {
                 direct: false,
@@ -1248,12 +1256,12 @@ mod tests {
                 ..access
             },
             Access {
-                admin: stale,
+                admin: other_gen,
                 ..access
             },
             Access {
-                user: stale,
-                admin: stale,
+                user: zero_gen,
+                admin: zero_gen,
                 ..access
             },
             Access {
@@ -1291,7 +1299,7 @@ mod tests {
                 ..access
             },
         ] {
-            assert_eq!(bad.require_direct_user(BINDING), Err(Forbidden));
+            assert_eq!(bad.require_direct_user(BINDING.tenant_id), Err(Forbidden));
         }
         let allowed = |keys: &[&str]| {
             let permissions = keys.iter().copied().map(str::to_owned).collect();
@@ -1299,7 +1307,7 @@ mod tests {
                 permissions: &permissions,
                 ..access
             }
-            .require_direct_user(BINDING)
+            .require_direct_user(BINDING.tenant_id)
             .is_ok()
         };
         assert!(allowed(&[WRITE]));

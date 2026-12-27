@@ -159,15 +159,12 @@ const SECURITY_PERMISSIONS: &[&str] = &[
     "exchange.assessment.publish",
 ];
 
-fn require_direct_user(access: &Access<'_>, binding: Binding) -> bool {
-    access.direct
-        && access.user.0 > 0
-        && access.user.1 == binding.generation.0
-        && access.admin == access.user
+fn require_direct_user(access: &Access<'_>) -> bool {
+    access.direct && access.user.0 > 0 && access.user.1 != 0 && access.admin == access.user
 }
 
 fn authorize(access: Access<'_>, binding: Binding) -> Result<(), Denial> {
-    if !require_direct_user(&access, binding)
+    if !require_direct_user(&access)
         || access.admin_scope != Some(binding.tenant_id)
         || access.roles != 1
         || !access.unconfined
@@ -624,6 +621,17 @@ mod tests {
         let valid = || project(&true, &admin, BINDING.tenant_id);
         let mixed = BTreeSet::from(["security".into(), "audit".into()]);
         let wrong = BTreeSet::from(["system".into()]);
+        assert_eq!(
+            authorize(
+                Access {
+                    user: (3, 9),
+                    admin: (3, 9),
+                    ..valid()
+                },
+                BINDING
+            ),
+            Ok(())
+        );
         for access in [
             Access {
                 direct: false,
@@ -635,8 +643,8 @@ mod tests {
                 ..valid()
             },
             Access {
-                user: (3, 1),
-                admin: (3, 1),
+                user: (3, 0),
+                admin: (3, 0),
                 ..valid()
             },
             Access {
