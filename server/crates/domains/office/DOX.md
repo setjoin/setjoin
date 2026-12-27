@@ -446,6 +446,17 @@ mismatch recommends rollback. Formula values and lossless XML are always
 critical. Missing evidence blocks qualification. Either outcome blocks later
 stages. A passing unchanged commit keeps the current engine. Results are
 in-memory recommendations only. Synthetic tests establish no native parity.
+## Pivot chart refresh (C07 Stage A, #1162)
+
+[`xlsx_pivot_chart_bind::verify_refresh`](src/xlsx_pivot_chart_bind.rs) checks
+one complete numeric [PivotChart](../../spreadsheet/DOX.md#editable-charts-c07-1162)
+before visibility filtering. Supply the live source range, refreshed pivot
+and linked chart with the same workbook ID, pivot cache ID, schema epoch
+and refresh revision. Fields must retain both their ID and exact header.
+The cache must cover every source row. The chart must match the ordered
+pivot series and their finite values, including an empty selection.
+The verifier uses the engine's source and chart limits and runs in memory
+without refreshing or publishing snapshots.
 
 ## Third-party sidecar catalog
 

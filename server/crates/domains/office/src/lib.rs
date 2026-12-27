@@ -14,6 +14,7 @@ pub mod pptx_handoff;
 pub mod sidecar_admin_policy;
 pub mod sql;
 pub mod xlsx_handoff;
+pub mod xlsx_pivot_chart_bind;
 pub use sql::SQL_CONTRACTS;
 
 use serde_json::Value;
