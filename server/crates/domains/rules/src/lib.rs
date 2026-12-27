@@ -27,6 +27,7 @@ pub mod hygiene;
 pub mod input;
 pub mod journal_recipient_fence_guard;
 pub mod keyword_scan_budget;
+pub mod mail_merge_batch;
 pub mod mail_rule_conflict_lint;
 pub mod mailflow_loop_depth_guard;
 pub mod merge_batch_approval;
