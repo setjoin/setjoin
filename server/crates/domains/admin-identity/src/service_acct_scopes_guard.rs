@@ -560,11 +560,11 @@ mod tests {
                 },
             ] {
                 assert!(!has(&w, permission, SCOPES));
-                assert!(!has(&w, permission, &[permission, "mam.read"]));
+                assert!(!has(&w, permission, &[permission, "mam.write"]));
                 assert!(has(
                     &w,
                     permission,
-                    &[permission, "mam.read", "sharing.read"]
+                    &[permission, "mam.write", "sharing.read"]
                 ));
             }
         }
@@ -671,8 +671,8 @@ mod tests {
 
     #[test]
     fn equality_narrowing_and_exact_membership_both_ways() {
-        let one = &["mam.read"][..];
-        let other = &["mam.write", "sharing.read"][..];
+        let one = &["mam.write"][..];
+        let other = &["sharing.manage", "sharing.read"][..];
         let mut g = guard();
         for (request, live) in [
             (
@@ -728,7 +728,7 @@ mod tests {
         );
 
         let mut g = issued();
-        for names in [one, SCOPES, &["sharing.read", "mam.read"]] {
+        for names in [one, SCOPES, &["sharing.read", "mam.write"]] {
             assert_eq!(
                 g.check(
                     BINDING,
