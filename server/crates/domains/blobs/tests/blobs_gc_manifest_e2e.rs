@@ -372,13 +372,15 @@ async fn attachment_and_avatar_downloads_require_ownership() {
     assert!(live(&tx, &avatar).await);
     assert!(!owned(&tx, &avatar, owner).await);
     assert!(!owned(&tx, &avatar, other).await);
+    let unlinked = seed_blob(&tx).await;
     tx.execute(
-        "INSERT INTO blob_dedup_uploads (user_id, blob_sha256) VALUES ($1,$2)",
-        &[&owner, &avatar],
+        "INSERT INTO blob_dedup_uploads (user_id, blob_sha256) VALUES ($1,$2), ($1,$3)",
+        &[&owner, &avatar, &unlinked],
     )
     .await
     .unwrap();
     assert!(owned(&tx, &avatar, owner).await);
+    assert!(!owned(&tx, &unlinked, owner).await);
     tx.rollback().await.unwrap();
 }
 
@@ -393,6 +395,7 @@ async fn gc_keeps_only_exact_bare_raw_references() {
         .unwrap();
     let (owner, mailbox) = account(&tx).await;
     let key = seed_blob(&tx).await;
+    let unrelated = seed_blob(&tx).await;
     let inline = format!("Subject: {key}\r\n\r\nabc");
     let prefixed = format!("mailblobs/{key}");
     let held = tx.query_one(
@@ -423,7 +426,9 @@ async fn gc_keeps_only_exact_bare_raw_references() {
             let case = tx.transaction().await.unwrap();
             assert_eq!(case.execute(insert, params).await.unwrap(), 1);
             assert_eq!(live(&case, &key).await, expected, "{table}");
-            if !expected {
+            if expected {
+                assert!(!live(&case, &unrelated).await, "{table}");
+            } else {
                 assert!(!live(&case, raw).await, "{table}");
             }
             case.rollback().await.unwrap();
