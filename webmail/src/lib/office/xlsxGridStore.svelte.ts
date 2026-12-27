@@ -12,6 +12,8 @@ export interface XlsxCell {
 export interface XlsxSheet {
 	id: string;
 	name: string;
+	/** Workbook's saved selection, used when opening or resetting a snapshot. */
+	active?: boolean;
 	cells: Record<string, XlsxCell>;
 }
 
@@ -73,7 +75,7 @@ export function createXlsxGridStore(
 	const height = $derived(windowSize(viewport().rows, 100));
 	const width = $derived(windowSize(viewport().columns, 52));
 	let sheets = $state(copySheets(initialSheets));
-	let index = $state(0);
+	let index = $state(Math.max(0, initialSheets.findIndex(item => item.active)));
 	const sheet = $derived(sheets[index]);
 	let row = $state(1);
 	let column = $state(1);
@@ -90,7 +92,7 @@ export function createXlsxGridStore(
 		const next = reset ? -1 : source.findIndex((item) => item.id === activeId);
 		draft = null;
 		sheets = copySheets(source);
-		index = Math.max(0, next);
+		index = next >= 0 ? next : Math.max(0, source.findIndex(item => item.active));
 		if (next < 0) {
 			row = 1;
 			column = 1;
