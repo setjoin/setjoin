@@ -40,14 +40,14 @@ async fn ready_or_close(socket: &mut Socket) -> Result<bool, BoxError> {
     loop {
         match tokio::time::timeout(Duration::from_secs(10), socket.next())
             .await?
-            .ok_or("expiry socket lost")??
+            .ok_or("socket lost before policy close")??
         {
             Message::Ping(_) => {
                 let _ = socket.flush().await;
             }
             Message::Text(text) => {
                 check::same(
-                    "before expiry",
+                    "before policy close",
                     &push::unsupported(),
                     &serde_json::from_str(&text)?,
                 )?;
@@ -58,7 +58,7 @@ async fn ready_or_close(socket: &mut Socket) -> Result<bool, BoxError> {
             {
                 return Ok(true)
             }
-            _ => return Err("expected an open socket or expiry policy closure".into()),
+            _ => return Err("expected an open socket or policy close".into()),
         }
     }
 }
@@ -139,11 +139,8 @@ async fn advance(seconds: u64) {
     tokio::time::resume();
 }
 
-async fn expiry(socket: &mut Socket) -> Result<(), BoxError> {
-    // The first 11 seconds use wall time. The remaining probes straddle
-    // the allowed 240-360 second revalidation interval without going idle.
-    tokio::time::sleep(Duration::from_secs(11)).await;
-    let mut elapsed = 11;
+async fn periodic_policy_close(socket: &mut Socket, mut elapsed: u64) -> Result<(), BoxError> {
+    // Straddle the allowed 240-360 second revalidation interval without going idle.
     for delta in [50, 50, 50, 50, 20, 45, 45, 45, 45] {
         advance(delta).await;
         elapsed += delta;
@@ -153,7 +150,7 @@ async fn expiry(socket: &mut Socket) -> Result<(), BoxError> {
             return Ok(());
         }
     }
-    Err("expired WebSocket missed periodic revalidation".into())
+    Err("WebSocket missed periodic revalidation".into())
 }
 
 async fn capacity(
@@ -324,6 +321,16 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
                         terminal(&mut socket, Terminal::Device).await?;
                     }
                     "guest-topology" => {
+                        let request = json!({
+                            "@type":"Request","id":"guest",
+                            "using":["urn:ietf:params:jmap:mail"],
+                            "methodCalls":[["Email/get",{"accountId":a.mailbox.to_string()},"mail"]]
+                        });
+                        socket.send(Message::Text(request.to_string().into())).await?;
+                        let reply: serde_json::Value = serde_json::from_str(&push::text(&mut socket).await?)?;
+                        assert_eq!(reply["methodResponses"][0][0], "error");
+                        assert_eq!(reply["methodResponses"][0][1]["type"], "urn:ietf:params:jmap:error:forbidden");
+                        owner.query("SELECT pg_notify($1,$2)", &[&format!("tag:{}", a.mailbox), &r#"{"type":"capsChanged"}"#]).await?;
                         owner.query("SELECT pg_notify($1,$2)", &[&format!("chat:{}", a.user), &r#"{"secret":"denied"}"#]).await?;
                         let quiet = tokio::time::timeout(Duration::from_millis(500), socket.next()).await.is_err();
 
@@ -372,7 +379,28 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
                         advance(73).await;
                         terminal(&mut socket, Terminal::Idle).await?;
                     }
-                    "expiry" => expiry(&mut socket).await?,
+                    "expiry" => {
+                        tokio::time::sleep(Duration::from_secs(11)).await;
+                        periodic_policy_close(&mut socket, 11).await?;
+                    }
+                    "mail-revoked" => {
+                        owner.execute(
+                            "INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES($1,'mail',false) \
+                             ON CONFLICT(user_id,app) DO UPDATE SET enabled=false",
+                            &[&a.user],
+                        ).await?;
+                        // A non-mail update before the periodic check must already omit mail.
+                        let mailbox = a.mailbox.to_string();
+                        owner.query(
+                            "SELECT pg_notify($1,$2)",
+                            &[&format!("calendar:{mailbox}"), &r#"{"event":"rsvp","event_id":9}"#],
+                        ).await?;
+                        push::frame(
+                            &mut socket,
+                            &json!({"@type":"StateChange","changed":{mailbox:{"Calendar":"0","CalendarEvent":"0"}}}),
+                        ).await?;
+                        periodic_policy_close(&mut socket, 0).await?;
+                    }
                     "limit" => capacity(address, &token, socket).await?,
                     "prod-pin" => ready(&mut socket).await?,
                     _ => return Err(format!("uncovered lifetime case {case}").into()),
@@ -381,7 +409,11 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
             (_, Err(WsError::Http(response))) => return Err(format!("unexpected HTTP {} for {case}", response.status()).into()),
             _ => return Err(format!("unexpected handshake outcome for {case}").into()),
         }
-        watch.finish(&scope, &owner).await?.verify()?;
+        let mut effects = watch.finish(&scope, &owner).await?;
+        if case == "guest-topology" {
+            effects.notify(format!("tag:{}", a.mailbox), json!({"type":"capsChanged"}));
+        }
+        effects.verify()?;
         push::active(address).await?;
         Ok::<_, BoxError>(())
     })

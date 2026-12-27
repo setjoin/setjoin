@@ -1,5 +1,5 @@
 //! RFC 8887 transport over the shared JMAP command authority and push hub.
-use super::JmapCommands;
+use super::{sync_hub::MailboxDataTypes, JmapCommands};
 use crate::ports::JmapScope;
 use crate::{Body, BoxFuture, RequestContext};
 use futures_util::{SinkExt, StreamExt};
@@ -14,7 +14,7 @@ use setjoin_authz::{
     push::PushIdentity,
     token::KeySource as AuthzKeySource,
 };
-use setjoin_contracts::ids::{ActorId, Generation};
+use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -556,9 +556,9 @@ impl WebSocketRoute {
                 )
                 .await;
                 let scope = JmapScope::for_mailbox(actor, mailbox_id, Generation(1));
-                let mut channels = ["tag", "calendar", "contact", "task"]
-                    .map(|name| format!("{name}:{mailbox}"))
-                    .to_vec();
+                let mut subscribed_apps = Vec::new();
+                let mut channels =
+                    mailbox_channels(&commands, &admission, mailbox, &mut subscribed_apps).await;
                 channels.push("session_revoke".into());
 
                 for (app, prefix) in [("drive", "drive-watch"), ("chat", "chat"), ("meet", "meet")]
@@ -582,7 +582,6 @@ impl WebSocketRoute {
                     channels.push("drive-alarm".into());
                 }
                 let chat = channels.contains(&format!("chat:{user}"));
-                let mut subscribed_apps: Vec<&'static str> = Vec::new();
                 if chat {
                     subscribed_apps.push("chat");
                 }
@@ -771,7 +770,9 @@ impl WebSocketRoute {
                             continue
                         },
                         _=tokio::time::sleep_until(deadline.unwrap_or_else(||tokio::time::Instant::now()+Duration::from_secs(3600))),if deadline.is_some()=>{
-                            for frame in state_frames(&commands.tx_factory,&scope,&batch).await {if socket.send(Message::Text(frame.into())).await.is_err(){return}}
+                            for frame in state_frames(&commands.tx_factory, &scope, &batch, &subscribed_apps).await {
+                                if socket.send(Message::Text(frame.into())).await.is_err() { return }
+                            }
                             batch.clear();deadline=None;continue
                         },
                         event=subscription.events.recv()=>{
@@ -1069,27 +1070,92 @@ pub(super) fn plain(
     setjoin_http_wire::response::plain_response(body.into(), status, context.identity.proto, &id)
 }
 
+/// Keep the tag subscription and the periodic revocation check in lockstep.
+pub(super) async fn mailbox_channels(
+    commands: &JmapCommands,
+    admission: &GateAdmission,
+    mailbox: i64,
+    subscribed_apps: &mut Vec<&'static str>,
+) -> Vec<String> {
+    let mut channels = ["calendar", "contact", "task"]
+        .map(|name| format!("{name}:{mailbox}"))
+        .to_vec();
+    if !admission.is_guest()
+        && matches!(
+            commands
+                .admission
+                .check_push_app_entitlement(admission.user_id(), admission.is_guest(), "mail")
+                .await,
+            Ok(true)
+        )
+    {
+        channels.push(format!("tag:{mailbox}"));
+        subscribed_apps.push("mail");
+    }
+    channels
+}
+
+// A queued notification can outlive its entitlement between periodic checks.
+pub(super) async fn mail_active(
+    tx: &setjoin_authz::principals::TxFactory,
+    scope: &JmapScope,
+    subscribed_apps: &[&str],
+) -> bool {
+    subscribed_apps.contains(&"mail")
+        && super::family::seam::actor_entitled(tx, scope, "mail").await
+}
+
+/// Initial EventSource snapshots and both transports' updates share one projection.
+pub(super) async fn state_change(
+    tx: &setjoin_authz::principals::TxFactory,
+    scope: &JmapScope,
+    mailbox: MailboxId,
+    types: MailboxDataTypes,
+) -> String {
+    use serde_json::json;
+    let tokens = super::push_tokens(tx, scope, types.mail).await;
+    let mut changed = json!({});
+    if types.mail {
+        changed["Email"] = json!(tokens[0]);
+        changed["Mailbox"] = json!(tokens[1]);
+        changed["Thread"] = json!(tokens[2]);
+    }
+    if types.calendar {
+        changed["Calendar"] = json!(tokens[3]);
+        changed["CalendarEvent"] = json!(tokens[3]);
+    }
+    if types.contacts {
+        changed["Contact"] = json!(tokens[4]);
+    }
+    if types.tasks {
+        changed["Task"] = json!(tokens[5]);
+    }
+    json!({"@type":"StateChange","changed":{mailbox.decimal():changed}}).to_string()
+}
+
 pub(super) async fn state_frames(
     tx: &setjoin_authz::principals::TxFactory,
     scope: &crate::ports::JmapScope,
     payloads: &[String],
+    subscribed_apps: &[&str],
 ) -> Vec<String> {
-    use serde_json::{json, Value};
+    use serde_json::Value;
+    let mail = mail_active(tx, scope, subscribed_apps).await;
     let (mut valid, mut calendar, mut contact, mut task) = (false, false, false, false);
     let mut frames = Vec::new();
     for payload in payloads {
         let Ok(Value::Object(value)) = serde_json::from_str::<Value>(payload) else {
             continue;
         };
-        if value
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|s| matches!(s, "offline.wipe" | "capsChanged" | "MailWorkEvent"))
+        if let Some(kind @ ("offline.wipe" | "capsChanged" | "MailWorkEvent")) =
+            value.get("type").and_then(Value::as_str)
         {
-            frames.push(payload.clone());
+            if mail || kind != "MailWorkEvent" {
+                frames.push(payload.clone());
+            }
             continue;
         }
-        valid |= value.contains_key("state");
+        valid |= mail && value.contains_key("state");
         let event = value.get("event").and_then(Value::as_str).unwrap_or("");
         calendar |= event.contains("event")
             || event.starts_with("calendar")
@@ -1103,20 +1169,13 @@ pub(super) async fn state_frames(
         let Ok(mailbox) = scope.require_mailbox() else {
             return frames;
         };
-        let tokens = super::push_tokens(tx, scope).await;
-        let mut changed = json!({"Email":tokens[0],"Mailbox":tokens[1],"Thread":tokens[2]});
-        if calendar {
-            changed["Calendar"] = json!(tokens[3]);
-            changed["CalendarEvent"] = json!(tokens[3]);
-        }
-        if contact {
-            changed["Contact"] = json!(tokens[4]);
-        }
-        if task {
-            changed["Task"] = json!(tokens[5]);
-        }
-        frames
-            .push(json!({"@type":"StateChange","changed":{mailbox.decimal():changed}}).to_string());
+        let types = MailboxDataTypes {
+            mail,
+            calendar,
+            contacts: contact,
+            tasks: task,
+        };
+        frames.push(state_change(tx, scope, mailbox, types).await);
     }
     frames
 }

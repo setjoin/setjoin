@@ -517,3 +517,8 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
 `PolicyRuntime::build_with_pools` accepts the process request and worker pools and an optional shared listener. A runtime with no invalidation listener resolves groups from the database on each read. `PolicyGate::check_optional_guest_belt` enforces live guest restrictions before HTTP rate limiting. `admit_with_denied_user` can return the authenticated principal for a DAV entitlement-denial audit.
 
 A WebSocket guest needs an active primary mailbox. An EventSource guest may connect without one. Push revalidation checks the session, device, mailbox and subscribed applications. Incoming frames and scope attachments check revocation before dispatch. The periodic recheck also enforces token expiry.
+
+WebSocket and EventSource admission have no default app. Only JMAP batch POSTs
+(`/jmap` and `/api/jmap`) defer the HTTP mail check to [method dispatch](../domains/jmap/DOX.md#http-push-and-synchronization-685).
+Explicit app requirements and other JMAP routes retain their checks. Mail tag
+subscriptions require `mail` at attachment and periodic revalidation (#1527).

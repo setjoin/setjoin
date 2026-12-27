@@ -3,17 +3,19 @@ use setjoin_authz::principals::{ReadCapability, TxFactory};
 
 use crate::sql;
 
-pub async fn tokens(tx_factory: &TxFactory, read: &ReadCapability) -> [String; 6] {
+pub async fn tokens(tx_factory: &TxFactory, read: &ReadCapability, mail: bool) -> [String; 6] {
     let mailbox = read.mailbox().get();
     let user = read.actor().get();
     let mut tokens = std::array::from_fn(|_| "unavailable".to_owned());
-    if let Ok(rows) = tx_factory
-        .run_mailbox_read_contract(read, &sql::PUSH_STATE_MAIL, &[&mailbox, &user])
-        .await
-    {
-        if let Some(row) = rows.first() {
-            for (index, token) in tokens.iter_mut().enumerate().take(3) {
-                *token = encode(row.try_get(index).unwrap_or(-1));
+    if mail {
+        if let Ok(rows) = tx_factory
+            .run_mailbox_read_contract(read, &sql::PUSH_STATE_MAIL, &[&mailbox, &user])
+            .await
+        {
+            if let Some(row) = rows.first() {
+                for (index, token) in tokens.iter_mut().enumerate().take(3) {
+                    *token = encode(row.try_get(index).unwrap_or(-1));
+                }
             }
         }
     }

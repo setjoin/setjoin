@@ -49,6 +49,7 @@ lifetime_cases! {
     security_keepalive_ping="ping";
     security_idle_timeout="idle";
     security_token_expiry="expiry";
+    security_mail_subscription_revoked="mail-revoked";
 }
 
 #[tokio::test]
@@ -70,6 +71,11 @@ async fn websocket_user_notifications() -> Result<(), BoxError> {
 #[tokio::test]
 async fn websocket_state_batches() -> Result<(), BoxError> {
     run("state-batches").await
+}
+
+#[tokio::test]
+async fn websocket_without_mail_keeps_reminders_and_calendar() -> Result<(), BoxError> {
+    run("mail-denied").await
 }
 
 #[tokio::test]
@@ -209,6 +215,13 @@ async fn run(case: &str) -> Result<(), BoxError> {
         None
     };
     let result = AssertUnwindSafe(async {
+        if case == "mail-denied" {
+            owner.execute(
+                "INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES($1,'mail',false) \
+                 ON CONFLICT(user_id,app) DO UPDATE SET enabled=false",
+                &[&account.user],
+            ).await?;
+        }
         if case == "presence-app-denied" {
             owner.execute("UPDATE audit_policy SET level='full' WHERE id=1", &[]).await?;
             owner.execute("INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES($1,'chat',false) ON CONFLICT(user_id,app) DO UPDATE SET enabled=false", &[&account.user]).await?;
@@ -488,6 +501,7 @@ impl Session<'_> {
             "write-repeat-v2" => self.writes(&mut socket).await?,
             "user-notifications" => self.user_events(&mut socket).await?,
             "state-batches" => self.state_batches(&mut socket).await?,
+            "mail-denied" => self.without_mail(&mut socket).await?,
             "presence-connections" => return self.connections(socket).await,
             case if case.starts_with("presence-") => self.presence_case(case).await?,
             other => return Err(format!("uncovered push scenario {other}").into()),
@@ -526,6 +540,59 @@ impl Session<'_> {
             push::frame(socket, &json!({"@type":kind,"event":{"marker":"own"}})).await?;
             watch.finish(&scope, owner).await?.verify()?;
         }
+        push::ready(socket).await
+    }
+
+    async fn without_mail(&self, socket: &mut Socket) -> Result<(), BoxError> {
+        let account = self.a.mailbox.to_string();
+        let request = json!({
+            "@type":"Request", "id":"mixed",
+            "using":["urn:ietf:params:jmap:mail","urn:setjoin:params:jmap:reminders",
+                     "urn:ietf:params:jmap:calendars"],
+            "methodCalls":[
+                ["Email/get",{"accountId":account,"ids":[]},"mail"],
+                ["Reminder/get",{"accountId":account},"reminders"],
+                ["CalendarEvent/get",{"accountId":account,"ids":[]},"calendar"]
+            ]
+        });
+        socket
+            .send(Message::Text(request.to_string().into()))
+            .await?;
+        let response: Value = serde_json::from_str(&push::text(socket).await?)?;
+        assert_eq!(response["@type"], "Response");
+        assert_eq!(response["requestId"], "mixed");
+        let calls = response["methodResponses"]
+            .as_array()
+            .ok_or("missing calls")?;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0][0], "error");
+        assert_eq!(calls[0][1]["type"], "urn:ietf:params:jmap:error:forbidden");
+        assert_eq!(calls[0][2], "mail");
+        assert_eq!(calls[1][0], "Reminder/get");
+        assert_eq!(calls[1][1]["list"], json!([]));
+        assert_eq!(calls[1][2], "reminders");
+        assert_eq!(calls[2][0], "CalendarEvent/get");
+        assert_eq!(calls[2][1]["list"], json!([]));
+        assert_eq!(calls[2][2], "calendar");
+
+        // Tag controls precede state in a batch. The calendar notification gives
+        // a positive delivery barrier even if the tag channel is absent.
+        self.owner
+            .query(
+                "SELECT pg_notify($1,$2), pg_notify($3,$4)",
+                &[
+                    &format!("tag:{account}"),
+                    &r#"{"type":"capsChanged"}"#,
+                    &format!("calendar:{account}"),
+                    &r#"{"event":"rsvp","event_id":9,"state":999}"#,
+                ],
+            )
+            .await?;
+        push::frame(
+            socket,
+            &json!({"@type":"StateChange","changed":{account:{"Calendar":"0","CalendarEvent":"0"}}}),
+        )
+        .await?;
         push::ready(socket).await
     }
 

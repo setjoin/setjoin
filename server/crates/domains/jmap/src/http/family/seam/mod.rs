@@ -33,8 +33,16 @@ use super::Method;
 
 /// Resolve a source application independently of the enclosing family gate.
 pub(super) async fn app_entitled(cx: &Cx<'_>, app: &str) -> bool {
-    cx.tx_factory
-        .run_public_read_contract(&crate::sql::SEAM_APP_ENTITLED, &[&cx.user, &app])
+    actor_entitled(&cx.tx_factory, cx.primary, app).await
+}
+
+pub(in crate::http) async fn actor_entitled(
+    tx: &setjoin_authz::principals::TxFactory,
+    primary: &JmapScope,
+    app: &str,
+) -> bool {
+    let user = primary.actor().get();
+    tx.run_public_read_contract(&crate::sql::SEAM_APP_ENTITLED, &[&user, &app])
         .await
         .ok()
         .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, bool>(0).ok()))
@@ -122,6 +130,7 @@ mod call;
 #[cfg(test)]
 mod literals;
 
+pub(in crate::http) use account::app_allowed;
 pub(crate) use account::resolve;
 pub(crate) use call::{
     not_found, parse_id_list, query, read, read_rows, rsvp_on_behalf, send_imip, set_batch,
@@ -258,7 +267,7 @@ impl<'a> Cx<'a> {
     }
 
     pub(in crate::http::family) async fn app_allowed(&self) -> bool {
-        account::app_allowed(self).await
+        app_allowed(&self.tx_factory, self.primary, self.method.app).await
     }
 }
 

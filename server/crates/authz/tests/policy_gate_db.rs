@@ -1308,6 +1308,68 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
 }
 
 #[tokio::test]
+async fn websocket_admits_member_without_mail_but_revalidates_mail_subscriptions() {
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("ws-mail-entitlement").expect("database fixture required");
+    let owner = db.connect().await.unwrap();
+    let member = fixture::account(&owner, "ws-mail").await.unwrap();
+    owner
+        .execute(
+            "INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES($1, 'mail', FALSE) \
+             ON CONFLICT(user_id, app) DO UPDATE SET enabled = FALSE",
+            &[&member.user],
+        )
+        .await
+        .unwrap();
+    let keys = Arc::new(StaticKeys::new());
+    let now = now_unix();
+    let token = keys.sign_es256(&json!({
+        "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access",
+        "uid": member.user, "email": "member@mail.test", "jti": "ws-mail",
+        "iat": now - 5, "exp": now + 300
+    }));
+    let gate = PolicyGate::new(AppPool::from_dsn(db.app_dsn(), 4).unwrap(), keys, ISSUER)
+        .with_denylist(MockDenylist::warm());
+    let hdrs = headers(&[("host", "mail.test"), ("origin", "https://mail.test")]);
+    let mut req = base_req(
+        ProtocolSurface::WebSocket,
+        GateCredential::Jwt {
+            token: &token,
+            from_cookie: true,
+        },
+        Some(&hdrs),
+    );
+    req.path = "/jmap/ws";
+    assert_eq!(ProtocolSurface::WebSocket.default_app_entitlement(), None);
+    let ws_adm = gate.admit(&req).await.expect("member without mail");
+    assert!(!ws_adm.is_guest());
+    assert_eq!(
+        gate.revalidate_push_session(&ws_adm, &[], now).await,
+        Ok(())
+    );
+    assert_eq!(
+        gate.revalidate_push_session(&ws_adm, &["mail"], now).await,
+        Err(GateDenial::EntitlementDenied("mail".into()))
+    );
+    req.required_app = Some("mail");
+    assert_eq!(
+        gate.admit(&req).await.unwrap_err(),
+        GateDenial::EntitlementDenied("mail".into())
+    );
+    req.surface = ProtocolSurface::Jmap;
+    req.required_app = None;
+    req.method = "POST";
+    req.path = "/api/jmap?batch=1";
+    gate.admit(&req).await.expect("per-method batch checks");
+    req.path = "/api/jmap/upload/1";
+    assert_eq!(
+        gate.admit(&req).await.unwrap_err(),
+        GateDenial::EntitlementDenied("mail".into())
+    );
+    fixture::remove(&owner, &member).await.unwrap();
+}
+
+#[tokio::test]
 async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifecycle() {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("pg542-surface-matrix") else {
@@ -6802,7 +6864,6 @@ async fn p4_authz_critical_branches_db() {
         path: "/jmap/ws",
         ..req_agent_no_factory
     };
-    owner.execute("INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES($1, 'mail', TRUE) ON CONFLICT (user_id, app) DO UPDATE SET enabled = TRUE", &[&nomb_user]).await.unwrap();
     let r_nomb = gate.admit(&req_nomb_ws).await;
     assert!(
         matches!(r_nomb, Err(GateDenial::NoPrimaryMailbox)),

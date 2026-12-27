@@ -147,7 +147,7 @@ pub(crate) type Reply<'a> = Pin<Box<dyn Future<Output = Handled> + Send + 'a>>;
 pub(crate) struct Method {
     pub name: &'static str,
     pub capability: &'static str,
-    /// Required application entitlement. Empty means no app gate.
+    /// Family-specific gate. The shared dispatcher already checks mail capabilities.
     pub app: &'static str,
     pub gate: Gate,
     /// Resolves a mailbox account. User-scoped task list handlers omit it.
@@ -292,6 +292,10 @@ fn created_ids(name: &str, args: &str) -> Option<String> {
     compact_json(&serde_json::to_string(&ids).ok()?)
 }
 
+pub(super) fn app_forbidden() -> MethodError {
+    MethodError::new("forbidden", "access to this app is not permitted")
+}
+
 /// Go's `dispatchInvocation` (handler.go:1527), returning `(name, compacted_args)`.
 pub(super) async fn serve_call(cx: &Cx<'_>) -> (&'static str, String) {
     let method = cx.method();
@@ -304,10 +308,7 @@ pub(super) async fn serve_call(cx: &Cx<'_>) -> (&'static str, String) {
             "args must be a JSON object",
         ))
     } else if !method.app.is_empty() && !cx.app_allowed().await {
-        Err(MethodError::new(
-            "forbidden",
-            "access to this app is not permitted",
-        ))
+        Err(app_forbidden())
     } else {
         (method.run)(cx).await
     };
