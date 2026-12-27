@@ -74,6 +74,7 @@ pub mod identity_links;
 pub mod self_service;
 
 pub mod guest_invite;
+pub mod password_spray_subnet_guard;
 
 #[cfg(test)]
 mod proptest_test;

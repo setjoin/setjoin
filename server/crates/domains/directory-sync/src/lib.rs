@@ -18,6 +18,7 @@ pub mod opath_filter;
 pub mod pwd_hash_sync_guard;
 pub mod scim;
 pub mod scim_filter_depth_guard;
+pub mod scim_filter_expr_cap_guard;
 pub mod scim_group_member_cap_guard;
 pub mod scim_patch_op_cap_guard;
 pub mod split_domain;

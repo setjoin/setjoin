@@ -28,6 +28,7 @@ pub mod role_assign_quorum_guard;
 pub mod roles;
 pub mod scope_sets;
 pub mod service_acct_scopes_guard;
+pub mod service_principal_cert_pin_guard;
 pub mod sod;
 pub mod sod_matrix_change_guard;
 pub mod sql;

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 mod cmd;
 pub mod console;
+pub mod continuous_access_eval_guard;
 pub mod device_cert_pin_guard;
 pub mod device_trust_floor_guard;
 pub mod exchange;

@@ -18,6 +18,7 @@ pub mod exchange_extensions;
 pub mod exchange_idle_bridge;
 pub mod expunge_batch_fence_guard;
 pub mod expunge_batch_guard;
+pub mod expunge_silent_uid_fence_guard;
 pub mod expunge_vanished_plan;
 pub mod fetch_body_budget_guard;
 pub mod fetch_body_section_cap_guard;
