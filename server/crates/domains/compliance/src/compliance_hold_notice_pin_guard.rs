@@ -550,8 +550,8 @@ mod tests {
         request: Request,
         now: i64,
     ) -> Result<Decision, Denial> {
-        g.check(&live, request, now, |binding| {
-            assert!(binding == BINDING);
+        g.check(&live, request, now, |tenant| {
+            assert_eq!(tenant, BINDING.tenant_id);
             Ok(())
         })
     }
