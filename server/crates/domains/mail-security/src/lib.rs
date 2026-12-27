@@ -55,6 +55,7 @@ pub mod spam;
 pub mod spam_model;
 pub mod spam_verdict_floor;
 pub mod spf_eval_depth_guard;
+pub mod spf_include_cycle_guard;
 pub mod spf_lookup_budget_guard;
 pub mod spf_macro_guard;
 pub mod spf_redirect_loop_guard;

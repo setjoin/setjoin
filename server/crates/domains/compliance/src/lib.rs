@@ -38,6 +38,7 @@ pub mod hold_expiry_alerts;
 pub mod hold_notice_ack_guard;
 pub mod hold_quota_guard;
 pub mod hold_scope_resolver;
+pub mod journal_recipient_cap_guard;
 pub mod journal_rule;
 pub mod journal_rule_scope_guard;
 pub mod journal_wrap_envelope;

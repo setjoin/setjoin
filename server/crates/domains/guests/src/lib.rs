@@ -13,6 +13,7 @@ pub mod guest_mailbox_isolation_guard;
 pub mod guest_reverify_cadence_guard;
 pub mod guest_session_scope_guard;
 pub mod guest_sponsor_transfer_guard;
+pub mod guest_teams_share_cap_guard;
 pub mod sql;
 pub use sql::SQL_CONTRACTS;
 
