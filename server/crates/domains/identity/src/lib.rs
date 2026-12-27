@@ -26,6 +26,7 @@ pub mod passkey_aaguid_allow_guard;
 pub mod passkey_challenge_ttl_guard;
 pub mod recovery_code_rotate_guard;
 pub mod sql;
+pub mod webauthn_signcount_guard;
 
 /// Static typed SQL contract catalog for `setjoin-identity` (#546d).
 pub const SQL_CONTRACTS: &[setjoin_sql_catalog::SqlContract] = sql::CONTRACTS;

@@ -12,6 +12,7 @@ pub mod compress_ratio_guard;
 pub mod condstore_sync_guard;
 mod conn;
 pub mod connection_budget;
+pub mod esearch_return_cap_guard;
 pub mod exchange_extensions;
 pub mod exchange_idle_bridge;
 pub mod expunge_batch_fence_guard;

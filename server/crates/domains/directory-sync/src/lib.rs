@@ -20,6 +20,7 @@ pub mod scim_group_member_cap_guard;
 pub mod scim_patch_op_cap_guard;
 pub mod split_domain;
 pub mod sql;
+pub mod upn_suffix_allow_guard;
 
 pub use sql::SQL_CONTRACTS;
 

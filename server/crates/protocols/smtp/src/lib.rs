@@ -5,6 +5,7 @@ mod admission;
 pub mod arc_sealing_policy;
 pub mod auth_brute_lockout_guard;
 pub mod auth_mechanism_policy_guard;
+pub mod auth_rate_bucket_guard;
 pub mod auth_rate_guard;
 pub mod bdat_chunk_limit_guard;
 pub mod bdat_chunking_guard;

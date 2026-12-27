@@ -29,6 +29,7 @@ pub mod set_seen;
 pub mod sql;
 pub mod submission;
 pub mod submission_rate_guard;
+pub mod submission_undo_window_guard;
 pub mod sync_hub;
 pub mod vacation_response_guard;
 
