@@ -8,7 +8,8 @@ migration, runtime, network or file-system dependency and is not wired into
 
 ## Status and non-claims
 
-Candidate narrow slice only. Synthetic fixtures and unit/property tests pass.
+Candidate narrow slice only. See [local copy editor](#local-copy-editor)
+for the terminal workflow and pending comparison.
 The D02 (#1032) master/theme/layout inheritance engine, mixed CJK/Latin text
 layout diagnostics and `reapply_layout` package round-trip, the D03 (#1033)
 object model slice, the D04 (#1034) pure slideshow controller and
@@ -32,6 +33,45 @@ desktop/web UI wiring and real dual-monitor window-system acceptance remain
 **未验 / NOT RUN / UNVERIFIED** (out of scope here). The
 whole ticket is not complete and no deployment or rollout decision is made
 here.
+
+## Local copy editor
+
+The `pptx_edit` example runs the engine on a local synthetic input. From
+`server/`, use `cargo run --locked -p setjoin-presentation-format --example pptx_edit -- INPUT.pptx NEW-COPY.pptx`
+in an approved environment. Only the example accesses files. It reads up to
+32 MiB plus one byte to detect overflow. Unsupported inputs show a read-only
+notice before the first command. Recover the original at the input path.
+Only `save` requests a new file. An existing destination fails exclusive
+creation. A filesystem error after creation can leave a partial copy.
+Quit or EOF discards unsaved work. The Drive web preview stays read-only.
+
+The terminal lists slide IDs, hidden state, sections, object IDs and text.
+Use `help` for commands. Positions and paragraph numbers start at one.
+`text` takes the rest of the line verbatim. For `runs`, separate the
+replacement strings with literal tabs, preserving one value per run.
+Whole-package history is intended for small decks.
+
+### D01 comparison record
+
+On a GitHub-hosted runner, set `SETJOIN_PPTX_EVIDENCE_DIR` to an empty
+task directory and run `cargo test --locked -p setjoin-presentation-format`.
+`three_slide_session_saves_and_continues_editing_by_identity` emits
+`d01-input.pptx`, `d01-copy.pptx` and `d01-session.txt` with both SHA-256
+digests. The source is `Fixture::placeholders()`. The scripted sequence is
+add, set title 259 to “New title”, copy 256, change the two runs of object 3
+paragraph 2 on 260 to “Revised ” and “plan”, move 260 to position 4, hide
+258, undo twice, redo twice and save.
+
+Expected Opening has 256 and hidden 257. Closing has hidden 258, 260 and
+259 in order. Check text, names, placeholder bindings, object IDs and
+theme per slide. In PowerPoint, edit the copied title to “Continued” and
+save and reopen again. Reject repair prompts, lost links and flattened text.
+Repeat from an independent input copy in Windows PowerPoint LTSC 2024.
+Retain sanitized steps, reference and candidate builds, role, language,
+region, configuration, measured values, differences and a verdict per
+criterion. Record unsupported-input recovery separately. Any unexplained
+difference blocks acceptance. Native results and build metadata remain
+pending an approved isolated run. No Microsoft 365 comparison is implied.
 
 ## Editable slice
 
@@ -156,7 +196,10 @@ partial write.
   `rId4294967295`; if no ID remains, `add_slide`/`duplicate_slide` return
   `EditError::RelationshipIdSpaceExhausted` and never hang during `open`.
 - **Save.** `to_bytes` re-validates, then emits a deterministic ZIP (sorted
-  names, fixed 1980-01-01 timestamps, deflate). Untouched part payloads are
+  names, fixed 1980-01-01 timestamps, deflate except for parts exceeding
+  the reader's compression ratio, which use ZIP Store). Edits exceeding
+  the entry or expanded-size budget fail before history changes. An output
+  over 32 MiB fails save and leaves undo available. Untouched part payloads are
   byte-identical to the opened archive; `p:sldIdLst`/`p14:sldIdLst` formatting
   may be normalized. The D02 methods (`set_theme_color`,
   `set_theme_font_family`, `set_placeholder_geometry`, `reapply_layout`) splice
@@ -977,7 +1020,7 @@ structural validity; it does not qualify native PowerPoint.
   has not been rendered by native PowerPoint; layouts with non-text placeholders
   fall back to a text box. Exotic `p:ph` attributes outside the validated set
   are refused read-only rather than guessed.
-- Runtime/UI wiring, read-only prompt presentation, download/recovery UX,
+- Server and graphical UI wiring, browser read-only prompts and recovery,
   authentication, tenancy, desktop/web UI layout reapplication controls,
   persistence and deployment; font availability is caller-supplied via
   `FontCatalog` rather than enumerated from the host OS, and line metrics are
