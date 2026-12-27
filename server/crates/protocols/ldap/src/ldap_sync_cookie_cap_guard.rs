@@ -632,14 +632,14 @@ mod tests {
                 .err(),
             Some(AccessDenied)
         );
-        let advanced = advance(&mut guard, LIVE, batch(Some(&cookie), 2), 50)?;
+        let advanced = advance(&mut guard, LIVE, batch(Some(&cookie), 2), 5)?;
         assert_eq!(
             guard
-                .advance_as(|| wrong_owner, LIVE, batch(Some(&advanced), 3), 10)
+                .advance_as(|| wrong_owner, LIVE, batch(Some(&advanced), 3), 2)
                 .err(),
             Some(AccessDenied)
         );
-        advance(&mut guard, LIVE, batch(Some(&advanced), 3), 50)?;
+        advance(&mut guard, LIVE, batch(Some(&advanced), 3), 5)?;
         Ok(())
     }
 
