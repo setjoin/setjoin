@@ -69,6 +69,15 @@ sets share a limit of 512 ranges and 1,048,576 IDs. CnsetSeen has a separate
 (replica GUID and counter). A repeated ID raises `DuplicateMessageId` and
 leaves the checkpoint unchanged. The [adapter](../http-adapters/DOX.md#mapi-ics-admission)
 returns 409 for this conflict and withholds the successor.
+## ActiveSync remote wipe
+
+The [session engine](src/eas_session_engine.rs) accepts administrative wipes
+for active, quarantined and blocked partnerships. During policy negotiation,
+an administrative wipe requires a previous activation. Preserve that history
+across policy replacements. A pending wipe blocks Sync and SendMail even with
+the previous policy key. Provision delivers the directive and accepts its
+acknowledgement. Repeated requests cannot restart a pending, acknowledged or
+completed wipe.
 
 ## Errors and JSON output
 
