@@ -69,6 +69,20 @@ messages at cutover. The iOS Mail probe reports outcomes separately and
 never blocks GA. V1 excludes public folders (#990), Hybrid deployments,
 database availability groups and Exchange PowerShell cmdlets.
 
+`exchange_ga_scorecard` checks structure only. For release decisions call
+[`evaluate_verified_release_readiness`](src/exchange_evidence_bundle.rs)
+(#1530, #1531) with an independently pinned candidate SHA, server build,
+fixture ID and topology. The gate binds each SHA-256-verified JSON object to
+its cell and provenance, requires distinct digests for required passes, then
+checks the matrix. Required cells must carry `"outcome": "pass"` in the payload.
+Use exact enum variant names in JSON. Duplicate keys,
+unknown fields and trailing bytes fail verification. Required AD evidence
+needs a client observation and six distinct protocol probes with 401 or 403
+responses. Cutover reconciles a nonempty unique source inventory against
+destination IDs and requires a matching run receipt with verified write fencing.
+The verdict retains the candidate and topology. Exchange 2019 lab evidence
+cannot qualify SE CU1 or customer acceptance. Callers establish artifact origin.
+
 ## Request and error contracts (#760)
 
 `RequestContext::problem` passes the listener scheme and request ID to the
