@@ -468,13 +468,7 @@ mod tests {
         let mut guard = Guard::new(BINDING, Policy::MAX)?;
         let mut reject = |rows: &[Rule], count, error| {
             assert_eq!(
-                guard.evaluate_with(
-                    &snapshot(count),
-                    rows,
-                    99,
-                    |_| unreachable!(),
-                    |_| Ok(())
-                ),
+                guard.evaluate_with(&snapshot(count), rows, 99, |_| unreachable!(), |_| Ok(())),
                 Err(error)
             );
         };
@@ -611,7 +605,8 @@ mod tests {
     }
 
     #[test]
-    fn unauthorized_caller_is_denied_before_quarantine_policy_and_inventory() -> Result<(), Denial> {
+    fn unauthorized_caller_is_denied_before_quarantine_policy_and_inventory() -> Result<(), Denial>
+    {
         let mut guard = Guard::new(BINDING, Policy::MAX)?;
         let dup = [rule(1, Allow), rule(1, DlpBlock)];
         let quarantined = Snapshot {
@@ -723,13 +718,7 @@ mod tests {
             ..live
         };
         assert_eq!(
-            guard.evaluate_with(
-                &temporary,
-                &rules,
-                9,
-                |_| unreachable!(),
-                |_| Ok(())
-            ),
+            guard.evaluate_with(&temporary, &rules, 9, |_| unreachable!(), |_| Ok(())),
             Err(Quarantined)
         );
         assert_eq!(
