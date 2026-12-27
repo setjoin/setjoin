@@ -532,12 +532,15 @@ pending, including draft recovery, localization, layout and push actions.
 #### Inbox workflows (#902)
 
 For online Email/query paging (#977), a changed total or a repeated message
-ID restarts the list at offset zero even if query state is missing. Without
-state, disjoint pages with equal totals can still hide a skipped message.
-Closing, switching or reopening a message immediately invalidates pending
-conversation reads. Thread/get must identify the requested thread and include
-the selection. Email/get must include the selection and return only requested
-members of that thread. A mismatch shows the selected message alone. See
+ID restarts the list at offset zero even if query state is missing. Each
+reported state is compared with the last known state since reset. A change
+restarts the list. Without state, disjoint pages with equal totals can still
+hide a skipped message. Closing or switching messages or starting a new
+conversation read invalidates pending reads. Updating the same selected ID
+keeps the read active. Thread/get must identify the requested thread and
+include the selection. Email/get must include the selection and return only
+requested members of that thread, each at most once. A mismatch shows the
+selected message alone. See
 [`InboxStore` tests](src/lib/stores/inboxStore.svelte.test.ts).
 
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared

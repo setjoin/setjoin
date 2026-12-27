@@ -106,8 +106,8 @@ export class InboxStore {
 		return this.#selectedEmail;
 	}
 	set selectedEmail(email: Email | null) {
-		// Even a reopen of the same ID supersedes reads before the body fetch finishes.
-		this.#threadGen++;
+		// Read and follow-up actions replace the object without starting a new read.
+		if (this.#selectedEmail?.id !== email?.id) this.#threadGen++;
 		this.#selectedEmail = email;
 	}
 	/**
@@ -558,7 +558,7 @@ export class InboxStore {
 					this.#emailState = emailState;
 					this.#mailboxState = mailboxAnchor;
 				}
-				this.#pageState = result.queryState;
+				if (result.queryState !== undefined) this.#pageState = result.queryState;
 				this.#pageTotal = result.total;
 				for (const id of result.ids) this.#pageIds.add(id);
 				this.emails = reset ? fetched : [...this.emails, ...fetched];
@@ -636,9 +636,10 @@ export class InboxStore {
 			}
 			const msgs = await emailGet(thread.emailIds, FULL_EMAIL_PROPS, signal, account);
 			if (!stillCurrent()) return;
-			const requested = new SvelteSet(thread.emailIds);
+			// Consume each requested ID once so duplicate cards cannot share a key.
+			const remaining = new SvelteSet(thread.emailIds);
 			if (!msgs.some(msg => msg.id === email.id) ||
-				msgs.some(msg => !requested.has(msg.id) || (msg.threadId || msg.id) !== threadId)) {
+				msgs.some(msg => !remaining.delete(msg.id) || (msg.threadId || msg.id) !== threadId)) {
 				this.threadEmails = [this.selectedEmail ?? email];
 				return;
 			}

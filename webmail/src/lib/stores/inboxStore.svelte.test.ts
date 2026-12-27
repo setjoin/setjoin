@@ -935,6 +935,28 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		expect(s.emails.map((e) => e.id)).toEqual(['e0', 'e2']);
 	});
 
+	it('restarts when query state changes across a page that omitted it', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 3, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['b'], total: 3, position: 1 })
+			.mockResolvedValueOnce({ ids: ['c'], total: 3, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['d'], total: 3, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('a')])
+			.mockResolvedValueOnce([em('b')])
+			.mockResolvedValueOnce([em('d')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+		expect(s.emails.map(e => e.id)).toEqual(['a', 'b']);
+		await s.loadEmails(false);
+
+		expect(emailQuery.mock.calls.map(call => call[3])).toEqual([undefined, 1, 2, undefined]);
+		expect(s.emails.map(e => e.id)).toEqual(['d']);
+	});
+
 	it('appends a normal next page when total, query state and IDs are unchanged', async () => {
 		emailQuery
 			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 5, position: 0, queryState: 'q1' })
@@ -1074,6 +1096,7 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		[em('b', { threadId: 't1' })],
 		[em('a', { threadId: 't1' }), em('b', { threadId: 'wrong' })],
 		[em('a', { threadId: 't1' }), em('extra', { threadId: 't1' })],
+		[em('a', { threadId: 't1' }), em('b', { threadId: 't1' }), em('b', { threadId: 't1' })],
 	])('rejects inconsistent Email/get cards (case %#)', async (...cards) => {
 		const s = new InboxStore();
 		const opened = em('a', { threadId: 't1', subject: 'Selected' });
@@ -1084,7 +1107,22 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		expect(s.threadEmails).toEqual([opened]);
 	});
 
-	it.each([null, em('b'), em('a')])('ignores a late read before the reopened message starts loading its thread (case %#)', async (intermediate) => {
+	it('keeps a pending conversation when an action refreshes the same selection', async () => {
+		const s = new InboxStore();
+		const opened = em('a', { threadId: 't1' });
+		s.selectedEmail = opened;
+		threadGet.mockResolvedValue([{ id: 't1', emailIds: ['a', 'b'] }]);
+		emailGet.mockResolvedValue([opened, em('b', { threadId: 't1' })]);
+
+		const pending = s.loadThread(opened);
+		s.selectedEmail = { ...opened, keywords: { $seen: true } };
+		await pending;
+
+		expect(s.selectedEmail.keywords?.$seen).toBe(true);
+		expect(s.threadEmails.map(e => e.id)).toEqual(['a', 'b']);
+	});
+
+	it.each([null, em('b')])('ignores a late read before the reopened message starts loading its thread (case %#)', async (intermediate) => {
 		const s = new InboxStore();
 		const opened = em('a');
 		s.selectedEmail = opened;
