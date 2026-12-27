@@ -20,6 +20,7 @@ pub mod agent_prompt_inject_fence_guard;
 pub mod agent_prompt_inject_guard;
 pub mod agent_rate_budget_guard;
 pub mod agent_sandbox_egress_guard;
+pub mod agent_secret_redact_egress_guard;
 pub mod agent_tool_allowlist_guard;
 pub mod agent_tool_allowlist_pin_guard;
 pub mod agent_tool_rate_budget_guard;
