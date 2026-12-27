@@ -3,10 +3,10 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { authenticated, authIdentity, user, logout, authInitializing, adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { authenticated, authIdentity, user, logout, authInitializing, adminConsoles, adminPermissions } from '$lib/stores/auth';
 	import { isGuestSession, jmapSession, loadSessionStore, sessionResolved } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
-	import { CONSOLES, navForConsoles, type ConsoleId } from '$lib/admin/consoles';
+	import { CONSOLES, hasItemPermission, navForConsoles, type ConsoleId } from '$lib/admin/consoles';
 	import { consoleForPath, allowedPath, firstConsolePath } from '$lib/admin/guard';
 	import { SidebarItem, Button, ListSkeleton, Spinner } from '$lib/components/ui';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
@@ -71,7 +71,13 @@
 	// and users navigating to a console they cannot see (S6 layer 1 UX).
 	const selfService = $derived(page.url.pathname === '/admin/my-roles');
 	const member = $derived($authenticated && $user !== null && $user.accountType !== 'guest' && !$isGuestSession);
-	const canRenderRoute = $derived(allowedPath(page.url.pathname, $adminConsoles));
+	const admin = $derived(member && $user?.isAdmin === true);
+	const canRenderRoute = $derived(admin && allowedPath(page.url.pathname, $adminConsoles));
+
+	const canAssist = $derived(canRenderRoute && $sessionResolved && $jmapSession?.effectiveCapabilities?.features?.assist === true);
+	$effect(() => {
+		if (!canAssist) assistOpen = false;
+	});
 
 	async function retrySession() {
 		if (retryingSession) return;
@@ -95,12 +101,12 @@
 		// load / refresh of a deep console link bounces to my-roles. (my-roles itself
 		// returned above, so a genuinely dormant admin still reaches it once resolved.)
 		if (!$sessionResolved) return;
+		if (!admin) { goto('/apps'); return; }
 		if ($adminConsoles.length === 0) {
 			// D10 dormant-admin gate: a dormant-eligible admin (is_admin true, zero
 			// live perms) lands on My-roles to activate — not a shown-then-403 console,
 			// and not /apps.
-			if ($user?.isAdmin) { goto('/admin/my-roles'); return; }
-			goto('/apps');
+			goto('/admin/my-roles');
 			return;
 		}
 		if (!canRenderRoute) {
@@ -130,20 +136,13 @@
 		return t(CONSOLES.find((c) => c.id === id)?.label ?? 'admin.console.mail');
 	}
 
-	function hasItemPermission(perm: string | readonly string[] | undefined): boolean {
-		if (!perm) return true;
-		return Array.isArray(perm)
-			? perm.some((candidate) => hasPermission($adminPermissions, candidate))
-			: hasPermission($adminPermissions, perm as string);
-	}
-
 	// Visible consoles and active console's nav items.
 	let visibleConsoles = $derived(navForConsoles($adminConsoles));
 	let activeConsoleDef = $derived(CONSOLES.find((c) => c.id === activeConsole));
 	// Per-item permission gate: a Super-only surface (e.g. scope-sets) stays hidden
 	// from a caller who can see the console but lacks the item's permission.
 	let sidebarItems = $derived(
-		(activeConsoleDef?.items ?? []).filter((i) => hasItemPermission(i.perm))
+		(activeConsoleDef?.items ?? []).filter((i) => hasItemPermission(i.perm, $adminPermissions))
 	);
 
 	// Exactly one current item: the longest visible path matching on a segment boundary.
@@ -182,7 +181,7 @@
 	<div class="sj-admin-main">
 		{@render personalRoles()}
 	</div>
-{:else if member && $adminConsoles.length > 0 && canRenderRoute}
+{:else if canRenderRoute && $adminConsoles.length > 0}
 	<div class="admin-layout">
 		{#if mobileOpen}
 			<div
@@ -264,19 +263,21 @@
 					{activeConsole ? consoleLabel(activeConsole) : ''}
 				</span>
 
-				<button
-					class="assist-toggle-btn"
-					onclick={(event) => {
-						event.currentTarget.focus({ preventScroll: true });
-						assistOpen = !assistOpen;
-					}}
-					aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
-					aria-haspopup="dialog"
-					aria-expanded={assistOpen}
-				>
-					<Icon name="Sparkles" size={16} strokeWidth={1.75} />
-					<span>{t('admin.assist.title')}</span>
-				</button>
+				{#if canAssist}
+					<button
+						class="assist-toggle-btn"
+						onclick={(event) => {
+							event.currentTarget.focus({ preventScroll: true });
+							assistOpen = !assistOpen;
+						}}
+						aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
+						aria-haspopup="dialog"
+						aria-expanded={assistOpen}
+					>
+						<Icon name="Sparkles" size={16} strokeWidth={1.75} />
+						<span>{t('admin.assist.title')}</span>
+					</button>
+				{/if}
 			</div>
 
 			<section class="admin-content" aria-label={activeConsole ? consoleLabel(activeConsole) : t('app.admin')} tabindex="-1">
@@ -290,10 +291,12 @@
 			</section>
 		</div>
 
-		<AssistDrawer
-			open={assistOpen}
-			onClose={() => (assistOpen = false)}
-		/>
+		{#if canAssist}
+			<AssistDrawer
+				open={assistOpen}
+				onClose={() => (assistOpen = false)}
+			/>
+		{/if}
 	</div>
 {/if}
 

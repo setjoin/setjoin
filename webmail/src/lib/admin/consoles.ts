@@ -31,6 +31,13 @@ export interface ConsoleNavItem {
   perm?: string | readonly string[];
 }
 
+export function hasItemPermission(perm: ConsoleNavItem["perm"], permissions: readonly string[]): boolean {
+  if (!perm) return true;
+  return typeof perm === "string"
+    ? permissions.includes(perm)
+    : perm.some((key) => permissions.includes(key));
+}
+
 export interface ConsoleDef {
   id: ConsoleId;
   /** i18n key for the console name (rail tooltip, drawer label). */
@@ -50,7 +57,7 @@ export const CONSOLES: ConsoleDef[] = [
     icon: "ServerCog",
     label: "admin.console.mail",
     items: [
-      { label: "admin.sidebar.dashboard", path: "/admin", icon: "LayoutGrid" },
+      { label: "admin.sidebar.dashboard", path: "/admin", perm: ["domains.read", "queue.read", "reports.read", "mail.pipeline", "mail.security"], icon: "LayoutGrid" },
       {
         label: "admin.sidebar.queue",
         path: "/admin/queue",
@@ -157,7 +164,7 @@ export const CONSOLES: ConsoleDef[] = [
     icon: "Cpu",
     label: "admin.console.system",
     items: [
-      { label: "admin.sidebar.system", path: "/admin/system", icon: "Cpu" },
+      { label: "admin.sidebar.system", path: "/admin/system", perm: ["system.config", "backup.read"], icon: "Cpu" },
       {
         label: "admin.sidebar.welcome_email",
         path: "/admin/system/welcome-email",
@@ -166,9 +173,10 @@ export const CONSOLES: ConsoleDef[] = [
       {
         label: "admin.sidebar.offline",
         path: "/admin/offline",
+        perm: "mail.offline_policy",
         icon: "CloudOff",
       },
-      { label: "admin.sidebar.deploy", path: "/admin/deploy", icon: "Package" },
+      { label: "admin.sidebar.deploy", path: "/admin/deploy", perm: "system.upgrade", icon: "Package" },
       {
         label: "admin.sidebar.features",
         path: "/admin/features",
@@ -212,6 +220,7 @@ export const CONSOLES: ConsoleDef[] = [
       {
         label: "admin.sidebar.audit",
         path: "/admin/audit",
+        perm: "audit.read",
         icon: "FileSearch",
       },
       {
@@ -227,13 +236,14 @@ export const CONSOLES: ConsoleDef[] = [
     icon: "ShieldCheck",
     label: "admin.console.auth",
     items: [
-      { label: "admin.sidebar.users", path: "/admin/users", icon: "Users" },
+      { label: "admin.sidebar.users", path: "/admin/users", perm: "users.read", icon: "Users" },
       {
         label: "admin.sidebar.conditional_access",
         path: "/admin/conditional-access",
+        perm: "access.policy_read",
         icon: "Shield",
       },
-      { label: "admin.sidebar.identity", path: "/admin/identity", icon: "Key" },
+      { label: "admin.sidebar.identity", path: "/admin/identity", perm: "identity.write", icon: "Key" },
       {
         label: "admin.sidebar.device_lockdown",
         path: "/admin/device-lockdown",
@@ -256,7 +266,7 @@ export const CONSOLES: ConsoleDef[] = [
         path: "/admin/my-roles",
         icon: "Moon",
       },
-      { label: "admin.sidebar.roles", path: "/admin/roles", icon: "Key" },
+      { label: "admin.sidebar.roles", path: "/admin/roles", perm: "roles.manage", icon: "Key" },
       {
         label: "admin.sidebar.guests",
         path: "/admin/guests",
@@ -266,6 +276,7 @@ export const CONSOLES: ConsoleDef[] = [
       {
         label: "admin.sidebar.user_risk",
         path: "/admin/user-risk",
+        perm: "access.policy_read",
         icon: "AlertTriangle",
       },
       {

@@ -29,16 +29,17 @@ Object.defineProperty(page.url, 'pathname', {
 
 const selfService = '/admin/my-roles';
 const member: AuthUser = { email: 'member@example.test', userId: 17, isAdmin: false, hasMailbox: true };
+const admin = { ...member, isAdmin: true };
 const eligible = {
 	roleGroupId: 5, name: 'Audit operator', eligible: true,
 	policy: { maxDurationMinutes: 30, requireJustification: false }
 };
 
-function session(consoles: ConsoleId[] = [], isGuest = false): JmapSession {
+function session(consoles: ConsoleId[] = [], isGuest = false, permissions: string[] = []): JmapSession {
 	return {
 		apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '',
 		state: '1', username: member.email, accounts: {}, primaryAccounts: {}, isGuest,
-		capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles, permissions: [] } } }
+		capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles, permissions } } }
 	};
 }
 
@@ -97,7 +98,7 @@ describe('authenticated my-roles entry', () => {
 	});
 
 	it('does not mount Access controls for a mail-only member with no personal assignments', async () => {
-		user.set({ ...member, isAdmin: true });
+		user.set(admin);
 		jmapSession.set(session(['mail']));
 		stubFetchRoutes([[/\/api\/admin\/me\/roles$/, []]]);
 		open();
@@ -108,8 +109,8 @@ describe('authenticated my-roles entry', () => {
 	});
 
 	it('keeps normal Access navigation when the live session grants that console', async () => {
-		user.set({ ...member, isAdmin: true });
-		jmapSession.set(session(['access']));
+		user.set(admin);
+		jmapSession.set(session(['access'], false, ['roles.manage']));
 		stubFetchRoutes([[/\/api\/admin\/me\/roles$/, [eligible]]]);
 		open();
 		expect(await screen.findByText('Audit operator')).toBeVisible();
@@ -173,6 +174,7 @@ describe('authenticated my-roles entry', () => {
 	);
 
 	it('does not grant a neighboring Access route to an unrelated console', async () => {
+		user.set(admin);
 		jmapSession.set(session(['mail']));
 		open('/admin/roles');
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/admin'));
@@ -217,7 +219,16 @@ describe('authenticated my-roles entry', () => {
 		expectNoConsole();
 	});
 
+	it('denies a non-admin member even with stale console and page grants', async () => {
+		jmapSession.set(session(['auth'], false, ['users.read']));
+		open('/admin/users');
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/apps'));
+		expectNoConsole();
+		expect(screen.queryByText('Other admin page')).toBeNull();
+	});
+
 	it('withholds the auth page during discovery and after a guest session replaces the member', async () => {
+		user.set(admin);
 		jmapSession.set(session(['auth']));
 		sessionResolved.set(false);
 		open('/admin/users');
@@ -231,8 +242,25 @@ describe('authenticated my-roles entry', () => {
 		expect(screen.queryByText('Other admin page')).toBeNull();
 	});
 
+	it('hides Assist without an explicit grant and closes it on revocation', async () => {
+		user.set(admin);
+		const doc = session(['auth'], false, ['users.read']);
+		jmapSession.set(doc);
+		open('/admin/users');
+		expect(screen.getByText('Other admin page')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Assist' })).toBeNull();
+		jmapSession.set({ ...doc, effectiveCapabilities: { apps: {}, features: { assist: true } } });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Assist' }));
+		expect(screen.getByRole('dialog', { name: 'Assist' })).toBeVisible();
+		jmapSession.set({ ...doc, effectiveCapabilities: { apps: {}, features: { assist: false } } });
+		await tick();
+		expect(screen.queryByRole('button', { name: 'Assist' })).toBeNull();
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
 	it('restores the Assist trigger after an unfocused tap and Escape', async () => {
-		jmapSession.set(session(['auth']));
+		user.set(admin);
+		jmapSession.set({ ...session(['auth'], false, ['users.read']), effectiveCapabilities: { apps: {}, features: { assist: true } } });
 		open('/admin/users');
 		const trigger = screen.getByRole('button', { name: 'Assist' });
 		await fireEvent.click(trigger);
@@ -243,7 +271,8 @@ describe('authenticated my-roles entry', () => {
 	});
 
 	it('returns focus to the menu trigger after an unfocused touch-style open and Escape', async () => {
-		jmapSession.set(session(['access']));
+		user.set(admin);
+		jmapSession.set(session(['access'], false, ['roles.manage']));
 		stubFetchRoutes([[/\/api\/admin\/me\/roles$/, []]]);
 		open();
 		const trigger = await screen.findByRole('button', { name: /open admin menu/i });
@@ -258,7 +287,8 @@ describe('authenticated my-roles entry', () => {
 	});
 
 	it('closes the mobile admin drawer and returns focus to its trigger after switching console', async () => {
-		jmapSession.set(session(['access', 'mail']));
+		user.set(admin);
+		jmapSession.set(session(['access', 'mail'], false, ['roles.manage', 'queue.read']));
 		open('/admin/roles');
 		const trigger = await screen.findByRole('button', { name: /open admin menu/i });
 		trigger.focus();
@@ -275,7 +305,8 @@ describe('authenticated my-roles entry', () => {
 		expect(trigger).toHaveFocus();
 	});
 	it('marks only the most specific sidebar item current for system paths and follows a path change into the mail console', async () => {
-		jmapSession.set(session(['system', 'mail']));
+		user.set(admin);
+		jmapSession.set(session(['system', 'mail'], false, ['system.config', 'queue.read']));
 		open('/admin/system');
 
 		let nav = await screen.findByRole('navigation');

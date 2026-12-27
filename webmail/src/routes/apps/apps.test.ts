@@ -80,7 +80,7 @@ describe('apps launcher gating', () => {
     user.update((u) => u && { ...u, isAdmin: true });
     const session = sessionWith({});
     session.capabilities = {
-      'urn:setjoin:params:jmap:mail': { admin: { consoles: ['auth'], permissions: [] } },
+      'urn:setjoin:params:jmap:mail': { admin: { consoles: ['auth'], permissions: ['users.read'] } },
     };
     jmapSession.set(session);
     render(AppsPage);
@@ -89,6 +89,26 @@ describe('apps launcher gating', () => {
     jmapSession.set(sessionWith({}));
     await tick();
     expect(link).toHaveAttribute('href', '/admin');
+  });
+
+  it.each([
+    ['access', 'drive.view', '/admin/drive'],
+    ['access', 'roles.manage', '/admin/roles'],
+    ['system', 'office.view', '/admin/office'],
+    ['mail', 'exchange.assessment.read', '/admin/exchange-replacement'],
+    ['auth', 'identity.write', '/admin/identity'],
+  ])('selects a permitted %s page for %s and hides the tile on permission loss', async (id, permission, path) => {
+    user.update((u) => u && { ...u, isAdmin: true });
+    const discover = (permissions: string[]) => jmapSession.set({
+      ...sessionWith({}),
+      capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: [id], permissions } } },
+    });
+    discover([permission]);
+    render(AppsPage);
+    expect(screen.getByRole('link', { name: /Admin/ })).toHaveAttribute('href', path);
+    discover([]);
+    await tick();
+    expect(screen.queryByRole('link', { name: /Admin/ })).toBeNull();
   });
 
   it('reads branding from the shared session store (no second fetch needed)', () => {

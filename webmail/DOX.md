@@ -398,11 +398,13 @@ OFF by default. Fixture grants, feature flags and entitlements determine visible
 destinations, title keys and permitted badge reads. Supplied measurements and
 focus records cover drawers, touch targets, headings, wide tables and Assist.
 
-The [launcher](src/routes/apps/+page.svelte) selects the first granted console
-in rail order. Without a live console, the existing admin entry handles role
-activation. The [admin layout](src/routes/admin/+layout.svelte) waits for
-member discovery before mounting controls and follows the committed URL
-when a switch is cancelled. The global menu and Assist focus their triggers
+The [launcher](src/routes/apps/+page.svelte) selects the first console in rail order
+with a permitted landing page, preferring the rail destination. It hides the
+Admin tile if live consoles have no known permitted page. Without a live
+console, the existing admin entry handles role activation.
+The [admin layout](src/routes/admin/+layout.svelte) waits for member discovery
+and requires an admin identity before mounting console controls. It follows
+the committed URL when a switch is cancelled. The global menu and Assist focus their triggers
 before opening so touch activation also supports focus return. Assist presets
 use the shared minimum touch size on narrow screens and coarse pointers.
 See the [launcher](src/routes/apps/apps.test.ts), [shell](src/routes/layout.test.ts)

@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { adminConsoles, authIdentity, authResolution, user, logout } from '$lib/stores/auth';
+	import { adminConsoles, adminPermissions, authIdentity, authResolution, user, logout } from '$lib/stores/auth';
 	import { jmapSession, sessionResolved, effectiveCaps, loadSessionStore } from '$lib/stores/session';
 	import { captureMailOwner, mailLoginGeneration } from '$lib/offline/personalSession';
 	import { onMount } from 'svelte';
@@ -10,6 +10,7 @@
 	import { Button } from '$lib/components/ui';
 	import type { ComponentProps } from 'svelte';
 	import type { AppId, JmapSession } from '$lib/types/jmap';
+	import { CONSOLES, hasItemPermission } from '$lib/admin/consoles';
 	import { GUEST_APPS, RAIL_ADMIN, RAIL_APPS } from '$lib/nav/navConfig';
 	import { t } from '$lib/i18n';
 
@@ -65,7 +66,18 @@
 	// Use the same strict entitlement and guest intersection as the shell.
 	const isEnabled = (id: AppId) => $effectiveCaps.enabledApps.includes(id) && (!guest || GUEST_APPS.includes(id));
 	// With no active console, /admin handles dormant role activation.
-	const adminPath = $derived(RAIL_ADMIN.find(({ id }) => $adminConsoles.includes(id))?.path ?? '/admin');
+	const adminPath = $derived.by(() => {
+		if (!$adminConsoles.length) return '/admin';
+		for (const { id, path } of RAIL_ADMIN) {
+			if (!$adminConsoles.includes(id)) continue;
+			// Only pages with known grants are safe launcher destinations.
+			const items = CONSOLES.find(c => c.id === id)?.items.filter(({ perm }) =>
+				perm && hasItemPermission(perm, $adminPermissions)
+			);
+			if (items?.length) return items.find(item => item.path === path)?.path ?? items[0].path;
+		}
+		return null;
+	});
 	let apps = $derived<AppTile[]>([
 		...RAIL_APPS.map((a) => ({
 			id: a.id,
@@ -76,7 +88,7 @@
 			path: a.path,
 			show: isEnabled(a.id),
 		})),
-		{ id: 'admin', name: t('app.admin'), desc: t('apps.admin.desc'), icon: 'Shield', accent: 'var(--app-admin)', path: adminPath, show: !guest && $user?.isAdmin === true },
+		{ id: 'admin', name: t('app.admin'), desc: t('apps.admin.desc'), icon: 'Shield', accent: 'var(--app-admin)', path: adminPath ?? '', show: adminPath !== null && !guest && $user?.isAdmin === true },
 	]);
 
 	let visibleApps = $derived(apps.filter((a) => a.show));
