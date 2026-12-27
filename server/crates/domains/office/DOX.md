@@ -76,10 +76,15 @@ graduation and rollout approval. No browser worker, build hook or save route run
 
 Pass an independently reviewed allowlist and the complete resolved WASM graph
 to [`validate_dependencies`](src/pdf_wasm_viewport/dependencies.rs) before opening
-a viewport. Each list allows 1–512 entries. Names and up to 16 classes per
-package use the [catalog](#third-party-sidecar-catalog) exclusions, including
-`cloud-*`. Only MIT and MIT/Apache-2.0 dual expressions pass. Keep the approval
-with the exact build whose inventory the host verified.
+a viewport. Each list allows 1–512 entries and each package allows up to 16
+classes. After trimming, names and classes must consist of nonempty ASCII
+alphanumeric segments separated by `-` or `_`. Compare in lowercase with
+`_` mapped to `-`. Reject exact matches for [catalog](#third-party-sidecar-catalog)
+forbidden classes, excluded AGPL apps and non-app repositories. Also reject
+`egui`, `eframe`, `winit` or `cloud` as any segment and `artcraft-account`,
+`suite-account` or `http-server` as any adjacent pair.
+Only MIT and MIT/Apache-2.0 dual expressions pass. Keep the approval with the
+exact build whose inventory the host verified.
 
 Use one isolated, network-free channel per authorized version. Discard it on
 authority changes. The host enforces at most 4,096 linear memory pages (256 MiB)

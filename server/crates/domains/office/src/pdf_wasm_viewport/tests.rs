@@ -1,4 +1,7 @@
 use super::*;
+use crate::craft_sidecar_catalog::{
+    EXCLUDED_AGPL_APPS, EXCLUDED_NON_APP_REPOS, FORBIDDEN_DEP_CLASSES,
+};
 use crate::office_a11y_keymap::{Command, Shortcut};
 use crate::sidecar_admin_policy::ResolvedDependency;
 use parity::{evaluate, Comparison, Corpus, Verdict};
@@ -14,44 +17,129 @@ fn build() -> Result<ApprovedBuild, DependencyError> {
     validate_dependencies(&["pdf-core"], &[DEP])
 }
 
+fn assert_rejected_label(name: &str, error: DependencyError) {
+    let dep = ResolvedDependency { name, ..DEP };
+    let classified = ResolvedDependency {
+        classes: &["render", name],
+        ..DEP
+    };
+    assert_eq!(
+        validate_dependencies(&["pdf-core"], &[classified]),
+        Err(error),
+        "class {name:?}"
+    );
+    assert_eq!(
+        validate_dependencies(&["pdf-core"], &[DEP, dep.clone()]),
+        Err(error),
+        "graph name {name:?}"
+    );
+    assert_eq!(
+        validate_dependencies(&["pdf-core", name], &[DEP]),
+        Err(error),
+        "allowlist entry {name:?}"
+    );
+    assert_eq!(
+        validate_dependencies(&[name], &[dep]),
+        Err(error),
+        "allowlisted package {name:?}"
+    );
+}
+
 #[test]
-fn build_requires_reviewed_names_and_checks_every_class() -> Result<(), DependencyError> {
-    use DependencyError::*;
+fn invalid_segments_are_rejected_before_forbidden_names() {
     for name in [
-        "egui",
+        "",
+        " ",
+        "e gui",
+        "cloud - api",
+        "pdf.core",
+        "pdf-\u{e9}",
+        &"x".repeat(129),
+        "-egui",
+        "_cloud_sync",
+        "winit-",
+        "eframe_",
+        "http--server",
+        "artcraft__account",
+        "suite-_account",
+        "cloud_-sync",
+        "---",
+        "___",
+        "-_",
+    ] {
+        assert_rejected_label(name, DependencyError::InvalidInventory);
+    }
+}
+
+#[test]
+fn catalog_exclusions_apply_to_names_and_classes() {
+    for &name in FORBIDDEN_DEP_CLASSES
+        .iter()
+        .chain(EXCLUDED_AGPL_APPS)
+        .chain(EXCLUDED_NON_APP_REPOS)
+    {
+        assert_rejected_label(name, DependencyError::Forbidden);
+    }
+    for name in [
+        " TokenCraft ",
+        "CRAFT_LIBS",
+        "ArtCraft_Services",
         " EFRAME ",
         "Winit",
-        "artcraft-account",
         "suite_account",
-        "cloud",
-        "cloud-sync",
-        " CLOUD_storage ",
-        "http-server",
         "HTTP_SERVER",
     ] {
-        let bad = ResolvedDependency { name, ..DEP };
-        assert_eq!(
-            validate_dependencies(&["pdf-core"], &[DEP, bad]),
-            Err(Forbidden)
-        );
-        let classified = ResolvedDependency {
+        assert_rejected_label(name, DependencyError::Forbidden);
+    }
+}
+
+#[test]
+fn forbidden_families_match_whole_segments_anywhere() -> Result<(), DependencyError> {
+    for name in [
+        "egui-winit",
+        "egui-wgpu",
+        "pdf-egui",
+        "eframe-web",
+        "pdf_EFRAME_core",
+        "winit-core",
+        "pdf-winit",
+        "artcraft-account-client",
+        "pdf-artcraft-account",
+        "suite-account-client",
+        "pdf_suite-ACCOUNT_core",
+        "cloud-sync",
+        " CLOUD_storage ",
+        "craft-cloud",
+        "artcraft-cloud",
+        "pdf-cloud-sync",
+        "tiny-http-server",
+        "http-server-core",
+        "tiny_HTTP_server_core",
+    ] {
+        assert_rejected_label(name, DependencyError::Forbidden);
+    }
+    for name in [
+        "pdf2_cloudless",
+        "egui2-eframe2-winit2",
+        "http-client-server",
+        "suite-local-account",
+        "artcraft-accounting",
+        "craft-libs-extra",
+    ] {
+        let dep = ResolvedDependency {
+            name,
             classes: &[name],
             ..DEP
         };
-        assert_eq!(
-            validate_dependencies(&["pdf-core"], &[classified]),
-            Err(Forbidden)
-        );
-        assert_eq!(validate_dependencies(&[name], &[DEP]), Err(Forbidden));
+        validate_dependencies(&[name], &[dep])?;
     }
+    Ok(())
+}
+
+#[test]
+fn build_requires_reviewed_names_and_bounded_inventories() -> Result<(), DependencyError> {
+    use DependencyError::*;
     assert_eq!(validate_dependencies(&["other"], &[DEP]), Err(Unlisted));
-    for name in ["", " ", "e gui", "cloud - api", &"x".repeat(129)] {
-        let bad = ResolvedDependency { name, ..DEP };
-        assert_eq!(
-            validate_dependencies(&["pdf-core"], &[bad]),
-            Err(InvalidInventory)
-        );
-    }
     assert_eq!(validate_dependencies(&[], &[DEP]), Err(InvalidInventory));
     assert_eq!(
         validate_dependencies(&["pdf-core"], &[]),
@@ -326,10 +414,9 @@ fn render_bounds_reject_nonfinite_and_invalid_values() -> Result<(), Error> {
         ] {
             assert_eq!(view.begin(request, EXTENT), Err(Error::InvalidScale));
         }
-        assert_eq!(
-            view.begin(RENDER, Point { x: value, ..EXTENT }),
-            Err(Error::InvalidGeometry)
-        );
+        for extent in [Point { x: value, ..EXTENT }, Point { y: value, ..EXTENT }] {
+            assert_eq!(view.begin(RENDER, extent), Err(Error::InvalidGeometry));
+        }
     }
     for (zoom, dpi) in [(0.09, 96.0), (8.01, 96.0), (1.0, 35.0), (1.0, 601.0)] {
         assert_eq!(
@@ -679,18 +766,28 @@ fn all_four_p01_groups_are_required_and_every_tile_must_pass() {
         };
         assert_eq!(evaluate(&evidence, 1000), Verdict::Fail);
     }
-    for width in [0, 4097, u32::MAX] {
-        let tile = Tile { width, ..TILE };
-        let invalid = Comparison {
-            phase_a: tile,
-            phase_b: tile,
-            ..EXACT
-        };
-        let evidence = Corpus {
-            cjk: &[invalid],
-            ..corpus()
-        };
-        assert_eq!(evaluate(&evidence, 0), Verdict::Fail);
+    for size in [0, 4097, u32::MAX] {
+        for tile in [
+            Tile {
+                width: size,
+                ..TILE
+            },
+            Tile {
+                height: size,
+                ..TILE
+            },
+        ] {
+            let invalid = Comparison {
+                phase_a: tile,
+                phase_b: tile,
+                ..EXACT
+            };
+            let evidence = Corpus {
+                cjk: &[invalid],
+                ..corpus()
+            };
+            assert_eq!(evaluate(&evidence, 0), Verdict::Fail);
+        }
     }
 }
 

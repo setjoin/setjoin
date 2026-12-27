@@ -1,4 +1,6 @@
-use crate::craft_sidecar_catalog::FORBIDDEN_DEP_CLASSES;
+use crate::craft_sidecar_catalog::{
+    EXCLUDED_AGPL_APPS, EXCLUDED_NON_APP_REPOS, FORBIDDEN_DEP_CLASSES,
+};
 use crate::sidecar_admin_policy::ResolvedDependency;
 
 const MAX_DEPENDENCIES: usize = 512;
@@ -22,18 +24,39 @@ fn normalized(label: &str) -> Result<String, DependencyError> {
         return Err(DependencyError::InvalidInventory);
     }
     let label = label.trim();
-    if label.is_empty()
-        || !label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    if label
+        .split(['-', '_'])
+        .any(|segment| segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_alphanumeric()))
     {
         return Err(DependencyError::InvalidInventory);
     }
     let name = label.to_ascii_lowercase().replace('_', "-");
-    if FORBIDDEN_DEP_CLASSES.contains(&name.as_str()) || name.starts_with("cloud-") {
+    if forbidden(&name) {
         return Err(DependencyError::Forbidden);
     }
     Ok(name)
+}
+
+fn forbidden(name: &str) -> bool {
+    if FORBIDDEN_DEP_CLASSES.contains(&name)
+        || EXCLUDED_AGPL_APPS.contains(&name)
+        || EXCLUDED_NON_APP_REPOS.contains(&name)
+    {
+        return true;
+    }
+    let mut previous = "";
+    for segment in name.split('-') {
+        if matches!(segment, "egui" | "eframe" | "winit" | "cloud")
+            || matches!(
+                (previous, segment),
+                ("artcraft", "account") | ("suite", "account") | ("http", "server")
+            )
+        {
+            return true;
+        }
+        previous = segment;
+    }
+    false
 }
 
 // Match complete expressions under the Office sidecar MIT policy. This
