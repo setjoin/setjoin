@@ -512,6 +512,29 @@ describe('ChatApp', () => {
 			expect(joinChannel.mock.calls).toEqual([[5, expect.any(Function)]]);
 		});
 
+		it('keeps an in-flight join locked when a reopened browse is denied and retried', async () => {
+			verified();
+			const pending = Promise.withResolvers<void>();
+			joinChannel.mockReturnValueOnce(pending.promise);
+			browseChannels.mockResolvedValueOnce([first])
+				.mockRejectedValueOnce(refusal(403))
+				.mockResolvedValueOnce([first, second]);
+			await emptyChat();
+			await browse();
+			await fireEvent.click((await channel(first.name)).getByRole('button', { name: /Join/ }));
+			await close();
+			const dialog = await browse();
+			expect(await dialog.findByRole('alert')).toBeVisible();
+			expect(dialog.queryByText(first.name)).toBeNull();
+			await fireEvent.click(dialog.getByRole('button', { name: /retry/i }));
+			const random = await channel(first.name);
+			expect(random.getByRole('button', { name: /Joining/ })).toBeDisabled();
+			expect((await channel(second.name)).getByRole('button', { name: /Join/ })).toBeEnabled();
+			pending.resolve();
+			expect(await random.findByText('Joined')).toBeVisible();
+			expect(joinChannel).toHaveBeenCalledTimes(1);
+		});
+
 		it('requires a fresh membership read after an ambiguous join without replaying it', async () => {
 			verified();
 			browseChannels.mockResolvedValueOnce([first]).mockResolvedValueOnce([{ ...first, joined: true }]);

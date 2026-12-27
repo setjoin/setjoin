@@ -15,6 +15,15 @@
 		if (!condition) throw new Error('invalid-xlsx');
 	}
 
+	export function parseActiveTab(saved: string | null | undefined, count: number) {
+		// Match Rust str::trim and u32 decimal parsing, including an optional plus.
+		if (saved == null) return 0;
+		const digits = /^\p{White_Space}*\+?(\d+)\p{White_Space}*$/u.exec(saved)?.[1];
+		const index = Number(digits);
+		requireValid(index < count);
+		return index;
+	}
+
 	// Native open returns a ZIP, not a grid model. Read only the XML needed for
 	// inspection, within the native XLSX handoff limits. Never re-encode a preview.
 	function workbookParts(content: string) {
@@ -105,6 +114,8 @@
 		let remaining = 8192;
 		const tabs = workbook.querySelectorAll('sheets > sheet');
 		requireValid(tabs.length && tabs.length <= 32);
+		const saved = workbook.querySelector('bookViews > workbookView')?.getAttribute('activeTab');
+		const activeIndex = parseActiveTab(saved, tabs.length);
 		for (const tab of tabs) {
 			signal.throwIfAborted();
 			const id = tab.getAttribute('r:id');
@@ -143,9 +154,9 @@
 				cells[address] = cell;
 			}
 			requireValid(!tab.hasAttribute('state') || tab.getAttribute('state') === 'visible');
-			sheets.push({ id, name, cells });
+			sheets.push({ id, name, cells, active: sheets.length === activeIndex });
 		}
-		return { sheets, errors, names };
+		return { sheets, errors, names, activeIndex };
 	}
 </script>
 
@@ -235,7 +246,10 @@
 		if (login.aborted) return revoke();
 		login.addEventListener('abort', revoke, { once: true });
 		void openWorkbook(fileId, signal).then(book => {
-			if (!signal.aborted) current = book;
+			if (!signal.aborted) {
+				sheetIndex = book.preview.activeIndex;
+				current = book;
+			}
 		}).catch(error => {
 			if (!signal.aborted) fail(error);
 		});
@@ -254,7 +268,7 @@
 			book.signal.throwIfAborted();
 			const preview = await previewWorkbook(result.contentBase64, book.signal);
 			if (!book.signal.aborted) {
-				sheetIndex = 0;
+				sheetIndex = preview.activeIndex;
 				address = 'A1';
 				current = { ...book, preview, content: result.contentBase64,
 					changed: result.contentBase64 !== book.content };
@@ -281,7 +295,7 @@
 			if (!book.signal.aborted) {
 				current = { ...book, changed: false, pin: { nodeId, family,
 					versionId: receipt.versionId, versionToken: receipt.versionToken } };
-				sheetIndex = 0;
+				sheetIndex = book.preview.activeIndex;
 				address = 'A1';
 			}
 		} catch (error) {

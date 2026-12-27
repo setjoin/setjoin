@@ -126,8 +126,18 @@ impl<G: AuthzKeySource + 'static> PushPolicyGate for PolicyGate<G> {
     }
 }
 
+/// Revalidate the session at upgrade and before dispatching a JMAP request.
+pub type SessionPreflight =
+    for<'a> fn(
+        &'a setjoin_authz::principals::TxFactory,
+        &'a setjoin_authz::Authorized,
+        &'a RequestContext,
+    )
+        -> crate::ports::BoxFuture<'a, Option<setjoin_authz::principals::UserPrincipal>>;
+
 pub struct WebSocketRoute {
     pub commands: Arc<JmapCommands>,
+    pub preflight: Option<SessionPreflight>,
     pub hub: Arc<super::hub::PushHub>,
     pub sync_hub: Option<Arc<super::sync_hub::SyncWakeupHub>>,
     pub(super) disable_sync_hub: bool,
@@ -199,6 +209,7 @@ impl WebSocketRoute {
     ) -> Self {
         Self {
             commands,
+            preflight: None,
             hub: super::hub::PushHub::new(direct_dsn.clone()),
             sync_hub: None,
             disable_sync_hub: false,
@@ -266,6 +277,7 @@ impl WebSocketRoute {
         mut request: Request<Body>,
         context: RequestContext,
     ) -> BoxFuture<Response<Body>> {
+        let preflight = self.preflight;
         let (commands, hub, sync_hub, registry, clients, gate) = (
             self.commands.clone(),
             self.hub.clone(),
@@ -435,6 +447,23 @@ impl WebSocketRoute {
                 }
             };
             let identity = admission.to_push_identity();
+            let Some(mailbox_id) = admission.primary_mailbox() else {
+                return plain(
+                    &request,
+                    &context,
+                    StatusCode::FORBIDDEN,
+                    "no primary mailbox\n",
+                );
+            };
+            if preflight.is_some()
+                && super::ws_request::authorize(
+                    &commands, &identity, &context, mailbox_id, preflight,
+                )
+                .await
+                .is_none()
+            {
+                return problem_response(&request, &context, 403, "forbidden", "");
+            }
             let has = |name: &str, want: &str| {
                 request
                     .headers()
@@ -489,14 +518,6 @@ impl WebSocketRoute {
                 return response;
             }
             let user = admission.user_id();
-            let Some(mailbox_id) = admission.primary_mailbox() else {
-                return plain(
-                    &request,
-                    &context,
-                    StatusCode::FORBIDDEN,
-                    "no primary mailbox\n",
-                );
-            };
             let mailbox = mailbox_id.get();
             let Ok(actor) = ActorId::new(user) else {
                 return plain(
@@ -953,7 +974,9 @@ impl WebSocketRoute {
                             };
                             super::sync_hub::format_scope_detach_response(env.id.as_deref().unwrap_or_default(), &detached)
                         }
-                        "Request" => super::ws_request::execute(&commands, &identity, &env).await,
+                        "Request" => super::ws_request::execute(
+                            &commands, &identity, &env, &context, mailbox_id, preflight,
+                        ).await,
                         _=>r#"{"@type":"error","type":"urn:ietf:params:jmap:error:unknownType","status":400,"detail":"unknown @type"}"#.to_owned(),
                     };
                     if socket.send(Message::Text(reply.into())).await.is_err() {

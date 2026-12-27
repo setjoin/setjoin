@@ -142,19 +142,47 @@ pub fn decode(data: &[u8]) -> Result<Envelope, String> {
 pub const CORE: &str = "urn:ietf:params:jmap:core";
 pub const MAIL: &str = "urn:ietf:params:jmap:mail";
 
-pub async fn execute(
+pub(super) async fn authorize(
+    commands: &super::JmapCommands,
+    identity: &setjoin_authz::push::PushIdentity,
+    ctx: &crate::RequestContext,
+    mailbox: setjoin_contracts::ids::MailboxId,
+    preflight: Option<super::push::SessionPreflight>,
+) -> Option<setjoin_authz::Authorized> {
+    let authorized = commands.admission.command_authorization(identity).await?;
+    if let Some(check) = preflight {
+        // The primary mailbox must still match the one bound to the socket.
+        if authorized.context().mailbox_id() != mailbox.get() {
+            return None;
+        }
+        check(&commands.tx_factory, &authorized, ctx).await?;
+    }
+    Some(authorized)
+}
+
+pub(super) async fn execute(
     commands: &super::JmapCommands,
     identity: &setjoin_authz::push::PushIdentity,
     env: &Envelope,
+    ctx: &crate::RequestContext,
+    mailbox: setjoin_contracts::ids::MailboxId,
+    preflight: Option<super::push::SessionPreflight>,
 ) -> String {
     let id = env.id.as_deref();
+    let Some(authorized) = authorize(commands, identity, ctx, mailbox, preflight).await else {
+        return if preflight.is_some() {
+            request_error_status(id, "forbidden", 403, "")
+        } else {
+            request_error_status(id, "serverFail", 500, "internal error")
+        };
+    };
     let batch = match super::Batch::validate(&env.using, env.calls.as_deref()) {
         Ok(batch) => batch,
         Err(error) => return error.websocket(id),
     };
-    let Some(authorized) = commands.admission.command_authorization(identity).await else {
-        return request_error_status(id, "serverFail", 500, "internal error");
-    };
+    if !batch.permits(&authorized) {
+        return request_error_status(id, "forbidden", 403, "");
+    }
     let session = authorized.session_state().encode();
     let (_, outcome) = commands
         .execute_batch_verified(&authorized, "", batch, false)
