@@ -4024,6 +4024,7 @@ const en: Record<string, string> = {
   "admin.migration_admin.source.saved": "Saved",
   "admin.migration_admin.source.rejected": "Rejected — settings were not saved. Check the values and try again.",
   "admin.migration_admin.source.unconfirmed": "Unconfirmed — the save result is unknown. Your input was kept; retry to confirm.",
+  "admin.migration_admin.source.ews_save_required": "Select an authentication mode and save the EWS configuration before starting migration.",
   "admin.migration_admin.source.ews_password_required": "Rejected — enter the service account password to save. Saving without it would clear the stored credential.",
   "admin.migration_admin.source.test_connected": "Connected: Connection successful",
   "admin.migration_admin.source.test_failed": "Failed: Connection failed — check the settings and try again.",
