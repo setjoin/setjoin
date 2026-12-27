@@ -7,7 +7,6 @@ use std::f64::consts::FRAC_2_SQRT_PI;
 
 const NUM: &str = "#NUM!";
 const VALUE: &str = "#VALUE!";
-const DIV_ZERO: &str = "#DIV/0!";
 
 pub type MathResult<T> = Result<T, &'static str>;
 
@@ -16,7 +15,7 @@ fn finite(x: f64) -> MathResult<f64> {
 }
 
 fn component(text: &str) -> MathResult<f64> {
-    finite(text.parse().map_err(|_| VALUE)?)
+    finite(text.parse().map_err(|_| NUM)?)
 }
 
 struct Complex {
@@ -35,7 +34,7 @@ impl Complex {
                 unit: None,
             });
         };
-        let body = text.strip_suffix(unit).ok_or(VALUE)?;
+        let body = text.strip_suffix(unit).ok_or(NUM)?;
         // Ignore a leading sign and signs inside decimal exponents.
         let separator = body
             .bytes()
@@ -43,7 +42,7 @@ impl Complex {
             .position(|(prev, ch)| matches!(ch, b'+' | b'-') && !matches!(prev, b'e' | b'E'));
         let (re, imaginary) = match separator {
             Some(i) => {
-                let (left, right) = body.split_at_checked(i + 1).ok_or(VALUE)?;
+                let (left, right) = body.split_at_checked(i + 1).ok_or(NUM)?;
                 (component(left)?, right)
             }
             None => (0.0, body),
@@ -137,7 +136,7 @@ enum Operation {
 fn divide(a: f64, b: f64, c: f64, d: f64) -> MathResult<(f64, f64)> {
     let scale = c.abs().max(d.abs());
     if scale == 0.0 {
-        return Err(DIV_ZERO);
+        return Err(NUM);
     }
     // Normalize before squaring, even for subnormal divisors. For large
     // quotients divide by the norm early to leave room for the addition.
@@ -401,7 +400,7 @@ mod tests {
             "", "+", "-", "I", "-J", "1+2", "1 +2i", "1+2 i", "2j ", "1+-i", "2--j", "i3", "2ii",
             "2ij", "1e-i", "1e+2e3j", "3+4k", "π+i", "1−2i", "1\0j",
         ] {
-            assert_eq!(imreal(input), Err("#VALUE!"), "{input:?}");
+            assert_eq!(imreal(input), Err("#NUM!"), "{input:?}");
         }
         assert_eq!(imsum(&["j", "-j", "i"]), Err("#VALUE!"));
         assert_eq!(improduct(&["0i", "1+j"]), Err("#VALUE!"));
@@ -431,7 +430,7 @@ mod tests {
         );
         assert_eq!(imdiv("1e308+1e308i", "1+i"), complex(1e308, 0.0, None));
         for zero in ["0", "-0", "-0j", "0+0i"] {
-            assert_eq!(imdiv("1", zero), Err("#DIV/0!"));
+            assert_eq!(imdiv("1", zero), Err("#NUM!"));
         }
     }
 

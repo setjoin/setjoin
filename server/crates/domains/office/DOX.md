@@ -855,9 +855,9 @@ reference values from scalar arguments independently of the
 It adds no workbook dispatch or runtime wiring. Complex text accepts decimal
 and exponent components with an optional lowercase `i` or `j`. Plain reals
 carry no suffix preference. `IMSUM` and `IMPRODUCT` take 1–255 operands.
-The verifier returns `#VALUE!` for malformed text or conflicting suffixes,
-`#DIV/0!` for a zero divisor and `#NUM!` for non-finite values, undefined
-arguments or failure to converge.
+The verifier returns `#VALUE!` for invalid `COMPLEX` suffixes or conflicting
+units and `#NUM!` for malformed text, a zero divisor, non-finite values,
+undefined arguments or failure to converge.
 
 `BESSELJ` truncates nonnegative orders through 100,000 and accepts |x| ≤ 1024.
 It uses a bounded power series through |x| = 8 and checks agreement between
