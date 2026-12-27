@@ -48,6 +48,7 @@ pub mod mailbox_move_guard;
 pub mod mailbox_move_plan;
 pub mod mailbox_oof_external_ban_guard;
 pub mod mailbox_oof_external_cap_guard;
+pub mod mailbox_pop_access_ban_guard;
 pub mod mailbox_quota;
 pub mod mailbox_quota_warn_guard;
 pub mod mailbox_quota_warning_pin_guard;

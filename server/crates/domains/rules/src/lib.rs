@@ -82,6 +82,7 @@ pub mod transport_journal_exclude_cap_guard;
 pub mod transport_mod_sender_pin_guard;
 pub mod transport_priority_downgrade_guard;
 pub mod transport_priority_order_guard;
+pub mod transport_priority_spoof_ban_guard;
 pub mod transport_redirect_ext_cap_guard;
 pub mod transport_redirect_hop_cap_guard;
 pub mod transport_redirect_loop_hdr_guard;

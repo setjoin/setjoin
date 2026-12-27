@@ -31,6 +31,7 @@ pub mod compliance_journal_encrypt_guard;
 pub mod compliance_journal_ndr_pin_guard;
 pub mod compliance_journal_wrap_pin_guard;
 pub mod compliance_lit_hold_quota_guard;
+pub mod compliance_litigation_export_ack_guard;
 pub mod compliance_pst_import_pin_guard;
 pub mod compliance_retention_label_guard;
 pub mod compliance_retention_lock_pin_guard;
