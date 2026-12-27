@@ -484,7 +484,8 @@ mod tests {
             Err(Forbidden)
         );
         let mut guard = issued();
-        let non_terminal = snapshot(&[b]);
+        let bindings = [b];
+        let non_terminal = snapshot(&bindings);
         for bad in [
             owner,
             Session {
