@@ -13,6 +13,7 @@ pub mod key_usage_constraint_guard;
 pub mod ocsp_nonce_freshness_guard;
 pub mod ocsp_responder_pin_guard;
 pub mod ocsp_staple_freshness_guard;
+pub mod pkcs10_key_usage_floor_guard;
 pub mod pkcs12_import_budget_guard;
 pub mod scep_csr_policy_guard;
 pub mod self_signed;

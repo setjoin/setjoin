@@ -60,6 +60,7 @@ pub use setjoin_mime as mimeutil;
 pub mod private_policy;
 pub mod pst_header;
 pub mod public_folder_acl_depth_guard;
+pub mod public_folder_post_rate_guard;
 pub mod public_folder_quota_guard;
 pub mod recoverable_items;
 pub mod recoverable_items_quota_guard;

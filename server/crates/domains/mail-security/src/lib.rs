@@ -50,6 +50,7 @@ pub mod quarantine_ttl_guard;
 pub mod queue;
 pub mod received;
 pub mod smime;
+pub mod smime_algo_downgrade_guard;
 pub mod smime_cert_chain_guard;
 pub mod spam;
 pub mod spam_model;
