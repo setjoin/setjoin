@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FetchLike } from '../../../../../webmail/src/lib/drive/sync/types.js';
 import type { NativeBinding } from '../native.js';
 import { MirrorService, TRAY_STRINGS, makeDriveMirrorHandlers, normalizeLocale } from './service.js';
+import { WindowsRoots } from './windowsRoot.js';
 import { FakeDriveServer } from './testing/fakeDriveServer.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -173,6 +174,35 @@ describe('MirrorService', () => {
 	afterEach(async () => {
 		await rm(mirrorBase, { recursive: true, force: true });
 		await rm(userDataDir, { recursive: true, force: true });
+	});
+
+	it('requires an authenticated regular space and never falls back to its display name on refusal', async () => {
+		const choose = vi.fn(async () => undefined);
+		const windowsRoots = new WindowsRoots(userDataDir, {
+			choose, review: async () => true, failed: async () => {},
+		});
+		const native = sqliteBackedNative();
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, windowsRoots,
+			fetchFn: fakeFetch([{ id: 1, name: 'Same' }, { id: 2, name: 'Same', classification: 'secure' }]),
+			deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+		});
+		const origin = 'https://drive.example.test';
+		const expires = new Date(Date.now() + 3600000).toISOString();
+		try {
+			await svc.addWindowsRoot(origin, fakeJwt(11), expires, 2);
+			await svc.addWindowsRoot(origin, fakeJwt(11), expires, 3);
+			expect(choose).not.toHaveBeenCalled();
+			await svc.addWindowsRoot(origin, fakeJwt(11), expires, 1);
+			expect(choose).toHaveBeenCalledTimes(1);
+			expect(svc.activeRoots()).toEqual([]);
+			expect(await readdir(mirrorBase)).toEqual([]);
+			await expect(svc.configure({ serverOrigin: 'https://other.example.test', spaces: [] })).rejects.toThrow('origin');
+			await expect(svc.refreshToken(fakeJwt(12), expires)).rejects.toThrow('account');
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
 	});
 
 	it('status() never throws when unconfigured and reports empty (list fields never null)', async () => {
@@ -592,6 +622,118 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			return forward();
 		};
 	}
+
+	it.each([
+		'membership loss', 'poll loss', 'snapshot loss', 'restart loss', 'unverified root',
+		'invalid list', 'invalid role', 'invalid classification', 'folder re-inclusion', 'reselection',
+	])('reconciles Windows roots on %s without a content change', async (scenario) => {
+		const native = sqliteBackedNative();
+		const server = new FakeDriveServer();
+		server.addSpace(1, 'Team');
+		const create = async (name: string, kind: string, parentId: number | null) => {
+			const response = await server.fetch('/nodes', {
+				method: 'POST', body: JSON.stringify({ spaceId: 1, name, kind, parentId }),
+			});
+			return ((await response.json()) as { id: number }).id;
+		};
+		const folder = await create('docs', 'folder', null);
+		const file = await create('memo.txt', 'file', folder);
+		const bytes = new TextEncoder().encode('memo');
+		const sha = createHash('sha256').update(bytes).digest('hex');
+		await server.fetch(`/chunks/${sha}?space=1`, { method: 'PUT', body: bytes });
+		await server.fetch(`/files/${file}/versions`, {
+			method: 'POST', body: JSON.stringify({
+				contentSha256: sha, size: bytes.length, baseVersionId: null,
+				manifest: [{ sha256: sha, size: bytes.length }], deviceLabel: 'other-device',
+			}),
+		});
+		const windowsRoots = new WindowsRoots(userDataDir, {
+			choose: async () => mirrorBase, review: async () => true, failed: async () => {},
+		});
+		vi.spyOn(windowsRoots, 'select').mockImplementation(async ({ http }) => ({
+			root: mirrorBase,
+			async refresh() {
+				await http.visibilitySnapshot(1, '0', null);
+			},
+			includes: () => true, check: async () => {},
+		}));
+		let admitted = true;
+		const verified = vi.spyOn(windowsRoots, 'revokedRoots').mockImplementation(async (_, __, missing) =>
+			missing(1) && scenario !== 'unverified root' ? [{ spaceId: 1, root: mirrorBase }] : []);
+		const forward = wrapFakeDriveForService(server);
+		const start = () => new MirrorService({
+			native, userDataDir, mirrorBase, windowsRoots,
+			serverOrigin: 'https://drive.example.test',
+			fetchFn: async (input, init) => {
+				const endpoint = new URL(input).pathname;
+				if (!admitted && endpoint.endsWith('/spaces')) {
+					if (scenario.startsWith('invalid')) {
+						const [space] = await (await forward(input, init)).json() as [{ id: number }];
+						if (scenario === 'invalid role') return jsonResponse([{ ...space, id: 2, role: 'unknown' }]);
+						if (scenario === 'invalid classification') return jsonResponse([{ ...space, id: 2, classification: 'unknown' }]);
+						return jsonResponse([{ ...space, id: '1' }]);
+					}
+					return jsonResponse([]);
+				}
+				if (!admitted && endpoint.endsWith(scenario === 'poll loss' ? '/access-invalidations' : '/visibility-snapshot')) {
+					return jsonResponse({}, 404);
+				}
+				return forward(input, init);
+			},
+			deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+		});
+		let svc = start();
+		const deselect = () => svc.configure({ serverOrigin: 'https://drive.example.test', spaces: [] });
+		const configure = async (excludes: string[]) => {
+			await svc.configure({ serverOrigin: 'https://drive.example.test',
+				spaces: [{ spaceId: 1, excludes, acceptUnmanagedAclRisk: true }] });
+			await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3600000).toISOString());
+			await svc.flushSyncCoordinator();
+		};
+		const target = path.join(mirrorBase, 'docs', 'memo.txt');
+		try {
+			if (scenario === 'folder re-inclusion' || scenario === 'reselection') {
+				await configure(['docs']);
+				await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+				if (scenario === 'reselection') await deselect();
+				await configure([]);
+				expect(await readFile(target, 'utf8')).toBe('memo');
+			} else {
+				await configure([]);
+				expect(await readFile(target, 'utf8')).toBe('memo');
+				admitted = false;
+				if (scenario === 'restart loss') {
+					await svc.stop();
+					svc = start();
+					await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3600000).toISOString());
+				} else if (scenario === 'poll loss' || scenario === 'snapshot loss' || scenario.startsWith('invalid')) {
+					await svc['pollOnce']();
+					if (scenario.startsWith('invalid')) {
+						await configure([]);
+						expect(svc.activeRoots()).toEqual([mirrorBase]);
+						expect(await readFile(target, 'utf8')).toBe('memo');
+						expect(native.db.prepare('SELECT 1 FROM dc_mirror WHERE node_id = ?').get(file)).toBeDefined();
+						return;
+					}
+				} else {
+					verified.mockClear();
+					await configure([]);
+				}
+				expect(svc.activeRoots()).toEqual([]);
+				if (scenario === 'unverified root') {
+					expect(verified.mock.calls.some(([, , missing]) => missing(1))).toBe(true);
+					expect(await readFile(target, 'utf8')).toBe('memo');
+					expect(native.db.prepare('SELECT 1 FROM dc_mirror WHERE node_id = ?').get(file)).toBeDefined();
+					return;
+				}
+				await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+				expect(native.db.prepare('SELECT 1 FROM dc_mirror WHERE node_id = ?').get(file)).toBeUndefined();
+			}
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
+	});
 
 	it('reconciles a lost-response create returning BZ260 without overwriting the server node or wedging later files', async () => {
 		const native = sqliteBackedNative();

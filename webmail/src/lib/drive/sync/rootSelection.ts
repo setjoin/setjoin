@@ -1,6 +1,5 @@
 // rootSelection.ts — pure root-selection and preflight policy for the desktop
-// Drive mirror on Windows (#1000, candidate module: not wired to the Electron
-// service yet).
+// Drive mirror on Windows (#1000, Electron's drive/windowsRoot.ts).
 //
 // This file deliberately contains NO filesystem, Electron, Node, Svelte or
 // network imports. A native probe collects one immutable observation
@@ -276,6 +275,7 @@ export type ExcludedReason =
 	| 'content-unconfirmed'
 	| 'size-unconfirmed'
 	| 'unsafe-local-name'
+	| 'selective-sync'
 	| 'reserved-local-name';
 
 export interface ExcludedFile {
@@ -295,7 +295,7 @@ export interface StorageAffectedFile {
 /** What the member must be able to see before committing: required space and,
  *  on a shortfall, the files that cannot be covered. */
 export interface StorageRequirement {
-	/** Sum of `bytes` for every file in the preflight download scope. When the
+	/** Sum of `bytes` for files requiring new allocation. When the
 	 *  sum would exceed a safe integer this is the safe partial sum and
 	 *  `size-unconfirmed` blocks the decision. */
 	requiredBytes: number;
@@ -728,7 +728,14 @@ function normalizeFreeBytes(value: unknown): number | null {
  * computed byte requirement and exclusion/permission ledger so the UI can
  * explain the outcome and list affected files.
  */
-export function preflightRootSelection(request: RootSelectionRequest): RootSelectionDecision {
+export function preflightRootSelection(
+	request: RootSelectionRequest,
+	local?: {
+		excludes: readonly string[];
+		/** Exact indexed versions already resident on this volume need no new allocation. */
+		resident: ReadonlyMap<number, PlannedDownload>;
+	},
+): RootSelectionDecision {
 	// The function is total: a stale/native caller may hand over a missing or
 	// non-object request. Treat that as an empty request so every required
 	// observation is reported missing (fail closed) instead of throwing.
@@ -1024,6 +1031,10 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 			continue;
 		}
 		explicitDownloadSeen = true;
+		if (local?.excludes.some((prefix) => relPath === prefix || relPath.startsWith(prefix + '/'))) {
+			exclude('selective-sync');
+			continue;
+		}
 
 		const headVersionId = node.headVersionId;
 		const contentSha256 = node.contentSha256;
@@ -1161,9 +1172,14 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 
 	candidates.sort((a, b) => compareText(a.relPath, b.relPath) || a.nodeId - b.nodeId);
 
+	const pending = candidates.filter((file) => {
+		const prior = local?.resident.get(file.nodeId);
+		return !prior || prior.nodeId !== file.nodeId || prior.spaceId !== spaceId || prior.relPath !== file.relPath ||
+			prior.headVersionId !== file.headVersionId || prior.contentSha256 !== file.contentSha256 || prior.bytes !== file.bytes;
+	});
 	let requiredBytes = 0;
 	let overflow = false;
-	for (const candidate of candidates) {
+	for (const candidate of pending) {
 		const next = requiredBytes + candidate.bytes;
 		if (!Number.isSafeInteger(next)) {
 			overflow = true;
@@ -1182,7 +1198,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 	if (freeBytes !== null && !overflow && requiredBytes > freeBytes) {
 		shortfallBytes = requiredBytes - freeBytes;
 		let remaining = freeBytes;
-		for (const candidate of candidates) {
+		for (const candidate of pending) {
 			if (candidate.bytes <= remaining) {
 				remaining -= candidate.bytes;
 			} else {
