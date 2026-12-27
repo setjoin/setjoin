@@ -32,13 +32,25 @@
 
 On HTTP startup, `SETJOIN_EXCHANGE_PROTOCOLS` overrides `RuntimeOptions.exchange_protocols`.
 Leave it unset for the all-off default. Use a comma-separated subset of
-`autodiscover`, `ews`, `eas`, `mapi_http`, `oab` and `drive_git`, or `all` alone.
+`autodiscover`, `ews`, `eas`, `mapi_http` and `oab`.
 Whitespace around names is allowed. Empty, repeated and unknown names fail startup.
 Disabled endpoints stay reserved ahead of the website fallback and return 404
 after normal CSRF and IP budget checks.
 These paths have no Edge registrations. Enabled requests retain URL validation
 and IP budgets. The gateway strips cookies and requires one explicit Authorization
 credential. The production policy gate checks the original method, URI and headers.
+
+EX13-02 Stage A (#1550, #1548) requires explicit selection in
+`SETJOIN_EXCHANGE_PROTOCOLS` and a separate operator setting for each
+qualification surface. Set `SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_EAS=1` for
+`eas` and `SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_OAB=1` for `oab`. Both default
+off and accept only the exact value `1`. Each requires the activated HTTPS
+listener with TLS 1.2 or 1.3, auth authority, production mailbox backend and
+HTTP policy gate. An injected service or provider fails this preflight.
+Startup rejects the entire selection on failure. The parser recognizes
+`drive_git` and `all`, but startup refuses both because Drive Git has no
+production binding. Authenticated and bound EAS and OAB requests return 501 while device
+enrollment and address book publication remain unavailable.
 
 For EX13-01 (#1549), [the HTTPS backend](src/exchange_backend.rs) uses the
 shared HTTP PolicyGate to verify a signed Bearer access token on every request.
@@ -47,17 +59,22 @@ the `setjoin_app` pool and group resolver. Under FORCE RLS it matches the
 signed email, actor, tenant, enabled primary mailbox, lifecycle, mail entitlement
 and sole active refresh generation (family and access JTI). Missing, disabled
 and revoked sessions receive the same 401 challenge. Client selectors cannot
-grant access to another mailbox. The header-only introspection provider remains
+grant access to another mailbox. `X-AnchorMailbox` and MAPI `MailboxId` must
+each be unique and match the bound address. Only the DNS domain ignores ASCII
+case. The header-only introspection provider remains
 available to library callers and cannot authorize a mailbox from OAuth status.
 
 Autodiscover uses the mailbox directory row and the configured `HOSTNAME` FQDN
-for HTTPS URLs. EWS and MAPI recheck the binding at dispatch. MAPI isolates
+for HTTPS URLs. Startup checks those URLs with the Autodiscover wire validator.
+EWS and MAPI recheck the binding at dispatch. MAPI isolates
 each request to its owner's mailbox and derives its DN from tenant and mailbox
 IDs. It grants no directory membership or persistent handles. Unsupported
-operations return protocol errors. EX13-02 through EX13-07 and EX13-09 through
-EX13-13 still own downstream dispatch, policy and operation support.
+EWS reads return 501 and unsupported MAPI Connect and NSPI operations return
+`MAPI_E_NO_SUPPORT`. A foreign mailbox DN returns 403.
 
-Full-request dispatch routes Autodiscover through `AutodiscoverOabService`.
+The runtime passes the original cookie-free request through service dispatch
+and preserves the validated HTTP `X-Request-ID` separately from MAPI
+`X-RequestId`. Full-request dispatch routes Autodiscover through `AutodiscoverOabService`.
 Both it and the gateway accept POX and SOAP POSTs plus authenticated v2 JSON GETs at
 `/autodiscover/autodiscover.json` with `Email` or a `/v1.0/{mailbox}` suffix.
 One `Protocol` selects the authorized mailbox's external EWS, MapiHttp or OAB URL.
@@ -99,8 +116,8 @@ share the Admin budget and return a 405 problem with `Allow: GET`.
   `READY=1`. When `SETJOIN_EXCHANGE_PROTOCOLS` and `options.exchange_protocols`
   are all off it is a no-op. Enabled surfaces require HTTPS, loaded TLS and
   `auth_authority`. The binary supplies the production factory and HTTP policy
-  gate. Library callers may supply an explicit `ServiceBackend`. Provider-only
-  wiring, EAS, OAB and Drive Git remain refused. Enabled surfaces mount strictly
+  gate. Library callers may supply an explicit `ServiceBackend` for Autodiscover,
+  EWS and MAPI. Provider-only wiring remains refused. Enabled surfaces mount strictly
   on the TLS `Gateway` clone and leave plaintext HTTP all-off. Live
   `GET /api/admin/exchange-protocols` status uses `Weak<HealthProbe>` attached
   only to that bound TLS listener (`unknown` when no probe is attached or once
@@ -117,8 +134,11 @@ exercise preflight with signed bearers and sealed principals.
 Run `cargo test --locked -p setjoind --test suite_serial_mailsec_jmap mounted_jmap_preflight_pg17`
 against disposable PostgreSQL 17 for the [mounted HTTP, WebSocket and upload cases](tests/jmap_email_oracle/preflight.rs).
 
+Run the `exchange_runtime_boot` and `exchange_backend` library tests for
+qualification settings, TLS, hostname validation and mailbox selectors.
 Run `REQUIRE_DB=1 cargo test --locked -p setjoind --test exchange_prod_backend_e2e`
-against disposable PG17 for HTTPS boot, primary mailbox isolation and revocation.
+against disposable PG17 for HTTPS boot, qualification refusals, request IDs,
+primary mailbox isolation and revocation.
 Run `cargo test --locked -p setjoind --test exchange_protocol_mount` from
 `server/` for TCP dispatch, challenges, revocation and disabled paths.
 The fixture uses a local PostgreSQL wire peer for sealed principal issuance.

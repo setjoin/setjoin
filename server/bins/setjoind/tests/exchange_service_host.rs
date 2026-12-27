@@ -4,6 +4,8 @@
 
 #[path = "exchange_nspi.rs"]
 mod exchange_nspi;
+#[path = "exchange_tls.rs"]
+mod exchange_tls;
 
 use super::*;
 use crate::{Config, Gateway, RouteTable};
@@ -59,7 +61,7 @@ use setjoin_http_wire::{
 use setjoin_mailboxes::oab_v4::{AddressList, Download};
 use std::{
     collections::BTreeMap,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
@@ -80,31 +82,43 @@ const PATHS: [&str; 10] = [SOAP, JSON, JSON_PATH, EWS, EAS, MAPI, NSPI, OAB, REF
 const DN: &str = "/o=Team/cn=A";
 
 struct Server {
-    addr: SocketAddr,
+    base: String,
     client: Client,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Server {
-    async fn start<F>(
-        serve: impl FnOnce(TcpListener, tokio::sync::oneshot::Receiver<()>) -> F,
-    ) -> Self
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
+    async fn start(provider: crate::exchange_protocols::BoundProvider) -> Self {
+        let gateway = Gateway::new(
+            Config {
+                trusted_proxies: Default::default(),
+                upstream_header_timeout: Duration::from_secs(5),
+                edge_limit: None,
+            },
+            RouteTable::default(),
+        )
+        .unwrap()
+        .with_exchange_protocols(ProtocolSurfaceFlags::ALL)
+        .with_bound_exchange(provider);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(serve(listener, done));
+        let (frontend, root) = exchange_tls::frontend();
+        let task = tokio::spawn(gateway.serve_tls_until(listener, frontend, async {
+            let _ = done.await;
+        }));
         let client = Client::builder()
             .no_proxy()
+            .http1_only()
+            .resolve("localhost", addr)
+            .add_root_certificate(root)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         Self {
-            addr,
+            base: format!("https://localhost:{}", addr.port()),
             client,
             stop,
             task,
@@ -113,7 +127,7 @@ impl Server {
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.client
-            .request(method, format!("http://{}{path}", self.addr))
+            .request(method, format!("{}{path}", self.base))
             .header("origin", "https://other.example.org")
     }
 
@@ -856,64 +870,21 @@ fn context() -> RequestContext {
 }
 
 async fn start_gateway(provider: Arc<ServiceExchangeHostProvider<Store>>) -> Server {
-    let gateway = Gateway::new(
-        Config {
-            trusted_proxies: Default::default(),
-            upstream_header_timeout: Duration::from_secs(5),
-            edge_limit: None,
-        },
-        RouteTable::default(),
-    )
-    .unwrap()
-    .with_exchange_protocols(ProtocolSurfaceFlags::ALL)
-    .with_exchange_host_provider(provider);
-    Server::start(move |listener, done| {
-        gateway.serve_until(listener, async {
-            let _ = done.await;
-        })
-    })
-    .await
+    Server::start(crate::exchange_protocols::BoundProvider::Explicit(provider)).await
 }
 
-// Exercise the full request path over HTTP, including the original query.
 async fn start_dispatch(provider: Arc<ServiceExchangeHostProvider<Store>>) -> Server {
-    use hyper::{server::conn::http1, service::service_fn};
-    use hyper_util::rt::TokioIo;
-    Server::start(move |listener, mut done| async move {
-        let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
-        let ctx = context();
-        loop {
-            let (stream, _) = tokio::select! {
-                _ = &mut done => break,
-                next = listener.accept() => next.unwrap(),
-            };
-            let service = service_fn(|request: Request<hyper::body::Incoming>| async {
-                let request = request.map(|body| body.map_err(Into::into).boxed());
-                let reply = provider
-                    .dispatch(&router, request, &ctx, "fixture")
-                    .await
-                    .unwrap_or_else(|denial| {
-                        let status = match denial {
-                            Unauthorized => StatusCode::UNAUTHORIZED,
-                            Forbidden => StatusCode::FORBIDDEN,
-                        };
-                        response::empty_response(status, ctx.identity.proto, "fixture")
-                    });
-                Ok::<_, std::convert::Infallible>(reply)
-            });
-            http1::Builder::new()
-                .keep_alive(false)
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-                .unwrap();
-        }
-    })
-    .await
+    Server::start(crate::exchange_protocols::BoundProvider::Service(provider)).await
 }
 
 async fn success(req: RequestBuilder) -> Bytes {
-    let reply = req.send().await.unwrap();
+    let reply = req
+        .header("x-request-id", "service-request")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(reply.status(), 200, "{}", reply.url());
+    assert_eq!(reply.headers()["x-request-id"], "service-request");
     reply.bytes().await.unwrap()
 }
 
@@ -1463,6 +1434,7 @@ async fn full_request_services_preserve_policy_and_git_version() {
             .ok()
             .unwrap();
         assert_eq!(reply.status(), 200, "{path}");
+        assert_eq!(reply.headers()["x-request-id"], "fixture");
         if path == REFS {
             let bytes = reply.into_body().collect().await.unwrap().to_bytes();
             assert!(std::str::from_utf8(&bytes)

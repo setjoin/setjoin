@@ -87,6 +87,7 @@ pub trait ExchangeHostProvider: Send + Sync {
 #[derive(Clone)]
 pub(crate) enum BoundProvider {
     Mailbox(Arc<crate::exchange_backend::ProductionExchangeBackend>),
+    Service(Arc<dyn crate::exchange_service_host::ExchangeService>),
     Explicit(Arc<dyn ExchangeHostProvider>),
 }
 
@@ -175,27 +176,35 @@ pub(super) async fn dispatch(
     };
     let challenge = match endpoint {
         Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => "Basic realm=\"setjoin-drive-git\"",
+        Endpoint::Eas if matches!(provider, BoundProvider::Mailbox(_)) => {
+            "Bearer realm=\"mailserver\""
+        }
         Endpoint::Eas => "Basic realm=\"mailserver\"",
         _ => "Negotiate, Bearer realm=\"mailserver\"",
     };
     let mapi = matches!(endpoint, Endpoint::Mapi);
-    let admission = match provider {
+    let result = match provider {
         BoundProvider::Mailbox(backend) => match gate {
-            Some(gate) => backend.authenticate(gate, endpoint, &mut req, ctx).await,
+            Some(gate) => backend.dispatch(gate, endpoint, req, ctx, &id).await,
             None => Err(ExchangeDenial::Unauthorized),
         },
+        BoundProvider::Service(service) => service.dispatch_request(endpoint, req, ctx, &id).await,
         BoundProvider::Explicit(provider) if credential(req.headers()).is_some() => {
-            provider.authenticate(endpoint, req.headers(), ctx).await
+            match provider.authenticate(endpoint, req.headers(), ctx).await {
+                Ok(mut session) if session.admits(endpoint) => {
+                    req.extensions_mut().insert(session.authenticated);
+                    Ok(router.dispatch(req, ctx, &id, session.host.as_mut()).await)
+                }
+                Ok(_) => Err(ExchangeDenial::Forbidden),
+                Err(denial) => Err(denial),
+            }
         }
         BoundProvider::Explicit(_) => Err(ExchangeDenial::Unauthorized),
     };
-    let mut reply = match admission {
-        Ok(mut session) if session.admits(endpoint) => {
-            req.extensions_mut().insert(session.authenticated);
-            router.dispatch(req, ctx, &id, session.host.as_mut()).await
-        }
+    let mut reply = match result {
+        Ok(reply) => reply,
         Err(ExchangeDenial::Unauthorized) => reject(StatusCode::UNAUTHORIZED),
-        _ => reject(StatusCode::FORBIDDEN),
+        Err(ExchangeDenial::Forbidden) => reject(StatusCode::FORBIDDEN),
     };
     if reply.status() == StatusCode::UNAUTHORIZED {
         reply.headers_mut().remove(ALLOW);
@@ -212,6 +221,15 @@ pub(super) async fn dispatch(
         reply
             .headers_mut()
             .insert("x-responsecode", HeaderValue::from_static("1"));
+    }
+    with_request_id(reply, &id)
+}
+
+// Some protocol adapters emit their own responses without an HTTP ID.
+// MAPI's X-RequestId is a separate protocol field.
+pub(super) fn with_request_id(mut reply: Response<Body>, id: &str) -> Response<Body> {
+    if let Ok(value) = HeaderValue::from_str(id) {
+        reply.headers_mut().insert("x-request-id", value);
     }
     reply
 }

@@ -15,11 +15,13 @@ use tokio::net::TcpListener;
 use crate::exchange_backend::ProductionExchangeBackend;
 use crate::exchange_protocols::BoundProvider;
 use crate::exchange_protocols_admin_http::{self, HealthProbe};
-use crate::exchange_service_host::{ExchangeBackend, ServiceExchangeHostProvider};
+use crate::exchange_service_host::{ExchangeBackend, ExchangeService, ServiceExchangeHostProvider};
 use crate::runtime::RuntimeOptions;
-use crate::{parse_exchange_protocols, ExchangeHostProvider, Gateway};
+use crate::{parse_exchange_protocols, Gateway};
 
 const PROTOCOLS: &str = "SETJOIN_EXCHANGE_PROTOCOLS";
+const ALLOW_EAS: &str = "SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_EAS";
+const ALLOW_OAB: &str = "SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_OAB";
 
 fn resolve(
     setting: Result<String, VarError>,
@@ -59,18 +61,13 @@ fn validate_gateway(flags: ProtocolSurfaceFlags, wiring: Wiring) -> Result<(), S
     if !wiring.backend {
         return Err(format!("{PROTOCOLS} requires an Exchange service backend"));
     }
-    // ServiceExchangeHostProvider::authenticate cannot authorize these
-    // endpoints. Never silently mount just the supported subset of a list.
-    if flags.eas || flags.oab || flags.drive_git {
-        return Err(format!(
-            "{PROTOCOLS} requires full-request dispatch for eas, oab and drive_git"
-        ));
+    if flags.drive_git {
+        return Err(format!("{PROTOCOLS} cannot mount drive_git"));
     }
     Ok(())
 }
 
-type BindAuthority =
-    Box<dyn FnOnce(Arc<dyn AuthAuthority>) -> Arc<dyn ExchangeHostProvider> + Send>;
+type BindAuthority = Box<dyn FnOnce(Arc<dyn AuthAuthority>) -> Arc<dyn ExchangeService> + Send>;
 
 /// A provider alone cannot prove that its optional backend is present.
 /// Erase the concrete backend type only after capturing a real backend.
@@ -121,21 +118,24 @@ impl ExchangeRuntimeBoot {
         frontend: Option<&Arc<Frontend>>,
         backend: Option<ServiceBackend>,
     ) -> Result<Option<Self>, String> {
-        Self::prepare_with_setting(options, frontend, backend, std::env::var(PROTOCOLS))
+        Self::prepare_with_env(options, frontend, backend, |name| std::env::var(name))
     }
 
-    fn prepare_with_setting(
+    fn prepare_with_env(
         options: &mut RuntimeOptions,
         frontend: Option<&Arc<Frontend>>,
         backend: Option<ServiceBackend>,
-        setting: Result<String, VarError>,
+        get: impl Fn(&str) -> Result<String, VarError>,
     ) -> Result<Option<Self>, String> {
+        let setting = get(PROTOCOLS);
+        let explicit = setting.is_ok();
         let flags = resolve(setting, options.exchange_protocols)?;
         validate_gateway(
             flags,
             Wiring {
                 http: options.subsystems.http,
                 https_listener: options.activated.https.is_some(),
+                // Frontend loads certificates and admits only TLS 1.2/1.3.
                 tls_frontend: frontend.is_some(),
                 authority: options.auth_authority.is_some(),
                 backend: backend.is_some() || options.tx_factory.is_some(),
@@ -144,12 +144,31 @@ impl ExchangeRuntimeBoot {
         if flags == ProtocolSurfaceFlags::default() {
             return Ok(None);
         }
+        for (enabled, gate) in [(flags.eas, ALLOW_EAS), (flags.oab, ALLOW_OAB)] {
+            if !enabled {
+                continue;
+            }
+            if !explicit || get(gate).as_deref() != Ok("1") {
+                return Err(format!(
+                    "qualification requires explicit {PROTOCOLS} and {gate}=1"
+                ));
+            }
+            // Only the factory branch below constructs ProductionExchangeBackend.
+            if backend.is_some()
+                || options.exchange_backend.is_some()
+                || options.exchange_host_provider.is_some()
+            {
+                return Err(format!(
+                    "{PROTOCOLS} qualification requires the production Exchange backend"
+                ));
+            }
+        }
         let (Some(authority), Some(frontend)) = (options.auth_authority.clone(), frontend) else {
             return Err(format!("{PROTOCOLS} missing service wiring"));
         };
         let (provider, probe) = match backend {
             Some(service) => (
-                BoundProvider::Explicit((service.bind)(authority)),
+                BoundProvider::Service((service.bind)(authority)),
                 service.probe,
             ),
             None => {
@@ -157,7 +176,11 @@ impl ExchangeRuntimeBoot {
                     .tx_factory
                     .as_ref()
                     .ok_or("missing Exchange request pool")?;
-                let backend = ProductionExchangeBackend::new(factory, flags)?;
+                let hostname = flags
+                    .autodiscover
+                    .then(|| get("HOSTNAME").map_err(|_| "Autodiscover requires HOSTNAME"))
+                    .transpose()?;
+                let backend = ProductionExchangeBackend::new(factory, hostname)?;
                 (BoundProvider::Mailbox(Arc::new(backend)), None)
             }
         };
@@ -200,8 +223,19 @@ impl ExchangeRuntimeBoot {
 }
 
 #[cfg(test)]
+#[path = "../tests/exchange_tls.rs"]
+mod exchange_tls;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exchange_service_host::ServiceGrant;
+    use setjoin_authz::{
+        auth_authority::{AuthFuture, RemoteAuthAuthority},
+        principals::TxFactory,
+    };
+    use setjoin_contracts::ids::ActorId;
+    use setjoin_http_adapters::{exchange_protocol_router::Endpoint, RequestContext};
 
     const READY: Wiring = Wiring {
         http: true,
@@ -228,12 +262,9 @@ mod tests {
     async fn absent_by_default_requires_no_services_or_tls() {
         let mut options = http_options();
         let off = |options: &mut RuntimeOptions| {
-            ExchangeRuntimeBoot::prepare_with_setting(
-                options,
-                None,
-                None,
-                Err(VarError::NotPresent),
-            )
+            ExchangeRuntimeBoot::prepare_with_env(options, None, None, |_| {
+                Err(VarError::NotPresent)
+            })
         };
         assert!(off(&mut options).unwrap().is_none());
         assert_eq!(options.exchange_protocols, ProtocolSurfaceFlags::default());
@@ -277,17 +308,13 @@ mod tests {
 
     #[tokio::test]
     async fn enabled_boot_refuses_missing_tls_authority_and_concrete_backend() {
-        use setjoin_authz::auth_authority::RemoteAuthAuthority;
         let mut options = http_options();
         options.exchange_protocols.ews = true;
         let refused =
             |options: &mut RuntimeOptions, frontend: Option<&Arc<Frontend>>, reason: &str| {
-                let result = ExchangeRuntimeBoot::prepare_with_setting(
-                    options,
-                    frontend,
-                    None,
-                    Err(VarError::NotPresent),
-                );
+                let result = ExchangeRuntimeBoot::prepare_with_env(options, frontend, None, |_| {
+                    Err(VarError::NotPresent)
+                });
                 assert!(matches!(result, Err(message) if message.contains(reason)));
                 assert!(options.exchange_protocols.ews);
             };
@@ -298,17 +325,7 @@ mod tests {
         options.activated.https = Some(listener);
         refused(&mut options, None, "TLS frontend");
 
-        setjoin_tls::install_default_provider();
-        let pair = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("TLS_CERT"), pair.cert.pem()).unwrap();
-        std::fs::write(dir.path().join("TLS_KEY"), pair.signing_key.serialize_pem()).unwrap();
-        let frontend = Frontend::from_env(&|name| match name {
-            "TLS_CERT" | "TLS_KEY" => Some(dir.path().join(name).display().to_string()),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
+        let (frontend, _) = exchange_tls::frontend();
         refused(&mut options, Some(&frontend), "auth authority");
         let authority =
             Arc::new(RemoteAuthAuthority::new("https://auth.invalid", None, "", None).unwrap());
@@ -318,6 +335,142 @@ mod tests {
         )));
         refused(&mut options, Some(&frontend), "service backend");
         assert_eq!(options.activated.https.unwrap().local_addr().unwrap(), addr);
+    }
+
+    async fn production_options() -> RuntimeOptions {
+        let mut options = http_options();
+        options.activated.https = Some(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        options.auth_authority = Some(Arc::new(
+            RemoteAuthAuthority::new("https://auth.invalid", None, "", None).unwrap(),
+        ));
+        // Construct the real backend with a lazy pool. Boot must do no I/O on it.
+        options.tx_factory = Some(TxFactory::new(
+            setjoin_pg::AppPool::from_dsn("user=setjoin_app", 1).unwrap(),
+        ));
+        options
+    }
+
+    fn environment<'a>(
+        vars: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&str) -> Result<String, VarError> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+                .ok_or(VarError::NotPresent)
+        }
+    }
+
+    #[tokio::test]
+    async fn qualification_requires_explicit_selection_tls_production_and_each_exact_gate() {
+        let (frontend, _) = exchange_tls::frontend();
+        for (protocol, gate, other) in
+            [("eas", ALLOW_EAS, ALLOW_OAB), ("oab", ALLOW_OAB, ALLOW_EAS)]
+        {
+            let mut options = production_options().await;
+            let selected = parse_exchange_protocols(Some(protocol)).unwrap();
+            let prepare = |options: &mut RuntimeOptions, vars: &[(&str, &str)]| {
+                ExchangeRuntimeBoot::prepare_with_env(
+                    options,
+                    Some(&frontend),
+                    None,
+                    environment(vars),
+                )
+            };
+            let gate_only = [(gate, "1")];
+            assert!(prepare(&mut options, &gate_only).unwrap().is_none());
+            options.exchange_protocols = selected;
+            assert!(prepare(&mut options, &gate_only).is_err());
+            for vars in [
+                vec![(PROTOCOLS, protocol)],
+                vec![(PROTOCOLS, protocol), (other, "1")],
+                vec![(PROTOCOLS, "ews,eas,oab"), (other, "1")],
+                vec![(PROTOCOLS, protocol), (gate, "0")],
+                vec![(PROTOCOLS, protocol), (gate, "true")],
+                vec![(PROTOCOLS, protocol), (gate, " 1")],
+            ] {
+                let result = prepare(&mut options, &vars);
+                assert!(
+                    matches!(result, Err(message) if message.contains(gate)),
+                    "{vars:?}"
+                );
+            }
+
+            let enabled = [(PROTOCOLS, protocol), (gate, "1")];
+            let listener = options.activated.https.take();
+            assert!(prepare(&mut options, &enabled).is_err());
+            options.activated.https = listener;
+            let factory = options.tx_factory.take();
+            assert!(prepare(&mut options, &enabled).is_err());
+            options.tx_factory = factory;
+            assert!(ExchangeRuntimeBoot::prepare_with_env(
+                &mut options,
+                None,
+                None,
+                environment(&enabled)
+            )
+            .is_err());
+            let fake = ServiceBackend::new(Arc::new(TestBackend));
+            assert!(ExchangeRuntimeBoot::prepare_with_env(
+                &mut options,
+                Some(&frontend),
+                Some(fake),
+                environment(&enabled)
+            )
+            .is_err());
+            assert_eq!(options.exchange_protocols, selected);
+
+            let boot = prepare(&mut options, &enabled).unwrap().unwrap();
+            assert_eq!(boot.flags, selected);
+            assert!(matches!(boot.provider, BoundProvider::Mailbox(_)));
+            assert!(boot.bind_routes(&mut crate::RouteTable::default()).is_err());
+            assert_eq!(options.exchange_protocols, ProtocolSurfaceFlags::default());
+            assert!(options.activated.https.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn autodiscover_rejects_invalid_wire_endpoints_before_taking_the_listener() {
+        let (frontend, _) = exchange_tls::frontend();
+        let mut options = production_options().await;
+        let prepare = |options: &mut RuntimeOptions, hostname: &str| {
+            ExchangeRuntimeBoot::prepare_with_env(
+                options,
+                Some(&frontend),
+                None,
+                environment(&[(PROTOCOLS, "autodiscover"), ("HOSTNAME", hostname)]),
+            )
+        };
+        for hostname in [
+            "",
+            "mail..test",
+            "127.0.0.1",
+            "mail.0xff",
+            "mail.LOCAL",
+            "mail.internal",
+        ] {
+            assert!(
+                matches!(prepare(&mut options, hostname), Err(message) if message.contains("HOSTNAME"))
+            );
+            assert!(options.activated.https.is_some());
+        }
+        assert!(prepare(&mut options, "mail.example.org").unwrap().is_some());
+    }
+
+    struct TestBackend;
+
+    impl ExchangeBackend for TestBackend {
+        type Host = crate::exchange_backend::AccountHost;
+
+        fn resolve<'a>(
+            &'a self,
+            _: Endpoint<'a>,
+            _: ActorId,
+            _: &'a serde_json::Value,
+            _: &'a RequestContext,
+        ) -> AuthFuture<'a, Option<ServiceGrant<Self::Host>>> {
+            Box::pin(async { None })
+        }
     }
 
     #[test]
@@ -443,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_admits_only_fully_supported_combinations() {
+    fn drive_git_blocks_the_entire_list_even_with_complete_wiring() {
         let names = [
             "autodiscover",
             "ews",
@@ -461,11 +614,8 @@ mod tests {
                 .collect();
             let flags = resolve(Ok(selected.join(",")), ProtocolSurfaceFlags::default()).unwrap();
             let result = validate_gateway(flags, READY);
-            if selected
-                .iter()
-                .any(|name| matches!(*name, "eas" | "oab" | "drive_git"))
-            {
-                assert!(result.unwrap_err().contains("full-request dispatch"));
+            if flags.drive_git {
+                assert!(result.unwrap_err().contains("drive_git"));
             } else {
                 assert_eq!(result, Ok(()), "{selected:?}");
             }
@@ -474,6 +624,6 @@ mod tests {
         assert_eq!(all, ProtocolSurfaceFlags::ALL);
         assert!(validate_gateway(all, READY)
             .unwrap_err()
-            .contains("full-request dispatch"));
+            .contains("drive_git"));
     }
 }

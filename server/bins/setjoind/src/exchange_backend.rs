@@ -26,7 +26,7 @@ use setjoin_http_adapters::{
     ews_folder_perms_adapter as folder,
     ews_oof_adapter::{DispatchError, EwsRequest},
     ews_streaming_notify_adapter as streaming,
-    exchange_protocol_router::{Endpoint, ProtocolHost, ProtocolSurfaceFlags},
+    exchange_protocol_router::{Endpoint, ProtocolHost},
     http_gate::HttpPolicyGate,
     mapi_dispatch as mapi, Body, RequestContext,
 };
@@ -40,7 +40,7 @@ use setjoin_pg::Type;
 use tokio::sync::Mutex;
 
 use crate::exchange_service_host::{bearer, ExchangeBackend, ServiceGrant, ServiceHost};
-use crate::{ExchangeDenial, ExchangeSession};
+use crate::ExchangeDenial;
 
 pub(crate) struct ProductionExchangeBackend {
     factory: TxFactory,
@@ -56,19 +56,25 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn configured() -> Result<Self, String> {
-        let server = std::env::var("HOSTNAME").map_err(|_| "Autodiscover requires HOSTNAME")?;
+    fn configured(server: String) -> Result<Self, String> {
         input::domain(&server).map_err(|_| "invalid Autodiscover HOSTNAME")?;
-        Ok(Self {
+        let discovery = Self {
             ews: format!("https://{server}/EWS/Exchange.asmx"),
             oab: format!("https://{server}/OAB/"),
             store: format!("https://{server}/mapi/emsmdb/"),
             book: format!("https://{server}/mapi/nspi/"),
             server,
-        })
+        };
+        // Apply the wire validator's stricter DNS and URL rules before binding.
+        // A fixed valid mailbox isolates endpoint validation from account data.
+        discovery
+            .settings("postmaster@example.org", "Postmaster")
+            .validate()
+            .map_err(|_| "invalid Autodiscover HOSTNAME")?;
+        Ok(discovery)
     }
 
-    fn settings<'a>(&'a self, account: &'a Account) -> Settings<'a> {
+    fn settings<'a>(&'a self, email: &'a str, display_name: &'a str) -> Settings<'a> {
         let endpoints = Endpoints {
             server: &self.server,
             ews_url: &self.ews,
@@ -77,8 +83,8 @@ impl Discovery {
             mapi_address_book_url: &self.book,
         };
         Settings {
-            email: &account.email,
-            display_name: &account.display_name,
+            email,
+            display_name,
             internal: endpoints,
             external: endpoints,
         }
@@ -86,7 +92,7 @@ impl Discovery {
 }
 
 impl ProductionExchangeBackend {
-    pub(crate) fn new(factory: &TxFactory, flags: ProtocolSurfaceFlags) -> Result<Self, String> {
+    pub(crate) fn new(factory: &TxFactory, hostname: Option<String>) -> Result<Self, String> {
         // Strip the optional admin worker capability while sharing the request
         // pool and its runtime membership listener.
         Ok(Self {
@@ -94,21 +100,21 @@ impl ProductionExchangeBackend {
                 factory.app_pool().clone(),
                 factory.group_resolver().clone(),
             ),
-            discovery: flags
-                .autodiscover
-                .then(Discovery::configured)
+            discovery: hostname
+                .map(Discovery::configured)
                 .transpose()?
                 .map(Arc::new),
         })
     }
 
-    pub(crate) async fn authenticate(
+    pub(crate) async fn dispatch(
         &self,
         gate: &dyn HttpPolicyGate,
         endpoint: Endpoint<'_>,
-        request: &mut Request<Body>,
+        mut request: Request<Body>,
         ctx: &RequestContext,
-    ) -> Result<ExchangeSession, ExchangeDenial> {
+        id: &str,
+    ) -> Result<Response<Body>, ExchangeDenial> {
         use ExchangeDenial::{Forbidden, Unauthorized};
         if ctx.identity.proto != "https" || bearer(request.headers()).is_none() {
             return Err(Unauthorized);
@@ -116,7 +122,7 @@ impl ProductionExchangeBackend {
         // The shared HTTP gate verifies the actual method, URI and device
         // evidence. Do not retry a failed JWT as an opaque OAuth credential.
         let admission = gate
-            .admit_http(request, ctx, ProtocolSurface::Http, true)
+            .admit_http(&mut request, ctx, ProtocolSurface::Http, true)
             .await
             .map_err(|_| Unauthorized)?
             .ok_or(Unauthorized)?;
@@ -124,25 +130,48 @@ impl ProductionExchangeBackend {
             .resolve(endpoint, admission.actor(), &admission, ctx)
             .await
             .ok_or(Unauthorized)?;
-        // Routing hints can narrow an existing binding, never select a user.
-        let email = &grant.host.account.email;
-        let mut anchors = request.headers().get_all("x-anchormailbox").iter();
-        if let Some(value) = anchors.next() {
-            if anchors.next().is_some() || value.to_str().ok() != Some(email.as_str()) {
-                return Err(Forbidden);
-            }
+        if !matches_account(&request, endpoint, &grant.host.account.email) {
+            return Err(Forbidden);
         }
-        if endpoint == Endpoint::Mapi {
-            let (pairs, malformed) = query::parse_query(request.uri().query());
-            let mut ids = pairs
-                .iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case("MailboxId"));
-            if malformed || ids.next().is_some_and(|(_, id)| id != email) || ids.next().is_some() {
-                return Err(Forbidden);
-            }
+        // Qualification grants no device enrollment or address book publication.
+        if matches!(grant.host.service, Service::Qualification) {
+            return Ok(response::empty_response(
+                StatusCode::NOT_IMPLEMENTED,
+                ctx.identity.proto,
+                id,
+            ));
         }
-        Ok(grant.gateway_session(endpoint, request.headers(), ctx))
+        grant.dispatch(endpoint, request, ctx, id).await
     }
+}
+
+// Hints can only narrow the independently resolved account. Only the DNS
+// portion is case-insensitive, including when both selectors are supplied.
+fn matches_account<B>(request: &Request<B>, endpoint: Endpoint<'_>, email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let matches = |hint: &str| {
+        hint.split_once('@')
+            .is_some_and(|(user, host)| user == local && host.eq_ignore_ascii_case(domain))
+    };
+    let mut anchors = request.headers().get_all("x-anchormailbox").iter();
+    if let Some(value) = anchors.next() {
+        if anchors.next().is_some() || !value.to_str().is_ok_and(matches) {
+            return false;
+        }
+    }
+    if endpoint != Endpoint::Mapi {
+        return true;
+    }
+    let (pairs, malformed) = query::parse_query(request.uri().query());
+    let mut ids = pairs
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("MailboxId"));
+    !malformed && ids.next().is_none_or(|(_, id)| matches(id)) && ids.next().is_none()
 }
 
 struct Session {
@@ -235,7 +264,11 @@ impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
         Box::pin(async move {
             if !matches!(
                 endpoint,
-                Endpoint::Autodiscover | Endpoint::Ews | Endpoint::Mapi
+                Endpoint::Autodiscover
+                    | Endpoint::Ews
+                    | Endpoint::Mapi
+                    | Endpoint::Eas
+                    | Endpoint::Oab(_)
             ) || ctx.identity.proto != "https"
                 || claims.surface() != ProtocolSurface::Http
                 || claims.auth_kind() != AuthKind::JwtBearer
@@ -259,6 +292,11 @@ impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
                 scope: ResourceScope::Mailbox(claims.primary_mailbox()?),
                 generation: principal.generation(),
             };
+            if principal.actor() != actor
+                || ResourceScope::Mailbox(principal.mailbox()) != authenticated.scope
+            {
+                return None;
+            }
             let session = Session {
                 factory: self.factory.clone(),
                 user: claims.mint_user(&self.factory).await.ok()?,
@@ -269,10 +307,14 @@ impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
             let service = match endpoint {
                 Endpoint::Autodiscover => {
                     let discovery = self.discovery.clone()?;
-                    discovery.settings(&account).validate().ok()?;
+                    discovery
+                        .settings(&account.email, &account.display_name)
+                        .validate()
+                        .ok()?;
                     Service::Discovery(discovery)
                 }
                 Endpoint::Ews => Service::Ews,
+                Endpoint::Eas | Endpoint::Oab(_) => Service::Qualification,
                 Endpoint::Mapi => {
                     Service::Mapi(Box::new(Transport::new(&principal, account.tenant)?))
                 }
@@ -295,6 +337,7 @@ impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
 enum Service {
     Discovery(Arc<Discovery>),
     Ews,
+    Qualification,
     Mapi(Box<Transport>),
 }
 
@@ -350,7 +393,7 @@ impl ServiceHost for AccountHost {
                 email: &self.account.email,
                 site: None,
             },
-            discovery: discovery.settings(&self.account),
+            discovery: discovery.settings(&self.account.email, &self.account.display_name),
             scp: None,
             srv: None,
             mobile: None,
@@ -506,5 +549,44 @@ impl EwsHost for AccountHost {
         _: &str,
     ) -> Result<Arc<streaming::Subscription>, streaming::LookupError> {
         Err(streaming::LookupError::Unavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mailbox_hints_fold_only_the_domain_and_must_agree() {
+        let allowed = |anchors: &[&str], query: &str| {
+            let mut request = Request::post(format!("/mapi/nspi/?{query}"));
+            for anchor in anchors {
+                request = request.header("X-AnchorMailbox", *anchor);
+            }
+            matches_account(
+                &request.body(()).unwrap(),
+                Endpoint::Mapi,
+                "Alice@example.org",
+            )
+        };
+        let own = "Alice@EXAMPLE.org";
+        let id = "MailboxId=Alice%40example.ORG";
+        assert!(allowed(&[own], id));
+        assert!(allowed(&[], id));
+        assert!(!allowed(&[own, own], id));
+        assert!(!allowed(
+            &[own],
+            &format!("{id}&mailboxid=Alice%40example.org")
+        ));
+        assert!(!allowed(&[own], "MailboxId=%FF"));
+        for other in [
+            "alice@EXAMPLE.org",
+            "Bob@example.org",
+            "Alice@other.org",
+            "Alice@example.org@other.org",
+        ] {
+            assert!(!allowed(&[other], id));
+            assert!(!allowed(&[own], &format!("MailboxId={other}")));
+        }
     }
 }
