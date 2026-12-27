@@ -6,6 +6,12 @@
 
 use setjoin_contracts::ids::{ActorId, Digest};
 
+pub const MAX_RECORDS: usize = 4_096;
+pub const MAX_REQUIREMENTS: usize = 256;
+pub const MAX_LABEL_BYTES: usize = 128;
+pub const MAX_TTL_SECS: i64 = 365 * 86_400;
+const MAX_UNIX_SECONDS: i64 = 253_402_300_799;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PilotTarget {
     pub tenant_id: i64,
@@ -21,7 +27,9 @@ pub struct Requirement {
 }
 
 fn valid_label(value: &str) -> bool {
-    !value.is_empty() && value.trim() == value && !value.contains(char::is_control)
+    (1..=MAX_LABEL_BYTES).contains(&value.len())
+        && value.trim() == value
+        && !value.contains(char::is_control)
 }
 
 impl PilotTarget {
@@ -88,6 +96,8 @@ pub enum LedgerError {
     InvalidScope,
     InvalidReceipt,
     DuplicateReceipt,
+    LedgerFull,
+    TooManyRequirements,
     InvalidTime,
     NotFound,
     SelfReview,
@@ -150,7 +160,7 @@ impl EvidenceLedger {
     /// Close due receipts at the exclusive deadline, even without a sweep
     /// by the host. Every transition and readiness check advances this clock.
     pub fn expire(&mut self, now: i64) -> Result<(), LedgerError> {
-        if now < self.now {
+        if !(self.now..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(LedgerError::InvalidTime);
         }
         self.now = now;
@@ -169,8 +179,17 @@ impl EvidenceLedger {
         if submission.receipt.0 == [0; 32] {
             return Err(LedgerError::InvalidReceipt);
         }
-        if submission.expires_at <= now {
+        if submission.expires_at <= now
+            || submission.expires_at > MAX_UNIX_SECONDS
+            || submission
+                .expires_at
+                .checked_sub(now)
+                .is_none_or(|ttl| ttl > MAX_TTL_SECS)
+        {
             return Err(LedgerError::InvalidTime);
+        }
+        if self.records.len() >= MAX_RECORDS {
+            return Err(LedgerError::LedgerFull);
         }
         if self
             .records
@@ -195,12 +214,18 @@ impl EvidenceLedger {
         receipt: Digest,
         now: i64,
     ) -> Result<&mut Record, LedgerError> {
-        self.expire(now)?;
-        let record = self
+        if tenant_id <= 0 {
+            return Err(LedgerError::InvalidScope);
+        }
+        let index = self
             .records
-            .iter_mut()
-            .find(|r| r.submission.target.tenant_id == tenant_id && r.submission.receipt == receipt)
+            .iter()
+            .position(|r| {
+                r.submission.target.tenant_id == tenant_id && r.submission.receipt == receipt
+            })
             .ok_or(LedgerError::NotFound)?;
+        self.expire(now)?;
+        let record = self.records.get_mut(index).ok_or(LedgerError::NotFound)?;
         if let Some(closure) = record.closure {
             return Err(LedgerError::Closed(closure));
         }
@@ -251,6 +276,9 @@ impl EvidenceLedger {
         required: &'a [Requirement],
         now: i64,
     ) -> Result<Readiness<'a>, LedgerError> {
+        if required.len() > MAX_REQUIREMENTS {
+            return Err(LedgerError::TooManyRequirements);
+        }
         if !target.valid() || required.iter().any(|item| !item.valid()) {
             return Err(LedgerError::InvalidScope);
         }
@@ -545,6 +573,116 @@ mod tests {
                 .unwrap();
             assert!(ready(&mut ledger, &next, 5));
         }
+    }
+
+    #[test]
+    fn full_ledger_retains_closed_receipts_and_rejects_new_ones() {
+        let mut ledger = EvidenceLedger::default();
+        for id in 1..=MAX_RECORDS {
+            let mut item = evidence(1);
+            let bytes = id.to_le_bytes();
+            item.receipt.0[..bytes.len()].copy_from_slice(&bytes);
+            ledger.submit(item, 1).unwrap();
+        }
+        ledger.expire(100).unwrap();
+        let mut extra = evidence(2);
+        extra.expires_at = 200;
+        assert_eq!(ledger.submit(extra, 101), Err(LedgerError::LedgerFull));
+        assert_eq!(ledger.records.len(), MAX_RECORDS);
+        assert_eq!(ledger.now, 100);
+    }
+
+    #[test]
+    fn oversized_checklist_is_rejected_before_validation_or_expiry() {
+        let mut ledger = EvidenceLedger::default();
+        let item = evidence(1);
+        approve(&mut ledger, &item, 1);
+        let mut required = vec![item.requirement.clone(); MAX_REQUIREMENTS];
+        let report = ledger.pilot_readiness(&item.target, &required, 2).unwrap();
+        assert_eq!(report.checks().len(), MAX_REQUIREMENTS);
+        required.push(item.requirement.clone());
+        required[0].role.clear();
+        assert_eq!(
+            ledger.pilot_readiness(&item.target, &required, 100),
+            Err(LedgerError::TooManyRequirements)
+        );
+        assert!(ready(&mut ledger, &item, 3));
+    }
+
+    #[test]
+    fn all_labels_are_bounded_in_utf8_bytes() {
+        let limit = "é".repeat(MAX_LABEL_BYTES / 2);
+        assert!(valid_label(&limit));
+        for field in 0..4 {
+            let mut item = evidence(1);
+            let label = match field {
+                0 => &mut item.target.build_version,
+                1 => &mut item.target.feature_flag,
+                2 => &mut item.requirement.scenario,
+                _ => &mut item.requirement.role,
+            };
+            *label = format!("{limit}x");
+            assert_eq!(
+                EvidenceLedger::default().submit(item, 1),
+                Err(LedgerError::InvalidScope)
+            );
+        }
+    }
+
+    #[test]
+    fn expiry_and_clock_respect_lifetime_and_unix_bounds() {
+        let mut ledger = EvidenceLedger::default();
+        let mut item = evidence(1);
+        let start = MAX_UNIX_SECONDS - MAX_TTL_SECS;
+        for (now, end) in [
+            (start - 1, MAX_UNIX_SECONDS),
+            (1, i64::MAX),
+            (i64::MIN, 1),
+            (MAX_UNIX_SECONDS, MAX_UNIX_SECONDS + 1),
+        ] {
+            item.expires_at = end;
+            assert_eq!(
+                ledger.submit(item.clone(), now),
+                Err(LedgerError::InvalidTime)
+            );
+        }
+        item.expires_at = MAX_UNIX_SECONDS;
+        ledger.submit(item.clone(), start).unwrap();
+        assert_eq!(
+            ledger.expire(MAX_UNIX_SECONDS + 1),
+            Err(LedgerError::InvalidTime)
+        );
+        assert_eq!(ledger.record(1, item.receipt).unwrap().closure, None);
+        ledger.expire(MAX_UNIX_SECONDS).unwrap();
+        assert_eq!(
+            ledger.record(1, item.receipt).unwrap().closure,
+            Some(Closure::Expired)
+        );
+    }
+
+    #[test]
+    fn invalid_scope_and_missing_receipts_cannot_advance_the_clock() {
+        let mut ledger = EvidenceLedger::default();
+        let item = evidence(1);
+        ledger.submit(item.clone(), 1).unwrap();
+        for tenant in [0, -1] {
+            assert_eq!(
+                ledger.withdraw(tenant, item.receipt, actor(10), 100),
+                Err(LedgerError::InvalidScope)
+            );
+        }
+        assert_eq!(
+            ledger.review(2, item.receipt, actor(20), Decision::Approve, 100),
+            Err(LedgerError::NotFound)
+        );
+        assert_eq!(
+            ledger.withdraw(1, evidence(2).receipt, actor(10), 100),
+            Err(LedgerError::NotFound)
+        );
+        ledger
+            .review(1, item.receipt, actor(20), Decision::Approve, 2)
+            .unwrap();
+        assert!(ready(&mut ledger, &item, 2));
     }
 
     #[test]

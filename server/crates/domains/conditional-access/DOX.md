@@ -25,6 +25,12 @@ full list of required scenario and role pairs. Only the latest submission
 for each pair counts. Every pair needs an unexpired, independently approved
 pass. Empty lists, missing evidence and exceptions cannot qualify a pilot.
 
+The ledger retains up to 4,096 receipts including closed ones. Checklists
+allow up to 256 pairs. Build, flag, scenario and role labels each allow
+up to 128 UTF-8 bytes. Receipts expire within 365 days of submission. The
+ledger rejects times after Unix second 253402300799. Invalid tenant IDs and
+missing receipts leave the clock unchanged on review or withdrawal.
+
 Each digest identifies one immutable submission across tenants and outcomes.
 Withdrawal, expiry and configuration mismatch preserve the review history.
 Run `pilot_readiness` on every build or flag change. It marks mismatched
