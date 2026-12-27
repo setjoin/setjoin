@@ -159,8 +159,13 @@ async fn off_hides_methods_even_with_spa_and_cross_site_origin() {
     let server = Server::start(gateway(100)).await;
     for path in PATHS {
         for method in [Method::GET, Method::POST, Method::DELETE, Method::OPTIONS] {
+            let expected = if matches!(method, Method::POST | Method::DELETE) {
+                403
+            } else {
+                404
+            };
             let reply = server.request(method, path).send().await.unwrap();
-            assert_eq!(reply.status(), 404, "{path}");
+            assert_eq!(reply.status(), expected, "{path}");
             assert!(!reply.headers().contains_key(ALLOW));
             assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
         }
