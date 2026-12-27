@@ -69,7 +69,7 @@ BEGIN
   END LOOP;
   SELECT string_agg(public.email_header_value(value->>'email'),', ') INTO v_to FROM jsonb_array_elements(v_email->'to');
   SELECT string_agg(public.email_header_value(value->>'email'),', ') INTO v_cc FROM jsonb_array_elements(v_email->'cc');
-  v_raw := 'Message-ID: '||v_mid||E'\r\nDate: '||to_char(now(),'Dy, DD Mon YYYY HH24:MI:SS TZH')||E'00\r\n'
+  v_raw := 'Message-ID: '||v_mid||E'\r\nDate: '||to_char(now() AT TIME ZONE 'UTC','Dy, DD Mon YYYY HH24:MI:SS +0000')||E'\r\n'
     ||'Subject: '||public.email_header_value(COALESCE(v_email->>'subject',''))||E'\r\n'
     ||COALESCE('To: '||v_to||E'\r\n','')||COALESCE('Cc: '||v_cc||E'\r\n','')||E'MIME-Version: 1.0\r\n';
   IF v_html IS NULL THEN

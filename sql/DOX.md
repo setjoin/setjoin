@@ -616,8 +616,8 @@ administrator manages unbound mailboxes through the worker and supplies a reason
 The policy trigger checks the worker, actor and stored domain. The setter restores
 both transaction settings even when the command fails.
 
-Regenerate V017 from the signature table in the [reducer registry](reducers/README.md#v017-delegated-submission)
-with `node scripts/generate-a03-v017.mjs` after editing a delivered function.
+Keep V017 immutable. Deliver changes to its [registered reducers](reducers/README.md#v017-delegated-submission)
+in forward migrations.
 The registry includes the agent confirmation path and the live blob queries.
 The application can request a sanitized owner schedule under both authenticated
 scopes. Provisioning restores worker ownership of that entry point. It inserts
@@ -649,6 +649,14 @@ the original recipients. Denial and expiry retire unchanged, unheld inline
 stages. GC protects prepared wire in pending approval and scheduled action
 payloads independently of the editable draft. Replay authority failures preserve the reviewer
 decision as apply_failed. See the [verification and scope inventory](A03_VERIFICATION.md).
+
+[V024](dbschema/V024__jmap_v017_delegate_rls_and_utc_date.sql) gives the authenticated
+actor precedence over mailbox-only grant discovery. Owners issue grants as
+themselves. Delegates see their own grants on the target. Email/get checks live
+mail access and the separate decrypt audit binds that actor to the encrypted
+message in the selected mailbox. Keys remain actor-scoped. Draft and inline
+MIME dates, Email projections and the sending quota day use UTC.
+See the [application-role and UTC cases](tests/rls_jmap_v017_delegate.pg).
 
 ### Scheduled send / undo send
 

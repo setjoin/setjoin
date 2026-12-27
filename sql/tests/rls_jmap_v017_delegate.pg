@@ -1,0 +1,68 @@
+BEGIN;
+SELECT plan(17);
+-- Force a different local day regardless of the UTC time of this run.
+SELECT set_config('TimeZone', CASE WHEN extract(hour FROM now() AT TIME ZONE 'UTC') >= 10
+  THEN 'Pacific/Kiritimati' ELSE 'Pacific/Pago_Pago' END, true);
+\ir _a03_shared.sql
+
+SELECT E'\r\nDate: ' || to_char(now() AT TIME ZONE 'UTC','Dy, DD Mon YYYY HH24:MI:SS +0000')
+       || E'\r\n' AS wire_date \gset
+SELECT ok(strpos(mail_inline_prepare(:s,:actor,:'item')->>'raw_ref', :'wire_date') > 0,
+  'inline Date carries the UTC instant');
+SELECT is((SELECT sending_quota_reset_at FROM mailboxes WHERE id=:s),
+  (now() AT TIME ZONE 'UTC')::date, 'new mailbox starts on the UTC quota day');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))->'notCreated',
+  '{}'::jsonb, 'delegated handoff succeeds outside UTC');
+SELECT ok((SELECT sending_sent_today=1 AND sending_quota_reset_at=(now() AT TIME ZONE 'UTC')::date
+  FROM mailboxes WHERE id=:s), 'handoff charges one UTC day');
+
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:s,:actor,'full_access',:reviewer),(:s,:reviewer,'manage_calendar',:reviewer),
+       (:r,:actor,'full_access',:reviewer);
+INSERT INTO user_smime_certs(user_id,label,cert_pem)
+VALUES (:actor,'V024','actor cert'),(:reviewer,'V024','owner cert');
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,crypto_type,received_at)
+VALUES (:s,get_tag_id('Inbox',:s),'<sealed@mk.test>',:'shared','sealed','ciphertext',
+  'smime-encrypted','2024-06-15 23:59:59.123456+00') RETURNING id AS sealed \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_mailbox_id',:r::text,true);
+SELECT is((SELECT cert_pem FROM user_smime_certs WHERE label='V024'),'actor cert',
+  'full access to a personal mailbox still uses only the actor certificate');
+SELECT set_config('app.current_mailbox_id',:s::text,true);
+SELECT is((SELECT count(*) FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:reviewer),
+  0::bigint,'target mailbox does not expose a sibling grant');
+SELECT is(jmap_email_get(:s,ARRAY[:sealed]::bigint[])#>>'{list,0,receivedAt}',
+  '2024-06-15T23:59:59.123456+00:00','delegate reads the original receipt instant in UTC');
+SELECT lives_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action)
+  VALUES (%s,%s,'email_get')$$,:s,:actor),'Email/get records the authenticated actor');
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:r,:actor,:sealed),'42501',NULL,'foreign mailbox audit rejected');
+SELECT lives_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:actor,:sealed),'delegate can audit their own decrypt');
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:reviewer,:sealed),'42501',NULL,'cannot borrow another actor');
+SELECT throws_ok(format($$SELECT mail_inline_prepare(%s,%s,'{}')$$,:s,:actor),
+  '42501',NULL,'the worker preparation entry point stays private');
+SELECT set_config('app.current_user_id',:reviewer::text,true);
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
+  'BZ006',NULL,'calendar-only access cannot read mail');
+
+SET LOCAL ROLE setjoin_worker;
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:actor::text,true);
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
+  'BZ006',NULL,'a stale selected mailbox cannot restore revoked access');
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:actor,:sealed),'42501',NULL,'revocation blocks plaintext release');
+SELECT set_config('app.current_mailbox_id',:d::text,true);
+SELECT throws_ok(format($$INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+  VALUES (%s,%s,'read',%s)$$,:d,:reviewer,:reviewer),'42501',NULL,'owner cannot forge grantor');
+SELECT jmap_email_set_create(:d,jsonb_build_object('x',jsonb_build_object(
+  'mailboxIds',jsonb_build_object(get_tag_id('Drafts',:d)::text,true),
+  'subject','UTC draft')))#>>'{created,x,id}' AS draft \gset
+SELECT ok((SELECT strpos(raw_ref,:'wire_date')>0 FROM messages WHERE mailbox_id=:d AND id=:draft),
+  'draft Date carries the UTC instant');
+SELECT * FROM finish();
+ROLLBACK;
