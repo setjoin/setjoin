@@ -1563,6 +1563,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [workbook data model policy](crates/domains/office/DOX.md#workbook-data-model-policy-c12-1163-stage-a).
 - [XLSX coauthoring policy](crates/domains/office/DOX.md#xlsx-coauthoring-policy-c16-stage-a-1173) checks edit revisions, pending drafts and comment threads in memory.
 - [Basic PPTX transitions](crates/domains/office/DOX.md#basic-pptx-transitions-1141) validate direction and timing, then sample D06 slide layers with a reduced-motion option.
+- [PPTX version handoff](crates/domains/office/DOX.md#pptx-version-handoff-1068) covers P11 Stage A validation and the in-memory Drive head comparison.
 - [D16 deck coauthoring policy](crates/domains/office/DOX.md#d16-deck-coauthoring-policy-1146) covers shape conflicts, version checks and anchored comments in memory.
 - [XLSX lookup verification](crates/domains/office/DOX.md#xlsx-lookup-verification-1164) checks INDEX, MATCH and XLOOKUP on decoded cells in memory.
 - [D09 transition validation](crates/domains/office/DOX.md#d09-transition-validation-1144) checks PPTX effect parameters and selects a reduced-motion fallback in memory.
