@@ -392,9 +392,7 @@ impl ComplianceHoldNoticePinGuard {
         request: Request,
         now: i64,
     ) -> Result<Decision, Denial> {
-        self.check(live, request, now, |tenant| {
-            authorize(tenant, user, admin)
-        })
+        self.check(live, request, now, |tenant| authorize(tenant, user, admin))
     }
 
     fn check(
