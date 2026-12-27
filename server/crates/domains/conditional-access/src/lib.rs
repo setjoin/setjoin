@@ -48,6 +48,7 @@ pub mod sql;
 pub mod strengths;
 pub mod token_binding_ip_shift_guard;
 pub mod token_protect_pop_guard;
+pub mod web_collab_pilot;
 
 pub use sql::SQL_CONTRACTS;
 

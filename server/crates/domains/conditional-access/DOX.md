@@ -27,6 +27,19 @@ Keep the condition and grant vocabulary in sync with
 The public policy engine evaluates ordered snapshots with scope, exclusions,
 grant combination, AAL and remediation.
 
+## Web collaboration pilot (#1152, G04 Stage A)
+
+[`WebCollabPilot`](src/web_collab_pilot.rs) is an in-memory policy with no route
+or rollout changes. Admission requires an enabled tenant and an exact
+`(tenant_id, user_id, feature_flag)` grant. Deny wins in either order. Clearing
+a rule requires fresh enrollment. Use trusted tenant membership, the sealed
+user and a server-selected feature alongside normal authorization.
+
+Serialize each dispatch and its `is_active` check with policy updates.
+Disabling a tenant invalidates its sessions. `kill_switch` disables all tenants
+on this policy immediately. Re-enabling retains rules for new admissions only.
+The host handles other processes, transport closure and already dispatched work.
+
 ## Policy operations (#313, #760)
 
 - List by priority, applying reach before returning rows. Include tombstones
