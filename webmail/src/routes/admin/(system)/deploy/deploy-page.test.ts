@@ -211,8 +211,8 @@ describe('deploy wizard state machine', () => {
 		if (code !== 409) await vi.advanceTimersByTimeAsync(2000);
 		for (const count of [2, 3]) {
 			expect(statusCalls()).toHaveLength(count);
+			expect(await screen.findByRole('button', { name: 'Start Deployment' })).toBeDisabled();
 			expect(screen.queryByText(EMPTY_TEXT)).toBeNull();
-			expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeDisabled();
 			expect(screen.queryByRole('button', { name: 'Cancel Deployment' })).toBeNull();
 			await vi.advanceTimersByTimeAsync(2000);
 		}
