@@ -18,6 +18,7 @@ pub mod authz_policy_version_pin_guard;
 pub mod authz_resource_tenant_pin_guard;
 pub mod authz_scope_wildcard_ban_guard;
 pub mod authz_stepup_acr_floor_guard;
+pub mod authz_tenant_cross_link_guard;
 pub mod basic;
 pub mod bearer_token_aud_pin_guard;
 pub mod breakglass_quorum_guard;

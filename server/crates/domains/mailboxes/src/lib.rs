@@ -50,6 +50,7 @@ pub mod mailbox_retention_tag_cap_guard;
 pub mod mailbox_retention_tag_floor_guard;
 pub mod mailbox_send_as_audit_guard;
 pub mod mailbox_shared_quota_cap_guard;
+pub mod mailbox_shared_send_on_behalf_guard;
 pub mod mailboxes;
 pub mod migration;
 pub mod migration_batch_scheduler;

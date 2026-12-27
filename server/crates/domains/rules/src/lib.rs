@@ -63,6 +63,7 @@ pub mod templates;
 pub mod transport_actions;
 pub mod transport_attach_exec_ban_guard;
 pub mod transport_disclaimer_cap_guard;
+pub mod transport_disclaimer_dup_guard;
 pub mod transport_disclaimer_html_cap_guard;
 pub mod transport_dlp_incident_cap_guard;
 pub mod transport_dlp_notify_cap_guard;
