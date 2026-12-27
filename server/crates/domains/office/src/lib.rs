@@ -16,6 +16,7 @@ pub mod docx_review_merge;
 pub mod docx_style_structure;
 pub mod external_editor;
 pub mod office_compat_oracle;
+pub mod office_history_restore;
 pub mod offline;
 pub mod pdf_oracle_harness;
 pub mod pdf_sidecar;
