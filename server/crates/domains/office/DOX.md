@@ -332,6 +332,20 @@ pair in paint order. Unkeyed objects match only by ID. Unmatched objects
 fade in place. `MorphTrack::interpolate` accepts progress in `[0, 1]` and
 interpolates fractional coordinates, signed rotation and opacity linearly.
 This API leaves PPTX parsing, playback and version handoffs unchanged.
+## Slide media validation (#1107)
+
+`pptx_media_trim::SlideMedia::validate` checks one clip in memory and returns
+its trimmed length in milliseconds. Use the [D13 inspector](../../presentation-format/DOX.md#embedded-media-1107)
+for package, codec and source duration checks. Stage A accepts WAV or MP4
+audio and MP4 video. It verifies the nonzero SHA-256 against the exact
+decompressed part (1 byte to 16 MiB). The trim may span the full source,
+must have positive length and must fit both fades combined. Volume must
+be finite and within `0.0..=1.0`.
+
+The host supplies the playback policy. Offline and sandboxed modes block
+all external sources. Online mode requires an exact match to an HTTPS URL
+the host has independently validated and approved. This check performs no
+fetch and leaves the inspector's external relationship restrictions intact.
 
 ## Qualified adapters
 
