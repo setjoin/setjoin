@@ -177,10 +177,25 @@ impl Writer<'_> {
 }
 
 fn valid_peer(ip: IpAddr) -> bool {
-    !ip.is_unspecified()
-        && !ip.is_multicast()
-        && !ip.is_loopback()
-        && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && v4.octets()[0] != 0
+                && !(v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+        }
+    }
 }
 
 /// Immutable, shareable tenant policy. An empty list disables exemptions.
@@ -813,6 +828,17 @@ mod tests {
         for bad in [
             "::",
             "::ffff:0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+            "fc00::1",
+            "fd00::1",
             "255.255.255.255",
             "ff02::1",
             "::1",

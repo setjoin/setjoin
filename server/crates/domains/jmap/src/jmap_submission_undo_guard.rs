@@ -156,12 +156,20 @@ struct Pending {
 
 struct Account {
     scope: Scope,
+    terminal: Option<Denial>,
     pending: HashMap<i64, Pending>,
     closed: Vec<(i64, Denial)>,
     retired_through: i64,
 }
 
 impl Account {
+    fn latch(&mut self, reason: Denial) {
+        if self.terminal != Some(Denial::Revoked) {
+            self.terminal = Some(reason);
+        }
+        self.pending.clear();
+    }
+
     // Terminal observation must never need an allocation. Keep the largest
     // closed IDs and fold the smallest into a permanent replay fence.
     fn close(&mut self, id: i64, reason: Denial) {
@@ -233,6 +241,7 @@ impl SubmissionUndoGuard {
                 .map_err(|_| Denial::Capacity)?;
             let account = Account {
                 scope,
+                terminal: None,
                 pending: HashMap::new(),
                 closed,
                 retired_through: 0,
@@ -264,6 +273,19 @@ impl SubmissionUndoGuard {
             .get_mut(&scope.account_id)
             .filter(|a| a.scope == scope)
             .ok_or(Denial::Forbidden)?;
+        // Account-level revocation/suspension fences every submission in this scope
+        // regardless of undo_status and survives closed-history compaction.
+        if live.revoked {
+            account.latch(Denial::Revoked);
+            return Err(Denial::Revoked);
+        }
+        if let Some(reason) = account.terminal {
+            return Err(reason);
+        }
+        if live.suspended {
+            account.latch(Denial::Suspended);
+            return Err(Denial::Suspended);
+        }
         if let Some(&(_, reason)) = account.closed.iter().find(|entry| entry.0 == id) {
             return Err(reason);
         }
@@ -273,8 +295,6 @@ impl SubmissionUndoGuard {
         let reason = match live.undo_status {
             UndoStatus::Final => Denial::Final,
             UndoStatus::Canceled => Denial::Canceled,
-            UndoStatus::Pending if live.revoked => Denial::Revoked,
-            UndoStatus::Pending if live.suspended => Denial::Suspended,
             UndoStatus::Pending => return Ok(()),
         };
         account.close(id, reason);
@@ -311,7 +331,8 @@ impl SubmissionUndoGuard {
         let policy = live.policy;
         if policy.tenant_id != self.tenant_id
             || !(0..=MAX_HOLD_SECS).contains(&policy.max_hold_secs)
-            || !(0..=policy.max_hold_secs).contains(&live.hold_secs)
+            || !(0..=MAX_HOLD_SECS).contains(&live.hold_secs)
+            || (matches!(action, Action::Register) && live.hold_secs > policy.max_hold_secs)
             || !(1..=MAX_PENDING_PER_ACCOUNT).contains(&policy.max_pending_per_account)
         {
             return Err(Denial::InvalidPolicy);
@@ -507,10 +528,12 @@ mod tests {
                     Err(reason)
                 );
                 assert_eq!(apply(&mut g, live, Dispatch, 110), Err(reason));
-                assert_eq!(
-                    apply(&mut g, pending(2), Register, 100),
+                let expected_sibling = if matches!(reason, Denial::Revoked | Denial::Suspended) {
+                    Err(reason)
+                } else {
                     Ok(UndoStatus::Pending)
-                );
+                };
+                assert_eq!(apply(&mut g, pending(2), Register, 100), expected_sibling);
             }
         }
     }
@@ -776,7 +799,68 @@ mod tests {
                 Register,
                 11
             ),
-            Ok(UndoStatus::Pending)
+            Err(Denial::Revoked)
+        );
+    }
+
+    #[test]
+    fn account_fence_applies_across_statuses_and_upgrades_suspended_to_revoked() {
+        let mut g = guard();
+        let one = pending(1);
+        let two = pending(2);
+        assert_eq!(apply(&mut g, one, Register, 100), Ok(UndoStatus::Pending));
+        assert_eq!(apply(&mut g, two, Register, 100), Ok(UndoStatus::Pending));
+        let suspended_final = Live {
+            undo_status: UndoStatus::Final,
+            suspended: true,
+            ..one
+        };
+        assert_eq!(
+            g.observe(one.binding, suspended_final),
+            Err(Denial::Suspended)
+        );
+        assert_eq!(apply(&mut g, two, Dispatch, 110), Err(Denial::Suspended));
+        assert_eq!(
+            apply(&mut g, pending(3), Register, 110),
+            Err(Denial::Suspended)
+        );
+        let revoked_canceled = Live {
+            undo_status: UndoStatus::Canceled,
+            revoked: true,
+            ..one
+        };
+        assert_eq!(
+            g.observe(one.binding, revoked_canceled),
+            Err(Denial::Revoked)
+        );
+        assert_eq!(g.observe(two.binding, two), Err(Denial::Revoked));
+    }
+
+    #[test]
+    fn tightening_max_hold_secs_blocks_new_register_without_wedging_pending() {
+        let mut g = guard();
+        let orig = pending(1);
+        assert_eq!(apply(&mut g, orig, Register, 100), Ok(UndoStatus::Pending));
+        let mut tightened = orig;
+        tightened.policy.max_hold_secs = 0;
+        let mut new_sub = pending(2);
+        new_sub.policy.max_hold_secs = 0;
+        assert_eq!(
+            apply(&mut g, new_sub, Register, 101),
+            Err(Denial::InvalidPolicy)
+        );
+        assert_eq!(
+            apply(&mut g, tightened, Cancel, 105),
+            Ok(UndoStatus::Canceled)
+        );
+        let mut g2 = guard();
+        let orig2 = pending(1);
+        assert_eq!(apply(&mut g2, orig2, Register, 100), Ok(UndoStatus::Pending));
+        let mut tightened2 = orig2;
+        tightened2.policy.max_hold_secs = 5;
+        assert_eq!(
+            apply(&mut g2, tightened2, Dispatch, 110),
+            Ok(UndoStatus::Final)
         );
     }
 
