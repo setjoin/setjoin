@@ -913,6 +913,12 @@ function readState(value: unknown): RevocationState | null {
 		if (record === null) return null;
 		exportedCopies.push(record);
 	}
+	// Restored ids must be unambiguous, including across both copy classifications.
+	const copies = [...controlledCache, ...exportedCopies];
+	const copyKeys = new Set(copies.map(({ scopeKey, copyId }) => JSON.stringify([scopeKey, copyId])));
+	const transferKeys = new Set(transfers.map(({ scopeKey, transferId }) => JSON.stringify([scopeKey, transferId])));
+	if (copyKeys.size !== copies.length || transferKeys.size !== transfers.length) return null;
+	if (new Set(cursors.map((record) => record.scopeKey)).size !== cursors.length) return null;
 	const observedGrantEpochs = readObservedGrantEpochRecords(value.observedGrantEpochs);
 	if (observedGrantEpochs === null) return null;
 	return {
@@ -1263,7 +1269,8 @@ function observedGrantOffer(
 	) {
 		return null;
 	}
-	const rawCapabilities = grant.capabilities;
+	// Inactive offers can omit capabilities. Active offers still require an array.
+	const rawCapabilities = state === 'active' ? grant.capabilities : (grant.capabilities ?? []);
 	if (!Array.isArray(rawCapabilities)) return null;
 	for (const capability of rawCapabilities) {
 		if (
@@ -2999,14 +3006,15 @@ export function registerCopy(stateInput: RevocationState, input: unknown): Regis
 			{ fence, copyId },
 		);
 	}
-	if (classification.classification === 'exported_local_copy' && existingExported !== undefined) {
-		const existingPathKey = copyPathComparisonKey(existingExported.localPath);
+	const existingCopy = existingControlled ?? existingExported;
+	if (existingCopy !== undefined) {
+		const existingPathKey = copyPathComparisonKey(existingCopy.localPath);
 		const incomingPathKey = copyPathComparisonKey(metadata.localPath);
 		if (existingPathKey !== incomingPathKey) {
 			return registerCopyDenied(
 				state,
 				'local_path_collision',
-				'cannot overwrite an existing exported_local_copy path with a different path without confirming removal of the original copy',
+				`cannot overwrite an existing ${existingCopy.classification} path with a different path without confirming removal of the original copy`,
 				{ fence, copyId },
 			);
 		}

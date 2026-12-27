@@ -5684,6 +5684,45 @@ describe('stage-3 fail-closed revocation regressions', () => {
 		expect(equal.state.active?.grant.capabilities).toEqual(['read_metadata']);
 	});
 
+	it.each([{}, { capabilities: null }])('records inactive offers without capabilities (%j)', (fields) => {
+		const fence = makeFence();
+		for (const state of ['revoked', 'denied', 'expired'] as const) {
+			const result = attachSession(createRevocationState(), {
+				...fence,
+				grant: { ...fence, grantEpoch: 5, state, ...fields },
+				nowMs: T0,
+			});
+			expect(result.decision.ok).toBe(false);
+			expect(result.state.observedGrantEpochs).toMatchObject([{ grantEpoch: 5 }]);
+			if (state === 'revoked') {
+				expect(result.state.revocations).toMatchObject([{ grantEpoch: 5, reason: 'grant_revoked' }]);
+			} else {
+				expect(result.state.revocations).toEqual([]);
+			}
+			for (const grantEpoch of state === 'revoked' ? [4, 5] : [4]) {
+				const replay = attachActive(result.state, { grant: { grantEpoch } });
+				expect(replay.result.decision).toMatchObject({
+					ok: false,
+					code: state === 'revoked' ? 'grant_revoked' : 'grant_epoch_stale',
+				});
+				expect(replay.result.state.active).toBeNull();
+			}
+		}
+	});
+
+	it('ignores malformed capabilities even on a revoked offer', () => {
+		const fence = makeFence();
+		for (const capabilities of ['download', ['download', 1], ['']]) {
+			const result = attachSession(createRevocationState(), {
+				...fence,
+				grant: { ...fence, grantEpoch: 999, state: 'revoked', capabilities },
+				nowMs: T0,
+			});
+			expect(result.state.observedGrantEpochs).toEqual([]);
+			expect(result.state.revocations).toEqual([]);
+		}
+	});
+
 	it('records structurally valid revoked grant offers and rejects later stale active offers', () => {
 		let state = mustAttach(createRevocationState(), { auto: true, grant: { grantEpoch: 3 } }).state;
 		const revokedOffer = attachActive(state, {
@@ -5753,6 +5792,33 @@ describe('stage-3 fail-closed revocation regressions', () => {
 			expect(result.state.observedGrantEpochs, `malformed ${index}`).toEqual(baseline);
 			state = result.state;
 		}
+	});
+
+	it('rejects duplicate scoped ids in restored state, including copies across classifications', () => {
+		const { state, fence } = mustAttach(createRevocationState());
+		const request = { fence, nowMs: T0 };
+		const queued = enqueueTransfer(state, {
+			...request, transferId: 't1', direction: 'download', relPath: 'f.txt',
+		}).state;
+		const written = writeCursor(queued, { ...request, cursor: 'c1' }).state;
+		const cached = registerCopy(written, {
+			...request, copyId: 'c1', classification: 'controlled_cache',
+			localPath: 'f.txt', contentSha256: 'a'.repeat(64),
+		}).state;
+		const valid = registerCopy(cached, {
+			...request, copyId: 'e1', classification: 'exported_local_copy', localPath: 'export.txt',
+		}).state;
+		expect(readScopedState(valid, request).allowed).toBe(true);
+		for (const key of ['transfers', 'cursors', 'controlledCache', 'exportedCopies'] as const) {
+			expect(valid[key]).toHaveLength(1);
+			const duplicate = { ...valid, [key]: [...valid[key], ...valid[key]] };
+			expect(readScopedState(duplicate, request).code, key).toBe('invalid_state');
+		}
+		const ambiguous = {
+			...valid,
+			exportedCopies: valid.exportedCopies.map((item) => ({ ...item, copyId: 'c1' })),
+		};
+		expect(readScopedState(ambiguous, request).code).toBe('invalid_state');
 	});
 
 	it('readState rejects revocation records beyond lastEpoch and duplicate identityKey entries', () => {
@@ -5969,6 +6035,38 @@ describe('Wave 11J revocation P1 blocker regressions', () => {
 				pathPreserved: true,
 			});
 		}
+	});
+
+	it('keeps the original controlled cache path purgeable after attempted reassignment', () => {
+		const { state, fence } = mustAttach(createRevocationState());
+		const copy = {
+			fence,
+			copyId: 'c1',
+			classification: 'controlled_cache',
+			localPath: 'docs/secret.bin',
+			contentSha256: 'a'.repeat(64),
+			nowMs: T0,
+		};
+		const registered = registerCopy(state, copy);
+		expect(registered.decision.ok).toBe(true);
+		let current = registered.state;
+		for (const localPath of ['docs/other.bin', null]) {
+			const result = registerCopy(current, { ...copy, localPath });
+			expect(result.decision).toMatchObject({ ok: false, code: 'local_path_collision' });
+			expect(result.state.controlledCache).toMatchObject([{ localPath: copy.localPath }]);
+			current = result.state;
+		}
+		const revoked = revokeGrant(current, fence);
+		expect(revoked.decision.purgeIntents).toMatchObject([
+			{ copyId: 'c1', localPath: copy.localPath, expectedContentSha256: copy.contentSha256 },
+		]);
+		const updated = registerCopy(registered.state, {
+			...copy,
+			localPath: 'DOCS/Secret.bin',
+			contentSha256: 'b'.repeat(64),
+		});
+		expect(updated.decision.ok).toBe(true);
+		expect(updated.state.controlledCache).toMatchObject([{ contentSha256: 'b'.repeat(64) }]);
 	});
 
 	it('refuses to overwrite an existing exported copy path with a different path', () => {

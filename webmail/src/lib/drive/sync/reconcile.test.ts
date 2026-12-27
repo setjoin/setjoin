@@ -1424,6 +1424,28 @@ describe('remote change cursor and resync mapping rebuild', () => {
 		expect(result.mapping[0]?.relPath).toBe('a.txt');
 	});
 
+	it.each([
+		[fileNode(9, 'f', { capabilities: ['read_metadata'] }), 'download_not_granted'],
+		[fileNode(9, 'f', { capabilities: undefined }), 'capabilities_unconfirmed'],
+		[fileNode(9, 'f', { traverseOnly: true }), 'traverse_only'],
+		[fileNode(9, 'f', { headVersionId: null }), 'content_unconfirmed'],
+		[fileNode(9, 'f', { sizeBytes: null }), 'size_unconfirmed'],
+		[folderNode(9, 'f', { capabilities: undefined }), 'capabilities_unconfirmed'],
+		[folderNode(9, 'f', { traverseOnly: true }), 'traverse_only'],
+	] as const)('refuses untracked adoption of %j with %s', (node, reason) => {
+		const original = node.kind === 'file' ? fileNode(9, 'f') : folderNode(9, 'f');
+		const result = reconcileOfflineRestart(makeRequest({
+			localScan: { entries: [local(original)], issues: [], complete: true },
+			remote: { cursor: 'c1', changeFeed: okFeed(), listing: listing([node]) },
+		}));
+		expect(result.actions).toEqual([]);
+		expect(result.mapping).toEqual([]);
+		expect(result.excluded).toMatchObject([{ nodeId: 9, reason }]);
+		expect(result.blocked).toMatchObject([{ status: 'deferred', nodeId: 9, code: reason }]);
+		expect(result.diagnostics).toContainEqual(expect.objectContaining({ nodeId: 9, relPath: 'f' }));
+		expect(result.cursor).toMatchObject({ advanced: false, next: 'c1' });
+	});
+
 	it('adopts an untracked local item matched to a remote node during resync (rebuild_mapping)', () => {
 		const remoteNode = fileNode(9, 'adopted.txt');
 		const untracked = local(remoteNode, 'adopted.txt');
@@ -1989,6 +2011,8 @@ describe('remote changes and capability fencing', () => {
 		expect(result.excluded).toContainEqual(
 			expect.objectContaining({ nodeId: 6, reason: 'capabilities_unconfirmed' }),
 		);
+		expect(result.blocked.map((entry) => entry.nodeId).sort()).toEqual([3, 4, 5, 6]);
+		expect(result.cursor).toMatchObject({ advanced: false, next: 'c1' });
 		expect(result.mapping.map((entry) => entry.nodeId)).toEqual([1]);
 	});
 
@@ -4942,6 +4966,88 @@ describe('Blind Stage-3 v8 P1 regressions', () => {
 			12: 'a.txt',
 			30: 'safe',
 		});
+	});
+
+	it('defers children at a conflicted folder destination while the same id is mapped elsewhere', () => {
+		const keep = fileNode(2, 'keep.txt');
+		const a = folderNode(10, 'a');
+		const b = folderNode(10, 'b');
+		const child = fileNode(99, 'new.txt', { parentId: 10 });
+		const result = reconcileOfflineRestart(makeRequest({
+			baseline: { entries: [tracked(keep), tracked(a)] },
+			localScan: { entries: [local(keep)], issues: [], complete: true },
+			remote: { cursor: 'c1', changeFeed: okFeed(), listing: listing([keep, b, child]) },
+		}));
+		expect(result.actions).toEqual([]);
+		expect(mappingPaths(result.mapping)).toEqual({ 2: 'keep.txt', 10: 'a' });
+		expect(result.blocked).toContainEqual(expect.objectContaining({
+			nodeId: 99, relPath: 'b/new.txt', status: 'deferred', code: 'folder_descendants_pending',
+		}));
+	});
+
+	it.each(['inherited rename', 'local deletion'])('defers remote children under a colliding replacement after %s', (scenario) => {
+		const inherited = scenario === 'inherited rename';
+		const keep = fileNode(2, 'keep.txt');
+		const a = folderNode(10, 'a');
+		const sub = folderNode(11, 'sub', { parentId: 10 });
+		const b = folderNode(10, 'b');
+		const renamed = folderNode(11, 'sub2', { parentId: 10 });
+		const replacement = inherited ? folderNode(98, 'sub', { parentId: 10 }) : folderNode(98, 'a');
+		const child = fileNode(99, inherited ? 'intruder.txt' : 'file.txt', { parentId: 98 });
+		const path = inherited ? 'b/sub/intruder.txt' : 'a/file.txt';
+		const remote = {
+			cursor: 'c1',
+			changeFeed: okFeed(),
+			listing: listing([child, replacement, ...(inherited ? [renamed] : []), b, keep]),
+		};
+		const first = reconcileOfflineRestart(makeRequest({
+			baseline: { entries: [tracked(keep), tracked(a), ...(inherited ? [tracked(sub, 'a/sub')] : [])] },
+			localScan: {
+				entries: [local(keep), ...(inherited ? [local(a), local(sub, 'a/sub')] : [])],
+				issues: [],
+				complete: true,
+			},
+			remote,
+		}));
+		expect(first.conflicts).toContainEqual(expect.objectContaining({ nodeId: 98, kind: 'path_collision' }));
+		expect(first.blocked).toContainEqual(expect.objectContaining({
+			status: 'deferred', nodeId: 99, relPath: path, code: 'folder_descendants_pending',
+		}));
+		expect(actionKinds(first)).toEqual(inherited ? ['apply_remote_move'] : []);
+		expect(mappingPaths(first.mapping)).toEqual(inherited
+			? { 2: 'keep.txt', 10: 'b', 11: 'b/sub' }
+			: { 2: 'keep.txt', 10: 'a' });
+		expect(first.cursor.advanced).toBe(false);
+
+		// Apply the parent move, or resolve the local deletion by restoring a.
+		const second = reconcileOfflineRestart(makeRequest({
+			baseline: { entries: first.mapping },
+			localScan: {
+				entries: [local(keep), ...(inherited ? [local(b), local(sub, 'b/sub')] : [local(a)])],
+				issues: [],
+				complete: true,
+			},
+			remote,
+		}));
+		expect(second.actions).toContainEqual(expect.objectContaining({
+			kind: 'apply_remote_move', nodeId: inherited ? 11 : 10,
+			fromRelPath: inherited ? 'b/sub' : 'a', toRelPath: inherited ? 'b/sub2' : 'b',
+		}));
+
+		// Once the occupying folder has moved away, the new subtree can land.
+		const third = reconcileOfflineRestart(makeRequest({
+			baseline: { entries: second.mapping },
+			localScan: {
+				entries: [local(keep), local(b), ...(inherited ? [local(renamed, 'b/sub2')] : [])],
+				issues: [],
+				complete: true,
+			},
+			remote,
+		}));
+		expect(third.actions).toContainEqual(expect.objectContaining({
+			kind: 'download_remote_new', nodeId: 99, relPath: path,
+		}));
+		expect(third.cursor.advanced).toBe(true);
 	});
 
 	it('V8-4b reserves an escaping folder-move descendant and defers an intruder into its destination', () => {

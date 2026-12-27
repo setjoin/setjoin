@@ -2790,6 +2790,7 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 	type PlannedRemoteMoveFolder = { destKey: string; destRelPath: string };
 	const plannedRemoteMoveFolders = new Map<string, PlannedRemoteMoveFolder>();
 	const deferredRemoteMoveFolders = new Set<string>();
+	const pendingRemoteFolderKeys = new Set<string>();
 	const deferredRemoteMoveDestFolders = new Map<string, string>();
 	const matchesDeferredFolder = (key: string, folderKey: string): boolean =>
 		key === folderKey || key.startsWith(`${folderKey}/`);
@@ -3982,6 +3983,11 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 		const inheritedDest = plannedAncestorMoveDest(entry.key, entry.relPath);
 		const inheritedDestKey = inheritedDest?.destKey ?? null;
 		if (inheritedDest !== null && node.key !== null && node.key !== inheritedDest.destKey) {
+			if (entry.kind === 'folder') {
+				// Both the inherited path and the final destination must wait for the rename.
+				pendingRemoteFolderKeys.add(inheritedDest.destKey);
+				pendingRemoteFolderKeys.add(node.key);
+			}
 			// The ancestor folder move relocates this descendant to its inherited
 			// path first; a descendant rename/move inside the moved destination
 			// subtree is applied on the next pass from that inherited path. This
@@ -4363,6 +4369,32 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 	}
 
 	// ── untracked local additions vs remote nodes ──────────────────────────
+	// Local adoption failures and incomplete remote observations need a retry.
+	// Explicit denials for remote-only items do not hold the cursor.
+	const excludeAddition = (
+		nodeId: number,
+		relPath: string,
+		{ reason, detail }: { reason: ReconcileExcludedReason; detail: string },
+		localPresent: boolean,
+	): void => {
+		acc.excluded.push({ nodeId, relPath, reason, detail });
+		if (
+			localPresent ||
+			reason === 'capabilities_unconfirmed' ||
+			reason === 'content_unconfirmed' ||
+			reason === 'size_unconfirmed'
+		) {
+			acc.blocked.push({ status: 'deferred', nodeId, relPath, code: reason, detail });
+		}
+		acc.diagnostics.push({
+			code: reason === 'download_not_granted' || reason === 'content_unconfirmed'
+				? reason : 'deferred',
+			nodeId,
+			relPath,
+			detail,
+		});
+	};
+
 	const accountedRemoteIds = new Set<number>([...consumedRemoteIds]);
 	for (const entry of baseline.entries) accountedRemoteIds.add(entry.nodeId);
 
@@ -4428,6 +4460,15 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 					remoteAtPath.node.sizeBytes ?? null,
 				)
 			) {
+				const downloadable = remoteDownloadable(remoteAtPath.node);
+				const confirmation = downloadable.ok && remoteAtPath.node.kind === 'file'
+					? remoteFileContentConfirmed(remoteAtPath.node)
+					: downloadable;
+				if (!confirmation.ok) {
+					excludeAddition(remoteAtPath.nodeId, local.relPath, confirmation, true);
+					accountedRemoteIds.add(remoteAtPath.nodeId);
+					continue;
+				}
 				// Mapping rebuild: same-path/same-content remote node is adopted
 				// without uploading or downloading duplicate bytes.
 				acc.actions.push({
@@ -4541,12 +4582,21 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 
 	// ── remote-only additions ──────────────────────────────────────────────
 	const localPathKeys = new Set(scan.entries.keys());
+	// liveUsable is sorted by folded path, so parents precede their children.
 	for (const node of listing.liveUsable) {
-		if (accountedRemoteIds.has(node.nodeId)) continue;
-		if (baselineByNodeId.has(node.nodeId)) continue;
 		const relPath = node.relPath;
 		if (relPath === null || node.key === null) continue;
 		if (node.effectiveDeleted) continue;
+		if (node.node.kind === 'folder') {
+			// A preserved mapping at another path cannot stand in for this
+			// ancestor. New folders stay pending until their download is planned.
+			const tracked = acc.mapping.get(node.nodeId);
+			if (tracked?.kind !== 'folder' || foldWindowsCase(tracked.relPath) !== node.key) {
+				pendingRemoteFolderKeys.add(node.key);
+			}
+		}
+		if (accountedRemoteIds.has(node.nodeId)) continue;
+		if (baselineByNodeId.has(node.nodeId)) continue;
 		if (adoptedMappingKeys.has(node.key)) continue;
 		const deferredFolderKey = deferredMoveFolderFor(node.key);
 		if (deferredFolderKey !== undefined) {
@@ -4626,6 +4676,21 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 			addLocalWriteBlocked(node.nodeId, relPath, localBlock);
 			continue;
 		}
+		const pendingAncestor = strictAncestorKeys(node.key).find(
+			(key) => pendingRemoteFolderKeys.has(key) || !listing.byPathKey.has(key),
+		);
+		if (pendingAncestor !== undefined) {
+			const detail = `remote addition ${relPath} deferred until folder ${pendingAncestor} is resolved`;
+			acc.blocked.push({
+				status: 'deferred',
+				relPath,
+				nodeId: node.nodeId,
+				code: 'folder_descendants_pending',
+				detail,
+			});
+			acc.diagnostics.push({ code: 'deferred', detail, relPath, nodeId: node.nodeId });
+			continue;
+		}
 		const reserved = mappingKeyReservedBy(node.key, [node.nodeId]);
 		if (reserved !== undefined) {
 			acc.conflicts.push({
@@ -4684,30 +4749,11 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 		}
 		const downloadable = remoteDownloadable(node.node);
 		if (!downloadable.ok) {
-			acc.excluded.push({
-				nodeId: node.nodeId,
-				relPath,
-				reason: downloadable.reason,
-				detail: downloadable.detail,
-			});
-			if (downloadable.reason === 'download_not_granted') {
-				acc.diagnostics.push({
-					code: 'download_not_granted',
-					detail: downloadable.detail,
-					relPath,
-					nodeId: node.nodeId,
-				});
-			} else if (downloadable.reason !== 'deleted') {
-				acc.diagnostics.push({
-					code: 'deferred',
-					detail: downloadable.detail,
-					relPath,
-					nodeId: node.nodeId,
-				});
-			}
+			excludeAddition(node.nodeId, relPath, downloadable, false);
 			continue;
 		}
 		if (node.node.kind === 'folder') {
+			pendingRemoteFolderKeys.delete(node.key);
 			acc.actions.push({
 				kind: 'download_remote_new',
 				nodeId: node.nodeId,
@@ -4730,18 +4776,7 @@ export function reconcileOfflineRestart(request: ReconcileRequest): ReconcileDec
 		}
 		const contentConfirmed = remoteFileContentConfirmed(node.node);
 		if (!contentConfirmed.ok) {
-			acc.excluded.push({
-				nodeId: node.nodeId,
-				relPath,
-				reason: contentConfirmed.reason,
-				detail: contentConfirmed.detail,
-			});
-			acc.diagnostics.push({
-				code: contentConfirmed.reason === 'content_unconfirmed' ? 'content_unconfirmed' : 'deferred',
-				detail: contentConfirmed.detail,
-				relPath,
-				nodeId: node.nodeId,
-			});
+			excludeAddition(node.nodeId, relPath, contentConfirmed, false);
 			continue;
 		}
 		acc.actions.push({
