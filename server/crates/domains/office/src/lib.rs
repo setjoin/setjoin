@@ -14,6 +14,7 @@ pub mod docx_mail_merge_plan;
 pub mod docx_notes_bibliography;
 pub mod docx_review_merge;
 pub mod docx_style_structure;
+pub mod docx_table_pagination;
 pub mod docx_toc_outline;
 pub mod external_editor;
 pub mod office_a11y_keymap;
