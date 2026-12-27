@@ -129,3 +129,19 @@ delivery and reconciliation across multiple linked tasks.
 Run the [synthetic tests](../jmap/src/mail_task/tests.rs) from `server/` with
 `cargo test --locked -p setjoin-jmap --lib mail_task::`. Live integration,
 second-device delivery and Outlook Classic comparison remain unverified.
+
+## Server rule delivery
+
+The [A07 Stage A planner (#978)](../rules/src/server_delivery.rs) belongs to
+`setjoin-rules`. It orders up to 100 personal rules by priority and ID for
+1–64 synthetic attempts in one tenant and mailbox. Literal ASCII subject
+matches and exceptions determine categories, flags, read state and stops.
+Review all client-only IDs, including disabled rules. Missing classification
+blocks the plan. See the [migration contract](../rules/DOX.md#offline-a07-contract-checks).
+
+Within a batch, exact retries preserve classification without another stored
+forward, vacation reply or `rule.match` event. Audit details contain only
+`rule_id`. Eligible new mail shares a 24-hour reply window per sender.
+[Unit cases](../rules/src/server_delivery/tests.rs) mirror the
+[synthetic fixture](../../../../sql/tests/rules_a07.pg). No runtime wiring,
+persistence or delivery. Outlook Classic comparison remains unverified.

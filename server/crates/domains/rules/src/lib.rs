@@ -44,6 +44,7 @@ pub mod sender_domain_block_guard;
 pub mod sender_domain_guard;
 pub mod sender_domain_spoof_guard;
 pub mod sender_spoof_guard;
+pub mod server_delivery;
 pub mod sieve_redirect_cap_guard;
 pub mod sql;
 pub mod subject_prefix_guard;
