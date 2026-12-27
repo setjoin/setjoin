@@ -17,6 +17,7 @@ pub mod docx_style_structure;
 pub mod docx_table_pagination;
 pub mod docx_toc_outline;
 pub mod external_editor;
+pub mod macro_replay;
 pub mod office_a11y_keymap;
 pub mod office_compat_oracle;
 pub mod office_history_restore;

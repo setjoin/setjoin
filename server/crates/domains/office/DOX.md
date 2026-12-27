@@ -1434,6 +1434,17 @@ within `1e-10 * max(1, abs(expected))` and requires exact error literals.
 The module's unit tests use synthetic data. Workbook recalculation, spill
 placement and native Excel qualification remain separate.
 
+## Native macro replay (I04 Stage A, #1048)
+
+[`macro_replay::verify`](src/macro_replay.rs) compares up to 128 ordered
+built-in actions on independent copies of one approved synthetic sample.
+The host supplies the authenticated case, reviewed mapping, current approvals
+and complete captures. Each write or send discloses its target and approver
+and pins the payload. Reports retain both builds and per-step differences
+in inputs, calculations, artifacts and recovery probes. Missing captures
+remain pending. A match covers local business results only. No macro runs,
+writes or deliveries occur. Original Office and service behavior remain unverified.
+
 ## MS Compatibility gradient (#1535)
 
 [`evaluate_gradient`](src/office_compat_oracle.rs) accepts WordSet (`wordcraft`),
