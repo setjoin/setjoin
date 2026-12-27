@@ -6,6 +6,7 @@ pub mod craft_sidecar_catalog;
 pub mod desktop_handoff;
 pub mod docx_complex_objects;
 pub mod docx_handoff;
+pub mod docx_mail_merge_plan;
 pub mod external_editor;
 pub mod office_compat_oracle;
 pub mod offline;
