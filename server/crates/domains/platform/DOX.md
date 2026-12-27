@@ -47,6 +47,33 @@ yields `EmptyCollection`. Both remain separate from `Unauthorized` and
 
 [Unit tests](src/migration_project/tests.rs) exercise binding, expiry,
 completeness and replay. Stage A adds no routes, persistence or target writes.
+## Teams preflight
+
+[`teams_preflight::verify`](src/teams_preflight.rs) (H03 Stage A, #1046)
+checks one decoded snapshot in memory. Supply the authorized tenant, source
+coverage and effective file reader lists independently of the client view.
+IDs are 1–256 bytes without surrounding whitespace or control characters.
+Team, channel and file IDs are unique within the tenant for each kind.
+Message IDs are unique within a team. The 65,536-row budget includes nested
+rows and each file's readers at every reference. Invalid IDs, tenant mismatches,
+duplicates, contradictory evidence and excess rows reject the whole snapshot.
+
+Each team lists standard and private channels separately. Standard channels
+inherit team periods. Private periods must fit within known complete team
+membership. Joins are inclusive and leaves exclusive in Unix milliseconds.
+Periods may touch but cannot overlap. Check authors against the effective
+roster at send time. Historical attribution grants no sending authority.
+Each file reference keeps the original reader list and intersects it with
+that channel's roster at send time. Never union readers across references.
+
+Only an authoritative source count of zero proves `VerifiedEmpty`.
+`Unreadable`, `NotCollected` and partial histories remain distinct and
+return no `verified_message_count`, even when some references are visible.
+Incomplete objects and their parents receive `RetainAtSource`. Missing
+files or unknown reader lists yield no eligible readers. An explicitly empty
+reader list is a verified restriction. [Unit tests](src/teams_preflight/tests.rs)
+cover these rules and the aggregate limit. Stage A performs no live reads,
+writes, delivery or access grants.
 
 ## Channel history import
 

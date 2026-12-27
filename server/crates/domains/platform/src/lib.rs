@@ -37,6 +37,7 @@ pub mod storage;
 pub mod storage_runtime;
 mod switch_descriptions;
 pub mod system;
+pub mod teams_preflight;
 pub mod telemetry;
 pub mod terms;
 pub mod updates;

@@ -1703,6 +1703,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Classic incremental sync](crates/domains/mail/DOX.md#classic-incremental-sync-a10-1014) checks paired mailbox traces, reconnect positions and send retries offline for A10.
 - [Exchange GA-2 Stage A](crates/http-adapters/DOX.md#exchange-ga-2-stage-a) grades journeys 1–6 and checks AD revocation across all six protocols in memory (#1530).
 - [Migration project authorization](crates/domains/platform/DOX.md#migration-project-authorization) isolates read-only Files and Teams inventory by owner, source and run (H01, #1006).
+- [Teams preflight](crates/domains/platform/DOX.md#teams-preflight) inventories membership periods, channel history and restricted file references in memory (H03, #1046).
 - [Channel history import](crates/domains/platform/DOX.md#channel-history-import) checks scope, sequence, retries and notification suppression in memory.
 - [Journey 7 cutover reconciliation](crates/domains/mailboxes/DOX.md#journey-7-cutover-reconciliation) verifies exactly-once mail recovery and rollback evidence in memory (#1531).
 - [Mail merge dispatch](crates/domains/rules/DOX.md#mail-merge-dispatch) models B12 confirmation and pause/resume in memory.
