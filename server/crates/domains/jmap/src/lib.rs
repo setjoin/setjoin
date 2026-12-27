@@ -40,6 +40,8 @@ pub mod mailbox_import_quota_guard;
 pub mod mailbox_set;
 pub mod mailbox_set_acl_guard;
 pub mod messages;
+#[path = "../../mail/src/my_day.rs"]
+pub mod my_day;
 pub mod notification_a11y;
 #[path = "../../mail/src/org_templates.rs"]
 pub mod org_templates;

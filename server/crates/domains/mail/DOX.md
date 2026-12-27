@@ -270,3 +270,16 @@ and missing, disabled or unavailable services leave a valid address copyable.
 Synthetic unit cases follow the [Webmail contract](../../../../webmail/DOX.md#organization-address-maps-1019).
 Live policy, navigation, isolated provider calls and Outlook Classic comparison
 remain unverified.
+
+## Native My Day (U07 Stage A #1020)
+
+[my_day](src/my_day.rs) runs in memory under [setjoin-jmap](../jmap/src/lib.rs).
+Each day holds up to 256 ordered task IDs for one tenant, user and mailbox.
+Reordering requires a permutation. Removal only changes membership. Completion
+targets the original task and leaves status and timestamps to its native writer.
+At the next local date in the user's IANA zone, open tasks carry forward in
+order. Missing originals, mixed scopes and backward dates reject the plan.
+
+The synthetic unit cases cover up to 4,096 input tasks and local midnight
+across DST. No persistence, cloud dependency or Microsoft To Do sync claim.
+Outlook Classic and separately authorized To Do comparisons remain unverified.
