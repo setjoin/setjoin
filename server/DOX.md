@@ -1571,6 +1571,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Remote presentation](crates/domains/office/DOX.md#remote-presentation-d18-stage-a-1108) checks presenter controls and viewer access to visible slides in memory.
 - [Slide media validation](crates/domains/office/DOX.md#slide-media-validation-1107) checks embedded payloads, trims, fades, volume and external playback policy in memory.
 - [PPTX animation timeline](crates/domains/office/DOX.md#pptx-animation-timeline-1106-d12-stage-a) validates slide-local effect dependencies and preserves click groups in reduced motion.
+- [PPTX Zoom path validation](crates/domains/office/DOX.md#pptx-zoom-path-validation-1105) checks deck-scoped links and replays bounded D11 show paths in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
