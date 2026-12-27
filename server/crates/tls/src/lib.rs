@@ -8,6 +8,7 @@ mod certificates;
 pub mod cipher_suite_floor_guard;
 pub mod hsts_pin_header_guard;
 pub mod mtls_client_san_guard;
+pub mod ocsp_must_staple_guard;
 mod policy;
 mod reloading_pem;
 pub mod sni_hostname_policy_guard;

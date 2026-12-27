@@ -5,6 +5,7 @@ pub mod bayes_token_budget_guard;
 pub mod header_score_cap_guard;
 pub mod model;
 pub mod spf_dmarc_weight_guard;
+pub mod url_shortener_risk_guard;
 use model::{Model, SIZE};
 use std::{
     collections::HashMap,
