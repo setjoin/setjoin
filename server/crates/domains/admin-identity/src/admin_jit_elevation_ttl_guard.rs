@@ -892,15 +892,15 @@ mod tests {
             Err(Denial::Forbidden)
         );
         // Global Use (admin_scope: None) still requires global_any for every permission.
-        let global_use = Authority {
+        let global_use = || Authority {
             admin_scope: None,
             ..subject()
         };
         assert_eq!(
-            global_use.authorize(b, use_role, |keys| keys == ["users.read"]),
+            global_use().authorize(b, use_role, |keys| keys == ["users.read"]),
             Err(Denial::Forbidden)
         );
-        assert_eq!(global_use.authorize(b, use_role, |_| true), Ok(()));
+        assert_eq!(global_use().authorize(b, use_role, |_| true), Ok(()));
         // Tenant-scoped multi-role Use must succeed without global standing grants.
         let scoped_use = Authority {
             admin_scope: Some(7),
