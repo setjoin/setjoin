@@ -291,6 +291,7 @@ BEGIN
     RAISE EXCEPTION 'Drive access approval expired'
       USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict","field":"approvalExpiry"}';
   END IF;
+  PERFORM public.drive_tree_lock(v_detail.space_id);
   v_status:=public.approval_decide(p_request_id,p_actor_user_id,p_decision,p_comment);
   IF v_status='denied' THEN
     PERFORM public.drive_access_audit(p_actor_user_id,v_detail.space_id,'acl.deny',
@@ -336,7 +337,6 @@ BEGIN
     RAISE EXCEPTION 'Drive access policy or fresh MFA is no longer valid'
       USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict","field":"policy"}';
   END IF;
-  PERFORM public.drive_tree_lock(v_detail.space_id);
   SELECT epoch INTO v_epoch FROM public.drive_acl_generations
    WHERE space_id=v_detail.space_id FOR UPDATE;
   IF v_epoch<>p_expected_epoch THEN
@@ -411,7 +411,7 @@ CREATE OR REPLACE FUNCTION drive_access_use_lease_reserve(
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
 DECLARE v_grant drive_acl_grants%ROWTYPE; v_existing drive_access_use_leases%ROWTYPE;
-  v_digest text; v_lease_id uuid; v_created timestamptz;
+  v_space_id bigint; v_digest text; v_lease_id uuid; v_created timestamptz;
 BEGIN
   IF p_capability NOT IN ('preview','download','create_child','modify_content','delete')
      OR p_idempotency_key IS NULL OR p_idempotency_key<>btrim(p_idempotency_key)
@@ -421,7 +421,15 @@ BEGIN
   END IF;
   v_digest:=encode(digest(jsonb_build_object('grantId',p_grant_id::text,
     'userId',p_user_id::text,'capability',p_capability)::text,'sha256'),'hex');
-  SELECT * INTO v_grant FROM public.drive_acl_grants WHERE id=p_grant_id FOR UPDATE;
+  SELECT g.space_id INTO v_space_id FROM public.drive_acl_grants g
+   WHERE g.id=p_grant_id AND public.drive_acl_grant_subject_applies(p_user_id,g.id);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Drive access lease is unavailable'
+      USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict","field":"grant"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space_id);
+  SELECT * INTO v_grant FROM public.drive_acl_grants
+   WHERE id=p_grant_id AND space_id=v_space_id FOR UPDATE;
   IF NOT FOUND OR v_grant.state<>'active' OR v_grant.max_uses IS NULL
      OR v_grant.expires_at<=now() OR NOT (p_capability=ANY(v_grant.capabilities))
      OR NOT public.drive_acl_grant_subject_applies(p_user_id,p_grant_id)
@@ -464,10 +472,25 @@ CREATE OR REPLACE FUNCTION drive_access_use_lease_consume(
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
 DECLARE v_lease drive_access_use_leases%ROWTYPE; v_grant drive_acl_grants%ROWTYPE;
-  v_bump record;
+  v_bump record; v_space_id bigint; v_grant_id bigint;
 BEGIN
+  -- Discover the binding without a lease lock. Revalidate after the tree
+  -- wait, in the same grant-before-lease order as reserve and revoke.
+  SELECT g.space_id,l.grant_id INTO v_space_id,v_grant_id
+    FROM public.drive_access_use_leases l JOIN public.drive_acl_grants g ON g.id=l.grant_id
+   WHERE l.id=p_lease_id AND l.user_id=p_user_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Drive access lease unavailable'
+      USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict","field":"lease"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space_id);
+  SELECT * INTO v_grant FROM public.drive_acl_grants
+   WHERE id=v_grant_id AND space_id=v_space_id FOR UPDATE;
+  IF v_grant.used_count+1>=v_grant.max_uses THEN
+    PERFORM 1 FROM public.drive_acl_generations WHERE space_id=v_space_id FOR UPDATE;
+  END IF;
   SELECT * INTO v_lease FROM public.drive_access_use_leases
-   WHERE id=p_lease_id AND user_id=p_user_id FOR UPDATE;
+   WHERE id=p_lease_id AND user_id=p_user_id AND grant_id=v_grant.id FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Drive access lease unavailable'
       USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict","field":"lease"}';
@@ -475,8 +498,6 @@ BEGIN
   IF v_lease.state='consumed' THEN
     RETURN jsonb_build_object('leaseId',p_lease_id::text,'state','consumed','replayed',true);
   END IF;
-  SELECT * INTO v_grant FROM public.drive_acl_grants
-   WHERE id=v_lease.grant_id FOR UPDATE;
   IF v_lease.state<>'reserved' OR v_lease.expires_at<=now()
      OR v_grant.state<>'active' OR v_grant.expires_at<=now()
      OR v_grant.used_count>=v_grant.max_uses
@@ -484,13 +505,14 @@ BEGIN
      OR NOT public.drive_runtime_has_node_capability(
        p_user_id,v_grant.node_id,v_lease.capability) THEN
     UPDATE public.drive_access_use_leases SET state='abandoned'
-     WHERE id=p_lease_id AND state='reserved';
+     WHERE id=p_lease_id AND user_id=p_user_id AND grant_id=v_grant.id AND state='reserved';
     RAISE EXCEPTION 'Drive access lease expired or authorization changed'
       USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict","field":"lease"}';
   END IF;
-  UPDATE public.drive_acl_grants SET used_count=used_count+1 WHERE id=v_grant.id;
+  UPDATE public.drive_acl_grants SET used_count=used_count+1
+   WHERE id=v_grant.id AND space_id=v_space_id;
   UPDATE public.drive_access_use_leases SET state='consumed',consumed_at=clock_timestamp()
-   WHERE id=p_lease_id;
+   WHERE id=p_lease_id AND user_id=p_user_id AND grant_id=v_grant.id;
   IF v_grant.used_count+1>=v_grant.max_uses THEN
     IF v_grant.subject_kind='group' THEN
       SELECT * INTO v_bump FROM public.drive_acl_bump_group(
@@ -514,16 +536,31 @@ CREATE OR REPLACE FUNCTION drive_access_use_lease_abandon_due(
   p_limit integer DEFAULT 1000
 ) RETURNS integer LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
-DECLARE v_count integer;
+DECLARE v_count integer; v_ids uuid[]; v_space_id bigint;
 BEGIN
-  IF p_limit NOT BETWEEN 1 AND 10000 THEN
+  IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 10000 THEN
     RAISE EXCEPTION 'invalid Drive lease sweep limit' USING ERRCODE='BZ252',
       HINT='{"type":"drive_acl_invalid","field":"limit"}';
   END IF;
-  WITH due AS (
+  v_ids := ARRAY(
     SELECT id FROM public.drive_access_use_leases
      WHERE state='reserved' AND expires_at<=now()
-     ORDER BY expires_at,id FOR UPDATE SKIP LOCKED LIMIT p_limit
+     ORDER BY expires_at,id LIMIT p_limit
+  );
+  FOR v_space_id IN
+    SELECT DISTINCT g.space_id FROM public.drive_acl_grants g
+      JOIN public.drive_access_use_leases l ON l.grant_id=g.id
+     WHERE l.id=ANY(v_ids) ORDER BY g.space_id
+  LOOP
+    PERFORM public.drive_tree_lock(v_space_id);
+  END LOOP;
+  PERFORM g.id FROM public.drive_acl_grants g
+   WHERE g.id IN (SELECT grant_id FROM public.drive_access_use_leases WHERE id=ANY(v_ids))
+   ORDER BY g.space_id,g.id FOR UPDATE;
+  WITH due AS (
+    SELECT id FROM public.drive_access_use_leases
+     WHERE id=ANY(v_ids) AND state='reserved' AND expires_at<=now()
+     ORDER BY expires_at,id FOR UPDATE SKIP LOCKED
   ), changed AS (
     UPDATE public.drive_access_use_leases l SET state='abandoned'
       FROM due WHERE l.id=due.id RETURNING 1

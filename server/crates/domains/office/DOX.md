@@ -6,6 +6,8 @@ and [PPTX](#pptx-version-handoff-1068) version handoffs.
 All three formats take the same transaction advisory lock per Drive space
 before registering chunks. This orders saves across files so two writers
 cannot both hold a shared space lock while upgrading it to charge quota.
+Drive and Office chunk promotion reserve the authorized tree before the
+chunk advisory lock. Bound registration rechecks the epoch under that tree.
 
 WOPI uses the SHA-256 of an opaque launch token. `office_wopi_file_query` resolves
 actor, file and live authority together; URL IDs never supply ownership.

@@ -157,9 +157,6 @@ BEGIN
       FROM drive_version_chunks WHERE version_id = v_branch.head_version_id;
     UPDATE drive_files SET head_version_id = v_new_id WHERE node_id = v_new_node_id;
     v_kept_node_id := v_new_node_id;
-    PERFORM drive_access_audit(p_user_id, v_branch.space_id, 'node.create', 'node', v_new_node_id,
-      NULL, jsonb_build_object('name', v_candidate, 'kind', 'file', 'parentId', v_node_parent),
-      NULL, 'keep-both');
     PERFORM drive_notify_change(v_branch.space_id, v_new_node_id, 'create');
 
   WHEN 'discard' THEN
@@ -168,10 +165,15 @@ BEGIN
 
   UPDATE drive_file_branches SET status = CASE WHEN p_verb = 'discard' THEN 'discarded' ELSE 'merged' END,
          resolved_by = p_user_id, resolved_at = now() WHERE id = p_branch_id AND space_id = v_space_id;
+  PERFORM drive_notify_change(v_branch.space_id, v_branch.file_node_id, 'update');
+  IF p_verb = 'keep_both' THEN
+    PERFORM drive_access_audit(p_user_id, v_branch.space_id, 'node.create', 'node', v_new_node_id,
+      NULL, jsonb_build_object('name', v_candidate, 'kind', 'file', 'parentId', v_node_parent),
+      NULL, 'keep-both');
+  END IF;
   PERFORM drive_access_audit(p_user_id, v_branch.space_id,
           CASE WHEN p_verb = 'discard' THEN 'branch.discard' ELSE 'branch.merge' END,
           'branch', p_branch_id, NULL, jsonb_build_object('verb', p_verb, 'name', v_branch.name), NULL, NULL);
-  PERFORM drive_notify_change(v_branch.space_id, v_branch.file_node_id, 'update');
 
   RETURN jsonb_build_object('verb', p_verb,
     'headVersionId', (SELECT head_version_id FROM drive_files WHERE node_id = v_branch.file_node_id),

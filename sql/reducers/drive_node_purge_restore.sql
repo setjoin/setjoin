@@ -61,9 +61,9 @@ BEGIN
      SELECT node_id FROM drive_closure_subtree(v_space_id, p_node_id)
    );
 
+  PERFORM drive_notify_change(v_space_id, p_node_id, 'restore');
   PERFORM drive_access_audit(p_user_id, v_space_id, 'trash.adminRestore', 'node', p_node_id,
     NULL, jsonb_build_object('name', v_candidate), NULL, NULL);
-  PERFORM drive_notify_change(v_space_id, p_node_id, 'restore');
 END;
 $$ LANGUAGE plpgsql;
 

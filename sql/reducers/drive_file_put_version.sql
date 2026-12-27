@@ -236,9 +236,6 @@ BEGIN
             p_branch_id, p_base_version_id IS NULL)
     RETURNING id INTO v_auto_branch_id;
     UPDATE drive_file_versions SET branch_id = v_auto_branch_id WHERE id = v_vid;
-    PERFORM drive_access_audit(p_user_id, v_space, 'branch.create', 'branch', v_auto_branch_id,
-      NULL, jsonb_build_object('name', v_candidate, 'fileNodeId', p_file_node_id, 'auto', true),
-      NULL, 'auto');
     -- Fan-out (Task 8): best-effort, never unwinds the save.
     BEGIN
       PERFORM drive_notify_event('branch.conflict', p_user_id, v_space, p_file_node_id, v_auto_branch_id);
@@ -266,13 +263,18 @@ BEGIN
      AND scope_key=v_scope
      AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
 
+  PERFORM drive_notify_change(v_space, p_file_node_id,
+    CASE WHEN p_branch_id IS NULL AND v_ref_head IS NULL THEN 'create' ELSE 'update' END);
+  IF v_conflict THEN
+    PERFORM drive_access_audit(p_user_id, v_space, 'branch.create', 'branch', v_auto_branch_id,
+      NULL, jsonb_build_object('name', v_candidate, 'fileNodeId', p_file_node_id, 'auto', true),
+      NULL, 'auto');
+  END IF;
   PERFORM drive_access_audit(p_user_id, v_space, 'version.create', 'version', v_vid, NULL,
     jsonb_build_object('fileNodeId', p_file_node_id, 'sha256', p_content_sha256,
                        'size', p_size, 'conflict', v_conflict,
                        'branchId', CASE WHEN v_conflict THEN v_auto_branch_id ELSE p_branch_id END),
     NULL, NULL);
-  PERFORM drive_notify_change(v_space, p_file_node_id,
-    CASE WHEN p_branch_id IS NULL AND v_ref_head IS NULL THEN 'create' ELSE 'update' END);
 
   RETURN jsonb_build_object('versionId', v_vid, 'conflict', v_conflict,
     'branchId', CASE WHEN v_conflict THEN v_auto_branch_id ELSE p_branch_id END,

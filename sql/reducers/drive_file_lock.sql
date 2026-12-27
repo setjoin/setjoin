@@ -39,6 +39,8 @@ BEGIN
   END IF;
   PERFORM public.drive_require_node_capability(p_user_id,p_node_id,'modify_content');
   PERFORM public.drive_tree_lock(v_space_id);
+  PERFORM public.drive_require_node_mutation_capability(
+    p_user_id,p_node_id,'modify_content');
   PERFORM 1 FROM public.drive_files f JOIN public.drive_nodes n ON n.id = f.node_id
    WHERE f.node_id = p_node_id AND f.space_id = v_space_id AND n.space_id = v_space_id
      AND n.deleted_at IS NULL AND n.purged_at IS NULL
@@ -47,8 +49,6 @@ BEGIN
     RAISE EXCEPTION 'not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"file not found"}';
   END IF;
-  PERFORM public.drive_require_node_mutation_capability(
-    p_user_id,p_node_id,'modify_content');
   IF p_branch_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM drive_file_branches b
        WHERE b.id = p_branch_id AND b.file_node_id = p_node_id AND b.status IN ('open','review')) THEN
     RAISE EXCEPTION 'unknown branch' USING ERRCODE='BZ150',

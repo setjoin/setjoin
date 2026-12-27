@@ -4,6 +4,14 @@ CREATE OR REPLACE FUNCTION drive_space_set_classification(
 ) RETURNS VOID AS $$
 DECLARE v_authorized BOOLEAN; v_old TEXT;
 BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.drive_spaces s WHERE s.id=p_space_id
+       AND (public.drive_runtime_has_space_root_capability(p_user_id,s.id,'manage_acl')
+            OR public.drive_has_admin_perm(p_user_id, 'drive.manage'))
+  ) THEN
+    RAISE EXCEPTION 'space not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"space not found"}';
+  END IF;
   PERFORM public.drive_tree_lock(p_space_id);
   v_authorized:=public.drive_runtime_has_space_root_capability(
     p_user_id,p_space_id,'manage_acl');
@@ -28,8 +36,8 @@ BEGIN
     END IF;
   END IF;
   UPDATE drive_spaces SET classification = p_new WHERE id = p_space_id;  -- trigger backstops BZ142
+  PERFORM drive_notify_change(p_space_id, 0, 'space');
   PERFORM drive_access_audit(p_user_id, p_space_id, 'classification.change', 'space', p_space_id,
     jsonb_build_object('classification', v_old), jsonb_build_object('classification', p_new), NULL, NULL);
-  PERFORM drive_notify_change(p_space_id, 0, 'space');
 END;
 $$ LANGUAGE plpgsql;

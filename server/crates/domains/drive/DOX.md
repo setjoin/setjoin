@@ -125,7 +125,10 @@ blocking, both hold acquisition orders, retained references and logical quota.
 It also covers Chat attachment sends and renames during purge, ACL saves,
 multi-group invalidation, checkout against keep-both, labels against tags
 and firing alarms, preview replacement against destruction, and both orders
-of tag acquisition and direct content unlink.
+of tag acquisition and direct content unlink. It races unlink with pruning,
+sweep with claim consumption and ACL revocation, bound uploads with grants,
+Office opens with moves and revocations, lease consumption with revocation,
+and cross-channel attachment purge with a rename of the bound channel.
 
 [Version checkouts](../../../../sql/DOX.md#drive-version-checkouts) apply to
 the exact file and ref. A null branch ID means main. A live hard checkout

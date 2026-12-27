@@ -108,9 +108,9 @@ BEGIN
   v_result := jsonb_build_object('versionId', p_version_id, 'deleteProtected', p_protected,
     'legalHoldActive', v_state.legal_hold_active, 'wormActive', v_state.worm_active,
     'effectiveDeleteProtected', v_state.effective);
+  PERFORM public.drive_notify_change(v_space, v_file, 'update');
   PERFORM public.drive_access_audit(p_user_id, v_space, 'version.delete_protection.set',
     'version', p_version_id, jsonb_build_object('deleteProtected', v_before), v_result, NULL, NULL);
-  PERFORM public.drive_notify_change(v_space, v_file, 'update');
   RETURN v_result;
 END;
 $$;

@@ -123,6 +123,14 @@ impl DriveMaintenance {
     /// Each step is error-isolated, as in Go: a failure logs and does not block
     /// the others. Version prune is deliberately not called (Go does not).
     pub async fn tick(&self) {
+        // Alarm evaluation holds per-space audit locks until commit. Release
+        // them before cleanup starts, even when both steps run on one tick.
+        match crate::retry_cleanup(|| self.maintenance_step("SELECT drive_alarm_evaluate()::text"))
+            .await
+        {
+            Ok(fired) => eprintln!("drive maintenance alarmsFired: {fired}"),
+            Err(e) => eprintln!("drive worker: alarm evaluation failed: {}", e.message),
+        }
         if let Err(e) = self.sweep().await {
             eprintln!("drive worker: sweep failed: {e}");
         }
@@ -135,22 +143,24 @@ impl DriveMaintenance {
     }
 
     async fn sweep(&self) -> Result<(), String> {
-        let result = crate::retry_cleanup(|| self.sweep_once())
-            .await
-            .map_err(|e| e.message)?;
+        let result = crate::retry_cleanup(|| {
+            self.maintenance_step("SELECT drive_maintenance_sweep()::text")
+        })
+        .await
+        .map_err(|e| e.message)?;
         eprintln!("drive maintenance sweep: {result}");
         Ok(())
     }
 
-    async fn sweep_once(&self) -> Result<String, setjoin_pg::StatementFailure> {
+    async fn maintenance_step(
+        &self,
+        sql: &'static str,
+    ) -> Result<String, setjoin_pg::StatementFailure> {
         let mut tx = self
             .pool
             .begin_read_committed_write_bounded(Duration::from_secs(60))
             .await?;
-        let rows = match tx
-            .query("SELECT drive_maintenance_sweep()::text", &[])
-            .await
-        {
+        let rows = match tx.query(sql, &[]).await {
             Ok(rows) => rows,
             Err(e) => {
                 let _ = tx.rollback().await;

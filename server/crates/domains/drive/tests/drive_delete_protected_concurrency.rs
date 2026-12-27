@@ -59,7 +59,10 @@ async fn contend_result(
     expected: Option<&str>,
 ) {
     let pid: i32 = checked(b.query_one("SELECT pg_backend_pid()", &[]).await).get(0);
-    checked(a.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await);
+    checked(
+        a.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await,
+    );
     run(a, gate).await;
     let params: Vec<_> = second.1.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
     let waiter = b.query(second.0, &params);
@@ -104,6 +107,7 @@ const USER: &str = "SELECT pg_advisory_xact_lock(hashtext('chat_hold_user_' || $
 const ADD: &str = "SELECT chat_member_add($1,$2,$3)";
 const CUSTODIAN: &str = "SELECT chat_case_hold_set($1,$2,$3,NULL,'custodian')";
 const RELEASE: &str = "SELECT chat_case_hold_release($1,$2,'released')";
+const ALARMS: &str = "SELECT drive_alarm_evaluate()";
 const MAINTAIN: &str = "SELECT drive_maintenance_sweep()";
 const MOVE: &str = "SELECT drive_node_move($1,$2,$3)";
 const TREE: &str = "SELECT drive_tree_lock($1)";
@@ -721,24 +725,18 @@ async fn branch_and_audit_races(a: &Client, b: &Client, owner: i64) {
         &[f.space, owner],
     )
     .await;
-    // When the alarm wins the audit key but another writer already owns
-    // the tree, rollback must be retryable and leave no alarm receipt.
-    checked(a.batch_execute("BEGIN").await);
-    run(a, (TREE, &[f.space])).await;
-    let busy = b.query(MAINTAIN, &[]).await.unwrap_err();
-    assert_eq!(busy.code().map(|code| code.code()), Some("40001"));
-    checked(a.batch_execute("COMMIT").await);
+    // Cleanup can commit without taking the audit key or firing the alarm.
+    run(b, (MAINTAIN, &[])).await;
     assert_eq!(
         id(
             a,
-            "SELECT count(*) FROM drive_audit_log
-             WHERE target_type='alarm' AND target_id=$1 AND action='alarm.fire'",
-            &[alarm],
+            "SELECT count(*) FROM drive_audit_log WHERE action='alarm.fire' AND target_id=$1",
+            &[alarm]
         )
         .await,
         0
     );
-    // The alarm must wait at audit before it can own a tree or space row.
+    // Alarm evaluation is a new worker transaction with no tree or space pin.
     contend(
         a,
         b,
@@ -750,7 +748,7 @@ async fn branch_and_audit_races(a: &Client, b: &Client, owner: i64) {
             "SELECT drive_version_label_set($1,$2,'after-alarm')",
             &[owner, f.version],
         ),
-        (MAINTAIN, &[]),
+        (ALARMS, &[]),
     )
     .await;
     assert_eq!(
@@ -862,13 +860,380 @@ async fn manifest_races(a: &Client, b: &Client, owner: i64) {
     }
 }
 
+async fn prune_unlink_race(a: &Client, b: &Client, owner: i64) {
+    let f = file_fixture(a, owner).await;
+    let head = id(
+        a,
+        "SELECT (drive_file_put_version($1,$2,repeat('b',64),0,NULL,$3,'[]',NULL,NULL)
+         ->>'versionId')::bigint",
+        &[owner, f.node, f.version],
+    )
+    .await;
+    // A direct unlink needs SHARE on the parent. Stop pruning at that
+    // parent so the manifest must still be available to the unlink.
+    contend(
+        a,
+        b,
+        (
+            "SELECT id FROM drive_file_versions WHERE id=$1 FOR SHARE",
+            &[f.version],
+        ),
+        (UNLINK, &[f.version]),
+        ("SELECT drive_version_prune($1,1)", &[f.space]),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_files f JOIN drive_spaces s ON s.id=f.space_id
+          JOIN drive_chunks c ON c.scope_key='g' AND c.sha256=lpad(to_hex(f.node_id),64,'0')
+         WHERE f.node_id=$1 AND f.head_version_id=$2 AND s.used_bytes=0 AND c.ref_count=0
+           AND NOT EXISTS(SELECT 1 FROM drive_file_versions WHERE id=$3)
+           AND NOT EXISTS(SELECT 1 FROM drive_version_chunks WHERE version_id=$3)",
+            &[f.node, head, f.version]
+        )
+        .await,
+        1
+    );
+}
+
+async fn cross_channel_purge(a: &Client, b: &Client, owner: i64) {
+    let bound = channel(a, owner).await;
+    let source = channel(a, owner).await;
+    let f = file_fixture(a, owner).await;
+    run(
+        a,
+        (
+            "UPDATE drive_spaces SET chat_channel_id=$1 WHERE id=$2 AND owner_user_id=$3",
+            &[bound, f.space, owner],
+        ),
+    )
+    .await;
+    let msg = id(
+        a,
+        "INSERT INTO chat_messages(channel_id,seq,author_id,body,created_at)
+         VALUES($1,1,$2,'cross channel',now()-interval '10 days') RETURNING id",
+        &[source, owner],
+    )
+    .await;
+    run(
+        a,
+        (
+            "INSERT INTO chat_message_attachments(
+               channel_id,message_id,file_node_id,version_id,filename,size_bytes)
+             VALUES($1,$2,$3,$4,'source.bin',13)",
+            &[source, msg, f.node, f.version],
+        ),
+    )
+    .await;
+    // Only source has expired messages. Purge must also stop at the
+    // bound channel row before it can pin the attachment's space.
+    contend(
+        a,
+        b,
+        (
+            "SELECT id FROM chat_channels WHERE id=$1 FOR NO KEY UPDATE",
+            &[bound],
+        ),
+        (
+            "SELECT chat_channel_update($1,$2,'cross-channel rename')",
+            &[owner, bound],
+        ),
+        ("SELECT chat_purge_run()", &[]),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_spaces s JOIN chat_channels c ON c.id=s.chat_channel_id
+         WHERE s.id=$1 AND s.name=c.name AND c.name='cross-channel rename' AND s.used_bytes=0
+           AND NOT EXISTS (SELECT 1 FROM chat_messages WHERE id=$2)
+           AND NOT EXISTS (SELECT 1 FROM drive_nodes WHERE id=$3)",
+            &[f.space, msg, f.node]
+        )
+        .await,
+        1
+    );
+}
+
+async fn sweep_claim_race(a: &Client, b: &Client, owner: i64) {
+    let f = file_fixture(a, owner).await;
+    let alarm = id(
+        a,
+        "INSERT INTO drive_audit_alarms(space_id,action_pattern,threshold,created_by)
+         VALUES($1,'version.create',1,$2) RETURNING id",
+        &[f.space, owner],
+    )
+    .await;
+    run(
+        a,
+        (
+            "SELECT drive_chunk_register($1,$2,repeat('9',64),17)",
+            &[owner, f.space],
+        ),
+    )
+    .await;
+    run(
+        a,
+        (
+            "UPDATE drive_upload_claims SET claimed_at=now()-interval '9 days'
+            WHERE user_id=$1 AND scope_key='g' AND sha256=repeat('9',64)",
+            &[owner],
+        ),
+    )
+    .await;
+    // No trash or invalidations here. The global claim is the point
+    // where a sweep that already fired the alarm would block the save.
+    contend(
+        a,
+        b,
+        (
+            "SELECT 1 FROM drive_upload_claims WHERE user_id=$1 AND scope_key='g'
+          AND sha256=repeat('9',64) FOR UPDATE",
+            &[owner],
+        ),
+        (
+            "SELECT drive_file_put_version($1,$2,repeat('9',64),17,NULL,$3,
+          jsonb_build_array(jsonb_build_object('sha256',repeat('9',64),'size',17)),NULL,NULL)",
+            &[owner, f.node, f.version],
+        ),
+        (MAINTAIN, &[]),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_spaces s JOIN drive_files f ON f.space_id=s.id
+         WHERE s.id=$1 AND f.node_id=$2 AND f.head_version_id<>$3 AND s.used_bytes=30
+           AND NOT EXISTS (SELECT 1 FROM drive_audit_log WHERE action='alarm.fire' AND target_id=$4)
+           AND NOT EXISTS (SELECT 1 FROM drive_upload_claims WHERE user_id=$5
+                            AND scope_key='g' AND sha256=repeat('9',64))",
+            &[f.space, f.node, f.version, alarm, owner]
+        )
+        .await,
+        1
+    );
+    run(b, (ALARMS, &[])).await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_audit_log WHERE action='alarm.fire' AND target_id=$1",
+            &[alarm]
+        )
+        .await,
+        1
+    );
+}
+
+async fn acl_file(a: &Client, owner: i64) -> File {
+    let f = file_fixture(a, owner).await;
+    run(
+        a,
+        (
+            "UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1 AND owner_user_id=$2",
+            &[f.space, owner],
+        ),
+    )
+    .await;
+    f
+}
+
+async fn upload_and_office_races(a: &Client, b: &Client, owner: i64, member: i64) {
+    let f = acl_file(a, owner).await;
+    let epoch = id(a, "SELECT drive_acl_epoch($1)", &[f.space]).await;
+    contend_result(
+        a,
+        b,
+        (TREE, &[f.space]),
+        (
+            "SELECT drive_member_grant($1,$2,$3,'editor')",
+            &[owner, f.space, member],
+        ),
+        (
+            "SELECT drive_chunk_register_bound($1,$2,$3,$4,repeat('7',64),19)",
+            &[owner, f.space, f.node, epoch],
+        ),
+        Some("BZ254"),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_upload_authorizations
+        WHERE space_id=$1 AND target_node_id=$2 AND user_id=$3",
+            &[f.space, f.node, owner]
+        )
+        .await,
+        0
+    );
+
+    run(
+        a,
+        (
+            "SELECT drive_node_rename($1,$2,'report.docx')",
+            &[owner, f.node],
+        ),
+    )
+    .await;
+    let dest = id(
+        a,
+        "SELECT drive_node_create($1,$2,NULL,'folder','reports')",
+        &[owner, f.space],
+    )
+    .await;
+    const OPEN: &str = "SELECT office_local_open_accept($1,$2,'libreoffice','desktop')";
+    contend(
+        a,
+        b,
+        (TREE, &[f.space]),
+        (MOVE, &[owner, f.node, dest]),
+        (OPEN, &[member, f.node]),
+    )
+    .await;
+    contend_result(
+        a,
+        b,
+        (TREE, &[f.space]),
+        (
+            "SELECT drive_member_revoke($1,$2,$3)",
+            &[owner, f.space, member],
+        ),
+        (OPEN, &[member, f.node]),
+        Some("BZ139"),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_audit_log l JOIN drive_nodes n ON n.id=l.target_id
+        WHERE l.action='office.local_open' AND l.user_id=$1 AND n.id=$2 AND n.parent_id=$3",
+            &[member, f.node, dest]
+        )
+        .await,
+        1
+    );
+}
+
+async fn leased_file(a: &Client, owner: i64, member: i64) -> (File, i64) {
+    let f = acl_file(a, owner).await;
+    let grant = id(
+        a,
+        "INSERT INTO drive_acl_grants(
+        space_id,node_id,subject_user_id,preset,capabilities,propagation,created_by,max_uses)
+        VALUES($1,$2,$3,'viewer',drive_acl_preset_capabilities('viewer'),'self',$4,1)
+        RETURNING id",
+        &[f.space, f.node, member, owner],
+    )
+    .await;
+    run(
+        a,
+        (
+            "SELECT drive_access_use_lease_reserve($1,$2,'download','lease-key')",
+            &[member, grant],
+        ),
+    )
+    .await;
+    (f, grant)
+}
+
+const CONSUME: &str = "SELECT drive_access_use_lease_consume($1,id) FROM drive_access_use_leases
+                        WHERE user_id=$1 AND grant_id=$2";
+
+async fn revoke_races(a: &Client, b: &Client, owner: i64, member: i64) {
+    // Stop consume after L5 at the grant itself. A lease-first implementation
+    // would already own the lease and cause the NOWAIT probe to fail.
+    let (_, grant) = leased_file(a, owner, member).await;
+    contend(
+        a,
+        b,
+        ("SELECT id FROM drive_acl_grants WHERE id=$1 FOR UPDATE", &[grant]),
+        ("SELECT id FROM drive_access_use_leases WHERE grant_id=$1 AND user_id=$2 FOR UPDATE NOWAIT",
+          &[grant, member]),
+        (CONSUME, &[member, grant]),
+    ).await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_access_use_leases l
+        JOIN drive_acl_grants g ON g.id=l.grant_id
+        WHERE g.id=$1 AND g.used_count=1 AND l.user_id=$2 AND l.state='consumed'",
+            &[grant, member]
+        )
+        .await,
+        1
+    );
+
+    for sweep in [false, true] {
+        let (f, grant) = leased_file(a, owner, member).await;
+        let epoch = id(a, "SELECT drive_acl_epoch($1)", &[f.space]).await;
+        let revoke_ids = [owner, grant, epoch];
+        let revoke: Call<'_> = (
+            "SELECT drive_acl_revoke($1,$2,$3,'access ended')",
+            &revoke_ids,
+        );
+        if sweep {
+            // The only cleanup candidate in the space is an expired grant.
+            run(
+                a,
+                (
+                    "INSERT INTO drive_export_grants(
+                       version_id,space_id,grantee,action,token_hash,minted_by,expires_at)
+                     VALUES($1,$2,$3,'download',repeat('8',64),$4,now()-interval '9 days')",
+                    &[f.version, f.space, member, owner],
+                ),
+            )
+            .await;
+            run(
+                a,
+                (
+                    "INSERT INTO drive_audit_alarms(space_id,action_pattern,threshold,created_by)
+                    VALUES($1,'version.create',1,$2)",
+                    &[f.space, owner],
+                ),
+            )
+            .await;
+            contend(a, b, (TREE, &[f.space]), revoke, (MAINTAIN, &[])).await;
+            assert_eq!(
+                id(
+                    a,
+                    "SELECT count(*) FROM drive_export_grants WHERE space_id=$1",
+                    &[f.space]
+                )
+                .await,
+                0
+            );
+        } else {
+            contend_result(
+                a,
+                b,
+                (TREE, &[f.space]),
+                revoke,
+                (CONSUME, &[member, grant]),
+                Some("BZ254"),
+            )
+            .await;
+        }
+        assert_eq!(
+            id(
+                a,
+                "SELECT count(*) FROM drive_access_use_leases l
+             JOIN drive_acl_grants g ON g.id=l.grant_id WHERE g.id=$1 AND g.state='revoked'
+             AND g.used_count=0 AND l.state='abandoned' AND l.user_id=$2",
+                &[grant, member]
+            )
+            .await,
+            1
+        );
+    }
+}
+
 async fn exercise(config: Config) {
     let a = connect(&config).await;
     let b = connect(&config).await;
     checked(
         a.batch_execute(
             "UPDATE feature_toggles SET enabled=true
-             WHERE key IN ('feature.chat_compliance','feature.chat','feature.drive','drive.space_creation')",
+             WHERE key IN ('feature.chat_compliance','feature.chat','feature.drive','drive.space_creation','feature.office_local_open')",
         )
         .await,
     );
@@ -902,6 +1267,11 @@ async fn exercise(config: Config) {
     .await;
     membership(&a, &b, owner, member, case_id).await;
     chat_attachment_races(&a, &b, owner).await;
+    cross_channel_purge(&a, &b, owner).await;
+    prune_unlink_race(&a, &b, owner).await;
+    sweep_claim_race(&a, &b, owner).await;
+    upload_and_office_races(&a, &b, owner, member).await;
+    revoke_races(&a, &b, owner, member).await;
     maintenance(&a, &b, owner).await;
     acl_save_race(&a, &b, owner).await;
     group_batch_race(&a, &b, owner).await;
@@ -948,7 +1318,9 @@ async fn pg17_drive_and_chat_lock_order() {
     eprintln!("Creating disposable Drive concurrency database {name}");
     checked(
         admin
-            .batch_execute(&format!("CREATE DATABASE \"{name}\" TEMPLATE \"{template}\""))
+            .batch_execute(&format!(
+                "CREATE DATABASE \"{name}\" TEMPLATE \"{template}\""
+            ))
             .await,
     );
     config.dbname(&name);

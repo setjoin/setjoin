@@ -472,6 +472,7 @@ rendition loops independently. Each uses `DB_WORKER_DSN` for cross-tenant steps
 and requires the object store (`S3_*`).
 
 - **drive-maintenance** runs every five minutes. The steps isolate errors.
+  `drive_alarm_evaluate()` runs in its own transaction before
   `drive_maintenance_sweep()` (its queue enqueue feeds the GC of the same tick),
   zero-ref chunk GC (200 rows; re-referenced rows only dequeue, `retain_until` in
   the future stays queued, the rest delete the row then the object under the

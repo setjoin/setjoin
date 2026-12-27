@@ -31,9 +31,9 @@ BEGIN
   RETURNING true INTO v_ins;
 
   IF v_ins THEN   -- duplicate set is a silent no-op: no second audit row (idempotent)
+    PERFORM drive_notify_change(v_space, v_file, 'update');
     PERFORM drive_access_audit(p_user_id, v_space, 'label.set', 'version', p_version_id,
       NULL, jsonb_build_object('label', v_label), NULL, NULL);
-    PERFORM drive_notify_change(v_space, v_file, 'update');
   END IF;
 END;
 $$ LANGUAGE plpgsql;

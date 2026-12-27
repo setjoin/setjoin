@@ -91,7 +91,9 @@ Worker tests verify schedule registration, the exact credential for each task,
 the lease fence, transaction rollback and callback effects.
 
 Drive maintenance and Chat purge use bounded READ COMMITTED transactions.
-SQLSTATE 40001 starts a fresh transaction, with three attempts total.
+Each Drive tick evaluates alarms and logs the count in a separate step
+before cleanup. Each step commits independently and a failure still allows
+the next step to run. SQLSTATE 40001 starts a fresh transaction, with three attempts total.
 Scheduled purge repeats lease verification and completion inside the original
 deadline. Unknown commit outcomes and deadlocks propagate without replay.
 

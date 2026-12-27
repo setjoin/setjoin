@@ -18,6 +18,7 @@ BEGIN
       HINT='{"type":"driveAclInvalid","field":"principal"}';
   END IF;
 
+  PERFORM public.drive_tree_lock(p_space_id);
   INSERT INTO public.drive_acl_generations (space_id, epoch, updated_at)
   VALUES (p_space_id, 1, now())
   ON CONFLICT (space_id) DO UPDATE
@@ -62,6 +63,7 @@ BEGIN
     RAISE EXCEPTION 'invalid invalidation group' USING ERRCODE='BZ252',
       HINT='{"type":"drive_acl_invalid","field":"groupId"}';
   END IF;
+  PERFORM public.drive_tree_lock(p_space_id);
   UPDATE public.drive_acl_generations AS g
      SET epoch=g.epoch+1,updated_at=clock_timestamp()
    WHERE g.space_id=p_space_id RETURNING g.epoch INTO v_epoch;

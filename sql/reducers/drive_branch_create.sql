@@ -51,10 +51,10 @@ BEGIN
       HINT='{"type":"branchError","detail":"a branch with this name already exists on this file"}';
   END;
 
+  PERFORM drive_notify_change(v_space, p_file_node_id, 'update');
   PERFORM drive_access_audit(p_user_id, v_space, 'branch.create', 'branch', v_id, NULL,
     jsonb_build_object('name', v_name, 'fileNodeId', p_file_node_id,
                        'fromVersionId', p_from_version_id), NULL, NULL);
-  PERFORM drive_notify_change(v_space, p_file_node_id, 'update');
   RETURN v_id;
 END;
 $$ LANGUAGE plpgsql;

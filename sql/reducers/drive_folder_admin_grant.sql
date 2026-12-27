@@ -47,8 +47,8 @@ BEGIN
       v_space,'user',p_grantee,p_folder_node_id,'grant');
   END IF;
 
+  PERFORM drive_notify_change(v_space, p_folder_node_id, 'update');
   PERFORM drive_access_audit(p_user_id, v_space, 'folderadmin.grant', 'node', p_folder_node_id,
     NULL, jsonb_build_object('userId', p_grantee), NULL, NULL);
-  PERFORM drive_notify_change(v_space, p_folder_node_id, 'update');
 END;
 $$ LANGUAGE plpgsql;

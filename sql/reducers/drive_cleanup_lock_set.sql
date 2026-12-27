@@ -1,6 +1,6 @@
 -- One snapshot of the candidate spaces and bindings. Parallel arrays keep
 -- NULL (ordinary space) distinct from every Chat channel. The caller must
--- pin these bindings before L6 mutations and before the ACL retention leg.
+-- lock generations first if needed, then pin bindings before L6 writes.
 CREATE OR REPLACE FUNCTION public.drive_cleanup_lock_set(
   p_extra_spaces bigint[], p_extra_channels bigint[], p_include_trash boolean,
   p_lock_channels boolean DEFAULT false, p_after_alarm boolean DEFAULT false,
@@ -37,31 +37,18 @@ BEGIN
      WHERE n.space_id = ANY(space_ids)
     ORDER BY 1
   );
-  -- A firing alarm has already taken an audit key. Never wait behind
-  -- a writer holding a channel or tree key and waiting to append its audit.
+  -- p_after_alarm remains in the signature for existing callers. Alarm
+  -- evaluation now commits separately, before cleanup starts.
   FOREACH v_id IN ARRAY v_channels LOOP
-    IF p_after_alarm THEN
-      IF NOT pg_try_advisory_xact_lock(hashtext('chat_hold_chan_' || v_id::text)) THEN
-        RAISE EXCEPTION 'channel busy after alarm' USING ERRCODE='40001';
-      END IF;
-    ELSE
-      PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_id::text));
-    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_id::text));
   END LOOP;
-  -- Only Chat purge updates channel state. Reserve its candidate rows
-  -- after every L3 and before any L5, compatibly with audit FK readers.
+  -- Include bound and referencing channels, even outside the purge batch.
   IF p_lock_channels THEN
-    PERFORM c.id FROM public.chat_channels c WHERE c.id = ANY(p_extra_channels)
+    PERFORM c.id FROM public.chat_channels c WHERE c.id = ANY(v_channels)
      ORDER BY c.id FOR NO KEY UPDATE OF c;
   END IF;
   FOREACH v_id IN ARRAY space_ids LOOP
-    IF p_after_alarm THEN
-      IF NOT pg_try_advisory_xact_lock(hashtextextended('setjoin:drive-tree:' || v_id::text, 0)) THEN
-        RAISE EXCEPTION 'Drive tree busy after alarm' USING ERRCODE='40001';
-      END IF;
-    ELSE
-      PERFORM public.drive_tree_lock(v_id);
-    END IF;
+    PERFORM public.drive_tree_lock(v_id);
   END LOOP;
   -- pg_locks alone also sees session-level locks. Bind this exact reservation
   -- to the current transaction and expire it automatically at transaction end.

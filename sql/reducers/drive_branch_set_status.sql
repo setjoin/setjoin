@@ -31,6 +31,7 @@ BEGIN
   END IF;
 
   UPDATE drive_file_branches SET status = p_status WHERE id = p_branch_id AND space_id = v_space;
+  PERFORM drive_notify_change(v_space, v_file, 'update');
   IF p_status = 'review' THEN
     PERFORM drive_access_audit(p_user_id, v_space, 'branch.review', 'branch', p_branch_id,
       jsonb_build_object('status', v_cur), jsonb_build_object('status', p_status), NULL, NULL);
@@ -40,6 +41,5 @@ BEGIN
     EXCEPTION WHEN OTHERS THEN NULL;
     END;
   END IF;
-  PERFORM drive_notify_change(v_space, v_file, 'update');
 END;
 $$ LANGUAGE plpgsql;

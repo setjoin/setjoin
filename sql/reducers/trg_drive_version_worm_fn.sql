@@ -22,6 +22,8 @@ BEGIN
       HINT='{"type":"immutable","detail":"version protected from deletion"}';
   END IF;
   IF TG_OP = 'DELETE' THEN
+    -- Establish parent-before-manifest order even for direct DELETE.
+    PERFORM 1 FROM public.drive_file_versions WHERE id = OLD.id FOR UPDATE;
     -- A direct unlink can own a child tuple before its trigger asks for
     -- SHARE on this parent. Never wait on that child while cascading.
     BEGIN

@@ -3,6 +3,7 @@
 CREATE OR REPLACE FUNCTION public.drive_version_prune(p_space_id bigint, p_keep int)
 RETURNS int LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
+  v_candidates bigint[];
   v_bytes bigint;
   v_n int;
   v_channel bigint;
@@ -31,9 +32,9 @@ BEGIN
   WITH ranked AS (
     SELECT v.id, row_number() OVER (PARTITION BY v.file_node_id ORDER BY v.id DESC) AS rn
       FROM public.drive_file_versions v WHERE v.space_id = p_space_id
-  ), removed AS (
-    DELETE FROM public.drive_file_versions v USING ranked r
-     WHERE v.space_id = p_space_id AND v.id = r.id AND r.rn > p_keep
+  ), candidates AS (
+    SELECT v.id FROM public.drive_file_versions v JOIN ranked r ON r.id = v.id
+     WHERE v.space_id = p_space_id AND r.rn > p_keep
        AND v.branch_id IS NULL
        AND NOT (SELECT effective FROM public.drive_version_protection_state(
          v.space_id, v.created_at, v.delete_protected, v.file_node_id))
@@ -46,6 +47,13 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM public.drive_file_locks l WHERE l.version_id = v.id)
        AND NOT EXISTS (SELECT 1 FROM public.drive_export_grants g WHERE g.version_id = v.id)
        AND NOT EXISTS (SELECT 1 FROM public.chat_message_attachments a WHERE a.version_id = v.id)
+     ORDER BY v.id FOR UPDATE OF v
+  )
+  SELECT array_agg(id) INTO v_candidates FROM candidates;
+
+  WITH removed AS (
+    DELETE FROM public.drive_file_versions v
+     WHERE v.space_id = p_space_id AND v.id = ANY(v_candidates)
     RETURNING v.size_bytes
   )
   SELECT count(*), COALESCE(sum(size_bytes), 0) INTO v_n, v_bytes FROM removed;

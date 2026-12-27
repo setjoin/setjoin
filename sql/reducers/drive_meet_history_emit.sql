@@ -35,10 +35,8 @@
 -- receipt land in ONE transaction: a crash between them rolls both back,
 -- so the worker's next tick re-emits cleanly.
 --
--- Security: SECURITY DEFINER + apply_worker_ownership (setjoin_worker owns
--- it — BYPASSRLS — so drive_access_audit's MAX(id) sees the whole chain
--- regardless of caller; the drive_access_audit header documents exactly
--- this trap). EXECUTE revoked from PUBLIC. Refusals: BZ276 = unknown source
+-- The SECURITY DEFINER runs as setjoin_worker so drive_access_audit sees
+-- the whole chain under FORCE RLS. EXECUTE is revoked from PUBLIC. Refusals: BZ276 = unknown source
 -- kind (closed catalog); BZ272 = unknown meet fact (the indistinguishable
 -- not-found — the annotation-read convention for foreign/absent ids).
 CREATE OR REPLACE FUNCTION drive_meet_history_emit(
@@ -185,6 +183,13 @@ BEGIN
   -- The attachment node's OWN space owns the chain entry (the chain is
   -- per-space; the emitter never picks a space by caller identity).
   SELECT n.space_id INTO v_space FROM drive_nodes n WHERE n.id = v_node;
+
+  -- The receipt needs all three FK references after the audit ID exists.
+  -- Pin them first so that insertion cannot wait on a destroyer at audit.
+  PERFORM public.drive_tree_lock(v_space);
+  PERFORM 1 FROM public.drive_spaces WHERE id=v_space FOR KEY SHARE;
+  PERFORM 1 FROM public.drive_nodes WHERE id=v_node AND space_id=v_space FOR KEY SHARE;
+  PERFORM 1 FROM public.drive_file_versions WHERE id=v_version AND space_id=v_space FOR KEY SHARE;
 
   -- Append through the OWNING chain writer (V114 §9.3 discipline: the
   -- checksum, the per-space advisory lock and MAX(id)+1 are

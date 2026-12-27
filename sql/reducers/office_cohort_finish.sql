@@ -30,9 +30,9 @@ BEGIN
     UPDATE public.office_editor_sessions SET status=p_outcome,terminal_reason=p_outcome,
       fence_generation=fence_generation+1,updated_at=now() WHERE id=p_session_id;
     DELETE FROM public.office_wopi_locks WHERE session_id=p_session_id;
+    PERFORM public.drive_notify_change(v_session.space_id,v_session.file_node_id,'update');
     PERFORM public.drive_access_audit(p_user_id,v_session.space_id,'office.cohort.finish','file',v_session.file_node_id,
       NULL,jsonb_build_object('sessionId',p_session_id,'outcome',p_outcome),NULL,NULL);
-    PERFORM public.drive_notify_change(v_session.space_id,v_session.file_node_id,'update');
   END IF;
   RETURN jsonb_build_object('sessionId',p_session_id,'status',p_outcome);
 END;

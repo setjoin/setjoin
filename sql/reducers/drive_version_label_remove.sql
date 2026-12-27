@@ -23,8 +23,8 @@ BEGIN
       HINT='{"type":"notFound","detail":"label not found"}';
   END IF;
 
+  PERFORM drive_notify_change(v_space, v_file, 'update');
   PERFORM drive_access_audit(p_user_id, v_space, 'label.remove', 'version', p_version_id,
     NULL, jsonb_build_object('label', p_label), NULL, NULL);
-  PERFORM drive_notify_change(v_space, v_file, 'update');
 END;
 $$ LANGUAGE plpgsql;

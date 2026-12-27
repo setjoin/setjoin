@@ -22,14 +22,14 @@ BEGIN
       HINT='{"type":"notFound","detail":"node not found"}';
   END IF;
   PERFORM public.drive_tree_lock(v_space);
+  PERFORM public.drive_require_node_mutation_capability(
+    p_user_id,p_node_id,'rename');
   SELECT space_id,kind,name INTO v_space,v_kind,v_old_name
     FROM public.drive_nodes WHERE id=p_node_id AND deleted_at IS NULL FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'node not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"node not found"}';
   END IF;
-  PERFORM public.drive_require_node_mutation_capability(
-    p_user_id,p_node_id,'rename');
   IF EXISTS (SELECT 1 FROM chat_message_attachments WHERE file_node_id = p_node_id)
      OR EXISTS (SELECT 1 FROM meeting_recordings WHERE file_node_id = p_node_id) THEN
     RAISE EXCEPTION 'immutable record via Drive' USING ERRCODE='BZ175',
@@ -56,8 +56,8 @@ BEGIN
         HINT='{"type":"invalidArguments","detail":"invalid node name"}';
   END;
 
+  PERFORM drive_notify_change(v_space, p_node_id, 'rename');
   PERFORM drive_access_audit(p_user_id, v_space, 'node.rename', 'node', p_node_id,
     jsonb_build_object('name', v_old_name), jsonb_build_object('name', p_new_name), NULL, NULL);
-  PERFORM drive_notify_change(v_space, p_node_id, 'rename');
 END;
 $$ LANGUAGE plpgsql;

@@ -20,6 +20,7 @@ BEGIN
       HINT='{"type":"drive_acl_invalid","field":"principal"}';
   END IF;
 
+  PERFORM public.drive_tree_lock(p_space_id);
   WITH affected_nodes AS MATERIALIZED (
     SELECT n.id FROM public.drive_nodes n
      WHERE n.space_id=p_space_id AND (

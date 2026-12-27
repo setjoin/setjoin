@@ -24,13 +24,25 @@ CREATE OR REPLACE FUNCTION drive_export_approval_decide(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_status text;
+  v_space_id bigint;
   v_req    record;
 BEGIN
+  -- approval_decide takes the global audit lock. Reserve the reviewed
+  -- space first, then verify that the locked decision still names it.
+  SELECT (r.payload->>'space_id')::bigint INTO v_space_id
+    FROM public.approval_requests r
+   WHERE r.id=p_request_id AND r.consumer_type='drive.export' AND r.status='pending'
+     AND ((r.approver_kind='user' AND r.approver_ref=p_actor)
+       OR (r.approver_kind='role_group' AND EXISTS (
+         SELECT 1 FROM public.admin_role_assignments a
+          WHERE a.user_id=p_actor AND a.role_group_id=r.approver_ref)));
+  IF FOUND THEN PERFORM public.drive_tree_lock(v_space_id); END IF;
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
   SELECT requester_user_id, payload INTO v_req
     FROM public.approval_requests
    WHERE id = p_request_id AND consumer_type = 'drive.export'
+     AND (payload->>'space_id')::bigint = v_space_id
      AND status = v_status AND decided_by_user_id = p_actor;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'approval request does not match drive.export' USING ERRCODE = 'BZ108';

@@ -100,10 +100,10 @@ BEGIN
   VALUES(v_session.id,v_space_id,p_file_node_id,p_user_id,p_device_id,'edit_online',p_token_hash,
          v_session.fence_generation,v_session.lease_expires_at)
   RETURNING id INTO v_launch_id;
+  PERFORM public.drive_notify_change(v_space_id,p_file_node_id,'update');
   PERFORM public.drive_access_audit(p_user_id,v_space_id,'office.launch','file',p_file_node_id,
     NULL,jsonb_build_object('launchId',v_launch_id,'sessionId',v_session.id,
       'providerId',p_provider_id,'baseVersionId',p_base_version_id),NULL,NULL);
-  PERFORM public.drive_notify_change(v_space_id,p_file_node_id,'update');
   RETURN jsonb_build_object('launchId',v_launch_id,'sessionId',v_session.id,
     'fenceGeneration',v_session.fence_generation,'expiresAt',v_session.lease_expires_at,
 	'editorUrl',v_editor_url,'wopiPublicBaseUrl',v_wopi_public_base_url,

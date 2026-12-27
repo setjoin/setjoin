@@ -28,9 +28,9 @@ BEGIN
        SET fence_generation=fence_generation+1,status='revoked',terminal_reason='launch revoked',updated_at=now()
      WHERE id=v_launch.session_id;
     DELETE FROM public.office_wopi_locks WHERE session_id=v_launch.session_id;
+    PERFORM public.drive_notify_change(v_launch.space_id,p_file_node_id,'update');
     PERFORM public.drive_access_audit(p_user_id,v_launch.space_id,'office.revoke','file',p_file_node_id,
       NULL,jsonb_build_object('launchId',p_launch_id,'sessionId',v_launch.session_id),NULL,NULL);
-    PERFORM public.drive_notify_change(v_launch.space_id,p_file_node_id,'update');
   END IF;
   RETURN jsonb_build_object('revoked',true,'launchId',p_launch_id);
 END;

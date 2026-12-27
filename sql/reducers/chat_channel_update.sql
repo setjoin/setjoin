@@ -78,7 +78,7 @@ BEGIN
                               'post_permission', post_permission,
                               'broadcast_permission', broadcast_permission)
       INTO v_before
-      FROM chat_channels WHERE id = p_channel_id;
+      FROM chat_channels WHERE id = p_channel_id FOR NO KEY UPDATE;
 
     -- no hard delete in A1 (grill Q6b); archive = read-only + hidden from
     -- browse/conversation list, purge is A4's.
@@ -89,6 +89,16 @@ BEGIN
         post_permission = COALESCE(p_post_permission, post_permission),
         broadcast_permission = COALESCE(p_broadcast_permission, broadcast_permission)
       WHERE id = p_channel_id;
+
+    -- A2 rename sync: a bound Drive space's name mirrors the channel name
+    -- (chat_space_ensure sets it at provision time); archive does NOT touch
+    -- the space (lifecycle: archive != unbind, DES-009). No-op if unbound.
+    IF p_name IS NOT NULL THEN
+        PERFORM public.drive_tree_lock(s.id) FROM public.drive_spaces s
+         WHERE s.chat_channel_id = p_channel_id ORDER BY s.id;
+        UPDATE drive_spaces SET name = left(btrim(p_name), 200)
+          WHERE chat_channel_id = p_channel_id;
+    END IF;
 
     -- WP3 audit coverage: channel settings/role-gate changes are chat
     -- authority (core tier).
@@ -102,13 +112,6 @@ BEGIN
                            'broadcast_permission', COALESCE(p_broadcast_permission, v_before->>'broadcast_permission')),
         NULL, NULL, 'core');
 
-    -- A2 rename sync: a bound Drive space's name mirrors the channel name
-    -- (chat_space_ensure sets it at provision time); archive does NOT touch
-    -- the space (lifecycle: archive != unbind, DES-009). No-op if unbound.
-    IF p_name IS NOT NULL THEN
-        UPDATE drive_spaces SET name = left(btrim(p_name), 200)
-          WHERE chat_channel_id = p_channel_id;
-    END IF;
     PERFORM notify_chat_state(p_channel_id, 'channel_updated', NULL, NULL);
 END;
 $$ LANGUAGE plpgsql;

@@ -23,6 +23,11 @@ CREATE OR REPLACE FUNCTION drive_chunk_upload_require(
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE v_role TEXT; v_classification TEXT; v_acl_mode TEXT;
 BEGIN
+  IF public.drive_member_role(p_space_id,p_user_id) IS NULL THEN
+    RAISE EXCEPTION 'space not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"space not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(p_space_id);
   SELECT s.classification,s.acl_mode,public.drive_member_role(s.id,p_user_id)
     INTO v_classification,v_acl_mode,v_role
     FROM public.drive_spaces s
@@ -91,15 +96,27 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_scope text; v_kind text; v_classification text; v_epoch bigint;
   v_created timestamptz;
 BEGIN
-  SELECT n.kind,s.classification,g.epoch
-    INTO v_kind,v_classification,v_epoch
+  IF public.is_guest_account(p_user_id) OR NOT EXISTS (
+    SELECT 1 FROM public.drive_nodes n
+     WHERE n.id=p_target_node_id AND n.space_id=p_space_id
+       AND n.deleted_at IS NULL AND n.purged_at IS NULL
+       AND public.drive_runtime_has_node_capability(p_user_id,n.id,
+         CASE WHEN n.kind='folder' THEN 'create_child' ELSE 'modify_content' END)
+  ) THEN
+    RAISE EXCEPTION 'ACL upload binding is stale or forbidden'
+      USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict","field":"uploadBinding"}';
+  END IF;
+  PERFORM public.drive_tree_lock(p_space_id);
+  SELECT g.epoch INTO v_epoch FROM public.drive_acl_generations g
+   WHERE g.space_id=p_space_id FOR SHARE;
+  SELECT n.kind,s.classification
+    INTO v_kind,v_classification
     FROM public.drive_nodes n
     JOIN public.drive_spaces s ON s.id=n.space_id
-    JOIN public.drive_acl_generations g ON g.space_id=s.id
    WHERE n.id=p_target_node_id AND n.space_id=p_space_id
      AND n.deleted_at IS NULL AND n.purged_at IS NULL AND s.acl_mode='acl'
-   FOR SHARE OF n,s,g;
-  IF NOT FOUND OR v_epoch<>p_expected_epoch
+   FOR SHARE OF n,s;
+  IF NOT FOUND OR v_epoch IS NULL OR v_epoch IS DISTINCT FROM p_expected_epoch
      OR public.is_guest_account(p_user_id)
      OR NOT public.drive_runtime_has_node_capability(
        p_user_id,p_target_node_id,
