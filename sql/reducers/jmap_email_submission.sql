@@ -478,7 +478,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION jmap_email_submission_get(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[] DEFAULT NULL
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_list      JSONB;
   v_not_found JSONB := '[]'::JSONB;
@@ -526,6 +526,9 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_email_submission_get(bigint,bigint[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_submission_get(bigint,bigint[]) TO setjoin_app, setjoin_worker;
 
 -- jmap_email_submission_query: return ids of pending/deferred submissions.
 -- Ordered by sendAt ascending. Filters strictly by p_mailbox_id (R1) and honors
@@ -641,3 +644,7 @@ $$ LANGUAGE plpgsql;
 ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) OWNER TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) TO setjoin_worker;
+
+-- V024: resolve the worker's unqualified names and scheduled timestamps consistently.
+ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) SET search_path = pg_catalog, public, pg_temp;
+ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) SET timezone = 'UTC';

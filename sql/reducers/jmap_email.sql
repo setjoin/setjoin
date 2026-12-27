@@ -5,8 +5,9 @@ CREATE OR REPLACE FUNCTION jmap_email_get(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[],
   p_properties TEXT[] DEFAULT NULL
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
+  v_actor      BIGINT := NULLIF(current_setting('app.current_user_id', true), '')::bigint;
   v_result    JSONB := '[]'::JSONB;
   -- messages%ROWTYPE (not RECORD): a concrete composite so it can be passed to
   -- message_to_jmap_email(p_row messages) — a RECORD can't cast to a named type.
@@ -15,8 +16,20 @@ DECLARE
   v_obj       JSONB;
   v_found     TEXT[] := ARRAY[]::TEXT[];
 BEGIN
-  SELECT jmap_email_state INTO v_state
-  FROM mailboxes WHERE id = p_mailbox_id;
+  -- A selected mailbox alone must not override a supplied actor or a revoked grant.
+  SELECT mb.jmap_email_state INTO v_state
+  FROM public.mailboxes mb
+  WHERE mb.id = p_mailbox_id AND (
+    public.rls_caller_is_privileged() OR (
+      mb.id = NULLIF(current_setting('app.current_mailbox_id', true), '')::bigint
+      AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id)
+      AND ((v_actor IS NULL AND mb.user_id IS NOT NULL) OR (
+        EXISTS (SELECT 1 FROM public.users u WHERE u.id = v_actor AND u.enabled)
+        AND (mb.user_id = v_actor OR public.rls_mailbox_delegate_for_current_user(
+          mb.id, ARRAY['read','send_as','send_on_behalf','full_access']))
+      ))
+    )
+  );
   IF v_state IS NULL THEN
     RAISE EXCEPTION 'Account not found'
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
@@ -97,6 +110,9 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_email_get(bigint,bigint[],text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_get(bigint,bigint[],text[]) TO setjoin_app, setjoin_worker;
 
 -- jmap_email_query: search/filter emails.
 -- Supported filters: inMailbox, inArchive, inAllMail, focus, text, from, to, cc, bcc,
@@ -996,7 +1012,7 @@ CREATE OR REPLACE FUNCTION jmap_email_query_deleted(
   p_mailbox_id BIGINT,
   p_limit      INT DEFAULT 50,
   p_position   INT DEFAULT 0
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_result  JSONB := '[]'::JSONB;
   -- messages%ROWTYPE (not RECORD) so v_row can be passed to message_to_jmap_email().
@@ -1038,6 +1054,9 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_email_query_deleted(bigint,integer,integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_query_deleted(bigint,integer,integer) TO setjoin_app, setjoin_worker;
 
 -- jmap_email_recover: restore soft-deleted emails to Inbox.
 --
@@ -1625,7 +1644,7 @@ BEGIN
       END IF;
 
       v_raw_msg := v_raw_msg || 'Subject: ' || email_header_value(v_subject) || E'\r\n';
-      v_raw_msg := v_raw_msg || 'Date: ' || to_char(v_now, 'Dy, DD Mon YYYY HH24:MI:SS +0000') || E'\r\n';
+      v_raw_msg := v_raw_msg || 'Date: ' || to_char(v_now AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS +0000') || E'\r\n';
 
       IF v_html_body IS NOT NULL AND v_html_body != '' THEN
         v_raw_msg := v_raw_msg || 'Content-Type: multipart/alternative; boundary="boundary_' || v_creation_id || '"' || E'\r\n';

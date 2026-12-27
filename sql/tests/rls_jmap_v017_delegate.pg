@@ -1,0 +1,124 @@
+BEGIN;
+SELECT plan(30);
+-- Force a different local day regardless of the UTC time of this run.
+SELECT set_config('TimeZone', CASE WHEN extract(hour FROM now() AT TIME ZONE 'UTC') >= 10
+  THEN 'Pacific/Kiritimati' ELSE 'Pacific/Pago_Pago' END, true);
+SELECT mk_account('v024outside') AS outsider_mb \gset
+SELECT user_id AS outsider FROM mailboxes WHERE id=:outsider_mb \gset
+\ir _a03_shared.sql
+
+SELECT E'\r\nDate: ' || to_char(now() AT TIME ZONE 'UTC','Dy, DD Mon YYYY HH24:MI:SS +0000')
+       || E'\r\n' AS wire_date \gset
+SELECT ok(strpos(mail_inline_prepare(:s,:actor,:'item')->>'raw_ref', :'wire_date') > 0,
+  'inline Date carries the UTC instant');
+SELECT is((SELECT sending_quota_reset_at FROM mailboxes WHERE id=:s),
+  (now() AT TIME ZONE 'UTC')::date, 'new mailbox starts on the UTC quota day');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))->'notCreated',
+  '{}'::jsonb, 'delegated handoff succeeds outside UTC');
+SELECT ok((SELECT sending_sent_today=1 AND sending_quota_reset_at=(now() AT TIME ZONE 'UTC')::date
+  FROM mailboxes WHERE id=:s), 'handoff charges one UTC day');
+UPDATE mailboxes SET sending_sent_today=7, sending_quota_reset_at=(now() AT TIME ZONE 'UTC')::date-1
+WHERE id=:r;
+SELECT reset_sending_quotas();
+SELECT ok((SELECT sending_sent_today=0 AND sending_quota_reset_at=(now() AT TIME ZONE 'UTC')::date
+  FROM mailboxes WHERE id=:r), 'quota reset advances a stale counter to the UTC day');
+
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:s,:actor,'full_access',:reviewer),(:s,:reviewer,'manage_calendar',:reviewer),
+       (:r,:actor,'full_access',:reviewer),(:r,:reviewer,'read',:reviewer);
+INSERT INTO user_smime_certs(user_id,label,cert_pem)
+VALUES (:actor,'V024','actor cert'),(:reviewer,'V024','owner cert');
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,crypto_type,received_at)
+VALUES (:s,get_tag_id('Inbox',:s),'<sealed@mk.test>',:'shared','sealed','ciphertext',
+  'smime-encrypted','2024-06-15 23:59:59.123456+00') RETURNING id AS sealed \gset
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,crypto_type)
+VALUES (:r,get_tag_id('Inbox',:r),'<local@mk.test>',:'shared','local','ciphertext','smime-encrypted')
+RETURNING id AS local_sealed \gset
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,crypto_type)
+VALUES (:s,get_tag_id('Inbox',:s),'<plain@mk.test>',:'personal','plain','plaintext',NULL)
+RETURNING id AS plain \gset
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,crypto_type,
+                     received_at,is_deleted,deleted_at)
+VALUES (:s,get_tag_id('Inbox',:s),'<deleted@mk.test>',:'shared','deleted','ciphertext',
+  'smime-encrypted','2024-06-15 23:59:59+00',true,'2024-06-16 00:00:01.123456+00')
+RETURNING id AS deleted \gset
+INSERT INTO scheduled_actions(mailbox_id,action_kind,fire_at,payload)
+VALUES (:s,'send','2031-06-16 00:00:01+00',jsonb_build_object('message_id',:plain,'undo',true));
+SELECT send_read_receipt(:s,:plain,:'shared',true)->>'mdnMessageId' AS mdn \gset
+SELECT ok((SELECT strpos(raw_ref,:'wire_date')>0 AND
+  strpos(raw_ref,replace(:'wire_date','Date: ','Your message was displayed on '))>0
+  FROM outbound_queue WHERE message_id=:'mdn' AND from_addr=:'shared'),
+  'read receipt header and display time both use UTC');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_mailbox_id',:r::text,true);
+SELECT is((SELECT cert_pem FROM user_smime_certs WHERE label='V024'),'actor cert',
+  'full access to a personal mailbox still uses only the actor certificate');
+SELECT is((SELECT count(*) FROM mailbox_delegates WHERE mailbox_id=:r AND user_id=:reviewer),
+  0::bigint,'full access does not expose the personal mailbox owner grant');
+-- Both inserts match the selected mailbox and live grant. Only the message changes.
+SELECT lives_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:r,:actor,:local_sealed),'local encrypted message can be audited');
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:r,:actor,:sealed),'42501',NULL,'foreign message ID rejected');
+SELECT set_config('app.current_mailbox_id',:s::text,true);
+SELECT is((SELECT count(*) FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:reviewer),
+  0::bigint,'target mailbox does not expose a sibling grant');
+SELECT is(jmap_email_get(:s,ARRAY[:sealed]::bigint[])#>>'{list,0,receivedAt}',
+  '2024-06-15T23:59:59.123456+00:00','delegate reads the original receipt instant in UTC');
+SELECT is(jmap_email_query_deleted(:s)#>>'{list,0,deletedAt}',
+  '2024-06-16T00:00:01.123456+00:00','deletedAt uses UTC');
+SELECT jmap_email_submission_get(:s,ARRAY[:plain]::bigint[])#>'{list,0}' AS pending \gset
+SELECT is(:'pending'::jsonb->>'sendAt','2031-06-16T00:00:01+00:00','sendAt uses UTC');
+SELECT is(:'pending'::jsonb->>'undoSendBefore','2031-06-16T00:00:01+00:00','undoSendBefore uses UTC');
+SELECT lives_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action)
+  VALUES (%s,%s,'email_get')$$,:s,:actor),'Email/get records the authenticated actor');
+SELECT lives_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:actor,:sealed),'delegate can audit their own decrypt');
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:actor,:plain),'42501',NULL,'plaintext cannot be audited as decrypted');
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:actor,:deleted),'42501',NULL,'deleted ciphertext cannot be audited');
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:reviewer,:sealed),'42501',NULL,'cannot borrow another actor');
+SELECT throws_ok(format($$SELECT mail_inline_prepare(%s,%s,'{}')$$,:s,:actor),
+  '42501',NULL,'the worker preparation entry point stays private');
+SELECT set_config('app.current_user_id',:reviewer::text,true);
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
+  'BZ006',NULL,'calendar-only access cannot read mail');
+SELECT set_config('app.current_user_id',:outsider::text,true);
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
+  'BZ006',NULL,'a user without grants cannot read mail');
+SELECT is((SELECT count(*) FROM mailbox_delegates WHERE mailbox_id IN (:r,:s)),
+  0::bigint,'a user without grants sees no delegates');
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:outsider,:sealed),'42501',NULL,'no grant for decrypt audit');
+
+-- Suspend only lifecycle access while the mailbox and delegate grant remain enabled.
+RESET ROLE;
+UPDATE feature_toggles SET enabled=true WHERE key='feature.mailbox_lifecycle_retention';
+UPDATE mailbox_lifecycle SET access_state='suspended' WHERE mailbox_id=:s;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:actor::text,true);
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:actor,:sealed),'42501',NULL,'suspension blocks decrypt audit');
+RESET ROLE;
+UPDATE feature_toggles SET enabled=false WHERE key='feature.mailbox_lifecycle_retention';
+SET LOCAL ROLE setjoin_worker;
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:actor::text,true);
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
+  'BZ006',NULL,'a stale selected mailbox cannot restore revoked access');
+SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
+  VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:actor,:sealed),'42501',NULL,'revocation blocks plaintext release');
+SELECT set_config('app.current_mailbox_id',:d::text,true);
+SELECT throws_ok(format($$INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+  VALUES (%s,%s,'read',%s)$$,:d,:reviewer,:reviewer),'42501',NULL,'owner cannot forge grantor');
+SELECT jmap_email_set_create(:d,jsonb_build_object('x',jsonb_build_object(
+  'mailboxIds',jsonb_build_object(get_tag_id('Drafts',:d)::text,true),
+  'subject','UTC draft')))#>>'{created,x,id}' AS draft \gset
+SELECT ok((SELECT strpos(raw_ref,:'wire_date')>0 FROM messages WHERE mailbox_id=:d AND id=:draft),
+  'draft Date carries the UTC instant');
+SELECT * FROM finish();
+ROLLBACK;

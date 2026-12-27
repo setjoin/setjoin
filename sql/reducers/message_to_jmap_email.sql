@@ -22,10 +22,9 @@
 --   * inlineImages / attachments — per-request message_attachments scans, guarded
 --                    by p_properties in jmap_email_get.
 --
--- STABLE (not IMMUTABLE): timestamptz→json serialization depends on the TimeZone
--- GUC, so the strongest honest volatility is STABLE. No table access — row only.
+-- Pin timestamptz JSON output to UTC for both live and deleted Email projections.
 CREATE OR REPLACE FUNCTION message_to_jmap_email(p_row messages)
-RETURNS JSONB AS $$
+RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
 BEGIN
   RETURN jsonb_build_object(
     'id', p_row.id::TEXT,

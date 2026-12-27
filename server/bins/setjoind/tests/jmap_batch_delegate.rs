@@ -1937,6 +1937,17 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
     )
     .await;
 
+    // V017 authorizes the draft sender before the signer checks for a store.
+    e.owner
+        .query_one(
+            "UPDATE messages m SET from_addr = mb.email FROM mailboxes mb \
+             WHERE m.id = $1 AND m.mailbox_id = $2 AND mb.id = m.mailbox_id AND mb.user_id = $3 \
+             RETURNING m.id",
+            &[&e.a.inbox_only, &e.a.mailbox, &e.a.user],
+        )
+        .await
+        .unwrap();
+
     // 1. Fail-closed signSMIME: missing S3Store rejects creation into notCreated (never unsigned).
     let token_a = e.token(e.a.user);
     let token_b = e.token(e.b.user);
