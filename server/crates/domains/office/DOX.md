@@ -262,8 +262,9 @@ The launch must allow writes and identify a DOCX by extension and MIME type.
 `DocxHandoff::open` verifies size and SHA-256 and pins the actor and base version
 from that projection. A newer projection must never replace the original base.
 Require an editable [P01 source](../../mime/DOX.md#office-package-preflight-992)
-before B01 opens the package and checks editability. P01 limits
-input to 20 MiB, 256 entries, 32 MiB expanded and its compression ratio cap.
+before B01 opens the package and checks editability. P01 limits both input
+and prepared output to 20 MiB, 256 entries, 32 MiB expanded and a 100:1 compression ratio for
+entries larger than 64 KiB.
 Return `DocxError::Preflight` with the reasons if the package fails this check,
 including a document marked final in custom properties. The launch alone
 does not establish permission to export a copy.
@@ -280,7 +281,8 @@ Review markup, anchors, comment parts and unknown
 objects are read-only in B01. Return the reasons and keep the original bytes.
 Editable review-package round trips and native Word qualification remain open.
 
-`prepare` reopens the output, checks text and formatting and freezes the bytes.
+`prepare` runs P01 with the output size and digest before B01 reopens the
+package. It checks text and formatting before freezing the bytes.
 Retry the same prepared save and operation key after a lost response. Keys are
 scoped by authenticated actor inside the V013 cohort, with a separator forbidden
 in HTTP headers. This keeps another writer's receipt out of the replay path.

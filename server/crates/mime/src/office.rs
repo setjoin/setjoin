@@ -40,7 +40,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
-use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::events::{attributes::Attributes, BytesDecl, BytesRef, BytesStart, Event};
 use quick_xml::Reader as XmlReader;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -789,53 +789,41 @@ fn mime_hint(declared: Option<&str>) -> Option<MimeHint> {
         return Some(MimeHint::Generic);
     }
     let format = |family, shape| Some(MimeHint::Format { family, shape });
-    if base == "application/rtf" || base == "text/rtf" {
-        return format(OfficeFamily::Word, ExpectedShape::Rtf);
+    use ExpectedShape::{Csv, LegacyOle2, MacroOoxml, Ooxml, OpenDocument, Rtf};
+    use OfficeFamily::{Presentation, Sheet, Word};
+    match base.as_str() {
+        "application/rtf" | "text/rtf" => format(Word, Rtf),
+        "text/csv" | "application/csv" => format(Sheet, Csv),
+        "application/msword" => format(Word, LegacyOle2),
+        "application/vnd.ms-excel" => format(Sheet, LegacyOle2),
+        "application/vnd.ms-powerpoint" => format(Presentation, LegacyOle2),
+        "application/vnd.oasis.opendocument.text" => format(Word, OpenDocument),
+        "application/vnd.oasis.opendocument.spreadsheet" => format(Sheet, OpenDocument),
+        "application/vnd.oasis.opendocument.presentation" => format(Presentation, OpenDocument),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.template" => {
+            format(Word, Ooxml)
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.template" => {
+            format(Sheet, Ooxml)
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        | "application/vnd.openxmlformats-officedocument.presentationml.template"
+        | "application/vnd.openxmlformats-officedocument.presentationml.slideshow" => {
+            format(Presentation, Ooxml)
+        }
+        "application/vnd.ms-word.document.macroenabled.12"
+        | "application/vnd.ms-word.template.macroenabled.12" => format(Word, MacroOoxml),
+        "application/vnd.ms-excel.sheet.macroenabled.12"
+        | "application/vnd.ms-excel.template.macroenabled.12" => format(Sheet, MacroOoxml),
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12"
+        | "application/vnd.ms-powerpoint.template.macroenabled.12"
+        | "application/vnd.ms-powerpoint.slideshow.macroenabled.12" => {
+            format(Presentation, MacroOoxml)
+        }
+        _ => Some(MimeHint::Other),
     }
-    if base == "application/msword" {
-        return format(OfficeFamily::Word, ExpectedShape::LegacyOle2);
-    }
-    if base.contains("opendocument.text") {
-        return format(OfficeFamily::Word, ExpectedShape::OpenDocument);
-    }
-    if base.contains("opendocument.spreadsheet") {
-        return format(OfficeFamily::Sheet, ExpectedShape::OpenDocument);
-    }
-    if base.contains("opendocument.presentation") {
-        return format(OfficeFamily::Presentation, ExpectedShape::OpenDocument);
-    }
-    if base == "text/csv" || base == "application/csv" {
-        return format(OfficeFamily::Sheet, ExpectedShape::Csv);
-    }
-    if base.contains("wordprocessingml") || base.contains("ms-word") {
-        let shape = if base.contains("macroenabled") {
-            ExpectedShape::MacroOoxml
-        } else {
-            ExpectedShape::Ooxml
-        };
-        return format(OfficeFamily::Word, shape);
-    }
-    if base.contains("spreadsheetml") || base.contains("ms-excel") {
-        let shape = if base == "application/vnd.ms-excel" {
-            ExpectedShape::LegacyOle2
-        } else if base.contains("macroenabled") {
-            ExpectedShape::MacroOoxml
-        } else {
-            ExpectedShape::Ooxml
-        };
-        return format(OfficeFamily::Sheet, shape);
-    }
-    if base.contains("presentationml") || base.contains("ms-powerpoint") {
-        let shape = if base == "application/vnd.ms-powerpoint" {
-            ExpectedShape::LegacyOle2
-        } else if base.contains("macroenabled") {
-            ExpectedShape::MacroOoxml
-        } else {
-            ExpectedShape::Ooxml
-        };
-        return format(OfficeFamily::Presentation, shape);
-    }
-    Some(MimeHint::Other)
 }
 
 fn mime_shape_matches(
@@ -1671,58 +1659,78 @@ fn walk_elements(
     xml: &[u8],
     mut visit: impl FnMut(&[u8], &BytesStart<'_>) -> Result<(), ()>,
 ) -> Result<(), ()> {
+    walk_xml(xml, |event| {
+        if let Event::Start(element) | Event::Empty(element) = event {
+            visit(local_name(element.name().as_ref()), element)?;
+        }
+        Ok(())
+    })
+}
+
+fn validate_declaration(decl: &BytesDecl<'_>) -> Result<(), ()> {
+    // xml_version checks only the first attribute. Check the optional
+    // encoding and standalone attributes in document order as well.
+    decl.xml_version().map_err(|_| ())?;
+    let raw = std::str::from_utf8(decl).map_err(|_| ())?;
+    // quick-xml accepts adjacent attributes. Declaration values cannot
+    // contain quotes, so each closing quote must precede whitespace or EOF.
+    for tail in raw.split(['"', '\'']).skip(2).step_by(2) {
+        if !tail.is_empty() && !tail.starts_with([' ', '\t', '\r', '\n']) {
+            return Err(());
+        }
+    }
+    for (index, attribute) in Attributes::new(raw, "xml".len()).enumerate() {
+        let attribute = attribute.map_err(|_| ())?;
+        let value = attribute.value.as_ref();
+        match attribute.key.as_ref() {
+            b"version" if index == 0 => {}
+            b"encoding"
+                if index == 1
+                    && value.first().is_some_and(u8::is_ascii_alphabetic)
+                    && value
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) => {}
+            b"standalone" if matches!(value, b"yes" | b"no") => {}
+            _ => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+fn walk_xml(xml: &[u8], mut visit: impl FnMut(&Event<'_>) -> Result<(), ()>) -> Result<(), ()> {
     let mut reader = XmlReader::from_reader(xml);
-    let mut buffer = Vec::new();
     let mut depth: usize = 0;
     let mut saw_root = false;
     let mut first_event = true;
     loop {
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Decl(_)) if !first_event => return Err(()),
-            Ok(Event::Start(_) | Event::Empty(_)) if depth == 0 && saw_root => return Err(()),
-            Ok(Event::Text(text)) if depth == 0 => {
+        let event = reader.read_event().map_err(|_| ())?;
+        match &event {
+            Event::Decl(decl) if first_event => validate_declaration(decl)?,
+            Event::Decl(_) | Event::DocType(_) => return Err(()),
+            Event::PI(pi) if pi.target().eq_ignore_ascii_case(b"xml") => return Err(()),
+            Event::Start(_) | Event::Empty(_) if depth == 0 && saw_root => return Err(()),
+            Event::Text(text) if depth == 0 => {
                 let bytes: &[u8] = text.as_ref();
                 if !bytes.iter().all(u8::is_ascii_whitespace) {
                     return Err(());
                 }
             }
-            Ok(Event::CData(_) | Event::GeneralRef(_)) if depth == 0 => return Err(()),
-            Ok(Event::Start(element)) => {
+            Event::CData(_) | Event::GeneralRef(_) if depth == 0 => return Err(()),
+            Event::Start(_) => {
                 saw_root = true;
-                depth = depth.saturating_add(1);
-                let qname = element.name();
-                let local = local_name(qname.as_ref());
-                visit(local, &element)?;
+                depth += 1;
             }
-            Ok(Event::Empty(element)) => {
-                saw_root = true;
-                let qname = element.name();
-                let local = local_name(qname.as_ref());
-                visit(local, &element)?;
+            Event::Empty(_) => saw_root = true,
+            Event::End(_) => depth = depth.checked_sub(1).ok_or(())?,
+            Event::GeneralRef(reference) => {
+                reference_value(reference)?;
             }
-            Ok(Event::End(_)) => {
-                if depth == 0 {
-                    return Err(());
-                }
-                depth -= 1;
-            }
-            Ok(Event::GeneralRef(reference)) => {
-                reference_value(&reference)?;
-            }
-            Ok(Event::DocType(_)) => return Err(()),
-            Ok(Event::Eof) => {
-                if depth != 0 || !saw_root {
-                    return Err(());
-                }
-                break;
-            }
-            Err(_) => return Err(()),
+            Event::Eof => return (depth == 0 && saw_root).then_some(()).ok_or(()),
             _ => {}
         }
+        visit(&event)?;
         first_event = false;
-        buffer.clear();
     }
-    Ok(())
 }
 
 fn parse_content_types(xml: &[u8]) -> Result<ContentTypes, ()> {
@@ -2286,21 +2294,17 @@ fn scan_custom_properties(
     part: &str,
     protection: &mut Vec<ProtectionFinding>,
 ) -> Result<(), ()> {
-    let mut reader = XmlReader::from_reader(xml);
-    let mut buffer = Vec::new();
     let mut in_mark_as_final = false;
     let mut in_bool = false;
     let mut bool_text = String::new();
     let mut found = false;
-    let mut depth: usize = 0;
-    loop {
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(element)) => {
-                depth = depth.saturating_add(1);
+    walk_xml(xml, |event| {
+        match event {
+            Event::Start(element) => {
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
                 if local == b"property" {
-                    let attrs = attributes(&element)?;
+                    let attrs = attributes(element)?;
                     in_mark_as_final = attr(&attrs, "name") == Some("_MarkAsFinal");
                     in_bool = false;
                     bool_text.clear();
@@ -2309,36 +2313,29 @@ fn scan_custom_properties(
                     bool_text.clear();
                 }
             }
-            Ok(Event::Empty(element)) => {
+            Event::Empty(element) => {
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
                 if local == b"property" {
                     // Validate attributes, but a self-closing property has no
                     // value and must not leak `_MarkAsFinal` state.
-                    let _ = attributes(&element)?;
+                    let _ = attributes(element)?;
                 }
             }
-            Ok(Event::Text(text)) if in_bool => {
+            Event::Text(text) if in_bool => {
                 if let Ok(value) = text.decode() {
                     bool_text.push_str(&value);
                 }
             }
-            Ok(Event::CData(data)) if in_bool => {
+            Event::CData(data) if in_bool => {
                 if let Ok(value) = std::str::from_utf8(data.as_ref()) {
                     bool_text.push_str(value);
                 }
             }
-            Ok(Event::GeneralRef(reference)) => {
-                let value = reference_value(&reference)?;
-                if in_bool {
-                    bool_text.push_str(&value);
-                }
+            Event::GeneralRef(reference) if in_bool => {
+                bool_text.push_str(&reference_value(reference)?);
             }
-            Ok(Event::End(element)) => {
-                if depth == 0 {
-                    return Err(());
-                }
-                depth -= 1;
+            Event::End(element) => {
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
                 if local == b"bool" && in_bool {
@@ -2353,18 +2350,10 @@ fn scan_custom_properties(
                     bool_text.clear();
                 }
             }
-            Ok(Event::DocType(_)) => return Err(()),
-            Ok(Event::Eof) => {
-                if depth != 0 {
-                    return Err(());
-                }
-                break;
-            }
-            Err(_) => return Err(()),
             _ => {}
         }
-        buffer.clear();
-    }
+        Ok(())
+    })?;
     if found {
         protection.push(ProtectionFinding {
             kind: ProtectionKind::MarkedAsFinal,

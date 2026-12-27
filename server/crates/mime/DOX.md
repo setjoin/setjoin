@@ -60,9 +60,10 @@ paths and a new-version-only writeback policy (`overwriteOriginal` is always
 false). Missing/invalid locator coordinates and an inexactly formatted digest
 (case-insensitive hex only; surrounding whitespace is not trimmed) block before
 content is trusted, and digest format is checked before the input-size
-short-circuit. Declared MIME is checked against both the detected family and
-container shape, while legacy Word/Sheet MIME aliases stay accepted for
-RTF/CSV content. Only `.docx`, `.xlsx` and `.pptx` can be `editable`;
+short-circuit. Declared MIME must match a recognized type exactly after
+removing parameters and normalizing case. Check both family and container
+shape. Legacy Word/Sheet MIME aliases stay accepted for RTF/CSV content.
+Only `.docx`, `.xlsx` and `.pptx` can be `editable`;
 template/slideshow extensions (`.dotx`, `.xltx`, `.potx`, `.ppsx`) remain
 `external_required`.
 
@@ -71,8 +72,10 @@ decompressed bytes), package/content-type and relationship structure,
 Strict/Transitional namespaces, and protection markers. Only the namespace
 declaration bound to the main root name determines the family and version.
 The main part must match a recognized main media type exactly after removing
-parameters and normalizing case. The XML element walker allows a single optional
-XML declaration at the start and rejects multiple roots and trailing content.
+parameters and normalizing case. The shared XML walker also checks custom
+properties. It accepts one optional leading declaration with version 1.0 or 1.1,
+checks optional encoding and standalone attributes, and rejects multiple roots
+and trailing text.
 Word field instructions and delimiters in the main part, conventional Word
 XML parts and WordprocessingML XML content types require external handling.
 The scanner matches the base media type even when parameters follow it and

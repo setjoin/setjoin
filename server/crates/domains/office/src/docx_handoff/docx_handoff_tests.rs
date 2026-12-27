@@ -75,6 +75,34 @@ fn normal_and_boundary_prefixes_round_trip_text_breaks_and_tabs() {
 }
 
 #[test]
+fn prepare_rejects_output_that_would_fail_reopen_preflight() {
+    let bytes = package(BODY, None);
+    let p = launch(&bytes, 1);
+    let mut session = DocxHandoff::open(&p, &bytes).unwrap();
+    session.set_text(0, None, &"a".repeat(128 * 1024)).unwrap();
+    let candidate = session.document().save().unwrap();
+    assert!(editable(&candidate).is_ok());
+    for result in [
+        DocxHandoff::open(&launch(&candidate, 1), &candidate).map(|_| ()),
+        session.prepare("compressed").map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(DocxError::Preflight(reasons)) if reasons.contains(&AdmissionReason::ZipCompressionRatioExceeded)
+        ));
+    }
+
+    session.set_text(0, None, "revised").unwrap();
+    let saved = session.prepare("revised").unwrap();
+    let next = launch(saved.bytes(), 1);
+    let reopened = DocxHandoff::open(&next, saved.bytes()).unwrap();
+    assert_eq!(
+        reopened.document().paragraphs().unwrap()[0].text(),
+        "revised"
+    );
+}
+
+#[test]
 fn prefix_cost_and_original_xml_share_one_atomic_budget() {
     let prefix = "x".repeat(64);
     let xml =

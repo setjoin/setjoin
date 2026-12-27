@@ -54,6 +54,46 @@ pub struct DocxHandoff<'a> {
     break_cost: usize,
 }
 
+fn preflight(
+    launch: &Launch,
+    base: VersionId,
+    bytes: &[u8],
+    expected_sha: &str,
+) -> Result<String, DocxError> {
+    // The sealed writable launch authorizes this edit. It does not attest
+    // to permission to export a copy outside this handoff.
+    let report = assess_office_open(&OfficePreflightRequest {
+        original: &OriginalLocator {
+            space_id: launch["spaceId"].as_i64().ok_or(DocxError::InvalidLaunch)?,
+            node_id: launch["fileNodeId"]
+                .as_i64()
+                .ok_or(DocxError::InvalidLaunch)?,
+            version_id: base.get(),
+            content_sha256: expected_sha.to_owned(),
+        },
+        display_name: launch["name"].as_str().ok_or(DocxError::InvalidLaunch)?,
+        declared_mime: Some(MIME),
+        declared_size: Some(bytes.len() as u64),
+        bytes,
+        permissions: PermissionFacts {
+            read: PermissionState::Allowed,
+            edit: PermissionState::Allowed,
+            download: PermissionState::Unknown,
+        },
+    });
+    if report.reasons.contains(&AdmissionReason::InputTooLarge) {
+        return Err(DocxError::Preflight(report.reasons));
+    }
+    let actual_sha = report.actual_sha256.ok_or(DocxError::SourceMismatch)?;
+    if expected_sha != actual_sha {
+        return Err(DocxError::SourceMismatch);
+    }
+    if report.outcome != AdmissionOutcome::Editable {
+        return Err(DocxError::Preflight(report.reasons));
+    }
+    Ok(actual_sha)
+}
+
 fn editable(bytes: &[u8]) -> Result<Document, DocxError> {
     let doc = Document::open_with_limits(bytes, &LIMITS).map_err(DocxError::Open)?;
     if !doc.is_editable() {
@@ -154,40 +194,14 @@ impl<'a> DocxHandoff<'a> {
         if launch["size"] != bytes.len() {
             return Err(DocxError::SourceMismatch);
         }
-        // The sealed writable launch supplied these bytes. It does not attest
-        // to permission to export a copy outside this handoff.
-        let report = assess_office_open(&OfficePreflightRequest {
-            original: &OriginalLocator {
-                space_id: launch["spaceId"].as_i64().ok_or(DocxError::InvalidLaunch)?,
-                node_id: launch["fileNodeId"]
-                    .as_i64()
-                    .ok_or(DocxError::InvalidLaunch)?,
-                version_id: base.get(),
-                content_sha256: launch["contentSha256"]
-                    .as_str()
-                    .ok_or(DocxError::SourceMismatch)?
-                    .to_owned(),
-            },
-            display_name: launch["name"].as_str().ok_or(DocxError::InvalidLaunch)?,
-            declared_mime: Some(MIME),
-            declared_size: launch["size"].as_u64(),
+        let source_sha = preflight(
+            launch,
+            base,
             bytes,
-            permissions: PermissionFacts {
-                read: PermissionState::Allowed,
-                edit: PermissionState::Allowed,
-                download: PermissionState::Unknown,
-            },
-        });
-        if report.reasons.contains(&AdmissionReason::InputTooLarge) {
-            return Err(DocxError::Preflight(report.reasons));
-        }
-        let source_sha = report.actual_sha256.ok_or(DocxError::SourceMismatch)?;
-        if launch["contentSha256"] != source_sha {
-            return Err(DocxError::SourceMismatch);
-        }
-        if report.outcome != AdmissionOutcome::Editable {
-            return Err(DocxError::Preflight(report.reasons));
-        }
+            launch["contentSha256"]
+                .as_str()
+                .ok_or(DocxError::SourceMismatch)?,
+        )?;
         let document = editable(bytes)?;
         let (remaining, prefix) = xml_budget(bytes)?;
         // A self-closing paragraph can gain </p>, <r>...</r> and <t>...</t>.
@@ -264,6 +278,7 @@ impl<'a> DocxHandoff<'a> {
             return Err(DocxError::Unmodified);
         }
         let bytes = self.document.save().map_err(DocxError::Save)?;
+        let sha = preflight(self.launch, self.base, &bytes, &token_hash_bytes(&bytes))?;
         let check = editable(&bytes)?;
         let before = self
             .document
@@ -295,7 +310,7 @@ impl<'a> DocxHandoff<'a> {
             actor: self.actor,
             base: self.base,
             key,
-            sha: token_hash_bytes(&bytes),
+            sha,
             bytes,
         })
     }

@@ -601,6 +601,12 @@ fn xml_declaration_is_only_allowed_once_at_the_start() {
         AdmissionOutcome::Editable
     );
     for xml in [
+        format!("<?xml?>{root}"),
+        format!("<?xml encoding='UTF-8'?>{root}"),
+        format!("<?xml version='bad'?>{root}"),
+        format!("<?xml version='1.0'encoding='UTF-8'?>{root}"),
+        format!("<?xml version='1.0' standalone='maybe'?>{root}"),
+        format!("<?xml version='1.0' version='1.1'?>{root}"),
         format!("{root}{decl}"),
         format!("{decl}{decl}{root}"),
         format!("<!--comment-->{decl}{root}"),
@@ -608,6 +614,19 @@ fn xml_declaration_is_only_allowed_once_at_the_start() {
         root.replace("<body/>", decl),
     ] {
         let bytes = docx_with_main(xml.as_bytes());
+        assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn custom_properties_require_one_well_formed_xml_document() {
+    for xml in [
+        "<Properties/><Properties/>",
+        "<Properties/><?xml version='1.0'?>",
+        "<Properties/>trailing",
+        "<?xml?><Properties/>",
+    ] {
+        let bytes = docx_with(&[("docProps/custom.xml", xml.as_bytes())]);
         assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
     }
 }
@@ -961,6 +980,22 @@ fn extension_and_declared_format_mismatches_are_blocked() {
         AdmissionOutcome::Editable,
         "{matching_mime:?}"
     );
+}
+
+#[test]
+fn declared_mime_requires_an_exact_package_type_before_parameters() {
+    let docx = docx_with(&[]);
+    for mime in [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.extra; x=y",
+        "application/x-ms-word",
+    ] {
+        let report = run_with("report.docx", Some(mime), &docx, all_allowed());
+        assert_blocked(&report, AdmissionReason::FormatMismatch);
+    }
+    let mime = "Application/vnd.openxmlformats-officedocument.wordprocessingml.document; x=y";
+    let report = run_with("report.docx", Some(mime), &docx, all_allowed());
+    assert_eq!(report.outcome, AdmissionOutcome::Editable);
 }
 
 #[test]
