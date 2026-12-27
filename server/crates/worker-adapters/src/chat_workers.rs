@@ -34,7 +34,18 @@ pub async fn chain_anchor(pool: &WorkerPool) -> Result<(), Error> {
 
 /// The 02:50 purge uses the same compliance gate and worker credential.
 pub async fn purge_expired(pool: &WorkerPool) -> Result<(), Error> {
-    run_chat_reducer(pool, "SELECT chat_purge_run()").await
+    crate::retry_cleanup(|| async {
+        let mut tx = pool
+            .begin_read_committed_write_bounded(Duration::from_secs(120))
+            .await?;
+        if let Err(error) = tx.query("SELECT chat_purge_run()", &[]).await {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+        tx.commit().await
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.message).into())
 }
 
 pub struct UnfurlReaper {

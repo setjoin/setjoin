@@ -447,7 +447,14 @@ BEGIN
         -- #763: switch readiness and the audited switch writer use the admin transaction credential.
         ('public.admin_switch_readiness()'),
         ('public.admin_switch_update(bigint,text,boolean,text,text,boolean)'),
-        ('public.feature_toggle_set(text,boolean,bigint,inet,text)')
+        ('public.feature_toggle_set(text,boolean,bigint,inet,text)'),
+        -- V023 cleanup remains worker-only after the blanket function grant.
+        ('public.drive_cleanup_lock_set(bigint[],bigint[],boolean)'),
+        ('public.drive_cleanup_pin_spaces(bigint[],bigint[])'),
+        ('public.drive_sweep_age_trash(bigint[],bigint[])'),
+        ('public.drive_version_cleanup_pinned(bigint,bigint)'),
+        ('public.drive_version_prune(bigint,integer)'),
+        ('public.drive_node_destroy_hard(bigint)')
       ) AS exact_worker(signature)
      WHERE to_regprocedure(signature) IS NOT NULL
   LOOP

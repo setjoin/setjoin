@@ -180,6 +180,26 @@ async fn run_json_write(
         .await
 }
 
+pub async fn set_version_delete_protection(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    version: i64,
+    protected: bool,
+    operation: [u8; 16],
+) -> CommandOutcome<Value, StatementFailure> {
+    let actor = user.user().get();
+    let digest = format!("drive.version_set_delete_protection/{version}/{protected}");
+    run_json_write(
+        factory,
+        user,
+        &sql::DRIVE_VERSION_SET_DELETE_PROTECTION,
+        &[&actor, &version, &protected],
+        digest.as_bytes(),
+        operation,
+    )
+    .await
+}
+
 async fn run_void_write(
     factory: &TxFactory,
     user: &UserPrincipal,

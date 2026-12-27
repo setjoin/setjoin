@@ -29,6 +29,8 @@ BEGIN
     -- guest accounts must be active, entitled, and scoped by current channel
     -- membership, ownership, or a host-admitted authenticated knock.
     IF v_external THEN
+        -- Guest transfer takes the custodian key before the guest row.
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_user_id::text));
         -- Token mint must serialize with guest_set_status. After this reducer
         -- commits Go may still be signing the JWT while disable runs; the
         -- retained participant row lets G5 snapshot every possible room and
@@ -76,6 +78,12 @@ BEGIN
             USING ERRCODE='BZ187', HINT='{"type":"forbidden","detail":"meeting is locked; knock instead"}';
     END IF;
 
+    -- Match meeting_admit before either writer can lock the participant.
+    IF v_meeting.chat_channel_id IS NOT NULL AND v_meeting.chat_channel_provisioned THEN
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_user_id::text));
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_meeting.chat_channel_id::text));
+    END IF;
+
     -- Org-open upsert: role assigned once on first join (owner -> host, else
     -- member); a rejoin only clears left_at, never touching an established
     -- role (a demoted/promoted member's role survives a leave/rejoin cycle).
@@ -96,7 +104,7 @@ BEGIN
     -- exact shape chat_channel_join's self-join act uses.
     IF v_meeting.chat_channel_id IS NOT NULL AND v_meeting.chat_channel_provisioned THEN
         SELECT change_seq INTO v_channel_change_seq
-          FROM chat_channels WHERE id = v_meeting.chat_channel_id FOR UPDATE;
+          FROM chat_channels WHERE id = v_meeting.chat_channel_id FOR NO KEY UPDATE;
         IF v_external THEN
             -- A guest rejoining through an admitted knock may have had the
             -- provisioned membership removed. Re-grant it with the SAME live

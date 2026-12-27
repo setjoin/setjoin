@@ -226,6 +226,13 @@ export interface DriveVersion {
 	createdAt: string;
 	branchId: number | null;
 	labels: string[];
+	deleteProtected?: boolean;
+	deleteProtectedBy?: number | null;
+	deleteProtectedAt?: string | null;
+	legalHoldActive?: boolean;
+	wormActive?: boolean;
+	effectiveDeleteProtected?: boolean;
+	canSetDeleteProtection?: boolean;
 }
 
 export interface DriveHistoryItem {
@@ -796,6 +803,14 @@ export const resolveBranch = (branchId: number, verb: ResolveVerb, newName?: str
 	) as Promise<ResolveBranchResult>;
 
 // ── version labels ───────────────────────────────────────────────────────
+
+export const setVersionDeleteProtection = (versionId: number, deleteProtected: boolean) =>
+	runDrive(() =>
+		driveEdge.POST('/api/drive/versions/{id}/delete-protection', {
+			params: { path: { id: versionId } },
+			body: { deleteProtected },
+		})
+	);
 
 export const setLabel = (versionId: number, label: string) =>
 	runDriveVoid(() =>

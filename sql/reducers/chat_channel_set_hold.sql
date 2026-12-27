@@ -37,13 +37,14 @@ BEGIN
       HINT='{"type":"invalidArguments","detail":"compliance disabled"}';
   END IF;
 
-  -- FOR UPDATE (FIX 5): without the row lock, two admins first-time-holding
+  PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || p_channel_id::text));
+  -- FOR NO KEY UPDATE (FIX 5): without the row lock, two admins first-time-holding
   -- this channel for DIFFERENT matters both read legal_hold=false, both pass
   -- the conflict guard below, and the last writer clobbers the first with no
   -- BZ195. The lock serializes them so the second sees the first's hold and
   -- is rejected.
   SELECT legal_hold, legal_hold_reason INTO v_held, v_reason
-    FROM chat_channels WHERE id = p_channel_id FOR UPDATE;
+    FROM chat_channels WHERE id = p_channel_id FOR NO KEY UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'channel % not found', p_channel_id
       USING ERRCODE='BZ195', HINT='{"type":"invalidArguments","detail":"channel not found"}';

@@ -13,7 +13,7 @@ trash.adminRestore alarm.fire acl.grant acl.revoke acl.expire acl.inheritance.br
 acl.inheritance.resume acl.emergency.grant acl.emergency.revoke acl.request acl.approve acl.deny acl.lease.consume
 office.launch office.revoke office.lock office.unlock office.save office.save.reject office.cohort.finish
 office.provider.policy office.local_open office.provider.remove
-meet.recording.stopped meet.annotation.committed meet.presentation.pinned";
+meet.recording.stopped meet.annotation.committed meet.presentation.pinned version.delete_protection.set";
 impl VersionRequest<'_> {
     pub(super) fn read(&self, e: &Effects<'_>, data: &Value) -> Result<Value, BoxError> {
         let state = &e.wanted;
@@ -45,10 +45,14 @@ impl VersionRequest<'_> {
                     {"id":draft["id"],"parentVersionId":version,"conflictOf":null,"sha256":"b".repeat(64),
                      "size":0,"contentType":null,"author":owner,"authorName":"Drive author","deviceLabel":"laptop",
                      "note":null,"previewStatus":"none","createdAt":utc(&draft["created_at"])?,
+                     "deleteProtected":false,"deleteProtectedBy":null,"deleteProtectedAt":null,
+                     "legalHoldActive":false,"wormActive":false,"effectiveDeleteProtected":false,"canSetDeleteProtection":true,
                      "branchId":branch["id"],"labels":[]},
                     {"id":version,"parentVersionId":null,"conflictOf":null,"sha256":"a".repeat(64),
                      "size":10,"contentType":"application/octet-stream","author":owner,"authorName":"Drive author",
                      "deviceLabel":"test","note":"v1","previewStatus":"none","createdAt":utc(&v["created_at"])?,
+                     "deleteProtected":false,"deleteProtectedBy":null,"deleteProtectedAt":null,
+                     "legalHoldActive":false,"wormActive":false,"effectiveDeleteProtected":false,"canSetDeleteProtection":true,
                      "branchId":null,"labels":["Approved","Reviewed"]}
                 ])
             }

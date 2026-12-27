@@ -6,13 +6,29 @@ CREATE OR REPLACE FUNCTION trg_drive_acl_group_invalidate()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
 DECLARE v_grant record; v_epoch bigint; v_cursor bigint; v_principal_kind text;
+  v_spaces bigint[]; v_space bigint;
 BEGIN
+  -- Revoke-bound-artifacts can touch locks and exports. Serialize with
+  -- cleanup before taking generation rows, even for multi-space groups.
+  v_spaces := ARRAY(SELECT DISTINCT g.space_id FROM public.drive_acl_grants g
+                     WHERE g.subject_kind='group' AND g.subject_group_id=NEW.group_id
+                       AND g.state='active' ORDER BY g.space_id);
+  FOREACH v_space IN ARRAY v_spaces LOOP
+    PERFORM public.drive_tree_lock(v_space);
+  END LOOP;
+  PERFORM gen.space_id FROM public.drive_acl_generations gen
+   WHERE gen.space_id = ANY(v_spaces)
+   ORDER BY gen.space_id FOR UPDATE OF gen;
   FOR v_grant IN
     SELECT DISTINCT g.space_id,g.node_id
       FROM public.drive_acl_grants g
      WHERE g.subject_kind='group' AND g.subject_group_id=NEW.group_id
        AND g.state='active'
+     ORDER BY g.space_id,g.node_id
   LOOP
+    IF NOT (v_grant.space_id = ANY(v_spaces)) THEN
+      RAISE EXCEPTION 'group grant spaces changed' USING ERRCODE='40001';
+    END IF;
     UPDATE public.drive_acl_generations
        SET epoch=epoch+1,updated_at=clock_timestamp()
      WHERE space_id=v_grant.space_id RETURNING epoch INTO v_epoch;

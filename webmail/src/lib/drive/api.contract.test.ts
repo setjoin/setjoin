@@ -59,6 +59,7 @@ const contracts: Contract[] = [
 	['setBranchStatus', [2, 'review'], '/api/drive/branches/2', 'PATCH'],
 	['resolveBranch', [2, 'discard'], '/api/drive/branches/2/resolve', 'POST'],
 	['resolveBranch', [2, 'keep_both', 'Copy'], '/api/drive/branches/2/resolve', 'POST'],
+	['setVersionDeleteProtection', [9, false], '/api/drive/versions/9/delete-protection', 'POST'],
 	['setLabel', [9, 'approved'], '/api/drive/versions/9/labels', 'POST'],
 	['removeLabel', [9, 'legal hold'], '/api/drive/versions/9/labels/legal%20hold', 'DELETE'],
 	['lockFile', [5], '/api/drive/files/5/lock', 'PUT'],

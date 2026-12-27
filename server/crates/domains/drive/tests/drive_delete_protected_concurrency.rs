@@ -1,0 +1,475 @@
+//! PG17 two-session contention. Clone a loaded test template because both
+//! purge and maintenance intentionally process the whole database.
+#![forbid(unsafe_code)]
+
+use std::time::Duration;
+use tokio::time::{sleep, timeout};
+use tokio_postgres::{types::ToSql, Client, Config, NoTls, Row};
+
+type Call<'a> = (&'static str, &'a [i64]);
+
+fn checked<T>(result: Result<T, tokio_postgres::Error>) -> T {
+    result.unwrap_or_else(|err| {
+        let code = err.code().map_or("transport", |code| code.code());
+        assert_ne!(code, "40P01", "Drive/Chat deadlock: {err:?}");
+        panic!("unexpected PostgreSQL error {code}: {err:?}");
+    })
+}
+
+async fn connect(config: &Config) -> Client {
+    let (client, connection) = checked(config.connect(NoTls).await);
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    checked(
+        client
+            .batch_execute(
+                "SET default_transaction_isolation='read committed';
+                 SET lock_timeout='6s'; SET statement_timeout='12s'",
+            )
+            .await,
+    );
+    client
+}
+
+async fn run(client: &Client, (sql, ids): Call<'_>) -> Vec<Row> {
+    let params: Vec<_> = ids.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
+    checked(client.query(sql, &params).await)
+}
+
+async fn id(client: &Client, sql: &'static str, args: &[i64]) -> i64 {
+    let rows = run(client, (sql, args)).await;
+    assert_eq!(rows.len(), 1);
+    rows[0].get(0)
+}
+
+// Stop the second reducer at the actual shared lock. Run the first reducer
+// while the second is waiting, so an inverted earlier lock forms a real
+// cycle. A fast return without contention also fails the test.
+async fn contend(a: &Client, b: &Client, gate: Call<'_>, first: Call<'_>, second: Call<'_>) {
+    let pid: i32 = checked(b.query_one("SELECT pg_backend_pid()", &[]).await).get(0);
+    checked(a.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await);
+    run(a, gate).await;
+    let waiter = run(b, second);
+    tokio::pin!(waiter);
+    let overlap = async {
+        loop {
+            let blocked: bool = checked(
+                a.query_one(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                    &[&pid],
+                )
+                .await,
+            )
+            .get(0);
+            if blocked {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut waiter => panic!("no contention for {}", second.0),
+        _ = overlap => {}
+    }
+    run(a, first).await;
+    checked(a.batch_execute("COMMIT").await);
+    waiter.await;
+}
+
+const CHANNEL: &str =
+    "SELECT pg_advisory_xact_lock(hashtext('chat_hold_chan_' || $1::bigint::text))";
+const USER: &str = "SELECT pg_advisory_xact_lock(hashtext('chat_hold_user_' || $1::bigint::text))";
+const ADD: &str = "SELECT chat_member_add($1,$2,$3)";
+const CUSTODIAN: &str = "SELECT chat_case_hold_set($1,$2,$3,NULL,'custodian')";
+const RELEASE: &str = "SELECT chat_case_hold_release($1,$2,'released')";
+const MAINTAIN: &str = "SELECT drive_maintenance_sweep()";
+const MOVE: &str = "SELECT drive_node_move($1,$2,$3)";
+
+async fn channel(c: &Client, owner: i64) -> i64 {
+    let cid = id(
+        c,
+        "INSERT INTO chat_channels(kind,name,created_by,retention_days)
+         VALUES('channel',gen_random_uuid()::text,$1,5) RETURNING id",
+        &[owner],
+    )
+    .await;
+    run(
+        c,
+        (
+            "INSERT INTO chat_channel_members(channel_id,user_id,role) VALUES($1,$2,'owner')",
+            &[cid, owner],
+        ),
+    )
+    .await;
+    cid
+}
+
+async fn membership(a: &Client, b: &Client, owner: i64, member: i64, case_id: i64) {
+    let cid = channel(a, owner).await;
+    run(
+        a,
+        (
+            "INSERT INTO chat_messages(channel_id,seq,author_id,body,created_at)
+             VALUES($1,1,$2,'expired',now()-interval '10 days')",
+            &[cid, owner],
+        ),
+    )
+    .await;
+    contend(
+        a,
+        b,
+        (CHANNEL, &[cid]),
+        ("SELECT * FROM chat_purge_expired(1000,false)", &[]),
+        (ADD, &[owner, cid, member]),
+    )
+    .await;
+    let row = &run(
+        a,
+        (
+            "SELECT last_purged_seq,chat_member_role(id,$2),
+                    (SELECT count(*) FROM chat_messages WHERE channel_id=$1)
+             FROM chat_channels WHERE id=$1",
+            &[cid, member],
+        ),
+    )
+    .await[0];
+    assert_eq!(row.get::<_, i64>(0), 1);
+    assert_eq!(row.get::<_, String>(1), "member");
+    assert_eq!(row.get::<_, i64>(2), 0);
+
+    for add_first in [true, false] {
+        let target = channel(a, owner).await;
+        let hold = id(a, CUSTODIAN, &[owner, case_id, member]).await;
+        let add_ids = [owner, target, member];
+        let release_ids = [owner, hold];
+        let add: Call<'_> = (ADD, &add_ids);
+        let release: Call<'_> = (RELEASE, &release_ids);
+        let (first, second) = if add_first {
+            (add, release)
+        } else {
+            (release, add)
+        };
+        contend(a, b, (USER, &[member]), first, second).await;
+        let row = &run(
+            a,
+            (
+                "SELECT chat_hold_active($1), EXISTS(
+                   SELECT 1 FROM chat_case_hold_channels WHERE channel_id=$1 AND hold_id=$2
+                     AND source='join'), chat_member_role($1,$3)",
+                &[target, hold, member],
+            ),
+        )
+        .await[0];
+        assert!(!row.get::<_, bool>(0));
+        assert_eq!(row.get::<_, bool>(1), add_first);
+        assert_eq!(row.get::<_, String>(2), "member");
+    }
+}
+
+async fn maintenance(a: &Client, b: &Client, owner: i64) {
+    let space = id(
+        a,
+        "SELECT drive_space_create($1,'move','regular')",
+        &[owner],
+    )
+    .await;
+    let node = id(
+        a,
+        "SELECT drive_node_create($1,$2,NULL,'file','move.bin')",
+        &[owner, space],
+    )
+    .await;
+    let dest = id(
+        a,
+        "SELECT drive_node_create($1,$2,NULL,'folder','destination')",
+        &[owner, space],
+    )
+    .await;
+    let trash = id(
+        a,
+        "SELECT drive_node_create($1,$2,NULL,'file','trash.bin')",
+        &[owner, space],
+    )
+    .await;
+    run(
+        a,
+        (
+            "UPDATE drive_nodes SET deleted_at=now()-interval '40 days'
+             WHERE space_id=$1 AND id=$2",
+            &[space, trash],
+        ),
+    )
+    .await;
+    let cursor = id(
+        a,
+        "INSERT INTO drive_access_invalidations(space_id,principal_kind,resulting_epoch,reason,created_at)
+         VALUES($1,'all',1,'tree_move',now()-interval '20 years') RETURNING cursor",
+        &[space],
+    )
+    .await;
+    contend(
+        a,
+        b,
+        ("SELECT drive_tree_lock($1)", &[space]),
+        (MOVE, &[owner, node, dest]),
+        (MAINTAIN, &[]),
+    )
+    .await;
+    let row = &run(
+        a,
+        (
+            "SELECT n.parent_id,t.purged_at IS NOT NULL,g.retained_after_cursor
+             FROM drive_nodes n JOIN drive_nodes t ON t.space_id=n.space_id
+             JOIN drive_acl_generations g ON g.space_id=n.space_id
+             WHERE n.id=$1 AND t.id=$2 AND n.space_id=$3",
+            &[node, trash, space],
+        ),
+    )
+    .await[0];
+    assert_eq!(row.get::<_, i64>(0), dest);
+    assert!(row.get::<_, bool>(1));
+    assert!(row.get::<_, i64>(2) >= cursor);
+}
+
+// Use an actual Drive tag plus an independent version which can be removed
+// only if cleanup serializes before hold acquisition.
+async fn hold_races(a: &Client, b: &Client, owner: i64, case_id: i64) {
+    for kind in ["direct", "case", "custodian"] {
+        for hard in [false, true] {
+            for hold_first in [false, true] {
+                eprintln!("DPV contention {kind}, hard={hard}, hold_first={hold_first}");
+                let cid = channel(a, owner).await;
+                let space = id(
+                    a,
+                    "SELECT drive_space_create($1,gen_random_uuid()::text,'regular')",
+                    &[owner],
+                )
+                .await;
+                let file = id(
+                    a,
+                    "SELECT drive_node_create($1,$2,NULL,'file','protected.bin')",
+                    &[owner, space],
+                )
+                .await;
+                let mut base = 0_i64;
+                for size in [11_i64, 7] {
+                    // Unique, deterministic fixture keys within the cloned database.
+                    run(
+                        a,
+                        (
+                            "SELECT drive_chunk_register($1,$2,
+                               lpad(to_hex($3::bigint),32,'0') || lpad(to_hex($4::bigint),32,'0'),
+                               $4::bigint::integer)",
+                            &[owner, space, file, size],
+                        ),
+                    )
+                    .await;
+                    base = id(
+                        a,
+                        "WITH chunk AS (SELECT lpad(to_hex($3::bigint),32,'0') ||
+                             lpad(to_hex($4::bigint),32,'0') AS sha)
+                         SELECT (drive_file_put_version($1,$2,sha,$4::bigint,NULL,
+                           nullif($5::bigint,0),jsonb_build_array(jsonb_build_object(
+                             'sha256',sha,'size',$4::bigint)),NULL,NULL)->>'versionId')::bigint
+                         FROM chunk",
+                        &[owner, file, file, size, base],
+                    )
+                    .await;
+                }
+                run(
+                    a,
+                    (
+                        "SELECT drive_version_set_delete_protection($1,$2,true)",
+                        &[owner, base],
+                    ),
+                )
+                .await;
+                // Model an existing tag at Chat binding. New tag writes are
+                // deliberately forbidden on the bound record.
+                run(
+                    a,
+                    (
+                        "UPDATE drive_spaces SET chat_channel_id=$1
+                         WHERE id=$2 AND owner_user_id=$3",
+                        &[cid, space, owner],
+                    ),
+                )
+                .await;
+                if hard {
+                    run(
+                        a,
+                        (
+                            "UPDATE drive_nodes SET deleted_at=now(),purged_at=now()
+                             WHERE id=$1 AND space_id=$2",
+                            &[file, space],
+                        ),
+                    )
+                    .await;
+                }
+                let target = [if hard { file } else { space }];
+                let cleanup: Call<'_> = if hard {
+                    ("SELECT drive_node_destroy_hard($1)", &target)
+                } else {
+                    ("SELECT drive_version_prune($1,0)", &target)
+                };
+                let direct = [owner, cid];
+                let scoped = [owner, case_id, cid];
+                let custodian = [owner, case_id, owner];
+                let hold: Call<'_> = match kind {
+                    "direct" => ("SELECT chat_channel_set_hold($1,$2,true,'direct')", &direct),
+                    "case" => (
+                        "SELECT chat_case_hold_set($1,$2,NULL,$3,'channel')",
+                        &scoped,
+                    ),
+                    _ => (CUSTODIAN, &custodian),
+                };
+                if hold_first {
+                    // The hold itself reserves the complete sorted custodian
+                    // coverage. The other transaction must wait for commit
+                    // and acquire a fresh statement snapshot afterwards.
+                    contend(a, b, hold, ("SELECT 1", &[]), cleanup).await;
+                } else {
+                    contend(a, b, (CHANNEL, &[cid]), cleanup, hold).await;
+                }
+                let rows = run(
+                    a,
+                    (
+                        "SELECT chat_hold_active($1),s.used_bytes,
+                           (SELECT count(*) FROM drive_file_versions WHERE file_node_id=$2),
+                           f.head_version_id,v.delete_protected,c.ref_count,
+                           NOT EXISTS(SELECT 1 FROM drive_chunk_gc_queue q
+                             WHERE q.scope_key=c.scope_key AND q.sha256=c.sha256),
+                           old.ref_count
+                         FROM drive_spaces s JOIN drive_files f ON s.id=f.space_id
+                         JOIN drive_file_versions v ON v.id=$3 AND v.file_node_id=f.node_id
+                         JOIN drive_version_chunks vc ON vc.version_id=v.id
+                         JOIN drive_chunks c ON c.sha256=vc.chunk_sha256 AND c.scope_key=vc.scope_key
+                         JOIN drive_chunks old ON old.scope_key='g' AND old.sha256=
+                           lpad(to_hex($2::bigint),32,'0') || lpad(to_hex(11),32,'0')
+                         WHERE s.id=$4 AND f.node_id=$2",
+                        &[cid, file, base, space],
+                    ),
+                )
+                .await;
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                assert!(row.get::<_, bool>(0));
+                assert_eq!(row.get::<_, i64>(1), if hold_first { 18 } else { 7 });
+                assert_eq!(row.get::<_, i64>(2), if hold_first { 2 } else { 1 });
+                assert_eq!(row.get::<_, i64>(3), base);
+                assert!(row.get::<_, bool>(4));
+                assert_eq!(row.get::<_, i64>(5), 1);
+                assert!(row.get::<_, bool>(6));
+                assert_eq!(row.get::<_, i64>(7), i64::from(hold_first));
+                if kind == "custodian" {
+                    let active = id(
+                        a,
+                        "SELECT id FROM chat_case_holds WHERE case_id=$1
+                         AND custodian_user_id=$2 AND released_at IS NULL",
+                        &[case_id, owner],
+                    )
+                    .await;
+                    run(a, (RELEASE, &[owner, active])).await;
+                }
+            }
+        }
+    }
+}
+
+async fn exercise(config: Config) {
+    let a = connect(&config).await;
+    let b = connect(&config).await;
+    checked(
+        a.batch_execute(
+            "UPDATE feature_toggles SET enabled=true
+             WHERE key IN ('feature.chat_compliance','feature.chat','feature.drive','drive.space_creation')",
+        )
+        .await,
+    );
+    checked(
+        b.batch_execute("SET SESSION AUTHORIZATION setjoin_worker")
+            .await,
+    );
+    let domain = id(
+        &a,
+        "INSERT INTO domains(name,is_local) VALUES('dpv-concurrency.test',true) RETURNING id",
+        &[],
+    )
+    .await;
+    let users = run(
+        &a,
+        (
+            "INSERT INTO users(username,domain_id,email,display_name)
+             SELECT name,$1,name || '@dpv-concurrency.test',name
+             FROM unnest(ARRAY['dpv-host','dpv-member']) t(name) RETURNING id",
+            &[domain],
+        ),
+    )
+    .await;
+    let owner: i64 = users[0].get(0);
+    let member: i64 = users[1].get(0);
+    let case_id = id(
+        &a,
+        "INSERT INTO ediscovery_cases(name,status,created_by) VALUES('DPV','active',$1) RETURNING id",
+        &[owner],
+    )
+    .await;
+    membership(&a, &b, owner, member, case_id).await;
+    maintenance(&a, &b, owner).await;
+    hold_races(&a, &b, owner, case_id).await;
+}
+
+#[tokio::test]
+async fn pg17_drive_and_chat_lock_order() {
+    let Some(dsn) = std::env::var("TEST_DB_DSN").ok().filter(|s| !s.is_empty()) else {
+        assert!(
+            !std::env::var("REQUIRE_DB").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            "REQUIRE_DB requires TEST_DB_DSN for Drive concurrency"
+        );
+        eprintln!("SETJOIN-DRIVE-DB-SKIP (reason=no-dsn)");
+        return;
+    };
+    let mut config: Config = dsn.parse().expect("invalid TEST_DB_DSN");
+    let template = std::env::var("LANE_TEMPLATE_DB")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| config.get_dbname().map(str::to_owned))
+        .expect("expected a schema-loaded test template");
+    assert!(template
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    assert!(!matches!(
+        template.as_str(),
+        "postgres" | "template0" | "template1"
+    ));
+    config.dbname("postgres");
+    let admin = connect(&config).await;
+    let version = checked(admin.query_one("SHOW server_version_num", &[]).await);
+    assert!(version.get::<_, String>(0).parse::<u32>().unwrap() >= 170000);
+    let suffix: String = checked(
+        admin
+            .query_one("SELECT replace(gen_random_uuid()::text,'-','')", &[])
+            .await,
+    )
+    .get(0);
+    let name = format!("dpv_concurrency_{suffix}");
+    eprintln!("Creating disposable Drive concurrency database {name}");
+    checked(
+        admin
+            .batch_execute(&format!("CREATE DATABASE \"{name}\" TEMPLATE \"{template}\""))
+            .await,
+    );
+    config.dbname(&name);
+    // Catch assertion failures and timeout inside the task so cleanup still runs.
+    let result = tokio::spawn(timeout(Duration::from_secs(90), exercise(config))).await;
+    checked(
+        admin
+            .batch_execute(&format!("DROP DATABASE \"{name}\" WITH (FORCE)"))
+            .await,
+    );
+    eprintln!("Removed disposable Drive concurrency database {name}");
+    result
+        .expect("Drive contention task failed")
+        .expect("Drive contention timed out");
+}

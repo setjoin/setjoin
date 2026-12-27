@@ -3733,6 +3733,12 @@ pub struct DriveSearchResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveSetDeleteProtectionRequest {
+    #[serde(rename = "deleteProtected")]
+    pub delete_protected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveSetLabelRequest {
     pub label: String,
 }
@@ -3874,6 +3880,40 @@ pub struct DriveVersion {
     )]
     pub branch_id: Option<i64>,
     pub labels: Vec<String>,
+    #[serde(rename = "deleteProtected")]
+    pub delete_protected: bool,
+    #[serde(
+        rename = "deleteProtectedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub delete_protected_by: Option<i64>,
+    #[serde(
+        rename = "deleteProtectedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub delete_protected_at: Option<String>,
+    #[serde(rename = "legalHoldActive")]
+    pub legal_hold_active: bool,
+    #[serde(rename = "wormActive")]
+    pub worm_active: bool,
+    #[serde(rename = "effectiveDeleteProtected")]
+    pub effective_delete_protected: bool,
+    #[serde(rename = "canSetDeleteProtection")]
+    pub can_set_delete_protection: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveVersionProtection {
+    #[serde(rename = "versionId")]
+    pub version_id: i64,
+    #[serde(rename = "deleteProtected")]
+    pub delete_protected: bool,
+    #[serde(rename = "legalHoldActive")]
+    pub legal_hold_active: bool,
+    #[serde(rename = "wormActive")]
+    pub worm_active: bool,
+    #[serde(rename = "effectiveDeleteProtected")]
+    pub effective_delete_protected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6795,6 +6835,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/drive/spaces/{id}/trash"),
     ("GET", "/api/drive/spaces/{id}/tree"),
     ("GET", "/api/drive/versions/{id}/content"),
+    ("POST", "/api/drive/versions/{id}/delete-protection"),
     ("POST", "/api/drive/versions/{id}/labels"),
     ("DELETE", "/api/drive/versions/{id}/labels/{label}"),
     ("GET", "/api/drive/versions/{id}/preview"),

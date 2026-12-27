@@ -12,11 +12,10 @@ SELECT user_id AS e FROM mailboxes WHERE id = :mbe \gset
 -- :m holds drive.manage+drive.view (role_group_id 1, Super Admin, V114 §E).
 INSERT INTO admin_role_assignments (user_id, role_group_id, granted_by) VALUES (:m, 1, :m);
 
--- 1) drive_audit_actions() returns the authoritative 61-action catalog and
+-- 1) drive_audit_actions() returns the authoritative 62-action catalog and
 -- drive_access_audit's own validation reads it (single source, not a copy).
--- 58 base + the three V269 MEET Drive-History lifecycle actions
--- (drive_meet_history_emit.sql appends through THIS catalog).
-SELECT is(jsonb_array_length(drive_audit_actions()), 61, 'drive_audit_actions() returns 61 actions');
+-- 58 base + three Meet lifecycle actions + version protection.
+SELECT is(jsonb_array_length(drive_audit_actions()), 62, 'drive_audit_actions() returns 62 actions');
 SELECT ok(drive_audit_actions() @> '["export.deny"]'::jsonb, 'catalog includes export.deny');
 SELECT ok(drive_audit_actions() @> '["meet.recording.stopped","meet.annotation.committed","meet.presentation.pinned"]'::jsonb,
   'catalog includes the three MEET Drive-History lifecycle actions');

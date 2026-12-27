@@ -102,6 +102,27 @@ Version authors may lack a display name. Save and restore keep HTTP 201
 for both creation and replay. Use `headVersionId` for subsequent main saves
 even if the receipt identifies an older version or a conflict branch.
 
+`POST /api/drive/versions/{id}/delete-protection` accepts one boolean
+`deleteProtected`. The scoped command binds the authenticated actor, version
+and desired state. After commit the response reports the version ID, tag,
+Legal Hold, WORM and effective protection. History adds the tag actor, UTC
+time and `canSetDeleteProtection`. Only non-guest owners and active managers
+of ordinary spaces can change the tag. File creation and `drive.manage` grant
+no permission. The database rechecks authority on every write. The adapter
+returns HTTP 403 for BZ140 and for Chat or Meet governance denials (BZ175).
+
+V1 has no separate Drive Legal Hold table. Protection combines the tag,
+unexpired gxp WORM and `chat_hold_active` for the bound channel and every
+message channel referencing the file. A partial purge replaces a deleted head
+with the newest protected version. Its manifest keeps shared chunks live
+in Drive's separate storage plane. See [V023 and cleanup](../../../../sql/DOX.md#drive-version-checkouts).
+
+[PG17 contention](tests/drive_delete_protected_concurrency.rs) runs real
+worker transactions in a disposable database clone. Supply a privileged
+`TEST_DB_DSN` and a loaded, idle `LANE_TEMPLATE_DB` or an idle test database
+as the template. `REQUIRE_DB=1` makes a missing DSN fatal. The test checks
+blocking, both hold acquisition orders, retained references and logical quota.
+
 [Version checkouts](../../../../sql/DOX.md#drive-version-checkouts) apply to
 the exact file and ref. A null branch ID means main. A live hard checkout
 held by a different editor returns HTTP 423, `BZ149`, the `locked` problem

@@ -809,7 +809,7 @@ fn save(
     push(
         wanted,
         "versions",
-        json!({"id":version,"file_node_id":node,"space_id":space,"parent_version_id":seed.version,"conflict_of":null,"content_sha256":sha,"size_bytes":size,"chunk_size":4194304,"content_type":"application/octet-stream","author_user_id":user,"device_label":"office:office1","note":"Office save via office1","preview_sha256":null,"preview_status":"none","created_at":time,"merged_from_version_id":null,"branch_id":null}),
+        json!({"id":version,"file_node_id":node,"space_id":space,"parent_version_id":seed.version,"conflict_of":null,"content_sha256":sha,"size_bytes":size,"chunk_size":4194304,"content_type":"application/octet-stream","author_user_id":user,"device_label":"office:office1","note":"Office save via office1","preview_sha256":null,"preview_status":"none","created_at":time,"merged_from_version_id":null,"branch_id":null,"delete_protected":false,"delete_protected_by":null,"delete_protected_at":null}),
     )?;
     for (ordinal, part) in data.chunks(CHUNK).enumerate() {
         let sha = digest(part);

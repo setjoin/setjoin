@@ -469,6 +469,25 @@ model DriveVersion {
   createdAt: string;
   branchId: int64 | null;
   labels: string[];
+  deleteProtected: boolean;
+  deleteProtectedBy: int64 | null;
+  deleteProtectedAt: string | null;
+  legalHoldActive: boolean;
+  wormActive: boolean;
+  effectiveDeleteProtected: boolean;
+  canSetDeleteProtection: boolean;
+}
+
+model DriveSetDeleteProtectionRequest {
+  deleteProtected: boolean;
+}
+
+model DriveVersionProtection {
+  versionId: int64;
+  deleteProtected: boolean;
+  legalHoldActive: boolean;
+  wormActive: boolean;
+  effectiveDeleteProtected: boolean;
 }
 
 model DriveHistoryItem {
@@ -1491,6 +1510,22 @@ interface DriveApi {
     | ConflictProblem
     | UnprocessableEntityProblem
     | LockedProblem
+    | InternalServerProblem;
+
+  @doc("Set the delete protection tag on a Drive file version.")
+  @post
+  @route("/versions/{id}/delete-protection")
+  setVersionDeleteProtection(
+    @path id: int64,
+    @body body: DriveSetDeleteProtectionRequest,
+  ):
+    | DriveVersionProtection
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | UnprocessableEntityProblem
     | InternalServerProblem;
 
   @doc("Attach a label to a Drive file version.")

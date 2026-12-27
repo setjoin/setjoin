@@ -46,6 +46,7 @@ For [personal compose](src/lib/components/ComposeScreen.svelte), show the staged
   - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6) — vault lock across reconnect and [U09 reader checks](e2e/tasks-u09.report.md)
   - [Approvals](DOX.md#approvals-srcroutesapprovalspagesvelte) — request drafts, queue checks, decision receipts and mail delivery references
   - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1) — [Selection, access and sharing](DOX.md#webmail-13-drive-operations-and-sharing-903), [Version history, restore receipts, Office keyboard access and XLSX tab restoration](DOX.md#office-editor-entry-points)
+    - [Version protection](DOX.md#drive-srcroutesdrivepagesvelte-p1) shows server-authorized tag controls, Legal Hold and WORM status.
     - [Windows sync roots](../clients/DOX.md#drive-roots) use the shared visibility and capacity policy.
   - [Guest G4 Drive view-only behavior](DOX.md#guest-g4-drive-view-only-behavior)
   - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only) — verified DM participants and channel membership

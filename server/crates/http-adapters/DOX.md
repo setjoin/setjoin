@@ -10,6 +10,11 @@ Session admission follows the EdgeContract mount. A literal root pattern such as
 
 [Drive and sharing](../domains/drive/DOX.md) return results only after the read transaction commits. A missing oversight user returns 404 and a failed lookup returns 500. Sharing defaults accept a complete document up to 1 MiB on the admin route. ACL, lock and watch commands use separate field sets with a 16 KiB bound. The [Drive version handlers](../domains/drive/DOX.md#sub-router-b-275) preserve 201 replay receipts and report missing original content as 404 with `BZ139`. A version save under another editor's hard checkout returns 423 with `holderId`.
 
+The Drive version protection command accepts exactly one boolean field,
+`deleteProtected`. The adapter rejects extra identity fields and duplicate
+keys before invoking the [scoped write](../domains/drive/DOX.md#sub-router-b-275).
+Chat and Meet governance denials preserve BZ175 as HTTP 403.
+
 Drive native-token issuance uses the same response functions for local signing
 and the delegated Auth service. Return the request ID, no-store directive
 and API headers on success and on refusal. Keep the CSRF check before

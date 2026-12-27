@@ -94,12 +94,16 @@ BEGIN
   END IF;
 END $$;
 
-CREATE OR REPLACE FUNCTION drive_maintenance_sweep() RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.drive_maintenance_sweep() RETURNS JSONB
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_journal INT; v_access_journal INT; v_claims INT; v_grants_pruned INT;
   v_aged INT; v_destroyed INT;
   v_fired INT; v_orphan_chunks INT;
   v_retention_days INT; v_high_water INT;
+  v_spaces bigint[];
+  v_bindings bigint[];
+  v_acl_spaces bigint[];
 BEGIN
   v_retention_days := public.effective_journal_retention_days(90);
   v_high_water     := COALESCE(
@@ -112,19 +116,14 @@ BEGIN
   -- retention even under a concurrent offline_policies increase.
   v_retention_days := GREATEST(v_retention_days, public.effective_journal_retention_days(90));
 
-  WITH doomed AS MATERIALIZED (
-    SELECT space_id,max(cursor) AS floor FROM public.drive_access_invalidations
-     WHERE created_at<now()-make_interval(days => v_retention_days) GROUP BY space_id
-  ), floors AS (
-    UPDATE public.drive_acl_generations g
-       SET retained_after_cursor=GREATEST(g.retained_after_cursor,d.floor)
-      FROM doomed d WHERE g.space_id=d.space_id RETURNING g.space_id
-  )
-  DELETE FROM public.drive_access_invalidations i
-   USING public.drive_acl_generations g
-   WHERE i.space_id=g.space_id AND i.cursor<g.retained_after_cursor;
-  GET DIAGNOSTICS v_access_journal=ROW_COUNT;
-
+  -- Reserve both tiers and every candidate invalidation space before L6.
+  -- Reserve all L3/L5 once. After trash cleanup, lock
+  -- generation rows in space order. Never trust UPDATE's physical order.
+  SELECT space_ids, channel_bindings INTO v_spaces, v_bindings
+    FROM public.drive_cleanup_lock_set(ARRAY(
+      SELECT DISTINCT i.space_id FROM public.drive_access_invalidations i
+       WHERE i.created_at < now() - make_interval(days => v_retention_days)
+    ), '{}', true);
   -- ponytail: single INSERT...SELECT, inline — reuses drive_chunk_gc_queue,
   -- no new deletion path. Order vs. the claims DELETE below doesn't matter:
   -- this only cares whether a NON-expired claim exists, which that DELETE
@@ -154,7 +153,28 @@ BEGIN
   -- Task 11: the age→destroy cadence itself now lives in
   -- drive_sweep_age_trash() — a real, independently testable body (two
   -- loops + a retry-until-no-progress pass), unlike the legs above.
-  SELECT p_aged, p_destroyed INTO v_aged, v_destroyed FROM drive_sweep_age_trash();
+  SELECT p_aged, p_destroyed INTO v_aged, v_destroyed
+    FROM public.drive_sweep_age_trash(v_spaces, v_bindings);
+
+  -- L5.5 comes last, after every trash mutation under L5 and L6.
+  v_acl_spaces := ARRAY(
+    SELECT g.space_id FROM public.drive_acl_generations g
+     WHERE g.space_id = ANY(v_spaces)
+     ORDER BY g.space_id FOR UPDATE OF g
+  );
+  WITH doomed AS MATERIALIZED (
+    SELECT space_id,max(cursor) AS floor FROM public.drive_access_invalidations
+     WHERE space_id = ANY(v_acl_spaces)
+       AND created_at<now()-make_interval(days => v_retention_days) GROUP BY space_id
+  ), floors AS (
+    UPDATE public.drive_acl_generations g
+       SET retained_after_cursor=GREATEST(g.retained_after_cursor,d.floor)
+      FROM doomed d WHERE g.space_id=d.space_id RETURNING g.space_id, g.retained_after_cursor
+  )
+  DELETE FROM public.drive_access_invalidations i
+   USING floors g
+   WHERE i.space_id = ANY(v_acl_spaces) AND i.space_id=g.space_id AND i.cursor<g.retained_after_cursor;
+  GET DIAGNOSTICS v_access_journal=ROW_COUNT;
 
   -- ── audit-alarm evaluation (P6 Task 5, spec §9.3) ───────────────────────
   -- Task 10: the evaluator itself now lives in drive_alarm_evaluate().
@@ -166,4 +186,4 @@ BEGIN
                             'trashAged', v_aged, 'trashDestroyed', v_destroyed,
                             'alarmsFired', v_fired, 'orphanChunksQueued', v_orphan_chunks);
 END;
-$$ LANGUAGE plpgsql;
+$$;

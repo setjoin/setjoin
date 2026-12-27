@@ -256,7 +256,7 @@ impl VersionRequest<'_> {
         push(
             &mut e.wanted,
             "versions",
-            json!({"id":version,"file_node_id":node,"space_id":space,"parent_version_id":base,"conflict_of":branch.map(|_|self.seed.version),"content_sha256":content,"size_bytes":10,"chunk_size":4194304,"content_type":mime,"author_user_id":owner,"device_label":device,"note":note,"preview_sha256":null,"preview_status":"none","created_at":at,"merged_from_version_id":source,"branch_id":branch}),
+            json!({"id":version,"file_node_id":node,"space_id":space,"parent_version_id":base,"conflict_of":branch.map(|_|self.seed.version),"content_sha256":content,"size_bytes":10,"chunk_size":4194304,"content_type":mime,"author_user_id":owner,"device_label":device,"note":note,"preview_sha256":null,"preview_status":"none","created_at":at,"merged_from_version_id":source,"branch_id":branch,"delete_protected":false,"delete_protected_by":null,"delete_protected_at":null}),
         )?;
         let mut link = one(&e.wanted, "version_chunks", |r| {
             r["version_id"] == self.seed.version

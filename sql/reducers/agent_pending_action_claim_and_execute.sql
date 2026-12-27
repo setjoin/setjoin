@@ -779,6 +779,7 @@ BEGIN
           RAISE EXCEPTION 'invalid drive_share payload' USING ERRCODE = 'BZ331';
         END IF;
 
+        PERFORM public.drive_tree_lock(v_space_id);
         SELECT * INTO v_space FROM public.drive_spaces WHERE id = v_space_id FOR SHARE;
         IF NOT FOUND THEN
           RAISE EXCEPTION 'drive space not found'
@@ -859,6 +860,7 @@ BEGIN
       DECLARE
         v_node_id           BIGINT := NULLIF(btrim(COALESCE(v_payload->>'nodeId', '')), '')::BIGINT;
         v_expected_space_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'spaceId', '')), '')::BIGINT;
+        v_locked_space_id   BIGINT;
         v_permanent         BOOLEAN := COALESCE((v_payload->>'permanent')::BOOLEAN, FALSE);
         v_node              public.drive_nodes%ROWTYPE;
         v_space             public.drive_spaces%ROWTYPE;
@@ -867,9 +869,17 @@ BEGIN
           RAISE EXCEPTION 'nodeId is required' USING ERRCODE = 'BZ331';
         END IF;
 
+        SELECT n.space_id INTO v_locked_space_id FROM public.drive_nodes n
+         WHERE n.id = v_node_id AND n.purged_at IS NULL
+           AND public.drive_user_has_space_access(p_user_id,n.space_id);
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'drive node not found'
+            USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+        END IF;
+        PERFORM public.drive_tree_lock(v_locked_space_id);
         SELECT * INTO v_node
           FROM public.drive_nodes
-         WHERE id = v_node_id
+         WHERE id = v_node_id AND space_id = v_locked_space_id
          FOR UPDATE;
         IF NOT FOUND OR v_node.purged_at IS NOT NULL THEN
           RAISE EXCEPTION 'drive node not found'

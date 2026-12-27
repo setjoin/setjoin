@@ -725,6 +725,7 @@ DECLARE
     v_old_sponsor bigint;
     v_host_domain bigint;
     v_channel_id bigint;
+    v_channels bigint[];
     v_channel_count integer := 0;
     v_space_count integer := 0;
 BEGIN
@@ -733,6 +734,22 @@ BEGIN
         RAISE EXCEPTION 'guest_transfer: distinct positive ids are required'
             USING ERRCODE='BZ162', HINT='{"type":"invalidArguments"}';
     END IF;
+
+    -- Both identities can participate in concurrent membership operations.
+    -- Reserve their L1 keys in ID order, then all owned channels before
+    -- acquiring the guest satellite. Recheck the set under the row locks.
+    IF NOT guest_admin_can_transfer_to(p_actor_user_id, p_guest_user_id, p_sponsor_user_id) THEN
+        RAISE EXCEPTION 'guest or replacement sponsor not found'
+            USING ERRCODE='BZ170', HINT='{"type":"notFound"}';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || least(p_guest_user_id,p_sponsor_user_id)::text));
+    PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || greatest(p_guest_user_id,p_sponsor_user_id)::text));
+    v_channels := ARRAY(SELECT channel_id FROM chat_channel_members
+                         WHERE user_id = p_guest_user_id AND role = 'owner'
+                         ORDER BY channel_id);
+    FOREACH v_channel_id IN ARRAY v_channels LOOP
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_channel_id::text));
+    END LOOP;
 
     -- Global lifecycle order is guest_accounts → users. guest_set_status and
     -- guest_expire_due take the same order, so transfer-vs-disable cannot form
@@ -749,7 +766,7 @@ BEGIN
 
     PERFORM 1 FROM users
      WHERE id IN (p_guest_user_id, p_sponsor_user_id)
-     ORDER BY id FOR UPDATE;
+     ORDER BY id FOR NO KEY UPDATE;
 
     IF NOT EXISTS (
         SELECT 1 FROM users sponsor
@@ -782,6 +799,9 @@ BEGIN
          WHERE user_id = p_guest_user_id AND role = 'owner'
          ORDER BY channel_id FOR UPDATE
     LOOP
+        IF NOT (v_channel_id = ANY(v_channels)) THEN
+            RAISE EXCEPTION 'guest channel ownership changed' USING ERRCODE='40001';
+        END IF;
         INSERT INTO chat_channel_members (channel_id, user_id, role)
         VALUES (v_channel_id, p_sponsor_user_id, 'owner')
         ON CONFLICT (channel_id, user_id) DO UPDATE SET role = 'owner';

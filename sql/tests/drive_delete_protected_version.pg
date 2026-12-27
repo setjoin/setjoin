@@ -1,0 +1,417 @@
+-- #1528. Run on the disposable pgTAP bootstrap connection.
+BEGIN;
+SELECT plan(101);
+SELECT mk_account('dpv-owner') AS om, mk_account('dpv-manager') AS mm,
+       mk_account('dpv-editor') AS em, mk_account('dpv-other') AS xm \gset
+SELECT mk_account('dpv-viewer') AS vm, mk_account('dpv-removed') AS rm \gset
+SELECT user_id AS u, domain_id AS domain FROM mailboxes WHERE id = :om \gset
+SELECT user_id AS viewer FROM mailboxes WHERE id = :vm \gset
+SELECT user_id AS removed FROM mailboxes WHERE id = :rm \gset
+INSERT INTO users(username,domain_id,email,display_name)
+VALUES('dpv-guest',:domain,'dpv-guest@example.test','Guest') RETURNING id AS guest \gset
+INSERT INTO guest_accounts(user_id,invited_email,invited_by,invited_by_email,host_domain_id,status)
+VALUES(:guest,'dpv-guest@example.test',:u,'dpv-host@example.test',:domain,'active');
+SELECT user_id AS m FROM mailboxes WHERE id = :mm \gset
+SELECT user_id AS e FROM mailboxes WHERE id = :em \gset
+SELECT user_id AS x FROM mailboxes WHERE id = :xm \gset
+UPDATE feature_toggles SET enabled = true WHERE key IN ('feature.drive','feature.drive_compliance','feature.chat_compliance');
+SELECT drive_space_create(:u,'DPV','regular') AS s \gset
+SELECT drive_space_create(:x,'Other','regular') AS other_space \gset
+SELECT drive_member_grant(:u,:s,:m,'manager');
+SELECT drive_member_grant(:u,:s,:e,'editor');
+SELECT drive_member_grant(:u,:s,:viewer,'viewer');
+SELECT drive_member_grant(:u,:s,:removed,'manager');
+SELECT drive_member_revoke(:u,:s,:removed);
+SELECT drive_node_create(:e,:s,NULL,'file','creator.bin') AS ef \gset
+SELECT (drive_file_put_version(:e,:ef,repeat('e',64),0,NULL,NULL,'[]',NULL,NULL)->>'versionId')::bigint AS ev \gset
+SELECT drive_node_create(:u,:s,NULL,'file','dpv.bin') AS f \gset
+SELECT drive_chunk_register(:u,:s,repeat('1',64),10);
+SELECT (drive_file_put_version(:u,:f,repeat('a',64),10,NULL,NULL,
+  format('[{"sha256":"%s","size":10}]',repeat('1',64))::jsonb,NULL,NULL)->>'versionId')::bigint AS a \gset
+SELECT drive_chunk_register(:u,:s,repeat('2',64),20);
+SELECT (drive_file_put_version(:u,:f,repeat('b',64),20,NULL,:a,
+  format('[{"sha256":"%s","size":20}]',repeat('2',64))::jsonb,NULL,NULL)->>'versionId')::bigint AS b \gset
+SELECT drive_chunk_register(:u,:s,repeat('3',64),4194304);
+SELECT (drive_file_put_version(:u,:f,repeat('c',64),4194304,'application/pdf',:b,
+  format('[{"sha256":"%s","size":4194304}]',repeat('3',64))::jsonb,NULL,NULL)->>'versionId')::bigint AS c \gset
+
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,-1,true)',:u),
+  'BZ139',NULL,'missing version');
+-- Separate ownership from the normal auto-granted manager role. Also model
+-- a stale elevated membership for a guest that the grant API would reject.
+UPDATE drive_space_members SET role='editor' WHERE space_id=:s AND user_id=:u;
+INSERT INTO drive_space_members(space_id,user_id,role,granted_by) VALUES(:s,:guest,'manager',:u);
+SELECT is(drive_member_role(:s,:guest),'manager','guest fixture has a stale manager role');
+SET LOCAL SESSION AUTHORIZATION setjoin_app;
+SELECT set_config('app.current_user_id','',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:u,:a),
+  '42501',NULL,'missing actor context');
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT is(drive_version_set_delete_protection(:u,:a,true),
+  jsonb_build_object('versionId',:a,'deleteProtected',true,'legalHoldActive',false,
+    'wormActive',false,'effectiveDeleteProtected',true),'owner without manager role sets tag');
+SELECT ok(drive_file_versions_list(:u,:f)->2 @> jsonb_build_object('id',:a,
+  'deleteProtected',true,'deleteProtectedBy',:u,
+  'deleteProtectedAt',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+  'legalHoldActive',false,'wormActive',false,'effectiveDeleteProtected',true,
+  'canSetDeleteProtection',true),'list reports tag, actor, time and independent causes');
+SELECT set_config('app.drive_protection_write','on',true);
+SELECT throws_ok(format('UPDATE drive_file_versions SET delete_protected=false, delete_protected_by=NULL,
+  delete_protected_at=NULL WHERE id=%s',:a),'42501',NULL,'app cannot bypass reducer');
+SELECT set_config('app.drive_protection_write','',true);
+SELECT throws_ok(format('UPDATE drive_file_versions SET delete_protected_by=NULL WHERE id=%s',:a),
+  '42501',NULL,'app cannot erase attribution');
+SELECT throws_ok(format('DELETE FROM drive_file_versions WHERE id=%s',:a),
+  'BZ145',NULL,'direct version delete blocked');
+SELECT throws_ok(format('DELETE FROM drive_version_chunks WHERE version_id=%s',:a),
+  'BZ145',NULL,'direct content unlink blocked');
+SELECT ok(drive_version_set_delete_protection(:u,:a,false) @> '{"effectiveDeleteProtected":false}',
+  'owner clears tag');
+SELECT ok(drive_file_versions_list(:u,:f)->2 @> '{"deleteProtectedBy":null,"deleteProtectedAt":null}',
+  'clearing drops attribution');
+SELECT set_config('app.current_user_id',:'m',true);
+SELECT ok(drive_version_set_delete_protection(:m,:a,true) @> '{"deleteProtected":true}','manager sets');
+SELECT ok(drive_version_set_delete_protection(:m,:a,false) @> '{"deleteProtected":false}','manager clears');
+SELECT set_config('app.current_user_id',:'e',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:e,:ev),
+  'BZ140',NULL,'file creator with editor access denied');
+SELECT is(drive_file_versions_list(:e,:ef)->0->'canSetDeleteProtection','false'::jsonb,
+  'creator sees no protection action');
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:e,:a),
+  'BZ140',NULL,'ordinary editor denied');
+SELECT is(drive_file_versions_list(:e,:f)->0->'canSetDeleteProtection','false'::jsonb,
+  'write capability does not expose toggle');
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:u,:a),
+  '42501',NULL,'actor mismatch');
+SELECT throws_ok(format('SELECT drive_version_delete_protection_write(%s,%s,true)',:u,:a),
+  '42501',NULL,'worker helper cannot be used to impersonate owner');
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:viewer,:a),
+  'BZ140',NULL,'viewer denied');
+SELECT set_config('app.current_user_id',:'removed',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:removed,:a),
+  'BZ140',NULL,'revoked manager denied');
+SELECT set_config('app.current_user_id',:'guest',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:guest,:a),
+  'BZ140',NULL,'guest denied');
+SELECT set_config('app.current_user_id',:'x',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:x,:a),
+  'BZ140',NULL,'owner of another space denied');
+RESET SESSION AUTHORIZATION;
+UPDATE drive_space_members SET role='manager' WHERE space_id=:s AND user_id=:u;
+DELETE FROM drive_space_members WHERE space_id=:s AND user_id=:guest;
+INSERT INTO admin_role_groups(name,permissions) VALUES('DPV view only',ARRAY['drive.view'])
+  RETURNING id AS view_group \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by)
+VALUES (:m,:view_group,:u),(:u,:view_group,:u),(:viewer,:view_group,:u);
+UPDATE users SET enabled=false WHERE id IN (:m,:u);
+SELECT ok(drive_has_admin_perm(:m,'drive.view') AND drive_has_admin_perm(:u,'drive.view'),
+  'disabled owner and manager both retain active view grants');
+SET LOCAL SESSION AUTHORIZATION setjoin_app;
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:u,:a),
+  'BZ140',NULL,'disabled owner cannot use drive.view to authorize a tag');
+SELECT set_config('app.current_user_id',:'m',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:m,:a),
+  'BZ140',NULL,'disabled manager cannot use drive.view to authorize a tag');
+RESET SESSION AUTHORIZATION;
+UPDATE users SET enabled=true WHERE id IN (:m,:u);
+SELECT drive_member_revoke(:u,:s,:e);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,false)',:e,:ev),
+  'BZ140',NULL,'revoked creator cannot clear the tag');
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES (:x,1,:u);
+SELECT ok(drive_has_admin_perm(:x,'drive.manage'),'org admin fixture has drive.manage');
+SELECT drive_member_grant(:u,:s,:x,'editor');
+SET LOCAL SESSION AUTHORIZATION setjoin_app;
+SELECT set_config('app.current_user_id',:'x',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,false)',:x,:ev),
+  'BZ140',NULL,'drive.manage and editor membership do not authorize a tag write');
+SELECT is(drive_file_versions_list(:x,:ef)->0->'canSetDeleteProtection','false'::jsonb,
+  'org admin sees no protection action');
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,9223372036854775807,true)',:x),
+  'BZ140',NULL,'positive missing ID is opaque even with drive.manage');
+RESET SESSION AUTHORIZATION;
+SELECT is((SELECT count(*) FROM drive_audit_log WHERE space_id=:s AND target_id=:a
+  AND action='version.delete_protection.set' AND user_id IN (:u,:m)),4::bigint,'only authorized changes audited');
+
+SELECT drive_version_set_delete_protection(:u,:a,true);
+SELECT is(drive_version_prune(:s,1),1,'prune removes only unprotected middle version');
+SELECT is((SELECT array_agg(id ORDER BY id) FROM drive_file_versions WHERE file_node_id=:f),
+  ARRAY[:a,:c]::bigint[],'tag and head survive prune');
+SELECT drive_version_set_delete_protection(:m,:c,true);
+SELECT drive_chunk_register(:u,:s,repeat('4',64),30);
+SELECT (drive_file_put_version(:u,:f,repeat('d',64),4194334,'application/octet-stream',:c,
+  format('[{"sha256":"%s","size":4194304},{"sha256":"%s","size":30}]',
+    repeat('3',64),repeat('4',64))::jsonb,NULL,NULL)->>'versionId')::bigint AS head \gset
+SELECT is((SELECT ref_count FROM drive_chunks WHERE scope_key='g' AND sha256=repeat('3',64)),2::bigint,
+  'tagged and unprotected versions share the first chunk');
+SELECT used_bytes AS before_destroy FROM drive_spaces WHERE id=:s \gset
+SELECT drive_branch_create(:u,:f,'keep',:a) AS keep_branch \gset
+SELECT drive_branch_create(:u,:f,'remove',:head) AS drop_branch \gset
+SELECT drive_file_lock(:u,:f,'soft');
+INSERT INTO drive_export_grants(version_id,space_id,grantee,action,token_hash,minted_by,expires_at)
+VALUES (:a,:s,:u,'download',repeat('a',64),:u,now()+interval '1 day'),
+       (:head,:s,:u,'download',repeat('b',64),:u,now()+interval '1 day');
+SELECT drive_node_trash(:u,:f);
+SELECT drive_node_destroy(:u,:f);
+SET LOCAL SESSION AUTHORIZATION setjoin_worker;
+SELECT set_config('app.current_user_id','',true);
+SELECT is(drive_node_destroy_hard(:f),false,'partial cleanup returns false');
+SELECT ok(EXISTS (SELECT 1 FROM drive_nodes n JOIN drive_files f ON n.id=f.node_id
+  WHERE n.id=:f AND n.purged_at IS NOT NULL AND f.head_version_id=:c
+    AND f.size_bytes=4194304 AND f.content_type='application/pdf'),'head and metadata follow newest protected version');
+SELECT is((SELECT array_agg(id ORDER BY id) FROM drive_file_versions WHERE file_node_id=:f),
+  ARRAY[:a,:c]::bigint[], 'both tagged versions survive, unprotected head removed');
+SELECT ok(EXISTS (SELECT 1 FROM drive_version_chunks vc JOIN drive_chunks c
+  ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+  WHERE vc.version_id=:c AND vc.chunk_sha256=repeat('3',64) AND c.ref_count=1
+  AND NOT EXISTS (SELECT 1 FROM drive_chunk_gc_queue q WHERE q.scope_key=c.scope_key AND q.sha256=c.sha256)),
+  'shared chunk remains referenced outside Drive GC queue');
+SELECT ok(EXISTS (SELECT 1 FROM drive_chunks c JOIN drive_chunk_gc_queue q USING(scope_key,sha256)
+  WHERE c.scope_key='g' AND c.sha256=repeat('4',64) AND c.ref_count=0),
+  'exclusive chunk of deleted head is queued for Drive GC');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:s),:before_destroy::bigint-4194334,
+  'only the logical size of the deleted head is credited');
+SELECT is((SELECT array_agg(version_id) FROM drive_export_grants WHERE space_id=:s),ARRAY[:a]::bigint[],
+  'only surviving export grant retained');
+SELECT is((SELECT array_agg(id) FROM drive_file_branches WHERE file_node_id=:f),ARRAY[:keep_branch]::bigint[],
+  'protected branch retained');
+SELECT is((SELECT count(*) FROM drive_file_locks WHERE node_id=:f),0::bigint,'deleted checkout removed');
+SELECT is(drive_node_destroy_hard(:f),false,'repeat sweep reports no progress');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:s),4194314::bigint,'no double credit');
+RESET SESSION AUTHORIZATION;
+SET LOCAL SESSION AUTHORIZATION setjoin_app;
+SELECT set_config('app.current_user_id',:'m',true);
+SELECT ok(drive_version_set_delete_protection(:m,:c,false) @> '{"deleteProtected":false}',
+  'manager releases tier-two tag through the app role');
+RESET SESSION AUTHORIZATION;
+SELECT is(drive_node_destroy_hard(:f),false,'older tag keeps the last version alive');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:f),:a::bigint,'last survivor becomes head');
+SET LOCAL SESSION AUTHORIZATION setjoin_app;
+SELECT set_config('app.current_user_id',:'m',true);
+SELECT ok(drive_version_set_delete_protection(:m,:a,false) @> '{"deleteProtected":false}',
+  'manager releases final tier-two tag through the app role');
+RESET SESSION AUTHORIZATION;
+SELECT ok(drive_node_destroy_hard(:f),'manager releases tier-two tag for final cleanup');
+SELECT ok(NOT EXISTS (SELECT 1 FROM drive_nodes WHERE id=:f)
+  AND NOT EXISTS (SELECT 1 FROM drive_files WHERE node_id=:f)
+  AND NOT EXISTS (SELECT 1 FROM drive_file_versions WHERE file_node_id=:f)
+  AND NOT EXISTS (SELECT 1 FROM drive_version_chunks WHERE version_id IN (:a,:b,:c,:head)),
+  'final cleanup removes the node, file, versions and manifests');
+SELECT is((SELECT count(*) FROM drive_chunks c JOIN drive_chunk_gc_queue q USING(scope_key,sha256)
+  WHERE c.scope_key='g' AND c.sha256 IN (repeat('1',64),repeat('2',64),repeat('3',64),repeat('4',64))
+    AND c.ref_count=0),4::bigint,'all four unreferenced chunks await Drive GC');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:s),0::bigint,'final release credits remaining bytes once');
+
+-- The old parent cannot be detached from a WORM child. An unrelated expired
+-- version can be removed in the same file.
+SELECT drive_space_create(:u,'DPV retention','gxp',false,30,'compliance') AS gs \gset
+SELECT drive_node_create(:u,:gs,NULL,'file','record.bin') AS gf \gset
+INSERT INTO drive_file_versions(file_node_id,space_id,author_user_id,content_sha256,size_bytes,created_at)
+VALUES (:gf,:gs,:u,repeat('4',64),0,now()-interval '31 days') RETURNING id AS parent \gset
+INSERT INTO drive_file_versions(file_node_id,space_id,author_user_id,content_sha256,size_bytes,created_at)
+VALUES (:gf,:gs,:u,repeat('5',64),0,now()-interval '30 days') RETURNING id AS expired \gset
+INSERT INTO drive_file_versions(file_node_id,space_id,author_user_id,content_sha256,size_bytes,parent_version_id)
+VALUES (:gf,:gs,:u,repeat('6',64),0,:parent) RETURNING id AS gv \gset
+SELECT drive_version_set_delete_protection(:u,:gv,true);
+SELECT ok(drive_version_set_delete_protection(:u,:gv,false) @>
+  '{"deleteProtected":false,"wormActive":true,"legalHoldActive":false,"effectiveDeleteProtected":true}',
+  'WORM remains after clear');
+SELECT throws_ok(format('DELETE FROM drive_file_versions WHERE id=%s',:gv),'BZ145',NULL,'WORM blocks delete');
+SELECT is(drive_version_prune(:gs,0),1,'only the independent version at the expiry boundary can be pruned');
+SELECT drive_node_trash(:u,:gf);
+SELECT drive_node_destroy(:u,:gf);
+SELECT is(drive_node_destroy_hard(:gf),false,'WORM blocks destruction');
+SELECT is((SELECT parent_version_id FROM drive_file_versions WHERE id=:gv),:parent::bigint,'immutable ancestry preserved');
+
+SELECT chat_channel_create(:u,'dpv-chat') AS chan \gset
+SELECT chat_space_ensure(:u,:chan) AS cs \gset
+SELECT drive_node_create(:u,:cs,NULL,'file','held.bin') AS cf \gset
+INSERT INTO drive_file_versions(file_node_id,space_id,author_user_id,content_sha256,size_bytes)
+VALUES (:cf,:cs,:u,repeat('7',64),0) RETURNING id AS cv \gset
+-- No head, attachment or case row can mask a missing direct-hold check.
+SELECT chat_channel_set_hold(:u,:chan,true,'direct');
+UPDATE drive_nodes SET deleted_at=now(),purged_at=now() WHERE id=:cf;
+SET LOCAL SESSION AUTHORIZATION setjoin_worker;
+SELECT set_config('app.current_user_id','',true);
+SELECT ok((SELECT legal_hold_active AND effective FROM drive_version_protection_state(:cs,now(),false,:cf)),
+  'worker sees direct channel hold without a case');
+SELECT is(drive_version_prune(:cs,0),0,'direct hold alone blocks worker prune');
+SELECT is(drive_node_destroy_hard(:cf),false,'direct hold alone blocks worker destruction');
+SELECT throws_ok(format('DELETE FROM drive_file_versions WHERE id=%s',:cv),'BZ145',NULL,
+  'direct hold alone blocks worker DELETE');
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:u,:cv),
+  'BZ175',NULL,'worker cannot tag a Chat record on behalf of a channel owner');
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,9223372036854775807,true)',:u),
+  'BZ139',NULL,'worker reports missing positive ID');
+-- A lock by itself is insufficient. Require the exact transaction-local
+-- reservation, then check the locked space rows against that snapshot.
+SELECT space_ids, channel_bindings FROM drive_cleanup_lock_set(
+  ARRAY[:cs,:s,:cs]::bigint[], ARRAY[:chan]::bigint[], false) \gset batch_
+SELECT is(:'batch_space_ids'::bigint[],ARRAY[:s,:cs]::bigint[],
+  'batch locks distinct spaces in ascending order');
+SELECT lives_ok(format('SELECT drive_cleanup_pin_spaces(%L::bigint[],%L::bigint[])',
+  :'batch_space_ids',:'batch_channel_bindings'),'matching ordinary and Chat bindings can be pinned');
+SELECT current_setting('app.drive_cleanup_reserved') AS saved_plan \gset
+SELECT set_config('app.drive_cleanup_reserved','',true);
+SELECT throws_ok(format('SELECT drive_cleanup_pin_spaces(%L::bigint[],%L::bigint[])',
+  :'batch_space_ids',:'batch_channel_bindings'),'40001',NULL,'advisory locks without transaction marker rejected');
+SELECT set_config('app.drive_cleanup_reserved',:'saved_plan',true);
+SELECT throws_ok(format('SELECT drive_cleanup_pin_spaces(ARRAY[%s]::bigint[],ARRAY[NULL]::bigint[])',:cs),
+  '40001',NULL,'a new Chat binding requires a fresh lock plan');
+SELECT throws_ok(format('SELECT drive_cleanup_pin_spaces(ARRAY[%s]::bigint[],ARRAY[%s]::bigint[])',:s,:chan),
+  '40001',NULL,'a removed Chat binding requires a fresh lock plan');
+RESET SESSION AUTHORIZATION;
+UPDATE drive_nodes SET deleted_at=NULL,purged_at=NULL WHERE id=:cf;
+-- The partial sweep repaired the initially missing head. Remove that FK
+-- again so only the remaining custodian hold can exclude this prune target.
+UPDATE drive_files SET head_version_id=NULL WHERE space_id=:cs AND node_id=:cf;
+INSERT INTO ediscovery_cases(name,status,created_by) VALUES ('DPV','active',:u) RETURNING id AS case_id \gset
+SELECT chat_case_hold_set(:u,:case_id,:u,NULL,'custodian') AS hold1 \gset
+SELECT chat_case_hold_set(:u,:case_id,NULL,:chan,'channel') AS hold2 \gset
+SELECT chat_channel_set_hold(:u,:chan,false,'direct');
+SELECT chat_case_hold_release(:u,:hold2,'channel release');
+SET LOCAL SESSION AUTHORIZATION setjoin_app;
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:u,:cv),
+  'BZ175',NULL,'Chat owner cannot tag a bound version');
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:viewer,:cv),
+  'BZ140',NULL,'drive.view nonmember cannot discover a Chat version');
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT ok((SELECT legal_hold_active AND effective FROM drive_version_protection_state(:cs,now(),false,:cf)),
+  'custodian hold survives direct and channel case releases under FORCE RLS');
+SELECT throws_ok(format('DELETE FROM drive_file_versions WHERE id=%s',:cv),'BZ145',NULL,'hold blocks direct delete');
+RESET SESSION AUTHORIZATION;
+SELECT is(drive_version_prune(:cs,0),0,'hold blocks prune even without a head');
+SELECT (chat_message_send(:u,:chan,'attachment')->>'messageId')::bigint AS msg \gset
+INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes)
+VALUES(:chan,:msg,:cf,:cv,'held.bin',0);
+SET LOCAL SESSION AUTHORIZATION setjoin_app;
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT ok(drive_file_versions_list(:u,:cf)->0 @>
+  '{"deleteProtected":false,"legalHoldActive":true,"wormActive":false,"effectiveDeleteProtected":true,"canSetDeleteProtection":false}',
+  'authorized history sees the active hold under app RLS');
+RESET SESSION AUTHORIZATION;
+UPDATE drive_nodes SET deleted_at=now(),purged_at=now() WHERE id=:cf;
+SELECT is(drive_node_destroy_hard(:cf),false,'hold blocks destroy');
+SELECT ok(EXISTS(SELECT 1 FROM chat_message_attachments WHERE version_id=:cv),'held attachment remains linked');
+SELECT chat_case_hold_release(:u,:hold1,'custodian release');
+SELECT ok(drive_node_destroy_hard(:cf),'last hold release permits cleanup');
+SELECT ok(NOT EXISTS(SELECT 1 FROM drive_nodes WHERE id=:cf),'released node physically removed');
+
+-- Model an existing tag at the moment of binding. Bound records have no
+-- legal tag write path, so compare the same state with the tag input off.
+SELECT drive_space_create(:u,'Before binding','regular') AS os \gset
+SELECT drive_node_create(:u,:os,NULL,'file','overlap.bin') AS ofile \gset
+INSERT INTO drive_file_versions(file_node_id,space_id,author_user_id,content_sha256,size_bytes)
+VALUES (:ofile,:os,:u,repeat('8',64),0) RETURNING id AS ov \gset
+SELECT drive_version_set_delete_protection(:u,:ov,true);
+SELECT chat_channel_create(:u,'dpv-overlap') AS och \gset
+UPDATE drive_spaces SET chat_channel_id=:och WHERE id=:os;
+SELECT chat_channel_set_hold(:u,:och,true,'overlap');
+SELECT chat_case_hold_set(:u,:case_id,NULL,:och,'overlap case') AS oh \gset
+SELECT ok((SELECT v.delete_protected AND state.legal_hold_active AND state.effective
+  FROM drive_file_versions v CROSS JOIN LATERAL drive_version_protection_state(
+    v.space_id,v.created_at,v.delete_protected,v.file_node_id) state WHERE v.id=:ov),
+  'tag, direct hold and case hold overlap');
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,false)',:u,:ov),
+  'BZ175',NULL,'pre-existing tag cannot be cleared through bound space');
+SELECT ok((SELECT effective FROM drive_version_protection_state(:os,now(),false,:ofile)),
+  'both holds protect independently of tag');
+SELECT chat_case_hold_release(:u,:oh,'release case');
+SELECT ok((SELECT legal_hold_active AND effective FROM drive_version_protection_state(:os,now(),false,:ofile)),
+  'direct hold survives last case release');
+SELECT chat_channel_set_hold(:u,:och,false,'overlap');
+SELECT ok((SELECT NOT legal_hold_active AND effective FROM drive_version_protection_state(:os,now(),true,:ofile)),
+  'tag still protects after both holds end');
+SELECT throws_ok(format('DELETE FROM drive_file_versions WHERE id=%s',:ov),'BZ145',NULL,
+  'surviving tag still blocks DELETE');
+SELECT ok((SELECT NOT effective FROM drive_version_protection_state(:os,now(),false,:ofile)),
+  'without tag or either hold no protection remains');
+
+INSERT INTO meetings(title,owner_user_id) VALUES('Bound Meet',:u) RETURNING id AS bound_meeting \gset
+INSERT INTO meeting_participants(meeting_id,user_id,identity,role)
+VALUES(:bound_meeting,:u,'u:' || :u::text,'host');
+INSERT INTO drive_spaces(name,owner_user_id,meeting_id)
+VALUES('Meet records',:u,:bound_meeting) RETURNING id AS ms \gset
+-- Meet ingestion requires a worker context without an app actor.
+SELECT set_config('app.current_user_id','',true);
+SELECT drive_node_create(:u,:ms,NULL,'file','meeting.bin') AS mn \gset
+INSERT INTO drive_file_versions(file_node_id,space_id,author_user_id,content_sha256,size_bytes)
+VALUES (:mn,:ms,:u,repeat('9',64),0) RETURNING id AS mv \gset
+SET LOCAL SESSION AUTHORIZATION setjoin_app;
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:u,:mv),
+  'BZ175',NULL,'Meet host and space owner cannot tag a bound version');
+SELECT is(drive_file_versions_list(:u,:mn)->0->'canSetDeleteProtection','false'::jsonb,
+  'Meet host sees no protection control');
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:viewer,:mv),
+  'BZ140',NULL,'drive.view nonmember cannot discover a Meet version');
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,9223372036854775807,true)',:viewer),
+  'BZ140',NULL,'drive.view nonmember receives the same denial for a missing version');
+SELECT set_config('app.current_user_id',:'guest',true);
+SELECT throws_ok(format('SELECT drive_version_set_delete_protection(%s,%s,true)',:guest,:mv),
+  'BZ140',NULL,'guest denial does not expose bound record status');
+RESET SESSION AUTHORIZATION;
+SELECT set_config('app.current_user_id','',true);
+
+-- An ordinary file can be referenced by multiple Chat channels. A hold on
+-- either protects the whole file, including versions without attachment rows.
+SELECT drive_space_create(:u,'Cross-channel','regular') AS xs \gset
+SELECT drive_node_create(:u,:xs,NULL,'file','shared.bin') AS xf \gset
+INSERT INTO drive_file_versions(file_node_id,space_id,author_user_id,content_sha256,size_bytes)
+VALUES (:xf,:xs,:u,repeat('a',64),0) RETURNING id AS xv \gset
+INSERT INTO drive_file_versions(file_node_id,space_id,author_user_id,content_sha256,size_bytes)
+VALUES (:xf,:xs,:u,repeat('b',64),0) RETURNING id AS other_v \gset
+SELECT (chat_message_send(:u,:chan,'first')->>'messageId')::bigint AS first_msg \gset
+SELECT (chat_message_send(:u,:och,'second')->>'messageId')::bigint AS second_msg \gset
+INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes)
+VALUES(:chan,:first_msg,:xf,:xv,'shared.bin',0),(:och,:second_msg,:xf,:xv,'shared.bin',0);
+SELECT chat_channel_set_hold(:u,:och,true,'cross');
+SELECT ok(drive_file_versions_list(:u,:xf)->0 @> '{"legalHoldActive":true,"effectiveDeleteProtected":true}',
+  'secondary channel hold applies to unlinked version');
+SELECT is(drive_version_prune(:xs,0),0,'cross-channel hold excludes file from prune');
+UPDATE drive_nodes SET deleted_at=now(),purged_at=now() WHERE id=:xf;
+SELECT is(drive_node_destroy_hard(:xf),false,'secondary channel hold stops hard destruction');
+SELECT is((SELECT count(*) FROM chat_message_attachments WHERE file_node_id=:xf),2::bigint,
+  'both attachment links remain intact');
+SELECT chat_channel_set_hold(:u,:och,false,'cross');
+SELECT ok(drive_node_destroy_hard(:xf),'last cross-channel release permits destruction');
+
+-- Independent Office and Meet records must not wedge mixed-file cleanup.
+SELECT drive_node_create(:u,:s,NULL,'file','mixed.docx') AS mf \gset
+INSERT INTO drive_file_versions(file_node_id,space_id,author_user_id,content_sha256,size_bytes)
+SELECT :mf,:s,:u,repeat(i::text,64),0 FROM generate_series(1,6) AS i;
+SELECT id AS base FROM drive_file_versions WHERE file_node_id=:mf AND content_sha256=repeat('1',64) \gset
+SELECT id AS saved FROM drive_file_versions WHERE file_node_id=:mf AND content_sha256=repeat('2',64) \gset
+SELECT id AS presented FROM drive_file_versions WHERE file_node_id=:mf AND content_sha256=repeat('3',64) \gset
+SELECT id AS historical FROM drive_file_versions WHERE file_node_id=:mf AND content_sha256=repeat('4',64) \gset
+SELECT id AS tagged FROM drive_file_versions WHERE file_node_id=:mf AND content_sha256=repeat('5',64) \gset
+SELECT id AS free FROM drive_file_versions WHERE file_node_id=:mf AND content_sha256=repeat('6',64) \gset
+INSERT INTO office_provider_policies(provider_id) VALUES ('dpv-provider');
+INSERT INTO office_editor_sessions(space_id,file_node_id,base_version_id,provider_id,cohort_key,lease_expires_at)
+VALUES (:s,:mf,:base,'dpv-provider','dpv',now()+interval '1 day') RETURNING id AS session_id \gset
+INSERT INTO office_save_receipts(session_id,space_id,file_node_id,provider_id,operation_key,
+  expected_base_id,content_sha256,result_version_id,response_class)
+VALUES (:'session_id',:s,:mf,'dpv-provider','save',:base,repeat('2',64),:saved,'accepted');
+INSERT INTO meetings(title,owner_user_id) VALUES('DPV meeting',:u) RETURNING id AS meeting \gset
+INSERT INTO meeting_presentations(meeting_id,drive_node_id,drive_version_id,source_sha256,manifest_digest,
+  initiated_by,last_actor_user_id)
+VALUES (:meeting,:mf,:presented,repeat('3',64),repeat('a',64),:u,:u) RETURNING id AS presentation \gset
+INSERT INTO drive_meet_history_events(source_kind,source_id,space_id,drive_node_id,drive_version_id,
+  audit_id,audit_action,meeting_id)
+VALUES ('presentation.pinned',:presentation,:s,:mf,:historical,1,'meet.presentation.pinned',:meeting);
+SELECT drive_version_set_delete_protection(:u,:tagged,true);
+UPDATE drive_file_versions SET merged_from_version_id=:free WHERE id=:ev AND space_id=:s;
+UPDATE drive_nodes SET deleted_at=now(),purged_at=now() WHERE id=:mf;
+SELECT is(drive_node_destroy_hard(:mf),false,'partial sweep respects independent Office and Meet references');
+SELECT is((SELECT count(*) FROM drive_file_versions WHERE file_node_id=:mf),5::bigint,
+  'retains four pinned versions and the explicit tag');
+SELECT ok(NOT EXISTS(SELECT 1 FROM drive_file_versions WHERE id=:free),'independent version is released');
+SELECT is((SELECT merged_from_version_id FROM drive_file_versions WHERE id=:ev),NULL::bigint,
+  'cross-file merge edge is detached from the deleted version');
+
+SELECT * FROM finish();
+ROLLBACK;

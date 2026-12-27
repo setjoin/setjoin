@@ -944,6 +944,17 @@ pub const AUDIT_QUERY: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const DRIVE_VERSION_SET_DELETE_PROTECTION: SqlContract = SqlContract {
+    id: "drive.version_set_delete_protection",
+    domain: "drive",
+    sql: "SELECT drive_version_set_delete_protection($1, $2, $3)::text",
+    params: &[Type::INT8, Type::INT8, Type::BOOL],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SET_LABEL: SqlContract = SqlContract {
     id: "drive.set_label",
     domain: "drive",
@@ -1622,6 +1633,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     OFFICE_CHOICES,
     FILE_HISTORY,
     AUDIT_QUERY,
+    DRIVE_VERSION_SET_DELETE_PROTECTION,
     SET_LABEL,
     REMOVE_LABEL,
     RESOLVE_BRANCH,

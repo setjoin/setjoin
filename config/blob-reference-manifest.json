@@ -153,7 +153,7 @@
     {
       "table": "drive_file_versions",
       "column": "content_sha256",
-      "reason": "Drive version content digest over drive_chunks; independent of public.blobs."
+      "reason": "Drive content digest over drive_chunks, independent of public.blobs. Protected versions survive file cleanup with their manifests."
     },
     {
       "table": "drive_file_versions",
@@ -173,7 +173,7 @@
     {
       "table": "drive_version_chunks",
       "column": "chunk_sha256",
-      "reason": "Drive version-to-chunk mapping referencing drive_chunks."
+      "reason": "Strong references in Drive's separate storage plane. A tag, direct channel or mapped case hold via chat_hold_active, or unexpired gxp WORM keeps the manifest live. Drive GC queues a chunk only after its last reference drops."
     },
     {
       "table": "exchange_assessment_artifacts",

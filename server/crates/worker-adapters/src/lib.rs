@@ -30,3 +30,48 @@ pub mod tls_rpt;
 pub mod user_risk_worker;
 pub mod webhook;
 pub mod workers;
+
+/// Retry a complete maintenance transaction only after a definite serialization
+/// abort. Never replay an unknown commit outcome or a deadlock.
+pub(crate) async fn retry_cleanup<T, F, Fut>(
+    mut attempt: F,
+) -> Result<T, setjoin_pg::StatementFailure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, setjoin_pg::StatementFailure>>,
+{
+    for delay in [10, 20] {
+        match attempt().await {
+            Err(err) if err.sqlstate.as_deref() == Some("40001") => {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            result => return result,
+        }
+    }
+    attempt().await
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::retry_cleanup;
+    use setjoin_pg::StatementFailure;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn only_serialization_aborts_are_retried_and_attempts_are_bounded() {
+        for (state, expected) in [(Some("40001"), 3), (Some("40P01"), 1), (None, 1)] {
+            let mut attempts = 0;
+            let result = retry_cleanup(|| {
+                attempts += 1;
+                ready(Err::<(), _>(StatementFailure {
+                    sqlstate: state.map(str::to_owned),
+                    message: String::new(),
+                    hint: None,
+                }))
+            })
+            .await;
+            assert_eq!(result.unwrap_err().sqlstate.as_deref(), state);
+            assert_eq!(attempts, expected);
+        }
+    }
+}

@@ -580,6 +580,9 @@ BEGIN
       IF v_channel_id IS NULL THEN
         SELECT id INTO v_channel_id FROM chat_channels WHERE federated_room_id = v_room_id;
       END IF;
+      -- The room FK locks the channel before the contact membership insert.
+      PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || v_contact_user_id::text));
+      PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_channel_id::text));
       INSERT INTO federation_rooms (room_id, hub_domain, channel_id)
         VALUES (v_room_id, lower(p_peer_domain), v_channel_id)
         ON CONFLICT (room_id) DO NOTHING;

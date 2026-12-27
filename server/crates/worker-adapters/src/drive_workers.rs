@@ -135,7 +135,18 @@ impl DriveMaintenance {
     }
 
     async fn sweep(&self) -> Result<(), String> {
-        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let result = crate::retry_cleanup(|| self.sweep_once())
+            .await
+            .map_err(|e| e.message)?;
+        eprintln!("drive maintenance sweep: {result}");
+        Ok(())
+    }
+
+    async fn sweep_once(&self) -> Result<String, setjoin_pg::StatementFailure> {
+        let mut tx = self
+            .pool
+            .begin_read_committed_write_bounded(Duration::from_secs(60))
+            .await?;
         let rows = match tx
             .query("SELECT drive_maintenance_sweep()::text", &[])
             .await
@@ -143,13 +154,11 @@ impl DriveMaintenance {
             Ok(rows) => rows,
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(e.message);
+                return Err(e);
             }
         };
-        tx.commit().await.map_err(|e| e.message)?;
-        let result: String = rows.first().map(|r| r.get(0)).unwrap_or_default();
-        eprintln!("drive maintenance sweep: {result}");
-        Ok(())
+        tx.commit().await?;
+        Ok(rows.first().map(|r| r.get(0)).unwrap_or_default())
     }
 
     async fn gc_chunks(&self) -> Result<(), String> {

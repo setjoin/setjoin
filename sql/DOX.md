@@ -937,6 +937,55 @@ repeated application. No release action is part of this fixture.
 
 ### Drive version checkouts
 
+[V023](dbschema/V023__drive_delete_protected_version.sql) adds delete protection
+to existing FORCE RLS versions. Only non-guest space owners and active
+`manager` members of ordinary spaces can change the tag, including release
+after purge. File creation and `drive.manage` confer no tag authority.
+Both the invoker and worker-owned write check the actor. The update repeats
+authorization and commits audit and notification together. Guests, unauthorized
+callers and inaccessible positive IDs receive BZ140. Missing targets for a
+privileged caller receive BZ139. Visible Chat and Meet records reject both
+tag operations with BZ175.
+
+V1 has no separate Drive Legal Hold table. The tag, unexpired gxp WORM and
+any active Chat hold independently prevent deletion. `chat_hold_active` covers
+the space binding and every message channel referencing the file, including
+cross-channel attachments. The tag writer requires an enabled owner or manager.
+Organization-wide view access alone cannot distinguish bound and unknown IDs.
+
+V023 orders transaction locks by custodian advisory key (L1), case hold row
+(L2), channel advisory keys (L3), then channel rows where membership or
+direct hold writes need them (L4). Cleanup uses only L3 for Chat. Drive
+takes tree keys (L5), space, node, file and version rows (L6), then ACL
+generations (L5.5). Non-key channel changes use FOR NO KEY UPDATE so audit
+foreign keys can still take KEY SHARE.
+Reserve all IDs ascending within each level before advancing. Membership
+inserts take L1 and L3 before the channel FK. Only successful inserts extend
+case coverage. Releases take the custodian key before locking the hold row
+and reserve all covered channels before stamping release.
+
+Single-space cleanup reads the binding, calls `drive_version_lock_holds`
+before the tree lock, then rechecks the locked binding. A bound version or
+chunk trigger fails closed without prior worker reservation. Batch cleanup
+uses `drive_cleanup_lock_set` for L3 and L5. The transaction-local
+`app.drive_cleanup_reserved` records the transaction ID, spaces, bindings
+and channels. `drive_cleanup_pin_spaces` verifies the reservation and held
+advisory locks, then pins space bindings FOR SHARE. A changed binding raises
+40001, requiring a fresh transaction. Maintenance includes expired access
+invalidations and both trash tiers, including parents that become leaves
+later. New spaces wait for the next tick. Chat drains reserve the candidate
+channels and attachment spaces once across all passes, then recheck hold
+and retention in a fresh READ COMMITTED statement. Preview takes no write locks.
+Maintenance finishes trash cleanup before locking generation rows in space
+order. Provisioning preserves worker-only execution on all six cleanup functions.
+
+Partial tier-two cleanup returns false, retains manifests and mandatory FK
+dependencies, and moves a deleted head to the newest protected version with
+its size and content type. Only deleted logical bytes are credited. Drive
+tracks chunk references separately from `public.blobs`. A shared chunk stays
+live until the final reference drops and queues it for Drive GC. See
+[protection tests](tests/drive_delete_protected_version.pg).
+
 [V016](dbschema/V016__p03_drive_version_history.sql) delivers file history
 and save receipts without new storage. The version list and history run with
 invoker rights, bind the authenticated user, check live metadata access and
@@ -1141,8 +1190,7 @@ inventory.
 - **`chat_purge_expired` stages Drive nodes into tier 2** (`deleted_at`/
   `purged_at` direct UPDATE) before `drive_node_destroy_hard` reclaims bytes
   — a deliberate, purge-only lift of the chat-attachment never-trash
-  posture (BZ175 lives in a reducer check, not a trigger, so this is legal);
-  see `mailserver/internal/AGENTS.md`'s `drive` row for the full contract.
+  posture. See [Drive cleanup and lock order](#drive-version-checkouts).
 - **Scheduled-row purge trace (pipeline-review fix F4):** `chat_purge_expired`'s
   expired-`scheduled_actions` `DELETE` (the non-pending `chat_send` bodies,
   N5's "content OUTSIDE `chat_messages`" leg) now `RETURNING id`s into a

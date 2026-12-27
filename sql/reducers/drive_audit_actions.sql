@@ -1,11 +1,5 @@
--- mailserver/sql/reducers/drive_audit_actions.sql
--- Single source of truth for the closed §9.3 audit event catalog (the 37-action
--- set previously triplicated: this file, a Go copy in audit.go, and a TS copy
--- in AdminAuditPanel.svelte — Tasks 7/8 delete those copies). drive_access_audit's
--- own inline ARRAY[...] validation is refactored below to read from here instead
--- of carrying a second copy. Invoker-rights, STABLE: no table access, no RLS
--- concern, just a constant.
-CREATE OR REPLACE FUNCTION drive_audit_actions() RETURNS JSONB
+-- Closed event catalog shared by drive_access_audit and the admin UI.
+CREATE OR REPLACE FUNCTION public.drive_audit_actions() RETURNS JSONB
 LANGUAGE sql STABLE AS $$
   -- The MEET Drive-History emitter (drive_meet_history_emit.sql): the three
   -- frozen lifecycle points meet contributes into Drive's §9.3 chain through
@@ -24,7 +18,10 @@ LANGUAGE sql STABLE AS $$
     "acl.request","acl.approve","acl.deny","acl.lease.consume",
     "office.launch","office.revoke","office.lock","office.unlock",
     "office.save","office.save.reject","office.cohort.finish","office.provider.policy",
-	"office.local_open","office.provider.remove",
-    "meet.recording.stopped","meet.annotation.committed","meet.presentation.pinned"
+    "office.local_open","office.provider.remove",
+    "meet.recording.stopped","meet.annotation.committed","meet.presentation.pinned",
+    "version.delete_protection.set"
   ]'::jsonb;
 $$;
+REVOKE ALL ON FUNCTION public.drive_audit_actions() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.drive_audit_actions() TO setjoin_app, setjoin_worker, setjoin_owner;
