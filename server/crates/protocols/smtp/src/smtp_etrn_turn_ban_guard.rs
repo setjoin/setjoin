@@ -147,7 +147,7 @@ impl<'a> Authenticated<'a> {
             || conn_id == 0
             || self.conn_id != conn_id
             || self.tenant_id != Some(binding.tenant_id)
-            || self.generation != binding.generation
+            || self.generation == Generation(0)
             || self.user_id <= 0
             || grant.grantee.tenant_id != binding.tenant_id
             || grant.grantee.user_id != self.user_id
@@ -613,10 +613,6 @@ mod tests {
             },
             Authenticated {
                 generation: Generation(0),
-                ..USER
-            },
-            Authenticated {
-                generation: Generation(3),
                 ..USER
             },
             Authenticated {

@@ -72,21 +72,18 @@ fn contains(names: &[&str], name: &str) -> bool {
     names.iter().any(|pin| pin.eq_ignore_ascii_case(name))
 }
 
-// The ordinary stamp guard excludes all non-X fields and reserved X families.
-// The sole exception here is an exact Exchange organization field, never a
-// wildcard, partial segment, or a general grant for the X-MS family.
+// Reject reserved/protected header families strictly via the shared stamp
+// guard, allowing only the exact non-security Classification Exchange header.
 fn valid_pin(binding: Binding, name: &str) -> bool {
-    const EXCHANGE: &str = "X-MS-Exchange-Organization-";
+    const ALLOWED_EXCHANGE: &[&str] = &["X-MS-Exchange-Organization-Classification"];
     if name.len() > fields::MAX_NAME_BYTES {
         return false;
     }
-    if name
-        .get(..EXCHANGE.len())
-        .is_some_and(|s| s.eq_ignore_ascii_case(EXCHANGE))
+    if ALLOWED_EXCHANGE
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(name))
     {
-        return name
-            .split('-')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()));
+        return true;
     }
     validate_fields(binding, &mut Vec::new(), &[name]).is_ok()
 }
@@ -838,6 +835,26 @@ mod tests {
             Err(Denial::NotAllowed)
         );
         assert_eq!(headers.len(), 1);
+        for protected in [
+            "X-MS-Exchange-Organization-AuthAs",
+            "X-MS-Exchange-Organization-SCL",
+            "X-MS-Exchange-Organization-AuthSource",
+            "X-MS-Exchange-Organization-Antispam-Report",
+        ] {
+            let p = Policy {
+                allowlist: &[protected],
+                ..POLICY
+            };
+            assert!(matches!(Guard::new(RULE, p), Err(Denial::InvalidPolicy)));
+            let op = Set {
+                name: protected,
+                value: "spoof",
+            };
+            assert_eq!(
+                run(&mut guard, &mut message, live, &[op], 2),
+                Err(Denial::NotAllowed)
+            );
+        }
         Ok(())
     }
 
