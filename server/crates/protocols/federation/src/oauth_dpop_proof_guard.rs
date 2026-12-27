@@ -238,9 +238,9 @@ impl<P: DpopProvider> OAuthDpopProofGuard<P> {
         // No clock can expire a replay latch or evict a live proof.
         self.last_now = now;
         if self.seen.len() >= self.capacity {
-            self.seen.retain(|_, (_, entry)| {
-                !matches!(entry, ReplayState::ConsumedUntil(end) if *end <= now)
-            });
+            self.seen.retain(
+                |_, (_, entry)| !matches!(entry, ReplayState::ConsumedUntil(end) if *end <= now),
+            );
             if self.seen.len() >= self.capacity {
                 return Err(Denied);
             }
@@ -278,7 +278,8 @@ impl<P: DpopProvider> OAuthDpopProofGuard<P> {
                 {
                     self.revoked_keys.insert(k);
                     self.per_key_replays.remove(&k);
-                    self.seen.retain(|_, (entry_owner, _)| *entry_owner != Some(k));
+                    self.seen
+                        .retain(|_, (entry_owner, _)| *entry_owner != Some(k));
                 }
             } else if self.per_key_replays.contains_key(&k)
                 || (self.per_key_replays.len() < MAX_IDS_PER_TENANT
