@@ -115,18 +115,26 @@ for confirmed read, download, desktop edit and lock ownership. Resolve the
 installed suite, editor family, file identity and path containment in trusted
 code. Treat unknown classification as `UnclassifiedRestricted`. Only controlled
 destinations qualify for restricted, sensitive or unclassified-restricted files.
-The projection, grant and mirror must agree on the actor, space, node and base.
-Check the observed lock digest and expiry, name, size and SHA-256. Both legs
-require an editable [P01 package](../../mime/DOX.md#office-package-preflight-992)
+Resolve the launch tenant from authentication. Match the grant, mirror and
+Drive head to that tenant, space, node and base. Check the actor, lock digest
+and expiry, size and SHA-256. Reject Windows device names and filenames
+longer than 255 UTF-16 units. Both legs require at most 32 projection fields
+and an editable [P01 package](../../mime/DOX.md#office-package-preflight-992)
 whose bytes, MIME and extension agree on DOCX, XLSX or PPTX.
 
-Retain the original `Handoff`. Call `verify_return` with fresh facts and the
-digest captured with the returned bytes. A changed head, concurrent online
-edits, revoked grant, changed session or fence, or expired lock refuses the
-return. Both outcomes record the original binding, observed head and SHA-256
-of the source, local copy and actual returned bytes. Preserve refused edits
-for recovery. A verified result still requires an atomic authority and base
-check before saving a new version. Never overwrite the original.
+### Desktop return plan (P04 Stage A)
+
+Retain the original `Handoff`. Before launch, use `open_evidence` to compare
+server and local SHA-256 values for the selected version, editor and family.
+[`plan_return`](src/desktop_handoff/return_plan.rs) calls `verify_return`
+with fresh facts. Preserve edits on refusal, including a changed head, online
+edits, revocation, session or fence changes, clock rollback or an expired or
+changed lock. Receipts omit the returned digest above P01's 20 MiB limit.
+
+Unchanged copies need no write. Only changed, verified bytes yield an append
+candidate. Drive must recheck authority and base atomically. Compare trusted
+commit evidence with `Candidate::confirm` for the actor, scoped child version,
+parent, size and digest. An unknown outcome remains unconfirmed.
 
 Run `cargo test --locked -p setjoin-office --lib desktop_handoff` from `server/`.
 
