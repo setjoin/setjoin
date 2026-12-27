@@ -7,6 +7,7 @@
 //! `encoding/json` field order, HTML-escaped, with the trailing newline of Go's
 //! `Encoder`.
 #![forbid(unsafe_code)]
+pub mod account_switch_guard;
 pub mod archive_mailbox_policy;
 pub mod archive_move_quota_guard;
 pub mod archive_quota_tier_guard;
