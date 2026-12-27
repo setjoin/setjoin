@@ -761,10 +761,7 @@ mod tests {
             };
             assert_eq!(guard.observe(&mut cache, &live), Err(Denied));
             let data = SubjectConfirmationData { binding, ..DATA };
-            let request = Expected {
-                live,
-                ..expected()
-            };
+            let request = Expected { live, ..expected() };
             assert_eq!(
                 guard.consume(&mut cache, &USER, &request, &data, 100),
                 Err(Denied)
@@ -925,23 +922,46 @@ mod tests {
                 Ok(())
             );
         }
-        for assertion_id in ["_first", "_second", "_third", "_fresh"] {
+        // While entries remain unexpired (now = 150 < 200), replay scans every
+        // entry at full width and a full cache rejects a fourth live assertion.
+        for assertion_id in ["_first", "_second", "_third"] {
             request.live.assertion_id_digest = guard.provider.sha256(assertion_id);
-            let renewed = SubjectConfirmationData {
+            let live_replay = SubjectConfirmationData {
                 assertion_id,
-                issued_at: 300,
-                not_on_or_after: 400,
                 ..DATA
             };
             guard.provider.comparisons.set(0);
             assert_eq!(
-                guard.consume(&mut cache, &USER, &request, &renewed, 350),
+                guard.consume(&mut cache, &USER, &request, &live_replay, 150),
                 Err(Denied)
             );
             assert_eq!(guard.provider.comparisons.get(), 7);
         }
+        request.live.assertion_id_digest = guard.provider.sha256("_fresh");
+        let fresh_while_full = SubjectConfirmationData {
+            assertion_id: "_fresh",
+            ..DATA
+        };
+        assert_eq!(
+            guard.consume(&mut cache, &USER, &request, &fresh_while_full, 150),
+            Err(Denied)
+        );
         assert_eq!(cache.spent.len(), 3);
         assert_eq!(cache.last_now, 100);
+        // Once prior entries expire (now = 350 >= 200), consume reclaims them
+        // instead of permanently locking out the tenant.
+        let renewed = SubjectConfirmationData {
+            assertion_id: "_fresh",
+            issued_at: 300,
+            not_on_or_after: 400,
+            ..DATA
+        };
+        assert_eq!(
+            guard.consume(&mut cache, &USER, &request, &renewed, 350),
+            Ok(())
+        );
+        assert_eq!(cache.spent.len(), 1);
+        assert_eq!(cache.last_now, 350);
     }
 
     #[test]
