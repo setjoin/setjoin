@@ -276,12 +276,9 @@ fn entity<'a>(
                 .ok_or(Error::InvalidBoundary)?;
             validate_boundary(&boundary)?;
             if let Some((_, collapsed)) = content.as_ref() {
-                let (_, mut collapsed_params) =
-                    crate::parse_media_type(collapsed.as_bytes())
-                        .map_err(|_| Error::InvalidBoundary)?;
-                if collapsed_params
-                    .remove(b"boundary".as_slice())
-                    .as_deref()
+                let (_, mut collapsed_params) = crate::parse_media_type(collapsed.as_bytes())
+                    .map_err(|_| Error::InvalidBoundary)?;
+                if collapsed_params.remove(b"boundary".as_slice()).as_deref()
                     != Some(boundary.as_slice())
                 {
                     return Err(Error::InvalidBoundary);
@@ -349,7 +346,8 @@ fn field_pair(block: &str, wanted: &str) -> Result<Option<(String, String)>, Err
                     .try_reserve(part.len())
                     .map_err(|_| Error::Allocation)?;
                 literal.push_str(part);
-                let trimmed = part.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r'));
+                let trimmed =
+                    part.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r'));
                 collapsed
                     .try_reserve(1usize.checked_add(trimmed.len()).ok_or(Error::Overflow)?)
                     .map_err(|_| Error::Allocation)?;
@@ -429,7 +427,10 @@ mod tests {
         let header_end = crate::bytes::find(raw.as_bytes(), b"\r\n\r\n").unwrap();
         let ct = crate::header_value(&raw.as_bytes()[..header_end], b"content-type").unwrap();
         let (_, crate_params) = crate::parse_media_type(&ct).unwrap();
-        assert_eq!(crate_params.get(b"boundary".as_slice()).map(Vec::as_slice), Some(b"A  b".as_slice()));
+        assert_eq!(
+            crate_params.get(b"boundary".as_slice()).map(Vec::as_slice),
+            Some(b"A  b".as_slice())
+        );
         assert!(check(&raw.replace("--A  b", "--A b")).is_err());
         // Reject folds inside quoted boundary values that unfold differently in setjoin_mime::unfold_headers.
         for folded_diff in [
