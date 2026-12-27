@@ -80,7 +80,7 @@ impl From<&UserPrincipal> for Actor {
 pub struct Binding {
     pub tenant_id: i64,
     pub user_id: i64,
-    pub generation: setjoin_authz::Generation,
+    pub generation: u64,
 }
 
 pub struct ControlAllowlistGuard {
@@ -118,7 +118,7 @@ impl ControlAllowlistGuard {
     pub fn observe(&mut self, binding: Binding, status: BindStatus) -> Result<(), LdapResultCode> {
         if binding.tenant_id != self.tenant_id
             || binding.user_id != self.user_id
-            || binding.generation.0 != self.generation
+            || binding.generation != self.generation
         {
             return Err(InsufficentAccessRights);
         }

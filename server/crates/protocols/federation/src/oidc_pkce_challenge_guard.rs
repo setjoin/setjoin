@@ -239,7 +239,7 @@ impl<P: PkceProvider> OidcPkceChallengeGuard<P> {
             .iter_mut()
             .find(|grant| grant.key.code == key.code)
         else {
-            return Ok(());
+            return Err(Denial::InvalidBinding);
         };
         if grant.key.client != key.client
             || grant.key.owner != key.owner
@@ -499,9 +499,12 @@ mod tests {
 
     #[test]
     fn checks_full_binding_before_reading_or_installing_a_latch() {
-        let mut guard = issued();
         let b = live().binding;
         for expected in [None, Some(Terminal::Consumed)] {
+            let mut guard = issued();
+            if expected == Some(Terminal::Consumed) {
+                guard.redeem(&USER, &live(), Some(VERIFIER), 10).unwrap();
+            }
             for (user, binding) in [
                 (
                     USER,
