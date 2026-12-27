@@ -299,6 +299,8 @@ pub enum SaveError {
     ReadOnly { reasons: Vec<ReadOnlyReason> },
     /// The rendered `word/document.xml` would exceed the configured limit.
     DocumentTooLarge { bytes: usize, limit: usize },
+    /// The replacement and unchanged entries together exceed the reopen limit.
+    TotalUncompressedTooLarge { bytes: u64, limit: u64 },
     /// The produced ZIP would exceed the configured package limit.
     PackageTooLarge { bytes: usize, limit: usize },
     /// Rebuilding the ZIP package failed.
@@ -322,6 +324,9 @@ impl fmt::Display for SaveError {
                     f,
                     "rendered word/document.xml is {bytes} bytes, limit is {limit}"
                 )
+            }
+            Self::TotalUncompressedTooLarge { bytes, limit } => {
+                write!(f, "uncompressed DOCX size {bytes} exceeds limit {limit}")
             }
             Self::PackageTooLarge { bytes, limit } => {
                 write!(f, "saved DOCX package is {bytes} bytes, limit is {limit}")

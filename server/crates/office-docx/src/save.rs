@@ -40,6 +40,8 @@ pub(crate) fn rewrite_part(
             .set_raw_comment(comment.into_boxed_slice())
             .map_err(|error| SaveError::Package(format!("copy archive comment: {error}")))?;
     }
+    // Count the replacement instead of the old part, even when it compresses well.
+    let mut total = replacement.len() as u64;
     for index in 0..source.len() {
         let file = source
             .by_index_raw(index)
@@ -58,10 +60,17 @@ pub(crate) fn rewrite_part(
                 .write_all(replacement)
                 .map_err(|error| SaveError::Package(format!("write {part}: {error}")))?;
         } else {
+            total = total.saturating_add(file.size());
             writer
                 .raw_copy_file(file)
                 .map_err(|error| SaveError::Package(format!("copy entry {name}: {error}")))?;
         }
+    }
+    if total > limits.max_total_uncompressed_bytes as u64 {
+        return Err(SaveError::TotalUncompressedTooLarge {
+            bytes: total,
+            limit: limits.max_total_uncompressed_bytes as u64,
+        });
     }
     let cursor = writer
         .finish()
