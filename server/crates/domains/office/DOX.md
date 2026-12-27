@@ -418,6 +418,16 @@ with click winning ties. Discard the plan after navigation or cancellation.
 With both triggers disabled, wait for explicit navigation. Stage A has
 no player integration. Unit tests live in `pptx_transition_timing.rs`.
 
+## PPTX round-trip verification (D01 Stage A, #996)
+
+[`pptx_roundtrip::plan`](src/pptx_roundtrip.rs) matches the log to a host-pinned
+tenant, space, node, version and source SHA-256. The [engine](../../presentation-format/DOX.md)
+returns unsupported originals with read-only reasons and recovery bytes before edits.
+Replay allows 32 steps and 64 MiB of expanded revisions, checks undo and redo
+against whole-package digests and rejects reuse of discarded slide IDs.
+`Plan::verify` requires the exact deterministic export and reopens it for editing.
+No runtime writes are wired. [PowerPoint LTSC 2024 comparison](../../presentation-format/DOX.md#d01-comparison-record) remains pending.
+
 ## PPTX version handoff (#1068)
 
 For P11 Stage A, [`pptx_drive_handoff_guard::validate`](src/pptx_drive_handoff_guard.rs)

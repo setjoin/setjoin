@@ -1584,6 +1584,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [D04 PPTX playback](crates/domains/office/DOX.md#pptx-playback-d04-stage-a-1034) guards in-memory display changes and focus restoration with an acknowledged blank on all surfaces.
 - [PPTX slide object copies](crates/domains/office/DOX.md#pptx-slide-object-copies-d03-stage-a-1033) check D03 group and connector preservation, editable payloads and accessibility in memory.
 - [PPTX master edit rehearsal](crates/domains/office/DOX.md#pptx-master-edit-rehearsal-1032) checks D02 title and theme inheritance, text diagnostics and layout reapplication in memory.
+- [PPTX round-trip verification](crates/domains/office/DOX.md#pptx-round-trip-verification-d01-stage-a-996) replays scoped D01 edits and checks history and the reopened engine export in memory.
 - [Basic PPTX transitions](crates/domains/office/DOX.md#basic-pptx-transitions-1141) validate direction and timing, then sample D06 slide layers with a reduced-motion option.
 - [PPTX version handoff](crates/domains/office/DOX.md#pptx-version-handoff-1068) covers P11 Stage A validation and the in-memory Drive head comparison.
 - [D16 deck coauthoring policy](crates/domains/office/DOX.md#d16-deck-coauthoring-policy-1146) covers shape conflicts, version checks and anchored comments in memory.
