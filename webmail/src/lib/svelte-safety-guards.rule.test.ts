@@ -15,6 +15,9 @@ async function lintSnippet(code: string, relativePath: string) {
 	const [result] = await eslint.lintText(code, {
 		filePath: resolve(webmailRoot, relativePath),
 	});
+	const fatal = result.messages.filter((m) => m.fatal === true);
+	expect(fatal, `fatal lint/parse diagnostics for ${relativePath}`).toEqual([]);
+	expect(result.warningCount === 1 && result.messages[0]?.message.includes('File ignored'), `file ignored: ${relativePath}`).toBe(false);
 	return result.messages;
 }
 
@@ -26,7 +29,7 @@ describe('ESLint Svelte safety guards (#1513 retro)', () => {
 	it('bans svelte/reactivity/window in both .svelte.ts and .svelte files', async () => {
 		const tsMsgs = await lintSnippet(
 			"import { online } from 'svelte/reactivity/window';\nexport const isOnline = () => online.current;\n",
-			'src/lib/sample.svelte.ts'
+			'src/lib/offline/state.svelte.ts'
 		);
 		expect(tsMsgs.some((m) => m.ruleId === 'no-restricted-imports' && m.severity === 2)).toBe(true);
 
@@ -40,19 +43,27 @@ describe('ESLint Svelte safety guards (#1513 retro)', () => {
 	it('allows non-window imports from svelte/reactivity', async () => {
 		const msgs = await lintSnippet(
 			"import { SvelteSet } from 'svelte/reactivity';\nexport const seen = new SvelteSet<string>();\n",
-			'src/lib/sample.svelte.ts'
+			'src/lib/offline/state.svelte.ts'
 		);
 		expect(msgs.filter((m) => m.ruleId === 'no-restricted-imports')).toEqual([]);
 	});
 
-	it('flags Svelte 5 runes inside plain .ts and .test.ts files', async () => {
+	it('flags all six Svelte 5 runes inside plain .ts, .test.ts, .js, and .mjs files', async () => {
 		const snippets = [
 			'$effect(() => {});\n',
 			'export const stop = $effect.root(() => {});\n',
 			'export const count = $state(0);\n',
 			'export const double = $derived.by(() => 2);\n',
+			'export const props = $props();\n',
+			'export const bound = $bindable(0);\n',
+			'$inspect(1);\n',
 		];
-		for (const file of ['src/lib/sample.ts', 'src/lib/sample.test.ts']) {
+		for (const file of [
+			'src/lib/sample.ts',
+			'src/routes/sample.test.ts',
+			'src/lib/sample.js',
+			'src/lib/sample.mjs',
+		]) {
 			for (const code of snippets) {
 				const msgs = await lintSnippet(code, file);
 				expect(
@@ -63,12 +74,26 @@ describe('ESLint Svelte safety guards (#1513 retro)', () => {
 		}
 	});
 
-	it('allows Svelte 5 runes inside .svelte.ts and .svelte.test.ts files', async () => {
-		const code = 'export const count = $state(0);\nexport const double = $derived.by(() => count * 2);\nexport const stop = $effect.root(() => { $effect(() => { void double; }); });\n';
-		for (const file of ['src/lib/sample.svelte.ts', 'src/lib/sample.svelte.test.ts']) {
-			const msgs = await lintSnippet(code, file);
+	it('allows Svelte 5 runes inside .svelte.ts, .svelte.test.ts, and .d.ts files', async () => {
+		const runeCode = [
+			'export const count = $state(0);',
+			'export const double = $derived.by(() => count * 2);',
+			'export const stop = $effect.root(() => { $effect(() => { void double; }); });',
+			'export const props = $props();',
+			'export const bound = $bindable(0);',
+			'$inspect(count);',
+			'',
+		].join('\n');
+		for (const file of ['src/lib/offline/state.svelte.ts', 'src/lib/offline/state.svelte.test.ts']) {
+			const msgs = await lintSnippet(runeCode, file);
 			expect(msgs.filter((m) => m.ruleId === 'no-restricted-syntax'), file).toEqual([]);
 		}
+
+		const dtsMsgs = await lintSnippet(
+			'declare function $state<T>(v: T): T;\nexport type Ok = ReturnType<typeof $state>;\n',
+			'src/lib/edge/schema.d.ts'
+		);
+		expect(dtsMsgs.filter((m) => m.ruleId === 'no-restricted-syntax')).toEqual([]);
 	});
 
 	it('keeps native popup ban active alongside the new syntax rule', async () => {
