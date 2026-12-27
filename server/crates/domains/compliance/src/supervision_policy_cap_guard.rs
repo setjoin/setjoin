@@ -182,14 +182,29 @@ impl Rule {
 }
 
 impl Policy<'_> {
-    fn observe(&mut self, controls: Controls) -> Result<(), Error> {
-        self.legal_hold |= controls.legal_hold;
-        self.revoked |= controls.revoked;
+    fn initial_fence(&self) -> Option<Error> {
         if self.revoked {
-            return Err(Error::Revoked);
+            Some(Error::Revoked)
+        } else if self.legal_hold {
+            Some(Error::LegalHold)
+        } else {
+            None
         }
-        if self.legal_hold {
+    }
+
+    fn observe(&mut self, closed: &mut Option<Error>, controls: Controls) -> Result<(), Error> {
+        if let Some(reason) = *closed {
+            return Err(reason);
+        }
+        if controls.legal_hold {
+            self.legal_hold = true;
+            *closed = Some(Error::LegalHold);
             return Err(Error::LegalHold);
+        }
+        if controls.revoked {
+            self.revoked = true;
+            *closed = Some(Error::Revoked);
+            return Err(Error::Revoked);
         }
         Ok(())
     }
@@ -216,7 +231,7 @@ impl Policy<'_> {
 /// Held and revoked policies retain their slots for the entire batch.
 pub struct SupervisionPolicyGuard<'a> {
     tenant_id: i64,
-    policies: HashMap<i64, Policy<'a>>,
+    policies: HashMap<i64, (Policy<'a>, Option<Error>)>,
 }
 
 impl<'a> SupervisionPolicyGuard<'a> {
@@ -268,7 +283,8 @@ impl<'a> SupervisionPolicyGuard<'a> {
                     return Err(Error::InvalidRule);
                 }
             }
-            if entries.insert(policy.policy_id, policy).is_some() {
+            let initial = policy.initial_fence();
+            if entries.insert(policy.policy_id, (policy, initial)).is_some() {
                 return Err(Error::InvalidPolicy);
             }
         }
@@ -276,6 +292,18 @@ impl<'a> SupervisionPolicyGuard<'a> {
             tenant_id,
             policies: entries,
         })
+    }
+
+    /// Latch trusted terminal policy evidence out of band, independent of
+    /// reviewer identity, admin permissions, clock, or rule eligibility.
+    pub fn observe(&mut self, controls: Controls) -> Result<(), Error> {
+        if controls.tenant_id != self.tenant_id {
+            return Err(Error::Forbidden);
+        }
+        let Some((policy, closed)) = self.policies.get_mut(&controls.policy_id) else {
+            return Err(Error::Forbidden);
+        };
+        policy.observe(closed, controls)
     }
 
     /// Use fresh principals from the same authenticated request. Reads and
@@ -288,6 +316,11 @@ impl<'a> SupervisionPolicyGuard<'a> {
         review: Review,
         controls: Controls,
     ) -> Result<AuditDescriptor, Error> {
+        if controls.tenant_id == self.tenant_id && controls.policy_id == review.policy_id {
+            if let Some((policy, closed)) = self.policies.get_mut(&controls.policy_id) {
+                let _ = policy.observe(closed, controls);
+            }
+        }
         let permission = match action {
             Action::Enqueue(_) => Permission::Write,
             Action::Read => Permission::Read,
@@ -305,6 +338,11 @@ impl<'a> SupervisionPolicyGuard<'a> {
         controls: Controls,
     ) -> Result<AuditDescriptor, Error> {
         let rule = review.rule;
+        if controls.tenant_id == self.tenant_id && controls.policy_id == review.policy_id {
+            if let Some((policy, closed)) = self.policies.get_mut(&controls.policy_id) {
+                let _ = policy.observe(closed, controls);
+            }
+        }
         if controls.tenant_id != self.tenant_id
             || rule.tenant_id != self.tenant_id
             || review.policy_id <= 0
@@ -315,15 +353,15 @@ impl<'a> SupervisionPolicyGuard<'a> {
         }
         // Only the policy fence is consulted before the clock and eligibility
         // checks. No rule or backlog lookup may mask a terminal observation.
-        let mut policy = self.policies.get_mut(&review.policy_id);
-        if let Some(bound) = policy.as_deref_mut() {
-            bound.observe(controls)?;
+        let mut entry = self.policies.get_mut(&review.policy_id);
+        if let Some((bound, closed)) = entry.as_deref_mut() {
+            bound.observe(closed, controls)?;
         }
         if controls.now_ms < 0 || controls.now_ms.checked_add(DAY_MS).is_none() {
             return Err(Error::InvalidTime);
         }
         rule.validate(self.tenant_id)?;
-        let policy = policy.ok_or(Error::Forbidden)?;
+        let (policy, _) = entry.ok_or(Error::Forbidden)?;
         if !policy.rules.iter().any(|bound| {
             bound.rule_id == rule.rule_id
                 && bound.monitored_user_id == rule.monitored_user_id
@@ -880,5 +918,36 @@ mod tests {
             queue_review(&mut full, 12, i64::try_from(id).unwrap());
         }
         assert_eq!(check(&full), Err(Error::QueueFull));
+    }
+
+    #[test]
+    fn first_terminal_fence_wins_and_latches_on_unauthorized_reviewer() {
+        let mut guard = guard();
+        let other = ActorId::new(999).unwrap();
+        let hold = Controls {
+            legal_hold: true,
+            ..LIVE
+        };
+        assert_eq!(
+            guard.check_for(other, Action::Read, REVIEW, hold),
+            Err(Error::Forbidden)
+        );
+        // LegalHold stays latched even when a subsequent snapshot carries revoked: true.
+        let revoked = Controls {
+            revoked: true,
+            ..LIVE
+        };
+        assert_eq!(
+            guard.check_for(reviewer(), Action::Read, REVIEW, revoked),
+            Err(Error::LegalHold)
+        );
+        assert_eq!(guard.observe(LIVE), Err(Error::LegalHold));
+        assert_eq!(
+            guard.observe(Controls {
+                tenant_id: 8,
+                ..LIVE
+            }),
+            Err(Error::Forbidden)
+        );
     }
 }

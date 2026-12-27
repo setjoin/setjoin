@@ -169,6 +169,21 @@ impl Guard {
         })
     }
 
+    /// Feed trusted durable lock/immutable evidence independently of any write
+    /// request. Matching evidence latches unconditionally and never clears.
+    pub fn observe(&mut self, live: &Snapshot<'_>) -> Result<(), Denial> {
+        if live.scope != self.scope {
+            return Err(Denial::InvalidScope);
+        }
+        if live.locked || live.immutable {
+            self.locked = true;
+        }
+        if self.locked {
+            return Err(Denial::Locked);
+        }
+        Ok(())
+    }
+
     /// Use fresh sealed principals from the same request on every attempt.
     /// Success covers only this exact proposal and snapshot.
     pub fn check(
@@ -179,6 +194,9 @@ impl Guard {
         live: Option<&Snapshot<'_>>,
         now_ms: i64,
     ) -> Result<(), Denial> {
+        if live.is_some_and(|s| s.scope == self.scope && (s.locked || s.immutable)) {
+            self.locked = true;
+        }
         require_direct_user(
             self.scope.tenant_id,
             user.domain_id(),
@@ -860,5 +878,29 @@ mod tests {
             guard.check_authorized(&RULE, Some(&LIVE), 48),
             Err(Denial::InvalidClock)
         );
+    }
+
+    #[test]
+    fn observe_latches_lock_and_rejects_foreign_scope() -> Result<(), Denial> {
+        let mut guard = Guard::new(SCOPE)?;
+        let foreign = Snapshot {
+            scope: Scope {
+                tenant_id: 99,
+                ..SCOPE
+            },
+            locked: true,
+            ..LIVE
+        };
+        assert_eq!(guard.observe(&foreign), Err(Denial::InvalidScope));
+        assert_eq!(guard.observe(&LIVE), Ok(()));
+        assert_eq!(
+            guard.observe(&Snapshot {
+                immutable: true,
+                ..LIVE
+            }),
+            Err(Denial::Locked)
+        );
+        assert_eq!(guard.observe(&LIVE), Err(Denial::Locked));
+        Ok(())
     }
 }
