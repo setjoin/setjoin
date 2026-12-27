@@ -219,6 +219,31 @@ The [tests](src/offline/offline_tests.rs) simulate failures. There is no
 filesystem, upload, SQL or desktop integration here. Feature defaults stay
 OFF. Real Windows desktop crash, disk-full and reconnect parity remain **pending**.
 
+### Offline edit journal (P08 Stage A)
+
+[`office_offline_journal::Journal`](src/office_offline_journal.rs) records opaque
+edits against one pinned Drive revision. The trusted host supplies the current
+offline-authorized tenant, actor, space, node, canonical Office session UUID
+and base on every call. It retains the source version separately. The journal
+accepts up to 65,536 nonempty edits and 64 MiB of payload in total.
+
+`append` stages edits in memory. Use one writer per scope. Write `persist` to
+a fresh temporary file, sync it and atomically publish it before acknowledging
+durability. Keep the previous image on failure. The versioned image chains
+SHA-256 over the scope and ordered frames, including a final seal. The host
+must protect stored bytes against disclosure, replacement and rollback.
+
+`recover` rejects foreign images. On damage, `local` exposes the verified
+prefix and the first suspect byte offset. Retain the original for recovery.
+The engine blocks append, replacement and replay of a damaged journal.
+Supply a fresh, unexpired write grant and matching P02 projection on each
+reconnect. A changed head freezes a local branch for explicit resolution.
+Persist that branch before closing. Replay only offers a conditional save
+against the pinned base and never consumes edits. No desktop or upload wiring.
+
+Run `cargo test --locked -p setjoin-office --lib office_offline_journal::`
+in `server/` for recovery, isolation and reconnect cases.
+
 ## Basic PPTX transitions (#1141)
 
 `pptx_basic_transition::TransitionSpec::new` validates the 30 Stage A variants
