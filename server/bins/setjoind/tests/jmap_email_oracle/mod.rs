@@ -3,6 +3,7 @@
 mod cases;
 use crate::{jmap_checks as wire, jmap_effects as effects};
 mod expected;
+mod preflight;
 mod storage;
 mod transfer;
 use common::commit::CommitCut;

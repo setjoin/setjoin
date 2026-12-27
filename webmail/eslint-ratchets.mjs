@@ -706,7 +706,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/lib/stores/inboxStore.svelte.ts": {
 		"occurrences": [
 			"new Date(r.receivedAt)",
-			"new Date(r.receivedAt)",
 			"new Date(b.receivedAt!)",
 			"new Date(a.receivedAt!)",
 			"new Date(a.receivedAt ?? 0)",

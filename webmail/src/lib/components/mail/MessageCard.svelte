@@ -213,6 +213,9 @@
 	const mono = $derived(isMonoBody(email));
 	const senderName = $derived(email.from?.[0]?.name || email.from?.[0]?.email || 'Unknown');
 	const senderEmail = $derived(email.from?.[0]?.email ?? '');
+	const agent = $derived(email.sender?.[0]?.email);
+	const senderLabel = $derived(agent && senderEmail && agent !== senderEmail
+		? `${agent} · ${t('compose.on_behalf_of', { name: senderName })}` : senderName);
 	const showExternalLabel = $derived(
 		$effectiveCaps.externalLabels && email.isExternal === true,
 	);
@@ -372,7 +375,7 @@
 			>
 				<div class="sj-reading-body__sender-info">
 					<div class="sj-reading-body__sender-line1">
-						<span class="sj-reading-body__sender-name">{senderName}</span>
+						<span class="sj-reading-body__sender-name">{senderLabel}</span>
 						{#if showExternalLabel}
 							<Badge variant="warning" label={t('mail.external_label')} />
 						{/if}
@@ -690,7 +693,7 @@
 		<!-- Collapsed: one-line summary header. -->
 		<button class="sj-msg-card__summary" onclick={onToggle} aria-expanded="false">
 			<Avatar name={senderName} size="sm" external={email.isExternal === true} />
-			<span class="sj-msg-card__summary-name">{senderName}</span>
+			<span class="sj-msg-card__summary-name">{senderLabel}</span>
 			{#if showExternalLabel}
 				<Badge variant="warning" label={t('mail.external_label')} />
 			{/if}

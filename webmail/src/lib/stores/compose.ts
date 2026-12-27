@@ -16,10 +16,11 @@ export interface ComposeOpts {
 	cc?: string;
 	bcc?: string;
 	from?: string;
+	delegateMode?: 'send_as' | 'send_on_behalf';
 	/** #13 shared-mailbox use-surface: the delegated mailbox's accountId when
 	 *  composing FROM a shared-mailbox workspace — threads through ComposeStore
-	 *  to mailboxGet/Email-set/EmailSubmission-set so the draft/send/Sent-copy
-	 *  all land in the SHARED mailbox, not the caller's own. Absent = personal. */
+	 *  to scope mailbox reads and submission. The server determines Sent
+	 *  copy placement from mailbox policy. Absent = personal. */
 	accountId?: string;
 	replyToAddr?: string;
 	subject?: string;
@@ -52,6 +53,7 @@ export interface ComposeLiveSnapshot {
 	cc: string;
 	bcc: string;
 	from: string;
+	delegateMode?: ComposeOpts['delegateMode'];
 	accountId: string | null;
 	replyToAddr: string;
 	subject: string;
@@ -68,7 +70,8 @@ export interface ComposeLiveSnapshot {
 	editingDraftId: string | null;
 }
 
-export type ComposeSnapshotReader = () => ComposeLiveSnapshot;
+// A mounted editor can suppress recovery while an accepted send awaits Undo.
+export type ComposeSnapshotReader = () => ComposeLiveSnapshot | null;
 
 /** Gmail-style multi-compose cap. A 4th concurrent compose is refused — the caller
  *  toasts and asks the user to close one (design fix, binding). */
@@ -108,6 +111,7 @@ function createComposeStore() {
 			cc: opts.cc ?? '',
 			bcc: opts.bcc ?? '',
 			from: opts.from ?? '',
+			delegateMode: opts.delegateMode,
 			accountId: opts.accountId ?? null,
 			replyToAddr: opts.replyToAddr ?? '',
 			subject: opts.subject ?? '',
@@ -123,6 +127,16 @@ function createComposeStore() {
 			voteResponse: opts.voteResponse ?? '',
 			editingDraftId: opts.draftId ?? null
 		};
+	}
+
+	// A pending inline submission can suppress its snapshot. Keep the ID
+	// alongside the draft so navigation still restores the correct editor.
+	function collectSessionSnapshots() {
+		return get(store).sessions.flatMap(session => {
+			const reader = snapshotReaders.get(session.id);
+			const draft = reader ? reader() : snapshotFromOpts(session.opts);
+			return draft ? [{ id: session.id, draft }] : [];
+		});
 	}
 
 	// Ignore a late request for a closed editor instead of minimizing its peers.
@@ -190,13 +204,10 @@ function createComposeStore() {
 				}
 			};
 		},
+		collectSessionSnapshots,
 		/** Collect live snapshots across all open compose sessions (maximized + minimized). */
 		collectLiveSnapshots(): ComposeLiveSnapshot[] {
-			const sessions = get(store).sessions;
-			return sessions.map((session) => {
-				const reader = snapshotReaders.get(session.id);
-				return reader ? reader() : snapshotFromOpts(session.opts);
-			});
+			return collectSessionSnapshots().map(({ draft }) => draft);
 		},
 		/** Minimize a session to the dock. No id → minimize the current maximized one. */
 		minimize(id?: number) {
