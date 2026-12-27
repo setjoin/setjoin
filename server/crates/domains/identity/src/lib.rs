@@ -21,6 +21,7 @@ pub async fn password_policy(exec: &AuthDb) -> Result<Value, StatementFailure> {
         json!({"minLength":min_length,"maxBytes":72,"requireUppercase":require_uppercase,"requireLowercase":require_lowercase,"requireDigit":require_digit,"requireSpecial":require_special}),
     )
 }
+pub mod magic_link_token_guard;
 pub mod sql;
 
 /// Static typed SQL contract catalog for `setjoin-identity` (#546d).
