@@ -47,6 +47,7 @@ pub mod mailbox_oof_external_ban_guard;
 pub mod mailbox_oof_external_cap_guard;
 pub mod mailbox_quota;
 pub mod mailbox_quota_warn_guard;
+pub mod mailbox_retention_hold_pin_guard;
 pub mod mailbox_retention_tag_cap_guard;
 pub mod mailbox_retention_tag_floor_guard;
 pub mod mailbox_send_as_audit_guard;

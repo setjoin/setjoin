@@ -13,6 +13,7 @@ pub mod guest_domain_block_fence_guard;
 pub mod guest_domain_expire_guard;
 pub mod guest_external_sharing_guard;
 pub mod guest_federation_trust_guard;
+pub mod guest_file_download_cap_guard;
 pub mod guest_file_share_cap_guard;
 pub mod guest_idle_reauth_ttl_guard;
 pub mod guest_invite_expiry_guard;

@@ -8,6 +8,7 @@
 //! The HTTP wire crate defines input validation and Problem Details.
 #![forbid(unsafe_code)]
 pub mod arc_chain_depth_guard;
+pub mod arc_chain_order_pin_guard;
 pub mod arc_chain_seal_guard;
 pub mod arc_chain_validator;
 pub mod arc_instance_chain_cap_guard;
