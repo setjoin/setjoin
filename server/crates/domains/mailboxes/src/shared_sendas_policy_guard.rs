@@ -207,6 +207,9 @@ impl SharedSendAsPolicyGuard {
         live: Option<Snapshot<'_>>,
         now: i64,
     ) -> Result<(), Denial> {
+        if let Some(snapshot) = live {
+            self.apply_fence(snapshot)?;
+        }
         Session::from(user).require_direct_user(
             self.mailbox.tenant_id,
             (mailbox.actor(), mailbox.generation()),
@@ -266,9 +269,6 @@ impl SharedSendAsPolicyGuard {
         if !(0..=MAX_TIME).contains(&now) {
             return Err(Denial::InvalidTime);
         }
-        if live.delegate.guest || live.delegate.agent {
-            return Err(Denial::Forbidden);
-        }
         if let Some(end) = live.grant.expires_at {
             if !(0..=MAX_TIME).contains(&end) {
                 return Err(Denial::InvalidTime);
@@ -277,6 +277,9 @@ impl SharedSendAsPolicyGuard {
                 self.terminal = Some(Denial::Expired);
                 return Err(Denial::Expired);
             }
+        }
+        if live.delegate.guest || live.delegate.agent {
+            return Err(Denial::Forbidden);
         }
         // The broad submission capability also admits Owner and FullAccess.
         let permission = match self.mode {

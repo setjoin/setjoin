@@ -155,6 +155,22 @@ impl RetentionDeleteBlockGuard {
         })
     }
 
+    /// Restore or record durable preservation evidence without live principals.
+    /// Verifies the binding before updating `preserved` or `floor_days`.
+    pub fn observe(&mut self, live: Snapshot) -> Result<(), Denial> {
+        if live.binding != self.binding {
+            return Err(Denial::Forbidden);
+        }
+        self.preserved |= live.locked
+            || live
+                .holds
+                .is_some_and(|h| h.litigation || h.in_place || h.retention_lock);
+        if self.preserved && (self.floor_days..=self.maximum_days).contains(&live.retention_days) {
+            self.floor_days = live.retention_days;
+        }
+        Ok(())
+    }
+
     /// Use fresh, sealed principals from the same request for every decision.
     pub fn evaluate(
         &mut self,
@@ -164,6 +180,7 @@ impl RetentionDeleteBlockGuard {
         operation: Operation,
         now: i64,
     ) -> Result<Decision, Denial> {
+        self.observe(live)?;
         let tenant = self.binding.item.tenant_id;
         require_direct_user(
             (user.user(), user.generation()),
@@ -199,20 +216,10 @@ impl RetentionDeleteBlockGuard {
         operation: Operation,
         now: i64,
     ) -> Result<Decision, Denial> {
-        if live.binding != self.binding {
-            return Err(Denial::Forbidden);
-        }
-        self.preserved |= live.locked
-            || live
-                .holds
-                .is_some_and(|h| h.litigation || h.in_place || h.retention_lock);
-
+        self.observe(live)?;
         // The ceiling was checked against the immutable start at construction.
         // Remember a stronger protected duration even on a refused request.
         if self.preserved {
-            if (self.floor_days..=self.maximum_days).contains(&live.retention_days) {
-                self.floor_days = live.retention_days;
-            }
             if !matches!(operation, Operation::Extend { retention_days } if retention_days > self.floor_days)
             {
                 // A refused purge must not let a later extension rewind time.

@@ -268,7 +268,9 @@ impl GuestReverifyCadenceGuard {
         })
     }
 
-    fn observe(&mut self, live: LiveGuest, now: i64) -> Result<(), Denial> {
+    /// Record or rehydrate trusted lifecycle evidence without live principals.
+    /// Verifies binding first so foreign snapshots cannot probe or set latches.
+    pub fn observe(&mut self, live: LiveGuest, now: i64) -> Result<(), Denial> {
         if live.binding != self.binding {
             return Err(Denial::Forbidden);
         }
@@ -303,11 +305,19 @@ impl GuestReverifyCadenceGuard {
         if matches!(self.state, State::Suspended) {
             return Err(Denial::Suspended);
         }
-        if !(self.last_seen_secs..=MAX_UTC_SECS).contains(&now)
-            || live
-                .expires_at_secs
-                .is_some_and(|end| !(0..=MAX_UTC_SECS).contains(&end))
+        if live.status != GuestStatus::Active
+            || !matches!(live.sponsor, Some(SponsorStatus::Active))
         {
+            self.state = State::Suspended;
+            return Err(Denial::Suspended);
+        }
+        if let Some(end) = live.expires_at_secs {
+            if !(0..=MAX_UTC_SECS).contains(&end) {
+                return Err(Denial::InvalidTime);
+            }
+            self.expires_at_secs = Some(self.expires_at_secs.map_or(end, |old| old.min(end)));
+        }
+        if !(self.last_seen_secs..=MAX_UTC_SECS).contains(&now) {
             return Err(Denial::InvalidTime);
         }
         Ok(())
@@ -330,15 +340,9 @@ impl GuestReverifyCadenceGuard {
             Action::Attest => Some(policy.window(now)?),
         };
         authorize()?;
-        if live.status != GuestStatus::Active
-            || !matches!(live.sponsor, Some(SponsorStatus::Active))
-            || now >= window.suspend_at_secs
-        {
+        if now >= window.suspend_at_secs {
             self.state = State::Suspended;
             return Err(Denial::Suspended);
-        }
-        if let Some(end) = live.expires_at_secs {
-            self.expires_at_secs = Some(self.expires_at_secs.map_or(end, |old| old.min(end)));
         }
         self.last_seen_secs = now;
         if let Some(next) = next {

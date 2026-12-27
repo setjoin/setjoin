@@ -133,6 +133,27 @@ impl Guard {
         })
     }
 
+    /// Record trusted lifecycle evidence without needing live principals.
+    /// Binding is checked first so foreign snapshots cannot read or set latches.
+    pub fn observe(&mut self, live: Snapshot<'_>) -> Result<(), Denial> {
+        if live.binding != self.binding {
+            return Err(Denial::AccessDenied);
+        }
+        if let Some(reason) = self.terminal {
+            return Err(reason);
+        }
+        if live.legal_hold {
+            return self.latch(Denial::LegalHold);
+        }
+        if live.immutable {
+            return self.latch(Denial::Immutable);
+        }
+        if matches!(live.grant, Grant::Revoked) || live.revoked {
+            return self.latch(Denial::Revoked);
+        }
+        Ok(())
+    }
+
     /// Admission applies only to this command and locked snapshot. Purge
     /// only matching deleted rows. CLOSE suppresses individual removals.
     pub fn check(
@@ -143,8 +164,10 @@ impl Guard {
         command: Command<'_>,
         now: i64,
     ) -> Result<(), Denial> {
-        live.binding.verify(user, mailbox)?;
-        self.admit(live, command, now, || require_direct_user(user, mailbox))
+        self.admit(live, command, now, || {
+            live.binding.verify(user, mailbox)?;
+            require_direct_user(user, mailbox)
+        })
     }
 
     fn admit(
@@ -154,19 +177,11 @@ impl Guard {
         now: i64,
         eligible: impl FnOnce() -> Result<(), Denial>,
     ) -> Result<(), Denial> {
-        if live.binding != self.binding {
-            return Err(Denial::AccessDenied);
-        }
-        if let Some(reason) = self.terminal {
-            return Err(reason);
-        }
         // Matching terminal evidence survives a bad clock, lost authority,
         // invalid policy or malformed command. Never replace the first veto.
+        self.observe(live)?;
         let rights = match live.grant {
             Grant::Revoked => return self.latch(Denial::Revoked),
-            Grant::Active(_) if live.revoked => return self.latch(Denial::Revoked),
-            Grant::Active(_) if live.legal_hold => return self.latch(Denial::LegalHold),
-            Grant::Active(_) if live.immutable => return self.latch(Denial::Immutable),
             Grant::Active(rights) => rights,
         };
         eligible()?;
