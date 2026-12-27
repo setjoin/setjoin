@@ -173,35 +173,28 @@ const MAX_SUBSCRIPTION_IDS: usize = 100;
 const MAX_FOLDERS: usize = 100;
 
 fn decode(body: &[u8]) -> Result<EwsRequest<'_>, StatusCode> {
-    // The shared classifier stops at an unknown Body operation. It validates
-    // the prefix, declaration and forbidden markup, but only a complete
-    // operation decoder can admit the document.
-    match ews_soap::classify_request(body) {
-        Ok(ews_soap::Operation::GetUserAvailability) | Err(SoapError::UnsupportedOperation) => {}
-        Ok(_) => return Err(StatusCode::NOT_IMPLEMENTED),
+    use ews_soap::Operation::*;
+    let operation = match ews_soap::classify_request(body) {
+        Ok(operation) => operation,
+        Err(SoapError::UnsupportedOperation) => return Err(StatusCode::NOT_IMPLEMENTED),
         Err(SoapError::TooLarge) => return Err(StatusCode::PAYLOAD_TOO_LARGE),
         Err(_) => return Err(BAD),
-    }
+    };
     let mut xml = Soap::body(std::str::from_utf8(body).map_err(|_| BAD)?)?;
-    match xml.name(MESSAGES).ok_or(BAD)? {
-        b"GetUserOofSettings"
-        | b"GetUserOofSettingsRequest"
-        | b"SetUserOofSettings"
-        | b"SetUserOofSettingsRequest" => ews_oof_settings::decode_request(body)
+    match operation {
+        GetUserOofSettings | SetUserOofSettings => ews_oof_settings::decode_request(body)
             .map(EwsRequest::Oof)
             .map_err(|_| BAD),
-        b"GetUserAvailability" | b"GetUserAvailabilityRequest" => {
-            ews_availability::decode_request(body)
-                .map(EwsRequest::Availability)
-                .map_err(|_| BAD)
-        }
-        b"FindConversation" | b"GetConversationItems" => ews_conversation::decode_request(body)
+        GetUserAvailability => ews_availability::decode_request(body)
+            .map(EwsRequest::Availability)
+            .map_err(|_| BAD),
+        FindConversation | GetConversationItems => ews_conversation::decode_request(body)
             .map(EwsRequest::Conversation)
             .map_err(|_| BAD),
-        b"CreateItem" | b"SendItem" => ews_create_item::decode_request(body)
+        CreateItem | SendItem => ews_create_item::decode_request(body)
             .map(EwsRequest::CreateItem)
             .map_err(|_| BAD),
-        b"Subscribe" | b"Unsubscribe" | b"GetEvents" | b"GetStreamingEvents" => {
+        Subscribe | Unsubscribe | GetEvents | GetStreamingEvents => {
             xml.subscription().map(EwsRequest::Subscription)
         }
         _ => Err(StatusCode::NOT_IMPLEMENTED),

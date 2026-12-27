@@ -26,6 +26,7 @@ Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) co
 
 ## Local contracts
 
+- [EWS SOAP classification](crates/http-wire/DOX.md#ews-soap-dispatch) and [mailbox dispatch](crates/http-adapters/DOX.md#exchange-requests) share operation names, tenant-bound admission and fault handling.
 - [Delegated JMAP submission](crates/domains/jmap/DOX.md#identity-and-submission-317-328-356), [SMTP submission](crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501) and attachment transfer use [V017](../sql/DOX.md#delegated-send-v017). Verify with the [A03 backend lanes](../sql/A03_VERIFICATION.md).
 
 - [All Mail](crates/domains/jmap/DOX.md#mail-command-contracts) uses the [V010 query](../sql/DOX.md#all-mail-v010). [Upgrade checks](bins/mailctl/DOX.md#all-mail-rehearsal) verify query identity and recovery.

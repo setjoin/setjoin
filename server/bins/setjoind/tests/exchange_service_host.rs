@@ -21,6 +21,7 @@ use setjoin_authz::{
 };
 use setjoin_contracts::ids::{MailboxId, SpaceId};
 use setjoin_drive::{git_pack_index::ObjectId, git_smart_http::ObjectFormat};
+use setjoin_http_adapters::ews_dispatch::MailboxScope;
 use setjoin_http_adapters::{
     autodiscover_oab_dispatch::PublishedBook,
     autodiscover_scp_adapter,
@@ -691,6 +692,14 @@ impl Repository for Host {
 }
 
 impl EwsHost for Host {
+    fn mailbox_scope(&self, _: &MailboxPrincipal) -> Option<MailboxScope> {
+        let scope = self.directory()?.scope;
+        Some(MailboxScope {
+            tenant_id: scope.tenant_id,
+            mailbox: scope.mailbox,
+        })
+    }
+
     async fn current_authority(&self, p: &MailboxPrincipal) -> Option<AuthorityKey> {
         (p == &self.principal).then(|| self.live())
     }

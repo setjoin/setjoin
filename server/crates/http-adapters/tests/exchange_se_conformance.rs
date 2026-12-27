@@ -29,7 +29,7 @@ use setjoin_contracts::ids::{ActorId, Generation, SpaceId};
 use setjoin_http_adapters::autodiscover_oab_dispatch::AutodiscoverOabService;
 use setjoin_http_adapters::drive_git_handler::{RepositoryAccess, LFS_MEDIA_TYPE};
 use setjoin_http_adapters::eas_dispatch::EasDispatchService;
-use setjoin_http_adapters::ews_dispatch::{EwsDispatchService, EwsHost};
+use setjoin_http_adapters::ews_dispatch::{EwsDispatchService, EwsHost, MailboxScope};
 use setjoin_http_adapters::ews_oof_adapter::{DispatchError, EwsRequest};
 use setjoin_http_adapters::exchange_protocol_router::{
     ExchangeProtocolRouter, GitRepository, ProtocolHost, ProtocolSurfaceFlags,
@@ -348,6 +348,10 @@ struct Anonymous;
 
 // Any EWS callback before authentication would disclose mailbox state.
 impl EwsHost for Anonymous {
+    fn mailbox_scope(&self, _: &MailboxPrincipal) -> Option<MailboxScope> {
+        panic!("anonymous mailbox scope lookup")
+    }
+
     async fn current_authority(&self, _: &MailboxPrincipal) -> Option<AuthorityKey> {
         panic!("anonymous authority lookup")
     }

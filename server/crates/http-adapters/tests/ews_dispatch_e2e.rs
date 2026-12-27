@@ -15,7 +15,7 @@ use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_contracts::ids::{ActorId, MailboxId};
 use setjoin_http_adapters::{
     ews_batch_item_ops_adapter as batch, ews_delegate_ops_adapter as delegate,
-    ews_dispatch::{EwsDispatchService, EwsHost},
+    ews_dispatch::{EwsDispatchService, EwsHost, MailboxScope},
     ews_folder_perms_adapter as folder,
     ews_oof_adapter::{DispatchError, EwsRequest},
     ews_streaming_notify_adapter as streaming, Body, ClientIdentity, RequestContext,
@@ -183,14 +183,25 @@ impl Host {
             assert!(reply.headers().contains_key(header::WWW_AUTHENTICATE));
         }
         let bytes = reply.into_body().collect().await.unwrap().to_bytes();
-        if expected.is_client_error() {
-            assert!(bytes.is_empty());
+        let xml = String::from_utf8(bytes.to_vec()).unwrap();
+        if expected == StatusCode::FORBIDDEN {
+            assert!(xml.contains("<s:Fault>"));
+            assert!(xml.contains("<e:ResponseCode>ErrorAccessDenied</e:ResponseCode>"));
+        } else if expected.is_client_error() {
+            assert!(xml.is_empty());
         }
-        String::from_utf8(bytes.to_vec()).unwrap()
+        xml
     }
 }
 
 impl EwsHost for Host {
+    fn mailbox_scope(&self, _: &MailboxPrincipal) -> Option<MailboxScope> {
+        Some(MailboxScope {
+            tenant_id: self.account.domain,
+            mailbox: MailboxId::new(self.account.mailbox).ok()?,
+        })
+    }
+
     async fn current_authority(&self, _: &MailboxPrincipal) -> Option<AuthorityKey> {
         // Resolve the session's mailbox independently of the submitted principal.
         let live = self
@@ -381,7 +392,7 @@ impl EwsHost for Host {
         assert!(rights.change_permissions && rights.folder_visible);
         assert!(!rights.send_as && !rights.send_on_behalf);
         Ok(envelope(&format!(
-            "<m:GetFolderResponse><t:EffectiveRights>\
+            "<m:GetFolderResponse><m:ResponseCode>NoError</m:ResponseCode><t:EffectiveRights>\
             <t:CreateContents>{}</t:CreateContents></t:EffectiveRights></m:GetFolderResponse>",
             rights.create_items
         )))
@@ -434,7 +445,8 @@ async fn mailbox_lifecycle_replays_each_read_once_and_attributes_the_draft() {
             let body = host
                 .post(&host.principal, operation, StatusCode::NOT_IMPLEMENTED)
                 .await;
-            assert!(body.is_empty());
+            assert!(body.contains("<s:Fault>"));
+            assert!(body.contains("<e:ResponseCode>ErrorUnsupported</e:ResponseCode>"));
         }
         assert_eq!(
             *host.reads.lock().unwrap(),

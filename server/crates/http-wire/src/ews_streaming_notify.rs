@@ -508,12 +508,10 @@ pub fn decode_request(body: &[u8]) -> Result<GetStreamingEvents<'_>, Error> {
     if body.len() > MAX_REQUEST_BYTES {
         return Err(Error::Soap(SoapError::TooLarge));
     }
-    // The shared classifier verifies the declaration, character set and
-    // forbidden markup, but stops at an unsupported operation's start tag.
-    match ews_soap::classify_request(body) {
-        Err(SoapError::UnsupportedOperation) => {}
-        Err(error) => return Err(Error::Soap(error)),
-        Ok(_) => return Err(InvalidRequest),
+    if ews_soap::classify_request(body).map_err(Error::Soap)?
+        != ews_soap::Operation::GetStreamingEvents
+    {
+        return Err(InvalidRequest);
     }
     let text = std::str::from_utf8(body).map_err(|_| InvalidRequest)?;
     if text.contains('&') || text.contains("]]>") {
