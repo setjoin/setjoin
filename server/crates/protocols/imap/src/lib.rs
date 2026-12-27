@@ -3,6 +3,7 @@
 //! scoped principal and selected mailbox.
 pub mod acl_admin_guard;
 pub mod acl_rights_matrix;
+pub mod annotate_metadata_cap_guard;
 mod append;
 pub mod append_literal_cap_guard;
 pub mod appendlimit_guard;

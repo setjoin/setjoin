@@ -37,6 +37,7 @@ pub mod login;
 
 pub mod backup_code_consume_guard;
 pub mod bootstrap;
+pub mod device_reg_attest_guard;
 pub mod device_trust;
 pub mod impersonation;
 pub mod issuance;
