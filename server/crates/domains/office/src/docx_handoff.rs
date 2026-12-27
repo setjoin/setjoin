@@ -151,7 +151,7 @@ impl<'a> DocxHandoff<'a> {
         {
             return Err(DocxError::InvalidLaunch);
         }
-        if bytes.len() > LIMITS.max_package_bytes || launch["size"] != bytes.len() {
+        if launch["size"] != bytes.len() {
             return Err(DocxError::SourceMismatch);
         }
         // The sealed writable launch supplied these bytes. It does not attest
@@ -185,10 +185,10 @@ impl<'a> DocxHandoff<'a> {
         if launch["contentSha256"] != source_sha {
             return Err(DocxError::SourceMismatch);
         }
-        let document = editable(bytes)?;
         if report.outcome != AdmissionOutcome::Editable {
             return Err(DocxError::Preflight(report.reasons));
         }
+        let document = editable(bytes)?;
         let (remaining, prefix) = xml_budget(bytes)?;
         // A self-closing paragraph can gain </p>, <r>...</r> and <t>...</t>.
         // Each break or tab may also close and reopen a preserved text span.

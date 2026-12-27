@@ -226,8 +226,9 @@ approval. Preserve the original and save edits only to a new version after
 checking live authority and the base again.
 
 Run `cargo test --locked -p setjoin-mailctl --test suite_misc strict_json_responses_and_requests`
-on a GitHub-hosted Linux runner. The process fixture checks all four outcomes
-and byte preservation. Native Office LTSC 2024 comparison remains pending.
+on a GitHub-hosted Linux runner. The process fixture checks all four outcomes,
+byte preservation and rejection of symlinks and oversized files for both inputs.
+Native Office LTSC 2024 comparison remains pending.
 
 ## Offline tools (#355)
 

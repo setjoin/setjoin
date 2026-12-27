@@ -1675,8 +1675,10 @@ fn walk_elements(
     let mut buffer = Vec::new();
     let mut depth: usize = 0;
     let mut saw_root = false;
+    let mut first_event = true;
     loop {
         match reader.read_event_into(&mut buffer) {
+            Ok(Event::Decl(_)) if !first_event => return Err(()),
             Ok(Event::Start(_) | Event::Empty(_)) if depth == 0 && saw_root => return Err(()),
             Ok(Event::Text(text)) if depth == 0 => {
                 let bytes: &[u8] = text.as_ref();
@@ -1717,6 +1719,7 @@ fn walk_elements(
             Err(_) => return Err(()),
             _ => {}
         }
+        first_event = false;
         buffer.clear();
     }
     Ok(())
@@ -1921,26 +1924,43 @@ fn parse_ooxml_root(xml: &[u8]) -> Result<(OfficeFamily, OoxmlVersion), RootErro
 }
 
 fn classify_main_content_type(content_type: &str) -> Option<(OfficeFamily, OoxmlVariant)> {
-    let base = media_type_base(content_type).to_ascii_lowercase();
-    let family = if base.contains("wordprocessingml") || base.contains("ms-word") {
-        OfficeFamily::Word
-    } else if base.contains("spreadsheetml") || base.contains("ms-excel") {
-        OfficeFamily::Sheet
-    } else if base.contains("presentationml") || base.contains("ms-powerpoint") {
-        OfficeFamily::Presentation
-    } else {
-        return None;
-    };
-    let variant = if base.contains("macroenabled") {
-        OoxmlVariant::MacroEnabled
-    } else if base.contains("template") {
-        OoxmlVariant::Template
-    } else if base.contains("slideshow") {
-        OoxmlVariant::Slideshow
-    } else {
-        OoxmlVariant::Document
-    };
-    Some((family, variant))
+    use OfficeFamily::{Presentation, Sheet, Word};
+    use OoxmlVariant::{Document, MacroEnabled, Slideshow, Template};
+
+    // ContentTypes normalizes overrides and defaults to lowercase.
+    Some(match media_type_base(content_type) {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" => {
+            (Word, Document)
+        }
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml" => {
+            (Word, Template)
+        }
+        "application/vnd.ms-word.document.macroenabled.main+xml"
+        | "application/vnd.ms-word.template.macroenabledtemplate.main+xml" => (Word, MacroEnabled),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" => {
+            (Sheet, Document)
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml" => {
+            (Sheet, Template)
+        }
+        "application/vnd.ms-excel.sheet.macroenabled.main+xml"
+        | "application/vnd.ms-excel.template.macroenabled.main+xml" => (Sheet, MacroEnabled),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml" => {
+            (Presentation, Document)
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml" => {
+            (Presentation, Template)
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml" => {
+            (Presentation, Slideshow)
+        }
+        "application/vnd.ms-powerpoint.presentation.macroenabled.main+xml"
+        | "application/vnd.ms-powerpoint.template.macroenabled.main+xml"
+        | "application/vnd.ms-powerpoint.slideshow.macroenabled.main+xml" => {
+            (Presentation, MacroEnabled)
+        }
+        _ => return None,
+    })
 }
 
 // ── Active-content and protection scans ────────────────────────────────────

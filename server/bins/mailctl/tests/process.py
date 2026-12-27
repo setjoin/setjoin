@@ -111,6 +111,8 @@ def observe(binary, case):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(base64.b64decode(body))
                 path.chmod(case.get("file_modes", {}).get(name, 0o600))
+            for name, size in case.get("file_sizes", {}).items():
+                os.truncate(Path(home, name), size)
             for name, destination in case.get("symlinks", {}).items():
                 Path(home, name).symlink_to(Path(home, destination))
             args = [
@@ -427,6 +429,27 @@ def office_inspection(binary):
         assert report["fallbacks"] == fallbacks
         assert report["writeback"]["overwriteOriginal"] is False
         assert report["writeback"]["permitted"] == (expected == "editable")
+        if expected == "editable":
+            office_input_rejections(binary, json.dumps(facts), encoded)
+
+
+def office_input_rejections(binary, facts, copy):
+    inputs = {
+        "files": {"facts.json": facts},
+        "binary_files": {"copy": copy},
+    }
+    args = ["office", "inspect", "$HOME/facts.json", "$HOME/copy"]
+    limits = ((2, "facts.json", 16 * 1024), (3, "copy", 20 * 1024 * 1024))
+    for index, name, limit in limits:
+        linked = args.copy()
+        linked[index] = "$HOME/link"
+        got = observe(binary, {**inputs, "args": linked, "symlinks": {"link": name}})
+        assert got["exit"] == 1 and "expected a regular file" in got["stderr"], got
+        assert not got["stdout"] and not got["requests"], got
+
+        got = observe(binary, {**inputs, "args": args, "file_sizes": {name: limit + 1}})
+        assert got["exit"] == 1 and "size limit exceeded" in got["stderr"], got
+        assert not got["stdout"] and not got["requests"], got
 
 
 def main():

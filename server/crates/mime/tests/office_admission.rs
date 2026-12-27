@@ -575,6 +575,44 @@ fn only_the_namespace_bound_to_the_root_identifies_the_format() {
 }
 
 #[test]
+fn main_part_requires_an_exact_media_type_before_parameters() {
+    let valid = docx_with_content_type(&format!("{}; charset=utf-8", WORD_CT.to_uppercase()));
+    assert_eq!(
+        run("valid.docx", &valid).outcome,
+        AdmissionOutcome::Editable
+    );
+    for content_type in [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml; charset=utf-8",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml.extra",
+        "application/xml; type=application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    ] {
+        let bytes = docx_with_content_type(content_type);
+        assert_blocked(&run("wrong.docx", &bytes), AdmissionReason::ContentTypeMismatch);
+    }
+}
+
+#[test]
+fn xml_declaration_is_only_allowed_once_at_the_start() {
+    let decl = r#"<?xml version="1.0"?>"#;
+    let root = format!(r#"<document xmlns="{WORD_NS}"><body/></document>"#);
+    let valid = docx_with_main(format!("{decl}{root}").as_bytes());
+    assert_eq!(
+        run("valid.docx", &valid).outcome,
+        AdmissionOutcome::Editable
+    );
+    for xml in [
+        format!("{root}{decl}"),
+        format!("{decl}{decl}{root}"),
+        format!("<!--comment-->{decl}{root}"),
+        format!(" {decl}{root}"),
+        root.replace("<body/>", decl),
+    ] {
+        let bytes = docx_with_main(xml.as_bytes());
+        assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
 fn word_fields_in_main_and_secondary_parts_never_activate() {
     let main = format!(
         r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:fldSimple w:instr="DDEAUTO synthetic"/></w:body></w:document>"#

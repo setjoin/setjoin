@@ -206,13 +206,23 @@ fn b01_never_flattens_review_markup_anchors_or_unknown_parts() {
 #[test]
 fn corrupt_truncated_and_oversized_packages_are_never_editable() {
     let large_xml = package(&" ".repeat(LIMITS.max_document_xml_bytes), None);
-    for bytes in [vec![1, 2, 3], package("<w:p>", None), large_xml] {
+    // B01 has its own XML limit, but P01 must report the compression limit first.
+    assert!(matches!(editable(&large_xml), Err(DocxError::Open(_))));
+    for (bytes, reason) in [
+        (vec![1, 2, 3], AdmissionReason::FormatMismatch),
+        (package("<w:p>", None), AdmissionReason::InvalidXml),
+        (large_xml, AdmissionReason::ZipCompressionRatioExceeded),
+    ] {
         assert!(matches!(
             DocxHandoff::open(&launch(&bytes, 1), &bytes),
-            Err(DocxError::Open(_))
+            Err(DocxError::Preflight(reasons)) if reasons.contains(&reason)
         ));
     }
     let bytes = vec![0; LIMITS.max_package_bytes + 1];
+    assert!(matches!(
+        DocxHandoff::open(&launch(&bytes, 1), &bytes),
+        Err(DocxError::Preflight(reasons)) if reasons.contains(&AdmissionReason::InputTooLarge)
+    ));
     assert!(matches!(
         DocxHandoff::open(&launch(&[], 1), &bytes),
         Err(DocxError::SourceMismatch)

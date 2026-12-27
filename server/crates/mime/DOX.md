@@ -70,7 +70,9 @@ The candidate verifies real ZIP entries (CRC, declared size and actual
 decompressed bytes), package/content-type and relationship structure,
 Strict/Transitional namespaces, and protection markers. Only the namespace
 declaration bound to the main root name determines the family and version.
-The XML element walker rejects multiple roots and trailing content.
+The main part must match a recognized main media type exactly after removing
+parameters and normalizing case. The XML element walker allows a single optional
+XML declaration at the start and rejects multiple roots and trailing content.
 Word field instructions and delimiters in the main part, conventional Word
 XML parts and WordprocessingML XML content types require external handling.
 The scanner matches the base media type even when parameters follow it and
