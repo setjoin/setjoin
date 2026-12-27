@@ -45,7 +45,7 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
     (&s[..end], true)
 }
 
-fn is_dangerous_unicode(c: char) -> bool {
+pub(crate) fn is_dangerous_unicode(c: char) -> bool {
     matches!(
         c,
         '\u{202A}'..='\u{202E}'
