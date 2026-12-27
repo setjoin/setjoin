@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod exchange_nspi;
+mod exchange_tls;
 
 use exchange_nspi::PATH as NSPI;
 use hyper::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, WWW_AUTHENTICATE};
@@ -115,7 +116,7 @@ impl Intercept for Spa {
 fn gateway(budget: u64) -> Gateway {
     Gateway::new(
         Config {
-            trusted_proxies: Default::default(),
+            trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("127.0.0.1").unwrap(),
             upstream_header_timeout: Duration::from_secs(5),
             edge_limit: Some(EdgeLimit::new(Limiter::new(budget, u64::MAX))),
         },
@@ -136,11 +137,14 @@ impl Server {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(gateway.serve_until(listener, async {
+        let (frontend, root) = exchange_tls::frontend();
+        let task = tokio::spawn(gateway.serve_tls_until(listener, frontend, async {
             let _ = done.await;
         }));
         let client = Client::builder()
             .no_proxy()
+            .resolve("localhost", addr)
+            .add_root_certificate(root)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
@@ -155,7 +159,10 @@ impl Server {
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.client
-            .request(method, format!("http://{}{path}", self.addr))
+            .request(
+                method,
+                format!("https://localhost:{}{path}", self.addr.port()),
+            )
             .header("origin", "https://other.example.org")
     }
 
@@ -191,11 +198,12 @@ async fn off_hides_methods_even_with_spa_and_cross_site_origin() {
     }
     // A same-origin POST reaches the disabled mount without a CSRF refusal.
     for path in [MAPI, NSPI] {
-        let url = format!("http://{}{path}", server.addr);
+        let origin = format!("https://localhost:{}", server.addr.port());
+        let url = format!("{origin}{path}");
         let reply = server
             .client
             .post(url)
-            .header("origin", format!("http://{}", server.addr))
+            .header("origin", origin)
             .send()
             .await
             .unwrap();
@@ -216,6 +224,35 @@ async fn off_hides_methods_even_with_spa_and_cross_site_origin() {
         "spa"
     );
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn plaintext_cannot_enable_exchange_even_with_a_forwarded_scheme() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let gateway = gateway(100).with_exchange_protocols(ProtocolSurfaceFlags::ALL);
+    let task = tokio::spawn(gateway.serve_until(listener, async {
+        let _ = done.await;
+    }));
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for path in PATHS {
+        let reply = client
+            .get(format!("http://{addr}{path}"))
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 404, "{path}");
+        assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+    }
+    drop(client);
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }
 
 fn challenge(path: &str) -> &'static str {
@@ -679,8 +716,13 @@ impl ProtocolHost for Host {
 }
 
 async fn success(req: RequestBuilder, media: &str) -> bytes::Bytes {
-    let reply = req.send().await.unwrap();
+    let reply = req
+        .header("x-request-id", "exchange-mount")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(reply.status(), 200, "{}", reply.url());
+    assert_eq!(reply.headers()["x-request-id"], "exchange-mount");
     assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
     assert!(reply.headers()[CACHE_CONTROL]
         .to_str()
@@ -730,8 +772,13 @@ fn mapi_request(req: RequestBuilder, kind: mapi_http::RequestType) -> RequestBui
 }
 
 async fn denied(path: &str, req: RequestBuilder, status: u16) {
-    let reply = req.send().await.unwrap();
+    let reply = req
+        .header("x-request-id", "exchange-denied")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(reply.status(), status, "{path}");
+    assert_eq!(reply.headers()["x-request-id"], "exchange-denied");
     assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
     assert!(!reply.headers().contains_key(ALLOW));
     assert!(!reply.headers().contains_key(CONTENT_TYPE));
@@ -804,7 +851,11 @@ async fn mapi_rejects_mismatched_live_grants_and_sealed_principals() {
 #[tokio::test]
 async fn nspi_requires_directory_verbs_and_a_live_binding() {
     let (provider, server) = Provider::new(mailbox_principal().await).mount().await;
-    let post = |path| server.request(Method::POST, path).bearer_auth(&provider.token);
+    let post = |path| {
+        server
+            .request(Method::POST, path)
+            .bearer_auth(&provider.token)
+    };
     let path = "/MaPi/NsPi?MailboxId=other%40example.org";
     let reply = server
         .request(Method::GET, path)

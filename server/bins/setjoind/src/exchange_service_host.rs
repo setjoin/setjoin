@@ -1,5 +1,5 @@
-//! Request-scoped Exchange and Drive Git services. The gateway supports
-//! Autodiscover, EWS and MAPI. All other services require full HTTP dispatch.
+//! Request-scoped Exchange and Drive Git services. Production and explicit
+//! service hosts share full HTTP dispatch after independent admission.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
@@ -100,6 +100,17 @@ pub trait ServiceHost: ProtocolHost + Send + Sync + 'static {
 pub struct ServiceExchangeHostProvider<B> {
     authority: Option<Arc<dyn AuthAuthority>>,
     backend: Option<Arc<B>>,
+}
+
+/// Preserve the request stream when erasing an explicitly supplied backend.
+pub(crate) trait ExchangeService: Send + Sync {
+    fn dispatch_request<'a>(
+        &'a self,
+        endpoint: Endpoint<'a>,
+        request: Request<Body>,
+        ctx: &'a RequestContext,
+        id: &'a str,
+    ) -> AuthFuture<'a, Result<Response<Body>, ExchangeDenial>>;
 }
 
 pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -227,8 +238,8 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
         Ok(grant)
     }
 
-    /// Full-request dispatch for hosts that own the HTTP stream. The current
-    /// ExchangeHostProvider callback itself receives headers only.
+    /// Full-request dispatch for hosts that own the HTTP stream. Pass the
+    /// listener's validated HTTP request ID.
     pub async fn dispatch(
         &self,
         router: &ExchangeProtocolRouter,
@@ -248,8 +259,36 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
             ));
         };
         request.headers_mut().remove(COOKIE);
-        let mut grant = self.admit(endpoint, request.headers(), ctx).await?;
-        let host = &mut grant.host;
+        let reply = self.dispatch_request(endpoint, request, ctx, id).await?;
+        Ok(crate::exchange_protocols::with_request_id(reply, id))
+    }
+}
+
+impl<B: ExchangeBackend> ExchangeService for ServiceExchangeHostProvider<B> {
+    fn dispatch_request<'a>(
+        &'a self,
+        endpoint: Endpoint<'a>,
+        request: Request<Body>,
+        ctx: &'a RequestContext,
+        id: &'a str,
+    ) -> AuthFuture<'a, Result<Response<Body>, ExchangeDenial>> {
+        Box::pin(async move {
+            let grant = self.admit(endpoint, request.headers(), ctx).await?;
+            grant.dispatch(endpoint, request, ctx, id).await
+        })
+    }
+}
+
+impl<H: ServiceHost> ServiceGrant<H> {
+    pub(crate) async fn dispatch(
+        mut self,
+        endpoint: Endpoint<'_>,
+        mut request: Request<Body>,
+        ctx: &RequestContext,
+        id: &str,
+    ) -> Result<Response<Body>, ExchangeDenial> {
+        request.extensions_mut().insert(self.authenticated);
+        let host = &mut self.host;
         Ok(match endpoint {
             Endpoint::Autodiscover | Endpoint::Oab(_) => {
                 let settings = host.directory().ok_or(Forbidden)?;
@@ -258,10 +297,10 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
                     .await
             }
             Endpoint::Ews => dispatch_ews(host, request, ctx, id).await?,
-            Endpoint::Mapi => dispatch_mapi(host, grant.current, request).await?,
+            Endpoint::Mapi => dispatch_mapi(host, self.current, request).await?,
             Endpoint::Eas => {
-                let (binding, session) = checked_device(host, grant.current)?;
-                // This is the same singleton header introspected by admit.
+                let (binding, session) = checked_device(host, self.current)?;
+                // This is the same singleton header verified during admission.
                 EasDispatchService { enabled: true }
                     .handle(
                         request,
@@ -275,7 +314,7 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
             }
             Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => DriveGitService {
                 enabled: true,
-                authenticated: Some(grant.authenticated),
+                authenticated: Some(self.authenticated),
             }
             .handle(request, host.repository_backend().ok_or(Forbidden)?)
             .await
@@ -384,7 +423,7 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
 }
 
 impl<H: ServiceHost> ServiceGrant<H> {
-    pub(crate) fn gateway_session(
+    fn gateway_session(
         self,
         endpoint: Endpoint<'_>,
         headers: &HeaderMap,

@@ -91,11 +91,6 @@
       "expect": 0,
       "panic": 0
     },
-    "server/bins/setjoind/src/router.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
     "server/bins/setjoind/src/runtime/routes.rs": {
       "unwrap": 0,
       "expect": 1,

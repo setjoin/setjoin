@@ -83,8 +83,15 @@ async fn exercise(
         ))
     };
     let authorized = || discover(&address).bearer_auth(&token);
-    let reply = authorized().send().await?;
+    let (local, domain) = address.split_once('@').ok_or("invalid fixture address")?;
+    let mixed = format!("{local}@{}", domain.to_ascii_uppercase());
+    let reply = authorized()
+        .header("x-request-id", "discovery-case")
+        .header("x-anchormailbox", &mixed)
+        .send()
+        .await?;
     assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()["x-request-id"], "discovery-case");
     assert_eq!(
         serde_json::from_slice::<Value>(&reply.bytes().await?)?,
         json!({"Protocol":"EWS", "Url":"https://mail.exchange.test/EWS/Exchange.asmx"})
@@ -97,7 +104,8 @@ async fn exercise(
         StatusCode::UNAUTHORIZED,
     )
     .await?;
-    for target in [&other[..], "absent@unknown.test"] {
+    let same_domain = format!("different-{local}@{domain}");
+    for target in [&other[..], &same_domain, "absent@unknown.test"] {
         denied(discover(target).bearer_auth(&token), StatusCode::NOT_FOUND).await?;
         denied(
             client
@@ -132,12 +140,39 @@ async fn exercise(
         )
         .await?;
     }
+    for (method, path) in [
+        (
+            reqwest::Method::POST,
+            "/Microsoft-Server-ActiveSync?Cmd=Provision&DeviceId=Phone7",
+        ),
+        (reqwest::Method::GET, "/OAB/oab.xml"),
+    ] {
+        let request = || {
+            client
+                .request(method.clone(), format!("{base}{path}"))
+                .header("x-request-id", "qualification")
+        };
+        assert_eq!(request().send().await?.status(), StatusCode::UNAUTHORIZED);
+        denied(
+            request()
+                .bearer_auth(&token)
+                .header("x-anchormailbox", &other),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        let reply = request().bearer_auth(&token).send().await?;
+        assert_eq!(reply.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(reply.headers()["x-request-id"], "qualification");
+        assert!(reply.bytes().await?.is_empty());
+    }
     let ews = client.post(format!("{base}/EWS/Exchange.asmx"))
         .bearer_auth(&token)
+        .header("x-request-id", "ews-read")
         .header("content-type", "text/xml")
         .body(r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"><s:Body><m:FindFolder/></s:Body></s:Envelope>"#)
         .send().await?;
     assert_eq!(ews.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(ews.headers()["x-request-id"], "ews-read");
     assert!(ews.text().await?.contains("NotImplemented"));
 
     // Only the authenticated mailbox DN should reach the protocol failure.
@@ -158,8 +193,10 @@ async fn exercise(
         })
         .unwrap();
         client
-            .post(format!("{base}/mapi/emsmdb/"))
+            .post(format!("{base}/MaPi/EmSmDb?MailboxId={mixed}"))
             .bearer_auth(&token)
+            .header("x-anchormailbox", &address)
+            .header("x-request-id", "mapi-connect")
             .header("content-type", mapi_http::CONTENT_TYPE)
             .header("x-requesttype", "Connect")
             .header("x-clientinfo", "{00112233-4455-6677-8899-aabbccddeeff}:1")
@@ -169,6 +206,7 @@ async fn exercise(
     };
     let reply = connect(own).send().await?;
     assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()["x-request-id"], "mapi-connect");
     assert_eq!(reply.headers()["content-type"], mapi_http::CONTENT_TYPE);
     let bytes = reply.bytes().await?;
     let payload = bytes
@@ -182,8 +220,8 @@ async fn exercise(
             status_code: 0x8004_0102
         }
     ));
-    // The gateway's MAPI handler wraps a rejected callback as a failed HTTP operation.
-    denied(connect(foreign), StatusCode::INTERNAL_SERVER_ERROR).await?;
+    // Full request dispatch preserves the adapter's DN denial.
+    denied(connect(foreign), StatusCode::FORBIDDEN).await?;
 
     for enabled in [false, true] {
         assert_eq!(
@@ -263,7 +301,12 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
         return Ok(());
     };
     std::env::set_var("HOSTNAME", "mail.exchange.test");
-    std::env::set_var("SETJOIN_EXCHANGE_PROTOCOLS", "autodiscover,ews,mapi_http");
+    std::env::set_var(
+        "SETJOIN_EXCHANGE_PROTOCOLS",
+        "autodiscover,ews,mapi_http,eas,oab",
+    );
+    std::env::set_var("SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_EAS", "1");
+    std::env::set_var("SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_OAB", "1");
     let owner = db.connect().await?;
     let pool = common::patient_exec(db.app_dsn(), 4)?;
     let role = pool.run_public_read_pipelined(

@@ -1,4 +1,5 @@
 //! Own HTTP transports and ordered dispatch. Concrete handlers live in the adapter crates.
+#![forbid(unsafe_code)]
 
 use crate::{exchange_protocols, http_limits, unmatched, ExchangeHostProvider, RouteTable};
 use setjoin_http_adapters::exchange_protocol_router::{
@@ -97,9 +98,7 @@ impl Gateway {
         mut self,
         include: impl Fn(setjoin_edge_contract::routes::EdgeRoute<'static>) -> bool,
     ) -> Self {
-        let routes = &mut Arc::get_mut(&mut self.shared)
-            .expect("new gateway is unshared")
-            .routes;
+        let routes = &mut Arc::make_mut(&mut self.shared).routes;
         *routes = std::mem::take(routes).with_edge_routes(include);
         self
     }
@@ -171,7 +170,7 @@ impl Gateway {
     /// Listener resource policy, shared by TLS and loopback HTTP.
     pub fn with_http_limits(mut self, limits: http_limits::HttpLimits) -> Result<Self, String> {
         limits.validate()?;
-        let shared = Arc::get_mut(&mut self.shared).expect("new gateway is unshared");
+        let shared = Arc::make_mut(&mut self.shared);
         shared.http_limits = limits;
         shared.connections = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
         Ok(self)
@@ -179,15 +178,13 @@ impl Gateway {
 
     /// Share the process-local trusted-proxy snapshot with config reload.
     pub fn with_configuration(mut self, config: &configuration::Runtime) -> Self {
-        Arc::get_mut(&mut self.shared)
-            .expect("new gateway is unshared")
-            .trusted = config.proxy_rules();
+        Arc::make_mut(&mut self.shared).trusted = config.proxy_rules();
         self
     }
 
     /// Separate Rust identity process for delegated registrations.
     pub fn with_rust_auth_upstream(mut self, uri: Uri) -> Result<Self, String> {
-        let shared = Arc::get_mut(&mut self.shared).expect("new gateway is unshared");
+        let shared = Arc::make_mut(&mut self.shared);
         shared.rust_auth_upstream =
             Some(Upstream::new(uri)?.with_header_timeout(shared.upstream_header_timeout));
         Ok(self)
@@ -198,9 +195,7 @@ impl Gateway {
         mut self,
         authority: Arc<dyn setjoin_authz::auth_authority::AuthAuthority>,
     ) -> Self {
-        Arc::get_mut(&mut self.shared)
-            .expect("new gateway is unshared")
-            .auth_authority = Some(authority);
+        Arc::make_mut(&mut self.shared).auth_authority = Some(authority);
         self
     }
 
@@ -495,11 +490,10 @@ async fn handle(
             req.headers_mut().insert(hyper::header::HOST, authority);
         }
     }
-    let mut identity = forwarded::resolve(
-        peer.ip(),
-        req.headers(),
-        &shared.trusted.read().expect("trusted proxy snapshot"),
-    );
+    let mut identity = match shared.trusted.read() {
+        Ok(trusted) => forwarded::resolve(peer.ip(), req.headers(), &trusted),
+        Err(_) => return proxy::status(StatusCode::SERVICE_UNAVAILABLE, "service unavailable\n"),
+    };
     // shared/clientip: the actual TLS socket is authoritative even for a
     // trusted proxy claiming that the original scheme was plaintext.
     if secure {
@@ -575,8 +569,10 @@ async fn handle(
     // Reserve disabled protocol paths before the SPA and method-specific browser gates.
     // Enabled protocols authenticate exclusively via the Authorization header.
     let exchange = ExchangeProtocolRouter::recognize(req.uri().path()).is_some();
+    // Only the local TLS handshake permits the protocol CSRF exception.
+    // A trusted proxy's forwarded scheme cannot enable a plaintext mount.
     let exchange_enabled =
-        exchange && !auth_listener && shared.exchange_router.matches(req.uri().path());
+        secure && exchange && !auth_listener && shared.exchange_router.matches(req.uri().path());
     let mut csrf_verified = false;
     // Owner-approved security fix 2026-11-05 (#491): the global CSRF gate runs
     // before the over-budget branch. An over-budget request that is not answered
