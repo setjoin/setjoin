@@ -39,5 +39,6 @@ workspace = true
 name = "imap_command_bounds_e2e"
 path = "tests/imap_command_bounds_e2e.rs"
 
+[[test]]
 name = "runtime_guard_chain_e2e"
 path = "tests/runtime_guard_chain_e2e.rs"

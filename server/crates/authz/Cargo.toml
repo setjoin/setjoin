@@ -59,5 +59,6 @@ workspace = true
 name = "authz_policy_edge_e2e"
 path = "tests/authz_policy_edge_e2e.rs"
 
+[[test]]
 name = "runtime_guard_chain_e2e"
 path = "tests/runtime_guard_chain_e2e.rs"
