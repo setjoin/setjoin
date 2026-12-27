@@ -30,6 +30,7 @@ pub mod console;
 pub mod continuous_access_eval_guard;
 pub mod device_cert_pin_guard;
 pub mod device_trust_floor_guard;
+pub mod dm_migration_boundary;
 pub mod exchange;
 pub mod impossible_travel_guard;
 pub mod ip_geo_fence_guard;

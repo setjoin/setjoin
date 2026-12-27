@@ -6,6 +6,17 @@ translates HTTP (one `Intercept`, a method/pattern `action()` table, one `gate()
 authority stays in reducers. The actor comes from the sealed auth context; path ids, query
 strings and bodies name targets and never grant authority.
 
+## DM migration isolation
+
+`dm_migration_boundary::verify_migration` (#1192, H12 Stage A) checks complete
+before/after snapshots in memory. The host supplies stable local IDs and trusted
+external organization and identity mappings separately from the import. Both
+maps default to empty and must be one-to-one, even for unchanged external IDs.
+Private DMs have two local members or a group of at least three. Federated
+threads need both local and external members. Each thread retains its kind,
+exact mapped membership and message count. Public channels, shared destinations
+and overflowing batch totals fail verification. No route or write is enabled.
+
 ## Route ownership
 
 | Slice | Routes | State |
