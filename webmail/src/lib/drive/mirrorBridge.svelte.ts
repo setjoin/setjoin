@@ -14,6 +14,7 @@
 import { getNative, hasCapability } from '$lib/native';
 import { typedFetch } from '$lib/http';
 import { DRIVE_MIRROR_VERSION, type DriveMirrorStatus } from '$lib/native/types';
+import { DriveSyncCoordinator, type DriveSyncRequest } from './sync/coordinator.js';
 
 const EMPTY_STATUS: DriveMirrorStatus = { running: false, paused: false, perSpace: [], issues: [] };
 
@@ -90,6 +91,16 @@ class MirrorBridgeState {
 		if (!this.bridge) return;
 		await this.bridge.setPaused(paused);
 		await this.refresh();
+	}
+
+	/**
+	 * Preflight a captured pass before executing any work. The caller owns the
+	 * per-session ledger and must replace it with the returned resume (null
+	 * discards it). Only the resume stage can authorize a specific action.
+	 * Native resync is a space-wide hint and cannot execute that action.
+	 */
+	runSyncPass(request: DriveSyncRequest) {
+		return DriveSyncCoordinator(request);
 	}
 
 	async resync(spaceId?: number): Promise<void> {

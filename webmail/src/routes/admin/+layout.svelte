@@ -228,7 +228,7 @@
 				{#each sidebarItems as item (item.path)}
 					{#snippet sideIcon()}<Icon name={item.icon} size={16} strokeWidth={1.75} />{/snippet}
 					<SidebarItem
-						label={t(item.label)}
+						label={item.product ? `${item.product} ${t(item.label)}` : t(item.label)}
 						active={item.path === activePath}
 						onclick={() => {
 							goto(item.path);
