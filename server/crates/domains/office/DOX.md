@@ -257,6 +257,21 @@ and audience displays explicitly. Single output is audience-only. Use
 `Screens::Off` for mirrored or uncertain layouts and to release focus on exit.
 Synthetic unit tests cover the in-memory plan. Windows dual-monitor capture
 and PowerPoint LTSC 2024 comparison remain unverified.
+## PPTX slide object copies (D03 Stage A, #1033)
+
+[`pptx_slide_objects::plan_copy`](src/pptx_slide_objects.rs) takes trusted
+[object registries](../../presentation-format/DOX.md#d03-object-model-slice-1033)
+for one tenant, deck, source version and revision. Pass the same snapshot
+twice for duplication. Include enclosing groups and all bound connector
+targets. The plan refuses promotion or detachment and reports copied
+unsupported embeddings as read-only through `degradations()`.
+
+Before further edits, `CopyPlan::verify` checks the entire target against
+the planned IDs, geometry, layers, groups, anchors, editable payloads,
+alt text and reading order. Each slide allows 4,096 objects, 100,000 combined
+cells and chart items, 64 KiB per text field and 4 MiB total text.
+These in-memory checks leave PPTX bytes and Drive unchanged. PowerPoint
+LTSC 2024 comparison remains unverified.
 
 ## Basic PPTX transitions (#1141)
 
