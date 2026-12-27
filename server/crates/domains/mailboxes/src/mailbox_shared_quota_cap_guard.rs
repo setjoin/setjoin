@@ -777,10 +777,7 @@ mod tests {
             ..live()
         };
         for now in [-1, 3, MAX_TIME + 1, i64::MAX] {
-            assert_eq!(
-                g.check(&larger, SEND, now, allow),
-                Err(Denial::InvalidTime)
-            );
+            assert_eq!(g.check(&larger, SEND, now, allow), Err(Denial::InvalidTime));
         }
         for invalid in [
             policy(0, 80, 100),
@@ -803,12 +800,7 @@ mod tests {
                 Err(Denial::InvalidPolicy)
             );
             assert_eq!(
-                g.check(
-                    &larger,
-                    Operation::ChangePolicy(invalid),
-                    MAX_TIME,
-                    allow
-                ),
+                g.check(&larger, Operation::ChangePolicy(invalid), MAX_TIME, allow),
                 Err(Denial::InvalidPolicy)
             );
         }
@@ -825,12 +817,7 @@ mod tests {
             Err(Denial::InvalidPolicy)
         );
         assert_eq!(
-            g.check(
-                &larger,
-                Operation::Receive { bytes: 0 },
-                MAX_TIME,
-                allow
-            ),
+            g.check(&larger, Operation::Receive { bytes: 0 }, MAX_TIME, allow),
             Err(Denial::InvalidUsage)
         );
         let overflow = Snapshot {
