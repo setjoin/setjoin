@@ -1560,6 +1560,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [DOCX Drive handoff guard](crates/domains/office/DOX.md#docx-drive-handoff-guard-p09-stage-a) checks immutable version advances in memory.
 - [Office DOCX slice](crates/office-docx/DOX.md) (`setjoin-office-docx`, #993) — paragraph/run/whitespace round trip, insertion, deletion and explicit mixed-run rewrites. Unsupported content opens read-only. Copy saves enforce compressed and expanded sizes. No runtime wiring. Native Word reopen unverified.
 - [DOCX contract pagination](crates/domains/office/DOX.md#docx-contract-pagination-b02-stage-a-1024) checks synthetic CJK/Latin reflow, paragraph placement and physical print ranges in memory.
+- The [DOCX copy planner](crates/domains/office/DOX.md#docx-independent-copies-b01-stage-a-993) checks B01 source and destination scope, paragraph edits and copy readback in memory.
 - [DOCX complex objects](crates/domains/office/DOX.md#docx-complex-objects-b15-stage-a-1132) checks B15 editability, inert handling and round-trip identity in memory.
 - [Mail merge preview](crates/domains/office/DOX.md#mail-merge-preview-b09-stage-a-1026) checks scoped CSV and XLSX selections and returns isolated previews or row diagnostics in memory.
 - [Document exchange](crates/domains/office/DOX.md#document-exchange-b16-stage-a-1027) binds B16 choices to one Drive version and verifies the original and separate copy in memory.

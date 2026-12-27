@@ -17,6 +17,7 @@ pub mod docx_mail_merge_preview;
 pub mod docx_notes_bibliography;
 pub mod docx_review_merge;
 pub mod docx_review_relay;
+pub mod docx_roundtrip;
 pub mod docx_style_structure;
 pub mod docx_table_pagination;
 pub mod docx_toc_outline;
