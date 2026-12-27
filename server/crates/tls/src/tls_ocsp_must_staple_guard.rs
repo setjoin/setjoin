@@ -893,7 +893,13 @@ mod tests {
         );
         assert_eq!(g.max_window_floor, 100);
         assert_eq!(
-            g.check(&USER, &admin(), response(Status::Good, 100, Some(200)), loose, 100),
+            g.check(
+                &USER,
+                &admin(),
+                response(Status::Good, 100, Some(200)),
+                loose,
+                100
+            ),
             Ok(Decision::Staple)
         );
     }
