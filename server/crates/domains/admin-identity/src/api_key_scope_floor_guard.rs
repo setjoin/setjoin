@@ -67,19 +67,47 @@ pub struct Receipt {
     pub expires_at: i64,
 }
 
-fn scope_class(scope: &str) -> Result<&'static str, Denial> {
-    // Exact catalog membership bounds the string before scanning it. No
-    // normalization, wildcards or unclassified permissions are delegable.
+const AUDIT: u8 = 0b001;
+const SECURITY: u8 = 0b010;
+const SYSTEM: u8 = 0b100;
+
+fn scope_class_mask(scope: &str) -> Result<u8, Denial> {
+    // Exact canonical catalog mapping mirroring roles::PERM_CLASSES.
+    // Never prefix-match permissions; reject users.impersonate and any
+    // unclassified/unknown/wildcard scope fail-closed.
     if !roles::is_known(scope) || scope.contains('*') {
         return Err(Denial::InvalidScopes);
     }
-    match scope.split_once('.') {
-        Some(("audit", _)) => Ok("audit"),
-        Some(("users" | "system", _)) => Ok("system"),
-        Some((
-            "security" | "compliance" | "identity" | "access" | "approvals" | "mam" | "sharing",
-            _,
-        )) => Ok("security"),
+    match scope {
+        "audit.read" | "audit.export" | "mam.read" => Ok(AUDIT),
+        "users.suspend"
+        | "users.password_reset"
+        | "security.write"
+        | "mail.security"
+        | "identity.write"
+        | "mam.write"
+        | "compliance.write"
+        | "access.policy_read"
+        | "access.policy_write"
+        | "approvals.view"
+        | "approvals.manage"
+        | "sharing.read"
+        | "sharing.manage" => Ok(SECURITY),
+        "users.create"
+        | "users.delete"
+        | "domains.read"
+        | "domains.write"
+        | "queue.read"
+        | "queue.write"
+        | "backup.read"
+        | "backup.write"
+        | "system.config"
+        | "system.upgrade"
+        | "mail.pipeline"
+        | "mail.offline_policy"
+        | "reports.read" => Ok(SYSTEM),
+        "users.read" => Ok(SYSTEM | SECURITY | AUDIT),
+        "compliance.read" => Ok(SECURITY | AUDIT),
         _ => Err(Denial::InvalidScopes),
     }
 }
@@ -90,11 +118,12 @@ fn validate_scopes(mut scopes: &[&str]) -> Result<(), Denial> {
     }
     let mut class = None;
     while let Some((&scope, rest)) = scopes.split_first() {
-        let current = scope_class(scope)?;
-        if class.is_some_and(|prior| prior != current) || rest.contains(&scope) {
+        let mask = scope_class_mask(scope)?;
+        let next = class.map_or(mask, |prior| prior & mask);
+        if next == 0 || rest.contains(&scope) {
             return Err(Denial::InvalidScopes);
         }
-        class = Some(current);
+        class = Some(next);
         scopes = rest;
     }
     Ok(())
@@ -430,27 +459,41 @@ mod tests {
 
     #[test]
     fn homogeneous_exact_catalog_sets_allow_equality_and_reordering() {
-        for (class, scopes) in [
-            ("audit", &["audit.read", "audit.export"][..]),
-            ("system", &["users.read", "users.suspend", "system.config"]),
+        for (mask, scopes) in [
+            (AUDIT, &["audit.read", "audit.export", "mam.read"][..]),
+            (SYSTEM, &["users.read", "users.create", "system.config"]),
             (
-                "security",
+                SECURITY,
                 &[
                     "security.write",
                     "compliance.read",
                     "identity.write",
                     READ,
                     "approvals.view",
-                    "mam.read",
+                    "users.suspend",
+                    "users.password_reset",
                     "sharing.manage",
                 ],
             ),
         ] {
             for scope in scopes {
-                assert_eq!(scope_class(scope), Ok(class));
+                assert_ne!(scope_class_mask(scope).unwrap() & mask, 0);
             }
             assert_eq!(check_subset(scopes, scopes), Ok(()));
         }
+        // Reject unclassifiable/impersonation and cross-class SoD mixes.
+        assert_eq!(
+            validate_scopes(&["users.impersonate"]),
+            Err(Denial::InvalidScopes)
+        );
+        assert_eq!(
+            validate_scopes(&["users.suspend", "users.create"]),
+            Err(Denial::InvalidScopes)
+        );
+        assert_eq!(
+            validate_scopes(&["mam.read", "mam.write"]),
+            Err(Denial::InvalidScopes)
+        );
         assert_eq!(check_subset(&[READ, WRITE], &[WRITE, READ]), Ok(()));
         assert_eq!(check_subset(&[READ], &[WRITE, READ]), Ok(()));
         assert_eq!(check_subset(&[READ], &[WRITE]), Err(Denial::Forbidden));

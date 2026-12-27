@@ -21,8 +21,11 @@ pub async fn password_policy(exec: &AuthDb) -> Result<Value, StatementFailure> {
         json!({"minLength":min_length,"maxBytes":72,"requireUppercase":require_uppercase,"requireLowercase":require_lowercase,"requireDigit":require_digit,"requireSpecial":require_special}),
     )
 }
+pub mod magic_link_token_guard;
 pub mod passkey_aaguid_allow_guard;
+pub mod recovery_code_rotate_guard;
 pub mod sql;
+pub mod totp_seed_provision_guard;
 
 /// Static typed SQL contract catalog for `setjoin-identity` (#546d).
 pub const SQL_CONTRACTS: &[setjoin_sql_catalog::SqlContract] = sql::CONTRACTS;
@@ -44,7 +47,6 @@ pub mod password_reset_token_guard;
 pub mod push;
 pub mod totp;
 pub mod totp_replay_window_guard;
-pub mod totp_seed_provision_guard;
 
 pub mod push_delivery;
 

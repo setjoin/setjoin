@@ -274,21 +274,57 @@ impl TotpSeedProvisionGuard {
         if binding.tenant_id != self.tenant_id {
             return Err(Denied);
         }
-        let Some(slot) = self
-            .slots
-            .get_mut(&binding.user_id)
-            .filter(|slot| slot.binding == *binding)
-        else {
-            return (status == Status::Pending).then_some(false).ok_or(Denied);
-        };
-        if slot.status != Status::Pending {
+        if let Some(slot) = self.slots.get_mut(&binding.user_id) {
+            if slot.binding == *binding {
+                if slot.status != Status::Pending {
+                    return Err(Denied);
+                }
+                if status != Status::Pending {
+                    slot.status = status;
+                    return Err(Denied);
+                }
+                return Ok(true);
+            }
+            if status == Status::Pending {
+                return Ok(false);
+            }
+            // Never overwrite an active Pending slot with a foreign binding;
+            // only advance a closed slot's high-water mark when newer.
+            if slot.status != Status::Pending
+                && (binding.generation, binding.enroll_id)
+                    > (slot.binding.generation, slot.binding.enroll_id)
+            {
+                slot.binding = binding.clone();
+                slot.status = status;
+            }
             return Err(Denied);
         }
-        if status != Status::Pending {
-            slot.status = status;
-            return Err(Denied);
+        if status == Status::Pending {
+            return Ok(false);
         }
-        Ok(true)
+        // Record unseen terminal tombstone so a stale Pending provision fails.
+        if self.slots.len() >= self.policy.capacity {
+            self.slots
+                .retain(|_, s| !(s.status != Status::Pending && s.last_now >= s.expires_at));
+        }
+        if self.slots.len() < self.policy.capacity {
+            self.slots.insert(
+                binding.user_id,
+                Slot {
+                    binding: binding.clone(),
+                    profile: Profile {
+                        algorithm: self.policy.min_algorithm,
+                        digits: 6,
+                        period_secs: 30,
+                    },
+                    expires_at: 0,
+                    last_now: 0,
+                    failures: 0,
+                    status,
+                },
+            );
+        }
+        Err(Denied)
     }
 
     /// Admit a fresh server-generated seed before releasing provisioning data.
@@ -336,7 +372,7 @@ impl TotpSeedProvisionGuard {
         let deadline = now.checked_add(self.policy.ttl_secs).ok_or(Denied)?;
         now.checked_add(self.policy.max_step_up_secs)
             .ok_or(Denied)?;
-        let confirmation = if existing {
+        let confirm_code = if existing {
             let slot = self.slots.get_mut(&binding.user_id).ok_or(Denied)?;
             if now < slot.last_now {
                 return Err(Denied);
@@ -348,7 +384,7 @@ impl TotpSeedProvisionGuard {
             if live.profile != slot.profile {
                 return Err(Denied);
             }
-            Some((slot, code.ok_or(Denied)?))
+            Some(code.ok_or(Denied)?)
         } else if code.is_some() {
             return Err(Denied);
         } else {
@@ -357,11 +393,32 @@ impl TotpSeedProvisionGuard {
         if !live.enabled {
             return Err(Denied);
         }
-        authorize(binding, self.policy.max_step_up_secs)?;
         live.profile.validate(self.policy.min_algorithm)?;
         binding.check_seed(seed)?;
+        if !existing {
+            if let Some(old) = self.slots.get(&binding.user_id) {
+                // This per-user high-water mark permanently supersedes every
+                // older enrollment, without retaining an unbounded list of IDs.
+                if (binding.generation, binding.enroll_id)
+                    <= (old.binding.generation, old.binding.enroll_id)
+                    || binding.seed_digest == old.binding.seed_digest
+                    || now < old.last_now
+                {
+                    return Err(Denied);
+                }
+            } else if self.slots.len() >= self.policy.capacity {
+                // Reclaim only closed & expired slots to prevent tenant-wide DoS.
+                self.slots
+                    .retain(|_, s| !(s.status != Status::Pending && now >= s.expires_at));
+                if self.slots.len() >= self.policy.capacity {
+                    return Err(Denied);
+                }
+            }
+        }
+        authorize(binding, self.policy.max_step_up_secs)?;
 
-        if let Some((slot, code)) = confirmation {
+        if let Some(code) = confirm_code {
+            let slot = self.slots.get_mut(&binding.user_id).ok_or(Denied)?;
             if slot.profile.matches(seed, code, now)? {
                 slot.last_now = now;
                 slot.status = Status::Confirmed;
@@ -375,19 +432,6 @@ impl TotpSeedProvisionGuard {
             return Err(Denied);
         }
 
-        if let Some(old) = self.slots.get(&binding.user_id) {
-            // This per-user high-water mark permanently supersedes every
-            // older enrollment, without retaining an unbounded list of IDs.
-            if (binding.generation, binding.enroll_id)
-                <= (old.binding.generation, old.binding.enroll_id)
-                || binding.seed_digest == old.binding.seed_digest
-                || now < old.last_now
-            {
-                return Err(Denied);
-            }
-        } else if self.slots.len() >= self.policy.capacity {
-            return Err(Denied);
-        }
         self.slots.insert(
             binding.user_id,
             Slot {

@@ -6,6 +6,7 @@ mod addr;
 pub mod attachment_filename_guard;
 pub mod boundary_nest_cap_guard;
 mod bytes;
+pub mod calendar_invite_ics_guard;
 pub mod content_type_param_guard;
 mod date;
 pub mod encoded_word_charset_guard;
@@ -17,6 +18,7 @@ pub mod nested_multipart_depth_guard;
 pub mod office;
 mod rewrite;
 mod transfer;
+pub mod transfer_enc_smuggle_guard;
 mod walk;
 
 pub use addr::{parse_address, parse_address_list as parse_address_list_raw, Address};
