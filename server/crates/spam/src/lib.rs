@@ -1,7 +1,9 @@
 //! Shared keyed FTRL models and the inbound connection's bounded scoring batch.
 #![forbid(unsafe_code)]
 pub mod allowlist_blocklist_guard;
+pub mod arc_dmarc_override_guard;
 pub mod auth_results_spoof_guard;
+pub mod bayes_poison_rate_guard;
 pub mod bayes_token_budget_guard;
 pub mod dkim_align_score_guard;
 pub mod dnsbl_query_budget_guard;

@@ -10,6 +10,7 @@ pub mod agent_oauth_consent_guard;
 pub mod agent_prompt_bound_guard;
 pub mod agent_prompt_inject_guard;
 pub mod agent_rate_budget_guard;
+pub mod agent_sandbox_egress_guard;
 pub mod agent_tool_allowlist_guard;
 pub mod agent_tool_scope_pin_guard;
 pub mod agent_webhook_egress_guard;

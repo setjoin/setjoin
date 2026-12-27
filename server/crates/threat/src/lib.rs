@@ -19,6 +19,7 @@ pub use watchers::Watchers;
 mod gate;
 pub mod ole_cfb_fat_loop_guard;
 mod suppressed;
+pub mod zip_slip_archive_path_guard;
 pub use gate::{
     bounded_name, cap_agent, fingerprint, ip_rule_blocked, mask_ip, refusal_budget,
     stored_fingerprint, MAX_STORED_AGENT, MAX_STORED_NAME, REFUSAL_INSERT,

@@ -37,6 +37,7 @@ pub mod login;
 
 pub mod backup_code_consume_guard;
 pub mod bootstrap;
+pub mod device_reg_attest_guard;
 pub mod device_trust;
 pub mod impersonation;
 pub mod issuance;
@@ -75,6 +76,7 @@ pub mod self_service;
 
 pub mod guest_invite;
 pub mod mfa_fido_uv_floor_guard;
+pub mod password_spray_subnet_guard;
 
 #[cfg(test)]
 mod proptest_test;

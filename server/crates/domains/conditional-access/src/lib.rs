@@ -11,6 +11,7 @@
 mod cmd;
 pub mod compliant_device_grace_guard;
 pub mod console;
+pub mod continuous_access_eval_guard;
 pub mod device_cert_pin_guard;
 pub mod device_trust_floor_guard;
 pub mod exchange;
@@ -30,6 +31,7 @@ pub mod signin_freq_window_guard;
 pub mod sql;
 pub mod strengths;
 pub mod token_binding_ip_shift_guard;
+pub mod token_protect_pop_guard;
 
 pub use sql::SQL_CONTRACTS;
 

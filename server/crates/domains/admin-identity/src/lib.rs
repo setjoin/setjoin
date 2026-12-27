@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 pub mod access_reviews;
 pub mod address_book_policy;
+pub mod admin_api_ip_allow_guard;
 pub mod admin_role_expiry_guard;
 pub mod api_key_rotation_guard;
 pub mod api_key_scope_floor_guard;
@@ -29,6 +30,7 @@ pub mod role_assign_quorum_guard;
 pub mod roles;
 pub mod scope_sets;
 pub mod service_acct_scopes_guard;
+pub mod service_principal_cert_pin_guard;
 pub mod sod;
 pub mod sod_matrix_change_guard;
 pub mod sql;
