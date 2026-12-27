@@ -13,6 +13,7 @@ pub mod pdf_sidecar;
 pub mod pptx_handoff;
 pub mod sidecar_admin_policy;
 pub mod sql;
+pub mod xlsx_coauthor_policy;
 pub mod xlsx_data_model_policy;
 pub mod xlsx_handoff;
 pub mod xlsx_pivot_chart_bind;
