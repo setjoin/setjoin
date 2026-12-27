@@ -450,6 +450,46 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-status-badge')).toHaveTextContent('Pending confirmation');
 	});
 
+	it.each<[string, string, number | Record<string, unknown>]>([
+		['approve', 'empty 200', 200],
+		['reject', 'empty 204', 204],
+		['approve', 'another action', { actionId: 'abcdef01-2345-4678-9abc-def012345678' }],
+		['approve', 'pending status', { status: 'pending' }],
+		['approve', 'unknown status', { status: 'unexpected' }],
+		['approve', 'rejection receipt', { status: 'rejected' }],
+		['reject', 'execution receipt', { status: 'executed' }],
+		['approve', 'malformed summary', { resultSummary: [] }],
+	])('locks both decisions after %s returns %s until a fresh preview', async (decision, _label, reply) => {
+		let posts = 0;
+		const http: HttpRequestMock = async (_path, opts) => {
+			if (isGet(opts)) return json(pendingAction());
+			posts += 1;
+			if (typeof reply === 'number') return new Response(null, { status: reply });
+			return json({
+				actionId: mocks.actionId,
+				status: 'executed',
+				decidedAt: '2026-12-24T09:00:00Z',
+				resultSummary: { sentMessageId: 'unverified-message-896' },
+				errorDetail: 'unverified-error-896',
+				...reply,
+			});
+		};
+		mocks.httpRequest.mockImplementation(http);
+		render(ConfirmPage);
+
+		await fireEvent.click(await screen.findByTestId(`agent-confirm-${decision}-btn`));
+		await screen.findByTestId('agent-confirm-outcome-unknown');
+		expect(document.body).not.toHaveTextContent(/unverified-message-896|unverified-error-896/);
+		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
+		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeDisabled();
+		expect(screen.queryByTestId('agent-confirm-submit-error')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByTestId('agent-confirm-refresh-btn'));
+		await waitFor(() => expect(screen.getByTestId('agent-confirm-approve-btn')).toBeEnabled());
+		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeEnabled();
+		expect(posts).toBe(1);
+	});
+
 	it('reloads the current server status after a 409 conflict instead of keeping the stale decision', async () => {
 		let getCount = 0;
 		const http: HttpRequestMock = async (_path, opts) => {
@@ -635,6 +675,8 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 				pendingAction({
 					toolName: 'synthetic_unknown_tool',
 					requiredScope: 'drive:read',
+					resultSummary: { sentMessageId: 'hidden-message-896' },
+					errorDetail: 'hidden-error-896',
 					payload: {
 						targetId: 'unknown-target-896',
 						note: 'raw-payload-only',
@@ -654,8 +696,8 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(text).not.toContain('raw-payload-only');
 		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
 		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeEnabled();
-		expect(text).not.toContain('sentMessageId');
-		expect(text).not.toContain('errorDetail');
+		expect(document.body).not.toHaveTextContent('hidden-message-896');
+		expect(document.body).not.toHaveTextContent('hidden-error-896');
 	});
 
 	it.each([

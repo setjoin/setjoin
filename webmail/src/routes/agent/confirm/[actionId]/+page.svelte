@@ -352,6 +352,23 @@
 		void loadPreview(actionId);
 	}
 
+	function matchesDecision(
+		receipt: ConfirmDecision,
+		submittedId: string,
+		decision: 'approve' | 'reject'
+	): boolean {
+		const { status, decidedAt, resultSummary, errorDetail } = receipt;
+		return (
+			receipt.actionId === submittedId &&
+			(decision === 'reject'
+				? status === 'rejected'
+				: status === 'executed' || status === 'awaiting_org_approval' || status === 'failed') &&
+			typeof decidedAt === 'string' && Number.isFinite(Date.parse(decidedAt)) &&
+			(resultSummary === null || (typeof resultSummary === 'object' && !Array.isArray(resultSummary))) &&
+			(errorDetail === null || typeof errorDetail === 'string')
+		);
+	}
+
 	async function submitDecision(decision: 'approve' | 'reject') {
 		if (!preview || !canDecide || preview.actionId !== actionId) return;
 		if (decision === 'approve' && !supportedTool) return;
@@ -402,7 +419,11 @@
 			) {
 				return;
 			}
-			if (data) {
+			if (response.ok) {
+				if (!data || !matchesDecision(data, submittedPreview.actionId, decision)) {
+					outcomeUnknown = true;
+					return;
+				}
 				decisionResult = data;
 				preview = {
 					...submittedPreview,

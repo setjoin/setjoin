@@ -87,8 +87,10 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 
 		const mailRow = screen.getByText('bob@test.local').closest('li')!;
 		await fireEvent.click(mailRow.querySelector('button')!);
-
-		await waitFor(() => expect(revokeDelegate).toHaveBeenCalledWith(2));
+		const dialog = await screen.findByRole('dialog', { name: 'Remove access' });
+		expect(revokeDelegate).not.toHaveBeenCalled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove access' }));
+		await waitFor(() => expect(revokeDelegate).toHaveBeenCalledExactlyOnceWith(2));
 		const live = container.querySelector('[aria-live="polite"]')!;
 		expect(live.textContent).toContain('Access removed');
 	});

@@ -64,10 +64,7 @@
 					permission: person.permissions.map(permissionLabel).join(', '),
 					mailbox
 				})}
-				onclick={() => {
-					if (person.permissions.length > 1) target = person;
-					else void onRevoke(person.userId);
-				}}
+				onclick={() => (target = person)}
 			>
 				{t('sharing.revoke')}
 			</Button>
