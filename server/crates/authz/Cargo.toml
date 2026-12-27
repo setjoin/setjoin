@@ -54,3 +54,7 @@ path = "tests/suite_misc.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "runtime_guard_chain_e2e"
+path = "tests/runtime_guard_chain_e2e.rs"

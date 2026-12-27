@@ -55,6 +55,17 @@ row and verify its [access JTI](../auth/DOX.md#listener-and-token-checks).
 Older unbound access tokens need refresh or sign-in. Unsupported methods
 share the Admin budget and return a 405 problem with `Allow: GET`.
 
+## Library preflight helpers
+
+The runtime and gateway do not call these helpers. Both await caller integration.
+
+- `exchange_runtime_boot::ExchangeRuntimeBoot::prepare` checks dedicated TLS
+  service wiring. When enabled, it takes the HTTPS listener and clears the
+  gateway flags. The caller must serve it separately from plaintext HTTP.
+- `admission_http_adapter::evaluate_jmap_http_request` requires verified
+  evidence and persistent guards. An HTTP refusal still records trusted
+  revocations and holds before returning, without spending a bearer or quota.
+
 ## Verification
 
 Run `suite_misc route_ownership::` with disposable PostgreSQL for the report.
