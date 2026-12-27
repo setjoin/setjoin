@@ -145,7 +145,7 @@ fn evaluate_for<'a>(
         return Err(Denial::Envelope(JournalError::MessageSize));
     }
     check_headers(message.original)?;
-    check_participants(message.envelope, policy)?;
+    check_participants(message.envelope, journal.address, alternate.address)?;
     check_attachments(message.attachments, message.original.len())?;
 
     // The writer enforces the complete serialized P1 budget and checks the
@@ -164,7 +164,7 @@ fn evaluate_for<'a>(
     })
 }
 
-fn valid_mailbox(address: &str) -> bool {
+pub(crate) fn valid_mailbox(address: &str) -> bool {
     if address.len() > 254 {
         return false;
     }
@@ -234,7 +234,11 @@ fn check_headers(original: &[u8]) -> Result<(), Denial> {
     Err(invalid)
 }
 
-fn check_participants(envelope: &JournalEnvelope<'_>, policy: Policy<'_>) -> Result<(), Denial> {
+pub(crate) fn check_participants(
+    envelope: &JournalEnvelope<'_>,
+    journal: &str,
+    alternate: &str,
+) -> Result<(), Denial> {
     if envelope.recipients.is_empty()
         || envelope
             .recipients
@@ -248,9 +252,7 @@ fn check_participants(envelope: &JournalEnvelope<'_>, policy: Policy<'_>) -> Res
         if !valid_mailbox(address) {
             return Err(Denial::Envelope(JournalError::InvalidField));
         }
-        if address.eq_ignore_ascii_case(policy.journal.address)
-            || address.eq_ignore_ascii_case(policy.alternate_ndr.address)
-        {
+        if address.eq_ignore_ascii_case(journal) || address.eq_ignore_ascii_case(alternate) {
             return Err(Denial::RoutingLoop);
         }
         Ok(())
