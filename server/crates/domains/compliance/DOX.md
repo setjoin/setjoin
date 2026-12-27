@@ -28,11 +28,21 @@ The default `DeadLetterWithAlert` requires a durable report, immutable record
 and redacted operator alert together before acknowledging primary delivery.
 Never redirect failures to the sender.
 
-Serialize replay against the latest record and the durable delivery receipt
-for the tenant and exact report SHA-256. Transient retries double from one
-minute to one hour, with ten total attempts and a seven-day window from
-first failure. Terminal failures and exhausted retries trigger a critical
-alert and quarantine. The deadline never authorizes deletion.
+Initial failure and replay both enforce the wrapper's bare ASCII dot-atom
+and DNS-domain checks. Neither the journal nor the alternate failure route
+may match the sender, on-behalf-of address, any recipient (including Bcc)
+or any expanded member. Compare whole addresses case-insensitively.
+
+Under the same exclusive queue claim, read the latest record and the durable
+delivery receipt keyed by `(tenant_id, journal_mailbox_id, report_sha256)`.
+Pass `Option<DeliveryReceipt>` to `plan_replay`. After validating the report,
+it returns `AlreadyDelivered` only when all three fields match the record.
+Identical report bytes sent to different mailboxes require separate receipts.
+
+Transient retry delays double from one minute to one hour, with ten total
+attempts and a seven-day window from first failure. Terminal failures and
+exhausted retries trigger a critical alert and immediate quarantine. The
+deadline never authorizes deletion.
 
 ## Authorization
 

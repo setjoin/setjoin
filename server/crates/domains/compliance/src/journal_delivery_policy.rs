@@ -9,9 +9,9 @@
 #![forbid(unsafe_code)]
 
 use crate::journal_wrap_envelope::parse_journal_envelope;
-use crate::journal_wrap_policy::Report;
+use crate::journal_wrap_policy::{check_participants, valid_mailbox, Denial as WrapDenial, Report};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use sha2::{digest::CtOutput, Digest, Sha256};
 
 /// Includes the initial failed delivery.
 pub const MAX_ATTEMPTS: u8 = 10;
@@ -52,6 +52,7 @@ pub enum Denial {
     AlternateIsJournal,
     AlternateIsSender,
     JournalIsSender,
+    RoutingLoop,
     ReportMismatch,
 }
 
@@ -97,8 +98,8 @@ pub enum FailurePlan {
     PersistAndAlert(DeadLetter),
 }
 
-/// Never infer route approval from MIME headers. The wrapper owns address
-/// validation, directory expansion and positive alternate exclusion evidence.
+/// Recheck addresses and participants on every attempt. Directory expansion
+/// and positive alternate exclusion evidence still come from the wrapper.
 fn check_report<'a>(
     tenant_id: i64,
     journal_mailbox_id: i64,
@@ -113,8 +114,8 @@ fn check_report<'a>(
         || journal_mailbox_id <= 0
         || journal.mailbox_id != journal_mailbox_id
         || alternate.mailbox_id <= 0
-        || journal.address.is_empty()
-        || alternate.address.is_empty()
+        || !valid_mailbox(journal.address)
+        || !valid_mailbox(alternate.address)
     {
         return Err(Denial::UnverifiedRoute);
     }
@@ -124,12 +125,18 @@ fn check_report<'a>(
         return Err(Denial::AlternateIsJournal);
     }
     let (envelope, _) = parse_journal_envelope(&report.bytes).map_err(|_| Denial::InvalidReport)?;
-    if alternate.address.eq_ignore_ascii_case(envelope.sender) {
-        return Err(Denial::AlternateIsSender);
-    }
-    if journal.address.eq_ignore_ascii_case(envelope.sender) {
-        return Err(Denial::JournalIsSender);
-    }
+    check_participants(&envelope, journal.address, alternate.address).map_err(
+        |reason| match reason {
+            WrapDenial::RoutingLoop if alternate.address.eq_ignore_ascii_case(envelope.sender) => {
+                Denial::AlternateIsSender
+            }
+            WrapDenial::RoutingLoop if journal.address.eq_ignore_ascii_case(envelope.sender) => {
+                Denial::JournalIsSender
+            }
+            WrapDenial::RoutingLoop => Denial::RoutingLoop,
+            _ => Denial::InvalidReport,
+        },
+    )?;
     Ok(envelope.message_id)
 }
 
@@ -273,26 +280,38 @@ impl ReplayAttempt<'_> {
     }
 }
 
-/// Supply the latest record and verified report under the queue's exclusive
-/// claim. Read already_delivered from durable receipts for (tenant_id,
-/// report_sha256) under that same claim. Publish only the checked bytes to
+/// Durable evidence of successful delivery to one journal mailbox.
+#[derive(Clone, Copy)]
+pub struct DeliveryReceipt {
+    pub tenant_id: i64,
+    pub journal_mailbox_id: i64,
+    pub report_sha256: [u8; 32],
+}
+
+/// Under the queue's exclusive claim, read the latest record and the durable
+/// receipt keyed by (tenant_id, journal_mailbox_id, report_sha256). An unrelated
+/// receipt leaves the retry schedule intact. Publish only the checked bytes to
 /// the pinned journal mailbox. On denial, retain the record and stop.
 pub fn plan_replay<'a>(
     record: &'a DeadLetterRecord,
     tenant_id: i64,
     report: &Report<'_>,
-    already_delivered: bool,
+    receipt: Option<DeliveryReceipt>,
     now_unix: u64,
 ) -> Result<ReplayPlan<'a>, Denial> {
     if tenant_id != record.tenant_id {
         return Err(Denial::TenantMismatch);
     }
     check_report(tenant_id, record.journal_mailbox_id, report)?;
-    let report_sha256: [u8; 32] = Sha256::digest(&report.bytes).into();
-    if report_sha256 != record.report_sha256 {
+    let pin = CtOutput::<Sha256>::new(record.report_sha256.into());
+    if pin != CtOutput::new(Sha256::digest(&report.bytes)) {
         return Err(Denial::ReportMismatch);
     }
-    if already_delivered {
+    if receipt.is_some_and(|receipt| {
+        receipt.tenant_id == record.tenant_id
+            && receipt.journal_mailbox_id == record.journal_mailbox_id
+            && pin == CtOutput::new(receipt.report_sha256.into())
+    }) {
         return Ok(ReplayPlan::AlreadyDelivered);
     }
     match record.next_retry_after_unix {
@@ -315,7 +334,9 @@ pub fn plan_replay<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal_wrap_envelope::{build_journal_envelope, JournalEnvelope, Recipient};
+    use crate::journal_wrap_envelope::{
+        build_journal_envelope, Expansion, JournalEnvelope, Recipient,
+    };
     use crate::journal_wrap_policy::Mailbox;
 
     const NOW: u64 = 1_700_000_000;
@@ -331,18 +352,25 @@ mod tests {
         }
     }
 
-    fn report(original: &[u8]) -> Report<'static> {
-        let envelope = JournalEnvelope {
+    fn envelope() -> JournalEnvelope<'static> {
+        JournalEnvelope {
             sender: "sender@example.test",
             message_id: MESSAGE_ID,
             recipients: vec![
                 Recipient::To("to@example.test"),
+                Recipient::Cc("copy@example.test"),
                 Recipient::Bcc("blind@example.test"),
             ],
-            expanded: vec![],
-            on_behalf_of: None,
+            expanded: vec![Expansion {
+                list: "Team",
+                member: "member@example.test",
+            }],
+            on_behalf_of: Some("delegate@example.test"),
             timestamp_unix: NOW,
-        };
+        }
+    }
+
+    fn report(original: &[u8]) -> Report<'static> {
         Report {
             journal: Mailbox {
                 tenant_id: 73,
@@ -355,7 +383,15 @@ mod tests {
                 address: "failures@example.test",
             },
             already_journaled: true,
-            bytes: build_journal_envelope(&envelope, original, false).unwrap(),
+            bytes: build_journal_envelope(&envelope(), original, false).unwrap(),
+        }
+    }
+
+    fn receipt(record: &DeadLetterRecord) -> DeliveryReceipt {
+        DeliveryReceipt {
+            tenant_id: record.tenant_id(),
+            journal_mailbox_id: record.journal_mailbox_id(),
+            report_sha256: record.report_sha256(),
         }
     }
 
@@ -491,7 +527,7 @@ mod tests {
         let mut report = report(ORIGINAL);
         let record = first(&report, FailureCode::Transient, NOW).record;
         let replay_denial =
-            |report: &Report<'_>| plan_replay(&record, 73, report, false, NOW + 60).err();
+            |report: &Report<'_>| plan_replay(&record, 73, report, None, NOW + 60).err();
         report.journal.mailbox_id += 1;
         assert_eq!(replay_denial(&report), Some(Denial::UnverifiedRoute));
         report.journal.mailbox_id -= 1;
@@ -503,11 +539,71 @@ mod tests {
     }
 
     #[test]
+    fn both_routes_must_be_bare_dns_mailboxes_disjoint_from_all_participants() {
+        let record = first(&report(ORIGINAL), FailureCode::Transient, NOW).record;
+        for (address, expected) in [
+            ("a..b@example.test", Denial::UnverifiedRoute),
+            ("\"archive\"@example.test", Denial::UnverifiedRoute),
+            ("archive@localhost", Denial::UnverifiedRoute),
+            (
+                "a@example.test\r\nBcc: x@example.test",
+                Denial::UnverifiedRoute,
+            ),
+            ("DELEGATE@example.test", Denial::RoutingLoop),
+            ("TO@example.test", Denial::RoutingLoop),
+            ("COPY@example.test", Denial::RoutingLoop),
+            ("BLIND@example.test", Denial::RoutingLoop),
+            ("MEMBER@example.test", Denial::RoutingLoop),
+        ] {
+            for alternate in [false, true] {
+                let mut report = report(ORIGINAL);
+                if alternate {
+                    report.alternate_ndr.address = address;
+                } else {
+                    report.journal.address = address;
+                }
+                assert_eq!(rejection(&report), expected);
+                for delivered in [None, Some(receipt(&record))] {
+                    assert_eq!(
+                        plan_replay(&record, 73, &report, delivered, NOW + 60).err(),
+                        Some(expected)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_rejects_wire_valid_senders_outside_the_wrapper_policy() {
+        let mut report = report(ORIGINAL);
+        let mut record = first(&report, FailureCode::Transient, NOW).record;
+        for sender in [
+            "\"sender\"@example.test",
+            "sender@localhost",
+            "sender@8.8.8.8",
+        ] {
+            let input = JournalEnvelope {
+                sender,
+                ..envelope()
+            };
+            report.bytes = build_journal_envelope(&input, ORIGINAL, false).unwrap();
+            assert!(parse_journal_envelope(&report.bytes).is_ok());
+            // Model a previously accepted record with a matching digest.
+            record.report_sha256 = Sha256::digest(&report.bytes).into();
+            assert_eq!(rejection(&report), Denial::InvalidReport);
+            assert_eq!(
+                plan_replay(&record, 73, &report, None, NOW + 60).err(),
+                Some(Denial::InvalidReport)
+            );
+        }
+    }
+
+    #[test]
     fn verify_tenant_and_exact_bytes_before_honoring_a_delivery_receipt() -> Result<(), Denial> {
         let original = report(ORIGINAL);
         let changed = report(b"Subject: confidential\r\n\r\nchanged");
         let record = first(&original, FailureCode::Transient, NOW).record;
-        for delivered in [false, true] {
+        for delivered in [None, Some(receipt(&record))] {
             assert_eq!(
                 plan_replay(&record, 74, &original, delivered, NOW + 60).err(),
                 Some(Denial::TenantMismatch)
@@ -519,10 +615,52 @@ mod tests {
         }
         for now in [NOW, NOW + 60, u64::MAX] {
             assert!(matches!(
-                plan_replay(&record, 73, &original, true, now)?,
+                plan_replay(&record, 73, &original, Some(receipt(&record)), now)?,
                 ReplayPlan::AlreadyDelivered
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_receipts_are_scoped_to_tenant_mailbox_and_report() -> Result<(), Denial> {
+        let a = report(ORIGINAL);
+        let record_a = first(&a, FailureCode::Transient, NOW).record;
+        let mut b = report(ORIGINAL);
+        b.journal.mailbox_id = 13;
+        b.journal.address = "second-archive@example.test";
+        let second_rule = JournalDeliveryPolicy {
+            rule_id: 26,
+            journal_mailbox_id: b.journal.mailbox_id,
+            ..policy()
+        };
+        let FailurePlan::PersistAndAlert(letter) =
+            second_rule.plan_failure(Some(&b), FailureCode::Transient, NOW)
+        else {
+            panic!("second journal rejected");
+        };
+        let record_b = &letter.record;
+        assert_eq!(record_a.report_sha256(), record_b.report_sha256());
+        let matching = receipt(record_b);
+        let mut different_report = matching;
+        different_report.report_sha256[31] ^= 1;
+        for unrelated in [
+            receipt(&record_a),
+            DeliveryReceipt {
+                tenant_id: 74,
+                ..matching
+            },
+            different_report,
+        ] {
+            assert!(matches!(
+                plan_replay(record_b, 73, &b, Some(unrelated), NOW + 60)?,
+                ReplayPlan::Replay(_)
+            ));
+        }
+        assert!(matches!(
+            plan_replay(record_b, 73, &b, Some(matching), NOW + 60)?,
+            ReplayPlan::AlreadyDelivered
+        ));
         Ok(())
     }
 
@@ -536,11 +674,10 @@ mod tests {
             now += delay;
             assert_eq!(previous.next_retry_after_unix(), Some(now));
             assert!(matches!(
-                plan_replay(previous, 73, &report, false, now - 1)?,
+                plan_replay(previous, 73, &report, None, now - 1)?,
                 ReplayPlan::NotDue
             ));
-            let ReplayPlan::Replay(attempt) = plan_replay(previous, 73, &report, false, now)?
-            else {
+            let ReplayPlan::Replay(attempt) = plan_replay(previous, 73, &report, None, now)? else {
                 panic!("due retry blocked");
             };
             let next = attempt.failed(FailureCode::Transient, now);
@@ -557,7 +694,27 @@ mod tests {
         assert_eq!(letter.record.next_retry_after_unix(), None);
         assert_eq!(letter.alert.severity, Severity::Critical);
         assert!(matches!(
-            plan_replay(&letter.record, 73, &report, false, now)?,
+            plan_replay(&letter.record, 73, &report, None, now)?,
+            ReplayPlan::AlreadyQuarantined
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_replay_failure_quarantines_immediately() -> Result<(), Denial> {
+        let report = report(ORIGINAL);
+        let record = first(&report, FailureCode::Transient, NOW).record;
+        let ReplayPlan::Replay(attempt) = plan_replay(&record, 73, &report, None, NOW + 60)? else {
+            panic!("due retry blocked");
+        };
+        let held = attempt.failed(FailureCode::Terminal, NOW + 61);
+        assert_eq!(held.record.attempt_count(), 2);
+        assert_eq!(held.record.failure_code(), FailureCode::Terminal);
+        assert_eq!(held.record.next_retry_after_unix(), None);
+        assert_eq!(held.alert.failure_code, FailureCode::Terminal);
+        assert_eq!(held.alert.severity, Severity::Critical);
+        assert!(matches!(
+            plan_replay(&held.record, 73, &report, None, NOW + 61)?,
             ReplayPlan::AlreadyQuarantined
         ));
         Ok(())
@@ -583,7 +740,7 @@ mod tests {
         let report = report(ORIGINAL);
         let record = first(&report, FailureCode::Transient, NOW).record;
         let end = record.retention_until_unix();
-        let ReplayPlan::Replay(attempt) = plan_replay(&record, 73, &report, false, end - 120)?
+        let ReplayPlan::Replay(attempt) = plan_replay(&record, 73, &report, None, end - 120)?
         else {
             panic!("late retry blocked");
         };
@@ -591,8 +748,7 @@ mod tests {
         assert_eq!(last.record.next_retry_after_unix(), None);
         assert_eq!(last.alert.severity, Severity::Critical);
         for now in [end, u64::MAX] {
-            let ReplayPlan::Quarantine(held) = plan_replay(&record, 73, &report, false, now)?
-            else {
+            let ReplayPlan::Quarantine(held) = plan_replay(&record, 73, &report, None, now)? else {
                 panic!("expired record escaped quarantine");
             };
             assert_eq!(held.alert.severity, Severity::Critical);
@@ -600,7 +756,7 @@ mod tests {
             assert_eq!(held.record.attempt_count(), 1);
             assert_eq!(held.record.next_retry_after_unix(), None);
             assert!(matches!(
-                plan_replay(&held.record, 73, &report, false, now)?,
+                plan_replay(&held.record, 73, &report, None, now)?,
                 ReplayPlan::AlreadyQuarantined
             ));
         }
