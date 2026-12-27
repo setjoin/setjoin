@@ -13,6 +13,7 @@ pub mod model;
 pub mod rbl_dnsbl_timeout_guard;
 pub mod received_hop_trust_guard;
 pub mod reputation_decay_cap_guard;
+pub mod spam_arc_cv_fail_reject_guard;
 pub mod spam_arc_seal_override_guard;
 pub mod spam_attachment_entropy_guard;
 pub mod spam_bayes_token_poison_guard;
