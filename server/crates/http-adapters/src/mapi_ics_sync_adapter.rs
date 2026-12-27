@@ -56,24 +56,41 @@ impl MapiIcsSyncAdapter {
         let Some(admission) = admission else {
             return response(Err(Refusal::Http(StatusCode::UNAUTHORIZED)));
         };
-        let Ok(grant) = admission.principal.require_read() else {
-            return response(Err(Refusal::Http(StatusCode::FORBIDDEN)));
-        };
-        response(
-            authenticated(
-                request,
-                SyncScope {
-                    tenant_id: admission.tenant_id,
-                    mailbox_id: grant.mailbox().get(),
-                    folder_id: admission.folder_id,
-                },
-                admission.floor,
-                admission.next,
-                admission.changes,
-            )
-            .await,
+        handle_scoped(
+            request,
+            SyncScope {
+                tenant_id: admission.tenant_id,
+                mailbox_id: admission.principal.mailbox().get(),
+                folder_id: admission.folder_id,
+            },
+            admission.floor,
+            admission.next,
+            admission.changes,
+            || admission.principal.require_read().is_ok(),
+            || admission.principal.require_mutate().is_ok(),
         )
+        .await
     }
+}
+
+async fn handle_scoped(
+    request: Request<Body>,
+    scope: SyncScope,
+    floor: &SyncState,
+    next: SyncState,
+    changes: &[OstChange<'_>],
+    require_read: impl FnOnce() -> bool,
+    require_mutate: impl FnOnce() -> bool,
+) -> Response<Body> {
+    let allowed = if changes.is_empty() {
+        require_read()
+    } else {
+        require_mutate()
+    };
+    if !allowed {
+        return response(Err(Refusal::Http(StatusCode::FORBIDDEN)));
+    }
+    response(authenticated(request, scope, floor, next, changes).await)
 }
 
 fn validate_headers(headers: &HeaderMap) -> Result<Option<usize>, StatusCode> {
@@ -199,6 +216,7 @@ mod tests {
     use super::*;
     use http_body_util::StreamBody;
     use hyper::body::Frame;
+    use setjoin_authz::principals::{DelegatePermission, MailboxAuthority};
     use setjoin_http_wire::mapi_ics_sync_state::{
         ConflictKind, CounterRange, MessageId, OstOperation,
     };
@@ -289,6 +307,65 @@ mod tests {
                 .insert("x-mailbox-id", HeaderValue::from_static("7"));
             refused(adapter.handle(req, None).await, status).await;
         }
+    }
+
+    #[tokio::test]
+    async fn delegated_sync_requires_mutation_for_ost_edits_and_deletes() -> Result<(), Error> {
+        use DelegatePermission::{FullAccess, ManageCalendar, Read, SendAs, SendOnBehalf};
+
+        let floor = SyncState::new(SCOPE, &[range(1, 2)], &[range(1, 1)], &[])?;
+        let next = SyncState::new(SCOPE, &[range(1, 3)], &[range(1, 1)], &[])?;
+        let checkpoint = floor.checkpoint()?;
+        let key = [1; 22];
+        for permission in [Read, SendAs, SendOnBehalf, FullAccess, ManageCalendar] {
+            let authority = MailboxAuthority::Delegated([permission].into());
+            let sync = async |changes: &[OstChange<'_>]| {
+                handle_scoped(
+                    post(checkpoint.clone()),
+                    SCOPE,
+                    &floor,
+                    next.clone(),
+                    changes,
+                    || {
+                        assert!(changes.is_empty());
+                        authority.can_read()
+                    },
+                    || {
+                        assert!(!changes.is_empty());
+                        authority.can_mutate()
+                    },
+                )
+                .await
+            };
+            let reply = sync(&[]).await;
+            if permission == ManageCalendar {
+                refused(reply, 403).await;
+            } else {
+                assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+                assert!(reply.extensions().get::<PendingSync>().is_some());
+            }
+
+            for operation in [OstOperation::Edit, OstOperation::Delete] {
+                let reply = sync(&[OstChange {
+                    item: MessageId {
+                        replica: [1; 16],
+                        counter: 1,
+                    },
+                    operation,
+                    base_key: &key,
+                    floor_key: &key,
+                    current_key: Some(&key),
+                }])
+                .await;
+                if permission == FullAccess {
+                    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+                    assert!(reply.extensions().get::<PendingSync>().is_some());
+                } else {
+                    refused(reply, 403).await;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

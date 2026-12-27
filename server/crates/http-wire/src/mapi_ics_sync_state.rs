@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::mapi_rop::MAX_BUFFER_SIZE;
+use std::collections::HashSet;
 
 /// CnsetSeen and the combined live and retired ID ranges each get this
 /// budget. Even singleton GUID groups (30 bytes each) fit in one checkpoint.
@@ -53,7 +54,7 @@ impl SyncScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MessageId {
     pub replica: [u8; 16],
     pub counter: u64,
@@ -61,6 +62,7 @@ pub struct MessageId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictKind {
+    DuplicateMessageId,
     EditVsDelete,
     ConcurrentEdit,
     StaleChangeKey,
@@ -342,11 +344,18 @@ impl SyncState {
         })
     }
 
-    /// Check the entire batch before replacing the snapshot. Report the first
-    /// conflict in OST order and keep both versions with the caller for retry.
+    /// Allow one operation per message in a batch. Report the first conflict
+    /// in OST order and replace the snapshot only after all checks succeed.
     pub fn advance(&mut self, next: Self, changes: &[OstChange<'_>]) -> Result<Delta, Error> {
         let delta = self.delta_to(&next)?;
+        let mut seen = HashSet::new();
         for change in changes {
+            if !seen.insert(change.item) {
+                return Err(Error::ConflictDetected {
+                    item: change.item,
+                    kind: ConflictKind::DuplicateMessageId,
+                });
+            }
             change.check(&self.idset_given, &next.idset_given)?;
         }
         *self = next;
@@ -771,6 +780,47 @@ mod tests {
             SyncState::restore(SCOPE, &bytes, &floor),
             Err(Error::ResetRequired)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_ost_message_ids_reject_the_batch_atomically() -> Result<(), Error> {
+        let ids = [range(1, 1), other(1, 1)];
+        let floor = SyncState::new(SCOPE, &[range(1, 2)], &ids, &[])?;
+        let next = SyncState::new(SCOPE, &[range(1, 3)], &ids, &[])?;
+        let mut live = floor.clone();
+        let key = [1; 22];
+        let change = |replica, operation| OstChange {
+            item: MessageId {
+                replica,
+                counter: 1,
+            },
+            operation,
+            base_key: &key,
+            floor_key: &key,
+            current_key: Some(&key),
+        };
+        for operation in [OstOperation::Edit, OstOperation::Delete] {
+            let changes = [
+                change(A, OstOperation::Edit),
+                change(B, OstOperation::Edit),
+                change(A, operation),
+            ];
+            assert_eq!(
+                live.advance(next.clone(), &changes),
+                Err(Error::ConflictDetected {
+                    item: changes[0].item,
+                    kind: ConflictKind::DuplicateMessageId,
+                })
+            );
+            assert_eq!(live, floor);
+        }
+        let distinct = [
+            change(A, OstOperation::Edit),
+            change(B, OstOperation::Delete),
+        ];
+        live.advance(next.clone(), &distinct)?;
+        assert_eq!(live, next);
         Ok(())
     }
 
