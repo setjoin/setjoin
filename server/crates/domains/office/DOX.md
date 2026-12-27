@@ -585,6 +585,20 @@ both refs, retries, reopen and further editing, quota, failed storage,
 permission revocation, fencing and lock rejection. It does not qualify S3
 or a native spreadsheet application.
 
+## Microsoft 365 function comparisons (C15 Stage A, #1031)
+
+[`xlsx_m365_compat::Plan`](src/xlsx_m365_compat.rs) uses the
+[spreadsheet catalogs](../../spreadsheet/DOX.md#microsoft-365-compatibility-catalog-c15-1031)
+for LTSC 2024 and Current Channel 2508. Each registered spelling has separate
+normal, boundary and error samples. The host supplies synthetic workbook and
+step digests, independent copy IDs and a tenant and run scope. The plan caps
+fixtures at 256 and results at 1,024 cells per grid.
+
+Reviews compare read-only opening, incremental and full calculation and
+reopen after an edit. Numeric tolerances are frozen per build and function.
+Previews require a separate build. [Unit tests](src/xlsx_m365_compat/tests.rs)
+use decoded captures only. Native Excel, service and license checks remain pending.
+
 ## Microsoft 365 text and statistics verifier (X31 Stage A, #1140)
 
 [`xlsx_m365_text_stats`](src/xlsx_m365_text_stats.rs) computes reference

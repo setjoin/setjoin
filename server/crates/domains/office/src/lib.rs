@@ -32,6 +32,7 @@ pub mod xlsx_filter_sort;
 pub mod xlsx_handoff;
 pub mod xlsx_lambda_eval;
 pub mod xlsx_lookup_verify;
+pub mod xlsx_m365_compat;
 pub mod xlsx_m365_text_stats;
 pub mod xlsx_pivot_chart_bind;
 pub mod xlsx_pivot_refresh;
