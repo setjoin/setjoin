@@ -1104,7 +1104,8 @@
 		onRemoveTag: (tagId) => toggleTag(tagId),
 		onAddTag: (tagId) => toggleTag(tagId),
 		onCreateTag: createTag,
-		onSendReply: sendReply,
+		// Delegated replies require the full composer's explicit From mode.
+		onSendReply: inSharedContext && !sharedReadOnly ? undefined : sendReply,
 		onScheduleReply: scheduleReply,
 		onRecall: recallEmail,
 		onNotSpam: notSpam,

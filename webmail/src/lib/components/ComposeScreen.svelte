@@ -114,10 +114,12 @@
 	});
 	let filing = $state<SentCopy | null>(null);
 	let sentCopyPicker = $state<SentCopyPicker>();
-	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState || !!filing);
+	// Cancelling a submit-only send deletes its temporary server row. Keep
+	// the original editor (including attachment previews) until Undo settles.
+	let pendingInline = $state(false);
+	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState || !!filing || pendingInline);
 	const sensitivityBlocked = $derived(!!compose.sensitivityRefusal);
 	const encryptionRequested = $derived(compose.encryptionMode !== 'standard');
-	const draftBlocked = $derived(sensitivityBlocked || encryptionRequested);
 	const encryptionError = $derived(compose.encryptionError);
 	let error = $state('');
 	let formErrors = $state<Record<string, string>>({});
@@ -186,26 +188,19 @@
 	}
 
 	let userEmail = $derived($user?.email ?? '');
-	let delegates = $state<EmailAddress[]>([]);
 	let aliases = $state<EmailAddress[]>([]);
 
-	// #13 shared-mailbox use-surface: every MAIL-delegated mailbox with a send
-	// grant (send_as|send_on_behalf|full_access) — the identity enumeration the
-	// From Select consumes for the "send as / on behalf of a shared mailbox"
-	// rows. sendAsShared gets a plain "send as {address}" row (send_as|full_access
-	// — either may set From=shared); onBehalfShared gets a "{me} on behalf of
-	// {name}" row (send_on_behalf keeps From=own — send.sql:74 rejects
-	// From=shared on an on-behalf-only grant, BZ003). An account with send_as/
-	// full_access renders ONLY the send-as row even if it also carries
-	// send_on_behalf (redundant otherwise).
+	// Only discovery binds a delegated sender to a mailbox and its grants.
+	// Both modes can coexist and produce distinct recipient headers.
 	let sharedAccounts = $state<DelegatedAccount[]>([]);
+	const submitOnly = $derived(compose.sharedAccountId !== null && !compose.sharedDraftSession &&
+		!sharedAccounts.some(a => a.id === compose.sharedAccountId && a.grants.includes('full_access')));
+	const draftBlocked = $derived(sensitivityBlocked || encryptionRequested || submitOnly);
 	let sendAsShared = $derived(
 		sharedAccounts.filter((a) => a.grants.includes('send_as') || a.grants.includes('full_access')),
 	);
 	let onBehalfShared = $derived(
-		sharedAccounts.filter(
-			(a) => a.grants.includes('send_on_behalf') && !a.grants.includes('send_as') && !a.grants.includes('full_access'),
-		),
+		sharedAccounts.filter(a => a.grants.includes('send_on_behalf')),
 	);
 	// Only a current sender option can supply the mailbox and From address.
 	// A personal sender and an on-behalf sender have distinct values even
@@ -225,11 +220,6 @@
 	let senderOptions = $derived.by(() => {
 		const options: SenderOption[] = [];
 		if (nonempty(userEmail)) options.push({ kind: 'primary', value: 'own', account: null, email: userEmail, label: userEmail });
-		for (const { email, name } of delegates) {
-			if (nonempty(email)) options.push({
-				kind: 'delegate', value: 'd:' + email, account: null, email, label: name ? `${name} <${email}>` : email,
-			});
-		}
 		for (const { email } of aliases) {
 			if (nonempty(email)) options.push({ kind: 'alias', value: 'a:' + email, account: null, email, label: email });
 		}
@@ -603,7 +593,7 @@
 	$effect(() => {
 		const currentSession = session;
 		if (!currentSession) return;
-		return composeStore.registerSnapshotReader?.(currentSession.id, () => ({
+		return composeStore.registerSnapshotReader?.(currentSession.id, () => pendingInline ? null : ({
 			to: compose.to,
 			cc: compose.cc,
 			bcc: compose.bcc,
@@ -730,6 +720,7 @@
 	}
 
 	function isDirty(): boolean {
+		if (pendingInline) return false;
 		return recoveredUnacknowledged || (revision !== pristineRevision && revision !== confirmedRevision);
 	}
 
@@ -807,7 +798,7 @@
 	}
 
 	const exitSaveForbidden = $derived(
-		compose.sharedDraftReadOnly || compose.sharedDraftConflict ||
+		submitOnly || compose.sharedDraftReadOnly || compose.sharedDraftConflict ||
 		(compose.sharedAccountId !== null && !sharedAccounts.some((a) => a.id === compose.sharedAccountId))
 	);
 	const exitRetryBlocked = $derived(draftBlocked || exitSaveForbidden || compose.uploading || compose.failedUploads.length > 0 || writeBlocked);
@@ -951,7 +942,6 @@
 			});
 			if (closed || !mountedLogin()) return;
 			if (response.ok && error === undefined && data) {
-				delegates = (data.delegates ?? []) as typeof delegates;
 				aliases = (data.aliases ?? []) as typeof aliases;
 				if (!compose.fromEmail && !compose.sharedAccountId && data.email) compose.fromEmail = data.email;
 			}
@@ -1310,10 +1300,17 @@
 			if (!current() || writeBlocked) return;
 			if (!compose.fromEmail) { error = t('compose.send_failed'); return; }
 		}
+		const sender = activeSender;
+		if (compose.sharedAccountId && (!sender || sender.account !== compose.sharedAccountId ||
+			sender.email !== compose.fromEmail)) {
+			error = t('compose.send_failed');
+			return;
+		}
 		const write = beginWrite('sending');
 		if (!write) return;
 		const account = compose.sharedAccountId;
 		const from = compose.fromEmail;
+		const inline = submitOnly;
 		const encryptionMode = compose.encryptionMode;
 		let outcome: ReplyOutcome = 'failed';
 		sending = true;
@@ -1321,6 +1318,7 @@
 		try {
 			const result = await compose.createAndSubmit(
 				editorRef, userEmail, scheduleMode, onSendUndoWindowSeconds, current, write.trackDraft,
+				account ? { mode: sender?.kind === 'behalf' ? 'send_on_behalf' : 'send_as', submitOnly: inline } : undefined,
 			);
 			if ('queued' in result) {
 				outcome = 'queued';
@@ -1346,7 +1344,8 @@
 			const scheduledLabel = compose.scheduledAt ? formatDateTime(new Date(compose.scheduledAt)) : '';
 			const bookedRoom = includeMeeting ? meetingStore.selectedRoom?.name : undefined;
 
-			resetForm();
+			pendingInline = inline;
+			if (!pendingInline) resetForm();
 			filing = result.copy ?? null;
 
 			// Toast composition (Task 10)
@@ -1470,6 +1469,11 @@
 			if (!ticket.current()) return;
 			if (result?.cancelled !== true) throw new MailWriteIssue('rejected');
 			filing = null;
+			if (pendingInline) {
+				pendingInline = false;
+				showToast(t('compose.draftRestored'));
+				return;
+			}
 			composeStore.open({
 				draftId: ticket.id, restored: true,
 				...(ticket.account ? { accountId: ticket.account, from: ticket.from } : {}),
@@ -1745,7 +1749,11 @@
 				{@render undoBar()}
 			</div>
 		{/if}
-		<div class="sj-compose-body" hidden={!!filing} inert={!!filing || (sending && compose.sentCopy.choice !== null)}>
+		{#if pendingInline}
+			{@render undoBar()}
+			{#if error}<p class="compose-error-text" role="alert">{error}</p>{/if}
+		{/if}
+		<div class="sj-compose-body" hidden={!!filing} inert={pendingInline || !!filing || (sending && (submitOnly || compose.sentCopy.choice !== null))}>
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<!-- Drag over the whole column is a supplementary visual affordance; the
 			     accessible attach path is the role="button" drop-zone + file input below. -->
@@ -2178,7 +2186,7 @@
 					</IconButton>
 				</div>
 
-				{#if !filing}{@render undoBar()}{/if}
+				{#if !filing && !pendingInline}{@render undoBar()}{/if}
 			</div>
 
 			<!-- ─── Options Sidebar ─── -->
@@ -2192,7 +2200,7 @@
 
 				<!-- Task 5: Delivery -->
 				<h3 class="cp-section-head">{t('compose.delivery')}</h3>
-				{#if !filing}
+				{#if !filing && !submitOnly}
 					{#key compose.sentCopy}
 						<SentCopyPicker bind:this={sentCopyPicker} copy={compose.sentCopy} disabled={writeBlocked} scheduled={scheduleMode !== 'now'} />
 					{/key}
@@ -2376,7 +2384,7 @@
 		<p role="alert">{t('protection.draft')}</p>
 	{:else if exitSaveBusy}
 		<p role="status">{t('compose.exit_saving')}</p>
-	{:else if exitSaveOutcome !== 'idle'}
+	{:else if submitOnly || exitSaveOutcome !== 'idle'}
 		<p class="compose-error-text" role="alert">
 			{exitSaveOutcome === 'unknown' ? t('compose.exit_unknown')
 				: exitSaveOutcome === 'blocked' || exitSaveForbidden ? t('compose.exit_blocked')
