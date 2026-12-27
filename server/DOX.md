@@ -1578,6 +1578,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX database functions](crates/domains/office/DOX.md#xlsx-database-functions-x26-stage-a-1100) evaluate and verify bounded database and criteria grids in memory.
 - [XLSX information verifier](crates/domains/office/DOX.md#xlsx-information-verifier-x25-1099) checks X25 results against workbook-local values and metadata.
 - [X24 engineering verifier](crates/domains/office/DOX.md#x24-engineering-verifier-1098-stage-a) supplies independent scalar reference values for complex arithmetic, BESSELJ, ERF and ERFC.
+- [XLSX engineering verifier](crates/domains/office/DOX.md#xlsx-engineering-verifier-x23-stage-a-1097) checks scalar base, bitwise and unit conversions in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
