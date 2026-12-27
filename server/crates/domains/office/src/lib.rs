@@ -55,6 +55,7 @@ pub mod xlsx_stat_cont_verify;
 pub mod xlsx_stat_discrete_verify;
 pub mod xlsx_stat_spread_verify;
 pub mod xlsx_stat_tests_verify;
+pub mod xlsx_text_dbcs_verify;
 pub mod xlsx_web_func_policy;
 pub use sql::SQL_CONTRACTS;
 
