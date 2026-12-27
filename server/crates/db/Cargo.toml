@@ -17,7 +17,3 @@ setjoin-contracts = { path = "../contracts" }
 
 [lints]
 workspace = true
-
-[[test]]
-name = "db_lifecycle_safety_e2e"
-path = "tests/db_lifecycle_safety_e2e.rs"
