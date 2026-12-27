@@ -133,9 +133,9 @@ impl Authority<'_> {
         if self.admin_scope.is_some_and(|id| id != tenant)
             || !self.unconfined
             || self.roles == 0
-            || !self
+            || self
                 .enforced_classes
-                .is_some_and(|classes| classes.len() == 1 && classes.contains("security"))
+                .is_some_and(|classes| classes.len() != 1 || !classes.contains("security"))
             || ((self.roles > 1 || self.admin_scope.is_none()) && !global_any(&[MANAGE]))
             || !has(MANAGE)
         {
@@ -467,16 +467,21 @@ mod tests {
                 roles: 0,
                 ..valid()
             },
-            Authority {
-                enforced_classes: None,
-                ..valid()
-            },
         ] {
             assert_eq!(
                 invalid.authorize(b, |_| unreachable!(), |_| unreachable!()),
                 Err(Denial::Forbidden)
             );
         }
+        // When SoD enforcement is disabled (`enforced_classes: None`), valid admins pass.
+        assert_eq!(
+            Authority {
+                enforced_classes: None,
+                ..valid()
+            }
+            .authorize(b, |_| unreachable!(), |p| p == "access.policy_write"),
+            Ok(())
+        );
         for names in [
             vec![],
             vec!["audit"],

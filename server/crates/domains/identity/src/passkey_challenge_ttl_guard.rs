@@ -351,7 +351,10 @@ impl Guard {
             entry.terminal = Some(Denial::Expired);
             // An eligible owner's trusted clock also fences rollback for
             // other ceremonies. An ineligible actor can only close this one.
-            if live.status == Status::Pending && actor.require_direct_user(live.binding).is_ok() {
+            if live.status == Status::Pending
+                && now.checked_add(self.ttl_secs).is_some()
+                && actor.require_direct_user(live.binding).is_ok()
+            {
                 self.last_now = self.last_now.max(now);
             }
             return Err(Denial::Expired);

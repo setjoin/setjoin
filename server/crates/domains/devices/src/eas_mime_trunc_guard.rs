@@ -170,9 +170,8 @@ impl Guard {
             Some(State::WipeRequested(_) | State::WipeAcknowledged(_) | State::WipeExecuted(_)) => {
                 Denial::WipeFenced
             }
-            Some(State::Quarantined) => Denial::Quarantined,
             Some(State::Revoked) => Denial::Revoked,
-            Some(State::Allowed | State::Blocked) | None => return Ok(()),
+            Some(State::Allowed | State::Blocked | State::Quarantined) | None => return Ok(()),
         };
         self.closed = Some(reason);
         Err(reason)
@@ -189,6 +188,9 @@ impl Guard {
     ) -> Result<usize, Denial> {
         self.observe(live.target, live.device)?;
         access.require_direct_user(self.target)?;
+        if live.device.state == Some(State::Quarantined) {
+            return Err(Denial::Quarantined);
+        }
         if live.device.state != Some(State::Allowed) {
             return Err(Denial::DeviceNotAllowed);
         }
@@ -482,7 +484,6 @@ mod tests {
                 WipeFenced,
             ),
             (Some(State::Revoked), RemoteWipe::None, Revoked),
-            (Some(State::Quarantined), RemoteWipe::None, Quarantined),
         ] {
             let mut guard = Guard::new(target()).unwrap();
             let mut event = live();
@@ -501,6 +502,17 @@ mod tests {
             assert_eq!(guard.observe(target(), later.device), Err(reason));
             assert_eq!(guard.admit(access(), live(), batch(), 1), Err(reason));
         }
+        // Quarantined is recoverable and must not permanently latch closed.
+        let mut guard = Guard::new(target()).unwrap();
+        let mut quarantined = live();
+        quarantined.device.state = Some(State::Quarantined);
+        assert_eq!(guard.observe(target(), quarantined.device), Ok(()));
+        assert_eq!(
+            guard.admit(access(), quarantined, batch(), 0),
+            Err(Quarantined)
+        );
+        assert_eq!(guard.closed, None);
+        assert_eq!(guard.admit(access(), live(), batch(), 1), Ok(14));
     }
 
     #[test]
