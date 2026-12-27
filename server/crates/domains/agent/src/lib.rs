@@ -35,6 +35,7 @@ pub mod agent_webhook_sign_pin_guard;
 pub mod calendar;
 pub mod chat;
 pub mod cimd;
+pub mod collab_bot_policy;
 pub mod drive;
 pub mod framing;
 pub mod grants;
