@@ -1180,7 +1180,7 @@ See [Calendar event cases](tests/jmap_family_369.rs).
 
 Vendor mail methods (#376, `../../crates/domains/jmap/src/http/family/vendor_mail.rs`): `SavedSearch/{list,set,delete}`,
 `QuickStep/{get,set,apply}`, and `EmailTemplate/{list,set,delete}` run natively on both HTTP
-and WebSocket under `urn:setjoin:params:jmap:mail` with `Gate::Personal` and no app gate.
+and WebSocket under `urn:setjoin:params:jmap:mail` with `Gate::Personal` and the shared `mail` entitlement check.
 `SavedSearch/*` and `EmailTemplate/*` use scoped reads/writes (`saved_search_*`,
 `email_template_*`) with ordinary UTF-8 JSON responses.
 `QuickStep/get` calls `quick_step_list`; `QuickStep/set` dispatches `quick_step_delete`

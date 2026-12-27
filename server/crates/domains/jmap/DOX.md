@@ -26,6 +26,12 @@ An unregistered method has no required capability. Its `unknownMethod`
 error and other method errors, such as invalid result references, stay
 in the ordered response and preserve earlier successful changes.
 
+HTTP and WebSocket check the verified actor's `mail` entitlement on each
+mail, submission, vendor mail and message-attachment Blob call (#1527).
+Guests, denial and lookup failure yield a per-call `forbidden` before
+reference or account resolution. Other calls retain their own gates,
+including source-specific checks for reminders.
+
 Request identity comes from verified admission. The domain compares
 an account ID with the admitted mailbox or resolves a delegated grant.
 The [host session check](../../../bins/setjoind/DOX.md#library-preflight-helpers)
@@ -377,8 +383,11 @@ shared problem response.
 
 Both transports use the direct notification dispatcher, with independent
 bounded queues for state, revocation and application events.
-`push_state::tokens` reads six scoped cursors and returns `unavailable`
-for each failed lookup. Batch mailbox events for 20 ms and send controls
+Only mail-entitled members subscribe to `tag:<mailbox>`. Both transports
+track `mail` for periodic eviction and recheck it before reading or emitting
+`Email`, `Mailbox` and `Thread`, including the initial EventSource snapshot.
+`push_state::tokens` returns `unavailable` for each failed lookup.
+Batch mailbox events for 20 ms and send controls
 ahead of the new state. Read authoritative state from PostgreSQL.
 A WebSocket frame must pass its own admission check before dispatch.
 Preserve outer request IDs, created IDs, inner call order and numeric

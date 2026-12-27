@@ -567,11 +567,20 @@ impl JmapCommands {
         // previous result and must still resolve in execution order.
         let mut responses: Vec<ws_request::Call> = Vec::with_capacity(calls.len());
         let mut unknown_submissions = Vec::new();
+        let primary = JmapScope::from_authorized(authorized);
         for (idx, call) in calls.iter().enumerate() {
-            let (name, args) = match ws_request::references(call.args.get(), &responses) {
-                Err((kind, detail)) => {
-                    ("error".to_owned(), ws_request::method_error(kind, &detail))
-                }
+            // Check the verified actor before resolving references or delegated accounts.
+            let resolved = if ws_request::requires_mail(&call.name)
+                && (authorized.context().is_guest()
+                    || !family::seam::app_allowed(&self.tx_factory, &primary, "mail").await)
+            {
+                Err(family::app_forbidden().json())
+            } else {
+                ws_request::references(call.args.get(), &responses)
+                    .map_err(|(kind, detail)| ws_request::method_error(kind, &detail))
+            };
+            let (name, args) = match resolved {
+                Err(error) => ("error".to_owned(), error),
                 Ok(resolved_args) => {
                     if call.name.is_empty() || call.name.len() > 128 {
                         (
@@ -1643,6 +1652,7 @@ pub(super) async fn download_allowed(
 pub(super) async fn push_tokens(
     tx: &setjoin_authz::principals::TxFactory,
     scope: &JmapScope,
+    mail: bool,
 ) -> [String; 6] {
     let Ok(mb) = tx
         .mint_capability_primary_mailbox(scope.actor(), "", "")
@@ -1656,7 +1666,7 @@ pub(super) async fn push_tokens(
     let Ok(read_cap) = mb.require_read() else {
         return std::array::from_fn(|_| "unavailable".to_owned());
     };
-    crate::push_state::tokens(tx, &read_cap).await
+    crate::push_state::tokens(tx, &read_cap, mail).await
 }
 
 #[cfg(test)]

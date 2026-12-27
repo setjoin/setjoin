@@ -136,7 +136,7 @@ impl ProtocolSurface {
             Self::CardDav => Some("contacts"),
             Self::DriveNativeToken => Some("drive"),
             Self::AttachmentTransfer => Some("mail"),
-            Self::WebSocket => Some("mail"),
+            Self::WebSocket => None,
             Self::Sse => None,
             Self::Imap => Some("mail"),
             Self::SmtpSubmission => Some("mail"),
@@ -1430,7 +1430,12 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             agent_meta.scopes = effective_scopes;
         }
         let app_to_check = req.required_app.or_else(|| {
-            if is_guest && req.surface == ProtocolSurface::WebSocket {
+            // Only batch POSTs check applications per method. Other JMAP routes
+            // retain the surface default. Explicit requirements always take priority.
+            if req.surface == ProtocolSurface::Jmap
+                && req.method == "POST"
+                && matches!(req.path.split('?').next(), Some("/jmap" | "/api/jmap"))
+            {
                 None
             } else {
                 req.surface.default_app_entitlement()
@@ -3128,8 +3133,8 @@ pub async fn check_app_entitlement(
 
 /// Check push subscription/presence app entitlement for `WebSocket` and `Sse`.
 ///
-/// Guests require `check_user_app_entitlement(user, app)`; members allow the
-/// push channel by default (matching `feature.chat` / `feature.meet` off-by-default
+/// Mail and guest subscriptions require `check_user_app_entitlement(user, app)`.
+/// Other member channels default to allowed (matching Chat and Meet off-by-default
 /// fixtures and presence semantics) unless explicitly denied via `user_app_entitlements`.
 pub async fn check_push_app_entitlement(
     pool: &AppPool,
@@ -3137,7 +3142,7 @@ pub async fn check_push_app_entitlement(
     is_guest: bool,
     app: &str,
 ) -> Result<bool, GateDenial> {
-    if is_guest {
+    if is_guest || app == "mail" {
         return check_app_entitlement(pool, user_id, app).await;
     }
     let actor =

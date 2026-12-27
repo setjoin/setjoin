@@ -624,9 +624,44 @@ pub(super) fn registered(name: &str) -> bool {
     metadata(name).is_some()
 }
 
+/// Use the method's registered owner, independent of the client's batch-wide `using`.
+/// The three Blob methods read message attachments through BLOB_OWNED.
+/// VacationResponse has no mounted handler yet. Reserve its mail gate as well.
+pub(super) fn requires_mail(name: &str) -> bool {
+    matches!(
+        metadata(name),
+        Some(MAIL | super::submission::CAPABILITY | "urn:setjoin:params:jmap:mail")
+    ) || matches!(name, "Blob/get" | "Blob/lookup" | "Blob/copy")
+        || name.starts_with("VacationResponse/")
+}
+
 #[cfg(test)]
 mod family_tests {
     use super::*;
+
+    #[test]
+    fn mail_gate_covers_the_method_catalog_on_both_transports() {
+        let catalog = include_str!("../../../../../bins/setjoind/data/jmap_methods.tsv");
+        for row in catalog.lines() {
+            let fields: Vec<_> = row.split('\t').collect();
+            assert_eq!(fields.len(), 4, "{row}");
+            let (name, capability) = (fields[0], fields[1]);
+            assert_eq!(metadata(name), Some(capability), "{name}");
+            assert_eq!(
+                requires_mail(name),
+                matches!(
+                    capability,
+                    "urn:ietf:params:jmap:mail"
+                        | "urn:ietf:params:jmap:submission"
+                        | "urn:setjoin:params:jmap:mail"
+                        | "urn:ietf:params:jmap:blob"
+                ),
+                "{name}"
+            );
+        }
+        assert!(requires_mail("VacationResponse/get"));
+        assert!(requires_mail("VacationResponse/set"));
+    }
 
     #[test]
     fn null_family_args_classify_natively_by_call() {

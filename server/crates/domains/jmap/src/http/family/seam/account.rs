@@ -22,13 +22,15 @@ pub(crate) async fn resolve(cx: &Cx<'_>, raw: &str) -> Result<Scope, MethodError
 
 /// Go `PoolEntitlementChecker.Allowed`: fail closed; a denial writes Go's
 /// best-effort `app_blocked` audit (no IP).
-pub(super) async fn app_allowed(cx: &Cx<'_>) -> bool {
-    let tx_factory = &cx.tx_factory;
-    let app = cx.method.app;
-    let allowed = super::app_entitled(cx, app).await;
+pub(in crate::http) async fn app_allowed(
+    tx_factory: &setjoin_authz::principals::TxFactory,
+    primary: &super::JmapScope,
+    app: &str,
+) -> bool {
+    let allowed = super::actor_entitled(tx_factory, primary, app).await;
     if !allowed {
         if let Ok(user_principal) = tx_factory
-            .mint_capability_user(cx.primary.actor(), "", "")
+            .mint_capability_user(primary.actor(), "", "")
             .await
         {
             if let Err(error) = tx_factory

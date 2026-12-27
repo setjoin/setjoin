@@ -43,6 +43,7 @@ async fn sse_cookie_matching_authority() -> Result<(), BoxError> {
 
 macro_rules! sse_cases { ($($name:ident=$case:literal;)*) => { $(#[tokio::test] async fn $name()->Result<(),BoxError>{run($case).await})* } }
 sse_cases! {
+ sse_initial_state_without_mail="mail-denied";
  sse_auth_missing="auth-missing";
  sse_auth_query_only="auth-query-only";
  sse_auth_invalid="auth-invalid";
@@ -147,6 +148,13 @@ async fn run(case: &str) -> Result<(), BoxError> {
         }
     }
     let result = AssertUnwindSafe(async {
+        if case == "mail-denied" {
+            owner.execute(
+                "INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES($1,'mail',false) \
+                 ON CONFLICT(user_id,app) DO UPDATE SET enabled=false",
+                &[&account.user],
+            ).await?;
+        }
         if topology {
             owner.execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.chat','feature.drive')", &[]).await?;
             owner.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.meet'", &[&(case == "guest-topology-meet")]).await?;
@@ -421,6 +429,13 @@ fn refusal(case: &str) -> Option<Failure> {
 
 fn initial(case: &str, account: &fixture::Account) -> String {
     match case {
+        "mail-denied" => event(
+            "state",
+            &json!({"@type":"StateChange","changed":{account.mailbox.to_string():{
+                "Calendar":"0","CalendarEvent":"0","Contact":"0","Task":"0"
+            }}})
+            .to_string(),
+        ),
         "params-email" | "params-duplicate" | "params-semicolon" => event(
             "state",
             &json!({

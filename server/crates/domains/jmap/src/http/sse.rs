@@ -289,12 +289,13 @@ impl EventSourceRoute {
             let scope = mailbox
                 .and_then(|m| MailboxId::new(m).ok())
                 .map(|m| JmapScope::for_mailbox(actor, m, Generation(1)));
-            let mut channels = Vec::new();
-            if let Some(mailbox) = mailbox {
-                channels.extend(
-                    ["tag", "calendar", "contact", "task"].map(|p| format!("{p}:{mailbox}")),
-                );
-            }
+            let mut subscribed_apps = Vec::new();
+            let mut channels = if let Some(mailbox) = mailbox {
+                super::push::mailbox_channels(&commands, &admission, mailbox, &mut subscribed_apps)
+                    .await
+            } else {
+                Vec::new()
+            };
             channels.push("session_revoke".into());
 
             for (app, prefix) in [("drive", "drive-watch"), ("chat", "chat"), ("meet", "meet")] {
@@ -316,7 +317,6 @@ impl EventSourceRoute {
             if drive_alarm {
                 channels.push("drive-alarm".into());
             }
-            let mut subscribed_apps: Vec<&'static str> = Vec::new();
             if channels.iter().any(|c| c.starts_with("chat:")) {
                 subscribed_apps.push("chat");
             }
@@ -376,9 +376,13 @@ impl EventSourceRoute {
                         "no primary mailbox\n",
                     );
                 };
-                let tokens = super::push_tokens(&commands.tx_factory, scope).await;
-                let data = serde_json::json!({"@type":"StateChange","changed":{mailbox.decimal():{"Email":tokens[0],"Mailbox":tokens[1],"Thread":tokens[2],"Calendar":tokens[3],"CalendarEvent":tokens[3],"Contact":tokens[4],"Task":tokens[5]}}});
-                initial = state_event(&data.to_string(), filter.as_ref()).unwrap_or_default();
+                let tx = &commands.tx_factory;
+                let types = super::sync_hub::MailboxDataTypes {
+                    mail: super::push::mail_active(tx, scope, &subscribed_apps).await,
+                    ..super::sync_hub::MailboxDataTypes::ALL
+                };
+                let data = super::push::state_change(tx, scope, mailbox, types).await;
+                initial = state_event(&data, filter.as_ref()).unwrap_or_default();
             }
             let close_after = query(r.uri().query().unwrap_or(""), "closeafter") == "state";
             let (send, receive) = tokio::sync::mpsc::channel::<
@@ -602,8 +606,13 @@ impl EventSourceRoute {
                             }
                         }
                         if let Some(scope) = &scope {
-                            for frame in
-                                super::push::state_frames(&commands.tx_factory, scope, &batch).await
+                            for frame in super::push::state_frames(
+                                &commands.tx_factory,
+                                scope,
+                                &batch,
+                                &subscribed_apps,
+                            )
+                            .await
                             {
                                 let formatted = if frame.starts_with("{\"@type\":\"StateChange\"") {
                                     state_event(&frame, filter.as_ref())

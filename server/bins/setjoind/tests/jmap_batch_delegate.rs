@@ -854,6 +854,49 @@ wave1_case!(preflight_unknown_method_websocket, |e| {
     assert_unknown_method(&e, true).await;
 });
 
+wave1_case!(mail_entitlement_is_per_call_on_http_and_websocket, |e| {
+    e.owner
+        .execute(
+            "INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES($1,'mail',false) \
+             ON CONFLICT(user_id,app) DO UPDATE SET enabled=false",
+            &[&e.a.user],
+        )
+        .await
+        .unwrap();
+    let session = wire::session(&e.owner, e.a.user, e.a.mailbox)
+        .await
+        .unwrap();
+    for websocket in [false, true] {
+        let mut request = json!({
+            "using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail",
+                     "urn:ietf:params:jmap:submission","urn:setjoin:params:jmap:mail",
+                     "urn:ietf:params:jmap:blob"],
+            "methodCalls":[
+                ["Email/get",{"accountId":e.b.mailbox.to_string()},"foreign"],
+                ["Identity/get",{},"identity"],
+                ["MailDraft/open",{},"draft"],
+                ["QuickStep/apply",{},"vendor"],
+                ["Blob/lookup",{},"attachment"],
+                ["VacationResponse/set",{},"vacation"],
+                ["Core/echo",{"ok":true},"echo"]
+            ]
+        });
+        if websocket {
+            request["@type"] = json!("Request");
+            request["id"] = json!("mixed");
+        }
+        let denied = wire::problem("forbidden", 500, "access to this app is not permitted");
+        let calls = json!([
+            ["error",denied,"foreign"],["error",denied,"identity"],
+            ["error",denied,"draft"],["error",denied,"vendor"],
+            ["error",denied,"attachment"],["error",denied,"vacation"],
+            ["Core/echo",{"ok":true},"echo"]
+        ]);
+        let expected = wire::answer(&session, websocket.then_some("mixed"), calls, None);
+        assert_batch(&e, websocket, request.to_string(), expected).await;
+    }
+});
+
 // ARCH-042 §2. RFC 8620 §3.6.2 keeps a retired method local to its own call.
 wave1_case!(retired_mail_methods_on_http_and_websocket, |e| {
     let session = wire::session(&e.owner, e.a.user, e.a.mailbox)
