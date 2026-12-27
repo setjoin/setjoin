@@ -11,6 +11,10 @@ import AdminLayout from './+layout.svelte';
 import Protocols from './(mail)/exchange-protocols/+page.svelte';
 
 vi.mock('$lib/admin/client', () => ({ adminFetch: async () => new Response(null, { status: 404 }) }));
+vi.mock('$lib/edge/client', async importOriginal => ({
+	...await importOriginal<typeof import('$lib/edge/client')>(),
+	adminEdgeClient: { GET: async () => ({ response: new Response(null, { status: 404 }) }) }
+}));
 
 const path = '/admin/exchange-protocols';
 const originalPath = page.url.pathname;

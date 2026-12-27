@@ -2503,6 +2503,8 @@ durable dismissals, UI and Playwright E2E verification remain pending.
 
 ### Admin console (`src/routes/admin/`)
 
+The Exchange protocols page reads the [status report](../server/bins/setjoind/DOX.md#exchange-http) through `adminEdgeClient` with the current mail scope abort signal.
+
 The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.
 
 [Exchange assessments](#exchange-replacement-assessment) and

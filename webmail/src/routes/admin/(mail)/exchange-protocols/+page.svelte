@@ -4,6 +4,7 @@
 	import { onMount, tick } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import { adminFetch } from '$lib/admin/client';
+	import { adminEdgeClient } from '$lib/edge/client';
 	import { Badge, Button, Dialog, ListSkeleton } from '$lib/components/ui';
 	import { bindMailScope, type MailScope } from '../mailScope';
 
@@ -70,9 +71,11 @@
 		feedback = '';
 		failed = false;
 		try {
-			const response = await adminFetch(endpoint, { signal: current.signal });
+			const { data, response } = await adminEdgeClient.GET('/api/admin/exchange-protocols', {
+				signal: current.signal
+			});
 			if (!response.ok) throw new Error();
-			const report = decode(await response.json());
+			const report = decode(data);
 			if (!current.stillCurrent()) return;
 			readings = report;
 			phase = 'ready';

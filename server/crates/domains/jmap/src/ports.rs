@@ -37,6 +37,15 @@ impl JmapScope {
         ))
     }
 
+    /// Preserve the actor, account and generation of an already resolved mailbox.
+    pub fn from_principal(principal: &setjoin_authz::principals::MailboxPrincipal) -> Self {
+        Self::for_mailbox(
+            principal.actor(),
+            principal.mailbox(),
+            principal.generation(),
+        )
+    }
+
     pub(crate) fn for_mailbox(actor: ActorId, mailbox: MailboxId, generation: Generation) -> Self {
         Self(AuthorityKey {
             actor,

@@ -48,6 +48,13 @@ or Negotiate here or supply protocol grants. To serve data, supply an
 on every call. Bind the actor, resource and generation to the
 [request host](../../crates/http-adapters/DOX.md#exchange-requests).
 
+The separate `GET /api/admin/exchange-protocols` report requires a signed
+administrator with a live global `reports.read` or `mail.security` grant.
+Match the verified user, email domain and family to exactly one active refresh
+row and verify its [access JTI](../auth/DOX.md#listener-and-token-checks).
+Older unbound access tokens need refresh or sign-in. Unsupported methods
+share the Admin budget and return a 405 problem with `Allow: GET`.
+
 ## Library preflight helpers
 
 The runtime and gateway do not call these helpers. Both await caller integration.
@@ -60,6 +67,10 @@ The runtime and gateway do not call these helpers. Both await caller integration
   revocations and holds before returning, without spending a bearer or quota.
 
 ## Verification
+
+Run `suite_misc route_ownership::` with disposable PostgreSQL for the report.
+The `jmap_admission_hook` unit tests use a loopback PostgreSQL wire peer to
+exercise preflight with signed bearers and sealed principals.
 
 Run `cargo test --locked -p setjoind --test exchange_protocol_mount` from
 `server/` for TCP dispatch, challenges, revocation and disabled paths.

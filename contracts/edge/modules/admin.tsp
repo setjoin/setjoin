@@ -6,6 +6,29 @@ using SetjoinEdge.Common;
 
 namespace SetjoinEdge.Admin;
 
+model ExchangeProtocolStatus {
+  id: "autodiscover" | "ews" | "activesync" | "mapi-http" | "oab-v4" | "drive-git";
+  enabled: boolean;
+  health: "disabled" | "unknown" | "unhealthy" | "healthy";
+}
+
+model ExchangeProtocolReport {
+  surfaces: ExchangeProtocolStatus[];
+}
+
+@tag("AdminExchange")
+@route("/api/admin/exchange-protocols")
+interface AdminExchangeApi {
+  @doc("Read listener protocol status with global reports.read or mail.security permission.")
+  @get
+  getExchangeProtocols():
+    | ExchangeProtocolReport
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | ServiceUnavailableProblem;
+}
+
 // ── Roles, Permissions & SoD ─────────────────────────────────────────────
 
 model PermissionCatalogEntry {
