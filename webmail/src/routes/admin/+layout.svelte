@@ -6,8 +6,7 @@
 	import { authenticated, authIdentity, user, logout, authInitializing, adminConsoles, adminPermissions } from '$lib/stores/auth';
 	import { isGuestSession, jmapSession, loadSessionStore, sessionResolved } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
-	import { CONSOLES, hasItemPermission, navForConsoles, type ConsoleId } from '$lib/admin/consoles';
-	import { consoleForPath, allowedPath, firstConsolePath } from '$lib/admin/guard';
+	import { adminNavigation, routeForPath } from '$lib/admin/guard';
 	import { SidebarItem, Button, ListSkeleton, Spinner } from '$lib/components/ui';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import Icon from '$lib/components/Icon.svelte';
@@ -16,10 +15,10 @@
 	let { children } = $props();
 
 	let mobileOpen = $state(false);
-	const activeConsole = $derived.by(() => {
-		const resolved = consoleForPath(page.url.pathname);
-		return resolved && $adminConsoles.includes(resolved) ? resolved : $adminConsoles[0] ?? null;
-	});
+	const navigation = $derived(adminNavigation($adminConsoles, $adminPermissions));
+	const route = $derived(routeForPath(page.url.pathname));
+	const activeConsole = $derived(navigation.consoles.find(c => c.id === route?.id) ?? navigation.consoles[0]);
+	const sidebarItems = $derived(activeConsole?.items ?? []);
 	let assistOpen = $state(false);
 	let retryingSession = $state(false);
 	let sidebarEl = $state<HTMLElement | null>(null);
@@ -72,7 +71,7 @@
 	const selfService = $derived(page.url.pathname === '/admin/my-roles');
 	const member = $derived($authenticated && $user !== null && $user.accountType !== 'guest' && !$isGuestSession);
 	const admin = $derived(member && $user?.isAdmin === true);
-	const canRenderRoute = $derived(admin && allowedPath(page.url.pathname, $adminConsoles));
+	const canRenderRoute = $derived(admin && navigation.consoles.length > 0 && navigation.allowedPath(page.url.pathname));
 
 	const canAssist = $derived(canRenderRoute && $sessionResolved && $jmapSession?.effectiveCapabilities?.features?.assist === true);
 	$effect(() => {
@@ -110,7 +109,7 @@
 			return;
 		}
 		if (!canRenderRoute) {
-			goto(firstConsolePath($adminConsoles));
+			goto(navigation.firstPath ?? '/apps');
 		}
 	});
 
@@ -118,43 +117,6 @@
 		await logout();
 		goto('/');
 	}
-
-	function switchConsole(id: ConsoleId) {
-		mobileOpen = false;
-		const def = CONSOLES.find((c) => c.id === id);
-		if (def && def.items.length > 0) {
-			goto(def.items[0].path);
-		}
-	}
-
-	function matchesPath(pathname: string, path: string): boolean {
-		if (path === '/admin') return pathname === '/admin';
-		return pathname === path || pathname.startsWith(`${path}/`);
-	}
-
-	function consoleLabel(id: ConsoleId): string {
-		return t(CONSOLES.find((c) => c.id === id)?.label ?? 'admin.console.mail');
-	}
-
-	// Visible consoles and active console's nav items.
-	let visibleConsoles = $derived(navForConsoles($adminConsoles));
-	let activeConsoleDef = $derived(CONSOLES.find((c) => c.id === activeConsole));
-	// Per-item permission gate: a Super-only surface (e.g. scope-sets) stays hidden
-	// from a caller who can see the console but lacks the item's permission.
-	let sidebarItems = $derived(
-		(activeConsoleDef?.items ?? []).filter((i) => hasItemPermission(i.perm, $adminPermissions))
-	);
-
-	// Exactly one current item: the longest visible path matching on a segment boundary.
-	let activePath = $derived.by(() => {
-		const pathname = page.url.pathname;
-		let match: string | null = null;
-		for (const item of sidebarItems) {
-			if (!matchesPath(pathname, item.path)) continue;
-			if (match === null || item.path.length > match.length) match = item.path;
-		}
-		return match;
-	});
 </script>
 
 {#snippet personalRoles()}
@@ -205,27 +167,30 @@
 		>
 			<!-- Console switcher tabs at top -->
 			<div class="console-switcher">
-				{#each visibleConsoles as c (c.id)}
-					{@const isActiveC = activeConsole === c.id}
+				{#each navigation.destinations as c (c.id)}
+					{@const isActiveC = activeConsole?.id === c.id}
 					<button
 						class="console-tab"
 						class:console-tab--active={isActiveC}
 						aria-current={isActiveC ? 'true' : undefined}
-						aria-label={consoleLabel(c.id)}
-						onclick={() => switchConsole(c.id)}
+						aria-label={t(c.label)}
+						onclick={() => {
+							mobileOpen = false;
+							if (c.path) goto(c.path);
+						}}
 					>
 						<Icon name={c.icon} size={16} strokeWidth={1.75} />
-						<span class="console-tab-label">{consoleLabel(c.id)}</span>
+						<span class="console-tab-label">{t(c.label)}</span>
 					</button>
 				{/each}
 			</div>
 
-			<nav class="console-nav" aria-label={activeConsole ? consoleLabel(activeConsole) : t('app.admin')}>
+			<nav class="console-nav" aria-label={activeConsole ? t(activeConsole.label) : t('app.admin')}>
 				{#each sidebarItems as item (item.path)}
 					{#snippet sideIcon()}<Icon name={item.icon} size={16} strokeWidth={1.75} />{/snippet}
 					<SidebarItem
 						label={item.product ? `${item.product} ${t(item.label)}` : t(item.label)}
-						active={item.path === activePath}
+						active={item.path === route?.item.path}
 						onclick={() => {
 							goto(item.path);
 							mobileOpen = false;
@@ -260,7 +225,7 @@
 				</button>
 
 				<span class="console-current-label" aria-live="polite">
-					{activeConsole ? consoleLabel(activeConsole) : ''}
+					{activeConsole ? t(activeConsole.label) : ''}
 				</span>
 
 				{#if canAssist}
@@ -280,7 +245,7 @@
 				{/if}
 			</div>
 
-			<section class="admin-content" aria-label={activeConsole ? consoleLabel(activeConsole) : t('app.admin')} tabindex="-1">
+			<section class="admin-content" aria-label={activeConsole ? t(activeConsole.label) : t('app.admin')} tabindex="-1">
 				<div class="sj-admin-main">
 					{#if selfService}
 						{@render personalRoles()}

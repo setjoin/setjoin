@@ -10,8 +10,8 @@
 	import { Button } from '$lib/components/ui';
 	import type { ComponentProps } from 'svelte';
 	import type { AppId, JmapSession } from '$lib/types/jmap';
-	import { CONSOLES, hasItemPermission } from '$lib/admin/consoles';
-	import { GUEST_APPS, RAIL_ADMIN, RAIL_APPS } from '$lib/nav/navConfig';
+	import { adminNavigation } from '$lib/admin/guard';
+	import { GUEST_APPS, RAIL_APPS } from '$lib/nav/navConfig';
 	import { t } from '$lib/i18n';
 
 	type IconName = ComponentProps<typeof Icon>['name'];
@@ -66,18 +66,9 @@
 	// Use the same strict entitlement and guest intersection as the shell.
 	const isEnabled = (id: AppId) => $effectiveCaps.enabledApps.includes(id) && (!guest || GUEST_APPS.includes(id));
 	// With no active console, /admin handles dormant role activation.
-	const adminPath = $derived.by(() => {
-		if (!$adminConsoles.length) return '/admin';
-		for (const { id, path } of RAIL_ADMIN) {
-			if (!$adminConsoles.includes(id)) continue;
-			// Only pages with known grants are safe launcher destinations.
-			const items = CONSOLES.find(c => c.id === id)?.items.filter(({ perm }) =>
-				perm && hasItemPermission(perm, $adminPermissions)
-			);
-			if (items?.length) return items.find(item => item.path === path)?.path ?? items[0].path;
-		}
-		return null;
-	});
+	const adminPath = $derived($adminConsoles.length
+		? adminNavigation($adminConsoles, $adminPermissions).firstPath
+		: '/admin');
 	let apps = $derived<AppTile[]>([
 		...RAIL_APPS.map((a) => ({
 			id: a.id,

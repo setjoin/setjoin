@@ -403,8 +403,11 @@ with a permitted landing page, preferring the rail destination. It hides the
 Admin tile if live consoles have no known permitted page. Without a live
 console, the existing admin entry handles role activation.
 The [admin layout](src/routes/admin/+layout.svelte) waits for member discovery
-and requires an admin identity before mounting console controls. It follows
-the committed URL when a switch is cancelled. The global menu and Assist focus their triggers
+and requires an admin identity, the matching console and any declared page
+permission before mounting a console page or Assist. The switcher and redirects
+use the same permitted destinations as the launcher. With live consoles but
+no known destination, a denied route returns to Apps. The selected console
+follows the committed URL when a switch is cancelled. The global menu and Assist focus their triggers
 before opening so touch activation also supports focus return. Assist presets
 use the shared minimum touch size on narrow screens and coarse pointers.
 See the [launcher](src/routes/apps/apps.test.ts), [shell](src/routes/layout.test.ts)

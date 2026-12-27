@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { jmapSession } from '$lib/stores/session';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { setLocale } from '$lib/i18n';
 import { page } from '$app/state';
 import { createRawSnippet } from 'svelte';
@@ -70,6 +70,7 @@ function setAdminSession(permissions: string[]) {
 			},
 		},
 	} as any);
+	sessionResolved.set(true);
 }
 
 async function renderPage(permissions = ['guests.view', 'guests.manage']) {
@@ -103,7 +104,7 @@ describe('admin guests console', () => {
 		api.transferGuest.mockResolvedValue({ channelOwnersTransferred: 0, driveSpacesTransferred: 0 });
 	});
 
-	afterEach(() => { setLocale('en'); vi.restoreAllMocks(); });
+	afterEach(() => { sessionResolved.set(false); setLocale('en'); vi.restoreAllMocks(); });
 
 	it('lists External identity, effective expired status, and grant count; detail shows seven derived apps', async () => {
 		await renderPage();
@@ -194,10 +195,11 @@ describe('admin guests console', () => {
 	});
 
 	it('hides Guests in admin navigation without either guest permission', async () => {
-		(page as { url: { pathname: string } }).url.pathname = '/admin/guests';
+		(page as { url: { pathname: string } }).url.pathname = '/admin/roles';
 		await renderAsUser(AdminLayout, { children: emptyChildren }, { isAdmin: true });
-		setAdminSession([]);
-		await waitFor(() => expect(screen.queryByText('Guests')).not.toBeInTheDocument());
+		setAdminSession(['roles.manage']);
+		await screen.findByRole('navigation');
+		expect(screen.queryByText('Guests')).not.toBeInTheDocument();
 	});
 
 	it('an elapsed guest offers extend, never enable, and validates a future expiry client-side', async () => {

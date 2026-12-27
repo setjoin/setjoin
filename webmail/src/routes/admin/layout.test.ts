@@ -175,7 +175,7 @@ describe('authenticated my-roles entry', () => {
 
 	it('does not grant a neighboring Access route to an unrelated console', async () => {
 		user.set(admin);
-		jmapSession.set(session(['mail']));
+		jmapSession.set(session(['mail'], false, ['queue.read']));
 		open('/admin/roles');
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/admin'));
 		expect(screen.queryByText('Other admin page')).not.toBeInTheDocument();
@@ -229,7 +229,7 @@ describe('authenticated my-roles entry', () => {
 
 	it('withholds the auth page during discovery and after a guest session replaces the member', async () => {
 		user.set(admin);
-		jmapSession.set(session(['auth']));
+		jmapSession.set(session(['auth'], false, ['users.read']));
 		sessionResolved.set(false);
 		open('/admin/users');
 		expectNoConsole();
@@ -240,6 +240,24 @@ describe('authenticated my-roles entry', () => {
 		await tick();
 		expectNoConsole();
 		expect(screen.queryByText('Other admin page')).toBeNull();
+	});
+
+	it.each(['/admin', '/admin/users', '/admin/users/42'])('redirects %s without mounting the page or Assist', async path => {
+		user.set(admin);
+		jmapSession.set({ ...session(['auth'], false, ['identity.write']), effectiveCapabilities: { apps: {}, features: { assist: true } } });
+		open(path);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/admin/identity'));
+		expectNoConsole();
+		expect(screen.queryByText('Other admin page')).toBeNull();
+	});
+
+	it('switches to the permitted Auth page and skips consoles without a landing page', async () => {
+		user.set(admin);
+		jmapSession.set(session(['mail', 'auth', 'access'], false, ['queue.read', 'identity.write']));
+		open('/admin');
+		expect(screen.queryByRole('button', { name: 'Access' })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Auth admin' }));
+		expect(goto).toHaveBeenCalledWith('/admin/identity');
 	});
 
 	it('hides Assist without an explicit grant and closes it on revocation', async () => {

@@ -301,7 +301,7 @@ export const CONSOLES: ConsoleDef[] = [
         label: "admin.sidebar.chat_compliance",
         path: "/admin/chat-compliance",
         icon: "ShieldCheck",
-        perm: "chat.compliance_view",
+        perm: ["chat.compliance_view", "chat.compliance_manage"],
       },
       // Content-governance surfaces (drive.view) live HERE, not in the
       // System console: Go's ConsoleScopes[system] also DERIVES the

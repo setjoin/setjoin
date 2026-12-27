@@ -1,59 +1,45 @@
-/**
- * SPA per-console route guards (S6 layer 1 — UX only).
- *
- * The real security boundary is the server-side RequirePerm 403; these helpers
- * prevent the shell from rendering a broken page when a user navigates directly
- * to a console they cannot see. Unknown paths default to allowed (no false
- * lockout).
- */
-import { CONSOLES, type ConsoleId } from './consoles';
+import { RAIL_ADMIN } from '$lib/nav/navConfig';
+import { CONSOLES, hasItemPermission, type ConsoleId, type ConsoleNavItem } from './consoles';
 
-/**
- * Resolve which console a given admin path belongs to by longest-prefix match
- * over every nav item across all four consoles. Returns null for unknown paths
- * (which are allowed — no false lockout; the server enforces 403).
- */
-export function consoleForPath(pathname: string): ConsoleId | null {
-	let best: { console: ConsoleId; len: number } | null = null;
-	for (const c of CONSOLES) {
-		for (const item of c.items) {
-			// Exact match
-			if (item.path === pathname) return c.id;
-			// Prefix match for sub-paths (e.g. /admin/users/123 matching /admin/users).
-			// Skip /admin as a prefix because it would match everything.
-			if (item.path !== '/admin' && pathname.startsWith(item.path + '/')) {
-				const len = item.path.length;
-				if (!best || len > best.len) {
-					best = { console: c.id, len };
-				}
+// Resolve before filtering so a denied child cannot inherit a parent's grant.
+export function routeForPath(pathname: string) {
+	let best: { id: ConsoleId; item: ConsoleNavItem } | null = null;
+	for (const { id, items } of CONSOLES) {
+		for (const item of items) {
+			if (pathname === item.path) return { id, item };
+			if (item.path !== '/admin' && pathname.startsWith(item.path + '/') &&
+				(!best || item.path.length > best.item.path.length)) {
+				best = { id, item };
 			}
 		}
 	}
-	return best?.console ?? null;
+	return best;
 }
 
-/**
- * Returns true when the path may be rendered for the given console set.
- * - `/admin` root is always accessible (the layout entry point).
- * - Paths whose console cannot be resolved default to allowed (no false lockout).
- * - Otherwise the path's console must be in the user's set.
- */
-export function allowedPath(pathname: string, consoles: ConsoleId[]): boolean {
-	// The layout root is always accessible.
-	if (pathname === '/admin') return true;
-	const c = consoleForPath(pathname);
-	// Unknown paths: allow (no false lockout — server enforces 403).
-	if (!c) return true;
-	return consoles.includes(c);
+export function consoleForPath(pathname: string): ConsoleId | null {
+	return routeForPath(pathname)?.id ?? null;
 }
 
-/**
- * Return the first navigable path for a set of consoles. Falls back to /apps
- * when the user holds no consoles.
- */
-export function firstConsolePath(consoles: ConsoleId[]): string {
-	if (consoles.length === 0) return '/apps';
-	const def = CONSOLES.find((c) => c.id === consoles[0]);
-	if (def && def.items.length > 0) return def.items[0].path;
-	return '/apps';
+// Only explicit grants are safe landing pages. Unannotated sidebar items
+// retain their existing console-level visibility.
+export function adminNavigation(ids: readonly ConsoleId[], permissions: readonly string[]) {
+	const consoles = RAIL_ADMIN.flatMap(({ id, path }) => {
+		const def = CONSOLES.find(c => c.id === id);
+		if (!def || !ids.includes(id)) return [];
+		const items = def.items.filter(item => hasItemPermission(item.perm, permissions));
+		const granted = items.filter(item => item.perm);
+		const landing = granted.find(item => item.path === path) ?? granted[0];
+		return [{ ...def, items, path: landing?.path ?? null }];
+	});
+	const destinations = consoles.filter(c => c.path !== null);
+	return {
+		consoles,
+		destinations,
+		firstPath: destinations[0]?.path ?? null,
+		allowedPath(pathname: string) {
+			const route = routeForPath(pathname);
+			// Leave unknown paths to the router and server.
+			return !route || consoles.some(c => c.id === route.id && c.items.includes(route.item));
+		}
+	};
 }

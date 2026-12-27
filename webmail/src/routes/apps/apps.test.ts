@@ -92,6 +92,7 @@ describe('apps launcher gating', () => {
   });
 
   it.each([
+    ['access', 'chat.compliance_manage', '/admin/chat-compliance'],
     ['access', 'drive.view', '/admin/drive'],
     ['access', 'roles.manage', '/admin/roles'],
     ['system', 'office.view', '/admin/office'],
