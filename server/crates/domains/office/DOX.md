@@ -448,6 +448,20 @@ pattern. The matcher uses one row of prefix states and a shared limit of
 The module tests cover these limits and lookup results independently of
 [worksheet evaluation](../../spreadsheet/DOX.md#lookup-and-reference-functions-x06-1164).
 Native Excel comparison remains pending.
+## DOCX complex objects (B15 Stage A, #1132)
+
+Pass the complete [B15 inventory](../../office-docx/DOX.md#b15-complex-objects-1132)
+from `ObjectDocument::objects()` to `docx_complex_objects::validate`. It checks
+preorder, reciprocal edges and slot policy for up to 4,096 objects and 64 levels.
+`Inventory::iter` pairs each object with `Editable`, `PreserveOnly` or
+`ExternalHandOff`. Only existing editable slots can change. `check_action`
+denies activation and external fetches for every class.
+
+Keep the original inventory and pass the reopened copy's inventory and the
+requested edits to `check_round_trip`. IDs are local to that document. Ordered
+children, parents, anchors, identities, policy and untouched values must match.
+The format editor owns opaque byte preservation. Stage A adds no runtime route
+or launch permission and leaves B01 admission unchanged.
 
 ## Pinned XLSX handoff (#1067)
 
