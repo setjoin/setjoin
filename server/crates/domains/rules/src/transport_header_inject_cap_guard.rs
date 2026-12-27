@@ -834,7 +834,6 @@ mod tests {
             run(&mut guard, &mut message, live, &[Remove { name: NAME }], 2),
             Err(Denial::NotAllowed)
         );
-        assert_eq!(headers.len(), 1);
         for protected in [
             "X-MS-Exchange-Organization-AuthAs",
             "X-MS-Exchange-Organization-SCL",
@@ -855,6 +854,7 @@ mod tests {
                 Err(Denial::NotAllowed)
             );
         }
+        assert_eq!(headers.len(), 1);
         Ok(())
     }
 
