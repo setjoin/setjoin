@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 pub mod access_reviews;
 pub mod address_book_policy;
+pub mod admin_api_ip_allow_guard;
 pub mod admin_role_expiry_guard;
 pub mod api_key_rotation_guard;
 pub mod api_key_scope_floor_guard;
