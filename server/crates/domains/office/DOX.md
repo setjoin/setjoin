@@ -1728,6 +1728,20 @@ unknown scope, unexplained differences and outstanding cross-process, server,
 second-device, peripheral or license dependencies keep the original environment.
 User submissions stay inventory-only. The [synthetic tests](src/vba_macro_audit/tests.rs)
 run no macros. Native comparison and end-to-end qualification remain pending.
+## VSTO runtime evidence (I13 Stage A, #1126)
+
+[`vsto_runtime::Plan::compare`](src/vsto_runtime.rs) checks independent synthetic
+copies against a trusted approval, scope, original package, Windows Office and
+managed runtime setup, builds and procedure. It compares initialization, open,
+up to 128 ordered callbacks and close by result digest. Identifiers are limited
+to 96 bytes and the versioned dependency list to 32 entries.
+
+Missing dependencies, capability denials and abnormal exits require distinct
+fallbacks with an unchanged document and usable host. Each uninstall must
+restore its own baseline, remove registration and restart cleanly. Missing
+probes stay pending. COM, Office.js and rewrites cannot substitute for VSTO.
+No add-in runs here. Native acceptance remains pending.
+Run `cargo test --locked -p setjoin-office --lib vsto_runtime` from `server/`.
 
 ## MS Compatibility gradient (#1535)
 
