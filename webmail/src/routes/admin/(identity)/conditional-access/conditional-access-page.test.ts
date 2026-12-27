@@ -34,12 +34,15 @@ async function renderPage() {
 }
 
 describe('conditional access policy page', () => {
+	let listedPolicies: unknown[];
+
 	beforeEach(() => {
 		resetStores();
 		vi.clearAllMocks();
+		listedPolicies = policies;
 		let restored = false;
 		api.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
-			if (path === '/admin/conditional-access/policies' && !init) return response(policies);
+			if (path === '/admin/conditional-access/policies' && !init) return response(listedPolicies);
 			if (path === '/admin/conditional-access/policies?include_deleted=1') return response(restored ? policies : [
 				policies[1], { ...policies[0], name: 'Deleted guest rule', deleted_at: '2026-07-23' },
 			]);
@@ -134,13 +137,16 @@ describe('conditional access policy page', () => {
 		{ action: 'step_up', params: { methods: ['totp', 'webauthn'] } },
 		{ action: 'require_terms', params: { tou_id: 17 } },
 	])('preserves legacy $action parameters on save', async ({ action, params }) => {
-		api.fetch.mockResolvedValueOnce(response([{ ...policies[0], action, actions: { action, ...params } }]));
+		const name = `Legacy ${action}`;
+		listedPolicies = [{ ...policies[0], name, action, actions: { action, ...params } }];
 		await renderPage();
-		await fireEvent.click(await screen.findByRole('button', { name: 'Block risky' }));
+		await fireEvent.click(await screen.findByRole('button', { name }));
 		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Save' }));
 		const update = api.fetch.mock.calls.find(([, init]) => init?.method === 'PUT');
 		expect(update?.[0]).toBe('/admin/conditional-access/policies/21');
-		expect(JSON.parse(String(update?.[1]?.body)).actions).toEqual({
+		const body = JSON.parse(String(update?.[1]?.body));
+		expect(body.action).toBe(action);
+		expect(body.actions).toEqual({
 			operator: 'all', grants: [{ type: action, ...params }],
 		});
 	});
