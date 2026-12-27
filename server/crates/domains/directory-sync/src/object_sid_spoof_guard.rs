@@ -239,6 +239,31 @@ impl ObjectSidSpoofGuard {
         })
     }
 
+    /// Record authoritative fence or SID-tamper evidence without principals
+    /// or a clock. Binding is verified before reading or writing `slot.fence`.
+    pub fn observe(&mut self, account: Account<'_>) -> Result<(), Denial> {
+        let binding = account.binding;
+        if binding.scope != self.scope || binding.object_guid == [0; 16] {
+            return Err(Denial::InvalidBinding);
+        }
+        let slot = self
+            .slots
+            .get_mut(&binding.object_guid)
+            .filter(|slot| slot.user_id == binding.user_id)
+            .ok_or(Denial::InvalidBinding)?;
+        if let Some(fence) = slot.fence {
+            return Err(Denial::Fenced(fence));
+        }
+        // No clock, policy or allocation may suppress matching evidence.
+        if let Some(fence) = account.fence.or_else(|| {
+            (self.domain.pins(&account).as_ref() != Some(&slot.pins)).then_some(Fence::Tampered)
+        }) {
+            slot.fence = Some(fence);
+            return Err(Denial::Fenced(fence));
+        }
+        Ok(())
+    }
+
     /// Use fresh sealed principals for the same session. A fenced result
     /// always reports the first terminal reason for this exact binding.
     pub fn check(
@@ -249,6 +274,7 @@ impl ObjectSidSpoofGuard {
         policy: Policy,
         now_secs: i64,
     ) -> Result<(), Denial> {
+        self.observe(account)?;
         Writer {
             user: (user.user(), user.generation()),
             admin: (admin.actor(), admin.generation()),
@@ -270,25 +296,7 @@ impl ObjectSidSpoofGuard {
     }
 
     fn admit(&mut self, account: Account<'_>, policy: Policy, now_secs: i64) -> Result<(), Denial> {
-        let binding = account.binding;
-        if binding.scope != self.scope || binding.object_guid == [0; 16] {
-            return Err(Denial::InvalidBinding);
-        }
-        let slot = self
-            .slots
-            .get_mut(&binding.object_guid)
-            .filter(|slot| slot.user_id == binding.user_id)
-            .ok_or(Denial::InvalidBinding)?;
-        if let Some(fence) = slot.fence {
-            return Err(Denial::Fenced(fence));
-        }
-        // No clock, policy or allocation may suppress matching evidence.
-        if let Some(fence) = account.fence.or_else(|| {
-            (self.domain.pins(&account).as_ref() != Some(&slot.pins)).then_some(Fence::Tampered)
-        }) {
-            slot.fence = Some(fence);
-            return Err(Denial::Fenced(fence));
-        }
+        self.observe(account)?;
         if now_secs < 0 {
             return Err(Denial::InvalidClock);
         }

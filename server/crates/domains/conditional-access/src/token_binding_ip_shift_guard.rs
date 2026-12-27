@@ -383,6 +383,23 @@ impl TokenBindingIpShiftGuard {
         Ok(())
     }
 
+    /// Record an out-of-band terminal CAE stop event without a clock.
+    /// Binding is verified before reading or writing `session.stopped`.
+    pub fn observe(&mut self, live: &Binding, stop: Stop) -> Result<(), Denial> {
+        if live.tenant_id != self.tenant_id {
+            return Err(Denial::BindingMismatch);
+        }
+        let session = self
+            .sessions
+            .get_mut(&live.session_id)
+            .filter(|s| s.binding == *live)
+            .ok_or(Denial::BindingMismatch)?;
+        if let Some(reason) = session.stopped {
+            return Err(Denial::Stopped(reason));
+        }
+        session.stop(stop)
+    }
+
     /// Only Ok admits. Resolve the complete binding before consulting any
     /// latch. This lookup must also work for stops without a usable clock.
     pub fn evaluate(&mut self, live: &Binding, evidence: Evidence, now: i64) -> Result<(), Denial> {

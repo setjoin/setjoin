@@ -98,19 +98,47 @@ impl Scopes {
                 .and_then(|i| u32::try_from(i).ok())
                 .ok_or(Denial::InvalidScopes)?;
             let bit = 1u64.checked_shl(index).ok_or(Denial::InvalidScopes)?;
-            let (area, _) = name.split_once('.').ok_or(Denial::InvalidScopes)?;
-            let required = match area {
-                "audit" => "audit",
-                "security" | "compliance" | "identity" | "access" | "approvals" | "mam"
-                | "sharing" => "security",
-                "users" | "system" => "system",
+            const AUDIT: u8 = 0b001;
+            const SECURITY: u8 = 0b010;
+            const SYSTEM: u8 = 0b100;
+            let mask = match name {
+                "audit.read" | "audit.export" | "mam.read" => AUDIT,
+                "users.suspend"
+                | "users.password_reset"
+                | "security.write"
+                | "mail.security"
+                | "identity.write"
+                | "mam.write"
+                | "compliance.write"
+                | "access.policy_read"
+                | "access.policy_write"
+                | "approvals.view"
+                | "approvals.manage"
+                | "sharing.read"
+                | "sharing.manage" => SECURITY,
+                "users.create"
+                | "users.delete"
+                | "domains.read"
+                | "domains.write"
+                | "queue.read"
+                | "queue.write"
+                | "backup.read"
+                | "backup.write"
+                | "system.config"
+                | "system.upgrade"
+                | "mail.pipeline"
+                | "mail.offline_policy"
+                | "reports.read" => SYSTEM,
+                "users.read" => SYSTEM | SECURITY | AUDIT,
+                "compliance.read" => SECURITY | AUDIT,
                 _ => return Err(Denial::InvalidScopes),
             };
-            if bits & bit != 0 || class.is_some_and(|prior| prior != required) {
+            let next_class = class.map_or(mask, |prior| prior & mask);
+            if bits & bit != 0 || next_class == 0 {
                 return Err(Denial::InvalidScopes);
             }
             bits |= bit;
-            class = Some(required);
+            class = Some(next_class);
         }
         Ok(Self(bits))
     }
@@ -222,6 +250,13 @@ impl ServiceAccountScopesGuard {
             max_scopes,
             records,
         })
+    }
+
+    /// Record authoritative terminal lifecycle status without a clock.
+    /// Binding is verified before reading or writing any terminal state.
+    pub fn observe_status(&mut self, binding: Binding, live: Snapshot<'_>) -> Result<(), Denial> {
+        let _ = self.observe(binding, live, i64::MIN)?;
+        Ok(())
     }
 
     // This binding-only lookup must precede all fallible non-terminal checks.
@@ -390,7 +425,7 @@ mod tests {
         service_id: 9,
         generation: Generation(2),
     };
-    const SCOPES: &[&str] = &["mam.read", "sharing.read"];
+    const SCOPES: &[&str] = &["mam.write", "sharing.read"];
     const LIVE: Snapshot<'static> = Snapshot {
         binding: BINDING,
         status: Status::Active,
@@ -551,15 +586,15 @@ mod tests {
     #[test]
     fn exact_catalog_and_single_class_at_every_boundary() {
         for names in [
-            &["audit.read", "audit.export"][..],
-            &["users.password_reset", "users.read", "system.config"],
+            &["audit.read", "audit.export", "mam.read"][..],
+            &["users.read", "system.config"],
             &[
                 "identity.write",
                 "security.write",
                 "compliance.read",
                 "access.policy_read",
                 "approvals.view",
-                "mam.read",
+                "mam.write",
                 "sharing.read",
             ],
         ] {
@@ -576,13 +611,16 @@ mod tests {
             &["mam.READ"],
             &["mam.unknown"],
             &["roles.manage"],
+            &["users.impersonate"],
             &["mam.read\n"],
             &["mam.read\u{115f}"],
             &["mam.read\u{fe00}"],
             &[&oversized],
             &["mam.read", "mam.read"],
-            &["audit.read", "users.read"],
-            &["audit.read", "mam.read"],
+            &["audit.read", "users.read", "system.config"],
+            &["mam.read", "sharing.read"],
+            &["users.password_reset", "system.config"],
+            &["users.suspend", "users.create"],
             &["system.config", "sharing.read"],
             &["mam.read", "mam.write", "sharing.read"],
         ] {
