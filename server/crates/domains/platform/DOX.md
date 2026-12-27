@@ -26,6 +26,28 @@ and trailing input fail decoding. The gateway manages connections and supervised
 interfaces. `suite_serial_platform` and `suite_serial_drain` in
 `setjoind` check live HTTP and worker effects.
 
+## Migration project authorization
+
+[`MigrationProject`](src/migration_project.rs) (H01 Stage A, #1006) verifies
+read-only inventory in memory. Supply the authenticated tenant, owner and
+project ID separately from the selected source and live grant. All IDs are
+positive. Each grant names one source, source organization and either a
+Files root or a Teams team. Mailbox access and desktop sign-in confer no
+inventory rights. The host supplies the trusted clock and fresh authorization
+at dispatch and completion. Both expiry times are exclusive.
+
+Keep one project per key and carry the original run handle with the worker
+result. Owner cancellation or a source switch retires the handle, even if
+the replacement fails. A stale result cannot consume the new run. The first
+current report consumes its run. Check the actual binding and compare the
+observed count with an independent source total. Missing totals, mismatches
+and partial reads yield `IncompleteInventory`. Only a complete zero count
+yields `EmptyCollection`. Both remain separate from `Unauthorized` and
+`ExpiredAuthorization`. Only a positive verified count succeeds.
+
+[Unit tests](src/migration_project/tests.rs) exercise binding, expiry,
+completeness and replay. Stage A adds no routes, persistence or target writes.
+
 ## Channel history import
 
 [`ChannelImportGate`](src/channel_import_silence.rs) (#1184, H06 Stage A)
