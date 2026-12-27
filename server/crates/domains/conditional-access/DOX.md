@@ -34,6 +34,21 @@ including rollback. Check current organization and user rights before each
 action. Rejection, revocation, sign-out or observed snapshot changes close
 the review. Synthetic unit cases only. No marketplace, runtime dispatch,
 persistence or rollout is enabled. Product acceptance remains unverified.
+## Outlook Web add-in guard
+
+[`outlook_addin_guard`](src/outlook_addin_guard.rs) (#1156, I09 Stage A)
+checks read and compose commands against the approved original's manifest,
+live grant and mailbox service. Listing attachments and using a shared
+mailbox each require an additional capability. Send review requires an
+`OnMessageSend` event and approval for the exact draft, sender and scope.
+Missing services or events return denials.
+
+The host supplies trusted snapshots to `plan` and `Plan::recheck`. Rotate
+the scope revision on session, sender, item, grant or review changes, even
+when restoring earlier values. Serialize rechecks with those changes.
+This in-memory guard produces no Office.js reply or delivery. Comparison
+with Outlook Classic, an isolated mailbox and an approved original remains
+unverified.
 
 ## DM migration isolation
 
