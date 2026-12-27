@@ -1123,6 +1123,9 @@ the current member session. Each discovery generation owns a new in-memory
 The [outline](src/lib/notes/outline.ts) groups rows by parent in server order.
 Owners can create subpages and [move a subtree](src/lib/components/notes/MoveNotePage.svelte)
 within one notebook using both section versions and an optional sibling anchor.
+Moves require matching page and section tree versions and the same source parent.
+The entire subtree must fit within eight levels. Only a moved or unchanged receipt
+matching the requested page, section and parent confirms a move.
 Add files to a subpage after creation because multipart creation has no parent field.
 The [editor](src/lib/components/notes/NotePageEditor.svelte) edits v1 paragraphs,
 ordered and bulleted lists, link marks and task status. Confirmed writes clear old

@@ -2,9 +2,12 @@ import { describe, it, expect, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { NotesStore } from '$lib/notes/store.svelte';
 import { notesApi } from '$lib/notes/api';
+import { httpRequest } from '$lib/http';
 import { outline } from '$lib/notes/outline';
-import { plainDocument } from '$lib/notes/types';
+import { draftDocument, plainDocument } from '$lib/notes/types';
 import NotePageEditor from './NotePageEditor.svelte';
+
+vi.mock('$lib/http', () => ({ httpRequest: vi.fn() }));
 
 function fixture(role: 'owner' | 'editor' | 'viewer') {
 	const store = new NotesStore(() => true);
@@ -17,7 +20,7 @@ function fixture(role: 'owner' | 'editor' | 'viewer') {
 		},
 		createdBy: null, updatedBy: { displayName: 'Lee', isMe: false },
 		parentPageId: null, position: 1, title: 'A note', content: plainDocument('Visible'),
-		contentSchemaVersion: 1, revision: 2, treeVersion: 1, createdAt: '', updatedAt: '',
+		contentSchemaVersion: 1, revision: 2, treeVersion: 5, createdAt: '', updatedAt: '',
 		categories: [], color: null, conflictOfPageId: null, conflictBaseRevision: null,
 		copiedFromPageId: null, containerKind: 'standard', mailRefs: []
 	};
@@ -35,7 +38,7 @@ function fixture(role: 'owner' | 'editor' | 'viewer') {
 	};
 	const api = notesApi(new AbortController().signal);
 	vi.spyOn(store, 'write').mockImplementation(send => { void send(api); });
-	return { store, api };
+	return { store, api, row };
 }
 
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
@@ -99,9 +102,103 @@ describe('Note editor', () => {
 		expect(done).toBeDisabled();
 	});
 
+	it('keeps empty paragraphs sparse and edits only the selected paragraph', async () => {
+		const large = plainDocument('\n'.repeat(1003));
+		expect(draftDocument(large)).toEqual(large);
+		const { store, api } = fixture('owner');
+		store.page = { ...store.page!, content: plainDocument('\n') };
+		const save = vi.spyOn(api, 'save').mockResolvedValue({ outcome: 'saved' });
+		render(NotePageEditor, { store });
+		await click('Edit links');
+		await fireEvent.input(screen.getAllByLabelText('Page text')[1], { target: { value: 'Edited' } });
+		await click('Save');
+		expect(save).toHaveBeenCalledWith('page', expect.objectContaining({ content: plainDocument('\nEdited') }));
+	});
+
+	it.each([{ treeVersion: 4 }, { parentPageId: 'first' }])('blocks a stale source %o', async stale => {
+		const { store } = fixture('owner');
+		store.page = { ...store.page!, ...stale };
+		render(NotePageEditor, { store });
+		await fireEvent.click(screen.getByText('Move page', { selector: 'summary' }));
+		expect(screen.getByRole('status')).toHaveTextContent(/latest version/);
+		expect(screen.getByRole('combobox', { name: 'Insert before' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Move page' })).toBeDisabled();
+		await click('Move page');
+		expect(store.write).not.toHaveBeenCalled();
+	});
+
+	it('allows a two-level subtree under level six but excludes level seven', async () => {
+		const { store, row } = fixture('owner');
+		store.tree!.sections[1].pages = Array.from({ length: 7 }, (_, i) =>
+			row('level' + (i + 1), i ? 'level' + i : null));
+		render(NotePageEditor, { store });
+		await fireEvent.click(screen.getByText('Move page', { selector: 'summary' }));
+		await select('Section', 'other');
+		expect(screen.getByRole('option', { name: /level6/ })).toBeEnabled();
+		expect(screen.queryByRole('option', { name: /level7/ })).not.toBeInTheDocument();
+	});
+
+	it.each([
+		{ outcome: 'deleted' }, { pageId: 'different-page' }, { sectionId: 'other' },
+		{ parentPageId: 'wrong' }, { parentPageId: undefined }
+	])('keeps the move pending for an invalid receipt %o', async invalid => {
+		const { store } = fixture('owner');
+		vi.mocked(store.write).mockRestore();
+		vi.mocked(httpRequest).mockResolvedValueOnce(Response.json({
+			outcome: 'moved', pageId: 'page', sectionId: 'section', parentPageId: null, ...invalid
+		}));
+		render(NotePageEditor, { store });
+		await fireEvent.click(screen.getByText('Move page', { selector: 'summary' }));
+		await select('Insert before', 'first');
+		await click('Move page');
+		await vi.waitFor(() => expect(store.retry).toBeDefined());
+		expect(store.notice).toBe('');
+		expect(store.page?.id).toBe('page');
+		expect(screen.getByRole('button', { name: 'Move page' })).toBeDisabled();
+	});
+
+	it('recovers from a move conflict by reloading the current page and tree', async () => {
+		const { store } = fixture('owner');
+		vi.mocked(store.write).mockRestore();
+		const tree = structuredClone(store.tree!);
+		tree.sections[0].treeVersion = 6;
+		vi.mocked(httpRequest)
+			.mockResolvedValueOnce(Response.json({ conflictCopyId: 'unrelated' }, { status: 409 }))
+			.mockResolvedValueOnce(Response.json({ notebooks: [tree.notebook] }))
+			.mockResolvedValueOnce(Response.json({ ...store.page, treeVersion: 6 }))
+			.mockResolvedValueOnce(Response.json(tree));
+		const editor = render(NotePageEditor, { store });
+		await fireEvent.click(screen.getByText('Move page', { selector: 'summary' }));
+		await select('Insert before', 'first');
+		await click('Move page');
+		await vi.waitFor(() => expect(store.problem).toMatch(/no longer valid/));
+		expect(store.retry).toBeUndefined();
+		expect(store.page?.id).toBe('page');
+		await click('Cancel');
+		await vi.waitFor(() => expect(store.page?.treeVersion).toBe(6));
+		editor.unmount();
+		render(NotePageEditor, { store });
+		await fireEvent.click(screen.getByText('Move page', { selector: 'summary' }));
+		expect(screen.getByRole('combobox', { name: 'Insert before' })).toHaveValue('last');
+		await select('Insert before', 'first');
+		expect(screen.getByRole('button', { name: 'Move page' })).toBeEnabled();
+		const reload = vi.spyOn(store, 'load').mockImplementation(() => {});
+		vi.mocked(httpRequest).mockResolvedValueOnce(Response.json({
+			outcome: 'moved', pageId: 'page', sectionId: 'section', parentPageId: null
+		}));
+		await click('Move page');
+		await vi.waitFor(() => expect(reload).toHaveBeenCalledWith('book', 'page', ''));
+		expect(httpRequest).toHaveBeenLastCalledWith('/api/notes/page/move', expect.objectContaining({
+			body: expect.stringContaining('"expectedSourceTreeVersion":6')
+		}));
+	});
+
 	it.each([false, true])('moves with sibling anchors and current versions (cross-section %s)', async cross => {
 		const { store, api } = fixture('owner');
-		const move = vi.spyOn(api, 'move').mockResolvedValue({ outcome: 'moved' });
+		const move = vi.spyOn(api, 'move');
+		const receipt = { outcome: cross ? 'moved' : 'unchanged', pageId: 'page',
+			sectionId: cross ? 'other' : 'section', parentPageId: cross ? 'destination' : null };
+		vi.mocked(httpRequest).mockResolvedValueOnce(Response.json(receipt));
 		expect(outline(store.tree!.sections[0]).map(row => [row.id, row.depth])).toEqual([
 			['first', 0], ['page', 0], ['child', 1], ['last', 0]
 		]);
@@ -120,5 +217,6 @@ describe('Note editor', () => {
 			beforePageId: cross ? 'anchor' : 'first', expectedSourceTreeVersion: 5,
 			expectedTargetTreeVersion: cross ? 9 : 5
 		});
+		await expect(move.mock.results[0].value).resolves.toEqual(receipt);
 	});
 });

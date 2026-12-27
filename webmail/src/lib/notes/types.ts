@@ -45,15 +45,7 @@ export type NoteNode = {
 };
 
 export function draftDocument(content: Note['content']) {
-	const doc = structuredClone(content) as NoteNode;
-	function prepare(node: NoteNode) {
-		if (node.type === 'paragraph' && !node.content?.length) {
-			node.content = [{ type: 'text', text: '' }];
-		}
-		node.content?.forEach(prepare);
-	}
-	prepare(doc);
-	return doc;
+	return structuredClone(content) as NoteNode;
 }
 
 export function validLink(href: string) {

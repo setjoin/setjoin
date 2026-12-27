@@ -69,10 +69,17 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 				: edge.POST('/api/notes/sections/{id}/pages', { signal, params, body })
 			).then(mutation);
 		},
-		move: (pageId: string, body: components['schemas']['Notes.MovePageRequest']) =>
-			edge.POST('/api/notes/{pageId}/move', {
+		move: async (pageId: string, body: components['schemas']['Notes.MovePageRequest']) => {
+			const receipt = result<Mutation>(await edge.POST('/api/notes/{pageId}/move', {
 				signal, params: { path: { pageId }, header }, body
-			}).then(mutation),
+			}));
+			if ((receipt?.outcome !== 'moved' && receipt?.outcome !== 'unchanged')
+				|| receipt.pageId !== pageId || receipt.sectionId !== body.targetSectionId
+				|| receipt.parentPageId !== (body.targetParentPageId ?? null)) {
+				throw new Error('Invalid note move receipt');
+			}
+			return receipt;
+		},
 		save: (pageId: string, body: components['schemas']['Notes.SavePageRequest']) =>
 			edge.PATCH('/api/notes/{pageId}', {
 				signal, params: { path: { pageId }, header }, body

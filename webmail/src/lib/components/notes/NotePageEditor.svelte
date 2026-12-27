@@ -43,7 +43,7 @@
 	function append(kind: string) {
 		format();
 		const blocks = doc.content ??= [];
-		const paragraph = { type: 'paragraph', content: [{ type: 'text', text: '' }] };
+		const paragraph = { type: 'paragraph', content: [] };
 		if (kind === 'paragraph') blocks.push(paragraph);
 		else {
 			const list = blocks.at(-1);
@@ -52,6 +52,12 @@
 			if (list?.type === kind) (list.content ??= []).push(item);
 			else blocks.push({ type: kind, content: [item] });
 		}
+	}
+
+	function editableLeaf(paragraph: NoteNode, index: number) {
+		paragraph.content ??= [];
+		paragraph.content[index] ??= { type: 'text', text: '' };
+		return paragraph.content[index];
 	}
 
 	function setLink(node: NoteNode, href: string) {
@@ -74,19 +80,21 @@
 </script>
 
 {#snippet renderNode(node: NoteNode)}
-	{#if node.type === 'text'}
-		{@const href = node.marks?.find(mark => mark.type === 'link')?.attrs?.href ?? ''}
-		{#if canEdit}
-			<Textarea label={t('notes.body')} rows={2} value={node.text ?? ''}
-				oninput={e => { node.text = e.currentTarget.value; }} disabled={store.blocked} />
-			<Input label={t('notes.link')} value={href} maxlength={2048} disabled={store.blocked}
-				error={href && !validLink(href) ? t('notes.invalidLink') : undefined}
-				oninput={e => setLink(node, e.currentTarget.value)} />
-		{:else if validLink(href)}
-			<a {href} rel="noreferrer noopener" target="_blank">{node.text}</a>
-		{:else}
-			{node.text}
-		{/if}
+	{#if node.type === 'paragraph'}
+		{#each node.content?.length ? node.content : [undefined] as leaf, i (i)}
+			{@const href = leaf?.marks?.find(mark => mark.type === 'link')?.attrs?.href ?? ''}
+			{#if canEdit}
+				<Textarea label={t('notes.body')} rows={2} value={leaf?.text ?? ''}
+					oninput={e => { editableLeaf(node, i).text = e.currentTarget.value; }} disabled={store.blocked} />
+				<Input label={t('notes.link')} value={href} maxlength={2048} disabled={store.blocked}
+					error={href && !validLink(href) ? t('notes.invalidLink') : undefined}
+					oninput={e => setLink(editableLeaf(node, i), e.currentTarget.value)} />
+			{:else if validLink(href)}
+				<a {href} rel="noreferrer noopener" target="_blank">{leaf?.text}</a>
+			{:else}
+				{leaf?.text}
+			{/if}
+		{/each}
 	{:else}
 		{#if node.type === 'taskItem'}
 			<Checkbox label={t('notes.done')} disabled={!canEdit || store.blocked}
@@ -94,20 +102,16 @@
 				onchange={e => { node.attrs = { checked: e.currentTarget.checked }; }} />
 		{/if}
 		{#each node.content ?? [] as child, i (child)}
-			{#if child.type === 'text'}
+			{@const item = child.type === 'listItem' || child.type === 'taskItem'}
+			<div class="block">
+				{#if node.type === 'orderedList'}{(node.attrs?.start ?? 1) + i}.
+				{:else if node.type === 'bulletList'}•{/if}
 				{@render renderNode(child)}
-			{:else}
-				{@const item = child.type === 'listItem' || child.type === 'taskItem'}
-				<div class="block">
-					{#if node.type === 'orderedList'}{(node.attrs?.start ?? 1) + i}.
-					{:else if node.type === 'bulletList'}•{/if}
-					{@render renderNode(child)}
-					{#if canEdit && (node.type === 'doc' || (item && (node.content?.length ?? 0) > 1))}
-						<Button variant="ghost" disabled={store.blocked}
-							onclick={() => { node.content?.splice(i, 1); }}>{t('common.remove')}</Button>
-					{/if}
-				</div>
-			{/if}
+				{#if canEdit && (node.type === 'doc' || (item && (node.content?.length ?? 0) > 1))}
+					<Button variant="ghost" disabled={store.blocked}
+						onclick={() => { node.content?.splice(i, 1); }}>{t('common.remove')}</Button>
+				{/if}
+			</div>
 		{/each}
 	{/if}
 {/snippet}
