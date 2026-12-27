@@ -427,7 +427,10 @@ mod tests {
         });
         assert_eq!(g.check(&l, COPY, 10, allow), Err(QuotaExhausted));
         assert_eq!((g.held_floor, g.last_now), (61, 10));
-        assert_eq!(g.check(&live(), COPY, 9, |_| Err(Forbidden)), Err(Forbidden));
+        assert_eq!(
+            g.check(&live(), COPY, 9, |_| Err(Forbidden)),
+            Err(Forbidden)
+        );
         assert_eq!(g.check(&live(), COPY, 9, allow), Err(InvalidTime));
         assert_eq!(g.check(&live(), COPY, 11, allow), Err(HeldVersionLoss));
         l.usage = Some(Usage {
