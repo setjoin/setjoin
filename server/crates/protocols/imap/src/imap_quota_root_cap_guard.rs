@@ -939,7 +939,11 @@ mod tests {
         assert!(guard
             .admit(
                 narrowed,
-                set(&[("STORAGE", "9"), ("MESSAGE", "20"), ("ANNOTATION-STORAGE", "30")]),
+                set(&[
+                    ("STORAGE", "9"),
+                    ("MESSAGE", "20"),
+                    ("ANNOTATION-STORAGE", "30")
+                ]),
                 6,
                 || Ok(()),
             )

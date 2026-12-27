@@ -981,13 +981,7 @@ mod tests {
             ..live()
         };
         assert_eq!(
-            g.check_with(
-                &probe,
-                request(),
-                -1,
-                || Err(Denial::Forbidden),
-                no_lookup,
-            ),
+            g.check_with(&probe, request(), -1, || Err(Denial::Forbidden), no_lookup,),
             Err(Denial::Forbidden)
         );
     }
