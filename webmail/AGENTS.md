@@ -11,6 +11,8 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - **Children**: [src/lib/components/ui/AGENTS.md](src/lib/components/ui/AGENTS.md) and [e2e/AGENTS.md](e2e/AGENTS.md).
 ## DOX sections
 
+For [personal compose](src/lib/components/ComposeScreen.svelte), show the staged sender and attachment names and sizes only on a queued submission. Keep the summary in its originating editor. A queued draft has no send receipt. The hosted command queue and [native A02 store](../clients/AGENTS.md#a02-offline-send) remain separate.
+
 - [1. Purpose](DOX.md#1-purpose)
 - [2. Ownership](DOX.md#2-ownership)
 - [3. Local Contracts](DOX.md#3-local-contracts)

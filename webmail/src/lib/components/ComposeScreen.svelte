@@ -218,7 +218,7 @@
 	const nonempty = (value: string) => typeof value === 'string' && value.trim().length > 0;
 	let fromSelectValue = $state('own');
 	const closeBlocked = $derived(cancellingInline || (sending && (submitOnly || compose.sentCopy.choice !== null)));
-	const discardBlocked = $derived(exitSaveBusy || compose.draftSaving || sending || pendingInline || cancellingInline);
+	const discardBlocked = $derived(exitSaveBusy || compose.draftSaving || sending || pendingInline || cancellingInline || writeState === 'queued');
 	const draftBlocked = $derived(sensitivityBlocked || encryptionRequested || submitOnly || !fromSelectValue);
 	let senderSelection = $state<'default' | 'restore' | 'reselect'>('default');
 	let recoveredMode = $state<ComposeOpts['delegateMode']>();
@@ -2155,6 +2155,15 @@
 				{#if replyContextFailed}<span class="reply-context-indicator">{t('compose.replyContextUnavailable')}</span>{/if}
 				{#if error && !filing}<p class="compose-error-text" role="alert">{error}</p>{/if}
 
+				{#if writeState === 'queued' && compose.queuedSummary}
+					<div role="status" class="queued-summary">
+						<span>{t('mail.submission_queued')}</span>
+						<span>{t('compose.from_label')} <bdi>{compose.queuedSummary.sender}</bdi></span>
+						{#each compose.queuedSummary.files as file (file)}
+							<span><Icon name="Paperclip" size={14} /> <bdi>{file.name}</bdi> ({formatBytes(file.size)})</span>
+						{/each}
+					</div>
+				{/if}
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
 						disabled={!fromSelectValue || sensitivityBlocked || !!encryptionError || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
@@ -2218,13 +2227,15 @@
 						{/if}
 					</span>
 					<span class="send-bar-spacer"></span>
-					<span class="cp-undo-hint">{t('compose.undoHint', { n: String(onSendUndoWindowSeconds) })}</span>
-					{#if writeState === 'queued' || writeState === 'draft' || writeState === 'unknown'}
+					{#if writeState !== 'queued' && writeState !== 'draft' && writeState !== 'unknown'}
+						<span class="cp-undo-hint">{t('compose.undoHint', { n: String(onSendUndoWindowSeconds) })}</span>
+					{/if}
+					{#if (writeState === 'queued' && !compose.queuedSummary) || writeState === 'draft' || writeState === 'unknown'}
 						<span role="status" class="send-upload-gate">
 							{writeState === 'queued' ? t('mail.submission_queued')
 								: writeState === 'draft' ? t('mail.draft_queued') : t('mail.write_unknown')}
 						</span>
-					{:else if compose.draftSaveError || localSaveError}
+					{:else if writeState !== 'queued' && (compose.draftSaveError || localSaveError)}
 						<span class="draft-save-error" role="button" tabindex="0" onclick={() => { void saveDraft(); }} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void saveDraft(); } }}>
 							{t('compose.draftNotSaved')}</span>
 					{/if}
@@ -2589,6 +2600,15 @@
 	.att-retry:hover { text-decoration: underline; }
 	.att-retry:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.send-upload-gate { font-size: var(--text-xs); color: var(--text-caption); }
+	.queued-summary {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		overflow-wrap: anywhere;
+		max-block-size: 6em;
+		overflow: auto;
+		color: var(--text-primary);
+	}
 	.att-remove { background: none; border: none; cursor: pointer; color: var(--text-secondary); font-size: var(--text-xs); border-radius: var(--radius-sm); }
 	.att-remove:hover { color: var(--danger-fg); }
 	.att-remove:focus-visible { outline: none; box-shadow: var(--focus-ring); }
