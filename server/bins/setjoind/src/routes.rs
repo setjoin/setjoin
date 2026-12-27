@@ -1,9 +1,24 @@
 //! Resolve Edge registrations before consulting the ordered local adapters.
 
 use hyper::{Method, Request};
-use setjoin_edge_contract::routes::{match_route, EdgeRoute, Target};
+use setjoin_edge_contract::routes::{edge_routes, resolve, EdgeRoute, Mount, Scope, Target};
 use setjoin_http_adapters::{Body, Intercept};
 use std::sync::Arc;
+
+/// The gateway owns the report because it reads the listener's live flags.
+/// Use the mail console's API-only mount, including in narrowed listener tests.
+pub(crate) const EXCHANGE_REPORT: EdgeRoute<'static> = EdgeRoute {
+    method: "GET",
+    path: crate::exchange_protocols_admin_http::ENDPOINT,
+    scope: Scope::Outer,
+    family: 6,
+    mount: Mount::Api,
+    target: Target::LocalRust,
+};
+
+fn gateway_routes() -> impl Iterator<Item = EdgeRoute<'static>> {
+    edge_routes().chain([EXCHANGE_REPORT])
+}
 
 /// Reject a stale operator override before opening listeners or loading services.
 pub fn override_error_from_env() -> Option<&'static str> {
@@ -26,6 +41,7 @@ pub struct RouteTable {
     #[cfg(any(test, feature = "route-tests"))]
     selection: Option<Arc<EdgeSelection>>,
     routes: Vec<Arc<dyn Intercept>>,
+    report: Arc<crate::exchange_protocols_admin_http::Report>,
     pub(crate) policy_gate: Option<Arc<dyn crate::http_gate::HttpPolicyGate>>,
     pub(crate) catchall: bool,
 }
@@ -33,8 +49,7 @@ pub struct RouteTable {
 impl RouteTable {
     #[cfg(any(test, feature = "route-tests"))]
     pub fn with_edge_routes(mut self, include: impl Fn(EdgeRoute<'static>) -> bool) -> Self {
-        use setjoin_edge_contract::routes::{edge_routes, Scope};
-        let items: Box<[_]> = edge_routes().filter(|route| include(*route)).collect();
+        let items: Box<[_]> = gateway_routes().filter(|route| include(*route)).collect();
         let auth = !items.is_empty() && items.iter().all(|r| !r.scope.gateway());
         let root = items
             .iter()
@@ -54,7 +69,7 @@ impl RouteTable {
                 selection.auth,
             );
         }
-        match_route(method.as_str(), path)
+        resolve(gateway_routes(), method.as_str(), path, false)
     }
 
     pub(crate) fn auth_only(&self) -> bool {
@@ -78,7 +93,15 @@ impl RouteTable {
             route.shutdown();
         }
     }
-    pub fn with_policy_gate(mut self, gate: impl crate::http_gate::HttpPolicyGate) -> Self {
+
+    /// Keep the report on the same transaction factory as HTTP admission.
+    pub fn with_policy_gate<K: setjoin_authz::token::KeySource + 'static>(
+        mut self,
+        gate: crate::http_gate::PolicyGateHttpAdapter<K>,
+    ) -> Self {
+        self.report = Arc::new(crate::exchange_protocols_admin_http::Report(
+            gate.policy_gate().tx_factory().cloned(),
+        ));
         self.policy_gate = Some(Arc::new(gate));
         self
     }
@@ -115,6 +138,12 @@ impl RouteTable {
         let owner = owner?;
         if owner.target != Target::LocalRust {
             return None;
+        }
+        if owner == EXCHANGE_REPORT {
+            return self
+                .report
+                .matches(req)
+                .then(|| self.report.clone() as Arc<dyn Intercept>);
         }
         if owner.scope.fallback() {
             return self.mux_fallback().filter(|r| r.matches(req));
