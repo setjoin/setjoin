@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { allowsDeployment, deploymentPhase, duplicateHost } from '../deployment';
 	import { onMount } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
 	import { isUnavailableError } from '$lib/admin/unavailable';
@@ -76,32 +77,19 @@
 	const logText = $derived(deployState?.log?.join('\n') ?? '');
 	const canUseDeploy = $derived(hasPermission($adminPermissions, 'system.upgrade'));
 	const phase = $derived.by<DeployPhase>(() => {
-		if (deployState) {
-			switch (deployState.status) {
-				case '':
-				case 'config':
-					return 'empty';
-				case 'deploying':
-				case 'verifying':
-					return 'active';
-				case 'resumed':
-					return 'resumed';
-				case 'done':
-					return 'done';
-				case 'failed':
-					return 'failed';
-				default:
-					return 'unknown';
-			}
-		}
+		if (deployState) return deploymentPhase(deployState.status);
 		if (statusUnavailable) return 'unavailable';
 		if (statusError) return 'read-failed';
 		return 'loading';
 	});
 	// A non-active state can still be displayed when stale; starting is actionable
 	// only after a successful status read confirms it and clears refresh errors.
-	const canOfferStart = $derived(phase === 'empty' || phase === 'done' || phase === 'failed');
+	const canOfferStart = $derived(allowsDeployment(deployState?.status));
 	const canStart = $derived(canOfferStart && statusConfirmed && pollError === '' && !statusLoading);
+
+	$effect(() => {
+		if (!canUseDeploy) confirmOpen = false;
+	});
 
 	onMount(() => {
 		void loadStatus('initial');
@@ -127,7 +115,7 @@
 	}
 
 	function isActiveStatus(status: string): boolean {
-		return status === 'deploying' || status === 'verifying';
+		return deploymentPhase(status) === 'active';
 	}
 
 	function stopPolling() {
@@ -149,7 +137,8 @@
 
 	function syncPolling(status: string) {
 		if (isActiveStatus(status)) ensurePolling();
-		else stopPolling();
+		// A new, unrecognized transition cannot confirm that a tracked job stopped.
+		else if (deploymentPhase(status) !== 'unknown') stopPolling();
 	}
 
 	async function pollOnce(generation: number) {
@@ -218,22 +207,17 @@
 	}
 
 	function openStartReview() {
-		if (deploying || !canStart) return;
+		if (!canUseDeploy || deploying || !canStart) return;
 		error = '';
 		const filled = nodes.filter((node) => node.host.trim() !== '');
 		if (filled.length !== 3) {
 			error = 'All 3 node hosts are required.';
 			return;
 		}
-		const seen: string[] = [];
-		for (const node of nodes) {
-			const host = node.host.trim();
-			const key = host.toLowerCase();
-			if (seen.includes(key)) {
-				error = t('admin.deploy.duplicate_host', { host });
-				return;
-			}
-			seen.push(key);
+		const host = duplicateHost(nodes.map(node => node.host.trim()));
+		if (host) {
+			error = t('admin.deploy.duplicate_host', { host });
+			return;
 		}
 		confirmOpen = true;
 	}
@@ -244,7 +228,7 @@
 	}
 
 	async function confirmStartDeploy() {
-		if (deploying || !canStart) return;
+		if (!canUseDeploy || deploying || !canStart) return;
 		const payload = nodes.map((node) => ({ ...node, host: node.host.trim() }));
 		deploying = true;
 		error = '';
@@ -284,7 +268,7 @@
 	}
 
 	async function cancelDeploy() {
-		if (cancelBusy) return;
+		if (cancelBusy || !canUseDeploy) return;
 		cancelBusy = true;
 		cancelError = '';
 		cancelInfo = '';
@@ -600,7 +584,7 @@
 			<Button variant="secondary" onclick={closeStartReview} disabled={deploying}>
 				{t('common.cancel')}
 			</Button>
-			<Button variant="primary" onclick={confirmStartDeploy} disabled={deploying || !canStart}>
+			<Button variant="primary" onclick={confirmStartDeploy} disabled={deploying || !canUseDeploy || !canStart}>
 				{deploying ? 'Starting...' : t('admin.deploy.confirm')}
 			</Button>
 		{/snippet}
@@ -679,6 +663,7 @@
 	.sj-step-name { flex: 1; font-size: var(--text-sm); color: var(--text-primary); }
 	.sj-step-error { font-size: var(--text-xs); color: var(--danger-fg); }
 	.sj-node-group {
+		min-width: 0;
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
 		padding: 16px;
@@ -695,7 +680,13 @@
 		gap: 12px;
 		margin-bottom: 12px;
 	}
+
+	@media (max-width: 600px) {
+		.sj-node-fields { flex-direction: column; }
+	}
+	.sj-step-name, .sj-step-error, .sj-confirm-host { overflow-wrap: anywhere; }
 	.sj-node-fields > :global(*) {
+		min-width: 0;
 		flex: 1;
 	}
 	.sj-deploy-log {

@@ -529,6 +529,34 @@ describe('deploy wizard state machine', () => {
 		rendered.unmount();
 	});
 
+	it('tracks a reopened verifying job through an unknown cancel response until done', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		api.fetch.mockResolvedValueOnce(response(emptyStatus({ status: 'verifying' })))
+			.mockRejectedValueOnce(new TypeError('lost receipt'))
+			.mockResolvedValueOnce(response(emptyStatus({ status: 'stopping' })))
+			.mockResolvedValueOnce(response(emptyStatus({ status: 'done' })));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Cancel Deployment' }));
+		expect(await screen.findByText('Deployment status is unknown')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(screen.getByText('Complete')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(statusCalls()).toHaveLength(3);
+	});
+
+	it('withdraws the open review when upgrade permission is revoked', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(EMPTY_TEXT);
+		await fillHosts(['a.test', 'b.test', 'c.test']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+		grantWithoutUpgrade();
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(startCalls()).toHaveLength(0);
+	});
+
 	it('keeps checking when the cancel receipt is lost', async () => {
 		let calls = 0;
 		api.fetch.mockImplementation(async (path: string) => {
