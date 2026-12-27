@@ -354,6 +354,12 @@ impl<'a, P: DpopProvider> OAuthClientAssertJtiGuard<'a, P> {
         {
             return Err(Denial::InvalidBinding);
         }
+        if signature.algorithm != client.pin.algorithm
+            || assertion.alg != client.pin.algorithm
+            || !provider.ct_eq(signature.key_thumbprint, client.pin.key_thumbprint)
+        {
+            return Err(Denial::InvalidAssertion);
+        }
         if !visible(assertion.jti, MAX_JTI_BYTES) {
             return Err(Denial::InvalidAssertion);
         }
@@ -378,11 +384,7 @@ impl<'a, P: DpopProvider> OAuthClientAssertJtiGuard<'a, P> {
         if !(client.last_now..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(Denial::InvalidTime);
         }
-        if signature.algorithm != client.pin.algorithm
-            || assertion.alg != client.pin.algorithm
-            || !provider.ct_eq(signature.key_thumbprint, client.pin.key_thumbprint)
-            || assertion.aud != endpoint
-        {
+        if assertion.aud != endpoint {
             return Err(Denial::InvalidAssertion);
         }
         let ttl = lifetime(assertion.iat, assertion.exp)?;
@@ -1028,6 +1030,42 @@ mod tests {
         g.consume(&LIVE, &fresh("c", 160), 60, 160)?;
         assert_eq!(g.observe(&replay("late", 160)), Err(Denial::Replay));
         assert_eq!(g.clients[0].sealed_until, None);
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_key_or_alg_cannot_probe_spent_jti_or_quarantine() -> Result<(), Denial> {
+        let mut g = guard()?;
+        g.consume(&LIVE, &GOOD, 60, 100)?;
+        let quarantined = Observation {
+            quarantined: true,
+            ..LIVE
+        };
+        let wrong_key = ClientAssertion {
+            signature: Some(VerifiedSignature {
+                key_thumbprint: [9; 32],
+                ..SIGNATURE
+            }),
+            ..GOOD
+        };
+        let wrong_alg = ClientAssertion {
+            signature: Some(VerifiedSignature {
+                algorithm: "RS256",
+                ..SIGNATURE
+            }),
+            ..GOOD
+        };
+        for bad in [wrong_key, wrong_alg] {
+            assert_eq!(
+                g.consume(&LIVE, &bad, 60, 100),
+                Err(Denial::InvalidAssertion)
+            );
+            assert_eq!(
+                g.consume(&quarantined, &bad, 60, 100),
+                Err(Denial::InvalidAssertion)
+            );
+        }
+        assert_eq!(g.consume(&LIVE, &GOOD, 60, 100), Err(Denial::Replay));
         Ok(())
     }
 }
