@@ -271,11 +271,16 @@ struct Authority<'a> {
 }
 
 impl Authority<'_> {
-    fn require_direct_user(&self, tenant: i64, owner: ActorId) -> Result<(), Denial> {
-        // The principals share a caller generation independent of the resource.
+    fn require_direct_user(
+        &self,
+        tenant: i64,
+        owner: ActorId,
+        generation: Generation,
+    ) -> Result<(), Denial> {
+        // Bind the caller pair to the owner and session generation.
         if !self.direct
             || self.domain != Some(tenant)
-            || self.user.0 != owner
+            || self.user != (owner, generation)
             || self.user.1 == Generation(0)
             || self.user != self.admin
         {
@@ -284,8 +289,14 @@ impl Authority<'_> {
         Ok(())
     }
 
-    fn authorize(&self, tenant: i64, owner: ActorId, required: &[&str]) -> Result<(), Denial> {
-        self.require_direct_user(tenant, owner)?;
+    fn authorize(
+        &self,
+        tenant: i64,
+        owner: ActorId,
+        generation: Generation,
+        required: &[&str],
+    ) -> Result<(), Denial> {
+        self.require_direct_user(tenant, owner, generation)?;
         // Role::new checks the parity-tested PERM_CLASSES table, including
         // shared reads. One tenant role must supply the entire grant.
         if self.admin_scope != Some(tenant)
@@ -390,7 +401,7 @@ impl AdminSessionGeoPinGuard {
         request: Request<'_>,
         now: i64,
     ) -> Result<(), Denial> {
-        self.evaluate(live, request, now, |tenant, owner, required| {
+        self.evaluate(live, request, now, |tenant, owner, generation, required| {
             Authority {
                 user: (user.user(), user.generation()),
                 admin: (admin.actor(), admin.generation()),
@@ -405,7 +416,7 @@ impl AdminSessionGeoPinGuard {
                 classes: admin.sod_enforced().then(|| admin.active_sod_classes()),
                 permissions: admin.permissions(),
             }
-            .authorize(tenant, owner, required)?;
+            .authorize(tenant, owner, generation, required)?;
             if admin.refused_for_scope(required) {
                 return Err(Denial::Forbidden);
             }
@@ -418,7 +429,7 @@ impl AdminSessionGeoPinGuard {
         live: Live<'_>,
         request: Request<'_>,
         now: i64,
-        authorize: impl FnOnce(i64, ActorId, &[&str]) -> Result<(), Denial>,
+        authorize: impl FnOnce(i64, ActorId, Generation, &[&str]) -> Result<(), Denial>,
     ) -> Result<(), Denial> {
         if request.binding != &self.binding {
             return Err(Denial::WrongBinding);
@@ -427,6 +438,7 @@ impl AdminSessionGeoPinGuard {
         authorize(
             self.binding.tenant_id,
             self.owner,
+            self.binding.generation,
             live.required_permissions,
         )?;
 
@@ -579,7 +591,7 @@ mod tests {
         classes: &'a BTreeSet<String>,
         permissions: &'a BTreeSet<String>,
     ) -> Authority<'a> {
-        let caller = (owner(), Generation(9));
+        let caller = (owner(), binding().generation);
         Authority {
             user: caller,
             admin: caller,
@@ -595,9 +607,9 @@ mod tests {
     }
 
     fn check(g: &mut Guard, l: Live<'_>, r: Request<'_>, now: i64) -> Result<(), Denial> {
-        g.evaluate(l, r, now, |tenant, owner, required| {
+        g.evaluate(l, r, now, |tenant, owner, generation, required| {
             authority(&set(&["security"]), &set(&["users.read", "security.write"]))
-                .authorize(tenant, owner, required)
+                .authorize(tenant, owner, generation, required)
         })
     }
 
@@ -757,11 +769,11 @@ mod tests {
             let mut wrong_live = live(&other);
             wrong_live.evidence.compromised = true;
             assert_eq!(
-                g.evaluate(l, foreign, -1, |_, _, _| unreachable!()),
+                g.evaluate(l, foreign, -1, |_, _, _, _| unreachable!()),
                 Err(WrongBinding)
             );
             assert_eq!(
-                g.evaluate(wrong_live, r, -1, |_, _, _| unreachable!()),
+                g.evaluate(wrong_live, r, -1, |_, _, _, _| unreachable!()),
                 Err(WrongBinding)
             );
             assert_eq!(g.observe(wrong_live.evidence), Err(WrongBinding));
@@ -813,7 +825,7 @@ mod tests {
         ] {
             l.evidence = evidence;
             assert_eq!(
-                g.evaluate(l, r, i64::MAX, |_, _, _| unreachable!()),
+                g.evaluate(l, r, i64::MAX, |_, _, _, _| unreachable!()),
                 Err(reason)
             );
             assert_eq!(g.observe(disabled), Err(reason));
@@ -834,7 +846,7 @@ mod tests {
             for (idle, now) in [(0, 101), (2, -1), (2, 101)] {
                 l.policy.max_idle_secs = idle;
                 assert_eq!(
-                    g.evaluate(l, r, now, |_, _, _| Err(Forbidden)),
+                    g.evaluate(l, r, now, |_, _, _, _| Err(Forbidden)),
                     Err(Forbidden)
                 );
             }
@@ -853,15 +865,18 @@ mod tests {
     }
 
     #[test]
-    fn caller_pair_is_sealed_to_owner_and_tenant_but_independent_of_session_generation() {
+    fn caller_pair_is_sealed_to_owner_tenant_and_session_generation() {
         let classes = set(&["security"]);
         let perms = set(&["users.read", "security.write"]);
         let a = authority(&classes, &perms);
         let required = ["users.read"];
-        assert_ne!(a.user.1, binding().generation);
-        assert_eq!(a.authorize(7, owner(), &required), Ok(()));
+        let gen = binding().generation;
+        assert_eq!(a.user.1, gen);
+        assert_eq!(a.authorize(7, owner(), gen, &required), Ok(()));
         let zero = (owner(), Generation(0));
-        let other = (ActorId::new(43).unwrap(), Generation(9));
+        let stale = (owner(), Generation(2));
+        let newer = (owner(), Generation(9));
+        let other = (ActorId::new(43).unwrap(), gen);
         for bad in [
             Authority { direct: false, ..a },
             Authority { domain: None, ..a },
@@ -872,6 +887,16 @@ mod tests {
             Authority {
                 user: zero,
                 admin: zero,
+                ..a
+            },
+            Authority {
+                user: stale,
+                admin: stale,
+                ..a
+            },
+            Authority {
+                user: newer,
+                admin: newer,
                 ..a
             },
             Authority {
@@ -901,7 +926,7 @@ mod tests {
             },
             Authority { classes: None, ..a },
         ] {
-            assert_eq!(bad.authorize(7, owner(), &required), Err(Forbidden));
+            assert_eq!(bad.authorize(7, owner(), gen, &required), Err(Forbidden));
         }
     }
 
@@ -910,9 +935,10 @@ mod tests {
         let classes = set(&["security"]);
         let perms = set(&["users.read", "security.write"]);
         let a = authority(&classes, &perms);
+        let gen = binding().generation;
         for bad in [set(&[]), set(&["audit"]), set(&["security", "system"])] {
             assert_eq!(
-                authority(&bad, &perms).authorize(7, owner(), &["users.read"]),
+                authority(&bad, &perms).authorize(7, owner(), gen, &["users.read"]),
                 Err(Forbidden)
             );
         }
@@ -925,7 +951,7 @@ mod tests {
         ] {
             let grants = set(&["users.read", extra]);
             assert_eq!(
-                authority(&classes, &grants).authorize(7, owner(), &["users.read"]),
+                authority(&classes, &grants).authorize(7, owner(), gen, &["users.read"]),
                 Err(Forbidden)
             );
         }
@@ -935,10 +961,10 @@ mod tests {
             &["users.read", "users.read"],
             &["users.read", "security.write", "roles.manage"],
         ] {
-            assert_eq!(a.authorize(7, owner(), required), Err(Forbidden));
+            assert_eq!(a.authorize(7, owner(), gen, required), Err(Forbidden));
         }
         assert_eq!(
-            a.authorize(7, owner(), &["security.write", "users.read"]),
+            a.authorize(7, owner(), gen, &["security.write", "users.read"]),
             Ok(())
         );
     }
