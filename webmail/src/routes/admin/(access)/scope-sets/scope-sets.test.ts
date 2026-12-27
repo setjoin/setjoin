@@ -94,10 +94,45 @@ describe('/admin/scope-sets', () => {
 		expect(screen.getByText('contractors')).toBeInTheDocument();
 		// Reach summary for the fully-resolved set…
 		expect(screen.getByText('2 departments · 1 groups · 3 users')).toBeInTheDocument();
-		// …and the em-dash fallback when the per-set detail fetch fails.
-		expect(screen.getByText('—')).toBeInTheDocument();
+		// The unresolved row must no longer hide its read failure behind a dash.
+		const failedRow = screen.getByRole('row', { name: /contractors/ });
+		expect(within(failedRow).getByRole('status')).toHaveTextContent('Composition unavailable');
+		expect(within(failedRow).getByRole('button', { name: 'Retry' })).toBeEnabled();
+		expect(within(failedRow).queryByText('—')).toBeNull();
+		expect(within(screen.getByRole('row', { name: /engineering/ }))
+			.queryByRole('button', { name: 'Retry' })).toBeNull();
 		expect(client.adminGetScopeSet).toHaveBeenCalledWith(1);
 		expect(client.adminGetScopeSet).toHaveBeenCalledWith(2);
+	});
+
+	it('marks failed composition unavailable and retries only that set', async () => {
+		grant();
+		let contractorLoads = 0;
+		vi.mocked(client.adminGetScopeSet).mockImplementation(async (id: number) => {
+			if (id === 1) return { ...sets[0], members: members1 };
+			if (id === 2) {
+				contractorLoads++;
+				if (contractorLoads === 1) throw new Error('set detail unavailable');
+				return { ...sets[1], members: members1 };
+			}
+			throw new Error(`unexpected set ${id}`);
+		});
+
+		render(Page);
+
+		expect(await screen.findByText('engineering')).toBeInTheDocument();
+		expect(await screen.findByText('contractors')).toBeInTheDocument();
+		expect((await screen.findAllByText(/unavailable/i)).length).toBeGreaterThan(0);
+		const retry = await screen.findByRole('button', { name: /retry|try again/i });
+		await fireEvent.click(retry);
+
+		await waitFor(() => expect(client.adminGetScopeSet).toHaveBeenCalledTimes(3));
+		await waitFor(() =>
+			expect(screen.getAllByText('2 departments · 1 groups · 3 users')).toHaveLength(2)
+		);
+		expect(contractorLoads).toBe(2);
+		expect(screen.queryAllByText(/unavailable/i)).toHaveLength(0);
+		expect(screen.queryByRole('button', { name: /retry|try again/i })).not.toBeInTheDocument();
 	});
 
 	it('shows the loading spinner while the list request is in flight', async () => {
@@ -128,15 +163,19 @@ describe('/admin/scope-sets', () => {
 		expect(screen.getAllByRole('button', { name: 'Create scope-set' }).length).toBe(2);
 	});
 
-	it('hides write controls and blocks name-click editing without scope_sets.manage', async () => {
+	it('hides write controls and renders read-only names as plain text without scope_sets.manage', async () => {
 		render(Page);
 		expect(await screen.findByText('engineering')).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Create scope-set' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
 
-		// The name is still a button but must not open the editor.
-		await fireEvent.click(screen.getByRole('button', { name: 'engineering' }));
+		// Names that cannot be opened are plain text, not no-op buttons.
+		expect(screen.queryByRole('button', { name: 'engineering' })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'contractors' })).not.toBeInTheDocument();
+		expect(screen.getByText('engineering')).toBeInTheDocument();
+		expect(screen.getByText('contractors')).toBeInTheDocument();
+		await fireEvent.click(screen.getByText('engineering'));
 		expect(editor.calls.length).toBe(0);
 
 		// Empty state without the permission: no create affordance either.
@@ -267,13 +306,58 @@ describe('/admin/scope-sets', () => {
 		expect(client.adminDeleteScopeSet).not.toHaveBeenCalled();
 	});
 
-	it('shows the list error state while management stays available', async () => {
+	it('shows a retryable list error instead of the empty teach state when the initial read fails', async () => {
 		grant();
 		vi.mocked(client.adminListScopeSets).mockRejectedValueOnce(new Error('scope sets offline'));
 		render(Page);
 
 		expect(await screen.findByRole('alert')).toHaveTextContent('scope sets offline');
-		// The list request failed so sets is empty: header + empty-state create.
-		expect(screen.getAllByRole('button', { name: 'Create scope-set' }).length).toBe(2);
+		expect(screen.queryByText('No scope-sets yet')).not.toBeInTheDocument();
+		// Management stays available from the header, without the misleading
+		// empty-state create affordance.
+		expect(screen.getAllByRole('button', { name: 'Create scope-set' })).toHaveLength(1);
+		expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('engineering')).toBeInTheDocument();
+		expect(screen.queryByText('No scope-sets yet')).not.toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(client.adminListScopeSets).toHaveBeenCalledTimes(2);
+	});
+
+	it('keeps rows and reach with error and Retry when a reload fails instead of showing dashes', async () => {
+		grant();
+		vi.mocked(client.adminGetScopeSet).mockImplementation(async (id: number) => ({
+			...(id === 1 ? sets[0] : sets[1]),
+			members: members1
+		}));
+		render(Page);
+		expect(await screen.findByText('engineering')).toBeInTheDocument();
+		await waitFor(() =>
+			expect(screen.getAllByText('2 departments · 1 groups · 3 users')).toHaveLength(2)
+		);
+
+		// A save-triggered reload fails after a successful first load.
+		vi.mocked(client.adminListScopeSets).mockRejectedValueOnce(new Error('scope sets refresh offline'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Create scope-set' }));
+		await waitFor(() => expect(editor.calls.length).toBe(1));
+		editor.calls[0].onSaved();
+
+		expect(await screen.findByRole('alert')).toHaveTextContent('scope sets refresh offline');
+		// Last confirmed rows and composition stay visible; no row falls back to
+		// the old dash placeholder, and the list offers a retry.
+		expect(screen.getByText('engineering')).toBeInTheDocument();
+		expect(screen.getByText('contractors')).toBeInTheDocument();
+		expect(screen.getAllByText('2 departments · 1 groups · 3 users')).toHaveLength(2);
+		expect(screen.queryByText('—')).not.toBeInTheDocument();
+		expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(client.adminListScopeSets).toHaveBeenCalledTimes(3));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		await waitFor(() =>
+			expect(screen.getAllByText('2 departments · 1 groups · 3 users')).toHaveLength(2)
+		);
+		expect(screen.queryByText('—')).not.toBeInTheDocument();
 	});
 });

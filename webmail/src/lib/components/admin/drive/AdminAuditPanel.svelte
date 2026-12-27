@@ -5,13 +5,13 @@
 	// per-access rows (§9.3 — grouping is UI-only, drive_audit_query always
 	// returns the raw list, see auditSessions.ts), a raw-table toggle, CSV
 	// export, alarm-rule CRUD, and live "DriveAlarm" popups for admins.
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import * as api from '$lib/drive/api';
 	import { type DriveAuditRow, type DriveAuditAlarm, type AuditQueryParams } from '$lib/drive/api';
 	import { formatDateTime } from '$lib/i18n';
 	import { groupSessions, type AuditSession } from '$lib/drive/auditSessions';
 	import { subscribeEvent } from '$lib/jmap/websocket';
-	import { driveErrorMessage } from '$lib/drive/errors';
+	import { driveErrorMessage, isUnknownOutcomeError } from '$lib/drive/errors';
 	import {
 		Card,
 		Button,
@@ -40,11 +40,14 @@
 	// which mirrors drive_audit_actions() server-side — the same closed-set posture,
 	// now with one source of truth instead of a hand-copied literal).
 	let auditActions = $state<string[]>([]);
+	let mounted = true;
 	onMount(() => {
 		void api.getAuditActions().then((a) => {
+			if (!mounted) return;
 			auditActions = a;
 			if (!alarmPattern) alarmPattern = a[0] ?? '';
-		}).catch((e) => { error = driveErrorMessage(e); });
+		}).catch((e) => { if (mounted) error = driveErrorMessage(e); });
+		return () => { mounted = false; };
 	});
 
 	// ── filters + query ───────────────────────────────────────────────────
@@ -59,6 +62,9 @@
 	let loading = $state(false);
 	let error = $state('');
 	let rawView = $state(false);
+	let auditRequestSeq = 0;
+	let alarmsRequestSeq = 0;
+	let feedRequestSeq = 0;
 
 	function currentParams(beforeId?: number): AuditQueryParams {
 		return {
@@ -74,25 +80,53 @@
 	}
 
 	async function loadAudit(reset: boolean) {
+		const targetSpaceId = spaceId;
+		const requestId = ++auditRequestSeq;
 		loading = true;
 		try {
 			const beforeId = reset ? undefined : items[items.length - 1]?.id;
 			const res = await api.queryAudit(currentParams(beforeId));
+			if (requestId !== auditRequestSeq || spaceId !== targetSpaceId) return;
 			items = reset ? res.items : [...items, ...res.items];
 			hasMore = res.hasMore;
 			error = '';
 		} catch (e) {
+			if (requestId !== auditRequestSeq || spaceId !== targetSpaceId) return;
+			if (reset) {
+				items = [];
+				hasMore = false;
+			}
 			error = driveErrorMessage(e);
 		} finally {
-			loading = false;
+			if (requestId === auditRequestSeq) loading = false;
 		}
 	}
 
 	$effect(() => {
-		spaceId; // re-run on space switch
-		void loadAudit(true);
-		void loadAlarms();
-		void loadFiredFeed();
+		void spaceId; // re-run only on space switch
+		untrack(() => {
+			auditRequestSeq += 1;
+			alarmsRequestSeq += 1;
+			feedRequestSeq += 1;
+			filterActor = '';
+			filterAction = '';
+			filterFrom = '';
+			filterTo = '';
+			filterQ = '';
+			rawView = false;
+			items = [];
+			hasMore = false;
+			error = '';
+			expanded = new Set();
+			alarms = [];
+			firedFeed = [];
+			showAlarmDialog = false;
+			alarmSaving = false;
+			deleteTarget = null;
+			void loadAudit(true);
+			void loadAlarms();
+			void loadFiredFeed();
+		});
 	});
 
 	const sessions = $derived(rawView ? [] : groupSessions(items));
@@ -126,19 +160,28 @@
 	let firedFeed = $state<DriveAuditRow[]>([]);
 
 	async function loadAlarms() {
+		const targetSpaceId = spaceId;
+		const requestId = ++alarmsRequestSeq;
 		alarmsLoading = true;
 		try {
-			alarms = await api.listAuditAlarms();
+			const nextAlarms = await api.listAuditAlarms();
+			if (requestId !== alarmsRequestSeq || spaceId !== targetSpaceId) return;
+			alarms = nextAlarms;
 		} catch (e) {
+			if (requestId !== alarmsRequestSeq || spaceId !== targetSpaceId) return;
+			alarms = [];
 			error = driveErrorMessage(e);
 		} finally {
-			alarmsLoading = false;
+			if (requestId === alarmsRequestSeq) alarmsLoading = false;
 		}
 	}
 
 	async function loadFiredFeed() {
+		const targetSpaceId = spaceId;
+		const requestId = ++feedRequestSeq;
 		try {
-			const res = await api.queryAudit({ spaceId, action: 'alarm.fire', max: 20 });
+			const res = await api.queryAudit({ spaceId: targetSpaceId, action: 'alarm.fire', max: 20 });
+			if (requestId !== feedRequestSeq || spaceId !== targetSpaceId) return;
 			firedFeed = res.items;
 		} catch {
 			/* the fired-alarm feed is a convenience read — a failure here doesn't block the console */
@@ -146,11 +189,17 @@
 	}
 
 	async function toggleAlarmEnabled(alarm: DriveAuditAlarm) {
+		const targetSpaceId = spaceId;
+		const generation = alarmsRequestSeq;
 		try {
 			await api.updateAuditAlarm(alarm.id, { enabled: !alarm.enabled });
-			alarm.enabled = !alarm.enabled;
+			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
+				alarm.enabled = !alarm.enabled;
+			}
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
+				error = driveErrorMessage(e);
+			}
 		}
 	}
 
@@ -173,32 +222,56 @@
 	}
 
 	async function submitAlarm() {
+		const targetSpaceId = spaceId;
+		const generation = alarmsRequestSeq;
+		let refresh = false;
 		alarmSaving = true;
 		try {
 			await api.createAuditAlarm({
-				spaceId: alarmScopeAll ? null : spaceId,
+				spaceId: alarmScopeAll ? null : targetSpaceId,
 				actionPattern: alarmWildcard ? `${alarmPattern}*` : alarmPattern,
 				threshold: Number(alarmThreshold) || 5,
 				windowMinutes: Number(alarmWindow) || 10,
 			});
-			showAlarmDialog = false;
-			await loadAlarms();
+			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
+				showAlarmDialog = false;
+				refresh = true;
+			}
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
+				error = driveErrorMessage(e);
+			}
 		} finally {
-			alarmSaving = false;
+			if (generation === alarmsRequestSeq) alarmSaving = false;
+		}
+		if (refresh && generation === alarmsRequestSeq && spaceId === targetSpaceId) {
+			await loadAlarms();
 		}
 	}
 
 	async function confirmDeleteAlarm() {
-		if (!deleteTarget) return;
 		const target = deleteTarget;
+		if (!target || !alarms.some((a) => a.id === target.id)) {
+			deleteTarget = null;
+			return;
+		}
+		const targetSpaceId = spaceId;
+		const generation = alarmsRequestSeq;
 		deleteTarget = null;
 		try {
 			await api.deleteAuditAlarm(target.id);
-			alarms = alarms.filter((a) => a.id !== target.id);
+			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
+				alarms = alarms.filter((a) => a.id !== target.id);
+			}
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
+				if (isUnknownOutcomeError(e)) {
+					await loadAlarms();
+					if (spaceId === targetSpaceId && !error) error = t('drive.errors.unknownOutcome');
+				} else {
+					error = driveErrorMessage(e);
+				}
+			}
 		}
 	}
 
@@ -208,12 +281,15 @@
 	let liveAnnouncement = $state('');
 	$effect(() => {
 		if (!canManage) return;
-		const unsubscribe = subscribeEvent<{ ruleId?: number; spaceId?: number; pattern?: string; hits?: number }>('DriveAlarm', (event) => {
+		const targetSpaceId = spaceId;
+		const unsubscribe = subscribeEvent<{ ruleId?: number; spaceId?: number | null; pattern?: string; hits?: number }>('DriveAlarm', (event) => {
+			if (event.spaceId !== undefined && event.spaceId !== null && event.spaceId !== targetSpaceId) return;
 			const text = t('drive.audit.alarmToast', { pattern: event.pattern ?? '', hits: String(event.hits ?? '') });
 			liveAnnouncement = text;
 			showToast(text, {
 				actionLabel: t('drive.audit.title'),
 				onAction: () => {
+					if (spaceId !== targetSpaceId) return;
 					filterAction = 'alarm.fire';
 					void loadAudit(true);
 				},

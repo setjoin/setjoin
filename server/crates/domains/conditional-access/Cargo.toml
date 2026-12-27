@@ -30,3 +30,7 @@ path = "tests/suite_misc.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "ca_evaluation_edge_e2e"
+path = "tests/ca_evaluation_edge_e2e.rs"

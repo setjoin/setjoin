@@ -14,7 +14,7 @@
 	import { formatBytes } from '$lib/utils/display';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
-	import { driveErrorMessage } from '$lib/drive/errors';
+	import { driveErrorMessage, isUnknownOutcomeError } from '$lib/drive/errors';
 
 	let {
 		spaceId,
@@ -29,37 +29,65 @@
 	let error = $state('');
 	let restoreTarget = $state<DriveTrashItem | null>(null);
 	let restoring = $state(false);
+	let trashRequestSeq = 0;
 
 	async function load() {
+		const targetSpaceId = spaceId;
+		const requestId = ++trashRequestSeq;
 		loading = true;
 		try {
-			const res = await api.trashAdminList(spaceId);
+			const res = await api.trashAdminList(targetSpaceId);
+			if (requestId !== trashRequestSeq || spaceId !== targetSpaceId) return;
 			items = res.items;
 			error = '';
 		} catch (e) {
+			if (requestId !== trashRequestSeq || spaceId !== targetSpaceId) return;
+			items = [];
 			error = driveErrorMessage(e);
 		} finally {
-			loading = false;
+			if (requestId === trashRequestSeq) loading = false;
 		}
 	}
 
 	$effect(() => {
-		spaceId; // re-run on space switch
+		void spaceId; // re-run on space switch
+		items = [];
+		error = '';
+		restoreTarget = null;
+		restoring = false;
 		void load();
 	});
 
 	async function confirmRestore() {
-		if (!restoreTarget) return;
 		const target = restoreTarget;
+		if (!target || !items.some((item) => item.id === target.id)) {
+			restoreTarget = null;
+			return;
+		}
+		const targetSpaceId = spaceId;
+		const generation = trashRequestSeq;
+		let refresh = false;
+		let unknownOutcome = false;
 		restoreTarget = null;
 		restoring = true;
 		try {
 			await api.purgeRestore(target.id);
-			await load();
+			if (generation === trashRequestSeq && spaceId === targetSpaceId) refresh = true;
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (generation === trashRequestSeq && spaceId === targetSpaceId) {
+				if (isUnknownOutcomeError(e)) {
+					unknownOutcome = true;
+					refresh = true;
+				} else {
+					error = driveErrorMessage(e);
+				}
+			}
 		} finally {
-			restoring = false;
+			if (generation === trashRequestSeq) restoring = false;
+		}
+		if (refresh && generation === trashRequestSeq && spaceId === targetSpaceId) {
+			await load();
+			if (unknownOutcome && spaceId === targetSpaceId && !error) error = t('drive.errors.unknownOutcome');
 		}
 	}
 

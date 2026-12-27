@@ -16,7 +16,7 @@ test('committed registry projections are deterministic and retain CJK labels', (
   assert.ok(projection.sourceDigest.match(/^[a-f0-9]{64}$/));
 });
 
-test('checks the complete projected seed in V001 and prints caller-framed SQL', async (t) => {
+test('checks the latest numeric migration for each registry version and prints caller-framed SQL', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'exchange-registry-seed-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const projection = JSON.parse(readFileSync('config/exchange-replacement/generated/exchange-replacement-v1.json', 'utf8'));
@@ -44,13 +44,20 @@ test('checks the complete projected seed in V001 and prints caller-framed SQL', 
   assert.match(result.stderr, /generated SQL projection drift at V001/);
 
   const next = { ...reordered, registryVersion: 2 };
-  await writeFile(baseline, seed(next));
-  await assert.rejects(checkSqlProjection(next, dir), /expected one SQL projection row for registry version 2/);
-  const migration = join(dir, 'V002__registry_projection.sql');
-  await writeFile(migration, seed(next));
+  await assert.rejects(checkSqlProjection(next, dir), /missing SQL projection for registry version 2/);
+  await writeFile(baseline, seed(reordered) + seed(next));
   await checkSqlProjection(next, dir);
-  await writeFile(join(dir, 'V003__duplicate_projection.sql'), seed(next));
-  await assert.rejects(checkSqlProjection(next, dir), /expected one SQL projection row for registry version 2/);
+  await writeFile(join(dir, 'V999__older.sql'), seed({ ...reordered, capabilities: [] }));
+  await assert.rejects(checkSqlProjection(projection, dir), /projection drift at V999/);
+  await writeFile(join(dir, 'V1000__update.sql'), seed(projection));
+  const latest = join(dir, 'V1001__next.sql');
+  await writeFile(latest, seed({ ...next, sourceDigest: '0'.repeat(64) }));
+  await checkSqlProjection(projection, dir);
+  await assert.rejects(checkSqlProjection(next, dir), /projection drift at V1001/);
+  await writeFile(latest, seed(next));
+  await checkSqlProjection(next, dir);
+  await writeFile(latest, seed(next) + seed(next));
+  await assert.rejects(checkSqlProjection(next, dir), /duplicate SQL projection for registry version 2/);
 
   result = run('--print-sql');
   assert.equal(result.status, 0, result.stderr);

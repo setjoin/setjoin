@@ -1,0 +1,96 @@
+import { describe, expect, it, vi } from 'vitest';
+import { httpRequest } from '$lib/http';
+import { notesApi } from './api';
+import { NotesStore } from './store.svelte';
+import type { Attachment } from './types';
+
+vi.mock('$lib/http', () => ({ httpRequest: vi.fn() }));
+vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));
+
+describe('Quick note writes', () => {
+	it.each([
+		{ status: 429, body: { status: 429 } },
+		{ status: 408, body: { status: 408 } },
+		{ status: 503, body: { status: 503 } },
+		{ status: 400, body: { status: 400, retryable: true } },
+		{ status: 201, body: undefined },
+		{ status: 201, body: {} },
+		{ status: 201, body: { pageId: 'one' } },
+		{ status: 201, body: { outcome: 'created', pageId: '' } },
+		{ status: 201, body: { outcome: 'created', pageId: '  ' } },
+		{ status: 201, body: { outcome: 'created', pageId: 42 } }
+	])('keeps the draft and retries the same write after HTTP $status with $body', async ({ status, body }) => {
+		const request = vi.mocked(httpRequest).mockClear()
+			.mockResolvedValueOnce(body === undefined ? new Response(null, { status }) : Response.json(body, { status }))
+			.mockResolvedValueOnce(Response.json({ outcome: 'created', pageId: 'one' }, { status: 201 }))
+			.mockResolvedValueOnce(Response.json({ notebooks: [] }))
+			.mockResolvedValueOnce(Response.json({ id: 'one', mailRefs: [], permissions: {} }));
+		const store = new NotesStore(() => true);
+		store.newQuick();
+		store.dirty = true;
+		store.write(api => api.createQuick({ title: 'Plan' }));
+		await vi.waitFor(() => expect(store.retry).toBeDefined());
+		expect(store.draftQuick).toBe(true);
+		expect(store.dirty).toBe(true);
+		expect(request).toHaveBeenCalledTimes(1);
+		const first = request.mock.calls[0][1];
+		const key = new Headers(first?.headers).get('Idempotency-Key');
+		expect(key).toBeTruthy();
+
+		store.retry?.();
+		await vi.waitFor(() => expect(store.page?.id).toBe('one'));
+		const retry = request.mock.calls[1][1];
+		expect(new Headers(retry?.headers).get('Idempotency-Key')).toBe(key);
+		expect(retry?.body).toEqual(first?.body);
+		expect(store.dirty).toBe(false);
+	});
+});
+
+const file: Attachment = {
+	id: 'file#1', generation: 'a/b+%', filename: 'note.bin',
+	contentType: 'application/octet-stream', sizeBytes: 3, uploadedBy: null, canRemove: false
+};
+
+describe('Notes attachment download', () => {
+	it('encodes each path segment once and returns the original binary content', async () => {
+		const { signal } = new AbortController();
+		const bytes = new Uint8Array([0, 128, 255]);
+		vi.mocked(httpRequest).mockResolvedValueOnce(new Response(bytes, {
+			headers: { 'Content-Type': file.contentType }
+		}));
+
+		const blob = await notesApi(signal).download('page 1', file);
+		expect(httpRequest).toHaveBeenCalledWith(
+			'/api/notes/page%201/attachments/file%231/content/a%2Fb%2B%25',
+			expect.objectContaining({
+				method: 'GET', cache: 'no-store', signal, allowStatuses: expect.arrayContaining([403, 404])
+			})
+		);
+		expect(blob.type).toBe(file.contentType);
+		expect(new Uint8Array(await blob.arrayBuffer())).toEqual(bytes);
+	});
+
+	it.each([403, 404])('reports HTTP %i as an edge problem', async status => {
+		vi.mocked(httpRequest).mockResolvedValueOnce(Response.json({ status }, { status }));
+		await expect(notesApi(new AbortController().signal).download('page', file))
+			.rejects.toMatchObject({ name: 'EdgeProblemError', status });
+	});
+
+	it('rejects incomplete content', async () => {
+		vi.mocked(httpRequest).mockResolvedValueOnce(new Response('ab'));
+		await expect(notesApi(new AbortController().signal).download('page', file))
+			.rejects.toThrow('Incomplete attachment');
+	});
+
+	it('discards bytes when access is revoked during the body read', async () => {
+		const controller = new AbortController();
+		const response = new Response('abc');
+		vi.spyOn(response, 'blob').mockImplementation(async () => {
+			controller.abort();
+			return new Blob(['abc']);
+		});
+		vi.mocked(httpRequest).mockResolvedValueOnce(response);
+		await expect(notesApi(controller.signal).download('page', file))
+			.rejects.toMatchObject({ name: 'AbortError' });
+	});
+});

@@ -286,6 +286,20 @@ async fn run_case(case: &str) -> Result<(), common::BoxError> {
             window.check().await?;
         }
         if case == "delegate-revoked" {
+            // Identical personal bytes must not authorize the revoked account.
+            let inserted = owner
+                .execute(
+                    "INSERT INTO message_attachments(message_id,received_at,blob_sha256,filename,content_type,size_bytes) \
+                     SELECT id,received_at,$1,'personal.txt','text/plain',$2 FROM messages WHERE mailbox_id=$3 AND id=$4",
+                    &[
+                        &hash,
+                        &(SAMPLE.len() as i64),
+                        &caller.mailbox,
+                        &caller.two_labels,
+                    ],
+                )
+                .await?;
+            assert_eq!(inserted, 1);
             let window = ReadWindow::open(&db, &owner, &accounts, &hash).await?;
             let first = common::send(
                 address,
@@ -297,7 +311,7 @@ async fn run_case(case: &str) -> Result<(), common::BoxError> {
             )
             .await;
             Representation::Full
-                .check(first, SAMPLE, Some(&hash), false)
+                .check_attachment(first, SAMPLE, Some(&hash), false, true)
                 .await?;
             source.check(&[Read::Head, Read::Full])?;
             window.check().await?;
@@ -636,6 +650,7 @@ async fn check_transfer(
         | "delegate-none"
         | "delegate-other-owner"
         | "delegate-wrong-account"
+        | "owner-other-account"
         | "delegate-revoked" => Some((404, check::problem(404, "", "Not Found"))),
         "gate-revoked-session" | "gate-revoked-family" => {
             let mut value = check::problem(401, "", "Session has been revoked. Sign in again.");
@@ -677,7 +692,6 @@ async fn check_transfer(
     }
     let (expected, reads): (_, &[Read]) = match case {
         "success"
-        | "owner-other-account"
         | "delegate-read"
         | "delegate-send-as"
         | "delegate-send-on-behalf"
@@ -717,6 +731,14 @@ async fn check_transfer(
         "range-unsatisfiable" => (Representation::Disjoint, &[Read::Head]),
         _ => return Err("missing attachment expectation".into()),
     };
-    expected.check(response, SAMPLE, Some(hash), head).await?;
+    expected
+        .check_attachment(
+            response,
+            SAMPLE,
+            Some(hash),
+            head,
+            case.starts_with("delegate-"),
+        )
+        .await?;
     source.check(reads)
 }

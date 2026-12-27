@@ -33,6 +33,10 @@ proptest! {
         let _ = split_args(&raw);
         let _ = split_command_line(&raw);
         let _ = parse_select_args(&raw);
+        for kind in [crate::oauth::Mechanism::Xoauth2, crate::oauth::Mechanism::OAuthBearer] {
+            let _ = kind.request(raw.as_bytes());
+            let _ = kind.request(format!("n,,\x01auth=Bearer {raw}\x01\x01").as_bytes());
+        }
         let _ = canonical_mailbox(&raw);
         let _ = equal_fold(&raw, "INBOX");
     }

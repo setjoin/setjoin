@@ -51,7 +51,7 @@ const contracts: Contract[] = [
 	['taskCommentCreate', ['t1', 'Looks good', ['reviewer@example.test']], 'TaskComment/set'],
 	['taskListGet', [], 'TaskList/get'],
 	['taskListSet', [{ c1: { name: 'Launch' } }, { l1: { name: 'Release' } }, ['l2']], 'TaskList/set'],
-	['taskListMemberSet', ['l1', ['user@example.test'], ['old@example.test']], 'TaskListMember/set'],
+	['taskListMemberSet', ['l1', ['user@example.test'], []], 'TaskListMember/set'],
 	['taskListTasks', ['l1'], 'TaskList/tasks'],
 	['taskListTaskSet', ['l1', ['t1', 't2']], 'TaskList/taskSet'],
 	['taskAssignedGet', [], 'TaskAssigned/get'],
@@ -89,6 +89,14 @@ describe('JMAP helper method contracts', () => {
 			const method = body.methodCalls?.[0]?.[0] ?? 'Unknown/method';
 			const payload = method === 'ContactCard/findDuplicates' ? []
 				: method === 'ContactCard/merge' ? { merged: 41 }
+				: method === 'TaskAssigned/setStatus' ? { id: 't1', status: 'done' }
+				: method === 'TaskComment/set' ? { id: '1' }
+				: method === 'TaskListMember/set' ? {
+					listId: 'l1',
+					members: [{ userId: '7', email: 'user@example.test', displayName: 'User', role: 'member' }],
+					notAdded: {},
+					notRemoved: {}
+				}
 				: { list: [], ids: [], created: {}, updated: {}, imported: 0, skipped: 0 };
 			return {
 				ok: true,
@@ -212,11 +220,18 @@ describe('JMAP helper method contracts', () => {
 		fetchMock.mockResolvedValueOnce({
 			ok: true, status: 200, json: async () => ({ methodResponses: [['Email/deletedQuery', result, '0']] })
 		});
-		const page = await jmap.emailDeletedQuery(100, 100);
+		const page = await jmap.emailDeletedQuery(100, 100, undefined, { accountId: '41' });
 		const request = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
-		expect(request.methodCalls[0][1]).toMatchObject({ limit: 100, position: 100 });
+		expect(request.methodCalls[0][1]).toMatchObject({ accountId: '41', limit: 100, position: 100 });
 		expect(request.methodCalls[0][1]).not.toHaveProperty('offset');
 		expect(page).toMatchObject({ total: 101, position: 100, list: [{ id: '301' }] });
+	});
+
+	it('rejects a deleted mail page returned for another account', async () => {
+		const result = { accountId: '42', list: [{ id: '301' }], ids: ['301'], total: 1, position: 0 };
+		fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [['Email/deletedQuery', result, '0']] }));
+		await expect(jmap.emailDeletedQuery(100, 0, undefined, { accountId: '41' }))
+			.rejects.toThrow('Unconfirmed mail response');
 	});
 
 	it('setMessageFocus preserves the result-bound REST endpoint', async () => {

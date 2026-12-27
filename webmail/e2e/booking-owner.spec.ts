@@ -129,7 +129,7 @@ test.describe("Booking owner settings @user", () => {
     expect(created.id).toMatch(/^[1-9][0-9]*$/);
     createdIds.add(created.id);
 
-    await expect(page.getByRole("status")).toHaveText("Saved");
+    await expect(page.locator(".sj-booking-page").getByRole("status")).toHaveText("Saved");
     const row = page.locator(".sj-booking-row").filter({ hasText: title });
     await expect(row).toContainText(`/book/${slug}`);
 

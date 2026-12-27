@@ -188,7 +188,7 @@ describe('DeliveryPanel', () => {
 		await screen.findByRole('list');
 		expect(http.request).not.toHaveBeenCalled();
 		await fireEvent.click(screen.getByRole('tab', { name: 'Headers' }));
-		await waitFor(() => expect(http.request).toHaveBeenCalledWith('/messages/raw', { method: 'GET' }));
+		await waitFor(() => expect(http.request).toHaveBeenCalledWith('/messages/raw', { method: 'GET', signal: expect.any(AbortSignal) }));
 		await waitFor(() => expect(screen.getByText('Subject')).toBeInTheDocument());
 		await fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
 		await waitFor(() => expect(screen.getByText(/Subject: Test/)).toBeInTheDocument());
@@ -258,6 +258,38 @@ describe('DeliveryPanel', () => {
 		document.body.focus();
 		await fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
 		expect(document.activeElement).toBe(last);
+	});
+
+	it('invalidates cached raw text and late responses even after the same URL is restored', async () => {
+		const props = { emailId: 'raw', rawUrl: '/messages/raw', open: true, onClose: vi.fn() };
+		const view = render(DeliveryPanel, props);
+		const raw = () => fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
+		const revoke = () => view.rerender({ ...props, rawUrl: undefined });
+		await raw();
+		expect(await screen.findByText(/Subject: Test/)).toBeInTheDocument();
+		await revoke();
+		expect(screen.queryByText(/Subject: Test/)).toBeNull();
+		expect(screen.queryByRole('tab', { name: 'Raw' })).toBeNull();
+		let finish!: (value: string) => void;
+		const delayed = new Promise<string>((resolve) => { finish = resolve; });
+		http.request.mockResolvedValueOnce({ text: () => delayed });
+		await view.rerender(props);
+		await raw();
+		expect(http.request).toHaveBeenCalledTimes(2);
+		const signal = http.request.mock.calls[1][1].signal as AbortSignal;
+		await revoke();
+		expect(signal.aborted).toBe(true);
+		http.request.mockResolvedValueOnce({ text: async () => 'Subject: Fresh' });
+		await view.rerender(props);
+		await raw();
+		expect(await screen.findByText(/Subject: Fresh/)).toBeInTheDocument();
+		finish('Subject: Stale');
+		await delayed;
+		await fireEvent.click(screen.getByRole('tab', { name: 'Headers' }));
+		await raw();
+		expect(screen.getByText(/Subject: Fresh/)).toBeInTheDocument();
+		expect(screen.queryByText(/Subject: Stale/)).toBeNull();
+		expect(http.request).toHaveBeenCalledTimes(3);
 	});
 
 	it('keeps one raw request in flight when switching between lazy tabs', async () => {

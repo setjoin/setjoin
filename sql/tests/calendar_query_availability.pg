@@ -2,7 +2,7 @@
 -- constrained application role. No fixture writes survive this transaction.
 BEGIN;
 SET LOCAL timezone = 'UTC';
-SELECT plan(100);
+SELECT plan(106);
 
 SELECT has_function('public', 'calendar_query_availability',
   ARRAY['bigint','bigint','bigint[]','jsonb','integer','text'],
@@ -260,6 +260,13 @@ SELECT 923325, 'span-' || i, 'Marker923-sparse', t, t + interval '1 minute'
    SELECT '2020-06-15 09:00Z'::timestamptz + i * interval '2 minutes' AS t
  ) AS times;
 
+-- V019. Empty floating times remain legacy UTC, invalid named zones are unknown.
+INSERT INTO public.calendar_events(calendar_id, uid, title, start_at, end_at, timezone, rrule)
+VALUES (923303, 'a04-zone', 'Zone', '2026-03-02 14:00Z', '2026-03-02 14:30Z',
+        'America/New_York', 'FREQ=WEEKLY;COUNT=3'),
+       (923304, 'a04-invalid', 'Zone', '2026-03-09 13:00Z', '2026-03-09 13:30Z',
+        'Marker923/Invalid', NULL);
+
 -- Observe only the dedicated fixture's calendar and journal state.
 CREATE TEMP VIEW av923_states AS
 SELECT c.id, c.jmap_state, count(e.id) AS event_count,
@@ -288,6 +295,23 @@ SELECT is((SELECT array_agg(id ORDER BY id) FROM public.directory_visible_users(
             WHERE id IN (923101,923102,923103,923104,923105,923106,923110)),
           ARRAY[923102,923103,923104]::bigint[],
           'the live directory includes B, C and D across domains and excludes hidden, disabled and guest users');
+
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923103],
+    pg_temp.win923('2026-03-09T13:00:00Z','2026-03-09T15:00:00Z')), 1),
+    ARRAY[tstzrange('2026-03-09 13:00Z','2026-03-09 13:30Z')],
+    'A04 New York stays at nine after spring forward');
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923104],
+    pg_temp.win923('2026-03-09T13:00:00Z','2026-03-09T15:00:00Z'))),
+    'invalid stored zone cannot establish a free interval');
+
+SELECT is(calendar_free_busy(923201, ARRAY[923205,923206,923208,923211,923212,-1]::bigint[],
+          '2020-06-15 09:00Z','2020-06-15 11:00Z'),
+          to_jsonb(array_fill('{"state":"unknown","intervals":null}'::jsonb, ARRAY[6])),
+          'OFF mailbox denial hides hidden, disabled, unentitled, blocked and absent targets');
+SELECT is(calendar_free_busy_multi(923201, ARRAY[923305,923306,923308,923311,923312,-1]::bigint[],
+          '2020-06-15 09:00Z','2020-06-15 11:00Z'),
+          to_jsonb(array_fill('{"state":"unknown","intervals":null}'::jsonb, ARRAY[6])),
+          'OFF per-calendar denial omits all identity fields');
 
 -- Known and empty, unknown and busy are three different outcomes.
 WITH q AS MATERIALIZED (SELECT pg_temp.av923(ARRAY[923102,923103,923104]) AS d)
@@ -591,6 +615,15 @@ RESET ROLE;
 DELETE FROM public.user_app_entitlements WHERE user_id = 923101 AND app = 'contacts';
 UPDATE public.feature_toggles SET enabled = true WHERE key = 'sharing.defaults';
 SET LOCAL ROLE setjoin_app;
+SELECT is(calendar_free_busy(923201, ARRAY[923205,923206,923208,923211,923212,-1]::bigint[],
+          '2020-06-15 09:00Z','2020-06-15 11:00Z'),
+          to_jsonb(array_fill('{"state":"unknown","intervals":null}'::jsonb, ARRAY[6])),
+          'ON mailbox denial hides hidden, disabled, unentitled, blocked and absent targets');
+SELECT is(calendar_free_busy_multi(923201, ARRAY[923305,923306,923308,923311,923312,-1]::bigint[],
+          '2020-06-15 09:00Z','2020-06-15 11:00Z'),
+          to_jsonb(array_fill('{"state":"unknown","intervals":null}'::jsonb, ARRAY[6])),
+          'ON per-calendar denial omits all identity fields');
+
 SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923103])),
           'turning sharing policy on with no grant withholds even a previously free person');
 RESET ROLE;

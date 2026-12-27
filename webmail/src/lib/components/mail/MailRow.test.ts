@@ -684,6 +684,17 @@ describe('MailRow encrypted read state (D-F1)', () => {
 		expect(snippet.trim()).toBe('');
 	});
 
+	it('withholds unsupported encrypted metadata including highlighted subject and preview', () => {
+		const { container } = render(MailRow, {
+			email: makeEmail({ cryptoType: 'pgp-encrypted', subject: 'secret', preview: 'secret',
+				searchSubject: '<mark>secret</mark>', searchPreview: 'secret', smimeStatus: 'valid' }),
+			tags: [], selected: false, ...handlers,
+		});
+		expect(container.innerHTML).not.toContain('secret');
+		expect(container.querySelector('.sj-mailrow__verified')).toBeNull();
+		expect(container.textContent).toContain('does not support this encryption method');
+	});
+
 	it('does NOT render a ShieldCheck verified shield merely for encryption', () => {
 		const { container } = render(MailRow, {
 			email: makeEmail({ cryptoType: 'smime-encrypted', smimeStatus: undefined }),

@@ -1403,7 +1403,7 @@ fn formulas_with_unsupported_or_unknown_sheet_references_are_rejected_without_mu
         "='A:B'!A1",
         "=[Book.xlsx]A!A1",
         "='[Book.xlsx]A'!A1",
-        "=Table1[Amount]",
+        "=Table1[Amount]!A1",
         "=Missing!A1",
         "=SUM(\"unterminated)",
     ];

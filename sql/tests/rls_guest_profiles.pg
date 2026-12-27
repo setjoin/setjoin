@@ -19,7 +19,7 @@ SELECT ok(
          WHERE c.conname = 'user_app_entitlements_app_check'
            AND c.conrelid = to_regclass('public.user_app_entitlements')
            AND pg_get_constraintdef(c.oid) =
-               'CHECK ((app = ANY (ARRAY[''mail''::text, ''calendar''::text, ''contacts''::text, ''tasks''::text, ''chat''::text, ''drive''::text, ''meet''::text])))'
+               'CHECK ((app = ANY (ARRAY[''mail''::text, ''calendar''::text, ''contacts''::text, ''tasks''::text, ''chat''::text, ''drive''::text, ''meet''::text, ''notes''::text])))'
     )
     AND NOT EXISTS (
         SELECT 1

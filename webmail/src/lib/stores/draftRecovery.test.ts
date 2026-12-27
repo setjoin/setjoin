@@ -37,6 +37,26 @@ describe('draftRecovery store', () => {
 		sessionStorage.clear();
 	});
 
+	it('keeps a refused restriction separate from another editor’s advisory label on recovery', () => {
+		const now = Date.parse('2024-06-15');
+		composeStore.open({ subject: 'First', sensitivity: 'restricted' });
+		composeStore.open({ subject: 'Second', sensitivity: 'private' });
+		expect(captureDraftSnapshotBeforeRedirect(now)).toBe(true);
+		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts).toEqual([
+			{ subject: 'First', sensitivity: 'restricted' },
+			{ subject: 'Second', sensitivity: 'private' },
+		]);
+	});
+
+	it('keeps the encryption request in owner-fenced recovery', () => {
+		const now = Date.parse('2024-06-15');
+		composeStore.open({ subject: 'Encrypted', encryptionMode: 'smime' });
+		expect(captureDraftSnapshotBeforeRedirect(now)).toBe(true);
+		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts).toEqual([
+			{ subject: 'Encrypted', encryptionMode: 'smime' },
+		]);
+	});
+
 	it('captures non-empty live drafts with identity fence, TTL, blob stripping, and credential/binary exclusion', () => {
 		const id = composeStore.open({ subject: 'ignored initial' })!;
 		const unreg = composeStore.registerSnapshotReader(id, () => ({
@@ -44,7 +64,8 @@ describe('draftRecovery store', () => {
 			cc: 'carol@example.com',
 			bcc: '',
 			from: 'alice@example.com',
-			accountId: null,
+			accountId: '42',
+			delegateMode: 'send_on_behalf',
 			replyToAddr: 'reply@example.com',
 			subject: 'Quarterly plan',
 			body: '<p>Draft body</p><img src="blob:https://mail.example/dead-uuid" alt="inline">',
@@ -70,7 +91,10 @@ describe('draftRecovery store', () => {
 		expect(parsed.ownerIdentity).toBe('user:10');
 		expect(parsed.expiresAt).toBe(now + DRAFT_RECOVERY_TTL_MS);
 		expect(parsed.drafts).toHaveLength(1);
+		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts[0].delegateMode).toBe('send_on_behalf');
 		expect(parsed.drafts[0]).toEqual({
+			accountId: '42',
+			delegateMode: 'send_on_behalf',
 			to: 'bob@example.com',
 			cc: 'carol@example.com',
 			from: 'alice@example.com',

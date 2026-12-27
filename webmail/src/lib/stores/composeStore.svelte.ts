@@ -41,15 +41,30 @@
 // store carries no editor lifecycle.
 
 import { get } from 'svelte/store';
+import { encryptionFailure, type Certificate, type EncryptionMode } from '$lib/mail/protectedMail';
+import { requestedPolicy, submissionRefusal, type SensitivityChoice } from '$lib/mail/sensitivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
-import { captureMailLogin } from '$lib/offline/personalSession';
+import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 import { checkAccount, createdItem, MailWriteIssue, requireCurrent, type Current, type DraftOutcome } from './mailWrite';
-import { isJmapMethodError, galSearch, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
+import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { mailDraftOpen, mailDraftReplace, type MailDraftSession } from '$lib/mail/mailDraft';
-import { suggestRecipients, removeRecipient, recordSend } from '$lib/utils/contactRanking';
-import type { RecipientSuggestion } from '$lib/utils/contactRanking';
+import { SentCopy, SentCopyUnavailable } from '$lib/mail/sentCopy.svelte';
+import {
+	suggestRecipients,
+	removeRecipient,
+	recordSend,
+	requiresDirectoryValidation,
+	cardPrimaryEmail,
+	collectCardPrimaryEmailSet,
+	collectLocalOrgDomains,
+	extractCardEmails,
+	emailDomain,
+	isEmailInDomainSet
+} from '$lib/utils/contactRanking';
+import type { RecipientCacheSource, RecipientSuggestion } from '$lib/utils/contactRanking';
 import { contactGroups, expandGroup } from '$lib/stores/contactGroups';
 import type { Mailbox, EmailAddress, ContactCard, ContactGroup } from '$lib/types/jmap';
 
@@ -78,6 +93,35 @@ export interface ComposeSignature {
 	signature_text: string;
 	is_default: boolean;
 	default_for: 'new' | 'reply' | 'both' | 'none';
+}
+
+export type RecipientSource = 'local' | 'directory' | 'group' | 'external';
+export type RecipientVisibility = 'local' | 'org' | 'members';
+
+type RecipientField = 'to' | 'cc' | 'bcc' | 'replyTo';
+type RecipientEdit = { target: RecipientField; value: string; start: number; end: number };
+
+function singleAddress(email: string): boolean {
+	return typeof email === 'string' && !/[,;<>]/.test(email) && !!emailDomain(email);
+}
+
+// The editable list uses commas and angle brackets as syntax. Keep ambiguous
+// labels in confirmation metadata only so they cannot introduce recipients.
+function recipientText(email: string, name?: string | null): string {
+	return name && !/[,<>\r\n]/.test(name) ? `${name} <${email}>` : email;
+}
+
+export interface RecipientConfirmationEntry {
+	displayName: string;
+	email: string;
+	source: RecipientSource;
+	visibility: RecipientVisibility;
+}
+
+export interface RecipientConfirmationSnapshot {
+	to: RecipientConfirmationEntry[];
+	cc: RecipientConfirmationEntry[];
+	bcc: RecipientConfirmationEntry[];
 }
 
 export interface ComposeHydrationTicket {
@@ -131,7 +175,45 @@ export class SubmissionMarkerError extends Error {
 	}
 }
 
+type StagedMessage = Record<string, unknown> & {
+	from: [{ email: string }];
+	attachments?: Pick<ComposeAttachment, 'name' | 'size' | 'type' | 'blobId'>[];
+};
+
 export class ComposeStore {
+	#login = mailLoginSignal();
+	#mailbox = new AbortController();
+	get mailboxSignal() { return this.#mailbox.signal; }
+
+	constructor() {
+		this.#login.addEventListener('abort', this.#retire, { once: true });
+	}
+
+	#retire = () => {
+		this.teardown();
+		this.resetOwnedState();
+		this.mailboxes = [];
+		this.fromEmail = '';
+		this.signature = '';
+		this.signatures = [];
+		this.localDomains = [];
+	};
+
+	// A deliberate From change in a new message keeps the user's text.
+	// Its folder IDs and suggestion provenance belong to the old mailbox.
+	switchSenderMailbox(account: string | null) {
+		if (this.#closed || this.sharedAccountId === account) return;
+		this.#mailbox.abort();
+		this.#mailbox = new AbortController();
+		this.sharedAccountId = account;
+		// A restriction follows the retained text until explicit reselection.
+		if (!this.sensitivityRefusal) this.sensitivity = 'normal';
+		this.mailboxes = [];
+		this.sendTags = [];
+		this.invalidateHydration();
+		this.#clearSuggestions();
+	}
+
 	#hydrationGeneration = 0;
 	// ── Draft-content $state (the addressing/subject/body group formerly in
 	//    ComposeScreen.svelte) ──
@@ -156,23 +238,45 @@ export class ComposeStore {
 	voteResponse = $state('');
 	useVoting = $state(false);
 	priority = $state<ComposePriority>('normal');
-	sensitivity = $state<'normal' | 'personal' | 'private' | 'confidential'>('normal');
+	sensitivity = $state<SensitivityChoice>('normal');
+	get sensitivityRefusal() {
+		const policy = requestedPolicy(this.sensitivity);
+		if (policy.kind === 'advisory') return null;
+		// Neither GAL membership nor S/MIME availability grants usage rights.
+		return submissionRefusal(policy, [this.to, this.cc, this.bcc].flatMap((raw) => this.parseAddrList(raw)));
+	}
+	#checkProtection() {
+		const error = this.encryptionError;
+		if (error) throw error;
+		if (this.sensitivityRefusal) {
+			throw new MailWriteIssue('unavailable', 'Protected submission is unavailable', 'sensitivity');
+		}
+	}
 	sendTags = $state<string[]>([]);
 	plainTextOnly = $state(false);
-	smimeEncrypt = $state(false);
+	encryptionMode = $state<EncryptionMode>('standard');
+	certificates = $state<Certificate[]>([]);
+	get encryptionError() {
+		return encryptionFailure(this.encryptionMode, this.certificates);
+	}
 	smimeSign = $state(false);
 	mailboxes = $state<Mailbox[]>([]);
 	/** #13 shared-mailbox use-surface: the delegated mailbox's accountId when
 	 *  composing FROM a shared-mailbox workspace (compose.ts opts.accountId).
 	 *  Null = personal (the module-singleton accountId in jmap/client.ts). */
 	sharedAccountId = $state<string | null>(null);
+	sentCopy = $derived(new SentCopy(this.sharedAccountId, this.mailboxSignal));
 	sharedDraftsEnabled = $state(false);
 
 	// ── GAL / recipient autocomplete + mailtips (slice 4) ──
 	galError = $state(false);
 	galQuery = $state('');
 	galResults = $state<ContactCard[]>([]);
-	galTarget = $state<'to' | 'cc' | 'bcc' | 'replyTo'>('to');
+	personalResults = $state<ContactCard[]>([]);
+	personalError = $state(false);
+	localDomains = $state<string[]>([]);
+	galValidated = $state(false);
+	galTarget = $state<RecipientField>('to');
 	galShow = $state(false);
 	galActive = $state(-1);
 	cacheSuggestions = $state<RecipientSuggestion[]>([]);
@@ -182,6 +286,19 @@ export class ComposeStore {
 	dlpTip = $state<{ violated: boolean; policyId?: number; policyName?: string; action?: string; reasonKind?: string }>({ violated: false });
 	// Debounce handles — plain (non-reactive) fields; cleared in teardown().
 	#galTimer: ReturnType<typeof setTimeout> | null = null;
+	#galSeq = 0;
+	#recipientEdit: RecipientEdit | null = null;
+	// Equal text can represent a later edit or a different group selection.
+	#pendingGroups = new SvelteMap<RecipientField, symbol>();
+	// Cancelling a lookup does not resolve the query left in the draft.
+	#unresolvedGroups = new SvelteSet<string>();
+	get expandingGroup() {
+		return this.#pendingGroups.size > 0 || this.#unresolvedGroups.size > 0;
+	}
+	#validatedDirectoryEmails = new SvelteSet<string>();
+	#observedOrgDomains = new SvelteSet<string>();
+	#recipientSources = new SvelteMap<string, RecipientCacheSource>();
+	#recipientMeta = new SvelteMap<string, { displayName: string; source: RecipientSource; visibility: RecipientVisibility }>();
 	#mailtipsTimer: ReturnType<typeof setTimeout> | null = null;
 	#dlpTimer: ReturnType<typeof setTimeout> | null = null;
 	#dlpSeq = 0;
@@ -271,7 +388,8 @@ export class ComposeStore {
 	// `userEmail` is the caller's session email (a component $derived off the auth
 	// store); it is only the `from`-address fallback when `fromEmail` is empty, so
 	// it stays a parameter rather than coupling the store to the auth store.
-	buildMsg(editor: EditorHandle | null, userEmail = ''): Record<string, unknown> {
+	buildMsg(editor: EditorHandle | null, userEmail = ''): StagedMessage {
+		this.#checkProtection();
 		const bodyTextVal = this.getBodyText(editor);
 		let bodyHTMLVal = this.getBodyHTML(editor);
 		const draftsId = this.getDraftsId();
@@ -292,7 +410,7 @@ export class ComposeStore {
 			bodyHTMLVal = bodyHTMLVal.replaceAll(a.previewUrl as string, `cid:${a.cid}`);
 		}
 
-		const msg: Record<string, unknown> = {
+		const msg: StagedMessage = {
 			from: [{ email: this.fromEmail || userEmail || 'unknown@unknown' }],
 			to: this.parseAddrList(this.to),
 			subject: this.subject,
@@ -325,7 +443,7 @@ export class ComposeStore {
 			msg.voteOptions = this.voteOptions.filter((v) => v.trim());
 		}
 		if (this.voteResponse) (msg as Record<string, unknown>).voteResponse = this.voteResponse;
-		if (this.smimeEncrypt) msg.smimeEncrypt = true;
+		if (this.encryptionMode === 'smime') msg.smimeEncrypt = true;
 		// Staged (already-uploaded) attachments → the Email/set create object the
 		// reducer reads at jmap_email_set_create (v_obj->'attachments' → message_attachments).
 		// Omitting this silently drops every outbound attachment (regression the e2e
@@ -352,23 +470,21 @@ export class ComposeStore {
 		return msg;
 	}
 
-	// Build the EmailSubmission/set create object for a sent email — the envelope +
-	// scheduled-send (sendAt), tag-on-send (onSuccessUpdateEmail keyword patch), and
-	// S/MIME sign/encrypt intents, from the draft fields. Pure logic (the most
-	// test-worthy part of the send path); the caller (handleSend, still in the
-	// component) owns the JMAP call + the undo-timer/toast/close view concerns.
+	// Build the EmailSubmission/set create object for a sent email — scheduled-send
+	// (sendAt), tag-on-send (onSuccessUpdateEmail keyword patch), and S/MIME
+	// sign/encrypt intents, from the draft fields. Deliberately omits `envelope`
+	// so `jmap_email_submission_set` preserves distinct to/cc/bcc columns on Sent,
+	// delivers to all three lists, and lets S/MIME encryption check Cc/Bcc certs.
 	buildSubmission(
 		emailId: string,
 		userEmail: string,
 		scheduleMode: string,
 		undoWindowSeconds: number
 	): Record<string, unknown> {
+		this.#checkProtection();
+		void userEmail;
 		const sub: Record<string, unknown> = {
 			emailId,
-			envelope: {
-				mailFrom: { email: this.fromEmail || userEmail || 'unknown@unknown' },
-				rcptTo: this.parseAddrList(this.to)
-			},
 			onSendUndoWindowSeconds: undoWindowSeconds
 		};
 		// B2: scheduled send
@@ -386,7 +502,7 @@ export class ComposeStore {
 		// C3 / P4-5: carry the sign/encrypt intents so the submission handler runs
 		// S/MIME signing / the fail-closed encrypt cert-availability check.
 		if (this.smimeSign) sub.signSMIME = true;
-		if (this.smimeEncrypt) sub.encryptSMIME = true;
+		if (this.encryptionMode === 'smime') sub.encryptSMIME = true;
 		if (this.sharedDraftSession) {
 			sub.draftSessionId = this.sharedDraftSession.id;
 			sub.draftLeaseEpoch = this.sharedDraftSession.leaseEpoch;
@@ -400,6 +516,7 @@ export class ComposeStore {
 	#editRevision = 0;
 	#draftSavedTimer: ReturnType<typeof setTimeout> | null = null;
 	pendingStageId = $state<string | null>(null);
+	queuedSummary = $state.raw<{ sender: string; files: { name: string; size: number }[] } | null>(null);
 	pendingDelivery = $state<'unknown' | 'draft' | 'queued' | null>(null);
 
 	noteEdit() {
@@ -416,7 +533,7 @@ export class ComposeStore {
 		const fingerprint = () => JSON.stringify([
 			this.#hydrationGeneration, this.#editRevision, this.#hydrationFingerprint(),
 			this.fromEmail, this.sendTags, this.plainTextOnly, this.smimeSign,
-			this.smimeEncrypt, this.attachments,
+			this.attachments,
 		]);
 		const original = fingerprint();
 		const ticket = Symbol();
@@ -459,22 +576,40 @@ export class ComposeStore {
 		undoWindowSeconds: number,
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
-	): Promise<{ emailId: string; held: boolean } | { emailId: string; queued: true }> {
-		if (this.#activeWrite || this.draftSaving || this.pendingDelivery) throw new MailWriteIssue('busy');
-		const { ticket, current, account, draft, shared, setDraft } = this.#captureWrite(allowed);
+		delegation?: { mode: 'send_as' | 'send_on_behalf'; submitOnly: boolean },
+	): Promise<{ emailId: string; held: boolean; copy?: SentCopy } | { emailId: string; queued: true }> {
+		this.#checkProtection();
+		if (this.expandingGroup || this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
+		const copy = this.sentCopy.choice === null ? null : this.sentCopy;
+		if (copy && (copy.invalid || (copy.custom && scheduleMode !== 'now'))) {
+			throw new SentCopyUnavailable();
+		}
+		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(
+			() => !this.expandingGroup && allowed()
+		);
+		const account = copy?.accountId ?? sender;
+		const inline = delegation?.submitOnly;
+		const options = inline || copy || this.encryptionMode !== 'standard' ? { current, onlineOnly: true } : { current };
 		let staged: string | null = null;
 		try {
 			await loadSession();
 			requireCurrent(current);
-			if (!this.getDraftsId()) throw new Error('Drafts folder not found');
+			if (delegation && (!sender || sender !== account || !this.fromEmail)) throw new MailWriteIssue('stale');
+			if (!inline && !this.getDraftsId()) throw new Error('Drafts folder not found');
 			const msg = this.buildMsg(editor, userEmail);
-			let emailId: string;
-			if (account && shared) {
+			let emailId = '';
+			if (inline) {
+				// V017 accepts a narrow message shape. Never discard requested
+				// protection, delivery options or a pre-existing draft.
+				if (draft || shared || copy || this.priority !== 'normal' || this.sensitivity !== 'normal' ||
+					this.readReceipt || this.replyTo || msg.voteOptions || msg.voteResponse || this.sendTags.length ||
+					this.smimeSign || this.encryptionMode !== 'standard') throw new MailWriteIssue('rejected');
+			} else if (account && shared) {
 				const next = await mailDraftReplace({ accountId: account, session: shared, draft: msg });
 				setDraft(next.messageId, next);
 				emailId = next.messageId;
 			} else {
-				const created = await emailSet({ 'email-1': msg }, null, null, account, { current });
+				const created = await emailSet({ 'email-1': msg }, null, null, account, options);
 				// A late ambiguous receipt must still block a retry. Verify the
 				// receipt first, then recheck the editor before any side effects.
 				if (created.kind === 'queued' && created.operation === 'create') {
@@ -490,15 +625,30 @@ export class ComposeStore {
 			}
 
 			// A second window can open this server ID while submission is in flight.
-			trackDraft?.(emailId);
+			if (!inline) trackDraft?.(emailId);
 			const submission = this.buildSubmission(emailId, userEmail, scheduleMode, undoWindowSeconds);
+			if (delegation) submission.delegateMode = delegation.mode;
+			if (inline) {
+				delete submission.emailId;
+				const { from, to, cc, bcc, subject, bodyValues, attachments } = msg;
+				submission.inlineEmail = { from, to, cc, bcc, subject, bodyValues, attachments };
+			}
 			let held = false;
 			try {
+				if (copy) await copy.verify(current);
 				requireCurrent(current);
-				const sent = await emailSubmissionSet({ 'sub-1': submission }, account, { current });
-				if (sent.kind === 'queued' && sent.operation === 'submission') {
+				const sent = await emailSubmissionSet({ 'sub-1': submission }, account, options);
+				if (!inline && sent.kind === 'queued' && sent.operation === 'submission') {
 					if (!current()) throw new MailWriteIssue('unknown');
 					this.pendingStageId = emailId;
+					// Only the staged payload describes what will be sent. The editor
+					// can still change while the submission is waiting for delivery.
+					if (account == null) {
+						this.queuedSummary = {
+							sender: msg.from[0].email,
+							files: (msg.attachments ?? []).map(({ name, size }) => ({ name, size })),
+						};
+					}
 					this.pendingDelivery = 'queued';
 					return { emailId, queued: true };
 				}
@@ -507,11 +657,22 @@ export class ComposeStore {
 				checkAccount(sent.response, account);
 				const receipt = createdItem(sent.response, 'sub-1', 'Unconfirmed submission',
 					entry => new SubmissionMarkerError(entry.type, entry.addresses));
-				if (receipt.emailId !== undefined && receipt.emailId !== emailId) throw new MailWriteIssue('unknown');
+				if (inline) {
+					// A held submission has no cancel target. Pending undo and
+					// scheduled sends must return the shared message ID.
+					if (sent.response.accountId !== sender || (receipt.heldForApproval !== true &&
+						(typeof receipt.emailId !== 'string' || !receipt.emailId.trim()))) throw new MailWriteIssue('unknown');
+					emailId = receipt.emailId ?? receipt.id;
+				} else if (receipt.emailId !== undefined && receipt.emailId !== emailId) throw new MailWriteIssue('unknown');
 				requireCurrent(current);
 				held = receipt.heldForApproval === true;
+				if (!held && copy?.custom) {
+					// Setjoin returns the new Sent message as id, and the staged draft as emailId.
+					if (receipt.id === emailId || sent.response.accountId !== account) throw new MailWriteIssue('unknown');
+					copy.accept(receipt.id);
+				}
 			} catch (error) {
-				if (staged && current() && (error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
+				if (staged && current() && (error instanceof SentCopyUnavailable || error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
 					await this.#cleanup(staged, account, current, 2);
 				}
 				throw error;
@@ -523,10 +684,15 @@ export class ComposeStore {
 			this.sharedDraftSession = null;
 			this.sharedDraftReadOnly = false;
 			this.sharedDraftConflict = false;
-			for (const addr of msg.to as EmailAddress[]) recordSend(addr.email, addr.name);
-			if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordSend(addr.email, addr.name);
-			if (msg.bcc) for (const addr of msg.bcc as EmailAddress[]) recordSend(addr.email, addr.name);
-			return { emailId, held };
+			const recordAddr = (addr: EmailAddress) => {
+				const norm = addr.email.toLowerCase().trim();
+				const tracked = this.#recipientSources.get(norm);
+				recordSend(addr.email, addr.name, tracked, sender);
+			};
+			for (const addr of msg.to as EmailAddress[]) recordAddr(addr);
+			if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordAddr(addr);
+			if (msg.bcc) for (const addr of msg.bcc as EmailAddress[]) recordAddr(addr);
+			return copy?.sent ? { emailId, held, copy } : { emailId, held };
 		} catch (error) {
 			if (current() && error instanceof MailWriteIssue && (error.reason === 'unknown' || error.reason === 'draft')) {
 				this.pendingDelivery = error.reason;
@@ -542,58 +708,244 @@ export class ComposeStore {
 	// The recipient-writing methods target this.to/cc/bcc/replyTo (already owned
 	// by the store), so this logic naturally lives beside the fields it mutates.
 
-	onGalInput(target: 'to' | 'cc' | 'bcc' | 'replyTo', val: string) {
+	contactPrimaryEmail(c: ContactCard): string {
+		return cardPrimaryEmail(c);
+	}
+
+	#contactDisplayName(c: ContactCard): string {
+		return c.displayName?.trim() || [c.firstName, c.lastName].filter(Boolean).join(' ').trim();
+	}
+
+	#metaKey(field: RecipientField, email: string): string {
+		return `${field}\0${email.toLowerCase().trim()}`;
+	}
+
+	#localOrgDomains(): Set<string> {
+		return collectLocalOrgDomains(
+			[...this.localDomains, ...this.#observedOrgDomains],
+			[this.fromEmail],
+			this.galResults.filter((card) => card.source !== 'local')
+		);
+	}
+
+	#pruneUnresolvedGroups(field: RecipientField, raw: string) {
+		if (!this.#unresolvedGroups.size) return;
+		const present = this.parseAddrList(raw).map(({ email }) => this.#metaKey(field, email));
+		for (const key of this.#unresolvedGroups) {
+			if (key.startsWith(`${field}\0`) && !present.includes(key)) this.#unresolvedGroups.delete(key);
+		}
+	}
+
+	#pruneFieldMeta(field: RecipientField, raw: string) {
+		const present = this.parseAddrList(raw).map((addr) => addr.email.toLowerCase().trim());
+		const prefix = `${field}\0`;
+		for (const key of [...this.#recipientMeta.keys()]) {
+			if (key.startsWith(prefix) && !present.includes(key.slice(prefix.length))) {
+				this.#recipientMeta.delete(key);
+			}
+		}
+	}
+
+	#isLocalOrgDomain(email: string): boolean {
+		return isEmailInDomainSet(email, this.#localOrgDomains());
+	}
+
+	#isValidatedDirectoryEmail(email: string): boolean {
+		return this.galValidated && this.#validatedDirectoryEmails.has(email.toLowerCase().trim());
+	}
+
+	#recordRecipientSource(norm: string, source: RecipientCacheSource | undefined) {
+		if (!source) return;
+		if (this.#recipientSources.get(norm) === 'directory') return;
+		this.#recipientSources.set(norm, source);
+	}
+
+	cacheSuggestionSource(s: RecipientSuggestion): RecipientCacheSource {
+		if (s.source === 'local') return 'local';
+		if (s.source === 'directory') return 'directory';
+		if (s.source === 'external') return 'external';
+		return this.#isLocalOrgDomain(s.email) ? 'directory' : 'external';
+	}
+
+	cacheSuggestionVisibility(s: RecipientSuggestion): 'local' | 'org' {
+		return this.cacheSuggestionSource(s) === 'directory' ? 'org' : 'local';
+	}
+
+	confirmationSnapshot(): RecipientConfirmationSnapshot {
+		const mapList = (field: 'to' | 'cc' | 'bcc', raw: string): RecipientConfirmationEntry[] =>
+			this.parseAddrList(raw).map((addr) => {
+				const meta = this.#recipientMeta.get(this.#metaKey(field, addr.email));
+				if (meta) {
+					return {
+						displayName: addr.name || meta.displayName || addr.email,
+						email: addr.email,
+						source: meta.source,
+						visibility: meta.source === 'external' ? 'local' : meta.visibility
+					};
+				}
+				return {
+					displayName: addr.name || addr.email,
+					email: addr.email,
+					source: 'external',
+					visibility: 'local'
+				};
+			});
+		return {
+			to: mapList('to', this.to),
+			cc: mapList('cc', this.cc),
+			bcc: mapList('bcc', this.bcc)
+		};
+	}
+
+	focusRecipient(target: RecipientField) {
+		if (target !== this.galTarget) this.#dismissGalDropdown();
 		this.galTarget = target;
-		this.galQuery = val;
+	}
+
+	onGalInput(target: RecipientField, val: string, selectionStart?: number | null) {
+		this.#pendingGroups.delete(target);
+		this.#pruneUnresolvedGroups(target, val);
+		const caret = selectionStart ?? val.length;
+		this.galTarget = target;
+		const start = val.slice(0, caret).lastIndexOf(',') + 1;
+		const comma = val.indexOf(',', caret);
+		const end = comma < 0 ? val.length : comma;
+		this.#recipientEdit = { target, value: val, start, end };
+		this.galQuery = val.slice(start, end).trim();
 		this.galActive = -1;
+		this.#pruneFieldMeta(target, val);
+		const signal = this.mailboxSignal;
+		if (signal.aborted) return;
+		const seq = ++this.#galSeq;
 		if (this.#galTimer) clearTimeout(this.#galTimer);
-		const q = val.trim();
+		// Any query change clears prior remote results and invalidates the previous
+		// GAL validation set so stale directory/personal entries cannot be picked
+		// while the replacement search is pending or debouncing.
+		this.galResults = [];
+		this.personalResults = [];
+		this.galError = false;
+		this.personalError = false;
+		this.galValidated = false;
+		this.#validatedDirectoryEmails.clear();
+		const q = this.galQuery;
 		// Cache + group suggestions resolve instantly (localStorage / in-memory),
-		// so surface them immediately ahead of the debounced GAL fetch.
+		// minus unvalidated directory / legacy local-org-domain entries.
 		this.refreshLocalSuggestions(q);
 		if (!q || q.length < 2) {
-			this.galResults = [];
 			this.galShow = this.cacheSuggestions.length > 0 || this.groupSuggestions.length > 0;
-			this.galError = false;
 			return;
 		}
 		this.galShow = true;
 		this.#galTimer = setTimeout(() => {
 			void (async () => {
-				try {
-					this.galResults = await galSearch(q, 10);
+				const [galRes, personalRes] = await Promise.allSettled([
+					galSearch(q, 10, signal),
+					(async () => {
+						const queryRes = await contactQuery({ text: q }, null, 0, 10, signal);
+						if (this.#closed || seq !== this.#galSeq || !queryRes.ids || queryRes.ids.length === 0) return [] as ContactCard[];
+						return contactGet(queryRes.ids, undefined, signal);
+					})()
+				]);
+				if (this.#closed || seq !== this.#galSeq) return;
+				if (galRes.status === 'fulfilled') {
+					this.galResults = galRes.value;
 					this.galError = false;
-					this.galActive = -1;
-				} catch {
+					this.galValidated = true;
+					this.#validatedDirectoryEmails.clear();
+					for (const card of galRes.value) {
+						if (card.source === 'local') continue;
+						for (const addr of extractCardEmails(card)) {
+							this.#validatedDirectoryEmails.add(addr);
+							const domain = emailDomain(addr);
+							if (domain) this.#observedOrgDomains.add(domain);
+						}
+					}
+				} else {
+					this.galResults = [];
 					this.galError = true;
+					this.galValidated = false;
+					this.#validatedDirectoryEmails.clear();
 				}
-				this.galShow = this.galResults.length > 0 || this.cacheSuggestions.length > 0 || this.groupSuggestions.length > 0;
+				if (personalRes.status === 'fulfilled') {
+					this.personalResults = personalRes.value;
+					this.personalError = false;
+				} else {
+					this.personalResults = [];
+					this.personalError = true;
+				}
+				this.refreshLocalSuggestions(q);
+				this.galActive = -1;
+				this.galShow =
+					this.galError ||
+					this.galResults.length > 0 ||
+					this.personalResults.length > 0 ||
+					this.cacheSuggestions.length > 0 ||
+					this.groupSuggestions.length > 0;
 			})();
 		}, 200);
 	}
 
+	#dismissGalDropdown() {
+		this.#recipientEdit = null;
+		if (this.#galTimer) {
+			clearTimeout(this.#galTimer);
+			this.#galTimer = null;
+		}
+		this.#galSeq += 1;
+		this.galShow = false;
+		this.galQuery = '';
+		this.galActive = -1;
+	}
+
 	// Recompute the instant (non-GAL) suggestion lists for the current query.
+	// Unvalidated directory entries (and legacy un-sourced entries on known local
+	// org domains) are withheld until a fresh galSearch confirms them.
 	refreshLocalSuggestions(q: string) {
 		const lower = q.toLowerCase();
 		this.groupSuggestions = q
 			? get(contactGroups).filter((g) => g.name.toLowerCase().includes(lower))
 			: [];
-		this.cacheSuggestions = suggestRecipients(q, 5);
+		const localDomains = this.#localOrgDomains();
+		const activeGalEmails = collectCardPrimaryEmailSet(
+			this.galValidated ? this.galResults.filter((card) => card.source !== 'local') : []
+		);
+		const activePersonalEmails = collectCardPrimaryEmailSet(this.personalResults);
+		const raw = suggestRecipients(q, 5, this.sharedAccountId);
+		this.cacheSuggestions = raw.filter((s) => {
+			const norm = s.email.toLowerCase().trim();
+			if (requiresDirectoryValidation(s, localDomains)) {
+				if (!this.#isValidatedDirectoryEmail(norm)) return false;
+				// Already surfaced directly by the fresh GAL result with org metadata.
+				if (activeGalEmails.has(norm)) return false;
+			}
+			if (s.source === 'local' && activePersonalEmails.has(norm)) return false;
+			return true;
+		});
 	}
 
-	// Total count of dropdown options (groups → cache → GAL) for keyboard nav.
+	// Total count of dropdown options (groups → personal contacts → cache → GAL) for keyboard nav.
 	suggestionCount(): number {
-		return this.groupSuggestions.length + this.cacheSuggestions.length + this.galResults.length;
+		return (
+			this.groupSuggestions.length +
+			this.personalResults.length +
+			this.cacheSuggestions.length +
+			this.galResults.length
+		);
 	}
 
 	// Activate the option at flat index `i` across the merged dropdown.
 	async pickAt(i: number) {
-		if (i < 0) return;
+		if (!this.galShow || i < 0) return;
 		if (i < this.groupSuggestions.length) {
 			await this.pickGroup(this.groupSuggestions[i]);
 			return;
 		}
-		const ci = i - this.groupSuggestions.length;
+		const pi = i - this.groupSuggestions.length;
+		if (pi < this.personalResults.length) {
+			this.pickPersonalContact(this.personalResults[pi]);
+			return;
+		}
+		const ci = pi - this.personalResults.length;
 		if (ci < this.cacheSuggestions.length) {
 			this.pickCacheSuggestion(this.cacheSuggestions[ci]);
 			return;
@@ -602,63 +954,115 @@ export class ComposeStore {
 		if (gi < this.galResults.length) this.pickContact(this.galResults[gi]);
 	}
 
-	appendRecipient(display: string) {
-		if (this.galTarget === 'to') this.to = this.to ? this.to + ', ' + display : display;
-		else if (this.galTarget === 'cc') this.cc = this.cc ? this.cc + ', ' + display : display;
-		else if (this.galTarget === 'bcc') this.bcc = this.bcc ? this.bcc + ', ' + display : display;
-		else if (this.galTarget === 'replyTo') this.replyTo = display;
+	#appendRecipientTo(target: RecipientField, display: string) {
+		if (target === 'to') this.to = this.to ? this.to + ', ' + display : display;
+		else if (target === 'cc') this.cc = this.cc ? this.cc + ', ' + display : display;
+		else if (target === 'bcc') this.bcc = this.bcc ? this.bcc + ', ' + display : display;
+		else if (target === 'replyTo') {
+			this.replyTo = display;
+			this.#pruneUnresolvedGroups(target, '');
+		}
 	}
 
-	// A person picked from an @-mention in the body always goes to To. Force
-	// galTarget FIRST — appendRecipient writes to whatever galTarget currently is,
-	// so a stray Cc/Bcc/Reply-To focus would otherwise leak the mention into the
-	// wrong field. No-op on a person with no address (the chip is still inserted).
+	appendRecipient(display: string) {
+		this.#pendingGroups.delete(this.galTarget);
+		this.#appendRecipientTo(this.galTarget, display);
+	}
+
+	#insertSuggestion(target: RecipientField, display: string, edit: RecipientEdit | null) {
+		if (edit && (edit.target !== target || this[target] !== edit.value)) return false;
+		this.#pendingGroups.delete(target);
+		if (edit && target !== 'replyTo') {
+			const prefix = edit.value.slice(0, edit.start);
+			const suffix = edit.value.slice(edit.end);
+			// Only the replaced entry is resolved, even if a member has the same address.
+			this.#pruneUnresolvedGroups(target, prefix + suffix);
+			this[target] = (prefix ? prefix + ' ' : '') + display + suffix;
+			this.#pruneFieldMeta(target, this[target]);
+		} else {
+			this.#appendRecipientTo(target, display);
+		}
+		return true;
+	}
+
+	// A body mention ends the recipient search even when To already has focus.
 	mentionRecipient(label: string, email: string) {
+		this.#dismissGalDropdown();
 		this.galTarget = 'to';
-		if (!email) return;
-		this.appendRecipient(label ? `${label} <${email}>` : email);
+		if (!singleAddress(email)) return;
+		this.appendRecipient(recipientText(email, label));
 	}
 
 	pickCacheSuggestion(s: RecipientSuggestion) {
-		const display = s.name ? `${s.name} <${s.email}>` : s.email;
-		if (this.galTarget === 'replyTo') this.replyTo = s.email;
-		else this.appendRecipient(display);
-		this.galShow = false;
-		this.galQuery = '';
-		this.galActive = -1;
+		if (!singleAddress(s.email)) return;
+		const norm = s.email.toLowerCase().trim();
+		if (requiresDirectoryValidation(s, this.#localOrgDomains()) && !this.#isValidatedDirectoryEmail(norm)) {
+			return;
+		}
+		const target = this.galTarget;
+		const source = this.cacheSuggestionSource(s);
+		const visibility = source === 'directory' ? 'org' : 'local';
+		const display = target === 'replyTo' ? s.email : recipientText(s.email, s.name);
+		if (!this.#insertSuggestion(target, display, this.#recipientEdit)) return;
+		const recordedSource = this.#isValidatedDirectoryEmail(s.email) ? 'directory' : s.source;
+		this.#recordRecipientSource(norm, recordedSource);
+		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: s.name || s.email, source, visibility });
+		this.#dismissGalDropdown();
 	}
 
 	// "Send to group" (Outlook behavior): expand the group and append every member.
 	async pickGroup(g: ContactGroup) {
-		this.galShow = false;
-		this.galQuery = '';
-		this.galActive = -1;
+		const target = this.galTarget;
+		const edit = this.#recipientEdit;
+		const original = this[target];
+		if (edit && edit.target === target && edit.value === original) {
+			const [query] = this.parseAddrList(original.slice(edit.start, edit.end));
+			if (query) this.#unresolvedGroups.add(this.#metaKey(target, query.email));
+		}
+		const ticket = Symbol();
+		this.#pendingGroups.set(target, ticket);
+		this.#dismissGalDropdown();
 		try {
 			const recipients = await expandGroup(g.id);
+			if (this.#closed || this.#pendingGroups.get(target) !== ticket || this[target] !== original) return;
+			if (!recipients.length || recipients.some((r) => !singleAddress(r.email))) return;
+			const display = recipients.map((r) => recipientText(r.email, r.name)).join(', ');
+			if (!this.#insertSuggestion(target, display, edit)) return;
 			for (const r of recipients) {
-				this.appendRecipient(r.name ? `${r.name} <${r.email}>` : r.email);
+				const norm = r.email.toLowerCase().trim();
+				this.#recipientMeta.set(this.#metaKey(target, norm), {
+					displayName: r.name || r.email,
+					source: 'group',
+					visibility: 'members'
+				});
 			}
 		} catch {
 			// Expansion failed — leave the field untouched rather than inserting a bad token.
+		} finally {
+			if (this.#pendingGroups.get(target) === ticket) this.#pendingGroups.delete(target);
 		}
 	}
 
 	// Forget a cached recipient (the per-row X) and refresh the dropdown in place.
 	forgetSuggestion(email: string, e: Event) {
 		e.stopPropagation();
-		removeRecipient(email);
+		removeRecipient(email, this.sharedAccountId);
 		this.refreshLocalSuggestions(this.galQuery.trim());
-		this.galShow = this.suggestionCount() > 0;
+		if (this.suggestionCount() === 0) return this.#dismissGalDropdown();
+		this.galShow = true;
 		this.galActive = -1;
 	}
 
 	// Keyboard navigation for the GAL combobox (ArrowDown/Up/Enter/Escape).
-	onGalKeydown(target: 'to' | 'cc' | 'bcc' | 'replyTo', e: KeyboardEvent) {
-		const total = this.suggestionCount();
-		if (this.galTarget !== target || !this.galShow || total === 0) {
-			if (e.key === 'Escape' && this.galShow) this.galShow = false;
+	onGalKeydown(target: RecipientField, e: KeyboardEvent) {
+		if (!this.galShow) return;
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			this.#dismissGalDropdown();
 			return;
 		}
+		const total = this.suggestionCount();
+		if (this.galTarget !== target || total === 0) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			this.galActive = (this.galActive + 1) % total;
@@ -668,26 +1072,43 @@ export class ComposeStore {
 		} else if (e.key === 'Enter' && this.galActive >= 0) {
 			e.preventDefault();
 			void this.pickAt(this.galActive);
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			this.galShow = false;
 		}
 	}
 
+	pickPersonalContact(c: ContactCard) {
+		this.#pickCard(c, 'local', 'local');
+	}
+
 	pickContact(c: ContactCard) {
-		const addr = c.email || c.emails?.[0]?.address || '';
-		if (!addr) return;
-		const display = c.displayName ? `${c.displayName} <${addr}>` : addr;
-		if (this.galTarget === 'to') this.to = this.to ? this.to + ', ' + display : display;
-		if (this.galTarget === 'cc') this.cc = this.cc ? this.cc + ', ' + display : display;
-		if (this.galTarget === 'bcc') this.bcc = this.bcc ? this.bcc + ', ' + display : display;
-		if (this.galTarget === 'replyTo') this.replyTo = addr;
-		this.galShow = false;
-		this.galQuery = '';
-		this.galActive = -1;
+		const source = c.source === 'local' ? 'local' : 'directory';
+		const visibility =
+			c.visibility === 'local' || c.visibility === 'org'
+				? c.visibility
+				: source === 'directory'
+					? 'org'
+					: 'local';
+		if (source === 'directory') {
+			const addr = this.contactPrimaryEmail(c);
+			if (!addr || !this.#isValidatedDirectoryEmail(addr)) return;
+		}
+		this.#pickCard(c, source, visibility);
+	}
+
+	#pickCard(c: ContactCard, source: 'local' | 'directory', visibility: 'local' | 'org') {
+		const addr = this.contactPrimaryEmail(c);
+		if (!singleAddress(addr)) return;
+		const target = this.galTarget;
+		const name = this.#contactDisplayName(c);
+		const display = target === 'replyTo' ? addr : recipientText(addr, name);
+		if (!this.#insertSuggestion(target, display, this.#recipientEdit)) return;
+		const norm = addr.toLowerCase().trim();
+		this.#recordRecipientSource(norm, source);
+		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: name || addr, source, visibility });
+		this.#dismissGalDropdown();
 	}
 
 	async fetchMailTips() {
+		const signal = this.mailboxSignal;
 		const allRecipients = [this.to, this.cc, this.bcc].filter(Boolean).join(',');
 		if (!allRecipients && !this.fromEmail) return;
 		const params = new URLSearchParams();
@@ -696,11 +1117,12 @@ export class ComposeStore {
 		try {
 			const data = await typedFetch<{ warnings?: any[] }>(
 				`/auth/me/mailtips?${params.toString()}`,
-				{ loginRedirect: null },
+				{ loginRedirect: null, signal },
 			);
+			if (signal.aborted) return;
 			this.mailtipsWarnings = data.warnings ?? [];
 		} catch {
-			this.mailtipsWarnings = [];
+			if (!signal.aborted) this.mailtipsWarnings = [];
 		}
 	}
 
@@ -733,6 +1155,7 @@ export class ComposeStore {
 				action?: string;
 				reasonKind?: string;
 			}>('/auth/me/dlp-check', {
+				signal: this.mailboxSignal,
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
@@ -944,6 +1367,7 @@ export class ComposeStore {
 		this.#hydrationGeneration += 1;
 		this.pendingDelivery = null;
 		this.pendingStageId = null;
+		this.queuedSummary = null;
 		this.draftSaved = false;
 		for (const attachment of [...this.attachments]) {
 			if (attachment.uploadId) this.cancelUpload(attachment.uploadId);
@@ -968,17 +1392,46 @@ export class ComposeStore {
 		this.voteResponse = '';
 		this.sendTags = [];
 		this.plainTextOnly = false;
-		this.smimeEncrypt = false;
+		this.encryptionMode = 'standard';
 		this.smimeSign = false;
 		this.editingDraftId = null;
 		this.sharedDraftSession = null;
 		this.sharedDraftReadOnly = false;
 		this.sharedDraftConflict = false;
 		this.sharedAccountId = null;
+		this.sentCopy = new SentCopy(null, this.mailboxSignal);
 		this.draftSaveError = false;
-		this.galError = false;
+		this.#unresolvedGroups.clear();
+		this.#clearSuggestions();
 		this.batchDone = 0;
 		this.batchTotal = 0;
+	}
+
+	#clearSuggestions() {
+		this.#recipientEdit = null;
+		this.mailtipsWarnings = [];
+		this.#dlpSeq++;
+		this.dlpTip = { violated: false };
+		if (this.#galTimer) {
+			clearTimeout(this.#galTimer);
+			this.#galTimer = null;
+		}
+		this.galError = false;
+		this.personalError = false;
+		this.galShow = false;
+		this.galQuery = '';
+		this.galActive = -1;
+		this.galResults = [];
+		this.personalResults = [];
+		this.cacheSuggestions = [];
+		this.groupSuggestions = [];
+		this.galValidated = false;
+		this.#galSeq += 1;
+		this.#pendingGroups.clear();
+		this.#validatedDirectoryEmails.clear();
+		this.#observedOrgDomains.clear();
+		this.#recipientSources.clear();
+		this.#recipientMeta.clear();
 	}
 
 	/** Starts one guarded async draft hydration. The fingerprint covers edits
@@ -1027,6 +1480,7 @@ export class ComposeStore {
 			this.bodyText,
 			this.priority,
 			this.sensitivity,
+			this.encryptionMode,
 			this.scheduledAt,
 			this.readReceipt,
 			this.useVoting,
@@ -1062,6 +1516,8 @@ export class ComposeStore {
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
 	): Promise<DraftOutcome> {
+		// Ordinary saved drafts cannot round-trip the encryption request.
+		if (this.sensitivityRefusal || this.encryptionMode !== 'standard') return 'skipped';
 		// The reopen path restores bodyText. A recipient or subject cannot
 		// make a body consisting only of non-text content recoverable.
 		if (!this.getBodyText(editor).trim()) {
@@ -1136,10 +1592,19 @@ export class ComposeStore {
 	// Clear the autocomplete/mailtips debounce timers — the component's onDestroy
 	// calls this so they never fire after unmount.
 	teardown() {
+		this.#pendingGroups.clear();
+		this.#unresolvedGroups.clear();
 		this.#closed = true;
+		this.#login.removeEventListener('abort', this.#retire);
+		this.#mailbox.abort();
+		this.#dlpSeq++;
+		this.invalidateHydration();
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		this.draftSaveError = false;
-		for (const a of this.attachments) this.#revokeInlinePreview(a);
+		for (const a of [...this.attachments]) {
+			if (a.uploadId) this.cancelUpload(a.uploadId);
+			else this.#revokeInlinePreview(a);
+		}
 		if (this.#galTimer) {
 			clearTimeout(this.#galTimer);
 			this.#galTimer = null;

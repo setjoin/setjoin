@@ -1,4 +1,5 @@
 //! The content byte plane. Authorization completes before a lazy storage stream.
+#![forbid(unsafe_code)]
 use super::*;
 use crate::blob_store::S3Store;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -61,20 +62,8 @@ pub(super) async fn serve(
     };
     let vm = match metadata {
         Ok(Some(v)) => v,
-        Ok(None) => {
-            return problem(
-                404,
-                if consuming {
-                    "content not found"
-                } else {
-                    "version not found"
-                },
-                None,
-                &c,
-                id,
-            )
-        }
-        Err(_) if consuming => return problem(404, "content not found", None, &c, id),
+        Ok(None) | Err(_) if consuming => return problem(404, "content not found", None, &c, id),
+        Ok(None) => return super::b::drive_problem(Some("BZ139"), None, path, &c, id),
         Err(e) => return super::b::reducer_problem(&e, path, &c, id),
     };
     if !consuming && vm["classification"] != "regular" {

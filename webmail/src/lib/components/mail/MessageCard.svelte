@@ -2,6 +2,7 @@
 <script lang="ts">
 	import { get } from 'svelte/store';
 	import {
+		Button,
 		IconButton,
 		Avatar,
 		Badge,
@@ -15,6 +16,9 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import EmailAnnotations from '$lib/components/EmailAnnotations.svelte';
 	import DeliveryPanel from './delivery/DeliveryPanel.svelte';
+	import { isCiphertext, readMail } from '$lib/mail/protectedMail';
+	import SensitivityNotice from './SensitivityNotice.svelte';
+	import { blocks, messagePolicy } from '$lib/mail/sensitivity';
 	import SenderCard from './SenderCard.svelte';
 	import { formatBytes } from '$lib/utils/display';
 	import { renderEmailBodyHTML, hasRemoteImages } from '$lib/sanitize';
@@ -25,7 +29,11 @@
 	import { addressBooks, loadAddressBooks } from '$lib/stores/contacts';
 	import { t } from '$lib/i18n';
 	import type { Email, Attachment } from '$lib/types/jmap';
-	import { effectiveCaps } from '$lib/stores/session';
+	import { goto } from '$app/navigation';
+	import { EdgeProblemError } from '$lib/edge/client';
+	import { onDestroy } from 'svelte';
+	import { user } from '$lib/stores/auth';
+	import { discoveryRevision, effectiveCaps, jmapSession } from '$lib/stores/session';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
 	import { e5TransferDisplay } from '$lib/offline/e5.uiProjection';
 	import { httpRequest, typedFetch } from '$lib/http';
@@ -51,6 +59,7 @@
 		onReply: () => void;
 		onReplyAll?: () => void;
 		onForward: () => void;
+		contextForwardBlocked?: boolean;
 		/** Resend after NDR/bounce — surfaced by this card's DeliveryPanel only when bounced>0. */
 		onResend?: () => void;
 		onVoteResponse?: (option: string) => void;
@@ -62,13 +71,14 @@
 	}
 
 	let {
-		email,
+		email: source,
 		expanded,
 		onToggle,
 		accountId = '',
 		onReply,
 		onReplyAll,
 		onForward,
+		contextForwardBlocked = false,
 		onResend,
 		onVoteResponse,
 		composeDisabled = false,
@@ -85,6 +95,15 @@
 	let showDelivery = $state(false);
 	// The attachment currently open in the inline preview dialog (image/PDF only).
 	let previewAtt = $state<Attachment | null>(null);
+	const access = $derived(readMail(source, accountId, 'preview'));
+	const email = $derived(access.email);
+	const policy = $derived(messagePolicy(email));
+	const forwardBlocked = $derived(isCiphertext(source) || contextForwardBlocked || blocks(policy, 'forward'));
+	const downloadBlocked = $derived(!!readMail(source, accountId, 'attachment').error || blocks(policy, 'download'));
+	$effect(() => {
+		if (downloadBlocked) previewAtt = null;
+		if (access.error) showDelivery = false;
+	});
 	// Quoted-tail visibility (WAVE-5 #6). Per-card; the pill toggles it.
 	let showQuoted = $state(false);
 	// #11 inline "Add to Contacts": which attachment (by blobId) is mid-import,
@@ -109,7 +128,7 @@
 	// {imported,skipped,errors} result. Reuses the same import surface CsvImportModal
 	// drives, so jmap_state/push already fire on a successful import.
 	async function addToContacts(att: Attachment) {
-		if (addingContactBlobId) return;
+		if (downloadBlocked || addingContactBlobId) return;
 		addingContactBlobId = att.blobId;
 		try {
 			if (get(addressBooks).length === 0) await loadAddressBooks();
@@ -154,7 +173,7 @@
 	// unchanged otherwise. Row identity is the opaque transfer key (account +
 	// blob), never the filename; row STATE arrives from the E3/E4 controller
 	// through e5ui — this card can never invent a completion.
-	const e5TransfersActive = $derived(e5ui.active && e5ui.durableTransferAvailable);
+	const e5TransfersActive = $derived(!isCiphertext(email) && !downloadBlocked && e5ui.active && e5ui.durableTransferAvailable);
 	function transferKey(blobId: string): string {
 		return `${accountId}:${blobId}`;
 	}
@@ -171,6 +190,7 @@
 		for (const id of ids) e5ui.setTransferRow(id, { state: 'queued' });
 	}
 	function transferAction(key: string, action: 'resume' | 'cancel' | 'retry'): void {
+		if (downloadBlocked) return;
 		e5ui.transferAction(key, action);
 	}
 	function saveAllCancel(): void {
@@ -185,6 +205,7 @@
 		e5ui.announceSaveAllGroup(email.id);
 	}
 	function saveAllRetry(): void {
+		if (downloadBlocked) return;
 		const ids = e5ui.retrySaveAll(email.id);
 		for (const id of ids) {
 			// Re-queued under CURRENT authorization by the coordinator seam.
@@ -197,6 +218,9 @@
 	const mono = $derived(isMonoBody(email));
 	const senderName = $derived(email.from?.[0]?.name || email.from?.[0]?.email || 'Unknown');
 	const senderEmail = $derived(email.from?.[0]?.email ?? '');
+	const agent = $derived(email.sender?.[0]?.email);
+	const senderLabel = $derived(agent && senderEmail && agent !== senderEmail
+		? `${agent} · ${t('compose.on_behalf_of', { name: senderName })}` : senderName);
 	const showExternalLabel = $derived(
 		$effectiveCaps.externalLabels && email.isExternal === true,
 	);
@@ -226,9 +250,7 @@
 
 	// SP1 P5 (D-F1): an encrypted message whose decrypt-on-read did NOT succeed shows
 	// a calm can't-decrypt panel instead of the body — never a blank pane, never red.
-	const cantDecrypt = $derived(
-		email.cryptoType === 'smime-encrypted' && email.decryptState !== 'decrypted',
-	);
+	const cantDecrypt = $derived(access.error);
 
 	// Visible (non-inline) attachments for the chip row.
 	const visibleAttachments = $derived(
@@ -329,8 +351,71 @@
 
 	const shortDate = $derived(email.receivedAt ? new Date(email.receivedAt).toLocaleDateString() : '');
 
-	const moreMenuItems: MenuItem[] = [{ id: 'inspect-delivery', label: 'Inspect delivery' }];
+	const canOpenNote = $derived($user?.accountType === 'member' && $jmapSession?.username === $user.email
+		&& $effectiveCaps.enabledApps.includes('notes') && !access.error && !isCiphertext(source)
+		&& !!email.receivedAt && [accountId, email.id].every(id => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))));
+	let openingNote = $state(false);
+	type NoteRequest = {
+		generation: number;
+		ref: { mailboxId: number; messageId: number; receivedAt: string };
+		key: ReturnType<typeof crypto.randomUUID>;
+		pageId?: string;
+		shared?: boolean;
+	};
+	let pendingNote = $state.raw<NoteRequest>();
+	const pending = $derived(canOpenNote && pendingNote && pendingNote.generation === $discoveryRevision
+		&& pendingNote.ref.mailboxId === Number(accountId) && pendingNote.ref.messageId === Number(email.id)
+		&& pendingNote.ref.receivedAt === email.receivedAt ? pendingNote : undefined);
+	const lifetime = new AbortController();
+	onDestroy(() => lifetime.abort());
+
+	async function openNote() {
+		if (!canOpenNote || openingNote || !email.receivedAt) return;
+		const request: NoteRequest = pending ?? {
+			generation: $discoveryRevision, key: crypto.randomUUID(),
+			ref: { mailboxId: Number(accountId), messageId: Number(email.id), receivedAt: email.receivedAt }
+		};
+		const { generation, ref, key } = request;
+		let pageId = request.pageId;
+		const current = () => !lifetime.signal.aborted && generation === get(discoveryRevision) && canOpenNote
+			&& ref.mailboxId === Number(accountId) && ref.messageId === Number(email.id) && ref.receivedAt === email.receivedAt;
+		openingNote = true;
+		try {
+			const { notesApi } = await import('$lib/notes/api');
+			if (!current()) return;
+			const api = notesApi(lifetime.signal, key);
+			pageId ??= (await api.fromMail(ref)).pageId || undefined;
+			if (!current()) return;
+			if (!pageId) throw new Error('Missing note ID');
+			const page = await api.page(pageId);
+			if (!current()) return;
+			if (page.id !== pageId || typeof page.isShared !== 'boolean') throw new Error('Unverified note');
+			if (page.isShared && !request.shared) {
+				pendingNote = { ...request, pageId, shared: true };
+				return;
+			}
+			await goto('/notes?page=' + encodeURIComponent(pageId));
+			pendingNote = undefined;
+		} catch (error) {
+			if (!current()) return;
+			if (error instanceof EdgeProblemError && error.status >= 300 && error.status < 500
+				&& error.status !== 408 && error.status !== 429 && !error.problem.retryable) {
+				pendingNote = undefined;
+				showToast(t('notes.failed'), { variant: 'danger' });
+			} else {
+				pendingNote = { ...request, pageId };
+			}
+		} finally {
+			openingNote = false;
+		}
+	}
+
+	const moreMenuItems = $derived<MenuItem[]>([
+		{ id: 'inspect-delivery', label: 'Inspect delivery' },
+		...(canOpenNote && !pending ? [{ id: 'private-note', label: t('notes.openQuick'), disabled: openingNote }] : [])
+	]);
 	function handleMoreMenuSelect(id: string) {
+		if (id === 'private-note') void openNote();
 		if (id === 'inspect-delivery') showDelivery = true;
 	}
 
@@ -342,7 +427,8 @@
 	}
 </script>
 
-<div class="sj-msg-card" class:sj-msg-card--expanded={expanded}>
+<div class="sj-msg-card" class:sj-msg-card--expanded={expanded} class:no-print={!!cantDecrypt || blocks(policy, 'print')}>
+	<SensitivityNotice {policy} />
 	{#if expanded}
 		<!-- Sender block. The avatar is its OWN trigger (SenderCard people-pane); the
 		     name/date area is the collapse toggle — siblings, never nested (a button
@@ -357,7 +443,7 @@
 			>
 				<div class="sj-reading-body__sender-info">
 					<div class="sj-reading-body__sender-line1">
-						<span class="sj-reading-body__sender-name">{senderName}</span>
+						<span class="sj-reading-body__sender-name">{senderLabel}</span>
 						{#if showExternalLabel}
 							<Badge variant="warning" label={t('mail.external_label')} />
 						{/if}
@@ -384,11 +470,11 @@
 						<!-- SP1 P5 (D-F4): the Lock idiom is DISTINCT from the verified
 						     ShieldCheck — a decrypted encrypted message shows the Lock
 						     "Encrypted" chip ALONGSIDE (not instead of) a verified badge. -->
-						{#if email.cryptoType === 'smime-encrypted' && email.decryptState === 'decrypted'}
+						{#if isCiphertext(email) && !cantDecrypt}
 							<span class="sj-reading-body__smime-badge sj-reading-body__smime-badge--encrypted"
 								title={t('inbox.encrypted_indicator')}>
 								<Icon name="Lock" size={12} strokeWidth={1.75} />
-								{t('inbox.encrypted_indicator')}
+								{t('inbox.smime_encrypted')}
 							</span>
 						{/if}
 					</div>
@@ -426,19 +512,29 @@
 				<IconButton
 					label={composeDisabled ? composeDisabledReason : t('inbox.forward')}
 					size="sm"
-					disabled={composeDisabled}
-					onclick={onForward}
+					disabled={composeDisabled || forwardBlocked}
+					onclick={() => { if (!composeDisabled && !forwardBlocked) onForward(); }}
 				>
 					<Icon name="Forward" size={15} strokeWidth={1.75} />
 				</IconButton>
-				<Menu items={moreMenuItems} onSelect={handleMoreMenuSelect} label="More actions" align="end">
-					{#snippet children()}
-						<Icon name="MoreHorizontal" size={16} strokeWidth={1.75} />
-					{/snippet}
-				</Menu>
+				{#if !cantDecrypt}
+					<Menu items={moreMenuItems} onSelect={handleMoreMenuSelect} label="More actions" align="end">
+						{#snippet children()}
+							<Icon name="MoreHorizontal" size={16} strokeWidth={1.75} />
+						{/snippet}
+					</Menu>
+				{/if}
 			</div>
 		</div>
 
+		{#if pending}
+			<div role="alert">
+				{t(pending.shared ? 'notes.sharedWarning' : pending.pageId ? 'notes.failed' : 'notes.unknown')}
+				<Button size="sm" disabled={openingNote} onclick={() => void openNote()}>
+					{t(pending.shared ? 'notes.openShared' : 'common.retry')}
+				</Button>
+			</div>
+		{/if}
 		<EmailAnnotations email={email} />
 
 		<!-- Vote buttons -->
@@ -456,18 +552,21 @@
 		<!-- Body -->
 		<div class="sj-reading-body__content">
 			{#if cantDecrypt}
-				<!-- SP1 P5 (D-F1): calm can't-decrypt panel — neutral, never red. The
-				     two variants explain WHY without alarm; no body / preview shown. -->
-				<div class="sj-reading-body__decrypt-state">
+				<div class="sj-reading-body__decrypt-state" role="status">
 					<Icon name="Lock" size={16} strokeWidth={1.75} />
-					{#if email.decryptState === 'no_key'}
+					{#if cantDecrypt.code === 'unauthorized'}
+						<p class="sj-reading-body__decrypt-msg">{t('protection.unauthorized')}</p>
+					{:else if cantDecrypt.code === 'unsupported'}
+						<p class="sj-reading-body__decrypt-msg">{t('protection.unsupported')}</p>
+					{:else if cantDecrypt.code === 'missing'}
 						<p class="sj-reading-body__decrypt-msg">{t('inbox.decrypt_no_key')}</p>
 						<a class="sj-reading-body__decrypt-link" href="/settings/security">{t('inbox.decrypt_no_key_link')}</a>
-					{:else if email.decryptState === 'wrong_key'}
+					{:else if cantDecrypt.code === 'invalid'}
 						<p class="sj-reading-body__decrypt-msg">{t('inbox.decrypt_wrong_key')}</p>
 					{:else}
 						<p class="sj-reading-body__decrypt-msg">{t('inbox.decrypt_error')}</p>
 					{/if}
+					<p class="sj-reading-body__decrypt-msg">{t('protection.blocked')}</p>
 				</div>
 			{:else}
 				{#if email.bodyHTML && sanitizedHTML}
@@ -542,7 +641,7 @@
 		     connectivity-aware program is active with a proven durable-transfer
 		     capability, attachments with a durable transfer row show that row's
 		     state/bytes/actions instead of a bare anchor. -->
-		{#if visibleAttachments.length > 0}
+		{#if visibleAttachments.length > 0 && !downloadBlocked}
 			<div class="sj-reading-body__attachments" aria-label="Attachments">
 				{#each visibleAttachments as att (att.blobId)}
 					{@const e5row = e5RowFor(att.blobId)}
@@ -600,7 +699,7 @@
 							</a>
 						{/if}
 					{/if}
-					{#if isVCard(att)}
+					{#if !isCiphertext(email) && isVCard(att)}
 						<IconButton
 							label={t('inbox.add_to_contacts')}
 							variant="ghost"
@@ -670,22 +769,22 @@
 		<!-- Collapsed: one-line summary header. -->
 		<button class="sj-msg-card__summary" onclick={onToggle} aria-expanded="false">
 			<Avatar name={senderName} size="sm" external={email.isExternal === true} />
-			<span class="sj-msg-card__summary-name">{senderName}</span>
+			<span class="sj-msg-card__summary-name">{senderLabel}</span>
 			{#if showExternalLabel}
 				<Badge variant="warning" label={t('mail.external_label')} />
 			{/if}
-			<span class="sj-msg-card__summary-preview">{email.preview ?? ''}</span>
+			<span class="sj-msg-card__summary-preview">{isCiphertext(email) ? t('inbox.encrypted_placeholder') : email.preview ?? ''}</span>
 			<span class="sj-msg-card__summary-date">{shortDate}</span>
 		</button>
 	{/if}
 </div>
 
-{#if showDelivery}
+{#if showDelivery && !cantDecrypt}
 	<DeliveryPanel
 		emailId={email.id}
-		rawUrl={`/api/messages/${email.id}/download`}
+		rawUrl={downloadBlocked ? undefined : `/api/messages/${email.id}/download`}
 		open
-		{onResend}
+		onResend={policy.kind === 'enforceable' || forwardBlocked ? undefined : onResend}
 		onClose={() => (showDelivery = false)}
 	/>
 {/if}
@@ -694,7 +793,7 @@
      same-origin <iframe> (frame-src 'self') kept sandbox="" as defence-in-depth —
      object-src is 'none', so never <embed>/<object>. Download stays reachable in
      the footer so the preview never removes the download path. -->
-{#if previewAtt}
+{#if previewAtt && !downloadBlocked}
 	{@const att = previewAtt}
 	<Dialog
 		open
@@ -727,6 +826,9 @@
 {/if}
 
 <style>
+	@media print {
+		.sj-msg-card.no-print { display: none; }
+	}
 	.sj-msg-card {
 		border: 1px solid var(--border-subtle);
 		border-radius: var(--radius-md);

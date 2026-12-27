@@ -23,11 +23,17 @@ pub trait Network: Send + Sync {
     fn mx<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>>;
     fn connect<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<TcpStream, String>>;
 }
+pub mod arc_chain_validator;
+pub mod connector_policy;
 pub mod dane;
+pub mod exchange_outbound_guard;
+pub mod exchange_pipeline;
+pub mod mta_sts_policy;
 mod mtasts;
 pub use mtasts::PolicyFetch;
 mod network;
 mod pqc_cache;
+pub mod tls_connector_profile;
 pub(crate) mod tlsrpt;
 pub mod transport;
 pub use network::SystemNetwork;
@@ -557,6 +563,7 @@ impl OutboundWorker {
         } else {
             raw
         };
+        let raw = crate::message::strip_bcc_headers(&raw);
         let raw =
             crate::mail_auth::sign_outbound(&self.db, &item.from, &raw, item.forward_unwrap).await;
         let (results, last_error) = self.recipients(item, &raw).await;

@@ -415,7 +415,7 @@ impl Call<'_> {
 
     fn report(&self, reply: &Reply, s: &Value) -> Result<(), BoxError> {
         if self.route == "freebusy" {
-            let responses = if self.label == "cross-tenant" {
+            let responses = if matches!(self.label, "cross-tenant" | "unknown-zone") {
                 vec![]
             } else {
                 let mailbox = row(&s["mailboxes"], "id", &json!(self.a.mailbox))?;

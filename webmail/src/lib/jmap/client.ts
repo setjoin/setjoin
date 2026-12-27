@@ -1,10 +1,13 @@
 // JMAP HTTP client (RFC 8620)
+import { protectRead } from "$lib/mail/protectedMail";
+import { mailLoginGeneration, mailLoginSignal } from "$lib/offline/mailLogin";
 import { httpRequest, typedFetch } from "$lib/http";
 import { attachDeviceProofHeaders } from "$lib/native/deviceProof";
 import { hasCapability } from "$lib/native";
 import { deviceBlock } from "$lib/stores/deviceBlock";
 import { validateAvailabilityQuery, checkedAvailability, isPositiveBigIntId } from "./calendarAvailability";
 import type {
+  Reminder,
   JmapSession,
   JmapMethodCall,
   JmapResponse,
@@ -149,6 +152,9 @@ export function resetJmapAuthContext(): void {
   accountIdCacheTime = 0;
 }
 
+// A slow logout or foreground login also retires discovery before /auth/me resolves.
+mailLoginGeneration.subscribe(resetJmapAuthContext);
+
 // ── Capability table (c4) ─────────────────────────────────────────────────
 // One table, keyed by method-type prefix, mirroring the server's JMAP method
 // registry (`server/crates/domains/jmap/src/http/family/`). The vitest
@@ -221,6 +227,16 @@ function requireCurrent(current?: () => boolean, method?: JmapMethodCall[0]): vo
   throw new DOMException("Operation expired", "AbortError");
 }
 
+const scopedReads = new Set<string>([
+  "Mailbox/get", "Email/query", "Email/get", "Email/changes", "Email/bundles",
+  "Email/nudges", "EmailSubmission/query", "EmailSubmission/get", "Thread/get",
+  "SearchSnippet/get", "ContactCard/get", "ContactCard/query", "ContactCard/galSearch",
+  "ContactCard/directorySearch", "ContactGroup/get", "ContactGroup/query", "ContactGroup/expand", "SavedSearch/list",
+  "QuickStep/get", "EmailTemplate/list", "Reminder/get", "CalendarEvent/resourceList",
+  "MailWork/get", "MailComment/get", "MailWorkCollaborators/get", "MailWorkPolicy/get",
+  "MailWorkNotificationPreferences/get", "MailWorkMetrics/get",
+]);
+
 export async function jmapCall(
   methodCalls: JmapMethodCall[],
   capabilities?: string[],
@@ -228,6 +244,15 @@ export async function jmapCall(
   stillCurrent?: () => boolean,
 ): Promise<JmapResponse> {
   const method = methodCalls.length === 1 ? methodCalls[0][0] : undefined;
+
+  // A late read must not trigger error handling (including 401 recovery)
+  // in the next login. Leave the uncertain-result contract for writes intact.
+  if (methodCalls.length && methodCalls.every(([name]) => scopedReads.has(name))) {
+    const login = mailLoginSignal();
+    signal = signal ? AbortSignal.any([signal, login]) : login;
+    const current = stillCurrent;
+    stillCurrent = () => !login.aborted && (current?.() ?? true);
+  }
   const checkCurrent = () => requireCurrent(stillCurrent, method);
   checkCurrent();
   const using = capabilities || usingFor(methodCalls.map((c) => c[0]));
@@ -312,16 +337,14 @@ export async function loadSession(
   },
 ): Promise<JmapSession> {
   const generation = authGeneration;
+  const login = mailLoginSignal();
+  const signal = options?.signal ? AbortSignal.any([login, options.signal]) : login;
   let loaded: JmapSession;
   try {
     const res = await httpRequest("/.well-known/jmap", {
-      ...(options?.fresh
-        ? {
-            cache: "no-store",
-            stillCurrent: options.stillCurrent,
-            ...(options.signal ? { signal: options.signal } : {}),
-          }
-        : {}),
+      cache: "no-store",
+      signal,
+      stillCurrent: options?.stillCurrent,
       loginRedirect: null,
       unauthorizedMessage: "Session load failed",
       onError: () => "Session load failed",
@@ -335,6 +358,7 @@ export async function loadSession(
     // already-loaded session — e.g. the service worker's first-install
     // clients.claim() aborts in-flight fetches (net::ERR_ABORTED), which
     // made the mutation racing it fail with a spurious "Network error".
+    signal.throwIfAborted();
     if (!options?.fresh && session) return session;
     throw e;
   }
@@ -343,6 +367,7 @@ export async function loadSession(
   }
   // Replay validates this exact discovery response against its captured
   // principal. Never let an unverified response replace the shared cache.
+  signal.throwIfAborted();
   if (options?.fresh) return loaded;
   session = loaded;
   // BUG FIX (found building #13): `Object.keys(session.accounts)[0]` looked
@@ -354,9 +379,9 @@ export async function loadSession(
   // (every JMAP call would act on the wrong account). primaryAccounts.mail is
   // the one field the server always sets to the caller's OWN primary (see
   // handler.go Session(): "delegated accounts are additional, never primary").
-  accountId =
-    session.primaryAccounts?.["urn:ietf:params:jmap:mail"] ??
-    Object.keys(session.accounts)[0];
+  const ids = Object.keys(session.accounts ?? {});
+  accountId = session.primaryAccounts?.[MAIL] ??
+    (ids.length === 1 && session.accounts[ids[0]].isPersonal !== false ? ids[0] : null);
   accountIdCacheTime = Date.now();
   return session;
 }
@@ -382,6 +407,7 @@ export async function getAccountId(): Promise<string | null> {
       throw error;
     }
   }
+  if (generation !== authGeneration) throw new JmapAuthGenerationError();
   return accountId;
 }
 
@@ -402,12 +428,12 @@ export interface DelegatedAccount {
 }
 
 /** Every account in the session other than the caller's own (primaryAccounts.mail). */
-export async function getDelegatedAccounts(): Promise<DelegatedAccount[]> {
-  const s = await loadSession();
+export async function getDelegatedAccounts(discovery?: JmapSession): Promise<DelegatedAccount[]> {
+  const s = discovery ?? await loadSession();
   const ownId = s.primaryAccounts?.["urn:ietf:params:jmap:mail"];
   const out: DelegatedAccount[] = [];
   for (const [id, acct] of Object.entries(s.accounts)) {
-    if (id === ownId) continue;
+    if (id === ownId || acct.isPersonal === true) continue;
     const vendor = (acct.accountCapabilities?.[
       "urn:setjoin:params:jmap:mail"
     ] ?? {}) as {
@@ -480,18 +506,24 @@ function applyMailReadErrorPolicy(
 export async function mailboxGet(
   ids?: string[],
   options?: MailReadOptions | string | null,
+  signal?: AbortSignal,
 ): Promise<Mailbox[]> {
   const context = mailReadContext(options);
   const args: { accountId: string | null; ids?: string[] } = {
     accountId: context.accountId,
   };
   if (ids) args.ids = ids;
-  const data = await jmapCall([["Mailbox/get", args, "0"]]);
+  const data = await jmapCall([["Mailbox/get", args, "0"]], undefined, signal);
   const resp = applyMailReadErrorPolicy(
     data.methodResponses[0][1] as JmapMethodResponse,
     context.errorPolicy,
   );
-  return (resp.list as Mailbox[]) ?? [];
+  if (resp.accountId !== undefined && resp.accountId !== context.accountId) {
+    throw new Error("Unconfirmed mailbox response");
+  }
+  // jmap_mailbox_get includes the target owner's other delegated tags.
+  // Only the target's own rows have mayCreateChild, even for full access.
+  return ((resp.list as Mailbox[]) ?? []).filter(row => row.myRights?.mayCreateChild !== false);
 }
 
 /**
@@ -542,7 +574,9 @@ function mailPageResponse(
 ): JmapMethodResponse {
   const [entry] = data.methodResponses;
   if (!context.stillCurrent) {
-    return applyMailReadErrorPolicy(entry[1], context.errorPolicy);
+    const response = applyMailReadErrorPolicy(entry[1], context.errorPolicy);
+    if (response.accountId !== undefined && response.accountId !== context.accountId) throw new Error("Unconfirmed mail response");
+    return response;
   }
   requireCurrent(context.stillCurrent);
   if (data.methodResponses.length !== 1 || !entry || entry[2] !== "0") {
@@ -659,9 +693,11 @@ export async function emailChanges(
 // default's omission of bodyHTML/bodyText silently truncated every read to `preview`.)
 export const FULL_EMAIL_PROPS = [
   "id",
+  "blobId",
   "threadId",
   "mailboxIds",
   "from",
+  "sender",
   "to",
   "cc",
   "bcc",
@@ -672,6 +708,12 @@ export const FULL_EMAIL_PROPS = [
   "hasAttachment",
   "preview",
   "keywords",
+  "flagDueAt",
+  "flagReminderAt",
+  "cryptoType",
+  "smimeStatus",
+  "smimeSignerCn",
+  "smimeSignerEmail",
   "bodyText",
   "bodyHTML",
   "inlineImages",
@@ -706,6 +748,14 @@ export async function emailGetWithState(
   signal?: AbortSignal,
   options?: MailReadOptions | string | null,
 ): Promise<EmailGetResult> {
+  const login = mailLoginSignal();
+  // Include protection metadata on partial reads too (including native prefetch).
+  if (properties && !properties.includes("cryptoType") &&
+      properties.some(key => [
+        "subject", "preview", "bodyText", "bodyHTML", "hasAttachment", "attachments", "inlineImages", "smimeStatus",
+      ].includes(key))) {
+    properties = [...properties, "cryptoType"];
+  }
   const context = mailPageContext(options, signal);
   const data = await jmapCall(
     [
@@ -723,8 +773,11 @@ export async function emailGetWithState(
             "subject",
             "receivedAt",
             "hasAttachment",
+            "cryptoType",
             "preview",
             "keywords",
+            "flagDueAt",
+            "flagReminderAt",
           ],
         },
         "0",
@@ -739,8 +792,14 @@ export async function emailGetWithState(
   // `state` is a plain RFC 8620 Email/get response field; the shared response
   // type does not carry it yet (unvalidated wire cast, same as emailChanges).
   const raw = resp as unknown as Record<string, unknown>;
+  // Hosted decryption needs the ciphertext blob even when the caller requests text.
+  const full = properties?.includes("bodyText") && properties.includes("blobId") && !login.aborted &&
+    resp.accountId === context.accountId && data.methodResponses.length === 1 &&
+    data.methodResponses[0][0] === "Email/get" && data.methodResponses[0][2] === "0" && !resp.type;
+  const requested = new Set(ids);
   return {
-    list: (resp.list as Email[]) ?? [],
+    list: ((resp.list as Email[]) ?? []).map(mail =>
+      protectRead(mail, full && requested.has(mail.id) ? context.accountId : null, signal)),
     state: String(raw.state ?? ""),
   };
 }
@@ -982,7 +1041,7 @@ export async function calendarGetShared(
     ["Calendar/getShared", { accountId, ownerEmail }, "0"],
   ]);
   return (
-    ((data.methodResponses[0][1] as JmapMethodResponse).list as Calendar[]) ??
+    (assertOk(data.methodResponses[0][1] as JmapMethodResponse).list as Calendar[]) ??
     []
   );
 }
@@ -997,7 +1056,7 @@ export async function calendarEventGetShared(
   if (before) args.before = before;
   const data = await jmapCall([["CalendarEvent/getShared", args, "0"]]);
   return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
+    (assertOk(data.methodResponses[0][1] as JmapMethodResponse)
       .list as CalendarEvent[]) ?? []
   );
 }
@@ -1497,26 +1556,162 @@ export async function uploadBlob(
 
 // Task JMAP helpers
 
-export async function taskGet(ids: string[]): Promise<Task[]> {
-  const data = await jmapCall([["Task/get", { accountId, ids }, "0"]]);
-  return (
-    ((data.methodResponses[0][1] as JmapMethodResponse).list as Task[]) ?? []
-  );
+function isCanonicalTaskId(value: unknown): value is string {
+  if (typeof value !== "string" || !/^[1-9]\d*$/.test(value)) return false;
+  const max = "9223372036854775807";
+  return value.length < max.length ||
+    (value.length === max.length && value <= max);
+}
+
+function callTaskMethod(call: JmapMethodCall): Promise<JmapResponse> {
+  const generation = authGeneration;
+  return jmapCall([call], undefined, undefined, () => generation === authGeneration);
+}
+
+function emptyTaskSection(value: unknown): boolean {
+  return value === undefined || value === null ||
+    (!!value && typeof value === "object" && !Object.keys(value).length);
+}
+
+function matchesRequestedTaskId(value: unknown, requested: string): boolean {
+  return value === requested ||
+    (typeof value === "number" && Number.isSafeInteger(value) && String(value) === requested);
+}
+
+function singleUpdateKey(update: Record<string, unknown> | null): string | null {
+  if (!update) return null;
+  const keys = Object.keys(update);
+  return keys.length === 1 && keys[0].length > 0 ? keys[0] : null;
+}
+
+function assertSingleTaskCommand(
+  create: Record<string, unknown> | null,
+  update: Record<string, unknown> | null,
+  destroy: string[] | null,
+  label: "task" | "task list",
+): void {
+  const commandCount = Number(!!create) + Number(!!update) + Number(!!destroy);
+  if (commandCount !== 1 ||
+      (create && Object.keys(create).length !== 1) ||
+      (update && singleUpdateKey(update) === null) ||
+      (destroy && destroy.length !== 1)) {
+    throw new Error(`Expected one ${label} command`);
+  }
+}
+
+// Single-item TasksApp commands need proof of the requested operation.
+// Other consumers keep the ordinary batched JMAP response contract.
+function verifiedTaskWrite(
+  data: JmapResponse,
+  method: "Task/set" | "TaskList/taskSet",
+  scope: string | null,
+  create: Record<string, Partial<Task>> | null,
+  update: Record<string, Partial<Task>> | null,
+  destroy: string[] | null,
+): JmapMethodResponse {
+  const response = taskResponse(data, method, scope);
+  const key = create && Object.keys(create)[0];
+  if (key && response.notCreated?.[key]?.type === "alreadyExists" &&
+      Object.keys(response.notCreated).length === 1 &&
+      [response.created, response.updated, response.destroyed, response.notUpdated, response.notDestroyed].every(emptyTaskSection)) {
+    throw new JmapMethodError("alreadyExists");
+  }
+  if (![response.notUpdated, response.notCreated, response.notDestroyed].every(emptyTaskSection)) {
+    throw new Error("Unconfirmed task operation");
+  }
+  if (create && !update && !destroy) {
+    const created = response.created;
+    const keys = Object.keys(create);
+    if (keys.length === 1 && emptyTaskSection(response.updated) && created && Object.keys(created).length === 1 &&
+        isCanonicalTaskId(created[keys[0]]?.id) && emptyTaskSection(response.destroyed)) return response;
+  } else if (update && !create && !destroy) {
+    const key = singleUpdateKey(update);
+    if (key !== null && emptyTaskSection(response.created) && emptyTaskSection(response.destroyed) &&
+        Array.isArray(response.updated) && response.updated.length === 1 &&
+        matchesRequestedTaskId(response.updated[0], key)) return response;
+  } else if (!create && !update && destroy?.length === 1 && isCanonicalTaskId(destroy[0]) &&
+      emptyTaskSection(response.created) && emptyTaskSection(response.updated) &&
+      Array.isArray(response.destroyed) && response.destroyed.length === 1) {
+    const id: unknown = response.destroyed[0];
+    if (id === destroy[0] || (typeof id === "number" && Number.isSafeInteger(id) &&
+        String(id) === destroy[0])) return response;
+  }
+  throw new Error("Unconfirmed task operation");
+}
+
+function verifiedTaskListSet(
+  data: JmapResponse,
+  create: Record<string, { name: string; color?: string | null }> | null,
+  update: Record<string, { name?: string; color?: string | null }> | null,
+  destroy: string[] | null,
+): JmapMethodResponse {
+  const response = taskResponse(data, "TaskList/set", undefined);
+  if (![response.notUpdated, response.notCreated, response.notDestroyed].every(emptyTaskSection)) {
+    throw new Error("Unconfirmed task list operation");
+  }
+  if (create && !update && !destroy) {
+    const keys = Object.keys(create);
+    const created = response.created as Record<string, { id?: unknown }> | undefined;
+    if (keys.length === 1 && emptyTaskSection(response.updated) && emptyTaskSection(response.destroyed) &&
+        created && Object.keys(created).length === 1 && Object.hasOwn(created, keys[0]) &&
+        isCanonicalTaskId(created[keys[0]]?.id)) return response;
+  } else if (update && !create && !destroy) {
+    const key = singleUpdateKey(update);
+    if (key !== null && emptyTaskSection(response.created) && emptyTaskSection(response.destroyed) &&
+        Array.isArray(response.updated) && response.updated.length === 1 &&
+        matchesRequestedTaskId(response.updated[0], key)) return response;
+  } else if (!create && !update && destroy?.length === 1 && isCanonicalTaskId(destroy[0]) &&
+      emptyTaskSection(response.created) && emptyTaskSection(response.updated) &&
+      Array.isArray(response.destroyed) && response.destroyed.length === 1 &&
+      matchesRequestedTaskId(response.destroyed[0], destroy[0])) {
+    return response;
+  }
+  throw new Error("Unconfirmed task list operation");
+}
+
+function verifiedTaskRows<T>(
+  data: JmapResponse,
+  method: "Task/get" | "Task/query" | "TaskAssigned/get",
+  scope?: string | null,
+): T[] {
+  const response = taskResponse(data, method, scope);
+  const rows = method === "Task/query" ? response.ids : response.list;
+  if (!Array.isArray(rows)) throw new Error("Missing task results");
+  return rows as T[];
+}
+
+export async function taskGet(
+  ids: string[],
+  opts?: { verify: true },
+): Promise<Task[]> {
+  const scope = accountId;
+  const data = await callTaskMethod(["Task/get", { accountId: scope, ids }, "0"]);
+  if (!opts?.verify) {
+    return (
+      ((data.methodResponses[0][1] as JmapMethodResponse).list as Task[]) ?? []
+    );
+  }
+  return verifiedTaskRows<Task>(data, "Task/get", scope);
 }
 
 export async function taskQuery(
   filter: Record<string, unknown>,
   limit = 100,
+  opts?: { verify: true },
 ): Promise<string[]> {
   const args = { accountId, filter, limit };
-  const data = await jmapCall([["Task/query", args, "0"]]);
-  return (data.methodResponses[0][1] as JmapMethodResponse).ids ?? [];
+  const data = await callTaskMethod(["Task/query", args, "0"]);
+  if (!opts?.verify) {
+    return (data.methodResponses[0][1] as JmapMethodResponse).ids ?? [];
+  }
+  return verifiedTaskRows<string>(data, "Task/query", args.accountId);
 }
 
 export async function taskSet(
   create: Record<string, Partial<Task>> | null,
   update: Record<string, Partial<Task>> | null,
   destroy: string[] | null,
+  opts?: { verify: true },
 ): Promise<JmapMethodResponse> {
   const args: {
     accountId: string | null;
@@ -1527,8 +1722,11 @@ export async function taskSet(
   if (create) args.create = create;
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
-  const data = await jmapCall([["Task/set", args, "0"]]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  if (opts?.verify) assertSingleTaskCommand(create, update, destroy, "task");
+  const data = await callTaskMethod(["Task/set", args, "0"]);
+  return opts?.verify
+    ? verifiedTaskWrite(data, "Task/set", args.accountId, create, update, destroy)
+    : assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
 // ── Task comments / activity feed (QoL #17) ──
@@ -1537,9 +1735,7 @@ export async function taskSet(
 export async function taskActivityList(
   taskId: string,
 ): Promise<TaskActivity[]> {
-  const data = await jmapCall([
-    ["TaskComment/get", { accountId, taskId }, "0"],
-  ]);
+  const data = await callTaskMethod(["TaskComment/get", { accountId, taskId }, "0"]);
   const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
   return (resp.list as TaskActivity[]) ?? [];
 }
@@ -1550,17 +1746,83 @@ export async function taskCommentCreate(
   body: string,
   mentionedEmails: string[] = [],
 ): Promise<void> {
-  const data = await jmapCall([
-    ["TaskComment/set", { accountId, taskId, body, mentionedEmails }, "0"],
-  ]);
-  assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  const scope = accountId;
+  const data = await callTaskMethod(["TaskComment/set", { accountId: scope, taskId, body, mentionedEmails }, "0"]);
+  const response = taskResponse(data, "TaskComment/set", scope);
+  if (!emptyTaskSection(response.notCreated) || canonicalTaskId(response.id) === null) {
+    throw new Error("Unconfirmed task comment operation");
+  }
 }
 
 // ── Shared / team task lists (Phase 1) ── all USER-scoped: no accountId.
 
-export async function taskListGet(): Promise<TaskList[]> {
-  const data = await jmapCall([["TaskList/get", {}, "0"]]);
-  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+function canonicalTaskId(value: unknown): string | null {
+  if (typeof value === "string") return isCanonicalTaskId(value) ? value : null;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+    const text = String(value);
+    return isCanonicalTaskId(text) ? text : null;
+  }
+  return null;
+}
+
+function taskListMemberFailure(value: unknown): JmapMethodError | null {
+  if (value === undefined || value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (!entries.length) return null;
+  const detail = entries[0][1];
+  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+    const record = detail as Record<string, unknown>;
+    const type = typeof record.type === "string" && record.type ? record.type : "serverFail";
+    const description = typeof record.description === "string" && record.description
+      ? record.description
+      : undefined;
+    return new JmapMethodError(type, description);
+  }
+  return new JmapMethodError("serverFail");
+}
+
+function isPlainEmptyObject(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  return Object.keys(value).length === 0;
+}
+
+function taskResponse(
+  data: JmapResponse,
+  method: "TaskList/get" | "TaskList/tasks" | "Task/get" | "Task/query" | "TaskAssigned/get" | "Task/set" | "TaskList/taskSet" | "TaskList/set" | "TaskListMember/set" | "TaskComment/set",
+  scope?: string | null,
+): JmapMethodResponse {
+  const replies = data.methodResponses;
+  const entry = replies?.[0];
+  if (!Array.isArray(replies) || replies.length !== 1 ||
+      !Array.isArray(entry) || entry.length !== 3 || entry[2] !== "0") {
+    throw new Error("Unexpected task list reply");
+  }
+  const [name, args] = entry;
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("Malformed task list reply");
+  }
+  if (String(name) === "error") {
+    assertOk(args);
+    throw new Error("Malformed task list error");
+  }
+  if (name !== method) throw new Error("Mismatched task list reply");
+  const echoed = method.startsWith("TaskList/") || method === "TaskListMember/set"
+    ? ("listId" in args ? args.listId : undefined)
+    : args.accountId;
+  if (scope !== undefined && echoed !== undefined && echoed !== scope) throw new Error("Mismatched task scope");
+  return assertOk(args);
+}
+
+export async function taskListGet(opts?: { verify: true }): Promise<TaskList[]> {
+  const data = await callTaskMethod(["TaskList/get", {}, "0"]);
+  const resp = opts?.verify
+    ? taskResponse(data, "TaskList/get")
+    : assertOk(data.methodResponses[0][1]);
+  if (opts?.verify && !Array.isArray(resp.lists)) {
+    throw new Error("Malformed TaskList/get response: lists must be an array");
+  }
   return (resp.lists as TaskList[]) ?? [];
 }
 
@@ -1568,13 +1830,17 @@ export async function taskListSet(
   create: Record<string, { name: string; color?: string | null }> | null,
   update: Record<string, { name?: string; color?: string | null }> | null,
   destroy: string[] | null,
+  opts?: { verify: true },
 ): Promise<JmapMethodResponse> {
+  if (opts?.verify) assertSingleTaskCommand(create, update, destroy, "task list");
   const args: Record<string, unknown> = {};
   if (create) args.create = create;
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
-  const data = await jmapCall([["TaskList/set", args, "0"]]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  const data = await callTaskMethod(["TaskList/set", args, "0"]);
+  return opts?.verify
+    ? verifiedTaskListSet(data, create, update, destroy)
+    : assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
 export async function taskListMemberSet(
@@ -1582,17 +1848,50 @@ export async function taskListMemberSet(
   add: string[] = [],
   remove: string[] = [],
 ): Promise<JmapMethodResponse> {
-  const data = await jmapCall([
-    ["TaskListMember/set", { listId, add, remove }, "0"],
-  ]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  const hasEmptyEntry = [...add, ...remove].some((value) => typeof value !== "string" || !value.trim());
+  if (hasEmptyEntry || add.length + remove.length !== 1) {
+    throw new Error("Expected one task list member command");
+  }
+  const data = await callTaskMethod(["TaskListMember/set", { listId, add, remove }, "0"]);
+  const response = taskResponse(data, "TaskListMember/set", listId);
+  const echoedListId = (response as JmapMethodResponse & { listId?: unknown }).listId;
+  if (echoedListId !== listId) {
+    throw new Error("Unconfirmed task list member operation");
+  }
+  const error = taskListMemberFailure(response.notAdded) ?? taskListMemberFailure(response.notRemoved);
+  if (error) throw error;
+  if (!isPlainEmptyObject(response.notAdded) ||
+      !isPlainEmptyObject(response.notRemoved)) {
+    throw new Error("Unconfirmed task list member operation");
+  }
+  if (!Array.isArray(response.members) || response.members.length === 0) {
+    throw new Error("Unconfirmed task list member operation");
+  }
+  for (const member of response.members) {
+    if (!member || typeof member !== "object" || Array.isArray(member)) {
+      throw new Error("Unconfirmed task list member operation");
+    }
+    const record = member as Record<string, unknown>;
+    if (canonicalTaskId(record.userId) === null ||
+        typeof record.email !== "string" || !record.email.trim() ||
+        (record.role !== "owner" && record.role !== "member")) {
+      throw new Error("Unconfirmed task list member operation");
+    }
+  }
+  return response;
 }
 
 export async function taskListTasks(
   listId: string,
+  opts?: { verify: true },
 ): Promise<{ state: string; list: Task[] }> {
-  const data = await jmapCall([["TaskList/tasks", { listId }, "0"]]);
-  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  const data = await callTaskMethod(["TaskList/tasks", { listId }, "0"]);
+  const resp = opts?.verify
+    ? taskResponse(data, "TaskList/tasks", listId)
+    : assertOk(data.methodResponses[0][1]);
+  if (opts?.verify && !Array.isArray(resp.list)) {
+    throw new Error("Malformed TaskList/tasks response: list must be an array");
+  }
   return {
     state: (resp.state as string) ?? "0",
     list: (resp.list as Task[]) ?? [],
@@ -1604,29 +1903,55 @@ export async function taskListTaskSet(
   create: Record<string, Partial<Task>> | null,
   update: Record<string, Partial<Task>> | null,
   destroy: string[] | null,
+  opts?: { verify: true },
 ): Promise<JmapMethodResponse> {
   const args: Record<string, unknown> = { listId };
   if (create) args.create = create;
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
-  const data = await jmapCall([["TaskList/taskSet", args, "0"]]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  if (opts?.verify) assertSingleTaskCommand(create, update, destroy, "task");
+  const data = await callTaskMethod(["TaskList/taskSet", args, "0"]);
+  return opts?.verify
+    ? verifiedTaskWrite(data, "TaskList/taskSet", listId, create, update, destroy)
+    : assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
-export async function taskAssignedGet(): Promise<AssignedTask[]> {
-  const data = await jmapCall([["TaskAssigned/get", {}, "0"]]);
-  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
-  return (resp.list as AssignedTask[]) ?? [];
+export async function taskAssignedGet(
+  opts?: { verify: true },
+): Promise<AssignedTask[]> {
+  const data = await callTaskMethod(["TaskAssigned/get", {}, "0"]);
+  if (!opts?.verify) {
+    const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+    return (resp.list as AssignedTask[]) ?? [];
+  }
+  return verifiedTaskRows<AssignedTask>(data, "TaskAssigned/get");
 }
 
 export async function taskAssignedSetStatus(
   taskId: string,
   status: string,
-): Promise<void> {
-  const data = await jmapCall([
-    ["TaskAssigned/setStatus", { taskId, status }, "0"],
-  ]);
-  assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+): Promise<{ id: string; status: string }> {
+  const data = await callTaskMethod(["TaskAssigned/setStatus", { taskId, status }, "0"]);
+  const replies = data.methodResponses;
+  const entry = replies?.[0];
+  if (!Array.isArray(replies) || replies.length !== 1 ||
+      !Array.isArray(entry) || entry.length !== 3 || entry[2] !== "0") {
+    throw new Error("Unexpected task status reply");
+  }
+  const [name, args] = entry;
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("Malformed task status reply");
+  }
+  if (String(name) === "error") {
+    assertOk(args as JmapMethodResponse);
+    throw new Error("Malformed task status error");
+  }
+  if (name !== "TaskAssigned/setStatus") throw new Error("Mismatched task status reply");
+  const response = assertOk(args as JmapMethodResponse) as Record<string, unknown>;
+  if (!matchesRequestedTaskId(response.id, taskId) || response.status !== status) {
+    throw new Error("Unconfirmed task status");
+  }
+  return { id: taskId, status };
 }
 
 // EmailSubmission/* lives under the JMAP submission capability (RFC 8621);
@@ -1638,9 +1963,12 @@ export async function emailSubmissionSet(
   stillCurrent?: () => boolean,
 ): Promise<JmapMethodResponse> {
   const account = mailAccount(acct);
+  const inline = Object.values(create).some(item =>
+    item !== null && typeof item === "object" && Object.hasOwn(item, "inlineEmail")
+  );
   const data = await jmapCall([
     ["EmailSubmission/set", { accountId: account, create }, "0"],
-  ], undefined, undefined, stillCurrent);
+  ], inline ? [...usingFor(["EmailSubmission/set"]), VENDOR] : undefined, undefined, stillCurrent);
   return writeResponse(data, "EmailSubmission/set", account, stillCurrent);
 }
 
@@ -1661,21 +1989,23 @@ export async function emailSubmissionQuery(
   filter?: Record<string, unknown>,
   position?: number,
   limit?: number,
+  signal?: AbortSignal,
 ): Promise<{ ids: string[]; total?: number; position?: number }> {
   const args: Record<string, unknown> = { accountId, filter: filter ?? {} };
   if (position !== undefined) args.position = position;
   if (limit !== undefined) args.limit = limit;
-  const data = await jmapCall([["EmailSubmission/query", args, "0"]]);
+  const data = await jmapCall([["EmailSubmission/query", args, "0"]], undefined, signal);
   const resp = data.methodResponses[0][1] as JmapMethodResponse;
   return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
 }
 
 export async function emailSubmissionGet(
   ids: string[],
+  signal?: AbortSignal,
 ): Promise<EmailSubmission[]> {
   const data = await jmapCall([
     ["EmailSubmission/get", { accountId, ids }, "0"],
-  ]);
+  ], undefined, signal);
   return (
     ((data.methodResponses[0][1] as JmapMethodResponse)
       .list as EmailSubmission[]) ?? []
@@ -1685,12 +2015,13 @@ export async function emailSubmissionGet(
 export async function emailBundles(
   limit = 50,
   position = 0,
+  signal?: AbortSignal,
 ): Promise<{ bundles: EmailBundle[]; position: number }> {
   // Email/bundles is an Email/* method: usingFor derives the STANDARD mail
   // capability the gateway requires (declaring only the vendor URN 400s).
   const data = await jmapCall([
     ["Email/bundles", { accountId, limit, position }, "0"],
-  ]);
+  ], undefined, signal);
   const resp = data.methodResponses[0][1] as JmapMethodResponse & {
     bundles?: EmailBundle[];
     position?: number;
@@ -1726,15 +2057,17 @@ export async function emailNudgeDismiss(threadId: string): Promise<void> {
 export async function threadGet(
   ids: string[],
   options?: MailReadOptions | string | null,
+  signal?: AbortSignal,
 ): Promise<{ id: string; emailIds: string[] }[]> {
   const context = mailReadContext(options);
   const data = await jmapCall([
     ["Thread/get", { accountId: context.accountId, ids }, "0"],
-  ]);
+  ], undefined, signal);
   const resp = applyMailReadErrorPolicy(
     data.methodResponses[0][1] as JmapMethodResponse,
     context.errorPolicy,
   );
+  if (resp.accountId !== undefined && resp.accountId !== context.accountId) throw new Error("Unconfirmed thread response");
   return (resp.list as { id: string; emailIds: string[] }[] | undefined) ?? [];
 }
 
@@ -1808,20 +2141,14 @@ export async function setMessageFocus(
 
 // ── Reminders (A6 — Scheduled Actions remind surface) ──
 
-export interface Reminder {
-  id: string;
-  sourceType: "event" | "task" | "flag";
-  sourceId: string;
-  fireAt: string;
-  firedAt: string | null;
-  title: string;
-  body: string | null;
-}
+export type { Reminder } from "$lib/types/jmap";
 
 /** Reminder/get — the account's active (fired, not dismissed, not snoozed) reminders. */
-export async function reminderGet(): Promise<Reminder[]> {
+export async function reminderGet(signal = mailLoginSignal()): Promise<Reminder[]> {
+  const login = mailLoginSignal();
   const id = await getAccountId();
-  const data = await jmapCall([["Reminder/get", { accountId: id }, "0"]]);
+  login.throwIfAborted();
+  const data = await jmapCall([["Reminder/get", { accountId: id }, "0"]], undefined, signal);
   const res = data.methodResponses[0][1] as { list?: Reminder[] };
   return res.list ?? [];
 }
@@ -1861,9 +2188,12 @@ export async function assistComplete(
   messages: AssistMessage[],
   locale?: string,
 ): Promise<string> {
+  const signal = mailLoginSignal();
   const body: Record<string, unknown> = { messages };
   if (locale) body.locale = locale;
   const data = await typedFetch<{ content?: string }>("/api/assist/complete", {
+    signal,
+    stillCurrent: () => !signal.aborted,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

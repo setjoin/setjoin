@@ -41,6 +41,40 @@ fn registered_path(r: &Request<Body>) -> Option<&'static str> {
         .map(|(_, path)| path)
 }
 
+fn denied_operation(
+    path: &str,
+    method: &Method,
+    forwarding: bool,
+    from_template: bool,
+) -> authority::DeniedOperation {
+    use authority::DeniedOperation as Operation;
+    match (path, method.as_str()) {
+        ("/admin/rules", "GET" | "HEAD") => Operation::RuleList,
+        ("/admin/rules", "POST") => match (forwarding, from_template) {
+            (true, false) => Operation::RuleForwardingCreate,
+            (false, true) => Operation::RuleInstantiate,
+            _ => Operation::RuleCreate,
+        },
+        ("/admin/rules/{id}", "GET" | "HEAD") => Operation::RuleRead,
+        ("/admin/rules/{id}", "PUT") => Operation::RuleUpdate,
+        ("/admin/rules/{id}", "DELETE") => Operation::RuleDelete,
+        ("/admin/rules/{id}", "PATCH") => Operation::RuleForwardingUpdate,
+        ("/admin/rule-templates", "GET" | "HEAD") => Operation::RuleTemplateList,
+        ("/admin/rule-templates", "POST") => Operation::RuleTemplateCreate,
+        ("/admin/rule-templates/{id}", "GET" | "HEAD") => Operation::RuleTemplateRead,
+        ("/admin/rule-templates/{id}", "PUT") => Operation::RuleTemplateUpdate,
+        ("/admin/rule-templates/{id}", "DELETE") => Operation::RuleTemplateDelete,
+        ("/admin/rule-templates/{id}/resolve", "GET" | "HEAD") => Operation::RuleTemplateResolve,
+        ("/admin/rule-templates/{id}/visibility", "GET" | "HEAD") => {
+            Operation::RuleTemplateVisibilityRead
+        }
+        ("/admin/rule-templates/{id}/visibility", "POST") => Operation::RuleTemplateVisibilitySet,
+        ("/admin/rules/replay", "POST") => Operation::TransportReplay,
+        ("/admin/dlp/replay", "POST") => Operation::DlpReplay,
+        _ => Operation::Unknown,
+    }
+}
+
 impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
         true
@@ -363,34 +397,18 @@ impl RuleRequest {
             .await
             .unwrap_or_else(|_| authority::lookup_failed());
         let admin = self.tx.mint_admin_from_authorized(auth, ip).await.ok();
-        let forwarding_write = self.r.method() == Method::PATCH
-            || (path == "/admin/rules"
-                && self.r.method() == Method::POST
-                && self.query("forwarding").is_some());
         let proof = admin.as_ref().and_then(|admin| {
             grants.first_matching(required)?;
             admin.require_global_permission(required).ok()
         });
         let Some(proof) = proof else {
-            let external_path = decoded(self.r.uri().path());
-            let path = external_path.strip_prefix("/api").unwrap_or(&external_path);
-            let detail =
-                if let Some(domain) = grants.domain.filter(|_| path.starts_with("/admin/rules")) {
-                    format!("org-wide-only surface (domain-scoped principal; domain={domain})")
-                } else if forwarding_write {
-                    "unrestricted mail.pipeline required".into()
-                } else {
-                    required.join("|")
-                };
-            authority::denied(
-                &self.tx,
-                user,
-                auth.context().email(),
+            let operation = denied_operation(
                 path,
-                &detail,
-                self.op,
-            )
-            .await;
+                self.r.method(),
+                self.query("forwarding").is_some(),
+                self.query("from_template").is_some(),
+            );
+            authority::denied(&self.tx, user, operation, self.op).await;
             return Err(Error::forbidden("Forbidden"));
         };
 

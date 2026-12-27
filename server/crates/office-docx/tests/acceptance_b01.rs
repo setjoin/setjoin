@@ -11,7 +11,7 @@ use setjoin_office_docx::{Document, EditError, Limits, SaveCopyError, SaveError}
 use support::{contract_body, document_text, package_with_body, paragraph_texts, unzip};
 
 const ORIGINAL_P0: &str = "  甲方（Party A）：星河科技有限公司  Agreement";
-const ORIGINAL_P2: &str = "第一段：交付日期为 2027 年 3 月 31 日。";
+const ORIGINAL_P2: &str = "第一段：交付日期为 2024 年 6 月 15 日。";
 
 fn editable(bytes: &[u8]) -> Document {
     let document = Document::open(bytes).expect("synthetic contract opens");
@@ -117,7 +117,7 @@ fn author_edits_paragraph_and_run_then_saves_independent_reopenable_copy() {
 
     let mut document = editable(&input);
     let edited_p1 =
-        "双方同意于 2027 年 4 月 15 日前交付 “星河” Phase 2；\t签字：Party A & Party B\n  ";
+        "双方同意于 2024 年 7 月 15 日前交付 “星河” Phase 2；\t签字：Party A & Party B\n  ";
     document
         .set_paragraph_text(1, edited_p1)
         .expect("single-run paragraph replacement keeps rPr and pPr");
@@ -185,7 +185,7 @@ fn author_edits_paragraph_and_run_then_saves_independent_reopenable_copy() {
     assert!(saved_xml.contains("<w:rPr><w:lang w:val=\"en-US\" w:eastAsia=\"zh-CN\"/></w:rPr>"));
     // Escaping, tab and break are written as valid WordprocessingML.
     assert!(
-        saved_xml.contains("双方同意于 2027 年 4 月 15 日前交付 “星河” Phase 2；</w:t><w:tab/>")
+        saved_xml.contains("双方同意于 2024 年 7 月 15 日前交付 “星河” Phase 2；</w:t><w:tab/>")
     );
     assert!(saved_xml
         .contains("签字：Party A &amp; Party B</w:t><w:br/><w:t xml:space=\"preserve\">  </w:t>"));
@@ -245,7 +245,7 @@ fn colleague_opens_saved_copy_and_continues_editing() {
         colleague.paragraphs().expect("editable")[4].text(),
         author_text
     );
-    let colleague_p2 = "第二段（同事修订）：交付日期顺延至 2027 年 4 月 30 日。";
+    let colleague_p2 = "第二段（同事修订）：交付日期顺延至 2024 年 7 月 30 日。";
     colleague
         .set_run_text(2, 0, colleague_p2)
         .expect("colleague edits paragraph 2 run 0");
@@ -597,6 +597,46 @@ fn save_package_too_large_boundary_is_enforced_without_output() {
 }
 
 #[test]
+fn save_as_rejects_unreopenable_total_and_allows_retry_at_exact_limit() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let original = temp.path().join("source.docx");
+    let copy = temp.path().join("copy.docx");
+    let input = package_with_body(contract_body());
+    fs::write(&original, &input).expect("write contract");
+
+    let text = "合同 Agreement ".repeat(100);
+    let mut baseline = editable(&input);
+    baseline.set_paragraph_text(1, &text).expect("edit");
+    let expected = baseline.save().expect("save under default limits");
+    let limit: usize = unzip(&expected).values().map(Vec::len).sum();
+    let limits = Limits {
+        max_total_uncompressed_bytes: limit,
+        ..Limits::default()
+    };
+    let mut author = Document::open_with_limits(&fs::read(&original).expect("read"), &limits)
+        .expect("original fits");
+    let longer = format!("x{text}");
+    author.set_paragraph_text(1, &longer).expect("edit");
+    assert_eq!(
+        author.save_as_new_file(&copy),
+        Err(SaveCopyError::Save(SaveError::TotalUncompressedTooLarge {
+            bytes: limit as u64 + 1,
+            limit: limit as u64,
+        }))
+    );
+    assert!(!copy.exists());
+    assert_eq!(fs::read(&original).expect("original intact"), input);
+    assert_eq!(paragraph_texts(&author)[1], longer);
+
+    author.set_paragraph_text(1, &text).expect("shorten");
+    author.save_as_new_file(&copy).expect("retry at limit");
+    let saved = fs::read(copy).expect("read copy");
+    assert_eq!(saved, expected);
+    let colleague = Document::open_with_limits(&saved, &limits).expect("reopen at limit");
+    assert_eq!(paragraph_texts(&colleague)[1], text);
+}
+
+#[test]
 fn save_as_new_file_refuses_overwrites_and_hands_off_independent_copies() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let original_path = temp.path().join("b01-original.docx");
@@ -653,7 +693,7 @@ fn save_as_new_file_refuses_overwrites_and_hands_off_independent_copies() {
         colleague.paragraphs().expect("editable")[4].text(),
         author_text
     );
-    let colleague_text = "第二段（同事修订）：交付日期顺延至 2027 年 4 月 30 日。";
+    let colleague_text = "第二段（同事修订）：交付日期顺延至 2024 年 7 月 30 日。";
     colleague
         .set_run_text(2, 0, colleague_text)
         .expect("colleague edit");

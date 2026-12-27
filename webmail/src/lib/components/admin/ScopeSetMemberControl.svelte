@@ -251,7 +251,9 @@
 		<span class="ssm-label-hint">— {t('admin.scope_sets.members_hint')}</span>
 	</span>
 
-	<Tabs items={TABS} active={activeTab} onChange={(id: string) => (activeTab = id as SourceTab)} />
+	<div class="ssm-tabs">
+		<Tabs items={TABS} active={activeTab} onChange={(id: string) => (activeTab = id as SourceTab)} />
+	</div>
 
 	<!-- ── Departments tab ──────────────────────────────────────────────── -->
 	{#if activeTab === 'departments'}
@@ -424,6 +426,18 @@
 	.ssm-label-hint {
 		font-weight: var(--weight-regular);
 		color: var(--text-tertiary);
+	}
+	/*
+	 * Scope-set page only: the shared Tabs primitive stays untouched. Let the
+	 * three member-source tabs wrap inside the narrow editor dialog instead of
+	 * pushing the last tab out of the visible pane.
+	 */
+	.ssm-tabs {
+		min-width: 0;
+	}
+	.ssm-tabs :global(.tabs) {
+		flex-wrap: wrap;
+		row-gap: var(--space-1);
 	}
 	.ssm-pane {
 		display: flex;

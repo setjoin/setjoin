@@ -43,7 +43,7 @@ export class UploadOrchestrator {
 	 *  `.ok` for their own site-specific follow-up (surfaceWormPending, a
 	 *  listing/version reload, or DriveError-specific handling like BZ149)
 	 *  without needing a try/catch around the shared bookkeeping. */
-	async start(spaceId: number, nodeId: number, file: File, opts: Omit<UploadOptions, 'onProgress'>): Promise<UploadOutcome> {
+	async start(spaceId: number, nodeId: number, file: File, opts: Omit<UploadOptions, 'onProgress'>, handledInDrawer?: () => boolean): Promise<UploadOutcome> {
 		const id = `${Date.now()}-${file.name}`;
 		this.uploads = [...this.uploads, { id, name: file.name, sent: 0, total: file.size, status: 'uploading' }];
 		try {
@@ -53,9 +53,17 @@ export class UploadOrchestrator {
 					this.uploads = this.uploads.map((u) => (u.id === id ? { ...u, sent, total } : u));
 				},
 			});
-			this.uploads = this.uploads.map((u) => (u.id === id ? { ...u, status: 'done' } : u));
+			// The drawer shows the receipt. A persistent tray would cover the file
+			// button when focus returns on a short viewport.
+			if (handledInDrawer?.()) this.remove(id);
+			else this.uploads = this.uploads.map((u) => (u.id === id ? { ...u, status: 'done' } : u));
 			return { ok: true, id, result };
 		} catch (e) {
+			// The active drawer owns the one live error (or the branch prompt).
+			if (handledInDrawer?.()) {
+				this.remove(id);
+				return { ok: false, id, error: e };
+			}
 			const msg = uploadErrorMessage(e);
 			this.uploads = this.uploads.map((u) => (u.id === id ? { ...u, status: 'error', errorMessage: msg } : u));
 			return { ok: false, id, error: e };

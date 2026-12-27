@@ -1,4 +1,6 @@
-import { test, expect } from './fixtures/test';
+import { test, expect, attachErrorGuardToPage, type Page } from './fixtures/test';
+import { createErrorGuard } from './fixtures/error-guard';
+import { TEST_USERS } from './fixtures/test-data';
 import { loginAs, loginAsAdmin } from './helpers';
 
 /**
@@ -42,7 +44,7 @@ test.describe('Admin provisioning journey @admin', () => {
     createdDomainId = 0;
   });
 
-  test('create domain → create user (sad path in-dialog) → new user reaches /apps', async ({ page, allowExpectedErrors }) => {
+  test('create domain → create user (sad path in-dialog) → new user reaches /apps', async ({ page, browser, baseURL, ignoreHTTPSErrors, allowExpectedErrors }) => {
     await loginAsAdmin(page);
 
     // ── Domain ──
@@ -55,7 +57,7 @@ test.describe('Admin provisioning journey @admin', () => {
     );
     await page.getByRole('dialog').getByRole('button', { name: /^(save|add|create)/i }).click();
     createdDomainId = ((await (await domainAck).json()) as { id: number }).id;
-    await expect(page.getByRole('cell', { name: DOMAIN })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('cell', { name: DOMAIN, exact: true })).toBeVisible({ timeout: 10000 });
 
     // ── User: sad path first — a policy-rejected password must surface IN the
     // dialog (role=alert), not behind it. ──
@@ -99,9 +101,43 @@ test.describe('Admin provisioning journey @admin', () => {
     await filterAck;
     await expect(page.getByRole('cell', { name: USER_EMAIL }).first()).toBeVisible({ timeout: 10000 });
 
-    // ── The provisioned user can actually log in and reach the app shell. ──
-    await page.context().clearCookies();
-    await loginAs(page, USER_EMAIL, USER_PASSWORD);
-    await expect(page).toHaveURL(/\/apps/);
+    // Keep the live admin page on its own identity until strict API cleanup.
+    // The new user must not inherit the admin's expected 400 or storage state.
+    const userContext = await browser.newContext({
+      baseURL, ignoreHTTPSErrors, serviceWorkers: 'block', storageState: { cookies: [], origins: [] },
+    });
+    const guard = createErrorGuard();
+    const bind = (newPage: Page) => attachErrorGuardToPage(newPage, guard);
+    const errors: unknown[] = [];
+    try {
+      userContext.on('page', bind);
+      const userPage = await userContext.newPage();
+      await loginAs(userPage, USER_EMAIL, USER_PASSWORD);
+      await expect(userPage).toHaveURL(/\/apps/);
+
+      const userSession = await userPage.request.get('/.well-known/jmap', { maxRedirects: 0 });
+      expect(userSession.status()).toBe(200);
+      expect((await userSession.json()).username).toBe(USER_EMAIL);
+      const adminSession = await page.request.get('/.well-known/jmap', { maxRedirects: 0 });
+      expect(adminSession.status()).toBe(200);
+      expect((await adminSession.json()).username).toBe(TEST_USERS.admin.email);
+    } catch (error) {
+      errors.push(error);
+    } finally {
+      try {
+        await userContext.close();
+      } catch (error) {
+        errors.push(error);
+      } finally {
+        userContext.off('page', bind);
+      }
+      try {
+        guard.assertClean();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, 'Provisioned user check and teardown failed');
   });
 });

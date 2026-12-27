@@ -21,7 +21,7 @@
 	import { t, locale, localeCode } from '$lib/i18n';
 	import {
 		calendars, selectedDate, selectedCalendarIds, viewMode,
-		visibleCalendarIds, loadCalendars, toggleCalendarVisibility,
+		visibleCalendarIds, sharedOwners, loadCalendars, toggleCalendarVisibility,
 		getViewRange, findFreeSlots, identities, loadIdentities,
 		openSharedCalendar, listDelegations, rsvpOnBehalf,
 		sendMeetingUpdate, proposeNewTime, importEvents, readCalendarEvent, readCalendarAvailability, searchCalendarPeople
@@ -31,7 +31,7 @@
 	import { getWebmailSyncCoordinator, subscribeMailboxInvalidated } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { calendarSubscriptions, formatSyncedAgo } from '$lib/stores/calendarSubscriptions.svelte';
-	import { fetchTasks, priorityColor } from '$lib/stores/tasks';
+	import { fetchTasks, isTaskAccessLoss, priorityColor } from '$lib/stores/tasks';
 	import { parseError } from '$lib/errors';
 	import type { JmapSession, CalendarEvent, FreeSlot, EventAttendee, Delegation, EventAlarm, Task, AvailabilityResult, AvailabilityQuery, AvailabilityInterval, AvailabilitySlot, ContactCard } from '$lib/types/jmap';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
@@ -108,7 +108,7 @@
 	let proposeEnd = $state('');
 	let showModal = $state(false);
 	let modalMode = $state<'create' | 'edit' | 'detail'>('create');
-	let editingEvent = $state<CalendarEvent | null>(null);
+	let editingEvent = $state.raw<CalendarEvent | null>(null);
 
 	let form = $state({
 		title: '',
@@ -404,11 +404,13 @@
 				createJmapRefreshAdapter({
 					consumerId: 'pim:calendar',
 					mailboxScopeId: 'primary',
-					dataTypes: ['Calendar', 'CalendarEvent'],
+					dataTypes: ['Calendar', 'CalendarEvent', 'Task'],
 					debounceMs: PIM_DEBOUNCE_MS,
 					refresh: async () => {
 						if (!alive) return;
 						if (showSchedulingModal) resetScheduleResults();
+						if ($sharedOwners.length) await refreshCalendarList();
+						if (!alive) return;
 						await refreshEvents();
 						if (!alive) return;
 						// Re-fetch subscription status too — a webcal sync (async first
@@ -441,6 +443,12 @@
 		window.removeEventListener('pointerup', onDragEnd);
 	});
 
+	function clearCalendarTasks() {
+		calendarTasks = [];
+		selectedTask = null;
+		loadedTaskRangeKey = '';
+	}
+
 	async function refreshEvents() {
 		if (!alive) return;
 		const seq = ++refreshSeq;
@@ -453,10 +461,7 @@
 		try {
 			const range = getViewRange($selectedDate, $viewMode);
 			const rangeKey = `${range.start.toISOString()}..${range.end.toISOString()}`;
-			if (rangeKey !== loadedTaskRangeKey) {
-				calendarTasks = [];
-				loadedTaskRangeKey = '';
-			}
+			if (rangeKey !== loadedTaskRangeKey) clearCalendarTasks();
 			const loadPromise = eventsStore.load(range.start, range.end, { isActive: () => alive });
 			expectedEventSeq = eventsStore.loadSeq;
 			await loadPromise;
@@ -468,13 +473,25 @@
 				isCurrent
 			);
 			if (!isCurrent()) return;
-			calendarTasks = dueTasks;
+			// A task can move between Task/query and Task/get.
+			calendarTasks = dueTasks.filter(task => {
+				if (!task.dueAt || task.status === 'completed' || task.status === 'cancelled') return false;
+				const due = Date.parse(task.dueAt);
+				return due > range.start.getTime() && due < range.end.getTime();
+			});
+			if (selectedTask) {
+				selectedTask = calendarTasks.find(task => task.id === selectedTask?.id) ?? null;
+			}
 			loadedTaskRangeKey = rangeKey;
 			refreshError = '';
 		} catch (e) {
-			if (isCurrent()) {
-				refreshError = parseError(e).message;
-			}
+			if (!alive) return;
+			if (isTaskAccessLoss(e)) {
+				// Even a superseded read can revoke access while another refresh is in flight.
+				refreshSeq++;
+				clearCalendarTasks();
+			} else if (!isCurrent()) return;
+			refreshError = parseError(e).message;
 		}
 	}
 
@@ -508,12 +525,12 @@
 		return date.toLocaleDateString(dateLocale, { month: 'long', year: 'numeric' });
 	}
 
-	function formatDateShort(iso: string | undefined) {
+	function formatDateShort(iso: string | null | undefined) {
 		if (!iso) return '';
 		return new Date(iso).toLocaleDateString(dateLocale, { month: 'short', day: 'numeric' });
 	}
 
-	function formatTime(iso: string | undefined) {
+	function formatTime(iso: string | null | undefined) {
 		if (!iso) return '';
 		return new Date(iso).toLocaleTimeString(dateLocale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 	}
@@ -598,7 +615,6 @@
 		const map = new Map<string, Task[]>();
 		for (const task of calendarTasks) {
 			if (!task.dueAt) continue;
-			if (task.status === 'completed' || task.status === 'cancelled') continue;
 			const day = localDayKey(new Date(task.dueAt));
 			const list = map.get(day) || [];
 			list.push(task);
@@ -767,12 +783,41 @@
 		beginEditor();
 	}
 
+	let openedFreeBusyOnly = $state(false);
+
+	// Shared occurrences omit privacy. A redacted block can also replace
+	// a public event that was already named Busy but had visible details.
+	function isBusyBlock(event: CalendarEvent) {
+		return event.title === 'Busy' && !event.location && !event.description && !event.recurrenceRule;
+	}
+
 	function openDetailModal(event: CalendarEvent) {
 		modalMode = 'detail';
+		openedFreeBusyOnly = $calendars.find((c) => c.id === event.calendarId)?.shareLevel === 'freebusy';
 		editingEvent = event;
 		dialogError = '';
 		showModal = true;
 	}
+
+	$effect(() => {
+		const opened = editingEvent;
+		if (!opened?.isReadOnly) return;
+		const calendar = $calendars.find((c) => c.id === opened.calendarId);
+		if (!calendar || (calendar.shareLevel === 'freebusy') !== openedFreeBusyOnly) {
+			closeModal();
+			return;
+		}
+		// Personal rows arrive before the shared overlay. Once complete, use
+		// only the server's current details for this exact occurrence.
+		if (eventsStore.loading) return;
+		const refreshed = eventsStore.events.find((event) =>
+			event.isReadOnly && event.calendarId === opened.calendarId &&
+			event.id === opened.id && event.start === opened.start
+		);
+		if (!refreshed || refreshed.privacy !== opened.privacy ||
+			(isBusyBlock(refreshed) && !isBusyBlock(opened))) closeModal();
+		else if (refreshed !== opened) editingEvent = refreshed;
+	});
 
 	function requestClose() {
 		if (writeBusy) return;
@@ -2136,7 +2181,6 @@
 	// QoL #16 — tasks due on/after the agenda's start date, done/cancelled hidden.
 	let agendaTasks = $derived(calendarTasks
 		.filter((task) => task.dueAt && new Date(task.dueAt) >= new Date($selectedDate))
-		.filter((task) => task.status !== 'completed' && task.status !== 'cancelled')
 		.sort((a, b) => new Date(a.dueAt!).getTime() - new Date(b.dueAt!).getTime()));
 
 	let userIsAttendee = $derived(editingEvent && (editingEvent.attendees || []).some(
@@ -2528,6 +2572,9 @@
 	{#if selectedTask}
 		<p>{t('calendar.task_number', { id: selectedTask.id })}</p>
 		<p>{t('calendar.task_due')} {formatDateShort(selectedTask.dueAt)} {formatTime(selectedTask.dueAt)}</p>
+		{#if selectedTask.reminderAt}
+			<p>{t('tasks.form.reminder')} <time datetime={selectedTask.reminderAt}>{formatDateShort(selectedTask.reminderAt)} {formatTime(selectedTask.reminderAt)}</time></p>
+		{/if}
 		{#if selectedTask.description}<p class="detail-desc">{selectedTask.description}</p>{/if}
 	{/if}
 </Drawer>

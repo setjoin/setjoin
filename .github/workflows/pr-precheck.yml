@@ -9,7 +9,7 @@ name: PR pre-check
 #                and zero-test checks (scripts/ci/server-rust-parallel-lane.sh,
 #                SERVER_RUST_STAGES=workspace). No server-rust code change: it ends after the selection.
 #                The run step is capped at 30 minutes; hitting the cap is a failure, never a pass.
-# Peak concurrency per pull request is two jobs (the gate starts after both end), next to the 19-job lane.
+# The independent browser-complete check runs the evidence tests in parallel with the two Rust jobs.
 # The FULL server-rust lane does not run on pull requests: it runs on the merge queue's merge_group
 # commit of each queue entry (with merge-queue batching on, only the batch head's run; server-rust-lane.yml, whose job is also named
 # `aggregate`). This workflow deliberately has no merge_group trigger, so the queue's `aggregate` is
@@ -34,6 +34,26 @@ env:
   LANE_JOB_TAG: precheck
 
 jobs:
+  # The full six-phase run owns this same check name on merge_group.
+  browser-complete:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Check browser evidence tools on synthetic reports
+        working-directory: webmail
+        run: npm run test:e2e:tools
+
   light:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -135,7 +155,7 @@ jobs:
           path: lane-artifacts/
           retention-days: 7
 
-  # The required check: red unless both working jobs succeeded (cancelled, skipped or timed out is red).
+  # The Rust check requires both Rust jobs to succeed.
   aggregate:
     needs: [light, integration]
     if: always()

@@ -21,32 +21,47 @@ pub async fn password_policy(exec: &AuthDb) -> Result<Value, StatementFailure> {
         json!({"minLength":min_length,"maxBytes":72,"requireUppercase":require_uppercase,"requireLowercase":require_lowercase,"requireDigit":require_digit,"requireSpecial":require_special}),
     )
 }
+pub mod magic_link_token_guard;
+pub mod passkey_aaguid_allow_guard;
+pub mod passkey_challenge_ttl_guard;
+pub mod recovery_code_rotate_guard;
+pub mod session_revoke_epoch_guard;
 pub mod sql;
+pub mod totp_seed_provision_guard;
+pub mod webauthn_signcount_guard;
 
 /// Static typed SQL contract catalog for `setjoin-identity` (#546d).
 pub const SQL_CONTRACTS: &[setjoin_sql_catalog::SqlContract] = sql::CONTRACTS;
 
 pub mod login;
 
+pub mod backup_code_consume_guard;
 pub mod bootstrap;
+pub mod device_reg_attest_guard;
 pub mod device_trust;
 pub mod impersonation;
 pub mod issuance;
 
 pub mod drive_token;
+pub mod fido2_attestation_fmt_guard;
 pub mod session;
 
 pub mod password;
+pub mod password_reset_token_guard;
 
 pub mod push;
 pub mod totp;
+pub mod totp_replay_window_guard;
 
 pub mod push_delivery;
 
 pub mod recovery;
+pub mod recovery_email_verify_guard;
 
 pub mod webauthn;
+pub mod webauthn_sign_count_guard;
 
+pub mod oauth_pkce_binding_guard;
 pub mod oidc;
 pub mod possession;
 
@@ -61,6 +76,23 @@ pub mod identity_links;
 pub mod self_service;
 
 pub mod guest_invite;
+pub mod mfa_fido_backup_floor_guard;
+pub mod mfa_fido_uv_floor_guard;
+pub mod mfa_otp_drift_cap_guard;
+pub mod mfa_push_number_match_guard;
+pub mod mfa_recovery_code_cap_guard;
+pub mod mfa_sms_otp_disable_guard;
+pub mod mfa_totp_drift_window_guard;
+pub mod mfa_webauthn_uv_floor_guard;
+pub mod passkey_resident_cap_guard;
+pub mod passkey_uv_required_guard;
+pub mod password_hibp_k_anon_guard;
+pub mod password_spray_bucket_guard;
+pub mod password_spray_subnet_guard;
+pub mod totp_backup_code_entropy_guard;
+pub mod totp_recovery_rotate_guard;
+pub mod totp_skew_replay_burn_guard;
+pub mod webauthn_sign_count_clone_guard;
 
 #[cfg(test)]
 mod proptest_test;

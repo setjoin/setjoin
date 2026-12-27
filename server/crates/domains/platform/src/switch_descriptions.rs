@@ -105,6 +105,7 @@ pub(super) fn description(key: &str) -> Option<&'static str> {
         "feature.meet_semantic_recording" => "Create structured recordings of meeting activity.",
         "feature.ml_spam" => "Use a learned model to help identify spam.",
         "feature.mta_sts" => "Honor published TLS requirements for mail delivery.",
+        "feature.notes" => "Let people write and organise notes in notebooks, sections and pages.",
         "feature.office_editing" => "Open supported Drive documents in the online Office editor.",
         "feature.office_local_open" => "Open supported Drive files in a local Office application.",
         "feature.office_managed_delivery" => {

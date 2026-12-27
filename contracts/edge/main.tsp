@@ -11,6 +11,7 @@ import "./modules/chat.tsp";
 import "./modules/drive.tsp";
 import "./modules/sharing.tsp";
 import "./modules/agent.tsp";
+import "./modules/notes.tsp";
 
 using TypeSpec.Http;
 

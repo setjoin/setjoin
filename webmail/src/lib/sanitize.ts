@@ -303,6 +303,26 @@ export function sanitizeOutboundHTML(html: string): string {
 	return sanitizeHTML(html, { allowRemoteImages: true });
 }
 
+// Organization templates have no resource or author CSS opt-in. Parse in inert
+// template contents first, so even discarded elements never enter a live DOM.
+// Keep image descriptions as text, never the image itself.
+export function sanitizeTemplateFragment(html: string): DocumentFragment {
+    const inert = document.createElement('template');
+    inert.innerHTML = html;
+    const fragment = DOMPurify.sanitize(inert.content, {
+        ALLOWED_TAGS: [
+            'p', 'br', 'div', 'strong', 'b', 'em', 'i', 'ul', 'ol', 'li',
+            'h2', 'h3', 'blockquote', 'table', 'tbody', 'tr', 'th', 'td', 'img',
+        ],
+        ALLOWED_ATTR: ['alt'],
+        ALLOW_DATA_ATTR: false,
+        ALLOW_ARIA_ATTR: false,
+        RETURN_DOM_FRAGMENT: true,
+    });
+    for (const image of fragment.querySelectorAll('img')) image.replaceWith(image.alt);
+    return fragment;
+}
+
 // Text→HTML boundary (occ_b60bbe1192d7e36f597f1d56): plain TEXT interpolated
 // into the editor (a text-only mail's reply quote, a draft's bodyText) must be
 // entity-encoded before the newline→<br> pass — raw interpolation lets

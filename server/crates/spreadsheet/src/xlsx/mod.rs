@@ -29,6 +29,8 @@ pub(crate) const CONTENT_TYPE_CORE: &str =
     "application/vnd.openxmlformats-package.core-properties+xml";
 pub(crate) const CONTENT_TYPE_APP: &str =
     "application/vnd.openxmlformats-officedocument.extended-properties+xml";
+pub(crate) const CONTENT_TYPE_TABLE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 
 pub(crate) const REL_TYPE_OFFICE_DOCUMENT: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
@@ -44,6 +46,8 @@ pub(crate) const REL_TYPE_SHARED_STRINGS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
 pub(crate) const REL_TYPE_THEME: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+pub(crate) const REL_TYPE_TABLE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
 
 /// Canonical worksheet part name shape accepted by this slice.
 pub(crate) fn is_canonical_worksheet_part(path: &str) -> bool {
@@ -65,6 +69,23 @@ pub(crate) fn is_theme_part(path: &str) -> bool {
         return false;
     };
     !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Canonical table part name shape accepted by C05 (`xl/tables/tableN.xml`).
+pub(crate) fn is_table_part(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("xl/tables/table") else {
+        return false;
+    };
+    let Some(number) = rest.strip_suffix(".xml") else {
+        return false;
+    };
+    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Relationship part path paired with a canonical worksheet part path.
+pub(crate) fn sheet_rels_part(sheet_part: &str) -> Option<String> {
+    let file_name = sheet_part.strip_prefix("xl/worksheets/")?;
+    Some(format!("xl/worksheets/_rels/{file_name}.rels"))
 }
 
 /// Resolve a relationship target against a base part directory and normalise
@@ -125,6 +146,17 @@ mod tests {
         assert!(!is_theme_part("xl/theme/theme1"));
         assert!(!is_theme_part("theme/theme1.xml"));
         assert!(!is_theme_part("xl/theme/themeA.xml"));
+
+        assert!(is_table_part("xl/tables/table1.xml"));
+        assert!(is_table_part("xl/tables/table12.xml"));
+        assert!(!is_table_part("xl/tables/table.xml"));
+        assert!(!is_table_part("xl/tables/table1"));
+        assert!(!is_table_part("tables/table1.xml"));
+        assert_eq!(
+            sheet_rels_part("xl/worksheets/sheet1.xml").as_deref(),
+            Some("xl/worksheets/_rels/sheet1.xml.rels")
+        );
+        assert_eq!(sheet_rels_part("other/sheet1.xml"), None);
     }
 
     #[test]

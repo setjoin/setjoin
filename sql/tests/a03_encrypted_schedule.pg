@@ -1,0 +1,27 @@
+BEGIN;
+SELECT plan(5);
+\ir _a03_shared.sql
+
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,to_addrs,thread_id,body_text,raw_ref,is_draft,received_at)
+VALUES (:s,get_tag_id('Drafts',:s),'<a03sealed>',:'shared','[{"email":"recipient@outside.example"}]',
+  'sealed','private body','original',true,'2024-06-15') RETURNING id AS draft \gset
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:s,:actor,'full_access',:reviewer);
+SELECT jsonb_build_object('x',jsonb_build_object('emailId',:draft::text,'delegateMode','send_as',
+  'sendAt',now()+interval '1 hour')) AS submission,
+  jsonb_build_object('x',jsonb_build_object('raw_ref','ciphertext','authority',
+    mail_submit_identity(:actor,:s,:'shared','send_as',false),
+    'source',mail_source_fingerprint(:s,:draft,'2024-06-15'))) AS processed \gset
+SELECT is(jmap_email_submission_set(:s,:actor,:'submission',:'processed','{"x":true}')#>>'{created,x,undoStatus}',
+  'pending','encrypted stage accepted');
+SELECT ok((SELECT body_text IS NULL AND raw_ref='ciphertext' FROM messages WHERE mailbox_id=:s AND id=:draft),
+  'ciphertext only at rest');
+UPDATE scheduled_actions SET fire_at='2024-06-15' WHERE mailbox_id=:s RETURNING id AS job \gset
+SELECT ok((SELECT payload::text NOT LIKE '%private body%' FROM scheduled_actions WHERE id=:'job'),'no plaintext in action');
+INSERT INTO dlp_policies(domain_id,name,enabled,priority,action,keywords,applies_to_all)
+VALUES(:domain,'A03 changed',true,1,'block',ARRAY['private'],true);
+SELECT is((SELECT scheduled_action_send(a)->>'status' FROM scheduled_actions a WHERE id=:'job'),
+  'permanent_fail','changed DLP requires new preparation');
+SELECT is((SELECT count(*) FROM outbound_queue_hot WHERE mailbox_id=:s),0::bigint,'no ciphertext release under changed policy');
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -978,9 +978,11 @@ SELECT is(
       'identity_address_admission_mailboxes',
       'system_has_users'
     )
-      AND p.proconfig @> ARRAY['search_path=pg_catalog, public, pg_temp']),
+      AND p.proconfig @> ARRAY[CASE WHEN p.proname IN ('resolve_identity','identity_address_claims')
+          THEN 'search_path=pg_catalog, public'
+          ELSE 'search_path=pg_catalog, public, pg_temp' END]),
   9,
-  'V288: all 9 hardened identity/admin/setup helpers pin search_path = pg_catalog, public, pg_temp'
+  'V020: each of the 9 identity/admin/setup helpers has its expected search path'
 );
 
 -- Unscoped setjoin_app on populated DB: users table returns 0 rows, system_has_users() returns true!

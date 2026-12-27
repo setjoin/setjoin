@@ -29,6 +29,7 @@ setjoin-jmap = { path = "../../crates/domains/jmap" }
 setjoin-mail-security = { path = "../../crates/domains/mail-security" }
 setjoin-mailboxes = { path = "../../crates/domains/mailboxes" }
 setjoin-meet = { path = "../../crates/domains/meet" }
+setjoin-notes = { path = "../../crates/domains/notes" }
 setjoin-office = { path = "../../crates/domains/office" }
 setjoin-pg = { path = "../../crates/pg" }
 setjoin-platform = { path = "../../crates/domains/platform" }

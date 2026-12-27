@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::jmap::{
     jwks::Jwks,
     limit::{EdgeLimit, Limiter},
-    JmapCommands, JmapRoute,
+    JmapCommands,
 };
 use crate::RouteTable;
 use setjoin_authz::auth_authority::{AuthAuthority, AuthKeySource};
@@ -789,7 +789,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         denylist: Some(policy_runtime.denylist().clone()),
         tx_factory: tx_factory.clone(),
     });
-    let mut push = crate::jmap::push::WebSocketRoute::new(
+    let mut push = crate::jmap_admission_hook::websocket_route(
         commands.clone(),
         env("DB_DIRECT_DSN").unwrap_or_default(),
     )
@@ -828,12 +828,27 @@ async fn build_with_keys<K: KeySource + 'static>(
         keys: keys.clone(),
         issuer: issuer.clone(),
     };
+    let notes = crate::notes::NotesRoute {
+        transfers: compliance
+            .store
+            .clone()
+            .map(|store| crate::notes::Transfers {
+                store,
+                worker: compliance.worker.clone(),
+                resolve: push.notes_sync_resolver(),
+                denylist: policy_runtime.denylist().clone(),
+            }),
+        exec: exec.clone(),
+        keys: keys.clone(),
+        issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
+    };
     let mut table = table
         .with(agent)
         .with(event_source)
         .with(push)
         .with(presence)
-        .with(JmapRoute::new(commands));
+        .with(crate::jmap_admission_hook::route(commands));
     table = table
         .with(compliance)
         .with(chat_compliance)
@@ -877,7 +892,8 @@ async fn build_with_keys<K: KeySource + 'static>(
         .with(drive_native)
         .with(drive_core)
         .with(drive)
-        .with(meet);
+        .with(meet)
+        .with(notes);
     table = table.with(caldav);
     let mut catchall = crate::catchall::CatchallRoute::new()
         .with_terminal_auth(

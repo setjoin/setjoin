@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render } from '@testing-library/svelte/svelte5';
 import { fireEvent } from '@testing-library/svelte';
+import { jmapSession } from '$lib/stores/session';
 
 // ── fetch mock helpers ────────────────────────────────────────────────────────
 
@@ -104,6 +105,10 @@ describe('DepartmentTreePicker', () => {
 		DepartmentTreePicker = (await import('./DepartmentTreePicker.svelte')).default;
 	}, 30_000);
 	beforeEach(() => vi.resetAllMocks());
+	afterEach(() => {
+		jmapSession.set(null);
+		vi.unstubAllGlobals();
+	});
 
 	// ── default state ─────────────────────────────────────────────────────────
 
@@ -394,6 +399,71 @@ describe('DepartmentTreePicker', () => {
 
 		const txt = container.textContent ?? '';
 		expect(txt).toMatch(/no departments/i);
+		expect(container.querySelector('a[href="/admin/directory"]')).toBeNull();
+		expect(container.querySelector('a')).toBeNull();
+		vi.unstubAllGlobals();
+	});
+
+	it('empty tree: a department manager gets a link to the real department admin route', async () => {
+		jmapSession.set({
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['mail'], permissions: ['users.create'] }
+				}
+			}
+		} as never);
+		vi.stubGlobal('fetch', mockFetchTree([]));
+		const { container } = render(DepartmentTreePicker);
+		await new Promise((r) => setTimeout(r, 20));
+
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await new Promise((r) => setTimeout(r, 20));
+
+		const link = container.querySelector('a');
+		expect(link).not.toBeNull();
+		expect(link).toHaveAttribute('href', '/admin/departments');
+		expect(link?.textContent?.trim()).toBe('create one');
+		expect(container.querySelector('a[href="/admin/directory"]')).toBeNull();
+		vi.unstubAllGlobals();
+	});
+
+	it('empty tree: without users.create the empty state guides instead of linking to a dead end', async () => {
+		jmapSession.set({
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['access'], permissions: ['roles.manage'] }
+				}
+			}
+		} as never);
+		vi.stubGlobal('fetch', mockFetchTree([]));
+		const { container } = render(DepartmentTreePicker);
+		await new Promise((r) => setTimeout(r, 20));
+
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await new Promise((r) => setTimeout(r, 20));
+
+		expect(container.querySelector('a')).toBeNull();
+		expect(container.textContent ?? '').toMatch(/administrator with user-management permission/i);
+		vi.unstubAllGlobals();
+	});
+
+	it('empty tree: users.create without the mail console gets guidance, not a redirecting link', async () => {
+		jmapSession.set({
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['access'], permissions: ['roles.manage', 'users.create'] }
+				}
+			}
+		} as never);
+		vi.stubGlobal('fetch', mockFetchTree([]));
+		const { container } = render(DepartmentTreePicker);
+		await new Promise((r) => setTimeout(r, 20));
+
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await new Promise((r) => setTimeout(r, 20));
+
+		expect(container.querySelector('a')).toBeNull();
+		expect(container.textContent ?? '').toMatch(/administrator with user-management permission/i);
 		vi.unstubAllGlobals();
 	});
 

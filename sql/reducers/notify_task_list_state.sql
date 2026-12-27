@@ -17,20 +17,20 @@ BEGIN
       USING ERRCODE = 'BZ034', HINT = '{"type":"missing_list"}';
   END IF;
 
-  UPDATE task_lists SET state_seq = state_seq + 1, updated_at = now()
+  UPDATE public.task_lists SET state_seq = state_seq + 1, updated_at = now()
   WHERE id = p_list_id
   RETURNING state_seq INTO v_state;
   IF v_state IS NULL THEN RETURN 0; END IF;  -- list vanished mid-txn: nothing to push
 
   FOR v_mb IN
-    SELECT mb.id FROM task_list_members m
-    JOIN mailboxes mb ON mb.user_id = m.user_id AND mb.is_primary
+    SELECT mb.id FROM public.task_list_members m
+    JOIN public.mailboxes mb ON mb.user_id = m.user_id AND mb.is_primary
     WHERE m.list_id = p_list_id
   LOOP
-    PERFORM app_notify('task:' || v_mb,
+    PERFORM public.app_notify('task:' || v_mb,
       jsonb_build_object('event', 'tasklist_changed', 'list_id', p_list_id,
                          'task_id', p_task_id, 'list_state', v_state::TEXT)::TEXT);
   END LOOP;
   RETURN v_state;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

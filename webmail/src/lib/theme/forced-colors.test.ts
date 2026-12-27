@@ -95,6 +95,20 @@ function stripCssComments(css: string): string {
 	return css.replace(/\/\*[\s\S]*?\*\//g, '');
 }
 
+describe('route custom focus rings @media (forced-colors: active) contract', () => {
+	it('migration admin page maps custom focus-within/focus-visible rings to Highlight outlines', () => {
+		const pagePath = join(themeDir, '../../routes/admin/(mail)/migration/+page.svelte');
+		const src = readFileSync(pagePath, 'utf-8');
+		const style = stripCssComments(extractStyleBlock(src));
+		const block = extractMediaBlock(style, '@media (forced-colors: active)');
+		expect(block).not.toBe('');
+		expect(block).toContain('.csv-file-label:focus-within');
+		expect(block).toContain('.cancel-results:focus-visible');
+		expect(block).toMatch(/outline:\s*2px\s+solid\s+Highlight/);
+		expect(block).toMatch(/outline-offset:\s*2px/);
+	});
+});
+
 const uiPrimitives = readdirSync(uiDir)
 	.filter((f) => f.endsWith('.svelte'))
 	.sort();

@@ -265,30 +265,81 @@ export interface ChatWireEvent {
 export const listConversations = (opts?: HttpOptions) =>
 	chatFetch<{ conversations: Conversation[]; attachmentsEnabled: boolean }>('/conversations', opts);
 
-export const createChannel = (body: { name: string; topic?: string; visibility?: 'public' | 'private' }) =>
-	chatFetch<{ channelId: number }>('/channels', {
-		method: 'POST',
-		headers: JSON_HEADERS,
-		body: JSON.stringify(body),
-	});
+export class ChatReceiptError extends Error {
+	constructor(message = 'Invalid chat receipt') {
+		super(message);
+		this.name = 'ChatReceiptError';
+	}
+}
 
-export const openDM = (userIds: number[]) =>
-	chatFetch<{ channelId: number }>('/dm', {
-		method: 'POST',
-		headers: JSON_HEADERS,
-		body: JSON.stringify({ userIds }),
-	});
+function assertStillCurrent(stillCurrent?: () => boolean): void {
+	if (stillCurrent?.() === false) throw new DOMException('Operation expired', 'AbortError');
+}
+
+function assertRequestCurrent(opts?: Pick<HttpOptions, 'signal' | 'stillCurrent'>): void {
+	if (opts?.signal?.aborted || opts?.stillCurrent?.() === false) {
+		throw new DOMException('Chat request is no longer current', 'AbortError');
+	}
+}
+
+async function withCurrent<T>(
+	request: Promise<T>,
+	opts?: Pick<HttpOptions, 'signal' | 'stillCurrent'>,
+): Promise<T> {
+	let value: T;
+	try {
+		value = await request;
+	} catch (error) {
+		assertRequestCurrent(opts);
+		throw error;
+	}
+	assertRequestCurrent(opts);
+	return value;
+}
+
+const chatCommandResponse = (
+	path: string,
+	init: Omit<HttpOptions, 'stillCurrent'>,
+	stillCurrent?: () => boolean,
+): Promise<Response> =>
+	withCurrent(chatFetchResponse(path, { ...init, stillCurrent }), { stillCurrent });
+
+async function readChannelReceipt(
+	res: Response,
+	status: number,
+	stillCurrent?: () => boolean,
+): Promise<{ channelId: number }> {
+	assertStillCurrent(stillCurrent);
+	if (res.status !== status) throw new ChatReceiptError();
+	const body: unknown = await res.json().catch(() => null);
+	assertStillCurrent(stillCurrent);
+	const id = typeof body === 'object' && body !== null && !Array.isArray(body) && 'channelId' in body
+		? body.channelId : null;
+	if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) throw new ChatReceiptError();
+	return { channelId: id };
+}
+
+export const createChannel = async (
+	body: { name: string; topic?: string; visibility?: 'public' | 'private' },
+	stillCurrent?: () => boolean,
+) =>
+	readChannelReceipt(await chatCommandResponse('/channels', {
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body),
+	}, stillCurrent), 201, stillCurrent);
+
+export const openDM = async (userIds: number[], stillCurrent?: () => boolean) =>
+	readChannelReceipt(await chatCommandResponse('/dm', {
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ userIds }),
+	}, stillCurrent), 200, stillCurrent);
 
 /** POST /chat/dm/federated {remoteAddr} -> {channelId}. Pillar C1 Task 3 —
  *  the ONLY user path that starts a federated DM. 404s (via ChatError) while
  *  `feature.federation` is off; a peer domain that isn't locally allow-
  *  listed/enabled surfaces as a 403 (BZ204). */
-export const openFederatedDM = (remoteAddr: string) =>
-	chatFetch<{ channelId: number }>('/dm/federated', {
-		method: 'POST',
-		headers: JSON_HEADERS,
-		body: JSON.stringify({ remoteAddr }),
-	});
+export const openFederatedDM = async (remoteAddr: string, stillCurrent?: () => boolean) =>
+	readChannelReceipt(await chatCommandResponse('/dm/federated', {
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ remoteAddr }),
+	}, stillCurrent), 200, stillCurrent);
 
 // ── room federation (Pillar C2 Task 7) ───────────────────────────────────
 
@@ -347,9 +398,15 @@ export const removeFederationMember = (channelId: number, memberDomain: string) 
 export const getFederationRoomRoster = (channelId: number) =>
 	chatFetch<FederationRoomRoster>(`/channels/${channelId}/federation`);
 
-export const browseChannels = () => chatFetch<BrowseChannel[]>('/channels/browse');
+export async function browseChannels(opts?: Pick<HttpOptions, 'signal' | 'stillCurrent'>): Promise<BrowseChannel[]> {
+	return withCurrent(chatFetch<BrowseChannel[]>('/channels/browse', opts), opts);
+}
 
-export const joinChannel = (channelId: number) => chatFetchVoid(`/channels/${channelId}/join`, { method: 'POST' });
+export const joinChannel = async (channelId: number, stillCurrent?: () => boolean): Promise<void> => {
+	const res = await chatCommandResponse(`/channels/${channelId}/join`, { method: 'POST' }, stillCurrent);
+	assertStillCurrent(stillCurrent);
+	if (res.status !== 204) throw new ChatReceiptError();
+};
 
 /** `postPermission`/`broadcastPermission` (A3 QoL Task 8) ride the SAME PATCH
  *  route as name/topic/archived (channels.go's updateChannel, extended, not a
@@ -386,7 +443,8 @@ export const removeMember = (channelId: number, userId: number) =>
 
 // ── roster (Task 11) ─────────────────────────────────────────────────────
 
-export const listMembers = (channelId: number) => chatFetch<RosterMember[]>(`/channels/${channelId}/members`);
+export const listMembers = (channelId: number, opts?: Pick<HttpOptions, 'signal' | 'stillCurrent'>) =>
+	withCurrent(chatFetch<RosterMember[]>(`/channels/${channelId}/members`, opts), opts);
 
 export const searchMembers = (channelId: number, q: string) =>
 	chatFetch<RosterMember[]>(`/channels/${channelId}/members/search?q=${encodeURIComponent(q)}`);

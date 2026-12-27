@@ -17,7 +17,7 @@ ROLES = ("setjoin_app", "setjoin_owner", "setjoin_worker")
 _CANONICAL = {
     FIND: (
         "calendar_freebusy.sql",
-        "CREATE OR REPLACE FUNCTION calendar_find_free_slots(",
+        "CREATE OR REPLACE FUNCTION public.calendar_find_free_slots(",
     ),
     AVAIL: (
         "calendar_query_availability.sql",
@@ -39,7 +39,28 @@ def _canonical_source(signature):
     return text.split(marker, 1)[1].split("AS $$", 1)[1].split("$$", 1)[0]
 
 
-def _digest(signature):
+# V008 and V009 admit only their pinned bodies, even on a fixture that
+# replays reducers before applying the remaining ledger.
+_PRE_V019 = {
+    FIND: ("V008__continuous_calendar_windows.sql",
+           "2074e785f88244d6da4abe8b39426cee4347d4e66ac2221b45ad01ccb3225c3e"),
+    AVAIL: ("V009__calendar_availability.sql",
+            "662eba8f5516ce4ceb2cb72096a384bb21da38167b8baafe0806611716990874"),
+}
+
+
+def replay_pre_v019():
+    for signature, (filename, _) in _PRE_V019.items():
+        text = (REDUCERS.parent / "dbschema" / filename).read_text(encoding="utf-8")
+        marker = _CANONICAL[signature][1]
+        start = text.index(marker)
+        end = text.index(";", text.index("$$", text.index("AS $$", start) + 5))
+        yield text[start : end + 1]
+
+
+def _digest(signature, version):
+    if version < 19:
+        return _PRE_V019[signature][1]
     body = _canonical_source(signature)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
@@ -109,7 +130,7 @@ def before_ledger(version, find_oid, availability_oid=None):
             "invalid calendar availability routine identifier",
         )
     find_ref = f"{find_oid}::oid"
-    parts = [_delivered(FIND, find_ref, _digest(FIND), "setjoin_owner", False, "v")]
+    parts = [_delivered(FIND, find_ref, _digest(FIND, version), "setjoin_owner", False, "v")]
     if version == 8:
         if availability_oid is None:
             parts.append(f"to_regprocedure('{AVAIL}') IS NOT NULL")
@@ -126,7 +147,7 @@ def before_ledger(version, find_oid, availability_oid=None):
             else f"to_regprocedure('{AVAIL}')::oid"
         )
         parts.append(
-            _delivered(AVAIL, avail_ref, _digest(AVAIL), "setjoin_worker", True, "s")
+            _delivered(AVAIL, avail_ref, _digest(AVAIL, version), "setjoin_worker", True, "s")
         )
         parts.append(_settings_guard(avail_ref))
         parts.append(
@@ -216,7 +237,7 @@ def snapshot(dsn, *, version, historical=False):
         )
         prior = historical and version == 7 and signature == FIND
         _require(
-            row["digest"] == (OLD_FIND if prior else _digest(signature)),
+            row["digest"] == (OLD_FIND if prior else _digest(signature, version)),
             "calendar routine source digest mismatch",
         )
         if signature == AVAIL:

@@ -1,7 +1,13 @@
 # Office (F15, #270)
 
-The domain crate depends only on foundation crates. WOPI uses the SHA-256 of
-an opaque launch token, not a browser JWT. `office_wopi_file_query` resolves
+The Office domain uses foundation crates and three pure format libraries for
+[DOCX](#native-docx-version-handoff-1066), [XLSX](#pinned-xlsx-handoff-1067)
+and [PPTX](#pptx-version-handoff-1068) version handoffs.
+All three formats take the same transaction advisory lock per Drive space
+before registering chunks. This orders saves across files so two writers
+cannot both hold a shared space lock while upgrading it to charge quota.
+
+WOPI uses the SHA-256 of an opaque launch token. `office_wopi_file_query` resolves
 actor, file and live authority together; URL IDs never supply ownership.
 The HTTP edge is `crates/http-adapters/src/office.rs`. Office is mounted at `/api`.
 The gateway and curated apps use the same
@@ -16,6 +22,183 @@ checks configuration, permissions, audits and provider qualification.
 [office_recorded](../../../bins/setjoind/tests/office_recorded.rs) exercises
 live WOPI sessions with HTTPS discovery, storage and Drive revisions.
 
+## Desktop handoff (#1062)
+
+[`desktop_handoff`](src/desktop_handoff.rs) is a pure P04 library contract.
+It borrows bytes and performs no file copy, launch, write or database call.
+The [Electron launcher](../../../../clients/DOX.md#office-local-open-boundary-default-off)
+is unchanged. Real Windows Office LTSC 2024 launch, edit and reopen parity
+remain **pending**.
+
+Before copying or opening, call `admit` with the sealed P02 projection, the
+independent Drive head, trusted time and current policy. Only supply a grant
+for confirmed read, download, desktop edit and lock ownership. Resolve the
+installed suite, editor family, file identity and path containment in trusted
+code. Treat unknown classification as `UnclassifiedRestricted`. Only controlled
+destinations qualify for restricted, sensitive or unclassified-restricted files.
+The projection, grant and mirror must agree on the actor, space, node and base.
+Check the observed lock digest and expiry, name, size and SHA-256. Both legs
+require an editable [P01 package](../../mime/DOX.md#office-package-preflight-992)
+whose bytes, MIME and extension agree on DOCX, XLSX or PPTX.
+
+Retain the original `Handoff`. Call `verify_return` with fresh facts and the
+digest captured with the returned bytes. A changed head, concurrent online
+edits, revoked grant, changed session or fence, or expired lock refuses the
+return. Both outcomes record the original binding, observed head and SHA-256
+of the source, local copy and actual returned bytes. Preserve refused edits
+for recovery. A verified result still requires an atomic authority and base
+check before saving a new version. Never overwrite the original.
+
+Run `cargo test --locked -p setjoin-office --lib desktop_handoff` from `server/`.
+
+## P06 paragraph co-authoring (#1129)
+
+Create one [`coauthor::Room`](src/coauthor.rs) per account, space, node and
+unique document epoch. Supply stable IDs for qualified Word paragraphs only.
+Other families, empty selections and unknown or complex regions require
+sequential editing (`SequentialRequired`). The trusted host provides the
+active user and account, current time and live grant on every operation.
+Send revocation events to `revoke`. Reconnect checks the pinned grant and
+expiry and replaces the session before replaying queued edits.
+
+`flush` compares each paragraph's base independently. A stale edit or deletion
+returns a `Conflict` with both revisions and their originating sessions.
+`safe_exit` releases presence and returns only that author's confirmed,
+pending and conflicted revisions. Confirmation is in memory only. Durable
+saves, live WebSocket/CRDT transport and native Office co-authoring parity
+remain **pending**. No route or feature is enabled.
+
+Run `cargo test --locked -p setjoin-office --lib coauthor::` from `server/`.
+
+## External editor qualification and exit (#1063)
+
+[`external_editor`](src/external_editor.rs) is a pure P05 library. The trusted
+host supplies the environment, original binding, deadline and observations.
+Only `IsolatedQualification` can issue or verify a `QualificationReceipt`.
+Production rejects it. Never use probe evidence for activation, launch, save
+or as the source of production admission facts.
+
+At each callback independently resolve the Drive head, measure the file and
+record trusted time. Use `Binding::verify_callback` for the individual check.
+Call `qualify` with one ordered open, proposed save and close. The probe
+does not commit a version. The provider and generation,
+actor, space, node, version, lock identity, SHA-256 of the opaque lock bytes,
+exact expiry and policies must match the original pin. Reject expired locks,
+unauthorized Save As and empty or oversized files. The limit cannot exceed
+the WOPI 200 MiB bound. The saved size may change and must match at close.
+
+For each new session check `ProviderState::effective_enabled` with current
+facts for that provider revision. Only admin enablement, unexpired qualification
+and confirmed health together admit sessions. Supply `None` for a lost or
+revoked qualification. Never write the effective result back to `admin_enabled`.
+Reevaluate `active_session` for each active user on changes and at expiry.
+Writers may flush and close under fresh authority. Force read-only on loss of
+write access and evict on revoked or unknown read access. The host must enforce
+these decisions and recheck authority before any save.
+
+Run `cargo test --locked -p setjoin-office --lib external_editor` from `server/`.
+The [tests](src/external_editor/external_editor_tests.rs) use synthetic callbacks.
+No SQL or runtime wiring changes. Real WOPI provider and native Office LTSC 2024
+channel parity remain **pending**.
+
+## Offline recovery (#1065)
+
+[`offline::OfflineCopy`](src/offline.rs) models one document in memory.
+The trusted host supplies the active user and account, time and current
+offline policy on every call. Never source these from the document or renderer.
+Use `Denied` if permission is unknown. Admission requires an explicit grant
+for that owner, space, node and version, plus a writable P02 `Launch` matching
+the actor, file, version, byte count and SHA-256. P02 alone grants no offline
+access. The host must bind the account to the authenticated session.
+
+The original grant and confirmed bytes stay pinned. An owner mismatch
+blocks access before reporting any document state. Revocation and reaching
+the expiry timestamp permanently close that copy, including preview and
+upload. Revalidate policy on reconnect and discard borrowed views when
+the session changes. The engine cannot discover remote revocation offline.
+
+`stage` reserves simulated free space for a separate temporary write.
+`commit` verifies its digest before replacing the previous local edit.
+`recover` discards uncommitted bytes. A full disk or interrupted write
+leaves both committed slots intact. With a fresh writable projection,
+`reconnect` offers a modified edit only against its exact base. A changed
+version freezes both copies and returns both SHA-256 digests and version
+IDs. Use authorized `preview` to recover them. Only P02 can accept a save
+and resolve a race after the check.
+
+Run `cargo test --locked -p setjoin-office --lib offline::` in `server/`.
+The [tests](src/offline/offline_tests.rs) simulate failures. There is no
+filesystem, upload, SQL or desktop integration here. Feature defaults stay
+OFF. Real Windows desktop crash, disk-full and reconnect parity remain **pending**.
+
+## PPTX version handoff (#1068)
+
+`pptx_handoff` is a library entry point for [D01 edits](../../presentation-format/DOX.md) and P02 saves.
+No route or provider is enabled by this change. The host still gates access
+through `wopi_enabled`. Office features stay default-OFF. Playback, DOCX and
+spreadsheet engines are independent of this handoff.
+
+1. Obtain the sealed `Launch` with `projection`. Supply the requested Drive
+   version and downloaded bytes to `pptx_handoff::open`. The projection binds
+   actor, launch, session, fence, space and node. The version, PPTX MIME type,
+   write capability, byte count and source SHA-256 must match. The caller
+   retains its bytes on refusal. Surface D01's `ReadOnlyPresentation` with
+   its original bytes, digest and structured reasons before offering edits.
+2. Use `Editor::document` for D01 edits. Moving or duplicating a slide updates
+   section membership under D01's partition rules. `prepare` freezes the edit,
+   reopens the package, compares slides including text, hidden flags, section
+   order and IDs, and rejects changes to preserved parts. The manifest contains
+   ordered slides, count, sections, theme digests, a sorted part-name to SHA-256
+   map (including masters and layouts), and the exact package SHA-256.
+   Reopen a fresh projection after a successful save to edit the new base.
+3. Call `PreparedSave::save` with the matching authenticated principal, launch
+   token, stable operation key, optional raw WOPI lock and transaction ID.
+   The adapter hashes the lock and namespaces the key by actor within the
+   cohort. Changing bytes under the same key reaches `BZ326`. The original
+   base stays pinned even if another author has advanced the cohort.
+   P02 rechecks permissions, lease, fence and locks. A conflict receipt
+   identifies a separate recoverable branch. Replays preserve the version
+   and branch IDs. Retry the frozen save after a lost acknowledgement.
+
+D01's ZIP gate runs before in-memory part hashing. The handoff caps input
+and output at 32 MiB, entries at 1024, decompressed data at 64 MiB and
+each preserved part at 16 MiB. It allows up to 1000 slides and 1000 sections,
+1024 bytes per section name, 256 per section ID, 256 KiB of identity JSON
+and another 1 KiB for at most eight Drive chunk entries. The first entry
+carries the presentation JSON. V013 stores chunk references and version
+facts only. The returned receipt includes the identity JSON and a peer
+can regenerate it from the exact version bytes.
+
+Bounded PPTX saves use one
+`TxFactory` effect transaction. A transaction advisory lock serializes
+PPTX saves per space before shared upload locks can contend with quota
+updates. Registration takes Drive's chunk locks in digest order. An
+existing receipt or denied callback skips registration and still goes
+through `office_save_accept`. The trusted store callback must durably put
+or verify each content-addressed chunk before commit. A failed put rolls
+back database changes. Previously written immutable objects may remain
+after failure or an unknown commit. Never delete shared keys on retry.
+
+Run from `server/` with an external Cargo target directory.
+
+```sh
+cargo test --locked -p setjoin-office --lib
+REQUIRE_DB=1 cargo test --locked -p setjoin-office --test pptx_handoff
+```
+
+Use a disposable schema-loaded PG17 clone. `TEST_DB_DSN` supplies fixture
+privileges. Set `DB_APP_DSN` for constrained application-role coverage.
+Without it the fixture DSN also runs the handoff. The test creates synthetic
+users, a provider, a cohort and committed Drive versions in that clone.
+It uses an in-memory chunk store and leaves global feature flags unchanged.
+It checks peer reopen, stale saves, racing ACL-mode edits, branch recovery,
+replay, quota, failed storage, lock, revocation, expiry and fencing.
+
+Native PowerPoint LTSC 2024 parity, including embedded media round-trip,
+and live object storage remain **pending**. D01 rejects unsupported media,
+pictures, macros, charts and OLE before editing. Synthetic reopen tests
+cannot establish native parity.
+
 ## Qualified adapters
 
 `OfficeRoute` covers CheckFileInfo, chunk-stream GetFile, WOPI locks and PutFile.
@@ -27,9 +210,13 @@ permissions. Denials write a separate best-effort `console.denied` audit.
 Office provider configuration is organization-wide.
 
 All durable mutations call the existing Office/Drive reducers through scoped
-transactions. A chunk's transaction authorizes and takes the advisory lock,
+transactions. For HTTP PutFile, a chunk's transaction authorizes and takes the advisory lock,
 promotes its verified temporary object, calls the existing registration reducer,
-and commits. Final save is a separate `office_save_accept` transaction.
+and commits. Final save is a separate `office_save_accept` transaction (updated
+in `V013`): live node/provider/write authority (`BZ323`) is checked before
+session/lease/fence checks (`BZ324`), expired or stale WOPI locks fail closed
+(`BZ325`), `draining` stays `draining`, and stale conflict branches keep the
+shared cohort session on main.
 A lost commit returns 503 without an operation ID. Canonical bytes remain for
 recovery. Only temporary upload objects are removed. Saves use 4 MiB
 chunks, 200 MiB bound, lock hash and operation-key derivation.
@@ -65,3 +252,141 @@ unlock/relock, refresh and unlock, with business rows observed after each step.
 WOPI routing splits escaped URI segments before decoding the file ID.
 An encoded slash stays inside that ID and fails numeric parsing. Check for
 400 with no storage read or dispatch to the contents route.
+
+## Native DOCX version handoff (#1066)
+
+`docx_handoff` is a domain API for callers that already have a P02
+[`Launch`](src/lib.rs) and its downloaded bytes. It adds no route or provider
+and leaves all feature defaults unchanged. Check `wopi_enabled` before opening.
+The launch must allow writes and identify a DOCX by extension and MIME type.
+`DocxHandoff::open` verifies size and SHA-256 and pins the actor and base version
+from that projection. A newer projection must never replace the original base.
+Require an editable [P01 source](../../mime/DOX.md#office-package-preflight-992)
+before B01 opens the package and checks editability. P01 limits both input
+and prepared output to 20 MiB, 256 entries, 32 MiB expanded and a 100:1 compression ratio for
+entries larger than 64 KiB.
+Return `DocxError::Preflight` with the reasons if the package fails this check,
+including a document marked final in custom properties. The launch alone
+does not establish permission to export a copy.
+
+[B01](../../office-docx/DOX.md#contract) limits apply to input and output
+(32 MiB package, 512 entries, 64 MiB expanded, 8 MiB document XML). Only
+paragraph and run text edits are exposed. On open, the handoff reserves the
+actual uncompressed document XML size and caps named WordprocessingML prefixes
+at 64 UTF-8 bytes. Namespace URIs containing character references count as
+possible WordprocessingML bindings. Each edit charges the remaining XML budget
+for escaping, run markup, tabs and breaks using the longest possible prefix.
+Over-budget edits leave the document and budget unchanged.
+Review markup, anchors, comment parts and unknown
+objects are read-only in B01. Return the reasons and keep the original bytes.
+Editable review-package round trips and native Word qualification remain open.
+
+`prepare` runs P01 with the output size and digest before B01 reopens the
+package. It checks text and formatting before freezing the bytes.
+Retry the same prepared save and operation key after a lost response. Keys are
+scoped by authenticated actor inside the V013 cohort, with a separator forbidden
+in HTTP headers. This keeps another writer's receipt out of the replay path.
+
+`submit` binds the sealed principal, launch token, live feature gates and
+write capability. Native writers serialize per space before Drive registration
+and quota charging. The scoped effect transaction registers distinct chunks
+in digest order, submits the ordered 4 MiB manifest and pinned base to
+`office_save_accept`, then calls the supplied storage callback under the chunk
+locks before commit. The callback must durably promote and verify each slice
+at the supplied key within the effect deadline. A failure aborts all database
+effects. Preserve canonical objects on failure or unknown commit. V013 replay
+skips storage and rolls back transient claims before reporting the previous
+commit. The returned conflict bit identifies a branch even on a replay.
+If Drive deduplicates the same edit under a different operation key, its
+locked space change sequence stays unchanged. The adapter rejects that
+attempt and rolls back the extra receipt, claims and session update.
+
+Run `cargo test --locked -p setjoin-office --lib` for synthetic B01 cases.
+With a disposable [conformance database](../../../tests/conformance/DOX.md),
+run `REQUIRE_DB=1 cargo test --locked -p setjoin-office --test docx_handoff`.
+The test uses real V013 and Drive rows with an in-memory storage callback.
+It checks both refs and authors, retry counts, upload claims, ACL-only edits,
+revocation, quota and storage failures. Live object storage and Word reopen
+require separate verification.
+
+## Pinned XLSX handoff (#1067)
+
+[`xlsx_handoff`](src/xlsx_handoff.rs) is a library entry point for the
+[spreadsheet engine](../../spreadsheet/DOX.md). It adds no route or migration.
+Office feature flags stay default-OFF. Native Excel LTSC 2024 reopen,
+cross-sheet recalculation and save parity remain **pending**.
+
+1. Resolve `projection` using the launch token and load the projected content.
+   Pass the immutable `Launch`, selected Drive version ID and original bytes
+   to `Edit::open`. The pin records the launch, session, actor, file, base,
+   original SHA-256 and ordered sheet IDs and names. Size, digest, write
+   capability, XLSX MIME and extension must agree. Keep the original on any
+   `Refusal`. The editor never writes to its input.
+2. Use `set_value`, `set_formula`, `set_format` and `set_active_sheet` on
+   zero-based sheet positions. Each edit recalculates a private copy.
+   `insert_sheet`, `copy_sheet` and `move_sheet` first verify the expected
+   sheet list, then round-trip the candidate before adopting its new order.
+   Copy inserts after the source and refuses sheets that own structured
+   tables, pivot reports or charts, even when a linked chart is on another
+   sheet. Move takes a final index. `set_format` accepts up to 256 UTF-8
+   bytes per font name and 1024 per number format. Both `set_format` and
+   `set_value` (which can derive date and number styles) round-trip
+   the candidate before adoption, enforcing the 4 MiB uncompressed part limit
+   on the accumulated `xl/styles.xml`. Keep the original
+   launch pin for authorization. The manifest and receipt describe the output
+   sheet IDs and names. Both open and `prepare`
+   perform full engine recalculation before serialization and again on
+   reopen. Compare sheet order and IDs, active sheet, defined names, cell
+   addresses, formulas, typed values, style indices, resolved formats and
+   recomputed results.
+   Unsupported parts, protection, macros, cycles, formula errors and loss
+   of fidelity refuse editing or save. An imported formula cache proves nothing.
+3. Retain the immutable `Prepared` bytes and operation key through retries.
+   `Prepared::save` requires the matching user principal and launch token.
+   A scoped effect transaction orders XLSX saves by space before acquiring
+   shared registration locks and charging quota. The `XLSX_NEEDS_UPLOAD`
+   read avoids new claims for existing receipts and defers denials to V013.
+   Registration uses the projected target and epoch for ACL spaces.
+   `WOPI_SAVE_ACCEPT` always receives the original base and a chunk array
+   containing the computed digest, size and `xlsx` sheet snapshot. Drive
+   persists the chunk references and workbook bytes carry sheet identities.
+   The receipt returns the snapshot. Reopen reconstructs it from the bytes.
+4. Supply a trusted, idempotent storage callback. It must publish the exact
+   bytes to the supplied Drive content address within the effect deadline.
+   Promotion follows reducer acceptance under the chunk lock, before commit.
+   Storage failure rolls back database changes. Keep canonical objects on
+   uncertain commit and retry the same payload and key. Only `Committed`
+   confirms success. A conflict returns its own branch and version IDs.
+   Replay skips promotion, and changed content under that key fails with
+   `BZ326`. Reopen from a fresh projection for subsequent edits.
+
+The profile admits one 4 MiB Drive chunk, classic single-disk ZIP without
+comments, 128 entries, 4 MiB per part, 12 MiB expanded, 32 sheets, 8192
+cells and 4 MiB of expanded cell text. Large shared-string tables reduce
+the cell cap to bound worst-case text cloning to 64 MiB before parsing.
+Manifest and reducer reply bounds
+are 8 KiB and 4 KiB. Operation keys are limited to 200 bytes.
+
+Run `cargo test --locked -p setjoin-office --lib` in `server/` for the
+[synthetic workbook tests](src/xlsx_handoff/xlsx_handoff_tests.rs).
+For #994, the structural edit case inserts Cover, copies Input data to
+Backup, and moves Summary to the second position. A second synthetic
+editor changes Input data!A1 from 7 to 11. Expect Summary!A1 to change
+from 14 to 22, Backup!A1 to stay 7 and the blank Backup!B2 to retain
+bold percentage formatting. A rejected edit must leave the prior output
+unchanged. The web preview uses
+[`openpyxl_workbook.xlsx`](../../spreadsheet/tests/fixtures/openpyxl_workbook.xlsx)
+(SHA-256 `91b935c3bef30be1f938887e3d94f6e09cc368319bd887e953c134ea84514bd2`).
+Its saved tab is Data Set, with Amount in A1. These are synthetic expectations.
+For native comparison, use independent copies, record both build IDs,
+roles, language, region and settings, then reopen and edit in LTSC 2024.
+Record actual types, formats, tabs and dependencies before judging differences.
+
+The [live handoff test](tests/xlsx_handoff.rs) uses disposable PG17 with
+V013, `TEST_DB_DSN` for fixtures and `DB_APP_DSN` for application calls.
+Run `REQUIRE_DB=1 cargo test --locked -p setjoin-office --test xlsx_handoff`.
+It seeds a synthetic cohort without changing feature flags and uses an
+in-memory store for the object bytes. It exercises simultaneous saves,
+both refs, retries, reopen and further editing, quota, failed storage,
+permission revocation, fencing and lock rejection. It does not qualify S3
+or a native spreadsheet application.

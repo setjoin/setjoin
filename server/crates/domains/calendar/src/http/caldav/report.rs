@@ -269,10 +269,16 @@ async fn free_busy(
     };
     let raw: &str = row.try_get(0).map_err(|_| crate::invalid())?;
     #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Availability {
-        user_id: String,
-        intervals: Vec<super::ical::BusyInterval>,
+    #[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
+    enum Availability {
+        Known {
+            #[serde(rename = "userId")]
+            user_id: String,
+            intervals: Vec<super::ical::BusyInterval>,
+        },
+        Unknown {
+            intervals: (),
+        },
     }
     let results: Vec<Availability> = serde_json::from_str(raw).map_err(|_| crate::invalid())?;
     let owners = tx
@@ -289,14 +295,19 @@ async fn free_busy(
     let mut responses = vec![];
     for entry in results {
         // Only disclose the requested owner's availability.
-        if entry.user_id != want_owner {
+        let (user_id, intervals) = match entry {
+            Availability::Known { user_id, intervals } => (user_id, intervals),
+            // Withhold the response element. Empty VFREEBUSY would claim free time.
+            Availability::Unknown { intervals: () } => continue,
+        };
+        if user_id != want_owner {
             continue;
         }
         responses.push(xml::response(
             &format!("mailto:{email}"),
             vec![xml::property(
                 "calendar-data",
-                super::ical::vfreebusy(&entry.intervals),
+                super::ical::vfreebusy(&intervals),
             )],
             vec![],
             false,

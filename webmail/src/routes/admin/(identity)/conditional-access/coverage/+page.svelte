@@ -1,7 +1,7 @@
 <!-- coverage/+page.svelte — CA coverage report: Gaps + Shadowed.
      Load-bearing: ALL-CLEAR is a success state (ShieldCheck + green tone).
      ERROR must look nothing like all-clear (no silent false-positive). §5b design.
-     ponytail: no client-side filtering; server sends pre-sorted danger-first. -->
+     Keep service severity and show danger first. -->
 <svelte:options runes={true} />
 
 <script lang="ts">
@@ -51,6 +51,7 @@
 			const res = await adminFetch('/admin/conditional-access/coverage');
 			if (!res.ok) throw new Error(String(res.status));
 			report = await res.json() as CoverageReport;
+			report.gaps.sort((a, b) => Number(b.severity === 'danger') - Number(a.severity === 'danger'));
 			if (!report.gaps.length && !report.shadowed.length) {
 				phase = 'all_clear';
 				announce = t('admin.conditional_access.coverage.announce_clear');

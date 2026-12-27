@@ -64,7 +64,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     author.set_paragraph_runs(
         3,
         &[
-            RunDraft::keep("第一段：交付日期为 2027 年 3 月 31 日。", 0),
+            RunDraft::keep("第一段：交付日期为 2024 年 6 月 15 日。", 0),
             RunDraft::styled(
                 "（以正式签署页为准）",
                 RunStyle {

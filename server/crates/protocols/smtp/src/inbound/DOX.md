@@ -119,19 +119,32 @@ verification is disabled. Use the first resolvable recipient-domain trust
 pool and only the verified content. Revoked or blocklisted signers cannot
 authorize a calendar mutation.
 
-Check SPF and aligned full-body DKIM roles or the verified S/MIME signer
-against the relevant owner's domain. Inspect every signer `rfc822Name`.
-A positive DKIM `l=` cannot authenticate iMIP. REQUEST requires a body
-attendee who owns the envelope recipient's resolved mailbox. Charge the
-per-user budget before checking the primary mailbox, deduplication and
-import. Worker-only `rust_smtp_imip_*` reducers own these decisions.
-`rust_smtp_imip_request_apply` rechecks the primary mailbox and user and
-persists organizer, attendees, meeting status and exclusions. Occurrence
-CANCEL locks the organizer-bound copy. REPLY and series CANCEL call the
-calendar reducers.
+Authenticate occurrence REQUEST, revision-bearing REQUEST, delegated
+REQUEST and every CANCEL against the organizer or the explicit SENT-BY
+address. Require matching envelope SPF, aligned full-body DKIM or a
+verified S/MIME signer trusted for the receiving domain. Inspect every
+signer `rfc822Name`. Positive DKIM `l=` is insufficient. If SENT-BY is
+present, only that address can authorize the message. The worker checks
+and locks the live grant in the same transaction as the recipient change.
+A calendar write or admin grant covers only one occurrence of a unique
+public organizer series. For a whole-series REQUEST or CANCEL, the sender
+must be the organizer or hold `manage_calendar` or `full_access` on the
+organizer's mailbox. Lock mailboxes before calendars and events.
+
+The recipient gate still requires an attendee who owns the delivered
+envelope mailbox. Charge the per-user budget before primary selection and
+deduplication. Transport identity travels in the server-owned context.
+`rust_smtp_imip_request_apply` rechecks the recipient, owner, domain, zone
+and sequence. A first authenticated instance without a local series creates
+one standalone invitation. A conflicting organizer cannot reuse a known UID.
+An initial ordinary REQUEST at sequence zero retains the recipient gate.
+REPLY targets an existing attendee on the exact recipient copy. Occurrence
+CANCEL records the revision for that instant. Series CANCEL checks the
+incoming sequence independently for each matching domain and calendar.
 
 The 46 calendar scripts and additional boundary cases cover role checks,
 recurrence, the active and expired rate buckets, S/MIME and DKIM. Observe
 real LISTEN notifications and resolve generated IDs by UID, mailbox and
-occurrence. Compare every journal entry with multiplicity because independent
+occurrence. The oracle expects the worker's `calendar_occurrence_cancelled`
+audit immediately after `message_delivered` for an occurrence cancellation. Compare every journal entry with multiplicity because independent
 datatype counters may tie.

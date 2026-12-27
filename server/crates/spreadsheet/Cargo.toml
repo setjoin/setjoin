@@ -8,6 +8,7 @@ publish.workspace = true
 # Pure XLSX workbook engine slice for C01 (#994). No database, auth, network,
 # filesystem-mutation or runtime wiring; see DOX.md for the supported profile.
 [dependencies]
+regex = "=1.13.1"
 roxmltree = "=0.21.1"
 zip = { version = "=9.2.2", default-features = false, features = ["deflate-flate2"] }
 # zip's deflate-flate2 feature leaves the flate2 backend to the graph; this

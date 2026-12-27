@@ -114,6 +114,8 @@ uses `DAV_POLICY` (`Accept::AppPassword`, `GuestAppPasswords::Refuse`,
 
 ## Wave 1.4: Shared `GroupResolver`, Sealed Principals, and Unified `PolicyGate` (#542)
 
+Live mailbox minting checks enablement and lifecycle for the selected mailbox. Submit and general mutation remain separate capabilities.
+
 - **`groups::GroupResolver` (`crates/authz/src/groups.rs`)** resolves all three
   strictly disjoint group namespaces (`CaGroupId`, `DirectoryGroupId`,
   `DistributionGroupId` + `admin_scope_groups`) inside an `AppPool` user read

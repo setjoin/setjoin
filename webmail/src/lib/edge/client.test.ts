@@ -25,6 +25,7 @@ import {
 	getApplyStatus
 } from '$lib/api/rules';
 import { ProblemError } from '$lib/http';
+import { notesApi } from '$lib/notes/api';
 import { saveOfflineWindow } from '$lib/api/offline';
 
 describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
@@ -41,6 +42,22 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 
 	afterEach(() => {
 		vi.unstubAllGlobals();
+	});
+
+	it('passes strong Notes preconditions and a stable retry key through the transport', async () => {
+		const send = vi.mocked(fetch);
+		send.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		send.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		const key = crypto.randomUUID();
+		const api = notesApi(new AbortController().signal, key);
+		await api.revoke('book', '12', '"acl-0"');
+		await api.remove('page', 'file', '"page-7"');
+		expect(send.mock.calls[0][1]?.headers).toMatchObject({
+			'If-Match': '"acl-0"', 'Idempotency-Key': key
+		});
+		expect(send.mock.calls[1][1]?.headers).toMatchObject({
+			'If-Match': '"page-7"', 'Idempotency-Key': key
+		});
 	});
 
 	it('attaches DPoP proof header with method, htu, and ath via httpRequest', async () => {
@@ -382,7 +399,7 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 
 		await expect(deleteRule(12)).rejects.toThrow('Rule request failed (503)');
 
-		await expect(saveOfflineWindow('90d')).rejects.toThrow('Failed to save offline window');
+		await expect(saveOfflineWindow('90d', () => true)).rejects.toThrow('Failed to save offline window');
 	});
 
 	it('preserves openapi-fetch onRequest middleware header mutations', async () => {

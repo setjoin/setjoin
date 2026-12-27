@@ -7,6 +7,7 @@ const EXPECTED_APPS: readonly AppId[] = [
 	'calendar',
 	'contacts',
 	'tasks',
+	'notes',
 	'approvals',
 	'drive',
 	'chat',

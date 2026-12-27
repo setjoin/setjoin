@@ -10,7 +10,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 pub const WML: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-pub const FIXED_ZIP_TIME: (u16, u8, u8, u8, u8, u8) = (2026, 12, 23, 9, 30, 0);
+pub const FIXED_ZIP_TIME: (u16, u8, u8, u8, u8, u8) = (2024, 6, 15, 9, 30, 0);
 
 pub fn content_types() -> String {
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
@@ -127,7 +127,7 @@ pub fn contract_body() -> &'static str {
       <w:r><w:rPr><w:lang w:val="en-US" w:eastAsia="zh-CN"/></w:rPr><w:t xml:space="preserve">The parties agree to cooperate on the “星河” project.</w:t></w:r>
     </w:p>
     <w:p w14:paraId="1A2B3C4F">
-      <w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t xml:space="preserve">第一段：交付日期为 2027 年 3 月 31 日。</w:t></w:r>
+      <w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t xml:space="preserve">第一段：交付日期为 2024 年 6 月 15 日。</w:t></w:r>
     </w:p>
     <w:p/>
     <w:p>
@@ -224,7 +224,7 @@ pub fn raw_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
 /// entry. Used only to craft forged-size inputs where the header disagrees
 /// with the real payload length.
 pub fn raw_stored_zip_with_uncompressed_sizes(entries: &[(String, Vec<u8>, u32)]) -> Vec<u8> {
-    let date: u16 = ((2026u16 - 1980) << 9) | (12 << 5) | 23;
+    let date: u16 = ((2024u16 - 1980) << 9) | (6 << 5) | 15;
     let time: u16 = (9 << 11) | (30 << 5);
     let mut out = Vec::new();
     let mut central = Vec::new();

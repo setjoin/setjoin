@@ -7,15 +7,58 @@
 //! (`booking_*`, `calendar_free_busy_multi`); this crate only calls them the way
 //! frozen Go does and returns their JSON text unchanged.
 #![forbid(unsafe_code)]
+pub mod attendee_limit_guard;
 pub mod booking_mail;
+pub mod booking_slots;
+pub mod busy_slot_privacy_guard;
+pub mod caldav_etag_cas_guard;
 pub mod carddav;
+pub mod contact_dedup;
 pub mod contacts;
 pub mod dav;
+pub mod delegate_acl;
+pub mod delegate_booking_audit;
+pub mod delegate_window_cap;
+pub mod delegated_series_edit_guard;
+pub mod freebusy_cache_guard;
+pub mod freebusy_horizon_guard;
+pub mod freebusy_publish_scope_guard;
+pub mod freebusy_sharing_policy;
 pub mod http;
+pub mod ical_alarm_cap_guard;
+pub mod ical_uid_dedup;
 mod ical_wire;
+pub mod ics_import_sanitizer_guard;
+pub mod ics_organizer_guard;
 pub mod imip;
+pub mod invite_flood_guard;
+pub mod invite_rsvp_scope_guard;
+pub mod meeting_forward_guard;
+pub mod meeting_series_exceptions;
+pub mod org_freebusy;
+pub mod recurrence_depth_cap;
+pub mod recurrence_dst;
+pub mod recurrence_expansion_cap;
+pub mod reminder_planner;
+pub mod reminder_snooze_cap_guard;
+pub mod resource_auto_accept;
+pub mod resource_book_window;
+pub mod resource_booking_itip;
+pub mod resource_conflict_window_guard;
+pub mod room_conflict_resolver;
+pub mod room_equipment_buffer;
+pub mod room_policy;
+pub mod rsvp_authority_guard;
+pub mod scheduling_engine;
+pub mod series_dst_verifier;
 pub mod sql;
+pub mod sync_token_guard;
+pub mod task_dependency_dag;
+pub mod tz_cache_guard;
+pub mod vcard_merge;
+pub mod vtimezone_validator;
 pub mod worker;
+pub mod working_hours_plan;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{CalendarCapability, TxFactory, UserPrincipal};

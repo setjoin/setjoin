@@ -1,0 +1,933 @@
+//! ActiveSync FolderHierarchy (MS-ASWBXML page 7). Decode one request, then
+//! validate it against the authorized mailbox snapshot and device cursor.
+//! The host stages a fresh key with the mailbox operation and commits both
+//! only after response encoding succeeds. This module holds no device state.
+//! This profile accepts opaque IDs up to 256 bytes, display names up to
+//! 256 Unicode scalar values, and canonical unsigned decimal sync keys.
+#![forbid(unsafe_code)]
+
+pub use crate::eas_sync::SyncKey;
+use crate::wbxml::{self, Document, Element, Node};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The synthetic root does not count toward either limit. A full response
+/// with one Add per folder also fits the WBXML node budget.
+pub const MAX_FOLDERS: usize = 4096;
+pub const MAX_DEPTH: usize = 64;
+const ROOT: &str = "0";
+const PAGE: u8 = 7;
+const DISPLAY_NAME: u8 = 0x07;
+const SERVER_ID: u8 = 0x08;
+const PARENT_ID: u8 = 0x09;
+const TYPE: u8 = 0x0a;
+const STATUS: u8 = 0x0c;
+const CHANGES: u8 = 0x0e;
+const ADD: u8 = 0x0f;
+const DELETE: u8 = 0x10;
+const UPDATE: u8 = 0x11;
+const SYNC_KEY: u8 = 0x12;
+const FOLDER_CREATE: u8 = 0x13;
+const FOLDER_DELETE: u8 = 0x14;
+const FOLDER_UPDATE: u8 = 0x15;
+const FOLDER_SYNC: u8 = 0x16;
+const COUNT: u8 = 0x17;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Wbxml(wbxml::Error),
+    Malformed,
+    InvalidId,
+    InvalidDisplayName,
+    InvalidType,
+    InvalidSyncKey,
+    InvalidNextKey,
+    DuplicateId,
+    FolderNotFound,
+    ParentNotFound,
+    ProtectedFolder,
+    Cycle,
+    TooDeep,
+    TooManyFolders,
+}
+
+impl Error {
+    /// FolderHierarchy Status codes differ from AirSync collection codes.
+    pub fn status(self) -> u8 {
+        match self {
+            Self::ProtectedFolder => 3,
+            Self::FolderNotFound => 4,
+            Self::ParentNotFound => 5,
+            Self::InvalidNextKey | Self::TooManyFolders | Self::DuplicateId => 6,
+            Self::InvalidSyncKey => 9,
+            _ => 10,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Folder<'a> {
+    pub server_id: &'a str,
+    pub parent_id: &'a str,
+    pub display_name: &'a str,
+    /// Authoritative MS-ASCMD Type, independent of the localized name.
+    pub folder_type: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Request<'a> {
+    pub sync_key: SyncKey,
+    pub command: Command<'a>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command<'a> {
+    FolderSync,
+    FolderCreate {
+        parent_id: &'a str,
+        display_name: &'a str,
+        folder_type: u8,
+    },
+    FolderUpdate {
+        server_id: &'a str,
+        parent_id: &'a str,
+        display_name: &'a str,
+    },
+    FolderDelete {
+        server_id: &'a str,
+    },
+}
+
+fn check_id(id: &str, parent: bool) -> Result<(), Error> {
+    if (!parent && id == ROOT)
+        || id.len() > 256
+        || id.trim().is_empty()
+        || id.contains(char::is_control)
+    {
+        return Err(Error::InvalidId);
+    }
+    Ok(())
+}
+
+fn check_name(name: &str) -> Result<(), Error> {
+    if name.trim().is_empty() || name.contains(char::is_control) || name.chars().count() > 256 {
+        return Err(Error::InvalidDisplayName);
+    }
+    Ok(())
+}
+
+// Borrow static decimal text when building a tree of WBXML nodes.
+fn type_text(folder_type: u8) -> Result<&'static str, Error> {
+    const TYPES: [&str; 19] = [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+        "17", "18", "19",
+    ];
+    usize::from(folder_type)
+        .checked_sub(1)
+        .and_then(|i| TYPES.get(i))
+        .copied()
+        .ok_or(Error::InvalidType)
+}
+
+// Only generic and user-created types are mutable. Treat unknown type 18
+// conservatively alongside the default folders and recipient cache (19).
+fn is_protected_folder_type(folder_type: u8) -> bool {
+    matches!(folder_type, 2..=11 | 18 | 19)
+}
+
+impl Command<'_> {
+    fn tag(self) -> u8 {
+        match self {
+            Self::FolderSync => FOLDER_SYNC,
+            Self::FolderCreate { .. } => FOLDER_CREATE,
+            Self::FolderUpdate { .. } => FOLDER_UPDATE,
+            Self::FolderDelete { .. } => FOLDER_DELETE,
+        }
+    }
+
+    fn check_fields(self) -> Result<(), Error> {
+        match self {
+            Self::FolderSync => Ok(()),
+            Self::FolderCreate {
+                parent_id,
+                display_name,
+                folder_type,
+            } => {
+                // Generic and user-created folders only.
+                if !matches!(folder_type, 1 | 12..=17) {
+                    return Err(Error::InvalidType);
+                }
+                check_id(parent_id, true)?;
+                check_name(display_name)
+            }
+            Self::FolderUpdate {
+                server_id,
+                parent_id,
+                display_name,
+            } => {
+                check_id(server_id, false)?;
+                check_id(parent_id, true)?;
+                check_name(display_name)
+            }
+            Self::FolderDelete { server_id } => check_id(server_id, false),
+        }
+    }
+}
+
+fn decimal<T: std::str::FromStr>(value: &str) -> Result<T, Error> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) || (value.len() > 1 && value.starts_with('0')) {
+        return Err(Error::Malformed);
+    }
+    value.parse().map_err(|_| Error::Malformed)
+}
+
+// Every field is required once. Accept either WBXML string representation,
+// but reject mixed content, wrong code pages and unrecognized extensions.
+fn fields<'a, const N: usize>(doc: &Document<'a>, tags: [u8; N]) -> Result<[&'a str; N], Error> {
+    if doc.root.children.len() != N {
+        return Err(Error::Malformed);
+    }
+    let mut values = [""; N];
+    for child in &doc.root.children {
+        let Node::Element(field) = child else {
+            return Err(Error::Malformed);
+        };
+        let (_, slot) = tags
+            .iter()
+            .zip(&mut values)
+            .find(|(tag, _)| field.page == PAGE && field.tag == **tag)
+            .ok_or(Error::Malformed)?;
+        if !slot.is_empty() {
+            return Err(Error::Malformed);
+        }
+        *slot = match field.children.as_slice() {
+            [Node::Text(s)] => *s,
+            [Node::TableString(offset)] => doc.table_string(*offset).map_err(Error::Wbxml)?,
+            _ => return Err(Error::Malformed),
+        };
+        if slot.is_empty() {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(values)
+}
+
+fn element(tag: u8, children: Vec<Node<'_>>) -> Element<'_> {
+    Element {
+        page: PAGE,
+        tag,
+        children,
+    }
+}
+
+fn value(tag: u8, text: &str) -> Node<'_> {
+    Node::Element(element(tag, vec![Node::Text(text)]))
+}
+
+fn encode(tag: u8, children: Vec<Node<'_>>) -> Result<Vec<u8>, Error> {
+    wbxml::encode(&Document {
+        string_table: "",
+        root: element(tag, children),
+    })
+    .map_err(Error::Wbxml)
+}
+
+impl<'a> Request<'a> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
+        let doc = wbxml::decode(bytes).map_err(Error::Wbxml)?;
+        if doc.root.page != PAGE {
+            return Err(Error::Malformed);
+        }
+        let (key, command) = match doc.root.tag {
+            FOLDER_SYNC => {
+                let [key] = fields(&doc, [SYNC_KEY])?;
+                (key, Command::FolderSync)
+            }
+            FOLDER_CREATE => {
+                let [key, parent_id, display_name, kind] =
+                    fields(&doc, [SYNC_KEY, PARENT_ID, DISPLAY_NAME, TYPE])?;
+                (
+                    key,
+                    Command::FolderCreate {
+                        parent_id,
+                        display_name,
+                        folder_type: decimal(kind)?,
+                    },
+                )
+            }
+            FOLDER_UPDATE => {
+                let [key, server_id, parent_id, display_name] =
+                    fields(&doc, [SYNC_KEY, SERVER_ID, PARENT_ID, DISPLAY_NAME])?;
+                (
+                    key,
+                    Command::FolderUpdate {
+                        server_id,
+                        parent_id,
+                        display_name,
+                    },
+                )
+            }
+            FOLDER_DELETE => {
+                let [key, server_id] = fields(&doc, [SYNC_KEY, SERVER_ID])?;
+                (key, Command::FolderDelete { server_id })
+            }
+            _ => return Err(Error::Malformed),
+        };
+        let sync_key = SyncKey(decimal(key)?);
+        command.check_fields()?;
+        Ok(Self { sync_key, command })
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        self.command.check_fields()?;
+        let key = self.sync_key.0.to_string();
+        let mut fields = vec![value(SYNC_KEY, &key)];
+        match self.command {
+            Command::FolderSync => {}
+            Command::FolderCreate {
+                parent_id,
+                display_name,
+                folder_type,
+            } => fields.extend([
+                value(PARENT_ID, parent_id),
+                value(DISPLAY_NAME, display_name),
+                value(TYPE, type_text(folder_type)?),
+            ]),
+            Command::FolderUpdate {
+                server_id,
+                parent_id,
+                display_name,
+            } => fields.extend([
+                value(SERVER_ID, server_id),
+                value(PARENT_ID, parent_id),
+                value(DISPLAY_NAME, display_name),
+            ]),
+            Command::FolderDelete { server_id } => fields.push(value(SERVER_ID, server_id)),
+        }
+        encode(self.command.tag(), fields)
+    }
+}
+
+impl Folder<'_> {
+    fn check_fields(self) -> Result<(), Error> {
+        check_id(self.server_id, false)?;
+        check_id(self.parent_id, true)?;
+        check_name(self.display_name)?;
+        type_text(self.folder_type)?;
+        Ok(())
+    }
+}
+
+type Hierarchy<'a> = BTreeMap<&'a str, Folder<'a>>;
+
+// A bounded iterative walk also handles unordered snapshots and components
+// disconnected from the root. Never recurse down a client-supplied chain.
+fn path<'a>(folders: &Hierarchy<'a>, mut id: &'a str) -> Result<Vec<&'a str>, Error> {
+    let mut seen = Vec::new();
+    while id != ROOT {
+        if seen.contains(&id) {
+            return Err(Error::Cycle);
+        }
+        if seen.len() >= MAX_DEPTH {
+            return Err(Error::TooDeep);
+        }
+        seen.push(id);
+        id = folders.get(id).ok_or(Error::ParentNotFound)?.parent_id;
+    }
+    Ok(seen)
+}
+
+fn hierarchy<'a>(folders: &[Folder<'a>], deleting: Option<&str>) -> Result<Hierarchy<'a>, Error> {
+    if folders.len() > MAX_FOLDERS {
+        return Err(Error::TooManyFolders);
+    }
+    let mut index = Hierarchy::new();
+    for &folder in folders {
+        folder.check_fields()?;
+        if index.insert(folder.server_id, folder).is_some() {
+            return Err(Error::DuplicateId);
+        }
+    }
+    for folder in folders {
+        let ancestors = path(&index, folder.server_id)?;
+        // The path includes the folder itself and every parent up to the root.
+        if is_protected_folder_type(folder.folder_type)
+            && deleting.is_some_and(|id| ancestors.contains(&id))
+        {
+            return Err(Error::ProtectedFolder);
+        }
+    }
+    Ok(index)
+}
+
+/// Validate an entire server snapshot, including disconnected components.
+pub fn validate_hierarchy(folders: &[Folder<'_>]) -> Result<(), Error> {
+    hierarchy(folders, None).map(|_| ())
+}
+
+/// Only a validated command can emit a successful response. FolderSync
+/// resolves changes against the same snapshot that passed validation.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Validated<'a> {
+    request: Request<'a>,
+    index: Hierarchy<'a>,
+}
+
+impl<'a> Request<'a> {
+    /// Compare with the device's current hierarchy cursor, zero only at
+    /// initialization or after explicit reset. Validation consumes no keys.
+    pub fn validate(
+        &self,
+        expected: SyncKey,
+        folders: &[Folder<'a>],
+    ) -> Result<Validated<'a>, Error> {
+        if self.sync_key != expected || (expected.0 == 0 && self.command != Command::FolderSync) {
+            return Err(Error::InvalidSyncKey);
+        }
+        if expected.0 == u64::MAX {
+            return Err(Error::InvalidNextKey);
+        }
+        self.command.check_fields()?;
+        let deleting = match self.command {
+            Command::FolderDelete { server_id } => Some(server_id),
+            _ => None,
+        };
+        let mut index = hierarchy(folders, deleting)?;
+        match self.command {
+            Command::FolderSync => {}
+            Command::FolderCreate { parent_id, .. } => {
+                if index.len() >= MAX_FOLDERS {
+                    return Err(Error::TooManyFolders);
+                }
+                if path(&index, parent_id)?.len() >= MAX_DEPTH {
+                    return Err(Error::TooDeep);
+                }
+            }
+            Command::FolderUpdate {
+                server_id,
+                parent_id,
+                ..
+            } => {
+                let folder = index.get_mut(server_id).ok_or(Error::FolderNotFound)?;
+                if is_protected_folder_type(folder.folder_type) {
+                    return Err(Error::ProtectedFolder);
+                }
+                folder.parent_id = parent_id;
+                // Moving an interior node can overflow the limit at a leaf.
+                for folder in folders {
+                    path(&index, folder.server_id)?;
+                }
+            }
+            Command::FolderDelete { server_id } => {
+                if !index.contains_key(server_id) {
+                    return Err(Error::FolderNotFound);
+                }
+            }
+        }
+        Ok(Validated {
+            request: *self,
+            index,
+        })
+    }
+
+    /// Status 9 advertises a reset without disclosing the current cursor.
+    pub fn encode_error(&self, error: Error) -> Result<Vec<u8>, Error> {
+        let status = error.status().to_string();
+        let mut fields = vec![value(STATUS, &status)];
+        if error == Error::InvalidSyncKey {
+            fields.push(value(SYNC_KEY, "0"));
+        }
+        encode(self.command.tag(), fields)
+    }
+}
+
+/// One net change per ServerId. Deleted IDs are absent from the snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Change<'a> {
+    Add(&'a str),
+    Update(&'a str),
+    Delete(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Success<'a> {
+    /// Full Add list for key zero, otherwise the authorized delta.
+    Changes(&'a [Change<'a>]),
+    Created(&'a str),
+    /// FolderUpdate and FolderDelete return only Status and SyncKey.
+    Done,
+}
+
+fn changes_node<'a>(
+    index: &Hierarchy<'a>,
+    changes: &[Change<'a>],
+    count: &'a str,
+    full: bool,
+) -> Result<Node<'a>, Error> {
+    if changes.len() > MAX_FOLDERS {
+        return Err(Error::TooManyFolders);
+    }
+    if full && changes.len() != index.len() {
+        return Err(Error::Malformed);
+    }
+    let mut seen = BTreeSet::new();
+    let mut children = vec![value(COUNT, count)];
+    for &change in changes {
+        let (tag, id) = match change {
+            Change::Add(id) => (ADD, id),
+            Change::Update(id) if !full => (UPDATE, id),
+            Change::Delete(id) if !full => (DELETE, id),
+            _ => return Err(Error::Malformed),
+        };
+        check_id(id, false)?;
+        if !seen.insert(id) {
+            return Err(Error::DuplicateId);
+        }
+        let entry = if tag == DELETE {
+            if index.contains_key(id) {
+                return Err(Error::Malformed);
+            }
+            element(DELETE, vec![value(SERVER_ID, id)])
+        } else {
+            let folder = index.get(id).ok_or(Error::FolderNotFound)?;
+            element(
+                tag,
+                vec![
+                    value(SERVER_ID, folder.server_id),
+                    value(PARENT_ID, folder.parent_id),
+                    value(DISPLAY_NAME, folder.display_name),
+                    value(TYPE, type_text(folder.folder_type)?),
+                ],
+            )
+        };
+        children.push(Node::Element(entry));
+    }
+    Ok(Node::Element(element(CHANGES, children)))
+}
+
+impl Validated<'_> {
+    /// Supply a staged key from the shared device issuer. Other collections
+    /// may have consumed intervening keys. Validate before applying any write.
+    pub fn encode_success(&self, next: SyncKey, result: Success<'_>) -> Result<Vec<u8>, Error> {
+        if next.0 <= self.request.sync_key.0 {
+            return Err(Error::InvalidNextKey);
+        }
+        let key = next.0.to_string();
+        let mut fields = vec![value(STATUS, "1"), value(SYNC_KEY, &key)];
+        let count;
+        match (self.request.command, result) {
+            (Command::FolderSync, Success::Changes(changes)) => {
+                count = changes.len().to_string();
+                fields.push(changes_node(
+                    &self.index,
+                    changes,
+                    &count,
+                    self.request.sync_key.0 == 0,
+                )?);
+            }
+            (Command::FolderCreate { .. }, Success::Created(id)) => {
+                check_id(id, false)?;
+                if self.index.contains_key(id) {
+                    return Err(Error::DuplicateId);
+                }
+                fields.push(value(SERVER_ID, id));
+            }
+            (Command::FolderUpdate { .. } | Command::FolderDelete { .. }, Success::Done) => {}
+            _ => return Err(Error::Malformed),
+        }
+        encode(self.request.command.tag(), fields)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: SyncKey = SyncKey(7);
+    const SYNC: Request<'static> = Request {
+        sync_key: KEY,
+        command: Command::FolderSync,
+    };
+    const INITIAL: Request<'static> = Request {
+        sync_key: SyncKey(0),
+        ..SYNC
+    };
+
+    fn folder<'a>(server_id: &'a str, parent_id: &'a str) -> Folder<'a> {
+        Folder {
+            server_id,
+            parent_id,
+            display_name: "Projects",
+            folder_type: 12,
+        }
+    }
+
+    fn create<'a>(parent_id: &'a str, display_name: &'a str) -> Request<'a> {
+        Request {
+            command: Command::FolderCreate {
+                parent_id,
+                display_name,
+                folder_type: 12,
+            },
+            ..SYNC
+        }
+    }
+
+    fn update<'a>(server_id: &'a str, parent_id: &'a str) -> Request<'a> {
+        Request {
+            command: Command::FolderUpdate {
+                server_id,
+                parent_id,
+                display_name: "Renamed",
+            },
+            ..SYNC
+        }
+    }
+
+    fn delete(server_id: &str) -> Request<'_> {
+        Request {
+            command: Command::FolderDelete { server_id },
+            ..SYNC
+        }
+    }
+
+    #[test]
+    fn canonical_page_seven_requests_and_truncation() {
+        let initial = b"\x03\x01\x6a\0\0\x07\x56\x52\x030\0\x01\x01";
+        assert_eq!(INITIAL.encode().unwrap(), initial);
+        let table_key = b"\x03\x01\x6a\x020\0\0\x07\x56\x52\x83\0\x01\x01";
+        assert_eq!(Request::decode(table_key), Ok(INITIAL));
+        for (request, token) in [
+            (INITIAL, 0x56),
+            (create("0", "旅行 & <x>"), 0x53),
+            (update("a", "0"), 0x55),
+            (delete("a"), 0x54),
+        ] {
+            let bytes = request.encode().unwrap();
+            assert_eq!(bytes.get(6), Some(&token));
+            assert_eq!(Request::decode(&bytes), Ok(request));
+            for len in 0..bytes.len() {
+                assert!(Request::decode(bytes.get(..len).unwrap()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_foreign_pages_duplicate_fields_bad_numbers_and_trailing_data() {
+        for bytes in [
+            &b"\x03\x01\x6a\0\0\x06\x56\x52\x037\0\x01\x01"[..],
+            b"\x03\x01\x6a\0\0\x07\x56\0\0\x52\x037\0\x01\x01",
+            b"\x03\x01\x6a\0\0\x07\x56\x52\xc3\x017\x01\x01",
+            b"\x03\x01\x6a\0\0\x07\x56\x52\x037\0\x01\x01\x01",
+        ] {
+            assert!(Request::decode(bytes).is_err());
+        }
+        for key in ["", "00", "+7", "-1", " 7", "18446744073709551616"] {
+            let bytes = encode(FOLDER_SYNC, vec![value(SYNC_KEY, key)]).unwrap();
+            assert_eq!(Request::decode(&bytes), Err(Error::Malformed));
+        }
+        for extra in [SYNC_KEY, DISPLAY_NAME, TYPE] {
+            let bytes =
+                encode(FOLDER_DELETE, vec![value(SYNC_KEY, "7"), value(extra, "7")]).unwrap();
+            assert_eq!(Request::decode(&bytes), Err(Error::Malformed));
+        }
+        let invalid = encode(
+            FOLDER_CREATE,
+            vec![
+                value(SYNC_KEY, "7"),
+                value(PARENT_ID, "0"),
+                value(DISPLAY_NAME, "New"),
+                value(TYPE, "2"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(Request::decode(&invalid), Err(Error::InvalidType));
+    }
+
+    #[test]
+    fn cursor_mismatch_never_returns_a_fresh_key() {
+        assert!(INITIAL.validate(SyncKey(0), &[]).is_ok());
+        assert_eq!(INITIAL.validate(KEY, &[]), Err(Error::InvalidSyncKey));
+        for req in [SYNC, create("0", "New"), update("a", "0"), delete("a")] {
+            for expected in [SyncKey(0), SyncKey(6), SyncKey(8)] {
+                assert_eq!(req.validate(expected, &[]), Err(Error::InvalidSyncKey));
+            }
+            let valid = req.validate(KEY, &[folder("a", "0")]).unwrap();
+            for next in [SyncKey(0), SyncKey(6), KEY] {
+                assert_eq!(
+                    valid.encode_success(next, Success::Done),
+                    Err(Error::InvalidNextKey)
+                );
+            }
+        }
+        let zero_write = Request {
+            sync_key: SyncKey(0),
+            ..delete("a")
+        };
+        assert_eq!(
+            zero_write.validate(SyncKey(0), &[folder("a", "0")]),
+            Err(Error::InvalidSyncKey)
+        );
+        let last = Request {
+            sync_key: SyncKey(u64::MAX),
+            ..SYNC
+        };
+        assert_eq!(
+            last.validate(last.sync_key, &[]),
+            Err(Error::InvalidNextKey)
+        );
+        assert_eq!(
+            SYNC.encode_error(Error::InvalidSyncKey).unwrap(),
+            b"\x03\x01\x6a\0\0\x07\x56\x4c\x039\0\x01\x52\x030\0\x01\x01"
+        );
+    }
+
+    #[test]
+    fn moves_check_descendants_and_disconnected_components() {
+        let folders = [folder("c", "b"), folder("b", "a"), folder("a", "0")];
+        assert_eq!(validate_hierarchy(&folders), Ok(()));
+        for parent in ["a", "b", "c"] {
+            assert_eq!(
+                update("a", parent).validate(KEY, &folders),
+                Err(Error::Cycle)
+            );
+        }
+        assert!(update("b", "0").validate(KEY, &folders).is_ok());
+        assert_eq!(
+            update("b", "d").validate(KEY, &folders),
+            Err(Error::ParentNotFound)
+        );
+        assert_eq!(
+            create("d", "New").validate(KEY, &folders),
+            Err(Error::ParentNotFound)
+        );
+        for req in [update("d", "0"), delete("d")] {
+            assert_eq!(req.validate(KEY, &folders), Err(Error::FolderNotFound));
+        }
+        assert_eq!(
+            validate_hierarchy(&[folder("a", "0"), folder("b", "c"), folder("c", "b")]),
+            Err(Error::Cycle)
+        );
+        assert_eq!(
+            validate_hierarchy(&[folder("a", "0"); 2]),
+            Err(Error::DuplicateId)
+        );
+        assert_eq!(
+            validate_hierarchy(&[folder("a", "x")]),
+            Err(Error::ParentNotFound)
+        );
+        assert_eq!(
+            validate_hierarchy(&[folder("0", "0")]),
+            Err(Error::InvalidId)
+        );
+    }
+
+    #[test]
+    fn caps_include_new_children_and_the_deepest_moved_leaf() {
+        let ids: Vec<_> = (0..=MAX_FOLDERS).map(|i| i.to_string()).collect();
+        let mut folders: Vec<_> = ids
+            .iter()
+            .zip(ids.iter().skip(1))
+            .take(MAX_DEPTH)
+            .map(|(parent, id)| folder(id, parent))
+            .collect();
+        assert_eq!(validate_hierarchy(&folders), Ok(()));
+        let leaf = folders.last().unwrap().server_id;
+        assert_eq!(
+            create(leaf, "New").validate(KEY, &folders),
+            Err(Error::TooDeep)
+        );
+        let parent = folders.last().unwrap().parent_id;
+        assert!(create(parent, "New").validate(KEY, &folders).is_ok());
+        folders.extend([folder("a", "0"), folder("b", "a")]);
+        assert_eq!(
+            update("a", parent).validate(KEY, &folders),
+            Err(Error::TooDeep)
+        );
+        folders.push(folder("x", leaf));
+        assert_eq!(validate_hierarchy(&folders), Err(Error::TooDeep));
+
+        let mut flat: Vec<_> = ids.iter().skip(1).map(|id| folder(id, "0")).collect();
+        let full = INITIAL.validate(SyncKey(0), &flat).unwrap();
+        let changes: Vec<_> = flat.iter().map(|f| Change::Add(f.server_id)).collect();
+        assert!(full.encode_success(KEY, Success::Changes(&changes)).is_ok());
+        assert_eq!(
+            create("0", "New").validate(KEY, &flat),
+            Err(Error::TooManyFolders)
+        );
+        flat.push(folder("extra", "0"));
+        assert_eq!(validate_hierarchy(&flat), Err(Error::TooManyFolders));
+    }
+
+    #[test]
+    fn protected_folders_reject_deletion_rename_and_move_with_status_three() {
+        for folder_type in (2..=11).chain([18, 19]) {
+            let system = Folder {
+                folder_type,
+                display_name: "Localized",
+                ..folder("f", "p")
+            };
+            let folders = [folder("p", "0"), system, folder("user", "f")];
+            let reparent = Request {
+                command: Command::FolderUpdate {
+                    server_id: system.server_id,
+                    parent_id: ROOT,
+                    display_name: system.display_name,
+                },
+                ..SYNC
+            };
+            for req in [delete("f"), delete("p"), update("f", "p"), reparent] {
+                assert_eq!(
+                    req.validate(KEY, &folders),
+                    Err(Error::ProtectedFolder),
+                    "type {folder_type}: {req:?}"
+                );
+            }
+            assert!(delete("user").validate(KEY, &folders).is_ok());
+        }
+        assert_eq!(Error::ProtectedFolder.status(), 3);
+    }
+
+    #[test]
+    fn user_folder_types_allow_updates_and_deletion_even_when_named_inbox() {
+        for folder_type in [1, 12, 13, 14, 15, 16, 17] {
+            let named = Folder {
+                folder_type,
+                display_name: "Inbox",
+                ..folder("ordinary", "0")
+            };
+            let folders = [named, folder("p", "0")];
+            for req in [
+                update("ordinary", "0"),
+                update("ordinary", "p"),
+                delete("ordinary"),
+            ] {
+                assert!(
+                    req.validate(KEY, &folders).is_ok(),
+                    "type {folder_type}: {req:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_controls_in_either_direction() {
+        for name in [" ", "\r", "a\nb", "a\r\nb", "x\t", "a\u{7f}", "x\u{85}"] {
+            assert_eq!(create("0", name).encode(), Err(Error::InvalidDisplayName));
+            let bytes = encode(
+                FOLDER_UPDATE,
+                vec![
+                    value(SYNC_KEY, "7"),
+                    value(SERVER_ID, "id"),
+                    value(PARENT_ID, "0"),
+                    value(DISPLAY_NAME, name),
+                ],
+            )
+            .unwrap();
+            assert_eq!(Request::decode(&bytes), Err(Error::InvalidDisplayName));
+            let invalid = Folder {
+                display_name: name,
+                ..folder("id", "0")
+            };
+            assert_eq!(
+                SYNC.validate(KEY, &[invalid]),
+                Err(Error::InvalidDisplayName)
+            );
+        }
+        assert_eq!(create("0", "a\0b").encode(), Err(Error::InvalidDisplayName));
+    }
+
+    #[test]
+    fn full_and_incremental_responses_use_count_and_distinct_change_tags() {
+        let add = Change::Add("a");
+        let update = Change::Update("b");
+        let delete = Change::Delete("c");
+        let initial = INITIAL.validate(SyncKey(0), &[folder("a", "0")]).unwrap();
+        let full = initial
+            .encode_success(KEY, Success::Changes(&[add]))
+            .unwrap();
+        assert_eq!(
+            full,
+            b"\x03\x01\x6a\0\0\x07\x56\x4c\x031\0\x01\x52\x037\0\x01\
+            \x4e\x57\x031\0\x01\x4f\x48\x03a\0\x01\x49\x030\0\x01\
+            \x47\x03Projects\0\x01\x4a\x0312\0\x01\x01\x01\x01"
+        );
+        assert_eq!(
+            initial.encode_success(KEY, Success::Changes(&[delete])),
+            Err(Error::Malformed)
+        );
+        let delta = SYNC
+            .validate(KEY, &[folder("a", "0"), folder("b", "a")])
+            .unwrap()
+            .encode_success(SyncKey(12), Success::Changes(&[add, update, delete]))
+            .unwrap();
+        let doc = wbxml::decode(&delta).unwrap();
+        let [_, _, Node::Element(changes)] = doc.root.children.as_slice() else {
+            panic!("missing changes")
+        };
+        assert_eq!(changes.children.first(), Some(&value(COUNT, "3")));
+        let tags: Vec<_> = changes
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                Node::Element(e) => Some(e.tag),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tags, [0x17, 0x0f, 0x11, 0x10]);
+    }
+
+    #[test]
+    fn changes_must_match_the_validated_snapshot() {
+        let folders = [folder("a", "0"), folder("b", "a")];
+        let initial = INITIAL.validate(SyncKey(0), &folders).unwrap();
+        let add = Change::Add("a");
+        assert_eq!(
+            initial.encode_success(KEY, Success::Changes(&[add])),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            initial.encode_success(KEY, Success::Changes(&[add, add])),
+            Err(Error::DuplicateId)
+        );
+        let sync = SYNC.validate(KEY, &folders).unwrap();
+        assert_eq!(
+            sync.encode_success(SyncKey(8), Success::Changes(&[Change::Delete("a")])),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            sync.encode_success(SyncKey(8), Success::Changes(&[Change::Update("x")])),
+            Err(Error::FolderNotFound)
+        );
+        let new = create("0", "New").validate(KEY, &folders).unwrap();
+        assert_eq!(
+            new.encode_success(SyncKey(8), Success::Created("b")),
+            Err(Error::DuplicateId)
+        );
+    }
+
+    #[test]
+    fn mutation_responses_include_server_id_only_for_create() {
+        let next = SyncKey(9);
+        let created = create("0", "New")
+            .validate(KEY, &[])
+            .unwrap()
+            .encode_success(next, Success::Created("a"))
+            .unwrap();
+        assert_eq!(
+            created,
+            b"\x03\x01\x6a\0\0\x07\x53\x4c\x031\0\x01\x52\x039\0\x01\x48\x03a\0\x01\x01"
+        );
+        for req in [update("a", "0"), delete("a")] {
+            let req = req.validate(KEY, &[folder("a", "0")]).unwrap();
+            assert_eq!(
+                req.encode_success(next, Success::Created("a")),
+                Err(Error::Malformed)
+            );
+            let bytes = req.encode_success(next, Success::Done).unwrap();
+            assert_eq!(
+                wbxml::decode(&bytes).unwrap().root.children,
+                [value(STATUS, "1"), value(SYNC_KEY, "9")]
+            );
+        }
+    }
+}

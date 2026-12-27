@@ -44,6 +44,10 @@
 <style>
 	.tabs {
 		display: flex;
+		/* Wrap narrow viewports (e.g. the five identity tabs at 320px) instead of
+		   overflowing. Wrapping keeps the tablist in one accessible flow and
+		   avoids clipping focus-ring shadows with an overflow container. */
+		flex-wrap: wrap;
 		gap: var(--space-0-5);
 		border-bottom: 1px solid var(--border-default);
 		font-family: var(--font-sans);
@@ -63,6 +67,7 @@
 		font-weight: var(--weight-medium); /* 500 */
 		color: var(--text-secondary);
 		border-radius: var(--radius-sm) var(--radius-sm) 0 0; /* 4px 4px 0 0 */
+		white-space: nowrap;
 		transition:
 			color var(--duration-fast) var(--ease-out),
 			background var(--duration-fast) var(--ease-out); /* 120ms cubic-bezier(0.2, 0, 0, 1) */

@@ -156,25 +156,17 @@ impl World {
         if !bad.is_empty() {
             return reply.json(REQUEST_ID, 400, &check::problem(400, "", bad), &[]);
         }
-        let entry = |id: i64, email: &str, kind: &str, hidden: bool| {
-            let times = if hidden {
-                json!([])
-            } else {
-                json!([{"start":format!("{}T10:00:00Z",self.d),
-                     "end":format!("{}T11:30:00Z",self.d),"status":"busy"}])
-            };
-            json!({"entity_id":id.to_string(),"email":email,"type":kind,"intervals":times})
+        let entry = |id: i64, email: &str, kind: &str| {
+            json!({"state":"known","entity_id":id.to_string(),"email":email,"type":kind,
+                "intervals":[{"start":format!("{}T10:00:00Z",self.d),
+                    "end":format!("{}T11:30:00Z",self.d),"status":"busy"}]})
         };
-        let owner = entry(self.cal_a, &self.email_a, "user", false);
+        let owner = entry(self.cal_a, &self.email_a, "user");
+        let unknown = json!({"state":"unknown","intervals":null});
         let results = match label {
-            "rooms" => vec![owner, entry(self.room, &self.email_a, "room", false)],
-            "unknown-ids" => vec![],
-            "open-by-default" | "cross-tenant" => vec![entry(
-                self.cal_b,
-                &self.email_b,
-                "user",
-                label == "cross-tenant",
-            )],
+            "rooms" => vec![owner, unknown, entry(self.room, &self.email_a, "room")],
+            "unknown-ids" | "cross-tenant" => vec![unknown],
+            "open-by-default" => vec![entry(self.cal_b, &self.email_b, "user")],
             "success" | "fractional-strict" => vec![owner],
             _ => return Err("unexpected free/busy label".into()),
         };

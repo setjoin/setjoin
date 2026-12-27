@@ -19,7 +19,7 @@ interface DriveOnlineSyncAdapterOptions<Node> {
 	viewKey(): string;
 	fetchChanges(space: number, since: number, budget: SyncBudget, signal: AbortSignal): Promise<DriveChangesPage>;
 	fetchTree(offset: number, budget: SyncBudget, signal: AbortSignal): Promise<DriveTreePage<Node>>;
-	replaceListing(nodes: Node[]): void;
+	replaceListing(nodes: Node[]): boolean;
 	clearSpaceView(): void;
 	requestRefresh(): void;
 }
@@ -70,7 +70,14 @@ export function createDriveOnlineSyncAdapter<Node>(options: DriveOnlineSyncAdapt
 				if (!page.nodes.length) throw new Error('Drive folder page made no progress');
 				return { kind: 'partial', ...progress, cursor: 'tree:' + batch.nodes.length };
 			}
-			options.replaceListing(batch.nodes);
+			if (!options.replaceListing(batch.nodes)) {
+				// Navigation still owns the view. Retry from the committed cursor
+				// on the next wakeup, including refreshes forced by a full resync.
+				snapshot = undefined;
+				scanned = undefined;
+				needsListing = true;
+				return { kind: 'deferred', ...progress };
+			}
 			options.setSinceSeq(page.head);
 			snapshot = undefined;
 			scanned = undefined;

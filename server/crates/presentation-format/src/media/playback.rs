@@ -1,0 +1,150 @@
+use std::collections::BTreeMap;
+
+use super::{MediaClip, MediaId, Start};
+use crate::{ObjectId, SlideId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackError {
+    Closed,
+    UnknownSlide,
+    Inactive,
+    OutsideTrim,
+}
+
+/// All tracks share one virtual clock. One position drives both streams of
+/// an MP4, and all shapes bound to one event start in the same tick.
+pub struct MediaController<'a> {
+    slides: &'a [SlideId],
+    clips: &'a BTreeMap<MediaId, MediaClip>,
+    current: Option<usize>,
+    positions: BTreeMap<MediaId, u64>,
+    paused: bool,
+    closed: bool,
+}
+
+impl<'a> MediaController<'a> {
+    pub(super) fn new(slides: &'a [SlideId], clips: &'a BTreeMap<MediaId, MediaClip>) -> Self {
+        Self {
+            slides,
+            clips,
+            current: None,
+            positions: BTreeMap::new(),
+            paused: false,
+            closed: false,
+        }
+    }
+
+    /// Active positions in source milliseconds, including paused clips.
+    pub fn positions(&self) -> &BTreeMap<MediaId, u64> {
+        &self.positions
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn current_slide(&self) -> Option<SlideId> {
+        self.slides.get(self.current?).copied()
+    }
+
+    /// Use directly for a slide change. Only contiguous forward steps can
+    /// carry a clip across slides. Re-entry and jumps start a fresh visit.
+    pub fn enter_slide(&mut self, slide: SlideId) -> Result<(), PlaybackError> {
+        if self.closed {
+            return Err(PlaybackError::Closed);
+        }
+        let Some(next) = self.slides.iter().position(|s| *s == slide) else {
+            self.exit_slide();
+            return Err(PlaybackError::UnknownSlide);
+        };
+        if self.current.is_some_and(|i| next == i + 1) {
+            self.positions.retain(|id, _| {
+                self.slides
+                    .iter()
+                    .position(|s| *s == id.slide)
+                    .is_some_and(|origin| next < origin + self.clips[id].slide_span as usize)
+            });
+            self.paused &= !self.positions.is_empty();
+        } else {
+            self.stop_all();
+        }
+        self.current = Some(next);
+        self.trigger(Start::OnEnter);
+        Ok(())
+    }
+
+    /// A slide click uses None. A shape click names a slide-local object.
+    pub fn click(&mut self, target: Option<ObjectId>) {
+        self.trigger(Start::OnClick(target));
+    }
+
+    fn trigger(&mut self, event: Start) {
+        let Some(slide) = self.current_slide() else {
+            return;
+        };
+        for (&id, clip) in self.clips {
+            if id.slide == slide && clip.start == event {
+                self.positions.insert(id, clip.start_ms);
+            }
+        }
+    }
+
+    pub fn advance(&mut self, elapsed_ms: u64) {
+        if self.paused {
+            return;
+        }
+        self.positions.retain(|id, position| {
+            let clip = &self.clips[id];
+            let remaining = clip.end_ms - *position;
+            if elapsed_ms < remaining {
+                *position += elapsed_ms;
+            } else if clip.looping {
+                *position =
+                    clip.start_ms + (elapsed_ms - remaining) % (clip.end_ms - clip.start_ms);
+            } else {
+                return false;
+            }
+            true
+        });
+    }
+
+    pub fn seek(&mut self, id: MediaId, source_ms: u64) -> Result<(), PlaybackError> {
+        let position = self.positions.get_mut(&id).ok_or(PlaybackError::Inactive)?;
+        let clip = &self.clips[&id];
+        if !(clip.start_ms..clip.end_ms).contains(&source_ms) {
+            return Err(PlaybackError::OutsideTrim);
+        }
+        *position = source_ms;
+        Ok(())
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = !self.positions.is_empty();
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    pub fn stop(&mut self, id: MediaId) {
+        self.positions.remove(&id);
+        if self.positions.is_empty() {
+            self.paused = false;
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        self.positions.clear();
+        self.paused = false;
+    }
+
+    pub fn exit_slide(&mut self) {
+        self.stop_all();
+        self.current = None;
+    }
+
+    pub fn close(&mut self) {
+        self.exit_slide();
+        self.closed = true;
+    }
+}

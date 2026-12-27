@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { Button } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { listConversations, type Conversation } from '$lib/chat/api';
@@ -57,46 +58,68 @@
 		{ bit: 8, key: 'wed' }, { bit: 16, key: 'thu' }, { bit: 32, key: 'fri' }, { bit: 64, key: 'sat' },
 	];
 
+	// ReadingPane keys this rail by mailbox and message. Check its lifetime
+	// between reads so a retired rail cannot start another request as a new user.
+	const login = mailLoginSignal();
+	let closed = false;
+	const current = () => !closed && !login.aborted;
+
 	onMount(() => {
 		void load();
 		if (integrationsEnabled && canCollaborate) void loadIntegrationTargets();
 		const timer = window.setInterval(() => {
-			if (!pending && document.visibilityState === 'visible') void load(true);
+			if (current() && !pending && document.visibilityState === 'visible') void load(true);
 		}, 10_000);
-		return () => window.clearInterval(timer);
+		return () => {
+			closed = true;
+			window.clearInterval(timer);
+		};
 	});
 
 	async function loadIntegrationTargets() {
 		try {
-			const [chatResult, spaces] = await Promise.all([listConversations(), listSpaces()]);
+			const [chatResult, spaces] = await Promise.all([listConversations({ signal: login, stillCurrent: current }), listSpaces()]);
+			if (!current()) return;
 			conversations = chatResult.conversations.slice(0, 100);
 			const roots = await Promise.all(spaces.slice(0, 20).map(async (space) =>
 				(await tree(space.id)).filter((node) => node.capabilities?.includes('read_metadata'))
 					.map((node) => ({ ...node, spaceName: space.name }))));
-			driveNodes = roots.flat().slice(0, 200);
+			if (current()) driveNodes = roots.flat().slice(0, 200);
 		} catch {
 			// The action reducer still rechecks authority. A target catalog failure
 			// leaves the affected selector empty instead of accepting a typed raw id.
 		}
 	}
 
+	let handoffRequest = 0;
+	let mentionRequest = 0;
+
 	async function runHandoffSearch() {
-		if (handoffQuery.trim().length < 2) { handoffResults = []; return; }
-		handoffSearching = true;
+		const request = ++handoffRequest;
+		const live = () => current() && request === handoffRequest;
+		if (!live()) return;
+		handoffResults = [];
+		handoffSearching = handoffQuery.trim().length >= 2;
+		if (!handoffSearching) return;
 		try {
-			handoffResults = (await mailWorkCollaboratorsGet(accountId, handoffQuery.trim(), 8))
-				.filter((member) => member.capability === 'comment');
-		} catch { handoffResults = []; }
-		finally { handoffSearching = false; }
+			const matches = await mailWorkCollaboratorsGet(accountId, handoffQuery.trim(), 8);
+			if (live()) handoffResults = matches.filter(member => member.capability === 'comment');
+		} catch { /* Keep the empty result for this query. */ }
+		finally { if (live()) handoffSearching = false; }
 	}
 
 	async function runMentionSearch() {
-		if (mentionQuery.trim().length < 2) { mentionResults = []; return; }
-		mentionSearching = true;
+		const request = ++mentionRequest;
+		const live = () => current() && request === mentionRequest;
+		if (!live()) return;
+		mentionResults = [];
+		mentionSearching = mentionQuery.trim().length >= 2;
+		if (!mentionSearching) return;
 		try {
-			mentionResults = await mailWorkCollaboratorsGet(accountId, mentionQuery.trim(), 8);
-		} catch { mentionResults = []; }
-		finally { mentionSearching = false; }
+			const matches = await mailWorkCollaboratorsGet(accountId, mentionQuery.trim(), 8);
+			if (live()) mentionResults = matches;
+		} catch { /* Keep the empty result for this query. */ }
+		finally { if (live()) mentionSearching = false; }
 	}
 
 	function toggleMention(member: MailWorkCollaborator) {
@@ -128,8 +151,9 @@
 			await mailCommentSet({ accountId, threadId, expectedGeneration: work.generation,
 				body: commentBody.trim(), handoffUserId: String(handoffTarget.id) });
 			commentBody = ''; handoffTarget = null; handoffQuery = ''; handoffResults = [];
-			await load(); onChanged?.();
-		} catch { await load(true); error = t('inbox.work.conflict'); }
+			await load();
+			if (current()) onChanged?.();
+		} catch { await load(true); if (current()) error = t('inbox.work.conflict'); }
 		finally { pending = false; }
 	}
 
@@ -142,29 +166,42 @@
 			await mailWorkAction({ accountId, threadId, expectedGeneration: work.generation, actionKind,
 				...(targetId ? { targetId } : {}) });
 			actionQueued = t(`inbox.work.${actionKind}_queued`);
-			await load(); onChanged?.();
-		} catch { await load(true); error = t('inbox.work.conflict'); }
+			await load();
+			if (current()) onChanged?.();
+		} catch { await load(true); if (current()) error = t('inbox.work.conflict'); }
 		finally { pending = false; }
 	}
 
 	async function load(background = false) {
+		if (!current()) return;
 		if (!background) loading = true;
 		error = '';
 		try {
 			const projection = await mailWorkGet(accountId, threadId);
+			if (!current()) return;
 			work = projection.list[0] ?? null;
 			dueLocal = work?.dueAt ? work.dueAt.slice(0, 16) : '';
-			if (commentsEnabled) activity = await mailCommentGet(accountId, threadId);
+			if (commentsEnabled) {
+				const rows = await mailCommentGet(accountId, threadId);
+				if (!current()) return;
+				activity = rows;
+			}
 			if (!background && notificationsEnabled && canCollaborate) {
-				preferences = await mailWorkNotificationPreferencesGet(accountId);
+				const rows = await mailWorkNotificationPreferencesGet(accountId);
+				if (!current()) return;
+				preferences = rows;
 			}
 			if (!background && analyticsEnabled) {
 				const to = new Date();
 				const from = new Date(to); from.setUTCDate(from.getUTCDate() - 29);
-				metrics = await mailWorkMetricsGet(accountId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10));
+				const result = await mailWorkMetricsGet(accountId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10));
+				if (!current()) return;
+				metrics = result;
 			}
 			if (!background) {
-				policy = await mailWorkPolicyGet(accountId);
+				const result = await mailWorkPolicyGet(accountId);
+				if (!current()) return;
+				policy = result;
 				policyTimezone = policy.policy.timezone;
 				policyWeekdayMask = policy.policy.weekdayMask;
 				policyStart = policy.policy.workdayStart.slice(0, 5);
@@ -172,8 +209,8 @@
 				policyHolidays = policy.policy.holidays.join(', ');
 				policySlaMinutes = policy.policy.slaMinutes;
 			}
-		} catch { if (!background) error = t('inbox.work.error'); }
-		finally { if (!background) loading = false; }
+		} catch { if (current() && !background) error = t('inbox.work.error'); }
+		finally { if (current() && !background) loading = false; }
 	}
 
 	function togglePolicyWeekday(bit: number) {
@@ -190,8 +227,9 @@
 				expectedGeneration: policy.policy.generation ?? '0', timezone: policyTimezone.trim(),
 				weekdayMask: policyWeekdayMask, workdayStart: policyStart, workdayEnd: policyEnd,
 				holidays, slaMinutes: policySlaMinutes });
-			await load(); onChanged?.();
-		} catch { error = t('inbox.work.policy_error'); }
+			await load();
+			if (current()) onChanged?.();
+		} catch { if (current()) error = t('inbox.work.policy_error'); }
 		finally { pending = false; }
 	}
 
@@ -204,8 +242,10 @@
 				timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || preference.timezone,
 				digestHour: preference.digestHour, expectedGeneration: preference.generation,
 			});
-			preferences = await mailWorkNotificationPreferencesGet(accountId);
-		} catch { error = t('inbox.work.conflict'); }
+			if (!current()) return;
+			const rows = await mailWorkNotificationPreferencesGet(accountId);
+			if (current()) preferences = rows;
+		} catch { if (current()) error = t('inbox.work.conflict'); }
 		finally { pending = false; }
 	}
 
@@ -223,8 +263,9 @@
 				...(editingCommentId ? { replacesCommentId: editingCommentId } : {}) });
 			commentBody = ''; editingCommentId = null; retainedMentionIds = [];
 			mentionTargets = []; mentionQuery = ''; mentionResults = [];
-			await load(); onChanged?.();
-		} catch { await load(true); error = t('inbox.work.conflict'); }
+			await load();
+			if (current()) onChanged?.();
+		} catch { await load(true); if (current()) error = t('inbox.work.conflict'); }
 		finally { pending = false; }
 	}
 
@@ -239,8 +280,9 @@
 				...(action === 'due' ? { dueAt: dueLocal ? new Date(dueLocal).toISOString() : null } : {}),
 				reason: action === 'claim' ? 'Claimed from reading rail' : 'Updated from reading rail',
 			});
-			await load(); onChanged?.();
-		} catch { await load(true); error = t('inbox.work.conflict'); }
+			await load();
+			if (current()) onChanged?.();
+		} catch { await load(true); if (current()) error = t('inbox.work.conflict'); }
 		finally { pending = false; }
 	}
 </script>

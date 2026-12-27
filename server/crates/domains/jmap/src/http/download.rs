@@ -39,16 +39,9 @@ impl JmapCommands {
         // metadata is read, so a foreign hash and an unknown hash both answer 404 (frozen Go
         // answered 403 for a known foreign hash, an existence oracle).
 
-        if !super::download_allowed(
-            &services.worker,
-            tx,
-            &user,
-            primary_mailbox,
-            &account,
-            &hash,
-        )
-        .await
-        .unwrap_or(false)
+        if !super::download_allowed(&services.worker, &user, &account, &hash)
+            .await
+            .unwrap_or(false)
         {
             return fail();
         }
@@ -104,7 +97,11 @@ impl JmapCommands {
         h.insert(
             "cache-control",
             hyper::header::HeaderValue::from_static(
-                "private, max-age=31536000, immutable, no-transform",
+                if account.parse::<i64>().ok() == primary_mailbox {
+                    "private, max-age=31536000, immutable, no-transform"
+                } else {
+                    "private, no-store"
+                },
             ),
         );
         let header = |name: &str| {

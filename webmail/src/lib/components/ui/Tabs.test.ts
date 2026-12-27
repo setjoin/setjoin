@@ -85,4 +85,13 @@ describe('Tabs', () => {
 		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
 		expect(src).not.toMatch(/transform:\s*scale/);
 	});
+
+	it('wraps tabs at narrow viewports without clipping focus rings or forced colors', () => {
+		const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'Tabs.svelte'), 'utf-8');
+		expect(src).toMatch(/\.tabs\s*\{[^}]*flex-wrap:\s*wrap/s);
+		expect(src).toMatch(/\.tab\s*\{[^}]*white-space:\s*nowrap/s);
+		expect(src).not.toMatch(/\.tabs\s*\{[^}]*overflow-x:\s*auto/s);
+		expect(src).toContain('@media (forced-colors: active)');
+		expect(src).toContain('.tab:focus-visible');
+	});
 });

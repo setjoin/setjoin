@@ -1,11 +1,43 @@
+pub mod archive_bomb_guard;
+pub mod attachment_hash_fence_guard;
+pub mod attachment_ole_macro_guard;
 mod denylist;
+pub mod email_archive_bomb_ratio_guard;
+pub mod email_homoglyph_display_name_guard;
+pub mod email_homograph_punycode_guard;
+pub mod email_html_form_action_ban_guard;
+pub mod email_html_meta_refresh_ban_guard;
+pub mod email_html_meta_refresh_guard;
+pub mod email_ics_invite_spoof_guard;
+pub mod email_lnk_shortcut_ban_guard;
+pub mod email_lnk_shortcut_block_guard;
+pub mod email_pdf_launch_action_ban_guard;
+pub mod email_qr_code_phish_cap_guard;
+pub mod email_qr_redirect_chain_guard;
+pub mod email_svg_script_smuggle_guard;
+pub mod email_svg_script_uri_ban_guard;
+pub mod html_smuggling_guard;
+pub mod macro_doc_policy_guard;
+pub mod macro_ole_stream_guard;
+pub mod pdf_js_action_guard;
+pub mod phish_lookalike_domain_guard;
+pub mod qr_phish_redirect_guard;
+pub mod quarantine_release_sod_guard;
 pub mod registry;
+pub mod rtf_object_embed_guard;
+pub mod svg_script_attach_guard;
 pub mod tracker;
+pub mod url_detonation_quota_guard;
 pub use denylist::AuthDenylist;
 mod watchers;
 pub use watchers::Watchers;
 mod gate;
+pub mod html_meta_refresh_guard;
+pub mod html_svg_smuggle_block_guard;
+pub mod ole_cfb_fat_loop_guard;
+pub mod pdf_js_action_block_guard;
 mod suppressed;
+pub mod zip_slip_archive_path_guard;
 pub use gate::{
     bounded_name, cap_agent, fingerprint, ip_rule_blocked, mask_ip, refusal_budget,
     stored_fingerprint, MAX_STORED_AGENT, MAX_STORED_NAME, REFUSAL_INSERT,

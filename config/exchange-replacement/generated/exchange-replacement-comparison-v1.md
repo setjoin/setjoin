@@ -1,6 +1,6 @@
 # Setjoin 与 Exchange 功能结果目录 / Outcome catalog
 
-> 由注册表 v1 自动生成。摘要：`cf6f4a008b80a10314b120fb058802bae42386c92af7fa187d18745cf7f50f09`。所有单元当前仅表示可评估的结果范围；只有证据解析器可提升支持声明，`unassessed` 不等于不使用或已支持。
+> 由注册表 v1 自动生成。摘要：`b76179d92bb2bea9686bfed7dd7cc4cc2944e62ef1b624e7e1400b7622396941`。所有单元当前仅表示可评估的结果范围；只有证据解析器可提升支持声明，`unassessed` 不等于不使用或已支持。
 > Generated from registry v1. Only the evidence resolver may promote support claims; unassessed never means unused or supported.
 
 | Capability ID | 结果 / Outcome | Category | Mapping ceiling | Claim ceiling | Reference |

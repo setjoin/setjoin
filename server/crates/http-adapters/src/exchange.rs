@@ -426,6 +426,10 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
                     )
                     .await
                 } else if what == Action::Decision {
+                    let expires = match waiver_expiry(fields.optional_text("waiverExpiresAt")) {
+                        Ok(value) => value,
+                        Err(code) => return refusal_code(Some(code), &path, &c, &id, &lang),
+                    };
                     setjoin_mailboxes::exchange::decide(
                         &factory,
                         &proof,
@@ -436,7 +440,7 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
                             mapping: fields.text("outcomeMapping"),
                             decision: fields.text("decision"),
                             reason: fields.text("reason"),
-                            expires: fields.optional_text("waiverExpiresAt"),
+                            expires,
                         },
                         operation,
                     )
@@ -571,6 +575,13 @@ fn json_reply(raw: &str, head: bool, c: &RequestContext, id: String) -> Response
     }
     response
 }
+fn waiver_expiry(raw: Option<&str>) -> Result<Option<&str>, &'static str> {
+    if raw.is_some_and(|s| setjoin_mailboxes::exchange_claim::parse_waiver_expiry(s).is_none()) {
+        return Err("BZ316");
+    }
+    Ok(raw)
+}
+
 fn refusal(
     error: &Rejection<setjoin_pg::StatementFailure>,
     path: &str,
@@ -582,6 +593,16 @@ fn refusal(
         Rejection::Body(e) | Rejection::Statement(e) => e.sqlstate.as_deref(),
         _ => None,
     };
+    refusal_code(code, path, c, id, lang)
+}
+
+fn refusal_code(
+    code: Option<&str>,
+    path: &str,
+    c: &RequestContext,
+    id: &str,
+    lang: &str,
+) -> Response<Body> {
     let (status, detail, remediation) = match code {
         Some("BZ316") => (
             400,
@@ -1005,10 +1026,34 @@ async fn publish(
 
 #[cfg(test)]
 mod response_projection {
-    use super::refusal;
+    use super::{refusal, refusal_code, waiver_expiry};
     use crate::response_projection::*;
     use serde_json::json;
     use setjoin_pg::Rejection;
+
+    #[tokio::test]
+    async fn exchange_waiver_expiry_is_checked_before_the_database_cast() {
+        assert_eq!(waiver_expiry(None), Ok(None));
+        let valid = Some("2099-01-01T12:00:00+08:00");
+        assert_eq!(waiver_expiry(valid), Ok(valid));
+        for raw in ["2099-01-01", "tomorrow", ""] {
+            let code = waiver_expiry(Some(raw)).unwrap_err();
+            assert_problem(
+                refusal_code(Some(code), "/exchange", &context(), REQUEST_ID, "en"),
+                400,
+                "invalidArguments",
+                "/exchange",
+                Some("en"),
+                json!({
+                    "type": "https://setjoin.com/problems/reducer/bz316",
+                    "retryable": false,
+                    "code": "BZ316",
+                    "remediation": "Correct the request fields and retry."
+                }),
+            )
+            .await;
+        }
+    }
 
     #[tokio::test]
     async fn exchange_refusals_keep_classified_advice_and_drop_unclassified_details() {

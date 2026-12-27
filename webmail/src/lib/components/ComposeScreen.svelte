@@ -6,22 +6,28 @@
 	import RichTextEditor from './RichTextEditor.svelte';
 	import RichTextEditorToolbar from './RichTextEditorToolbar.svelte';
 	import { composeStore } from '$lib/stores/compose';
-	import { captureMailLogin } from '$lib/offline/personalSession';
+	import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 	import { beginSend, MailWriteIssue, sendState, type Current, type DraftOutcome, type ReplyOutcome } from '$lib/stores/mailWrite';
-	import type { ComposeSession } from '$lib/stores/compose';
+	import type { ComposeOpts, ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
 	import { typedFetch } from '$lib/http';
 	import { createEdgeClient } from '$lib/edge/client';
-	import { loadSession, mailboxGet, emailGet, FULL_EMAIL_PROPS, emailSubmissionCancel, assistComplete, calendarEventResourceList, getDelegatedAccounts } from '$lib/jmap/client';
+	import { isJmapMethodError, loadSession, mailboxGet, emailGet, FULL_EMAIL_PROPS, emailSubmissionCancel, assistComplete, calendarEventResourceList, getDelegatedAccounts } from '$lib/jmap/client';
 	import type { DelegatedAccount } from '$lib/jmap/client';
 	import { emailTemplateList } from '$lib/jmap/emailTemplates';
 	import type { EmailTemplate } from '$lib/types/jmap';
+	import OrganizationTemplatePicker from './mail/OrganizationTemplatePicker.svelte';
+	import { organizationTemplates } from '$lib/stores/organizationTemplates';
+	import type { OrganizationTemplate } from '$lib/mail/organizationTemplates';
 	import { sanitizeHTML, escapeHTML } from '$lib/sanitize';
 	import { stripBlobUrlsFromHtml } from '$lib/stores/draftRecovery';
 	import { validate, required, maxLength } from '$lib/validation';
 	import { formatBytes } from '$lib/utils/display';
 	import { loadGroups } from '$lib/stores/contactGroups';
 	import { mentionsAttachment } from '$lib/utils/attachmentReminder';
+	import SensitivityPicker from './mail/SensitivityPicker.svelte';
+	import { isCiphertext, ProtectionError, type Certificate, type EncryptionMode } from '$lib/mail/protectedMail';
+	import { composeSensitivity } from '$lib/mail/sensitivity';
 	import type { EmailAddress } from '$lib/types/jmap';
 	import { t, formatDate, formatDateTime } from '$lib/i18n';
 	import Icon from './Icon.svelte';
@@ -44,8 +50,12 @@
 	import AvailabilityGrid from './AvailabilityGrid.svelte';
 	import { SchedulingStore } from '$lib/stores/scheduling.svelte';
 	import type { BusyInterval, MutualFreeSlot } from '$lib/types/scheduling';
-	import { ComposeStore, MAX_ATTACH_BYTES, SubmissionMarkerError } from '$lib/stores/composeStore.svelte';
+	import { ComposeStore, MAX_ATTACH_BYTES, SubmissionMarkerError, type RecipientSource, type RecipientVisibility } from '$lib/stores/composeStore.svelte';
+	import { emailDomain } from '$lib/utils/contactRanking';
+	import { mailIdentity, type MailIdentityKind } from '$lib/mail/identity';
 	import { mailDraftLease } from '$lib/mail/mailDraft';
+	import { SentCopyUnavailable, type SentCopy } from '$lib/mail/sentCopy.svelte';
+	import SentCopyPicker from './mail/SentCopyPicker.svelte';
 	import { directorySearch, setDirectoryAccountId, type DirectoryMember } from '$lib/stores/directory';
 
 	// Multi-compose (QoL #18): each open compose window is a ComposeSession in the
@@ -82,7 +92,7 @@
 	// cross this exact own insertion and never a real user edit.
 	let replyQuoteRevision: { before: number; after: number } | null = null;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
-	let cancelTicket: { id: string; account: string | null; from: string; current: Current } | null = null;
+	let cancelTicket = $state.raw<{ id: string; account: string | null; from: string; mode: ComposeOpts['delegateMode']; encryptionMode: EncryptionMode; current: Current } | null>(null);
 	// Keep the window identity stable through edits. Server IDs are scoped to
 	// their mailbox and can be opened independently in another compose window.
 	const draftKey = (account: string | null, id: string) => JSON.stringify(['compose-draft', account, id]);
@@ -102,7 +112,16 @@
 		}
 		return compose.pendingDelivery;
 	});
-	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState);
+	let filing = $state<SentCopy | null>(null);
+	let sentCopyPicker = $state<SentCopyPicker>();
+	// Cancelling a submit-only send deletes its temporary server row. Keep
+	// the original editor (including attachment previews) until Undo settles.
+	let pendingInline = $state(false);
+	let cancellingInline = $state(false);
+	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState || !!filing || pendingInline);
+	const sensitivityBlocked = $derived(!!compose.sensitivityRefusal);
+	const encryptionRequested = $derived(compose.encryptionMode !== 'standard');
+	const encryptionError = $derived(compose.encryptionError);
 	let error = $state('');
 	let formErrors = $state<Record<string, string>>({});
 	let sent = $state(false);
@@ -135,56 +154,61 @@
 	let editorRef = $state<RichTextEditor | null>(null);
 	let tipTapEditor = $state<Editor | null>(null);
 
+	let handoffQueryRevision = 0;
 	async function searchDraftHandoff() {
-		if (draftHandoffQuery.trim().length < 2) { draftHandoffResults = []; return; }
+		const ticket = ++handoffQueryRevision;
+		const signal = compose.mailboxSignal;
+		const current = () => !signal.aborted && mountedLogin() && ticket === handoffQueryRevision;
+		draftHandoffResults = [];
+		draftHandoffTarget = null;
+		if (draftHandoffQuery.trim().length < 2) { draftHandoffBusy = false; return; }
 		draftHandoffBusy = true; draftHandoffError = '';
 		try {
 			setDirectoryAccountId('-1');
-			draftHandoffResults = await directorySearch(draftHandoffQuery.trim(), 8);
-		} catch { draftHandoffResults = []; draftHandoffError = t('compose.sharedDraftHandoffSearchError'); }
-		finally { draftHandoffBusy = false; }
+			const matches = await directorySearch(draftHandoffQuery.trim(), 8);
+			if (current()) draftHandoffResults = matches;
+		} catch { if (current()) draftHandoffError = t('compose.sharedDraftHandoffSearchError'); }
+		finally { if (current()) draftHandoffBusy = false; }
 	}
 
 	async function handoffSharedDraft() {
 		if (!compose.sharedAccountId || !compose.sharedDraftSession || !draftHandoffTarget || draftHandoffBusy) return;
 		draftHandoffBusy = true; draftHandoffError = '';
+		const signal = compose.mailboxSignal;
 		try {
-			compose.sharedDraftSession = await mailDraftLease({ accountId: compose.sharedAccountId,
+			const lease = await mailDraftLease({ accountId: compose.sharedAccountId,
 				session: compose.sharedDraftSession, action: 'handoff', targetUserId: draftHandoffTarget.id,
 				reason: 'Explicit compose handoff' });
+			if (signal.aborted) return;
+			compose.sharedDraftSession = lease;
 			compose.sharedDraftReadOnly = true;
 			showDraftHandoff = false;
 			showToast(t('compose.sharedDraftHandoffDone', { name: draftHandoffTarget.displayName || draftHandoffTarget.email }), { variant: 'success' });
-		} catch { draftHandoffError = t('compose.sharedDraftHandoffError'); }
-		finally { draftHandoffBusy = false; }
+		} catch { if (!signal.aborted) draftHandoffError = t('compose.sharedDraftHandoffError'); }
+		finally { if (!signal.aborted) draftHandoffBusy = false; }
 	}
 
 	let userEmail = $derived($user?.email ?? '');
-	let delegates = $state<EmailAddress[]>([]);
 	let aliases = $state<EmailAddress[]>([]);
 
-	// #13 shared-mailbox use-surface: every MAIL-delegated mailbox with a send
-	// grant (send_as|send_on_behalf|full_access) — the identity enumeration the
-	// From Select consumes for the "send as / on behalf of a shared mailbox"
-	// rows. sendAsShared gets a plain "send as {address}" row (send_as|full_access
-	// — either may set From=shared); onBehalfShared gets a "{me} on behalf of
-	// {name}" row (send_on_behalf keeps From=own — send.sql:74 rejects
-	// From=shared on an on-behalf-only grant, BZ003). An account with send_as/
-	// full_access renders ONLY the send-as row even if it also carries
-	// send_on_behalf (redundant otherwise).
+	// Only discovery binds a delegated sender to a mailbox and its grants.
+	// Both modes can coexist and produce distinct recipient headers.
 	let sharedAccounts = $state<DelegatedAccount[]>([]);
+	const submitOnly = $derived(compose.sharedAccountId !== null && !compose.sharedDraftSession &&
+		!sharedAccounts.some(a => a.id === compose.sharedAccountId && a.grants.includes('full_access')));
 	let sendAsShared = $derived(
 		sharedAccounts.filter((a) => a.grants.includes('send_as') || a.grants.includes('full_access')),
 	);
 	let onBehalfShared = $derived(
-		sharedAccounts.filter(
-			(a) => a.grants.includes('send_on_behalf') && !a.grants.includes('send_as') && !a.grants.includes('full_access'),
-		),
+		sharedAccounts.filter(a => a.grants.includes('send_on_behalf')),
 	);
 	// Only a current sender option can supply the mailbox and From address.
 	// A personal sender and an on-behalf sender have distinct values even
 	// when both use the same address.
+	let primaryId = $state('');
 	type SenderOption = {
+		kind: MailIdentityKind;
+		displayAddress?: string;
 		value: string;
 		account: string | null;
 		email: string;
@@ -193,77 +217,129 @@
 	};
 	const nonempty = (value: string) => typeof value === 'string' && value.trim().length > 0;
 	let fromSelectValue = $state('own');
+	const closeBlocked = $derived(cancellingInline || (sending && (submitOnly || compose.sentCopy.choice !== null)));
+	const discardBlocked = $derived(exitSaveBusy || compose.draftSaving || sending || pendingInline || cancellingInline || writeState === 'queued');
+	const draftBlocked = $derived(sensitivityBlocked || encryptionRequested || submitOnly || !fromSelectValue);
+	let senderSelection = $state<'default' | 'restore' | 'reselect'>('default');
+	let recoveredMode = $state<ComposeOpts['delegateMode']>();
+	const delegateMode = (kind: MailIdentityKind) => kind === 'behalf' ? 'send_on_behalf' : 'send_as';
 	let senderOptions = $derived.by(() => {
 		const options: SenderOption[] = [];
-		if (nonempty(userEmail)) options.push({ value: 'own', account: null, email: userEmail, label: userEmail });
-		for (const { email, name } of delegates) {
-			if (nonempty(email)) options.push({
-				value: 'd:' + email, account: null, email, label: name ? `${name} <${email}>` : email,
-			});
-		}
+		if (nonempty(userEmail)) options.push({ kind: 'primary', value: 'own', account: null, email: userEmail, label: userEmail });
 		for (const { email } of aliases) {
-			if (nonempty(email)) options.push({ value: 'a:' + email, account: null, email, label: email });
+			if (nonempty(email)) options.push({ kind: 'alias', value: 'a:' + email, account: null, email, label: email });
 		}
 		for (const { id, name, sendAsAliases } of sendAsShared) {
 			options.push({
-				value: `s:${id}:as`, account: id, email: name, label: name,
+				kind: 'shared', value: `s:${id}:as`, account: id, email: name, label: name,
 				caption: t('compose.sendingAsShared', { name }),
 			});
 			for (const email of sendAsAliases) {
 				if (nonempty(email)) options.push({
-					value: `s:${id}:alias:${encodeURIComponent(email)}`, account: id, email, label: email,
+					kind: 'alias', value: `s:${id}:alias:${encodeURIComponent(email)}`, account: id, email, label: email,
 					caption: t('compose.sendingAsShared', { name: email }),
 				});
 			}
 		}
 		for (const { id, name } of onBehalfShared) {
 			if (nonempty(userEmail)) options.push({
-				value: `s:${id}:onbehalf`, account: id, email: userEmail,
+				kind: 'behalf', value: `s:${id}:onbehalf`, account: id, email: userEmail, displayAddress: name,
 				label: t('compose.on_behalf_of', { name }), caption: t('compose.sendingOnBehalf', { name }),
 			});
 		}
-		return options;
+		// A repeated grant or alias must not create a duplicate option key.
+		return options.filter((option, index) => options.findIndex(other => other.value === option.value) === index)
+			.map(option => ({
+				...option,
+				identity: mailIdentity(option.kind, option.account ?? primaryId, option.displayAddress ?? option.email, option.value)
+			}));
 	});
-	let fromCaption = $derived(senderOptions.find(option => option.value === fromSelectValue)?.caption);
+	const activeSender = $derived(senderOptions.find(option => option.value === fromSelectValue));
 
-	function canSelectAccount(account: string | null) {
-		return account === compose.sharedAccountId ||
-			(!compose.editingDraftId && !compose.sharedDraftSession && !writeBlocked);
+	// MailDraft/replace pins the final sender from the first save.
+	const sharedSenderLocked = $derived(!!compose.sharedAccountId &&
+		((!!compose.editingDraftId && !!fromSelectValue) || writeBlocked));
+
+	function canSelectSender(sender: SenderOption) {
+		if (sharedSenderLocked) return false;
+		// A rejected leased draft can only be reauthorized for its pinned identity.
+		if (compose.sharedDraftSession) {
+			return senderSelection === 'reselect' && sender.account === compose.sharedAccountId &&
+				sender.email === compose.fromEmail && delegateMode(sender.kind) === recoveredMode;
+		}
+		return sender.account === compose.sharedAccountId || (!compose.editingDraftId && !writeBlocked);
 	}
 
 	function handleFromSelectChange(select: HTMLSelectElement) {
 		const sender = senderOptions.find(option => option.value === select.value);
 		// A sender alias may change within a mailbox. Never transfer a draft
 		// ID, lease or outstanding operation to another mailbox via From.
-		if (!sender || !canSelectAccount(sender.account)) {
+		if (!sender || !canSelectSender(sender)) {
 			select.value = fromSelectValue;
 			return;
 		}
+		senderSelection = 'default';
+		recoveredMode = undefined;
 		fromSelectValue = sender.value;
 		// An explicit sender change also retires the prior Undo and delayed
 		// close, even when the user immediately switches back to the same From.
 		edited();
 		compose.invalidateHydration();
 		compose.fromEmail = sender.email;
-		compose.sharedAccountId = sender.account;
+		if (compose.sharedAccountId !== sender.account) {
+			compose.switchSenderMailbox(sender.account);
+			void loadMailboxes(true);
+		}
 		pickSignatureForAlias(compose.fromEmail);
 	}
 
 	let showCc = $state(false);
 	let showBcc = $state(false);
+	let recipientConfirmation = $derived(compose.confirmationSnapshot());
+	let hasAnyRecipient = $derived(
+		recipientConfirmation.to.length > 0 ||
+		recipientConfirmation.cc.length > 0 ||
+		recipientConfirmation.bcc.length > 0
+	);
+
+	$effect(() => {
+		const domains: string[] = [];
+		for (const addr of [userEmail, ...aliases.map((a) => a.email)]) {
+			const d = emailDomain(addr);
+			if (d) domains.push(d);
+		}
+		compose.localDomains = domains;
+	});
+
+	function recipientSourceLabel(source: RecipientSource): string {
+		switch (source) {
+			case 'local': return t('compose.recipient_source.local');
+			case 'directory': return t('compose.recipient_source.directory');
+			case 'group': return t('compose.recipient_source.group');
+			case 'external': return t('compose.recipient_source.external');
+		}
+	}
+
+	function recipientVisibilityLabel(visibility: RecipientVisibility): string {
+		switch (visibility) {
+			case 'local': return t('compose.recipient_visibility.local');
+			case 'org': return t('compose.recipient_visibility.org');
+			case 'members': return t('compose.recipient_visibility.members');
+		}
+	}
+
+	function recipientBadgeText(source: RecipientSource, visibility: RecipientVisibility): string {
+		if (source === 'external') return recipientSourceLabel(source);
+		return `${recipientSourceLabel(source)} · ${recipientVisibilityLabel(visibility)}`;
+	}
 
 	// The attachment cap + upload state (compose.uploading/compose.uploadErrors) + handleFiles live
 	// in ComposeStore now; MAX_ATTACH_BYTES is imported for the over-cap indicator.
 	let dragActive = $state(false); // dashed scrim over the compose main while a file is dragged over it
-	let hasDefaultCert = $state(false);
-	// P4-5: recipients that can't receive encrypted mail (no usable cert on file),
-	// surfaced as a toggle-time hint when Encrypt is on. Populated by the recipient
-	// cert-presence API (Phase 2/P6 lane); stays [] until that endpoint lands, so
-	// the hint simply doesn't show. The send-time fail-closed check is the
-	// authoritative gate that blocks the send and names every gap.
-	let encryptNoCertRecipients = $state<string[]>([]);
+	const hasDefaultCert = $derived(compose.certificates.some(c => c?.isDefault));
 	let showSignatureMenu = $state(false);
 	let showTemplateMenu = $state(false);
+	let showOrganizationTemplates = $state(false);
 	let templates = $state<EmailTemplate[]>([]);
 	let attachmentWarningShown = $state(false);
 
@@ -361,13 +437,13 @@
 
 	async function loadMeetingRooms(signal?: AbortSignal) {
 		meetingRoomsLoading = true; meetingRoomsError = '';
-		void signal;
 		try {
 			// CalendarEvent/resourceList is the real bookable-rooms seam; the old
 			// fetch hit /api/calendar/rooms — a route that never existed — and
 			// discarded its body even on the success path (silently masked by the
 			// always-ok test stub until the stub failed loudly).
 			const res = await calendarEventResourceList();
+			if (closed || !mountedLogin() || signal?.aborted) return;
 			meetingRooms = ((res.list as { id: string; name: string; email: string; resourceType?: string }[]) ?? [])
 				.filter((r) => (r.resourceType ?? 'room') === 'room');
 			{
@@ -378,7 +454,7 @@
 				);
 			}
 		} catch (e) {
-			if ((e as Error).name === 'AbortError') return;
+			if (closed || !mountedLogin() || signal?.aborted || (e as Error).name === 'AbortError') return;
 			meetingRoomsError = 'Could not load rooms';
 		}
 		finally { if (!signal?.aborted) meetingRoomsLoading = false; }
@@ -417,9 +493,10 @@
 	// One-time initialization from this session's opts. Under the sessions model a
 	// ComposeScreen is mounted once per window (opts are fixed at open()), so this
 	// runs exactly once — not on every store change as the old open-gated effect did.
+	let personalSendersReady: Promise<void> | undefined;
 	let initialized = false;
 	$effect(() => {
-		if (initialized || !session) return;
+		if (initialized || !session || !mountedLogin()) return;
 		initialized = true;
 		const opts = session.opts;
 		// #13 shared-mailbox use-surface: opts.accountId (set when Compose is
@@ -427,10 +504,12 @@
 		// shared message) presets the From Select to that mailbox's identity —
 		// send_as/full_access preset "send as {shared}", else (send_on_behalf
 		// only) preset "on behalf of" (From stays own). Resolved once
-		// sharedAccounts loads (loadMailboxes, called below); until then this
+		// sharedAccounts loads (loadSenders, called from loadMailboxes); until then this
 		// falls back to opts.from/userEmail like the personal path.
 		const sharedId = opts.accountId ?? null;
 		compose.sharedAccountId = sharedId;
+		senderSelection = opts.from && (opts.isRecoveredSnapshot || (sharedId && opts.restored)) ? 'restore' : 'default';
+		recoveredMode = senderSelection === 'restore' ? opts.delegateMode : undefined;
 		if (sharedId) {
 			fromSelectValue = 's:' + sharedId + ':as'; // corrected below once sharedAccounts loads, if onbehalf-only
 		} else {
@@ -444,6 +523,7 @@
 		compose.subject = opts.subject ?? '';
 		compose.priority = opts.priority ?? 'normal';
 		compose.sensitivity = opts.sensitivity ?? 'normal';
+		compose.encryptionMode = opts.encryptionMode ?? 'standard';
 		compose.categories = opts.categories ?? [];
 		compose.attachments = opts.attachments ?? [];
 		compose.scheduledAt = opts.scheduledAt ?? '';
@@ -467,12 +547,12 @@
 		sent = false;
 		compose.editingDraftId = opts.draftId ?? null;
 		initialDraftKey = opts.draftId ? draftKey(sharedId, opts.draftId) : null;
-		showMore = false;
+		showMore = compose.encryptionMode !== 'standard';
 		scheduleMode = 'now';
 		compose.sendTags = [];
 		assistBusy = false;
 		assistHint = '';
-		hasDefaultCert = false;
+		compose.certificates = [];
 
 		if (opts.isRecoveredSnapshot) {
 			showCc = Boolean(opts.cc);
@@ -480,7 +560,7 @@
 			const safeBody = sanitizeHTML(stripBlobUrlsFromHtml(opts.body ?? ''));
 			compose.bodyHtml = safeBody;
 			if (safeBody) {
-				tick().then(() => { if (!closed) programmaticSetEditorContent(safeBody); });
+				tick().then(() => { if (!closed && mountedLogin()) programmaticSetEditorContent(safeBody); });
 			}
 		} else if (opts.body) {
 			const prefill = opts.body;
@@ -489,18 +569,21 @@
 			// bodyHtml alone leaves the editor empty (the forward body is sent but
 			// invisible, and lost the moment the user types). Push it in imperatively
 			// once the editor is ready, mirroring the reply-quote path.
-			tick().then(() => { if (!closed) programmaticSetEditorContent(prefill); });
+			tick().then(() => { if (!closed && mountedLogin()) programmaticSetEditorContent(prefill); });
 		}
 
 		loadUndoWindowPref();
+		personalSendersReady = loadPersonalSenders();
 		loadMailboxes();
 		loadSignatures();
 		loadTemplates();
-		// F2: load S/MIME cert state so we can warn at toggle-time (not just at Send).
-		// Non-critical — a failure simply leaves hasDefaultCert false (no hint shown).
-		typedFetch<{ certs?: Array<{ isDefault: boolean }> }>('/auth/me/smime/certs', { loginRedirect: null })
+		// No certificate evidence means no encrypted submission.
+		typedFetch<{ certs?: Certificate[] }>('/auth/me/smime/certs', {
+			signal: mailLoginSignal(), stillCurrent: mountedLogin, loginRedirect: null
+		})
 			.then((data) => {
-				hasDefaultCert = (data.certs ?? []).some((c) => c.isDefault);
+				if (closed || !mountedLogin()) return;
+				compose.certificates = Array.isArray(data.certs) ? data.certs : [];
 			})
 			.catch(() => {});
 		// Load personal contact groups so "send to group" is searchable in the
@@ -510,7 +593,7 @@
 		if (opts.isRecoveredSnapshot) {
 			showToast(t('compose.draftRestored'));
 		} else {
-			if (opts.replyTo) {
+			if (opts.replyTo && !opts.omitReplyQuote) {
 				loadReplyContext(opts.replyTo);
 			}
 			if (opts.draftId) {
@@ -529,17 +612,19 @@
 	$effect(() => {
 		const currentSession = session;
 		if (!currentSession) return;
-		return composeStore.registerSnapshotReader?.(currentSession.id, () => ({
+		return composeStore.registerSnapshotReader?.(currentSession.id, () => pendingInline ? null : ({
 			to: compose.to,
 			cc: compose.cc,
 			bcc: compose.bcc,
 			from: compose.fromEmail,
+			delegateMode: compose.sharedAccountId && activeSender ? delegateMode(activeSender.kind) : recoveredMode,
 			accountId: compose.sharedAccountId,
 			replyToAddr: compose.replyTo,
 			subject: compose.subject,
 			body: editorRef?.getHTML() || compose.bodyHtml,
 			priority: compose.priority,
 			sensitivity: compose.sensitivity,
+			encryptionMode: compose.encryptionMode,
 			categories: [...compose.categories],
 			scheduledAt: compose.scheduledAt,
 			readReceipt: compose.readReceipt,
@@ -567,14 +652,20 @@
 		return composeStore.registerCloseRequest(currentSession.id, () => requestClose('dock'));
 	});
 
-	// Resolve a shared preset after mailbox discovery. Prefer a matching alias,
-	// then the mailbox's default authorized sender, including on-behalf only.
+	// Hydration may supply an alias after discovery. Keep explicit choices
+	// stable even when another option has the same address.
 	$effect(() => {
 		const id = compose.sharedAccountId;
-		if (!id) return;
+		if (!mountedLogin() || closed || senderSelection === 'reselect') return;
 		const choices = senderOptions.filter(option => option.account === id);
-		const sender = choices.find(option => option.email.toLowerCase() === compose.fromEmail.toLowerCase()) ?? choices[0];
-		if (!sender) return;
+		const matches = choices.filter(option => option.email.toLowerCase() === compose.fromEmail.toLowerCase() &&
+			(!recoveredMode || delegateMode(option.kind) === recoveredMode));
+		const sender = senderSelection === 'restore' && matches.length !== 1 ? undefined :
+			matches.find(option => option.value === fromSelectValue) ?? matches[0] ?? (id ? choices[0] : undefined);
+		if (!sender) {
+			if (senderSelection === 'restore') fromSelectValue = '';
+			return;
+		}
 		fromSelectValue = sender.value;
 		compose.fromEmail = sender.email;
 	});
@@ -642,6 +733,7 @@
 			compose.bodyText,
 			compose.priority,
 			compose.sensitivity,
+			compose.encryptionMode,
 			compose.categories,
 			compose.attachments.map((a) => [a.name, a.size, a.blobId, a.uploadId, a.status, a.inline]),
 			compose.scheduledAt,
@@ -653,6 +745,7 @@
 	}
 
 	function isDirty(): boolean {
+		if (pendingInline) return false;
 		return recoveredUnacknowledged || (revision !== pristineRevision && revision !== confirmedRevision);
 	}
 
@@ -675,6 +768,7 @@
 	function requestClose(source: 'escape' | 'close' | 'dock') {
 		const currentSession = session;
 		if (!currentSession || closed || !mountedLogin()) return;
+		if (closeBlocked) return;
 		if (exitPromptOpen) {
 			if (source !== 'dock' || !currentSession.minimized) return;
 			composeStore.restore(currentSession.id);
@@ -719,7 +813,7 @@
 	}
 
 	function discardExitPrompt() {
-		if (exitSaveBusy || compose.draftSaving || sending) return;
+		if (discardBlocked) return;
 		exitPromptOpen = false;
 		exitSaveOutcome = 'idle';
 		localSaveError = false;
@@ -729,10 +823,10 @@
 	}
 
 	const exitSaveForbidden = $derived(
-		compose.sharedDraftReadOnly || compose.sharedDraftConflict ||
+		submitOnly || compose.sharedDraftReadOnly || compose.sharedDraftConflict ||
 		(compose.sharedAccountId !== null && !sharedAccounts.some((a) => a.id === compose.sharedAccountId))
 	);
-	const exitRetryBlocked = $derived(exitSaveForbidden || compose.uploading || compose.failedUploads.length > 0 || writeBlocked);
+	const exitRetryBlocked = $derived(draftBlocked || exitSaveForbidden || compose.uploading || compose.failedUploads.length > 0 || writeBlocked);
 
 	async function attemptExitSave() {
 		if (exitSaveBusy || !session || closed) return;
@@ -804,7 +898,15 @@
 
 	function handleDialogKeydown(e: KeyboardEvent) {
 		if (e.defaultPrevented || e.isComposing || e.key === 'Process') return;
-		if (exitPromptOpen || nestedLayerOpen(e)) return;
+		if (exitPromptOpen) return;
+		if (e.key === 'Escape' && compose.galShow && !hasActiveEscapeLayer() &&
+			e.target instanceof Element && e.target.closest('.gal-dropdown')) {
+			compose.onGalKeydown(compose.galTarget, e);
+			e.stopPropagation();
+			document.getElementById(`${uid}-${compose.galTarget}`)?.focus();
+			return;
+		}
+		if (nestedLayerOpen(e)) return;
 		if ((showSignatureMenu || showTemplateMenu) && (e.key === 'Escape' || e.key === 'Enter')) {
 			if (e.key === 'Escape') {
 				e.preventDefault();
@@ -863,33 +965,60 @@
 	//      removeCategory, addVoteOption, updateVoteOption, removeVoteOption) ---
 	// (GAL/mailtips autocomplete moved to ComposeStore — compose.onGalInput etc.)
 
-	async function loadMailboxes() {
+	// Personal sender discovery belongs to the login. A From change cancels
+	// folder reads but must leave this initial alias list available.
+	async function loadPersonalSenders() {
+		const edge = createEdgeClient({ loginRedirect: null, allowStatuses: [401, 403, 500] });
 		try {
-			await loadSession();
-			compose.mailboxes = await mailboxGet(undefined, compose.sharedAccountId);
-			const composeAuthEdge = createEdgeClient({ loginRedirect: null, allowStatuses: [401, 403, 500] });
-			const { data, error, response } = await composeAuthEdge.GET('/auth/me', { credentials: 'include' });
+			const { data, error, response } = await edge.GET('/auth/me', {
+				credentials: 'include', signal: mailLoginSignal()
+			});
+			if (closed || !mountedLogin()) return;
 			if (response.ok && error === undefined && data) {
-				delegates = (data.delegates ?? []) as typeof delegates;
 				aliases = (data.aliases ?? []) as typeof aliases;
-				if (!compose.fromEmail && data.email) compose.fromEmail = data.email;
+				if (!compose.fromEmail && !compose.sharedAccountId && data.email) compose.fromEmail = data.email;
 			}
+		} catch {
+			if (!closed && mountedLogin()) mailboxError = t('compose.mailboxLoadError');
+		}
+	}
+
+	async function loadMailboxes(foldersOnly = false) {
+		const account = compose.sharedAccountId;
+		const signal = compose.mailboxSignal;
+		const current = () => !closed && mountedLogin() && !signal.aborted && compose.sharedAccountId === account;
+		mailboxError = '';
+		try {
+			if (!foldersOnly) {
+				const discovery = await loadSession({ signal, fresh: senderSelection !== 'default' });
+				if (!current()) return;
+				primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
+				// Use the same discovery as the primary ID. A folder error
+				// must not suppress the session's authorized From choices.
+				void loadSenders(discovery, current);
+			}
+			const folders = await mailboxGet(undefined, account, signal);
+			if (!current()) return;
+			compose.mailboxes = folders;
+			if (foldersOnly) return;
 			if (!compose.signature) {
 				compose.signature = '--\n' + (userEmail || '') + '\n';
 			}
 		} catch (e) {
+			if (!current()) return;
 			console.error('Failed to load mailboxes', e);
 			mailboxError = t('compose.mailboxLoadError');
 		}
-		// #13: the sendable-shared-account list (the From Select's shared rows) is
-		// independent of the personal mailboxGet load above — a failure here must
-		// not block the rest of compose (the select just omits the shared rows).
+	}
+
+	async function loadSenders(discovery: Awaited<ReturnType<typeof loadSession>>, current: Current) {
 		try {
-			const all = await getDelegatedAccounts();
+			const all = await getDelegatedAccounts(discovery);
+			if (!current()) return;
 			sharedAccounts = all.filter(a => nonempty(a.id) && nonempty(a.name) &&
 				(a.grants.includes('send_as') || a.grants.includes('send_on_behalf') || a.grants.includes('full_access')));
 		} catch {
-			sharedAccounts = [];
+			if (current()) sharedAccounts = [];
 		}
 	}
 
@@ -898,7 +1027,7 @@
 		const current = captureEditor(true);
 		const sender = compose.fromEmail;
 		try {
-			const data = await typedFetch<unknown>('/api/settings/signatures-list', { loginRedirect: null });
+			const data = await typedFetch<unknown>('/api/settings/signatures-list', { loginRedirect: null, signal: compose.mailboxSignal });
 			if (closed || !mountedLogin() || !source || session?.id !== source) return;
 			compose.signatures = Array.isArray(data) ? data : [];
 		} catch { return; }
@@ -977,7 +1106,8 @@
 	// empty (menu shows the empty state).
 	async function loadTemplates() {
 		try {
-			templates = await emailTemplateList();
+			const list = await emailTemplateList();
+			if (!closed && mountedLogin()) templates = list;
 		} catch { /* unavailable */ }
 	}
 
@@ -990,6 +1120,12 @@
 		editorRef?.getEditor()?.commands.insertContent(sanitizeHTML(tpl.bodyHtml));
 		if (tpl.subject && !compose.subject.trim()) compose.subject = tpl.subject;
 		showTemplateMenu = false;
+	}
+
+	function insertOrganizationTemplate(template: OrganizationTemplate) {
+		if (!editorRef || compose.sharedDraftReadOnly) return;
+		editorRef.insertOrganizationTemplate(template);
+		showOrganizationTemplates = false;
 	}
 
 	function applyOwnReplyQuote(quoteHTML: string) {
@@ -1006,11 +1142,26 @@
 	}
 
 	async function loadReplyContext(replyToId: string) {
+		const signal = compose.mailboxSignal;
+		const owner = session?.id;
+		const account = compose.sharedAccountId;
+		const edit = revision;
+		const current = () => !signal.aborted && !closed && mountedLogin() && session?.id === owner &&
+			session?.opts.replyTo === replyToId && compose.sharedAccountId === account && revision === edit;
 		try {
-			await loadSession();
-			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, undefined, compose.sharedAccountId);
-			if (email) {
+			await loadSession({ signal });
+			if (!current()) return;
+			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, signal, account);
+			if (current() && email?.id === replyToId) {
+				if (isCiphertext(email)) {
+					compose.sensitivity = 'restricted';
+					error = t('protection.reply');
+					return;
+				}
 				if (!compose.to) compose.to = email.from?.[0]?.email || '';
+				const sensitivity = composeSensitivity(email);
+				if (sensitivity === 'restricted') return;
+				if (compose.sensitivity === 'normal') compose.sensitivity = sensitivity;
 				const replyBodyHTML = email.bodyHTML || '';
 				const replyBodyText = email.bodyText || email.preview || '';
 				if (editorRef) {
@@ -1029,26 +1180,36 @@
 				}
 			}
 		} catch (e) {
+			if (!current()) return;
 			console.error('Failed to load reply context', e);
 			replyContextFailed = true;
 		}
 	}
 
 	async function loadDraft(draftId: string) {
+		const signal = compose.mailboxSignal;
 		const hydration = compose.beginHydration();
 		try {
-			await loadSession();
-			const [email] = await emailGet([draftId], FULL_EMAIL_PROPS, undefined, compose.sharedAccountId);
+			await loadSession({ signal });
+			if (signal.aborted || !mountedLogin()) return;
+			const [email] = await emailGet([draftId], FULL_EMAIL_PROPS, signal, compose.sharedAccountId);
+			if (signal.aborted || !mountedLogin()) return;
 			if (!email) return;
+			if (isCiphertext(email)) {
+				compose.sharedDraftReadOnly = true;
+				draftLoadError = t('protection.blocked');
+				return;
+			}
 			const editorHydration = compose.applyHydration(hydration, () => {
-				compose.fromEmail = email.from?.[0]?.email || userEmail || '';
+				// On-behalf mail can have the shared From header but uses the actor selector.
+				if (senderSelection === 'default') compose.fromEmail = email.from?.[0]?.email || userEmail || '';
 				compose.to = email.to?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.cc = email.cc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.bcc = email.bcc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.replyTo = email.replyTo?.[0]?.email || '';
 				compose.subject = email.subject || '';
 				compose.priority = email.priority === 1 ? 'high' : email.priority === -1 ? 'low' : 'normal';
-				compose.sensitivity = (email.sensitivity as typeof compose.sensitivity) || 'normal';
+				compose.sensitivity = composeSensitivity(email);
 				compose.readReceipt = email.readReceiptRequested || false;
 				compose.scheduledAt = email.scheduledAt ? new Date(email.scheduledAt).toISOString().slice(0, 16) : '';
 				if (email.voteOptions?.length) { compose.useVoting = true; compose.voteOptions = email.voteOptions; }
@@ -1066,6 +1227,7 @@
 				});
 			}
 		} catch (e) {
+			if (signal.aborted || !mountedLogin()) return;
 			console.error('Failed to load draft', e);
 			if (compose.canApplyHydration(hydration)) draftLoadError = t('compose.draftLoadError');
 		}
@@ -1110,7 +1272,7 @@
 	async function saveDraft(current = captureEditor()): Promise<DraftOutcome | undefined> {
 		// buildMsg omits incomplete attachments. A receipt for that partial
 		// payload must never mark the editor as safe to close.
-		if (writeBlocked || !current() || compose.uploading || compose.failedUploads.length > 0) return undefined;
+		if (draftBlocked || writeBlocked || !current() || compose.uploading || compose.failedUploads.length > 0) return undefined;
 		const edit = revision;
 		const snapshot = draftFingerprint();
 		const write = beginWrite('saving');
@@ -1137,7 +1299,7 @@
 	}
 
 	async function handleSend() {
-		if (writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
+		if (sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly ||
 			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
@@ -1165,16 +1327,33 @@
 
 		const current = captureEditor();
 		if (!current()) { error = t('compose.send_failed'); return; }
+		// Never stage a message with a placeholder sender while /auth/me is
+		// still resolving. Recheck the editor before acquiring the write.
+		if (!compose.fromEmail) {
+			await personalSendersReady;
+			if (!current() || writeBlocked) return;
+			if (!compose.fromEmail) { error = t('compose.send_failed'); return; }
+		}
+		const sender = activeSender;
+		if ((compose.sharedAccountId || session?.opts.isRecoveredSnapshot) && (!sender || sender.account !== compose.sharedAccountId ||
+			sender.email !== compose.fromEmail)) {
+			error = t('compose.send_failed');
+			return;
+		}
 		const write = beginWrite('sending');
 		if (!write) return;
 		const account = compose.sharedAccountId;
 		const from = compose.fromEmail;
+		const inline = submitOnly;
+		const mode = account && sender ? delegateMode(sender.kind) : undefined;
+		const encryptionMode = compose.encryptionMode;
 		let outcome: ReplyOutcome = 'failed';
 		sending = true;
 		if (draftTimer) clearTimeout(draftTimer);
 		try {
 			const result = await compose.createAndSubmit(
 				editorRef, userEmail, scheduleMode, onSendUndoWindowSeconds, current, write.trackDraft,
+				mode ? { mode, submitOnly: inline } : undefined,
 			);
 			if ('queued' in result) {
 				outcome = 'queued';
@@ -1200,7 +1379,10 @@
 			const scheduledLabel = compose.scheduledAt ? formatDateTime(new Date(compose.scheduledAt)) : '';
 			const bookedRoom = includeMeeting ? meetingStore.selectedRoom?.name : undefined;
 
-			resetForm();
+			pendingInline = inline;
+			if (pendingInline) exitPromptOpen = false;
+			else resetForm();
+			filing = result.copy ?? null;
 
 			// Toast composition (Task 10)
 			const parts: string[] = [];
@@ -1212,7 +1394,7 @@
 			}
 			const base = wasScheduled
 				? t('compose.messageScheduled')
-				: t('compose.sendingIn', { n: String(onSendUndoWindowSeconds) });
+				: filing ? t('compose.sent') : t('compose.sendingIn', { n: String(onSendUndoWindowSeconds) });
 			const toastMsg = parts.length ? `${base} · ${parts.join(' · ')}` : base;
 			const actionLabel = wasScheduled ? t('compose.undo') : t('compose.cancel');
 
@@ -1221,7 +1403,7 @@
 			const afterReset = captureEditor();
 			const grant = sharedAccounts.find((entry) => entry.id === account);
 			const valid = () => afterReset() && (!account || (!!grant && sharedAccounts.includes(grant)));
-			const ticket = { id: emailId, account, from, current: valid };
+			const ticket = { id: emailId, account, from, mode, encryptionMode, current: valid } as const;
 			cancelTicket = ticket;
 			undoSendEmailId = emailId;
 			undoCountdown = onSendUndoWindowSeconds;
@@ -1234,6 +1416,7 @@
 				if (undoCountdown <= 0) {
 					clearUndoInterval();
 					undoSendEmailId = null;
+					if (filing && !filing.filed) return;
 					sent = true;
 					closeTimer = setTimeout(() => {
 						if (!valid() || cancelTicket !== ticket) return;
@@ -1244,18 +1427,47 @@
 			}, 1000);
 
 			showToast(toastMsg, { actionLabel, onAction: () => undoSend(ticket), durationMs: onSendUndoWindowSeconds * 1000 });
+			if (filing) void fileSentCopy();
 		} catch (e) {
+			if (e instanceof SentCopyUnavailable) {
+				if (current()) void sentCopyPicker?.focusDestination();
+				return;
+			}
 			if (e instanceof MailWriteIssue && (e.reason === 'unknown' || e.reason === 'draft')) {
 				outcome = e.reason;
 				return;
 			}
 			if (!current()) return;
-			error = e instanceof SubmissionMarkerError ? mapSubmissionMarker(e)
-				: e instanceof MailWriteIssue && e.reason === 'unavailable' ? t('mail.write_offline')
-				: t('compose.send_failed');
+			if (account && ((e instanceof SubmissionMarkerError && e.code === 'forbidden') || isJmapMethodError(e, 'forbidden'))) {
+				// Even unchanged discovery cannot authorize an automatic retry.
+				senderSelection = 'reselect';
+				recoveredMode = mode;
+				fromSelectValue = '';
+				sharedAccounts = [];
+				void loadMailboxes();
+			}
+			if (e instanceof ProtectionError) {
+				error = t(`protection.${e.code}`);
+			} else if (e instanceof MailWriteIssue && e.reason === 'unavailable') {
+				error = e.code === 'sensitivity' ? t('sensitivity.unavailable') : t('mail.write_offline');
+			} else {
+				error = e instanceof SubmissionMarkerError ? mapSubmissionMarker(e) : t('compose.send_failed');
+			}
 		} finally {
 			write.finish(outcome);
 			if (!closed) sending = false;
+		}
+	}
+
+	async function fileSentCopy() {
+		const copy = filing;
+		const ticket = cancelTicket;
+		if (!copy || !ticket) return;
+		const current = () => filing === copy && cancelTicket === ticket && ticket.current();
+		await copy.file(current);
+		if (current() && copy.filed && !undoSendEmailId && session) {
+			showToast(t('compose.sentCopyFiled'));
+			composeStore.close(session.id);
 		}
 	}
 
@@ -1297,15 +1509,28 @@
 		cancelTicket = null;
 		undoSendEmailId = null;
 		try {
-			await emailSubmissionCancel(ticket.id, ticket.account);
+			cancellingInline = pendingInline;
+			const result = await emailSubmissionCancel(ticket.id, ticket.account);
 			if (!ticket.current()) return;
-			composeStore.open(
-				ticket.account
-					? { draftId: ticket.id, restored: true, accountId: ticket.account, from: ticket.from }
-					: { draftId: ticket.id, restored: true },
-			);
+			if (result?.cancelled !== true) throw new MailWriteIssue('rejected');
+			filing = null;
+			if (pendingInline) {
+				pendingInline = false;
+				showToast(t('compose.draftRestored'));
+				return;
+			}
+			composeStore.open({
+				draftId: ticket.id, restored: true,
+				...(ticket.account ? { accountId: ticket.account, from: ticket.from, delegateMode: ticket.mode } : {}),
+				...(ticket.encryptionMode !== 'standard' ? { encryptionMode: ticket.encryptionMode } : {}),
+			});
 		} catch {
-			if (ticket.current()) error = t('mail.cancel_failed');
+			if (ticket.current()) {
+				if (filing) cancelTicket = ticket;
+				error = t('mail.cancel_failed');
+			}
+		} finally {
+			cancellingInline = false;
 		}
 	}
 
@@ -1322,11 +1547,20 @@
 		exitSaveBusy = false;
 		exitSaveOutcome = 'idle';
 		localSaveError = false;
+		const wasShared = compose.sharedAccountId !== null;
 		compose.resetOwnedState();
+		if (wasShared) {
+			// The accepted Sent copy still needs the original mailbox signal for retries.
+			compose.mailboxes = [];
+			void loadMailboxes(true);
+		}
 		initialDraftKey = null;
 		mailboxError = ''; draftLoadError = ''; replyContextFailed = false;
 		showMore = false; scheduleMode = 'now';
 		showSignatureMenu = false; showTemplateMenu = false; attachmentWarningShown = false;
+		showOrganizationTemplates = false;
+		senderSelection = 'default';
+		recoveredMode = undefined;
 		fromSelectValue = 'own';
 		compose.fromEmail = userEmail;
 		editorRef?.clearContent();
@@ -1353,6 +1587,7 @@
 	}
 
 	function handleFieldInput(event: Event) {
+		if (filing) return;
 		if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLTextAreaElement) {
 			edited();
 			return;
@@ -1437,6 +1672,7 @@
 	// Paste-to-attach (Gmail parity): when the clipboard carries files (e.g. a
 	// screenshot), route them through onFiles instead of the default text paste.
 	function handlePaste(e: ClipboardEvent) {
+		if (filing || (sending && compose.sentCopy.choice !== null)) return;
 		const files = e.clipboardData?.files;
 		if (files && files.length > 0) {
 			e.preventDefault();
@@ -1457,7 +1693,12 @@
 
 	function triggerFilePicker() { document.getElementById(`${uid}-file`)?.click(); }
 
-	function discard() { resetForm(); error = ''; if (session) composeStore.close(session.id); }
+	function discard() {
+		if (discardBlocked) return;
+		resetForm();
+		error = '';
+		if (session) composeStore.close(session.id);
+	}
 
 	function addCategory() {
 		const cat = compose.newCategory.trim();
@@ -1481,6 +1722,9 @@
 
 	// -- Assist (Task 9) --
 	async function runAssist(action: string) {
+		const signal = compose.mailboxSignal;
+		const current = () => !closed && mountedLogin() && !signal.aborted;
+		if (!current()) return;
 		assistBusy = true;
 		assistHint = t('compose.assistThinking');
 		try {
@@ -1498,17 +1742,19 @@
 				prompt = `Shorten this email body to its essentials. Body only, plain text, no markdown:\n\n${body}`;
 			}
 			const content = await assistComplete([{ role: 'user', content: prompt }], $locale);
-			if (content && editorRef) {
+			if (current() && content && editorRef) {
 				// Assist output is a semi-untrusted channel (LLM output influenced by
 				// quoted attacker email text); sanitize before writing into the editor,
 				// mirroring the reply-context path.
 				editorRef.setContent(sanitizeHTML(content));
 			}
 		} catch {
-			showToast(t('compose.assistUnavailable'), { durationMs: 5000 });
+			if (current()) showToast(t('compose.assistUnavailable'), { durationMs: 5000 });
 		} finally {
-			assistBusy = false;
-			assistHint = '';
+			if (!closed && mountedLogin()) {
+				assistBusy = false;
+				assistHint = '';
+			}
 		}
 	}
 </script>
@@ -1537,12 +1783,31 @@
 			<IconButton label={t('compose.minimize')} variant="ghost" size="sm" onclick={() => session && composeStore.minimize(session.id)}>
 				<Icon name="Minus" size={16} />
 			</IconButton>
-			<IconButton label={t('compose.close')} variant="ghost" size="sm" onclick={() => requestClose('close')}>
+			<IconButton label={t('compose.close')} disabled={closeBlocked} variant="ghost" size="sm" onclick={() => requestClose('close')}>
 				<Icon name="X" size={16} />
 			</IconButton>
 		</div>
 
-		<div class="sj-compose-body">
+		{#snippet undoBar()}
+			{#if undoSendEmailId}
+				<div class="undo-toast">
+					<span>{t(filing ? 'compose.sentCopyUndo' : 'compose.willSendIn', { n: String(undoCountdown) })}</span>
+					<button class="undo-btn" onclick={() => undoSend()}>{t('compose.undo')}</button>
+				</div>
+			{/if}
+		{/snippet}
+		{#if filing}
+			<div class="sj-compose-main">
+				<SentCopyPicker copy={filing} retry={() => void fileSentCopy()} disabled={!cancelTicket} />
+				{#if error}<p class="compose-error-text" role="alert">{error}</p>{/if}
+				{@render undoBar()}
+			</div>
+		{/if}
+		{#if pendingInline}
+			{@render undoBar()}
+			{#if error}<p class="compose-error-text" role="alert">{error}</p>{/if}
+		{/if}
+		<div class="sj-compose-body" hidden={!!filing} inert={pendingInline || !!filing || (sending && (submitOnly || compose.sentCopy.choice !== null))}>
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<!-- Drag over the whole column is a supplementary visual affordance; the
 			     accessible attach path is the role="button" drop-zone + file input below. -->
@@ -1596,33 +1861,58 @@
 
 				<div class="cp-field">
 					<label class="cp-label" for={`${uid}-from`}>{t('compose.from_label')}</label>
-					<select id={`${uid}-from`} class="cp-input cp-input--select" value={fromSelectValue}
+					<select id={`${uid}-from`} class="cp-input cp-input--select" value={fromSelectValue} disabled={sharedSenderLocked} aria-describedby={`${uid}-sender`}
 						onchange={(event) => handleFromSelectChange(event.currentTarget)}>
-						{#each senderOptions as sender, i (`${sender.value}-${i}`)}
-							<option value={sender.value} disabled={!canSelectAccount(sender.account)}>{sender.label}</option>
+						{#if !fromSelectValue}<option disabled value="">{t('compose.reselect_sender')}</option>{/if}
+						{#each senderOptions as sender (sender.identity.key)}
+							<optgroup label={sender.identity.label}>
+								<option value={sender.value} disabled={!canSelectSender(sender)}>{sender.label}</option>
+							</optgroup>
 						{/each}
 					</select>
 					<svg class="cp-select-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
 				</div>
-				{#if fromCaption}<p class="cp-from-caption">{fromCaption}</p>{/if}
+				<p class="cp-from-caption" id={`${uid}-sender`} role="status" aria-live="polite" aria-atomic="true">
+					{#if activeSender}
+						<span data-identity={activeSender.identity.key}>{activeSender.identity.label}</span>
+						{#if activeSender.caption}<span>{activeSender.caption}</span>{/if}
+					{/if}
+				</p>
 
 				{#snippet galDropdown(target: 'to' | 'cc' | 'bcc')}
 					{#if compose.galShow && compose.galTarget === target}
 						<div class="gal-dropdown" id={`cmp-gal-${target}`} role="listbox">
 							<!-- Personal contact groups (flat index 0..G) -->
 							{#each compose.groupSuggestions as g, gi (g)}
-								<button type="button" class="gal-item gal-item--group" id={`cmp-gal-${target}-${gi}`} role="option" aria-selected={compose.galActive === gi} class:gal-item--active={compose.galActive === gi} onclick={() => compose.pickGroup(g)}>
+								<button type="button" class="gal-item gal-item--group" id={`cmp-gal-${target}-${gi}`} role="option" aria-selected={compose.galActive === gi} class:gal-item--active={compose.galActive === gi} data-source="group" data-visibility="members" onclick={() => compose.pickGroup(g)}>
 									<span class="gal-group-mark"><Icon name="Users" size={14} /></span>
 									<strong>{g.name}</strong>
-									<span>{t('contacts.group.member_count', { count: String(g.memberCount) })}</span>
+									<span class="gal-item-meta">{t('contacts.group.member_count', { count: String(g.memberCount) })}</span>
+									<span class="recipient-badge recipient-badge--group">{recipientBadgeText('group', 'members')}</span>
 								</button>
 							{/each}
-							<!-- Cached past recipients (flat index G..G+C), each with a remove (X) -->
+							<!-- Personal contacts (flat index G..G+P) -->
+							{#each compose.personalResults as c, pi (c)}
+								{@const idx = compose.groupSuggestions.length + pi}
+								<button type="button" class="gal-item" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} data-source="local" data-visibility="local" onclick={() => compose.pickPersonalContact(c)}>
+									<span class="gal-item-row">
+										<strong>{c.displayName || `${c.firstName ?? ''} ${c.lastName ?? ''}`.trim()}</strong>
+										<span class="recipient-badge recipient-badge--local">{recipientBadgeText('local', 'local')}</span>
+									</span>
+									<span>{compose.contactPrimaryEmail(c)}</span>
+								</button>
+							{/each}
+							<!-- Cached past recipients (flat index G+P..G+P+C), each with a remove (X) -->
 							{#each compose.cacheSuggestions as s, ci (s)}
-								{@const idx = compose.groupSuggestions.length + ci}
-								<div class="gal-item gal-item--cache" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx}>
+								{@const idx = compose.groupSuggestions.length + compose.personalResults.length + ci}
+								{@const src = compose.cacheSuggestionSource(s)}
+								{@const vis = compose.cacheSuggestionVisibility(s)}
+								<div class="gal-item gal-item--cache" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} data-source={src} data-visibility={vis}>
 									<button type="button" class="gal-cache-pick" onclick={() => compose.pickCacheSuggestion(s)}>
-										<strong>{s.name || s.email}</strong>
+										<span class="gal-item-row">
+											<strong>{s.name || s.email}</strong>
+											<span class="recipient-badge" class:recipient-badge--directory={src === 'directory'} class:recipient-badge--local={src === 'local'} class:recipient-badge--external={src === 'external'}>{recipientBadgeText(src, vis)}</span>
+										</span>
 										{#if s.name}<span>{s.email}</span>{/if}
 									</button>
 									<button type="button" class="gal-cache-x" aria-label={t('compose.removeRecipient', { email: s.email })} onclick={(e) => compose.forgetSuggestion(s.email, e)}>
@@ -1630,15 +1920,20 @@
 									</button>
 								</div>
 							{/each}
-							<!-- GAL results (flat index G+C..end) -->
+							<!-- GAL results (flat index G+P+C..end) -->
 							{#if compose.galError}
 								<div class="gal-item gal-item-error">{t('compose.searchUnavailable')}</div>
 							{:else}
 								{#each compose.galResults as c, ri (c)}
-									{@const idx = compose.groupSuggestions.length + compose.cacheSuggestions.length + ri}
-									<button type="button" class="gal-item" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} onclick={() => compose.pickContact(c)}>
-										<strong>{c.displayName || c.firstName + ' ' + c.lastName}</strong>
-										<span>{c.email || c.emails?.[0]?.address}</span>
+									{@const idx = compose.groupSuggestions.length + compose.personalResults.length + compose.cacheSuggestions.length + ri}
+									{@const src = c.source === 'local' ? 'local' : 'directory'}
+									{@const vis = c.visibility === 'local' || c.visibility === 'org' ? c.visibility : src === 'directory' ? 'org' : 'local'}
+									<button type="button" class="gal-item" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} data-source={src} data-visibility={vis} onclick={() => compose.pickContact(c)}>
+										<span class="gal-item-row">
+											<strong>{c.displayName || `${c.firstName ?? ''} ${c.lastName ?? ''}`.trim()}</strong>
+											<span class="recipient-badge" class:recipient-badge--directory={src === 'directory'} class:recipient-badge--local={src === 'local'}>{recipientBadgeText(src, vis)}</span>
+										</span>
+										<span>{compose.contactPrimaryEmail(c)}</span>
 									</button>
 								{/each}
 							{/if}
@@ -1650,7 +1945,7 @@
 					<label class="cp-label" for={`${uid}-to`}>{t('compose.to')}</label>
 					<input id={`${uid}-to`} class="cp-input" class:cp-input--error={formErrors.to} type="text" bind:value={compose.to} maxlength="254" placeholder={t('compose.to_placeholder')}
 						role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'to'} aria-controls="cmp-gal-to" aria-activedescendant={compose.galShow && compose.galTarget === 'to' && compose.galActive >= 0 ? `cmp-gal-to-${compose.galActive}` : undefined}
-						oninput={(e) => compose.onGalInput('to', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'to')} onkeydown={(e) => compose.onGalKeydown('to', e)} />
+						oninput={(e) => compose.onGalInput('to', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('to')} onkeydown={(e) => compose.onGalKeydown('to', e)} />
 					{#if formErrors.to}<span class="cp-field-error">{formErrors.to}</span>{/if}
 					{#if !showCc && !showBcc}
 						<span class="cp-reveal-btns">
@@ -1666,7 +1961,7 @@
 						<label class="cp-label" for={`${uid}-cc`}>{t('compose.cc')}</label>
 						<input id={`${uid}-cc`} class="cp-input" type="text" bind:value={compose.cc}
 							role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'cc'} aria-controls="cmp-gal-cc" aria-activedescendant={compose.galShow && compose.galTarget === 'cc' && compose.galActive >= 0 ? `cmp-gal-cc-${compose.galActive}` : undefined}
-							oninput={(e) => compose.onGalInput('cc', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'cc')} onkeydown={(e) => compose.onGalKeydown('cc', e)} />
+							oninput={(e) => compose.onGalInput('cc', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('cc')} onkeydown={(e) => compose.onGalKeydown('cc', e)} />
 						{@render galDropdown('cc')}
 					</div>
 				{/if}
@@ -1676,9 +1971,59 @@
 						<label class="cp-label" for={`${uid}-bcc`}>{t('compose.bcc')}</label>
 						<input id={`${uid}-bcc`} class="cp-input" type="text" bind:value={compose.bcc}
 							role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'bcc'} aria-controls="cmp-gal-bcc" aria-activedescendant={compose.galShow && compose.galTarget === 'bcc' && compose.galActive >= 0 ? `cmp-gal-bcc-${compose.galActive}` : undefined}
-							oninput={(e) => compose.onGalInput('bcc', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'bcc')} onkeydown={(e) => compose.onGalKeydown('bcc', e)} />
+							oninput={(e) => compose.onGalInput('bcc', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('bcc')} onkeydown={(e) => compose.onGalKeydown('bcc', e)} />
 						{@render galDropdown('bcc')}
 					</div>
+				{/if}
+
+				{#if hasAnyRecipient}
+					<section class="cp-confirm-summary" data-testid="recipient-confirmation" aria-label={t('compose.confirm_recipients')}>
+						{#if recipientConfirmation.to.length > 0}
+							<div class="cp-confirm-row" data-recipient-section="to">
+								<span class="cp-confirm-label">{t('compose.to')}</span>
+								<div class="cp-confirm-chips">
+									{#each recipientConfirmation.to as r, i (`to-${r.email}-${i}`)}
+										<span class="cp-confirm-chip" data-source={r.source} data-visibility={r.visibility}>
+											<span class="cp-confirm-name">{r.displayName}</span>
+											{#if r.displayName !== r.email}<span class="cp-confirm-email">{r.email}</span>{/if}
+											<span class="recipient-badge" class:recipient-badge--directory={r.source === 'directory'} class:recipient-badge--local={r.source === 'local'} class:recipient-badge--group={r.source === 'group'} class:recipient-badge--external={r.source === 'external'}>{recipientBadgeText(r.source, r.visibility)}</span>
+										</span>
+									{/each}
+								</div>
+							</div>
+						{/if}
+						{#if recipientConfirmation.cc.length > 0}
+							<div class="cp-confirm-row" data-recipient-section="cc">
+								<span class="cp-confirm-label">{t('compose.cc')}</span>
+								<div class="cp-confirm-chips">
+									{#each recipientConfirmation.cc as r, i (`cc-${r.email}-${i}`)}
+										<span class="cp-confirm-chip" data-source={r.source} data-visibility={r.visibility}>
+											<span class="cp-confirm-name">{r.displayName}</span>
+											{#if r.displayName !== r.email}<span class="cp-confirm-email">{r.email}</span>{/if}
+											<span class="recipient-badge" class:recipient-badge--directory={r.source === 'directory'} class:recipient-badge--local={r.source === 'local'} class:recipient-badge--group={r.source === 'group'} class:recipient-badge--external={r.source === 'external'}>{recipientBadgeText(r.source, r.visibility)}</span>
+										</span>
+									{/each}
+								</div>
+							</div>
+						{/if}
+						{#if recipientConfirmation.bcc.length > 0}
+							<div class="cp-confirm-bcc" data-recipient-section="bcc">
+								<div class="cp-confirm-row">
+									<span class="cp-confirm-label cp-confirm-label--bcc">{t('compose.bcc')}</span>
+									<div class="cp-confirm-chips">
+										{#each recipientConfirmation.bcc as r, i (`bcc-${r.email}-${i}`)}
+											<span class="cp-confirm-chip cp-confirm-chip--bcc" data-source={r.source} data-visibility={r.visibility}>
+												<span class="cp-confirm-name">{r.displayName}</span>
+												{#if r.displayName !== r.email}<span class="cp-confirm-email">{r.email}</span>{/if}
+												<span class="recipient-badge" class:recipient-badge--directory={r.source === 'directory'} class:recipient-badge--local={r.source === 'local'} class:recipient-badge--group={r.source === 'group'} class:recipient-badge--external={r.source === 'external'}>{recipientBadgeText(r.source, r.visibility)}</span>
+											</span>
+										{/each}
+									</div>
+								</div>
+								<span class="cp-confirm-bcc-note">{t('compose.confirm_bcc_note')}</span>
+							</div>
+						{/if}
+					</section>
 				{/if}
 
 				{#if otherWarnings.length > 0}
@@ -1816,17 +2161,28 @@
 				</div>
 
 				{#if replyContextFailed}<span class="reply-context-indicator">{t('compose.replyContextUnavailable')}</span>{/if}
-				{#if error}<p class="compose-error-text" role="alert">{error}</p>{/if}
+				{#if error && !filing}<p class="compose-error-text" role="alert">{error}</p>{/if}
 
+				{#if writeState === 'queued' && compose.queuedSummary}
+					<div role="status" class="queued-summary">
+						<span>{t('mail.submission_queued')}</span>
+						<span>{t('compose.from_label')} <bdi>{compose.queuedSummary.sender}</bdi></span>
+						{#each compose.queuedSummary.files as file (file)}
+							<span><Icon name="Paperclip" size={14} /> <bdi>{file.name}</bdi> ({formatBytes(file.size)})</span>
+						{/each}
+					</div>
+				{/if}
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
-						disabled={!compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
+						disabled={!fromSelectValue || sensitivityBlocked || !!encryptionError || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />
 						{sending || writeState === 'sending' ? t('compose.sending') : compose.scheduledAt ? t('compose.scheduleSend') : t('compose.send')}
 					</Button>
-					{#if compose.uploading && compose.batchTotal > 0}
+					{#if sensitivityBlocked}
+						<span class="send-upload-gate" role="status">{t('sensitivity.refused')}</span>
+					{:else if compose.uploading && compose.batchTotal > 0}
 						<span class="send-upload-gate" role="status">
 							{t('compose.uploadingOf', {
 								n: String(Math.min(compose.batchDone + 1, compose.batchTotal)),
@@ -1879,38 +2235,61 @@
 						{/if}
 					</span>
 					<span class="send-bar-spacer"></span>
-					<span class="cp-undo-hint">{t('compose.undoHint', { n: String(onSendUndoWindowSeconds) })}</span>
-					{#if writeState === 'queued' || writeState === 'draft' || writeState === 'unknown'}
+					{#if writeState !== 'queued' && writeState !== 'draft' && writeState !== 'unknown'}
+						<span class="cp-undo-hint">{t('compose.undoHint', { n: String(onSendUndoWindowSeconds) })}</span>
+					{/if}
+					{#if (writeState === 'queued' && !compose.queuedSummary) || writeState === 'draft' || writeState === 'unknown'}
 						<span role="status" class="send-upload-gate">
 							{writeState === 'queued' ? t('mail.submission_queued')
 								: writeState === 'draft' ? t('mail.draft_queued') : t('mail.write_unknown')}
 						</span>
-					{:else if compose.draftSaveError || localSaveError}
+					{:else if writeState !== 'queued' && (compose.draftSaveError || localSaveError)}
 						<span class="draft-save-error" role="button" tabindex="0" onclick={() => { void saveDraft(); }} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void saveDraft(); } }}>
 							{t('compose.draftNotSaved')}</span>
 					{/if}
-					<IconButton label={t('compose.discard')} onclick={discard} disabled={exitSaveBusy || compose.draftSaving || sending} variant="ghost" size="sm">
+					<IconButton label={t('compose.discard')} onclick={discard} disabled={discardBlocked} variant="ghost" size="sm">
 						<Icon name="Trash2" size={16} />
 					</IconButton>
 				</div>
 
-				{#if undoSendEmailId}
-					<div class="undo-toast">
-						<span>{t('compose.willSendIn', { n: String(undoCountdown) })}</span>
-						<button class="undo-btn" onclick={() => undoSend()}>{t('compose.undo')}</button>
-					</div>
-				{/if}
+				{#if !filing && !pendingInline}{@render undoBar()}{/if}
 			</div>
 
 			<!-- ─── Options Sidebar ─── -->
 			<div class="sj-compose-options" data-testid="compose-options">
+				{#if $organizationTemplates.length && tipTapEditor && !compose.sharedDraftReadOnly}
+					<Button variant="secondary" aria-haspopup="dialog"
+						onclick={() => (showOrganizationTemplates = true)}>
+						{t('orgTemplates.title')}
+					</Button>
+				{/if}
 
 				<!-- Task 5: Delivery -->
 				<h3 class="cp-section-head">{t('compose.delivery')}</h3>
+				{#if !filing && !submitOnly}
+					{#key compose.sentCopy}
+						<SentCopyPicker bind:this={sentCopyPicker} copy={compose.sentCopy} disabled={writeBlocked} scheduled={scheduleMode !== 'now'} />
+					{/key}
+				{/if}
 				<label class="cp-opt-row">
 					<span class="cp-opt-cap">{t('compose.when')}</span>
 					<Select options={scheduleOptions} value={scheduleMode} onchange={(e) => {
-						const v = (e.target as HTMLSelectElement).value; scheduleMode = v as 'now' | 'mon8' | 'fri17' | 'custom'; if (v === 'mon8') { const d = new Date(); d.setDate(d.getDate() + ((8 - d.getDay() + 7) % 7 || 7)); d.setHours(8, 0, 0, 0); compose.scheduledAt = d.toISOString().slice(0, 16); } else if (v === 'fri17') { const d = new Date(); d.setDate(d.getDate() + ((5 - d.getDay() + 7) % 7 || 7)); d.setHours(17, 0, 0, 0); compose.scheduledAt = d.toISOString().slice(0, 16); }
+						const v = e.currentTarget.value;
+						if (v !== 'now' && v !== 'mon8' && v !== 'fri17' && v !== 'custom') return;
+						scheduleMode = v;
+						if (v === 'now') {
+							compose.scheduledAt = '';
+						} else if (v === 'mon8') {
+							const d = new Date();
+							d.setDate(d.getDate() + ((8 - d.getDay() + 7) % 7 || 7));
+							d.setHours(8, 0, 0, 0);
+							setScheduledAt(d);
+						} else if (v === 'fri17') {
+							const d = new Date();
+							d.setDate(d.getDate() + ((5 - d.getDay() + 7) % 7 || 7));
+							d.setHours(17, 0, 0, 0);
+							setScheduledAt(d);
+						}
 					}} />
 				</label>
 				{#if scheduleMode === 'custom'}
@@ -1919,6 +2298,13 @@
 					</div>
 				{/if}
 				<Switch label={t('compose.read_receipt')} checked={compose.readReceipt} onchange={() => (compose.readReceipt = !compose.readReceipt)} />
+				<SensitivityPicker {compose} disabled={writeBlocked || exitSaveBusy} onChange={edited} />
+				{#if encryptionRequested}
+					<p class="cp-smime-hint" role={encryptionError ? 'alert' : 'status'}>
+						{encryptionError ? t(`protection.${encryptionError.code}`) : t('protection.requested')}
+						{t('protection.draft')}
+					</p>
+				{/if}
 
 				<!-- Task 6: Meeting -->
 				<h3 class="cp-section-head">{t('compose.meeting')}</h3>
@@ -1976,10 +2362,6 @@
 							options={[{ value: 'high', label: 'High' }, { value: 'normal', label: 'Normal' }, { value: 'low', label: 'Low' }]}
 							value={compose.priority}
 							onchange={(e) => { compose.priority = (e.target as HTMLSelectElement).value as 'high' | 'normal' | 'low'; }} />
-						<Select label={t('compose.sensitivity')}
-							options={[{ value: 'normal', label: 'Normal' }, { value: 'personal', label: 'Personal' }, { value: 'private', label: 'Private' }, { value: 'confidential', label: 'Confidential' }]}
-							value={compose.sensitivity}
-							onchange={(e) => { compose.sensitivity = (e.target as HTMLSelectElement).value as 'normal' | 'personal' | 'private' | 'confidential'; }} />
 						<Switch label={t('compose.votingButtons')} checked={compose.useVoting} onchange={() => (compose.useVoting = !compose.useVoting)} />
 	{#if compose.useVoting}
 		<div class="cp-voting">
@@ -2001,13 +2383,15 @@
 			{/each}
 		</div>
 	{/if}
-						<Switch label={t('compose.smime_encrypt')} checked={compose.smimeEncrypt} onchange={() => (compose.smimeEncrypt = !compose.smimeEncrypt)} />
+						<Switch label={t('compose.smime_encrypt')} description={t('protection.modes')}
+							checked={compose.encryptionMode === 'smime'} disabled={writeBlocked || exitSaveBusy || encryptionError?.code === 'unsupported'}
+							onchange={(event) => {
+								compose.encryptionMode = event.currentTarget.checked ? 'smime' : 'standard';
+								edited();
+							}} />
 						<Switch label={t('compose.smime_sign')} checked={compose.smimeSign} onchange={() => (compose.smimeSign = !compose.smimeSign)} />
 						{#if compose.smimeSign && !hasDefaultCert}
 							<p class="cp-smime-hint">{t('compose.smime_no_cert_hint')}</p>
-						{/if}
-						{#if compose.smimeEncrypt && encryptNoCertRecipients.length > 0}
-							<p class="cp-smime-hint">{t('compose.smime_encrypt_no_cert_hint', { addresses: encryptNoCertRecipients.join(', ') })}</p>
 						{/if}
 						<Switch label={t('compose.plainTextOnly')} checked={compose.plainTextOnly} onchange={() => (compose.plainTextOnly = !compose.plainTextOnly)} />
 						<div class="cp-categories">
@@ -2049,15 +2433,24 @@
 		</div>
 	</div>
 {/if}
+{#if showOrganizationTemplates && session && !session.minimized && !exitPromptOpen && tipTapEditor && $organizationTemplates.length && !compose.sharedDraftReadOnly}
+	<OrganizationTemplatePicker templates={$organizationTemplates} schema={tipTapEditor.schema}
+		plainTextOnly={compose.plainTextOnly} onInsert={insertOrganizationTemplate}
+		onClose={() => (showOrganizationTemplates = false)} />
+{/if}
 <Dialog
 	open={!!session && !session.minimized && exitPromptOpen}
 	title={t('compose.exit_title')}
 	onClose={keepEditing}
 >
 	<p>{t('compose.exit_reason')}</p>
-	{#if exitSaveBusy}
+	{#if sensitivityBlocked}
+		<p role="alert">{t('sensitivity.unavailable')}</p>
+	{:else if encryptionRequested}
+		<p role="alert">{t('protection.draft')}</p>
+	{:else if exitSaveBusy}
 		<p role="status">{t('compose.exit_saving')}</p>
-	{:else if exitSaveOutcome !== 'idle'}
+	{:else if submitOnly || exitSaveOutcome !== 'idle'}
 		<p class="compose-error-text" role="alert">
 			{exitSaveOutcome === 'unknown' ? t('compose.exit_unknown')
 				: exitSaveOutcome === 'blocked' || exitSaveForbidden ? t('compose.exit_blocked')
@@ -2066,7 +2459,7 @@
 	{/if}
 	{#snippet footer()}
 		<div class="draft-exit-actions">
-		<Button variant="primary" size="sm" disabled={exitSaveBusy || exitSaveOutcome !== 'idle' || writeBlocked || compose.uploading} onclick={() => { void attemptExitSave(); }}>
+		<Button variant="primary" size="sm" disabled={draftBlocked || exitSaveBusy || exitSaveOutcome !== 'idle' || writeBlocked || compose.uploading} onclick={() => { void attemptExitSave(); }}>
 			{t('compose.exit_saveAndClose')}
 		</Button>
 		{#if exitSaveOutcome === 'failed' && !exitRetryBlocked}
@@ -2082,7 +2475,7 @@
 		<Button variant="secondary" size="sm" onclick={minimizeExitPrompt}>
 			{t('compose.exit_minimize')}
 		</Button>
-		<Button variant="ghost" size="sm" disabled={exitSaveBusy || compose.draftSaving || sending} onclick={discardExitPrompt}>
+		<Button variant="ghost" size="sm" disabled={discardBlocked} onclick={discardExitPrompt}>
 			{t('compose.exit_discard')}
 		</Button>
 		</div>
@@ -2106,6 +2499,7 @@
 	.sj-compose-title { font-size: var(--text-md); font-weight: 600; color: var(--text-primary); }
 	.sj-compose-spacer { flex: 1; }
 	.sj-compose-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
+	.sj-compose-body[hidden] { display: none; }
 	.sj-compose-main { position: relative; display: flex; flex-direction: column; padding: 8px clamp(12px, 3vw, 24px) 16px; }
 	.sj-compose-options { width: 100%; border-top: 1px solid var(--border-default); background: var(--surface-sidebar); padding: 16px 16px 24px; display: flex; flex-direction: column; gap: 20px; }
 
@@ -2127,9 +2521,14 @@
 	.cp-input--subject { font-weight: 500; }
 	.cp-input--error { border-color: var(--danger-solid) !important; }
 	.cp-field-error { color: var(--danger-fg); font-size: var(--text-xs); display: block; margin-top: 2px; }
-	/* #13: informational caption under the From row when From ≠ own (sending as
-	   or on behalf of a shared mailbox). */
-	.cp-from-caption { color: var(--text-caption); font-size: var(--text-xs); margin: -6px 0 4px 74px; }
+	.cp-from-caption {
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		margin: 0 0 var(--space-1);
+		overflow-wrap: anywhere;
+	}
+
+	.cp-from-caption span { display: block; }
 	.cp-reveal-btns { display: flex; gap: var(--space-2); }
 	.cp-field:has(.cp-reveal-btns) .cp-input { min-width: 0; }
 	.cp-reveal-btn { min-width: var(--space-6); min-height: var(--space-6); border: none; background: none; color: var(--text-accent); font-size: var(--text-xs); cursor: pointer; border-radius: var(--radius-sm); }
@@ -2160,6 +2559,9 @@
 	.gal-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.gal-item strong { font-size: var(--text-sm); color: var(--text-primary); }
 	.gal-item span { font-size: var(--text-xs); color: var(--text-secondary); }
+	.gal-item-row { display: inline-flex; align-items: center; gap: var(--space-2); width: 100%; }
+	.gal-item-row strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.gal-item-meta { font-size: var(--text-xs); color: var(--text-secondary); }
 	.gal-item-error { padding: 8px 12px; color: var(--text-secondary); font-style: italic; font-size: var(--text-sm); cursor: default; }
 	.gal-item--group { flex-direction: row; align-items: center; gap: 6px; }
 	.gal-item--group strong { flex: 1; min-width: 0; }
@@ -2171,6 +2573,23 @@
 	.gal-cache-x { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; margin-right: 6px; background: none; border: none; border-radius: var(--radius-sm); color: var(--text-tertiary); cursor: pointer; flex: none; }
 	.gal-cache-x:hover { background: var(--surface-hover); color: var(--text-primary); }
 	.gal-cache-x:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
+	.recipient-badge { display: inline-flex; align-items: center; flex: none; padding: var(--space-0-5) var(--space-1); border-radius: var(--radius-sm); font-size: var(--text-2xs); font-weight: 500; line-height: 1.3; background: var(--surface-sidebar); color: var(--text-secondary); border: 1px solid var(--border-subtle); }
+	.recipient-badge--directory { background: var(--accent-subtle); color: var(--accent-fg-on-subtle); border-color: var(--border-accent); }
+	.recipient-badge--local { background: var(--surface-sidebar); color: var(--text-secondary); }
+	.recipient-badge--group { background: var(--info-bg); color: var(--info-fg); border-color: transparent; }
+	.recipient-badge--external { background: var(--warning-bg); color: var(--warning-fg); border-color: transparent; }
+
+	.cp-confirm-summary { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-2) 0; border-bottom: 1px solid var(--border-subtle); }
+	.cp-confirm-row { display: flex; align-items: flex-start; gap: var(--space-2); }
+	.cp-confirm-label { width: var(--space-16); flex: none; font-size: var(--text-2xs); font-weight: 600; color: var(--text-caption); text-transform: uppercase; letter-spacing: var(--tracking-caps); padding-top: var(--space-0-5); }
+	.cp-confirm-label--bcc { color: var(--warning-fg); }
+	.cp-confirm-chips { display: flex; flex-wrap: wrap; gap: var(--space-1); flex: 1; min-width: 0; }
+	.cp-confirm-chip { display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-0-5) var(--space-2); border-radius: var(--radius-sm); background: var(--surface-sidebar); border: 1px solid var(--border-subtle); font-size: var(--text-xs); color: var(--text-primary); }
+	.cp-confirm-email { color: var(--text-secondary); }
+	.cp-confirm-bcc { display: flex; flex-direction: column; gap: var(--space-0-5); margin-top: var(--space-1); padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); border: 1px dashed var(--border-default); background: var(--warning-bg); }
+	.cp-confirm-chip--bcc { background: var(--surface-card); border-color: var(--border-default); }
+	.cp-confirm-bcc-note { margin-left: calc(var(--space-16) + var(--space-2)); font-size: var(--text-2xs); color: var(--warning-fg); }
 
 	.mailtips { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 0; }
 	.mailtip-badge { font-size: var(--text-xs); padding: 2px 8px; border-radius: var(--radius-sm); line-height: 1.3; }
@@ -2189,6 +2608,15 @@
 	.att-retry:hover { text-decoration: underline; }
 	.att-retry:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.send-upload-gate { font-size: var(--text-xs); color: var(--text-caption); }
+	.queued-summary {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		overflow-wrap: anywhere;
+		max-block-size: 6em;
+		overflow: auto;
+		color: var(--text-primary);
+	}
 	.att-remove { background: none; border: none; cursor: pointer; color: var(--text-secondary); font-size: var(--text-xs); border-radius: var(--radius-sm); }
 	.att-remove:hover { color: var(--danger-fg); }
 	.att-remove:focus-visible { outline: none; box-shadow: var(--focus-ring); }
@@ -2213,7 +2641,7 @@
 	.cp-sig-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.cp-sig-empty { padding: 6px 10px; font-size: var(--text-xs); color: var(--text-caption); }
 	.cp-undo-hint { font-size: var(--text-2xs); color: var(--text-caption); }
-	.cp-smime-hint { font-size: var(--text-2xs); color: var(--text-caption); margin: 2px 0 0; }
+	.cp-smime-hint { font-size: var(--text-sm); color: var(--text-caption); margin: var(--space-1) 0 0; }
 	.draft-save-error { color: var(--danger-fg); font-size: var(--text-xs); font-weight: 500; cursor: pointer; text-decoration: underline; text-decoration-style: dotted; }
 
 	.undo-toast { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--surface-card); border: 1px solid var(--border-default); border-radius: var(--radius-md); box-shadow: var(--shadow-md); font-size: var(--text-sm); margin-top: 8px; }

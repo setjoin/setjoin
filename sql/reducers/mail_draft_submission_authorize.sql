@@ -21,9 +21,13 @@ BEGIN
     RAISE EXCEPTION 'shared draft send permission was revoked' USING ERRCODE='BZ005';
   END IF;
   UPDATE mail_draft_collaboration SET state='submitted',lease_holder_user_id=NULL,lease_expires_at=NULL,
-    generation=generation+1,updated_at=statement_timestamp() WHERE draft_session_id=p_draft_session_id;
+    generation=generation+1,updated_at=statement_timestamp() WHERE draft_session_id=p_draft_session_id AND mailbox_id=p_mailbox_id
+    AND lease_holder_user_id=p_actor_user_id AND message_id=p_message_id AND received_at=p_received_at;
   PERFORM notify_mailwork_state(p_mailbox_id,'draft',p_draft_session_id::text,'updated');
   RETURN true;
 END $$;
 
-ALTER FUNCTION mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz) OWNER TO setjoin_worker;
+-- V017 execution boundary (also enforced after role provisioning).
+ALTER FUNCTION public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz) TO setjoin_worker;

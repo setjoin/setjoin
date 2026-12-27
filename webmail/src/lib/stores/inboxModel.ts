@@ -2,6 +2,19 @@ import type { Email, EmailAddress, Mailbox } from '$lib/types/jmap';
 import type { SearchFilter } from '$lib/stores/searchQuery';
 import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
+import { composeSensitivity, type SensitivityChoice } from '$lib/mail/sensitivity';
+
+/** A personal task may carry only the selected primary mailbox's full message key. */
+export function taskFromEmail(email: Pick<Email, 'id' | 'receivedAt' | 'subject' | 'flagDueAt' | 'flagReminderAt'>, shared: boolean) {
+	if (shared || !email.receivedAt) return null;
+	return {
+		title: email.subject || '(no subject)',
+		linkedMessageId: email.id,
+		linkedMessageReceivedAt: email.receivedAt,
+		dueAt: email.flagDueAt,
+		reminderAt: email.flagReminderAt,
+	};
+}
 
 /** The Archive view id (A2). Archived mail = no location-group tag, not deleted. */
 export const ARCHIVE_VIEW: ViewId = 'archive';
@@ -31,6 +44,16 @@ export function replyAllRecipients(
 	return { to, cc };
 }
 
+// Changing a refused selection later must never reveal the restricted preview.
+export function forwardPrefill(email: Email) {
+	const sensitivity = composeSensitivity(email);
+	return {
+		subject: 'Fwd: ' + (email.subject ?? ''),
+		body: sensitivity === 'restricted' ? '' : email.preview ?? '',
+		sensitivity,
+	};
+}
+
 /**
  * Prefill for "Resend after NDR/bounce": a FRESH compose seeded with the
  * original message's recipients, subject (verbatim — NO Re:/Fwd: prefix), and
@@ -45,7 +68,9 @@ export function resendPrefill(email: Email): {
 	bcc: string;
 	subject: string;
 	body: string;
+	sensitivity: SensitivityChoice;
 } {
+	const sensitivity = composeSensitivity(email);
 	const addrs = (list: EmailAddress[] | undefined): string =>
 		(list ?? []).map((a) => a.email).filter(Boolean).join(', ');
 	return {
@@ -53,7 +78,8 @@ export function resendPrefill(email: Email): {
 		cc: addrs(email.cc),
 		bcc: addrs(email.bcc),
 		subject: email.subject ?? '',
-		body: email.bodyHTML ?? email.bodyText ?? '',
+		body: sensitivity === 'restricted' ? '' : email.bodyHTML ?? email.bodyText ?? '',
+		sensitivity,
 	};
 }
 

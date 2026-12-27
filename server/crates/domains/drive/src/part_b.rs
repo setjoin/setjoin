@@ -88,12 +88,9 @@ pub async fn simple_read(
     let payload = body.to_string();
     let rows = match name {
         "list_versions" => {
-            let mut tx = factory.begin_user_read(user).await?;
-            let rows = tx
-                .query_contract(&sql::LIST_VERSIONS, &[&actor, &target])
-                .await?;
-            tx.finish().await?;
-            rows
+            factory
+                .run_user_read_contract(user, &sql::LIST_VERSIONS, &[&actor, &target])
+                .await?
         }
         "list_branches" => {
             factory

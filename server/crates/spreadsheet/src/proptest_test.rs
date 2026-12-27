@@ -3,7 +3,9 @@ use proptest::test_runner::RngSeed;
 
 use crate::address::CellAddr;
 use crate::date::ExcelDate;
-use crate::formula::{scan_sheet_references, translate_formula_references};
+use crate::formula::{
+    scan_sheet_references, shift_formula_references, translate_formula_references,
+};
 use crate::grid::GridEdit;
 use crate::model::Workbook;
 use crate::Limits;
@@ -29,19 +31,77 @@ fn tight_limits() -> Limits {
     }
 }
 
+mod fuzz_regressions {
+    use crate::{eval::evaluate_formula_text_test, CellValue, Workbook};
+
+    #[test]
+    fn filterxml_limits_nesting_before_recursive_parsing() {
+        for depth in [64, 65, 400] {
+            let xml = format!("{}v{}", "<r>".repeat(depth), "</r>".repeat(depth));
+            let formula = format!(r#"FILTERXML("{xml}","/r")"#);
+            let result = evaluate_formula_text_test(&formula, 0, &Workbook::new(), &[]);
+            if depth == 64 {
+                assert_eq!(result, CellValue::Text("v".to_owned()));
+            } else {
+                assert_eq!(result, CellValue::Error("#VALUE!".to_owned()));
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(cfg())]
+
+    #[test]
+    fn snapshot_plan_and_cache_reject_malformed_input_safely(
+        text in "\\PC{0,160}",
+        bytes in proptest::collection::vec(any::<u8>(), 0..2048)
+    ) {
+        use crate::power_query::{Policy, Query};
+        let plan = format!("Target\tData\tA1:A5\nSource\tCsv\thttps://a.test\tteam\tPrivate\t3\nColumn\td\tDate\nTable.SelectRows\td\t=\t{text}");
+        let _ = Query::parse(&plan);
+        prop_assert!(Query::reopen(&bytes, &Policy::default()).is_err());
+    }
 
     /// Arbitrary package bytes must fail as a `Result`, never panic.
     #[test]
     fn arbitrary_package_bytes_never_panic(raw in proptest::collection::vec(any::<u8>(), 0..2048)) {
         let _ = Workbook::from_bytes_with_limits(&raw, &tight_limits());
+        let source = crate::exchange::inspect(&raw)?;
+        prop_assert!(source.verify_original(&raw));
+        prop_assert_eq!(source.original(), raw.as_slice());
+        if let Err(refusal) = crate::data_model::open_xlsx(&raw) {
+            prop_assert_eq!(refusal.original(), raw.as_slice());
+        }
+    }
+
+    #[test]
+    fn arbitrary_measure_source_is_closed(text in "\\PC{0,256}") {
+        match crate::data_model::parse_dax(&text) {
+            Ok(expr) => prop_assert!(matches!(expr, crate::data_model::Expr::Aggregate(..))),
+            Err(refusal) => prop_assert_eq!(refusal.original(), text.as_bytes()),
+        }
     }
 
     /// Arbitrary formula text must scan without panicking.
     #[test]
     fn arbitrary_formula_text_never_panics(text in "\\PC{0,256}") {
         let _ = scan_sheet_references(&text);
+    }
+
+    /// Exact database criteria can quote wildcard characters in literal labels.
+    #[test]
+    fn escaped_database_patterns_match_literal_text(suffix in "[aA*?~ö界]{0,64}") {
+        let mut workbook = Workbook::with_sheet_name("Data").expect("workbook");
+        let value = format!("Key{suffix}");
+        let escaped = value.replace('~', "~~").replace('*', "~*").replace('?', "~?");
+        let query = format!("={escaped}");
+        for (cell, text) in [("A1", "Name"), ("B1", "name"), ("A2", &value), ("B2", &query)] {
+            workbook.set_cell_value(0, CellAddr::from_a1(cell).expect("address"),
+                crate::CellValue::Text(text.into())).expect("valid text");
+        }
+        let result = crate::eval::evaluate_formula_text_test("DGET(A1:A2,1,B1:B2)", 0, &workbook, &[]);
+        prop_assert_eq!(result, crate::CellValue::Text(value));
     }
 
     /// Arbitrary formula text must translate without panicking; a successful
@@ -65,6 +125,88 @@ proptest! {
             translate_formula_references(&text, sheet, "Sheet1", edit)
         {
             prop_assert!(scan_sheet_references(&translated).is_ok());
+        }
+    }
+
+    /// Arbitrary formula text must parse/evaluate without panicking, and any
+    /// final result is a supported scalar cell value.
+    #[test]
+    fn arbitrary_formula_text_evaluates_without_panicking(text in "\\PC{0,200}") {
+        if crate::eval::parse_formula(&text).is_ok() {
+            if let Ok(mut workbook) = Workbook::with_sheet_name("Data") {
+                if let Ok(address) = CellAddr::new(1, 1) {
+                    prop_assert!(workbook
+                        .set_cell_value(0, address, crate::CellValue::Number(2.0))
+                        .is_ok());
+                }
+                let definitions = vec![("Rate".to_owned(), "A1*2".to_owned())];
+                let result =
+                    crate::eval::evaluate_formula_text_test(&text, 0, &workbook, &definitions);
+                prop_assert!(matches!(
+                    result,
+                    crate::CellValue::Number(number) if number.is_finite()
+                ) || matches!(
+                    result,
+                    crate::CellValue::Text(_)
+                        | crate::CellValue::Boolean(_)
+                        | crate::CellValue::Error(_)
+                ));
+            }
+        }
+    }
+
+    /// Exercise both parsers independently, including arbitrary Unicode.
+    #[test]
+    fn arbitrary_filterxml_inputs_fail_cleanly(xml in "\\PC{0,160}", path in "\\PC{0,80}") {
+        let workbook = Workbook::new();
+        for (doc, query) in [(xml.as_str(), "/r"), ("<r><x a='v'>ok</x></r>", path.as_str())] {
+            let formula = format!(r#"FILTERXML("{}","{}")"#,
+                doc.replace('"', "\"\""), query.replace('"', "\"\""));
+            let result = crate::eval::evaluate_formula_text_test(&formula, 0, &workbook, &[]);
+            prop_assert!(matches!(result, crate::CellValue::Text(_) | crate::CellValue::Error(_)));
+        }
+    }
+
+    /// Arbitrary copy offsets never panic and preserve scanner-valid output.
+    #[test]
+    fn arbitrary_formula_copy_shift_never_panics(
+        text in "\\PC{0,160}",
+        row_offset in -20i64..=20,
+        column_offset in -20i64..=20,
+    ) {
+        if let Ok(shifted) = shift_formula_references(&text, row_offset, column_offset) {
+            prop_assert!(scan_sheet_references(&shifted).is_ok());
+        }
+    }
+
+    /// Small workbooks with arbitrary formula text recalculate without
+    /// panicking and only store scalar formula results.
+    #[test]
+    fn arbitrary_small_formula_workbook_recalculates_without_panicking(
+        formulas in proptest::collection::vec("\\PC{0,40}", 1..=4),
+    ) {
+        if let Ok(mut workbook) = Workbook::with_sheet_name("Data") {
+            for (index, formula) in formulas.iter().enumerate() {
+                if let Ok(address) = CellAddr::new(index as u32 + 1, 2) {
+                    let _ = workbook.set_formula(0, address, formula);
+                }
+            }
+            let _ = workbook.recalculate();
+            let _ = workbook.recalculate_incremental();
+            for (sheet_index, sheet) in workbook.sheets().iter().enumerate() {
+                for (address, cell) in sheet.cells() {
+                    if cell.formula.is_some() {
+                        prop_assert!(matches!(
+                            cell.cached,
+                            Some(crate::CellValue::Number(_))
+                                | Some(crate::CellValue::Text(_))
+                                | Some(crate::CellValue::Boolean(_))
+                                | Some(crate::CellValue::Error(_))
+                        ));
+                    }
+                    let _ = workbook.evaluate_cell(sheet_index, address);
+                }
+            }
         }
     }
 
@@ -105,6 +247,32 @@ proptest! {
             let _ = date.to_ymd_hms();
             let _ = date.has_time();
         }
+    }
+
+    /// Annotation text and reply order must survive XML escapes and line endings.
+    #[test]
+    fn annotations_round_trip(
+        text in "[a-zA-Z0-9 &<>\\r\\n\\t]{0,64}",
+        resolved in any::<bool>(),
+        row in 1u32..=CellAddr::MAX_ROW,
+        column in 1u32..=CellAddr::MAX_COLUMN,
+    ) {
+        use crate::collab::{LegacyNote, Message, ThreadedComment};
+        let mut book = Workbook::new();
+        let at = CellAddr::new(row, column)?;
+        let body = Message {
+            author: "A & B".into(),
+            timestamp: "2024-06-15".into(),
+            text: format!("x{text}"),
+        };
+        let thread = ThreadedComment { root: body.clone(), replies: vec![body.clone()], resolved };
+        let note = LegacyNote { body };
+        prop_assert!(book.set_threaded_comment(0, at, Some(thread.clone())).is_ok());
+        prop_assert!(book.set_legacy_note(0, at, Some(note.clone())).is_ok());
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        let sheet = &reopened.sheets()[0];
+        prop_assert_eq!(sheet.threaded_comments().get(&at), Some(&thread));
+        prop_assert_eq!(sheet.legacy_notes().get(&at), Some(&note));
     }
 
     /// Small workbooks with text/numbers/dates survive a write/reopen cycle.

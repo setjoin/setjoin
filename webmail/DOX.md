@@ -123,7 +123,7 @@ When adding a new JMAP domain: type in `$lib/types/jmap.ts` → client helper in
 
 **Capabilities (c4):** `jmapCall` derives the `using` array from the method names via the ONE capability table in `client.ts` (`CAP_BY_PREFIX` / `usingFor`) — do NOT hand-build `using` arrays per call site (the pre-c4 per-family `*_CAPS` constants are gone; pass an explicit `capabilities` arg only for deliberate overrides). The table mirrors the server's method registry and is pinned by a vitest in `client.test.ts` that reads the server's method metadata (`server/bins/setjoind/data/jmap_methods.tsv`), so a server-side capability move fails the webmail suite until `usingFor` is updated in the same commit. Notable: `Identity/*` requires the submission capability; `Continuity/*` requires mail; `QuickStep/*`/`SavedSearch/*`/`EmailTemplate/*` require the vendor URN (`urn:setjoin:params:jmap:mail`); `EmailSubmission/*` also declares mail for `onSuccessUpdateEmail`.
 
-**Per-call accountId override (#13 shared-mailbox use-surface):** `client.ts`'s `accountId` is a module-singleton (the caller's own primary mailbox, set by `loadSession()` from `session.primaryAccounts.mail` — NOT `Object.keys(session.accounts)[0]`, which iterates in ascending-numeric key order and silently picked a delegated mailbox once #13 added one with a smaller id). MAIL read helpers (`mailboxGet`/`emailQuery`/`emailGet`/`threadGet`/`searchSnippetGet`) accept trailing `MailReadOptions { accountId?, errorPolicy? }`; account selection is independent from method-envelope handling (`return-empty` preserves the historical read fallback, `throw` surfaces `accountNotFound`/`forbidden`). The legacy string/null override remains as a compatibility form for existing shared-mailbox callers and preserves their exact behavior during incremental migration. MAIL mutations keep their existing explicit account override and throwing contracts; PIM families (Calendar/Contacts/Tasks) remain personal. Auth teardown invokes `resetJmapAuthContext()` synchronously: it increments a module-local generation before clearing session/account discovery caches, and `loadSession()` may write them only when its captured generation still matches, so delayed prior-user discovery cannot restore stale identity state. `getAccountId()` preserves stale-cache fallback only for refresh failure within the same generation; it rethrows `JmapAuthGenerationError` after teardown so a prior-user continuation cannot borrow the next user's account or issue a follow-on mutation. `getDelegatedAccounts()` is the ONE identity enumeration — every session account other than `primaryAccounts.mail`, reading `accountCapabilities['urn:setjoin:params:jmap:mail'].delegateGrants` (the vendor block the gateway's `Session()` populates, `mailserver/internal/jmap/handler.go`) — consumed by `MailSidebar`'s SHARED MAILBOXES section, `inbox/+page.svelte`'s `accountOverride`/`?mbx=` workspace switch, and `ComposeScreen`'s From Select shared rows.
+**Per-call accountId override (#13 shared-mailbox use-surface):** `client.ts`'s `accountId` is a module-singleton (the caller's own primary mailbox, set by `loadSession()` from `session.primaryAccounts.mail` — NOT `Object.keys(session.accounts)[0]`, which iterates in ascending-numeric key order and silently picked a delegated mailbox once #13 added one with a smaller id). MAIL read helpers (`mailboxGet`/`emailQuery`/`emailGet`/`threadGet`/`searchSnippetGet`) accept trailing `MailReadOptions { accountId?, errorPolicy? }`; account selection is independent from method-envelope handling (`return-empty` preserves the historical read fallback, `throw` surfaces `accountNotFound`/`forbidden`). The legacy string/null override remains as a compatibility form for existing shared-mailbox callers and preserves their exact behavior during incremental migration. MAIL mutations keep their existing explicit account override and throwing contracts; PIM families (Calendar/Contacts/Tasks) remain personal. Auth teardown invokes `resetJmapAuthContext()` synchronously: it increments a module-local generation before clearing session/account discovery caches, and `loadSession()` may write them only when its captured generation still matches, so delayed prior-user discovery cannot restore stale identity state. `getAccountId()` preserves stale-cache fallback only for refresh failure within the same generation; it rethrows `JmapAuthGenerationError` after teardown so a prior-user continuation cannot borrow the next user's account or issue a follow-on mutation. `getDelegatedAccounts()` is the ONE identity enumeration — every session account other than `primaryAccounts.mail`, reading `accountCapabilities['urn:setjoin:params:jmap:mail'].delegateGrants` (the vendor block the gateway's `Session()` populates, `mailserver/internal/jmap/handler.go`) — consumed by `MailSidebar`'s mailbox switcher, `inbox/+page.svelte`'s `accountOverride`/`?mbx=` workspace switch, and `ComposeScreen`'s From Select shared rows.
 
 ### e2e suite
 
@@ -289,6 +289,16 @@ that key always use the dedicated `/api/admin/dengbao/sod-mode` endpoint. Its ro
 assignment preflight is authoritative; the generic feature endpoint intentionally
 rejects the key so the separation-of-duty invariant cannot be bypassed.
 
+### Web collaboration pilot (G04, #1152)
+
+`src/lib/collab/pilotAllowlist.ts` models synthetic SP-A checks only. Each page,
+direct request and subscription requires explicit enablement, separate SP-A approval
+and one current user grant for the exact tenant and internal member. Groups and
+guests confer no access. Only internal chat is in scope. Rechecking a fresh snapshot
+signals session removal on expiry, revocation or account replacement and returns
+minimal audit metadata. Live server enforcement, UI and device integration, session
+teardown, audit persistence and isolated Teams comparison remain pending.
+
 ### Native bridge (C0)
 
 `src/lib/native/` is the **only** place native-platform APIs are reached. One web build runs identically in a plain browser and the Electron desktop shell.
@@ -358,7 +368,7 @@ guest app list includes Meet. Denied or unresolved access after discovery uses
 the ordinary guest fallback. This changes neither the anonymous lobby nor the
 separate creation policy. See [layout cases](src/routes/layout.test.ts).
 
-- **56px app rail**: logomark; app buttons (Mail/Calendar/Contacts/Tasks, 38×38, 18px Lucide icons, `--surface-selected` wash on active); admin icons (RBAC-gated, four consoles); theme toggle; settings gear; avatar/sign-out button.
+- **56px app rail**: logomark; app buttons (Mail/Calendar/Contacts/Tasks, 38×38, 18px Lucide icons, `--surface-selected` wash on active); admin icons (RBAC-gated, five consoles); theme toggle; settings gear; avatar/sign-out button.
 - **App visibility gating**: rail, mobile drawer, launcher tiles, and command palette all render from the per-user effective-access list in `/.well-known/jmap`. A blocked app does not appear anywhere. Guest identity adds an independent, fail-closed shell projection: even while capabilities are absent, loading, or errored, a guest sees only the current guest-safe app set (Chat and, since G3, entitlement-backed Meet) plus theme/sign-out — never Settings, admin rows, mail/PIM navigation, compose surfaces, reminders, the welcome tour, or member palette actions. The backend remains authoritative; this client projection prevents fallback-capability flashes.
 - **52px per-app topbar**: title, search (where relevant), contextual actions.
 - **Responsive breakpoints**: `<768` — hamburger drawer (no rail, 44px touch rows, Escape/backdrop close, `role="dialog"`); `768–1279` — rail and two panes with folders in a drawer. At `≥1280`, folders stay visible in the three-pane view.
@@ -369,7 +379,7 @@ separate creation policy. See [layout cases](src/routes/layout.test.ts).
 - [Application navigation](src/lib/nav/navConfig.ts) routes Auth admin to the existing Users page under /admin/users. Keep launcher, search and remediation links inside the current console grants. An admin console and its corresponding app have separate current states. Highlight only the most specific permitted sidebar item.
 - On phones the global menu and [console menu](src/routes/admin/+layout.svelte) have separate buttons and focus traps. Each returns focus to its own trigger. Keep console names and the sign-out label visible. App counts must agree in the rail and drawer and must disappear with the entitlement.
 - **AppRail** (`src/lib/components/AppRail.svelte`): 56px vertical nav rail (M2). Props: `enabledApps`, `activeApp`, `adminConsoles`, `theme`, `userName`, `userEmail`, `appBadges?`, `settingsBadge?`, `guest?`, `onNavigate`, `onToggleTheme?`, `onSignOut`. Hidden below 768px via CSS. The app list, console switcher, theme, settings and named sign-out action scroll together on short screens. `AdminConsoleId` type and `RAIL_APPS`/`RAIL_ADMIN` constants imported from `$lib/nav/navConfig`. Guest G3 intersects `enabledApps` with a client-side Chat+Meet allowlist and removes admin/Settings actions; Meet appears only from server-derived effective capability and creation remains hidden unless `guest.allowMeetCreate`. The Meet empty state uses join-only copy when creation is denied, so it never tells a constrained guest to start a meeting it cannot create. Drive stays absent until G4, and an older gateway with missing capabilities cannot expose the member rail through fallback defaults; theme/sign-out remain and `+layout.svelte` retains the matching fail-closed route allowlist. **Lazy rail unread badges (`src/lib/nav/railBadges.ts`, #700, #726):** `scheduleRailBadgeHydration` hydrates Approvals (`approvalsCount` via `/api/me/approvals`, excluded for guests), Chat (`chatStore.loadConversations` via `/api/chat/conversations`), and Agent pending confirmations (`agentPendingStore` via `GET /api/v1/agent/actions`, gated on `!guestSession && $effectiveCaps.agentAccess`) lazily via `requestIdleCallback` (`setTimeout` fallback) after authenticated shell readiness (`$sessionResolved || $jmapSession !== null`), strictly gated on capabilities, passing `loginRedirect: null`, silently swallowing background probe errors, and cancelling/aborting pending work on logout or unmount. `createAgentPendingSyncAdapter` (`$lib/sync/webmail/adapters/agentPending.ts`) connects `SyncCoordinator` `AgentPending` wakeups and reconnects to `agentPendingStore` and renders `settingsBadge` + `/settings/connected-agents` link/badge only when non-guest `$effectiveCaps.agentAccess` is true; `/settings/connected-agents` manages `AgentGrant` creation via `MfaReauthHandoff` (`agent.grant.create`, default read-only scopes, opt-in `allowDelegatedMailboxes`, one-time `sja_...` reveal fenced by `$authGeneration`), `Dialog`-confirmed revocation, pending-action review links to `/agent/confirm/:actionId`, and the read-only `agent_audit_log` viewer; `/agent/oauth/authorize` renders the OAuth 2.1 PKCE browser consent UI (`GET`/`POST /api/v1/agent/oauth/authorize` with `MfaReauthHandoff` `agent.grant.create` step-up).
-- **Agent confirmation & OAuth authorization (`src/routes/agent/`)**: `/agent/confirm/:actionId` previews the immutable payload (tool-specific mail/calendar/drive/chat views plus raw JSON fallback for unknown tools), grants, scope and payload digest before a decision. Both pages key requests and submissions by `authGeneration`+account identity with `AbortController` and view generations: identity changes, logout, unmount, or late responses cannot render, update, navigate, or submit the previous account's task; 401 is handled as page data (`auth_required`) with Sign In clearing local auth before navigation rather than a generic failure, and 409/404 re-read the current server state. Load errors separate `Retry` (refetch only) from `Back to Inbox` (`goto('/')`). Confirmation decisions show localized status/receipt details for executed, rejected, executing, awaiting-org-approval, expired, cancelled and failed actions; an explicit 503 unknown-outcome response (or a lost transport response) shows a localized "Result unknown" receipt, disables further approve/reject, and requires `Refresh status` to re-read the server before another decision, while other errors remain normal retryable submit errors. The consent page also renders a clear unknown-outcome receipt on an explicit 503 and disables approve/deny until the user checks Connected Agents or reopens the original link. It groups the eleven supported scopes (shared `$lib/agent/scopes`) into localized read / local-write / confirmation-action capabilities, keeps raw scope identifiers, leaves unknown scopes as raw ids only (wrapping badges on narrow screens), and identifies the client, redirect target and PKCE method. Both pages use a 480px single-column meta/action layout for long identifiers and actions at 320/390 widths. See `agent/confirm/[actionId]/page.test.ts`, `agent/oauth/authorize/page.test.ts`, and `$lib/agent/scopes.test.ts`.
+- **Agent confirmation & OAuth authorization (`src/routes/agent/`)**: `/agent/confirm/:actionId` previews the immutable payload (mail/calendar/drive/chat targets first, with no raw payload or approval for unknown tools), grants, scope and payload digest before a decision. Both pages key requests and submissions by `authGeneration`+account identity with `AbortController` and view generations: identity changes, logout, unmount, or late responses cannot render, update, navigate, or submit the previous account's task; 401 is handled as page data (`auth_required`) with Sign In clearing local auth before navigation rather than a generic failure, and 409/404 re-read the current server state. Load errors separate `Retry` (refetch only) from direct navigation to the first enabled application, labelled for its destination. Confirmation decisions show localized status/receipt details for executed, rejected, executing, awaiting-org-approval, expired, cancelled and failed actions; a missing or invalid decision receipt, lost response, HTTP 502 or 504, or explicit 503 unknown-outcome response shows a localized "Result unknown" receipt, disables further approve/reject, and requires `Refresh status` to re-read the server before another decision, while other errors remain normal retryable submit errors. The consent page also renders a clear unknown-outcome receipt on an explicit 503 or lost submission response and disables approve/deny until the user checks Connected Agents or reopens the original link. It groups the eleven supported scopes (shared `$lib/agent/scopes`) into localized read / local-write / confirmation-action capabilities, keeps raw scope identifiers, leaves unknown scopes as raw ids only (wrapping badges on narrow screens), and identifies the client, redirect target and PKCE method. Both pages use a 480px single-column meta/action layout for long identifiers and actions at 320/390 widths. See `agent/confirm/[actionId]/page.test.ts`, `agent/oauth/authorize/page.test.ts`, and `$lib/agent/scopes.test.ts`.
 - **GlobalDrawer** (`src/lib/components/GlobalDrawer.svelte`): mobile hamburger slide-out navigation drawer (M2). Props mirror `AppRail` plus `open: boolean` and `onClose: () => void`. Renders only when `open=true` (conditional mount). Has `role="dialog"` `aria-modal="true"` `tabindex="-1"` panel + backdrop. Full focus trap: `$effect` auto-focuses drawer on open, traps Tab/Shift+Tab within panel, handles Escape → `onClose()`, returns focus to trigger on close. `AdminConsoleId` type and nav constants imported from `$lib/nav/navConfig`. Rows: app list filtered by `enabledApps`; divider; admin rows when `adminConsoles` non-empty; optional theme row; settings; sign-out; user email footer. Guest navigation includes only the entitled Chat or Meet apps, optional theme and sign-out. Each row click calls `onNavigate(path)` then `onClose()`. Width `min(304px, 85vw)`; 44px touch rows; z-index 901 (backdrop 900).
 - **AppTopbar** (`src/lib/components/AppTopbar.svelte`): 52px per-app topbar (M2). Props: `title`, `showBurger?` (boolean; renders hamburger `IconButton` when true — used below 1024px), `onBurger?`, `onCommandPalette?`, `onSearch?` (renders search input with 300ms debounce when provided), `searchPlaceholder?`, `actions?` (Snippet for right-side contextual actions). Height token `--topbar-height` (52px). Includes the `Search or jump to…` (`Cmd/Ctrl+K`) Command Palette trigger and `?` Keyboard Shortcuts dialog trigger (#699). Search field: max-width 560px, `--surface-sunken` background, focused state via `$state isFocused`. Border-bottom `1px solid var(--border-default)`.
 - **CommandPalette & KeyboardShortcutsDialog** (`src/lib/components/CommandPalette.svelte`, `KeyboardShortcutsDialog.svelte`, `src/lib/shortcuts/registry.ts`, #699): localized `Cmd/Ctrl+K` command palette grouped by capability-gated categories (Mail/Navigation/Actions/Administration/Preferences), plus `?` keyboard shortcuts dialog rendered from the single-source `SHORTCUT_REGISTRY`. Guest identity ignores caller-supplied member commands as well as capability-derived defaults and exposes only guest-allowed navigation/actions, closing any custom-action bypass during absent/error capability states.
@@ -379,6 +389,32 @@ separate creation policy. See [layout cases](src/routes/layout.test.ts).
 - **TermsAcceptance** (`src/lib/components/TermsAcceptance.svelte`, CA-3b): scroll-gated end-user Terms-of-Use acceptance modal. Props `{pending: Tou[], onAllAccepted}`; steps the queue one doc at a time, enables Accept only after scroll-to-bottom (when `require_scroll`), POSTs `/terms/accept` per doc and logs out (`POST /auth/logout`) on decline; a polite live region announces queue advance + final acceptance. The pending list comes from authserver `GET /terms/pending`. **Built + tested (`TermsAcceptance.test.ts`) but not yet mounted in the authenticated shell** — client-side ToU enforcement is not wired; the server-side `require_terms` CA verb is the actual gate.
 - **DeviceNotApprovedBanner** (`src/lib/components/DeviceNotApprovedBanner.svelte`, CA-2): thin `role="alert"` warning banner mounted once in the authenticated shell (`+layout.svelte`). Renders only when `lockedDown && !approved` (derives from `$effectiveCaps.deviceLockdown`). Warning-fg/bg palette; Lucide `ShieldAlert`; i18n key `device_lockdown.report_only_banner`. Purely informational — the hard block is the `/blocked` route.
 - **RiskRemediation** (`src/lib/components/RiskRemediation.svelte`, CA-3b): full-screen fixed overlay (`z-index 1001`) mounted in the authenticated shell (`+layout.svelte`), activated when the runtime CA middleware returns a `require_risk_remediation` 403 response. Props: `signals[]`, `correlationId`, `onVerified`, `initialState` (test seam). States: `idle → loading → success → error → locked` (423 = too many attempts). POSTs `POST /auth/mfa/reauth`; on success calls `onVerified()` after 1.8 s delay. Trust copy contract: never says "high risk" or "suspicious" — maps `impossible_travel`/`failed_auth_velocity` signals to reassuring copy. "What clears this?" `aria-expanded` disclosure. Correlation-ID chip with clipboard copy. Focus-trapped via `focusTrap` action; `aria-live="polite"` announcer; `prefers-reduced-motion` guards all animations. Built + tested (`RiskRemediation.test.ts`).
+
+#### Global navigation and admin menus (W03, #893)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail03NavMenu.ts)
+and [synthetic tests](src/lib/acceptance/webmail03NavMenu.test.ts) keep rollout
+OFF by default. Fixture grants, feature flags and entitlements determine visible
+destinations, title keys and permitted badge reads. Supplied measurements and
+focus records cover drawers, touch targets, headings, wide tables and Assist.
+
+The [launcher](src/routes/apps/+page.svelte) selects the first console in rail order
+with a permitted landing page, preferring the rail destination. It hides the
+Admin tile if live consoles have no known permitted page. Without a live
+console, the existing admin entry handles role activation.
+The [admin layout](src/routes/admin/+layout.svelte) waits for member discovery
+and requires an admin identity, the matching console and any declared page
+permission before mounting a console page or Assist. The rail, global drawer,
+command palette and switcher share the launcher's permitted destinations.
+Denied links prefer a permitted page in the requested console, then the first
+permitted console in rail order. With live consoles but no known destination,
+a denied route returns to Apps. The selected console
+follows the committed URL when a switch is cancelled. The global menu and Assist focus their triggers
+before opening so touch activation also supports focus return. Assist presets
+use the shared minimum touch size on narrow screens and coarse pointers.
+See the [launcher](src/routes/apps/apps.test.ts), [shell](src/routes/layout.test.ts)
+and [console](src/routes/admin/layout.test.ts) component tests. The synthetic
+contract alone supplies no live authorization or browser evidence.
 
 ---
 
@@ -409,11 +445,136 @@ separate creation policy. See [layout cases](src/routes/layout.test.ts).
 - Forgot password opens local account-support instructions. Opening or dismissing help sends no request. The Edge recovery operations are submission endpoints. This deployment exposes no verified browser page for them. `/recover` handles [deleted mail recovery](#deleted-mail-recovery).
 - `/setup` displays localized readiness, local `mailctl bootstrap-admin` and `mailctl restore` guidance, and an explicit sample-address substitution. Operator secrets stay on the server. One mount owns the `/setup/status` request and two-second follow-up timer. Language changes update the copy without restarting the probe. Explicit `false` records an open setup. Explicit `true` or a 404 after that observed `false` returns to `/` by replacement. Initial 404, unavailable or malformed replies keep polling. Unmount cancels the request and timer.
 
+#### AD login and session revocation (T06, #16)
+
+The [pure Stage 0 contract](src/lib/mail/adSessionRevocationEvidence.ts) and
+[synthetic cases](src/lib/mail/adSessionRevocationEvidence.test.ts) stay default OFF.
+During an AD outage, fresh verification and AD-dependent renewal fail explicitly
+without local password fallback. A read uses the same unexpired session and epoch.
+For AD disablement and forced sign-out, measure discovery and propagation separately.
+After the server confirms the epoch change, the first request on each selected
+path must be denied for revocation before token expiry. Elapsed time to each
+observed denial includes probe delay. Changed source fingerprints yield `STALE`.
+
+Live verification remains pending on #2, an approved identity and session bridge,
+a dedicated AD lab, server enforcement, UI and device runs, and isolated Exchange
+comparison. Synthetic consistency grants no access or rollout approval.
+
 ---
 
 ### Inbox (`src/routes/inbox/+page.svelte`)
 
+#### Mail session isolation (#989)
+
+The personal Inbox retires rows, bodies and pending detail reads on each
+switch between online, local and unavailable modes. An unlocked personal
+lease permits a local start without discovery or Mailbox/get. Local reads
+skip nudges and automatic mark-seen writes. A shared mailbox URL withdraws
+the personal page before discovery, even on the first switch. Local FTS5
+search quotes each whitespace-separated term as literal text. Reconnect
+resumes discovery or reloads the list. The primary folder response supplies
+a unique Inbox role ID stored under the lease origin, user and account.
+A missing mapping or bridge fails the local read. An empty legacy index
+cannot rule out undownloaded mail. Verify with `src/routes/inbox-all-mail.test.ts`
+and `src/lib/offline/readpath.test.ts`. The [native A01 store](../clients/DOX.md#a01)
+has separate owner-scoped bodies and coverage. The current renderer bridge
+does not expose these or issue a cold-start license.
+
+When shared mailboxes are available, the folder header and switcher identify
+the primary or shared mailbox by address and JMAP account ID. Each button's
+accessible name is the address. Its description gives the kind and ID.
+A personal-only sidebar keeps the usual Compose position. Tab reaches each
+button. Arrow keys, Home and
+End move focus. Enter or Space activates the focused mailbox. A new login
+uses the existing sign-out and sign-in flow. This covers the current
+webmail session only. Outlook Classic profiles, PST/OST import and remote
+session revocation are outside this contract.
+
+`personalSession.endMailLogin` owns the login generation and cancellation
+signal exposed by `offline/mailLogin.ts`. Retire discovery, Inbox, live
+editors (including minimized windows), reminders and recipient history at
+the start of teardown. Keep mail reads in `jmap/client.ts`'s `scopedReads`.
+Check the login after account discovery and between dependent reads.
+REST callers pass the login signal and a freshness check so a retired
+401 or 403 cannot redirect or request remediation in the next login. A credential refresh alone preserves the login. Retain the existing
+owner check for 401 recovery. Explicit logout purges the recovery snapshot.
+
+Switching workspaces resets the folder, rows, thread, search and selection.
+Check the captured workspace signal after awaits, including failures and
+returns to the same ID. `Mailbox/get` can include other delegated tags.
+The reducer marks these with `myRights.mayCreateChild === false`.
+Exclude them before resolving folder roles. The server enforces access.
+
+Compare the destination with every live draft's mailbox, including when
+returning from another app. Save and close or discard conflicting drafts.
+In a new message, an explicit From change keeps the text and reloads folder
+IDs when the mailbox changes. It cancels the previous Sent folder lookup,
+clears the per-message destination and resets advisory labels. A refused
+[restriction](#mail-sensitivity) stays with the retained text until the
+user explicitly selects an advisory label. Changing the destination cannot
+authorize a draft write or submission. Login teardown clears both choices.
+Personal aliases finish loading for the same
+login across a From change. For on-behalf grants the indicator identifies
+the delegated mailbox while submission uses the user's address.
+The From token, mailbox ID and sender kind
+distinguish overlapping addresses. Learned recipients belong to the signed-in
+owner and selected mailbox. An alias within a mailbox shares its history.
+See `stores/mailIsolation.test.ts` and `jmap/scopedReads.test.ts` for synthetic delayed reads and logout.
+
+#### Independent online archive search (#1021)
+
+[`onlineArchiveSearch.ts`](src/lib/mail/onlineArchiveSearch.ts) is a pure
+[synthetic model](src/lib/mail/onlineArchiveSearch.test.ts). Online archive
+requires a distinct mailbox linked to the member's primary. Neither the
+Inbox Archive filter nor storage tiering qualifies. Search excludes foreign,
+held, redacted and unreadable rows before matching, counting or producing
+plain-text snippets. Cursors stay in memory and bind the scope, generation,
+policy, revision and filter. Replace the whole page on revalidation so stale
+or unavailable access clears hits, count and cursor. Restore eligibility
+is advisory. Live discovery, server authorization, search, reading and restore,
+UI and device revocation handling, and isolated Outlook Classic / Exchange
+and native protocol comparisons remain pending.
+
+#### Mail security checks (#982, A16)
+
+[Security checks](src/lib/mail/securityChecks.ts) is a pure evaluator for
+[synthetic metadata](src/lib/mail/securityChecks.test.ts). It returns frozen
+decisions without message content or identifiers. Missing attachment evidence,
+denied access, blocked scans, damaged parts and MIME conflicts withhold the
+body. S/MIME, DKIM, DMARC and ARC verdicts stay separate. Sender warnings or
+inconclusive authentication require manual consent before sending a receipt.
+Requests, local refusal, delivery reports and reported display stay distinct.
+
+Live server evidence and enforcement, UI and device wiring, and isolated
+Outlook Classic comparisons with test certificates and attachment digests
+remain pending. This helper performs no scanning, verification or delivery.
+
+#### Webmail 12 Stage-0 acceptance (#902)
+
+The [pure TypeScript model](src/lib/acceptance/webmail12MailOperations.ts)
+and [synthetic tests](src/lib/acceptance/webmail12MailOperations.test.ts)
+cover draft exit and stale receipts, Trash, navigation, saved searches,
+sample layout measurements and notification archive. Location and snooze
+each allow at most one tag. Archive removes location and preserves snooze
+and ordinary labels. This contract stays default OFF and changes no runtime
+permissions or behavior. Live server, UI and browser E2E verification remain
+pending, including draft recovery, localization, layout and push actions.
+
 #### Inbox workflows (#902)
+
+For online Email/query paging (#977), a changed total or an ID repeated
+within or across continuation pages restarts the list at offset zero even
+if query state is missing. The first page displays each ID once and counts
+all returned positions. Each reported state and total is compared with its
+last known value since reset. A change restarts the list. An empty page
+stops pagination. Without state, disjoint pages with equal totals can still
+hide a skipped message. Closing or switching messages or starting a new
+conversation read invalidates pending reads. Updating the same selected ID
+keeps the read active. Thread/get must identify the requested thread and
+include the selection. Email/get must include the selection and return only
+requested members of that thread, each at most once. A mismatch shows the
+selected message alone. See
+[`InboxStore` tests](src/lib/stores/inboxStore.svelte.test.ts).
 
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared
 `Drawer`. At 1280 and above `MailSidebar` remains in the split view. Selection
@@ -467,7 +628,7 @@ The coordinator uses three components in `src/lib/components/mail/`.
 - **`MailSidebar`** — 9 fixed kit views (Inbox/Starred/Snoozed/Scheduled/Drafts/Sent/**Archive** (A2)/All Mail/Trash), TAGS header with "+ new tag" inline Input + an 8-swatch hue picker (`TAG_COLORS`), user tag rows with hue dots + depth-indented tree via `buildTagTree`, a **Saved searches** section, and a primary Compose `Button`. **Label management:** each USER tag row has a hover/focus-revealed edit `IconButton` (Pencil) that opens an inline rename/recolor/delete form (name `Input` + the shared `colorSwatches` snippet + Save `Button` + Delete `IconButton`). `onNewTag(name, color)` → Mailbox/set create; `onUpdateTag(id, {name?, color?})` → Mailbox/set update (rename/recolor); `onDeleteTag(id)` → Mailbox/set destroy — all wired in `inbox/+page.svelte` through one shared `mailboxSet(args)` raw-JMAP caller. System tags render no manage affordance (the tree is `buildTagTree(userTags(...))`, role-null only) and the reducer independently refuses system-tag recolor/destroy. The hue is stored as the enum name and rendered via the `--tag-{color}` token; manage labels use `inbox.manage.*` i18n keys. The Archive view lists messages with no `location`-group tag (archived = location tag stripped → All Mail). Count rules (kit §3): Inbox = unread badge, Snoozed = total badge, others none. **Saved-search folders:** the Saved searches section renders only when `savedSearches` is non-empty — a `Search`-icon `SidebarItem` per row with a hover/focus-revealed delete `IconButton`. Props `savedSearches` / `onSelectSaved(s)` / `onDeleteSaved(id)`; rows are named re-runnable queries created from the topbar "Save search" affordance (an `IconButton` opening a name dialog for a nonempty personal query). Selecting one calls `store.selectSavedSearch(s)` (sets `view='all'`, clears `tagFilter`, sets `rawSearch=s.query`) then the page's `handleSearch()` re-runs the whole `parseSearch`→`loadEmails` pipeline against the live index. Backed by JMAP `SavedSearch/{list,set,delete}` via `$lib/jmap/savedsearches.ts`; the `InboxStore` owns `savedSearches` + `loadSavedSearches`/`saveSearch(name)`/`deleteSavedSearch(id)`. The raw query string is stored verbatim and re-parsed at click time (never a resolved filter).
 - **`MessageList`** — virtualized threaded/flat list shell (`virtualList.ts` prefix-sum layout + Svelte 5 `$derived` windowing) rendering only visible `MailRow` components, thread headers (Lucide `ChevronRight`/`ChevronDown`, NOT emoji), optional date/group headers (`groupByDate`), and expanded child rows plus overscan, alongside `ListSkeleton` (`loading.messages`) while loading, a localized `EmptyState` with a clear action for filtered results, and a load-more `Button` when `hasMore`. Supports compact/comfortable density (observing `<html data-density>` or explicit `density` prop), `ResizeObserver`-measured row heights with scroll-anchor preservation (no scroll jump on density switch, above-viewport measurement, or thread expand/collapse), keyboard navigation (`↑`/`↓`/`j`/`k`/`Home`/`End`/`PageUp`/`PageDown` keeping focus and selection synced via `scrollToIndex`, also exported), and WAI-ARIA 1.2 `role="grid"` + `aria-rowcount` / `role="row"` + `aria-rowindex` / `role="gridcell"` semantics. Native subject and thread buttons own one roving tab stop. Prefer fully visible rows, then partially visible rows if none fit. Keep sender profiles and quick actions independently reachable within that window. Exclude overscan rows from sequential keyboard navigation so Tab preserves the scroll position and Shift+Tab can return to the view picker. Arrow navigation starts at the focused row. The row handles swipe and tour targeting. In-app `/` searches the full list. Takes a single **`actions: MessageListActions`** facade (candidate 7) grouping the per-row / per-thread callbacks (`onOpen`/`onArchive`/`onStar`/`onTrash`/`onToggleRead`/`onToggleThread`/`onMuteThread`/`onArchiveThread`/`onLoadMore`/`onCancelScheduled`/`onMoveFocus`); the individual callback props remain valid and are the fallback when `actions` is absent (the resolution layer prefers `actions.*`, then the prop, then a no-op for the always-wired ones). **Focused/Other split (V078):** when the page passes `onFocusTab` (plain Inbox view only), a two-tab header (`Tabs` primitive — `Focused` | `Other` with the Other-pile unread badge) renders pinned above the scroll; `focusTab`/`otherUnread`/`otherTagId` drive it. Each `MailRow` gets `isOther` (row's `mailboxIds` carry `otherTagId`) + `onMoveFocus`; the hover cluster shows an `ArrowLeftRight` "Move to Focused/Other" button (label flips on `isOther`).
 - **`ReadingPane`** — kit toolbar (back `ArrowLeft` on mobile, Archive, Snooze with `SnoozePicker`, Trash, Mute, **Mark read/unread** `Mail`/`MailOpen` (A2 — rendered when `onToggleRead` given; toggles `$seen`), **Flag for follow-up** `Flag` (A2 — rendered when `onFollowUp` given; opens `FollowUpPicker` in a dropdown anchor, active when `email.flagDueAt` set), **Create task** `SquareCheck` (WAVE-5 — rendered when `onCreateTask` given; the coordinator creates a Task titled with the subject, linked to the message via `linkedMessageId`+`linkedMessageReceivedAt`), **Block sender** `ShieldBan` (A2 — rendered when `onBlockSender` given), **Recall** `Undo2` (A1 — shown only when `currentRole==='sent'` and `onRecall` given; fires the inbox coordinator's `recallEmail()` → `POST /messages/{id}/recall`), **Assist** `Sparkles` (feature.assist-gated Copilot — `$effectiveCaps.assist`; ONE `Menu` merging Summarize + Translate, WAVE-5 #7 — no sibling icons. Both call `assistComplete` and render a PLAIN-TEXT result panel above the subject, never `{@html}` — the LLM output is attacker-influenceable via the quoted body; Translate targets the current UI locale (no picker v1) and adds a "Show original" dismiss that mirrors the summary's `X`), spacer, **Print** `Printer` (WAVE-5 — opens a self-contained print window via `$lib/mail/printMessage`), Star), `clamp()` subject + a follow-up due chip when `email.flagDueAt` is set, breadcrumb tag chips with "+ tag" picker, a **conversation-view card stack** (see `MessageCard` below), a **Quick Steps bar** (`QuickStepsBar`, A2 — rendered above the reply box when `quickSteps` non-empty + `onApplyQuickStep` given), inline reply `Textarea` + Send `Button`. **Conversation-view depth:** the pane renders the whole thread as stacked collapsible `MessageCard`s via the optional **`emails: Email[]`** prop (oldest→newest; falls back to `[email]` for a single message). `email` stays the _context_ message — toolbar, subject, tag chips, follow-up, read-receipt, and the reply box act on it (what the coordinator's mutations target), normally the newest/clicked message; `emails` only drives the card stack. Expanded state (`expandedIds`) is seeded to the newest card and reseeds whenever the newest id changes (thread switch, or the cross-folder thread finishing its fetch), via the same track-last-id `$effect` pattern as the read-receipt prompt. **Read-on-expand (WAVE-5 #6):** that same seed-effect, plus `toggleCard`, fire the optional **`onMarkSeen(email)`** action for an unread card the instant it becomes expanded — the auto-expanded newest on thread-open, or an older card the user manually expands — never for a card that stays collapsed. The inbox page wires `onMarkSeen: (email) => setRead(true, email)`. Reply/Forward act on the context message (per-message reply is out of scope); delivery inspection is per-card. Preserves `ExternalSenderBanner` and (per card) `EmailAnnotations`, vote buttons, and the S/MIME badge. Takes a single **`actions: ReadingPaneActions`** facade (candidate 7) grouping all ~21 mutation/intent callbacks instead of passing each individually; the individual callback props remain valid and are the fallback when `actions` is absent (a `$derived` resolution layer prefers `actions.*`, then the prop, then a no-op for the always-rendered buttons). A button is still rendered only when its (resolved) callback is supplied — `onReplyAll`/`onToggleRead`/`onFollowUp`/`onCreateTask`/`onBlockSender`/`onApplyQuickStep`/`onRecall`/`onNotSpam` stay optional. **Read-receipt prompt (Track A privacy):** when an opened message requested a receipt, an `$effect` runs `resolveReceiptAction($lib/mail/readReceipt, policy, requested)` keyed on `email.id` — `always` auto-fires `onReadReceipt(true)`, `ask` shows a consent banner (Send / Don't send) that calls `onReadReceipt(consent)`, `never` does nothing. Props: `readReceiptPolicy` (default `'ask'`), `onReadReceipt(consent)`. The inbox coordinator owns the policy (fetched once from `/user/notification-preferences`) and POSTs the decision to `/auth/me/read-receipt`; the reducer is the hard server-side gate.
-- **Shared-mailbox use-surface (#13, WAVE-5 tail):** workspace = `/inbox?mbx=<delegated mailbox id>`, deep-linkable, back = own mail. `MailSidebar`'s **SHARED MAILBOXES** section (`sharedMailboxes: DelegatedAccount[]`, from `getDelegatedAccounts()`) renders only with ≥1 grant; clicking a row `goto`s the `?mbx=` workspace. **Three redundant context-guard signals** (binding design pin — never fewer): (1) the sidebar's `sj-mail-sidebar__shared-header` block (mailbox name + Shared badge + back-to-my-mail X), (2) the page's persistent `sj-inbox__shared-strip` above the list (name + permission level + a manual Refresh for message changes), (3) the compose From Select preset to the shared address with a caption when From ≠ own. `inbox/+page.svelte`'s `switchContext(mbx)` sets `InboxStore.accountOverride` (threaded as the trailing `acct` arg into every MAIL JMAP call — see client.ts's per-call override above) and collapses the sidebar to the 4 shared views (Inbox/Drafts/Sent/Trash) — personal-only features (Tags/Saved searches/Snoozed/Scheduled/Archive/All Mail/Newsletter bundles/Focused-Other) are hidden, not merely disabled. **DANGER STATES:** a read-only grant (no `send_as`/`send_on_behalf`/`full_access`) disables Compose + Reply/Reply-all/Forward + the inline-reply box with a tooltip (`MailSidebar`/`MessageCard`/`ReadingPane`'s `composeDisabled`/`composeDisabledReason` props) — DISABLED, never hidden; a live `ScopeRevoked` for the active shared mailbox purges the list and reading pane via `createInboxSyncAdapter`. The adapter sets `InboxStore.accessRevoked`. If the client misses the frame, a denied manual Refresh sets the same flag. The page then replaces the whole sidebar+list+reading body with a full-pane "access removed" `EmptyState` (never a toast-loop retry) — the only way back is `backToMyMail()` (`goto('/inbox')`). Sent-as-shared lands in the SHARED mailbox's own Sent (sending-mailbox semantics, zero new code); the From Select's send-as vs. on-behalf-of rows and the `send_on_behalf` keeps-`From=own` pin are `ComposeScreen`'s job (see Compose section) — `send.sql` is the hard enforcement (BZ003 on a mismatch), the UI pin only avoids the client ever sending a request the reducer would reject. The [gateway DOX](../server/bins/setjoind/DOX.md) covers delegated account access, method permissions and attachment downloads. e2e: `e2e/shared-mailbox.spec.ts`.
+- **Shared-mailbox use-surface (#13, WAVE-5 tail):** workspace = `/inbox?mbx=<delegated mailbox id>`, deep-linkable, back = own mail. `MailSidebar`'s **mailbox switcher** (`sharedMailboxes: DelegatedAccount[]`, from `getDelegatedAccounts()`) renders only with ≥1 grant; clicking a row `goto`s the `?mbx=` workspace. **Three redundant context-guard signals** (binding design pin — never fewer): (1) the sidebar's `sj-mail-sidebar__shared-header` block (mailbox name + Shared badge + back-to-my-mail X), (2) the page's persistent `sj-inbox__shared-strip` above the list (name + permission level + a manual Refresh for message changes), (3) the compose From Select preset to the shared address with a caption when From ≠ own. `inbox/+page.svelte`'s `switchContext(mbx)` sets `InboxStore.accountOverride` (threaded as the trailing `acct` arg into every MAIL JMAP call — see client.ts's per-call override above) and collapses the sidebar to the 4 shared views (Inbox/Drafts/Sent/Trash) — personal-only features (Tags/Saved searches/Snoozed/Scheduled/Archive/All Mail/Newsletter bundles/Focused-Other) are hidden, not merely disabled. **DANGER STATES:** a read-only grant (no `send_as`/`send_on_behalf`/`full_access`) disables Compose + Reply/Reply-all/Forward + the inline-reply box with a tooltip (`MailSidebar`/`MessageCard`/`ReadingPane`'s `composeDisabled`/`composeDisabledReason` props) — DISABLED, never hidden; a live `ScopeRevoked` for the active shared mailbox purges the list and reading pane via `createInboxSyncAdapter`. The adapter sets `InboxStore.accessRevoked`. If the client misses the frame, a denied manual Refresh sets the same flag. The page then replaces the whole sidebar+list+reading body with a full-pane "access removed" `EmptyState` (never a toast-loop retry) — the only way back is `backToMyMail()` (`goto('/inbox')`). Delegated replies use the full composer to show the sender choice. MessageCard displays a distinct JMAP Sender alongside From. The shared mailbox policy selects the Sent copies. The [gateway DOX](../server/bins/setjoind/DOX.md) covers delegated account access, method permissions and attachment downloads. e2e: `e2e/shared-mailbox.spec.ts`.
 
 **Mail components:**
 
@@ -483,7 +644,7 @@ The coordinator uses three components in `src/lib/components/mail/`.
 **Supporting modules:**
 
 - The online message list follows the IDs returned by `Email/query` even if `Email/get` returns another order. A message deleted between calls drops out. Pagination advances by the number of IDs in the query page.
-- `src/lib/stores/inboxStore.svelte.ts` — `InboxStore` ($state rune class): the inbox's reactive state seam. Owns the ~24 inbox vars (`mailboxes`/`emails`/`threads`/`selectedEmail`/`threadEmails`/`view`/`tagFilter`/`rawSearch`/`viewMode`/`loading`/`loadingMore`/`error`/`currentPosition`/`totalEmails`/`hasMore`/`online`/`quarantineCount`/`mutedTagId`/`focusTab`/`mutating`/`scheduledMap`/`bundles`/`readReceiptPolicy`/`quickSteps`/`applyingQuickStep`/`savedSearches`/`sortProperty`/`sortAsc`), the list-sort control (`sortProperty`/`sortAsc` feed `loadEmails`'s `Email/query` sort — backend whitelist `receivedAt`/`sentAt`/`size`/`subject`/`from`, asc/desc + pinned-first applied server-side; `setSort(property, ascending)` persists to `localStorage` (`sj-inbox-sort`, validated on read) then reloads; the inbox topbar renders a `Select` + direction-toggle `IconButton` wired to it; group-by-date/sender DEFERRED), the saved-search folder actions (`loadSavedSearches`/`selectSavedSearch(s)`/`saveSearch(name)`/`deleteSavedSearch(id)` over `$lib/jmap/savedsearches.ts`), the `$derived` projections (`counts`/`selectedRole`/`flatForView`/`effectiveViewMode`/`threadList`/`otherTagId`/`otherUnread`), the Focused/Other split (V078): `focusTab` (`'focused'|'other'`, default `focused`) + `setFocusTab(tab)` (sets it, clears the selection, reloads); `otherTagId`/`otherUnread` derived from the `Other` system tag (by name, like the page derives `mutedTagId`) drive the tab badge; `loadEmails` passes `focusTab` into `computeListFilter` (applied only on the plain Inbox view), the list/view coordination (`loadEmails` — standard `Email/query` + the Scheduled `EmailSubmission` path; `selectView`/`selectTag`; `buildThreads`; **`loadThread(email)`** — conversation-view depth: fetches the full cross-folder thread (`Thread/get` + `Email/get` with `FULL_EMAIL_PROPS`), sorts oldest→newest into `threadEmails` for `ReadingPane`'s stacked `MessageCard`s (NOT reused from `threads`, which only holds the current page/view — missing older + Sent); race-guarded on the selected thread id, falls back to the single message on error; the page calls it from `openEmail` + deep-link restore, and clears `threadEmails` on close; `loadBundles`; `refreshMailboxes`; on the online path, when the parsed filter carries a `text` query it also calls `searchSnippetGet(filter, ids)` and attaches `searchSubject`/`searchPreview` (BM25 `<mark>` highlights) per email — best-effort, skipped offline / for non-text views; `MailRow` sanitizes then renders them), and **reconnect resync anchors (#222, #225):** push wakeups now route through `SyncCoordinator` + `createInboxSyncAdapter` (`sync/webmail/adapters/jmapOnline.ts`); the store keeps two anchors for the primary account, taken ONLY from a reset (first-page / full) load: the Email state from the list's own `Email/get` (`emailGetWithState`) and the Mailbox state (`mailboxState()`, read before the list so it can only lag it). A load-more page never advances the Email anchor (earlier pages were read at the older state), and an empty result or a Scheduled/offline/shared view clears both to unknown. After a socket reconnect `resyncAfterReconnect()` calls `Email/changes` from the Email anchor and re-reads the Mailbox state, reloading if either moved (or the Mailbox anchor is unknown), falling back to a reload on `cannotCalculateChanges` (typed `isJmapMethodError` guard) or no Email anchor; a push is skipped only when EVERY inbox type it names (`Email`, `Mailbox`) equals a known anchor (no double fetch after a resync; a Mailbox-only change still reloads), and a resync superseded by a newer load does nothing; shared message changes require manual Refresh, while scope revocation purges the active shared view immediately; the page wires `onAfterPushReload` for deep-link restore before the first read resolves, and a confirmed retry restores the link too. `loadEmails` rethrows non-abort failures so the page owns the user-facing error message. Pure helpers stay in `inboxModel.ts`. **Offline (Task 19):** standard email/query path checks `offline.effectiveOffline` — when true and view=inbox/no-tag-filter, routes through `loadList`/`searchList` from `$lib/offline/readpath`and maps`ListRow[]`to minimal`Email[]`; online path unchanged; Scheduled/Snoozed remain online-only.
+- `src/lib/stores/inboxStore.svelte.ts` — `InboxStore` ($state rune class): the inbox's reactive state seam. Owns the ~24 inbox vars (`mailboxes`/`emails`/`threads`/`selectedEmail`/`threadEmails`/`view`/`tagFilter`/`rawSearch`/`viewMode`/`loading`/`loadingMore`/`error`/`currentPosition`/`totalEmails`/`hasMore`/`online`/`quarantineCount`/`mutedTagId`/`focusTab`/`mutating`/`scheduledMap`/`bundles`/`readReceiptPolicy`/`quickSteps`/`applyingQuickStep`/`savedSearches`/`sortProperty`/`sortAsc`), the list-sort control (`sortProperty`/`sortAsc` feed `loadEmails`'s `Email/query` sort — backend whitelist `receivedAt`/`sentAt`/`size`/`subject`/`from`, asc/desc + pinned-first applied server-side; `setSort(property, ascending)` persists to `localStorage` (`sj-inbox-sort`, validated on read) then reloads; the inbox topbar renders a `Select` + direction-toggle `IconButton` wired to it; group-by-date/sender DEFERRED), the saved-search folder actions (`loadSavedSearches`/`selectSavedSearch(s)`/`saveSearch(name)`/`deleteSavedSearch(id)` over `$lib/jmap/savedsearches.ts`), the `$derived` projections (`counts`/`selectedRole`/`flatForView`/`effectiveViewMode`/`threadList`/`otherTagId`/`otherUnread`), the Focused/Other split (V078): `focusTab` (`'focused'|'other'`, default `focused`) + `setFocusTab(tab)` (sets it, clears the selection, reloads); `otherTagId`/`otherUnread` derived from the `Other` system tag (by name, like the page derives `mutedTagId`) drive the tab badge; `loadEmails` passes `focusTab` into `computeListFilter` (applied only on the plain Inbox view), the list/view coordination (`loadEmails` — standard `Email/query` + the Scheduled `EmailSubmission` path; `selectView`/`selectTag`; `buildThreads`; **`loadThread(email)`** — conversation-view depth: fetches the full cross-folder thread (`Thread/get` + `Email/get` with `FULL_EMAIL_PROPS`), sorts oldest→newest into `threadEmails` for `ReadingPane`'s stacked `MessageCard`s (NOT reused from `threads`, which only holds the current page/view — missing older + Sent); race-guarded on the selected thread id, falls back to the single message on error; the page calls it from `openEmail` + deep-link restore, and clears `threadEmails` on close; `loadBundles`; `refreshMailboxes`; on the online path, when the parsed filter carries a `text` query it also calls `searchSnippetGet(filter, ids)` and attaches `searchSubject`/`searchPreview` (BM25 `<mark>` highlights) per email — best-effort, skipped offline / for non-text views; `MailRow` sanitizes then renders them), and **reconnect resync anchors (#222, #225):** push wakeups now route through `SyncCoordinator` + `createInboxSyncAdapter` (`sync/webmail/adapters/jmapOnline.ts`); the store keeps two anchors for the primary account, taken ONLY from a reset (first-page / full) load: the Email state from the list's own `Email/get` (`emailGetWithState`) and the Mailbox state (`mailboxState()`, read before the list so it can only lag it). A load-more page never advances the Email anchor (earlier pages were read at the older state), and an empty result or a Scheduled/offline/shared view clears both to unknown. After a socket reconnect `resyncAfterReconnect()` calls `Email/changes` from the Email anchor and re-reads the Mailbox state, reloading if either moved (or the Mailbox anchor is unknown), falling back to a reload on `cannotCalculateChanges` (typed `isJmapMethodError` guard) or no Email anchor; a push is skipped only when EVERY inbox type it names (`Email`, `Mailbox`) equals a known anchor (no double fetch after a resync; a Mailbox-only change still reloads), and a resync superseded by a newer load does nothing; shared message changes require manual Refresh, while scope revocation purges the active shared view immediately; the page wires `onAfterPushReload` for deep-link restore before the first read resolves, and a confirmed retry restores the link too. `loadEmails` rethrows non-abort failures so the page owns the user-facing error message. Pure helpers stay in `inboxModel.ts`. **Offline (Task 19):** standard email/query path checks connectivity and `offline.effectiveOffline` when disconnected or working offline and view=inbox/no-tag-filter, routes through `loadList`/`searchList` from `$lib/offline/readpath`and maps`ListRow[]`to minimal`Email[]`; online path unchanged; Scheduled/Snoozed remain online-only.
 - `src/lib/stores/inboxModel.ts` — pure filter/semantics helpers consumed by `InboxStore`. `computeListFilter({view, tagFilter, mailboxes, searchFilter, focusTab?})` implements kit §4 precedence: search `tag:` operator wins over sidebar tag filter, which wins over view (except Trash); All Mail uses [the scoped `inAllMail` filter](../sql/DOX.md#all-mail-v010). Personal searches keep this scope for ordinary labels; a user tag named `Archive` (whose server role is derived from its name) still narrows as a label. An explicitly selected system location uses its own `inMailbox` filter. A guarded page whose count and IDs disagree is re-read once before it is called unconfirmed. The list stays flat and follows query order, total and position even when a message disappears before `Email/get`. Each page checks its account, response and current read generation. A disconnected or retired primary account clears the list and selection. Never substitute cached Inbox rows or move a personal All Mail link into a delegated workspace. Verify with `src/routes/inbox-all-mail.test.ts`. The `archive` view (A2) emits `inArchive: true` together with `inAllMail: true` (no `inMailbox`) — the server filters to messages with no `location`-group tag while the All Mail scope keeps quarantined mail (which also has no location tag) hidden. **Focused/Other split (V078):** the optional `focusTab` adds `filter.focus` (`'focused'` hides the Other pile, `'other'` shows only it) **only** on the plain Inbox view — `view==='inbox'` with no `tagFilter`, no search `tag:` (`searchFilter.inMailbox`), and no search operator; a search/tag/archive/other view is left un-split (so `Other` mail stays findable). Omitting `focusTab` adds nothing (keeps the plain-view tests unchanged). `computeCounts`' `SYSTEM_NAMES` excludes `Other` (surfaced via the list tabs, never as a sidebar count) alongside `Snoozed`/`Scheduled`/`Muted`. `resolveViewMailbox(view, mailboxes)` maps the 8 kit views to mailbox roles/names (`archive`→null, like `all`). `replyAllRecipients(email, selfEmail)` (A2) computes Reply-All recipients: original sender → To; all other to+cc → Cc; self removed (case-insensitive, deduped). `selectionFromUrl(threadList, threadId)` returns the first email of the deep-linked thread. `computeCounts(mailboxes)` derives the sidebar badges; `isMonoBody(email)` flags machine-generated mail.
 - `src/lib/stores/calendarActionStore.svelte.ts` — `CalendarActionStore` ($state rune class): the calendar's mutation seam (c12), mirroring EmailActionStore's shape. Typed `CalendarAction` union (`create`/`update`/`delete`/`rsvp`/`dragCommit`/`applyScope`/`cancelScope`) behind one `dispatch(action)`; rollback-on-failure only — deliberately NO undo surface. `dragCommit` on a recurring event stashes patch+snapshot and returns `{scopeRequired:true}` when no pending recurring drag scope (`scopePending?.dragPatch` / `#applyingScopeDrag`) is active (the view opens the scope dialog), or defensively rolls back via `patchEventTimes` and resolves `null` when one is active (edit-form and delete prompts leave recurring drags unblocked); `delete` on a recurring event (the `delete` action carries the full event, not just an id — mirroring `dragCommit` — so the store can inspect `recurrenceRule`) likewise stashes and asks scope, an override row (no `recurrenceRule`) deletes directly. `ScopePending.intent` (`'edit' | 'delete'`) drives `applyScope`'s branch: edit-intent resolves `dragPatch ?? eventData()` as before; delete-intent calls `updateOccurrence(..., {excluded:true})` for `this`/`following` or `deleteEvent` for `series` (`retired-docs:superpowers/plans/archive/2026-07-08-recurring-event-occurrence-edit.md`). `applyScope` takes `eventData` as a THUNK (`dragPatch ?? eventData()` — lazy because the drag path's form may never open). Preserves the three dragSnapshot rollback paths (including guarded overlapping/reverse-order settlement reconciliation via `rolledBackStart`/`rolledBackEnd` and `isDragBusy(...)` across reloads/recurring scope+reload), the pre-drag recurrence-id keying (`snap.start`, never the moved instant), and consumes stores/calendar.ts's throwing `assertSetApplied`. Host seam: `CalendarActionHost` (`reload`/`patchEventTimes`). Tested in `calendarActionStore.svelte.test.ts` (all rollback paths + the named pre-drag test + the delete-scope/intent branches + `isDragBusy`/overlapping drag tests). `CalendarApp.svelte`'s scope `<Dialog>` is intent-aware: `calendar.scope.deleteTitle`/`deletePrompt` (en/de/zh) + `danger`-variant buttons when `scopeIntent === 'delete'`.
 - `src/lib/stores/calendarEvents.svelte.ts` — `CalendarEventsStore` rune class (module singleton `calendarEvents`) replacing the old `events` writable bag: stores `events` as `$state.raw` to preserve item object identity, tracks monotonic `dataVersion` and per-object `WeakMap` `occurrenceToken(ev)` (excluding `mergeShared`), `load(start,end)` with a monotonic load-token guard (stale responses dropped; `reset()` invalidates in-flight), `reload()`, guarded `patchEventTimes` (checking `expectedVersion`/`expectedStart`/`expectedEnd`/`occurrenceToken`), and `mergeShared`. Tested in `calendarEvents.svelte.test.ts`.
@@ -513,6 +674,22 @@ The coordinator uses three components in `src/lib/components/mail/`.
 `c` compose · `r` reply · `a` reply-all · `f` forward · `e` archive · `#` delete · `s` star · `z` snooze/undo · `i` mark read · `u` mark unread · `j`/`k` next/prev · `/` search · `Ctrl+K` command palette.
 
 ---
+
+### Cross-terminal notifications and accessibility (#984)
+
+[A18](src/lib/mail/notificationA11yMatrix.ts) defines pure synthetic checks
+for reading, sending and meeting responses in zh/en/de on Windows, macOS,
+Web, iOS and Android. Record keyboard completion and exit, focus, localized
+announcements, reflow at 200% zoom, reduced motion and contrast separately
+from visual and spoken previews, duplicate delivery, reconnect and click
+access. Missing observations stay pending. Lock or sharing uncertainty
+requires redaction. Do Not Disturb suppresses the alert.
+
+No server, UI, service worker or native device wiring changes here. Live
+delivery, second-terminal replay, revocation and the isolated Outlook Classic
+and Windows screen reader comparison remain pending. Keep sample digests,
+builds, role, locale, region, settings, steps and redacted reference and
+candidate results with the eventual review. Unexplained differences cannot pass.
 
 ### Deleted mail recovery
 
@@ -623,9 +800,72 @@ in-app navigation, partial receipts, permission loss, focus return, narrow
 screens and overlapping operations with isolated synthetic fixtures. These
 checks provide no authorization to purge real mail or change release settings.
 
+### Policy archive and controlled export (#1017)
+
+The [pure TypeScript preflight](src/lib/mail/policyArchiveExport.ts) and
+[synthetic tests](src/lib/mail/policyArchiveExport.test.ts) model a scoped
+grant for an exact message list and a UTC date range with an exclusive end.
+Preview reports bytes, attachment counts and overlapping hold and retention
+counts. Confirmation rechecks the current grant and selection. Archive plans
+preserve originals on the server. Export requires explicit sensitivity and
+DLP clearance for every message. Cancellation or revocation invalidates
+the review and manifest when supplied in the current snapshot.
+
+SHA-256 covers metadata with placeholder MIME digests. Live server enforcement,
+byte verification, UI and device wiring, and isolated Outlook Classic comparison
+remain pending. This helper performs no mail changes, downloads or PST moves.
+
+### Post-GA DLP override evaluation (#852)
+
+The [pure Stage-0 model](src/lib/mail/dlpOverridePolicy.ts) and
+[synthetic tests](src/lib/mail/dlpOverridePolicy.test.ts) explore a required
+filing blocked by DLP. Overrides stay OFF under
+[ARCH-042](../docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md).
+First Core GA rejects blocked mail before ordinary review and rechecks policy
+at dispatch. Neither external-send approval nor administrator preview qualifies.
+
+A hypothetical candidate requires justification, explicit policy permission
+and a separate authorized DLP reviewer. Expiry or a change to the request,
+submission or policy invalidates review. The frozen audit snapshot omits free
+text. The model persists nothing, adds no switch and never authorizes sending.
+The post-GA decision owner, validated need and architecture decision remain
+open. Live server, UI and E2E verification are pending.
+
+### Mail governance review (#983)
+
+The [pure evaluator](src/lib/mail/governanceReview.ts) and [synthetic tests](src/lib/mail/governanceReview.test.ts)
+separate visible, archived, trashed and recoverable mail from policy expiry.
+An active hold overrides expiry. Incomplete evidence preserves originals.
+Dates include both UTC boundary days. Export review requires a distinct
+authorized approver, an active case, the approved scope and ordered items,
+and permission and audit evidence for each item. The restricted review receipt
+records redactions and withheld exemptions. Logs contain only counts or refusal
+codes. Recheck the receipt against fresh evidence after permission or case changes.
+
+This model performs no deletion or export. Live server evidence, admin UI and
+device integration, and isolated Outlook Classic comparison remain unverified.
+
 ---
 
 ### Compose (`src/lib/components/ComposeScreen.svelte`)
+
+**Sent copy (#987)** — [SentCopyPicker](src/lib/components/mail/SentCopyPicker.svelte)
+uses [per-compose state](src/lib/mail/sentCopy.svelte.ts). Untouched messages
+keep server-managed Sent. Switching sender mailboxes clears the selection.
+Explicit destinations require online verification after staging. Mailbox/get
+can include delegated rows, so check the account, ownership and add rights
+separately. Shared filing requires full access. Destinations are Sent, Inbox,
+Archive and subscribed user tags. Scheduling, including a custom time still
+being chosen, requires the default because the scheduled creation receipt
+identifies a draft. Held and queued messages have no confirmed Sent copy to move.
+
+After immediate acceptance, only the creation receipt's `id` identifies the
+Sent message. Recheck access and patch its two folder memberships with
+online Email/set, preserving other labels. If filing fails, the window
+keeps a copy-only retry past the undo timeout. Closing it or reloading ends
+that in-memory recovery. Undo retires recovery and reopens a draft only on
+`cancelled: true`. No recovery path submits a message. Only a refused Send or
+a new filing failure can focus the picker, and active overlays retain focus.
 
 Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `position: relative` root. Opened by `composeStore` (`src/lib/stores/compose.ts`) on `c` shortcut or compose button. Minimize keeps the editor mounted.
 
@@ -637,7 +877,7 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 
 **DLP compose-time policy tip (Feature #8):** a `.dlp-tip` banner below the OOO advisory, driven by `compose.dlpTip` (`fetchDlpCheck`/`debounceDlpCheck`, composeStore.svelte.ts — same recipient-seam `$effect` as mailtips PLUS a subject/bodyText `$effect`, 1s debounce vs mailtips' 500ms since a body payload travels, `POST /auth/me/dlp-check`). This dry-runs the **exact same `dlp_check()` seam send.sql step 5a enforces** (`dlp_evaluate_draft` reducer) — the tip can never disagree with send-time enforcement; pinned by `dlp_evaluate_draft.pg` tests 12-14. `action='block'` → `role="alert"`, `aria-live="assertive"`, never dismissible, and disables Send (extends the existing upload-gate disabled expression + reuses the `send-upload-gate` status slot for the gate copy). `warn`/`quarantine`/`notify_admin` all render at the **warn tier** — `role="status"`, `aria-live="polite"`, dismissible — since only `block` actually refuses to send (quarantine/notify_admin still deliver, with a consequence). Dismissal is scoped to the CURRENT `policyId` (tracked via a plain `lastDlpPolicyId` compared by value, not object identity — `dlpTip` is replaced wholesale on every fetch) so a _different_ policy hit re-surfaces even if the prior one was dismissed. Styles: `--info-bg`/`--info-fg` (warn) vs `--danger-bg`/`--danger-fg` (block) — token-only, mirrors ooo-advisory. The endpoint never returns the regex/matched text, only policy name + action + a coarse `reasonKind` (evasion-oracle guard). Known gap (documented, accepted): attachments are NOT evaluated by this dry-run (v1 non-goal) — send.sql's own attachment-metadata bug fix (real `message_attachments` JSONB via `p_source_message_id`) means an attachment-type/size DLP policy can now block at send with no prior tip; see `reducers/README.md`'s DLP row.
 
-**Draft-content state (`src/lib/stores/composeStore.svelte.ts`):** `ComposeStore` ($state rune class, instantiated **per mount** — NOT a singleton; distinct from the `composeStore` open/minimize/opts writable in `compose.ts`). A6 slice-1 of the ComposeScreen god-component extraction: owns the draft-content group (`fromEmail`/`to`/`cc`/`bcc`/`replyTo`/`subject`/`bodyHtml`/`bodyText`/`categories`/`newCategory`/`attachments`/`signature`/`useSignature`/`signatures`/`selectedSignatureId`/`scheduledAt`/`readReceipt`/`voteOptions`/`voteResponse`/`useVoting`/`priority`/`sensitivity`/`sendTags`/`plainTextOnly`/`smimeEncrypt`/`smimeSign`/`mailboxes`), the `attachmentBytes` derived, and the read-only helpers `parseAddrList`/`getDraftsId`/`getSentId`/`getBodyHTML`/`getBodyText`/`buildMsg`. `resetOwnedState()` is the single draft-state reset used only after successful send, held-state acceptance, or explicit discard; it cancels/revokes attachment resources but deliberately does not own editor DOM, focus, toast/undo timers, menus, window close, identity/signature configuration, or responsive layout. Validation/upload/submission failure never calls it and therefore preserves the draft. **System-folder selection:** `Mailbox/get` intentionally includes delegated tags beside personal tags; personal compose selects the role match without delegated `myRights.maySubmit=true`, while explicit shared compose selects the send-capable delegated match. Picking the first role alone can stage a personal draft under another account and surface `mailboxIds empty`. **Editor seam (arch-A3 echo-loop guard):** the RichTextEditor `content` prop is read once at mount, body writes/reads go imperatively through the editor handle, and the store's body-reading methods take that handle as a **parameter** (`getBodyHTML(editor)` / `getBodyText(editor)` / `buildMsg(editor, userEmail)`) — the store never owns the `bind:this` ref, and there is no reactive content `$effect`. The component instantiates `new ComposeStore()`, binds the template to `compose.*`(Svelte 5 class-field`bind:value`), and keeps everything else (send/draft/GAL/mailtips/attachment-upload/signature-load/UI-toggle logic + all 6 `$effect`s); later slices continue the extraction. Tested in `composeStore.svelte.test.ts` (`buildMsg`payload + address parsing + mailbox lookups +`attachmentBytes` + reset/failure preservation).
+**Draft-content state (`src/lib/stores/composeStore.svelte.ts`):** `ComposeStore` ($state rune class, instantiated **per mount** — NOT a singleton; distinct from the `composeStore` open/minimize/opts writable in `compose.ts`). A6 slice-1 of the ComposeScreen god-component extraction: owns the draft-content group (`fromEmail`/`to`/`cc`/`bcc`/`replyTo`/`subject`/`bodyHtml`/`bodyText`/`categories`/`newCategory`/`attachments`/`signature`/`useSignature`/`signatures`/`selectedSignatureId`/`scheduledAt`/`readReceipt`/`voteOptions`/`voteResponse`/`useVoting`/`priority`/`sensitivity`/`sendTags`/`plainTextOnly`/`encryptionMode`/`smimeSign`/`mailboxes`), the `attachmentBytes` derived, and the read-only helpers `parseAddrList`/`getDraftsId`/`getSentId`/`getBodyHTML`/`getBodyText`/`buildMsg`. `resetOwnedState()` is the single draft-state reset used only after successful send, held-state acceptance, or explicit discard; it cancels/revokes attachment resources but deliberately does not own editor DOM, focus, toast/undo timers, menus, window close, identity/signature configuration, or responsive layout. Validation/upload/submission failure never calls it and therefore preserves the draft. **System-folder selection:** `Mailbox/get` intentionally includes delegated tags beside personal tags; personal compose selects the role match without delegated `myRights.maySubmit=true`, while explicit shared compose selects the send-capable delegated match. Picking the first role alone can stage a personal draft under another account and surface `mailboxIds empty`. **Editor seam (arch-A3 echo-loop guard):** the RichTextEditor `content` prop is read once at mount, body writes/reads go imperatively through the editor handle, and the store's body-reading methods take that handle as a **parameter** (`getBodyHTML(editor)` / `getBodyText(editor)` / `buildMsg(editor, userEmail)`) — the store never owns the `bind:this` ref, and there is no reactive content `$effect`. The component instantiates `new ComposeStore()`, binds the template to `compose.*`(Svelte 5 class-field`bind:value`), and keeps everything else (send/draft/GAL/mailtips/attachment-upload/signature-load/UI-toggle logic + all 6 `$effect`s); later slices continue the extraction. Tested in `composeStore.svelte.test.ts` (`buildMsg`payload + address parsing + mailbox lookups +`attachmentBytes` + reset/failure preservation).
 
 **Draft hydration guard:** `ComposeStore.beginHydration()` returns a per-instance generation plus a fingerprint of draft fields that background discovery does not legitimately change. `applyHydration()` validates and applies the synchronous store portion, then returns an updated ticket that also guards the delayed post-`tick()` editor write. `ComposeScreen.loadDraft` therefore applies a response only while both phases remain current; typing or `resetOwnedState()` makes it inert. `fromEmail` is deliberately outside the generic fingerprint because background mailbox/account discovery may initialize or correct it; only the user-driven `handleFromSelectChange()` calls `invalidateHydration()`. Its failure path uses the same ticket, so an old rejected load cannot publish `draftLoadError` into a newer edit/reset while a current failure still uses the existing banner and preserves the draft. Mailbox/signature background loads are deliberately non-invalidating, and one compose window cannot invalidate another. `ComposeScreen.test.ts` drives delayed `emailGet` against the real TipTap editor and real Svelte `tick`, including background From initialization versus manual From intent, pre-response edits, the store/editor phase boundary, two parallel compose instances, current single application, stale/current failure, failure preservation, and exact-once success/held/discard reset.
 
@@ -645,8 +885,24 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 
 **Message column (left/top):**
 
-- **From-selector**: mono-font `<select>` of the canonical primary email + delegated send-as addresses (`data.delegates`) + send-as aliases (`data.aliases`) from `/auth/me`. A fresh compose always selects `own` and submits the primary `users.email`; every non-primary address is an explicit user choice. The server only returns non-primary aliases on the caller's enabled primary mailbox, and the `send` reducer independently authorizes the chosen From (send.sql §1.5), so the picker cannot offer an alias the personal accountId would reject. On change (and once on a fresh compose, after `loadSignatures`), `pickSignatureForAlias` auto-selects the signature: an exact alias match wins, else the **A1 `default_for` discriminator** picks the role-default — a reply/forward (`composeStore.opts.replyTo` set) prefers `'reply'`/`'both'`, a fresh compose prefers `'new'`/`'both'` — falling back to the legacy `is_default` flag then the auto stub. Skipped when restoring a draft (the saved body is authoritative). The signature menu marks the selected row with `aria-current`. **#13 shared-mailbox rows:** appends a primary `sendAsShared` row plus one row per `sendAsAliases` address when the caller holds `send_as`/`full_access`; each alias token pins both the alias From and that shared `accountId`, so draft/send/Sent-copy use the same mailbox the reducer authorizes. Read-only and send-on-behalf-only accounts receive no alias list. An `onBehalfShared` row remains available only for `send_on_behalf` accounts without direct send-as/full-access. The `<select>` binds an **opaque token** (`own`/`d:<email>`/`a:<email>`/`s:<id>:as`/`s:<id>:alias:<encoded-email>`/`s:<id>:onbehalf`), not `fromEmail` directly. `handleFromSelectChange` resolves the token to `compose.fromEmail` + `compose.sharedAccountId` (null = personal; threaded as the trailing `acct` into every JMAP call `ComposeScreen` makes — mailboxGet/emailGet/emailSet/emailSubmissionSet/emailSubmissionCancel). Opening compose from a shared workspace or a reply/forward on a shared message presets the token via `composeStore.open({accountId, from})`; a caption (`cp-from-caption`, `compose.sendingAsShared`/`compose.sendingOnBehalf`) renders under the row whenever From ≠ own.
+- **Delegated compose (#974)** binds the selected mailbox and explicit `delegateMode`. Send-as uses a shared selector. On behalf uses the actor selector and the server writes shared From plus actor Sender. Full access and leased drafts retain the draft path. Without edit rights, send one online `EmailSubmission/set` with vendor mail and `inlineEmail`, without autosave or offline fallback. Unsupported message options fail before submission. The first shared save locks the sender address and mode because MailDraft/replace checks the original final sender. Inline submission keeps the editor in memory and blocks close during submission and Undo cancellation. Acceptance dismisses any discard prompt. A forbidden shared submission refreshes discovery and requires explicit sender selection, subject to the existing lease lock. Navigation pairs each recoverable draft with its session ID because pending inline submissions omit their snapshots. Recovery and shared draft Undo match the mailbox, selector address and saved delegation mode against current grants. Older snapshots without a mode require a unique address match. Missing or ambiguous matches block save and send until the user chooses a sender. See [V017](../sql/DOX.md#delegated-send-v017).
+- **From-selector**: mono-font `<select>` of the canonical primary email + personal aliases (`data.aliases`) from `/auth/me`. A fresh compose always selects `own` and submits the primary `users.email`; every non-primary address is an explicit user choice. The server only returns non-primary aliases on the caller's enabled primary mailbox, and the `send` reducer independently authorizes the chosen From (send.sql §1.5), so the picker cannot offer an alias the personal accountId would reject. On change (and once on a fresh compose, after `loadSignatures`), `pickSignatureForAlias` auto-selects the signature: an exact alias match wins, else the **A1 `default_for` discriminator** picks the role-default — a reply/forward (`composeStore.opts.replyTo` set) prefers `'reply'`/`'both'`, a fresh compose prefers `'new'`/`'both'` — falling back to the legacy `is_default` flag then the auto stub. Skipped when restoring a draft (the saved body is authoritative). The signature menu marks the selected row with `aria-current`. **#13 shared-mailbox rows:** appends a primary `sendAsShared` row plus one row per `sendAsAliases` address when the caller holds `send_as`/`full_access`; each alias token pins both the alias From and that shared `accountId`, so draft/send/Sent-copy use the same mailbox the reducer authorizes. Read-only and send-on-behalf-only accounts receive no alias list. Show `send_on_behalf` independently of send-as. Only JMAP discovery supplies delegated identities. Ignore legacy personal delegate entries. The `<select>` binds an **opaque token** (`own`/`a:<email>`/`s:<id>:as`/`s:<id>:alias:<encoded-email>`/`s:<id>:onbehalf`), not `fromEmail` directly. `handleFromSelectChange` resolves the token to `compose.fromEmail` + `compose.sharedAccountId` (null = personal; threaded as the trailing `acct` into every JMAP call `ComposeScreen` makes — mailboxGet/emailGet/emailSet/emailSubmissionSet/emailSubmissionCancel). Opening compose from a shared workspace or a reply/forward on a shared message presets the token via `composeStore.open({accountId, from})`; the live caption (`cp-from-caption`) identifies the sender and mailbox, with `compose.sendingAsShared`/`compose.sendingOnBehalf` for shared grants.
 - **To/Cc/Bcc**: free-text `<input>` with GAL autocomplete (debounced 200ms, `galSearch`), wired as an ARIA combobox (`role="combobox"`, `aria-expanded`/`-controls`/`-activedescendant`; dropdown `role="listbox"`/`option`) with ArrowUp/Down + Enter + Escape keyboard selection. Cc/Bcc revealed via inline text-accent buttons. **A4 merged suggestions:** the same dropdown renders, ahead of GAL results, (1) matching **personal contact groups** (`loadGroups` on open; picking one calls `expandGroup` and appends every member — Outlook "send to group") and (2) **cached past recipients** (`suggestRecipients` from `contactRanking`, instant/localStorage), each with a per-row **X** (`removeRecipient`, `aria-label` `compose.removeRecipient`). Keyboard nav indexes the flat merged list (groups → cache → GAL). `recordSend(email, name)` runs for every recipient on send.
+- **From-selector**: mono-font `<select>` of the canonical primary email + delegated send-as addresses (`data.delegates`) + send-as aliases (`data.aliases`) from `/auth/me`. A fresh compose always selects `own` and submits the primary `users.email`; every non-primary address is an explicit user choice. The server only returns non-primary aliases on the caller's enabled primary mailbox, and the `send` reducer independently authorizes the chosen From (send.sql §1.5), so the picker cannot offer an alias the personal accountId would reject. On change (and once on a fresh compose, after `loadSignatures`), `pickSignatureForAlias` auto-selects the signature: an exact alias match wins, else the **A1 `default_for` discriminator** picks the role-default — a reply/forward (`composeStore.opts.replyTo` set) prefers `'reply'`/`'both'`, a fresh compose prefers `'new'`/`'both'` — falling back to the legacy `is_default` flag then the auto stub. Skipped when restoring a draft (the saved body is authoritative). The signature menu marks the selected row with `aria-current`. **#13 shared-mailbox rows:** appends a primary `sendAsShared` row plus one row per `sendAsAliases` address when the caller holds `send_as`/`full_access`; each alias token pins both the alias From and that shared `accountId`, so draft/send/Sent-copy use the same mailbox the reducer authorizes. Read-only and send-on-behalf-only accounts receive no alias list. An `onBehalfShared` row remains available only for `send_on_behalf` accounts without direct send-as/full-access. The `<select>` binds an **opaque token** (`own`/`d:<email>`/`a:<email>`/`s:<id>:as`/`s:<id>:alias:<encoded-email>`/`s:<id>:onbehalf`), not `fromEmail` directly. `handleFromSelectChange` resolves the token to `compose.fromEmail` + `compose.sharedAccountId` (null = personal; threaded as the trailing `acct` into every JMAP call `ComposeScreen` makes — mailboxGet/emailGet/emailSet/emailSubmissionSet/emailSubmissionCancel). Opening compose from a shared workspace or a reply/forward on a shared message presets the token via `composeStore.open({accountId, from})`; the live caption (`cp-from-caption`) identifies the sender and mailbox, with `compose.sendingAsShared`/`compose.sendingOnBehalf` for shared grants.
+- **To/Cc/Bcc** use an ARIA combobox with arrow keys, Enter and Escape.
+  Search the comma-delimited entry at the caret. Groups and cached addresses
+  resolve locally. Personal contacts and GAL search wait 200 ms. Directory
+  cache entries require fresh GAL validation. Keyboard order is groups,
+  personal contacts, cache, GAL. A pick replaces only the searched entry.
+  Escape from a suggestion returns focus to its field. Dismissing the list,
+  including removing its last suggestion, cancels pending search results.
+  Block Send until each selected group resolves or its entry is edited or
+  removed. Failed, empty and malformed expansions keep the guard, as do
+  unrelated edits, body mentions and sender mailbox changes. Apply members
+  together only while the lookup is current and the field is unchanged.
+  Review addresses, source and visibility by field before sending. Keep Bcc
+  separate.
+  See [recipient tests](src/lib/stores/composeStore.svelte.test.ts).
 - **Subject**: `<input>` with 998-char max, bold weight.
 - **TipTap rich text editor** (`RichTextEditor.svelte` + `RichTextEditorToolbar.svelte`): bold/italic/underline/lists/links + **inline image** (TipTap `Image`, URL-only, `allowBase64:false`; toolbar opens an image-URL dialog mirroring the link dialog) + **table** (TipTap `TableKit` from `@tiptap/extension-table`, `3.26` line, configured `table:{resizable:true}` — `resizable` lives under `table:`, not top-level; toolbar has an insert-table rows×cols dialog cloned from the image dialog + contextual add-row/delete-row/add-column/delete-column/delete-table `IconButton`s shown only when `editor.isActive('table')`; table tags/attrs already sanitizer-allowlisted, so no `sanitize.ts` change; editor-only gridline CSS in `RichTextEditor.svelte`, inline per-cell borders for received-mail parity deliberately skipped) + **font family / size / text color** (TipTap `TextStyle`/`Color`/`FontFamily`/`FontSize`, all bundled in `@tiptap/extension-text-style` on the 3.26 line; toolbar `Font`/`Size` selects + `<input type=color>`). Imperative methods `insertImage(src,alt)`, `setFontFamily(family)`, `setTextColor(color)` (A1).
 - **@-mentions in the body** (`mentionExtension.ts`): typing `@` opens a GAL autocomplete; picking a person inserts a `<span class="mention">@Label</span>` chip AND adds them to the **To** recipients. Built on `@tiptap/extension-mention` (`^3.29.2`, pulls first-party `@tiptap/suggestion` for the `@`-trigger / caret `clientRect` / range-replace) — not hand-rolled caret parsing. `createMentionExtension(controller)` configures the Mention node (`{id,label}`, `renderText`/`renderHTML` → `@Label`, cloned from `templateVariableExtension.ts`) with a `suggestion` whose `items` = `galSearch(query, 8)` and whose `command` inserts the chip + calls `controller.onPick`. RichTextEditor registers it **only when the `onMentionPick` prop is given** (compose-only; other RichTextEditor uses stay plain), drives the popup from the suggestion lifecycle into `$state`, and renders it with the compose `.gal-dropdown` visual language anchored to the caret via `position: fixed` (the editor box's `overflow-y:auto` would otherwise clip it). ComposeScreen wires `onMentionPick → compose.mentionRecipient(label,email)`, which **forces `galTarget='to'` first** (a stray Cc/Bcc focus would otherwise leak the mention into the wrong field) then `appendRecipient`. Out of scope: recipient dedupe, mailtips refresh on mention-add, Cc/Bcc targeting. Tests: `mentionExtension.test.ts` + `composeStore.svelte.test.ts` (`mentionRecipient`).
@@ -685,7 +941,7 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 - **Delivery**: `Select` "Send now"/"Custom…"; selecting "Custom…" reveals an inline M1 `DateTimePicker` that writes `scheduledAt`. `Switch` read receipt.
 - **Meeting**: `Switch` "Include meeting invite" → date/time/duration selects for iTIP/iMIP booking.
 - **Tag on send**: top-level tag chips (multi-select, outline treatment); wired to B3 `onSuccessUpdateEmail` in submission.
-- **More disclosure** (`ChevronDown`/`ChevronUp`): Priority select, Sensitivity select, Voting buttons Switch, S/MIME **Encrypt** Switch, S/MIME **Sign** Switch (A1; per-message `smimeSign` flag → `signSMIME: true` in the submission create map → signing handled Go-side in `EmailSubmission/set` before the reducer; D5 compose UX: sign failures surface as per-creationId `notCreated[*].type` markers mapped to human copy — `smime_no_cert` → "Add an S/MIME certificate in Settings → Security to sign mail." + Settings link, `smime_no_matching_cert` → "Can't sign as {From} — there's no certificate for that address.", `smime_sign_failed` → "Couldn't sign this message. Try again."; draft is PRESERVED on all three; raw marker codes are never shown. Toggle-time no-cert hint: when Sign is turned on and `hasDefaultCert` is false, a `cp-smime-hint` paragraph is shown immediately — before Send — so the user isn't surprised at send time. **S/MIME Encrypt (SP1 Phase 4):** the Encrypt switch sets `encryptSMIME: true` on the submission create so the Go handler runs the fail-closed cert-availability check; its three `notCreated[*].type` markers map the same way — `smime_encrypt_no_cert` → "Can't encrypt to {addresses} …" listing EVERY recipient without a usable cert (from the entry's `addresses` array; falls back to a localized "some recipients"), `smime_encrypt_no_sender_cert` → "Add your own S/MIME certificate in Settings → Security …", `smime_encrypt_no_journal_cert` → "… contact your admin" (never blames the user); unknown encrypt markers fall through to the generic `compose.send_failed`. A second `cp-smime-hint` shows when Encrypt is on and `encryptNoCertRecipients` is non-empty (populated by the future recipient cert-presence API; the send-time check is the authoritative gate).), **Plain text only** Switch (A1; drops the HTML body part in `buildMsg()` so recipients get text only), Categories chip input.
+- **More disclosure** (`ChevronDown`/`ChevronUp`): Priority select, Voting buttons Switch, S/MIME **Encrypt** Switch, S/MIME **Sign** Switch (A1; per-message `smimeSign` flag → `signSMIME: true` in the submission create map → signing handled by the gateway in `EmailSubmission/set` before the reducer; D5 compose UX: sign failures surface as per-creationId `notCreated[*].type` markers mapped to human copy — `smime_no_cert` → "Add an S/MIME certificate in Settings → Security to sign mail." + Settings link, `smime_no_matching_cert` → "Can't sign as {From} — there's no certificate for that address.", `smime_sign_failed` → "Couldn't sign this message. Try again."; draft is PRESERVED on all three; raw marker codes are never shown. Toggle-time no-cert hint: when Sign is turned on and `hasDefaultCert` is false, a `cp-smime-hint` paragraph is shown immediately — before Send — so the user isn't surprised at send time. **S/MIME Encrypt (SP1 Phase 4):** the Encrypt switch sets `encryptSMIME: true` on the submission create so the gateway runs the fail-closed cert-availability check; its three `notCreated[*].type` markers map the same way — `smime_encrypt_no_cert` → "Can't encrypt to {addresses} …" listing EVERY recipient without a usable cert (from the entry's `addresses` array; falls back to a localized "some recipients"), `smime_encrypt_no_sender_cert` → "Add your own S/MIME certificate in Settings → Security …", `smime_encrypt_no_journal_cert` → "… contact your admin" (never blames the user); unknown encrypt markers fall through to the generic `compose.send_failed`. See [protected and encrypted mail](#protected-and-encrypted-mail-1022).), **Plain text only** Switch (A1; drops the HTML body part in `buildMsg()` so recipients get text only), Categories chip input.
 - **Attachment reminder** (A1): on Send, `mentionsAttachment(subject, body, locale)` (`$lib/utils/attachmentReminder.ts`) scans subject+body (EN/ZH/DE keyword sets, URLs stripped to avoid `…/attachments/…` false positives); with zero attachments it warns once (sets `error`) and a second Send goes through. Re-armed whenever the attachment set changes.
 - **Assist panel** (gated on `effectiveCaps.features.assist`): 4 action buttons (Draft it/Polish/Translate/Shorten) → `POST /assist/complete` (B4); result writes into TipTap body.
 
@@ -693,7 +949,96 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 
 **Minimize** places a session in `ComposeDock`. Selecting its title restores only that session through `composeStore.restore(id)`.
 
-**Reply/forward:** Reply context loaded from `emailGet`; prepopulates To/subject/body with quoted content. Forward prepopulates body + attachments.
+**Reply/forward.** Reply context comes from `emailGet`. The inbox seeds an advisory forward with the subject and preview. See [mail sensitivity](#mail-sensitivity) for restrictions on reuse.
+
+#### Mail sensitivity
+
+The Delivery picker uses [mail sensitivity policy](src/lib/mail/sensitivity.ts).
+Normal leaves the wire field unset. Personal, Private and Confidential use
+the existing advisory `sensitivity` field and restrict no actions.
+Requesting restrictions keeps a refused selection in that editor and its
+identity-fenced local recovery snapshot. Webmail has no recipient grants or
+protected submission transport. It treats To, Cc and Bcc grants as unknown
+and blocks draft writes, scheduling and sending until explicit reselection.
+The request never enters an ordinary JMAP payload or offline queue.
+
+The reader accepts optional structured `Email.sensitivityPolicy` metadata.
+No current server integration supplies or enforces this policy. Unreadable
+policy metadata blocks all three actions. Per-message controls cover
+forwarding and resend, attachment and raw downloads, and printing. The
+forward shortcut checks the selected message. Combine restrictions across
+selected, thread and list projections of the source ID, including replies
+from nudges. Advisory labels follow inline and full replies, forwards and resends.
+
+Any enforceable policy prevents resend and automatic quoting. Withhold
+Quick Steps because a macro can forward mail and change after loading.
+When forwarding itself is blocked, refuse the action. If other restrictions
+apply, open a refused forward without the original preview. Revoking raw
+download access clears cached content and cancels pending reads.
+These local controls provide no DRM, Purview or OME
+guarantees and cannot protect copies outside webmail.
+
+#### Protected and encrypted mail (#1022)
+
+[Protected mail](src/lib/mail/protectedMail.ts) distinguishes standard delivery
+(no message encryption), signed mail and hosted S/MIME encryption. Webmail
+offers no OpenPGP, OME or Purview protection. S/MIME does not grant usage
+rights or satisfy a restricted sensitivity request. Real Outlook Classic
+and OME/Purview interoperability remains pending in U15 (#1060).
+
+Compose checks the dates in the existing identity certificate list before
+staging. Missing, invalid and expired certificates block encrypted sending.
+Only the gateway can confirm address matches, key usage, revocation, recipient
+coverage and journal requirements. Online submission stages the original
+content on the server and requests `encryptSMIME: true`. Failures keep the
+editor and never retry as standard mail. The mode follows From changes,
+Undo and owner-bound session recovery. Ordinary draft saves and offline
+queueing cannot preserve this guarantee and are disabled while requested.
+Earlier saved drafts and local recovery text have no encryption guarantee.
+
+On encrypted mail, only a full, account-confirmed `Email/get` with successful
+hosted decryption can supply text, subject, signer and attachment details.
+Full reads request `bodyText`, `blobId` and signer metadata. The sealed
+message omits the ciphertext blob ID. Partial reads retain the encryption
+type but discard decryption outcomes so they cannot override a full read.
+The reader checks the message ID, live login and mailbox on access. Switching
+workspaces or ending the login revokes access even on return to the same ID.
+Recipient headers confer no rights. Lists, highlights, offline metadata and
+prefetch omit protected content. Ignore residual HTML and inline images.
+Locked cards explain the refusal and withhold previews, downloads, raw source
+and print. Existing sensitivity restrictions still apply after decryption.
+Webmail withholds Assist, Quick Steps, reply, forward and resend on encrypted
+messages to avoid copying cleartext into other workflows. These controls
+cannot recall copies already downloaded or printed.
+
+#### OME and Purview interoperability (U15, #1060)
+
+The [pure TypeScript contract](src/lib/acceptance/omePurviewInterop.ts) is
+OFF by default. It compares redacted synthetic observations for one identity
+and build pair. Missing approval, reviewer, isolated service, test entitlements
+or matching independent samples block comparison. Native S/MIME stays separate.
+All Microsoft cases remain unverified and refer back to the original system.
+Nothing executes, decrypts or sends mail. Server and UI integration, second-device
+checks and live comparison with Outlook Classic and licensed Microsoft protection
+services in an approved isolated environment remain pending.
+
+#### Organization templates
+
+The U02 candidate is off by default. Only builds with `VITE_ORG_MAIL_TEMPLATES=true`
+show the picker to members with explicit Mail access in an editable compose window.
+`stores/organizationTemplates.ts` owns the read-only, localized catalog packaged
+with webmail. The signature uses the session's organization name as plain text.
+Personal Quick Parts remain separate. There is no organization publishing API.
+
+The Options button opens `OrganizationTemplatePicker.svelte` in the shared Dialog.
+Previewing either format leaves the draft alone. `sanitizeTemplateFragment` parses
+inert content, discards supplied styles and resource attributes, and replaces
+images with alt text. `mail/organizationTemplates.ts` applies a local font from
+the allowlist and derives the preview, heading and accessibility hints from the
+editor document. Insert prepends the same blocks before existing text or a reply
+quote. The signature is part of those blocks. Subsequent edits regenerate the
+plain part from live text blocks and hard breaks. Plain text only omits the HTML
+part. Verify with `organizationTemplates.test.ts` and `ComposeScreen.test.ts`.
 
 ---
 
@@ -722,7 +1067,7 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
   Wrap long fields in narrow previews without changing normal A4 pagination.
 - **ICS file import**. The toolbar enables **Import** after the latest calendar list has loaded and contains a writable calendar. The dialog selects the first writable calendar. Users can choose a different destination and a conflict strategy (skip, rename or overwrite). While reading the file, the dialog locks those choices. Closing the dialog, leaving the view or losing the destination during the read stops the submission. A sent request may still commit. The store calls `CalendarEvent/import` with the chosen ID and strategy. The server verifies ownership through `calendar_import_ics`. The dialog displays the imported and skipped counts.
 - **Recurrence (A3)**: `RecurrenceEditor.svelte` (`lib/components/calendar/`) — freq/interval/BYDAY/end controls that compose a real RRULE via the pure `lib/calendar/rrule.ts` (`buildRrule`/`parseRrule`, the single home for RRULE string logic). Editing a recurring event opens an **occurrence-vs-series prompt** (This occurrence / This and following / All events); the first two call the `updateOccurrence` store action (`CalendarEvent/setOccurrence`), the last patches the master.
-- **Shared calendars (A3)**: "Open shared calendar" toolbar action → `openSharedCalendar(ownerEmail)` (store) → `Calendar/getShared` + `CalendarEvent/getShared`; returned calendars/events merge into the stores tagged read-only with a "Shared" sidebar badge. **Only the owner email is sent — never a viewer id; the viewer is the authenticated user server-side.**
+- **Shared calendars (A3, A04)**. Opening selects the read-only calendars from `Calendar/getShared`. Each view refresh and reconnect reads `CalendarEvent/getShared` with the owner email and both view bounds. The server identifies the viewer and expands and redacts occurrences. Replace old results, keeping distinct starts for the same master. Hide cancelled attendee rows retained by iTIP. On reconnect, recheck opened owners before loading events. A failed permission check removes that owner and their cached events while personal and other authorized calendars continue refreshing. Track the latest request by address and calendar ID until auth teardown so a late alias response cannot restore revoked or downgraded access. Reopening the same calendar ID through an alias replaces the previous owner address and permissions. Revocation or a change in detail access closes the affected dialog and discards cached and pending occurrences for that calendar. Open shared details follow the refreshed calendar ID, event ID and occurrence start. A missing occurrence, changed privacy or transition to a redacted `Busy` block closes the dialog. The shared reducer omits `privacy` and clears location, description and recurrence on redaction. Personal and other authorized calendars finish loading for the selected dates before shared event read errors propagate to the caller. Auth teardown clears opened owners and cached events and invalidates pending reads. See [store cases](src/lib/stores/calendar.test.ts) and [reconnect cases](src/lib/components/PimSyncLifecycle.test.ts).
 - **Calendar sharing (A3 + sharing-spec §6-A)**: `ShareCalendarDialog.svelte` — per-calendar grant/revoke with a level picker (Free/busy → `freebusy`, Can view → `read`, Full details/Editor → `write`, Owner → `admin`) via `shareCalendar`/`revokeShare`/`loadShares` (`Calendar/shareSet`/`shareGet`). **Default-visibility section** (spec 2026-06-27-sharing-delegation §6-A): rendered only when `GET /api/me/sharing` reports `defaultsEnabled: true` (the server-computed `sharing.defaults` toggle — the load fails closed to hidden); audience `Select` (Everyone in my org / A department via the user-facing `directoryTree()`; a group audience is kept display-only — no user-facing group source exists) + the shared `LevelSegment` 无/闲忙/详细 radiogroup; Save upserts the user-scope default via `setMyDefault` (`PUT /api/me/sharing/default`); a status line names the most-specific inherited org/OU/group baseline ("… — your setting overrides it"); on save failure the prior persisted value stays selected (§6-D). Client: `$lib/api/sharing.ts`. Tests: `ShareCalendarDialog.test.ts`.
 - **Rooms (A3)**: `RoomFinder.svelte` — capacity-filtered bookable-room picker (`listResources` → `CalendarEvent/resourceList`); picking a room appends a `role:'resource'` attendee (the gateway books it on create).
 - **RSVP**: accept/decline/tentative via `rsvpEvent`. **Delegate respond (A3)**: when the open event's organizer is a manager the user holds a delegation for (`listDelegations` → `Calendar/delegateList`), a "Respond on behalf of {name}" control calls `rsvpOnBehalf` (passes the manager email; the gateway resolves the manager mailbox and gates on `mailbox_delegates`).
@@ -750,8 +1095,15 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **Contact CRUD**: create/edit/detail modal with displayName, firstName, lastName, company, jobTitle, department, multi-value email array, multi-value phone array, notes, avatar.
 - **Contact photo render**: the list/grid card, the detail modal, and the duplicate-merge cards render the stored contact photo via the `Avatar` `src` prop (blob at `/api/blobs/{blobId}`). The editor saves the verified upload hash and previews the selected file through a local object URL. Replacing the file, closing the editor or unmounting it releases that URL. Local `avatarSrc(c)` helper narrows `ContactCard.avatar` (`string` bare-blobId | `{blobId}`) to the URL; empty/dead/non-image blob → Avatar's initials fallback. (The `SenderCard` avatar is deliberately NOT wired — it needs a sender→contact resolve that carries the photo; see the ponytail note in `SenderCard.svelte`.)
 - **Saving contacts** requires an acknowledgement for the exact creation key or contact ID. Per-item failures keep edits and photo previews in the dialog. Updates omit unchanged photos, including older stored hashes. Only a new selection needs upload verification.
-- **vCard import**: import button → `fetch('/carddav/.../import')`.
-- **Contact import — CSV + vCard (A4)**: "Import CSV" topbar button opens `CsvImportModal.svelte`, which handles **both** `.csv` and `.vcf` (file `accept=".csv,.vcf,text/csv,text/vcard"`; it branches on the chosen file's extension via a `format` state). **CSV** is the 3-step wizard: step 1 POSTs the file to `/contacts/import/csv/preview` (multipart) for `{headers, mapping, sample}`; step 2 lets the user correct the auto-mapping per target field (firstName/lastName/fullName/email/company/jobTitle/phone/notes, index `-1` = not imported) + a dedupe `strategy` (`skip`/`overwrite`); step 3 POSTs file+`addressBookId`+`strategy`+`mapping` JSON to `/contacts/import/csv`. **vCard** is self-describing → it SKIPS the preview/column-map step (no `mapping`), reusing the same `map` step for just the strategy picker (+ a `contacts.vcf.hint` line), then POSTs file+`addressBookId`+`strategy` to `/contacts/import/vcf`. Both show `{imported, skipped, errors}` and emit `onDone` so ContactsApp refreshes. Backend (Go `internal/contacts` handler → `internal/migration` `ImportCSV`/`ImportVCF`) owns parsing + address-book ownership checks; on `imported>0` the handler bumps the contact state token (`notify_contact_state`) so other sessions / `Contact/changes` see the new rows. Keys: `contacts.import.{title,choose_file}`, `contacts.vcf.hint`.
+- **Contact import — CSV + vCard (A4)** opens `CsvImportModal.svelte` from Import CSV.
+  CSV posts the file to `/api/contacts/import/csv/preview` for headers, mapping and a
+  sample. Users can adjust the field mapping (index `-1` skips a column) and choose
+  skip or overwrite before posting the file, address book, strategy and mapping to
+  `/api/contacts/import/csv`. A `.vcf` file skips preview and mapping. The dialog
+  posts the file, address book and strategy to `/api/contacts/import/vcf`.
+  Both display imported, skipped and error counts and emit `onDone` to refresh contacts.
+  The [Rust handler](../server/crates/domains/calendar/src/http/contacts.rs) checks
+  address book ownership, parses cards and notifies other sessions after successful imports.
 - **Personal contact groups (A4)**: a "Groups" sidebar section (non-directory view) lists user-created groups with member counts; "New group" + per-group edit/delete open `ContactGroupModal.svelte` (name + member picker over the `contacts` store list + a free-email input; computes an add/remove member delta on save). Selecting a group filters the main pane to its expanded recipients via `expandGroup`. Backed by the `contactGroups` store and the `ContactGroup/*` JMAP methods. Distinct from admin/SCIM org distribution lists — these are strictly per-mailbox.
 - **Find and merge duplicates** shows a cluster of contacts sharing an address.
   Review one keeper and one removed entry at a time. A changed cluster or
@@ -771,34 +1123,224 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **Contact ranking** (`src/lib/utils/contactRanking.ts`): tracks send frequency to weight GAL autocomplete suggestions. Entry shape `{[email]: {count, name}}` (legacy bare-`number` shape still read for back-compat). Exposes `recordSend(email, name?)`, `getSendCount`, `rankContacts`, plus the A4 auto-complete cache: `suggestRecipients(query, limit)` (frequency-ranked, prefix/substring over name OR address) and `removeRecipient(email)`. Consumed by the compose recipient autocomplete.
 - **Container-responsive**: extracts to `<ContactsApp>` for split-view slot (M6).
 
+#### vCard preview and exchange (#1018)
+
+[Pure TypeScript](src/lib/contacts/vcardExchange.ts) and [synthetic cases](src/lib/contacts/vcardExchange.test.ts)
+cover one UTF-8 vCard 3.0 or 4.0 at a time. Limits are 64 KiB per card, 4 KiB per
+unfolded line, 128 properties and 16 entries per list. Select public names, company,
+department, title, phones, emails and HTTPS references for export. Notes stay out.
+Preview returns plain text and photo alt text without loading resources. Review
+all email or phone matches before choosing fields. No merge writes occur.
+UI, live server and device integration, photo loading policy and the isolated
+Outlook Classic comparison remain pending. Existing import and forwarding are unchanged.
+
+#### Organization address maps (#1019)
+
+`src/lib/contacts/orgAddressMap.ts` is a pure helper with synthetic cases in
+`orgAddressMap.test.ts`. It performs no lookup or navigation. On click, show
+only the approved HTTPS host and whether the service receives the postal
+address (`{address}`) or coordinates (`{lat}` and `{lon}`) in query values.
+Keep the address local for copying. Only explicit confirmation with current
+connectivity, availability and unchanged approved template yields a link.
+Cancel, missing or disabled configuration and invalid inputs yield no link.
+Live server policy and postal fields, localized UI, browser and device
+handoff, and isolated provider and Outlook Classic comparisons remain pending.
+
+#### Personal contacts and calendar sync (#1016)
+
+The [pure planner](src/lib/contacts/pimClientSyncContract.ts) and
+[synthetic cases](src/lib/contacts/pimClientSyncContract.test.ts) cover one
+existing personal resource. Loss of approval or a change of account, device
+or login requires discarding the old replica. An unconfirmed base sync token
+blocks reads and writes. CTag drift calls for a collection refresh. Competing
+edits require review, writes require a strong matching ETag and confirmed
+deletions block replay. Only collection sync may advance the cursor.
+
+The sample fields cover up to 128 group IDs, UTC instants with a named zone,
+counted repeats (366 occurrences, interval 1–30, five nominal years maximum)
+and a reminder up to one day before start. These are synthetic bounds.
+Live DAV integration, UI, persistent device wipe, revocation enforcement
+and isolated Outlook Classic and native client comparisons remain pending.
+
+#### Contact presence and DND (G08, #1176)
+
+`src/lib/collab/presenceDndControl.ts` is a default-OFF, pure Stage 0 model
+with synthetic tests only. It omits cross-tenant, external, federated and
+ungranted views. Local grants expose presence or just free/busy, without
+meeting details or location. A disconnected or stale session (120 seconds
+in the fixture) yields unknown. Manual DND counts as busy and takes priority
+on a live session. Cancellation or expiry restores current calendar and
+device state. Live server authorization and calendar integration, UI,
+multi-device checks and approved isolated comparisons with Skype for Business
+and Teams remain pending.
+
 ---
+
+### Notes
+
+For private notes (#998), the [message menu](src/lib/components/mail/MessageCard.svelte) sends only the
+selected mailbox, message ID and original receive timestamp to the idempotent
+quick-note endpoint. Mail checks the returned page's sharing status
+before opening it in [Notes](src/lib/components/notes/NotesApp.svelte). Shared
+pages require a second explicit action. Retry reuses the original request and
+key within the same message and discovery generation. Once the page ID is
+known, retry only reads the page. Creating a notebook selects it even when
+a quick note was open. The private list filters
+by category and retains only titles, page IDs and pagination state. Quick
+containers are absent from the notebook picker, so reopen by authorized page
+read. The editor saves body, categories and color against the page revision,
+shows server timestamps in local time and displays only mail link status.
+An inaccessible link never supplies a preview. Sharing remains a separate copy.
+
+### Notes sharing
+
+The [Notes route](src/routes/notes/+page.svelte) requires explicit Notes access in
+the current member session. Each discovery generation owns a new in-memory
+[store](src/lib/notes/store.svelte.ts). No Notes data enters offline storage.
+The [outline](src/lib/notes/outline.ts) groups rows by parent in server order.
+Owners can create subpages and [move a subtree](src/lib/components/notes/MoveNotePage.svelte)
+within one notebook using both section versions and an optional sibling anchor.
+Moves require non-negative safe integer section versions, a matching page
+version and the same source parent.
+The entire subtree must fit within eight levels. Only a moved or unchanged receipt
+matching the notebook, page, section and parent confirms a move. Both section
+versions must advance by one for a move or stay equal for an unchanged result.
+Add files to a subpage after creation because multipart creation has no parent field.
+The [editor](src/lib/components/notes/NotePageEditor.svelte) edits v1 paragraphs,
+ordered and bulleted lists, direct list and task text, link marks and task status.
+The 2,000-node limit includes the root and text added to empty paragraphs. Confirmed writes clear old
+hits and repeat the active search. See `NotePageEditor.test.ts` and `store.test.ts`.
+
+Owners create shared notebooks, select visible directory members and confirm an
+independent copy against the displayed audience and source revision. Copying
+excludes mail references. Editors preserve existing formatted text segments
+and may save conflict copies. Download access is independent of page access.
+The [client](src/lib/notes/api.ts) sends strong revision tags on removal and
+uses one multipart request for an attached page. An unknown write outcome
+retains the same request and operation key for explicit retry.
+
+A Notes revocation carries decimal membership and ACL numbers. Notes never
+attaches as a sync scope. The coordinator synchronously invalidates all mixed
+search hits, drafts, attachment state and pending operations on a Notes control
+or reconnect. The route reloads current permissions, including on restoration
+from the browser back-forward cache. Check the Notes store and sync validation
+tests and exercise owner, reader and editor in separate browser contexts.
+
+### Webmail 11 collaboration acceptance (#901)
+
+The [pure Stage 0 contract](src/lib/acceptance/webmail11CollabSurface.ts)
+and [synthetic cases](src/lib/acceptance/webmail11CollabSurface.test.ts)
+model task controls, request-specific approval drafts and receipts, reviewed
+chat members and channel joins. Only a unique visible alias or UPN resolves
+to a local member and primary email. Organization, account, user and session
+IDs must match independently. This model stays **default OFF** and changes
+no authority, capability or route. Live server checks, desktop and narrow
+UI checks and [E2E verification](e2e/DOX.md#team-actions-901) remain pending.
+
+#### Quick note to shared page (E05, #1109)
+
+The [pure Stage 0 model](src/lib/notes/sharedPageCopy.ts) is default OFF and
+uses [synthetic inputs](src/lib/notes/sharedPageCopy.test.ts) only. The author
+must choose a shared section and its full audience. Review shows members,
+selected note text and the count of excluded mail references. Only selected,
+explicitly enabled reference IDs can pass, and only when the author and every
+reader already have mail access. Mail bodies, attachments and grants never
+transfer. Cancellation yields no page. Confirmation rechecks the preview and
+returns one independent snapshot per attempt.
+
+Live server authorization and idempotent writes, UI integration, second-device
+checks and the approved isolated Outlook Classic and OneNote comparison with
+two readers remain pending.
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
 
+Personal mail can supply a task title, the message ID and received instant,
+and optional follow-up times. Shared inboxes withhold this action. Editors
+display local minutes and preserve unedited instants. Email changes refresh
+task links. Revocation retires outstanding personal and shared reads before
+redacting links. Task wakeups refresh calendar deadlines. Calendar checks
+returned due dates against the requested range and clears deadlines and the
+open task drawer on access loss, including `accountNotFound`. List and
+reading-pane reads request both follow-up times. Unflagging clears them
+across loaded copies, including conversation cards. List, pane and thread
+reads apply flag changes confirmed while the read was in flight.
+Inbox task creation reports duplicates separately and discards feedback after
+a workspace switch.
+
+Task reads and updates remain tied to the login that sent them. A late
+response cannot redirect a replacement session. Restore a copy only for
+the captured task owner and original list membership. Confirm the one
+requested creation or removal even when other result sections are null.
+A fresh list summary can withdraw one list and restore another together.
+
 - **View modes**: Kanban (columns by status) vs. list toggle; `viewMode` store.
 - **Drag-and-drop reorder + kanban move (QoL #20)**: native HTML5 DnD (no drag lib). Cards/rows are `draggable`; dropping ON a card/row reorders (a fractional `sortOrder` computed by the pure `computeReorderSortOrder(prev,next)` helper in `stores/tasks.ts`, unit-tested in `tasks.test.ts`), dropping on empty column space moves to that status appended at the end. Both ride the existing `Task/set` patch path (`updateTask(id,{status?,sortOrder})`) — no new endpoint. Backed by the V103 `tasks.sort_order` (DOUBLE PRECISION, global/mailbox-wide, backfilled from the old derived order); `jmap_task_get`/`jmap_task_query` lead their ORDER BY with `sort_order ASC`. The Start/Done buttons remain the keyboard/a11y fallback.
-- **Status filter**: `statusFilter` — needs-action, in-process, completed, cancelled.
-- **Search**: `searchText` drives `Task/query` filter.
+- **Scopes and status.** The compact toolbar and desktop sidebar use the same personal, assigned and shared-list selections. The PimShell container switches at 768px. Personal searches use `Task/query`. Assigned and shared views filter only their loaded rows by status and clear that local filter on a scope change. A matching subtask remains reachable when its parent is outside the result. Keep first-use, filtered, pending and failed reads distinct.
+- **Task controls.** Cards have separate detail and status buttons. Table rows keep native semantics and independently named open, checkbox, edit and delete controls. Visible priority text supplements color. Assignee and comment mention popups support arrow movement, Enter and Escape. Their Escape layer dismisses suggestions first. Close, Escape, backdrop or repeated New on a modified editor or list name requires keep or discard. A pending submitted creation can be dismissed without giving its eventual response control of a newer draft.
 - **Task CRUD**: create/edit/detail modal with title, description, status, priority (0–9 numeric), due date, reminder, categories, **assignee**, **recurrence**, **parent task** (subtasks).
 - **Task actions.** `src/lib/tasks/actionCoordinator.svelte.ts` captures the personal or shared-list target for create, update, delete, move, reorder and restore. Duplicate submissions share one action. Conflicting actions on the same task are blocked while unrelated tasks can proceed. Each successful write starts one refresh of its original target while the component and session remain active. Shared-list saves disable implicit reloads and use `refreshListTaskTarget(listId, isCurrent)` to publish only the latest result for that list and session.
 - **New task confirmation.** A returned task ID releases Save and closes only the submitted dialog. The board refresh can finish later. A missing ID keeps Save locked through the refresh attempt, then reports the unconfirmed write. A rejected write starts no refresh. Save failures preserve the draft and focus its local `role="alert"`. A current refresh error stays on the originating board, even if a different draft opens. A newer read, unmount or session change invalidates stale results. Personal and shared-list loading and errors stay separate. Verify with `src/routes/tasks.test.ts`, `TasksApp.behavior.test.ts`, `tasks/actionCoordinator.test.ts` and `stores/taskLists.test.ts`.
-- **Restore copy.** After a confirmed deletion, the action remains available across navigation in the same active session. It creates a new identity with only title, description, status, priority, due date, reminder and categories. The original ID, start, assignment, recurrence, linkage, checklist, hierarchy, comments and activity are excluded.
+- **U09 task reading/focus contract (#988, candidate).** Task rows use native table semantics and kanban cards are `role="listitem"`; the title is its own `View task — <title>` button and every action is named `<action> — <title>` (`Start`, `Reopen`, `Done`, `Edit task`, `Delete task`, `Mark task done`), with the completed checkbox named `Reopen task — <title>`. After a status move the list checkbox keeps focus and renames to Reopen; a moved kanban card focuses its new status action; when a status filter removes the row, focus moves to the next surviving action or the visible status filter. The View button describes status, due time and reminder. See the [U09 verification record](e2e/tasks-u09.report.md) for keyboard steps and pending Windows comparisons. Closing Edit opened from Detail returns to the opener (else the task's View trigger); a whitespace-only title focuses the first invalid field whose `aria-describedby` carries the message; an Assigned-to-me status failure is announced once by its `role="alert"` banner (no toast). Verify with `TasksApp.u09.test.ts`, `TasksApp.behavior.test.ts`, `routes/tasks.test.ts`, `PimSyncLifecycle.test.ts`; Windows screen-reader and Outlook Classic comparison remain unverified.
+- **Restore copy.** After a confirmed deletion, the action remains available across navigation in the same active session. It creates a new identity with only title, description, status, priority, due date, reminder and categories. The original ID, start, assignment, recurrence, linkage, checklist, hierarchy, comments and activity are excluded. The review names the task and scope before any delete. A missing or uncertain deletion receipt blocks another attempt until the explicit check publishes a current list. The personal store returns true only when it publishes the result, including a valid empty list. Cancelling the dialog, aborting or superseding its read keeps the deletion blocked. A copy consumes its recipe once and must have a different ID. The lifetime in `src/lib/tasks/lifetime.ts` retires actions on sign-out, scope loss and membership withdrawal, including after route unmount.
+- **Verification.** The Tasks stores opt into exact JMAP method, call ID, echoed scope and collection checks. Single create, update and delete results must match the command with no conflicting item or rejection; `TaskAssigned/setStatus` must echo the requested task id and status, single `TaskList/set` commands require exact list receipts, `TaskListMember/set` requires the exact list roster with no `notAdded`/`notRemoved` entries, and `TaskComment/set` requires a canonical activity ID. An unconfirmed write surfaces an error instead of refreshing as success. Unrelated callers retain optional collection fallbacks and mixed writes. See `src/lib/jmap/client.test.ts`, `client.fallbacks.test.ts` and [team actions](e2e/DOX.md#team-actions-901).
 - **Subtasks (ONE level, Outlook/Gmail parity)**: a **parent-task `<Select>`** in the create/edit modal (bound to `form.parentId`) whose options come from the already-loaded `$tasks` store — top-level tasks only (`!t.parentId`), excluding self, and empty when the edited task already HAS children (so no 2-level chain can form). No server call, no autocomplete: the candidate set is bounded and local, so a native `<Select>` replaces the assignee GAL pattern. On **create** `parentId` is omitted when blank (the create reducer parses it as raw `BIGINT` — an empty string would error); on **edit** it is sent present-possibly-empty so `NULLIF(...,'')` in `jmap_task_set_update` clears it back to top-level. The reducer rejects self/cross-tenant parents. The **list view** renders top-level rows with their children indented beneath (client-side parent→children map mirroring `groupByStatus`), and each parent shows a `$derived` "N/M done" roll-up (`tasks.subtasks_progress`). Kanban is unchanged (flat by status). i18n: `tasks.parent`, `tasks.parent_none`, `tasks.subtasks_progress` (en/de/zh).
 - **Assignee picker**: a debounced (200ms) GAL-autocomplete text field (`galSearch` → `ContactCard[]` dropdown; mirrors the compose recipient picker but single-value — a task has ONE assignee). Selecting a directory person stores their email; free-typing an email is allowed too. The form sends **`assigneeEmail`** (a string) — never `assigneeUserId`; the reducer (`jmap_task_set_create/update`) resolves the email to an internal user (case-insensitive) and fails the object (`notCreated`/`notUpdated`) on an unresolvable/non-internal address. Sent **present-but-empty** (not omitted) so an edit can unassign. Displayed as `assigneeName || assigneeEmail` on the kanban card, list row, and detail.
 - **Recurrence**: a preset `<Select>` (Does not repeat / Daily / Weekly / Monthly / Yearly) ↔ an RFC-5545 **`recurrenceRule`** string (`FREQ=DAILY`…; '' = none), threaded through `createTask`/`updateTask` (`taskSet` passes `Partial<Task>` verbatim — no whitelist). Seeded from the task's stored rule on edit; an unrecognised rule shows a read-only "Custom" option and is preserved untouched. Completing a recurring task auto-spawns the next occurrence server-side; the UI only sets the rule.
 - **In-task checklist (QoL #21)**: a compact `<Checkbox>`+`<Input>` list in the create/edit modal (below Categories) editing `form.checklist` (`{id,text,done}[]`); saved as `data.checklist` on the existing `Task/set` path (whole-array replace — the `task_checklist_normalize` reducer helper validates each item + assigns a server `id`, reused by create + update). The kanban card and list row show a `n/m` progress badge (`checklistProgress`, `tasks.checklist_progress`). Backed by the V104 `tasks.checklist` JSONB column (top-level array CHECK; item shape validated in-reducer). Distinct from the heavyweight one-level `parent_id` subtasks. i18n: `tasks.checklist*` (en/de/zh).
-- **Activity feed + comments (QoL #17)**: the **detail modal** carries a collapsible `<details>` **Activity** section — the unified feed (`TaskComment/get` → `taskActivityList`) of comments (verbatim body) + system change-log rows (`status_change`/`assignee_change`/`due_change`, rendered client-side from `kind`+`meta` via `activitySystemText`). A plain `Textarea` + submit posts a comment (`TaskComment/set` → `taskCommentCreate`); a lightweight caret-position **`@`-mention** trigger reuses the same debounced `galSearch(q,8)` as the assignee picker (no TipTap), collecting picked emails into `commentMentions` sent with the comment (the reducer resolves + best-effort notifies each). i18n: `tasks.activity*`, `tasks.comment_*` (en/de/zh).
+- **Activity feed + comments (QoL #17)**: the **detail modal** carries a collapsible `<details>` **Activity** section — the unified feed (`TaskComment/get` → `taskActivityList`) of comments (verbatim body) + system change-log rows (`status_change`/`assignee_change`/`due_change`, rendered client-side from `kind`+`meta` via `activitySystemText`). A labeled native two-row textarea posts a comment (`TaskComment/set` → `taskCommentCreate`); a lightweight caret-position **`@`-mention** trigger reuses the same debounced `galSearch(q,8)` as the assignee picker (no TipTap), collecting picked emails into `commentMentions` sent with the comment (the reducer resolves + best-effort notifies each). i18n: `tasks.activity*`, `tasks.comment_*` (en/de/zh).
 - **Status grouping**: `groupByStatus` helper groups tasks by status for Kanban columns.
 - **Priority display**: `priorityLabel` + `priorityColor` helpers.
 - **Overdue detection**: `isOverdue` helper.
 - **Date formatting**: `formatDateShort`.
 - **Container-responsive**: extracts to `<TasksApp>` for split-view slot (M6).
-- **Shared/team task lists (Phase 1, plan `2026-07-08-shared-team-task-lists.md`)**: feature-gated on the session capability `urn:ietf:params:jmap:tasks.sharedLists` (read once in `onMount`, no extra round trip). `src/lib/stores/taskLists.ts` owns the lists array (`taskLists`), the active-view discriminated union (`activeView`: `personal`|`assigned`|`list{listId}`, switched via `setActiveView`), the assigned-to-me rows (`assignedTasks`), and the on-screen list's tasks (`listTasks`/`listState`) — a monotonic load-token guard (the `stores/tasks.ts` pin, ported) protects `loadActiveView` from an out-of-order response. **The existing kanban/list board is reused, not forked**: `TasksApp.svelte`'s `boardTasks` derived picks `$listTasks` vs `$tasks`; its coordinator adapter selects list-scoped `TaskList/taskSet` or personal `Task/set` from the captured target, never from the post-await current view. The assignee field in the create/edit form swaps to a member-roster `<Select>` when a list is active (assignment must land on a member, BZ133 server-side) — the personal view keeps the free-email GAL picker. **Assigned-to-me** (`$activeView.kind === 'assigned'`) is a separate list-mode-only render (no kanban — the only legal mutation is status) with a status `<select>` wired to `setAssignedStatus` (optimistic update, toast-surfaced rollback on failure). Sidebar nav: My Tasks / Assigned to me (open-count badge) / Shared lists (color dot + openCount + owner-only kebab — Rename/Members/Delete via the `Menu` primitive) / + New list. List rename/create use a small `Dialog`; delete is `confirm()`-gated (not act-then-undo — it revokes every member's access and re-personalizes tasks, the same bar `/settings/rules`' delete uses). `TaskListMembersDialog.svelte` (new component) owns roster management: owner-only add-by-email row, self-leave/owner-remove buttons gated identically to the reducer's own authz (compares the roster row's email against `loadSession()`'s `username`). Push: the existing `push.register(['Task'], …)` handler also calls `onTaskListPush(null)` — the shared-list seam (`notify_task_list_state`) rides the SAME `task:{mailbox_id}` channel, and the push framework abstracts it to the generic "Task changed" signal with no per-list id, so `onTaskListPush` refetches whatever's on screen rather than risk missing an update. i18n: `tasks.lists.*`/`tasks.assigned.*`/`tasks.assignee`/`tasks.unassigned`/`tasks.createdBy` (en/de/zh — zh reviewed against the Feishu 任务 vocabulary: 清单/成员/负责人). Tests: `stores/taskLists.test.ts` (view switching, monotonic-token races, captured-target refresh, push refetch scoping, optimistic-status rollback).
+- **Shared/team task lists (Phase 1, plan `2026-07-08-shared-team-task-lists.md`)**: available within the existing Tasks route. The service enforces current membership and role for each operation. `src/lib/stores/taskLists.ts` owns the lists array (`taskLists`), the active-view discriminated union (`activeView`: `personal`|`assigned`|`list{listId}`, switched via `setActiveView`), the assigned-to-me rows (`assignedTasks`), and the on-screen list's tasks (`listTasks`/`listState`) — a monotonic load-token guard (the `stores/tasks.ts` pin, ported) protects `loadActiveView` from an out-of-order response. **The existing kanban/list board is reused, not forked**: `TasksApp.svelte`'s `boardTasks` derived picks `$listTasks` vs `$tasks`; its coordinator adapter selects list-scoped `TaskList/taskSet` or personal `Task/set` from the captured target, never from the post-await current view. The assignee field in the create/edit form swaps to a member-roster `<Select>` when a list is active (assignment must land on a member, BZ133 server-side) — the personal view keeps the free-email GAL picker. **Assigned-to-me** (`$activeView.kind === 'assigned'`) is a separate list-mode-only render (no kanban — the only legal mutation is status) with a status `<select>` wired to `setAssignedStatus` (optimistic update; a failed status change rolls back and is announced once by its `role="alert"` banner, no toast). Sidebar nav: My Tasks / Assigned to me (open-count badge) / Shared lists (color dot + openCount + owner-only kebab — Rename/Members/Delete via the `Menu` primitive) / + New list. List creation and rename use a focused `Dialog`. A separate list deletion dialog confirms revoking members' access and returning tasks to personal lists. `TaskListMembersDialog.svelte` (new component) owns roster management: owner-only add-by-email row, self-leave/owner-remove buttons gated identically to the reducer's own authz (compares the roster row's email against `loadSession()`'s `username`). The Tasks SyncCoordinator refresh handler also calls `onTaskListPush(null)` — the shared-list seam (`notify_task_list_state`) rides the SAME `task:{mailbox_id}` channel, and the push framework abstracts it to the generic "Task changed" signal with no per-list id, so `onTaskListPush` refetches whatever's on screen rather than risk missing an update. i18n: `tasks.lists.*`/`tasks.assigned.*`/`tasks.assignee`/`tasks.unassigned`/`tasks.createdBy` (en/de/zh — zh reviewed against the Feishu 任务 vocabulary: 清单/成员/负责人). Tests: `stores/taskLists.test.ts` (view switching, monotonic-token races, captured-target refresh, push refetch scoping, optimistic-status rollback).
+
+#### Single-submit board refresh (#945)
+
+`src/lib/tasks/singleSubmitRefreshStability.ts` and its synthetic tests model
+one task creation in pure TypeScript (Stage-0, default OFF). A local idempotency
+token suppresses repeat submits. The check requires an in-flight duplicate
+attempt, exactly one observed `Task/set` POST and one card for the receipt ID
+on the latest refresh. It retains that ID for cleanup even if rendering fails.
+
+Live server, UI and [E2E verification](e2e/DOX.md#single-task-submit-945)
+remain pending. Count the hosted isolated scenario separately from setup and
+teardown, then run the unchanged strict browser workflow. No W0 promotion.
+
+#### Native My Day planner (U07, #1020)
+
+`src/lib/tasks/myDayPlanner.ts` is a pure, in-memory model with synthetic cases in
+`myDayPlanner.test.ts`. Frozen snapshots hold ordered task IDs for one account.
+Moving or removing an ID leaves the source task intact. Completion updates its
+synthetic source status. The first action or explicit rollover on a later day
+in the supplied time zone carries open members forward in order. Foreign
+accounts and earlier days cannot change the snapshot.
+
+The model needs no cloud connection. Live server writes, UI and device
+persistence remain unwired. Outlook Classic and Microsoft To Do comparisons
+are pending. No Microsoft To Do sync is implemented or claimed.
+
+#### Microsoft To Do connector applicability (#1059)
+
+`src/lib/acceptance/todoConnectorApplicability.ts` is a pure synthetic check.
+It requires an approved isolated environment, matching eligible build, reviewer,
+approved test account, current consent, `Tasks.ReadWrite`, synthetic data,
+privacy and egress approval, and connectivity. Missing evidence stays pending.
+Revocation stops the check. Offline or blocked results keep local tasks and
+source mappings intact. Repeated pulls compare account, list and task IDs
+and flag duplicates or conflicting normalized statuses.
+
+The connector stays OFF and no result permits writeback. Live server, UI,
+second-device and cloud permission checks remain pending, including the
+isolated Microsoft To Do and Outlook Classic comparison using independent
+copies of the same sample for create, offline, update, revoke and repeat pulls.
 
 ---
 
 ### Directory (`src/routes/directory/+page.svelte`)
 
+The directory heading stays above both tabs and the narrow member view.
+The organization chart lists reports under a second-level heading.
 Select a department to load members. Only a successful, empty response
 means the department has no members. Retry a failed page against the same
 department. Ignore late results from earlier selections. In narrow views,
@@ -807,11 +1349,23 @@ keep a way back to the tree. See the [directory tests](src/routes/directory/dire
 - Standalone directory browser; org-chart + member list view of the company directory.
 - Uses `DirectorySidebar` + `DirectoryMemberList` components and `src/lib/stores/directory.ts`.
 
+#### Outlook Classic directory and delegation (#1057)
+
+`src/lib/mail/classicDirectoryContract.ts` is a pure model for synthetic
+fixtures. Select visible GAL matches by mailbox ID within the organization.
+Check the actor, login and grant revision on each use. Revocation and
+regrant must advance the revision. Mailbox read, send as, send on behalf,
+calendar management and calendar visibility are separate. Free/busy exposes
+only merged intervals from complete windows of expanded occurrences.
+Live server enforcement, UI wiring and approved Windows Outlook Classic
+device checks remain pending, including recipient identities, room and
+recurrence behavior, and rejection of old sessions.
+
 ---
 
 ### Reminders (`src/lib/components/RemindersWindow.svelte`, A6)
 
-- The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once in the authenticated shell** (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`).
+- The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once per mail login** outside teardown in the authenticated shell (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`). A polite `role="status"` region persists within one login. Login changes clear the list and retire the announcement region. Reminder wakeups refresh the panel. A scope change clears cached rows, fences old reads and reloads remaining sources. Only login teardown or unmount disposes the store. The panel keeps up to 500 seen `${id}:${snoozedUntil ?? firedAt ?? fireAt}` keys in tab-scoped `sessionStorage` under `setjoin.reminders.seen.${userId}`. Reloading the tab as the same user preserves them. Logout, an account switch or scope revocation clears them. While the vault is locked, including after reconnect or unsuccessful unlock, the panel is absent and the live region is empty. Lock clears tab storage but the mounted window keeps previously announced firing keys in memory so only new firings are announced on unlock. Successful unlock restores those keys to tab storage even if the list is empty or unchanged. Login generations stay in memory. A snoozed reminder that fires again gets a new key. Same-key refreshes do not rewrite it, emptying the list (e.g. Dismiss) clears the region, and every Dismiss/snooze control is named `<action> — <title>`. Verify with `RemindersWindow.test.ts`; exact utterance counts still need a real screen reader.
 
 ---
 
@@ -821,14 +1375,15 @@ Members see Approvals when `apps.approvals` is true. `ApprovalsApp.svelte` reads
 
 - **Evidence.** A guest invitation can include the requester's name, invited address and optional message. A Drive access request carries the requested permissions and grant epoch. No other consumer exposes its internal payload. Display names are optional.
 - **Decisions.** `POST /api/me/approvals/{id}/decide` sends `approve` or `deny` and a comment. The UI requires a reason to deny. A Drive access approval also carries the exact decimal string epoch and may narrow capabilities, propagation, expiry and maximum uses. An own pending request can be cancelled with an empty `POST /api/me/approvals/{id}/cancel`. Expiry disables all three actions. The server checks live authority and stores the decision revision.
-- **Outcomes.** Show success only for the expected `applied`, `denied` or `cancelled` response. A late response updates its original row. An older poll cannot bring back a completed request. BZ108 and BZ125 remove stale actions and leave a queue notice. BZ107 reports an authorization failure. BZ005 keeps the current mail policy in force. Only an uncertain mail release can supply a delivery reference via `X-Operation-ID`. No decision is automatically resubmitted after a 503.
-- **Verification.** See `src/routes/approvals.test.ts`, the guest and Drive detail tests, `src/lib/nav/railBadges.test.ts` and [browser approvals](e2e/DOX.md#approval-workflows).
+- **Request ownership.** The login, queue, request ID, creation time, requester, consumer and Drive grant revision keep drafts and decisions separate. Drafts stay in memory. A pending request locks only its controls. An unavailable read preserves verified drafts and offers retry. Confirmed read denial clears both queues, private details, references and badge. Poll removal returns focus to the next available queue control, or to the active queue tab when the last row is removed. Pending projections and lazy badge publication share self-exclusion by user ID or normalized email.
+- **Outcomes.** Show success only for the expected `applied`, `denied` or `cancelled` response. A late response updates its original row. An older poll cannot bring back a completed request. BZ108 and BZ125 remove stale actions and leave a queue notice. BZ107 reports an authorization failure. BZ005 keeps the current mail policy in force. Only an uncertain mail release can supply a delivery reference via `X-Operation-ID`. Named status messages survive selection changes. An unconfirmed result offers a queue check without replaying the decision.
+- **Verification.** See `src/routes/approvals.test.ts`, the guest and Drive detail tests, `src/lib/nav/railBadges.test.ts` [browser approvals](e2e/DOX.md#approval-workflows) and [team actions](e2e/DOX.md#team-actions-901).
 
 ---
 
 ### Drive (`src/routes/drive/+page.svelte`, P1)
 
-- **Office foundation + Drive History (V220/V224, default OFF):** `VersionDrawer.svelte` progressively loads `/drive/files/{id}/history` into Current/Timeline/Details while retaining existing version/branch actions when an older or disabled server returns 404. Office choices are also progressive: web exposes only reducer-authorized online providers; Electron additionally asks the native bridge for installed apps after the server authorizes local-open. Online launch POSTs the short-lived token to the configured HTTPS editor, never in its URL; native local-open passes only `(spaceId,nodeId,appId)`, never a renderer path or credential. `/admin/(system)/office` is the provider task hub: configure, SSRF-safe qualify with a real synthetic save receipt, and explicit activate remain distinct `office.view`/`office.manage` actions. `/admin/(system)/apps` is the `apps.view`/`apps.manage` curated Collabora CODE test card: it requests a fixed install, polls authoritative operation state, shows digest/license/support ownership and stops at `connected_inactive`. Neither UI can directly enable an unqualified provider; every mutation requires an audit reason.
+- **Office foundation and Drive history.** `VersionDrawer.svelte` loads `/drive/files/{id}/history` into Current, Timeline and Details. Only an absent history route (uncoded 404) falls back to the version list. A coded BZ139 or lost access clears the selected file. A 401 clears session data. Office choices are also progressive: web exposes only reducer-authorized online providers; Electron additionally asks the native bridge for installed apps after the server authorizes local-open. Online launch POSTs the short-lived token to the configured HTTPS editor, never in its URL; native local-open passes only `(spaceId,nodeId,appId)`, never a renderer path or credential. `/admin/(system)/office` is the provider task hub: configure, SSRF-safe qualify with a real synthetic save receipt, and explicit activate remain distinct `office.view`/`office.manage` actions. `/admin/(system)/apps` is the `apps.view`/`apps.manage` curated Collabora CODE test card: it requests a fixed install, polls authoritative operation state, shows digest/license/support ownership and stops at `connected_inactive`. Neither UI can directly enable an unqualified provider; every mutation requires an audit reason.
 
 Capability-gated the same way as mail/calendar/contacts/tasks (the `appForPath` route guard in `+layout.svelte`, `'drive'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.drive` (DEFAULT OFF).
 
@@ -839,14 +1394,473 @@ Capability-gated the same way as mail/calendar/contacts/tasks (the `appForPath` 
 - **Upload**: `$lib/drive/upload.ts` — `splitManifest` hashes a file in ≤4 MiB chunks (per-chunk: one-shot `crypto.subtle.digest`; whole-file: incremental `@noble/hashes/sha2.js` `sha256.create()`, since `crypto.subtle` cannot stream and a 6 GiB file can never be buffered whole — spec §12-2, Locked resolution R6). `uploadFile` is the idempotent HEAD-then-PUT loop (a chunk that already exists — I-4 proof-of-possession — is skipped) followed by `putVersion`. `$lib/drive/uploadOrchestrator.svelte.ts` (arch-hardening C7, singleton `uploadOrchestrator`) is the single owner of upload-tray bookkeeping (push a progress entry, wire `uploadFile`'s `onProgress`, settle the entry to done/error, map the error via `driveErrorMessage`) that 2 of `DriveApp`'s 5 `uploadFile` call sites each re-implemented near-identically; the other 3 (restore-as-of-version, save-as-branch, restore-as-new-version) never pushed a tray entry and stay direct `uploadFile` calls. `$lib/drive/versionSave.svelte.ts` (arch-hardening C7, `VersionSaveFlow`) is the version-save state machine `DriveApp` used to own inline: the gxp change-note gate (spec §2.1) and the BZ149 save-as-branch offer share one shape (intercept save → collect input via a prompt → resume) so they're one unit; `DriveApp` keeps only the dialog markup + the getters/callbacks for its own concerns.
 - **Version manifest contract:** every chunk reaches `putVersion` as lossless `{sha256,size}` data. The reducer validates the size sum and fixed-size boundaries; the typed API and `upload.test.ts` guard prevent browser uploads from silently dropping `size` and turning every non-empty upload into BZ141/HTTP 422.
 - **Watches**: `$lib/drive/watches.svelte.ts` (arch-hardening C7, singleton `driveWatches`) is the single reactive cache of the caller's own change-subscriptions (§5.6) — replaces `DriveApp`/`VersionDrawer`/`SubscriptionsSheet` each running a private `api.listWatches()` fetch into its own local cache, which meant toggling a watch in one (e.g. the VersionDrawer bell) never updated the other two until their own next mount/open.
-- Tests: `src/routes/drive.test.ts` (space-list ordering + badge, tree a11y, version-drawer conflict badge, quota-bar `aria-valuenow`, BZ148 upload error in the `aria-live="polite"` banner), `src/lib/components/drive/MembersSheet.test.ts` (self-fetch, employee search/select/grant/reload, existing-member filtering, short-query floor, stale-response suppression, search error, close/reopen + space-switch reset, revoke/leave), `src/lib/stores/directory.test.ts` (current-account sentinel resolution, explicit-account preservation, missing-primary failure), `src/lib/drive/upload.test.ts` (chunk-split math, per-chunk/whole-file hash correctness, 0-byte file), `src/lib/i18n/drive-keys.test.ts` (en/de/zh key-parity + source-scan completeness gate).
-- **P2 — the shared sync engine + desktop sync-status UI.** `src/lib/drive/sync/` (`types.ts`/`names.ts`/`schema.ts`/`protocol.ts`/`engine.ts`) is a **pure, adapter-pure TS package** consumed by BOTH this webmail's vitest suite (the only place it's exercised in-browser-toolchain) AND the Electron desktop shell's main process (`clients/desktop/electron/src/drive/`, five `../` up, `.js`-suffixed relative imports so both the Vite and esbuild toolchains resolve the same source) — zero Svelte/SvelteKit/Node/Electron imports anywhere in the directory; the only mode-varying seam is the `ContentStore`/`MirrorContentStore` interface FolderMirror (desktop) implements — **P3's `VaultStore` (`sync/vaultstore.ts`) is the second implementation**, see below. `src/lib/drive/mirrorBridge.svelte.ts` — a runes store over `window.setjoinNative.driveMirror` (absent on a plain browser/mobile shell; degrades via its own `DRIVE_MIRROR_VERSION` check, same pattern as `vault`/`VAULT_VERSION`), polling `status()` and owning the auth handoff: mints a drive-scoped bearer token via `POST /api/drive/native-token` (the SPA's own cookie session) and hands it to the Electron main process via `driveMirror.refreshToken` — once at startup and again whenever any space reports `'auth-expired'`. `SyncStatusPill.svelte` (icon+text badge, `aria-live="polite"`, mounted in `DriveApp.svelte`'s toolbar) + `SelectiveSyncSheet.svelte` (per-space mirror toggle, top-level-folder excludes, issue ledger, pause/resume/resync/open-folder — built on the existing `Dialog` primitive, the `MembersSheet.svelte` precedent). i18n: `drive.sync.*` flat keys, en/de/zh, same commit as the UI (per this repo's i18n-in-commit rule). Known gap: no nested `role="tree"` sub-folder exclude picker yet (top-level folders only — the server-side exclude match already prefix-matches, so this stays correct when a deeper picker lands). **Windows root selection/preflight (candidate, #1000, not wired into `MirrorService`):** `src/lib/drive/sync/rootSelection.ts` + `rootSelection.test.ts` add a pure, adapter-free policy over one native observation + epoch-consistent visibility snapshot: canonical `(serverOrigin, accountId, spaceId, rootObject)` binding with an identity-derived `rootDirectoryName` and on-disk `.setjoin-sync-root.json` marker, foreign sync-marker / known-root nesting / same-path identity+manager conflict refusal (blocked decisions preserve existing data), explicit-`download`-only allowlist (missing capabilities, traverse-only, deleted, contentless and unsafe-name files excluded with a ledger), and `requiredBytes`/shortfall/affected-file reporting. Reserved sync-control names (the marker and foreign sync markers) are excluded from remote materialization at every path segment (root and nested) so the allowlist cannot poison the next preflight or materialize a nested marker, malformed observations fail closed, and an overflowing byte total is unconfirmed instead of a zero shortfall. The policy never touches disk; a blocked decision returns no marker and no allowlist. Wiring still needs marker-write-after-ok, watcher/mirror ignore handling for the marker, the persisted root registry + other sync-root observations, and per-pass enforcement before enabling.
-- **Drive ACL/access-governance UI and sync (V184–V193).** `NodeAccessDrawer.svelte` self-fetches the exact access projection and is the only grant/inheritance/request interaction owner; presets remain bounded and every mutation is epoch-fenced. `DriveQuickView.svelte`/`SpaceList` expose Shared with me, Shares, and Requests as virtual views without inventing folders. The UI distinguishes path-only ancestors, configured/inherited sources, request-only state, stale impact, and disabled governance in en/de/zh. `sync/engine.ts` keeps content cursor, opaque invalidation cursor, and ACL epoch separate; it consumes revocation first, runs an epoch-consistent full visibility snapshot on unknown/pruned cursors, and removes unauthorized mirror/vault bytes before exposure. `SelectiveSyncSheet` reports quarantine/full-reconcile state. Unit, contract, Electron fake-server, and `drive-acl.visual.spec.ts` pixel tests pin desktop/mobile, light/dark, keyboard, and mismatch behavior.
+- Tests: `src/routes/drive.test.ts` (space-list ordering + badge, tree a11y, version-drawer conflict badge, quota-bar `aria-valuenow`, BZ148 upload alert outside the persistent polite banner, pending storage lock notice in the banner), `src/lib/components/drive/MembersSheet.test.ts` (self-fetch, employee search/select/grant/reload, existing-member filtering, short-query floor, stale-response suppression, search error, close/reopen + space-switch reset, revoke/leave), `src/lib/stores/directory.test.ts` (current-account sentinel resolution, explicit-account preservation, missing-primary failure), `src/lib/drive/upload.test.ts` (chunk-split math, per-chunk/whole-file hash correctness, 0-byte file), `src/lib/i18n/drive-keys.test.ts` (en/de/zh key-parity + source-scan completeness gate).
+- **P2 — the shared sync engine + desktop sync-status UI.** `src/lib/drive/sync/` (`types.ts`/`names.ts`/`schema.ts`/`protocol.ts`/`engine.ts`) is a **pure, adapter-pure TS package** consumed by BOTH this webmail's vitest suite (the only place it's exercised in-browser-toolchain) AND the Electron desktop shell's main process (`clients/desktop/electron/src/drive/`, five `../` up, `.js`-suffixed relative imports so both the Vite and esbuild toolchains resolve the same source) — zero Svelte/SvelteKit/Node/Electron imports anywhere in the directory; the only mode-varying seam is the `ContentStore`/`MirrorContentStore` interface FolderMirror (desktop) implements — **P3's `VaultStore` (`sync/vaultstore.ts`) is the second implementation**, see below. `src/lib/drive/mirrorBridge.svelte.ts` — a runes store over `window.setjoinNative.driveMirror` (absent on a plain browser/mobile shell; degrades via its own `DRIVE_MIRROR_VERSION` check, same pattern as `vault`/`VAULT_VERSION`), polling `status()` and owning the auth handoff: mints a drive-scoped bearer token via `POST /api/drive/native-token` (the SPA's own cookie session) and hands it to the Electron main process via `driveMirror.refreshToken` — once at startup and again whenever any space reports `'auth-expired'`. `SyncStatusPill.svelte` (icon+text badge, `aria-live="polite"`, mounted in `DriveApp.svelte`'s toolbar) + `SelectiveSyncSheet.svelte` (per-space mirror toggle, top-level-folder excludes, issue ledger, pause/resume/resync/open-folder — built on the existing `Dialog` primitive, the `MembersSheet.svelte` precedent). i18n: `drive.sync.*` flat keys, en/de/zh, same commit as the UI (per this repo's i18n-in-commit rule). Known gap: no nested `role="tree"` sub-folder exclude picker yet (top-level folders only — the server-side exclude match already prefix-matches, so this stays correct when a deeper picker lands). **[Windows root selection](../clients/DOX.md#drive-roots) (#1000)** uses the adapter-free `rootSelection.ts` policy and `rootSelection.test.ts`. Electron provides an epoch-consistent visibility snapshot, directory observations and previously indexed heads. The policy checks stable identity, directory overlap, reserved names, explicit download grants, capacity and affected paths. The optional `SyncEngine.includesHead` hook limits Windows materialization to approved main heads. Windows grant loss revokes local content even under a selective exclusion. Full reconciliation commits cleanup before downloads and advances cursors only after the complete pass succeeds. Other stores retain branch and conflict handling.
+- The adapter-free Drive sync candidates `reconcile.ts`, `resume.ts` and `revocation.ts` plan offline reconciliation, retry and receipt recovery, and grant revocation with controlled-cache purges respectively, and still need persistence, `MirrorService` integration and per-pass enforcement before enabling.
+- **Drive ACL/access-governance UI and sync (V184–V193).** `NodeAccessDrawer.svelte` self-fetches the exact access projection and is the only grant/inheritance/request interaction owner; presets remain bounded and every mutation is epoch-fenced. `DriveQuickView.svelte`/`SpaceList` expose Shared with me, Shares, and Requests as virtual views without inventing folders. The UI distinguishes path-only ancestors, configured/inherited sources, request-only state, stale impact, and disabled governance in en/de/zh. `sync/engine.ts` keeps content cursor, opaque invalidation cursor, and ACL epoch separate; it consumes revocation first, runs an epoch-consistent full visibility snapshot on unknown/pruned cursors, and removes unauthorized mirror/vault bytes before exposure. A visibility snapshot requires HTTP 200 on every page and the final empty probe. Partial responses leave mirror rows and cursors unchanged. `SelectiveSyncSheet` reports quarantine/full-reconcile state. Unit, contract, Electron fake-server, and `drive-acl.visual.spec.ts` pixel tests pin desktop/mobile, light/dark, keyboard, and mismatch behavior.
 - **Drive ACL mutation recovery.** Grant/request wrappers send the same UUID in
   the header and body. A 409 never auto-retries a changed mutation: grant and
   revoke retain explicit user intent after refreshing exact access; inheritance
   refreshes access and re-runs the bounded impact preview before confirmation.
 - **P3 — the secure-vault ContentStore + in-app viewer (ARCH-017).** `sync/vaultstore.ts`'s `VaultStore` implements `ContentStore` (not the desktop-only `MirrorContentStore`) over `window.setjoinNative.drive` (the offline-core byte plane) + the generic `db` bridge: `fetchChunk`/`pushChunk`/`hasChunk` are thin native calls (a `tls:`-prefixed rejection is re-thrown as `DriveTlsError`, grill G's last hop before a localized hint); `putLocal` fetches only missing chunks (idempotent) and records a `dc_manifests` row (TS-owned metadata — Rust owns only `dc_chunks` bytes, never a raw `DELETE` from here); `pin`/`unpin`/`enforceQuota` implement pin-exempt LRU eviction against the space's device-side `vault_quota_mb` (distinct from the server's `quota_bytes`), evicting via `drive.deleteChunks` — never a direct SQL delete of chunk rows. `sync/nativeToken.ts`'s `getNativeToken()` mints/caches (re-mints ~60s before expiry) the same `POST /api/drive/native-token` bearer P2's `mirrorBridge` mints, via `nativeToken.ts`'s cache, never a second auth path. `src/lib/drive/opener.svelte.ts` is the spec §8.1 `SecureOpener` R4 seam — ONE v1 impl (`inAppRenderer`): reactive state (no imperative "mount a component" convention exists in this codebase — every dialog/sheet here is state-driven from its host), so `DriveApp.svelte` watches `inAppRenderer.current` and renders `SecureViewer.svelte` against it. `SecureViewer.svelte` (`src/lib/components/drive/`) dispatches by content-type: image → RAM-blob `<img>`; SVG **never** via `<img>` (routes through `sanitize.ts` + a `sandbox=""` `srcdoc` iframe instead, reusing `MessageCard.svelte`'s precedent — SVG can carry script/`foreignObject`); pdf / a `ready` office rendition → `<embed type="application/pdf">` (the browser's own PDF viewer — native feature over a pdf.js dependency); html/eml → the same sandboxed iframe; text → escaped `<pre>`; AV → a RAM blob, or (vault-mode AV, or any content over the 512 MiB RAM cap) the native loopback ticket URL (`http://127.0.0.1:<port>/t/<hex>` from `drive.serveStart`/`serveGrant`, revoked on close) — no plaintext temp file either way. Office renditions always re-ask the server (`GET /api/drive/versions/{id}/preview`, parsing a 404 problem's `detail` for the live `status=` word) rather than trusting the viewer's snapshotted `previewStatus` prop, since `getPreview` (Go) is the single source of truth and also owns the lazy `'none'→'pending'` flip. Currently only `{kind:'online'}` sources are wired from the UI (`VaultStore`'s `{kind:'vault'}` path is exercised at the unit level only — no "pin for offline" action exists yet to populate the vault from this screen). i18n: `drive.viewer.*` + `drive.version.view`, en/de/zh. CSP: the gateway header, the SvelteKit meta CSP, and Electron's `SESSION_CSP` all carry the `media-src http://127.0.0.1:*` / `connect-src`+`img-src blob:` / **`object-src 'self' blob:`** delta the viewer needs (`mailserver/internal/middleware/security.go`, `svelte.config.js`, `clients/desktop/electron/src/security/session-lockdown.ts`) — script-src is untouched everywhere. **object-src is the pdf/office `<embed>`'s own gate** (not img-src/media-src — `<object>`/`<embed>`/`<applet>` resource loading is object-src's job specifically), so a bare `'none'` there silently blanked every ready pdf/office preview with no error (B5, 2026-07-11 codebase review, fixed). Tests: `sync/vaultstore.test.ts` (node:sqlite-backed, real SQL), `sync/nativeToken.test.ts`, `components/drive/SecureViewer.test.ts`, `e2e/drive-secure.spec.ts` (I-11(b): blob/loopback-only render + the server secure gate + G3 view-audit dedupe — I-11(a) no-plaintext-on-disk is the Rust marker-scan gate in `offline-core/tests/drive_test.rs`, I-11(c) downloadURL-never-invoked is the Electron `session-lockdown.test.ts` spy).
+
+#### Webmail 13 Drive operations and sharing (#903)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail13DriveOps.ts)
+and [synthetic tests](src/lib/acceptance/webmail13DriveOps.test.ts) bind reads,
+reviews and receipts to the current selection. Each retry gets a fresh request
+object. Access loss discards the affected view. The drawer separates effective
+capabilities, named grants and explicit link recipients. Lock selection, audit
+identity and sharing fallback checks use current observations.
+
+Drive stays default-OFF. This model performs no writes or cache deletion.
+
+In the UI, `DriveApp` discards late shared and historical listings on navigation.
+Background sync cannot replace a listing during folder navigation or install
+root rows while shared access is pending. If the view declines a listing, sync
+defers the wakeup without advancing the cursor and retries from the last
+committed cursor on the next wakeup or poll.
+`NodeAccessDrawer` checks the grant preview against the node, space, recipient,
+preset, scope and validity bounds. A draft edit or access reload invalidates
+the review. Submission uses the reviewed inputs and original ACL epoch.
+Inheritance changes require matching node, space, ACL epoch and inheritance
+state, a real change in the requested direction and nonnegative safe integer
+impact counts. Count Unicode code points after trimming the access request reason.
+Admin Drive rereads locks before breaking an active checkout and requires the
+same node, holder and acquisition time. The unlock reducer has no atomic
+holder or acquisition precondition, so a replacement after this read can still
+be released. Admin Sharing rechecks rule identity, owner, resource, audience,
+level and the same-audience fallback before deletion. A changed fallback
+requires renewed confirmation. A further change detected after deletion
+triggers a warning.
+Personal rules use the owner's oversight projection. Organization rules show the
+domain baseline. Other audiences and explicit grants still require server resolution.
+The DriveApp, NodeAccessDrawer, drive-admin and sharing-admin component tests
+cover these transitions.
+Live server authorization, revocation and fallback behavior, UI integration,
+keyboard and touch access, narrow layouts and browser E2E verification remain pending.
+
+#### Share link audience and reissue (#1001)
+
+`src/lib/drive/shareAudience.ts` and `shareAudience.test.ts` are a pure model
+with synthetic fixtures for one node and link. Owner, direct, inherited and
+link paths keep separate limits. Each link action checks the current revision,
+verified member or external identity, expiry and permissions. Reissue must fit
+both the previous link and the owner's current rights. Reissue and revocation
+invalidate the old revision. Stale reads return no audience.
+
+Live UI and service wiring, authoritative access checks on every request and
+isolated OneDrive comparison remain pending. Revocation cannot recall plaintext
+copies already downloaded.
+
+#### Drive discovery views (#1002, synthetic only)
+
+`src/lib/drive/discoveryViews.ts` projects Recent, Shared with me, Shares,
+Favorites and scoped name search from candidate IDs and a fresh account-bound
+lookup on each read. Rows, totals and suggestions use the same visible nodes.
+The current parent supports return navigation. Thumbnails and previews both
+require preview access to a file with a current version. Reset pagination on
+scope or ordering changes and replace earlier pages when `restarted` is true.
+
+`discoveryViews.test.ts` uses synthetic inputs. Live data, UI invalidation on
+revocation, server checks at open time and isolated OneDrive comparison remain
+pending. The projection cannot recall downloaded plaintext copies.
+
+### Drive retention and disposition preview (#1003)
+
+[`retentionLifecycle.ts`](src/lib/drive/retentionLifecycle.ts) and its
+[synthetic tests](src/lib/drive/retentionLifecycle.test.ts) model per-file and
+per-version decisions with an explicit clock. Each action needs a fresh,
+scoped policy and effective hold lookup. Holds block destructive actions.
+Review approval requires a separate disposition check. Trash, admin-bin
+purge and history pruning have distinct effects. Export checks each item
+and source retirement requires coverage of every listed governance rule.
+The pure preview emits minimal audit metadata and proves no destruction or
+recall of downloaded copies. Live server enforcement and receipts, UI and
+device integration, and isolated OneDrive comparison remain pending.
+
+### Controlled Drive file API and change notifications (#1042)
+
+[`fileApiWebhooks.ts`](src/lib/drive/fileApiWebhooks.ts) is a pure TypeScript
+model with [synthetic tests](src/lib/drive/fileApiWebhooks.test.ts). The trusted
+host supplies current object rights and a fresh grant ID per authorization.
+List, download and version writes require independent grants. Signed cursors
+and deltas bind tenant, space, principal, app, grant, node and purpose.
+Revocation, credential failure or throttling retires the grant immediately.
+
+Only verified subscriptions can send or accept bounded HMAC hints. Unsubscribe
+blocks queued hints too. Poll from the last confirmed delta even if hints are
+lost, and restart listing after token expiry. Replay tracking is in memory.
+Rollout stays off. Live server enforcement, key custody, durable replay checks,
+UI and device wiring, and isolated OneDrive comparison remain pending.
+Downloaded plaintext copies cannot be recalled.
+
+#### Two Windows file inventories (F07, #1150)
+
+`src/lib/acceptance/twoDeviceFileManifest.ts` and its test use pure TypeScript
+and synthetic observations only. Drive stays default OFF. For one run, account,
+space and client build, the comparator aligns two devices and an optional
+gateway by file ID. It compares Windows relative paths, sizes, SHA-256,
+tombstones, conflict parents and ordered restore history. Missing rows are
+distinct from deletions. Scope mismatches, unexpected deletions, divergent
+deletion states and reported unconfirmed queue loss stop comparison.
+
+Lab status stays pending even when all observations match. Live server capture,
+review UI, two real Windows devices and an approved isolated OneDrive comparison
+with pinned builds, event order and reviewer findings remain pending.
+
+### Single file batch freeze and cutover (H08, #1154)
+
+The [Stage 0 model](src/lib/migration/fileBatchFreezeCutover.ts) and
+[tests](src/lib/migration/fileBatchFreezeCutover.test.ts) use pure TypeScript
+and synthetic evidence only. File migration stays default OFF and requires
+separate approval from mail migration. Both sides stay read-only during review.
+Old client, offline or browser writes pause the batch. An unreliable delta
+requires a complete full scan. Only matching approved files, version histories
+and grants can switch together. Retained files need approved read-only locations.
+
+Cancellation keeps source authority. After handoff the model rejects stale
+writes and permits rollback only at unchanged, fenced snapshot revisions.
+Live server enforcement and snapshot retention, admin UI, device replay and
+an approved isolated OneDrive comparison remain unverified.
+
+### Post-cutover file recovery (H10, #1169)
+
+`src/lib/migration/filePostCutoverDelta.ts` and its tests are a default-OFF,
+pure TypeScript Stage-0 model using synthetic observations. Each file has
+independent contiguous source and target cursors and before/after receipts.
+Stop on gaps or conflicting replay. Deletions retain tombstones. Effective
+readers require both grants and exclude everyone revoked during the run.
+Only a simulated pause and approval of the current snapshot can yield a
+reverse proposal against an unchanged source version. Unsafe cases retain
+both branches for forward repair. The model performs no writes.
+
+Live server pause, authorization and replay, review UI, device checks and
+approved isolated OneDrive comparison remain pending.
+
+### Office editor entry points
+
+Version rows and comparison panes show a display name or a localized
+unknown author. Timeline events use the backend kind, including dotted
+Office and audit actions. The version drawer uses the main head from the
+receipt and then the refreshed listing. Save and restore report new versions,
+conflict branches and replays separately. A timeout or an unknown commit
+outcome triggers a refresh without resubmitting the change. Keep these
+behaviors covered by DriveApp, VersionDrawer, CompareView and versionSave tests.
+
+In Drive, Enter or Space on a file opens version history. The inline drawer
+focuses the file heading. Overlay drawers and nested prompts use the shared
+focus stack. Tab and Shift+Tab reach the editor choices, save actions and
+version controls. Check out and Check in share one button to preserve focus.
+Escape dismisses the innermost field or prompt first. Cancelling a change
+note or branch prompt returns to Save. A refused launch leaves the editor
+button available for retry. Closing history returns to the keyed file
+button, or to Search or Back when the original result has disappeared.
+If session expiry or lost file or folder access removes the row, dismiss
+pending save prompts before focusing the alert's Close button. Keep the
+file button mounted during version and label refreshes.
+
+Word (DOCX), Excel (XLSX) and PowerPoint (PPTX) controls describe the file,
+the web or desktop destination and applicable restrictions. Provider discovery
+and launch still depend on existing grants. Keep focus outlines visible in
+forced colors and wrap actions and scroll short dialogs at high zoom.
+The drawer announces save receipts, recoverable conflicts and label changes
+politely. Label feedback stays out of the Save button's description.
+Blocking refusals and failures use an alert linked to the affected control.
+Typing and save progress stay quiet. Drive announces closure of its editing
+options after the drawer unmounts. The upload tray handles errors after the
+author leaves. The handoff API cannot observe external editor closure,
+external saves or document comments.
+
+The read-only grid and formula bar at `/office/excel` restore the first
+workbook view's zero-based `activeTab` on open, recalculation and version
+change. A missing attribute selects the first tab. The reader accepts unsigned
+decimal digits with an optional leading `+` and surrounding whitespace.
+Invalid or out-of-range indices block the preview and save. Browsing tabs
+leaves XLSX bytes intact.
+
+`OfficeEntry.test.ts` covers keyboard and announcement behavior in Drive
+with mocked handoffs. Cross-family parity verification with native Windows
+Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
+pending for Word, Excel and PowerPoint (#1064).
+
+### Excel LTSC 2024 function catalog (C10, #995)
+
+`src/lib/office/ltsc2024FunctionCatalog.ts` is a pure, default-OFF Stage 0
+model with synthetic fixtures in `ltsc2024FunctionCatalog.test.ts`. It joins
+the alphabetical and category indexes by spelling, preserves aliases and
+index differences such as JIS, and excludes Microsoft 365-only and preview
+entries. Assign each discovery a work package. A version lock describes
+the supplied Windows build, language, region and redacted input, wizard
+and reopen observations. It compares supplied SHA-256 digests without
+fetching catalogs or opening workbooks. Sign-off stays pending. Live server
+and UI integration, device checks and authorized comparisons with isolated
+Excel originals remain pending.
+
+### Collaborative file conflicts (F13, #1120)
+
+[`collabLockConflict.ts`](src/lib/drive/collabLockConflict.ts) is a pure
+[synthetic model](src/lib/drive/collabLockConflict.test.ts) for DOCX, XLSX
+and PPTX. Desktop and cloud edits require a current base, an allowed editor,
+edit access and a confirmed checkout for this user, session and ref. Expiry
+allows a reclaim request. A stale base or lost checkout leaves the draft
+with its caller. Explicit Save As requires separate permission and plans a
+create-only sibling linked to the source, base, observed head and draft.
+Revocation blocks writes. Downloaded plaintext remains outside remote control.
+
+Live editor and Drive wiring, server-confirmed session and lock generations,
+atomic save checks, durable copy history and isolated OneDrive/Office
+comparison remain pending. The model neither stores edits nor changes rollout.
+
+### Legacy macro and add-in inventory (#1007)
+
+[`macroInventory.ts`](src/lib/extensions/macroInventory.ts) compares approved
+synthetic descriptions of macros, VBA modules, XLM, Office Scripts, COM, VSTO,
+Office.js, connectors and workflows with separate static reviews. Supply
+plain data and record automatic triggers in `events`. A denial blocks the
+item. Missing evidence, approval, capabilities or an exact sample match
+leaves review pending. A reviewed null action means no native equivalent.
+Events, permissions, external dependencies or side effects require separate
+approval before a mapped workflow can be a native rebuild candidate.
+
+The [synthetic tests](src/lib/extensions/macroInventory.test.ts) cover these
+decisions and English, Chinese and German summaries. Retaining originals
+inactive is a recommendation. Original compatibility remains unverified.
+The pure model opens no files, loads no add-ins and executes or migrates
+nothing. Live inventory, approval and UI wiring and host validation remain pending.
+
+### Windows COM/VSTO boundary (#1051)
+
+[`comVstoBoundary.ts`](src/lib/extensions/comVstoBoundary.ts) compares synthetic
+metadata with an independent review and an isolated Windows Office profile.
+Only an exact approved sample with trusted signature evidence, scoped permissions,
+matching Office build, process bitness, dependencies, user registration and a
+restore point can be a trial candidate. Browser and Electron always refuse
+native loading and execution. Ribbon commands and task panes are possible web
+replacements. They provide no evidence of original compatibility.
+
+The [pure tests](src/lib/extensions/comVstoBoundary.test.ts) cover refusal and
+exit decisions. Exit records describe required cleanup without performing it.
+Rollout remains off. Live inventory, signature and approval checks, UI wiring,
+isolated Office comparison and verified restoration remain pending. Production
+Office stays untouched.
+
+### Scripts, cloud connectors and Python in Excel (#1052)
+
+[`assessScriptsConnectors`](src/lib/extensions/scriptsConnectorsAssessment.ts)
+is a pure assessment of synthetic metadata. Only a workbook-only Office Script
+rewrite without secrets or egress is a local candidate. Cloud paths require
+a matching script service, connector provider or Python compute service,
+isolated processing of selected inputs and separate transfer approval. Other
+paths are unsupported. For authorized samples the model compares redacted
+trigger, input, output, return type, retry, offline, replay and revocation
+labels for the same operation. Missing evidence,
+uncertain reproducibility or an unavailable required service keeps review
+pending. Differences, denials and revocations block it.
+
+[Synthetic tests](src/lib/extensions/scriptsConnectorsAssessment.test.ts) cover
+these rules and English, Chinese and German summaries. Keep the original tool.
+Nothing runs, uploads a workbook or requests system access. Live UI, approval
+and service wiring and authorized comparisons with originals remain pending.
+
+### Cross-host action sign-off (I14, #1157)
+
+[`crossHostActionSignoff.ts`](src/lib/acceptance/crossHostActionSignoff.ts) is a
+pure, default-OFF evidence model with [synthetic tests](src/lib/acceptance/crossHostActionSignoff.test.ts).
+Use one plan per directed Word, Excel or Outlook operation. Bind both independent
+copies to the approved COM/VSTO original, sample and package digests, builds,
+role, locale, region, configuration and isolated receiver. Supply redacted
+records only. The model loads no add-in and delivers nothing.
+
+Each scope compares output, permissions and state through interruption,
+revocation, uninstall and return to the original host. Missing proof or an
+unexplained difference stays pending. Approved differences are partial and
+failed checks are unavailable. Native alternatives are listed separately.
+Local results cannot certify server, second-device, peripheral or license
+coverage. Live server and UI integration, device checks and authorized
+isolated Windows Office comparisons remain pending. No rollout is enabled.
+
+### Office.js add-in inspection and revocation (#1124)
+
+[`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
+`office-js` manifest for Word, Excel, PowerPoint or Outlook. The trusted shell
+supplies the active host and exact build plus a matrix of verified capabilities.
+Unknown builds stay blocked. Requirement set versions are numeric minima.
+Commands, task panes, permissions and lifecycle hooks must match declared IDs.
+A partial match reports each gap with an English, Chinese or German reason label
+and cannot open any entry. Inspection preserves the original HTTPS source and
+version. It neither loads code nor substitutes a local plugin.
+
+Keep the host controller in the trusted shell. Approval requires the current
+review object, tenant, account and exact permission grants. Bind entry cleanup
+and pending lifecycle work to their abort signals. Call `changeIdentity` on
+account or tenant changes and pass `null` on sign-out. These changes and
+uninstall retire the instance. Revocation and manifest replacement synchronously
+invalidate the session and require fresh approval, even for a version-only
+change. A rejected replacement leaves the instance closed. The gateway still
+enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
+use synthetic profiles and make no claim of live Office.js availability.
+
+### Outlook mailbox actions (#1156)
+
+[`officeJsOutlook.ts`](src/lib/extensions/officeJsOutlook.ts) is a pure model
+for one approved Outlook add-in and item revision. The trusted shell supplies
+the exact build, verified mailbox service, APIs, mailbox kind and effective
+grants. Read, compose, attachment access, delegated or shared use and
+`OnMessageSend` require separate grants. Missing evidence blocks the action.
+Call `changeContext` on sender, item, mailbox or login changes (`null` on
+sign-out) and `revoke` on permission loss. Bind work to the abort signal and
+check `finish` against the current context before using a result. Send review
+cancels pending edits and accepts one explicit verdict. No mail is sent.
+
+[Tests](src/lib/extensions/officeJsOutlook.test.ts) use synthetic inputs only.
+Rollout stays off. Live host and gateway wiring, event delivery and comparison
+with an approved original add-in in isolated Outlook Classic remain pending.
+
+### Office.js document operations (#1155)
+
+[`officeJsDocSheet.ts`](src/lib/extensions/officeJsDocSheet.ts) binds one
+approved review and one document object to exactly one of `ReadDocument`,
+`WriteDocument` or `ReadWriteDocument`. The trusted shell opens entries with
+an authoritative snapshot. Word supports range text, Excel a zero-based
+rectangle of literal scalar values, and PowerPoint slide shape text. Only
+readers can read content or subscribe to `selected` and `changed` events.
+Only a matching save receipt with a newer revision publishes a change.
+Failed, conflicting or uncertain saves require reopening on fresh state.
+Closing or revoking an entry aborts pending work and clears listeners
+synchronously. The host must enforce authorization, atomic revision checks
+and durable request deduplication across approvals and terminals.
+
+[Synthetic tests](src/lib/extensions/officeJsDocSheet.test.ts) cover the
+adapter. No live bridge or rollout is enabled. Original add-in verification
+remains pending separately for Word, Excel and PowerPoint. Record each
+package digest and version, host builds, role, locale, selection, event order,
+saved and reopened values, failures and permission changes independently.
+
+### VSTO runtime and events (#1126)
+
+[`vstoAddinBoundary.ts`](src/lib/extensions/vstoAddinBoundary.ts) is a pure
+TypeScript model for one synthetic document run. The trusted shell supplies
+the approved package ID, version and digest, both manifest checks, signature
+and publisher trust, and the isolated managed Windows Office profile. Exact
+Office, CLR and VSTO runtime versions, event support and capability grants
+gate startup. Dispatch the reviewed sequence by position and name. Bind work
+to its abort signal and revoke on policy changes. Teardown retires the session
+before abort listeners run. Record uninstall recovery separately.
+
+[Synthetic tests](src/lib/extensions/vstoAddinBoundary.test.ts) load no plugin.
+Live server, UI and device integration and comparison with an approved original
+on isolated Windows Office remain pending. COM, Office.js and rewrites cannot
+establish VSTO parity. Rollout stays off.
+
+### Original COM add-in boundary (#1125)
+
+[`inspectComAddinBoundary`](src/lib/extensions/comAddinBoundary.ts) compares
+redacted synthetic traces for one command, from discovery and load through
+object calls, ordered events, release and unload. It checks the original
+package, signer, Office bitness, isolation and per-member grants against
+supplied evidence. Browser and Electron hosts are blocked. A crash or denial
+stops comparison at that step and preserves the observed session state.
+Office.js mappings describe separate web capabilities only.
+
+The [pure tests](src/lib/extensions/comAddinBoundary.test.ts) exercise fixture
+policy and trace differences. No code loads a plugin or verifies a signature.
+Native compatibility remains unverified. Live server policy, UI and device
+wiring and comparison with the approved original in isolated Windows Office
+remain pending.
+
+### Office.js original add-in sign-off (#1170)
+
+[`officeJsSignoffMatrix.ts`](src/lib/acceptance/officeJsSignoffMatrix.ts)
+is a pure review model with [synthetic tests](src/lib/acceptance/officeJsSignoffMatrix.test.ts).
+Supply one plan per host, package version, build pair, sample and scope.
+Record redacted steps and results for independent copies of the same synthetic
+input. Keep load, commands, events, data, task results, rollback, offline use,
+revocation and uninstall rollback separate. Record missing calls explicitly
+and cite an approved decision for each intentional difference.
+
+Word, Excel, PowerPoint and Outlook share no evidence. Rewrites and retained
+environments give no original-package credit. All sign-offs remain pending
+and rollout stays OFF by default. Live server and UI integration, second-device,
+peripheral and license checks, and independently reviewed comparisons with
+approved isolated originals on fixed reference hosts remain pending.
+
+### Self-hosted extension approval (#1050)
+
+[`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
+in-memory model for the trusted shell. Each frozen review binds organization,
+account, extension ID, HTTPS source, host, version and requested permissions.
+Admins select scopes for reading or editing documents and sending content.
+Users can consent only within that selection. Manifest replacement invalidates
+both decisions. Organization denial persists until a new admin decision.
+
+Bind work to its scope's abort signal. Revocation removes access before abort
+listeners run. Call `changeIdentity` on organization or account changes and
+pass `null` on sign-out to retire the instance. [Tests](src/lib/extensions/extensionApproval.test.ts)
+use synthetic inputs only. Rollout remains off. Live policy and identity
+checks, gateway enforcement, host integration and product acceptance are pending.
+
+### Assist and external processing (#1008)
+
+[`prepareAssist`](src/lib/extensions/assistGovernance.ts) builds a local preview
+of the action, object revision, exact text range, processor, location, retention
+and exit mechanism. Explicit consent to that preview releases only the scoped
+payload. The host assigns a unique request ID and supplies fresh identity,
+approval, access, time and connectivity at each step. Authorize immediately
+before handoff. Offline, expired, revoked or mismatched requests have no fallback.
+Writeback requires confirmation of the exact plain-text result and retains its
+request, approval and result trace.
+
+[Synthetic tests](src/lib/extensions/assistGovernance.test.ts) target the pure
+module. It performs no transport, storage or edits. Existing Assist callers
+do not use this flow yet. Server enforcement, human review UI and live egress
+verification remain pending. This work does not enable rollout.
+
+### Native macro outcomes (#1048, synthetic only)
+
+[`nativeMacroActions.ts`](src/lib/extensions/nativeMacroActions.ts) models two
+sample workflows. `PostExpenseTotal` sums 1–1000 nonnegative integer cent
+amounts and replaces one report total. `PostAndNotifyExpenseTotal` also
+stages a notification for one recipient. Show the input, calculation, previous
+total and each effect’s scope and approver before explicit confirmation.
+The trusted caller must retain the latest returned state per tenant and actor,
+pass current grants at preview and execution, and confirm the exact pending
+review. Failure discards staged changes and requires a fresh preview. Only
+success reserves a key. Repeating the same input returns the existing receipt
+in state and changed input conflicts. Audit entries omit individual amounts.
+
+[Synthetic tests](src/lib/extensions/nativeMacroActions.test.ts) cover this
+in-memory model. It has no UI binding, durable authorization, persistence or
+delivery. It runs no legacy code and makes no compatibility claim. Comparison
+with approved samples in isolated original Office remains pending.
+
+### Named VBA and XLM4 migration assessment (#1049)
+
+[`assessVbaModules`](src/lib/extensions/vbaAssessment.ts) inventories uniquely
+named VBA exports and XLM4 sheet text. It keeps exact source and one-based
+line evidence for syntax, Office objects, functions, events and external
+dependencies. API, COM, process, network, filesystem and XLM4 findings take
+precedence (`Blocked`). Dynamic or unrecognized code needs `ManualReview`.
+Only direct numeric wrappers for Abs, Sqr, Sgn or Int can be
+`NativeReplacement` candidates. Other recognized code needs `RewriteRequired`.
+
+These heuristics neither resolve the full call graph nor run macros.
+English, Chinese and German summaries keep the original environment pending
+approved isolated comparisons of parameters, return values and trigger order.
+[Synthetic tests](src/lib/extensions/vbaAssessment.test.ts) cover static decisions
+only. Windows Excel and Word comparisons and external dependencies remain unverified.
+
+#### Photo timeline and scans (F15, #1004)
+
+`src/lib/drive/photoScanTimeline.ts` is a pure presentation module with synthetic
+fixtures only. Album references grant no access. Each call checks the current
+owner/share snapshot and exact version digest before grouping or counting.
+Days use the recorded offset, with upload time labeled only when capture data
+is absent. Ambiguous times and scans with inaccessible pages fail closed.
+Scan order and local deskew/OCR metadata preserve original page references
+on processing failure. No location data or media leaves the module.
+Live authorization, preview UI, device capture, PDF generation, OCR and
+isolated OneDrive comparison remain pending. F15 stays off.
 
 ### Guest G4 Drive view-only behavior
 
@@ -867,11 +1881,41 @@ the reducer-backed pre-storage BZ140 remains the malicious-client authority.
 
 ---
 
+### Collaboration apps and bots (G20, #1168)
+
+[`appsBotsAccess.ts`](src/lib/collab/appsBotsAccess.ts) and its
+[synthetic cases](src/lib/collab/appsBotsAccess.test.ts) are a pure Stage 0
+design. Access defaults OFF. Each self-hosted tab, bot or meeting extension
+requires separate SP-D approval and an administrator grant for its manifest
+revision, entry, exit and actions. Each action checks the organization, current
+user and resource. Posts identify the app and surface. With a fresh snapshot,
+denial, revocation or exit drops the subscription and blocks queued delivery.
+Reapproval requires a new grant generation.
+
+No marketplace, live installation or rollout change. Server enforcement and
+subscription cancellation, admin and user UI, second-device checks and an
+approved isolated Teams and app directory comparison remain unverified.
+
+### Collaboration retention and legal holds (G21, #1153)
+
+[`policyLegalHold.ts`](src/lib/collab/policyLegalHold.ts) and its
+[synthetic tests](src/lib/collab/policyLegalHold.test.ts) are a pure Stage 0
+design, default OFF. Active holds block deletion and automatic expiry without
+changing member visibility. History requires current membership and membership
+at send time. Case access is separate, excludes subjects and limits reports to
+approved fields. Export requires a distinct reviewer for the same case and
+record revision. Unverified preservation stops migration.
+
+Live server enforcement and audit, admin and member UI, second-device checks
+and approved isolated Teams comparison remain pending. No rollout changed.
+
 ### Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive (the `appForPath` route guard in `+layout.svelte`, `'chat'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.chat` (DEFAULT OFF, enforced server-side at the reducer/route layer — the client guard here is UX only).
 
-- **`ChatApp.svelte`** (`src/lib/components/chat/`) owns the shell: first-run member empty state (no conversations — Create-channel / New-DM / Browse-channels CTAs), while a guest with zero memberships gets the honest `Waiting for access` empty state with none of those member-creation actions. The same projection applies after a guest has conversations: create/browse/New-DM, Add people, Start call, moderation, broadcast, and channel-management affordances are hidden/disabled; New DM remains unavailable until a server-authoritative `canInitiateDm` projection exists. Guests can still compose in channels the server authorizes. It owns the 2-region desktop layout (`ChannelList` | a main-pane placeholder Tasks 14/15 fill with `MessageList`+`Composer`+`ThreadPane`), mobile stack nav (`ChannelList` self-collapses via its own `cl--conversation-open` class once a channel is active — mirrors `MailSidebar`'s self-managed mobile collapse rather than the parent reaching into the child), and the three member dialogs (create-channel with a public/private `Select` defaulting public; new-DM by numeric user id(s); browse-channels with one-click Join). Member sessions retain `subscribeEvent<ChatWireEvent>('ChatEvent',...)` on the established bidirectional JMAP WebSocket hub. Authenticated guests instead use `$lib/chat/guestEventSource.ts`'s read-only `/api/jmap/eventsource?types=*&ping=30` client: it listens only to named `chat` events, parses object JSON, drops malformed/non-object frames, and closes on component teardown. Its optional `onOpen` callback fires on the initial connection and every reconnect (on `error`, `guestEventSource.ts` closes the failed `EventSource` to suppress native fixed-interval auto-reconnect and reopens with `$lib/ws/backoff.ts`'s full-jitter exponential backoff, #389). ChatApp triggers bounded replay for its active channel on initial open. The coordinator schedules subsequent reconnects and refreshes conversations after the last page. Both transports feed the same `chatStore.applyEvent` owner: it serializes per-channel message replay and gives each auth generation one conversation-metadata request in flight plus one dirty-bit trailing rerun, so a burst never scales by event count while an invalidation arriving during an old snapshot is not lost. Reset makes the old cycle and its queued rerun inert; a failed attempt preserves readable state and still performs its already-dirty trailing retry. `federation_removed` applies immediately fail-closed before either request and cannot be erased by stale/failed responses. The store returns only the active-roster refresh intent the view owns. The guest path never asks the server to accept JMAP Request frames on a mailbox-less WebSocket. `store.svelte.test.ts` pins burst bounds, failed-first retry, auth-generation reset and fail-closed revocation; `guestEventSource.test.ts` pins two open events/valid-dispatch/malformed-drop/listener-removal/close; `ChatApp.test.ts` pins the guest-vs-member split plus missed-row backfill and conversation refresh on initial open/reopen.
+- **`ChatApp.svelte`** (`src/lib/components/chat/`) owns the shell: first-run member empty state (no conversations — Create-channel / New-DM / Browse-channels CTAs), while a guest with zero memberships gets the honest `Waiting for access` empty state with none of those member-creation actions. The same projection applies after a guest has conversations: create/browse/New-DM, Add people, Start call, moderation, broadcast, and channel-management affordances are hidden/disabled; New DM remains unavailable until a server-authoritative `canInitiateDm` projection exists. Guests can still compose in channels the server authorizes. It owns the 2-region desktop layout (`ChannelList` | a main-pane placeholder Tasks 14/15 fill with `MessageList`+`Composer`+`ThreadPane`), mobile stack nav (`ChannelList` self-collapses via its own `cl--conversation-open` class once a channel is active — mirrors `MailSidebar`'s self-managed mobile collapse rather than the parent reaching into the child), and the three member dialogs (create-channel with a public/private `Select` defaulting public; new-DM with verified local participants or one external address; browse-channels with independent per-channel joins). Member sessions retain `subscribeEvent<ChatWireEvent>('ChatEvent',...)` on the established bidirectional JMAP WebSocket hub. Authenticated guests instead use `$lib/chat/guestEventSource.ts`'s read-only `/api/jmap/eventsource?types=*&ping=30` client: it listens only to named `chat` events, parses object JSON, drops malformed/non-object frames, and closes on component teardown. Its optional `onOpen` callback fires on the initial connection and every reconnect (on `error`, `guestEventSource.ts` closes the failed `EventSource` to suppress native fixed-interval auto-reconnect and reopens with `$lib/ws/backoff.ts`'s full-jitter exponential backoff, #389). ChatApp triggers bounded replay for its active channel on initial open. The coordinator schedules subsequent reconnects and refreshes conversations after the last page. Both transports feed the same `chatStore.applyEvent` owner: it serializes per-channel message replay and gives each auth generation one conversation-metadata request in flight plus one dirty-bit trailing rerun, so a burst never scales by event count while an invalidation arriving during an old snapshot is not lost. Reset makes the old cycle and its queued rerun inert; a failed attempt preserves readable state and still performs its already-dirty trailing retry. `federation_removed` applies immediately fail-closed before either request and cannot be erased by stale/failed responses. The store returns only the active-roster refresh intent the view owns. The guest path never asks the server to accept JMAP Request frames on a mailbox-less WebSocket. `store.svelte.test.ts` pins burst bounds, failed-first retry, auth-generation reset and fail-closed revocation; `guestEventSource.test.ts` pins two open events/valid-dispatch/malformed-drop/listener-removal/close; `ChatApp.test.ts` pins the guest-vs-member split plus missed-row backfill and conversation refresh on initial open/reopen.
+- **Direct messages.** `ChatParticipants.svelte` offers `ContactCard/directorySearch` only to admitted Chat members with Contacts, a matching session username and an explicit personal primary mailbox. Active local roster choices require matching member IDs, a verified actor, explicit lifecycle flags and distinguishable names. A missing identity, unresolved number, duplicate or already-present selection blocks a partial list. Add people reviews the original local members and starts a new enlarged conversation. External messaging has a separate mode and sends only one address. Directory lookups and selections expire with their scope. A directory refusal, missing account or method, or device block clears the current selection.
+- **Channel and DM receipts.** Creation requires HTTP 201 and both DM operations require 200 with a positive safe channel ID. Browse separates loading, read failure with retry, empty and results. A join has one pending operation per channel through close and reopen, and succeeds only on 204. Recheck uncertain outcomes by reading conversations or membership. Recheck the active session after decoding channel receipts and rosters. A failed refresh cannot replay a confirmed write. The server still decides channel access, guest restrictions and peer policy. Verify with `ChatApp.test.ts`, `ChatParticipants.test.ts`, `src/lib/chat/api.contract.test.ts` and [team actions](e2e/DOX.md#team-actions-901).
 - The Chat view and Meet panel share one coordinator consumer per displayed channel. Member and guest reconnects, live message/reaction/pin events, and the composer's poll echo use its 64-record, 2 MiB, five-second replay budget. Old events request their row again from `seq - 1`. A burst retains the earliest requested sequence and one trailing replay. Undisplayed message events refresh the conversation list. Typing, read, presence and other ephemeral events keep their named handlers.
 - **Chat replay cursor + session isolation (Guest G2):** `GET /chat/channels/{id}/messages/since` keeps its established bare `ChatMessage[]` body and adds `X-Setjoin-Chat-Cursor`, the same-snapshot high-water mark for complete replay or the last applied prefix for a bounded continuation. `$lib/chat/api.ts` lifts body+header into the client-only `ChatReplay` envelope; `ChatStore` keeps the cursor per channel independently of `messagesByChannel` and advances it monotonically even when the response has zero rows because every intervening edit/delete is below a guest's immutable history floor. Subsequent backfills start after that high-water mark; rendered message arrays never receive a cursor placeholder or hidden message id/content/type. The coordinator serializes each channel’s pages so the server snapshot and application order agree even for same-sequence reaction updates. A separate monotonic **auth-session generation** is mandatory: `reset()` increments it, clears every public/private user slice (conversations/messages/active channel/read/presence/typing/uploads/pending/scheduled/translations/poll caches/space promises/replay registrations+cursors), aborts uploads and timers, and makes queued/in-flight old-session continuations inert. A numeric channel reused by the next identity therefore starts at cursor 0. `api.test.ts` pins header parsing/rolling fallback; `store.svelte.test.ts` pins the hidden-gap flow, serialized snapshots, full reset, old-session replay rejection, and cursor-zero reuse.
 - **`ChannelList.svelte`** — presentational list (SpaceList's prop shape: `conversations`/`activeChannelId`/`onSelect` + header action callbacks). Resolves a DM/group_dm's title from `chat_channel_roster` (memberIds minus self) and polls `GET /chat/presence` via `$lib/chat/presencePoller.ts` (jittered >=60s steady-state cadence + full-jitter exponential backoff on transient failures, #389) for the DM counterparts it renders (ponytail: "visible" == "in this list", no virtualization). Unread badge caps at 99+; a mentioned conversation gets the danger palette instead of the default accent pill (distinct styling, not color-alone — same badge shape either way).
@@ -908,7 +1952,180 @@ Capability-gated the same way as mail/calendar/contacts/tasks/drive (the `appFor
 - **Meet↔Chat bridge UX (pipeline-review fixes, webmail-only, consuming already-landed backend keys).** `api.ts`'s `Conversation` gains `meetingId?: number | null` (`chat_conversation_list` has sent it since backend V131 — the meeting whose bridged chat this channel is) — `ChannelList.svelte`'s row icon renders `Video` + the `--accent` color (`.cl__icon--meeting`) instead of the generic `MessageCircle`/`Users` whenever `meetingId != null`, so a meeting-bridged channel reads as a call, not an unlabeled ghost channel with permanent unread. **The chat→meet huddle bridge had no SENDER**: `meeting_create` accepts `chatChannelId` (huddle: post a `'call'` card into the channel) and `MessageRow` already rendered the receiver-side call card, but nothing in webmail ever posted one — `ChatApp.svelte`'s conversation header gains a "Start call" `IconButton` (`Video` icon, next to Search/Pins/Settings), gated on `enabledApps.includes('meet')`, calling `meetApi.createMeeting({ title: activeTitle, chatChannelId: conv.channelId })` then `goto('/meet?slug=' + created.slug)` (design #14's canonical deep-link shape). **`MessageRow.svelte`'s call card** now hides the Join button (replaced by a "Meeting unavailable" caption) whenever `'meet'` is absent from `$effectiveCaps.enabledApps` — with `feature.meet` OFF, Join used to 404 code-less and dead-end into the Mail app via the layout guard's silent bounce to `$firstEnabledApp`, with zero explanation. New i18n: `chat.list.meetingChannel`, `chat.header.startCall`, `chat.call.unavailable` (en/de/zh). Tests: `ChannelList.test.ts` (meeting icon render), `ChatApp.test.ts` (Start-call visibility/gating/click), `MessageRow.test.ts` (meet-off Join guard).
 - **Compliance minimum (Chat A4a Task 13, deliberately minimal per the plan).** A channel-header **WORM badge** (`ShieldCheck`, icon+tooltip) renders when `conversation.classification === 'gxp'`, and a separate **retention indicator** (`Clock`, icon+tooltip) whenever `retentionDays` is non-null — both read from `api.ts`'s `Conversation` type, which gained `classification`/`retentionDays` this task (`chat_conversation_list` has sent both since Task 8; no client type declared them until now, same pattern as `postPermission`/`broadcastPermission` before it). `retentionNotice(classification, retentionDays)` is single-homed in `store.svelte.ts` so the header tooltip and `ChannelSettingsSheet`'s new read-only Retention row can never diverge on the pinned destroy-ceiling-vs-WORM-floor wording (a swap reads as the opposite of what the knob does and destroys customer data — see `internal/chat/AGENTS.md`'s vocabulary block). **`legalHold` is deliberately never projected to end users** (tipping-off — a custodian must not learn their own channel is under hold) and **`last_purged_seq` is deliberately never projected** (provenance, not a client-visible cursor) — both decisions, not oversights. `chatErrorReason`/`chatErrorMessage` map **BZ193** → `chat.error.wormImmutable`, **BZ196** → `chat.error.rateLimited` (any other code passes the server's own `detail` through). Fixed two real gaps this task's design review found: `MessageRow.saveEdit`/`doDelete` used to `await` the store with no `try/catch` (the store re-throws) — a gxp channel's BZ193 used to leave the edit box open with zero signal and a rejected delete raised silently; both now `try/catch` + `showToast(chatErrorMessage(err), {variant:'danger'})`, and the edit box only ever clears on the success path. `#doSend`'s catch now stamps `errorCode` from a `ChatError` onto the failed row, so a BZ196-rate-limited send's Retry button finally shows a reason. i18n `chat.compliance.*`/`chat.error.*` (en/de/zh), retention wording byte-identical to `admin.chatCompliance.retention.destroyCeiling`/`wormFloor`.
 
+#### Channel history by membership interval (#1175)
+
+`src/lib/collab/channelHistoryWindow.ts` is a pure Stage 0 model with synthetic
+fixtures only. Chat remains default OFF. A single current interval admits
+messages from its join through the snapshot sequence. Removal closes access
+immediately. Rejoining excludes earlier memberships and gaps. Missing or
+ambiguous membership denies access even when records are retained.
+Quotes, thread links, search, summary sources, attachments and offline recovery
+use the same visible message metadata. Live server enforcement, UI integration,
+second-device recovery and an authorized isolated Teams comparison remain pending.
+
+#### Silent channel history import (H06, #1184)
+
+[`channelHistoryImportSilent.ts`](src/lib/migration/channelHistoryImportSilent.ts)
+and its [synthetic cases](src/lib/migration/channelHistoryImportSilent.test.ts)
+model one source team and channel in pure TypeScript. Stage 0 stays default OFF.
+Preview returns counts only. Restore requires an isolated target and returns a
+frozen in-memory archive. Both require separate channel approval and explicit
+notification suppression. No push, email or mention delivery is wired.
+Retries check source message IDs against the prior archive. Member reads use
+the current join window and require existing attachment access on both sides.
+Live server enforcement, UI, second-device checks and an authorized isolated
+Teams comparison remain unverified.
+
+#### Team recovery after cutover (H11, #1196)
+
+[`teamPostCutoverDelta.ts`](src/lib/migration/teamPostCutoverDelta.ts) and its
+[synthetic cases](src/lib/migration/teamPostCutoverDelta.test.ts) model one
+paused channel in pure TypeScript. Stage 0 remains default OFF. Replay accepts
+contiguous log positions, ignores exact retries and blocks gaps or conflicts.
+Removal revokes all reads immediately. Silent backfill keeps the original
+author and limits readers to the source audience within their current membership
+interval. Deletion survives late arrivals. A writer recommendation requires an
+explicit choice and matching readback from a return or approved read-only copy.
+No writes resume here. Live server enforcement, UI, second-device recovery and
+an authorized isolated Teams comparison remain unverified.
+
+#### Cross-organization chat boundary (G18, #1189)
+
+[`federationBoundary.ts`](src/lib/collab/federationBoundary.ts) and its
+[synthetic cases](src/lib/collab/federationBoundary.test.ts) are a pure Stage 0
+model, default OFF. Both organizations must approve the exact partner domain,
+subject and route. Guests stay local. External chat, host-scoped shared channels
+and protocol federation have separate grants. Sends also require consent and
+bilateral message or file permission. Each retry checks both current policy
+revisions. Copy reports keep each side's retention, deletion and missing evidence
+distinct. The model creates no accounts and has no connection to live Chat.
+Server enforcement and cutoff, UI and second-device behavior, and isolated
+Teams and Skype for Business comparisons remain unverified.
+
 ---
+
+### Team and channel membership (G05, #1166)
+
+[`teamChannelMembership.ts`](src/lib/collab/teamChannelMembership.ts) is a
+pure, default-OFF Stage 0 model. Its [synthetic scenarios](src/lib/collab/teamChannelMembership.test.ts)
+replay one team from creation. Standard channels follow the team roster.
+Public discovery exposes metadata only. Private channels have separate owners
+and admit only active team members with explicit grants. Owners must hand off
+each affected role before removal or reassignment. Reassignment keeps team
+membership and clears private grants. Rejoining starts a new history window.
+
+Attachments stay off. The model has no live wiring or authorization role.
+Server enforcement, UI integration, second-device revocation checks and an
+approved isolated Teams comparison remain unverified.
+
+#### Internal direct and group messages (G07, #1167)
+
+`src/lib/collab/directGroupChat.ts` is a pure Stage 0 model for synthetic inputs only.
+Chat stays default OFF. No route, transport, persistent queue or federation is connected.
+Review binds names to internal IDs and membership versions. Offline callers retain the
+command and retry with a fresh snapshot. Exact retries return the original receipt with
+no new recipients. Only the author can edit or withdraw at the expected revision.
+New and returning members cannot read earlier messages. Withdrawal or lost access hides
+the link target and summary and halts the modeled subscription.
+
+Live server authorization, durable idempotency, UI and second-device reconnect and
+revocation checks remain pending. Teams and Skype for Business each require separate
+approved isolated comparisons. Neither has been measured.
+
+#### Private and federated chat migration (H12, #1192)
+
+The [pure Stage 0 preview](src/lib/migration/privateFederatedChatMigration.ts)
+and [synthetic cases](src/lib/migration/privateFederatedChatMigration.test.ts)
+keep private chat and external federation OFF by default. Channel and mailbox
+approvals grant no access. Each participant needs confirmation, authorization
+and a unique existing target identity. An unmapped external identity keeps the
+whole chat at source. Exclusions require approved read-only retention or the
+preview stops. Each history respects the current join, exit and separate
+message and attachment grants. The model writes nothing, creates no members
+and sends no messages. Live server enforcement, UI and second-device checks
+and an authorized isolated Teams comparison remain pending.
+
+---
+
+### Private chat meetings (G09, #1177)
+
+[Model](src/lib/collab/privateChatMeeting.ts) and [tests](src/lib/collab/privateChatMeeting.test.ts)
+cover pure Stage 0 synthetic scenarios only. G09 remains **default OFF** and
+disconnected from the existing Start call flow. Either member of a verified
+two-person DM can start a meeting and invite specific users. A forwarded link
+grants nothing. Invitations grant no chat, file download or recording rights.
+Revocation returns all affected media session IDs with the updated roster.
+Leaving ends one session and preserves chat membership and invitations.
+Live server enforcement, media eviction, UI and second-device checks, and
+isolated Skype for Business and Teams comparisons remain pending.
+
+### Channel meeting roles (G10, #1179)
+
+[Channel meeting roles](src/lib/collab/channelMeetingRoles.ts) and its
+[synthetic cases](src/lib/collab/channelMeetingRoles.test.ts) are a pure Stage 0
+model, default OFF. Only the organizer invites, locks and removes. Presenters
+can present, attendees can publish media and observers can only receive media
+and read live updates. Channel loss leaves only independently granted rights.
+Losing the last grant stops both live paths in the model. Meeting removal
+blocks both sources and old links. These roles have no live Meet API mapping.
+Server enforcement and eviction, UI, second-device checks and approved
+Teams comparison in isolation remain pending.
+
+
+### Collaboration message search and follow-up (G12, #1180)
+
+[`messageSearchFollowup.ts`](src/lib/collab/messageSearchFollowup.ts) is a pure
+Stage 0 model for [synthetic fixtures](src/lib/collab/messageSearchFollowup.test.ts).
+G12 stays OFF by default. Replace the whole view on access changes. Viewer,
+session, membership, history and parent checks precede literal highlighting
+and counts. Jumps recheck references. Personal flags belong to the viewer,
+and channel pin changes require current pin permission. Neither intent writes data.
+Live server enforcement and search parity, UI wiring, second-device revocation
+and an authorized isolated Teams comparison remain unverified.
+
+#### Chat attachment revocation (G13 #1181)
+
+`src/lib/collab/chatAttachmentRevocation.ts` and its synthetic tests describe a
+pure Stage 0 model. Chat attachments are OFF by default and require approval outside
+minimal SP-A. Readable text alone grants no file access. Download, attachment
+search and cached handles require current membership, the admission history
+floor, the bound chat space and the original message and file versions. Removal
+invalidates handles immediately in the model. Rejoining cannot revive old shares.
+External links confer no chat rights. Ordinary Drive grants remain separate.
+There is no claim of recalling plaintext already delivered.
+
+Pending work includes live server enforcement, UI verification of the shared
+version (the UI currently resolves the node head), device cache invalidation
+and an approved comparison with Teams and a controlled file service in isolation.
+
+---
+
+### Guest history scope (G17, #1182)
+
+`src/lib/collab/guestHistoryScope.ts` and its synthetic tests are a pure
+Stage 0 design, default OFF. Accepting an invitation grants no membership.
+Only a unique guest with a current grant for an explicitly listed, guest-eligible
+channel can see content from the latest join. The model exposes no directory.
+Revocation, departure or either expiry immediately signals eviction across
+history, files, search, realtime and meetings.
+
+Live server enforcement and session eviction, invitation UI, second-device
+checks and an approved isolated Teams comparison remain unverified.
+
+### Directory, calendar and device status (G22, #1183)
+
+The [pure model](src/lib/collab/directoryCalendarDeviceSync.ts) and
+[synthetic cases](src/lib/collab/directoryCalendarDeviceSync.test.ts) cover
+Stage 0 design only. The feature stays OFF by default. Directory and recent
+conversations share contact privacy rules. Manual DND takes precedence over
+calendar busy time. Expired observations become unknown. Device telemetry
+requires opt-in for the same organization, user, mailbox, session and device.
+Forwarded links and device switches require separate review. Legacy SIP and
+external services retain their original entry. No path connects or grants access.
+
+Live server authorization, UI integration, second-device and peripheral checks
+remain pending. Comparisons with Skype for Business, Teams and Outlook in an
+approved isolated directory have not run.
 
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
 
@@ -997,6 +2214,142 @@ when the admission or reconnect reports an active recording.
 
 - **MEET-DP1 — presentation session lifetime:** the existing `PresentationStore` captures the original Meeting identity and retires superseded asynchronous work on cancellation, replacement, suspension and teardown. Checkpoint/manifest/text/mutation success, rejection and finally paths cannot promote departed work; source/page/presenter text checks and monotone checkpoint promotion preserve current authorized state. The store owns the frozen refresher's injected timers (cancelled on retirement) and rendition polling timers. A late accepted preparation drains through the existing authorized end transport using its ORIGINAL Meeting/presentation IDs; no credentials are retained. One attempt runs per cancellation or explicit retry, duplicate attempts coalesce, and failures survive session reset separately from current presentation state. `MeetApp` renders the existing persistent Retry toast for those retained cleanup failures; retry uses current server authorization and success removes the record. The room effect suspends while whiteboard/breakout mode is active and reauthorizes on connected main-stage return even without an existing live session; local checkpoint promotion does not retrigger that effect. Picker dismissal cancels initial pending preparation and PREPARING/READY work, while preserving an already ACTIVE session. An authorized ACTIVE checkpoint finishes preview immediately even when the start reply is still pending; an older reply cannot replace the checkpoint or announce stale state. Controlled deferred transport and actual dialog Close/Escape tests cover cancellation, reordered results, old errors/finally, timer teardown and original-identity retry; they do not qualify the still-absent manifest route or admit rollout. Reducer, frozen-envelope and transport contracts remain required.
 
+- D18 (#1108) — `remoteControl.ts` separates local browsing from generation-bound control leases, clears private notes on page changes or loss of access, and projects only visible slide lines for audiences.
+
+#### Controlled meeting recap and search (G24, #1194)
+
+`src/lib/collab/meetingRecapSearch.ts` is a default-OFF, Stage 0 pure model
+with synthetic fixtures only. Indexing and each read require approved membership,
+organization approval for the exact processor and location, AI consent and
+separate recording or transcript consent. Only readable, unexpired source
+versions qualify. Replace both views on every read, clearing them on denial.
+Generated extracts and keyword hits carry citations and require human review.
+The model cannot send messages or create commitments.
+
+Live server authorization, index invalidation, AI processing, UI and second-device
+checks remain pending. No isolated comparison with Teams or an approved recap
+service has run.
+
+---
+
+### Window sharing and control (G11, #1186)
+
+[`screenShareControl.ts`](src/lib/collab/screenShareControl.ts) is a pure,
+default-OFF Stage 0 model. [Synthetic cases](src/lib/collab/screenShareControl.test.ts)
+cover ordinary calls and channel meetings separately. Telephony is out of scope.
+The presenter selects one granted window and explicitly approves one eligible
+requester at a time. Reclaim or pause clears control. Stop, window loss,
+disconnect and grant revocation clear both sharing and control. Reconnecting
+or switching presenters requires a fresh grant and explicit start.
+
+Live server authorization and revocation, UI, capture and input enforcement
+on devices, and isolated two-device comparisons with Teams and Skype for
+Business remain pending. The existing Meet screen-share toggle is unchanged.
+
+### G15 breakout rooms, polls and whiteboards (#1187)
+
+`src/lib/collab/breakoutPollsWhiteboard.ts` is a pure Stage 0 model with
+synthetic fixtures in `breakoutPollsWhiteboard.test.ts`. G15 defaults OFF
+and has no wiring to Meet, chat, media or storage. It models host/cohost
+assignment, disconnect before rejoin, room-scoped publication and fresh
+reader checks for whiteboards and file exports, including after the meeting.
+Existing chat polls carry voter IDs. The anonymous model accepts only final
+counts in fixed option order and withholds unanimous results and distributions
+with a nonzero count below three. This provisional rule needs privacy review.
+
+Live server enforcement, eviction, UI and device checks, post-meeting reader
+verification and approved isolated Teams comparison remain pending.
+
+---
+
+### Meeting recording, transcription and live captions (G16 #1188)
+
+The [pure model](src/lib/collab/recordingTranscriptConsent.ts) and
+[synthetic cases](src/lib/collab/recordingTranscriptConsent.test.ts) cover Stage 0
+only. All three capabilities default OFF. Each needs its own SP-C approval,
+unanimous consent and confirmed audience and expiry. Withdrawal blocks capture
+and access immediately. Stop and deletion require separate confirmation, and
+a legal hold blocks deletion. Hosting confers no investigation rights. External
+transfer stays disabled. Live server enforcement and admin readback, participant
+UI, media and second-device checks, and an approved isolated Teams comparison
+remain pending. No rollout or live authorization is implied.
+
+### Recording and compliance migration (H13, #1197)
+
+The [pure Stage 0 preview](src/lib/migration/recordingComplianceMigration.ts)
+and [synthetic cases](src/lib/migration/recordingComplianceMigration.test.ts)
+default OFF. Recordings, transcripts, captions and investigation records each
+need custodian approval for archive or conversion, consent, matching retention
+and holds, verified SHA-256 digests and custody evidence. Playback, search and
+export audiences can only narrow. Expiry requires review. Failed items require
+approved read-only source review or stay blocked. The preview writes nothing
+and never certifies migration completion.
+
+Live server enforcement, custodian UI, second-device checks and an approved
+isolated Teams comparison of media, captions, access, expiry and holds remain pending.
+
+### Webinars and large events (G19, #1198)
+
+[`webinarLargeEvent.ts`](src/lib/collab/webinarLargeEvent.ts) is a pure,
+default-OFF Stage 0 [synthetic preview](src/lib/collab/webinarLargeEvent.test.ts).
+Registration and waiting confer no live rights. Cancellation overrides admission.
+Re-registration needs a fresh generation for both the link and admission.
+Only the organizer sees the minimal roster and pending question IDs. Attendees
+can submit questions for review but cannot publish media or enter backstage.
+Opening requires verified capacity, license and media. The preview counts the
+organizer and admitted participants against capacity.
+
+Live server enforcement and revocation, UI, second-device and media checks,
+licensed load testing and isolated Teams comparison remain pending.
+
+### Telephony, emergency calling and meeting rooms (G23, #1044)
+
+The [Stage 0 contract](src/lib/collab/telephonyRoomsContract.ts) is pure
+TypeScript and default OFF. A virtual provider can declare its scope and room
+device references for one site. Availability stays false.
+The [synthetic cases](src/lib/collab/telephonyRoomsContract.test.ts) specify
+refusal without configuration, failed handoffs and manual fallback. Emergency
+receipts always refuse handoff and identify an independent emergency service
+as the fallback. The contract handles no calls, numbers, emergency addresses,
+routing or hardware. Live server and admin UI integration, device checks and
+independent product comparison remain pending approval and evidence.
+
+---
+
+### Collaboration endpoint accessibility (G25, #1195)
+
+The [Stage 0 matrix](src/lib/collab/endpointA11yMatrix.ts) and
+[synthetic tests](src/lib/collab/endpointA11yMatrix.test.ts) are pure TypeScript.
+G25 stays OFF by default. Web and desktop share member expectations for join,
+mute, captions, share and leave across EN/ZH/DE, including focus, shortcuts,
+screen reader feedback and forced colors. Unavailable captions require a visible
+and announced reason. Checking status never starts captions or transcription.
+
+Live UI, server authorization, licensing, second endpoint and device checks
+remain pending. Track mobile, virtual desktops and meeting hardware separately.
+Isolated Teams and Skype for Business comparisons with Windows assistive devices
+await approval. Replay independent copies of the same synthetic sample with
+matching keyboard, reader, display and headset settings. Retain redacted sample
+ID and digest, builds, role, language, region, configuration, steps, reference
+and observed outcomes, differences and review decisions. Missing evidence stays
+pending. Unexplained differences block acceptance and intentional differences
+need an approved decision reference.
+
+#### Media quality and capacity (G14, #1193)
+
+[The Stage 0 contract](src/lib/acceptance/mediaQualityCapacity.ts) checks one
+synthetic SP-B case per reference product, build pair, negotiated codec pair,
+device, network, load and sampling window. Register limits before sampling.
+Available bandwidth is a minimum. Other limits are maxima. Weak networks,
+device hotplug, audio/video switching and excess load need separate records.
+Keep the candidate result separate from paired differences and review.
+Even a consistent refusal or degradation leaves support **unverified**.
+
+Meet stays default OFF. This pure check collects no media and grants no approval.
+Live server enforcement, admin UI, second endpoints, cameras and peripherals,
+and licensed, authorized isolated Teams and Skype for Business comparisons
+with independent review are pending. No capacity is claimed.
+
 ---
 
 ### Apps launcher (`src/routes/apps/+page.svelte`)
@@ -1014,6 +2367,19 @@ when the admission or reconnect reports an active recording.
 - Both device restrictions and hard policy blocks use a usable configured mailbox or the existing organization-domain fallback derived from the account. Otherwise show offline support instructions. Copy the reference only on request. Announce success or manual-copy guidance, retain selectable text and ignore replies for a replaced reference.
 
 ---
+
+### Cross-system references and link reissue (H07, #1190)
+
+The [pure Stage 0 model](src/lib/migration/crossSystemRefReissue.ts) and
+[synthetic cases](src/lib/migration/crossSystemRefReissue.test.ts) are default OFF.
+Each review maps imported messages to one pinned file version and previews at
+most one named link. Broken references, unknown or active old links, incomplete
+identity checks, wider rights or expiry, and client/readback differences block
+reissue. The model writes nothing and sends no links.
+
+Live server enforcement, UI and second-device checks, approved read-only
+destinations for unresolved records and an authorized isolated Teams/OneDrive
+comparison remain pending.
 
 ### Personal migration
 
@@ -1042,13 +2408,82 @@ establish skipped counts. EWS and Microsoft 365 counts have no verified split
 across categories. No total is available for a percentage. See
 [synthetic browser checks](e2e/DOX.md#migration-receipts).
 
+### Webmail 16 migration, import and export (#906)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail16MailMigration.ts)
+and [synthetic tests](src/lib/acceptance/webmail16MailMigration.test.ts) are default-OFF.
+They model job recovery, scoped assessment and mailbox results, source receipts,
+CSV review and cancellation retries. Unknown counts stay unknown. A lost reply
+requires review before replay. Views omit credentials and raw errors.
+Live server, UI and E2E verification remain pending, including narrow screens,
+keyboard and screen reader checks. Permissions and rollout gates are unchanged.
+
+### OneDrive library preflight (H02, #1045)
+
+The [pure Stage 0 model](src/lib/migration/onedrivePreflightRisk.ts) and
+[synthetic tests](src/lib/migration/onedrivePreflightRisk.test.ts) stay **default OFF**.
+One approved library snapshot must match its exact object list across retries.
+Gaps, conflicting pages and scope violations yield no totals. Current and historical
+bytes include cloud files missing locally or barred from download. Deleted items
+remain visible and excluded from target capacity. The model preserves supplied
+effective grants and flags unknown protection, external links and retention
+conflicts separately. It grants no access and writes nothing.
+
+Live server inventory and permission resolution, review UI, device sync and an
+isolated OneDrive comparison remain pending separate approval. Mail migration
+approval does not cover this work.
+
+### Teams channel preflight (H03, #1046)
+
+[`teamsChannelPreflight`](src/lib/migration/teamsChannelPreflight.ts) and its
+[synthetic cases](src/lib/migration/teamsChannelPreflight.test.ts) are pure
+Stage 0 metadata review, default OFF and separate from mailbox migration.
+Standard, private and shared channels list membership intervals, threads,
+edits, deletions and source file readers. Only a complete capture matching
+the controlled inventory can confirm empty history. Unreadable and uncollected
+history stay distinct. Collection gaps, unresolved or external references,
+missing files, reader expansion and capacity or rate risks require source
+retention and an approved read-only destination. Authors are attribution only.
+There are no target writes or sends. Live server scans and enforcement, UI,
+second-device checks and an authorized isolated Teams comparison with the
+controlled inventory as a member and non-member remain pending.
+
+### Isolated file batch resume (H05, #1123)
+
+The [pure Stage 0 model](src/lib/migration/isolatedFileBatchResume.ts) and
+[synthetic cases](src/lib/migration/isolatedFileBatchResume.test.ts) are **default OFF**.
+Preview produces a diff with no writes. Approval binds that report and records
+a read-only fallback. Resume checks receipts by file and version before retrying.
+Only verified source bytes can produce a hidden staging intent. Source or permission
+changes require rechecking the item. Conflicting receipts and corrupt bytes block
+the page until reviewed. The cursor advances only after every receipt matches.
+
+Live server authorization, durable checkpoints and idempotent staging, admin UI,
+device verification and an authorized isolated OneDrive comparison remain pending.
+
+#### Mail migration failure recovery (T09, #20)
+
+The [Stage-0 contract](src/lib/migration/mailFailureRecoveryDelta.ts) and
+[tests](src/lib/migration/mailFailureRecoveryDelta.test.ts) use pure TypeScript
+and synthetic IDs only. The feature stays OFF by default. One new message
+reaches the target after cutover and before failure. Check the committed
+prefix and resumed inserts, queue delivery, target write ownership and one
+readable copy of every original and new message. DNS rollback alone fails.
+Changed run or source evidence returns `STALE` to root. Missing or historical
+evidence cannot establish a match.
+
+Live Exchange lab status stays pending after a synthetic match. #19, isolated
+old and new servers, a safe failure drill, UI and device readback and a live
+comparison still need verification. This grants no write transfer or source
+retirement and proves no recovery beyond the sample.
+
 ### User settings
 
 | Route                              | File                                             | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ---------------------------------- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/settings` | `routes/settings/+page.svelte` | Profile, appearance, language, mail, offline controls and [account security](#account-security-settings). Passkey enrollment and its list refresh have independent outcomes. |
 | `/settings/security` | `routes/settings/security/+page.svelte` | [Account security](#account-security-settings), device records, sign-in history and session actions. `CertStatusCard` reads `/api/user/cert-status`. The S/MIME cards retain identity upload, default selection and deletion through `/auth/me/smime/certs`, and contact certificate import and deletion through `/auth/me/smime/recipient-certs`. |
-| `/settings/notifications`          | `routes/settings/notifications/+page.svelte`     | Push notification prefs, email digests, DND scheduling, per-device preferences. **Web Push subscribe (QoL #9):** an "Enable mail notifications" button (shown only in the `not-asked` state; permission is read via `permissionState()` on mount — never auto-prompted) calls `lib/push/subscribe.ts`'s `enablePushNotifications()`, surfacing `granted`/`denied` with a quiet re-enable-in-browser-settings hint for `denied`. Distinct from the `push_enabled` DB preference switch below it (server-side "notify me" pref vs. this device's actual browser subscription).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `/settings/notifications` | `routes/settings/notifications/+page.svelte` | Push preferences, quiet hours and device registration. Enable requests permission or retries registration when permission is granted. A denied browser permission shows instructions for browser settings. |
 | `/settings/appearance`             | `routes/settings/appearance/+page.svelte`        | Light/dark/system theme toggle (writes `data-theme` on `<html>` + localStorage); compact density switch; saves instantly, no Save button                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `/settings/language`               | `routes/settings/language/+page.svelte`          | Display language (EN/中文/DE) + regional format preview; updates `locale` store + localStorage                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `/settings/about`                  | `routes/settings/about/+page.svelte`             | Version, aggregate system status, account info, links. `/health` is read as the public aggregate verdict only (`ok`/`warn`/`error`; `error` arrives as a 503 `{status:"error"}` body): `warn` stays distinct from Unknown, an error body renders as error rather than a generic failure, transport failures show a retry control, and an unreported/missing status stays Unknown. The current handler sends no version: an optional `version` is shown when present and otherwise reported as not reported. No legacy DB/S3/uptime fields or admin health details are read. Headings, status labels, account copy and help links are localized in en/de/zh (`settings.about.*`); a non-contract HTTP failure detail uses the localized `errors.request_failed_status` copy in en/de/zh. |
@@ -1058,11 +2493,11 @@ across categories. No total is available for a percentage. See
 | `/settings/privacy`                | `routes/settings/privacy/+page.svelte`           | Privacy (Track A): Read-receipt policy `Select` (Ask each time / Always send / Never send). Loads + saves the global `read_receipt_policy` via `GET/PUT /user/notification-preferences` (re-sends the other global prefs unchanged so nothing else resets); instant save via `showToast`. **Trusted senders (WAVE-5 #5):** a second card lists the `user_image_allow` allowlist (`imageTrust.svelte.ts` cache, `GET/POST/DELETE /settings/trusted-senders`) with a per-row Remove — the REQUIRED durable undo surface for `MessageCard`'s "Always load images from this sender" banner button (a one-way door without it). Protected reads and writes run only after `authedBootstrap` proves the session; load failures offer in-place Retry (focus returns to Retry after a failed retry and to the trusted-senders body after success), and in-flight saves/removals/retries abort on unmount without stale toasts or errors. Retry stays fail-closed when the session is unproven. The external-label preference loads/saves through `GET/PUT /api/settings/external-sender` and refreshes the session capabilities. Linked from the Mail card on `/settings`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `/settings/approval-delegation` | `routes/settings/approval-delegation/+page.svelte` | Approval delegation: enable `Switch`, directory delegate search (member IDs must be positive integer strings), selected delegate chip, start/end `datetime-local` `Input`s with field errors and focus management, and unsaved-changes guard. Loads and saves through `/api/user/approval-delegation`; failed or malformed loads block the form and offer Retry. Result-row separators apply only to first/last/only list items, and focus-visible uses the shared ring plus a forced-colors Highlight outline. Tests: `routes/settings/approval-delegation/page.test.ts`. |
 | `/settings/automatic-replies`      | `routes/settings/automatic-replies/+page.svelte` | Out-of-Office / Automatic replies (A5): enable `Switch`, a duration `Select` (indefinite or date range) revealing start/end `Input type=date`, `Subject` `Input`, separate internal-vs-external reply `Textarea`s, and an `external_audience` `Select` (all/contacts/none — the external body hides when `none`). Loads + saves via `GET/PUT /user/automatic-replies` → `get_vacation`/`set_vacation` reducers; mailbox derived from auth (R2). A failed or malformed response (including impossible `YYYY-MM-DD` dates) blocks the form and offers Retry instead of writing defaults. Dates only travel for the range duration (else `null` = indefinite); inverted ranges are guarded client-side (server `BZ047` is the source of truth). The period summary uses a live status region. Explicit Save `Button` (`data-testid="ar-save"`) with `showToast`. Linked from the Mail card on `/settings`. Tests: `routes/settings/automatic-replies/page.test.ts`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `/settings` (offline storage card) | `routes/settings/+page.svelte` | Native devices read the approved window, opt-in and user preferences from `effectiveCapabilities.offline` in JMAP discovery. Saving preferences sends the device-bound `PUT /api/user/offline/sync-preferences` and publishes the server acknowledgement to the session. |
+| `/settings` (offline storage card) | `routes/settings/+page.svelte` | Native devices read the policy cap, opt-in and sync preferences from `effectiveCapabilities.offline` in JMAP discovery. Saving sync preferences sends the device-bound `PUT /api/user/offline/sync-preferences` and publishes the server acknowledgement to the session. |
 | `/settings/storage` | `routes/settings/storage/+page.svelte` | Cloud quota is available to signed-in users. The native-only device section reads `effectiveCapabilities.offline` in JMAP discovery, displays cache and free bytes, and applies its allowed window to local storage actions. |
 | `/settings/quick-steps`            | `routes/settings/quick-steps/+page.svelte`       | Quick Steps CRUD (A2): list/create/edit/delete user macros via `$lib/jmap/quicksteps`. Each macro = name + icon + an ordered action builder (`Select` action type ∈ move_to/categorize/flag/mark_read/forward_to + a value `Input` for the types that carry a param — folder/category/address; flag/mark_read take none). Client-side name/action presence guard; the action allowlist + persistence are enforced server-side. Save/delete success and failure feedback names the step and action; failed saves keep the draft and failed deletes keep the row and dialog for retry. A failed post-save or post-delete refresh keeps the last loaded list visible with an alert and Retry. Linked from the Mail card on `/settings`. Tests: `routes/settings/quick-steps/page.test.ts`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `/settings/templates`              | `routes/settings/templates/+page.svelte`         | Compose templates / Quick Parts CRUD: list/create/edit/delete named body snippets via `$lib/jmap/emailTemplates` (`EmailTemplate/{list,set,delete}`). Each template = name + subject + a plain `Textarea` HTML body (`body_html` stored VERBATIM; the compose editor sanitizes on insert — that is the XSS boundary). Client-side name-required guard; upsert-by-name + persistence enforced server-side. Save success/failure feedback names the template; a failed save keeps the editor for correction. A deletion removes the row only after `EmailTemplate/delete` returns `{deleted:true,id}` for that record. Linked from the Mail card on `/settings`; inserted from compose (see Insert → Template). Type `EmailTemplate` in `$lib/types/jmap`. Long template names wrap within the row so the Edit/Delete controls stay inside the viewport at 320px.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `/settings/sharing`                | `routes/settings/sharing/+page.svelte`           | **"Who can see my calendar / mail" review panel** (sharing spec 2026-06-27 §6-C) over `GET /api/me/sharing` (client `$lib/api/sharing.ts` — `getSharingOverview`/`grantDelegate`/`revokeDelegate`/`setMyDefault`/`clearMyDefault`; server errors surfaced from the `{error}`/`{detail}` body). Two `Card`s: **Calendar** — active-default banner (most-specific of user ▸ group ▸ OU ▸ org), the user's own default rows (revoke = `DELETE /api/me/sharing/default/{id}`), and each explicit `calendar_acls` grantee (revoke routes through the existing `revokeShare` `Calendar/shareSet` path); **Mail** — each `mailbox_delegates` delegate with revoke (`DELETE /api/me/sharing/delegates/{userId}`) + the **"Delegate access"** button opening `ShareMailboxDialog` (§6-B, `$lib/components/ShareMailboxDialog.svelte`: skeleton rows · "No one else has access" with the add row still visible · grantee email + permission `Select` over read/send_as/send_on_behalf/full_access/manage_calendar with one-line helpers · grant → `POST /api/me/sharing/delegates` (server forces the caller's primary mailbox) · inline `role=alert` reducer errors · `aria-live` grant/revoke announces; tests `ShareMailboxDialog.test.ts`). §6-D states: skeleton lists (`role=status`), "Only you can see this", load-fail alert + Retry, revoke announces "Access removed" via `aria-live=polite`. Linked from the Mail card on `/settings`. i18n under `sharing.*` (en/de/zh). Tests: `routes/settings/sharing/page.test.ts`.                                                                                                                                                                                |
+| `/settings/sharing`                | `routes/settings/sharing/+page.svelte`           | **"Who can see my calendar / mail" review panel** (sharing spec 2026-06-27 §6-C) over `GET /api/me/sharing` (client `$lib/api/sharing.ts` — `getSharingOverview`/`grantDelegate`/`revokeDelegate`/`setMyDefault`/`clearMyDefault`; server errors surfaced from the `{error}`/`{detail}` body). Two `Card`s: **Calendar** — active-default banner (most-specific of user ▸ group ▸ OU ▸ org), the user's own default rows (revoke = `DELETE /api/me/sharing/default/{id}`), and each explicit `calendar_acls` grantee (revoke routes through the existing `revokeShare` `Calendar/shareSet` path); **Mail** — one row per primary mailbox grantee in `MailboxDelegates.svelte`, with confirmation when revoke removes multiple permissions (`DELETE /api/me/sharing/delegates/{userId}`) + the **"Delegate access"** button opening `ShareMailboxDialog` (§6-B, `$lib/components/ShareMailboxDialog.svelte`: skeleton rows · "No one else has access" with the add row still visible · grantee email + permission `Select` over read/send_as/send_on_behalf/full_access/manage_calendar with one-line helpers · grant → `POST /api/me/sharing/delegates` (server forces the caller's primary mailbox) · inline `role=alert` reducer errors · `aria-live` grant/revoke announces; tests `ShareMailboxDialog.test.ts`). §6-D states: skeleton lists (`role=status`), "Only you can see this", load-fail alert + Retry, revoke announces "Access removed" via `aria-live=polite`. Linked from the Mail card on `/settings`. i18n under `sharing.*` (en/de/zh). Tests: `routes/settings/sharing/page.test.ts`.                                                                                                                                                                                |
 | `/settings/booking` | `routes/settings/booking/+page.svelte` | [Booking availability](#booking-availability) covers local weekday times, page questions, manual sharing and owner save receipts. |
 | `/book/[slug]` | `routes/book/[slug]/+page.svelte` | [Public booking](#public-booking) uses a rolling local week, holds the submitted slot for email verification, and preserves answers across a conflict. |
 | `/book/confirm` | `routes/book/confirm/+page.svelte` | [Public booking](#public-booking) separates email verification from explicit cancellation and handles uncertain receipts. |
@@ -1072,6 +2507,45 @@ across categories. No total is available for a percentage. See
 ---
 
 Sharing and connected-agent scope controls show both localized capability descriptions and raw identifiers (unknown permissions/levels stay raw without inventing localized types); revoke controls name the object they affect, and default calendar-share revocation confirms the audience/level/impact before submission. Connected-agent audit reads fail and retry independently of grants, keep the last good rows with their last-success timestamp on refresh failure, and show the empty state only after a successful empty read. The Agent Access console's per-tab applied filters, tab and offsets are persisted under an account-scoped `sessionStorage` key normalized from the authenticated email/username, and nothing is read or written unscoped before an identity is available. One-time token copy reports success only after the clipboard write resolves and keeps a manual-copy fallback on failure.
+
+#### Personal preferences, delegation and automatic replies (#904)
+
+The [W14 Stage-0 contract](src/lib/acceptance/webmail14PersonalPrefs.ts) and
+[synthetic tests](src/lib/acceptance/webmail14PersonalPrefs.test.ts) are pure
+TypeScript and default OFF. They compare device and account preferences, model
+mailbox-scoped reads, searches, saves and local discard/undo, and check supplied
+keyboard, focus and contrast observations. Each visit owns its request snapshots.
+Only a confirmed empty notification record admits first-use defaults.
+
+The live settings routes use the active locale and share `LanguagePicker`.
+Loading a catalog keeps the current form mounted. Inbox shortcuts check the
+device preference at dispatch. Quick snooze and the picker use the same local
+tomorrow morning. Migration discovery requires a resolved member with mail.
+The security page reviews account security. Direct password, app password and
+webhook management are unavailable there.
+
+The home and notification pages combine the saved global mail preference with
+browser permission, subscription and successful server registration. Confirmation
+is held in memory for the current login and endpoint. A surviving subscription
+alone leaves registration unconfirmed and allows retry. Quiet hours display
+Monday first and use PostgreSQL DOW bits (Sunday 0 through Saturday 6).
+Without a global row, use the device
+preference if all device rows agree. The API omits the IDs used to break ties.
+Conflicting device-only rows, unknown mail scopes, invalid weekday masks and
+malformed quiet hours show a load error. Only the notification page requests
+permission, on explicit activation. Failed reads do not authorize saving defaults.
+Delegation and automatic replies retain the submitted snapshot across concurrent
+edits. Enabling undated, previously disabled replies requires a duration choice.
+
+`WindowPreference` reads the selected stop from `/api/settings/view`, serializes
+writes within a mounted editor, and restores the last confirmed stop on failure.
+New loads and selections invalidate older reads. The editor checks the account,
+auth generation and current permission again between the merge GET and PUT.
+A non-object or array response blocks the PUT. Home shows the saved preference
+separately from the policy limit. Native sync uses `maxOfflineDays` alone for
+its cutoff. E5 keeps storage as the sole editor.
+Use the route tests for retry, cancellation and out-of-order responses. Browser
+component checks do not replace live service or screen reader verification.
 
 #### Account security settings
 
@@ -1086,6 +2560,23 @@ A session DELETE requires `status=revoked`. The revoke-all POST requires `status
 Protecting the account uses an independent session preview. A failed or pending preview disables commit. The field description includes both consequences, the persistent confirmation instruction and any current input error. Only the existing secure-account command accepts a terminal 401 and follows `/?secured=1`. Cancel and Escape send no command. Verify the field description with a screen reader separately from DOM checks.
 
 Use `settings.possession.test.ts` and `security/mfa-reauth.test.ts` for method eligibility and stale proofs. Keep `security/page.test.ts` for transport errors and cancellation, `security/security.test.ts` for history and confirmation states, and `security/security.workflows.test.ts` for independent retries, receipts and dialog descriptions. Test sign-in and recovery help with synthetic responses. Do not collect account data or include verification material in evidence.
+
+#### Webmail 15 acceptance (#905)
+
+The [pure TypeScript contract](src/lib/acceptance/webmail15RulesTemplates.ts)
+and [synthetic tests](src/lib/acceptance/webmail15RulesTemplates.test.ts)
+are Stage 0 and default OFF. They cover guarded quick step and template edits,
+ordered rule previews and recovery, signature defaults and welcome email
+selections, receipts and layout observations. They perform no writes, rule
+execution or mail delivery.
+
+The [signature settings tests](src/routes/settings/signatures/page.test.ts)
+exercise both ways to remove one default. [ComposeScreen tests](src/lib/components/ComposeScreen.test.ts)
+follow an edited signature through a mocked save, list preview, reopen and
+insertion into a new message and a reply. The [browser review](e2e/settings-editors-review.spec.ts)
+checks settings workflows, keyboard access, axe and German welcome email
+layouts from 320 to 1280 px using mocked responses. These checks do not
+verify live persistence or delivery.
 
 #### Personal rule preview
 
@@ -1109,7 +2600,83 @@ The preview always covers up to 1,000 messages in 90 days, independent of
 the chosen execution window. Use the [browser journey](e2e/rule-replay.spec.ts)
 and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
+#### Rule advisor policy (SR0, #754)
+
+[`ruleAdvisorPolicy.ts`](src/lib/rules/ruleAdvisorPolicy.ts) is a pure,
+default-OFF Stage 0 model for synthetic, pre-grouped evidence and read-only
+replay counts. Triage and noise suggestions require matches with zero HURT
+collisions. Deliberate reviews retain collision warnings. Only the same user
+can confirm the current candidate. Confirmation never activates a rule or
+changes a grant. The frozen audit projection contains only actor, time, object,
+change kind and review outcome. It records no successful write.
+
+Cleanup, agent advice and rule health remain post-GA (#768, #770, #804).
+Live server enforcement, audit persistence, UI integration and end-to-end
+verification of this advisor are pending. Existing previews are unchanged.
+
+#### Triage and low-engagement cleanup (SR4, #768)
+
+The [pure Stage 0 model](src/lib/rules/triageNoiseCleanup.ts) and
+[synthetic tests](src/lib/rules/triageNoiseCleanup.test.ts) are **default OFF**.
+Three distinct messages sharing a list or sender and the same manual action
+and target in 14 days trigger checks in List-ID, address, then domain order.
+Triage and cleanup each require a complete, read-only 90-day replay for the
+exact subject and action (archive for cleanup) at the current snapshot.
+It must show at least one match and zero HURT. Conflicting reports veto
+the proposal. Confirmation rechecks the current evidence.
+Cleanup considers lists and unlisted bulk senders with at least five messages
+in 30 days. Any open, read, reply, Safe Sender, personal contact or VIP vetoes
+the group. A sender domain opt-out also vetoes any address or list group
+containing mail from that domain in the same mailbox.
+
+Confirmation returns an intent only. Cleanup offers reversible auto-archive
+first, bundling, eligible RFC 8058 unsubscribe, dismissal and opt-out. Nothing
+is created, deleted, sent or persisted. Live server enforcement, FORCE RLS
+event and opt-out storage, archive undo, UI wiring, disposable PostgreSQL
+integration tests and Playwright E2E verification remain pending.
+
+#### Agent rule proposals and grant review (#770)
+
+[`mcpRuleProposalBridge.ts`](src/lib/rules/mcpRuleProposalBridge.ts) is a pure,
+synthetic Stage-0 model. The bridge defaults OFF independently of the default-ON
+`agent_access` switch. Fixtures supply PolicyGate decisions and Inbox matches
+for flat personal rules. `rules_list` and `rules_preview` require `mail:read`.
+`rules_propose` requires `mail:act` and stages a frozen creation diff with
+90-day counts and overlapping HURT reasons for human review. Approval rechecks
+policy and rule caps. No rule runs and no agent memory is stored.
+
+The Connected Agents and Admin Agent Access model follows the
+[grant evidence contract](../server/crates/domains/agent/DOX.md#grant-review-evidence).
+Two distinct scope-specific BZ330 denials or human rejections trigger review.
+Only scopes unused for 14 days can be removed. A nonempty subset requires
+fresh human step-up. Live MCP, REST and CLI wiring, atomic single-use decisions,
+grant writes, both UIs, Rust replay, server integration and Playwright E2E
+verification remain pending.
+
+#### Rule Health (#804, post-GA)
+
+`src/lib/rules/ruleHealthDiagnostics.ts` is a pure, default-OFF Stage-0 model.
+Synthetic delivery classes, location changes and forwarding links support
+shadow, conflict and loop checks. High regret requires at least three rescues
+and a rate of at least 10%. Dead rules require complete zero-match history
+over at least 60 enabled days. Seven-day attribution alone is insufficient.
+Confirmation returns only a cleanup intent or a scoped dismissal for replay.
+Live EdgeContract and setjoind/Postgres integration, tenant isolation checks,
+durable dismissals, UI and Playwright E2E verification remain pending.
+
 ### Admin console (`src/routes/admin/`)
+
+The Exchange protocols page reads the [status report](../server/bins/setjoind/DOX.md#exchange-http) through `adminEdgeClient` with the current mail scope abort signal.
+
+The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.
+
+[Exchange assessments](#exchange-replacement-assessment) and
+[mailbox transfers](#mailbox-transfers-and-folders) share a synchronous
+[session guard](src/routes/admin/(mail)/mailScope.ts). Actor changes,
+revocation and a new session retire the previous view, including pending
+reads, forms, selected files and confirmations. The server still decides
+each permission. A successful HTTP response needs its expected receipt.
+An interrupted write is never automatically replayed.
 
 [Content search](src/routes/admin/content-search/+page.svelte) requires mail console access and compliance.write. A new search retires all selections. Confirm only the visible selection with its reason. Report deleted, held and missing counts separately. Fetch a fresh list after a confirmed purge. A missing or rejected receipt keeps the original selection and reason for reconciliation. Checking status reads the list without resubmitting the purge.
 
@@ -1165,13 +2732,32 @@ The layout waits for console authorization before mounting a child. DMARC and MA
 The Mail Rules page uses `$lib/admin/policy-replay.ts` for typed previews of
 new and edited drafts. Transport admins may use the guided form or retain a
 complete JSON program. New rules start disabled. Existing programs are saved
-only on explicit submission. The DLP editor maps severity to the enforcement
+only on explicit submission. An uncertain rule deletion requires a successful
+list refresh and fresh confirmation before another deletion.
+The DLP editor maps severity to the enforcement
 action and labels keyword, confidence, extension and size inputs as preview-only.
 Its existing save persists the pattern name, regex, severity and enabled state.
 Preserve significant whitespace in both previewed and saved regexes. The API
 replaces the whole list. Load it successfully before enabling edits, allow
 one change at a time through the confirming refresh, and invalidate the edit
-index on tab changes. A failed read or ambiguous write requires a reload.
+index on tab changes. A failed read or ambiguous write, including HTTP 408,
+requires a reload.
+
+Rule and pattern switches use the saved name. Removal requires confirming
+the selected row and its effect. The local sample check covers enabled
+patterns only. It lists expressions the browser could not evaluate and keeps
+known matches, withholding the total until all enabled patterns are checked.
+Changing the sample or saved list clears the result.
+
+S/MIME trust anchors require a successful list read before showing an empty
+state. Each anchor must have a unique ID and a 64-digit hexadecimal SHA-256 fingerprint.
+Import and deletion require `mail.security`. A definite rejection keeps the
+selected fingerprint and error in the dialog. After an uncertain deletion,
+Retry reloads the list and any further deletion requires fresh confirmation.
+TLS settings require a successful status read and `security.write` to save.
+A null domain list means no configured domains. A successful save leaves
+restart and certificate verification instructions visible for the rest of
+the page session. Starting another save clears the previous success message.
 
 The shared panel aborts pending previews and clears results on candidate changes,
 errors or dismissal. HURT warnings are advisory. DLP shows counts only and
@@ -1192,10 +2778,9 @@ English, Chinese and German for every console and link.
 
 The Identity console uses `IdentityModelConsole.svelte` with dedicated
 `identity/{sources,people,conflicts,transitions,audit}` list/detail routes. A
-detail route loads only its owning inventory and stable ID. The cross-domain
-overview fails closed if any required normalized evidence inventory is
-unavailable, so partial evidence cannot be mistaken for a zero-result success;
-the owning section offers a deterministic retry. Identity-v2 client calls opt
+detail route loads only its owning inventory and stable ID. The overview
+keeps successful sections visible and retries each unavailable inventory
+independently. See [identity review](#identity-review) for selection and preview rules. Identity-v2 client calls opt
 into the [RFC 9457 body](../docs/standards/API_ERROR_SHAPE.md) and preserve safe `code`, `remediation`, and `retryable`
 evidence in the operator error instead of discarding the BZ next action.
 
@@ -1228,6 +2813,10 @@ evidence in the operator error instead of discarding the BZ next action.
 | S/MIME trust anchors       | `smime-trust/+page.svelte`            | Admin trust-anchor console: list, import (multipart PEM), delete with Dialog confirm; wired to `GET/POST /admin/smime/trust-anchors` + `DELETE /admin/smime/trust-anchors/{id}` (Mail console, domain-scoped)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Email Address Policies     | `email-address-policies/+page.svelte` | Conditional email address policy CRUD + condition editor + template preview + bulk-apply trigger; gated on `feature.email_address_policy`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
+**Admin migration console visibility (T54, `admin/(mail)/migration/`):** `migrationAdmin.svelte.ts` owns the route-local state machine consumed by `+page.svelte`; tests are `migrationAdmin.test.ts` (state machine) and `migration-admin.test.ts` (page wiring). **Jobs read state:** a complete valid array (positive safe-integer `id`/`user_id`, strings, object `progress`, string-array `error_log`, nullable ISO times, unique ids) is required; bad JSON/shape is a read failure, never an empty list or renderable row. Initial network/500/malformed failures show "not read yet" with unknown last-updated and Retry; 404/503 keep `AdminUnavailableState` only before any success. A confirmed empty list has no zero stats and offers the "Set up source configuration" CTA, which scrolls to `#migration-source-config` and focuses the active source tab. Any later refresh failure (including 404/503 or after a confirmed empty list) keeps the last-good rows and timestamp as stale, never "No migration jobs". Reads are serialized: a manual refresh supersedes and aborts an in-flight read by sequence, poll ticks skip in-flight reads, failure pauses polling until Retry, and late/older responses cannot replace newer items. **Sources:** responses, receipts and requests are keyed by captured `SourceKey` plus epoch/read token; a late read or save from another tab never writes the current draft or receipt. A source GET 404 is confirmed-not-configured; any other read error keeps the draft and shows a local retry instead of confirming old values. Save receipts are per source **and per input revision**: Saved appears only after 2xx for the unchanged revision; any field edit revokes it; 4xx is rejected, network/timeout/5xx (including 503 outcome-unknown) is unconfirmed; inputs stay in memory for retry, and backend text, passwords and client secrets never enter receipts or logs. An edited input while a save is in flight supersedes it with a newer sequence; late old success/failure is ignored. EWS still rejects a blank service-account password before any save request (S19). EWS saves run one at a time and skip superseded queued drafts. Only the latest successful save or a GET that did not overlap a save can confirm the configuration for Start. Missing or unsupported saved EWS auth modes clear the selection even if other draft fields changed during the GET. Save and Test require an explicit selection afterward. Start requires a confirmed read or save matching the current EWS URL and mode (`per_user` or `impersonation`), since the runner reads both from `ews.global`. **IMAP TLS:** the TLS Mode select keeps the real mode (`tls`, legacy `ssl`→`tls`, `starttls`, explicit `none`); an unknown saved non-empty mode is preserved and fails closed (Save/Test/Start disabled with an inline error and no plaintext payload). Save sends canonical `tls_mode` (`tls|starttls|none`); Start sends `imap_ssl` (`false` only for explicit `none`) plus the exact `tls_mode`, and `StartBody` preserves `starttls` while rejecting unknown modes. **M365 disconnect:** Connected/tenant/client fields clear only after DELETE 2xx or a Recheck GET 404; DELETE failures keep last confirmed state and expose Recheck and Retry disconnect; Recheck 200 keeps "still connected", Recheck failure keeps state and offers retry; late disconnect results stay in the M365 slot and never touch the selected source. **Start:** one POST per `submitting` phase (button disabled, controller gate); a 201 `{status:'pending', ids}` is validated, numeric/string ids normalized, and shown as accepted count + ids. Only `ids.length === snapshotTargets.length` clears the list; partial acceptance keeps the list and receipt, blocks Start behind an explicit "review accepted jobs" confirmation, and never auto-resends. 4xx is rejected with the list kept; network/timeout/5xx/malformed 2xx is unconfirmed, keeps the list, disables Start, and offers GET-only "Check tasks" (new-id reconciliation against the submit-time list; job rows have no target email) plus an explicit retry confirmation. A late Start response is discarded unless source key, source settings, auth mode and target snapshot digest still match the submission; a late 201 still refreshes jobs. A failed post-accept jobs refresh marks the list stale without rolling back the accepted receipt. T54 leaves CSV parsing/import and bulk cancel to T55 and adds no permission/feature-flag changes; the start endpoint accepts the optional exact `tls_mode` for IMAP. State copy lives under `admin.migration_admin.*` (en/de/zh).
+
+**Admin migration CSV validation and batch cancellation (T55, `admin/(mail)/migration/`):** `migrationCsv.ts` is a route-local RFC 4180 subset parser/validator (quoted commas, `""` escapes, quoted newlines, CRLF/LF, BOM; unclosed or stray quotes are file errors). Headers require `source_email`/`target_email`, plus `password` for IMAP and for EWS in `per_user` mode. The [IMAP connector](../server/crates/admin-adapters/src/migration_runner/imap.rs) logs in with each source mailbox. Only EWS supports impersonation. M365 uses application credentials. Changing source, EWS authentication mode, IMAP host/port/TLS, EWS URL or M365 cloud (including config reloads) keeps address pairs and clears row passwords, the pending Add password and CSV previews, including in-flight file reads. Changing the EWS URL or M365 cloud also clears its service password or client secret. Re-enter missing passwords in the table before starting. Missing or duplicate headers (including prototype-named columns) and files over 1,000,000 characters or 5,000 data rows are file-level errors, while unknown extra columns are reported and ignored. Every non-blank data record (only a delimiter-free line is blank; delimiter-only rows are kept) lands in exactly one bucket in fixed order: `needsCorrection` (column-count mismatch, missing/invalid email or missing per-user password), `skipped` (pair already in the target list), `duplicate` (same normalized pair as an earlier data row) or `valid`, so `total = valid + duplicate + skipped + needsCorrection`; physical line numbers are kept and nothing is silently dropped. Row results expose only `hasPassword`; the preview retains exact passwords (including surrounding spaces) only in `validEntries` and masks them as `****`; M365 ignores a leftover EWS per-user mode for Add/table/template and 401/403/5xx never leak raw backend text. The preview stores `{fileName, sourceType, authMode, targetsRevision}`; switching source, changing auth mode, manually adding/removing a target, accepting a full start, discarding or choosing another file clears it (`FileReader` is fenced by a sequence), and confirmation re-checks the identity before appending only valid rows. File errors (empty, unclosed/malformed quote, bad header, too large/too many rows, read failure) render in place; the character limit is enforced after reading (the byte pre-check only bounds memory). `migrationCancel.svelte.ts` owns selection/batch cancellation: one `canCancel` predicate (`pending|testing|fetching|importing|paused`; failed/completed/cancelled excluded) drives row checkboxes, select-all, row Cancel and retry, the selection converges to cancellable rows after every refresh, and failed rows get no checkbox/Cancel. Rows are no longer clickable; details use a dedicated button with `aria-expanded` and `aria-controls` only while the panel exists, and each checkbox/select-all has a scoped `ariaLabel` plus visible select-all help and an indeterminate state; controls are not nested inside labels. Row or bulk Cancel first snapshots `{batchId, createdAt, jobs, jobsReadSeq}` and opens a modal showing batch id/time, count, job id/user id/source/status (the API has no target email) and consequences, with zero POSTs until explicit confirmation. Confirmation is single-flight and sequential, re-checks permission and that each job is still present and cancellable before its POST, maps 2xx to `confirmed`, 4xx to `rejected`, network/timeout/5xx to `unconfirmed`, and changed/vanished or permission-lost items to `skipped_changed` without a request; 401/403 stops the remaining items. Confirmed ids stay fenced from selection/new batches/retries even when the post-batch refresh failed, results stay in the dialog and the results panel across a failed refresh, and polling pauses while a batch dialog is open. `Retry remaining` is permission-gated, re-reads jobs first (showing a checking state and disabling close/dismiss while in flight), opens a fresh confirmation only for still-cancellable rejected/unconfirmed ids, records terminal/vanished ids as skipped and never re-posts a confirmed id (a failed refresh opens nothing). Focus stays in the dialog across phase changes and falls back to the results panel when the opener unmounts; per-item results and the results panel are live regions. Tests: `migrationCsv.test.ts`, `migrationCancel.test.ts`, `migration-admin-t55.test.ts`; `migration-admin.test.ts` was updated to the T55 confirmation/detail flow. T55 copy lives under `admin.migration_t55.*` plus cancellation status labels in `admin.migration.status.*`, with en/de/zh parity; no API, permission, feature-flag or dependency changes. The T55 component arrays replaced the legacy selection Set, so the frozen `eslint-ratchets.mjs` entry for this page was removed; `migration-admin.spec.ts` is registered in the `admin-chromium` PR browser roster.
+
 **Access console (per-page scopes) — `admin/(access)/`:** Access surfaces use the permission named in each row; the Role-group editor and Access Reviews require `roles.manage`, while Guests, Approvals, Sharing, Chat compliance, and the other specialist surfaces use their own gates. The 5th console (`access` ConsoleID). Domain-scope-confined: a scoped admin sees only assignments within their domain scope.
 
 | Page            | File                                          | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -1237,7 +2826,7 @@ evidence in the operator error instead of discarding the BZ next action.
 | Scope sets      | `scope-sets/+page.svelte`                     | Scope-set console gated on `scope_sets.manage` (Super-only). Lists all `admin_scope_sets` in an M1 Table. "New scope set" opens `ScopeSetEditor` in create mode; clicking a row opens it in edit mode. `ScopeSetEditor.svelte` — create/edit dialog: name + description fields (on-blur validation: required + duplicate → the 409 detail), plus `ScopeSetMemberControl` for members. `ScopeSetMemberControl.svelte` — member chip list + add-member controls: OU picker (`DepartmentTreePicker`), group picker (fetches `adminListDirectoryGroups()`, greyed-out with reason tooltip for ineligible groups), user typeahead. Computes eligibility client-side: group must be `!isDynamic AND (scimSynced OR usableAsAdminScope)`. Unsaved-changes guard; large-population confirm dialog when the set's estimated reach exceeds a threshold. API client: `adminListScopeSets`, `adminGetScopeSet`, `adminCreateScopeSet`, `adminUpdateScopeSet`, `adminDeleteScopeSet`, `adminAddScopeSetMember`, `adminRemoveScopeSetMember`, `adminListDirectoryGroups` — all in `$lib/admin/client.ts`. Tests: `ScopeSetMemberControl.test.ts`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Approvals       | `admin/(access)/approvals/+page.svelte`       | `approvals.view` and `approvals.manage` gate the policy and request audit console. Six policy tabs cover JIT activation, external send, group moderation, guest invitations, Drive sharing and Drive export. Drive access is audit-only here. `PolicyEditor.svelte` validates consumer-specific flat conditions and `ApproverSpecPicker.svelte` supports default admin, named user, role group or manager. Only non-Drive manager fallbacks can skip. Only creation sends `consumerType`. The server assigns priority. Drag or use the move buttons to submit a full order including disabled rows. Display the new order after acknowledgment; row actions name the specific policy, reorder announcements include the policy name and new position, successful keyboard reorders restore focus to the moved row control, and a failed or uncertain reorder reloads the server order. Policy and audit tables scroll in labelled keyboard regions. A failed initial read offers a retry and suppresses the empty editor. Delete confirmation uses the shared Dialog focus trap with the dialog (not Delete) initially focused; Escape/Cancel do not submit and return focus to the invoking row, and 409 errors stay in the dialog. An empty policy list renders a single "Add policy" primary action in the empty state. The audit view reads 50 requests at a time within the administrator's live grant scope. See `approvals-admin.test.ts` and `approvals.test.ts`. |
 | Sharing         | `admin/(access)/sharing/+page.svelte`         | **Sharing console** (sharing spec 2026-06-27 §7; nav item `perm: 'sharing.read'`, manage affordances gated `sharing.manage` — the backend re-enforces both). Three tabs: **Defaults** — `sharing_defaults` CRUD over `GET/POST /api/admin/sharing/defaults` + `DELETE /api/admin/sharing/defaults/{id}` (client fns `adminListSharingDefaults`/`adminCreateSharingDefault`/`adminDeleteSharingDefault` in `$lib/admin/client.ts`, optional `X-Audit-Reason` threading like roles); the D4 precedence note renders inline both on the list and in the editor; `SharingDefaultEditor.svelte` dialog — owner scope (org → domain `Select` from `adminDomainList`, OU → `DepartmentTreePicker` embedded, group → `Select` from `adminListDirectoryGroups`) × audience (everyone/OU/group with matching ref pickers) × level (`LevelSegment`); the backend UPSERTS on the rule key so re-saving a combination edits it; submit errors render in-dialog (`role=alert`). **Per-user** — `adminUserList(q)` search → `GET /api/admin/sharing/users/{id}` oversight (defaults that apply + explicit calendar grants + mailbox delegates); manage can **Set user default** (same editor with the owner locked to the user — the §7 override path) and delete user-scope default rows. Explicit grant/delegate revocation has no admin endpoint (backend gap) — read-only here. **Audit** — `GET /api/admin/sharing/audit` (the four D8 actions), email-filter resolves to `user_id` via `adminUserList`, load-more paging; action codes render mono, untranslated (identifiers). Shared control: `$lib/components/LevelSegment.svelte` — the 无/闲忙/详细 WAI-ARIA radiogroup (roving tabindex, arrow-key nav, selection follows focus; `LevelSegment.test.ts`). Perms catalogued in `capabilityCatalog.ts` (drift guard; catalog now 22). i18n under `admin.sharing.*` (en/de/zh). Tests: `sharing-admin.test.ts`. E2E: `e2e/sharing-delegation.spec.ts` (@user grant/review/revoke + @admin toggle→default→oversight→delete, strict API teardown).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| Chat compliance | `admin/(access)/chat-compliance/+page.svelte` | **Chat records-lifecycle + oversight console** (Chat A4a Task 12 + A4b Tasks 9/10; nav item `perm: 'chat.compliance_view'`, manage affordances gated `chat.compliance_manage`, eDiscovery tab gated `chat.ediscovery` — the backend re-enforces all three, `internal/admin/admin_chat_compliance.go` Tasks 11a/11b + `admin_chat_ediscovery.go` Tasks 5/6/7). Five tabs (three A4a + two A4b): **Overview** — one workerPool round-trip (`GET /admin/chat-compliance/overview`): channels under legal hold (with the matter), gxp/WORM channel count, per-channel-override count, the last `chat.purge_run` (totals + **`drained`** — a stale/`false` last run is how a silently-failed nightly cron becomes visible), next scheduled run, and a read-only **Preview impact** (`GET /admin/chat-purge/preview`). **Retention policies** — `chat_retention_policies` CRUD (`RetentionPolicyEditor.svelte`): the 7-day `effective_at` grace is surfaced ("takes effect on «date»"); an edit that can only GROW the destroyed set shows a **before-save re-arm warning** (client-side cheap early-out mirroring the server's authoritative N4/FIX-3 `exposesAnyChannel` check); **Save is gated on having fetched the impact preview**, and the final save goes through `ConfirmDestructive` (typed `DESTROY`) stating the TOTAL backlog and the nightly-drain rate — never a one-night implication (N7); `DeletePolicy`'s `409 {code:'exposure', exposedChannels}` (FIX 3) reopens the same typed-DESTROY confirm and retries with `?confirm=DESTROY`. **Channels** — the participant-projecting `GET /admin/chat-channels?q=&userId=` list (a DM/group-DM row renders "Alice ↔ Bob" from `participants`, never a blank name cell; the hold column reflects the two-arm `chat_hold_active` predicate since A4b Task 8, so a case-held channel shows held with no boolean set); the `?userId=` deep-link's custodian affordance now routes to the **Holds tab's case-hold flow** (the A4a snapshot-loop `POST /admin/chat-holds/custodian` route was deleted in A4b Task 5); row click opens `ChannelComplianceSheet.svelte` (classification upgrade to gxp — typed-confirm, no downgrade ever offered; per-channel retention override, immediate-by-design, a **shortening** edit gated by `ConfirmDestructive`, a lengthening/clearing edit is not; legal hold set/release — release requires the **matching matter** pre-filled from `legal_hold_reason`, `ConfirmDestructive`-gated, disabled if cleared; members; the audit pane — recent acts, **Verify chain** → `verdict.ts`'s `computeChatVerdict` renders **exactly three outcomes** (✓ PASS, incl. a neutral "reconciled from the purge record" sub-line; ✗ CHAIN BROKEN — the tail-truncation sub-case renders `liveHead`/`notarizedHead`; ✗ RECORD ALTERED) — **there is no fourth ⚠/"probably fine" state**; **Download evidence** streams the CSV, `GET …/audit?format=csv`). **Holds** (A4b Task 9, `CaseHoldsPanel.svelte`) — durable case/custodian holds over the mail-owned `ediscovery_cases` registry (case picker via `GET /admin/chat-ediscovery/cases`; that route exists on the chat surface because mail's own cases route is `requireMailPerm`-gated): set a custodian- or channel-scoped hold (`POST /admin/chat-ediscovery/holds`, exactly-one-scope form), list active/released holds, release (`POST …/holds/{id}/release`, reason required) — manage affordances `chat.compliance_manage`-gated. **eDiscovery** (A4b Task 10, `EDiscoveryPanel.svelte`, rendered only with `chat.ediscovery` — the D-A SoD split) — case-scoped search (`POST /admin/chat-ediscovery/search`; hits carry deleted/revision/filename/scheduled badges + provenance) → channel reader (`GET …/channels/{id}/messages`) with the **record-floor banner** (`admin.chatCompliance.ediscovery.recordFloorDisclaimer`, the L8 sentence verbatim — the record begins above a purge floor; no negative claims) → export (`GET …/export`, streamed ZIP download). **Export deliberately has NO `ConfirmDestructive`** — an export destroys nothing; typed-DESTROY is reserved for destructive acts, and diluting it on a read would train admins past it. Classification badge and the retention-days label are never rendered raw: `admin.chatCompliance.class.*` / the pinned **destroy-ceiling** (regular) vs **WORM-floor** (gxp) copy pair (`channels.ts`'s `retentionLabel`/`channelDisplayName` helpers). `ConfirmDestructive` (new M1 primitive, `$lib/components/ui/`) is reused across all five confirms above. Client: the "Chat compliance admin" + "Chat eDiscovery admin" sections of `$lib/admin/client.ts`. i18n `admin.chatCompliance.*` incl. `.holds.*`/`.ediscovery.*` (en/de/zh, `chat-compliance-keys.test.ts`). Perm rows in `capabilityCatalog.ts` (catalog now 27 — `chat.ediscovery` added); nav row in `consoles.ts` stays gated `chat.compliance_view` (single-string `perm` field — an eDiscovery officer is granted `chat.compliance_view` alongside, the disclosed D-A decision). Tests: `chat-compliance.test.ts`. |
+| Chat compliance | `admin/(access)/chat-compliance/+page.svelte` | **Chat records-lifecycle + oversight console** (Chat A4a Task 12 + A4b Tasks 9/10; nav item `perm: 'chat.compliance_view'`, manage affordances gated `chat.compliance_manage`, eDiscovery tab gated `chat.ediscovery` — the backend re-enforces all three, `internal/admin/admin_chat_compliance.go` Tasks 11a/11b + `admin_chat_ediscovery.go` Tasks 5/6/7). Five tabs (three A4a + two A4b): **Overview** — one workerPool round-trip (`GET /admin/chat-compliance/overview`): channels under legal hold (with the matter), gxp/WORM channel count, per-channel-override count, the last `chat.purge_run` (totals + **`drained`** — a stale/`false` last run is how a silently-failed nightly cron becomes visible), next scheduled run, and a read-only **Preview impact** (`GET /admin/chat-purge/preview`). **Retention policies** — `chat_retention_policies` CRUD (`RetentionPolicyEditor.svelte`): the 7-day `effective_at` grace is surfaced ("takes effect on «date»"); an edit that can only GROW the destroyed set shows a **before-save re-arm warning** (client-side cheap early-out mirroring the server's authoritative N4/FIX-3 `exposesAnyChannel` check); **Save is gated on having fetched the impact preview**, and the final save goes through `ConfirmDestructive` (typed `DESTROY`) stating the TOTAL backlog and the nightly-drain rate — never a one-night implication (N7); `DeletePolicy`'s `409 {code:'exposure', exposedChannels}` (FIX 3) reopens the same typed-DESTROY confirm and retries with `?confirm=DESTROY`. **Channels** — the participant-projecting `GET /admin/chat-channels?q=&userId=` list (a DM/group-DM row renders "Alice ↔ Bob" from `participants`, never a blank name cell; the hold column reflects the two-arm `chat_hold_active` predicate since A4b Task 8, so a case-held channel shows held with no boolean set); the `?userId=` deep-link's custodian affordance now routes to the **Holds tab's case-hold flow** (the A4a snapshot-loop `POST /admin/chat-holds/custodian` route was deleted in A4b Task 5); the channel name button opens `ChannelComplianceSheet.svelte` (classification upgrade to gxp — typed-confirm, no downgrade ever offered; per-channel retention override, immediate-by-design, a **shortening** edit gated by `ConfirmDestructive`, a lengthening/clearing edit is not; legal hold set/release — release requires the **matching matter** pre-filled from `legal_hold_reason`, `ConfirmDestructive`-gated, disabled if cleared; members; the audit pane — recent acts, **Verify chain** → `verdict.ts`'s `computeChatVerdict` renders **exactly three outcomes** (✓ PASS, incl. a neutral "reconciled from the purge record" sub-line; ✗ CHAIN BROKEN — the tail-truncation sub-case renders `liveHead`/`notarizedHead`; ✗ RECORD ALTERED) — **there is no fourth ⚠/"probably fine" state**; **Download evidence** streams the CSV, `GET …/audit?format=csv`). **Holds** (A4b Task 9, `CaseHoldsPanel.svelte`) — durable case/custodian holds over the mail-owned `ediscovery_cases` registry (case picker via `GET /admin/chat-ediscovery/cases`; that route exists on the chat surface because mail's own cases route is `requireMailPerm`-gated): set a custodian- or channel-scoped hold (`POST /admin/chat-ediscovery/holds`, exactly-one-scope form), list active/released holds, release (`POST …/holds/{id}/release`, reason required) — manage affordances `chat.compliance_manage`-gated. **eDiscovery** (A4b Task 10, `EDiscoveryPanel.svelte`, rendered only with `chat.ediscovery` — the D-A SoD split) — case-scoped search (`POST /admin/chat-ediscovery/search`; hits carry deleted/revision/filename/scheduled badges + provenance) → channel reader (`GET …/channels/{id}/messages`) with the **record-floor banner** (`admin.chatCompliance.ediscovery.recordFloorDisclaimer`, the L8 sentence verbatim — the record begins above a purge floor; no negative claims) → export (`GET …/export`, streamed ZIP download). **Export deliberately has NO `ConfirmDestructive`** — an export destroys nothing; typed-DESTROY is reserved for destructive acts, and diluting it on a read would train admins past it. Classification badge and the retention-days label are never rendered raw: `admin.chatCompliance.class.*` / the pinned **destroy-ceiling** (regular) vs **WORM-floor** (gxp) copy pair (`channels.ts`'s `retentionLabel`/`channelDisplayName` helpers). `ConfirmDestructive` (new M1 primitive, `$lib/components/ui/`) is reused across all five confirms above. Client: the "Chat compliance admin" + "Chat eDiscovery admin" sections of `$lib/admin/client.ts`. i18n `admin.chatCompliance.*` incl. `.holds.*`/`.ediscovery.*` (en/de/zh, `chat-compliance-keys.test.ts`). Perm rows in `capabilityCatalog.ts` (catalog now 27 — `chat.ediscovery` added); nav row in `consoles.ts` stays gated `chat.compliance_view` (single-string `perm` field — an eDiscovery officer is granted `chat.compliance_view` alongside, the disclosed D-A decision). Tests: `chat-compliance.test.ts`. |
 
 **Conditional access**
 
@@ -1249,6 +2838,14 @@ For strengths, read `requirement` from `auth-strengths-list` and send
 `combinations` to `auth-strengths`. Supply the slug on create and preserve
 it when editing. A custom DELETE returns 204 and retains the row. Check the
 refreshed list and tell the operator when the strength remains.
+
+**Conditional access and risk (#909)**
+
+- Device lockdown uses numeric `user_id`. Only a completed read for the submitted ID establishes an empty result. Revoke requires HTTP 200 with the selected device_id and state revoked before announcing success and refreshing the queue and current user. The queue defaults to enrolled, so All reads each state separately. Each array is capped at 100 in the UI. Only an unfiltered, uncapped enrolled read gives a waiting count.
+- Review user IDs and addresses before a risk reset. Only 204 confirms success. In the isolated partial-reset test, 90921 succeeded and the response for 90922 was lost. Both rows returned unchanged on refresh. Only 90922 remained selected and the second confirmation submitted that ID alone. A denial stops the batch. The server checks write reach for each target.
+- Coverage links open an existing policy by ID or a disabled draft. Review the scope before saving. The policy and terms tables share [responsive records](src/routes/admin/(identity)/identity-records.css). Policy restore returns 204. Read `include_deleted=1` and require unique IDs across both lists and one active match before reporting the restored state. Location deletion requires a successful check of visible direct and trust references.
+- Why accepts a user, correlation ID or both. Keep the submitted window through retry. Numeric lookups require the resolved user ID and every row to match the submitted ID. Simulation requires the newest sign-in to carry the requested correlation ID and invalidates old conclusions on input changes. See [route tests](src/routes/admin/(identity)/conditional-access/f3.test.ts).
+- The [synthetic contract](src/lib/acceptance/webmail19ConditionalAccess.ts) and [cases](src/lib/acceptance/webmail19ConditionalAccess.test.ts) remain default OFF. They send no requests and grant no permissions. Component fixtures do not establish live backend behavior.
 
 **RoleMembersPanel** (`src/lib/components/admin/RoleMembersPanel.svelte`):
 
@@ -1268,7 +2865,7 @@ refreshed list and tell the operator when the strength remains.
 
 **JIT activation (P3 — eligible-vs-active, time-boxed admin roles):**
 
-- **Exchange replacement console** (`src/routes/admin/(mail)/exchange-replacement/+page.svelte`) is one unified six-view surface—overview, immutable runs, 31 registry outcomes, per-capability mappings, evidence documents and settings/deletion. Every mutation is gated on its exact `exchange.assessment.*` permission and fresh server authority; unknown/partial/stale evidence stays visible, replacement-ready remains OFF, and publication asks only for the projection digest because the server creates/encrypts/signs the receipt. `e2e/exchange-replacement.spec.ts` runs against a real static production build and covers full-permission and read-only Chinese-mobile journeys.
+- [Exchange replacement assessment](#exchange-replacement-assessment) uses six views, per-action permissions and run-scoped evidence. See [browser checks](e2e/DOX.md#assessment-and-mailbox-operations).
 
 - **My roles** (`src/routes/admin/(access)/my-roles/+page.svelte`) lists only the signed-in member's assignments from `adminMyRoles()` (`GET /admin/me/roles`). Keep loading, denial, retry and empty states distinct. Standing roles remain active without a timed window. Eligible roles can be dormant, active or expiring. Show the local expiry and announce the nearest deadline. Invalid dates never grant an action. Deactivation errors keep the role visible. See [status logic](src/lib/admin/jitStatus.ts) and [role tests](src/routes/admin/(access)/my-roles/page.test.ts).
 - **`ActivateRoleDialog.svelte`** applies the policy duration limit and justification requirement. Refusals stay in the dialog. Only a valid HTTP 200 activation receipt can confirm an active window. D6 session refresh runs first when required. A matching HTTP 202 approval request produces a pending message on the page, without refreshing privileges. Reconcile unknown outcomes before another submission. See the [dialog](src/lib/components/admin/ActivateRoleDialog.test.ts) and [receipt checks](src/lib/admin/roleActivation.test.ts).
@@ -1307,7 +2904,7 @@ gateway.
 | System             | `system/+page.svelte`                                                                   | System health, version, schema drift, backups and configuration. Health lists the real `GET /admin/health` `checks[]` (name/status/value/threshold/details/`checked_at`) only when the session holds the Mail console (the endpoint's `MAIL_CONSOLE` gate); system-only admins see a restricted notice with no zero-filled placeholders. A UI-derived overview groups those checks into Database (db/database/pg/postgres/replication/partition checks), Object storage (minio/s3/storage/bucket/worm/object), Queue (outbound_queue/journal/work_queue/scheduled_actions/security_event_outbox/notify_intents/dispatch/queue) and Quarantine (quarantine); a category with no matching check reads “Not reported” (never zero), and an unrecognised check status reads “Unknown”. The overview is explicitly labelled as derived from reported checks and needs owner confirmation of the name mapping; it adds no API. Loading, error and stale states distinguish unknown from real zero values, keep the last successful checks with their time and can be retried. A non-contract 503 (such as gateway Problem JSON) or malformed health payload is rejected so confirmed checks stay visible instead of collapsing to an empty list. Backups read the bare `GET /admin/system/backup/list` array (`id/status/created_at/blob_total_size`; statuses `pending/running/completed/failed`); a malformed array or row fails closed with an error and keeps the last confirmed rows. Backup enqueue follows the returned `run_id` by re-reading the list until a terminal status; POST failure releases the busy state, and a failed list read keeps the accepted run busy with a manual re-check. `DELETE /admin/system/backup` is surfaced as the server's 501 (not implemented) and keeps the target dialog open; download is not offered while its endpoint remains 501. Configuration import uses a real keyboard-focusable file input: selecting a file only previews its name, target and scope; nothing is posted until “Confirm import” (single-flight), invalid JSON is rejected locally, a failed import shows safe copy and keeps the file for retry, the imported/skipped counts are shown with a correction hint, and Cancel returns focus without posting. Branding reads/writes the existing `/admin/branding` API: a failed save keeps the unsaved name/logo and shows an inline error, a successful save re-reads and shows the server-confirmed value, and a failed load warns that shown values may be defaults instead of presenting them as confirmed. The version panel accepts only a payload with a valid `version` and `advisory` and invalidates pending responses on unmount. It reads only registered health/version/config/branding APIs; the retired `/admin/system/env` phantom call and the empty “Server Configuration” projection must not return; the legacy four-card data shape is not requested (the four categories are derived locally from checks). |
 | Deploy             | `deploy/+page.svelte`                                                                   | HA deployment wizard: node list (host/role/ssh), deploy step stream (`pending/running/done/failed`, legacy `ok` tolerated), status polling. Real `/admin/deploy/status` state machine: `""` (empty + node form), `deploying`/legacy `verifying` (active, auto-polled on open and after re-entry, stops at a terminal state or on leaving), `resumed` (interrupted run: recorded steps + recovery text, no start form), `done`, `failed` (failed stage, step rows/errors, recovery guidance, explicit no-steps text), unknown status, read failure and 404/503 unavailable each have a body plus refresh/retry. Starting requires a confirmed non-active state, three distinct hosts and a review dialog listing primary/standby targets; Cancel sends nothing, Confirm posts once; a rejected or lost cancel receipt reports the result and keeps checking until a confirmed terminal state; a late status response cannot overwrite a newer refresh. Starting a new deployment clears stale cancel feedback, and responses arriving after unmount do not update state or trigger follow-up reads. |
 | Features           | `features/+page.svelte` | Protocols, Workloads and Security Policies panels use the typed EdgeContract switch list and update API. Each panel shows stored and effective gateway state, capability impact, required service readiness and operator warnings. A reasoned change or preset reloads both the registry and the operator's Webmail capabilities. SoD uses its dedicated conflict preflight. Unrecognized rows appear first for exact-key, audited removal and reconciliation. Registry enforcement requires a clean list. Switches expose stable localized feature names with normalized acronyms and fold the technical key into on-demand details. Presets preview each changed item's impact, warnings and unknown saved intent before a direction-labelled submit, freeze that preview for submission, and report success only after the reloaded state matches every changed key; after a partial failure the retry keeps strictly the subset of the originally reviewed preview whose write rejected (even if reload shows the desired value) or whose reloaded row is missing, `unknown`, or fails `storedStateMatches()`, never pulling in unreviewed keys (closing when none remain). Tab focus never toggles a switch, closing a dialog restores focus only to a connected enabled target (otherwise falling back to a live control), and narrow layouts collapse to one column with 44px touch targets including the clickable feature name labels. |
-| Updates            | `updates/+page.svelte`                                                                  | Client-version fleet status with empty distributions for a new installation. Summary and device list load and fail independently with per-block loading/retry; missing summary or platform counts show `—` (never an invented zero); device statuses use the API value `up_to_date` (success badge) and legacy `up to date`/`current` remain tolerated; device pages use `limit=50` plus `offset` with a visible range and Load more (single-flight, same-offset retry preserves rows); malformed device payloads error instead of showing the empty state. The page is explicitly read-only/organization-wide with a client-side summary-as-of time, localized (`admin.updates.*`, en/de/zh) and separate from server release status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Updates            | `updates/+page.svelte`                                                                  | Client-version fleet status with empty distributions for a new installation. Summary and device list load and fail independently with per-block loading/retry; missing summary or platform counts show `—` (never an invented zero); device statuses use the API value `up_to_date` (neutral badge because the service does not verify compliance) and legacy `up to date`/`current` remain tolerated; device pages use `limit=50` plus `offset` with a visible range and Load more (single-flight, same-offset retry preserves rows); malformed device payloads error instead of showing the empty state. The page is explicitly read-only/organization-wide with a client-side summary-as-of time, localized (`admin.updates.*`, en/de/zh) and separate from server release status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Updates/server | `updates/server/+page.svelte` | Read-only deep link to the same `system/ServerVersion.svelte` panel as System. The System console reads `GET /api/admin/system/version` via `adminSystemVersion`. Show the running build, optional staged package and server-supplied advisory status (`current`, `update_available`, `stale` or `unknown`) with nullable version and timestamps. Timestamps keep their machine-readable ISO `datetime` while rendering localized text; the read-only scope is stated explicitly. A failed or failed-refresh read never implies freshness: the last successful version stays visible with its data time, a current failed-check time, an inline error and an in-place Retry (the System page embeds the same retry); a payload without a valid `version` and `advisory` is rejected without overwriting confirmed data, and leaving the page invalidates in-flight requests; unknown status explains only that the server reported no reason, and stale notes that the advisory expired. Direct operators to package installation or `setjoinctl upgrade` to activate a staged package. No Web execution, scheduling or private operator API. |
 | Logs               | `logs/+page.svelte`                                                                     | Tabbed Logs surface. System tab is an explicit unavailable state: no registered `/admin/system/logs` read/export service exists, so it never fetches, never offers export and keeps message search disabled. Auth tab mounts only with `system` + `logs` consoles and `audit.read`, embedding the shared `AuthenticationEventsPanel`; switching tabs retains message search and auth draft/applied filters. |
 | Webhooks           | `webhooks/+page.svelte`                                                                 | Admin webhook management. Subscription reads distinguish loading, failure and a successful empty list, with an in-place Retry that keeps the loading state instead of the empty state while pending; creation is single-flight with a destination/event review, rejects a malformed 201 receipt without clearing the draft, and confirms the receipt from the reloaded list; event chips expose pressed state and a selected count. Rotation and deletion are confirmed in a dialog naming the destination, event scope and effect; rotation is single-flight, a failed rotation keeps the dialog open, and a confirmed deletion clears the selected delivery log and fences late log responses.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -1325,11 +2922,640 @@ gateway.
 | Alerts    | `alerts/+page.svelte`   | Active alerts with org-wide scope and empty disclaimers: logs console + `audit.read` required (otherwise an explicit restricted state); read-only audit actors can view but not mutate. Rows show severity badge+dot, alert text, full localized last-check time or Unknown, and row-level Acknowledge/Undo that rechecks before writing, keeps the row pending, and shows inline failure/retry/reconcile without hiding the list. Tests: `alerts.test.ts`. |
 | Auth log  | `auth-log/+page.svelte` | Authentication log served by the shared `AuthenticationEventsPanel.svelte` (also mounted in `/admin/logs` Auth tab): provider/event options are exactly the `auth_event_log` CHECK values and localized; email substring, time scope (Any/1h/6h/24h/7d), exact `provider/event/email/since/limit` parameters, default 200 and explicit larger read to 10,000 with count/earlier-entry notice. Time/IP use caption tokens and `localeCode()` 24h date+seconds+zone; mobile keeps user/event and expands Details via a ≥44px coarse target; the table is a labelled keyboard scroll region. Request/generation/access fences drop stale responses and reset on access loss. Tests: `auth-log.test.ts`, `logs-page.test.ts`, `availability.test.ts`. |
 
-**Admin layout:** `admin/+layout.svelte` — M2-derived app rail, four-console sidebar (SidebarItem), content column ≤980px, mobile hamburger drawer, RBAC route guard, Assist toggle (gated on `effectiveCapabilities.features.assist`). |
+**Admin layout:** `admin/+layout.svelte` — M2-derived app rail, five-console sidebar (SidebarItem), content column ≤980px, mobile hamburger drawer, RBAC route guard, Assist toggle for resolved members on authorized admin pages. V311 retired the Assist feature flag. |
 
 ---
 
+### Directory administration (W18, #908)
+
+The [pure TypeScript contract](src/lib/acceptance/webmail18DirectoryAdmin.ts)
+and [synthetic tests](src/lib/acceptance/webmail18DirectoryAdmin.test.ts) are
+Stage-0 only and default OFF. They check tenant and session boundaries, scoped
+role edits, account and external collaboration targets, department changes,
+saved policy previews and job retries. Role fixtures allow edits only within
+one delegated domain and check both the original and proposed permissions.
+Audit references model outcome evidence. The contract makes no requests or writes.
+Live authorization and audit evidence are outside these fixtures.
+
+The admin pages use the existing server capabilities independently of those
+fixtures. Chat compliance reads require view or management access. Confirm
+the named policy before DELETE. A shorter retention period still requires
+the separate typed DESTROY step after an exposure conflict with a positive
+integer channel count. Each tab refreshes its own data. An in-flight confirmed
+deletion keeps its target until settlement. Guest profile
+creation requires a successful registry read. App settings remain editable
+while inactive. Losing guest management closes mutation dialogs and blocks
+submissions even if view access remains. Revocation reviews the recipient
+and exact pending invite.
+
+Role search distinguishes a missing match from an empty directory. Compare
+slots track role IDs across refreshes. Scope previews retry the selected set
+and ignore earlier responses. Assigning a scope-set requires a successful
+preview of that set. Narrow account and peer rows keep controls
+with their targets. Account dialogs, department assignments and saved
+address-policy jobs have component coverage in `users-account-review.test.ts`,
+`departments.test.ts` and `email-address-policies-review.test.ts`.
+
+### Domains, delivery policy and statistics (W21, #911)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail21DeliveryStats.ts)
+and [synthetic tests](src/lib/acceptance/webmail21DeliveryStats.test.ts) are default OFF.
+They scope DNS checks to the current domain and report reads to the selected
+period. Chart and table cells share verified counts. Unknown values stay
+distinct from zero. Fixtures also cover policy conflicts, byte readback,
+DMARC refresh targets, rule and filter changes, trust lists and TLS restart guidance.
+No routes, permissions, timers or services change. Live server checks, UI integration,
+responsive and forced-colors accessibility checks and browser E2E remain pending.
+
+### Feature flags and external integrations (W23, #913)
+
+The [pure TypeScript Stage 0 contract](src/lib/acceptance/webmail23FeatureIntegrations.ts)
+and [synthetic cases](src/lib/acceptance/webmail23FeatureIntegrations.test.ts)
+keep rollout OFF by default. They separate saved intent from gateway state,
+Office qualification from activation, and Webhook receipts from delivery logs.
+Explicit confirmations carry synthetic actor and reason references. One-time
+secrets appear only as masked markers. No live settings or audit records change.
+Server receipts and permissions, UI focus and screen reader behavior, localized
+narrow layouts and browser E2E verification remain pending for W23.
+
+### First-round candidate review (J01, #1010)
+
+The [pure Stage-0 model](src/lib/governance/firstRoundCandidateAdjudication.ts)
+groups 68 expected original IDs across apps. The [tests](src/lib/governance/firstRoundCandidateAdjudication.test.ts)
+use synthetic records. The original roster and owner decisions remain unverified.
+Each proposal records its dated source, version, scope, duplicate target, evidence
+and expected versus actual outcome. Missing evidence, changed or unsigned records,
+device checks and Classic lifecycle conflicts stay pending. The retirement date
+is preserved. A signed review can recommend a merge, evidence retention or a new
+requirement. It cannot adopt a requirement or assign implementation.
+
+Rollout remains OFF. Live server validation, review UI, device checks with
+app-specific minimum samples and independent product comparisons remain pending.
+
+### Rolling audit adjudication (J03, #1012)
+
+The [pure TypeScript model](src/lib/governance/rollingAuditAdjudication.ts) and
+[synthetic tests](src/lib/governance/rollingAuditAdjudication.test.ts) cover
+Stage 0 only, default OFF. Each of 68 slots stays pending until product scope,
+dated sources, version differences, expected and actual findings, duplicate checks
+and an owner decision are recorded. Only public GA evidence before the last two
+rounds can support a proposal. Preview, tenant notices and independent reports
+stay separate. Retired items cannot enter scope. No decision creates a requirement.
+
+The original 68 records and owner sign-off remain unverified. Live server validation,
+review UI, device checks and product comparisons remain pending.
+
+### Cross-app applicability evidence (J04, #1013)
+
+The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
+rows by app, feature, platform, version and workflow. Business outcome, file round
+trip, legacy client compatibility, permissions and history each need a current,
+approved live result for full availability. A version, build hash, configuration
+digest, policy, role or key revision change invalidates prior evidence. Withdrawal
+and expiry (including exception expiry) also make it stale. Active exceptions
+remain restricted. Missing, ambiguous or synthetic evidence cannot establish a pass.
+
+Only authorized viewers receive rows with reason codes, expected and actual outcomes
+and evidence IDs. Raw materials stay out of the projection. The
+[fixtures](src/lib/admin/applicabilityEvidence.test.ts) are synthetic. Server-side
+authorization and evidence validation, admin UI integration and live device checks
+remain pending. No rollout or product acceptance is implied.
+
+### Platform deployment comparisons (#1055)
+
+[`buildPlatformDeployMatrix`](src/lib/admin/platformDeployMatrix.ts) and its
+[tests](src/lib/admin/platformDeployMatrix.test.ts) use synthetic inputs only.
+Profiles describe planned OS, client, browser and screen reader combinations.
+Supply redacted observations from separate copies of the same fixture. Evidence
+must match the device, builds and configuration. The matrix separates installation,
+workload, entitlement and license blocks from missing prerequisites. Local checks
+cannot establish server, second-device, peripheral, license or revocation results.
+Intentional differences require an approved decision reference.
+
+The pure helper grants no access and performs no cache cleanup. Live status stays
+unverified. Rollout remains off pending approval, server and admin UI integration,
+and isolated comparisons with licensed originals on each device and assistive setup.
+
+### Identity mapping and unmigratable items (H04, #1047)
+
+The [pure Stage 0 model](src/lib/migration/identityMappingDisposition.ts) and
+[synthetic tests](src/lib/migration/identityMappingDisposition.test.ts) cover one
+inventory revision. Admins review stable IDs and access ceilings. Names never
+resolve identities. Conflicts block all claimants. Each item records the owner's
+requested outcome and the preview result. Missing approval or evidence keeps
+cutover on hold. Unknown protection blocks even with a custody plan.
+
+Deleted, orphaned and expired identities can only retain material at source.
+Retention requires approved read-only custody, an active custodian, an item-specific
+lookup receipt and a future review date. The model trusts synthetic receipts and
+performs no lookup, target write or delivery. H04 stays **default OFF**, separate
+from mailbox migration. Live server enforcement, admin UI, device checks and
+authorized isolated comparison with independent review remain pending.
+
+### Exchange replacement assessment
+
+A new discovery session retires open mailbox dialogs and assessment
+results even when the new grants match. The shared account pickers
+validate rows whether or not the caller provides cancellation options.
+An older server can still return a null user list to indicate no matches.
+Nonpositive identifiers and negative byte counts are invalid.
+
+The [assessment console](src/routes/admin/(mail)/exchange-replacement/+page.svelte)
+keeps six views and all 31 registry outcomes. The interface uses the active
+locale. Document language selects the English or Chinese registry wording.
+The permission display reflects each of the seven assessment permissions
+independently. The Mail console grants navigation only.
+`exchange.assessment.read` is required for projects, runs and the registry.
+
+The server returns up to 500 runs for a project, newest ID first. Select a run
+by ID. Switching project or run clears earlier evidence, inputs and confirmations.
+Use **View audit** to read history without resolving claims. **Resolve claim
+snapshot** creates a receipt first, then requests the audit. A failed audit
+does not turn the resolution into a failed write. Retry the read separately.
+History counts include prior evidence and do not certify support.
+
+The [decision reducer](../sql/reducers/exchange_assessment_decision_set.sql)
+records the signed-in actor as owner. Confirm the project, run, generation,
+capability, mapping and reason. Only a waiver has an expiry, entered in UTC.
+A decision invalidates previous claims. Use the subject digest of the
+attested evidence or the projection digest of the verified claim snapshot
+as appropriate. Both need exactly 64 lowercase hexadecimal characters.
+The server owns signing, fresh authority, evidence and publication checks.
+Replacement readiness remains off. A confirmed deletion request names the
+project, run or artifact and means the request was accepted.
+
+### Windows Outlook Classic fresh profiles (A09, #980)
+
+[Stage 0](src/lib/mail/classicAutodiscoverIsolation.ts) and its
+[tests](src/lib/mail/classicAutodiscoverIsolation.test.ts) are pure TypeScript,
+synthetic only and default OFF. Each of two approved isolated Windows labs
+pairs fresh reference Exchange and candidate profiles on the same Classic
+build. Use independent copies of the same sample and a provisioned synthetic
+account. Keep redacted steps, values, differences and review on the receipt.
+
+Check approved HTTPS redirects, sign-in prompts, identity, direct MAPI/HTTP
+read and write, and online NSPI lookup separately. Protocol failures, identity
+mismatches and fallback stop the assessment. IMAP and EWS alone cannot prove
+direct access. Missing evidence stays pending. Local consistency leaves live
+server, UI, Windows device and isolated original-client comparison pending.
+Existing profiles and cache redownloads remain separate under A12.
+
+### Legacy Outlook profile and cache scope (A12, #1058)
+
+[`assessLegacyProfileCacheScope`](src/lib/acceptance/legacyProfileCacheScope.ts)
+is pure, read-only and default OFF. It uses separate existing Windows and Mac
+ticket references and redacted synthetic trial receipts. It collects no customer
+data. Each platform lists fresh Classic Outlook direct access, zero reconfiguration,
+admin adjustment, rebuild, cache reuse and full redownload separately. IMAP,
+EWS alone and proxy fallback cannot establish direct access.
+
+The [synthetic tests](src/lib/acceptance/legacyProfileCacheScope.test.ts) cover
+record consistency only. Keep the source system, including when environment
+evidence or reconciliation of unsynced items is incomplete. Live server and UI
+checks, Windows and Mac devices, second-device, peripheral and licence checks,
+and approved isolated original-client comparisons remain pending.
+
+### Mailbox transfers and folders
+
+[Mailbox administration](src/routes/admin/(mail)/mailboxes/+page.svelte)
+uses the mailbox read permissions. The owner picker also needs a user-list
+permission and `users.create`. A directory error leaves other mailbox
+operations available. The [transfer dialog](src/routes/admin/(mail)/mailboxes/MailboxTransfer.svelte)
+requires an explicit mailbox ID. Verify the address, ID and file or format
+before starting. Reordering search results cannot change the selected ID.
+Import requires `users.create` and supports EML, MBOX and ZIP. The 50 MiB
+multipart limit includes overhead. Check the count and reported failures
+after upload. Review the mailbox before retrying a lost import receipt.
+Export requires `mail.export` and covers the selected mailbox without a folder
+filter. MBOX and ZIP of EML are available. The download alone cannot prove
+that all messages were retrieved.
+
+[Folder actions](src/routes/admin/(mail)/mailboxes/MailboxFolders.svelte)
+clear the previous list on close or change. Writes require `users.create`.
+Recheck the full path, mailbox and folder before deletion. Descendant folders
+are also removed. The [reducer](../sql/reducers/rust_admin_folder_delete.sql)
+tries to remove the matching tag. Message memberships can change and the
+messages remain. A missing folder can also return 204, so refresh the listing.
+
+### Native notes round trip (E12, #1149)
+
+[`nativeNotesRoundtrip.ts`](src/lib/acceptance/nativeNotesRoundtrip.ts) is a pure,
+default-OFF [synthetic contract](src/lib/acceptance/nativeNotesRoundtrip.test.ts).
+It checks supplied SHA-256 digests for independent
+copies, identical steps and the saved artifact. It compares ink, media, attachments,
+page versions and section protection by object. Private originals, shared copies
+and mail references require separate access. Missing preservation evidence for
+unknown objects or permissions blocks overwrite. Even a complete synthetic report
+remains unverified and grants no write access.
+
+Live server enforcement, UI recovery, device checks and the approved isolated
+OneNote import, edit, save, reopen and re-edit comparison remain pending. Native
+cloud sync needs separate approval. Retain redacted steps, values, differences,
+approved decisions and reviewer conclusions with the external evidence.
+
+### Recovery (#912)
+
+The [Stage-0 contract](src/lib/acceptance/webmail22HealthBackup.ts) and
+[tests](src/lib/acceptance/webmail22HealthBackup.test.ts) use pure TypeScript
+and synthetic receipts only. They model localized times, stale reads, job
+tracking and confirmation. A completed backup or scan cannot establish
+[isolated restore evidence](../docs/guides/RESTORE_REHEARSAL.md). The model remains OFF and performs no system operations. The live UI contracts
+are documented under [Admin console](#admin-console-srcroutesadmin) and
+[User settings](#user-settings). Use isolated fixtures for deployment, import,
+backup and restore.
+
+The System HA dialog and deployment wizard share the status and host rules in
+`src/routes/admin/(system)/deployment.ts`. The dialog reviews one primary and
+exactly two standbys and checks current status before submission. Closing it
+invalidates pending checks. Both reviews close on loss of `system.upgrade`.
+Compare SSH hosts case-insensitively, canonicalize bracketed IPv6 addresses
+and compare ports numerically with 22 as the default. Both pages require
+HTTP 202 with `{"status":"deploying"}` to confirm acceptance. Other 2xx
+responses leave the outcome unknown and start status polling. A conflicting
+start returns 409 and the wizard begins polling before refreshing status.
+During polling, empty, config and unknown states cannot confirm termination.
+Done and failed end tracking. Resumed stops automatic checks and directs
+operators to recovery.
+Branding writes can partially succeed. Keep the draft until the read-back
+confirms the name and `/blob/branding/logo` for an uploaded logo. The URL alone cannot
+verify the uploaded bytes.
+
+### Migration project authorization (H01, #1006)
+
+The [Stage 0 model](src/lib/migration/migrationProjectAuth.ts) and
+[tests](src/lib/migration/migrationProjectAuth.test.ts) are pure and synthetic.
+H01 stays **default OFF**. The creating organization admin owns the project.
+File and team inventories require separate, unexpired grants with explicit
+object IDs. Mailbox access and desktop sign-in confer no inventory rights.
+Each review checks the current in-memory project snapshot, scope and grant ID.
+Replace the snapshot on cancellation or source change and use a fresh grant ID
+on renewal. Denial, revocation, expiry, incomplete scans and confirmed empty
+results are distinct.
+
+There are no OAuth or Graph calls or target writes. Live server enforcement,
+UI and device checks, and an approved isolated source comparison covering
+read, write denial, expiry and cancellation remain unverified.
+
 ### Shared / library (`src/lib/`)
+
+#### ERP custom field lifecycle (T09)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT09.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [preregistered samples](src/lib/erp/erpCardT09.test.ts) cover one company-visible
+field. The fixture supplies a complete snapshot, normal authorization, an unexpired
+writer grant and rows locked in ascending key order. Creation and upgrade cover
+every row. A failed backfill leaves the old definition and values readable.
+References prevent withdrawal. Withdrawal retains values and blocks further writes.
+
+T01 scope and F1–F9 freeze, T06 authorization, T07 guards and the same-build
+rescan are synthetic receipt inputs. Reference and Rust observations require
+distinct receipts. Execution remains on hold. There is no live server, UI,
+database, Odoo or migration execution. Rows 16 and 21, their link to row 20
+and the T11 handoff still require independently authorized host evidence.
+This model grants no rollout approval and covers neither T79 nor T80.
+
+#### ERP purchase form comparison (T13)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT13.ts)
+stays OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic tests](src/lib/erp/erpCardT13.test.ts) supply a T12 decision,
+the original 24 sample keys, a separate archive receipt for 79 server
+observations and a sample-owner grant for one original purchase entry.
+Pause and rescope retain their destination and block comparison. Both traces
+must match the authorized buyer, company, language, effective view, order and
+revision. The grant expires at the start of its expiry date.
+
+The fixture compares control types, relations, defaults and writability,
+then checks each revision and receipt from ordinary, section and temporary
+lines through date propagation, save, reopen, a quantity edit and undo.
+Temporary keys survive save. The comparator must independently detect a
+wrong relation, a missing warning and a lost reopened line. Archived results
+cannot replace interaction evidence. A synthetic match leaves T13 on hold
+pending authorized live verification. This model runs no server, UI,
+database, Odoo or migration work and provides no purchase editor.
+
+#### ERP payment form comparison (T14, US014)
+
+[`erpCardT14.ts`](src/lib/erp/erpCardT14.ts) is a Stage-0 pure synthetic
+TypeScript ERP boundary model. It stays default OFF with `enabled: false`,
+`g0Status: 'no-go'` and `liveVerification: 'pending'`. The
+[synthetic tests](src/lib/erp/erpCardT14.test.ts) model one draft journal
+selection on the original `account.payment` form. The original sample key
+must belong to the fixed 24-sample set. A current T12 receipt must bind the
+sample owner, company, clerk role, entry, view, controls, values and revision.
+Paused or redirected decisions retain their destination and remain blocked.
+
+Independent original and replacement screen records must show the same
+selection and warning, an acknowledged save with exact draft readback,
+and unchanged state after cancellation and viewer denial. Missing capabilities
+or conflicting receipts block the comparison. Payment and formal reconciliation
+(T45) are excluded. No live server, UI, database, Odoo or migration runs occur.
+Execution remains on hold pending explicit owner approval and joint verification.
+
+#### Special delivery tracking (ERP T15, US015)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT15.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Its [synthetic cases](src/lib/erp/erpCardT15.test.ts) pin one `stock_delivery`
+special view of `stock.picking` within the original 24 samples. A current T12
+sample-owner receipt must cover that sample, shipping actor, company and revision.
+Pauses and redirects retain their destination. Ordinary picking, missing or
+custom-only controls and carrier calls stop the assessment.
+
+Save, cancel and error each require a distinct receipt and a matching GRID
+reread. Only save changes the tracking value and advances the revision.
+Execution stays on hold. No live server, UI, database, Odoo, migration or
+carrier operation runs. Synthetic alignment grants no acceptance or rollout.
+
+#### ERP rule evidence and rollback (T17)
+
+The [T17 model](src/lib/erp/erpCardT17.ts) and [fixtures](src/lib/erp/erpCardT17.test.ts)
+form a Stage-0 pure synthetic TypeScript ERP boundary model. It defaults OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The synthetic T16 owner grant fixes the company, administrator, reviewer,
+source receipts, rule revisions, strata, populations and sample stopping counts.
+Expiry excludes the named day. Unsampled configurations remain explicit gaps.
+
+For each enabled rule, the comparison checks create and update threshold hits,
+a condition miss, access denial, the last allowed recursion depth and first
+overflow, dependency invalidation and failure on the final ordered action.
+Only hits may retain effects. Disabled rules record inactive triggers, a miss
+and a denial and stay unknown. Each evidence batch needs a separate original-team
+decision of covered, needs a primitive, needs a dedicated action, suspected code
+or unknown. Invalid or incomplete evidence blocks the whole report.
+
+Receipts and decisions are synthetic inputs. T17 remains on hold pending
+authorized verification. No live server, UI, database, Odoo or migration runs.
+The model loads no plugins, executes no rule source and supplies no T81 runtime.
+
+#### ERP T19 data-only localization (matrix row 23)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT19.ts)
+and [tests](src/lib/erp/erpCardT19.test.ts) stay default OFF (`enabled: false`,
+`g0Status: 'no-go'`, `liveVerification: 'pending'`). A modeled locale-owner
+approval fixes one region, company, configuration revision, provider, template,
+currency, precision, sample and two distinct endpoint versions. The finance
+grant must be current on the supplied date, excluding its expiry date.
+
+Each synthetic installation needs an independent receipt. Frozen snapshots
+compare each business key against the approved sample on both sides. Only a
+null translation falls back to source text. Nonnegative bases in millionths
+and rates of 0–10,000 basis points round half-up once to currency minor units
+at 0–6 decimal places. Missing records and shared errors produce differences.
+No live server, UI, database, Odoo or migration runs occur. Real two-sided
+installation evidence and approval remain pending. This covers neither
+code-based localization (T20) nor regional product readiness (T85).
+
+#### ERP T24.a source inventory
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT24a.ts)
+and [fixtures](src/lib/erp/erpCardT24a.test.ts) keep `enabled: false`,
+`g0Status: 'no-go'` and `liveVerification: 'pending'`. A synthetic curator grant
+binds T23, G1-GO and G2-scope receipts to one company and frozen revision.
+The model compares 638 in-scope sources and 36 individually justified
+exclusions against an independent fixture roster. Approved signal rules
+classify mechanical findings. Supplements need a distinct receipt at an
+expected anchor. Source key, contributing addon and anchor identify each
+behavior, including private hooks and indirect contributions without menus.
+Differences withhold all rows. A match describes fixture agreement only.
+
+Execution remains on hold pending the original team's formal G1 and scope
+approval. No live server, UI, database, Odoo or migration execution occurs.
+The model neither assigns assertions nor selects representative samples.
+
+#### ERP test and assertion evidence (T24.b)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT24b.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic cases](src/lib/erp/erpCardT24b.test.ts) supply the inventory, T23
+G1-GO receipt and full G2 scope approval for one company, source commit,
+evidence scope and revision. The curator grant must be active on the simulated
+execution date. Expiry is exclusive.
+
+T24.AC1.b retains evidence from excluded sources under the original source
+key with the owner, contributing addons, stable anchor and exclusion basis.
+T24.AC3 accounts for each test and assertion separately. A null assertion
+key denotes the test itself. Missing decisions, declared gaps and mappings
+without an inventory match remain unresolved and traceable in both directions.
+Only supplied fixtures are compared. The model cannot expand source scope,
+verify capabilities, decide G2 or authorize extraction. Live server, UI,
+database, Odoo and migration execution remain on hold.
+
+#### ERP export and download records (T34)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT34.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic scenarios](src/lib/erp/erpCardT34.test.ts) replay one T08 job effect.
+Creation confirms the row count, ordered fields and filter revision. Generation
+reconciles pages with the complete ordered result. Generation and download each
+require current company, subject, grant, field and source evidence.
+
+Exact retries share one task. A matching committed download audit permits one
+simulated delivery. A failed check or cancellation ends the replay. Dates are
+exclusive cutoffs, and retention records when removal is due. The model returns
+no usable file reference. All evidence comes from fixtures. T08 integration and
+live verification remain pending. No server, UI, database, Odoo or migration
+runs, and T28 file storage and T84 templates remain outside this model.
+
+#### ERP mandatory audit metadata (T35.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT35a.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpCardT35a.test.ts) cover authorization
+changes, cross-app writes, reversals, exports and outbound sends. Even the
+minimal policy keeps category, actor, organization, company, app, action,
+object key, version, result, UTC time and correlation key. Each fixture supplies
+one attempt, its current scoped grant and matching evidence. New actions require
+a matching audit write receipt. Submitted effects remain pending reconciliation
+when audit or channel evidence is missing or ambiguous. They never authorize a retry.
+
+Business content and audit reader permissions are out of scope. There is no live
+server, UI, database, Odoo or migration execution. T08 integration and verification
+at each actual write site remain pending. Synthetic cases cannot close T35.
+
+#### ERP audit review and export (T35.b, T35.AC3)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT35b.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpCardT35b.test.ts) use UTC dates with
+exclusive expiry. A hold blocks cleanup after expiry. Reading a retained or
+held event still requires a current auditor grant for the actor, organization,
+company and requested operation. Detail and export permissions are independent.
+
+The model returns only selected metadata and a separate access record when a
+committed fixture receipt matches the request, timestamp, grant generation,
+snapshot revision and ordered event IDs. A failed check withholds the whole
+selection. T08 integration and durable recording remain pending. This model
+performs no event writes, cleanup, live server, UI, DB, Odoo or migration execution.
+
+#### Explicit business partner and personal contact links (T36)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT36.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Each [scenario](src/lib/erp/erpCardT36.test.ts) follows one explicit pair of
+company-scoped IDs. Matching names and emails never merge imports. A current
+receipt binds each action to its actor, device, membership, selection and link
+revision. Both grants must allow the displayed fields. Payment details and
+personal notes never cross the link.
+
+Linking captures a synthetic revision-one voucher with the selected fields.
+Amendments leave that snapshot intact. Unlinking, departure, revocation, rename
+or deletion closes this association permanently. A separate current voucher
+grant limits what another account can verify after closure. Fixtures supply
+the event history, grants and receipts. T27 sharing and T52 employment remain
+unchanged. Live T04/T05 checks are pending. No server, UI, database, Odoo or
+migration execution occurs.
+
+#### ERP product units and company pricing (T37)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT37.ts)
+defaults OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [T37 scenarios](src/lib/erp/erpCardT37.test.ts) supply T04 field grants and
+T05 entry generations as fixtures. Each change returns a new catalog. Callers
+carry that catalog forward and supply fresh observations on every operation.
+
+Company product codes distinguish equal names. The fixtures use count units
+for goods and time units for services. Prices use inclusive calendar dates
+per currency. Conversion rounds once to the nearest minor unit, with ties
+rounded up. Only a product administrator with cost access can revise the
+master or read cost. New selections require the current revision and generation.
+Authorized history reads use the saved company, product, partner and receipt
+to recover the original conversion and price without exposing cost.
+
+T37 creates no T38 quotes or T40 inventory records. There is no live server,
+UI, database, Odoo or migration execution. T04 and T05 integration remains pending.
+
+#### Formal service quotations (T38)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT38.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [scenarios](src/lib/erp/erpCardT38.test.ts) assume four same-scope cases
+with separate T22 and T23 receipts, product scope, original G1 approval, both
+owner acknowledgements and explicit T38 permission. The fixture compares approved
+and installed extensions for a single-company, non-demo `home(sale)` configuration
+in USD and `en_US`. Scale work still requires G2 approval.
+
+Each step takes the latest synthetic quote and current salesperson grant. Quotes
+use permitted customer relationships and services invoiced on ordered quantity.
+Whole-unit conversions and basis-point discounts round once per line to USD
+cents. Changed terms require review. A pending confirmation locks the quote
+until one receipt matches its scope, company, seller, quote, draft revision and
+request. A negative result returns a new draft revision. Cancellation requires
+a complete current downstream snapshot with no active documents.
+
+Fixtures supply all evidence and state. There is no live server, UI, database,
+Odoo or migration execution, inventory requirement or physical picking. Original
+approvals, T22/T36/T37 integration and live acceptance remain unverified.
+
+#### ERP opportunity handoff (T39)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT39.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpCardT39.test.ts) supply a dated,
+single-company snapshot with one grant per subject. The sale installation,
+USD, en_US, no demo data and invoicing on ordered quantities are fixture
+assumptions. No live server, UI, database, Odoo or migration runs.
+
+A sales supervisor explicitly confirms the approved partner and product keys,
+revisions, source team, receiving team and handler. Customer names have no
+authority. A matching T38 creation or same-key lookup receipt links one
+quotation and transfers ownership together. Rejection leaves the opportunity
+qualified with its source team. Replay uses the returned state in the latest
+snapshot. Only the current supervisor can retry, and the original link is
+preserved. Search, activity and old addresses recheck current access and
+return no details to the former team. T38 sales confirmation is outside T39.
+Live integration and acceptance remain pending.
+
+#### Physical order fulfillment (ERP T41)
+
+[`erpCardT41`](src/lib/erp/erpCardT41.ts) is a Stage-0 pure synthetic TypeScript
+ERP boundary model. It stays default OFF (`enabled: false`, `g0Status: 'no-go'`,
+`liveVerification: 'pending'`). There is no live server, UI, database, Odoo
+or migration execution. T38 and T40 integration and acceptance remain pending.
+
+[Synthetic cases](src/lib/erp/erpCardT41.test.ts) replay one atomic batch
+from a confirmed T38 order and a versioned T40 allocation. The fixture
+supplies the full line count, company grant, enabled stock bridge, partial
+or full reservation policy and one reservation per physical line. Lines
+share opening availability only when company, product, warehouse, location,
+lot, owner and unit match. Quantities use whole units.
+
+Picking keeps units reserved. Shipment consumes the pick and hold together.
+Cancellation removes unreserved demand first, then releases remaining holds
+as needed. A return restores stock against a specific shipment and leaves
+gross shipments, cancellations and pending demand unchanged. Each action
+needs a matching receipt for both quantity changes at the batch revisions.
+Even a final-line refusal discards the entire order, stock and queued-intent
+projection. No intent is dispatched.
+
+#### Sales receivables by ordered quantity (T44.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT44a.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+It performs no live server, UI, database, Odoo or migration execution and issues
+no external invoices. Integration with T38, T42 and T43 remains pending.
+
+`modelErpCardT44a` replays a complete history for one confirmed sales line
+and checks one proposed draft against its BOOK receipt. Company, sales side,
+order, line and currency must agree throughout. The model checks the current
+grant, lock date, revisions, price version, unique posting identities, journal
+lines and open balances. A blocked result returns no new receivable.
+
+The [synthetic cases](src/lib/erp/erpCardT44a.test.ts) use whole quantities
+and integer minor units in CNY, USD or EUR. Ordered quantity caps cumulative
+invoices. Delivered quantity is informational (T112.c owns delivery billing).
+Credits reference the original invoice and voucher. They reduce its remaining
+quantity and tax, rounded half up on the remaining net amount. A reversal
+requires the entire untouched invoice. Neither operation restores billing
+capacity in this model. Purchase receipts and balances stay separate.
+
+#### Purchase payables from actual receipts (ERP T44.b)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT44b.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic cases](src/lib/erp/erpCardT44b.test.ts) replay a complete company,
+journal and currency history from revision zero. Each supplier document covers
+one purchase line. T42 supplies the approved or cancelled line and net receipts
+after returns. The model uses whole units, minor currency units and half-up tax
+rounding. It checks the draft against the remaining received quantity and the
+T43 voucher against both the journal lines and the open payable.
+
+Posting requires an active company and journal grant on the decision date and
+an unlocked business day. Duplicate supplier references, stale revisions and
+missing or conflicting evidence block replay. Credits and cancellation reversals
+preserve the original voucher. A return that still leaves excess billed units
+requires further credit. Sales receivables and inventory calculations stay
+outside this model. No live server, UI, database, Odoo, migration or external
+invoicing runs. T38, T42 and T43 integration and joint acceptance remain pending.
+
+#### Team batch freeze and cutover (H09, #1191)
+
+The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
+default OFF. [Synthetic scenarios](src/lib/migration/teamBatchFreezeCutover.test.ts)
+replay one team's locked membership and channel revisions, writer freezes,
+session handoffs and per-change checks. Unreliable deltas require a full scan.
+Each file reference needs a verified result. Unmigrated records need an
+approved read-only destination without wider access. Cutover and rollback
+require separate approval and a single writer. No branch performs writes.
+
+Inventory completeness and evidence are fixture inputs. Server enforcement,
+admin UI, second-device handoff and an authorized isolated Teams comparison
+across desktop, web and bot entry points remain unverified.
+
+#### Twelve-round family review (J02, #1011)
+
+The [pure Stage 0 model](src/lib/governance/twelveRoundFamilyAdjudication.ts)
+and [synthetic tests](src/lib/governance/twelveRoundFamilyAdjudication.test.ts)
+join 65 candidate records and 17 downgrade proposals to the first-round and
+unverified lists by original number. These counts describe coverage only.
+Notes, duplicates and first-round matches add no scope. Open disputes, missing
+evidence and device checks stay pending. Only explicit owner approval of the
+current record can produce a simulated delivery commitment.
+
+J02 stays OFF by default. Original records and scope await owner verification.
+Live server approval checks, UI, device testing and authorized product comparisons
+remain pending. No product acceptance or rollout is granted.
 
 **JMAP client (`src/lib/jmap/`):**
 
@@ -1366,11 +3592,11 @@ gateway.
 
 **Admin console model (`src/lib/admin/consoles.ts`):**
 
-- `ConsoleId` type, `ConsoleNavItem`/`ConsoleDef` interfaces, `CONSOLES` constant array (four consoles with all nav items — system console includes the `offline` nav item added in offline #2a), `navForConsoles(ids)` filter helper. Mirrors the Go `admin.ConsoleID` values. Single source of truth for the sidebar, rail icons, and route guards.
+- `CONSOLES` defines the five consoles and their sidebar items. The Mail dashboard and Background Jobs share the same any-of read grants with the jobs page.
 
 **Admin route guard (`src/lib/admin/guard.ts`):**
 
-- `consoleForPath(pathname)` — longest-prefix match resolving any `/admin/...` path to a `ConsoleId` (null if unknown). `allowedPath(pathname, consoles)` — true when the path's console is in the user's set; unknown paths default to allowed (no false lockout). `firstConsolePath(consoles)` — first navigable path for a console set. UX-only layer-1 guard; the real security boundary is the server-side 403.
+- `consoleForPath(pathname)` resolves sidebar entries, known detail routes and explicit deep links. Unknown paths return null. `adminNavigation(ids, permissions).allowedPath(pathname)` denies unknown paths and checks required consoles and page grants. Deep links outside the sidebar never become landing pages. The server enforces authorization.
 - **JIT dormant-admin gate (D10)** sends an admin with zero live consoles to `/admin/my-roles`. Wait for capability discovery. Guests cannot enter. Without an Access console, a signed-in member can view only this self-service page and return to Apps. Do not mount administrative controls or the assistant there. Failed discovery offers recovery. The [layout tests](src/routes/admin/layout.test.ts) distinguish direct entry, redirects, limited consoles and account changes.
 
 **Threat review model (`src/lib/admin/threatView.ts`, `threatReview.ts`):**
@@ -1481,6 +3707,148 @@ Only a fresh read can restore actions after a missing or unconfirmed result.
 
 - Browser connectivity helpers: `isOnline`, `onNetworkChange` (legacy IndexedDB `action_queue` in `src/lib/db/offline.ts` deleted; offline mutations persist exclusively in native SQLCipher `action_queue`).
 
+#### Offline note edits and reconnect conflicts (#1110)
+
+The [pure Stage 0 model](src/lib/notes/offlineConflictRecovery.ts) and
+[synthetic tests](src/lib/notes/offlineConflictRecovery.test.ts) are default-OFF.
+Cold opens require an unexpired account, device and source grant. Check private
+pages, shared copies and mail references separately. Recheck access before
+showing either version or proposing a write. Compare the original revision,
+local draft and current head before choosing merged text, a separate copy or
+either version. A changed comparison invalidates the choice. Unknown receipts
+pause replay. Confirmed retries propose no second write.
+
+Live server authorization, atomic revision checks and durable receipts, recovery
+UI, device cache invalidation and the approved isolated OneNote comparison
+with two independent offline devices remain unverified.
+
+#### Notes dual-endpoint reconciliation (#1115)
+
+[The pure model](src/lib/notes/dualEndpointSync.ts) and [synthetic cases](src/lib/notes/dualEndpointSync.test.ts)
+cover one item with contiguous Classic and Setjoin revisions. Grants match the
+exact mailbox, item and surface (private original, shared copy or mail reference).
+Revocation halts replay and hides all results. Concurrent edits and tombstones
+remain available for review. Keep the input journal for rejected changes and
+explicit retries. An outage retains the last imported vector. Neither an import
+nor reconnection establishes continuous sync. Live server authorization, durable
+replay, UI and device wiring, and isolated Outlook Classic comparison remain pending.
+
+#### Outlook Classic send/receive and incremental sync (#1014)
+
+The [pure contract](src/lib/mail/classicSyncContract.ts) and [tests](src/lib/mail/classicSyncContract.test.ts)
+use synthetic mailbox epochs and contiguous watermarks. A failed delta stops
+that mailbox at the last applied change. Moves preserve message and attachment
+IDs, and tombstones prevent stale resurrection. An uncertain send requires
+receipt reconciliation before retry. Server persistence, UI and device wiring
+remain pending.
+
+Direct Windows Outlook Classic verification awaits approval and isolated
+reference and candidate environments. Record existing profiles and cache
+redownloads separately. Compare identities, deltas and counts after reconnect
+before classifying support, required admin action or unsupported behavior.
+IMAP, standalone EWS and proxy results cannot establish direct compatibility.
+
+#### ERP T42 purchase confirmation and partial receipts
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT42.ts)
+and [fixtures](src/lib/erp/erpCardT42.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+`evaluateErpCardT42` replays one complete synthetic order. Confirmation checks
+the buyer grant, T26 saved and reopened line order, revisions, units, conversion,
+currency and price against the quotation and the T36 approved supplier relationship.
+Quantities are whole order units and prices are integer minor units. Grant and
+supplier validity include the start date and exclude the expiry date.
+
+Each arrival or return requires a receiver grant and matching T40 stock receipt.
+Versions advance per line. Returns consume unreserved units from the original
+receipt and lot. Outstanding quantity equals ordered minus received plus returned.
+Rejection exposes no movements or partial balances. Duplicate detection applies
+within the supplied history only. No live server, UI, database, Odoo or migration
+execution occurs. T26 forms and T44 supplier bills remain outside scope. Live
+T26, T36 and T40 integration and purchase-to-stock verification remain pending.
+
+#### First Core GA waves and Exchange qualification (#796)
+
+The [pure Stage-0 matrix](src/lib/governance/gaWaveQualificationMatrix.ts) and
+[synthetic tests](src/lib/governance/gaWaveQualificationMatrix.test.ts) are
+default OFF. Recorded [wave decisions](../docs/agents/PROGRAM_STATUS.md#first-core-ga)
+stay separate from the checklist. W0 still needs administrator review. W4's
+signed V340 evidence cannot qualify the [W6 baseline and first patch](../docs/verification/2026-12-20-first-core-ga-w6.md).
+Core GA remains on hold. Exchange #1 separately requires the customer estate,
+client builds, AD setup and migration and recovery evidence. Live server, UI,
+E2E and customer lab verification remain pending. No result authorizes rollout.
+
+#### Standard client mail exchange (A14, #981)
+
+The [pure TypeScript contract](src/lib/mail/standardClientMailExchange.ts) and
+[synthetic tests](src/lib/mail/standardClientMailExchange.test.ts) are Stage 0,
+default OFF. They compare supplied attachment fingerprints and separate SMTP
+submission, receipt, bounce and Sent copies. IMAP and JMAP reconnect checks need
+folder counts, subscription readback and flags. IMAP command acknowledgement
+alone leaves persistence pending. POP retrieval and deletion are comparison
+targets only, with no identified listener or admin switch and no two-way sync.
+
+Live server, UI, standard client and second-device runs and isolated Outlook
+Classic comparison await approval. No equivalence is established. Use independent
+copies of the same synthetic sample and identical steps. Record sample ID and
+digest, builds, role, language, region, configuration and redacted reference and
+observed values per operation. Keep missing evidence pending and block unexplained
+differences. Cite the approved decision for each intentional difference.
+
+#### ERP posting and reversal (T43)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT43.ts)
+and [synthetic cases](src/lib/erp/erpCardT43.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Each book models one original voucher and at most one linked reversal.
+Use the returned frozen snapshot for the next action. Each action requires
+current company, journal and partner access. Grants expire at the start of
+the named day. Reversal requires separate permission.
+
+Decimal strings must balance in safe integer minor units at the reference
+journal's precision (0–6). Period bounds and lock dates are inclusive.
+Only a soft lock admits a recorded exception. The model never shifts dates.
+A matching committed receipt and audit ID advance the revision together.
+Failure leaves the previous snapshot intact. Reversal swaps the original
+lines' debit and credit and preserves the original number, date and source.
+
+T07 account and writer checks, T08 receipts and audit, and T36 partner access
+use fixtures only. Live integration and acceptance remain pending. No server,
+UI, database, Odoo or migration runs occur. Invoicing (T44), historical
+continuity (T105) and jurisdictional reporting are outside this model.
+
+#### Collaboration acceptance evidence (#1122)
+
+`src/lib/collab/evidenceLedger.ts` models SP-0 with pure TypeScript and synthetic
+fixtures only. Frozen submissions, independent signed reviews and withdrawals
+retain coded outcomes and digests. The latest submission per scenario, role and
+locale supersedes earlier records. Changes to version, build, policy, flags,
+artifact digest or expected outcome require a rerun. Expiry starts on the named
+UTC day. Even a reviewed match leaves the product unverified and the pilot closed.
+Live server authorization, signature and artifact verification, persistence,
+UI integration and device checks remain pending.
+
+#### Pre-GA zero-legacy cutover (#756)
+
+The [pure TypeScript checklist](src/lib/governance/zeroLegacyCutoverChecklist.ts)
+and [synthetic tests](src/lib/governance/zeroLegacyCutoverChecklist.test.ts)
+cover four local Stage-0 waves. Each check requires one matching candidate
+SHA-256. Wave 4 also requires the raw V001 SHA-256. Missing or pending checks
+block readiness. The checklist compares supplied digests and performs no scans.
+Cutover stays default-OFF even when every synthetic check passes. Live server,
+UI and E2E verification remain pending.
+
+#### Single runtime and sync verification (#772)
+
+The [pure TypeScript contract](src/lib/governance/singleRuntimeSyncContract.ts)
+and [synthetic tests](src/lib/governance/singleRuntimeSyncContract.test.ts)
+check one socket-activated `setjoind` authority, named package metadata,
+separate OCI candidate and runtime digests, and always-on `SyncCoordinator`
+defaults with plain offline policy. Stage-0 rollout stays OFF by default.
+A fixture match grants no upgrade authority. Historical Community V340
+acceptance does not qualify V001 signed release media. That verification,
+Enterprise certification and LTS, and live server, UI and E2E checks remain pending.
+
 #### Personal sync issues and retries (#756)
 
 Use [the current personal session](src/lib/offline/personalSession.ts) and
@@ -1547,6 +3915,22 @@ the exact claimed operation, target and receipt. An uncertain outcome
 stays in `awaiting_receipt`. Never retry it automatically or clear personal
 dirty fields on a delegated acknowledgement. The hosted HTTPS transport
 is still required. The packaged mail bridge remains read-only.
+
+##### Shared mailbox offline policy (#1015)
+
+The [pure evaluator](src/lib/mail/sharedMailboxOfflinePolicy.ts) and
+[synthetic cases](src/lib/mail/sharedMailboxOfflinePolicy.test.ts) model
+read eligibility per tenant, device, member, primary and shared mailbox,
+and content class. Both opt-ins, separate offline approval and delegated
+read access are required. The earlier of grant expiry and the last verified
+time plus TTL bounds offline reads. Reconnect hides copies during revalidation.
+Revocation, expiry and remote wipe request scoped eviction. The reported
+count describes observed copies before cleanup. Pending actions always
+need fresh authorization.
+
+This enables no offline access. Live server grants, UI status, device cache
+and wipe enforcement, replay integration and the isolated Outlook Classic
+comparison remain pending.
 
 ##### Device cleanup and sign-in
 
@@ -1660,15 +4044,15 @@ existing controls. Never run an older unscoped reader on a marked queue.
 - `store.ts` — `OfflineStore` interface; `isOfflineAvailable()` (true iff `window.setjoinNative?.db` exists); `getStore()` (returns the native store singleton, or null on plain browser); `StoredMessage`/`SyncIssue` types; `MAIL_APP_KEY='mail'`. The `OfflineStore` interface exposes `init`/`upsertMessage`/`getMessage`/`listByReceivedDesc`/`deleteOutOfWindow`/`deleteMessage`/`mergeServerDelta` (F1+F4 column-level LWW merge)/`restoreFieldsIfUnchanged` (E4-I r11 atomic per-field conditional restore: compare current values to staged expectations and write the restore values only where equal, in ONE synchronous store operation; used by the staged-page rollback)/`getVersion`/`bumpLocalVersion`/`clearDirty`/`enqueueOptimisticEdit` (F5 transactional outbox)/`searchBody`/`getMeta`/`setMeta`/`recordSyncIssue`/`listSyncIssues`/`clearSyncIssue`/`wipe`.
 - `store-native.ts` — `makeNativeStore(db: OfflineDbBridge): OfflineStore` — native impl over the generic bridge. Bridge v2 requires `migrateStore('mail', 3)` and an exact acknowledgement. The shell applies its [managed mail schema](../clients/DOX.md) before exposing a connection. `migrations.ts` mirrors retained objects for compatibility checks. The renderer never initializes mail through SQL. A refused upgrade leaves encrypted legacy data protected for review. Never reset, export or re-ingest that data to make an upgrade succeed. Rolling back a database VM to an unsynchronized hypervisor snapshot is unsupported. Use verified `mailctl backup` recovery sets and coordinated PostgreSQL WAL/PITR for server recovery. Schema tables: `messages`, `message_tags`, `bodies`, `mailboxes`, `sync_issues`, `meta_mail`, `action_queue`, `messages_fts` (FTS5), plus E4-I `optional_jobs`/`attachment_transfers` and the private native attachment cache. `mergeServerDelta` does per-column targeted UPDATE (never whole-row overwrite) respecting per-field dirty sets (F1). `enqueueOptimisticEdit` wraps the edit + op in ONE transaction — `transactionBatch` when the shell advertises it, else the legacy BEGIN/COMMIT exec path until the native flip (F5 atomicity). Version watermark tracked in `messages.version`; dirty fields in `messages.dirty_fields` (JSON array).
 - `OfflineStore` exposes the native encrypted mailbox cache. Admission requires the primary authenticated account, native transaction capabilities and the server’s effective offline grant.
-- `caps.ts` — Offline capability gate (#2a). `cappedWindow(userDays, caps)` — returns `Math.min(userDays ?? caps.maxOfflineDays, caps.maxOfflineDays)` clamped to 0 when `caps.allowed=false`; the single place that applies the policy cap. Consumed by `routes/settings/+page.svelte` (offline storage card, computed once as `$derived(cappedWindow(offlineWindowDays, offlineCaps))`). Pure function; tested.
+- `caps.ts` parses offline capabilities. `cappedWindow` clamps a requested duration for comparison with the policy cap. Native sync reads the policy directly.
 - Tests: `store.test.ts` (in-memory fakeDb mock, 5 tests covering availability, upsert/list/search, F1 column-level LWW merge, F4 stale-delta skipping, F5 transactional outbox rollback).
 - `profile.ts` — **offline #3 Task A1** crypto-profile discovery. `CryptoProfile = 'standard' | 'SMx'`; `fetchCryptoProfile(): Promise<CryptoProfile>` — fetches `/.well-known/setjoin` (same-origin), reads `doc.crypto_profile`, returns `'SMx'` when the value is `'smx'` (case-folded), `'standard'` on any error or unknown value. Consumed by the native offline store key-derivation path (selects AES-256-CBC for standard, SM4 for SMx). Plain browser callers get `'standard'` (offline store is native-only). No tests needed beyond the type guard — pure mapping, no branching logic beyond the one toLowerCase comparison.
 - `sync.ts` maps wire metadata and implements field-level merge rules. Explicit Resync goes through `refreshOfflineMail` and the registered mailbox coordinator. A user refresh honors the network ceiling even when automatic background work is disabled.
 - `state.svelte.ts` — sync phase machine (Svelte 5 `$state`). `offline` singleton: `phase` (idle/provisioning/syncing/error), `progress`, `errorMessage`, `autoMergedCount`, `lockState`/`enrolled`/`needsUnlock`/`controlsActive`/`effectiveOffline`. Methods: `setSyncPhase`, `setSyncProgress`, `setSyncError`, `notifyAutoMerged`, `setLockState`, `setWorkOffline`, `announce`, `refreshIssueCount`. Consumed by `sync.ts` (dynamic import, keeps sync.ts runes-free), OfflineStatus, BiometricUnlock, SyncIssuesInspector.
-- Tests: `sync.test.ts` (5 tests: window-cutoff metadata props, eviction, F2 write-barrier SKIP, autoMerged tally + aggregate notify, no-merge no-op); `state.test.ts`.
-- `readpath.ts` — offline read-path selector (offline #1a Task 16/19). `loadList({limit, offset?})` → `ListRow[]`: routes to `store.listByReceivedDesc` when `offline.effectiveOffline`, otherwise `emailQuery`+`emailGet`. `searchList(query, limit)` → `string[]`: routes to `searchOffline` (FTS5 MATCH) when offline, otherwise `emailQuery`. One tested swap point; no scattered `if (offline)` in callers. Tests: `readpath.test.ts`.
+- Tests: `sync.test.ts` (5 tests: window-cutoff metadata props, eviction, F2 write-barrier SKIP, autoMerged tally + aggregate notify, no-merge no-op); `state.svelte.test.ts`.
+- `readpath.ts` provides `loadList` and `searchList` for local Inbox projections only. The native store joins message tags and intersects FTS matches before sorting and pagination. Lease checks fence the asynchronous reads. Tests use in-memory SQLite in `readpath.test.ts`.
 - `biometric.ts` — vault unlock/lock/idle-relock (offline #1a Task 17c). `isBiometricEnrolled()`, `unlockMail()` → `'ok'|'failed'|'cancelled'` (dispatches `vault.unlockBiometric()` when enrolled, else OS-keystore `vault.open()`), `lockMail()`, `installIdleRelock(minutes, onRelock)` → disposer. All inert on plain browser (`isOfflineAvailable()` guard). Tests: `biometric.test.ts`.
-- `window.ts` — single-sourced offline-window enum (#1a §7, consolidated in #1b): `OfflineWindow` (`7d|30d|90d|180d|365d|all`), `OFFLINE_WINDOWS`, `DEFAULT_OFFLINE_WINDOW` (`30d`), plus `windowDays`/`cutoffMillis`/`windowLabelKey`/`isOfflineWindow`. Bounds the native cache only (browser = online-only). The MAM-cap clamp lives in `caps.ts` `cappedWindow` (the single source); the old `effectiveWindowDays` was removed.
+- `window.ts` — single-sourced offline-window enum (#1a §7, consolidated in #1b): `OfflineWindow` (`7d|30d|90d|180d|365d|all`), `OFFLINE_WINDOWS`, `DEFAULT_OFFLINE_WINDOW` (`30d`), plus `windowDays`/`cutoffMillis`/`windowLabelKey`/`isOfflineWindow`. Used for saved preferences and storage estimates.
 - `leader.ts`, `reconcile.ts`, `search.ts` — `withSyncOwnership` (Web Locks); conflict helpers (`newTempId`/`resolveId`/`recordSyncIssue`/`listSyncIssues`/`clearSyncIssue`); `searchOffline` (FTS5). Each has a colocated `*.test.ts`.
 - `wipe.ts` handles [targeted cleanup](#device-cleanup-and-sign-in) and keeps the original device and session bound through acknowledgment and logout. The native-only caps listener closes admission during authenticated JMAP discovery on mount, `capsChanged` and reconnect, then publishes the refreshed `effectiveCapabilities.offline` for the same primary mailbox.
 - **Storage-UI libs (offline #1b):**
@@ -1681,7 +4065,7 @@ existing controls. Never run an older unscoped reader on a marked queue.
   - [SyncIssuesInspector](src/lib/components/SyncIssuesInspector.svelte) shows eligible personal conflicts. Only one action can own a row at a time. Discard requires explicit confirmation. See [component tests](src/lib/components/SyncIssuesInspector.test.ts).
   - **`WatermarkOverlay.svelte` (offline #2b)** — tiled text watermark overlay (user email × date). Mounted as an absolute overlay inside `ReadingPane`; gated on `isNative() && caps.offline.watermark`. `aria-hidden=true`, `pointer-events:none`, `user-select:none` — purely decorative, invisible to AT and screen-capture tools (DLP deterrent only; not a security control). Tests: `WatermarkOverlay.test.ts`.
 - **Lock arc + idle-relock wiring** (`routes/inbox/+page.svelte`, offline #1a Task 19): `$effect` installs `installIdleRelock(15, ...)` when `offline.controlsActive`; onRelock calls `lockMail()` + `offline.setLockState('locked')` + `offline.announce('offline.live.relocked')`; disposer returned from `$effect` tears it down on destroy. `BiometricUnlock` is the gate — the full mail body (MailSidebar/MessageList/ReadingPane) renders only when `!offline.needsUnlock`. Gate is purely presentational; the JMAP client is unaffected.
-- **Read-path wiring** (`src/lib/stores/inboxStore.svelte.ts`, offline #1a Task 19): `InboxStore.loadEmails()` routes through `loadList`/`searchList` (from `$lib/offline/readpath`) when `offline.effectiveOffline` and the view is inbox with no tag filter; maps `ListRow[]` to minimal `Email[]` for the list (full body fetched on open). The scheduled/Snoozed views remain online-only in #1a. The online standard path is unchanged.
+- **Read-path wiring** (`src/lib/stores/inboxStore.svelte.ts`, offline #1a Task 19): `InboxStore.loadEmails()` routes through `loadList`/`searchList` (from `$lib/offline/readpath`) when disconnected or working offline and the view is inbox with no tag filter; maps `ListRow[]` to minimal `Email[]` for the list. This legacy index covers headers and previews. Opening a local row skips JMAP body and conversation requests. The scheduled/Snoozed views remain online-only in #1a. The online standard path is unchanged.
 - **e2e** (`e2e/offline-mail.spec.ts`): two always-run browser assertions (no `work-offline-toggle`, no unlock gate on plain browser); full native-shell flow skipped unless `SETJOIN_NATIVE_E2E` env is set (requires the native-shell harness — follow-up for #2a). Both plain-browser assertions also depend on a live gateway (`baseURL: localhost:8080`) — flagged as a follow-up in TODOS.md.
 
 **Mail helpers (`src/lib/mail/`):**
@@ -1708,6 +4092,156 @@ existing controls. Never run an older unscoped reader on a marked queue.
 
 - All JMAP domain types: `Email` (incl. A2 `flagDueAt`/`flagReminderAt`), `Mailbox`, `Calendar`, `CalendarEvent` (incl. `valarm?: EventAlarm[]` reminder alerts), `EventAlarm` (`{trigger, action?}`), `AddressBook`, `ContactCard` (with ARCH-004 `addresses?: DirectoryAddress[]` for GAL/directory cards), `DirectoryAddress` (`{email, type, isPrimary}`), `Task`, `Identity`, `JmapSession`, `FreeSlot`, `QuickStep`/`QuickStepAction` (A2), etc. `JmapMethodName` includes `QuickStep/{get,set,apply}`.
 
+#### ERP warehouse stock reconciliation (T40)
+
+[`erpCardT40.ts`](src/lib/erp/erpCardT40.ts) and its
+[synthetic tests](src/lib/erp/erpCardT40.test.ts) define a Stage-0 pure
+synthetic TypeScript ERP boundary model. It stays default-OFF with
+`enabled: false`, `g0Status: 'no-go'` and `liveVerification: 'pending'`.
+
+Each read covers one company, product and warehouse. The synthetic warehouse
+keeper needs a current grant for each requested location. Grants expire at
+the start of the stated day. Quantities use safe whole counts of the T37
+base unit. The model groups rows by location, lot and owner and omits cost.
+A complete empty read yields zero totals. Invalid or unauthorized evidence
+returns `null`. A second receipt must reproduce the same scope and rows.
+
+Separate same-order and different-order fixtures bind two frozen movement
+receipts to one interleaving and check an independent readback. The T10
+observation of 5 on hand, 8 reserved and −3 available stays in frozen
+evidence. Reconciliation reports the product rule separately. The reservation
+preview blocks overbooking even while policy is undecided and never authorizes execution.
+T10 and T37 integration and acceptance remain pending. T41 picking is outside
+this model. There is no live server, UI, database, Odoo or migration execution.
+
+#### Agent authorization and approval policy (W06, #896)
+
+The [pure Stage-0 contract](src/lib/acceptance/webmail06ApprovalPolicy.ts)
+and [synthetic tests](src/lib/acceptance/webmail06ApprovalPolicy.test.ts)
+limit task recovery to preview and pair the 11 raw scopes with localized labels.
+Independent review requires a current pending request, a distinct assigned
+approver and scopes covered by the active grant, client and policy. Missing
+evidence denies review. Live enforcement of this independent review model
+remains pending. The separate Agent Access switch defaults on for new
+installations per [ARCH-039](../docs/adr/ARCH-039-agent-access-door.md).
+Its badge and switch reflect the current organization setting.
+
+The existing [agent routes](src/routes/agent/) resume only a preview. A
+mismatched action ID or expired request cannot be submitted. OAuth handoff
+distinguishes approval, denial, cancelled verification and unknown results.
+Users can cancel verification after dismissing a passkey prompt. Both decision
+pages lock submissions after transport timeouts, HTTP 502 or 504, or an
+explicit unknown-outcome 503, including the headerless OAuth response.
+Confirmation compares the route UUID in lowercase with the canonical preview ID.
+The decision receipt must match that preview ID and the submitted decision.
+Approval accepts `executed`, `awaiting_org_approval` or `failed`. Rejection accepts
+only `rejected`. Empty, malformed or mismatched 2xx replies keep both actions
+locked until a fresh status read.
+[Connected Agents](src/routes/settings/connected-agents/+page.svelte) identifies
+the client and grant ID before revocation. [Sharing](src/routes/settings/sharing/+page.svelte)
+identifies calendar IDs and group or department references. Both mailbox
+entry points use [MailboxDelegates](src/lib/components/MailboxDelegates.svelte)
+to list only primary mailbox permissions. One DELETE removes all permissions
+for that user on the primary mailbox. Always confirm removal, even if the
+overview shows one permission, since a concurrent grant can change the list.
+Reload the overview after removal.
+
+Isolated Chromium 151 component checks for #896 found no deletion on three
+consecutive Enter presses. The dialog held focus and Escape returned it to
+the row. At 320 CSS pixels all seven approval tabs were selectable. The
+client, grant and audit regions each accepted Tab, showed keyboard focus,
+scrolled to the last column with ArrowRight and allowed Tab to leave.
+With 51 grants and 101 audit entries the second pages each showed one row.
+Clicking each of the 11 policy and client labels toggled its checkbox once.
+With text enlarged to 200% in English, Chinese and German, the confirmation
+and consent cards wrapped long values and actions at 320, 390 and 1280 px.
+Firefox, WebKit and live-stack verification remain outstanding.
+
+#### Identity review
+
+The [console](src/lib/components/admin/identity/IdentityModelConsole.svelte)
+and the compact task selector share [section links](src/lib/components/admin/identity/sections.ts).
+The bare root opens authentication methods. `?section=overview` opens the model.
+A route change starts a fresh read even on return to the same ID. Conflict
+opinions belong to that selection. A failed decision retains evidence and
+blocks another decision until a successful recheck. Audit export uses the
+loaded rows matching local filters under the applied server query.
+
+Array reads follow empty pages until a row or end of results, failing on
+loops or after ten continuations. Source edits invalidate the planned
+document. Save requires matching source keys, the full planned JSON content (ignoring
+object key order) and the update generation
+when replacing a draft. Transition previews must match the person, mode
+and target link. The browser handoff opens the sign-in form at `/`.
+In isolated Chromium with a synthetic TOTP response, sign-in landed on
+`/apps` and left the original dialog open. Return manually after MFA.
+The server verifies the challenge. The console rechecks the live transition
+and elevation before submission. Requests require both cached and live preview
+expiries to be valid calendar timestamps in the future.
+[Component tests](src/routes/admin/(identity)/identity/identity.test.ts)
+exercise these flows with synthetic data.
+
+#### Identity sources, people and conflicts (W20, #910)
+
+[`webmail20IdentitySources.ts`](src/lib/acceptance/webmail20IdentitySources.ts)
+and its [synthetic tests](src/lib/acceptance/webmail20IdentitySources.test.ts)
+form a pure TypeScript Stage-0 contract. Fresh selection and input snapshots
+bind details, failed-decision rechecks, source plans and transition handoffs.
+The model blocks ambiguous UPN/email matches and requires explicit approval
+for the reviewed link candidate. It also separates loaded audit rows from
+pending queries and retirement from pause or resume. Identity flags stay
+default-OFF. The [console](#identity-review) has separate UI coverage.
+Live MFA and production rollout remain outside the synthetic checks.
+
+#### Controlled acceptance requests by scenario (J06, #1056)
+
+[`scenarioAcceptanceRequest.ts`](src/lib/acceptance/scenarioAcceptanceRequest.ts)
+is a pure TypeScript model with synthetic fixtures. Each named combination
+needs distinct synthetic, controlled-device and representative-environment
+runs valid through the review day, owner sign-off and independent review.
+Missing evidence, unexplained differences and stale receipts keep it pending.
+Even `ready-to-request` leaves approval, switching and publishing OFF.
+Live server authorization and receipt verification, UI integration, device
+runs and representative comparisons remain unverified.
+
+#### Migration exit drill and source retention (H14, #1199)
+
+[`exitDrillRetentionManifest.ts`](src/lib/migration/exitDrillRetentionManifest.ts)
+is a pure, default-OFF Stage 0 model with [synthetic tests](src/lib/migration/exitDrillRetentionManifest.test.ts).
+Every source ID needs a verified export and exactly one disposition. Each
+unmigrated object needs an approved read-only evidence path, unchanged access,
+an owner and a renewal date valid through the review day. An exit request
+also requires stop and recovery receipts within the rollback limit, rejection
+of a late write from an old device and a historical permissions check.
+Admin and member reviews can still record observation or rollback after a
+failed drill. No outcome recommends retirement, authorizes writes or retires the source.
+
+Live server enforcement, review UI, device replay and isolated OneDrive and
+Teams comparisons remain pending. Obtain separate migration authorization
+from mail tooling and retain redacted steps, reference and observed results,
+differences, approved decisions and both reviewers' conclusions.
+
+#### ERP T22 service quote confirmation (US022)
+
+[`erpCardT22.ts`](src/lib/erp/erpCardT22.ts) is a Stage-0 pure synthetic
+TypeScript ERP boundary model with [synthetic tests](src/lib/erp/erpCardT22.test.ts).
+It stays default-OFF (`enabled: false`, `g0Status: 'no-go'`,
+`liveVerification: 'pending'`). Execution remains on hold.
+
+Each side supplies a synthetic `home(sale)` installation list, one company,
+USD, en_US, no demo data and two services invoiced on ordered quantity.
+Draft and sent quotes become sales orders ready to invoice. A new command
+on the confirmed draft and a read-only attempt must each leave the quote
+unchanged. Both sides must match the business key, revision, receipt,
+invoice status, complete line set and USD 99.98 untaxed plus 10.00 tax
+for a total of 109.98. A mismatch allows one correction within this slice.
+A second failure pauses comparison.
+
+No live server, UI, database, Odoo or migration runs occur. T38 and inventory
+integration remain out of scope. Acceptance still requires T21, independent
+G0 GO from the original owner, release of US022, approval of the G1 definition
+and a live comparison using both actual installation lists and fixtures.
+
 ---
 
 ## 5. Work Guidance
@@ -1717,6 +4251,7 @@ existing controls. Never run an older unscoped reader on a marked queue.
 - **Error states are required**: every async operation needs a loading state (disable buttons, show spinner/skeleton), error state (user-facing message — fact + next step, no jargon, no raw Go errors; `<ErrorFallback>` for boundary crashes and `AdminUnavailableState` for admin 404/503), and success feedback.
 - **Loading states**: primary app and admin list/table views use `<ListSkeleton>` (`role="status"`, `aria-busy="true"`, localized `loading.*` copy); `<Spinner>` stays scoped to compact inline, button, and modal activity. Every async op disables buttons and prevents duplicate submissions.
 - **Zero native popups & unsaved-changes guard (#698)**: `alert`/`confirm`/`prompt` (and `window.*`/`globalThis.*`) are banned in production code by `eslint.config.mjs` (pinned by `no-native-popups.rule.test.ts`); confirmations use `Dialog` / `ConfirmDestructive`, notifications use `showToast()`, and dirty Settings/Admin forms use `useUnsavedGuard` + `UnsavedGuardDialog` (`$lib/composables/unsaved-guard.svelte.ts`) over `beforeNavigate` + `beforeunload`.
+- **Svelte safety ESLint guards (#1513 retro)**: `eslint.config.mjs` bans `svelte/reactivity/window` across `src/` (prevents eager `DevicePixelRatio` → `window.matchMedia()` crashes in jsdom/headless environments) and flags Svelte 5 runes (`$state`, `$derived`, `$effect`, `$props`, `$bindable`, `$inspect`) inside plain `.js/.mjs/.ts` files (pinned by `svelte-safety-guards.rule.test.ts`).
 - **Form validation**: all fields need HTML5 attributes (`maxlength`, `required`, `type`) + JS validation via `$lib/validation.ts`. Limits documented with source (RFC, DB column, config).
 - **Voice**: sentence case; verb-first buttons; act-then-undo toasts (not confirm dialogs) for reversible actions; dialogs only for irreversible admin actions with concrete consequence copy; no emoji in chrome; 24h clock.
 - **Admin RBAC**: never rely on hiding a UI element as the security boundary. The gateway enforces permissions; the SPA merely avoids showing unauthorized options.
@@ -1846,8 +4381,12 @@ Visual parity: check at 360/768/1024/1440px widths, light + dark theme, EN + 中
 
 ## 7. Child DOX Index
 
+- [Notes pages and sharing](#notes-sharing) covers the editor, page hierarchy and live access changes.
+
 - `DESIGN.md` — the **design contract** for this area: ratifies the M0–M9 decisions (flat-over-glass, indigo-only accent `#4A50D0`, the 4px grid, IBM Plex Sans plus system-first CJK and physically sharded self-hosted Noto fallback, the dot+colour+icon status convention, the AA `--text-caption` rule, the documented inline-style exceptions, and the token-only contract extended to spacing). The "why" behind `src/lib/theme/`.
-- [Browser checks](e2e/DOX.md) cover [All Mail](e2e/DOX.md#all-mail-924), [inbox navigation and drafts](e2e/DOX.md#inbox-and-draft-checks-902), [continuation documents](e2e/DOX.md#continuation-document), [calendar import receipts](e2e/DOX.md#calendar-import-receipts), [migration receipts](e2e/DOX.md#migration-receipts), isolated user sessions, [recipient downloads and two-client read synchronization](e2e/DOX.md#recipient-mail-and-read-synchronization), the admin route catalog, [personal and admin rule previews](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), approval workflows, live worker phases, [source discovery, first attempts and report counts](e2e/DOX.md#stack), [stack cleanup and self-tests](e2e/DOX.md#local-stack-checks), [static asset failure diagnostics](e2e/DOX.md#fail-closed-browser-guard--eslint-rules), [single-attempt onboarding](e2e/DOX.md#first-boot-onboarding), [matrix timing](e2e/DOX.md#ci-posture--graduation-criteria), [offline nightly review](e2e/DOX.md#offline-nightly-review), [service-worker warm reloads](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), and gated evidence.
+- [Browser evidence](e2e/DOX.md#same-revision-candidate-review) separates repeatability on one candidate from scheduled stability.
+- [Office history verification](e2e/DOX.md#live-stack-gated-specs) covers cross-editor lock exclusion and recovery.
+- [Browser checks](e2e/DOX.md) cover [All Mail](e2e/DOX.md#all-mail-924), [inbox navigation and drafts](e2e/DOX.md#inbox-and-draft-checks-902), [team actions](e2e/DOX.md#team-actions-901), [continuation documents](e2e/DOX.md#continuation-document), [calendar import receipts](e2e/DOX.md#calendar-import-receipts), [migration receipts](e2e/DOX.md#migration-receipts), [assessment and mailbox operations](e2e/DOX.md#assessment-and-mailbox-operations), isolated user sessions, [recipient downloads and two-client read synchronization](e2e/DOX.md#recipient-mail-and-read-synchronization), the admin route catalog, [personal and admin rule previews](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), approval workflows, live worker phases, [source discovery, first attempts and report counts](e2e/DOX.md#stack), [stack cleanup and self-tests](e2e/DOX.md#local-stack-checks), [static asset failure diagnostics](e2e/DOX.md#fail-closed-browser-guard--eslint-rules), [single-attempt onboarding](e2e/DOX.md#first-boot-onboarding), [merge queue and matrix timing](e2e/DOX.md#ci-posture--graduation-criteria), [offline nightly review](e2e/DOX.md#offline-nightly-review), [service-worker warm reloads](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), and gated evidence.
 - [UI primitives](src/lib/components/ui/DOX.md) define keyboard regions, focus behavior, [input descriptions](src/lib/components/ui/DOX.md#forms) and dialog contrast during entry. Mail rows keep their independent controls inside the gridcell.
 - `src/lib/components/ui/AGENTS.md` — the setjoin UI primitive library (`src/lib/components/ui/`): Button, IconButton, Input, Select, Checkbox, Switch, Radio, Textarea, Tag, Badge, Avatar, Card, Tabs, SidebarItem, Menu, Tooltip, Resizer, SplitPane, Dialog, ConfirmDestructive, Toast/toast service, Spinner, ListSkeleton, Progress, EmptyState, Pagination, DateTimePicker, Table, Slider, plus helper modules (avatarHash, tag colors, table sort, pagination math, splitMath, datetime utils, tooltipPosition, toasts service). Token-only styling, scoped styles, Vitest tests.
 - `src/lib/components/mail/` — M3 mail-kit presentational components: `MailRow` (3-line row + hover action cluster), `MailSidebar` (7 fixed views + tag tree), `MessageList` (threaded/flat list shell), `ReadingPane` (toolbar + body + inline reply), `MessageCard` (one collapsible conversation card; owns body render + attachment preview dialog), `SenderCard` (sender people-pane popover). Built on M1 primitives; emit intent via callbacks; receive all data via props.

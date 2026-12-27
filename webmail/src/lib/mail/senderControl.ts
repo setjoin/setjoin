@@ -1,3 +1,4 @@
+import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { httpRequest, typedFetch } from '$lib/http';
 
 export type SenderControlAction =
@@ -29,7 +30,13 @@ function query(target: SenderControlTarget): string {
 }
 
 export async function readSenderControl(target: SenderControlTarget, signal?: AbortSignal): Promise<SenderControlState> {
-	return typedFetch<SenderControlState>(`/api/settings/sender-control?${query(target)}`, { signal });
+	const login = mailLoginSignal();
+	const current = signal ? AbortSignal.any([login, signal]) : login;
+	const result = await typedFetch<SenderControlState>(`/api/settings/sender-control?${query(target)}`, {
+		signal: current, stillCurrent: () => !current.aborted
+	});
+	current.throwIfAborted();
+	return result;
 }
 
 export async function applySenderControl(

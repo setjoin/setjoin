@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Mailbox } from '$lib/types/jmap';
 import { ComposeStore, MAX_ATTACH_BYTES, INLINE_IMAGE_TYPES, SubmissionMarkerError, type EditorHandle } from './composeStore.svelte';
-import { galSearch, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet } from '$lib/jmap/client';
+import { galSearch, contactQuery, contactGet, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { assertQueueInput } from '$lib/offline/personalQueueRecords';
 import { mailDraftOpen, mailDraftReplace } from '$lib/mail/mailDraft';
@@ -14,7 +14,8 @@ import { recordSend, removeRecipient, suggestRecipients } from '$lib/utils/conta
 // mock both so the transitions are controllable. Other client exports the store
 // touches stay inert stubs.
 let login = 1;
-vi.mock('$lib/offline/personalSession', () => ({
+vi.mock('$lib/offline/personalSession', async (original) => ({
+	...await original<typeof import('$lib/offline/personalSession')>(),
 	captureMailLogin: () => {
 		const ticket = login;
 		return () => ticket === login;
@@ -25,6 +26,8 @@ const guarded = { onlineOnly: true, current: expect.any(Function) };
 vi.mock('$lib/jmap/client', async (original) => ({
 	...await original<typeof import('$lib/jmap/client')>(),
 	galSearch: vi.fn(async () => []),
+	contactQuery: vi.fn(async () => ({ ids: [] })),
+	contactGet: vi.fn(async () => []),
 	loadSession: vi.fn(async () => ({})),
 	sha256Hex: vi.fn(async () => 'sha-default'),
 	putBlob: vi.fn(async () => undefined),
@@ -46,7 +49,8 @@ vi.mock('$lib/stores/contactGroups', async () => {
 	return { contactGroups: writable([]), expandGroup: vi.fn() };
 });
 
-vi.mock('$lib/utils/contactRanking', () => ({
+vi.mock('$lib/utils/contactRanking', async (original) => ({
+	...await original<typeof import('$lib/utils/contactRanking')>(),
 	suggestRecipients: vi.fn(() => []),
 	removeRecipient: vi.fn(),
 	recordSend: vi.fn(),
@@ -376,13 +380,21 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		expect(c.suggestionCount()).toBe(4);
 	});
 
-	it('pickContact appends the contact to the target field and closes the dropdown', () => {
+	it('pickContact appends a validated directory contact to the target field and closes the dropdown', async () => {
+		vi.useFakeTimers();
 		const c = new ComposeStore();
-		c.galTarget = 'to';
-		c.galShow = true;
-		c.pickContact({ displayName: 'Carol', email: 'carol@x.test' } as never);
+		vi.mocked(galSearch).mockResolvedValueOnce([{ id: 'c1', displayName: 'Carol', email: 'carol@x.test' }]);
+		c.to = 'carol';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
+		c.pickContact(c.galResults[0]);
 		expect(c.to).toBe('Carol <carol@x.test>');
 		expect(c.galShow).toBe(false);
+
+		// Unvalidated directory card is refused.
+		c.to = '';
+		c.pickContact({ id: 'stale', displayName: 'Stale', email: 'stale@x.test', source: 'directory' });
+		expect(c.to).toBe('');
 	});
 
 	it('debounces GAL search, exposes success and failure, and handles short queries locally', async () => {
@@ -398,7 +410,7 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		expect(c.groupSuggestions).toHaveLength(1);
 		c.onGalInput('cc', 'alice');
 		await vi.advanceTimersByTimeAsync(200);
-		expect(galSearch).toHaveBeenCalledWith('alice', 10);
+		expect(galSearch).toHaveBeenCalledWith('alice', 10, expect.any(AbortSignal));
 		expect(c.galResults).toHaveLength(1);
 		expect(c.galError).toBe(false);
 
@@ -415,21 +427,31 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		expect(c.galShow).toBe(false);
 	});
 
-	it('picks group, cache, and GAL options by their flat dropdown index', async () => {
+	it('picks group, personal, cache, and validated GAL options by their flat dropdown index', async () => {
+		vi.useFakeTimers();
 		const c = new ComposeStore();
-		c.groupSuggestions = [{ id: 'g1', name: 'Team' }] as never;
-		c.cacheSuggestions = [{ name: 'Cached', email: 'cached@x.test' }] as never;
-		c.galResults = [{ displayName: 'Directory', email: 'dir@x.test' }] as never;
+		contactGroups.set([{ id: 'g1', name: 'Team', memberCount: 1 }]);
+		vi.mocked(contactQuery).mockResolvedValueOnce({ ids: ['p1'] });
+		vi.mocked(contactGet).mockResolvedValueOnce([{ id: 'p1', displayName: 'Personal', email: 'personal@x.test' }]);
+		vi.mocked(suggestRecipients).mockReturnValue([{ name: 'Cached', email: 'cached@external.test', count: 1, source: 'external' }]);
+		vi.mocked(galSearch).mockResolvedValueOnce([{ id: 'd1', displayName: 'Directory', email: 'dir@x.test' }]);
 		vi.mocked(expandGroup).mockResolvedValue([{ name: 'Group User', email: 'group@x.test' }] as never);
+
+		c.to = 'team';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
 
 		await c.pickAt(-1);
 		await c.pickAt(0);
 		expect(c.to).toBe('Group User <group@x.test>');
 		c.galShow = true;
 		await c.pickAt(1);
-		expect(c.to).toContain('Cached <cached@x.test>');
+		expect(c.to).toContain('Personal <personal@x.test>');
 		c.galShow = true;
 		await c.pickAt(2);
+		expect(c.to).toContain('Cached <cached@external.test>');
+		c.galShow = true;
+		await c.pickAt(3);
 		expect(c.to).toContain('Directory <dir@x.test>');
 		await c.pickAt(99);
 	});
@@ -464,16 +486,21 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		c.galQuery = 'other';
 		const event = { stopPropagation: vi.fn() } as unknown as Event;
 		c.forgetSuggestion('reply@x.test', event);
-		expect(removeRecipient).toHaveBeenCalledWith('reply@x.test');
+		expect(removeRecipient).toHaveBeenCalledWith('reply@x.test', null);
 		expect(event.stopPropagation).toHaveBeenCalled();
 		expect(c.galShow).toBe(true);
 	});
 
 	it('handles keyboard navigation wraparound, selection, escape, and inactive targets', async () => {
+		vi.useFakeTimers();
 		const c = new ComposeStore();
-		c.galTarget = 'to';
-		c.galShow = true;
-		c.galResults = [{ email: 'one@x.test' }, { email: 'two@x.test' }] as never;
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: '1', email: 'one@x.test' },
+			{ id: '2', email: 'two@x.test' },
+		]);
+		c.to = 'one';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
 		const key = (value: string, shiftKey = false) => ({ key: value, shiftKey, preventDefault: vi.fn() } as unknown as KeyboardEvent);
 		c.onGalKeydown('to', key('ArrowUp'));
 		expect(c.galActive).toBe(0);
@@ -492,11 +519,11 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 
 	it('uses fallback contact addresses, ignores addressless cards, and writes all targets', () => {
 		const c = new ComposeStore();
-		c.pickContact({ displayName: 'Nobody' } as never);
+		c.pickPersonalContact({ id: '0', displayName: 'Nobody' });
 		expect(c.to).toBe('');
 		for (const target of ['to', 'cc', 'bcc', 'replyTo'] as const) {
 			c.galTarget = target;
-			c.pickContact({ emails: [{ address: `${target}@x.test` }] } as never);
+			c.pickPersonalContact({ id: target, emails: [{ type: 'work', address: `${target}@x.test` }] });
 		}
 		expect(c.to).toBe('to@x.test');
 		expect(c.cc).toBe('cc@x.test');
@@ -554,39 +581,689 @@ describe('ComposeStore.mentionRecipient (@-mention in the body)', () => {
 });
 
 describe('ComposeStore.buildSubmission (slice 2b)', () => {
-	it('builds the envelope + scheduled-send + tag-on-send + S/MIME intents', () => {
+	it.each(['smime', 'pgp', 'ome', 'purview'] as const)('never stages or falls back to plaintext for unavailable %s', async mode => {
+		vi.clearAllMocks();
+		const c = new ComposeStore();
+		c.encryptionMode = mode;
+		c.mailboxes = MAILBOXES;
+		c.to = 'a@example.test';
+		c.bodyText = 'secret';
+		const code = mode === 'smime' ? 'missing' : 'unsupported';
+		expect(() => c.buildMsg(null)).toThrow(code);
+		expect(() => c.buildSubmission('E9', '', 'now', 30)).toThrow(code);
+		await expect(c.saveDraft(null, '')).resolves.toBe('skipped');
+		await expect(c.createAndSubmit(null, '', 'now', 30)).rejects.toMatchObject({ operation: 'send', code });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		c.switchSenderMailbox('shared');
+		expect(c.encryptionMode).toBe(mode);
+	});
+	it('omits envelope so server preserves to/cc/bcc, and carries scheduled-send + tag-on-send + S/MIME intents', ({ onTestFinished }) => {
 		const c = new ComposeStore();
 		c.fromEmail = 'me@corp.test';
 		c.to = 'a@x.test, b@y.test';
-		c.scheduledAt = '2030-01-01T09:00';
+		c.cc = 'c@x.test';
+		c.bcc = 'b@secret.test';
+		c.scheduledAt = '2024-06-15T09:00';
 		c.sendTags = ['tag1', 'tag2'];
 		c.smimeSign = true;
-		c.smimeEncrypt = true;
+		c.encryptionMode = 'smime';
+		vi.setSystemTime(new Date('2024-06-15'));
+		onTestFinished(() => { vi.useRealTimers(); });
+		c.certificates = [{ issuedAt: '2024-06-14', expiresAt: '2024-06-16', isDefault: true }];
+
+		const msg = c.buildMsg(null, 'fallback@corp.test');
+		expect(msg.from).toEqual([{ email: 'me@corp.test' }]);
+		expect(msg.to).toEqual([{ email: 'a@x.test' }, { email: 'b@y.test' }]);
+		expect(msg.cc).toEqual([{ email: 'c@x.test' }]);
+		expect(msg.bcc).toEqual([{ email: 'b@secret.test' }]);
 
 		const sub = c.buildSubmission('E9', 'fallback@corp.test', 'custom', 42);
 
 		expect(sub.emailId).toBe('E9');
-		expect(sub.envelope).toEqual({
-			mailFrom: { email: 'me@corp.test' },
-			rcptTo: [{ email: 'a@x.test' }, { email: 'b@y.test' }],
-		});
+		expect(sub.envelope).toBeUndefined();
 		expect(sub.onSendUndoWindowSeconds).toBe(42);
-		expect(sub.sendAt).toBe(new Date('2030-01-01T09:00').toISOString());
+		expect(sub.sendAt).toBe(new Date('2024-06-15T09:00').toISOString());
 		expect(sub.onSuccessUpdateEmail).toEqual({ '#E9': { 'keywords/$tag1': true, 'keywords/$tag2': true } });
 		expect(sub.signSMIME).toBe(true);
 		expect(sub.encryptSMIME).toBe(true);
 	});
 
-	it('omits sendAt for scheduleMode=now, and the tag/S-MIME fields when unset; falls back to userEmail', () => {
+	it('omits sendAt for scheduleMode=now, and the tag/S-MIME/envelope fields when unset; buildMsg falls back to userEmail', () => {
 		const c = new ComposeStore();
 		c.to = 'a@x.test';
-		c.scheduledAt = '2030-01-01T09:00'; // ignored because scheduleMode is 'now'
+		c.scheduledAt = '2024-06-15T09:00'; // ignored because scheduleMode is 'now'
+		const msg = c.buildMsg(null, 'fallback@corp.test');
+		expect(msg.from).toEqual([{ email: 'fallback@corp.test' }]);
 		const sub = c.buildSubmission('E1', 'fallback@corp.test', 'now', 30);
-		expect((sub.envelope as { mailFrom: { email: string } }).mailFrom.email).toBe('fallback@corp.test');
+		expect(sub.envelope).toBeUndefined();
 		expect(sub.sendAt).toBeUndefined();
 		expect(sub.onSuccessUpdateEmail).toBeUndefined();
 		expect(sub.signSMIME).toBeUndefined();
 		expect(sub.encryptSMIME).toBeUndefined();
+	});
+});
+
+describe('ComposeStore A05 recipient resolution & disambiguation', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.mocked(galSearch).mockReset().mockResolvedValue([]);
+		vi.mocked(contactQuery).mockReset().mockResolvedValue({ ids: [] });
+		vi.mocked(contactGet).mockReset().mockResolvedValue([]);
+		vi.mocked(suggestRecipients).mockReset().mockReturnValue([]);
+		contactGroups.set([]);
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it('searches only the edited entry and submits the selected primary address between existing recipients', async () => {
+		const c = new ComposeStore();
+		vi.mocked(contactQuery).mockResolvedValueOnce({ ids: ['c1', 'c2'] });
+		vi.mocked(contactGet).mockResolvedValueOnce([
+			{ id: 'c1', displayName: 'Lee, Alex', email: 'other@example.test' },
+			{ id: 'c2', displayName: 'Lee, Alex', emails: [
+				{ type: 'home', address: 'secondary@example.test' },
+				{ type: 'work', address: 'chosen@example.test', is_primary: true },
+			] },
+		]);
+		c.to = 'first@example.test, Alex, last@example.test';
+		c.onGalInput('to', c.to, c.to.indexOf(', last'));
+		await vi.advanceTimersByTimeAsync(200);
+		expect(galSearch).toHaveBeenCalledWith('Alex', 10, expect.any(AbortSignal));
+		expect(contactQuery).toHaveBeenCalledWith({ text: 'Alex' }, null, 0, 10, expect.any(AbortSignal));
+		await c.pickAt(1);
+		expect(c.confirmationSnapshot().to[1]).toEqual({
+			displayName: 'Lee, Alex', email: 'chosen@example.test', source: 'local', visibility: 'local',
+		});
+		expect(c.buildMsg(null).to).toEqual([
+			{ email: 'first@example.test' }, { email: 'chosen@example.test' }, { email: 'last@example.test' },
+		]);
+	});
+
+	it.each([
+		['to', 'A'], ['to', 'B'], ['bcc', 'A'], ['bcc', 'B'],
+	] as const)('keeps the newer group in %s when Team %s resolves first', async (field, first) => {
+		const c = new ComposeStore();
+		const a = Promise.withResolvers<Awaited<ReturnType<typeof expandGroup>>>();
+		const b = Promise.withResolvers<Awaited<ReturnType<typeof expandGroup>>>();
+		vi.mocked(expandGroup).mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise);
+		c[field] = 'prior@example.test, Team';
+		c.onGalInput(field, c[field]);
+		const pickA = c.pickGroup({ id: 'a', name: 'Team A', memberCount: 1 });
+		c.onGalInput(field, c[field]);
+		const pickB = c.pickGroup({ id: 'b', name: 'Team B', memberCount: 1 });
+		c.onGalInput('cc', 'another search');
+		if (first === 'A') {
+			a.resolve([{ name: '', email: 'a@example.test' }]);
+			await pickA;
+			expect(c[field]).toBe('prior@example.test, Team');
+			expect(c.expandingGroup).toBe(true);
+		}
+		b.resolve([{ name: '', email: 'b@example.test' }]);
+		await pickB;
+		expect(c.expandingGroup).toBe(false);
+		if (first === 'B') {
+			a.resolve([{ name: '', email: 'a@example.test' }]);
+			await pickA;
+		}
+		expect(c[field]).toBe('prior@example.test, b@example.test');
+		expect(c.confirmationSnapshot()[field][1]).toMatchObject({ source: 'group', visibility: 'members' });
+		expect(c[field === 'to' ? 'bcc' : 'to']).toBe('');
+		c.teardown();
+	});
+
+	it('invalidates a pending group even if the user restores the same query', async () => {
+		const c = new ComposeStore();
+		c.bcc = 'Team';
+		c.onGalInput('bcc', c.bcc);
+		vi.mocked(expandGroup).mockResolvedValueOnce([{ name: '', email: 'old@example.test' }]);
+		const pick = c.pickGroup({ id: 'a', name: 'Team A', memberCount: 1 });
+		c.bcc = 'Tea';
+		c.onGalInput('bcc', c.bcc);
+		expect(c.expandingGroup).toBe(false);
+		c.bcc = 'Team';
+		c.onGalInput('bcc', c.bcc);
+		await pick;
+		expect(c.bcc).toBe('Team');
+		c.teardown();
+	});
+
+	it('dismisses an active To search on a body mention and ignores a stale dropdown pick', async () => {
+		const c = new ComposeStore();
+		vi.mocked(suggestRecipients).mockReturnValue([{ name: 'Alex', email: 'alex@example.test', count: 1 }]);
+		c.to = 'Al';
+		c.onGalInput('to', c.to);
+		expect(c.suggestionCount()).toBe(1);
+		c.mentionRecipient('Bob', 'bob@example.test');
+		expect(c.galShow).toBe(false);
+		expect(c.galQuery).toBe('');
+		await c.pickAt(0);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(galSearch).not.toHaveBeenCalled();
+		expect(c.to).toBe('Al, Bob <bob@example.test>');
+	});
+
+	it('rejects a suggestion if the bound field changed outside the search', () => {
+		const c = new ComposeStore();
+		c.to = 'Al';
+		c.onGalInput('to', c.to);
+		c.to = 'other@example.test';
+		c.pickPersonalContact({ id: 'a', email: 'alex@example.test' });
+		expect(c.to).toBe('other@example.test');
+		c.teardown();
+	});
+
+	it.each([false, true])('forgetting the last suggestion cancels search (in flight=%s)', async (started) => {
+		const c = new ComposeStore();
+		const search = Promise.withResolvers<Awaited<ReturnType<typeof galSearch>>>();
+		vi.mocked(galSearch).mockReturnValueOnce(search.promise);
+		vi.mocked(suggestRecipients).mockReturnValueOnce([
+			{ name: 'Alex', email: 'alex@vendor.test', count: 1, source: 'external' }
+		]);
+		c.to = 'alex';
+		c.onGalInput('to', c.to);
+		expect(c.suggestionCount()).toBe(1);
+		if (started) await vi.advanceTimersByTimeAsync(200);
+		c.forgetSuggestion('alex@vendor.test', new Event('click'));
+		expect(c.galShow).toBe(false);
+		search.resolve([{ id: 'a', email: 'alex@example.test' }]);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(galSearch).toHaveBeenCalledTimes(started ? 1 : 0);
+		expect(c.galShow).toBe(false);
+		expect(c.galResults).toEqual([]);
+	});
+
+	it.each([false, true])('Escape cancels a debounced search with local results=%s', async (local) => {
+		const c = new ComposeStore();
+		if (local) contactGroups.set([{ id: 'a', name: 'Team A', memberCount: 1 }]);
+		vi.mocked(galSearch).mockResolvedValueOnce([{ id: 'a', email: 'team@example.test' }]);
+		c.to = 'Team';
+		c.onGalInput('to', c.to);
+		expect(c.galShow).toBe(true);
+		c.onGalKeydown('to', new KeyboardEvent('keydown', { key: 'Escape' }));
+		await vi.advanceTimersByTimeAsync(200);
+		expect(galSearch).not.toHaveBeenCalled();
+		expect(contactQuery).not.toHaveBeenCalled();
+		expect(c.galShow).toBe(false);
+		expect(c.galQuery).toBe('');
+	});
+
+	it('replaces a Bcc query with the complete group and rejects malformed or superseded expansions', async () => {
+		const c = new ComposeStore();
+		const group = { id: 'g1', name: 'Team', memberCount: 2 };
+		const members = [{ name: 'Lee, Alex', email: 'one@example.test' }, { name: '', email: 'two@example.test' }];
+		c.bcc = 'prior@example.test, Team';
+		c.onGalInput('bcc', c.bcc);
+		vi.mocked(expandGroup).mockResolvedValueOnce([members[0], { name: '', email: 'a@example.test,b@example.test' }]);
+		await c.pickGroup(group);
+		expect(c.bcc).toBe('prior@example.test, Team');
+
+		c.onGalInput('bcc', c.bcc);
+		vi.mocked(expandGroup).mockResolvedValueOnce(members);
+		await c.pickGroup(group);
+		expect(c.buildMsg(null).bcc).toEqual([
+			{ email: 'prior@example.test' }, { email: 'one@example.test' }, { email: 'two@example.test' },
+		]);
+		expect(c.confirmationSnapshot().bcc.map((r) => r.source)).toEqual(['external', 'group', 'group']);
+
+		c.bcc = 'Team';
+		c.onGalInput('bcc', c.bcc);
+		const pending = Promise.withResolvers<typeof members>();
+		vi.mocked(expandGroup).mockReturnValueOnce(pending.promise);
+		const pick = c.pickGroup(group);
+		c.bcc = 'replacement@example.test';
+		c.onGalInput('bcc', c.bcc);
+		pending.resolve(members);
+		await pick;
+		expect(c.bcc).toBe('replacement@example.test');
+		c.teardown();
+	});
+
+	it('A05-01: disambiguates same-name C1 (local), D1 (directory/org), G1 (group/members), and E1 (external/never org)', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		contactGroups.set([{ id: 'g1', name: 'Alex', memberCount: 3 }]);
+		vi.mocked(contactQuery).mockResolvedValueOnce({ ids: ['c1'] });
+		vi.mocked(contactGet).mockResolvedValueOnce([
+			{ id: 'c1', displayName: 'Alex', emails: [{ type: 'work', address: 'c1@personal.test' }] },
+		]);
+		vi.mocked(suggestRecipients).mockReturnValue([
+			{ email: 'e1@external.test', name: 'Alex', count: 2, source: 'external' },
+		]);
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex', email: 'd1@corp.test', source: 'directory', visibility: 'org' },
+		]);
+
+		c.to = 'alex';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
+
+		expect(contactQuery).toHaveBeenCalledWith({ text: 'alex' }, null, 0, 10, expect.any(AbortSignal));
+		expect(contactGet).toHaveBeenCalledWith(['c1'], undefined, expect.any(AbortSignal));
+		expect(galSearch).toHaveBeenCalledWith('alex', 10, expect.any(AbortSignal));
+
+		expect(c.groupSuggestions).toHaveLength(1);
+		expect(c.personalResults).toHaveLength(1);
+		expect(c.cacheSuggestions).toHaveLength(1);
+		expect(c.galResults).toHaveLength(1);
+		expect(c.suggestionCount()).toBe(4);
+		expect(c.cacheSuggestionSource(c.cacheSuggestions[0])).toBe('external');
+		expect(c.cacheSuggestionVisibility(c.cacheSuggestions[0])).toBe('local');
+		expect(c.cacheSuggestionVisibility(c.cacheSuggestions[0])).not.toBe('org');
+
+		c.galTarget = 'to';
+		c.pickPersonalContact(c.personalResults[0]);
+		c.galTarget = 'cc';
+		c.pickContact(c.galResults[0]);
+		c.galTarget = 'bcc';
+		c.pickCacheSuggestion(c.cacheSuggestions[0]);
+
+		const snapshot = c.confirmationSnapshot();
+		expect(snapshot.to).toEqual([
+			{ displayName: 'Alex', email: 'c1@personal.test', source: 'local', visibility: 'local' },
+		]);
+		expect(snapshot.cc).toEqual([
+			{ displayName: 'Alex', email: 'd1@corp.test', source: 'directory', visibility: 'org' },
+		]);
+		expect(snapshot.bcc).toEqual([
+			{ displayName: 'Alex', email: 'e1@external.test', source: 'external', visibility: 'local' },
+		]);
+	});
+
+	it('A05-02: rejects stale disabled D1 (sourced & legacy local-domain) while preserving external E1', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		const disabledSourced = { email: 'd1-disabled@corp.test', name: 'Alex', count: 5, source: 'directory' as const };
+		const disabledLegacy = { email: 'd1-legacy@corp.test', name: 'Alex', count: 4 };
+		const externalLegacy = { email: 'e1@vendor.test', name: 'Alex', count: 1 };
+		vi.mocked(suggestRecipients).mockReturnValue([disabledSourced, disabledLegacy, externalLegacy]);
+		vi.mocked(galSearch).mockResolvedValueOnce([]);
+
+		c.to = 'alex';
+		c.onGalInput('to', c.to);
+		// Before fresh GAL completes, unvalidated directory & legacy local-domain entries stay hidden.
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['e1@vendor.test']);
+
+		await vi.advanceTimersByTimeAsync(200);
+		// Fresh GAL returned [] -> disabled D1 entries remain withheld, E1 remains selectable.
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['e1@vendor.test']);
+		expect(c.cacheSuggestionSource(c.cacheSuggestions[0])).toBe('external');
+		expect(c.cacheSuggestionVisibility(c.cacheSuggestions[0])).toBe('local');
+
+		// Direct selection of unvalidated directory / legacy local-domain entries is refused.
+		c.pickCacheSuggestion(disabledSourced);
+		c.pickCacheSuggestion(disabledLegacy);
+		expect(c.to).toBe('alex');
+
+		// External E1 remains selectable.
+		c.pickCacheSuggestion(externalLegacy);
+		expect(c.to).toBe('Alex <e1@vendor.test>');
+	});
+
+	it('A05-04: preserves distinct to/cc/bcc on emailSet and omits envelope on emailSubmissionSet', async () => {
+		vi.useRealTimers();
+		vi.mocked(loadSession).mockResolvedValue({} as never);
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'email-1': { id: 'new-msg' } }, notCreated: {} },
+		} as never);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'sub-1': { id: 'sub-ok' } } },
+		} as never);
+
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.fromEmail = 'me@corp.test';
+		c.to = 'to@corp.test';
+		c.cc = 'cc@corp.test';
+		c.bcc = 'bcc@vendor.test';
+
+		await expect(c.createAndSubmit(null, 'me@corp.test', 'now', 30)).resolves.toEqual({
+			emailId: 'new-msg',
+			held: false,
+		});
+		const emailPayload = vi.mocked(emailSet).mock.calls.at(-1)?.[0]?.['email-1'] as Record<string, unknown>;
+		expect(emailPayload.from).toEqual([{ email: 'me@corp.test' }]);
+		expect(emailPayload.to).toEqual([{ email: 'to@corp.test' }]);
+		expect(emailPayload.cc).toEqual([{ email: 'cc@corp.test' }]);
+		expect(emailPayload.bcc).toEqual([{ email: 'bcc@vendor.test' }]);
+
+		const subPayload = vi.mocked(emailSubmissionSet).mock.calls.at(-1)?.[0]?.['sub-1'] as Record<string, unknown>;
+		expect(subPayload.emailId).toBe('new-msg');
+		expect('envelope' in subPayload).toBe(false);
+	});
+
+	it('clears stale GAL/personal results during replacement search debounce and refuses unvalidated directory picks', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex', email: 'd1@corp.test', source: 'directory', visibility: 'org' },
+		]);
+		vi.mocked(contactQuery).mockResolvedValueOnce({ ids: ['c1'] });
+		vi.mocked(contactGet).mockResolvedValueOnce([
+			{ id: 'c1', displayName: 'Alex Local', email: 'c1@personal.test' },
+		]);
+
+		c.onGalInput('to', 'alex');
+		await vi.advanceTimersByTimeAsync(200);
+		expect(c.galResults).toHaveLength(1);
+		expect(c.personalResults).toHaveLength(1);
+		const staleDir = c.galResults[0];
+
+		// Start replacement search; before debounce finishes, stale results must already be cleared.
+		c.onGalInput('to', 'bob');
+		expect(c.galResults).toEqual([]);
+		expect(c.personalResults).toEqual([]);
+		expect(c.galValidated).toBe(false);
+		c.pickContact(staleDir);
+		expect(c.to).toBe('');
+	});
+
+	it('drops late out-of-order galSearch response so stale D1 cannot resurrect', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		const first = Promise.withResolvers<Awaited<ReturnType<typeof galSearch>>>();
+		const second = Promise.withResolvers<Awaited<ReturnType<typeof galSearch>>>();
+		vi.mocked(galSearch)
+			.mockReturnValueOnce(first.promise)
+			.mockReturnValueOnce(second.promise);
+		vi.mocked(suggestRecipients).mockReturnValue([
+			{ email: 'd1@corp.test', name: 'Alex', count: 5, source: 'directory' },
+		]);
+
+		c.onGalInput('to', 'al');
+		await vi.advanceTimersByTimeAsync(200);
+		c.onGalInput('to', 'alex');
+		await vi.advanceTimersByTimeAsync(200);
+
+		second.resolve([]);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(c.galResults).toEqual([]);
+		expect(c.cacheSuggestions).toEqual([]);
+
+		// Late response containing disabled D1 must be ignored.
+		first.resolve([{ id: 'd1', displayName: 'Alex', email: 'd1@corp.test', source: 'directory', visibility: 'org' }]);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(c.galResults).toEqual([]);
+		expect(c.cacheSuggestions).toEqual([]);
+	});
+
+	it('withholds disabled D1 when galSearch rejects while keeping external E1 selectable', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		const dirEntry = { email: 'd1@corp.test', name: 'Alex', count: 4, source: 'directory' as const };
+		const extEntry = { email: 'e1@vendor.test', name: 'Alex', count: 1, source: 'external' as const };
+		vi.mocked(suggestRecipients).mockReturnValue([dirEntry, extEntry]);
+		vi.mocked(galSearch).mockRejectedValueOnce(new Error('offline'));
+
+		c.to = 'alex';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
+
+		expect(c.galError).toBe(true);
+		expect(c.galResults).toEqual([]);
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['e1@vendor.test']);
+		c.pickCacheSuggestion(dirEntry);
+		expect(c.to).toBe('alex');
+		c.pickCacheSuggestion(extEntry);
+		expect(c.to).toBe('Alex <e1@vendor.test>');
+	});
+
+	it('records pickGroup recipients with source=group/visibility=members and aborts late expandGroup after reset or teardown', async () => {
+		const c = new ComposeStore();
+		c.galTarget = 'cc';
+		vi.mocked(expandGroup).mockResolvedValueOnce([{ name: 'Team Member', email: 'm1@corp.test' }]);
+		await c.pickGroup({ id: 'g1', name: 'Engineering', memberCount: 1 });
+		expect(c.confirmationSnapshot().cc).toEqual([
+			{ displayName: 'Team Member', email: 'm1@corp.test', source: 'group', visibility: 'members' },
+		]);
+
+		// Reset while expandGroup is in flight -> drop late write.
+		const pendingReset = Promise.withResolvers<Awaited<ReturnType<typeof expandGroup>>>();
+		vi.mocked(expandGroup).mockReturnValueOnce(pendingReset.promise);
+		c.galTarget = 'to';
+		const resetCall = c.pickGroup({ id: 'g2', name: 'Late Reset', memberCount: 1 });
+		c.resetOwnedState();
+		pendingReset.resolve([{ name: 'Ghost', email: 'ghost@corp.test' }]);
+		await resetCall;
+		expect(c.to).toBe('');
+		expect(c.confirmationSnapshot().to).toEqual([]);
+		expect(c.galShow).toBe(false);
+		expect(c.galQuery).toBe('');
+
+		// Teardown while expandGroup is in flight -> drop late write.
+		const pendingTeardown = Promise.withResolvers<Awaited<ReturnType<typeof expandGroup>>>();
+		vi.mocked(expandGroup).mockReturnValueOnce(pendingTeardown.promise);
+		c.galTarget = 'bcc';
+		const teardownCall = c.pickGroup({ id: 'g3', name: 'Late Close', memberCount: 1 });
+		c.teardown();
+		pendingTeardown.resolve([{ name: 'Ghost2', email: 'ghost2@corp.test' }]);
+		await teardownCall;
+		expect(c.bcc).toBe('');
+		expect(c.confirmationSnapshot().bcc).toEqual([]);
+	});
+
+	it('keeps independent confirmation provenance per To/Cc/Bcc field for the same address', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex Dir', email: 'alex@corp.test', source: 'directory', visibility: 'org' },
+		]);
+		c.to = 'alex';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
+		c.pickContact(c.galResults[0]);
+
+		c.galTarget = 'cc';
+		c.pickPersonalContact({ id: 'c1', displayName: 'Alex Local', email: 'alex@corp.test' });
+
+		vi.mocked(expandGroup).mockResolvedValueOnce([{ name: 'Alex Group', email: 'alex@corp.test' }]);
+		c.galTarget = 'bcc';
+		await c.pickGroup({ id: 'g1', name: 'Alex Group', memberCount: 1 });
+
+		const snap = c.confirmationSnapshot();
+		expect(snap.to[0]).toMatchObject({ email: 'alex@corp.test', source: 'directory', visibility: 'org' });
+		expect(snap.cc[0]).toMatchObject({ email: 'alex@corp.test', source: 'local', visibility: 'local' });
+		expect(snap.bcc[0]).toMatchObject({ email: 'alex@corp.test', source: 'group', visibility: 'members' });
+	});
+
+	it('never stamps untracked recipients as external in recordSend', async () => {
+		vi.useRealTimers();
+		vi.mocked(recordSend).mockReset();
+		vi.mocked(loadSession).mockResolvedValue({} as never);
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'email-1': { id: 'm-untracked' } }, notCreated: {} },
+		} as never);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'sub-1': { id: 's-untracked' } } },
+		} as never);
+
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.fromEmail = 'me@corp.test';
+		c.to = 'other-org-user@sister-corp.test';
+
+		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
+		expect(recordSend).toHaveBeenCalledWith('other-org-user@sister-corp.test', undefined, undefined, null);
+	});
+
+	it('retains observed secondary org domains across replacement searches until resetOwnedState', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd2', displayName: 'Sister User', email: 'u1@sister-corp.test', source: 'directory', visibility: 'org' },
+		]);
+		c.onGalInput('to', 'sister');
+		await vi.advanceTimersByTimeAsync(200);
+		expect(c.galResults).toHaveLength(1);
+
+		// Subsequent search clears galResults, but sister-corp.test remains observed.
+		const legacySecondary = { email: 'legacy-d2@sister-corp.test', name: 'Legacy', count: 3 };
+		vi.mocked(suggestRecipients).mockReturnValue([legacySecondary]);
+		c.onGalInput('to', 'legacy');
+		expect(c.galResults).toEqual([]);
+		expect(c.cacheSuggestions).toEqual([]);
+		c.pickCacheSuggestion(legacySecondary);
+		expect(c.to).toBe('');
+
+		// Reset clears observed org domains.
+		c.resetOwnedState();
+		c.onGalInput('to', 'legacy');
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['legacy-d2@sister-corp.test']);
+	});
+
+	it('prunes recipientMeta when an address is removed from a field so manual re-typing does not resurrect stale provenance', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex Dir', email: 'alex@corp.test', source: 'directory', visibility: 'org' },
+		]);
+		c.to = 'alex';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
+		c.pickContact(c.galResults[0]);
+		expect(c.confirmationSnapshot().to[0]).toMatchObject({ source: 'directory', visibility: 'org' });
+
+		// User clears To field and manually types the address back.
+		c.to = '';
+		c.onGalInput('to', '');
+		c.to = 'alex@corp.test';
+		expect(c.confirmationSnapshot().to[0]).toMatchObject({
+			email: 'alex@corp.test',
+			source: 'external',
+			visibility: 'local',
+		});
+	});
+
+	it('keeps session directory source sticky and avoids stamping unsourced cache picks as external', async () => {
+		vi.useFakeTimers();
+		vi.mocked(recordSend).mockReset();
+		vi.mocked(loadSession).mockResolvedValue({} as never);
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'email-1': { id: 'm-sticky' } }, notCreated: {} },
+		} as never);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'sub-1': { id: 's-sticky' } } },
+		} as never);
+
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex Dir', email: 'alex@corp.test', source: 'directory', visibility: 'org' },
+			{ id: 'l1', displayName: 'Local Only', email: 'local@third-party.test', source: 'local', visibility: 'local' },
+		]);
+		c.to = 'alex';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
+		// Pick directory entry in To, then pick same address as personal contact in Cc -> source stays 'directory'.
+		c.pickContact(c.galResults[0]);
+		c.galTarget = 'cc';
+		c.pickPersonalContact({ id: 'c1', displayName: 'Alex Local', email: 'alex@corp.test' });
+		// Pick unsourced cache entry in Bcc -> source stays undefined (not stamped 'external').
+		c.galTarget = 'bcc';
+		c.pickCacheSuggestion({ email: 'unsourced@sister-corp.test', name: 'Unsourced', count: 1 });
+		// GAL card with source='local' must NOT enter observed org domains or validated directory set.
+		const legacyThirdParty = { email: 'legacy@third-party.test', name: 'Third Party', count: 1 };
+		vi.mocked(suggestRecipients).mockReturnValue([legacyThirdParty]);
+		c.onGalInput('replyTo', 'third');
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['legacy@third-party.test']);
+
+		vi.useRealTimers();
+		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
+		expect(recordSend).toHaveBeenCalledWith('alex@corp.test', 'Alex Dir', 'directory', null);
+		expect(recordSend).toHaveBeenCalledWith('unsourced@sister-corp.test', 'Unsourced', undefined, null);
+	});
+
+	it('filters local GAL cards from #localOrgDomains, dedupes cache only by primary email, honors card.visibility, and cancels pending GAL on pick', async () => {
+		vi.useFakeTimers();
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		// (1) local card inside galResults does NOT add third-party.test to #localOrgDomains
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex Dir', email: 'primary@corp.test', addresses: [{ email: 'primary@corp.test', type: 'primary', isPrimary: true }, { email: 'alias@corp.test', type: 'alias', isPrimary: false }], source: 'directory', visibility: 'local' },
+			{ id: 'l1', displayName: 'Local', email: 'local@third-party.test', source: 'local', visibility: 'local' },
+		]);
+		vi.mocked(suggestRecipients).mockReturnValue([
+			{ email: 'alias@corp.test', name: 'Alex Alias', count: 2, source: 'directory' },
+			{ email: 'unsourced@third-party.test', name: 'Third Party', count: 1 },
+		]);
+		c.to = 'alex';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
+		// (2) secondary alias@corp.test is NOT suppressed because cardPrimaryEmail is primary@corp.test,
+		// and (1) unsourced@third-party.test is NOT promoted to directory/org.
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['alias@corp.test', 'unsourced@third-party.test']);
+		expect(c.cacheSuggestionSource(c.cacheSuggestions[1])).toBe('external');
+
+		// (3) card.visibility='local' is honored on pickContact.
+		c.pickContact(c.galResults[0]);
+		expect(c.confirmationSnapshot().to[0]).toMatchObject({
+			email: 'primary@corp.test',
+			source: 'directory',
+			visibility: 'local',
+		});
+
+		// (4) picking a cache suggestion cancels pending galTimer / bumps galSeq so dropdown does not reopen.
+		const lateGal = Promise.withResolvers<Awaited<ReturnType<typeof galSearch>>>();
+		vi.mocked(galSearch).mockReturnValueOnce(lateGal.promise);
+		c.cc = 'third';
+		c.onGalInput('cc', c.cc);
+		c.pickCacheSuggestion({ email: 'unsourced@third-party.test', name: 'Third Party', count: 1, source: 'external' });
+		expect(c.galShow).toBe(false);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(galSearch).toHaveBeenCalledTimes(1); // timer was cancelled
+		lateGal.resolve([{ id: 'ghost', displayName: 'Ghost', email: 'ghost@corp.test' }]);
+		await Promise.resolve();
+		expect(c.galShow).toBe(false);
+	});
+
+	it('promotes a legacy unsourced alias confirmed by fresh GAL to sticky directory source', async () => {
+		vi.useFakeTimers();
+		vi.mocked(recordSend).mockReset();
+		vi.mocked(loadSession).mockResolvedValue({} as never);
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'email-1': { id: 'm-alias' } }, notCreated: {} },
+		} as never);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'sub-1': { id: 's-alias' } } },
+		} as never);
+
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{
+				id: 'd1',
+				displayName: 'Alex',
+				email: 'alex@corp.test',
+				addresses: [
+					{ email: 'alex@corp.test', type: 'primary', isPrimary: true },
+					{ email: 'alias@corp.test', type: 'alias', isPrimary: false },
+				],
+				source: 'directory',
+				visibility: 'org',
+			},
+		]);
+		c.to = 'alias';
+		c.onGalInput('to', c.to);
+		await vi.advanceTimersByTimeAsync(200);
+		c.pickCacheSuggestion({ email: 'alias@corp.test', name: 'Alex Alias', count: 1 });
+
+		vi.useRealTimers();
+		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
+		expect(recordSend).toHaveBeenCalledWith('alias@corp.test', 'Alex Alias', 'directory', null);
 	});
 });
 
@@ -599,6 +1276,102 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		vi.mocked(mailDraftReplace).mockReset();
 		vi.mocked(emailSubmissionSet).mockReset();
 		vi.mocked(recordSend).mockReset();
+	});
+
+	describe.each(['to', 'bcc'] as const)('unresolved group in %s', (field) => {
+		const query = 'team@example.test';
+		const group = { id: 'g', name: query, memberCount: 1 };
+
+		function startGroup() {
+			const c = new ComposeStore();
+			c.mailboxes = MAILBOXES;
+			c.to = 'other@example.test';
+			c[field] = query;
+			c.onGalInput(field, query);
+			return { c, pick: c.pickGroup(group) };
+		}
+
+		async function expectBlocked(c: ComposeStore) {
+			expect(c[field]).toContain(query);
+			await expect(c.createAndSubmit(null, 'me@x.test', 'now', 30)).rejects.toMatchObject({ reason: 'busy' });
+			expect(emailSet).not.toHaveBeenCalled();
+			expect(mailDraftReplace).not.toHaveBeenCalled();
+			expect(emailSubmissionSet).not.toHaveBeenCalled();
+		}
+
+		it.each(['rejected', 'empty', 'malformed'])('blocks after a %s expansion until retry succeeds', async (failure) => {
+			const member = { name: '', email: 'member@example.test' };
+			if (failure === 'rejected') vi.mocked(expandGroup).mockRejectedValueOnce(new Error('offline'));
+			else vi.mocked(expandGroup).mockResolvedValueOnce(failure === 'empty' ? [] : [
+				member, { name: '', email: 'bad,address@example.test' }
+			]);
+			const { c, pick } = startGroup();
+			await pick;
+			expect(c[field]).toBe(query);
+			await expectBlocked(c);
+
+			c.onGalInput(field, query);
+			vi.mocked(expandGroup).mockResolvedValueOnce([member]);
+			await c.pickGroup(group);
+			expect(c[field]).toBe(member.email);
+			expect(c.expandingGroup).toBe(false);
+			c.teardown();
+		});
+
+		it.each(['edit', 'mention', 'mailbox switch'])('keeps blocking across an unrelated %s', async (change) => {
+			const pending = Promise.withResolvers<Awaited<ReturnType<typeof expandGroup>>>();
+			vi.mocked(expandGroup).mockReturnValueOnce(pending.promise);
+			const { c, pick } = startGroup();
+			if (change === 'edit') {
+				c[field] = `another@example.test, ${query}`;
+				c.onGalInput(field, c[field], 3);
+			} else if (change === 'mention') {
+				c.mentionRecipient('Another', 'another@example.test');
+			} else {
+				c.switchSenderMailbox('shared');
+				c.mailboxes = MAILBOXES;
+			}
+			await expectBlocked(c);
+			pending.resolve([{ name: '', email: 'member@example.test' }]);
+			await pick;
+			if (change === 'mention' && field === 'bcc') {
+				// A To mention leaves the Bcc lookup current.
+				expect(c.bcc).toBe('member@example.test');
+			} else {
+				await expectBlocked(c);
+				c[field] = 'replacement@example.test';
+				c.onGalInput(field, c[field]);
+			}
+			expect(c.expandingGroup).toBe(false);
+			c.teardown();
+		});
+	});
+
+	it('blocks submission of an address-shaped group query until members replace it', async () => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.to = 'team@example.test';
+		c.onGalInput('to', c.to);
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof expandGroup>>>();
+		vi.mocked(expandGroup).mockReturnValueOnce(pending.promise);
+		const pick = c.pickGroup({ id: 'g', name: c.to, memberCount: 1 });
+		const send = () => c.createAndSubmit(null, 'me@x.test', 'now', 30);
+		await expect(send()).rejects.toMatchObject({ reason: 'busy' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+
+		pending.resolve([{ name: '', email: 'member@example.test' }]);
+		await pick;
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online', response: { created: { 'email-1': { id: 'new-email' } } }
+		} as never);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { created: { 'sub-1': { id: 'ok' } } }
+		});
+		await send();
+		expect(vi.mocked(emailSet).mock.calls[0][0]).toMatchObject({
+			'email-1': { to: [{ email: 'member@example.test' }] }
+		});
 	});
 
 	it('refuses to send without a drafts mailbox', async () => {

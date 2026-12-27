@@ -13,11 +13,11 @@
 CREATE OR REPLACE FUNCTION task_list_role(p_list_id BIGINT, p_user_id BIGINT)
 RETURNS TEXT AS $$
   SELECT CASE
-    WHEN EXISTS (SELECT 1 FROM task_lists WHERE id = p_list_id AND owner_user_id = p_user_id) THEN 'owner'
-    WHEN EXISTS (SELECT 1 FROM task_list_members WHERE list_id = p_list_id AND user_id = p_user_id) THEN
-      (SELECT role FROM task_list_members WHERE list_id = p_list_id AND user_id = p_user_id)
+    WHEN EXISTS (SELECT 1 FROM public.task_lists WHERE id = p_list_id AND owner_user_id = p_user_id) THEN 'owner'
+    WHEN EXISTS (SELECT 1 FROM public.task_list_members WHERE list_id = p_list_id AND user_id = p_user_id) THEN
+      (SELECT role FROM public.task_list_members WHERE list_id = p_list_id AND user_id = p_user_id)
     END;
-$$ LANGUAGE sql STABLE;
+$$ LANGUAGE sql STABLE SET search_path = pg_catalog, public;
 
 -- task_list_create: INSERT the list + the owner's own ('owner') member row (one
 -- txn) — the owner is always in the roster, so fan-out/read predicates need no

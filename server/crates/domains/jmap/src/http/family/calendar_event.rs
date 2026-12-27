@@ -613,8 +613,8 @@ fn free_busy<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     })
 }
 
-// Availability is a separate personal read. The legacy free/busy routes
-// take mailbox IDs and cannot distinguish a denied read from an empty one.
+// Availability is a separate personal read keyed by directory user IDs.
+// The mailbox free/busy routes use ordered results with null intervals for unknowns.
 const MINUTE_US: i64 = 60_000_000;
 const SLOT_STRIDE_US: i64 = 15 * MINUTE_US;
 const MAX_SLOTS: usize = 20;

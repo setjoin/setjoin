@@ -252,6 +252,11 @@ async fn report_freebusy_success() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
+async fn report_freebusy_withholds_unknown_coverage() -> Result<(), common::BoxError> {
+    caldav_oracle::run("freebusy", "unknown-zone", None).await
+}
+
+#[tokio::test]
 async fn report_freebusy_cross_tenant() -> Result<(), common::BoxError> {
     caldav_oracle::run("freebusy", "cross-tenant", None).await
 }

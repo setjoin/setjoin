@@ -45,18 +45,11 @@ pub fn matches(method: &Method, path: &str) -> bool {
 impl JmapCommands {
     pub(super) async fn try_http(
         &self,
-        req: Request<Body>,
+        mut req: Request<Body>,
         ctx: &RequestContext,
+        authorized: setjoin_authz::Authorized,
+        user: Option<setjoin_authz::principals::UserPrincipal>,
     ) -> Response<Body> {
-        let scope = if req.uri().path() == "/.well-known/jmap" {
-            crate::ports::AdmissionScope::User
-        } else {
-            crate::ports::AdmissionScope::Member
-        };
-        let (mut req, authorized) = match self.admission.admit_http(req, ctx, scope).await {
-            Ok(ok) => ok,
-            Err(response) => return response,
-        };
         let Ok(rand_bytes) = super::random_bytes() else {
             let fallback_id = reply::request_id(req.headers().get("x-request-id"), [0; 16]);
             return problem(500, "serverFail", "internal error", ctx, &fallback_id);
@@ -83,7 +76,9 @@ impl JmapCommands {
                 .await;
         }
         if req.uri().path().starts_with("/jmap/upload/") {
-            return self.upload(&mut req, ctx, &auth, &authorized, &id).await;
+            return self
+                .upload(&mut req, ctx, &auth, &authorized, &id, user)
+                .await;
         }
         if req.uri().path().starts_with("/jmap/download/") {
             return self.download(&req, ctx, &auth, &authorized, &id).await;
@@ -180,7 +175,7 @@ impl JmapCommands {
             crate::session::effective_caps(tx, &read_cap).await
         };
         let default_effective = || {
-            json!({"apps":{"mail":false,"calendar":false,"contacts":false,"tasks":false,"approvals":false,"drive":false,"chat":false,"meet":false},
+            json!({"apps":{"mail":false,"calendar":false,"contacts":false,"tasks":false,"approvals":false,"drive":false,"chat":false,"meet":false,"notes":false},
             "features":{"external_labels":false,"guest_accounts":false,"guest_invite":false,"agent_access":false},
             "offline":{"allowed":false,"approvalState":"pending","maxOfflineDays":0,"wipeOnLogout":"admin_default","requireApproval":true,"biometricUnlock":false,"windowsSsoUnlock":false}})
         };
@@ -251,6 +246,8 @@ impl JmapCommands {
                 json!({(MAIL):{},(VENDOR):{"delegateGrants":d.grants,"sendAsAliases":d.aliases}});
             if has("send_as") || has("send_on_behalf") || has("full_access") {
                 caps["urn:ietf:params:jmap:submission"] = submission.clone();
+                caps[VENDOR]["inlineDelegatedSubmission"] = json!(true);
+                body["capabilities"][VENDOR]["inlineDelegatedSubmission"] = json!(true);
             }
             body["accounts"][d.id.to_string()] = json!({"name":d.email,"isPersonal":false,"isReadOnly":!has("full_access"),"accountCapabilities":caps});
         }

@@ -49,6 +49,8 @@ pub fn route(action: &str) -> (&'static str, &'static str) {
         "admin-update" => ("PUT", "/admin/rules/{id}"),
         "admin-delete" => ("DELETE", "/admin/rules/{id}"),
         "admin-test" => ("POST", "/admin/rules/replay"),
+        "admin-dlp" => ("POST", "/admin/dlp/replay"),
+        "admin-forwarding-edit" => ("PATCH", "/admin/rules/{id}"),
         "template-list" => ("GET", "/admin/rule-templates"),
         "template-get" => ("GET", "/admin/rule-templates/{id}"),
         "template-resolve" => ("GET", "/admin/rule-templates/{id}/resolve"),
@@ -67,7 +69,7 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
     let Some(db) = Db::for_case("rules1-http") else {
         return Ok(());
     };
-    let owner = db.connect().await?;
+    let mut owner = db.connect().await?;
     let a = fixture::account(&owner, "rules1-actor").await?;
     let b = fixture::account(&owner, "rules1-other").await?;
     let audit_start: i64 = owner
@@ -77,6 +79,7 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
     let receipts = crate::common::operation_receipts(&owner).await?;
     let mut template_stash: Option<templates::Stash> = None;
     let mut undo = Vec::<String>::new();
+    let mut server_task = None;
     let result = async {
         if action.starts_with("template-") || label.starts_with("from-template") {
             template_stash = Some(templates::seed(&owner, &a).await?);
@@ -150,10 +153,12 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
             )
             .replace("{actionId}", "96100000-0000-4000-8000-000000000001");
         let (body, path, query) = profiles::request(action, label, &a, &b, body, path, query);
-        if matches!(fault, Some("no-audit" | "double-bump")) {
+        if matches!(fault, Some("no-audit" | "double-bump" | "denial-insert")) {
             let schema = format!("rules_fault_{}", a.user);
             let (table, timing, body) = if fault == Some("no-audit") {
                 ("admin_audit_log", "BEFORE", "RETURN NULL;")
+            } else if fault == Some("denial-insert") {
+                ("admin_audit_log", "BEFORE", "RAISE EXCEPTION 'synthetic denial insert failure';")
             } else {
                 ("rules","AFTER","UPDATE mailboxes SET jmap_email_state=jmap_email_state+1 WHERE id=NEW.mailbox_id; RETURN NEW;")
             };
@@ -206,7 +211,7 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let server = tokio::spawn(gateway.serve(listener));
+        server_task = Some(tokio::spawn(gateway.serve(listener)));
         let token = if admin || label == "admin-view" {
             admin_token(a.user)
         } else if label == "other-account" {
@@ -234,6 +239,15 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         for attempt in 0..=i64::from(label == "repeat" || label.ends_with("-repeat")) {
             let mut expected = snapshot(&owner, &a, &b, template_stash.is_some()).await?;
             let last = audit_id(&owner).await?;
+            // The default sequence advances before the trigger and survives its rollback.
+            // This proves the writer actually ran, without granting a fixture privilege.
+            let sequence =
+                "SELECT ROW(last_value, is_called)::text FROM public.admin_audit_log_id_seq";
+            let attempted = if fault == Some("denial-insert") && attempt == 0 {
+                Some(owner.query_one(sequence, &[]).await?.get::<_, String>(0))
+            } else {
+                None
+            };
             let mut rules_changed = db.listen("rules_changed").await?;
             let mut config = db.listen("config_changed").await?;
             let mut tag_a = db.listen(&format!("tag:{}", a.mailbox)).await?;
@@ -243,6 +257,13 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
             let start = clock(&owner).await?;
             let reply = send(method, format!("{path}{query}"), body.clone(), &token).await?;
             let window = Window(start, clock(&owner).await?);
+            if let Some(before) = attempted {
+                if owner.query_one(sequence, &[]).await?.get::<_, String>(0) == before {
+                    return Err("denial audit insert was never attempted".into());
+                }
+                owner.batch_execute(undo.last().ok_or("missing denial fault cleanup")?).await?;
+                let _ = undo.pop();
+            }
             if let Some((cut, mut task)) = cut_task.take() {
                 let actual =
                     tokio::time::timeout(std::time::Duration::from_secs(5), &mut task).await???;
@@ -253,7 +274,6 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
             let after = snapshot(&owner, &a, &b, template_stash.is_some()).await?;
             let call = edge_expectations::Call {
                 owner: &a,
-                other: &b,
                 action,
                 label,
                 attempt,
@@ -323,9 +343,12 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         )?) {
             return Err("invalid host metrics".into());
         }
-        server.abort();
         Ok::<_, BoxError>(())
     }.await;
+    if let Some(server) = server_task {
+        server.abort();
+        let _ = server.await;
+    }
     for statement in &undo {
         owner.batch_execute(statement).await?;
     }
@@ -371,10 +394,10 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
             ],
         )
         .await?;
+    common::rule_audit::remove(&mut owner, audit_start, &[a.user, b.user], "x@test").await?;
     for account in [&a, &b] {
         common::remove_blob_account(&owner, account).await?;
     }
-    owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
 }
 

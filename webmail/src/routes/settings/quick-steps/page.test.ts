@@ -65,13 +65,25 @@ describe('Quick Steps settings page (A2)', () => {
 		await waitFor(() => screen.getByTestId('qs-new-btn'));
 		await fireEvent.click(screen.getByTestId('qs-new-btn'));
 		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Archive it' } });
+		const icons = within(screen.getByRole('group', { name: 'Icon' }));
+		for (const name of ['Zap', 'File text', 'Archive', 'Flag', 'Forward', 'Folder', 'Checklist']) {
+			const option = icons.getByRole('radio', { name });
+			expect(option.closest('label')?.querySelector('svg')).toBeVisible();
+		}
+		await fireEvent.click(icons.getByRole('radio', { name: 'Archive' }));
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'flag' } });
 		await fireEvent.click(screen.getByTestId('qs-add-action'));
 		await fireEvent.click(screen.getByTestId('qs-save-btn'));
 		await waitFor(() => {
 			expect(saveQuickStep).toHaveBeenCalled();
 			const arg = saveQuickStep.mock.calls[0][0];
 			expect(arg.name).toBe('Archive it');
-			expect(arg.actions.length).toBeGreaterThanOrEqual(1);
+			expect(arg.icon).toBe('Archive');
+			expect(arg.actions).toHaveLength(2);
+			expect(arg.actions).toStrictEqual([
+				{ type: 'flag', params: {} },
+				{ type: 'mark_read', params: {} },
+			]);
 		});
 	});
 
@@ -613,9 +625,12 @@ describe('Quick Steps settings page (A2)', () => {
 		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
 		const removeButtons = await screen.findAllByTestId(/^qs-remove-action-/);
 		expect(removeButtons).toHaveLength(2);
-		for (const button of removeButtons) {
-			expect(button).toHaveAccessibleName(/(remove|delete)/i);
-		}
+		expect(removeButtons[0]).toHaveAccessibleName('Remove 1: Mark read');
+		expect(removeButtons[1]).toHaveAccessibleName('Remove 2: Add category');
+		expect(screen.getByLabelText('Action 2 Category (Add category)')).toHaveValue('Receipts');
+		await fireEvent.click(removeButtons[0]);
+		expect(screen.getByRole('button', { name: 'Remove 1: Add category' })).toBeVisible();
+		expect(screen.getByLabelText('Action 1 Category (Add category)')).toHaveValue('Receipts');
 	});
 
 	it('does not submit twice while a save is pending', async () => {
@@ -760,5 +775,7 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(receiptRow).toHaveTextContent('Receipts');
 		const teamRow = screen.getByText('To team').closest('li');
 		expect(teamRow).toHaveTextContent('team@corp.test');
+		await fireEvent.click(within(teamRow!).getByRole('button', { name: 'Edit' }));
+		expect(screen.getByLabelText('Action 1 Recipient address (Forward to)')).toHaveValue('team@corp.test');
 	});
 });

@@ -3,9 +3,42 @@
 //! Dedicated to atomic PEM hot-reloading ([`ReloadingPem`]), direct HTTPS
 //! termination with optional mTLS [`PeerCertificate`] extraction ([`Frontend`]),
 //! and rustls-native session resumption (built-in aws-lc-rs `Ticketer`).
+pub mod alpn_protocol_allow_guard;
 mod certificates;
+pub mod cipher_suite_floor_guard;
+pub mod client_reneg_block_guard;
+pub mod ech_grease_fallback_guard;
+pub mod hsts_pin_header_guard;
+pub mod mtls_client_san_guard;
+pub mod ocsp_must_staple_guard;
 mod policy;
 mod reloading_pem;
+pub mod session_resume_cap_guard;
+pub mod sni_host_allow_pin_guard;
+pub mod sni_hostname_policy_guard;
+pub mod tls13_zero_rtt_replay_guard;
+pub mod tls_alpn_fallback_guard;
+pub mod tls_alpn_proto_pin_guard;
+pub mod tls_cipher_suite_floor_guard;
+pub mod tls_client_auth_eku_guard;
+pub mod tls_client_cert_chain_cap_guard;
+pub mod tls_client_cert_eku_guard;
+pub mod tls_client_cert_verify_guard;
+pub mod tls_compress_crime_ban_guard;
+pub mod tls_early_data_replay_ban_guard;
+pub mod tls_early_data_replay_guard;
+pub mod tls_ffdhe_group_floor_guard;
+pub mod tls_key_share_group_floor_guard;
+pub mod tls_key_update_cap_guard;
+pub mod tls_key_update_rate_cap_guard;
+pub mod tls_key_update_rate_guard;
+pub mod tls_max_fragment_len_cap_guard;
+pub mod tls_ocsp_must_staple_guard;
+pub mod tls_post_handshake_auth_guard;
+pub mod tls_session_ticket_key_guard;
+pub mod tls_session_ticket_rot_guard;
+pub mod tls_sig_alg_floor_guard;
+pub mod tls_ticket_key_rotation_guard;
 
 pub use policy::{
     aes_gcm_hardware, classical_client_provider, client_provider, client_provider_with_pqc,

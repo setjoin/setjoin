@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { stubFetchRoutes } from '$lib/test-utils';
 import { tick } from 'svelte';
-import { t } from '$lib/i18n';
+import { setLocale, t } from '$lib/i18n';
 import type { emailSubmissionSet, MailWriteResult } from '$lib/jmap/offline-client';
 import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 import { readFileSync } from 'node:fs';
@@ -15,10 +15,14 @@ import { getSendCount, recordSend, suggestRecipients } from '$lib/utils/contactR
 import { assistComplete, emailGet, emailSubmissionCancel, jmapCall, mailboxGet } from '$lib/jmap/client';
 import type { DelegatedAccount } from '$lib/jmap/client';
 import { ComposeStore } from '$lib/stores/composeStore.svelte';
+import { MailWriteIssue } from '$lib/stores/mailWrite';
 import { get } from 'svelte/store';
 import { clearToasts, toasts } from '$lib/components/ui';
 import ComposeScreen from './ComposeScreen.svelte';
 import ComposeDock from './ComposeDock.svelte';
+import SignaturesPage from '../../routes/settings/signatures/+page.svelte';
+
+const usableCert = { isDefault: false, issuedAt: '2024-06-14', expiresAt: '2024-06-16' };
 
 // Capture the email create payload so the plain-text-only HTML-drop is asserted at
 // the JMAP boundary (the load-bearing behavior). Mocks are file-wide but inert for
@@ -61,8 +65,10 @@ vi.mock('$lib/jmap/client', async (orig) => {
 		}),
 		emailGet: vi.fn(async () => []),
 		galSearch: vi.fn(async () => []),
+		contactQuery: vi.fn(async () => ({ ids: [] })),
+		contactGet: vi.fn(async () => []),
 		uploadBlob: vi.fn(async () => ({ blobId: 'b1', size: 1 })),
-		emailSubmissionCancel: vi.fn(async () => ({})),
+		emailSubmissionCancel: vi.fn(async () => ({ cancelled: true })),
 		assistComplete: vi.fn(async () => ''),
 		getDelegatedAccounts: getDelegatedAccountsMock,
 	};
@@ -140,6 +146,123 @@ describe('ComposeScreen', () => {
 		endMailLogin();
 		user.set(null);
 	});
+	describe('sensitivity', () => {
+		beforeEach(() => {
+			emailSetMock.mockClear();
+			emailSubmissionSetMock.mockClear();
+		});
+
+		it('refuses protection, including keyboard send, until explicit reselection', async () => {
+			openCompose({ to: 'a@example.test', cc: 'b@example.test', bcc: 'c@example.test', subject: 'Plan' });
+			render(ComposeScreen);
+			const picker = screen.getByRole('combobox', { name: 'Sensitivity' });
+			const send = screen.getByRole('button', { name: 'Send' });
+			await fireEvent.change(picker, { target: { value: 'restricted' } });
+			expect(picker).toHaveValue('restricted');
+			expect(picker).toHaveAccessibleDescription(/Restrictions not applied/);
+			expect(screen.getByRole('alert')).toHaveTextContent('Server enforcement is unavailable');
+			expect(screen.getByRole('alert')).toHaveTextContent('Recipient authorization could not be verified');
+			expect(screen.getByRole('alert')).toHaveTextContent('Purview and OME');
+			expect(send).toBeDisabled();
+			await fireEvent.click(send);
+			await fireEvent.keyDown(picker, { key: 'Enter', ctrlKey: true });
+			expect(emailSetMock).not.toHaveBeenCalled();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			await fireEvent.change(picker, { target: { value: 'confidential' } });
+			expect(picker).toHaveAccessibleDescription(/Label only/);
+			expect(send).toBeEnabled();
+			await fireEvent.click(send);
+			await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledOnce());
+			expect(lastEmailCreatePayload()).toMatchObject({ sensitivity: 'confidential' });
+		});
+
+		it.each([
+			{ blocked: ['forward'] }, { blocked: ['download'] }, { blocked: ['print'] },
+			{ blocked: ['download', 'print'] },
+		] as const)('omits original HTML, text and preview from editable replies for $blocked', async ({ blocked }) => {
+			vi.mocked(emailGet).mockResolvedValueOnce([{
+				id: 'original', mailboxIds: {}, from: [{ email: 'author@example.test' }],
+				bodyText: 'Restricted text', bodyHTML: '<p>Restricted markup</p>', preview: 'Restricted preview',
+				sensitivityPolicy: { kind: 'enforceable', blocked },
+			}]);
+			openCompose({ replyTo: 'original' });
+			const view = render(ComposeScreen);
+			await waitFor(() => expect(composeStore.collectLiveSnapshots()[0].to).toBe('author@example.test'));
+			expect(view.container.querySelector('.tiptap-editor')).not.toHaveTextContent('Restricted');
+			expect(composeStore.collectLiveSnapshots()[0].body).not.toContain('Restricted');
+		});
+
+		it('keeps the advisory label on a newly fetched reply quote', async () => {
+			vi.mocked(emailGet).mockResolvedValueOnce([{
+				id: 'original', mailboxIds: {}, bodyText: 'Advisory text', sensitivity: 'private',
+			}]);
+			openCompose({ replyTo: 'original', to: 'author@example.test' });
+			render(ComposeScreen);
+			await waitFor(() => expect(composeStore.collectLiveSnapshots()[0].body).toContain('Advisory text'));
+			expect(screen.getByRole('combobox', { name: 'Sensitivity' })).toHaveValue('private');
+			expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+		});
+
+		it.each(['different message', 'edited selection'])('discards a stale reply source for a %s', async (reason) => {
+			const pending = deferred<Awaited<ReturnType<typeof emailGet>>>();
+			vi.mocked(emailGet).mockClear().mockReturnValueOnce(pending.promise);
+			openCompose({ replyTo: 'original' });
+			render(ComposeScreen);
+			await waitFor(() => expect(emailGet).toHaveBeenCalledOnce());
+			const changed = reason === 'edited selection';
+			const picker = screen.getByRole('combobox', { name: 'Sensitivity' });
+			if (changed) await fireEvent.change(picker, { target: { value: 'restricted' } });
+			pending.resolve([{ id: changed ? 'original' : 'other', mailboxIds: {}, sensitivity: 'private', preview: 'Stale quote' }]);
+			await pending.promise;
+			await tick();
+			expect(picker).toHaveValue(changed ? 'restricted' : 'normal');
+			expect(composeStore.collectLiveSnapshots()[0].body).not.toContain('Stale quote');
+		});
+
+		it('records a change-only selection as a dirty edit and a refused recovery snapshot', async () => {
+			openCompose({ subject: 'Plan' });
+			render(ComposeScreen);
+			const picker = screen.getByRole('combobox', { name: 'Sensitivity' });
+			await fireEvent.change(picker, { target: { value: 'restricted' } });
+			expect(composeStore.collectLiveSnapshots()[0].sensitivity).toBe('restricted');
+			await fireEvent.keyDown(screen.getByTestId('compose-screen'), { key: 'Escape' });
+			const dialog = screen.getByRole('dialog', { name: 'Unsaved draft' });
+			expect(within(dialog).getByRole('button', { name: 'Save and close' })).toBeDisabled();
+		});
+
+		it('reports a late sensitivity refusal without suggesting an offline retry', async () => {
+			const submit = vi.spyOn(ComposeStore.prototype, 'createAndSubmit')
+				.mockRejectedValueOnce(new MailWriteIssue('unavailable', undefined, 'sensitivity'));
+			try {
+				openCompose({ subject: 'Plan', to: 'a@example.test' });
+				render(ComposeScreen);
+				await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+				expect(await screen.findByText(t('sensitivity.unavailable'))).toBeVisible();
+				expect(screen.queryByText(t('mail.write_offline'))).toBeNull();
+				expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			} finally {
+				submit.mockRestore();
+			}
+		});
+
+		it('prevents a late draft load and scheduled submission from clearing the refusal', async () => {
+			const editor = new ComposeStore();
+			editor.to = 'a@example.test';
+			editor.scheduledAt = '2024-06-15T10:00';
+			const ticket = editor.beginHydration();
+			editor.sensitivity = 'restricted';
+			expect(editor.applyHydration(ticket, () => { editor.sensitivity = 'normal'; })).toBeNull();
+			expect(editor.sensitivity).toBe('restricted');
+			expect(() => editor.buildMsg(null)).toThrow();
+			expect(() => editor.buildSubmission('id', '', 'custom', 30)).toThrow();
+			expect(await editor.saveDraft(null)).toBe('skipped');
+			await expect(editor.createAndSubmit(null, '', 'custom', 30)).rejects.toMatchObject({ reason: 'unavailable', code: 'sensitivity' });
+			expect(emailSetMock).not.toHaveBeenCalled();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			expect(new ComposeStore().sensitivityRefusal).toBeNull();
+		});
+	});
+
 	describe('dirty draft exit', () => {
 		const originalSet = emailSetMock.getMockImplementation()!;
 		const originalSubmit = emailSubmissionSetMock.getMockImplementation()!;
@@ -962,7 +1085,7 @@ describe('ComposeScreen', () => {
 				const [id] = ids;
 				if (id === sharedSavedId && account === '9200') {
 					if (props?.length === 2 && props.includes('id') && props.includes('receivedAt')) {
-						return [{ id, receivedAt: '2026-01-01T00:00:00Z', mailboxIds: {} }];
+						return [{ id, receivedAt: '2024-06-15T00:00:00Z', mailboxIds: {} }];
 					}
 					return [draftEmail(id, 'Shared saved subject', 'Shared saved body')];
 				}
@@ -975,7 +1098,7 @@ describe('ComposeScreen', () => {
 				if (method === 'EmailTemplate/list') return { methodResponses: [[method, { list: [] }, id]] };
 				if (method === 'MailDraft/open') {
 					const lease = {
-						id: 'shared-lease', messageId: sharedSavedId, receivedAt: '2026-01-01T00:00:00Z',
+						id: 'shared-lease', messageId: sharedSavedId, receivedAt: '2024-06-15T00:00:00Z',
 						contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z',
 					};
 					return { methodResponses: [[method, lease, id]] };
@@ -1155,7 +1278,7 @@ describe('ComposeScreen', () => {
 			await waitFor(() => expect(get(composeStore).sessions).toHaveLength(2));
 			const restored = get(composeStore).sessions.find((item) => item.opts.restored);
 			expect(restored?.opts).toEqual(shared
-				? { draftId: 'eid-1', restored: true, accountId: '9200', from: 'sales@example.test' }
+				? { draftId: 'eid-1', restored: true, accountId: '9200', from: 'sales@example.test', delegateMode: 'send_as' }
 				: { draftId: 'eid-1', restored: true });
 			expect(emailSubmissionCancel).toHaveBeenCalledTimes(1);
 			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', shared ? '9200' : null);
@@ -1167,14 +1290,14 @@ describe('ComposeScreen', () => {
 			const writes = emailSetMock.mock.calls.length;
 			vi.mocked(emailGet).mockResolvedValueOnce([{
 				id: 'eid-1', subject: 'For approval', bodyText: stagedBody, from: [{ email: sender }],
-				mailboxIds: { 'drafts-mb': true }, receivedAt: '2026-01-01T00:00:00Z',
+				mailboxIds: { 'drafts-mb': true }, receivedAt: '2024-06-15T00:00:00Z',
 			}]);
 			const view = render(ComposeScreen, { props: { session: restored } });
 			const editor = within(view.container);
 			const subject = editor.getByLabelText('Subject');
 			await waitFor(() => expect(subject).toHaveValue('For approval'));
 			await waitFor(() => expect(view.container.querySelector('.tiptap-editor')).toHaveTextContent(stagedBody));
-			expect(emailGet).toHaveBeenCalledWith(['eid-1'], expect.anything(), undefined, shared ? '9200' : null);
+			expect(emailGet).toHaveBeenCalledWith(['eid-1'], expect.anything(), expect.any(AbortSignal), shared ? '9200' : null);
 			const from = editor.getByLabelText('From') as HTMLSelectElement;
 			expect(from.selectedOptions[0]).toHaveTextContent(sender);
 
@@ -1204,7 +1327,7 @@ describe('ComposeScreen', () => {
 				await fireEvent.change(screen.getByLabelText('From'), { target: { value: 's:9200:as' } });
 				expect(screen.getByLabelText('From')).toHaveValue('s:9200:as');
 			}
-			pending.resolve({});
+			pending.resolve({ cancelled: true });
 			await done;
 			await tick();
 			expect(get(composeStore).sessions).toHaveLength(1);
@@ -1345,6 +1468,27 @@ describe('ComposeScreen', () => {
 			expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe(draftId);
 		}
 
+		it('keeps the queued personal sender and staged file visible after an editor change', async () => {
+			openCompose({
+				to: 'recipient@example.test', subject: 'A02',
+				attachments: [{ name: 'sample.txt', blobId: 'b1', size: 3, type: 'text/plain' }],
+			});
+			unmount = render(ComposeScreen).unmount;
+			await screen.findByRole('option', { name: member.email });
+			await fireEvent.click(send());
+			await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledOnce());
+			receipt.resolve({ kind: 'queued', operation: 'submission', offline: true });
+			const status = (await screen.findByText(t('mail.submission_queued'))).closest('[role="status"]');
+			await fireEvent.click(screen.getByRole('button', { name: 'Remove attachment sample.txt' }));
+			expect(screen.queryByRole('button', { name: 'Remove attachment sample.txt' })).toBeNull();
+			expect(status).toBeVisible();
+			expect(status).toHaveTextContent(member.email);
+			expect(status).toHaveTextContent('sample.txt');
+			expect(screen.getByRole('button', { name: t('compose.discard') })).toBeDisabled();
+			expect(send()).toBeDisabled();
+			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+		});
+
 		async function pendingSend() {
 			await mount();
 			await fireEvent.input(subject(), { target: { value: 'Autosaved' } });
@@ -1382,14 +1526,184 @@ describe('ComposeScreen', () => {
 				await edit('Confirm sender');
 				await fireEvent.click(send());
 				await advance();
-				expect(emailSetMock).toHaveBeenCalledOnce();
-				expect(emailSetMock.mock.calls[0][3]).toBe(account);
-				expect(lastEmailCreatePayload()?.from).toEqual([{ email: sender }]);
 				expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
-				const [create, submittedAccount] = emailSubmissionSetMock.mock.calls[0];
+				const [create, submittedAccount, options] = emailSubmissionSetMock.mock.calls[0];
 				expect(submittedAccount).toBe(account);
-				expect(create['sub-1']).toMatchObject({ emailId: 'stage-1', envelope: { mailFrom: { email: sender } } });
+				if (account === '9300') {
+					expect(emailSetMock).not.toHaveBeenCalled();
+					expect(options?.onlineOnly).toBe(true);
+					expect(create['sub-1']).toMatchObject({
+						delegateMode: 'send_on_behalf',
+						inlineEmail: { from: [{ email: sender }], subject: 'Confirm sender' },
+					});
+					expect(create['sub-1']).not.toHaveProperty('emailId');
+				} else {
+					expect(emailSetMock).toHaveBeenCalledOnce();
+					expect(emailSetMock.mock.calls[0][3]).toBe(account);
+					expect(lastEmailCreatePayload()?.from).toEqual([{ email: sender }]);
+					expect(create['sub-1']).toMatchObject({ emailId: 'stage-1', delegateMode: 'send_as' });
+				}
+				expect(create['sub-1']).not.toHaveProperty('envelope');
 			}
+
+			it.each([
+				['removed@example.test', 'send_as'],
+				[member.email, 'send_on_behalf'],
+				['team@example.test', 'send_on_behalf'],
+			])('requires explicit reselection for recovered %s (%s)', async (address, delegateMode) => {
+				openCompose({ to: 'recipient@example.test', accountId: '9200', from: address,
+					delegateMode, isRecoveredSnapshot: true, subject: 'Recovered' });
+				unmount = render(ComposeScreen).unmount;
+				await screen.findByRole('option', { name: 'team@example.test' });
+				vi.useFakeTimers();
+				expect(from()).toHaveValue('');
+				expect(send()).toBeDisabled();
+				await edit('Still here');
+				await advance(5000);
+				expect(emailSetMock).not.toHaveBeenCalled();
+				expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+				expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ from: address, delegateMode });
+				await select('s:9200:as');
+				await submitAs('9200', 'team@example.test');
+			});
+
+			it.each([
+				['alias:sales%40example.test', 'sales@example.test', 'send_as'],
+				['onbehalf', member.email, 'send_on_behalf'],
+			])('requires reselection after Undo loses the %s grant', async (token, address, mode) => {
+				getDelegatedAccountsMock.mockResolvedValueOnce([{
+					id: '9200', name: 'team@example.test', isReadOnly: false,
+					grants: ['full_access', 'send_on_behalf'], sendAsAliases: ['sales@example.test'],
+				}]);
+				await mount();
+				await advance();
+				await select('s:9200:' + token);
+				await edit('Keep this draft');
+				await fireEvent.click(send());
+				await advance();
+				expect(emailSubmissionSetMock.mock.calls[0][0]['sub-1']).toMatchObject({ delegateMode: mode });
+				receipt.resolve({ kind: 'online', response: {
+					accountId: '9200', created: { 'sub-1': { id: 'pending' } },
+				} });
+				await advance();
+				await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+				await advance();
+				const restored = get(composeStore).sessions.find(item => item.opts.restored)!;
+				expect(restored.opts).toMatchObject({ accountId: '9200', from: address, delegateMode: mode });
+				unmount?.();
+				getDelegatedAccountsMock.mockResolvedValueOnce([{
+					id: '9200', name: 'team@example.test', isReadOnly: false,
+					grants: ['full_access'], sendAsAliases: [],
+				}]);
+				vi.mocked(emailGet).mockResolvedValueOnce([{
+					id: 'stage-1', subject: 'Keep this draft', from: [{ email: 'team@example.test' }],
+					to: [{ email: 'recipient@example.test' }], mailboxIds: { 'drafts-mb': true }, receivedAt: '2024-06-15T00:00:00Z',
+				}]);
+				unmount = render(ComposeScreen, { props: { session: restored } }).unmount;
+				await advance();
+				expect(subject()).toHaveValue('Keep this draft');
+				expect(from()).toHaveValue('');
+				expect(from()).toBeEnabled();
+				expect(send()).toBeDisabled();
+				await edit('Still here');
+				await advance(5000);
+				expect(emailSetMock).toHaveBeenCalledOnce();
+				await select('s:9200:as');
+				expect(from()).toHaveValue('s:9200:as');
+				expect(send()).toBeEnabled();
+			});
+
+			it('keeps both granted modes and restores the transient editor on Undo', async () => {
+				getDelegatedAccountsMock.mockResolvedValueOnce([{
+					id: '9300', name: 'support@example.test', isReadOnly: true,
+					grants: ['send_as', 'send_on_behalf'], sendAsAliases: [],
+				}]);
+				await mount();
+				await advance();
+				await select('s:9300:as');
+				expect(from()).toHaveValue('s:9300:as');
+				await select('s:9300:onbehalf');
+				await edit('Still composing');
+				await advance(5100);
+				await submitAs('9300', member.email);
+				const accepted = { id: 'pending', emailId: '713' };
+				receipt.resolve({ kind: 'online', response: {
+					accountId: '9300', created: { 'sub-1': accepted },
+				} });
+				await advance();
+				expect(composeStore.collectLiveSnapshots()).toHaveLength(0);
+				const pending = deferred<JmapMethodResponse>();
+				vi.mocked(emailSubmissionCancel).mockReturnValueOnce(pending.promise);
+				await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+				expect(screen.getByLabelText('Close')).toBeDisabled();
+				const id = get(composeStore).sessions[0].id;
+				composeStore.requestClose(id);
+				expect(await fireEvent.keyDown(screen.getByTestId('compose-screen'), { key: 'Escape' })).toBe(false);
+				await advance(15000);
+				expect(get(composeStore).sessions[0]?.id).toBe(id);
+				pending.resolve({ cancelled: true });
+				await advance();
+				expect(emailSubmissionCancel).toHaveBeenCalledWith('713', '9300');
+				expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+				expect(subject()).toHaveValue('Confirm sender');
+				expect(from()).toHaveValue('s:9300:onbehalf');
+				expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ accountId: '9300', subject: 'Confirm sender' });
+				expect(send()).toBeEnabled();
+				expect(emailSetMock).not.toHaveBeenCalled();
+			});
+
+			it('blocks discard through inline acceptance and toast cancellation', async () => {
+				await mount();
+				await advance();
+				await select('s:9300:onbehalf');
+				await submitAs('9300', member.email);
+				const id = get(composeStore).sessions[0].id;
+				composeStore.requestClose(id);
+				await advance();
+				expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull();
+				const accepted = { id: 'pending', emailId: '713' };
+				receipt.resolve({ kind: 'online', response: {
+					accountId: '9300', created: { 'sub-1': accepted },
+				} });
+				await advance();
+				const pending = deferred<JmapMethodResponse>();
+				vi.mocked(emailSubmissionCancel).mockReturnValueOnce(pending.promise);
+				const cancel = toasts.find(toast => toast.actionLabel === 'Cancel')!.onAction!;
+				void cancel();
+				await advance();
+				expect(emailSubmissionCancel).toHaveBeenCalledWith('713', '9300');
+				expect(screen.queryByRole('button', { name: 'Discard changes' })).toBeNull();
+				expect(screen.getByLabelText('Discard')).toBeDisabled();
+				composeStore.requestClose(id);
+				await advance();
+				expect(get(composeStore).sessions[0]?.id).toBe(id);
+				pending.resolve({ cancelled: true });
+				await advance();
+				expect(subject()).toHaveValue('Confirm sender');
+				expect(screen.getByLabelText('Close')).toBeEnabled();
+			});
+
+			it('keeps the text after revocation without retrying through a personal mailbox', async () => {
+				await mount();
+				await advance();
+				await select('s:9300:onbehalf');
+				await submitAs('9300', member.email);
+				getDelegatedAccountsMock.mockClear();
+				receipt.resolve({ kind: 'online', response: {
+					accountId: '9300', notCreated: { 'sub-1': { type: 'forbidden', description: 'Grant revoked' } },
+				} });
+				await advance();
+				expect(screen.getByText(t('compose.send_failed'))).toBeVisible();
+				expect(subject()).toHaveValue('Confirm sender');
+				expect(getDelegatedAccountsMock).toHaveBeenCalledOnce();
+				expect(from()).toHaveValue('');
+				expect(send()).toBeDisabled();
+				await select('s:9200:as');
+				expect(from()).toHaveValue('s:9200:as');
+				expect(send()).toBeEnabled();
+				expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+				expect(emailSetMock).not.toHaveBeenCalled();
+			});
 
 			it.each(['alias', 'on behalf'])('describes the actual %s sender before sending', async (mode) => {
 				await mount();
@@ -1402,6 +1716,12 @@ describe('ComposeScreen', () => {
 				const expected = alias ? t('compose.sendingAsShared', { name }) : t('compose.sendingOnBehalf', { name });
 				const incorrect = alias ? t('compose.sendingOnBehalf', { name: 'team@example.test' }) : t('compose.sendingAsShared', { name });
 				expect(screen.getByText(expected)).toBeVisible();
+				if (!alias) {
+					const display = screen.getByText('On behalf of · ID 9300 · support@example.test');
+					expect(display).toBeVisible();
+					expect(display.dataset.identity).not.toContain(member.email);
+					expect(composeStore.collectLiveSnapshots()[0].from).toBe(member.email);
+				}
 				expect(screen.queryByText(incorrect)).toBeNull();
 				await submitAs(alias ? '9200' : '9300', alias ? name : member.email);
 			});
@@ -1436,6 +1756,10 @@ describe('ComposeScreen', () => {
 			});
 
 			it('uses the personal sender and envelope for a new message after shared acceptance', async () => {
+				const personal = { id: 'my-drafts', role: 'drafts', name: 'Drafts' };
+				vi.mocked(mailboxGet).mockResolvedValueOnce([personal])
+					.mockResolvedValueOnce([{ ...personal, id: 'team-drafts' }])
+					.mockResolvedValueOnce([personal]);
 				await mount();
 				await advance();
 				const alias = screen.getByRole('option', { name: 'sales@example.test' }) as HTMLOptionElement;
@@ -1444,10 +1768,12 @@ describe('ComposeScreen', () => {
 				await fireEvent.click(send());
 				await advance();
 				expect(emailSetMock.mock.calls[0][3]).toBe('9200');
+				expect(lastEmailCreatePayload()).toMatchObject({ mailboxIds: { 'team-drafts': true } });
 				expect(lastEmailCreatePayload()?.from).toEqual([{ email: 'sales@example.test' }]);
 				expect(emailSubmissionSetMock.mock.calls[0][0]['sub-1']).toMatchObject({
-					emailId: 'stage-1', envelope: { mailFrom: { email: 'sales@example.test' } },
+					emailId: 'stage-1',
 				});
+				expect(emailSubmissionSetMock.mock.calls[0][0]['sub-1']).not.toHaveProperty('envelope');
 				receipt.resolve({ kind: 'online', response: { accountId: '9200', created: { 'sub-1': { id: 'accepted' } } } });
 				await advance();
 				expect(screen.getByRole('button', { name: /^Undo$/ })).toBeVisible();
@@ -1459,11 +1785,13 @@ describe('ComposeScreen', () => {
 				expect(emailSetMock.mock.calls.map(call => call[3])).toEqual(['9200', null]);
 				expect(emailSubmissionSetMock).toHaveBeenCalledTimes(2);
 				expect(lastEmailCreatePayload()).toMatchObject({
+					mailboxIds: { 'my-drafts': true },
 					from: [{ email: member.email }], subject: 'Personal message', to: [{ email: 'new@example.test' }],
 				});
 				expect(emailSubmissionSetMock.mock.calls[1][0]['sub-1']).toMatchObject({
-					emailId: 'stage-2', envelope: { mailFrom: { email: member.email }, rcptTo: [{ email: 'new@example.test' }] },
+					emailId: 'stage-2',
 				});
+				expect(emailSubmissionSetMock.mock.calls[1][0]['sub-1']).not.toHaveProperty('envelope');
 			});
 
 			it('never saves or cleans an existing personal draft in the shared mailbox', async () => {
@@ -1480,24 +1808,34 @@ describe('ComposeScreen', () => {
 				expect(draftCalls()).toHaveLength(0);
 			});
 
-			it.each(['own', 'alias'])('keeps a shared lease in its mailbox when selecting %s', async (choice) => {
+			it.each(['own', 'alias', 'behalf', 'after rejection'])('pins the shared sender after autosave (%s)', async (choice) => {
+				getDelegatedAccountsMock.mockResolvedValueOnce([{
+					id: '9200', name: 'team@example.test', isReadOnly: false,
+					grants: ['full_access', 'send_on_behalf'], sendAsAliases: ['sales@example.test'],
+				}]);
 				await mount();
 				await advance();
 				const alias = screen.getByRole('option', { name: 'sales@example.test' }) as HTMLOptionElement;
 				await select('s:9200:as');
 				expect(from()).toHaveValue('s:9200:as');
 				const session = {
-					id: 'shared-session', messageId: 'saved-1', receivedAt: '2030-01-01T00:00:00Z',
+					id: 'shared-session', finalSenderAddress: 'team@example.test', messageId: 'saved-1', receivedAt: '2030-01-01T00:00:00Z',
 					contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z',
 				};
 				const next = { ...session, messageId: 'saved-2', contentRevision: '2' };
 				vi.mocked(emailGet).mockResolvedValueOnce([{
 					id: session.messageId, receivedAt: session.receivedAt, mailboxIds: {},
 				}]);
-				vi.mocked(jmapCall).mockImplementation(async ([[method, , id]]): Promise<JmapResponse> => {
+				vi.mocked(jmapCall).mockImplementation(async ([[method, args, id]]): Promise<JmapResponse> => {
 					if (method === 'EmailTemplate/list') return { methodResponses: [[method, { list: [] }, id]] };
 					if (method === 'MailDraft/open') return { methodResponses: [[method, session, id]] };
-					if (method === 'MailDraft/replace') return { methodResponses: [[method, next, id]] };
+					if (method === 'MailDraft/replace') {
+						const { draft } = args as { draft: { from: { email: string }[] } };
+						if (draft.from[0].email.toLowerCase() !== session.finalSenderAddress) {
+							return { methodResponses: [[method, { type: 'forbidden' }, id]] };
+						}
+						return { methodResponses: [[method, next, id]] };
+					}
 					throw new Error('Unexpected compose method: ' + method);
 				});
 				await edit('New shared draft');
@@ -1506,17 +1844,37 @@ describe('ComposeScreen', () => {
 				expect(draftCalls()[0]).toMatchObject([
 					'MailDraft/open', { accountId: '9200', messageId: session.messageId }, expect.any(String),
 				]);
-				await select(choice === 'own' ? 'own' : alias.value);
+				expect(from()).toBeDisabled();
+				expect(from().querySelector('option[value="s:9200:onbehalf"]')).toBeDisabled();
+				if (choice === 'after rejection') {
+					await fireEvent.click(send());
+					await advance();
+					expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+					receipt.resolve({ kind: 'online', response: {
+						accountId: '9200', notCreated: { 'sub-1': { type: 'forbidden', description: 'Grant revoked' } },
+					} });
+					await advance();
+					expect(from()).toHaveValue('');
+					expect(send()).toBeDisabled();
+					expect(from()).toBeEnabled();
+					await select(alias.value);
+					expect(from()).toHaveValue('');
+					await select('s:9200:as');
+					expect(from()).toBeDisabled();
+					expect(send()).toBeEnabled();
+					return;
+				}
+				await select(choice === 'own' ? 'own' : choice === 'alias' ? alias.value : 's:9200:onbehalf');
 				await edit('Keep this shared');
 				await advance(5000);
 				expect(emailSetMock).toHaveBeenCalledOnce();
 				expect(emailSetMock.mock.calls[0][3]).toBe('9200');
-				expect(from()).toHaveValue(choice === 'own' ? 's:9200:as' : alias.value);
+				expect(from()).toHaveValue('s:9200:as');
 				expect(draftCalls()).toHaveLength(2);
 				expect(draftCalls()[1]).toMatchObject([
 					'MailDraft/replace', {
 						accountId: '9200', id: session.id, expectedEpoch: '1', baseRevision: '1',
-						draft: { subject: 'Keep this shared', from: [{ email: choice === 'own' ? 'team@example.test' : 'sales@example.test' }] },
+						draft: { subject: 'Keep this shared', from: [{ email: 'team@example.test' }] },
 					}, expect.any(String),
 				]);
 				expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe(next.messageId);
@@ -1805,6 +2163,53 @@ describe('ComposeScreen', () => {
 			});
 		});
 
+		it('aborts the certificate read and ignores a late 403 on logout', async () => {
+			const { riskRemediation } = await import('$lib/stores/riskRemediation');
+			const certs = deferred<Response>();
+			let signal: AbortSignal | null | undefined;
+			stubFetchRoutes([
+				['/auth/me/smime/certs', (_url: string, options: RequestInit) => { signal = options.signal; return certs.promise; }],
+				['/auth/me', { email: 'alice@test.local' }],
+				['/api/settings/signatures-list', []],
+				['/jmap', { methodResponses: [] }]
+			]);
+			openCompose({});
+			render(ComposeScreen);
+			await waitFor(() => expect(signal?.aborted).toBe(false));
+			endMailLogin();
+			expect(signal?.aborted).toBe(true);
+			certs.resolve(Response.json({ remediation: 'risk' }, { status: 403 }));
+			await new Promise(resolve => setTimeout(resolve, 0));
+			expect(get(riskRemediation).pending).toBe(false);
+		});
+
+		it('retains personal sender discovery when From switches before /auth/me completes', async () => {
+			const me = deferred<Response>();
+			let signal: AbortSignal | null | undefined;
+			stubFetchRoutes([
+				[/\/auth\/me$/, (_url: string, options: RequestInit) => { signal = options.signal; return me.promise; }],
+				['/auth/me/', {}],
+				['/api/settings/signatures-list', []],
+				['/jmap', { methodResponses: [] }]
+			]);
+			getDelegatedAccountsMock.mockResolvedValue([{
+				id: '42', name: 'team@example.test', isReadOnly: false, grants: ['send_as'], sendAsAliases: []
+			}]);
+			openCompose({});
+			render(ComposeScreen);
+			const from = screen.getByLabelText('From');
+			await screen.findByRole('option', { name: 'team@example.test' });
+			await fireEvent.change(from, { target: { value: 's:42:as' } });
+			expect(signal?.aborted).toBe(false);
+			me.resolve(Response.json({
+				email: 'alice@test.local', aliases: [{ email: 'alias@example.test' }], delegates: [{ email: 'delegate@example.test' }]
+			}));
+			await screen.findByRole('option', { name: 'alias@example.test' });
+			expect(screen.queryByRole('option', { name: 'delegate@example.test' })).toBeNull();
+			expect(from).toHaveValue('s:42:as');
+			expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ from: 'team@example.test', accountId: '42' });
+		});
+
 		it('offers owned aliases and submits the selected alias as From', async () => {
 			emailSetMock.mockClear();
 			stubFetchRoutes([
@@ -1836,8 +2241,32 @@ describe('ComposeScreen', () => {
 			});
 		});
 
+		it('announces the mailbox of a shared alias even when the same address belongs to another mailbox', async () => {
+			const email = 'sales@test.local';
+			getDelegatedAccountsMock.mockResolvedValue(['41', '42'].map(id => ({
+				id, name: 'team' + id + '@test.local', isReadOnly: true, grants: ['send_as'], sendAsAliases: [email]
+			})));
+			openCompose({});
+			const view = render(ComposeScreen);
+			const from = view.getByLabelText('From') as HTMLSelectElement;
+			await waitFor(() => expect(within(from).getAllByRole('option', { name: email })).toHaveLength(2));
+			const keys = new Set<string>();
+			for (const id of ['41', '42']) {
+				const token = 's:' + id + ':alias:' + encodeURIComponent(email);
+				await fireEvent.change(from, { target: { value: token } });
+				expect(from).toHaveValue(token);
+				const live = document.getElementById(from.getAttribute('aria-describedby')!);
+				expect(live).toHaveAttribute('aria-live', 'polite');
+				expect(live).toHaveTextContent('Send as alias · ID ' + id + ' · ' + email);
+				keys.add(live!.querySelector<HTMLElement>('[data-identity]')!.dataset.identity!);
+				expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ accountId: id, from: email });
+			}
+			expect(keys.size).toBe(2);
+		});
+
 		it('offers a shared-mailbox alias to send-as delegates and pins submission to that account', async () => {
 			emailSetMock.mockClear();
+			emailSubmissionSetMock.mockClear();
 			getDelegatedAccountsMock.mockResolvedValue([{
 				id: '9200',
 				name: 'shared@test.local',
@@ -1845,7 +2274,8 @@ describe('ComposeScreen', () => {
 				grants: ['send_as'],
 				sendAsAliases: ['sales@test.local'],
 			}]);
-			openCompose({ to: 'bob@test.local', subject: 'Shared alias sender' });
+			const attachment = { blobId: 'b'.repeat(64), name: 'sample.txt', size: 1, type: 'text/plain' };
+			openCompose({ to: 'bob@test.local', subject: 'Shared alias sender', attachments: [attachment] });
 			render(ComposeScreen);
 
 			const from = screen.getByLabelText('From') as HTMLSelectElement;
@@ -1858,9 +2288,16 @@ describe('ComposeScreen', () => {
 
 			await fireEvent.click(screen.getByText('Send'));
 			await waitFor(() => {
-				expect(lastEmailCreatePayload()?.from).toEqual([{ email: 'sales@test.local' }]);
-				expect(emailSetMock.mock.calls.at(-1)?.[3]).toBe('9200');
+				expect(emailSubmissionSetMock).toHaveBeenCalledWith({
+					'sub-1': expect.objectContaining({
+						delegateMode: 'send_as',
+						inlineEmail: expect.objectContaining({
+							from: [{ email: 'sales@test.local' }], attachments: [attachment],
+						}),
+					}),
+				}, '9200', expect.objectContaining({ onlineOnly: true }));
 			});
+			expect(emailSetMock).not.toHaveBeenCalled();
 		});
 
 		it('restores a shared-alias preset with the matching visible From option', async () => {
@@ -2042,6 +2479,20 @@ describe('ComposeScreen', () => {
 			}
 		});
 
+		it('suppresses the global Assist failure toast after sign-out', async () => {
+			const pending = deferred<string>();
+			vi.mocked(assistComplete).mockClear().mockReturnValueOnce(pending.promise);
+			clearToasts();
+			openCompose({ subject: 'Private request' });
+			render(ComposeScreen);
+			await fireEvent.click(await screen.findByText('Draft it'));
+			await waitFor(() => expect(assistComplete).toHaveBeenCalledOnce());
+			endMailLogin();
+			pending.reject(new Error('retired'));
+			await tick();
+			expect(toasts).toHaveLength(0);
+		});
+
 		it('runs Assist with the subject and restores controls after completion', async () => {
 			vi.mocked(assistComplete).mockResolvedValueOnce('A concise draft');
 			openCompose({ subject: 'Quarterly update' });
@@ -2132,6 +2583,34 @@ describe('ComposeScreen', () => {
 			expect(await screen.findByText('Alice Smith')).toBeInTheDocument();
 		});
 
+		it('replaces the typed fragment with the chosen cached address in the bound To field', async () => {
+			recordSend('alex@vendor.test', 'Alex Vendor', 'external');
+			openCompose();
+			render(ComposeScreen);
+			const input = screen.getByPlaceholderText('alice@example.com, bob@example.com');
+			await fireEvent.input(input, { target: { value: 'first@example.test, ale' } });
+			await fireEvent.click(await screen.findByText('Alex Vendor'));
+			expect(input).toHaveValue('first@example.test, Alex Vendor <alex@vendor.test>');
+			const summary = screen.getByTestId('recipient-confirmation');
+			expect(summary.querySelectorAll('[data-recipient-section="to"] [data-source]')).toHaveLength(2);
+		});
+
+		it('dismisses suggestions from a focused button and returns focus to To on Escape', async () => {
+			recordSend('alice@x.test', 'Alice Smith');
+			openCompose();
+			render(ComposeScreen);
+			const to = screen.getByPlaceholderText('alice@example.com, bob@example.com');
+			await fireEvent.input(to, { target: { value: 'ali' } });
+			const button = await screen.findByLabelText('Remove alice@x.test from suggestions');
+			button.focus();
+			expect(button).toHaveFocus();
+			await fireEvent.keyDown(button, { key: 'Escape' });
+			expect(to).toHaveFocus();
+			expect(to).toHaveAttribute('aria-expanded', 'false');
+			expect(to).toHaveValue('ali');
+			expect(screen.queryByRole('listbox')).toBeNull();
+		});
+
 		it('removing a cached suggestion forgets it for next time', async () => {
 			recordSend('dave@x.test', 'Dave');
 			openCompose();
@@ -2143,6 +2622,33 @@ describe('ComposeScreen', () => {
 			const x = await screen.findByLabelText('Remove dave@x.test from suggestions');
 			await fireEvent.click(x);
 			expect(suggestRecipients('dave')).toHaveLength(0);
+		});
+
+		it('shows source/visibility badges in autocomplete and isolates Bcc in pre-send summary', async () => {
+			recordSend('ext@vendor.test', 'External Alex', 'external');
+			openCompose({ to: 'to@example.test', cc: 'cc@example.test', bcc: 'hidden@vendor.test' });
+			render(ComposeScreen);
+			const confirm = screen.getByTestId('recipient-confirmation');
+			const toSection = confirm.querySelector('[data-recipient-section="to"]');
+			const ccSection = confirm.querySelector('[data-recipient-section="cc"]');
+			const bccSection = confirm.querySelector('[data-recipient-section="bcc"]');
+			expect(toSection).not.toBeNull();
+			expect(ccSection).not.toBeNull();
+			expect(bccSection).not.toBeNull();
+			expect(toSection?.textContent).toContain('to@example.test');
+			expect(ccSection?.textContent).toContain('cc@example.test');
+			expect(bccSection?.textContent).toContain('hidden@vendor.test');
+			expect(toSection?.textContent).not.toContain('hidden@vendor.test');
+			expect(ccSection?.textContent).not.toContain('hidden@vendor.test');
+
+			const toInput = screen.getByPlaceholderText(
+				'alice@example.com, bob@example.com'
+			) as HTMLInputElement;
+			await fireEvent.input(toInput, { target: { value: 'ext' } });
+			const item = await screen.findByText('External Alex');
+			const option = item.closest('[data-source]');
+			expect(option?.getAttribute('data-source')).toBe('external');
+			expect(option?.getAttribute('data-visibility')).toBe('local');
 		});
 	});
 
@@ -2517,6 +3023,56 @@ describe('ComposeScreen — default_for auto-selection', () => {
 	});
 	afterEach(() => vi.unstubAllGlobals());
 
+	it('inserts the reopened signature text in both new mail and replies after editing rich HTML', async () => {
+		const row = {
+			id: 7, alias_email: 'me@corp.test', default_for: 'both', is_default: true,
+			signature_text: 'Old plain', signature_html: '<p><strong>Old rich</strong></p>',
+		};
+		const puts: unknown[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+			if (url === '/api/settings/signatures-list') return Response.json([row]);
+			if (url === '/api/settings/signatures' && init?.method === 'PUT') {
+				const body = JSON.parse(String(init.body));
+				puts.push(body);
+				Object.assign(row, body, {
+					is_default: body.is_default === 'true',
+					default_for: body.default_for || 'none',
+				});
+				return new Response('{"status":"ok"}');
+			}
+			return Response.json({ delegates: [], email: row.alias_email });
+		}));
+
+		const settings = render(SignaturesPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		const text = 'Research & Development\n<Support>';
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: text } });
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		expect(await screen.findByText('Research & Development <Support>')).toBeVisible();
+		expect(puts).toStrictEqual([{
+			alias_email: 'me@corp.test',
+			signature_text: text,
+			signature_html: '<p>Research &amp; Development<br>&lt;Support&gt;</p>',
+			is_default: 'true',
+			default_for: 'both',
+		}]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+		expect(screen.getByLabelText('Signature')).toHaveValue(text);
+		settings.unmount();
+
+		for (const options of [{}, { replyTo: 'msg-1' }]) {
+			openCompose(options);
+			const compose = render(ComposeScreen);
+			await waitFor(() => {
+				const editor = compose.container.querySelector('.ProseMirror');
+				expect(editor?.innerHTML).toContain('Research &amp; Development<br>&lt;Support&gt;');
+				expect(editor?.textContent).not.toContain('Old rich');
+			});
+			compose.unmount();
+			closeCompose();
+		}
+	});
+
 	it('auto-selects the default_for==="new" signature on a fresh compose', async () => {
 		openCompose();
 		render(ComposeScreen);
@@ -2614,7 +3170,14 @@ describe('ComposeScreen — S/MIME sign submission (C3)', () => {
 		});
 	});
 
-	it('shows smime_encrypt_no_cert message NAMING the recipients when encrypt is on (fail-closed)', async () => {
+	it('shows smime_encrypt_no_cert message NAMING the recipients when encrypt is on (fail-closed)', async ({ onTestFinished }) => {
+		vi.setSystemTime(new Date('2024-06-15'));
+		onTestFinished(() => { vi.useRealTimers(); });
+		stubFetchRoutes([
+			['/auth/me/smime/certs', { certs: [usableCert] }],
+			['/auth/me', { email: 'me@corp.test', delegates: [] }],
+			['/api/settings/signatures-list', []],
+		]);
 		emailSubmissionSetMock.mockResolvedValueOnce({
 			notCreated: {
 				'sub-1': { type: 'smime_encrypt_no_cert', description: 'server prose ignored', addresses: ['nocert@ext.example', 'also@ext.example'] }
@@ -2735,6 +3298,7 @@ describe('ComposeScreen — S/MIME sign submission (C3)', () => {
 
 // ── P4-5: smimeEncrypt marker mapping (D-F2) ──
 describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', () => {
+	let certs: typeof usableCert[];
 	function lastSubmissionCreatePayload(): Record<string, unknown> | undefined {
 		const calls = emailSubmissionSetMock.mock.calls;
 		for (let i = calls.length - 1; i >= 0; i--) {
@@ -2746,6 +3310,8 @@ describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', ()
 
 	beforeEach(() => {
 		closeCompose();
+		vi.setSystemTime(new Date('2024-06-15'));
+		certs = [usableCert];
 		jmapSession.set(null);
 		emailSetMock.mockClear();
 		emailSubmissionSetMock.mockClear();
@@ -2753,11 +3319,42 @@ describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', ()
 			if (url === '/api/settings/signatures-list')
 				return Promise.resolve({ ok: true, status: 200, json: async () => [], text: async () => '' });
 			if (url === '/auth/me/smime/certs')
-				return Promise.resolve({ ok: true, status: 200, json: async () => ({ certs: [] }), text: async () => '' });
+				return Promise.resolve({ ok: true, status: 200, json: async () => ({ certs }), text: async () => '' });
 			return Promise.resolve({ ok: true, status: 200, json: async () => ({ delegates: [], email: 'me@corp.test' }), text: async () => '' });
 		}));
 	});
-	afterEach(() => vi.unstubAllGlobals());
+	afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+	it.each(['ome', 'purview', 'pgp'] as const)('refuses a recovered %s request with a valid S/MIME certificate', async encryptionMode => {
+		openCompose({ to: 'a@example.test', subject: 'Protected', encryptionMode, isRecoveredSnapshot: true });
+		render(ComposeScreen);
+		await screen.findByTestId('compose-screen');
+		expect(screen.getByText(/does not support this encryption method/)).toBeVisible();
+		expect(screen.getByText('Send').closest('button')).toBeDisabled();
+		expect(emailSetMock).not.toHaveBeenCalled();
+		expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['missing', []],
+		['expired', [{ ...usableCert, issuedAt: '2024-06-14', expiresAt: '2024-06-15' }]],
+		['invalid', [{ ...usableCert, expiresAt: 'invalid' }]],
+	] as const)('refuses a %s sender certificate before staging, including keyboard send', async (reason, fixtures) => {
+		certs = [...fixtures];
+		openCompose({ to: 'a@example.test', subject: 'Protected' });
+		render(ComposeScreen);
+		const dialog = await screen.findByTestId('compose-screen');
+		await fireEvent.click(screen.getByText('More'));
+		expect(screen.getByText(t('protection.modes'))).toBeVisible();
+		await fireEvent.click(screen.getByText('Encrypt (S/MIME)'));
+		expect(screen.getByText((_, node) => node?.getAttribute('role') === 'alert' &&
+			node.textContent.includes(t('protection.' + reason)))).toBeVisible();
+		expect(screen.getByText('Send').closest('button')).toBeDisabled();
+		await fireEvent.keyDown(dialog, { key: 'Enter', ctrlKey: true });
+		expect(composeStore.collectLiveSnapshots()[0].encryptionMode).toBe('smime');
+		expect(emailSetMock).not.toHaveBeenCalled();
+		expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+	});
 
 	it('shows smime_encrypt_no_cert message naming the recipients when that marker is returned', async () => {
 		emailSubmissionSetMock.mockResolvedValueOnce({
@@ -2777,10 +3374,17 @@ describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', ()
 		await fireEvent.click(screen.getByText('Send'));
 		await waitFor(() => {
 			// Must name the addresses; must NOT show the raw server description.
-			const errEl = screen.queryByText((c) => c.includes('alice@ext.test'));
-			expect(errEl).toBeInTheDocument();
+			const errEl = screen.getByText(/Can't encrypt to alice@ext\.test, bob@ext\.test/);
+			expect(errEl).toHaveAttribute('role', 'alert');
+			expect(screen.getByText('Send').closest('button')).toBeEnabled();
 			expect(screen.queryByText('no cert')).not.toBeInTheDocument();
 		});
+		expect(emailSubmissionSetMock).toHaveBeenCalledTimes(1);
+		expect(lastSubmissionCreatePayload()).toMatchObject({ encryptSMIME: true });
+		expect(composeStore.collectLiveSnapshots()[0].encryptionMode).toBe('smime');
+		await fireEvent.click(screen.getByText('Send'));
+		await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledTimes(2));
+		expect(lastSubmissionCreatePayload()).toMatchObject({ encryptSMIME: true });
 	});
 
 	it('shows smime_encrypt_no_sender_cert message directing user to Settings', async () => {
@@ -2862,6 +3466,7 @@ describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', ()
 		await waitFor(() => {
 			const sub = lastSubmissionCreatePayload();
 			expect(sub!['encryptSMIME']).toBe(true);
+			expect(emailSubmissionSetMock.mock.calls.at(-1)?.[2]).toMatchObject({ onlineOnly: true });
 		});
 	});
 });
@@ -2906,6 +3511,184 @@ describe('ComposeScreen — plain-text-only send (Task 7)', () => {
 			expect(msg).toBeDefined();
 			expect(msg!.bodyValues?.html).toBeUndefined();
 			expect(msg!.bodyValues?.text).toBeDefined();
+		});
+	});
+});
+
+describe('ComposeScreen — organization templates', () => {
+	const title = 'Organization templates';
+	const member = {
+		branding: { name: 'Example & Co', logoUrl: 'https://remote.test/logo' },
+		effectiveCapabilities: { apps: { mail: true }, features: {} },
+	};
+	const followUp = 'Next steps\nThank you for your time today.\n' +
+		'Please send us any corrections to the meeting notes.\nBest regards,\nExample & Co';
+
+	beforeEach(() => {
+		closeCompose();
+		vi.stubEnv('VITE_ORG_MAIL_TEMPLATES', 'true');
+		jmapSession.set(member as never);
+		emailSetMock.mockClear();
+		emailSubmissionSetMock.mockClear();
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+			ok: true, status: 200, text: async () => '',
+			json: async () => url === '/api/settings/signatures-list' ? [] : { delegates: [], email: 'me@corp.test' },
+		})));
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		vi.unstubAllGlobals();
+		jmapSession.set(null);
+		setLocale('en');
+	});
+
+	async function openPicker() {
+		const trigger = await screen.findByRole('button', { name: title });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		return screen.getByRole('dialog', { name: title });
+	}
+
+	it('hides the picker without rollout, member status or mail access', async () => {
+		vi.stubEnv('VITE_ORG_MAIL_TEMPLATES', undefined);
+		openCompose();
+		render(ComposeScreen);
+		await waitFor(() => expect(document.querySelector('.ProseMirror')).toBeTruthy());
+		expect(screen.queryByRole('button', { name: title })).toBeNull();
+		vi.stubEnv('VITE_ORG_MAIL_TEMPLATES', 'true');
+		jmapSession.set({ ...member, isGuest: true } as never);
+		await tick();
+		expect(screen.queryByRole('button', { name: title })).toBeNull();
+		jmapSession.set({ effectiveCapabilities: { apps: {}, features: {} } } as never);
+		await tick();
+		expect(screen.queryByRole('button', { name: title })).toBeNull();
+	});
+
+	it('traps keyboard focus, previews both formats and returns focus on Escape without editing', async () => {
+		openCompose();
+		render(ComposeScreen);
+		const dialog = await openPicker();
+		expect(dialog).toHaveFocus();
+		const picker = within(dialog);
+		const select = picker.getByRole('combobox', { name: 'Choose a template' });
+		const preview = picker.getByRole('region', { name: 'Template preview' });
+		expect(select).toHaveAttribute('aria-controls', preview.id);
+		expect(preview).toHaveAttribute('aria-live', 'polite');
+		expect(picker.getByRole('heading', { name: 'Next steps', level: 2 })).toBeTruthy();
+		await fireEvent.change(select, { target: { value: 'confirmation' } });
+		expect(preview).toHaveTextContent('Font family: Georgia, serif');
+		expect(preview).toHaveTextContent('Signature: Best regards, Example & Co');
+		expect(picker.getByRole('list', { name: 'Accessibility' }).children).toHaveLength(3);
+		expect(preview.querySelector('img')).toBeNull();
+		await fireEvent.click(picker.getByRole('switch', { name: 'Preview as plain text' }));
+		expect(preview.textContent).toContain('We received your message\nThank you for contacting us.');
+		await fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
+		const insert = picker.getByRole('button', { name: 'Insert at start' });
+		expect(insert).toHaveFocus();
+		await fireEvent.keyDown(insert, { key: 'Tab' });
+		expect(picker.getByRole('button', { name: 'Close' })).toHaveFocus();
+		await fireEvent.keyDown(select, { key: 'Escape' });
+		expect(screen.getByRole('button', { name: title })).toHaveFocus();
+		expect(document.querySelector('.ProseMirror')?.textContent).toBe('');
+		await fireEvent.keyDown(screen.getByTestId('compose-screen'), { key: 'Escape' });
+		expect(screen.queryByTestId('compose-screen')).toBeNull();
+	});
+
+	it('inserts the previewed heading, font and signature ahead of existing text and keeps both mail parts', async () => {
+		openCompose({ to: 'x@corp.test', subject: 'Existing', body: '<p>Keep me<br>Last line</p>' });
+		render(ComposeScreen);
+		const dialog = await openPicker();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Insert at start' }));
+		expect(screen.getByLabelText('Subject')).toHaveValue('Existing');
+		expect(document.querySelector('.ProseMirror h2')?.textContent).toBe('Next steps');
+		await fireEvent.click(screen.getByText('Send'));
+		await waitFor(() => expect(lastEmailCreatePayload()).toBeDefined());
+		const parts = lastEmailCreatePayload()?.bodyValues;
+		expect(parts?.text).toMatchObject({ value: followUp + '\nKeep me\nLast line' });
+		expect(parts?.html).toMatchObject({ value: expect.stringContaining('font-family: Arial, sans-serif') });
+		expect(parts?.html).toMatchObject({ value: expect.stringContaining('Example &amp; Co') });
+	});
+
+	it('updates a selected preview on locale changes and inserts literal branding without loading resources', async () => {
+		const name = '<img src="//remote.test/tracker" onerror="bad()">';
+		jmapSession.set({ ...member, branding: { name, logoUrl: '' } } as never);
+		openCompose();
+		render(ComposeScreen);
+		const dialog = await openPicker();
+		const select = within(dialog).getByRole('combobox');
+		await fireEvent.change(select, { target: { value: 'confirmation' } });
+		select.focus();
+		for (const lang of ['de', 'zh'] as const) {
+			setLocale(lang);
+			await tick();
+			expect(select).toHaveFocus();
+			expect(select).toHaveAccessibleName(t('orgTemplates.choose'));
+			expect(within(dialog).getByRole('heading')).toHaveTextContent(t('orgTemplates.received'));
+			expect(dialog.querySelector('img')).toBeNull();
+		}
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('orgTemplates.insert') }));
+		const editor = document.querySelector('.ProseMirror');
+		expect(editor?.querySelector('img')).toBeNull();
+		expect(editor?.textContent).toContain(name);
+		expect(editor?.textContent).toContain('已收到您的邮件');
+		expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('remote.test'))).toBe(false);
+	});
+
+	it('keeps edits and a plain-text quote across insertion (literal markup and hard breaks), and drops late quotes after edits per U01', async () => {
+		const quote = deferred<Awaited<ReturnType<typeof emailGet>>>();
+		vi.mocked(emailGet).mockImplementationOnce(() => quote.promise);
+		openCompose({ replyTo: 'original', to: 'x@corp.test', subject: 'Re: Update' });
+		render(ComposeScreen);
+		const editor = document.querySelector<HTMLElement>('.ProseMirror')!;
+		quote.resolve([draftEmail('original', 'Update', 'One <two>\nThree')]);
+		await waitFor(() => expect(editor).toHaveTextContent('One <two>'));
+		await fireEvent.click(await screen.findByText('More'));
+		await fireEvent.click(screen.getByText('Plain text only'));
+		const dialog = await openPicker();
+		expect(within(dialog).getByRole('switch')).toBeChecked();
+		expect(dialog).toHaveTextContent('Example & Co');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Insert at start' }));
+		const paragraph = document.createElement('p');
+		paragraph.textContent = 'Additional notes';
+		editor.append(paragraph);
+		await fireEvent.input(editor);
+		await fireEvent.click(screen.getByText('Send'));
+		await waitFor(() => expect(lastEmailCreatePayload()).toBeDefined());
+		expect(lastEmailCreatePayload()?.bodyValues).toEqual({
+			text: { partId: 'text', value: followUp + '\n\n--- Original message ---\nOne <two>\nThree\nAdditional notes' },
+		});
+	});
+
+	it('drops a late plain-text quote arriving after an organization template edit (U01 isolation)', async () => {
+		const quote = deferred<Awaited<ReturnType<typeof emailGet>>>();
+		vi.mocked(emailGet).mockImplementationOnce(() => quote.promise);
+		openCompose({ replyTo: 'original', to: 'x@corp.test', subject: 'Re: Update' });
+		render(ComposeScreen);
+		const dialog = await openPicker();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Insert at start' }));
+		const editor = document.querySelector<HTMLElement>('.ProseMirror')!;
+		quote.resolve([draftEmail('original', 'Update', 'Stale late quote')]);
+		await quote.promise;
+		await tick();
+		expect(editor).not.toHaveTextContent('Stale late quote');
+	});
+
+	it('switches a templated reply to plain text with the complete signature and quote in reading order', async () => {
+		vi.mocked(emailGet).mockResolvedValueOnce([{
+			id: 'original', bodyHTML: '<p>Original &amp; complete<br>Line two</p><p>Last paragraph</p>',
+		} as never]);
+		openCompose({ replyTo: 'original', to: 'x@corp.test', subject: 'Re: Update' });
+		render(ComposeScreen);
+		await waitFor(() => expect(document.querySelector('.ProseMirror blockquote')).toHaveTextContent('Last paragraph'));
+		const dialog = await openPicker();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Insert at start' }));
+		expect(document.querySelector('blockquote h2')).toBeNull();
+		await fireEvent.click(screen.getByText('More'));
+		await fireEvent.click(screen.getByText('Plain text only'));
+		await fireEvent.click(screen.getByText('Send'));
+		await waitFor(() => expect(lastEmailCreatePayload()).toBeDefined());
+		expect(lastEmailCreatePayload()?.bodyValues).toEqual({
+			text: { partId: 'text', value: followUp + '\n\nOriginal & complete\nLine two\nLast paragraph' },
 		});
 	});
 });

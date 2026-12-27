@@ -908,3 +908,225 @@ async fn sasl_rejects_invalid_utf8_and_noncanonical_padding_before_authenticatio
     assert!(events(&owner).await.is_empty());
     cleanup(&owner).await;
 }
+
+mod bearer_idle {
+    use super::{cleanup, fixture, start};
+    use crate::common::{
+        events,
+        peer::{self, Peer},
+        server,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use futures_util::future::BoxFuture;
+    use setjoin_imap::{AuthHooks, BearerIdentity, MailboxChange, MailboxChanges};
+    use std::{num::NonZeroU32, sync::Arc};
+    use tokio::{io::BufReader, net::TcpStream, sync::broadcast};
+
+    struct Verifier;
+    impl AuthHooks for Verifier {
+        fn verify_bearer<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<BearerIdentity>> {
+            Box::pin(async move {
+                let (user_id, email) = match token {
+                    "accepted" => (9343011, "alice@imap1.test"),
+                    "disabled" => (9343012, "bob@imap1.test"),
+                    _ => return None,
+                };
+                Some(BearerIdentity {
+                    user_id,
+                    email: email.into(),
+                })
+            })
+        }
+    }
+
+    struct Changes(broadcast::Sender<MailboxChange>);
+    impl MailboxChanges for Changes {
+        fn subscribe(
+            &self,
+            user_id: i64,
+            mailbox_id: i64,
+            tag_id: i64,
+        ) -> Option<broadcast::Receiver<MailboxChange>> {
+            assert_eq!((user_id, mailbox_id), (9343011, 9343021));
+            assert!(tag_id > 0);
+            Some(self.0.subscribe())
+        }
+    }
+
+    async fn expect_failure(peer: &mut Peer, oauth: bool) {
+        let (json, ack) = if oauth {
+            (
+                r#"{"status":"invalid_token","schemes":"bearer"}"#,
+                "AQ==\r\n",
+            )
+        } else {
+            (r#"{"status":"401","schemes":"bearer"}"#, "\r\n")
+        };
+        peer.expect("error challenge", &format!("+ {}", STANDARD.encode(json)))
+            .await;
+        peer.send(ack).await;
+        peer.expect(
+            "denial",
+            "a NO [AUTHENTICATIONFAILED] Authentication failed",
+        )
+        .await;
+        peer.send("b SELECT Inbox\r\n").await;
+        peer.expect("no session", "b NO Authentication required")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn starttls_sasl_frames_and_mailbox_policy() {
+        let (db, owner) = fixture("imap-bearer").await;
+        let running = start(server(&db, "starttls").with_auth_hooks(Arc::new(Verifier))).await;
+        let mut peer = Peer::connect(running.addr, "starttls").await;
+        for mechanism in ["XOAUTH2", "OAUTHBEARER"] {
+            peer.send(format!("a AUTHENTICATE {mechanism} AQ==\r\n"))
+                .await;
+            peer.expect(
+                "privacy",
+                "a NO [PRIVACYREQUIRED] Must issue STARTTLS first",
+            )
+            .await;
+        }
+        peer.send("t STARTTLS\r\n").await;
+        peer.expect("upgrade", "t OK Begin TLS negotiation now")
+            .await;
+        let mut peer = peer.upgrade().await;
+        peer.send("c CAPABILITY\r\n").await;
+        peer.expect(
+            "mechanisms",
+            &format!(
+                "* CAPABILITY {} AUTH=XOAUTH2 AUTH=OAUTHBEARER",
+                peer::BEFORE_AUTH
+            ),
+        )
+        .await;
+        peer.expect("capability", "c OK CAPABILITY completed").await;
+        peer.send("a AUTHENTICATE OAUTHBEARER AB==\r\n").await;
+        peer.expect("base64", "a BAD Invalid base64").await;
+        let malformed = STANDARD.encode(b"user=a\x01auth=Bearer bad\0input\x01\x01");
+        peer.send(format!("a AUTHENTICATE XOAUTH2 {malformed}\r\n"))
+            .await;
+        peer.expect("NUL", "a BAD Invalid bearer credentials").await;
+        assert!(events(&owner).await.is_empty());
+
+        for (name, payload) in [
+            (
+                "OAUTHBEARER",
+                "n,a=alice@imap1.test,\x01auth=Bearer refused\x01\x01",
+            ),
+            (
+                "XOAUTH2",
+                "user=alice@imap1.test\x01auth=Bearer refused\x01\x01",
+            ),
+            (
+                "XOAUTH2",
+                "user=bob@imap1.test\x01auth=Bearer accepted\x01\x01",
+            ),
+            ("OAUTHBEARER", "n,,\x01auth=Bearer disabled\x01\x01"),
+        ] {
+            peer.send(format!(
+                "a AUTHENTICATE {name} {}\r\n",
+                STANDARD.encode(payload)
+            ))
+            .await;
+            expect_failure(&mut peer, name == "OAUTHBEARER").await;
+        }
+        peer.send("a AUTHENTICATE oauthbearer\r\n").await;
+        peer.expect("continuation", "+ ").await;
+        let response = STANDARD
+            .encode(b"n,,\x01host=mail.example.test\x01port=143\x01auth=Bearer accepted\x01\x01");
+        peer.send(format!("{response}\r\n")).await;
+        peer.expect("verified", "a OK AUTHENTICATE completed").await;
+        peer.send("s SELECT Inbox\r\n").await;
+        peer.expect_all("authorized", peer::selected("s", false, 3, 1111, 7))
+            .await;
+        let audit = events(&owner).await;
+        assert_eq!(audit.len(), 5);
+        assert!(audit.iter().all(|event| event["provider"] == "jwt"));
+        assert_eq!(audit[0]["event"], "login_failed");
+        assert_eq!(audit[4]["user"], 9343011);
+        assert_eq!(audit[4]["email"], "alice@imap1.test");
+        drop(peer);
+        running.finish().await;
+        cleanup(&owner).await;
+    }
+
+    #[tokio::test]
+    async fn implicit_tls_xoauth2_and_selected_idle_push_until_done() {
+        let (db, owner) = fixture("imap-bearer-idle").await;
+        let (tx, _) = broadcast::channel(8);
+        let running = start(
+            server(&db, "tls")
+                .with_auth_hooks(Arc::new(Verifier))
+                .with_mailbox_changes(Arc::new(Changes(tx.clone()))),
+        )
+        .await;
+        let socket = TcpStream::connect(running.addr).await.unwrap();
+        let mut peer = Peer::Plain(BufReader::new(socket)).upgrade().await;
+        peer.expect(
+            "greeting",
+            &format!(
+                "* OK [CAPABILITY {} AUTH=XOAUTH2 AUTH=OAUTHBEARER IDLE] mailserver ready",
+                peer::BEFORE_AUTH
+            ),
+        )
+        .await;
+        let payload = STANDARD.encode(b"user=alice@imap1.test\x01auth=Bearer accepted\x01\x01");
+        peer.send(format!("a AUTHENTICATE XOAUTH2 {payload}\r\n"))
+            .await;
+        peer.expect("authenticated", "a OK AUTHENTICATE completed")
+            .await;
+        peer.send("u IDLE\r\n").await;
+        peer.expect("unselected", "+ idling").await;
+        assert_eq!(tx.receiver_count(), 0);
+        peer.send("DONE\r\ns SELECT Inbox\r\n").await;
+        peer.expect("complete", "u OK IDLE completed").await;
+        peer.expect_all("selected", peer::selected("s", false, 3, 1111, 7))
+            .await;
+        peer.send("i IDLE\r\n").await;
+        peer.expect("subscribed", "+ idling").await;
+        assert_eq!(tx.send(MailboxChange::Exists(4)).unwrap(), 1);
+        peer.expect("new mail", "* 4 EXISTS").await;
+        tx.send(MailboxChange::Expunge {
+            sequence: NonZeroU32::new(2).unwrap(),
+            uid: NonZeroU32::new(5).unwrap(),
+        })
+        .unwrap();
+        peer.expect("removed", "* 2 EXPUNGE").await;
+        peer.send("DONE\r\nn NOOP\r\n").await;
+        peer.expect("done", "i OK IDLE completed").await;
+        peer.expect("framing", "n OK NOOP completed").await;
+        assert_eq!(tx.receiver_count(), 0);
+        drop(peer);
+        running.finish().await;
+        cleanup(&owner).await;
+    }
+
+    #[tokio::test]
+    async fn missing_verifier_denies_and_oversized_continuation_closes() {
+        let (db, owner) = fixture("imap-bearer-unwired").await;
+        let running = start(server(&db, "tls")).await;
+        let mut peer = Peer::connect(running.addr, "tls").await;
+        let response = STANDARD.encode(b"user=alice@imap1.test\x01auth=Bearer accepted\x01\x01");
+        peer.send("a AUTHENTICATE XOAUTH2\r\n").await;
+        peer.expect("initial challenge", "+ ").await;
+        peer.send("*\r\n").await;
+        peer.expect("cancel", "a BAD Authentication cancelled")
+            .await;
+        peer.send(format!("a AUTHENTICATE XOAUTH2 {response}\r\n"))
+            .await;
+        expect_failure(&mut peer, false).await;
+        peer.send("a AUTHENTICATE OAUTHBEARER\r\n").await;
+        peer.expect("challenge", "+ ").await;
+        peer.send(format!("{}\r\nx NOOP\r\n", "A".repeat(16 * 1024 + 1)))
+            .await;
+        peer.expect("overflow", "a BAD Continuation line too long")
+            .await;
+        peer.eof("discard tail").await;
+        drop(peer);
+        running.finish().await;
+        cleanup(&owner).await;
+    }
+}

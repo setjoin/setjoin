@@ -179,14 +179,29 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 		const originalRead = await page.request.get(wopi(mainLaunch.accessToken, '/contents'));
 		expect(Buffer.from(await originalRead.body())).toEqual(original);
 
-		const lock = async (token: string, value: string) => page.request.post(wopi(token), {
-			headers: { 'X-WOPI-Override': 'LOCK', 'X-WOPI-Lock': value },
-		});
-		expect((await lock(mainLaunch.accessToken, 'main-lock')).status()).toBe(200);
-		const conflict = await lock(mainLaunch.accessToken, 'other-lock');
+		const mainLock = 'main-lock';
+		const staleLock = 'stale-lock';
+		const lock = async (editor: Launch, value: string, override: 'LOCK' | 'UNLOCK' = 'LOCK') =>
+			page.request.post(wopi(editor.accessToken), {
+				headers: { 'X-WOPI-Override': override, 'X-WOPI-Lock': value },
+			});
+		expect(mainLaunch.sessionId).not.toBe(staleLaunch.sessionId);
+		expect((await lock(mainLaunch, mainLock)).status()).toBe(200);
+		const conflict = await lock(mainLaunch, 'other-lock');
 		expect(conflict.status()).toBe(409);
-		expect(conflict.headers()['x-wopi-lock']).toBe('main-lock');
-		expect((await lock(staleLaunch.accessToken, 'stale-lock')).status()).toBe(200);
+		expect(conflict.headers()['x-wopi-lock']).toBe(mainLock);
+		expect((await lock(staleLaunch, staleLock)).status()).toBe(200);
+
+		// Count all versions, including branches, in the same read as the main head.
+		const expectFileState = (head: number, versions: number, receipts: number) => {
+			const state = psql(`SELECT f.head_version_id,
+				(SELECT count(*) FROM drive_file_versions v WHERE v.file_node_id=f.node_id AND v.space_id=f.space_id),
+				(SELECT count(*) FROM office_save_receipts r WHERE r.file_node_id=f.node_id AND r.space_id=f.space_id)
+				FROM drive_files f JOIN drive_spaces s ON s.id=f.space_id
+				WHERE f.node_id=${fileId} AND f.space_id=${spaceId}
+				  AND s.owner_user_id=(SELECT id FROM users WHERE email='${aliceEmail}')`);
+			expect(state).toBe(`${head}|${versions}|${receipts}`);
+		};
 
 		const mainBytes = Buffer.from(`office accepted ${ts}`);
 		const save = async (launchValue: Launch, lockValue: string, operationKey: string, bytes: Buffer) =>
@@ -198,24 +213,49 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 				},
 				data: bytes,
 			});
-		const acceptedResponse = await save(mainLaunch, 'main-lock', 'e2e-main-save', mainBytes);
-		expect(acceptedResponse.ok(), `accepted save: ${await acceptedResponse.text()}`).toBeTruthy();
+
+		// V013 rejects a new write while another cohort holds a live file lock.
+		// Keep the primary lock and bytes identical across the denial and success.
+		const blocked = await save(mainLaunch, mainLock, 'e2e-main-blocked', mainBytes);
+		expect(blocked.status()).toBe(409);
+		const problem = await blocked.json();
+		expect(problem).toMatchObject({
+			status: 409, code: 'BZ325', detail: 'conflict', type: 'https://setjoin.com/problems/office/lock-conflict',
+		});
+		const publicReply = JSON.stringify([blocked.headers(), problem]);
+		expect(publicReply.includes(mainLock) || publicReply.includes(staleLock)).toBe(false);
+		expectFileState(baseVersionId, 1, 0);
+
+		expect((await lock(staleLaunch, staleLock, 'UNLOCK')).status()).toBe(200);
+		const acceptedResponse = await save(mainLaunch, mainLock, 'e2e-main-save', mainBytes);
+		expect(acceptedResponse.status(), 'accepted save').toBe(200);
 		const accepted = (await acceptedResponse.json()) as { versionId: number; conflict: boolean; replayed: boolean };
 		expect(accepted).toMatchObject({ conflict: false, replayed: false });
-		const replayResponse = await save(mainLaunch, 'main-lock', 'e2e-main-save', mainBytes);
-		expect(replayResponse.ok(), `save replay: ${await replayResponse.text()}`).toBeTruthy();
-		expect((await replayResponse.json()) as { versionId: number; replayed: boolean }).toMatchObject({
+		expect(accepted.versionId).toBeGreaterThan(0);
+		expect(accepted.versionId).not.toBe(baseVersionId);
+		expectFileState(accepted.versionId, 2, 1);
+		const replayResponse = await save(mainLaunch, mainLock, 'e2e-main-save', mainBytes);
+		expect(replayResponse.status(), 'save replay').toBe(200);
+		expect(await replayResponse.json()).toMatchObject({
 			versionId: accepted.versionId,
 			replayed: true,
+			conflict: false,
 		});
+		expectFileState(accepted.versionId, 2, 1);
 
+		// Reuse the original secondary launch so its base stays stale.
+		expect((await lock(mainLaunch, mainLock, 'UNLOCK')).status()).toBe(200);
+		expect((await lock(staleLaunch, staleLock)).status()).toBe(200);
 		const staleBytes = Buffer.from(`office stale branch ${ts}`);
-		const staleResponse = await save(staleLaunch, 'stale-lock', 'e2e-stale-save', staleBytes);
-		expect(staleResponse.ok(), `stale save: ${await staleResponse.text()}`).toBeTruthy();
+		const staleResponse = await save(staleLaunch, staleLock, 'e2e-stale-save', staleBytes);
+		expect(staleResponse.status(), 'stale save').toBe(200);
 		const stale = (await staleResponse.json()) as { versionId: number; branchId: number; conflict: boolean };
 		expect(stale.conflict).toBe(true);
 		expect(stale.branchId).toBeGreaterThan(0);
-		expect(psql(`SELECT head_version_id FROM drive_files WHERE node_id=${fileId}`)).toBe(String(accepted.versionId));
+		expect(stale.versionId).toBeGreaterThan(0);
+		expect(stale.versionId).not.toBe(accepted.versionId);
+		expect(stale.versionId).not.toBe(baseVersionId);
+		expectFileState(accepted.versionId, 3, 2);
 
 		const historyResponse = await page.request.get(`/api/drive/files/${fileId}/history?limit=2`);
 		expect(historyResponse.ok()).toBeTruthy();

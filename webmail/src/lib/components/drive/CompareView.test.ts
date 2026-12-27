@@ -120,6 +120,25 @@ describe('CompareView', () => {
 		expect(screen.getByText('Content differs')).toBeTruthy();
 	});
 
+	it.each([401, 403, 404])('reports inaccessible comparison content (%s) and releases the other side', async (status) => {
+		const onSessionExpired = vi.fn();
+		httpRequest.mockResolvedValueOnce({ status: 200, blob: async () => new Blob(['image']) })
+			.mockRejectedValueOnce({ status });
+		const { container } = render(CompareView, {
+			left: version({ id: 1, contentType: 'image/png', authorName: 'Rowan' }),
+			right: version({ id: 2, contentType: 'image/png', authorName: null }),
+			fileName: 'image.png', onSessionExpired,
+		});
+		expect(screen.getByText('Rowan')).toBeTruthy();
+		expect(screen.getByText('Unknown author')).toBeTruthy();
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			status === 401 ? /session has expired/ : status === 403 ? /permission/ : /Not found/
+		);
+		expect(onSessionExpired).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+		expect(container.querySelector('img')).toBeNull();
+		expect(revokedUrls).toEqual(createdUrls);
+	});
+
 	it('shows "Identical content" when both sides share a sha256', () => {
 		render(CompareView, {
 			left: version({ id: 1, sha256: 'a'.repeat(64) }),

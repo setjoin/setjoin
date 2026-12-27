@@ -48,6 +48,34 @@ pub struct DeliveryFeatures {
     pub audit: bool,
     pub external_first_time: bool,
 }
+
+/// Transaction-local skip GUC updates for one delivery transaction.
+///
+/// Production flags keep `rules` and `vacation` enabled, so neither skip GUC is
+/// written for them. Only a non-production `with_delivery_features` test override
+/// can request those skip GUCs. Full-text search is always written explicitly
+/// because the worker transaction skips the index update unless told otherwise.
+pub(crate) fn skip_guc_updates(features: &DeliveryFeatures) -> Vec<(WorkerSkipGuc, bool)> {
+    let mut updates = Vec::with_capacity(7);
+    for (guc, enabled) in [
+        (WorkerSkipGuc::Rules, features.rules),
+        (WorkerSkipGuc::Vacation, features.vacation),
+        (WorkerSkipGuc::Journaling, features.journaling),
+        (WorkerSkipGuc::Retention, features.retention),
+        (WorkerSkipGuc::Fts, features.full_text_search),
+        (WorkerSkipGuc::Audit, features.audit),
+        (
+            WorkerSkipGuc::ExternalSenderFirstTime,
+            features.external_first_time,
+        ),
+    ] {
+        if !enabled || guc == WorkerSkipGuc::Fts {
+            updates.push((guc, !enabled));
+        }
+    }
+    updates
+}
+
 /// Shared gateway Dispatcher adapter. Only reducer-derived subjects may reach it.
 pub trait DeliveryEvents: Send + Sync {
     fn received<'a>(
@@ -187,22 +215,8 @@ impl Delivery {
                 return Err(Failure::Other);
             }
         }
-        let features = &self.features;
-        for (guc, enabled) in [
-            (WorkerSkipGuc::Rules, features.rules),
-            (WorkerSkipGuc::Vacation, features.vacation),
-            (WorkerSkipGuc::Journaling, features.journaling),
-            (WorkerSkipGuc::Retention, features.retention),
-            (WorkerSkipGuc::Fts, features.full_text_search),
-            (WorkerSkipGuc::Audit, features.audit),
-            (
-                WorkerSkipGuc::ExternalSenderFirstTime,
-                features.external_first_time,
-            ),
-        ] {
-            if (!enabled || guc == WorkerSkipGuc::Fts)
-                && tx.set_skip_guc(guc, !enabled).await.is_err()
-            {
+        for (guc, skip) in skip_guc_updates(&self.features) {
+            if tx.set_skip_guc(guc, skip).await.is_err() {
                 let _ = tx.rollback().await;
                 return Err(Failure::Other);
             }

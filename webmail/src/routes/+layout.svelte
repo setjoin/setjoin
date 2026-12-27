@@ -2,7 +2,7 @@
 
 <script lang="ts">
   import '../app.css';
-  import { goto } from '$app/navigation';
+  import { beforeNavigate, goto } from '$app/navigation';
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
   import {
     buildLoginHrefWithReturnTo,
@@ -59,7 +59,7 @@
   import { metadataOnlyHost } from '$lib/offline/metadataBridge';
   import { installMetadataSync } from '$lib/offline/metadataSync';
   import {
-    captureMailOwner, captureMetadataMember, controlLogin, hasMailMember,
+    captureMailOwner, captureMetadataMember, controlLogin, hasMailMember, mailLoginGeneration, mailTeardownPending,
     metadataAdmission, setPersonalIssueView
   } from '$lib/offline/personalSession';
   import { setPushSessionReady } from '$lib/jmap/websocket';
@@ -103,6 +103,26 @@
   let showCommandPalette = $state(false);
   let showShortcutsDialog = $state(false);
   let loggingOut = $state(false);
+  // Keep the live region mounted when the authenticated shell disappears.
+  let hadSession = $state(false);
+  $effect(() => { if ($authenticated) hadSession = true; });
+  const retiringMail = $derived.by(() => {
+    void $mailLoginGeneration;
+    return mailTeardownPending();
+  });
+
+  // Minimized windows still own live editors. Route changes (including Back)
+  // must go through their normal save/discard flow before changing mailbox.
+  beforeNavigate(({ to, cancel }) => {
+    if (to?.url.pathname !== '/inbox' || !$composeStore.sessions.length) return;
+    const target = to.url.searchParams.get('mbx') || null;
+    const conflict = composeStore.collectSessionSnapshots().find(({ draft }) => draft.accountId !== target);
+    if (!conflict) return;
+    cancel();
+    showToast(t('mail_scope.drafts'));
+    composeStore.restore(conflict.id);
+  });
+
   let recoverableDraftsSnapshot = $state<DraftRecoverySnapshot | null>(null);
 	let swGenerationCoordinator: ServiceWorkerGenerationCoordinator | null = null;
   let theme = $state<'light' | 'dark'>('light');
@@ -341,21 +361,30 @@
     if (!$effectiveCaps.agentAccess) {
       badgeHydratedAgentPending = false;
     }
-    const wantApprovals = !guestSession && shellEnabledApps.includes('approvals') && !badgeHydratedApprovals;
+    const wantApprovals = !guestSession && !$impersonating && shellEnabledApps.includes('approvals') && !badgeHydratedApprovals;
     const wantChat = shellEnabledApps.includes('chat') && !badgeHydratedChat;
     const wantAgentPending = !guestSession && $effectiveCaps.agentAccess && !badgeHydratedAgentPending;
     if (!wantApprovals && !wantChat && !wantAgentPending) return;
 
     const approvalGen = approvalsCount.generation;
+    const approvalPublication = approvalsCount.publication;
     const userEmail = $user?.email ?? '';
+    const userId = $user?.userId;
     return scheduleRailBadgeHydration({
       approvalsEnabled: wantApprovals,
       chatEnabled: wantChat,
       agentPendingEnabled: wantAgentPending,
       guestSession,
       userEmail,
+      userId,
       fetchApprovals: (signal) =>
-        typedFetch<ApprovalsResponse>('/api/me/approvals', { signal, loginRedirect: null }),
+        typedFetch<ApprovalsResponse>('/api/me/approvals', {
+          signal,
+          loginRedirect: null,
+          stillCurrent: () => approvalGen === approvalsCount.generation &&
+            approvalPublication === approvalsCount.publication && !guestSession && !$impersonating &&
+            $authenticated && shellEnabledApps.includes('approvals'),
+        }),
       fetchChat: (signal) => chatStore.loadConversations({ signal, loginRedirect: null }),
       fetchAgentPending: (signal) => agentPendingStore.refresh({ signal }),
       onApprovalsStarted: () => {
@@ -368,7 +397,7 @@
         badgeHydratedAgentPending = true;
       },
       onApprovalsCount: (count) => {
-        approvalsCount.setForGeneration(approvalGen, count);
+        approvalsCount.setForGenerationIfUnchanged(approvalGen, approvalPublication, count);
       },
     });
   });
@@ -684,6 +713,7 @@
     if (activeApp === 'mail')      return t('app.mail') || 'Mail';
     if (activeApp === 'calendar')  return t('app.calendar') || 'Calendar';
     if (activeApp === 'contacts')  return t('app.contacts') || 'Contacts';
+    if (activeApp === 'notes')     return t('app.notes');
     if (activeApp === 'tasks')     return t('app.tasks') || 'Tasks';
     if (activeApp === 'approvals') return t('app.approvals') || 'Approvals';
     if (activeApp === 'chat')      return t('app.chat') || 'Chat';
@@ -810,6 +840,9 @@
 </svelte:head>
 
 <div class="sj-layout-root" class:sj-layout-root--shell={showAuthenticatedShell}>
+<div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+  {hadSession && !$authenticated ? t('mail_scope.signed_out') : ''}
+</div>
 {#if $authInitializing && !publicRoute}
   <main class="sj-shell-loading" aria-busy="true" aria-label={tabTitle}>
     <h1 class="sr-only">{tabTitle}</h1>
@@ -878,7 +911,7 @@
         onCommandPalette={() => (showCommandPalette = true)}
       />
 
-      {#if recoverableDraftsSnapshot && !guestSession && !$impersonating}
+      {#if recoverableDraftsSnapshot && !retiringMail && !guestSession && !$impersonating}
         <div class="sj-draft-recovery-banner" role="status" aria-live="polite" data-testid="draft-recovery-banner">
           <span class="sj-draft-recovery-banner__text">
             {t('compose.recovery_banner', { count: String(recoverableDraftsSnapshot.drafts.length) })}
@@ -936,10 +969,12 @@
           {/if}
           <main class="sj-main-content" id="main-content" tabindex="-1">
             <svelte:boundary>
-              {#if guestMeetBlocked}
+              {#if guestMeetBlocked || (retiringMail && page.url.pathname === '/inbox')}
                 <p role="status">{t('common.loading')}</p>
               {:else}
-                {@render children?.()}
+                {#key page.url.pathname === '/inbox' ? $mailLoginGeneration : null}
+                  {@render children?.()}
+                {/key}
               {/if}
               {#snippet failed(error, reset)}
                 {#if routeOwnsDocumentTitle}
@@ -997,7 +1032,11 @@
     />
 
     <!-- Reminder toasts (event VALARM / task reminder_at / flagged mail) — A6 surface. -->
-    <RemindersWindow />
+    {#if !retiringMail}
+      {#key $mailLoginGeneration}
+        <RemindersWindow />
+      {/key}
+    {/if}
   {/if}
 
   {#if touPendingList !== null && touPendingList.length > 0}

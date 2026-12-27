@@ -9,6 +9,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
 	import { page } from '$app/stores';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { Card, Table, Button, Dialog, ListSkeleton, Spinner, showToast } from '$lib/components/ui';
@@ -24,8 +25,13 @@
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
+	type CompositionCounts = { depts: number; groups: number; users: number };
+
 	let sets = $state<ScopeSet[]>([]);
-	let composition = $state<Map<number, { depts: number; groups: number; users: number }>>(new Map());
+	const composition = new SvelteMap<number, CompositionCounts>();
+	const compositionErrors = new SvelteSet<number>();
+	const compositionRetrying = new SvelteSet<number>();
+	let loadGeneration = 0;
 	let loading = $state(true);
 	let error = $state('');
 
@@ -55,34 +61,52 @@
 	});
 
 	async function load() {
+		const generation = ++loadGeneration;
 		loading = true;
 		error = '';
+		compositionRetrying.clear();
 		try {
-			sets = await adminListScopeSets();
+			const listed = await adminListScopeSets();
+			if (generation !== loadGeneration) return;
+			sets = listed;
+			// Only replace composition after the list read succeeds. A failed
+			// reload keeps the last confirmed rows and their reach values.
+			composition.clear();
+			compositionErrors.clear();
 			// The list endpoint carries no member composition; resolve it per set so
 			// the list shows reach at a glance (sets are few — admin surface).
-			const comp = new Map<number, { depts: number; groups: number; users: number }>();
-			await Promise.all(
-				sets.map(async (s) => {
-					try {
-						const full = await adminGetScopeSet(s.id);
-						const m = full.members ?? [];
-						comp.set(s.id, {
-							depts: m.filter((x) => x.memberType === 'ou').length,
-							groups: m.filter((x) => x.memberType === 'group').length,
-							users: m.filter((x) => x.memberType === 'user').length
-						});
-					} catch {
-						/* leave this row without a composition badge */
-					}
-				})
-			);
-			composition = comp;
+			await Promise.all(sets.map((s) => readComposition(s.id, generation, false)));
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === loadGeneration) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (generation === loadGeneration) loading = false;
 		}
+	}
+
+	async function readComposition(id: number, generation: number, retrying: boolean) {
+		if (retrying) compositionRetrying.add(id);
+		try {
+			const full = await adminGetScopeSet(id);
+			if (generation !== loadGeneration) return;
+			const m = full.members ?? [];
+			composition.set(id, {
+				depts: m.filter((x) => x.memberType === 'ou').length,
+				groups: m.filter((x) => x.memberType === 'group').length,
+				users: m.filter((x) => x.memberType === 'user').length
+			});
+			compositionErrors.delete(id);
+		} catch {
+			if (generation !== loadGeneration) return;
+			composition.delete(id);
+			compositionErrors.add(id);
+		} finally {
+			if (retrying && generation === loadGeneration) compositionRetrying.delete(id);
+		}
+	}
+
+	async function retryComposition(id: number) {
+		if (!compositionErrors.has(id) || compositionRetrying.has(id)) return;
+		await readComposition(id, loadGeneration, true);
 	}
 
 	function openCreate() {
@@ -134,32 +158,67 @@
 		{/if}
 	</header>
 
-	{#if error}<div class="sj-alert-danger" role="alert">{error}</div>{/if}
-
 	<Card flush={true}>
 		{#if loading}
 			<div class="sj-loading"><ListSkeleton rows={5} variant="table" label={t('common.loading')} /></div>
 		{:else if sets.length === 0}
-			<div class="sj-empty-teach">
-				<p class="sj-empty-title">{t('admin.scope_sets.none_title')}</p>
-				<p class="sj-empty-body">{t('admin.scope_sets.none_body')}</p>
-				{#if canManage}
-					<Button variant="primary" onclick={openCreate}>{t('admin.scope_sets.create')}</Button>
-				{/if}
-			</div>
+			{#if error}
+				<div class="sj-empty-teach sj-load-error">
+					<div class="sj-alert-danger" role="alert">{error}</div>
+					<Button variant="secondary" onclick={() => void load()}>{t('common.retry')}</Button>
+				</div>
+			{:else}
+				<div class="sj-empty-teach">
+					<p class="sj-empty-title">{t('admin.scope_sets.none_title')}</p>
+					<p class="sj-empty-body">{t('admin.scope_sets.none_body')}</p>
+					{#if canManage}
+						<Button variant="primary" onclick={openCreate}>{t('admin.scope_sets.create')}</Button>
+					{/if}
+				</div>
+			{/if}
 		{:else}
+			{#if error}
+				<div class="sj-list-error">
+					<div class="sj-alert-danger" role="alert">{error}</div>
+					<Button variant="secondary" size="sm" onclick={() => void load()}>{t('common.retry')}</Button>
+				</div>
+			{/if}
 			{@const rows = sets as unknown as Record<string, unknown>[]}
 			<Table columns={COLUMNS} {rows}>
 				{#snippet cell(row, col)}
 					{@const s = row as unknown as ScopeSet}
 					{#if col.key === 'name'}
-						<button type="button" class="sj-set-name" onclick={() => canManage && openEdit(s)}>
-							<Icon name="Boxes" size={15} strokeWidth={1.75} aria-hidden={true} />
-							<span>{s.name}</span>
-						</button>
+						{#if canManage}
+							<button type="button" class="sj-set-name sj-set-name--action" onclick={() => openEdit(s)}>
+								<Icon name="Boxes" size={15} strokeWidth={1.75} aria-hidden={true} />
+								<span>{s.name}</span>
+							</button>
+						{:else}
+							<span class="sj-set-name">
+								<Icon name="Boxes" size={15} strokeWidth={1.75} aria-hidden={true} />
+								<span>{s.name}</span>
+							</span>
+						{/if}
 						{#if s.description}<div class="sj-sub">{s.description}</div>{/if}
 					{:else if col.key === 'reach'}
-						<span class="sj-reach">{reachText(s.id)}</span>
+						{#if compositionErrors.has(s.id)}
+							<span class="sj-reach">
+								<span role="status">{t('admin.scope_sets.reach_unavailable')}</span>
+								<Button
+									variant="ghost"
+									size="sm"
+									disabled={compositionRetrying.has(s.id)}
+									onclick={() => void retryComposition(s.id)}
+								>
+									{#if compositionRetrying.has(s.id)}
+										<Spinner size={16} label={t('common.loading')} />
+									{/if}
+									{t('common.retry')}
+								</Button>
+							</span>
+						{:else}
+							<span class="sj-reach">{reachText(s.id)}</span>
+						{/if}
 					{:else if col.key === 'actions'}
 						{#if canManage}
 							<Button variant="ghost" size="sm" onclick={() => openEdit(s)}>{t('admin.scope_sets.edit')}</Button>
@@ -227,21 +286,38 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-2);
-		background: none;
-		border: none;
-		padding: 0;
-		cursor: pointer;
 		font: inherit;
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
 	}
-	.sj-set-name:hover {
+	.sj-set-name--action {
+		background: none;
+		border: none;
+		padding: 0;
+		cursor: pointer;
+	}
+	.sj-set-name--action:hover {
 		color: var(--text-accent);
 	}
-	.sj-set-name:focus-visible {
+	.sj-set-name--action:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
 		border-radius: var(--radius-xs);
+	}
+	.sj-list-error {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2);
+		flex-wrap: wrap;
+		padding: var(--space-3);
+		border-bottom: 1px solid var(--border-subtle);
+	}
+	.sj-load-error {
+		width: 100%;
+	}
+	.sj-load-error .sj-alert-danger {
+		width: 100%;
 	}
 	.sj-reach {
 		font-size: var(--text-sm);

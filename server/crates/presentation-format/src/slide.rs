@@ -10,13 +10,18 @@ use crate::model::{ro, PlaceholderKind, PlaceholderRef, ReadOnlyCode, ReadOnlyRe
 use crate::ooxml::{
     append_child_markup, child, children_named, element_children, element_label, find_unquoted_gt,
     has_non_whitespace_text, is_el, parse_xml, qname_of, splice, text_needs_preserve,
-    xml_escape_attr, xml_escape_text, xml_valid_text, A_NS, PM_NS, XML_NS,
+    xml_escape_attr, xml_escape_text, xml_valid_text, A_NS, MC_NS, PM_NS, XML_NS,
+};
+use crate::transition::{
+    parse_alternate_content_transition, parse_transition_element, SlideTransition,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedSlide {
+    pub animations: crate::AnimationTimeline,
     pub hidden: bool,
     pub shapes: Vec<ParsedShape>,
+    pub transition: Option<SlideTransition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +124,8 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
 
     let mut c_sld: Option<Node<'_, '_>> = None;
     let mut clr_map_ovr = 0usize;
+    let mut transition: Option<SlideTransition> = None;
+    let mut timing = None;
     for candidate in element_children(root) {
         if is_el(candidate, PM_NS, "cSld") {
             if c_sld.replace(candidate).is_some() {
@@ -129,6 +136,20 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
             if clr_map_ovr > 1 {
                 return Err(slide_reason(format!("{part}: duplicate p:clrMapOvr")));
             }
+        } else if is_el(candidate, PM_NS, "timing") {
+            if timing.replace(candidate).is_some() {
+                return Err(slide_reason(format!("{part}: duplicate p:timing")));
+            }
+        } else if is_el(candidate, PM_NS, "transition") {
+            if transition.is_some() {
+                return Err(slide_reason(format!("{part}: duplicate p:transition")));
+            }
+            transition = Some(parse_transition_element(candidate, xml, part)?);
+        } else if is_el(candidate, MC_NS, "AlternateContent") {
+            if transition.is_some() {
+                return Err(slide_reason(format!("{part}: duplicate p:transition")));
+            }
+            transition = Some(parse_alternate_content_transition(candidate, xml, part)?);
         } else {
             return Err(slide_reason(format!(
                 "{part}: p:sld child {} is outside the slice",
@@ -174,7 +195,23 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
     let sp_tree = sp_tree.ok_or_else(|| slide_reason(format!("{part}: p:cSld has no p:spTree")))?;
 
     let shapes = parse_sp_tree(part, sp_tree)?;
-    Ok(ParsedSlide { hidden, shapes })
+    let animations = timing
+        .map(crate::animation::parse_slide_timing)
+        .transpose()
+        .map_err(|e| slide_reason(format!("{part}: p:timing: {e}")))?
+        .unwrap_or_default();
+    if !animations.steps().is_empty() {
+        let ids: BTreeSet<_> = shapes.iter().map(|s| s.id).collect();
+        animations
+            .check_targets(|id| ids.contains(&id.0))
+            .map_err(|e| slide_reason(format!("{part}: p:timing: {e}")))?;
+    }
+    Ok(ParsedSlide {
+        animations,
+        hidden,
+        shapes,
+        transition,
+    })
 }
 
 fn parse_cnv_pr(
@@ -209,19 +246,19 @@ fn parse_cnv_pr(
 /// slide, validated from `p:sp/p:nvSpPr/p:nvPr/p:ph`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LayoutPlaceholderSeed {
-    kind: Option<PlaceholderKind>,
-    idx: Option<u32>,
-    orient: Option<String>,
-    sz: Option<String>,
-    has_custom_prompt: Option<String>,
+    pub(crate) kind: Option<PlaceholderKind>,
+    pub(crate) idx: Option<u32>,
+    pub(crate) orient: Option<String>,
+    pub(crate) sz: Option<String>,
+    pub(crate) has_custom_prompt: Option<String>,
 }
 
 impl LayoutPlaceholderSeed {
-    fn effective_kind(&self) -> PlaceholderKind {
+    pub(crate) fn effective_kind(&self) -> PlaceholderKind {
         self.kind.unwrap_or(PlaceholderKind::Object)
     }
 
-    fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self.effective_kind() {
             PlaceholderKind::Title | PlaceholderKind::CenteredTitle => "Title",
             PlaceholderKind::Body | PlaceholderKind::Object => "Content Placeholder",
@@ -235,7 +272,7 @@ impl LayoutPlaceholderSeed {
 
     /// Canonical `p:ph` markup preserving only the validated attributes in
     /// canonical order (`type`, `idx`, `orient`, `sz`, `hasCustomPrompt`).
-    fn markup(&self) -> String {
+    pub(crate) fn markup(&self) -> String {
         let mut attrs = String::new();
         if let Some(kind) = self.kind {
             attrs.push_str(&format!(" type=\"{}\"", kind.as_str()));
@@ -1129,6 +1166,49 @@ pub(crate) fn layout_placeholders_for_new_slide(xml: &str) -> Option<Vec<LayoutP
         return None;
     }
     Some(seeds)
+}
+
+/// All admitted text placeholders of a layout in `p:spTree` order, including
+/// chrome roles. Non-text placeholders (picture, chart, table, media, ...)
+/// and non-placeholder shapes are skipped so `reapply_layout` can preserve
+/// structured text without ever materializing images. Malformed admitted text
+/// placeholders (for example a present `idx="abc"`) are propagated instead of
+/// silently omitted.
+pub(crate) fn layout_text_placeholders(
+    xml: &str,
+) -> Result<Vec<LayoutPlaceholderSeed>, ReadOnlyReason> {
+    let doc = parse_xml("slideLayout", xml)?;
+    let root = doc.root_element();
+    if !is_el(root, PM_NS, "sldLayout") {
+        return Err(slide_reason("slideLayout: root element is not p:sldLayout"));
+    }
+    let c_sld =
+        child(root, PM_NS, "cSld").ok_or_else(|| slide_reason("slideLayout: missing p:cSld"))?;
+    let sp_tree = child(c_sld, PM_NS, "spTree")
+        .ok_or_else(|| slide_reason("slideLayout: missing p:spTree"))?;
+    let mut seeds = Vec::new();
+    for candidate in element_children(sp_tree) {
+        if !is_el(candidate, PM_NS, "sp") {
+            continue;
+        }
+        let Some(ph_node) = child(candidate, PM_NS, "nvSpPr")
+            .and_then(|nv| child(nv, PM_NS, "nvPr"))
+            .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
+        else {
+            continue;
+        };
+        if ph_node
+            .attribute("type")
+            .is_some_and(|raw| PlaceholderKind::parse(raw).is_none())
+        {
+            continue;
+        }
+        let parsed = parse_placeholder("slideLayout", ph_node)?;
+        if seeds.len() < 1000 {
+            seeds.push(parsed);
+        }
+    }
+    Ok(seeds)
 }
 
 /// XML for a new slide whose content placeholders mirror the first slide's

@@ -1,0 +1,451 @@
+-- pgTAP: A05 (#976) Slice 1B — P0 Bcc confidentiality fixes, directory
+-- visibility, gal_search source/visibility tags, and contact group scoping.
+-- DIVERGENT IDS (ADR-003): user ids (881xx) != mailbox ids (991xx).
+-- Safe historical fixture dates only (2024-06-15).
+BEGIN;
+SELECT plan(45);
+
+-- ── Fixtures ────────────────────────────────────────────────────────────────
+INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE
+  VALUES (88100, 'a05.test', TRUE);
+
+INSERT INTO users (id, username, domain_id, email, display_name, enabled) OVERRIDING SYSTEM VALUE VALUES
+  (88101, 'a05_sender',      88100, 'sender@a05.test',      'Sender',      TRUE),
+  (88102, 'a05_alice',       88100, 'alice@a05.test',       'Alice',       TRUE),
+  (88103, 'a05_bob',         88100, 'bob@a05.test',         'Bob',         TRUE),
+  (88104, 'a05_carol',       88100, 'carol@a05.test',       'Carol',       TRUE),
+  (88105, 'a05_bcc1',        88100, 'bcc1@a05.test',        'Bcc One',     TRUE),
+  (88106, 'a05_bcc2',        88100, 'bcc2@a05.test',        'Bcc Two',     TRUE),
+  (88107, 'a05_disabled_mb', 88100, 'disabledmb@a05.test',  'Disabled MB', TRUE),
+  (88108, 'a05_mailboxless', 88100, 'mailboxless@a05.test', 'No Mailbox',  TRUE),
+  (88109, 'a05_hidden',      88100, 'hidden@a05.test',      'Hidden User', TRUE),
+  (88110, 'a05_grpmem',      88100, 'grpmem@a05.test',      'Group Mem',   TRUE);
+
+INSERT INTO mailboxes (id, user_id, domain_id, email, display_name, type, is_primary, enabled, hidden_from_gal) OVERRIDING SYSTEM VALUE VALUES
+  (99101, 88101, 88100, 'sender@a05.test',     'Sender',      'personal', TRUE, TRUE,  FALSE),
+  (99102, 88102, 88100, 'alice@a05.test',      'Alice',       'personal', TRUE, TRUE,  FALSE),
+  (99103, 88103, 88100, 'bob@a05.test',        'Bob',         'personal', TRUE, TRUE,  FALSE),
+  (99104, 88104, 88100, 'carol@a05.test',      'Carol',       'personal', TRUE, TRUE,  FALSE),
+  (99105, 88105, 88100, 'bcc1@a05.test',       'Bcc One',     'personal', TRUE, TRUE,  FALSE),
+  (99106, 88106, 88100, 'bcc2@a05.test',       'Bcc Two',     'personal', TRUE, TRUE,  FALSE),
+  (99107, 88107, 88100, 'disabledmb@a05.test', 'Disabled MB', 'personal', TRUE, FALSE, FALSE),
+  (99109, 88109, 88100, 'hidden@a05.test',     'Hidden User', 'personal', TRUE, TRUE,  TRUE),
+  (99110, 88110, 88100, 'grpmem@a05.test',     'Group Mem',   'personal', TRUE, TRUE,  FALSE);
+
+-- Distribution group used as a Bcc recipient.
+INSERT INTO mailboxes (id, domain_id, email, display_name, type, is_primary, enabled) OVERRIDING SYSTEM VALUE
+  VALUES (99150, 88100, 'secretgrp@a05.test', 'Secret Group', 'personal', FALSE, TRUE);
+INSERT INTO distribution_groups (id, mailbox_id, moderated, allow_external_senders)
+  VALUES (88150, 99150, FALSE, TRUE);
+INSERT INTO distribution_group_members (group_id, mailbox_id)
+  VALUES (88150, 99110);
+
+SELECT create_system_tags(mb.id) FROM mailboxes mb WHERE mb.id IN (99101,99102,99103,99104,99105,99106,99110);
+
+-- Skip rules/DLP/journaling/retention/approval so tests isolate Bcc semantics.
+SELECT set_config('app.skip_rules', 'true', true);
+SELECT set_config('app.skip_dlp', 'true', true);
+SELECT set_config('app.skip_journaling', 'true', true);
+SELECT set_config('app.skip_retention', 'true', true);
+SELECT set_config('app.skip_vacation', 'true', true);
+
+-- ── 1. Direct send(): Sent retains Bcc; every recipient copy (To/Cc/Bcc/group) stores [] ──
+SELECT send(
+  88101, 99101, 'blobs/a05-send-1', '<a05-send-1@a05.test>', 'sender@a05.test',
+  '[{"name":"Alice","email":"alice@a05.test"}]'::JSONB,
+  '[{"name":"Carol","email":"carol@a05.test"}]'::JSONB,
+  '[{"email":"bcc1@a05.test"},{"email":"bcc2@a05.test"},{"email":"secretgrp@a05.test"}]'::JSONB,
+  'Confidential send', NULL, NULL, 'body', NULL, 42, FALSE
+) AS sent_1 \gset
+
+SELECT is(
+  (SELECT bcc_addrs FROM messages WHERE id = :sent_1 AND mailbox_id = 99101),
+  '[{"email":"bcc1@a05.test"},{"email":"bcc2@a05.test"},{"email":"secretgrp@a05.test"}]'::JSONB,
+  'Sent copy retains full bcc_addrs');
+
+SELECT is(
+  (SELECT bcc_addrs FROM messages WHERE message_id = '<a05-send-1@a05.test>' AND mailbox_id = 99102),
+  '[]'::JSONB,
+  'To recipient copy has empty bcc_addrs');
+
+SELECT is(
+  (SELECT bcc_addrs FROM messages WHERE message_id = '<a05-send-1@a05.test>' AND mailbox_id = 99104),
+  '[]'::JSONB,
+  'Cc recipient copy has empty bcc_addrs');
+
+SELECT is(
+  (SELECT bcc_addrs FROM messages WHERE message_id = '<a05-send-1@a05.test>' AND mailbox_id = 99105),
+  '[]'::JSONB,
+  'Bcc recipient own copy has empty bcc_addrs');
+
+SELECT is(
+  (SELECT bcc_addrs FROM messages WHERE message_id = '<a05-send-1@a05.test>' AND mailbox_id = 99110),
+  '[]'::JSONB,
+  'Bcc distribution-group member copy exists and has empty bcc_addrs');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-send-1@a05.test>' AND mailbox_id IN (99102,99104,99105,99106,99110)),
+  5::BIGINT,
+  'all To, Cc, Bcc, and Bcc-group member copies were delivered');
+
+-- ── 2. JMAP Email/get omits Bcc; recipient copies expose no co-Bcc text ────
+-- Note: jmap_email_query's `bcc` filter (`'%' || p_filter->>'bcc' || '%'` in
+-- V010-pinned jmap_email.sql:249) has a pre-existing operator-precedence bug
+-- (22P02). That row cannot reveal co-Bcc either because bcc_addrs is stored as
+-- '[]'::JSONB on every recipient copy (verified here and in section 1).
+SELECT is(
+  (SELECT (jmap_email_get(99102, ARRAY[(SELECT id FROM messages WHERE message_id = '<a05-send-1@a05.test>' AND mailbox_id = 99102)])->'list'->0->'bcc')),
+  '[]'::JSONB,
+  'Email/get for To recipient returns empty bcc array');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE mailbox_id = 99105 AND message_id = '<a05-send-1@a05.test>' AND bcc_addrs::TEXT ILIKE '%bcc2@a05.test%'),
+  0::BIGINT,
+  'Bcc1 copy contains no co-Bcc recipient text in bcc_addrs');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE mailbox_id = 99102 AND message_id = '<a05-send-1@a05.test>' AND bcc_addrs::TEXT ILIKE '%bcc1@a05.test%'),
+  0::BIGINT,
+  'To copy contains no Bcc recipient text in bcc_addrs');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE mailbox_id = 99101 AND message_id = '<a05-send-1@a05.test>' AND bcc_addrs::TEXT ILIKE '%bcc2@a05.test%'),
+  1::BIGINT,
+  'Sender Sent copy retains Bcc text in bcc_addrs (non-vacuity)');
+
+-- ── 3. deliver_internal() defense-in-depth (direct call strips p_bcc_addrs) ─
+SELECT deliver_internal(
+  NULL, NULL, 'blobs/a05-di-1', '<a05-di-1@a05.test>',
+  'sender@a05.test', 'Sender', 'secretgrp@a05.test',
+  '[{"email":"alice@a05.test"}]'::JSONB, '[]'::JSONB, '[{"email":"bcc1@a05.test"}]'::JSONB,
+  'Group direct', NULL, NULL, 'body', NULL, 20, FALSE,
+  '2024-06-15T10:00:00Z'::TIMESTAMPTZ, 'pass', NULL, NULL, 0.0, NULL
+);
+
+SELECT is(
+  (SELECT bcc_addrs FROM messages WHERE message_id = '<a05-di-1@a05.test>' AND mailbox_id = 99110),
+  '[]'::JSONB,
+  'deliver_internal strips p_bcc_addrs on group fan-out and INSERT');
+
+-- ── 4. jmap_email_submission_set: explicit envelope partitions To/Cc/Bcc ────
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, thread_id, raw_ref, received_at)
+VALUES (88201, 99101, get_tag_id('Drafts', 99101), '<a05-sub-1@a05.test>', 'Sub explicit',
+    'sender@a05.test', 'Sender',
+    '[{"name":"Alice A","email":"Alice@a05.test"},{"name":"Bob B","email":"bob@a05.test"}]'::JSONB,
+    '[{"name":"Carol C","email":"carol@a05.test"}]'::JSONB,
+    '[{"email":"stale-bcc@a05.test"}]'::JSONB,
+    'thr-a05-sub-1', 'blobs/a05-sub-1', '2024-06-15T11:00:00Z'::TIMESTAMPTZ);
+INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+VALUES (88201, '2024-06-15T11:00:00Z'::TIMESTAMPTZ, get_tag_id('Drafts', 99101), 'test', TRUE);
+
+SELECT jmap_email_submission_set(99101, 88101, jsonb_build_object(
+  's1', jsonb_build_object(
+    'emailId', '88201',
+    'envelope', jsonb_build_object(
+      'mailFrom', jsonb_build_object('email', 'sender@a05.test'),
+      'rcptTo', jsonb_build_array(
+        jsonb_build_object('email', 'alice@a05.test'),
+        jsonb_build_object('email', 'carol@a05.test'),
+        jsonb_build_object('email', 'bcc1@a05.test'),
+        jsonb_build_object('email', 'BCC1@a05.test')
+      )
+    )
+  )
+));
+
+SELECT is(
+  (SELECT to_addrs FROM messages WHERE message_id = '<a05-sub-1@a05.test>' AND mailbox_id = 99102),
+  '[{"name":"Alice A","email":"Alice@a05.test"}]'::JSONB,
+  'explicit envelope preserves display name in to_addrs and excludes Bcc and omitted Bob');
+
+SELECT is(
+  (SELECT cc_addrs FROM messages WHERE message_id = '<a05-sub-1@a05.test>' AND mailbox_id = 99102),
+  '[{"name":"Carol C","email":"carol@a05.test"}]'::JSONB,
+  'explicit envelope preserves display name in cc_addrs');
+
+SELECT is(
+  (SELECT bcc_addrs FROM messages WHERE message_id = '<a05-sub-1@a05.test>' AND mailbox_id = 99102),
+  '[]'::JSONB,
+  'explicit envelope does not leak Bcc into bcc_addrs of To copy');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-1@a05.test>' AND mailbox_id = 99105),
+  1::BIGINT,
+  'explicit envelope delivers exactly one copy to case-duplicated Bcc recipient');
+
+SELECT is(
+  (SELECT bcc_addrs FROM messages WHERE message_id = '<a05-sub-1@a05.test>' AND mailbox_id = 99101),
+  '[{"email":"bcc1@a05.test"}]'::JSONB,
+  'Sent copy retains deduplicated Bcc from explicit envelope');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-1@a05.test>' AND mailbox_id = 99103),
+  0::BIGINT,
+  'omitted draft To recipient (Bob) receives zero copies under explicit envelope');
+
+-- ── 5. Strict subset envelope delivers ONLY to listed recipient ─────────────
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, thread_id, raw_ref, received_at)
+VALUES (88202, 99101, get_tag_id('Drafts', 99101), '<a05-sub-2@a05.test>', 'Sub subset',
+    'sender@a05.test', 'Sender',
+    '[{"email":"alice@a05.test"},{"email":"bob@a05.test"}]'::JSONB,
+    '[]'::JSONB, '[]'::JSONB,
+    'thr-a05-sub-2', 'blobs/a05-sub-2', '2024-06-15T11:30:00Z'::TIMESTAMPTZ);
+INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+VALUES (88202, '2024-06-15T11:30:00Z'::TIMESTAMPTZ, get_tag_id('Drafts', 99101), 'test', TRUE);
+
+SELECT jmap_email_submission_set(99101, 88101, jsonb_build_object(
+  's2', jsonb_build_object(
+    'emailId', '88202',
+    'envelope', jsonb_build_object(
+      'mailFrom', jsonb_build_object('email', 'sender@a05.test'),
+      'rcptTo', jsonb_build_array(jsonb_build_object('email', 'alice@a05.test'))
+    )
+  )
+));
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-2@a05.test>' AND mailbox_id = 99102),
+  1::BIGINT,
+  'strict-subset envelope delivers to Alice');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-2@a05.test>' AND mailbox_id = 99103),
+  0::BIGINT,
+  'strict-subset envelope delivers zero rows to Bob');
+
+-- ── 6. "envelope": null falls through to message headers ────────────────────
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, thread_id, raw_ref, received_at)
+VALUES (88203, 99101, get_tag_id('Drafts', 99101), '<a05-sub-3@a05.test>', 'Sub null env',
+    'sender@a05.test', 'Sender',
+    '[{"email":"alice@a05.test"}]'::JSONB,
+    '[]'::JSONB,
+    '[{"email":"bcc1@a05.test"}]'::JSONB,
+    'thr-a05-sub-3', 'blobs/a05-sub-3', '2024-06-15T12:00:00Z'::TIMESTAMPTZ);
+INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+VALUES (88203, '2024-06-15T12:00:00Z'::TIMESTAMPTZ, get_tag_id('Drafts', 99101), 'test', TRUE);
+
+SELECT jmap_email_submission_set(99101, 88101, jsonb_build_object(
+  's3', jsonb_build_object('emailId', '88203', 'envelope', NULL)
+));
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-3@a05.test>' AND mailbox_id = 99105),
+  1::BIGINT,
+  'envelope: null falls through and delivers to draft bcc_addrs');
+
+SELECT is(
+  (SELECT bcc_addrs FROM messages WHERE message_id = '<a05-sub-3@a05.test>' AND mailbox_id = 99105),
+  '[]'::JSONB,
+  'envelope: null recipient copy keeps empty bcc_addrs');
+
+-- ── 6b. Malformed/empty non-null envelope fails closed BEFORE any mutation ──
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, body_text, thread_id, raw_ref, received_at)
+VALUES (88204, 99101, get_tag_id('Drafts', 99101), '<a05-sub-4@a05.test>', 'Sub bad env',
+    'sender@a05.test', 'Sender',
+    '[{"email":"alice@a05.test"}]'::JSONB, '[]'::JSONB, '[{"email":"bcc1@a05.test"}]'::JSONB,
+    'keep cleartext', 'thr-a05-sub-4', 'blobs/a05-sub-4', '2024-06-15T12:30:00Z'::TIMESTAMPTZ);
+INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+VALUES (88204, '2024-06-15T12:30:00Z'::TIMESTAMPTZ, get_tag_id('Drafts', 99101), 'test', TRUE);
+
+SELECT is(
+  (SELECT (jmap_email_submission_set(
+    99101, 88101,
+    jsonb_build_object('bad1', jsonb_build_object('emailId', '88204', 'envelope', '{}'::JSONB)),
+    '{"bad1":"blobs/a05-sub-4-new"}'::JSONB,
+    '{"bad1":true}'::JSONB
+  )->'notCreated'->'bad1'->>'type')),
+  'invalidProperties',
+  'envelope: {} with processed raw_ref and is_encrypted fails closed with invalidProperties');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE id = 88204 AND mailbox_id = 99101
+     AND raw_ref = 'blobs/a05-sub-4' AND body_text = 'keep cleartext' AND crypto_type IS NULL),
+  1::BIGINT,
+  'rejected malformed envelope leaves draft raw_ref, body_text, and crypto_type untouched');
+
+SELECT is(
+  (SELECT count(*) FROM orphaned_message_blobs WHERE raw_ref = 'blobs/a05-sub-4'),
+  0::BIGINT,
+  'rejected malformed envelope inserts zero orphaned_message_blobs rows');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-4@a05.test>' AND mailbox_id IN (99102, 99105)),
+  0::BIGINT,
+  'envelope: {} delivers zero rows (no fallback to draft headers)');
+
+SELECT is(
+  (SELECT (jmap_email_submission_set(99101, 88101, jsonb_build_object(
+    'bad2', jsonb_build_object('emailId', '88204', 'envelope', '{"rcptTo":"bad"}'::JSONB)
+  ))->'notCreated'->'bad2'->>'type')),
+  'invalidProperties',
+  'envelope with non-array rcptTo fails closed with invalidProperties');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-4@a05.test>' AND mailbox_id IN (99102, 99105)),
+  0::BIGINT,
+  'envelope with non-array rcptTo delivers zero rows');
+
+SELECT is(
+  (SELECT (jmap_email_submission_set(99101, 88101, jsonb_build_object(
+    'empty1', jsonb_build_object('emailId', '88204', 'envelope', '{"rcptTo":[]}'::JSONB)
+  ))->'notCreated'->'empty1'->>'type')),
+  'invalidProperties',
+  'envelope with empty rcptTo fails closed with invalidProperties');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-4@a05.test>' AND mailbox_id IN (99102, 99105)),
+  0::BIGINT,
+  'envelope with empty rcptTo delivers zero rows');
+
+SELECT is(
+  (SELECT (jmap_email_submission_set(99101, 88101, jsonb_build_object(
+    'empty2', jsonb_build_object('emailId', '88204', 'envelope', '{"rcptTo":[{"email":"   "}]}'::JSONB)
+  ))->'notCreated'->'empty2'->>'type')),
+  'invalidProperties',
+  'envelope with whitespace-only rcptTo fails closed with invalidProperties');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-4@a05.test>' AND mailbox_id IN (99102, 99105)),
+  0::BIGINT,
+  'envelope with whitespace-only rcptTo delivers zero rows');
+
+-- ── 6c. Duplicate to_addrs entries are deduplicated case-insensitively ──────
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, thread_id, raw_ref, received_at)
+VALUES (88205, 99101, get_tag_id('Drafts', 99101), '<a05-sub-5@a05.test>', 'Sub dup to',
+    'sender@a05.test', 'Sender',
+    '[{"name":"Alice First","email":"Alice@a05.test"},{"name":"Alice Dup","email":"alice@a05.test"}]'::JSONB,
+    '[]'::JSONB, '[]'::JSONB,
+    'thr-a05-sub-5', 'blobs/a05-sub-5', '2024-06-15T12:45:00Z'::TIMESTAMPTZ);
+INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+VALUES (88205, '2024-06-15T12:45:00Z'::TIMESTAMPTZ, get_tag_id('Drafts', 99101), 'test', TRUE);
+
+SELECT jmap_email_submission_set(99101, 88101, jsonb_build_object(
+  's5', jsonb_build_object(
+    'emailId', '88205',
+    'envelope', jsonb_build_object(
+      'mailFrom', jsonb_build_object('email', 'sender@a05.test'),
+      'rcptTo', jsonb_build_array(jsonb_build_object('email', 'alice@a05.test'))
+    )
+  )
+));
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-5@a05.test>' AND mailbox_id = 99102),
+  1::BIGINT,
+  'duplicate case-insensitive to_addrs delivers exactly one row to Alice');
+
+-- ── 6d. Whitespace-padded draft email is trimmed when matched ───────────────
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, thread_id, raw_ref, received_at)
+VALUES (88206, 99101, get_tag_id('Drafts', 99101), '<a05-sub-6@a05.test>', 'Sub padded',
+    'sender@a05.test', 'Sender',
+    '[{"name":"Alice Pad","email":"  alice@a05.test  "}]'::JSONB,
+    '[]'::JSONB, '[]'::JSONB,
+    'thr-a05-sub-6', 'blobs/a05-sub-6', '2024-06-15T12:50:00Z'::TIMESTAMPTZ);
+INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+VALUES (88206, '2024-06-15T12:50:00Z'::TIMESTAMPTZ, get_tag_id('Drafts', 99101), 'test', TRUE);
+
+SELECT jmap_email_submission_set(99101, 88101, jsonb_build_object(
+  's6', jsonb_build_object(
+    'emailId', '88206',
+    'envelope', jsonb_build_object(
+      'mailFrom', jsonb_build_object('email', 'sender@a05.test'),
+      'rcptTo', jsonb_build_array(jsonb_build_object('email', 'alice@a05.test'))
+    )
+  )
+));
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-6@a05.test>' AND mailbox_id = 99102),
+  1::BIGINT,
+  'whitespace-padded draft email matched against explicit envelope delivers to Alice');
+
+SELECT is(
+  (SELECT to_addrs FROM messages WHERE message_id = '<a05-sub-6@a05.test>' AND mailbox_id = 99102),
+  '[{"name":"Alice Pad","email":"alice@a05.test"}]'::JSONB,
+  'whitespace-padded draft email is trimmed while preserving display name');
+
+-- ── 7. directory_visible_users + gal_search (disabled, mailbox-less, source/visibility, anti-oracle) ─
+SELECT ok(
+  NOT EXISTS (SELECT 1 FROM directory_visible_users(99101) WHERE email = 'disabledmb@a05.test'),
+  'disabled primary mailbox is excluded from directory_visible_users');
+
+SELECT ok(
+  EXISTS (SELECT 1 FROM directory_visible_users(99101) WHERE email = 'mailboxless@a05.test'),
+  'mailbox-less enabled org user remains visible in directory_visible_users');
+
+SELECT is(
+  (SELECT jsonb_array_length(gal_search(99101, 'disabledmb@a05.test')->'list')),
+  0,
+  'disabled primary mailbox is excluded from gal_search');
+
+SELECT is(
+  (SELECT (gal_search(99101, 'alice@a05.test')->'list'->0->>'source') || ':' ||
+          (gal_search(99101, 'alice@a05.test')->'list'->0->>'visibility')),
+  'directory:org',
+  'gal_search tags entries with source=directory and visibility=org');
+
+-- hidden_from_gal anti-oracle: searching for hidden user matches non-existent user identically.
+SELECT is(
+  gal_search(99101, 'hidden@a05.test'),
+  gal_search(99101, 'nosuchperson@a05.test'),
+  'hidden_from_gal user produces identical gal_search payload to nonexistent user');
+
+SELECT is(
+  (SELECT count(*) FROM directory_visible_users(99101) WHERE email = 'hidden@a05.test'),
+  (SELECT count(*) FROM directory_visible_users(99101) WHERE email = 'nosuchperson@a05.test'),
+  'hidden_from_gal user produces identical directory_visible_users count to nonexistent user');
+
+-- ── 8. contact_groups: foreign expand, free-email preserved, foreign contact excluded ─
+INSERT INTO addressbooks (id, mailbox_id, name, is_default) VALUES
+  (88301, 99102, 'Alice Book', TRUE),
+  (88302, 99103, 'Bob Book',   TRUE);
+INSERT INTO contacts (id, addressbook_id, vcard_uid, display_name, emails) VALUES
+  (88401, 88301, 'a05-c1', 'Saved Alice', '[{"type":"work","address":"saved@a05.test","is_primary":true}]'::JSONB),
+  (88402, 88302, 'a05-c2', 'Bob Secret',  '[{"type":"work","address":"secret@bob.test","is_primary":true}]'::JSONB);
+
+INSERT INTO contact_groups (id, mailbox_id, name) VALUES (88501, 99102, 'A05 Mix');
+INSERT INTO contact_group_members (group_id, contact_id, email) VALUES
+  (88501, 88401, NULL),
+  (88501, NULL, 'free@ext.test'),
+  (88501, 88402, NULL);
+
+SELECT is(
+  expand_contact_group(99103, 88501),
+  '[]'::JSONB,
+  'foreign expand_contact_group returns empty array');
+
+SELECT is(
+  (SELECT jsonb_agg(r->>'email' ORDER BY r->>'email')
+   FROM jsonb_array_elements(expand_contact_group(99102, 88501)) r),
+  '["free@ext.test","saved@a05.test"]'::JSONB,
+  'expand_contact_group preserves free-email and own contact while dropping foreign contact_id');
+
+SELECT is(
+  (SELECT (jmap_contact_group_get(99102, ARRAY[88501::BIGINT])->'list'->0->>'memberCount')::INT),
+  2,
+  'jmap_contact_group_get memberCount excludes foreign contact_id row');
+
+SELECT is(
+  (SELECT jsonb_agg(m->>'email' ORDER BY m->>'email')
+   FROM jsonb_array_elements(jmap_contact_group_get(99102, ARRAY[88501::BIGINT])->'list'->0->'members') m),
+  '["free@ext.test","saved@a05.test"]'::JSONB,
+  'jmap_contact_group_get returns no stub for foreign contact_id and preserves free-email and own contact');
+
+-- ── 9. contact_find_duplicates ignores same display name with distinct emails ─
+INSERT INTO contacts (id, addressbook_id, vcard_uid, display_name, emails) VALUES
+  (88403, 88301, 'a05-d1', 'Alex Morgan', '[{"type":"work","address":"alex1@a05.test","is_primary":true}]'::JSONB),
+  (88404, 88301, 'a05-d2', 'Alex Morgan', '[{"type":"work","address":"alex2@a05.test","is_primary":true}]'::JSONB);
+
+SELECT is(
+  contact_find_duplicates(99102),
+  '[]'::JSONB,
+  'contact_find_duplicates ignores same-display-name contacts with distinct emails');
+
+SELECT * FROM finish();
+ROLLBACK;

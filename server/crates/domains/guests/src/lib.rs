@@ -1,6 +1,37 @@
 //! Guests (F11): verified actors and canonical reducer authority.
 #![forbid(unsafe_code)]
 
+pub mod cross_tenant_b2b_guard;
+pub mod guest_bulk_import_cap_guard;
+pub mod guest_bulk_invite_burst_guard;
+pub mod guest_consent_scope_cap_guard;
+pub mod guest_consent_scope_guard;
+pub mod guest_consent_ttl_cap_guard;
+pub mod guest_cross_cloud_pin_guard;
+pub mod guest_cross_tenant_invite_guard;
+pub mod guest_cross_tenant_mfa_guard;
+pub mod guest_directory_enum_ban_guard;
+pub mod guest_directory_hide_pin_guard;
+pub mod guest_domain_block_fence_guard;
+pub mod guest_domain_expire_guard;
+pub mod guest_external_label_pin_guard;
+pub mod guest_external_sharing_guard;
+pub mod guest_federation_trust_guard;
+pub mod guest_file_download_cap_guard;
+pub mod guest_file_share_cap_guard;
+pub mod guest_idle_reauth_ttl_guard;
+pub mod guest_invite_expiry_guard;
+pub mod guest_invite_rate_cap_guard;
+pub mod guest_mailbox_isolation_guard;
+pub mod guest_redeem_domain_pin_guard;
+pub mod guest_reverify_cadence_guard;
+pub mod guest_session_idle_cap_guard;
+pub mod guest_session_lifetime_cap_guard;
+pub mod guest_session_scope_guard;
+pub mod guest_share_link_ttl_guard;
+pub mod guest_sponsor_attest_ttl_guard;
+pub mod guest_sponsor_transfer_guard;
+pub mod guest_teams_share_cap_guard;
 pub mod sql;
 pub use sql::SQL_CONTRACTS;
 

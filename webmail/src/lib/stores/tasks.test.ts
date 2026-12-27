@@ -13,7 +13,7 @@ vi.mock('$lib/jmap/client', () => ({
 	taskSet: (...a: unknown[]) => taskSet(...a),
 }));
 
-import { computeReorderSortOrder, fetchTasks, loadTasks, reset, tasks } from './tasks';
+import { computeReorderSortOrder, createTask, deleteTask, fetchTasks, loadTasks, reset, tasks, updateTask } from './tasks';
 import type { Task } from '$lib/types/jmap';
 
 // QoL #20: the drag/reorder fractional-key math, unit-tested without DragEvents.
@@ -51,6 +51,18 @@ describe('fetchTasks and loadTasks isolation', () => {
 		taskQuery.mockReset().mockResolvedValue([]);
 		taskGet.mockReset().mockResolvedValue([]);
 		taskSet.mockReset().mockResolvedValue({});
+	});
+
+	it('refuses an unexpected discovery scope before querying after unlock', async () => {
+		await expect(loadTasks({}, { acceptSession: () => false })).rejects.toMatchObject({ name: 'AbortError' });
+		expect(taskQuery).not.toHaveBeenCalled();
+	});
+
+	it('retires pending personal writes, including restore, during discovery on reset', async () => {
+		const pending = [createTask(mkTask('copy')), updateTask('11', { status: 'completed' }), deleteTask('11')];
+		reset();
+		for (const operation of pending) await expect(operation).rejects.toMatchObject({ name: 'AbortError' });
+		expect(taskSet).not.toHaveBeenCalled();
 	});
 
 	it('fetchTasks returns queried tasks without mutating the shared tasks store', async () => {
@@ -129,5 +141,126 @@ describe('fetchTasks and loadTasks isolation', () => {
 		await pPred;
 		expect(taskGet).not.toHaveBeenCalled();
 		expect(get(tasks).map((t) => t.id)).toEqual(['existing']);
+	});
+
+	it('uses verified task reads and single-item receipts for creation, update and deletion', async () => {
+		taskQuery.mockResolvedValueOnce(['11']);
+		taskGet.mockResolvedValueOnce([mkTask('11')]);
+		await fetchTasks();
+		expect(taskQuery).toHaveBeenCalledWith({}, 500, { verify: true });
+		expect(taskGet).toHaveBeenCalledWith(['11'], { verify: true });
+		taskSet.mockResolvedValueOnce({ created: { k1: { id: '123' } } });
+		await expect(createTask({ title: 'Copy' })).resolves.toBe('123');
+		expect(taskSet).toHaveBeenCalledWith({ k1: { title: 'Copy' } }, null, null, { verify: true });
+		await updateTask('11', { title: 'Edited' });
+		expect(taskSet).toHaveBeenLastCalledWith(null, { '11': { title: 'Edited' } }, null, { verify: true });
+		await deleteTask('11');
+		expect(taskSet).toHaveBeenLastCalledWith(null, null, ['11'], { verify: true });
+	});
+
+	it('propagates an unconfirmed update so callers do not refresh it as success', async () => {
+		taskSet.mockRejectedValueOnce(new Error('Unconfirmed task operation'));
+		await expect(updateTask('11', { status: 'completed' })).rejects.toThrow('Unconfirmed task operation');
+	});
+
+	it.each([401, 403])('withdraws verified personal rows on a current %s read failure', async (status) => {
+		tasks.set([mkTask('11')]);
+		taskQuery.mockRejectedValueOnce(Object.assign(new Error('not available'), { status }));
+		await expect(loadTasks()).rejects.toThrow();
+		expect(get(tasks)).toEqual([]);
+	});
+
+	it.each(['accountNotFound', 'forbidden'])('clears rows and fences overlapping reads on superseded %s', async jmapType => {
+		tasks.set([mkTask('visible')]);
+		let deny!: (error: unknown) => void;
+		let finish!: (rows: Task[]) => void;
+		taskQuery.mockReturnValueOnce(new Promise((_, reject) => { deny = reject; }))
+			.mockResolvedValueOnce(['late']);
+		taskGet.mockReturnValueOnce(new Promise<Task[]>(resolve => { finish = resolve; }));
+		let current = true;
+		const older = loadTasks({}, { isCurrent: () => current });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledOnce());
+		current = false;
+		const newer = loadTasks();
+		await vi.waitFor(() => expect(taskGet).toHaveBeenCalledOnce());
+
+		deny({ jmapType });
+		await expect(older).resolves.toBe(false);
+		expect(get(tasks)).toEqual([]);
+		finish([mkTask('late')]);
+		await expect(newer).resolves.toBe(false);
+		expect(get(tasks)).toEqual([]);
+	});
+
+	it('ignores a delayed denial from before a reset', async () => {
+		let deny!: (error: unknown) => void;
+		taskQuery.mockReturnValueOnce(new Promise((_, reject) => { deny = reject; }));
+		const prior = loadTasks();
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledOnce());
+		reset();
+		tasks.set([mkTask('replacement')]);
+		deny({ jmapType: 'forbidden' });
+		await expect(prior).resolves.toBe(false);
+		expect(get(tasks)).toEqual([mkTask('replacement')]);
+	});
+
+	it('reports true only when the current read publishes, including an empty list', async () => {
+		let releaseSuperseded!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseSuperseded = res; }));
+		const superseded = loadTasks({ text: 'superseded-empty' });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(1));
+		taskQuery.mockResolvedValueOnce([]);
+
+		await expect(loadTasks({ text: 'current-empty' })).resolves.toBe(true);
+		expect(get(tasks)).toEqual([]);
+
+		releaseSuperseded([]);
+		await expect(superseded).resolves.toBe(false);
+		expect(get(tasks)).toEqual([]);
+	});
+
+	it('reports false for aborted or retired reads without publishing', async () => {
+		let releaseAborted!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseAborted = res; }));
+		const controller = new AbortController();
+		tasks.set([mkTask('keep')]);
+		const aborted = loadTasks({ text: 'aborted' }, { signal: controller.signal });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(1));
+		controller.abort();
+		releaseAborted(['stale-aborted']);
+		await expect(aborted).resolves.toBe(false);
+		expect(taskGet).not.toHaveBeenCalled();
+		expect(get(tasks).map((t) => t.id)).toEqual(['keep']);
+
+		let releaseRetired!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseRetired = res; }));
+		let active = true;
+		const retired = loadTasks({ text: 'retired' }, { isCurrent: () => active });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(2));
+		active = false;
+		releaseRetired(['stale-retired']);
+		await expect(retired).resolves.toBe(false);
+		expect(taskGet).not.toHaveBeenCalled();
+		expect(get(tasks).map((t) => t.id)).toEqual(['keep']);
+	});
+
+	it('reports false when a taskGet settles late without overwriting a current read', async () => {
+		let releaseQuery!: (ids: string[]) => void;
+		let releaseGet!: (list: Task[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseQuery = res; }));
+		taskGet.mockImplementationOnce(() => new Promise<Task[]>((res) => { releaseGet = res; }));
+		const older = loadTasks({ text: 'older' });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(1));
+		releaseQuery(['old']);
+		await vi.waitFor(() => expect(taskGet).toHaveBeenCalledTimes(1));
+
+		taskQuery.mockResolvedValueOnce(['fresh']);
+		taskGet.mockResolvedValueOnce([mkTask('fresh')]);
+		await expect(loadTasks({ text: 'fresh' })).resolves.toBe(true);
+		expect(get(tasks).map((t) => t.id)).toEqual(['fresh']);
+
+		releaseGet([mkTask('old')]);
+		await expect(older).resolves.toBe(false);
+		expect(get(tasks).map((t) => t.id)).toEqual(['fresh']);
 	});
 });

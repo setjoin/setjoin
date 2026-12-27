@@ -1227,6 +1227,15 @@ mod tests {
         include_str!("../../../../../../../bins/setjoind/data/jmap_methods.tsv");
 
     #[test]
+    fn occurrence_write_binds_actor_before_master_and_patch() {
+        let entry = &crate::sql::FAMILY_JMAP_CALENDAR_EVENT_SET_OCCURRENCE;
+        assert!(owner_bound(entry.sql, Shape::Write, 4));
+        assert!(entry.sql.starts_with(
+            "SELECT jmap_calendar_event_set_occurrence_as_actor($1,$2,$4,$5::text::timestamptz,$6,$7::text::jsonb)"
+        ));
+    }
+
+    #[test]
     fn calendar_availability_binds_mailbox_and_actor_before_person_ids() {
         use setjoin_sql_catalog::{ColumnSpec, RlsCheck, SqlScope};
 
@@ -1260,7 +1269,7 @@ mod tests {
     #[test]
     fn owner_bound_accepts_only_anchored_reducer_calls() {
         for (sql, params) in [
-            (read_sql!("SELECT reminders_get($1,$3)::text").0, 1),
+            (read_sql!("SELECT reminders_get($1,$3,$4)::text").0, 2),
             (read_sql!("SELECT reminder_list($1)::text").0, 0),
             (read_sql!("SELECT mail_work_get($1,$2,$3)::text").0, 1),
             (
@@ -1279,10 +1288,10 @@ mod tests {
         }
         for (sql, params) in [
             (
-                write_sql!("SELECT reminder_snooze($1,$4,$5::text::timestamptz)::text").0,
-                2,
+                write_sql!("SELECT reminder_snooze($1,$4,$5::text::timestamptz,$6)::text").0,
+                3,
             ),
-            (write_sql!("SELECT reminder_dismiss_all($1)::text").0, 0),
+            (write_sql!("SELECT reminder_dismiss_all($1,$4)::text").0, 1),
             (write_sql!("SELECT mail_work_set($1,$2,$4)::text").0, 1),
             (
                 write_sql!("SELECT mail_draft_replace($1,$2,$3::text::uuid,$4)::text").0,
@@ -1781,6 +1790,7 @@ mod tests {
         send_imip(
             &cx,
             Imip {
+                queue_context: String::new(),
                 message_id: "u".into(),
                 from: "a@x.test".into(),
                 recipients: vec!["b@y.test".into()],
@@ -1826,6 +1836,7 @@ mod tests {
                 assert!(!counter);
                 let request: serde_json::Value = serde_json::from_str(payload).ok()?;
                 Some(Imip {
+                    queue_context: String::new(),
                     message_id: request["uid"].as_str()?.to_owned(),
                     from: request["organizerEmail"].as_str()?.to_owned(),
                     recipients: vec![request["attendees"][0]["email"].as_str()?.to_owned()],
@@ -1880,6 +1891,7 @@ mod tests {
         let auth = probe_auth();
         let cx = Cx::new(exec.clone(), None, &auth, 1, 2, &IMIP_PROBE, "{}");
         let mail = || Imip {
+            queue_context: String::new(),
             message_id: "u".into(),
             from: "a@x.test".into(),
             recipients: vec!["b@y.test".into()],
@@ -2186,10 +2198,10 @@ mod db {
         ("jmap_calendar_event_counter", "p_start", "calendar_itip.sql:437: counter-proposal start time"),
         ("jmap_calendar_event_counter", "p_end", "calendar_itip.sql:437: counter-proposal end time"),
         ("jmap_calendar_event_counter", "p_attendee_name", "calendar_itip.sql:437: attendee display name"),
-        ("jmap_calendar_event_set_occurrence", "p_master_id", "calendar_recurrence.sql:28: master event id resolved under p_mailbox_id"),
-        ("jmap_calendar_event_set_occurrence", "p_recurrence_id", "calendar_recurrence.sql:28: occurrence timestamp"),
-        ("jmap_calendar_event_set_occurrence", "p_scope", "calendar_recurrence.sql:28: recurrence edit scope enum"),
-        ("jmap_calendar_event_set_occurrence", "p_patch", "calendar_recurrence.sql:28: JSON patch payload"),
+        ("jmap_calendar_event_set_occurrence_as_actor", "p_master_id", "calendar_recurrence.sql: calendar ownership or locked explicit write grant for the verified actor"),
+        ("jmap_calendar_event_set_occurrence_as_actor", "p_recurrence_id", "calendar_recurrence.sql:28: occurrence timestamp"),
+        ("jmap_calendar_event_set_occurrence_as_actor", "p_scope", "calendar_recurrence.sql:28: recurrence edit scope enum"),
+        ("jmap_calendar_event_set_occurrence_as_actor", "p_patch", "calendar_recurrence.sql:28: JSON patch payload"),
         ("jmap_calendar_event_send_update", "p_event_id", "calendar_itip.sql:377,388: event id resolved WHERE c.mailbox_id = p_mailbox_id"),
         (
             "quick_step_apply",
@@ -2487,10 +2499,14 @@ mod db {
             "p_id",
             "email_templates.sql:50: row id deleted WHERE id = p_id AND mailbox_id = p_mailbox_id",
         ),
-        ("reminders_get", "p_limit", "reminders_get.sql:27,32: row limit clamped to 1..500; reads scoped WHERE r.mailbox_id = p_mailbox_id"),
-        ("reminder_dismiss", "p_reminder_id", "reminders_actions.sql:55: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
-        ("reminder_snooze", "p_reminder_id", "reminders_actions.sql:113: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
-        ("reminder_snooze", "p_until", "reminders_actions.sql:104-112: future snooze timestamp payload"),
+        ("reminders_get", "p_allowed_source_types", "reminders_actions.sql: reminder_sources intersects app grants with the server-derived source filter"),
+        ("reminder_dismiss_all", "p_allowed_source_types", "reminders_actions.sql: reminder_sources intersects app grants with the server-derived source filter"),
+        ("reminder_dismiss", "p_allowed_source_types", "reminders_actions.sql: reminder_sources intersects app grants with the server-derived source filter"),
+        ("reminder_snooze", "p_allowed_source_types", "reminders_actions.sql: reminder_sources intersects app grants with the server-derived source filter"),
+        ("reminders_get", "p_limit", "reminders_get.sql: row limit clamped to 1..500; reads scoped WHERE r.mailbox_id = p_mailbox_id"),
+        ("reminder_dismiss", "p_reminder_id", "reminders_actions.sql: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
+        ("reminder_snooze", "p_reminder_id", "reminders_actions.sql: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
+        ("reminder_snooze", "p_until", "reminders_actions.sql: future snooze timestamp payload"),
         (
             "mail_draft_get",
             "p_ids",

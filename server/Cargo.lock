@@ -5638,6 +5638,7 @@ dependencies = [
  "setjoin-tls",
  "sha2 0.10.9",
  "tokio",
+ "tokio-postgres",
  "tokio-util",
 ]
 
@@ -5952,6 +5953,7 @@ dependencies = [
  "jiff",
  "libc",
  "mailparse",
+ "multer",
  "quick-xml",
  "rand 0.10.3",
  "regex",
@@ -5983,6 +5985,7 @@ dependencies = [
  "setjoin-mailboxes",
  "setjoin-meet",
  "setjoin-mime",
+ "setjoin-notes",
  "setjoin-office",
  "setjoin-pg",
  "setjoin-platform",
@@ -5994,6 +5997,7 @@ dependencies = [
  "setjoin-worker-adapters",
  "setjoin-workqueue",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
@@ -6230,6 +6234,7 @@ dependencies = [
  "serde_json",
  "setjoin-backup",
  "setjoin-contracts",
+ "setjoin-mime",
  "setjoin-pg",
  "setjoin-push",
  "setjoin-schema",
@@ -6290,9 +6295,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "setjoin-office"
+name = "setjoin-notes"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "serde_json",
  "setjoin-authz",
  "setjoin-contracts",
@@ -6300,6 +6306,28 @@ dependencies = [
  "setjoin-pg",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "setjoin-office"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "setjoin-authz",
+ "setjoin-conformance",
+ "setjoin-contracts",
+ "setjoin-db",
+ "setjoin-mime",
+ "setjoin-office-docx",
+ "setjoin-pg",
+ "setjoin-presentation-format",
+ "setjoin-spreadsheet",
+ "setjoin-sql-catalog",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-postgres",
+ "zip",
 ]
 
 [[package]]
@@ -6388,6 +6416,7 @@ dependencies = [
  "proptest",
  "roxmltree",
  "sha2 0.10.9",
+ "tempfile",
  "zip",
 ]
 
@@ -6533,6 +6562,7 @@ version = "0.0.0"
 dependencies = [
  "flate2",
  "proptest",
+ "regex",
  "roxmltree",
  "tempfile",
  "zip",
@@ -6568,6 +6598,7 @@ dependencies = [
  "setjoin-mail-security",
  "setjoin-mailboxes",
  "setjoin-meet",
+ "setjoin-notes",
  "setjoin-office",
  "setjoin-pg",
  "setjoin-platform",
@@ -6775,10 +6806,12 @@ dependencies = [
  "setjoin-identity",
  "setjoin-imap",
  "setjoin-jmap",
+ "setjoin-ldap",
  "setjoin-mail-security",
  "setjoin-mailboxes",
  "setjoin-meet",
  "setjoin-mime",
+ "setjoin-notes",
  "setjoin-office",
  "setjoin-pg",
  "setjoin-platform",

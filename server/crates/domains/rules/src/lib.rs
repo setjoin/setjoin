@@ -1,10 +1,51 @@
 //! Personal and admin rule operations (F09).
 #![forbid(unsafe_code)]
+pub mod attachment_ext_block_guard;
+pub mod attachment_sandbox_gate;
 pub mod authority;
+pub mod auto_forward_external_cap_guard;
+pub mod auto_reply_loop_guard;
+pub mod auto_reply_suppression_guard;
+pub mod connector_tls_pin_guard;
+pub mod disclaimer_idempotence;
+pub mod disclaimer_inject_guard;
+pub mod dlp_action_order_guard;
+pub mod dlp_override_reason_guard;
+pub mod dlp_pattern_gate;
+pub mod encrypt_policy_gate;
+pub mod exchange_rule_migrator;
+pub mod exchange_transport_rules;
+pub mod ext_sender_banner_guard;
+pub mod forward_hop_limit_guard;
+pub mod forward_target_guard;
+pub mod header_mod_allowlist;
+pub mod header_size_cap_guard;
+pub mod header_stamp_guard;
+pub mod header_stamp_overwrite_guard;
 pub mod health;
 pub mod hygiene;
 pub mod input;
+pub mod journal_recipient_fence_guard;
+pub mod keyword_scan_budget;
+pub mod mail_rule_conflict_lint;
+pub mod mailflow_loop_depth_guard;
+pub mod priority_reorder_guard;
+pub mod quarantine_action_guard;
+pub mod recipient_domain_cap_guard;
+pub mod recipient_expand_cap;
+pub mod recipient_expand_cap_guard;
+pub mod redirect_chain_cap_guard;
+pub mod redirect_recipient_cap_guard;
+pub mod rule_action_throttle;
+pub mod rule_eval_budget;
+pub mod sender_domain_block_guard;
+pub mod sender_domain_guard;
+pub mod sender_domain_spoof_guard;
+pub mod sender_spoof_guard;
+pub mod sieve_redirect_cap_guard;
 pub mod sql;
+pub mod subject_prefix_guard;
+pub mod subject_regex_cost_guard;
 macro_rules! encode_or_rollback {
     ($json:expr) => {
         match $json {
@@ -19,6 +60,37 @@ macro_rules! encode_or_rollback {
 }
 
 pub mod templates;
+pub mod transport_actions;
+pub mod transport_attach_exec_ban_guard;
+pub mod transport_attach_size_cap_guard;
+pub mod transport_auto_fwd_block_guard;
+pub mod transport_bcc_copy_cap_guard;
+pub mod transport_cc_count_cap_guard;
+pub mod transport_disclaimer_cap_guard;
+pub mod transport_disclaimer_dup_ban_guard;
+pub mod transport_disclaimer_dup_guard;
+pub mod transport_disclaimer_html_cap_guard;
+pub mod transport_disclaimer_lock_guard;
+pub mod transport_dlp_incident_cap_guard;
+pub mod transport_dlp_notify_cap_guard;
+pub mod transport_dlp_notify_pin_guard;
+pub mod transport_encryption_req_guard;
+pub mod transport_forward_loop_cap_guard;
+pub mod transport_header_inject_cap_guard;
+pub mod transport_header_stamp_cap_guard;
+pub mod transport_header_strip_pin_guard;
+pub mod transport_journal_exclude_cap_guard;
+pub mod transport_mod_sender_pin_guard;
+pub mod transport_priority_downgrade_guard;
+pub mod transport_priority_order_guard;
+pub mod transport_priority_spoof_ban_guard;
+pub mod transport_redirect_ext_cap_guard;
+pub mod transport_redirect_hop_cap_guard;
+pub mod transport_redirect_loop_hdr_guard;
+pub mod transport_sender_rewrite_pin_guard;
+pub mod transport_subject_prefix_cap_guard;
+pub mod transport_subject_prepend_cap_guard;
+pub mod transport_tls_route_pin_guard;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal};
@@ -217,7 +289,7 @@ pub async fn personal_create(
             &r.name,
             &r.enabled.unwrap_or(false),
             &r.priority.unwrap_or(0),
-            &r.run_on.as_ref().map_or("server", input::run_on),
+            &input::run_on_or_default(r.run_on.as_ref()),
             &conditions,
             &actions,
             &r.stop_processing.unwrap_or(false),
@@ -454,7 +526,7 @@ pub async fn admin_create(
             &r.name,
             &r.enabled.unwrap_or(false),
             &r.priority.unwrap_or(0),
-            &r.run_on.as_ref().map_or("server", input::run_on),
+            &input::run_on_or_default(r.run_on.as_ref()),
             &r.is_transport_rule.unwrap_or(false),
             &conditions,
             &actions,

@@ -65,6 +65,14 @@ pub(crate) fn classify(body: &[u8]) -> Option<SubmissionRequest> {
     classify_call(method, &call.raw_args, &call.client_id)
 }
 
+pub(super) fn uses_inline(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw).ok().is_some_and(|args| {
+        args.get("create")
+            .and_then(Value::as_object)
+            .is_some_and(|items| items.values().any(|item| item.get("inlineEmail").is_some()))
+    })
+}
+
 pub(crate) fn classify_call(
     method: &str,
     raw_args: &str,
@@ -273,9 +281,6 @@ pub(crate) async fn response_call(
             let is_encrypted = processed
                 .as_ref()
                 .and_then(|p| p.is_encrypted_json.as_deref());
-            let processed_sizes: &[crate::submission::ProcessedSize] = processed
-                .as_ref()
-                .map_or(&[], |p| p.processed_sizes.as_slice());
             match worker_submission_create(
                 worker,
                 submit_cap,
@@ -283,7 +288,6 @@ pub(crate) async fn response_call(
                 modified_create,
                 processed_refs,
                 is_encrypted,
-                processed_sizes,
             )
             .await
             {
@@ -387,7 +391,6 @@ async fn worker_submission_create(
     create: Option<&str>,
     processed_refs: Option<&str>,
     is_encrypted: Option<&str>,
-    processed_sizes: &[crate::submission::ProcessedSize],
 ) -> Result<String, CreateFailure> {
     let mut tx = worker
         .begin_submission()
@@ -397,66 +400,15 @@ async fn worker_submission_create(
     let actor = submit_cap.actor().get();
     let body: Result<_, setjoin_pg::StatementFailure> = async {
         tx.lock_submission(submit_cap, operation).await?;
-        let res_text = if processed_sizes.is_empty() {
-            let rows = tx
-                .query(crate::ports::BoundContract(
-                    &crate::sql::SUBMISSION_SET,
-                    &[&mailbox, &actor, &create, &processed_refs, &is_encrypted],
-                ))
-                .await?;
-            crate::submission::decode_submission_result(&rows)?
-        } else {
-            // Acquire canonical #481 parent locks (`users FOR KEY SHARE -> mailboxes FOR UPDATE`)
-            // strictly before locking/updating any child draft `messages` rows (`SUBMISSION_LOCK_DRAFT`),
-            // preventing AB-BA deadlocks with concurrent `send()` / mailbox-delete transactions.
-            let _ = tx
-                .query(crate::ports::BoundContract(
-                    &crate::sql::SUBMISSION_PRELOCK_USER,
-                    &[&mailbox],
-                ))
-                .await?;
-            let _ = tx
-                .query(crate::ports::BoundContract(
-                    &crate::sql::SUBMISSION_PRELOCK_MAILBOX,
-                    &[&mailbox],
-                ))
-                .await?;
-            let mut orig_sizes: Vec<(String, i64, String, i64)> = Vec::new();
-            for item in processed_sizes {
-                let rows = tx
-                    .query(crate::ports::BoundContract(
-                        &crate::sql::SUBMISSION_LOCK_DRAFT,
-                        &[&item.email_id, &mailbox],
-                    ))
-                    .await?;
-                if let Some((orig_ref, orig_size)) = crate::submission::decode_draft_lock(&rows)? {
-                    tx.execute(crate::ports::BoundContract(
-                        &crate::sql::SUBMISSION_UPDATE_DRAFT_SIZE,
-                        &[&item.size_bytes, &item.email_id, &mailbox],
-                    ))
-                    .await?;
-                    orig_sizes.push((item.creation_id.clone(), item.email_id, orig_ref, orig_size));
-                }
-            }
-            let rows = tx
-                .query(crate::ports::BoundContract(
-                    &crate::sql::SUBMISSION_SET_WITH_NOT_CREATED,
-                    &[&mailbox, &actor, &create, &processed_refs, &is_encrypted],
-                ))
-                .await?;
-            let (res_text, not_created_keys) =
-                crate::submission::decode_submission_with_not_created(&rows)?;
-            for (cid, email_id, orig_ref, orig_size) in orig_sizes {
-                if not_created_keys.iter().any(|k| k == &cid) {
-                    tx.execute(crate::ports::BoundContract(
-                        &crate::sql::SUBMISSION_RESTORE_DRAFT_SIZE,
-                        &[&orig_size, &email_id, &mailbox, &orig_ref],
-                    ))
-                    .await?;
-                }
-            }
-            res_text
-        };
+        // The reducer locks actor, destination mailboxes, lease and exact source
+        // before applying any processed size or wire reference.
+        let rows = tx
+            .query(crate::ports::BoundContract(
+                &crate::sql::SUBMISSION_SET,
+                &[&mailbox, &actor, &create, &processed_refs, &is_encrypted],
+            ))
+            .await?;
+        let res_text = crate::submission::decode_submission_result(&rows)?;
         let has_creation = crate::submission::validate_creations(create, &res_text)?;
         if has_creation {
             tx.record_submission().await?;

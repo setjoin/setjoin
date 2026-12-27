@@ -11,6 +11,9 @@ pub(crate) const PM_NS: &str = "http://schemas.openxmlformats.org/presentationml
 pub(crate) const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 pub(crate) const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 pub(crate) const P14_NS: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
+pub(crate) const P15_NS: &str = "http://schemas.microsoft.com/office/powerpoint/2012/main";
+pub(crate) const P159_NS: &str = "http://schemas.microsoft.com/office/powerpoint/2015/09/main";
+pub(crate) const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 pub(crate) const PKG_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 pub(crate) const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 pub(crate) const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -129,6 +132,9 @@ pub(crate) fn element_label(node: Node<'_, '_>) -> String {
         Some(ns) if ns == PM_NS => format!("p:{local}"),
         Some(ns) if ns == A_NS => format!("a:{local}"),
         Some(ns) if ns == P14_NS => format!("p14:{local}"),
+        Some(ns) if ns == P15_NS => format!("p15:{local}"),
+        Some(ns) if ns == P159_NS => format!("p159:{local}"),
+        Some(ns) if ns == MC_NS => format!("mc:{local}"),
         Some(ns) => format!("{{{ns}}}{local}"),
         None => local.to_owned(),
     }

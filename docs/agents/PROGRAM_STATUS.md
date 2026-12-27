@@ -6,6 +6,10 @@ Use [GitHub issues](https://github.com/setjoin/setjoin/issues) for scope, owners
 
 [First Core GA](https://github.com/setjoin/setjoin/issues/796) targets the [Ubuntu 24.04 LTS x86_64 profile](../design/release-maturity-and-first-ga-boundary.md#server-platform-profiles) with PostgreSQL 18, PgBouncer and local SeaweedFS. [Other CPU builds](../../.github/CI-RUNNERS.md#first-core-ga-server-builds) are optional. The customer's classic Outlook, AD and migration checks belong to [Exchange qualification](https://github.com/setjoin/setjoin/issues/1). They do not gate First Core GA. Core GA does not certify Exchange replacement.
 
+### W0 verification · 2026-12-25
+
+[The 25 December run](https://github.com/setjoin/setjoin/actions/runs/51776544006) broke the six-night sequence. [W0](https://github.com/setjoin/setjoin/issues/797) also allows [three consecutive full dispatches on one revision](../../webmail/e2e/DOX.md#same-revision-candidate-review) for administrator review. Keep nightly evidence separate. [#707](https://github.com/setjoin/setjoin/issues/707) retains the human decision. Release remains on hold.
+
 ### Delivery check · 2026-12-20
 
 **Core GA remains on hold.** [#771](https://github.com/setjoin/setjoin/issues/771#issuecomment-7860037196) closed after [#862](https://github.com/setjoin/setjoin/pull/862) merged the verified V001 baseline. [#865](https://github.com/setjoin/setjoin/pull/865) then delivered the first forward migration, V002. The [W6 qualification record](../verification/2026-12-20-first-core-ga-w6.md) separates the development upgrade and recovery results from the outstanding release-owner and operator checks in [#803](https://github.com/setjoin/setjoin/issues/803).

@@ -1,0 +1,623 @@
+//! Bounded SOAP 1.1 framing for Exchange Web Services. Classification checks
+//! the entire UTF-8 document, leaving operation-specific fields to the caller.
+//! The accepted XML subset uses ASCII qualified names, literal namespace URIs,
+//! and only predefined or numeric character references. Each element allows
+//! 64 attributes including namespace declarations, with at most 1024 bytes
+//! per namespace URI. A leading XML 1.0 declaration is optional. Processing
+//! instructions, comments, CDATA and DTDs are refused.
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::xml_escape;
+
+/// Limit for the complete HTTP entity, including the envelope and any declaration.
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Counts the Envelope as level one and includes empty elements.
+pub const MAX_DEPTH: usize = 32;
+const MAX_ATTRIBUTES: usize = 64;
+const MAX_NAMESPACE_BYTES: usize = 1024;
+
+const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
+const MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
+const TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
+const XML: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    FindFolder,
+    FindItem,
+    GetItem,
+    SyncFolderHierarchy,
+    SyncFolderItems,
+    GetUserAvailability,
+}
+
+impl Operation {
+    fn from_element(local: &str) -> Result<Self, SoapError> {
+        match local {
+            "FindFolder" => Ok(Self::FindFolder),
+            "FindItem" => Ok(Self::FindItem),
+            "GetItem" => Ok(Self::GetItem),
+            "SyncFolderHierarchy" => Ok(Self::SyncFolderHierarchy),
+            "SyncFolderItems" => Ok(Self::SyncFolderItems),
+            "GetUserAvailabilityRequest" | "GetUserAvailability" => Ok(Self::GetUserAvailability),
+            _ => Err(SoapError::UnsupportedOperation),
+        }
+    }
+
+    /// EWS operation name, also the stem of its response element.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FindFolder => "FindFolder",
+            Self::FindItem => "FindItem",
+            Self::GetItem => "GetItem",
+            Self::SyncFolderHierarchy => "SyncFolderHierarchy",
+            Self::SyncFolderItems => "SyncFolderItems",
+            Self::GetUserAvailability => "GetUserAvailability",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoapError {
+    TooLarge,
+    TooDeep,
+    TooManyAttributes,
+    ForbiddenMarkup,
+    InvalidXml,
+    InvalidEnvelope,
+    UnsupportedOperation,
+}
+
+/// Require a single SOAP Envelope, an optional Header followed by one Body,
+/// and exactly one direct EWS messages child of that Body.
+pub fn classify_request(body: &[u8]) -> Result<Operation, SoapError> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(SoapError::TooLarge);
+    }
+    let text = std::str::from_utf8(body).map_err(|_| SoapError::InvalidXml)?;
+    if text.contains('\0') || text.contains("<!") {
+        return Err(SoapError::ForbiddenMarkup);
+    }
+    if !text.chars().all(xml_char) {
+        return Err(SoapError::InvalidXml);
+    }
+    let mut reader = Reader {
+        rest: text.strip_prefix('\u{feff}').unwrap_or(text),
+        stack: Vec::new(),
+    };
+    // An XML declaration is legal only at the very start of the document.
+    if reader.consume("<?xml") {
+        reader.declaration()?;
+    }
+    if reader.rest.contains("<?") {
+        return Err(SoapError::ForbiddenMarkup);
+    }
+    reader.envelope()
+}
+
+fn xml_char(c: char) -> bool {
+    c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}') || space(c)
+}
+
+fn space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+fn valid_references(value: &str) -> bool {
+    value.split('&').skip(1).all(|part| {
+        let Some((reference, _)) = part.split_once(';') else {
+            return false;
+        };
+        if matches!(reference, "amp" | "lt" | "gt" | "quot" | "apos") {
+            return true;
+        }
+        let (digits, radix) = if let Some(hex) = reference.strip_prefix("#x") {
+            (hex, 16)
+        } else if let Some(decimal) = reference.strip_prefix('#') {
+            (decimal, 10)
+        } else {
+            return false;
+        };
+        !digits.starts_with('+')
+            && u32::from_str_radix(digits, radix)
+                .ok()
+                .and_then(char::from_u32)
+                .is_some_and(xml_char)
+    })
+}
+
+struct Tag<'a> {
+    name: &'a str,
+    namespaces: BTreeMap<&'a str, &'a str>,
+}
+
+struct Reader<'a> {
+    rest: &'a str,
+    stack: Vec<Tag<'a>>,
+}
+
+impl<'a> Reader<'a> {
+    fn envelope(&mut self) -> Result<Operation, SoapError> {
+        let mut header = false;
+        let mut body = false;
+        let mut operation = None;
+        self.whitespace();
+        loop {
+            if self.consume("</") {
+                let tag = self.stack.pop().ok_or(SoapError::InvalidXml)?;
+                if self.name()? != tag.name {
+                    return Err(SoapError::InvalidXml);
+                }
+                self.whitespace();
+                self.require(">")?;
+            } else {
+                self.require("<")?;
+                let (ns, local, empty) = self.start_tag()?;
+                match (self.stack.len(), ns, local) {
+                    (1, SOAP, "Envelope") => {}
+                    (2, SOAP, "Header") if !header && !body => header = true,
+                    (2, SOAP, "Body") if !body => body = true,
+                    (1 | 2, _, _) | (_, SOAP, "Envelope" | "Header" | "Body") => {
+                        return Err(SoapError::InvalidEnvelope);
+                    }
+                    (3, MESSAGES, _) if body && operation.is_none() => {
+                        operation = Some(Operation::from_element(local)?);
+                    }
+                    (3, _, _) if body => return Err(SoapError::InvalidEnvelope),
+                    _ => {}
+                }
+                if empty {
+                    self.stack.pop();
+                }
+            }
+            if self.stack.is_empty() {
+                self.whitespace();
+                if !self.rest.is_empty() {
+                    return Err(SoapError::InvalidXml);
+                }
+                return operation.ok_or(SoapError::InvalidEnvelope);
+            }
+            let text = self.take_until(|c| c == '<');
+            if text.contains("]]>") || !valid_references(text) {
+                return Err(SoapError::InvalidXml);
+            }
+            if self.stack.len() <= 2 && !text.chars().all(space) {
+                return Err(SoapError::InvalidEnvelope);
+            }
+        }
+    }
+
+    /// Resolve names after reading every declaration on the current tag.
+    fn start_tag(&mut self) -> Result<(&'a str, &'a str, bool), SoapError> {
+        if self.stack.len() >= MAX_DEPTH {
+            return Err(SoapError::TooDeep);
+        }
+        let name = self.name()?;
+        let mut tag = Tag {
+            name,
+            namespaces: BTreeMap::new(),
+        };
+        let mut attributes = Vec::new();
+        let empty = loop {
+            let separated = self.whitespace();
+            if self.consume("/>") {
+                break true;
+            }
+            if self.consume(">") {
+                break false;
+            }
+            if !separated {
+                return Err(SoapError::InvalidXml);
+            }
+            if attributes.len() + tag.namespaces.len() >= MAX_ATTRIBUTES {
+                return Err(SoapError::TooManyAttributes);
+            }
+            let (key, value) = self.attribute()?;
+            let prefix = if key == "xmlns" {
+                ""
+            } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+                prefix
+            } else {
+                attributes.push(key);
+                continue;
+            };
+            if prefix == "xmlns"
+                || value == XMLNS
+                || (prefix == "xml") != (value == XML)
+                || (!prefix.is_empty() && value.is_empty())
+                || value.len() > MAX_NAMESPACE_BYTES
+                || value.contains('&')
+                || value.contains(space)
+            {
+                return Err(SoapError::InvalidXml);
+            }
+            if tag.namespaces.insert(prefix, value).is_some() {
+                return Err(SoapError::InvalidXml);
+            }
+        };
+        self.stack.push(tag);
+        let mut seen = BTreeSet::new();
+        for key in attributes {
+            let expanded = if key.contains(':') {
+                self.expand(key)?
+            } else {
+                ("", key)
+            };
+            if !seen.insert(expanded) {
+                return Err(SoapError::InvalidXml);
+            }
+        }
+        let (ns, local) = self.expand(name)?;
+        Ok((ns, local, empty))
+    }
+
+    fn expand(&self, name: &'a str) -> Result<(&'a str, &'a str), SoapError> {
+        let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+        if prefix == "xml" {
+            return Ok((XML, local));
+        }
+        for tag in self.stack.iter().rev() {
+            if let Some(&uri) = tag.namespaces.get(prefix) {
+                return Ok((uri, local));
+            }
+        }
+        if prefix.is_empty() {
+            Ok(("", local))
+        } else {
+            Err(SoapError::InvalidXml)
+        }
+    }
+
+    fn declaration(&mut self) -> Result<(), SoapError> {
+        if !self.whitespace() || self.attribute()? != ("version", "1.0") {
+            return Err(SoapError::InvalidXml);
+        }
+        let mut separated = self.whitespace();
+        if separated && self.rest.starts_with("encoding") {
+            let (key, encoding) = self.attribute()?;
+            if key != "encoding" || !encoding.eq_ignore_ascii_case("utf-8") {
+                return Err(SoapError::InvalidXml);
+            }
+            separated = self.whitespace();
+        }
+        if separated && self.rest.starts_with("standalone") {
+            if !matches!(self.attribute()?, ("standalone", "yes" | "no")) {
+                return Err(SoapError::InvalidXml);
+            }
+            self.whitespace();
+        }
+        self.require("?>")
+    }
+
+    fn attribute(&mut self) -> Result<(&'a str, &'a str), SoapError> {
+        let key = self.name()?;
+        self.whitespace();
+        self.require("=")?;
+        self.whitespace();
+        let quote = if self.consume("\"") {
+            "\""
+        } else {
+            self.require("'")?;
+            "'"
+        };
+        let (value, rest) = self.rest.split_once(quote).ok_or(SoapError::InvalidXml)?;
+        if value.contains('<') || !valid_references(value) {
+            return Err(SoapError::InvalidXml);
+        }
+        self.rest = rest;
+        Ok((key, value))
+    }
+
+    fn name(&mut self) -> Result<&'a str, SoapError> {
+        let name =
+            self.take_until(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | ':'));
+        let valid_start =
+            |part: &str| part.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic());
+        let (first, last) = name.split_once(':').unwrap_or((name, name));
+        if !valid_start(first) || !valid_start(last) || last.contains(':') {
+            return Err(SoapError::InvalidXml);
+        }
+        Ok(name)
+    }
+
+    fn take_until(&mut self, end: impl Fn(char) -> bool) -> &'a str {
+        let (value, rest) = self
+            .rest
+            .split_at(self.rest.find(end).unwrap_or(self.rest.len()));
+        self.rest = rest;
+        value
+    }
+
+    fn whitespace(&mut self) -> bool {
+        !self.take_until(|c| !space(c)).is_empty()
+    }
+
+    fn consume(&mut self, prefix: &str) -> bool {
+        if let Some(rest) = self.rest.strip_prefix(prefix) {
+            self.rest = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn require(&mut self, prefix: &str) -> Result<(), SoapError> {
+        self.consume(prefix)
+            .then_some(())
+            .ok_or(SoapError::InvalidXml)
+    }
+}
+
+/// Build a single EWS status response. Pass "NoError" for success or an EWS
+/// error code for failure. Both public fields are text, never XML fragments.
+/// Availability uses the per-mailbox free/busy response shape.
+pub fn response_envelope(
+    operation: Operation,
+    response_code: &str,
+    message: Option<&str>,
+) -> Result<String, SoapError> {
+    let message = message.unwrap_or_default();
+    if response_code.len().saturating_add(message.len()) > MAX_BODY_BYTES {
+        return Err(SoapError::TooLarge);
+    }
+    let class = if response_code == "NoError" {
+        "Success"
+    } else {
+        "Error"
+    };
+    let name = operation.name();
+    let (open, stem, close) = if operation == Operation::GetUserAvailability {
+        (
+            "<m:FreeBusyResponseArray><m:FreeBusyResponse>",
+            "",
+            "</m:FreeBusyResponse></m:FreeBusyResponseArray>",
+        )
+    } else {
+        ("<m:ResponseMessages>", name, "</m:ResponseMessages>")
+    };
+    let mut xml = format!(
+        r#"<s:Envelope xmlns:s="{SOAP}" xmlns:m="{MESSAGES}" xmlns:t="{TYPES}"><s:Body><m:{name}Response>{open}<m:{stem}ResponseMessage ResponseClass="{class}">"#
+    );
+    if !message.is_empty() {
+        xml.push_str("<m:MessageText>");
+        xml.push_str(&xml_escape(message));
+        xml.push_str("</m:MessageText>");
+    }
+    xml.push_str("<m:ResponseCode>");
+    xml.push_str(&xml_escape(response_code));
+    xml.push_str(&format!(
+        "</m:ResponseCode></m:{stem}ResponseMessage>{close}</m:{name}Response></s:Body></s:Envelope>"
+    ));
+    if xml.len() > MAX_BODY_BYTES {
+        return Err(SoapError::TooLarge);
+    }
+    Ok(xml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope(contents: &str) -> String {
+        format!("<s:Envelope xmlns:s='{SOAP}' xmlns:m='{MESSAGES}'>{contents}</s:Envelope>")
+    }
+
+    fn request(payload: &str) -> String {
+        envelope(&format!("<s:Body>{payload}</s:Body>"))
+    }
+
+    #[test]
+    fn maps_ews_requests_and_status_responses() {
+        for (name, operation) in [
+            ("FindFolder", Operation::FindFolder),
+            ("FindItem", Operation::FindItem),
+            ("GetItem", Operation::GetItem),
+            ("SyncFolderHierarchy", Operation::SyncFolderHierarchy),
+            ("SyncFolderItems", Operation::SyncFolderItems),
+            ("GetUserAvailability", Operation::GetUserAvailability),
+        ] {
+            assert_eq!(
+                classify_request(request(&format!("<m:{name}/>")).as_bytes()),
+                Ok(operation)
+            );
+            let xml = response_envelope(operation, "NoError", None).unwrap();
+            assert!(xml.starts_with(&format!("<s:Envelope xmlns:s=\"{SOAP}\" xmlns:m=\"{MESSAGES}\" xmlns:t=\"{TYPES}\"><s:Body><m:{name}Response>")));
+            assert!(xml.ends_with(&format!("</m:{name}Response></s:Body></s:Envelope>")));
+            let status = r#"ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>"#;
+            if operation == Operation::GetUserAvailability {
+                assert!(xml.contains(&format!("<m:FreeBusyResponseArray><m:FreeBusyResponse><m:ResponseMessage {status}</m:ResponseMessage></m:FreeBusyResponse></m:FreeBusyResponseArray>")));
+            } else {
+                assert!(xml.contains(&format!("<m:ResponseMessages><m:{name}ResponseMessage {status}</m:{name}ResponseMessage></m:ResponseMessages>")));
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_xml_declaration_default_namespace_and_scoped_prefixes() {
+        let xml = format!(
+            "\u{feff}<?xml version='1.0' encoding=\"UTF-8\" standalone='yes'?>\n\
+             <Envelope xmlns='{SOAP}' xmlns:x='{MESSAGES}'>
+               <Header><x:GetItem xmlns:x='urn:other'/></Header>
+               <Body>
+                 <x:GetUserAvailabilityRequest xml:lang='en'>
+                   <t:Mailbox t:id=\"&quot; > &amp;\" xmlns:t='{TYPES}'>A&#x40;B&#46;com</t:Mailbox>
+                 </x:GetUserAvailabilityRequest>
+               </Body>
+             </Envelope>\n"
+        );
+        assert_eq!(
+            classify_request(xml.as_bytes()),
+            Ok(Operation::GetUserAvailability)
+        );
+        let xml = request(&format!("<FindItem xmlns='{MESSAGES}'/>"));
+        assert_eq!(classify_request(xml.as_bytes()), Ok(Operation::FindItem));
+    }
+
+    #[test]
+    fn requires_one_soap_11_body_and_one_direct_ews_operation() {
+        for contents in [
+            "",
+            "<s:Header><m:GetItem/></s:Header>",
+            "<s:Body/>",
+            "<s:Body><m:GetItem/></s:Body><s:Body/>",
+            "<s:Body><m:GetItem/></s:Body><s:Header/>",
+            "<s:Header/><s:Header/><s:Body><m:GetItem/></s:Body>",
+            "<s:Body><m:GetItem/><m:FindItem/></s:Body>",
+            "<s:Body>text<m:GetItem/></s:Body>",
+            "<s:Body><other><m:GetItem/></other></s:Body>",
+            "<s:Body><GetItem/></s:Body>",
+            "<s:Body><m:GetItem xmlns:m='urn:other'/></s:Body>",
+            "<s:Body><m:GetItem><s:Body/></m:GetItem></s:Body>",
+        ] {
+            assert_eq!(
+                classify_request(envelope(contents).as_bytes()),
+                Err(SoapError::InvalidEnvelope),
+                "{contents}"
+            );
+        }
+        let v12 = request("<m:GetItem/>").replace(SOAP, "http://www.w3.org/2003/05/soap-envelope");
+        assert_eq!(
+            classify_request(v12.as_bytes()),
+            Err(SoapError::InvalidEnvelope)
+        );
+        assert_eq!(
+            classify_request(request("<m:DeleteItem/>").as_bytes()),
+            Err(SoapError::UnsupportedOperation)
+        );
+    }
+
+    #[test]
+    fn refuses_declarations_comments_instructions_and_nul_anywhere() {
+        let xml = request("<m:GetItem/>");
+        for fragment in [
+            "<!DOCTYPE Envelope SYSTEM 'urn:external'>",
+            "<!ENTITY x SYSTEM 'urn:external'>",
+            "<!DOCTYPE x [<!ENTITY x 'value'>]>",
+            "<!-- ignored -->",
+            "<?process value?>",
+            "<![CDATA[text]]>",
+            "\0",
+        ] {
+            for input in [
+                format!("{fragment}{xml}"),
+                request(&format!("<m:GetItem>{fragment}</m:GetItem>")),
+                format!("{xml}{fragment}"),
+            ] {
+                assert_eq!(
+                    classify_request(input.as_bytes()),
+                    Err(SoapError::ForbiddenMarkup)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_xml_references_and_namespace_bindings() {
+        for payload in [
+            "<m:GetItem>",
+            "<m:GetItem></m:FindItem>",
+            "<m:GetItem a='1'a='2'/>",
+            "<m:GetItem a='1' a='2'/>",
+            "<m:GetItem a='<'/>",
+            "<m:GetItem xmlns:m='a' xmlns:m='b'/>",
+            "<m:GetItem xmlns:a='u' xmlns:b='u' a:k='1' b:k='2'/>",
+            "<m:GetItem xmlns:xml='urn:other'/>",
+            "<m:GetItem unknown:id='x'/>",
+            "<m:GetItem><a:b:c/></m:GetItem>",
+            "<m:GetItem a='&unknown;'/>",
+            "<m:GetItem>&external;</m:GetItem>",
+            "<m:GetItem>&#0;</m:GetItem>",
+            "<m:GetItem>&#xD800;</m:GetItem>",
+            "<m:GetItem>]]></m:GetItem>",
+            "<m:GetItem>\u{1}</m:GetItem>",
+        ] {
+            assert_eq!(
+                classify_request(request(payload).as_bytes()),
+                Err(SoapError::InvalidXml),
+                "{payload}"
+            );
+        }
+        let xml = request("<m:GetItem/>");
+        for invalid in [
+            format!("{xml}{xml}"),
+            format!("{xml}trailing"),
+            format!("<?xml version='1.0' encoding='UTF-16'?>{xml}"),
+            format!("<?xml version='1.0' encodingOther='utf-8'?>{xml}"),
+        ] {
+            assert!(classify_request(invalid.as_bytes()).is_err());
+        }
+        assert_eq!(classify_request(&[0xff]), Err(SoapError::InvalidXml));
+        for end in 0..xml.len() {
+            assert!(classify_request(&xml.as_bytes()[..end]).is_err());
+        }
+    }
+
+    #[test]
+    fn limits_include_empty_tags_and_document_framing() {
+        let nested = |n| {
+            request(&format!(
+                "<m:GetItem>{}<leaf/>{}</m:GetItem>",
+                "<a>".repeat(n),
+                "</a>".repeat(n)
+            ))
+        };
+        assert_eq!(
+            classify_request(nested(MAX_DEPTH - 4).as_bytes()),
+            Ok(Operation::GetItem)
+        );
+        assert_eq!(
+            classify_request(nested(MAX_DEPTH - 3).as_bytes()),
+            Err(SoapError::TooDeep)
+        );
+        let attrs: String = (0..=MAX_ATTRIBUTES).map(|n| format!(" a{n}=''")).collect();
+        assert_eq!(
+            classify_request(request(&format!("<m:GetItem{attrs}/>")).as_bytes()),
+            Err(SoapError::TooManyAttributes)
+        );
+
+        let uri = "a".repeat(MAX_NAMESPACE_BYTES);
+        for (suffix, result) in [
+            ("", Ok(Operation::GetItem)),
+            ("a", Err(SoapError::InvalidXml)),
+        ] {
+            let xml = request(&format!("<m:GetItem xmlns:x='{uri}{suffix}'/>"));
+            assert_eq!(classify_request(xml.as_bytes()), result);
+        }
+
+        let mut bytes = request("<m:GetItem/>").into_bytes();
+        bytes.resize(MAX_BODY_BYTES, b' ');
+        assert_eq!(classify_request(&bytes), Ok(Operation::GetItem));
+        bytes.push(b' ');
+        assert_eq!(classify_request(&bytes), Err(SoapError::TooLarge));
+    }
+
+    #[test]
+    fn escapes_both_status_fields_and_checks_encoded_length() {
+        let xml =
+            response_envelope(Operation::GetItem, "Error<&>", Some("'<\"&>\r\n\t\0")).unwrap();
+        assert!(xml.contains(concat!(
+            "ResponseClass=\"Error\"><m:MessageText>",
+            "&#39;&lt;&#34;&amp;&gt;&#xD;&#xA;&#x9;\u{fffd}</m:MessageText>",
+            "<m:ResponseCode>Error&lt;&amp;&gt;</m:ResponseCode>"
+        )));
+        let overhead = response_envelope(Operation::GetItem, "Error", Some("x"))
+            .unwrap()
+            .len()
+            - 1;
+        let exact = "x".repeat(MAX_BODY_BYTES - overhead);
+        let xml = response_envelope(Operation::GetItem, "Error", Some(&exact)).unwrap();
+        assert_eq!(xml.len(), MAX_BODY_BYTES);
+        let expanded = "&".repeat(MAX_BODY_BYTES / 5);
+        assert_eq!(
+            response_envelope(Operation::FindItem, "Error", Some(&expanded)),
+            Err(SoapError::TooLarge)
+        );
+        assert_eq!(
+            response_envelope(Operation::FindItem, &"x".repeat(MAX_BODY_BYTES + 1), None),
+            Err(SoapError::TooLarge)
+        );
+    }
+}

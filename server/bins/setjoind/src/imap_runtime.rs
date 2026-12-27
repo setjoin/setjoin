@@ -10,6 +10,9 @@
 //! `IMAP_MAX_CONNS` (500) and `IMAP_PER_USER_MAX_CONNS` (10) per listener, and the certificate pair
 //! `IMAP_TLS_CERT_FILE`/`IMAP_TLS_KEY_FILE` (fallback `TLS_CERT_FILE`/`TLS_KEY_FILE`).
 use setjoin_imap::{
+    literal_plus_cap_guard::TenantBudget,
+    namespace_acl_guard, quota_tree_guard,
+    runtime_guard_chain::{Append, Denial, Destination, ImapRuntimeGuardChain},
     AuthWebhooks, ProtocolSessionRegistry, Server, ThreatGate, ThreatPolicy, WebhookPolicy,
 };
 use std::{
@@ -222,6 +225,28 @@ async fn refresh_imap_switch(
 }
 
 impl ImapRuntime {
+    /// Preflight a staged APPEND using the authenticated session's close signal
+    /// and namespace, the shared tenant budget and a locked quota snapshot.
+    /// Keep denials off the wire. Recheck authority at commit and settle the
+    /// reservation on the same tree once the transaction outcome is known.
+    pub fn preflight_append(
+        close: Option<&watch::Receiver<bool>>,
+        namespace: &namespace_acl_guard::Guard<'_>,
+        literals: &TenantBudget,
+        quotas: &mut quota_tree_guard::Guard<'_>,
+        destination: Destination<'_>,
+        command: Append<'_>,
+        now: i64,
+    ) -> Result<quota_tree_guard::Reservation, Denial> {
+        ImapRuntimeGuardChain {
+            close: close.ok_or(Denial::SessionUnavailable)?,
+            namespace,
+            literals,
+            quotas,
+        }
+        .evaluate(destination, command, now)
+    }
+
     pub fn with_listen_hub(mut self, hub: setjoin_pg::ListenHub) -> Self {
         self.listen_hub = Some(hub);
         self
@@ -462,5 +487,160 @@ impl setjoin_smtp::submission::AuthWebhooks for AuthEvents {
                 .dispatch(&Self::event("auth.login_failed", email, provider, ip))
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![forbid(unsafe_code)]
+
+    use super::*;
+    use setjoin_imap::{
+        appendlimit_guard::Policy,
+        idle_notify::FolderKey,
+        namespace_acl_guard::{Guard, Mailbox},
+        notify_event_guard::{Acl, Folder},
+        quota_move::{Quota, QuotaResource, QuotaRoot},
+        quota_root_guard::ScopedRoot,
+        quota_tree_guard::{Binding, Role, Root, Scope, Usage},
+        shared_namespace::{Grant, Permission},
+    };
+
+    const USER_ID: i64 = 2;
+
+    fn preflight(close: Option<&watch::Receiver<bool>>) -> Result<Usage, Denial> {
+        let scope = Scope {
+            tenant_id: 1,
+            user_id: USER_ID,
+            mailbox_id: 3,
+        };
+        let folder = Folder {
+            tenant_id: scope.tenant_id,
+            key: FolderKey {
+                user_id: scope.user_id,
+                mailbox_id: scope.mailbox_id,
+                tag_id: 4,
+            },
+        };
+        let namespace =
+            Guard::new(scope.tenant_id, scope.user_id, '/', Default::default()).unwrap();
+        let literals = TenantBudget::new(scope.tenant_id, Default::default()).unwrap();
+        let mut quotas = quota_tree_guard::Guard::new(
+            scope,
+            &[Root {
+                scope,
+                name: "",
+                parent: None,
+                used: Usage::default(),
+                storage_limit: Some(1),
+                message_limit: Some(1),
+            }],
+            &[Binding {
+                folder,
+                root: "",
+                role: Role::Ordinary,
+            }],
+        )
+        .unwrap();
+        let resources = [QuotaResource::Storage, QuotaResource::Message].map(|resource| Quota {
+            resource,
+            usage: 0,
+            limit: 1,
+        });
+        let destination = Destination {
+            target: folder,
+            mailbox: &Mailbox {
+                folder,
+                owner_user_id: Some(scope.user_id),
+                path: "Inbox",
+                acl: Some(Acl {
+                    folder,
+                    grant: Grant::Active(&[
+                        Permission::Lookup,
+                        Permission::Read,
+                        Permission::Insert,
+                    ]),
+                    negative_rights: "",
+                }),
+            },
+            read_only: false,
+            immutable_keywords: &[],
+            limits: Policy {
+                tenant_id: scope.tenant_id,
+                server_bytes: 4096,
+                tenant_bytes: 4096,
+                per_mailbox: false,
+            },
+            mailbox_bytes: None,
+            roots: &[ScopedRoot {
+                scope,
+                root: QuotaRoot {
+                    name: "",
+                    resources: &resources,
+                },
+            }],
+        };
+        let command = Append {
+            digits: "4",
+            flags: &[],
+            message: b"mail",
+        };
+        let result = ImapRuntime::preflight_append(
+            close,
+            &namespace,
+            &literals,
+            &mut quotas,
+            destination,
+            command,
+            1,
+        );
+        let (used, pending) = quotas.usage(scope, "").unwrap();
+        assert_eq!(used, Usage::default());
+        match result {
+            Ok(reservation) => {
+                quotas.rollback(&reservation).unwrap();
+                Ok(pending)
+            }
+            Err(denial) => {
+                assert_eq!(pending, Usage::default());
+                Err(denial)
+            }
+        }
+    }
+
+    #[test]
+    fn append_denies_missing_or_disconnected_session() {
+        assert_eq!(preflight(None), Err(Denial::SessionUnavailable));
+        let (sender, close) = watch::channel(false);
+        drop(sender);
+        assert_eq!(preflight(Some(&close)), Err(Denial::SessionUnavailable));
+    }
+
+    #[test]
+    fn append_denies_revoked_session() {
+        let registry = Arc::new(ProtocolSessionRegistry::default());
+        let authenticated_at = std::time::SystemTime::now();
+        let (sender, close) = watch::channel(false);
+        let sender = Arc::new(sender);
+        let _session = registry.register(USER_ID, authenticated_at, sender.clone());
+        registry.apply(&setjoin_imap::RevocationRow {
+            user_id: USER_ID,
+            not_before: authenticated_at,
+            expires_at: None,
+            scope_all: true,
+        });
+        assert_eq!(preflight(Some(&close)), Err(Denial::Revoked));
+    }
+
+    #[test]
+    fn append_reserves_quota_for_live_session() {
+        let (_sender, close) = watch::channel(false);
+        assert_eq!(
+            preflight(Some(&close)),
+            Ok(Usage {
+                storage: 1,
+                messages: 1,
+            })
+        );
     }
 }

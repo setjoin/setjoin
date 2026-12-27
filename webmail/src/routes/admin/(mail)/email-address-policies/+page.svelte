@@ -1,5 +1,21 @@
 <svelte:options runes={true} />
 
+<script module lang="ts">
+	type ApplyStatus = 'idle' | 'enqueueing' | 'running' | 'done' | 'enqueueFailed' | 'jobFailed' | 'statusUnknown';
+	type PersistedApplyState = {
+		jobId: number | null;
+		policyId: number | null;
+		policyName: string | null;
+		status: ApplyStatus;
+		error: string;
+		applied: number;
+		total: number | null;
+	};
+	const activeApplyListeners: Record<string, ((state: PersistedApplyState) => void) | undefined> = Object.create(null);
+	let eaAuthTeardownEpoch = 0;
+	let eaGlobalTeardownRegistered = false;
+</script>
+
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import {
@@ -23,7 +39,7 @@
 		type TreeNode,
 	} from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { adminPermissions, hasPermission, user, registerAuthSessionTeardown } from '$lib/stores/auth';
 	import { t, locale } from '$lib/i18n';
 	import {
 		Card, Table, Badge, Button, Input, Textarea, Checkbox, Select, Switch,
@@ -31,6 +47,8 @@
 		type TableColumn,
 	} from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	// $locale subscription keeps t() reactive across locale switches.
 	$locale;
@@ -41,15 +59,18 @@
 	// ── List state ──
 	let policies = $state<EmailAddressPolicy[]>([]);
 	let loading = $state(true);
-	let error = $state('');
+	let error = $state(''); // action error (e.g. reorder)
+	let listError = $state(''); // policy-list load error
 
 	// ── Data sources (loaded once) ──
 	let domains = $state<Domain[]>([]);
 	let domainsError = $state('');
 	let departments = $state<string[]>([]);
+	let departmentsError = $state('');
 
 	// ── Editor state ──
 	let showEditor = $state(false);
+	let showDiscardConfirm = $state(false);
 	let editing = $state<EmailAddressPolicy | null>(null);
 	let saving = $state(false);
 	let saveError = $state('');
@@ -61,6 +82,7 @@
 	let fPrimaryTemplate = $state('');
 	let fAdditionalTemplates = $state(''); // newline-separated in the textarea
 	let fDuplicateResolution = $state('numeric_suffix');
+	let editorDirty = $state(false);
 
 	// Conditions
 	let condDepartment = $state<string[]>([]);
@@ -77,58 +99,223 @@
 	let sampleResults = $state<AdminUser[]>([]);
 	let sampleUser = $state<AdminUser | null>(null);
 	let sampleSearching = $state(false);
+	let sampleSearchError = $state('');
+	let sampleSearched = $state(false);
+	let sampleSearchSeq = 0;
 	let preview = $state<{ primary: string; additionals: string[]; collided: boolean; suffix: string } | null>(null);
 	let previewing = $state(false);
 	let previewError = $state('');
+	let previewSeq = 0;
 
 	// ── DR3: live match count ──
 	let matchCount = $state<number | null>(null);
 	let matchCounting = $state(false);
+	let matchCountError = $state('');
+	let matchSeq = 0;
 
 	// ── Delete confirm ──
 	let showDelete = $state(false);
 	let deleteTarget = $state<EmailAddressPolicy | null>(null);
+	let deleting = $state(false);
+	let deleteError = $state('');
 
 	// ── Apply flow ──
 	let applyJobId = $state<number | null>(null);
-	let applyStatus = $state<'idle' | 'queued' | 'running' | 'done' | 'error'>('idle');
+	let applyStatus = $state<ApplyStatus>('idle');
 	let applyApplied = $state(0);
 	let applyTotal = $state<number | null>(null);
 	let applyError = $state('');
 	let applyPolicyId = $state<number | null>(null); // null = apply all
+	let applyPolicyName = $state<string | null>(null);
 	let applyTimer: ReturnType<typeof setTimeout> | null = null;
+	let applyPollSeq = 0;
+	let applyConfirm = $state<{ policyId: number | null; policy: EmailAddressPolicy | null } | null>(null);
+	let applyMatchCount = $state<number | null>(null);
+	let applyMatchCounting = $state(false);
+	let applyMatchError = $state('');
+	let applyMatchSeq = 0;
+	let applyConfirmUsesEditorCount = $state(false);
+	const confirmMatchCounting = $derived(applyConfirmUsesEditorCount ? matchCounting : applyMatchCounting);
+	const confirmMatchCount = $derived(applyConfirmUsesEditorCount ? matchCount : applyMatchCount);
+	const confirmMatchError = $derived(applyConfirmUsesEditorCount ? matchCountError : applyMatchError);
+	let destroyed = false;
+	let authTornDown = false;
+	const canWrite = $derived(hasPermission($adminPermissions, 'identity.write'));
+	const applyLocked = $derived(applyStatus === 'enqueueing' || applyStatus === 'running' || applyStatus === 'statusUnknown');
+	const applyPanelIsError = $derived(
+		applyStatus === 'enqueueFailed' || applyStatus === 'jobFailed' || applyStatus === 'statusUnknown'
+	);
+	const unsavedGuard = useUnsavedGuard(() => showEditor && editorDirty);
+
+	function applyStorageKey(): string | null {
+		const acct = $user?.email?.trim().toLowerCase();
+		if (!acct || typeof sessionStorage === 'undefined') return null;
+		return `setjoin:eap-apply:${acct}`;
+	}
+
+	function persistApplyState() {
+		const key = applyStorageKey();
+		if (!key) return;
+		if (applyStatus === 'idle') {
+			sessionStorage.removeItem(key);
+			return;
+		}
+		const payload: PersistedApplyState = {
+			jobId: applyJobId,
+			policyId: applyPolicyId,
+			policyName: applyPolicyName,
+			status: applyStatus,
+			error: applyError,
+			applied: applyApplied,
+			total: applyTotal,
+		};
+		try { sessionStorage.setItem(key, JSON.stringify(payload)); } catch { /* quota ignored */ }
+	}
+
+	function clearPersistedApplyState() {
+		const key = applyStorageKey();
+		if (!key) return;
+		try { sessionStorage.removeItem(key); } catch { /* ignore */ }
+	}
+
+	function hydrateApplyState() {
+		const key = applyStorageKey();
+		if (!key) return;
+		let raw: string | null = null;
+		try { raw = sessionStorage.getItem(key); } catch { return; }
+		if (!raw) return;
+		try {
+			const parsed = JSON.parse(raw) as Partial<PersistedApplyState> | null;
+			if (!parsed || typeof parsed !== 'object') return;
+			const validStatuses: ApplyStatus[] = ['enqueueing', 'running', 'done', 'enqueueFailed', 'jobFailed', 'statusUnknown'];
+			if (typeof parsed.status !== 'string' || !validStatuses.includes(parsed.status as ApplyStatus)) return;
+			const jobId = typeof parsed.jobId === 'number' && Number.isSafeInteger(parsed.jobId) && parsed.jobId > 0 ? parsed.jobId : null;
+			applyJobId = jobId;
+			applyPolicyId = typeof parsed.policyId === 'number' && Number.isSafeInteger(parsed.policyId) ? parsed.policyId : null;
+			applyPolicyName = typeof parsed.policyName === 'string' ? parsed.policyName : null;
+			applyError = typeof parsed.error === 'string' ? parsed.error : '';
+			applyApplied = typeof parsed.applied === 'number' && Number.isSafeInteger(parsed.applied) && parsed.applied >= 0 ? parsed.applied : 0;
+			applyTotal = typeof parsed.total === 'number' && Number.isSafeInteger(parsed.total) && parsed.total >= 0 ? parsed.total : null;
+			// If a previous mount navigated away mid-enqueue without a confirmed jobId, fail closed to statusUnknown.
+			if (parsed.status === 'enqueueing' && jobId === null) {
+				applyStatus = 'statusUnknown';
+			} else if (parsed.status === 'running' && jobId === null) {
+				applyStatus = 'statusUnknown';
+			} else {
+				applyStatus = parsed.status as ApplyStatus;
+			}
+			if (applyStatus === 'running' && jobId !== null) {
+				schedulePoll(jobId);
+			}
+		} catch {
+			clearPersistedApplyState();
+		}
+	}
+
+	let teardownApplyAuth: (() => void) | null = null;
+	let registeredApplyKey: string | null = null;
+	let registeredApplyListener: ((state: PersistedApplyState) => void) | null = null;
+
+	function applyPersistedPayload(parsed: PersistedApplyState) {
+		if (destroyed || authTornDown) return;
+		const jobId = typeof parsed.jobId === 'number' && Number.isSafeInteger(parsed.jobId) && parsed.jobId > 0 ? parsed.jobId : null;
+		applyJobId = jobId;
+		applyPolicyId = typeof parsed.policyId === 'number' && Number.isSafeInteger(parsed.policyId) ? parsed.policyId : null;
+		applyPolicyName = typeof parsed.policyName === 'string' ? parsed.policyName : null;
+		applyError = typeof parsed.error === 'string' ? parsed.error : '';
+		applyApplied = typeof parsed.applied === 'number' && Number.isSafeInteger(parsed.applied) && parsed.applied >= 0 ? parsed.applied : 0;
+		applyTotal = typeof parsed.total === 'number' && Number.isSafeInteger(parsed.total) && parsed.total >= 0 ? parsed.total : null;
+		applyStatus = (parsed.status === 'enqueueing' || parsed.status === 'running') && jobId === null ? 'statusUnknown' : parsed.status;
+		if (applyStatus === 'running' && jobId !== null) {
+			schedulePoll(jobId);
+		}
+	}
 
 	onMount(() => {
+		hydrateApplyState();
+		const key = applyStorageKey();
+		if (key) {
+			const listener = (payload: PersistedApplyState) => {
+				if (applyStatus === 'statusUnknown' && applyJobId === null) {
+					applyPersistedPayload(payload);
+				}
+			};
+			registeredApplyKey = key;
+			registeredApplyListener = listener;
+			activeApplyListeners[key] = listener;
+		}
+		if (!eaGlobalTeardownRegistered) {
+			eaGlobalTeardownRegistered = true;
+			registerAuthSessionTeardown(() => {
+				eaAuthTeardownEpoch += 1;
+			});
+		}
+		teardownApplyAuth = registerAuthSessionTeardown(() => {
+			authTornDown = true;
+			if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+			applyPollSeq += 1;
+			resetApplyMatchCount();
+			clearPersistedApplyState();
+			applyJobId = null;
+			applyStatus = 'idle';
+			applyError = '';
+			applyApplied = 0;
+			applyTotal = null;
+			applyPolicyId = null;
+			applyPolicyName = null;
+		});
 		load();
 		loadSources();
 	});
 
 	onDestroy(() => {
-		clearTimeout(matchTimer ?? undefined);
-		clearTimeout(sampleTimer ?? undefined);
-		clearTimeout(previewTimer ?? undefined);
-		clearTimeout(applyTimer ?? undefined);
+		destroyed = true;
+		if (registeredApplyKey && registeredApplyListener && activeApplyListeners[registeredApplyKey] === registeredApplyListener) {
+			delete activeApplyListeners[registeredApplyKey];
+		}
+		registeredApplyKey = null;
+		registeredApplyListener = null;
+		teardownApplyAuth?.();
+		teardownApplyAuth = null;
+		if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
+		if (sampleTimer) { clearTimeout(sampleTimer); sampleTimer = null; }
+		if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+		sampleSearchSeq += 1;
+		matchSeq += 1;
+		previewSeq += 1;
+		applyPollSeq += 1;
+		resetApplyMatchCount();
 	});
 
 	async function load() {
 		loading = true;
-		error = '';
+		listError = '';
 		try {
 			policies = await adminListEAPolicies();
 		} catch (e) {
-			error = parseError(e).message;
+			listError = parseError(e).message;
 		} finally {
 			loading = false;
 		}
 	}
 
+	function retryLoad() {
+		error = '';
+		void load();
+	}
+
 	async function loadSources() {
-		await loadDomains();
+		await Promise.all([loadDomains(), loadDepartments()]);
+	}
+
+	async function loadDepartments() {
+		departmentsError = '';
 		try {
 			const tree = await adminDeptTree();
 			departments = flattenDeptNames(tree);
-		} catch {
+		} catch (e) {
 			departments = [];
+			departmentsError = parseError(e).message;
 		}
 	}
 
@@ -161,6 +348,7 @@
 
 	// ── Editor open/close ──
 	function openNew() {
+		if (!canWrite) return;
 		editing = null;
 		fName = '';
 		fPriority = policies.length > 0 ? Math.max(...policies.map((p) => p.priority)) + 10 : 100;
@@ -174,10 +362,12 @@
 		condMailboxType = [];
 		condAdOu = '';
 		resetEditorTransient();
+		editorDirty = false;
 		showEditor = true;
 	}
 
 	function openEdit(p: EmailAddressPolicy) {
+		if (!canWrite || listError) return;
 		editing = p;
 		fName = p.name;
 		fPriority = p.priority;
@@ -193,6 +383,7 @@
 		resetEditorTransient();
 		// An already-overwriting saved policy counts as previously confirmed.
 		overwriteConfirmed = p.overwriteDirectoryAddress;
+		editorDirty = false;
 		showEditor = true;
 		void runMatchCount();
 	}
@@ -200,17 +391,52 @@
 	function resetEditorTransient() {
 		saveError = '';
 		overwriteConfirmed = false;
+		if (sampleTimer) { clearTimeout(sampleTimer); sampleTimer = null; }
+		if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
 		sampleQuery = '';
 		sampleResults = [];
 		sampleUser = null;
+		sampleSearching = false;
+		sampleSearchError = '';
+		sampleSearched = false;
+		sampleSearchSeq += 1;
 		preview = null;
 		previewError = '';
+		previewing = false;
+		previewSeq += 1;
 		matchCount = null;
+		matchCountError = '';
+		matchCounting = false;
+		matchSeq += 1;
 	}
 
 	function closeEditor() {
+		resetEditorTransient();
 		showEditor = false;
 		editing = null;
+		editorDirty = false;
+		showDiscardConfirm = false;
+		applyConfirm = null;
+		resetApplyMatchCount();
+	}
+
+	function requestCloseEditor() {
+		if (saving) return;
+		if (editorDirty) {
+			showDiscardConfirm = true;
+			return;
+		}
+		closeEditor();
+	}
+
+	function keepEditing() {
+		showDiscardConfirm = false;
+	}
+
+	function discardEditorChanges() {
+		if (saving) return;
+		showDiscardConfirm = false;
+		closeEditor();
 	}
 
 	// ── Save ──
@@ -252,6 +478,7 @@
 	}
 
 	async function save() {
+		if (!canWrite || saving) return;
 		if (!fName.trim()) { saveError = t('admin.eap.name') + ' — required'; return; }
 		if (!fPrimaryTemplate.trim()) { saveError = t('admin.eap.primary_template') + ' — required'; return; }
 		if (fOverwrite && !overwriteConfirmed) { saveError = t('admin.eap.override_warning'); return; }
@@ -277,18 +504,25 @@
 	// ── Reorder (DR5: a11y labels) ──
 	let reordering = $state(false);
 	async function move(index: number, dir: -1 | 1) {
+		if (!canWrite || reordering) return;
 		const to = index + dir;
 		if (to < 0 || to >= policies.length) return;
+		const prev = policies;
 		const next = [...policies];
 		[next[index], next[to]] = [next[to], next[index]];
 		policies = next;
 		reordering = true;
+		error = '';
 		try {
-			await adminReorderEAPolicies(next.map((p) => p.id));
+			try {
+				await adminReorderEAPolicies(next.map((p) => p.id));
+			} catch (e) {
+				policies = prev;
+				error = parseError(e).message;
+				await load();
+				return;
+			}
 			await load();
-		} catch (e) {
-			await load();
-			error = parseError(e).message;
 		} finally {
 			reordering = false;
 		}
@@ -296,19 +530,33 @@
 
 	// ── Delete ──
 	function askDelete(p: EmailAddressPolicy) {
+		if (!canWrite) return;
 		deleteTarget = p;
+		deleteError = '';
 		showDelete = true;
 	}
 
+	function closeDelete() {
+		if (deleting) return;
+		showDelete = false;
+		deleteTarget = null;
+		deleteError = '';
+	}
+
 	async function confirmDelete() {
-		if (!deleteTarget) return;
+		if (!canWrite || deleting || !deleteTarget) return;
+		deleting = true;
+		deleteError = '';
 		try {
 			await adminDeleteEAPolicy(deleteTarget.id);
 			showDelete = false;
 			deleteTarget = null;
+			deleteError = '';
 			await load();
 		} catch (e) {
-			error = parseError(e).message;
+			deleteError = parseError(e).message;
+		} finally {
+			deleting = false;
 		}
 	}
 
@@ -316,18 +564,67 @@
 	let matchTimer: ReturnType<typeof setTimeout> | null = null;
 	function scheduleMatchCount() {
 		if (matchTimer) clearTimeout(matchTimer);
-		matchTimer = setTimeout(() => void runMatchCount(), 400);
+		matchCount = null;
+		matchCountError = '';
+		matchCounting = true;
+		const seq = ++matchSeq;
+		matchTimer = setTimeout(() => {
+			matchTimer = null;
+			void runMatchCount(seq);
+		}, 400);
 	}
 
-	async function runMatchCount() {
+	function conditionsFromPolicy(policy: EmailAddressPolicy) {
+		return {
+			condDepartment: policy.condDepartment?.length ? policy.condDepartment : null,
+			condDomainIds: policy.condDomainIds?.length ? policy.condDomainIds : null,
+			condMailboxType: policy.condMailboxType?.length ? policy.condMailboxType : null,
+			condAdOu: policy.condAdOu?.length ? policy.condAdOu : null,
+		};
+	}
+
+	async function runMatchCount(pendingSeq?: number) {
+		if (pendingSeq !== undefined && pendingSeq !== matchSeq) return;
+		if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
+		const seq = pendingSeq ?? ++matchSeq;
 		matchCounting = true;
+		matchCountError = '';
 		try {
 			const res = await adminMatchCountEAPolicy(buildConditions());
+			if (seq !== matchSeq) return;
 			matchCount = res.count;
-		} catch {
+		} catch (e) {
+			if (seq !== matchSeq) return;
 			matchCount = null;
+			matchCountError = parseError(e).message || t('admin.eap.match_count_unknown');
 		} finally {
-			matchCounting = false;
+			if (seq === matchSeq) matchCounting = false;
+		}
+	}
+
+	function resetApplyMatchCount() {
+		applyMatchSeq += 1;
+		applyMatchCounting = false;
+		applyMatchCount = null;
+		applyMatchError = '';
+		applyConfirmUsesEditorCount = false;
+	}
+
+	async function runApplyMatchCount(policy: EmailAddressPolicy) {
+		const seq = ++applyMatchSeq;
+		applyMatchCounting = true;
+		applyMatchCount = null;
+		applyMatchError = '';
+		try {
+			const res = await adminMatchCountEAPolicy(conditionsFromPolicy(policy));
+			if (seq !== applyMatchSeq) return;
+			applyMatchCount = res.count;
+		} catch (e) {
+			if (seq !== applyMatchSeq) return;
+			applyMatchCount = null;
+			applyMatchError = parseError(e).message || t('admin.eap.match_count_unknown');
+		} finally {
+			if (seq === applyMatchSeq) applyMatchCounting = false;
 		}
 	}
 
@@ -335,115 +632,349 @@
 	let sampleTimer: ReturnType<typeof setTimeout> | null = null;
 	function onSampleQuery(v: string) {
 		sampleQuery = v;
+		sampleSearchError = '';
+		sampleSearched = false;
+		sampleResults = [];
+		sampleSearchSeq += 1;
+		sampleSearching = false;
 		if (sampleTimer) clearTimeout(sampleTimer);
-		sampleTimer = setTimeout(() => void searchSample(), 350);
+		sampleTimer = setTimeout(() => {
+			sampleTimer = null;
+			void searchSample();
+		}, 350);
 	}
 
 	async function searchSample() {
 		const q = sampleQuery.trim();
-		if (!q) { sampleResults = []; return; }
-		sampleSearching = true;
-		try {
-			sampleResults = await adminUserList(q, 8);
-		} catch {
+		if (!q) {
 			sampleResults = [];
-		} finally {
+			sampleSearched = false;
+			sampleSearchError = '';
 			sampleSearching = false;
+			return;
+		}
+		const seq = ++sampleSearchSeq;
+		sampleSearching = true;
+		sampleSearchError = '';
+		sampleSearched = false;
+		sampleResults = [];
+		try {
+			const list = await adminUserList(q, 8);
+			if (seq !== sampleSearchSeq) return;
+			sampleResults = Array.isArray(list) ? list : [];
+			sampleSearched = true;
+		} catch (e) {
+			if (seq !== sampleSearchSeq) return;
+			sampleResults = [];
+			sampleSearchError = parseError(e).message || t('admin.eap.sample_search_failed');
+		} finally {
+			if (seq === sampleSearchSeq) sampleSearching = false;
 		}
 	}
 
 	async function pickSample(u: AdminUser) {
 		sampleUser = u;
 		sampleResults = [];
+		sampleSearchError = '';
+		sampleSearched = false;
 		sampleQuery = u.email;
 		await runPreview();
 	}
 
-	let previewTimer: ReturnType<typeof setTimeout> | null = null;
-	function schedulePreview() {
-		if (previewTimer) clearTimeout(previewTimer);
-		previewTimer = setTimeout(() => void runPreview(), 400);
+	function clearPreview() {
+		previewSeq += 1;
+		preview = null;
+		previewError = '';
+		previewing = false;
 	}
 
 	async function runPreview() {
+		const seq = ++previewSeq;
 		preview = null;
 		previewError = '';
-		if (!editing || !sampleUser) return; // only for saved policies w/ a chosen user
+		if (!editing || !sampleUser || editorDirty) {
+			previewing = false;
+			return; // only for saved policies w/ a chosen user and no unsaved edits
+		}
+		const policy = editing;
+		const user = sampleUser;
 		previewing = true;
 		try {
-			const mbs = await adminMailboxList(undefined, sampleUser.id);
+			const mbs = await adminMailboxList(undefined, user.id);
+			if (seq !== previewSeq || editing !== policy || sampleUser !== user) return;
 			const primaryMb = mbs.find((m) => m.isPrimary) ?? mbs[0];
 			if (!primaryMb) { previewError = 'User has no mailbox'; return; }
-			preview = await adminPreviewEAPolicy(editing.id, sampleUser.id, primaryMb.id);
+			const result = await adminPreviewEAPolicy(policy.id, user.id, primaryMb.id);
+			if (seq !== previewSeq || editing !== policy || sampleUser !== user) return;
+			preview = result;
 		} catch (e) {
+			if (seq !== previewSeq || editing !== policy || sampleUser !== user) return;
 			previewError = parseError(e).message;
 		} finally {
-			previewing = false;
+			if (seq === previewSeq) previewing = false;
 		}
 	}
 
 	// ── DR4 + DR2: apply flow ──
-	function startApply(policyId: number | null) {
-		applyPolicyId = policyId;
-		applyError = '';
-		applyApplied = 0;
-		applyTotal = null;
-		applyStatus = 'queued';
-		void enqueueApply();
-	}
-
-	async function enqueueApply() {
-		try {
-			const { jobId } = await adminApplyEAPolicy(applyPolicyId ?? undefined);
-			applyJobId = jobId;
-			pollApply();
-		} catch (e) {
-			applyStatus = 'error';
-			applyError = parseError(e).message;
+	function requestApply(policyId: number | null, policy: EmailAddressPolicy | null = null) {
+		if (!canWrite || applyLocked || loading || Boolean(listError)) return;
+		if (policyId !== null && showEditor && editorDirty) return;
+		const targetPolicy = policy ?? (policyId !== null ? policies.find((p) => p.id === policyId) ?? null : null);
+		resetApplyMatchCount();
+		applyConfirm = { policyId, policy: targetPolicy };
+		if (policyId !== null) {
+			if (showEditor && editing?.id === policyId && !editorDirty) {
+				applyConfirmUsesEditorCount = true;
+			} else if (targetPolicy) {
+				void runApplyMatchCount(targetPolicy);
+			}
 		}
 	}
 
-	function pollApply() {
-		if (applyTimer) clearTimeout(applyTimer);
-		applyTimer = setTimeout(async () => {
-			if (applyJobId === null) return;
-			try {
-				const s = await adminApplyStatusEAPolicy(applyJobId);
-				applyApplied = s.applied;
-				applyTotal = s.total;
-				if (s.status === 'done' || s.status === 'completed') {
-					applyStatus = 'done';
-					await load();
-				} else if (s.status === 'error' || s.status === 'failed') {
-					applyStatus = 'error';
-					applyError = s.error || 'Apply job failed';
-				} else {
-					applyStatus = 'running';
-					pollApply();
+	function cancelApplyConfirm() {
+		applyConfirm = null;
+		resetApplyMatchCount();
+	}
+
+	function confirmApply() {
+		if (!canWrite || !applyConfirm || applyLocked || loading || Boolean(listError)) return;
+		if (applyConfirm.policyId !== null && confirmMatchCounting) return;
+		const { policyId } = applyConfirm;
+		applyConfirm = null;
+		resetApplyMatchCount();
+		startApply(policyId);
+	}
+
+	function startApply(policyId: number | null) {
+		if (!canWrite || applyLocked) return;
+		if (policyId !== null && showEditor && editorDirty) return;
+		applyPolicyId = policyId;
+		applyPolicyName = policyId !== null ? (policies.find((p) => p.id === policyId)?.name ?? null) : null;
+		applyError = '';
+		applyApplied = 0;
+		applyTotal = null;
+		applyJobId = null;
+		applyStatus = 'enqueueing';
+		persistApplyState();
+		void enqueueApply(policyId);
+	}
+
+	async function enqueueApply(policyId: number | null) {
+		const storageKey = applyStorageKey();
+		const capturedPolicyId = policyId;
+		const capturedPolicyName = applyPolicyName;
+		const launchAuthEpoch = eaAuthTeardownEpoch;
+		const writeDetached = (payload: PersistedApplyState) => {
+			if (authTornDown || launchAuthEpoch !== eaAuthTeardownEpoch || !storageKey || typeof sessionStorage === 'undefined') return;
+			try { sessionStorage.setItem(storageKey, JSON.stringify(payload)); } catch { /* quota ignored */ }
+			activeApplyListeners[storageKey]?.(payload);
+		};
+		try {
+			const res = (await adminApplyEAPolicy(policyId ?? undefined)) as { jobId?: unknown } | null | undefined;
+			const jobId = res?.jobId;
+			const validJobId = typeof jobId === 'number' && Number.isSafeInteger(jobId) && jobId > 0;
+			if (destroyed) {
+				if (!authTornDown && launchAuthEpoch === eaAuthTeardownEpoch) {
+					writeDetached({
+						jobId: validJobId ? jobId : null,
+						policyId: capturedPolicyId,
+						policyName: capturedPolicyName,
+						status: validJobId ? 'running' : 'statusUnknown',
+						error: '',
+						applied: 0,
+						total: null,
+					});
 				}
-			} catch (e) {
-				applyStatus = 'error';
-				applyError = parseError(e).message;
+				return;
 			}
+			if (applyStatus !== 'enqueueing') return;
+			if (!validJobId) {
+				// Server may have accepted the enqueue despite a malformed receipt; lock resubmission.
+				applyStatus = 'statusUnknown';
+				applyError = '';
+				persistApplyState();
+				return;
+			}
+			applyJobId = jobId;
+			applyStatus = 'running';
+			applyError = '';
+			persistApplyState();
+			schedulePoll(jobId);
+		} catch (e) {
+			const status =
+				e && typeof e === 'object' && 'status' in e && typeof (e as { status: unknown }).status === 'number'
+					? (e as { status: number }).status
+					: null;
+			// Only definite 4xx rejections are safe to treat as not-accepted; lost/5xx stay locked.
+			const nextStatus: ApplyStatus = status !== null && status >= 400 && status < 500 ? 'enqueueFailed' : 'statusUnknown';
+			const nextError = parseError(e).message;
+			if (destroyed) {
+				if (!authTornDown && launchAuthEpoch === eaAuthTeardownEpoch) {
+					writeDetached({
+						jobId: null,
+						policyId: capturedPolicyId,
+						policyName: capturedPolicyName,
+						status: nextStatus,
+						error: nextError,
+						applied: 0,
+						total: null,
+					});
+				}
+				return;
+			}
+			if (applyStatus !== 'enqueueing') return;
+			applyStatus = nextStatus;
+			applyError = nextError;
+			persistApplyState();
+		}
+	}
+
+	function schedulePoll(jobId: number) {
+		if (applyTimer) clearTimeout(applyTimer);
+		applyTimer = setTimeout(() => {
+			applyTimer = null;
+			void fetchApplyStatus(jobId);
 		}, 1500);
 	}
 
+	type ApplyStatusPayload = {
+		status: 'queued' | 'pending' | 'running' | 'done' | 'completed' | 'error' | 'failed';
+		applied: number;
+		total: number | null;
+		error: string | null;
+	};
+
+	function parseApplyStatusPayload(raw: unknown): ApplyStatusPayload | null {
+		if (!raw || typeof raw !== 'object') return null;
+		const record = raw as Record<string, unknown>;
+		if (typeof record.status !== 'string') return null;
+		const status = record.status.trim();
+		if (!['queued', 'pending', 'running', 'done', 'completed', 'error', 'failed'].includes(status)) {
+			return null;
+		}
+		const applied = record.applied;
+		if (typeof applied !== 'number' || !Number.isSafeInteger(applied) || applied < 0) {
+			return null;
+		}
+		const total = record.total;
+		if (
+			total !== null &&
+			(typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0)
+		) {
+			return null;
+		}
+		if (record.error !== null && record.error !== undefined && typeof record.error !== 'string') {
+			return null;
+		}
+		return {
+			status: status as ApplyStatusPayload['status'],
+			applied,
+			total: total as number | null,
+			error: typeof record.error === 'string' ? record.error : null,
+		};
+	}
+
+	async function fetchApplyStatus(jobId: number) {
+		if (applyJobId !== jobId) return;
+		const seq = ++applyPollSeq;
+		try {
+			const s = await adminApplyStatusEAPolicy(jobId) as unknown;
+			if (seq !== applyPollSeq || applyJobId !== jobId) return;
+			const parsed = parseApplyStatusPayload(s);
+			if (!parsed) {
+				applyStatus = 'statusUnknown';
+				applyError = '';
+				if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+				persistApplyState();
+				return;
+			}
+			applyApplied = parsed.applied;
+			applyTotal = parsed.total;
+			if (parsed.status === 'done' || parsed.status === 'completed') {
+				applyStatus = 'done';
+				if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+				persistApplyState();
+				await load();
+			} else if (parsed.status === 'error' || parsed.status === 'failed') {
+				applyStatus = 'jobFailed';
+				applyError = parsed.error || '';
+				if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+				persistApplyState();
+			} else {
+				applyStatus = 'running';
+				persistApplyState();
+				schedulePoll(jobId);
+			}
+		} catch (e) {
+			if (seq !== applyPollSeq || applyJobId !== jobId) return;
+			applyStatus = 'statusUnknown';
+			applyError = parseError(e).message;
+			if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+			persistApplyState();
+		}
+	}
+
+	function retryApplyStatus() {
+		if (!canWrite || applyStatus !== 'statusUnknown' || applyJobId === null) return;
+		const jobId = applyJobId;
+		applyStatus = 'running';
+		applyError = '';
+		if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+		persistApplyState();
+		void fetchApplyStatus(jobId);
+	}
+
+	function retryApply() {
+		if (!canWrite || applyLocked || loading || Boolean(listError)) return;
+		if (applyStatus !== 'enqueueFailed' && applyStatus !== 'jobFailed') return;
+		if (applyPolicyId !== null) {
+			const policy = policies.find((p) => p.id === applyPolicyId) ?? null;
+			if (!policy) {
+				// Never silently fall back to the Apply-All dialog when retrying a deleted policy.
+				applyError = `Policy #${applyPolicyId}${applyPolicyName ? ` (${applyPolicyName})` : ''} is no longer available. Refresh the list before retrying.`;
+				persistApplyState();
+				return;
+			}
+			requestApply(applyPolicyId, policy);
+			return;
+		}
+		requestApply(null, null);
+	}
+
 	function dismissApply() {
+		// Never discard a statusUnknown job ID or lock (even if write permission temporarily drops)
+		// because restoring permission must not permit duplicate submission before confirmation.
+		if (applyStatus === 'statusUnknown' || applyLocked) {
+			return;
+		}
 		if (applyTimer) clearTimeout(applyTimer);
 		applyTimer = null;
+		applyPollSeq += 1;
 		applyJobId = null;
 		applyStatus = 'idle';
 		applyError = '';
+		applyApplied = 0;
+		applyTotal = null;
+		applyPolicyId = null;
+		applyPolicyName = null;
+		clearPersistedApplyState();
 	}
 
 	// ── Condition toggles ──
+	function editorChanged(kind: 'condition' | 'template' | 'other') {
+		clearPreview();
+		editorDirty = true;
+		if (kind !== 'other' && fOverwrite) overwriteConfirmed = false;
+		if (kind === 'condition') scheduleMatchCount();
+	}
+
 	function toggleMailboxType(ty: MailboxType, on: boolean) {
 		if (on) {
 			if (!condMailboxType.includes(ty)) condMailboxType = [...condMailboxType, ty];
 		} else {
 			condMailboxType = condMailboxType.filter((x) => x !== ty);
 		}
-		scheduleMatchCount();
+		editorChanged('condition');
 	}
 
 	function toggleDept(name: string, on: boolean) {
@@ -452,7 +983,7 @@
 		} else {
 			condDepartment = condDepartment.filter((x) => x !== name);
 		}
-		scheduleMatchCount();
+		editorChanged('condition');
 	}
 
 	function toggleDomain(id: number, on: boolean) {
@@ -461,17 +992,34 @@
 		} else {
 			condDomainIds = condDomainIds.filter((x) => x !== id);
 		}
-		scheduleMatchCount();
+		editorChanged('condition');
 	}
 
 	function onOverwriteChange(on: boolean) {
 		fOverwrite = on;
-		if (!on) {
-			overwriteConfirmed = false; // toggling OFF needs no confirm
-		} else {
-			overwriteConfirmed = false; // require explicit confirm step
+		editorDirty = true;
+		overwriteConfirmed = false; // toggling either way needs explicit confirm on re-enable
+		clearPreview();
+		if (on) {
+			if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
 			void runMatchCount();
 		}
+	}
+
+	function versionText(policy: EmailAddressPolicy): string {
+		if (policy.updatedAt) {
+			const parsed = new Date(policy.updatedAt);
+			if (!Number.isNaN(parsed.getTime())) {
+				return t('admin.eap.saved_version', { date: parsed.toLocaleString() });
+			}
+		}
+		return t('admin.eap.saved_version_unknown');
+	}
+
+	function applyConfirmMatchText(): string {
+		if (confirmMatchCounting) return t('admin.eap.apply_confirm_match_counting');
+		if (confirmMatchError || confirmMatchCount === null) return t('admin.eap.apply_confirm_match_unknown');
+		return t('admin.eap.apply_confirm_match_known', { n: String(confirmMatchCount) });
 	}
 
 	const COLUMNS: TableColumn[] = [
@@ -500,37 +1048,71 @@
 			<p>{t('admin.eap.description')}</p>
 		</div>
 		<div class="sj-page-head-right">
-			<Button variant="secondary" size="sm" onclick={() => startApply(null)} disabled={policies.length === 0 || !hasPermission($adminPermissions, 'identity.write')}>
+			<Button variant="secondary" size="sm" onclick={() => requestApply(null)} disabled={loading || policies.length === 0 || !!listError || applyLocked || (showEditor && editorDirty) || !canWrite}>
 				{t('admin.eap.apply_now')}
 			</Button>
-			<Button variant="primary" size="sm" onclick={openNew} disabled={!hasPermission($adminPermissions, 'identity.write')}>
+			<Button variant="primary" size="sm" onclick={openNew} disabled={!canWrite}>
 				{#snippet icon()}<Icon name="Plus" size={16} />{/snippet}
 				{t('admin.eap.new_policy')}
 			</Button>
 		</div>
 	</header>
 
-	{#if error}
-		<div class="alert alert-danger" role="alert">{error}</div>
+	{#if error || listError}
+		<div class="alert alert-danger load-error" role="alert">
+			<div class="load-error__text">
+				{#if error}<div>{error}</div>{/if}
+				{#if listError}<div>{listError}</div>{/if}
+			</div>
+			{#if listError}
+				<Button variant="secondary" size="sm" onclick={retryLoad} disabled={loading}>{t('common.retry')}</Button>
+			{/if}
+		</div>
 	{/if}
 
 	{#if applyStatus !== 'idle'}
-		<div class="apply-panel" role="status" aria-live="polite">
-			{#if applyStatus === 'error'}
+		<div class="apply-panel" role={applyPanelIsError ? 'alert' : 'status'} aria-live={applyPanelIsError ? 'assertive' : 'polite'}>
+			{#if applyJobId !== null}
+				<div class="apply-panel__job">{t('admin.eap.apply_job', { id: String(applyJobId) })}</div>
+			{/if}
+			{#if applyStatus === 'statusUnknown'}
 				<div class="apply-panel__row">
 					<Icon name="AlertTriangle" size={16} class="apply-panel__danger" />
-					<span class="apply-panel__msg">{applyError || 'Apply failed'}</span>
-					<Button variant="ghost" size="sm" onclick={() => startApply(applyPolicyId)} disabled={!hasPermission($adminPermissions, 'identity.write')}>
+					<span class="apply-panel__msg">{t('admin.eap.apply_status_unknown_title')}</span>
+					<Button variant="ghost" size="sm" onclick={retryApplyStatus} disabled={!canWrite || applyJobId === null}>
 						{#snippet icon()}<Icon name="RefreshCw" size={14} />{/snippet}
-						Retry
+						{t('admin.eap.apply_retry_status')}
 					</Button>
-					<Button variant="ghost" size="sm" onclick={dismissApply}>Dismiss</Button>
+				</div>
+				<p class="apply-panel__detail">{t('admin.eap.apply_status_unknown_detail')}</p>
+				{#if applyError}<p class="apply-panel__detail">{applyError}</p>{/if}
+			{:else if applyStatus === 'enqueueFailed'}
+				<div class="apply-panel__row">
+					<Icon name="AlertTriangle" size={16} class="apply-panel__danger" />
+					<span class="apply-panel__msg">{t('admin.eap.apply_enqueue_failed_title')}</span>
+					{#if applyError}<span class="apply-panel__err">{applyError}</span>{/if}
+					<Button variant="ghost" size="sm" onclick={retryApply} disabled={!canWrite || loading || !!listError}>
+						{#snippet icon()}<Icon name="RefreshCw" size={14} />{/snippet}
+						{t('common.retry')}
+					</Button>
+					<Button variant="ghost" size="sm" onclick={dismissApply}>{t('common.dismiss')}</Button>
+				</div>
+			{:else if applyStatus === 'jobFailed'}
+				<div class="apply-panel__row">
+					<Icon name="AlertTriangle" size={16} class="apply-panel__danger" />
+					<span class="apply-panel__msg">{t('admin.eap.apply_failed_title')}</span>
+					{#if applyError}<span class="apply-panel__err">{applyError}</span>{/if}
+					<Button variant="ghost" size="sm" onclick={retryApply} disabled={!canWrite || loading || !!listError}>
+						{#snippet icon()}<Icon name="RefreshCw" size={14} />{/snippet}
+						{t('common.retry')}
+					</Button>
+					<Button variant="ghost" size="sm" onclick={dismissApply}>{t('common.dismiss')}</Button>
 				</div>
 			{:else if applyStatus === 'done'}
 				<div class="apply-panel__row">
 					<Icon name="MailCheck" size={16} class="apply-panel__ok" />
 					<span class="apply-panel__msg">{t('admin.eap.applied_to_n', { n: String(applyApplied) })}</span>
-					<Button variant="ghost" size="sm" onclick={dismissApply}>Dismiss</Button>
+					<Button variant="ghost" size="sm" onclick={dismissApply}>{t('common.dismiss')}</Button>
 				</div>
 			{:else}
 				<div class="apply-panel__col">
@@ -546,19 +1128,21 @@
 		{#if loading}
 			<ListSkeleton rows={5} variant="list" label={t('common.loading')} />
 		{:else if policies.length === 0}
-			<div class="empty-wrap">
-				<EmptyState title={t('admin.eap.no_policies')} watermark={true}>
-					{#snippet action()}
-						<div class="empty-body">
-							<p class="empty-desc">{t('admin.eap.description')}</p>
-							<Button variant="primary" onclick={openNew} disabled={!hasPermission($adminPermissions, 'identity.write')}>
-								{#snippet icon()}<Icon name="Plus" size={16} />{/snippet}
-								{t('admin.eap.new_policy')}
-							</Button>
-						</div>
-					{/snippet}
-				</EmptyState>
-			</div>
+			{#if !listError}
+				<div class="empty-wrap">
+					<EmptyState title={t('admin.eap.no_policies')} watermark={true}>
+						{#snippet action()}
+							<div class="empty-body">
+								<p class="empty-desc">{t('admin.eap.description')}</p>
+								<Button variant="primary" onclick={openNew} disabled={!canWrite}>
+									{#snippet icon()}<Icon name="Plus" size={16} />{/snippet}
+									{t('admin.eap.new_policy')}
+								</Button>
+							</div>
+						{/snippet}
+					</EmptyState>
+				</div>
+			{/if}
 		{:else}
 			{@const rows = policies as unknown as Record<string, unknown>[]}
 			<Table columns={COLUMNS} rows={rows}>
@@ -580,17 +1164,17 @@
 							<button
 								type="button" class="reorder-btn"
 								aria-label={`Move ${p.name} up`}
-								disabled={i === 0 || reordering || !hasPermission($adminPermissions, 'identity.write')}
+								disabled={i === 0 || reordering || !canWrite}
 								onclick={() => move(i, -1)}
 							><Icon name="ChevronUp" size={16} /></button>
 							<button
 								type="button" class="reorder-btn"
 								aria-label={`Move ${p.name} down`}
-								disabled={i >= policies.length - 1 || reordering || !hasPermission($adminPermissions, 'identity.write')}
+								disabled={i >= policies.length - 1 || reordering || !canWrite}
 								onclick={() => move(i, 1)}
 							><Icon name="ChevronDown" size={16} /></button>
-							<Button variant="ghost" size="sm" onclick={() => openEdit(p)} disabled={!hasPermission($adminPermissions, 'identity.write')}>{t('common.edit')}</Button>
-							<Button variant="ghost" size="sm" onclick={() => askDelete(p)} disabled={!hasPermission($adminPermissions, 'identity.write')}>{t('common.delete')}</Button>
+							<Button variant="ghost" size="sm" onclick={() => openEdit(p)} disabled={!canWrite} aria-label={`${t('common.edit')} ${p.name}`}>{t('common.edit')}</Button>
+							<Button variant="ghost" size="sm" onclick={() => askDelete(p)} disabled={!canWrite} aria-label={`${t('common.delete')} ${p.name}`}>{t('common.delete')}</Button>
 						</div>
 					{/if}
 				{/snippet}
@@ -600,7 +1184,7 @@
 </div>
 
 {#if showEditor}
-<Dialog open={showEditor} wide={true} title={editing ? t('admin.eap.edit') : t('admin.eap.new_policy')} onClose={closeEditor}>
+<Dialog open={showEditor} wide={true} title={editing ? t('admin.eap.edit') : t('admin.eap.new_policy')} onClose={requestCloseEditor}>
 	{#snippet children()}
 		<div class="editor">
 			{#if saveError}
@@ -612,11 +1196,11 @@
 				<h3 class="grp__title">{t('admin.eap.name')}</h3>
 				<div class="grp__grid grp__grid--2">
 					<Input label={t('admin.eap.name')} value={fName}
-						oninput={(e) => fName = (e.target as HTMLInputElement).value}
+						oninput={(e) => { fName = (e.target as HTMLInputElement).value; editorChanged('other'); }}
 						placeholder="Engineering staff" maxlength={120} />
 					<Input label={t('admin.eap.priority')} type="number" value={String(fPriority)}
 						hint="Lower numbers match first"
-						oninput={(e) => fPriority = parseInt((e.target as HTMLInputElement).value) || 0} />
+						oninput={(e) => { fPriority = parseInt((e.target as HTMLInputElement).value) || 0; editorChanged('other'); }} />
 				</div>
 			</section>
 
@@ -625,10 +1209,19 @@
 				<div class="grp__head">
 					<h3 class="grp__title">Who it applies to</h3>
 					<span class="match-badge">
-						{#if matchCounting}
-							<Spinner size={16} />
-						{:else if matchCount != null}
-							<Badge variant="info" label={t('admin.eap.matches_n_recipients', { n: String(matchCount) })} />
+						<span class="match-badge__live" role="status" aria-live="polite">
+							{#if matchCounting}
+								<Spinner size={16} />
+								<span class="match-badge__text">{t('admin.eap.counting_affected')}</span>
+							{:else if matchCountError}
+								<Badge variant="warning" label={t('admin.eap.match_count_unknown')} />
+								<span class="match-badge__error">{matchCountError}</span>
+							{:else if matchCount != null}
+								<Badge variant="info" label={t('admin.eap.matches_n_recipients', { n: String(matchCount) })} />
+							{/if}
+						</span>
+						{#if matchCountError && !matchCounting}
+							<Button variant="ghost" size="sm" onclick={() => runMatchCount()}>{t('common.retry')}</Button>
 						{/if}
 					</span>
 				</div>
@@ -643,11 +1236,18 @@
 							{/each}
 						</div>
 					</fieldset>
+				{:else if departmentsError}
+					<fieldset class="picker picker--unavailable">
+						<legend>{t('admin.eap.condition_department')}</legend>
+						<p class="picker__notice">{t('admin.eap.department_condition_error')}</p>
+						<p class="preview__err" role="alert">{departmentsError}</p>
+						<Button variant="ghost" size="sm" onclick={loadDepartments}>{t('common.retry')}</Button>
+					</fieldset>
 				{:else}
 					<Input label={t('admin.eap.condition_department')}
 						hint="Comma-separated department names"
 						value={condDepartment.join(', ')}
-						oninput={(e) => { condDepartment = (e.target as HTMLInputElement).value.split(',').map((s) => s.trim()).filter(Boolean); scheduleMatchCount(); }} />
+						oninput={(e) => { condDepartment = (e.target as HTMLInputElement).value.split(',').map((s) => s.trim()).filter(Boolean); editorChanged('condition'); }} />
 				{/if}
 
 				{#if domains.length > 0}
@@ -685,7 +1285,7 @@
 				<Input label={t('admin.eap.condition_ad_ou')}
 					hint="Comma-separated organizational units (optional)"
 					value={condAdOu}
-					oninput={(e) => { condAdOu = (e.target as HTMLInputElement).value; scheduleMatchCount(); }} />
+					oninput={(e) => { condAdOu = (e.target as HTMLInputElement).value; editorChanged('condition'); }} />
 			</section>
 
 			<!-- Section: Address format -->
@@ -693,11 +1293,11 @@
 				<h3 class="grp__title">{t('admin.eap.primary_template')}</h3>
 				<Input label={t('admin.eap.primary_template')} mono={true} value={fPrimaryTemplate}
 					hint={'Variables: {given_name} {surname} {first_initial} {user_name} {department} {domain}'}
-					oninput={(e) => { fPrimaryTemplate = (e.target as HTMLInputElement).value; if (editing && sampleUser) schedulePreview(); }}
+					oninput={(e) => { fPrimaryTemplate = (e.target as HTMLInputElement).value; editorChanged('template'); }}
 					placeholder={'{first_initial}{surname}@{domain}'} />
 				<Textarea label={t('admin.eap.additional_templates')} rows={3} value={fAdditionalTemplates}
 					hint="One template per line — generates additional aliases"
-					oninput={(e) => fAdditionalTemplates = (e.target as HTMLTextAreaElement).value} />
+					oninput={(e) => { fAdditionalTemplates = (e.target as HTMLTextAreaElement).value; editorChanged('template'); }} />
 				<!-- The DB CHECK constraint (eap_dupres_check) allows ONLY 'numeric_suffix'
 				     and the apply reducer implements only that strategy — 'skip'/'fail'
 				     were never backed, so sending them 500s the create/update (23514).
@@ -706,7 +1306,7 @@
 					options={[
 						{ value: 'numeric_suffix', label: 'Append numeric suffix (jdoe2@…)' },
 					]}
-					onchange={(e) => fDuplicateResolution = (e.target as HTMLSelectElement).value} />
+					onchange={(e) => { fDuplicateResolution = (e.target as HTMLSelectElement).value; editorChanged('other'); }} />
 
 				<!-- DR3: live preview -->
 				<div class="preview">
@@ -718,10 +1318,21 @@
 						<p class="preview__hint">Save the policy to preview generated addresses.</p>
 					{:else}
 						<div class="preview__search">
-							<Input value={sampleQuery} placeholder="Search a sample user…"
+							<Input value={sampleQuery} placeholder={t('admin.eap.sample_placeholder')}
+								aria-label={t('admin.eap.sample_placeholder')}
 								oninput={(e) => onSampleQuery((e.target as HTMLInputElement).value)} />
 							{#if sampleSearching}<Spinner size={16} />{/if}
 						</div>
+						{#if sampleSearching}
+							<p class="preview__hint" role="status">{t('admin.eap.sample_loading')}</p>
+						{:else if sampleSearchError}
+							<div class="preview__err" role="alert">
+								<p>{t('admin.eap.sample_search_failed')} {sampleSearchError}</p>
+							</div>
+							<Button variant="secondary" size="sm" onclick={searchSample}>{t('common.retry')}</Button>
+						{:else if sampleSearched && sampleResults.length === 0}
+							<p class="preview__hint">{t('admin.eap.sample_no_results', { query: sampleQuery.trim() })}</p>
+						{/if}
 						{#if sampleResults.length > 0}
 							<ul class="sample-list">
 								{#each sampleResults as u (u.id)}
@@ -734,12 +1345,22 @@
 								{/each}
 							</ul>
 						{/if}
-						{#if previewing}
-							<p class="preview__hint">Generating…</p>
+						{#if sampleUser}
+							<p class="preview__sample">
+								<span class="preview__sample-label">{t('admin.eap.sample_member')}:</span>
+								<strong>{sampleUser.displayName || sampleUser.email}</strong>
+								<span>({sampleUser.email})</span>
+							</p>
+						{/if}
+						{#if editorDirty}
+							<p class="preview__hint preview__dirty" role="status">{t('admin.eap.preview_dirty_notice')}</p>
+						{:else if previewing}
+							<p class="preview__hint" role="status">Generating…</p>
 						{:else if previewError}
-							<p class="preview__err">{previewError}</p>
-						{:else if preview}
+							<p class="preview__err" role="alert">{previewError}</p>
+						{:else if preview && editing}
 							<div class="preview__out">
+								<p class="preview__version">{versionText(editing)}</p>
 								<div class="preview__row">
 									<span class="preview__label">Primary</span>
 									<code>{preview.primary}</code>
@@ -762,7 +1383,7 @@
 				<h3 class="grp__title">{t('admin.eap.enabled')}</h3>
 				<div class="behavior">
 					<Switch label={t('admin.eap.enabled')} checked={fEnabled}
-						onchange={(e) => fEnabled = (e.target as HTMLInputElement).checked} />
+						onchange={(e) => { fEnabled = (e.target as HTMLInputElement).checked; editorChanged('other'); }} />
 					<Switch label={t('admin.eap.overwrite_directory')} checked={fOverwrite}
 						onchange={(e) => onOverwriteChange((e.target as HTMLInputElement).checked)} />
 				</div>
@@ -777,9 +1398,13 @@
 						<p>{t('admin.eap.override_warning')} The previous address is kept as an alias.</p>
 						<p class="danger-panel__count">
 							{#if matchCounting}
-								Counting affected users…
+								{t('admin.eap.counting_affected')}
+							{:else if matchCountError}
+								{t('admin.eap.match_count_unknown')} — {matchCountError}
 							{:else if matchCount != null}
 								Will affect <strong>{matchCount}</strong> synced user{matchCount === 1 ? '' : 's'}.
+							{:else}
+								{t('admin.eap.match_count_unknown')}
 							{/if}
 						</p>
 						<Checkbox label="I understand this overrides directory-managed addresses for matching synced users"
@@ -791,27 +1416,69 @@
 		</div>
 	{/snippet}
 	{#snippet footer()}
-		{#if editing}
-			<Button variant="secondary" onclick={() => startApply(editing!.id)} disabled={!hasPermission($adminPermissions, 'identity.write')}>{t('admin.eap.apply_now')}</Button>
+		{#if editing && editorDirty}
+			<span class="apply-footer-note" role="status">{t('admin.eap.dirty_apply_blocked')}</span>
 		{/if}
-		<Button variant="primary" onclick={save} disabled={saving || !hasPermission($adminPermissions, 'identity.write')}>{saving ? '…' : t('common.save')}</Button>
-		<Button variant="ghost" onclick={closeEditor}>{t('common.cancel')}</Button>
+		{#if editing}
+			<Button variant="secondary" onclick={() => requestApply(editing!.id, editing)} disabled={loading || !!listError || editorDirty || applyLocked || !canWrite}>{t('admin.eap.apply_now')}</Button>
+		{/if}
+		<Button variant="primary" onclick={save} disabled={saving || !canWrite}>{saving ? '…' : t('common.save')}</Button>
+		<Button variant="ghost" onclick={requestCloseEditor} disabled={saving}>{t('common.cancel')}</Button>
+	{/snippet}
+</Dialog>
+{/if}
+
+{#if showDiscardConfirm}
+<Dialog open={showDiscardConfirm} title={t('common.unsaved_title')} onClose={keepEditing}>
+	{#snippet children()}
+		<p>{t('common.unsaved_body')}</p>
+	{/snippet}
+	{#snippet footer()}
+		<Button variant="ghost" onclick={keepEditing}>{t('common.unsaved_stay')}</Button>
+		<Button variant="danger" onclick={discardEditorChanges}>{t('common.unsaved_leave')}</Button>
+	{/snippet}
+</Dialog>
+{/if}
+
+{#if applyConfirm}
+{@const confirm = applyConfirm}
+<Dialog open={confirm != null} title={confirm.policyId !== null ? t('admin.eap.apply_confirm_title') : t('admin.eap.apply_all_confirm_title')} onClose={cancelApplyConfirm}>
+	{#snippet children()}
+		{#if confirm.policyId !== null}
+			<p>{t('admin.eap.apply_confirm_single_body', { name: confirm.policy?.name ?? `#${confirm.policyId}` })}</p>
+			{#if confirm.policy}<p class="apply-confirm__meta">{versionText(confirm.policy)}</p>{/if}
+			<p class="apply-confirm__meta">{applyConfirmMatchText()}</p>
+			{#if confirmMatchError}<p class="preview__err" role="alert">{confirmMatchError}</p>{/if}
+		{:else}
+			<p>{t('admin.eap.apply_all_confirm_body', { n: String(policies.length) })}</p>
+			<p class="apply-confirm__meta">{t('admin.eap.apply_all_match_unknown')}</p>
+		{/if}
+		<p class="sj-hint">{t('admin.eap.apply_confirm_consequence')}</p>
+	{/snippet}
+	{#snippet footer()}
+		<Button variant="primary" onclick={confirmApply} disabled={applyLocked || !canWrite || loading || Boolean(listError) || (confirm.policyId !== null && confirmMatchCounting)}>{t('admin.eap.apply_confirm_action')}</Button>
+		<Button variant="ghost" onclick={cancelApplyConfirm}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
 {/if}
 
 {#if showDelete}
-<Dialog open={showDelete} title={t('admin.eap.delete_confirm')} onClose={() => { showDelete = false; }}>
+<Dialog open={showDelete} title={t('admin.eap.delete_confirm')} onClose={closeDelete}>
 	{#snippet children()}
+		{#if deleteError}
+			<div class="alert alert-danger" role="alert">{deleteError}</div>
+		{/if}
 		<p>{t('admin.eap.delete_confirm')}</p>
 		{#if deleteTarget}<p class="del-name"><strong>{deleteTarget.name}</strong></p>{/if}
 	{/snippet}
 	{#snippet footer()}
-		<Button variant="danger" onclick={confirmDelete} disabled={!hasPermission($adminPermissions, 'identity.write')}>{t('common.delete')}</Button>
-		<Button variant="ghost" onclick={() => { showDelete = false; }}>{t('common.cancel')}</Button>
+		<Button variant="danger" onclick={confirmDelete} disabled={deleting || !canWrite}>{t('common.delete')}</Button>
+		<Button variant="ghost" onclick={closeDelete} disabled={deleting}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
 {/if}
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	.sj-page { max-width: 1080px; }
@@ -849,6 +1516,8 @@
 
 	.alert { padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 12px; font-size: var(--text-sm); }
 	.alert-danger { background: var(--danger-bg); color: var(--danger-fg); border: 1px solid var(--danger-solid); }
+	.load-error { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
+	.load-error__text { flex: 1 1 auto; min-width: 0; }
 
 	/* Apply panel */
 	.apply-panel {
@@ -859,6 +1528,11 @@
 	.apply-panel__col { display: flex; flex-direction: column; gap: 8px; }
 	.apply-panel__msg { font-size: var(--text-sm); color: var(--text-primary); flex: 1 1 auto; }
 	.apply-panel__count { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-secondary); }
+	.apply-panel__job { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-secondary); margin-bottom: var(--space-2); }
+	.apply-panel__detail { margin: var(--space-2) 0 0; font-size: var(--text-sm); color: var(--text-secondary); }
+	.apply-panel__err { font-size: var(--text-sm); color: var(--danger-fg); }
+	.apply-confirm__meta { margin: var(--space-1) 0; font-size: var(--text-sm); color: var(--text-primary); }
+	.apply-footer-note { margin-right: auto; align-self: center; font-size: var(--text-sm); color: var(--text-secondary); }
 	:global(.apply-panel__danger) { color: var(--danger-fg); }
 	:global(.apply-panel__ok) { color: var(--success-fg); }
 
@@ -876,7 +1550,9 @@
 	}
 	.grp__grid { display: grid; gap: 12px; }
 	.grp__grid--2 { grid-template-columns: 2fr 1fr; }
-	.match-badge { display: inline-flex; align-items: center; min-height: 20px; }
+	.match-badge { display: inline-flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-height: 20px; }
+	.match-badge__live { display: inline-flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+	.match-badge__text, .match-badge__error { font-size: var(--text-xs); color: var(--text-secondary); }
 
 	.picker { border: none; margin: 0; padding: 0; }
 	.picker legend {
@@ -896,7 +1572,13 @@
 	}
 	.preview__head { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-primary); }
 	.preview__hint { margin: 0; font-size: var(--text-sm); color: var(--text-secondary); }
+	.preview__dirty { color: var(--text-primary); }
 	.preview__err { margin: 0; font-size: var(--text-sm); color: var(--danger-fg); }
+	.preview__err p { margin: 0; }
+	.preview__sample { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1); margin: 0; font-size: var(--text-sm); color: var(--text-secondary); }
+	.preview__sample strong { color: var(--text-primary); }
+	.preview__sample-label { color: var(--text-tertiary); }
+	.preview__version { margin: 0; font-size: var(--text-xs); color: var(--text-tertiary); }
 	.preview__search { display: flex; align-items: center; gap: 8px; }
 	.preview__search :global(.sj-field) { flex: 1 1 auto; }
 	.sample-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; max-height: 180px; overflow-y: auto; }

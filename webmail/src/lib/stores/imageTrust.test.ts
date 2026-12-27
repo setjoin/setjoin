@@ -73,6 +73,34 @@ describe('imageTrust store', () => {
 		expect(imageTrust.senders).toEqual([sender('bob@example.test')]);
 	});
 
+	it('blocks remote images after a failed read and throughout retry until the sender is confirmed', async () => {
+		const alice = 'alice@example.test';
+		const bob = 'bob@example.test';
+		const retry = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(response({ senders: [sender(alice), sender(bob)] }, false, 503))
+			.mockReturnValueOnce(retry.promise);
+		vi.stubGlobal('fetch', fetchMock);
+
+		// Even a well-formed allowlist in an error response grants no trust.
+		await imageTrust.ensureLoaded();
+		expect(imageTrust.loaded).toBe(false);
+		expect(imageTrust.has(alice)).toBe(false);
+		expect(imageTrust.has(bob)).toBe(false);
+
+		const pending = imageTrust.ensureLoaded();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(imageTrust.loaded).toBe(false);
+		expect(imageTrust.has(alice)).toBe(false);
+		expect(imageTrust.has(bob)).toBe(false);
+
+		retry.resolve(response({ senders: [sender(alice)] }));
+		await pending;
+		expect(imageTrust.loaded).toBe(true);
+		expect(imageTrust.has(alice)).toBe(true);
+		expect(imageTrust.has(bob)).toBe(false);
+	});
+
 	it('drops a stale in-flight load response after reset and retries fresh', async () => {
 		const stale = Promise.withResolvers<Response>();
 		const fetchMock = vi

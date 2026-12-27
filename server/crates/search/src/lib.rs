@@ -14,8 +14,10 @@
 
 pub mod config;
 pub mod ediscovery;
+pub mod exchange_search_facade;
 pub mod extract;
 pub mod ha_rpc;
+pub mod kql_exchange;
 pub mod model;
 pub mod pipeline;
 pub mod reauth;

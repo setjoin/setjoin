@@ -687,7 +687,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 					}
 					return {changed: [], newState: sinceSeq, hasMore: false, bytes: 50};
 				},
-				fetchTree: reloaded, replaceListing: vi.fn(),
+				fetchTree: reloaded, replaceListing: vi.fn(() => true),
 				requestRefresh: () => coord.trigger({kind: 'space', id: '8'}),
 				clearSpaceView: cleared,
 			}),

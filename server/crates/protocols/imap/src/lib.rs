@@ -1,16 +1,92 @@
 //! IMAP listener for the in-process server. Session commands (#343),
 //! message operations (#344) and folder changes (#345) share one connection,
 //! scoped principal and selected mailbox.
+pub mod acl_admin_guard;
+pub mod acl_rights_matrix;
+pub mod annotate_metadata_cap_guard;
 mod append;
+pub mod append_literal_cap_guard;
+pub mod appendlimit_guard;
 mod auth;
+pub mod compress_deflate_budget;
+pub mod compress_ratio_guard;
+pub mod condstore_modseq_cap_guard;
+pub mod condstore_sync_guard;
 mod conn;
+pub mod connection_budget;
+pub mod esearch_return_cap_guard;
+pub mod exchange_extensions;
+pub mod exchange_idle_bridge;
+pub mod expunge_batch_fence_guard;
+pub mod expunge_batch_guard;
+pub mod expunge_silent_uid_fence_guard;
+pub mod expunge_vanished_plan;
+pub mod fetch_body_budget_guard;
+pub mod fetch_body_section_cap_guard;
+pub mod flag_mutation_acl_guard;
 mod folders;
 mod hooks;
+pub mod id_command_guard;
+mod idle;
+pub mod idle_notify;
+pub mod idle_rate_guard;
+pub mod idle_session_cap_guard;
+pub mod idle_watcher_cap_guard;
+pub mod imap_append_literal_cap_guard;
+pub mod imap_condstore_modseq_guard;
+pub mod imap_fetch_body_section_cap_guard;
+pub mod imap_id_param_cap_guard;
+pub mod imap_idle_conn_cap_guard;
+pub mod imap_literal_plus_size_cap_guard;
+pub mod imap_move_expunge_hold_guard;
+pub mod imap_move_uidplus_cap_guard;
+pub mod imap_namespace_acl_fence_guard;
+pub mod imap_quota_root_bound_guard;
+pub mod imap_quota_root_cap_guard;
+pub mod imap_quota_set_acl_guard;
+pub mod imap_search_cost_budget_guard;
+pub mod imap_search_cost_cap_guard;
+pub mod imap_sort_thread_depth_guard;
+pub mod imap_thread_depth_cap_guard;
+pub mod list_pattern_dos_guard;
+pub mod list_status_guard;
+pub mod literal_plus_cap_guard;
+pub mod literal_plus_size_guard;
 mod messages;
+pub mod metadata_annot_guard;
+pub mod move_batch_cap_guard;
+pub mod move_batch_guard;
+pub mod multiappend_batch_plan;
+pub mod multiappend_cap_guard;
+pub mod namespace_acl_guard;
+pub mod namespace_prefix_cap_guard;
+pub mod notify_event_guard;
+mod oauth;
+pub mod qresync_modseq_fence;
+pub mod qresync_param_cap_guard;
+pub mod qresync_plan;
+pub mod quota_move;
+pub mod quota_root_guard;
+pub mod quota_root_policy_guard;
+pub mod quota_status_acl_guard;
+pub mod quota_tree_guard;
 mod registry {
     pub use setjoin_threat::registry::*;
 }
+pub mod runtime_guard_chain;
+pub mod search_ast_planner;
+pub mod search_query_depth_guard;
+pub mod select_mailbox_acl_guard;
 mod session;
+pub mod shared_namespace;
+pub mod sort_collation_plan;
+pub mod sort_thread;
+pub mod sort_thread_depth_cap;
+pub mod sort_thread_depth_guard;
+pub mod special_use_flag_acl_guard;
+pub mod special_use_mapper;
+pub mod status_batch_cap_guard;
+pub mod thread_references_plan;
 mod tls;
 mod tracker {
     pub use setjoin_threat::tracker::*;
@@ -18,7 +94,8 @@ mod tracker {
 mod transfer;
 
 pub use hooks::{
-    AuthWebhooks, ConnectionMeta, ThreatAction, ThreatGate, ThreatPolicy, WebhookPolicy,
+    AuthHooks, AuthWebhooks, BearerIdentity, ConnectionMeta, MailboxChange, MailboxChanges,
+    ThreatAction, ThreatGate, ThreatPolicy, WebhookPolicy,
 };
 pub use registry::{ProtocolSessionRegistry, RevocationRow};
 pub use tls::{server_config as production_tls, server_config_with_pqc as production_tls_with_pqc};
@@ -41,6 +118,8 @@ pub struct Server {
     pub(crate) mode: TlsMode,
     pub(crate) threat: ThreatPolicy,
     pub(crate) webhooks: WebhookPolicy,
+    auth_hooks: Option<Arc<dyn AuthHooks>>,
+    mailbox_changes: Option<Arc<dyn MailboxChanges>>,
     pub(crate) registry: Option<Arc<ProtocolSessionRegistry>>,
     pub(crate) users: tracker::ConnTracker,
     /// Bounded 60 s verification cache per listener (#355-0).
@@ -63,12 +142,26 @@ impl Server {
             mode: TlsMode::None,
             threat,
             webhooks,
+            auth_hooks: None,
+            mailbox_changes: None,
             registry: None,
             users: tracker::ConnTracker::default(),
             passwords: setjoin_authz::basic::PasswordCache::new(),
             org_enabled: None,
             max_connections: 0,
         }
+    }
+
+    /// Enable bearer SASL over TLS. All normal IMAP admission checks still apply.
+    pub fn with_auth_hooks(mut self, hooks: Arc<dyn AuthHooks>) -> Self {
+        self.auth_hooks = Some(hooks);
+        self
+    }
+
+    /// Advertise IDLE and subscribe to changes for the selected folder.
+    pub fn with_mailbox_changes(mut self, changes: Arc<dyn MailboxChanges>) -> Self {
+        self.mailbox_changes = Some(changes);
+        self
     }
 
     /// Replace the shared capability-gated [`setjoin_authz::principals::TxFactory`]

@@ -2,6 +2,11 @@
 use std::collections::BTreeMap;
 
 use crate::archive::{self, Entries};
+use crate::master_package;
+use crate::master_theme::{
+    FontRole, FontScript, Geometry, InheritanceEngine, PlaceholderRef, ResolvedElement, RgbColor,
+    ThemeColorSlot,
+};
 use crate::model::{
     parse_state, ro, section_id_list_ranges, sha256_hex, slide_id_list_children, EditError,
     ObjectId, PresentationSnapshot, PresentationState, ReadOnlyCode, ReadOnlyReason, SaveError,
@@ -9,6 +14,7 @@ use crate::model::{
 };
 use crate::ooxml::{append_child_markup, parse_xml, part_text, replace_children};
 use crate::slide::{self, TextEditFailure};
+use crate::transition::{self, SlideTransition, TransitionEffect};
 
 /// Result of admitting an original byte slice.
 ///
@@ -175,7 +181,7 @@ impl PresentationDocument {
             ))
         })?;
         parse_state(&revision.entries).map_err(SaveError::InvalidState)?;
-        archive::write_archive(&revision.entries).map_err(SaveError::Archive)
+        archive::write_editable(&revision.entries).map_err(SaveError::Archive)
     }
 
     /// Append a new slide after the current last slide and, when sections
@@ -473,6 +479,186 @@ impl PresentationDocument {
         self.commit(entries)
     }
 
+    pub fn slide_animations(&self, slide: SlideId) -> Result<crate::AnimationTimeline, EditError> {
+        self.current()?
+            .state
+            .slides
+            .iter()
+            .find(|s| s.id == slide)
+            .map(|s| s.animations.clone())
+            .ok_or(EditError::UnknownSlide(slide))
+    }
+
+    /// Replace only the slide's animation sequence, in one validated revision.
+    pub fn set_slide_animations(
+        &mut self,
+        slide: SlideId,
+        timeline: crate::AnimationTimeline,
+    ) -> Result<(), EditError> {
+        let revision = self.current()?;
+        let state = revision
+            .state
+            .slides
+            .iter()
+            .find(|s| s.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        if state.animations == timeline {
+            return Ok(());
+        }
+        let ids: std::collections::BTreeSet<_> = state.shapes.iter().map(|s| s.id).collect();
+        timeline
+            .check_targets(|id| ids.contains(&id.0))
+            .map_err(|e| EditError::InvalidEdit(e.to_string()))?;
+        let xml = part_text(&revision.entries, &state.part).map_err(to_integrity)?;
+        let updated = crate::animation::splice_slide_timing(xml, &timeline)
+            .map_err(|e| EditError::InvalidEdit(e.to_string()))?;
+        let mut entries = revision.entries.clone();
+        entries.insert(state.part.clone(), updated.into_bytes());
+        self.commit(entries)
+    }
+
+    /// Read the current revision's slide transition configuration for `slide`.
+    pub fn slide_transition(&self, slide: SlideId) -> Result<Option<SlideTransition>, EditError> {
+        let revision = self.current()?;
+        let slide_state = revision
+            .state
+            .slides
+            .iter()
+            .find(|candidate| candidate.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        Ok(slide_state.transition.clone())
+    }
+
+    /// Set the slide transition for one slide.
+    ///
+    /// Refuses lossy overwrite of an existing [`TransitionEffect::Unknown`]
+    /// transition (original XML stays untouched, no revision is added). Use
+    /// [`Self::replace_slide_transition`] when an author deliberately replaces
+    /// an unknown transition.
+    pub fn set_slide_transition(
+        &mut self,
+        slide: SlideId,
+        transition: SlideTransition,
+    ) -> Result<(), EditError> {
+        self.set_slide_transition_inner(slide, &transition, false)
+    }
+
+    /// Explicitly replace a slide's transition, including an existing
+    /// [`TransitionEffect::Unknown`] block. Undo restores the verbatim
+    /// original XML.
+    pub fn replace_slide_transition(
+        &mut self,
+        slide: SlideId,
+        transition: SlideTransition,
+    ) -> Result<(), EditError> {
+        self.set_slide_transition_inner(slide, &transition, true)
+    }
+
+    fn set_slide_transition_inner(
+        &mut self,
+        slide: SlideId,
+        transition: &SlideTransition,
+        allow_overwrite_unknown: bool,
+    ) -> Result<(), EditError> {
+        let (mut entries, state, _) = self.editable_parts()?;
+        let slide_state = state
+            .slides
+            .iter()
+            .find(|candidate| candidate.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        let xml = part_text(&entries, &slide_state.part)
+            .map_err(to_integrity)?
+            .to_owned();
+        let updated =
+            transition::splice_slide_transition(&xml, transition, allow_overwrite_unknown)
+                .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+        let updated = crate::animation::order_transition(updated)?;
+        if updated == xml {
+            return Ok(());
+        }
+        entries.insert(slide_state.part.clone(), updated.into_bytes());
+        self.commit(entries)
+    }
+
+    /// Remove a known slide transition element from `slide`. Refuses to remove
+    /// an [`TransitionEffect::Unknown`] transition so unknown effects are never
+    /// silently dropped.
+    pub fn clear_slide_transition(&mut self, slide: SlideId) -> Result<(), EditError> {
+        let (mut entries, state, _) = self.editable_parts()?;
+        let slide_state = state
+            .slides
+            .iter()
+            .find(|candidate| candidate.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        let xml = part_text(&entries, &slide_state.part)
+            .map_err(to_integrity)?
+            .to_owned();
+        let updated = transition::remove_slide_transition(&xml, false)
+            .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+        if updated == xml {
+            return Ok(());
+        }
+        entries.insert(slide_state.part.clone(), updated.into_bytes());
+        self.commit(entries)
+    }
+
+    /// Apply `transition` to every slide in one atomic undo/redo revision.
+    ///
+    /// Fails closed (modifying zero slides and adding no revision) if any slide
+    /// currently carries an [`TransitionEffect::Unknown`] transition that does
+    /// not match `transition` verbatim. Returns the number of slides changed.
+    pub fn apply_transition_to_all(
+        &mut self,
+        transition: SlideTransition,
+    ) -> Result<usize, EditError> {
+        transition
+            .validate()
+            .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+        let (mut entries, state, _) = self.editable_parts()?;
+        let mut changed_parts: Vec<(String, String)> = Vec::new();
+        for slide_state in &state.slides {
+            let xml = part_text(&entries, &slide_state.part)
+                .map_err(to_integrity)?
+                .to_owned();
+            let same_unknown = match (&slide_state.transition, &transition.effect) {
+                (
+                    Some(SlideTransition {
+                        effect: TransitionEffect::Unknown { raw_xml: old, .. },
+                        ..
+                    }),
+                    TransitionEffect::Unknown { raw_xml: new, .. },
+                ) => old == new,
+                _ => false,
+            };
+            if slide_state
+                .transition
+                .as_ref()
+                .is_some_and(SlideTransition::is_unknown)
+                && !same_unknown
+            {
+                return Err(EditError::InvalidEdit(format!(
+                    "slide {} has an unknown transition; apply_transition_to_all refused to preserve verbatim XML",
+                    slide_state.id
+                )));
+            }
+            let updated = transition::splice_slide_transition(&xml, &transition, false)
+                .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+            let updated = crate::animation::order_transition(updated)?;
+            if updated != xml {
+                changed_parts.push((slide_state.part.clone(), updated));
+            }
+        }
+        let changed_count = changed_parts.len();
+        if changed_count == 0 {
+            return Ok(0);
+        }
+        for (part, updated) in changed_parts {
+            entries.insert(part, updated.into_bytes());
+        }
+        self.commit(entries)?;
+        Ok(changed_count)
+    }
+
     /// Set or clear the hidden flag on one slide. Only `p:sld/@show` changes.
     pub fn set_slide_hidden(&mut self, slide: SlideId, hidden: bool) -> Result<(), EditError> {
         let (mut entries, state, _) = self.editable_parts()?;
@@ -579,11 +765,106 @@ impl PresentationDocument {
     }
 
     fn commit(&mut self, entries: Entries) -> Result<(), EditError> {
+        archive::check_edit_budget(&entries).map_err(EditError::InvalidEdit)?;
         let state =
             parse_state(&entries).map_err(|reason| EditError::Integrity(reason.to_string()))?;
         self.history.truncate(self.cursor + 1);
         self.history.push(Revision { entries, state });
         self.cursor = self.history.len().saturating_sub(1);
+        Ok(())
+    }
+
+    /// Build the D02 inheritance engine from the current revision's standard
+    /// OOXML parts (themes, masters, layouts, slides and their relationships).
+    pub fn inheritance_engine(&self) -> Result<InheritanceEngine, EditError> {
+        let revision = self.current()?;
+        master_package::extract_engine(&revision.entries)
+    }
+
+    /// Resolve one slide element's effective D02 properties from the current
+    /// persisted OOXML parts.
+    pub fn resolve_slide_element(
+        &self,
+        slide: SlideId,
+        object: ObjectId,
+    ) -> Result<ResolvedElement, EditError> {
+        let engine = self.inheritance_engine()?;
+        engine
+            .resolve_element(slide, object)
+            .map_err(|diagnostic| match diagnostic.code {
+                crate::master_theme::DiagnosticCode::UnknownSlide => EditError::UnknownSlide(slide),
+                crate::master_theme::DiagnosticCode::UnknownElement => {
+                    EditError::UnknownObject { slide, object }
+                }
+                _ => EditError::InvalidEdit(diagnostic.to_string()),
+            })
+    }
+
+    /// Persist one theme color slot in `ppt/theme/themeN.xml`.
+    pub fn set_theme_color(
+        &mut self,
+        theme_part: &str,
+        slot: ThemeColorSlot,
+        color: RgbColor,
+    ) -> Result<(), EditError> {
+        let (mut entries, _, _) = self.editable_parts()?;
+        if master_package::set_theme_color(&mut entries, theme_part, slot, color)? {
+            self.commit(entries)?;
+        }
+        Ok(())
+    }
+
+    /// Persist one major/minor Latin, East Asian or Complex Script font family
+    /// in `ppt/theme/themeN.xml`.
+    pub fn set_theme_font_family(
+        &mut self,
+        theme_part: &str,
+        role: FontRole,
+        script: FontScript,
+        family: &str,
+    ) -> Result<(), EditError> {
+        let (mut entries, _, _) = self.editable_parts()?;
+        if master_package::set_theme_font_family(&mut entries, theme_part, role, script, family)? {
+            self.commit(entries)?;
+        }
+        Ok(())
+    }
+
+    /// Persist a geometry override for one text placeholder in a layout or
+    /// master part (`ppt/slideLayouts/slideLayoutN.xml` or
+    /// `ppt/slideMasters/slideMasterN.xml`).
+    pub fn set_placeholder_geometry(
+        &mut self,
+        part: &str,
+        selector: PlaceholderRef,
+        geometry: Geometry,
+    ) -> Result<(), EditError> {
+        let (mut entries, _, _) = self.editable_parts()?;
+        if master_package::set_placeholder_geometry(&mut entries, part, selector, geometry)? {
+            self.commit(entries)?;
+        }
+        Ok(())
+    }
+
+    /// Reapply a layout to one slide: update its `slideLayout` relationship
+    /// and materialize missing content placeholders as structured empty text
+    /// shapes while preserving every existing slide shape (user text,
+    /// placeholder bindings and local overrides) byte-for-byte. Never creates
+    /// whole-page images or any picture shape.
+    pub fn reapply_layout(
+        &mut self,
+        slide: SlideId,
+        target_layout_part: &str,
+    ) -> Result<(), EditError> {
+        let (mut entries, state, _) = self.editable_parts()?;
+        let slide_state = state
+            .slides
+            .iter()
+            .find(|candidate| candidate.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        if master_package::reapply_layout(&mut entries, slide_state, target_layout_part)? {
+            self.commit(entries)?;
+        }
         Ok(())
     }
 }
@@ -763,6 +1044,23 @@ mod tests {
                 panic!("fixture must be editable: {:?}", read_only.reasons())
             }
         }
+    }
+
+    #[test]
+    fn over_budget_revision_preserves_the_current_package_and_redo() {
+        let mut deck = standard_document();
+        deck.add_slide().expect("add");
+        let saved = deck.to_bytes().expect("added revision");
+        assert!(deck.undo());
+        let before = deck.to_bytes().expect("original revision");
+        let mut parts = deck.current().expect("revision").entries.clone();
+        for index in parts.len()..=archive::MAX_ENTRIES {
+            parts.insert(format!("extra{index}.xml"), Vec::new());
+        }
+        assert!(matches!(deck.commit(parts), Err(EditError::InvalidEdit(_))));
+        assert_eq!(deck.to_bytes().expect("unchanged"), before);
+        assert!(deck.redo());
+        assert_eq!(deck.to_bytes().expect("restored"), saved);
     }
 
     #[test]

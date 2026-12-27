@@ -20,7 +20,10 @@ const goto = vi.hoisted(() => vi.fn());
 vi.mock('$app/navigation', () => ({ goto }));
 import Page from './+page.svelte';
 
-const user = { id: 5, email: 'alice@example.test', displayName: 'Alice', enabled: true, isLocalAdmin: false, departmentId: 2, createdAt: '2026-01-01T00:00:00Z', manageable: true, isSelf: false, mailboxId: 50 };
+const baseUser = { id: 5, email: 'alice@example.test', displayName: 'Alice', enabled: true, isLocalAdmin: false, departmentId: 2, createdAt: '2026-01-01T00:00:00Z', manageable: true, isSelf: false, mailboxId: 50 as number | null };
+function makeUser(overrides: Partial<typeof baseUser> = {}) {
+	return { ...baseUser, ...overrides };
+}
 const permissions = ['users.create', 'users.suspend', 'users.delete', 'users.password_reset', 'users.impersonate', 'roles.manage'];
 function grant() {
 	jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions } } } } as never);
@@ -35,11 +38,11 @@ async function renderPage() {
 describe('admin users workflows', () => {
 	beforeEach(() => {
 		resetStores(); vi.clearAllMocks();
-		api.list.mockResolvedValue([user]);
+		api.list.mockImplementation(() => Promise.resolve([makeUser()]));
 		api.depts.mockResolvedValue([{ id: 1, name: 'Company', path: 'Company', children: [{ id: 2, name: 'Engineering', path: 'Company / Engineering', children: [] }] }]);
 		api.create.mockResolvedValue({}); api.update.mockResolvedValue({}); api.remove.mockResolvedValue({}); api.resetPassword.mockResolvedValue({});
 		api.aliases.mockResolvedValue([{ id: 9, email: 'alias@example.test', isPrimary: false }]);
-		api.addAlias.mockResolvedValue({}); api.removeAlias.mockResolvedValue({});
+		api.addAlias.mockResolvedValue({ id: 100 }); api.removeAlias.mockResolvedValue({});
 		api.quota.mockResolvedValue({ quotaBytes: 4096, usedBytes: 1024, sendingQuotaDay: 50, sendingSentToday: 3 });
 		api.setQuota.mockResolvedValue({});
 		api.importCSV.mockResolvedValue({ created: 1, failed: [{ row: 3, email: 'bad@example.test', error: 'duplicate' }] });
@@ -68,15 +71,21 @@ describe('admin users workflows', () => {
 		const switches = [...container.querySelectorAll('input[role="switch"]')];
 		await fireEvent.click(switches[0]);
 		await waitFor(() => expect(api.update).toHaveBeenCalledWith(5, { enabled: false }));
+		expect(api.update).toHaveBeenNthCalledWith(1, 5, { enabled: false });
 		const refreshedSwitches = [...container.querySelectorAll('input[role="switch"]')];
 		await fireEvent.click(refreshedSwitches[1]);
+		const adminDialog = await screen.findByRole('dialog', { name: 'Grant local administrator access' });
+		await fireEvent.click(within(adminDialog).getByRole('button', { name: 'Grant administrator access' }));
 		await waitFor(() => expect(api.update).toHaveBeenCalledWith(5, { isLocalAdmin: true }));
+		expect(api.update).toHaveBeenNthCalledWith(2, 5, { isLocalAdmin: true });
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
 		let dialog = screen.getByRole('dialog');
 		await fireEvent.input(within(dialog).getByLabelText('Display name'), { target: { value: 'Alice Updated' } });
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
 		await waitFor(() => expect(api.update).toHaveBeenCalledWith(5, { displayName: 'Alice Updated' }));
+		expect(api.update).toHaveBeenNthCalledWith(3, 5, { displayName: 'Alice Updated' });
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Password' }));
 		dialog = screen.getByRole('dialog');
@@ -93,8 +102,11 @@ describe('admin users workflows', () => {
 		await fireEvent.input(within(dialog).getByPlaceholderText('new@domain.com'), { target: { value: ' second@example.test ' } });
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add' }));
 		await waitFor(() => expect(api.addAlias).toHaveBeenCalledWith(5, 'second@example.test'));
-		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
+		await fireEvent.click(within(dialog).getAllByRole('button', { name: 'Remove' })[0]);
+		const removeConfirm = await screen.findByRole('dialog', { name: 'Remove alias' });
+		await fireEvent.click(within(removeConfirm).getByRole('button', { name: 'Remove alias' }));
 		await waitFor(() => expect(api.removeAlias).toHaveBeenCalledWith(5, 9));
+		await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Remove alias' })).not.toBeInTheDocument());
 		await fireEvent.click(within(dialog).getAllByRole('button', { name: 'Close' }).at(-1)!);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Quota' }));
@@ -138,8 +150,8 @@ describe('admin users workflows', () => {
 
 	it('renders retained mailboxes and opens the reconnect/purge management dialog', async () => {
 		api.list.mockResolvedValue([
-			user,
-			{ ...user, id: 6, email: 'unassigned@example.test', displayName: 'Unassigned', mailboxId: null },
+			makeUser(),
+			makeUser({ id: 6, email: 'unassigned@example.test', displayName: 'Unassigned', mailboxId: null }),
 		]);
 		api.retained.mockResolvedValue([
 			{

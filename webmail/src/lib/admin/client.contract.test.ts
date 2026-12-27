@@ -163,9 +163,10 @@ describe('admin REST helper endpoint contracts', () => {
 			fetchMock.mockResolvedValueOnce(Response.json({ global: null, groups: [] }));
 		} else if (name === 'adminOfflinePolicyDelete') {
 			fetchMock.mockResolvedValueOnce(Response.json({ status: 'deleted' }, { status: 200 }));
-		} else if (name === 'adminRetentionCreate') {
+		} else if (name === 'adminRetentionCreate' || name === 'adminMailboxCreate' || name === 'adminMailboxCreateFolder') {
 			fetchMock.mockResolvedValueOnce(Response.json({ id: 4 }, { status: 201 }));
-		} else if (name === 'adminRetentionUpdate' || name === 'adminRetentionDelete' || name === 'adminLogRetentionSet') {
+		} else if (name === 'adminRetentionUpdate' || name === 'adminRetentionDelete' || name === 'adminLogRetentionSet' ||
+			name === 'adminMailboxUpdate' || name === 'adminMailboxDelete' || name === 'adminMailboxDeleteFolder') {
 			fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
 		}
 		const result = await invoke(...args);

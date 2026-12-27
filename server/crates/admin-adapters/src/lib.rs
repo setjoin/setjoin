@@ -1,6 +1,7 @@
 //! Account, directory, policy, migration and platform adapters for setjoind.
 //! These receive authenticated request context and explicit worker services.
 //! They own neither listener selection nor a route registry.
+pub mod ad_lifecycle_e2e;
 pub mod admin_access_reviews;
 pub mod admin_agent;
 pub mod admin_identity;
@@ -19,6 +20,7 @@ mod conditional_access_more;
 pub mod devices;
 pub mod directory_sync;
 mod directory_sync_input;
+pub mod exchange_protocols_admin;
 pub mod guests;
 mod identity_migration;
 pub mod identity_self_service;
@@ -28,6 +30,7 @@ pub mod mail_security_tls;
 pub mod mail_security_trace;
 pub mod mailbox_io;
 pub mod migration;
+pub mod migration_cutover_verify;
 pub mod migration_runner;
 pub mod offline;
 pub mod platform;

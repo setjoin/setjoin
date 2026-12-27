@@ -26,7 +26,7 @@
 		loading: boolean;
 		deletedView: boolean;
 		onOpenFolder: (id: number) => void;
-		onSelectFile: (node: DriveNode) => void;
+		onSelectFile: (node: DriveNode, trigger: HTMLButtonElement) => void;
 		onRename: (node: DriveNode, newName: string) => void;
 		onTrash: (node: DriveNode) => void;
 		onRestore: (node: DriveNode) => void;
@@ -81,7 +81,8 @@
 					{:else}
 						<button
 							class="fl-row__main"
-							onclick={() => (node.kind === 'folder' ? onOpenFolder(node.id) : onSelectFile(node))}
+							data-drive-node-id={node.id}
+							onclick={(event) => (node.kind === 'folder' ? onOpenFolder(node.id) : onSelectFile(node, event.currentTarget))}
 							onkeydown={(e) => {
 								if (e.key === 'F2' && allows(node, 'rename')) startRename(node);
 								if (e.key === 'Delete' && allows(node, 'delete') && !deletedView) onTrash(node);
@@ -119,7 +120,7 @@
 									<Icon name="Undo2" size={14} />
 								</IconButton>{/if}
 								{#if allows(node, 'delete')}<IconButton label={t('drive.tree.destroy')} size="sm" onclick={() => onDestroy(node)}>
-									<Icon name="X" size={14} />
+									<Icon name="Trash2" size={14} />
 								</IconButton>{/if}
 							{:else}
 								{#if allows(node, 'manage_acl') && node.kind === 'folder' && onManageFolderAdmins}
@@ -163,6 +164,7 @@
 	}
 	.fl-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-2);
 		min-height: var(--row-height);
@@ -177,7 +179,8 @@
 		visibility: visible;
 	}
 	.fl-row__main {
-		flex: 1;
+		flex: 1 1 12em;
+		flex-wrap: wrap;
 		min-width: 0;
 		min-height: var(--row-height);
 		display: flex;
@@ -195,11 +198,16 @@
 		outline: none;
 		box-shadow: var(--focus-ring);
 	}
+
+	@media (forced-colors: active) {
+		.fl-row__main:focus-visible {
+			outline: var(--space-0-5) solid Highlight;
+			outline-offset: var(--space-0-5);
+		}
+	}
 	.fl-row__name {
-		flex: 1;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		flex: 1 1 8em;
+		overflow-wrap: anywhere;
 	}
 	.fl-row__size {
 		font-size: var(--text-xs);
@@ -224,14 +232,26 @@
 		background: var(--surface-card);
 		color: var(--text-primary);
 	}
+	.fl-row__lock {
+		flex-shrink: 1;
+		overflow-wrap: anywhere;
+	}
 	.fl-row__actions {
 		display: flex;
+		max-width: 100%;
+		flex-wrap: wrap;
 		gap: var(--space-1);
 		visibility: hidden;
 		flex-shrink: 0;
 	}
 
-	@media (max-width: 700px), (hover: none) {
+	@media (max-width: 767px), (pointer: coarse) {
+		.fl-row__main {
+			min-height: var(--touch-target-min);
+		}
+	}
+
+	@media (max-width: 768px), (hover: none), (pointer: coarse) {
 		.fl-row__actions {
 			visibility: visible;
 		}

@@ -1,12 +1,12 @@
 //! Exchange Web Services: bounded SOAP pages and NTLMv2 over HTTP/1.1 (#446).
-use super::{Batch, Change, Checkpoint, ItemKind, SourceItem};
+use super::{
+    ews_xml::{messages, single, Element},
+    microsoft::{mail_state, validate_id, validate_mail, Folder, FolderTree},
+    Batch, Change, Checkpoint, ItemKind, SourceItem,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 #[derive(Clone, Default)]
 pub struct EwsConfig {
@@ -41,12 +41,6 @@ impl reqwest::dns::Resolve for PolicyResolver {
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
         })
     }
-}
-#[derive(Clone)]
-struct Folder {
-    id: String,
-    name: String,
-    kind: ItemKind,
 }
 pub struct EwsConnector {
     cfg: EwsConfig,
@@ -120,6 +114,9 @@ impl EwsConnector {
         legacy: &BTreeMap<String, String>,
         durable: &[(String, String, Value)],
     ) -> Result<(), String> {
+        if !legacy.values().all(|state| !state.trim().is_empty()) {
+            return Err("invalid legacy EWS sync state".into());
+        }
         self.legacy = legacy.clone();
         for (scope, kind, v) in durable {
             if kind != "ews_sync_state" {
@@ -129,7 +126,7 @@ impl EwsConnector {
                     super::imap::go_quote(kind)
                 ));
             }
-            let value = v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+            let value = v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
                 format!(
                     "restore EWS checkpoint {}: invalid sync state",
                     super::imap::go_quote(scope)
@@ -151,7 +148,8 @@ impl EwsConnector {
         format!("<m:GetFolder><m:FolderShape><t:BaseShape>Default</t:BaseShape></m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id=\"{name}\"/></m:FolderIds></m:GetFolder>")
     }
     pub async fn test_connection(&self) -> Result<(), String> {
-        self.soap(&Self::folder_body("inbox")).await.map(|_| ())
+        let response = self.soap(&Self::folder_body("inbox")).await?;
+        single(&response, "GetFolder")?.success()
     }
     async fn send(&self, body: &str, authorization: &str) -> Result<reqwest::Response, String> {
         let mut request = self
@@ -227,10 +225,10 @@ impl EwsConnector {
         }
         let status = response.status().as_u16();
         let bytes = bounded(response, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
-        if status >= 400 {
+        if !(200..300).contains(&status) {
             return Err(format!("EWS HTTP {status}"));
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        String::from_utf8(bytes).map_err(|_| "invalid EWS response encoding".into())
     }
     async fn ntlm_handshake(&self, body: &str, scheme: &str) -> Result<reqwest::Response, String> {
         use negotiate_auth::{Entropy, Handshake, Identity, Scheme};
@@ -285,82 +283,89 @@ impl EwsConnector {
             .ok_or("NTLM authentication token missing")?;
         self.send(body, &format!("{scheme} {reply}")).await
     }
+    async fn discover(&self) -> Result<Vec<Folder>, String> {
+        let mut tree = FolderTree::default();
+        let mut parent: Option<Folder> = None;
+        loop {
+            let mut offset = 0;
+            loop {
+                let body = find_folders(parent.as_ref(), offset);
+                let response = self
+                    .soap(&body)
+                    .await
+                    .map_err(|e| format!("discover EWS folders: {e}"))?;
+                let Some(next) = folder_page(&response, &mut tree, parent.as_ref(), offset)? else {
+                    break;
+                };
+                offset = next;
+            }
+            parent = tree.next_parent();
+            if parent.is_none() {
+                return Ok(tree.folders);
+            }
+        }
+    }
+
+    async fn restore_folders(&mut self, folders: &[Folder]) -> Result<(), String> {
+        // Only historical checkpoints used distinguished names. Resolve
+        // those IDs explicitly so localization cannot target a different folder.
+        for name in [
+            "inbox",
+            "sentitems",
+            "drafts",
+            "deleteditems",
+            "junkemail",
+            "calendar",
+            "contacts",
+        ] {
+            let Some(state) = self.legacy.get(name) else {
+                continue;
+            };
+            let response = match self.soap(&Self::folder_body(name)).await {
+                Ok(body) => body,
+                Err(e) if e == "EWS HTTP 404" => continue,
+                Err(e) => return Err(e),
+            };
+            let message = single(&response, "GetFolder")?;
+            if message.attr("ResponseClass")? == "Error"
+                && matches!(
+                    message.value("m:ResponseCode")?,
+                    "ErrorFolderNotFound" | "ErrorItemNotFound"
+                )
+            {
+                continue;
+            }
+            message.success()?;
+            let [folder] = message.child("m:Folders")?.children.as_slice() else {
+                return Err("invalid EWS GetFolder response".into());
+            };
+            let id = folder.child("t:FolderId")?.attr("Id")?;
+            if !folders.iter().any(|f| f.id == id) {
+                return Err("EWS legacy checkpoint folder missing from discovery".into());
+            }
+            let scope = format!("folder:{id}");
+            if !self.legacy.contains_key(&scope) {
+                if self.states.get(id).is_some_and(|s| s != state) {
+                    return Err("EWS durable and legacy checkpoints disagree".into());
+                }
+                self.states.insert(id.into(), state.clone());
+            }
+        }
+        for folder in folders {
+            if let Some(state) = self.legacy.get(&format!("folder:{}", folder.id)) {
+                if self.states.get(&folder.id).is_some_and(|s| s != state) {
+                    return Err("EWS durable and legacy checkpoints disagree".into());
+                }
+                self.states.insert(folder.id.clone(), state.clone());
+            }
+        }
+        Ok(())
+    }
+
     pub async fn next_batch(&mut self) -> Result<Option<Batch>, String> {
         if self.folders.is_none() {
-            let mut folders = vec![];
-            let mut first_not_found: Option<String> = None;
-            for (name, kind) in [
-                ("inbox", ItemKind::Mail),
-                ("sentitems", ItemKind::Mail),
-                ("drafts", ItemKind::Mail),
-                ("deleteditems", ItemKind::Mail),
-                ("junkemail", ItemKind::Mail),
-                ("calendar", ItemKind::Calendar),
-                ("contacts", ItemKind::Contact),
-            ] {
-                // #317 item 6: surface provider errors during discovery instead of silently
-                // skipping them. Only genuine missing-folder responses (HTTP 404 or SOAP
-                // ErrorFolderNotFound/ErrorItemNotFound) are treated as optional absences.
-                match self.soap(&Self::folder_body(name)).await {
-                    Ok(body) => {
-                        if body.contains("ResponseClass=\"Error\"") {
-                            if body.contains("ErrorFolderNotFound")
-                                || body.contains("ErrorItemNotFound")
-                            {
-                                continue;
-                            }
-                            return Err(format!(
-                                "discover EWS folder {name}: EWS GetFolder returned an error response"
-                            ));
-                        }
-                        if let Some(at) = body.find("<t:FolderId") {
-                            let id = raw_attr(&body[at..], "Id"); // Go's folder parser does not unescape.
-                            if !id.is_empty() {
-                                folders.push(Folder {
-                                    id,
-                                    name: name.into(),
-                                    kind,
-                                });
-                            }
-                        }
-                    }
-                    Err(e) if e == "EWS HTTP 404" => {
-                        if first_not_found.is_none() {
-                            first_not_found = Some(format!("discover EWS folder {name}: {e}"));
-                        }
-                    }
-                    Err(e) => return Err(format!("discover EWS folder {name}: {e}")),
-                }
-            }
-            if folders.is_empty() {
-                if let Some(err) = first_not_found {
-                    return Err(err);
-                }
-            }
-            for f in &folders {
-                if let Some(legacy) = self.legacy.get(&f.name) {
-                    if folders
-                        .iter()
-                        .any(|other| other.id != f.id && other.name == f.name)
-                    {
-                        return Err(format!(
-                            "EWS legacy checkpoint display name {} is ambiguous",
-                            super::imap::go_quote(&f.name)
-                        ));
-                    }
-                    if self
-                        .states
-                        .get(&f.id)
-                        .is_some_and(|s| !s.is_empty() && s != legacy)
-                    {
-                        return Err(format!(
-                            "EWS durable and legacy checkpoints disagree for folder {}",
-                            super::imap::go_quote(&f.id)
-                        ));
-                    }
-                    self.states.insert(f.id.clone(), legacy.clone());
-                }
-            }
+            let folders = self.discover().await?;
+            self.restore_folders(&folders).await?;
             self.folders = Some(folders);
         }
         let Some(folder) = self
@@ -372,131 +377,100 @@ impl EwsConnector {
             return Ok(None);
         };
         loop {
-            let state = self.states.get(&folder.id).cloned().unwrap_or_default();
-            let body=format!("<m:SyncFolderItems><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:IncludeMimeContent>true</t:IncludeMimeContent></m:ItemShape><m:SyncFolderId><t:FolderId Id=\"{}\"/></m:SyncFolderId><m:SyncState>{state}</m:SyncState><m:MaxChangesReturned>100</m:MaxChangesReturned></m:SyncFolderItems>",folder.id);
+            let previous = self
+                .states
+                .get(&folder.id)
+                .map(String::as_str)
+                .unwrap_or_default();
+            let cursor = if previous.is_empty() {
+                String::new()
+            } else {
+                format!("<m:SyncState>{}</m:SyncState>", escape(previous))
+            };
+            let body = format!(
+                "<m:SyncFolderItems><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>\
+                 <m:SyncFolderId><t:FolderId Id=\"{}\"/></m:SyncFolderId>{cursor}\
+                 <m:MaxChangesReturned>100</m:MaxChangesReturned></m:SyncFolderItems>",
+                escape(&folder.id)
+            );
             let response = self
                 .soap(&body)
                 .await
-                .map_err(|e| format!("SyncFolderItems {}: {e}", folder.id))?;
-            if response.contains("ErrorInvalidSyncStateData")
-                || response.contains("ErrorInvalidWatermark")
+                .map_err(|e| format!("SyncFolderItems: {e}"))?;
+            let message = single(&response, "SyncFolderItems")?;
+            if message.attr("ResponseClass")? == "Error"
+                && matches!(
+                    message.value("m:ResponseCode")?,
+                    "ErrorInvalidSyncStateData" | "ErrorInvalidWatermark"
+                )
             {
-                if !state.is_empty() && !self.reset {
+                if !previous.is_empty() && !self.reset {
                     self.states.remove(&folder.id);
                     self.reset = true;
                     continue;
                 }
-                return Err(format!(
-                    "parse SyncFolderItems {}: EWS SyncState is invalid or expired",
-                    folder.id
-                ));
+                return Err("EWS SyncState is invalid or expired".into());
             }
-            if response.contains("ResponseClass=\"Error\"") {
-                return Err(format!(
-                    "parse SyncFolderItems {}: EWS SyncFolderItems returned an error response",
-                    folder.id
-                ));
+            message.success()?;
+            let state = message.value("m:SyncState")?.to_owned();
+            let last = boolean(message.value("m:IncludesLastItemInRange")?)?;
+            if !last && state == previous {
+                return Err("EWS sync page did not advance".into());
             }
-            let state = element(&response, "m:SyncState").unwrap_or_default();
-            if state.is_empty() {
-                return Err(format!("SyncFolderItems {} omitted SyncState", folder.id));
-            }
-            let mut changes = vec![];
-            let mut remaining = response.as_str();
-            while let Some((at, tag)) = ["Create", "Update", "Delete"]
-                .iter()
-                .filter_map(|tag| remaining.find(&format!("<t:{tag}>")).map(|at| (at, *tag)))
-                .min_by_key(|x| x.0)
-            {
-                let close = format!("</t:{tag}>");
-                let Some(end) = remaining[at..].find(&close) else {
-                    break;
-                };
-                let block = &remaining[at..at + end + close.len()];
-                let id = attr(block, "Id");
-                if id.is_empty() {
-                    return Err(format!(
-                        "SyncFolderItems {} returned change without ItemId",
-                        folder.id
-                    ));
-                }
-                changes.push((id, attr(block, "ChangeKey"), tag == "Delete"));
-                remaining = &remaining[at + end + close.len()..];
-            }
+            let changes = sync_changes(&message)?;
             let fetch: Vec<_> = changes
                 .iter()
                 .filter(|c| !c.2)
                 .map(|c| c.0.as_str())
                 .collect();
-            let mut fetched = HashMap::new();
+            let mut fetched = Vec::with_capacity(fetch.len());
             for ids in fetch.chunks(50) {
-                let xml = ids
-                    .iter()
-                    .map(|id| format!("<t:ItemId Id=\"{id}\"/>"))
-                    .collect::<String>();
-                let body=format!("<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:IncludeMimeContent>true</t:IncludeMimeContent></m:ItemShape><m:ItemIds>{xml}</m:ItemIds></m:GetItem>");
+                let body = get_items(ids, folder.kind);
                 let response = self
                     .soap(&body)
                     .await
-                    .map_err(|e| format!("GetItem delta {}: {e}", folder.id))?;
-                let items = parse_items(&response, folder.kind);
+                    .map_err(|e| format!("GetItem delta: {e}"))?;
+                let items = parse_items(&response, folder.kind)?;
                 if items.len() != ids.len() {
-                    return Err(format!(
-                        "GetItem delta {} returned {} of {} items",
-                        folder.id,
-                        items.len(),
-                        ids.len()
-                    ));
+                    return Err("unexpected EWS GetItem response count".into());
                 }
-                for mut item in items {
-                    item.folder_id = folder.id.clone();
-                    item.folder_path = vec![folder.name.clone()];
-                    item.tags = vec![match folder.id.as_str() {
-                        "sentitems" => "Sent",
-                        "drafts" => "Drafts",
-                        "deleteditems" => "Trash",
-                        "junkemail" => "Spam",
-                        _ => "",
+                for (id, item) in ids.iter().zip(items) {
+                    if item.object_id != *id {
+                        return Err("EWS GetItem id mismatch".into());
                     }
-                    .into()];
-                    fetched.insert(item.object_id.clone(), item);
+                    fetched.push(item);
                 }
             }
-            let mut items = vec![];
+            let mut fetched = fetched.into_iter();
+            let mut items = Vec::with_capacity(changes.len());
             for (id, version, delete) in changes {
-                if delete {
-                    items.push(SourceItem {
-                        kind: folder.kind,
+                let mut item = if delete {
+                    SourceItem {
                         change: Change::Delete,
                         object_id: id,
                         version,
-                        folder_id: folder.id.clone(),
-                        folder_path: vec![folder.name.clone()],
                         ..empty(folder.kind)
-                    });
+                    }
                 } else {
-                    items.push(
-                        fetched.get(&id).cloned().ok_or_else(|| {
-                            format!("GetItem delta {} omitted item {id}", folder.id)
-                        })?,
-                    );
-                }
+                    fetched.next().ok_or("missing EWS GetItem result")?
+                };
+                folder.assign(&mut item)?;
+                items.push(item);
             }
             self.states.insert(folder.id.clone(), state.clone());
-            if response.contains("IncludesLastItemInRange=\"true\"")
-                || response.contains("<m:IncludesLastItemInRange>true</m:IncludesLastItemInRange>")
-            {
+            if last {
                 self.folder += 1;
                 self.reset = false;
             }
+            let legacy_scope = format!("folder:{}", folder.id);
             return Ok(Some(Batch {
                 items,
                 checkpoint: Checkpoint::Delta {
-                    scope: folder.id.clone(),
-                    legacy_scope: folder.name.clone(),
+                    scope: folder.id,
+                    legacy_scope: legacy_scope.clone(),
                     kind: "ews_sync_state",
                     value: json!(state),
-                    legacy: json!({"delta":{folder.name:state}}),
+                    legacy: json!({"delta": {legacy_scope: state}}),
                 },
             }));
         }
@@ -523,26 +497,7 @@ pub(super) async fn bounded(
     }
     Ok(out)
 }
-use setjoin_http_wire::html_escape as escape;
-fn raw_attr(block: &str, name: &str) -> String {
-    let needle = format!("{name}=\"");
-    block
-        .find(&needle)
-        .and_then(|at| {
-            block[at + needle.len()..]
-                .split_once('"')
-                .map(|(s, _)| s.to_owned())
-        })
-        .unwrap_or_default()
-}
-fn attr(block: &str, name: &str) -> String {
-    html_escape::decode_html_entities(&raw_attr(block, name)).into_owned()
-}
-fn element(block: &str, name: &str) -> Option<String> {
-    let start = block.find(&format!("<{name}>"))? + name.len() + 2;
-    let end = block[start..].find(&format!("</{name}>"))?;
-    Some(block[start..start + end].into())
-}
+use setjoin_http_wire::xml_escape as escape;
 pub(super) fn empty(kind: ItemKind) -> SourceItem {
     SourceItem {
         kind,
@@ -560,59 +515,223 @@ pub(super) fn empty(kind: ItemKind) -> SourceItem {
         uid_validity: 0,
     }
 }
-fn parse_items(mut response: &str, kind: ItemKind) -> Vec<SourceItem> {
-    let tags: &[&str] = match kind {
-        ItemKind::Mail => &[
-            "Message",
-            "MeetingMessage",
-            "MeetingRequest",
-            "MeetingResponse",
-            "MeetingCancellation",
-            "PostItem",
-        ],
-        ItemKind::Calendar => &["CalendarItem"],
-        ItemKind::Contact => &["Contact"],
+fn boolean(s: &str) -> Result<bool, String> {
+    match s {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err("invalid EWS boolean".into()),
+    }
+}
+
+fn find_folders(parent: Option<&Folder>, offset: u32) -> String {
+    let id = match parent {
+        Some(folder) => format!("<t:FolderId Id=\"{}\"/>", escape(&folder.id)),
+        None => "<t:DistinguishedFolderId Id=\"msgfolderroot\"/>".into(),
     };
-    let mut items = vec![];
-    while let Some((at, tag)) = tags
-        .iter()
-        .filter_map(|tag| response.find(&format!("<t:{tag}")).map(|at| (at, *tag)))
-        .min_by_key(|x| x.0)
-    {
-        let close = format!("</t:{tag}>");
-        let Some(end) = response[at..].find(&close) else {
-            break;
-        };
-        let block = &response[at..at + end + close.len()];
-        let id = attr(block, "Id");
-        if let Some(at) = block.find("<t:MimeContent").filter(|_| !id.is_empty()) {
-            if let Some((_, rest)) = block[at..].split_once('>') {
-                if let Some((payload, _)) = rest.split_once("</t:MimeContent>") {
-                    let unescaped = html_escape::decode_html_entities(payload);
-                    let compact: String = unescaped
-                        .chars()
-                        .filter(|c| !matches!(c, ' ' | '\n' | '\r' | '\t'))
-                        .collect();
-                    let raw = STANDARD.decode(&compact).unwrap_or_else(|_| {
-                        html_escape::decode_html_entities(&compact)
-                            .as_bytes()
-                            .to_vec()
-                    });
-                    let mut item = empty(kind);
-                    item.object_id = id;
-                    item.version = attr(block, "ChangeKey");
-                    match kind {
-                        ItemKind::Mail => item.raw = raw,
-                        ItemKind::Calendar => item.ics = String::from_utf8_lossy(&raw).into_owned(),
-                        ItemKind::Contact => item.vcf = String::from_utf8_lossy(&raw).into_owned(),
-                    };
-                    items.push(item);
-                }
+    format!(
+        "<m:FindFolder Traversal=\"Shallow\"><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape>\
+         <t:AdditionalProperties><t:FieldURI FieldURI=\"folder:DisplayName\"/>\
+         <t:FieldURI FieldURI=\"folder:ParentFolderId\"/><t:FieldURI FieldURI=\"folder:FolderClass\"/>\
+         <t:FieldURI FieldURI=\"folder:ChildFolderCount\"/></t:AdditionalProperties></m:FolderShape>\
+         <m:IndexedPageFolderView MaxEntriesReturned=\"100\" Offset=\"{offset}\" BasePoint=\"Beginning\"/>\
+         <m:ParentFolderIds>{id}</m:ParentFolderIds></m:FindFolder>"
+    )
+}
+
+fn folder_page(
+    response: &str,
+    tree: &mut FolderTree,
+    parent: Option<&Folder>,
+    offset: u32,
+) -> Result<Option<u32>, String> {
+    let message = single(response, "FindFolder")?;
+    message.success()?;
+    let root = message.child("m:RootFolder")?;
+    let folders = &root.child("t:Folders")?.children;
+    if folders.len() > 100 {
+        return Err("oversized EWS folder page".into());
+    }
+    for entry in folders {
+        let id = entry.child("t:FolderId")?.attr("Id")?;
+        if let Some(field) = entry.optional("t:ParentFolderId")? {
+            let owner = field.attr("Id")?;
+            if owner == id || parent.is_some_and(|p| p.id != owner) {
+                return Err("EWS folder parent mismatch".into());
             }
         }
-        response = &response[at + end + close.len()..];
+        let class = entry
+            .optional("t:FolderClass")?
+            .map(Element::scalar)
+            .transpose()?;
+        let kind = match entry.name.as_str() {
+            "t:CalendarFolder" => Some(ItemKind::Calendar),
+            "t:ContactsFolder" => Some(ItemKind::Contact),
+            "t:Folder" => match class {
+                None | Some("IPF.Note") => Some(ItemKind::Mail),
+                Some("IPF.Appointment") => Some(ItemKind::Calendar),
+                Some("IPF.Contact") => Some(ItemKind::Contact),
+                Some(other) if other.starts_with("IPF.Note.") => Some(ItemKind::Mail),
+                _ => None,
+            },
+            "t:SearchFolder" | "t:TasksFolder" => None,
+            _ => return Err("unexpected EWS folder type".into()),
+        };
+        let count = entry
+            .value("t:ChildFolderCount")?
+            .parse::<u32>()
+            .map_err(|_| "invalid EWS child count")?;
+        tree.add(parent, id, entry.value("t:DisplayName")?, kind, count > 0)?;
     }
-    items
+    if boolean(root.attr("IncludesLastItemInRange")?)? {
+        return Ok(None);
+    }
+    let next = root
+        .attr("IndexedPagingOffset")?
+        .parse::<u32>()
+        .map_err(|_| "invalid EWS page offset")?;
+    if folders.is_empty() || next <= offset {
+        return Err("EWS folder page did not advance".into());
+    }
+    Ok(Some(next))
+}
+
+fn sync_changes(message: &Element) -> Result<Vec<(String, String, bool)>, String> {
+    let changes = &message.child("m:Changes")?.children;
+    if changes.len() > 100 {
+        return Err("oversized EWS sync page".into());
+    }
+    let mut result = Vec::new();
+    for change in changes {
+        let field = match change.name.as_str() {
+            "t:Create" | "t:Update" => {
+                let [object] = change.children.as_slice() else {
+                    return Err("invalid EWS sync object".into());
+                };
+                object.child("t:ItemId")?
+            }
+            "t:Delete" => change.child("t:ItemId")?,
+            "t:ReadFlagChange" => {
+                boolean(change.value("t:IsRead")?)?;
+                change.child("t:ItemId")?
+            }
+            _ => return Err("unknown EWS change".into()),
+        };
+        let id = field.attr("Id")?;
+        validate_id(id)?;
+        result.push((
+            id.into(),
+            field.attr("ChangeKey").unwrap_or_default().into(),
+            change.name == "t:Delete",
+        ));
+    }
+    Ok(result)
+}
+
+fn get_items(ids: &[&str], kind: ItemKind) -> String {
+    let xml = ids
+        .iter()
+        .map(|id| format!("<t:ItemId Id=\"{}\"/>", escape(id)))
+        .collect::<String>();
+    let mail = if kind == ItemKind::Mail {
+        "<t:FieldURI FieldURI=\"message:IsRead\"/><t:FieldURI FieldURI=\"item:Flag\"/>\
+         <t:FieldURI FieldURI=\"item:Categories\"/><t:FieldURI FieldURI=\"item:DateTimeReceived\"/>\
+         <t:FieldURI FieldURI=\"item:DateTimeSent\"/>"
+    } else {
+        ""
+    };
+    format!(
+        "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>\
+         <t:IncludeMimeContent>true</t:IncludeMimeContent><t:AdditionalProperties>\
+         <t:FieldURI FieldURI=\"item:MimeContent\"/>{mail}</t:AdditionalProperties></m:ItemShape>\
+         <m:ItemIds>{xml}</m:ItemIds></m:GetItem>"
+    )
+}
+
+fn mail_properties(item: &mut SourceItem, node: &Element) -> Result<(), String> {
+    let read = boolean(node.value("t:IsRead")?)?;
+    let flagged = match node.optional("t:Flag")? {
+        None => false,
+        Some(flag) => match flag.value("t:FlagStatus")? {
+            "Flagged" => true,
+            "NotFlagged" | "Complete" => false,
+            _ => return Err("invalid EWS FlagStatus".into()),
+        },
+    };
+    let categories = node
+        .optional("t:Categories")?
+        .into_iter()
+        .flat_map(|c| &c.children);
+    mail_state(
+        item,
+        read,
+        flagged,
+        node.optional("t:DateTimeReceived")?
+            .map(Element::scalar)
+            .transpose()?,
+        node.optional("t:DateTimeSent")?
+            .map(Element::scalar)
+            .transpose()?,
+        categories.map(|c| {
+            if c.name != "t:String" {
+                return Err("invalid EWS category".into());
+            }
+            c.scalar()
+        }),
+    )
+}
+
+fn parse_items(response: &str, kind: ItemKind) -> Result<Vec<SourceItem>, String> {
+    let mut items = Vec::new();
+    for message in messages(response, "GetItem")? {
+        message.success()?;
+        let [node] = message.child("m:Items")?.children.as_slice() else {
+            return Err("invalid EWS item count".into());
+        };
+        let actual = match node.name.as_str() {
+            "t:Message"
+            | "t:MeetingMessage"
+            | "t:MeetingRequest"
+            | "t:MeetingResponse"
+            | "t:MeetingCancellation"
+            | "t:PostItem" => ItemKind::Mail,
+            "t:CalendarItem" => ItemKind::Calendar,
+            "t:Contact" => ItemKind::Contact,
+            _ => return Err("invalid EWS item type".into()),
+        };
+        if actual != kind {
+            return Err("EWS item type disagrees with folder".into());
+        }
+        let mut item = empty(kind);
+        let field = node.child("t:ItemId")?;
+        let id = field.attr("Id")?;
+        validate_id(id)?;
+        item.object_id = id.into();
+        item.version = field.attr("ChangeKey")?.into();
+        validate_id(&item.version)?;
+        let payload = node.value("t:MimeContent")?;
+        let compact: Vec<_> = payload
+            .bytes()
+            .filter(|&b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+            .collect();
+        let raw = STANDARD
+            .decode(compact)
+            .map_err(|_| "invalid EWS MIME base64")?;
+        match kind {
+            ItemKind::Mail => {
+                validate_mail(&raw)?;
+                mail_properties(&mut item, node)?;
+                item.raw = raw;
+            }
+            ItemKind::Calendar => {
+                item.ics = String::from_utf8(raw).map_err(|_| "invalid EWS calendar encoding")?
+            }
+            ItemKind::Contact => {
+                item.vcf = String::from_utf8(raw).map_err(|_| "invalid EWS contact encoding")?
+            }
+        }
+        items.push(item);
+    }
+    Ok(items)
 }
 
 fn challenge_target(bytes: &[u8]) -> Option<String> {
@@ -633,4 +752,167 @@ fn challenge_target(bytes: &[u8]) -> Option<String> {
     )
     .ok()?;
     Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn soap(op: &str, content: &str) -> String {
+        format!(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+            xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+            xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
+            <s:Body><m:{op}Response><m:ResponseMessages>
+            <m:{op}ResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+            {content}</m:{op}ResponseMessage></m:ResponseMessages></m:{op}Response>
+            </s:Body></s:Envelope>"#
+        )
+    }
+
+    fn folder(id: &str, name: &str, count: usize, last: bool) -> String {
+        soap(
+            "FindFolder",
+            &format!(
+                r#"<m:RootFolder IncludesLastItemInRange="{last}" IndexedPagingOffset="1">
+            <t:Folders><t:Folder><t:FolderId Id="{id}"/><t:DisplayName>{name}</t:DisplayName>
+            <t:ChildFolderCount>{count}</t:ChildFolderCount></t:Folder></t:Folders></m:RootFolder>"#
+            ),
+        )
+    }
+
+    #[test]
+    fn walk_uses_opaque_ids_and_keeps_the_nested_path_across_pages() {
+        let mut tree = FolderTree::default();
+        assert!(find_folders(None, 0).contains("msgfolderroot"));
+        let first = folder("a&amp;b", "Sent Items", 1, false);
+        assert_eq!(folder_page(&first, &mut tree, None, 0).unwrap(), Some(1));
+        assert_eq!(
+            folder_page(&folder("b", "Work", 0, true), &mut tree, None, 1).unwrap(),
+            None
+        );
+        let parent = tree.next_parent().unwrap();
+        assert_eq!(parent.id, "a&b");
+        assert!(find_folders(Some(&parent), 0).contains(r#"Id="a&amp;b""#));
+        folder_page(
+            &folder("c", "R&amp;D", 1, true),
+            &mut tree,
+            Some(&parent),
+            0,
+        )
+        .unwrap();
+        let child = tree.next_parent().unwrap();
+        assert_eq!(child.path, ["Sent", "R&D"]);
+        assert!(folder_page(&first, &mut tree, Some(&child), 0).is_err());
+        assert!(folder_page(&first, &mut FolderTree::default(), None, 1).is_err());
+    }
+
+    fn mail(raw: &[u8]) -> String {
+        let payload = STANDARD.encode(raw);
+        soap(
+            "GetItem",
+            &format!(
+                r#"<m:Items><t:Message>
+            <t:ItemId Id="m&amp;1" ChangeKey="v1"/>
+            <t:MimeContent CharacterSet="UTF-8">{payload}</t:MimeContent>
+            <t:IsRead>false</t:IsRead><t:Flag><t:FlagStatus>Flagged</t:FlagStatus></t:Flag>
+            <t:Categories><t:String>A &amp; B</t:String><t:String>Finance</t:String></t:Categories>
+            <t:DateTimeReceived>2024-02-29T10:31:45.125+02:30</t:DateTimeReceived>
+            <t:DateTimeSent>2024-02-29T08:00:00Z</t:DateTimeSent>
+            </t:Message></m:Items>"#
+            ),
+        )
+    }
+
+    const RAW: &[u8] = b"Subject: example\r\n\r\nbody";
+
+    #[test]
+    fn get_item_preserves_read_flag_labels_and_both_dates() {
+        let request = get_items(&["m&1"], ItemKind::Mail);
+        for field in [
+            "message:IsRead",
+            "item:Flag",
+            "item:Categories",
+            "item:DateTimeReceived",
+            "item:DateTimeSent",
+            "m&amp;1",
+        ] {
+            assert!(request.contains(field));
+        }
+        let mut items = parse_items(&mail(RAW), ItemKind::Mail).unwrap();
+        assert_eq!(items.len(), 1);
+        let item = &mut items[0];
+        Folder {
+            id: "f".into(),
+            path: vec!["Work".into(), "Team".into()],
+            kind: ItemKind::Mail,
+        }
+        .assign(item)
+        .unwrap();
+        assert_eq!(item.object_id, "m&1");
+        assert_eq!(item.version, "v1");
+        assert_eq!(item.raw, RAW);
+        assert!(!item.flags.is_read && item.flags.is_flagged);
+        assert_eq!(item.tags, ["Team", "A & B", "Finance"]);
+        assert_eq!(
+            item.flags.received_at.unwrap().to_string(),
+            "2024-02-29T08:01:45.125Z"
+        );
+        assert_eq!(
+            item.flags.sent_at.unwrap().to_string(),
+            "2024-02-29T08:00:00Z"
+        );
+        let read = mail(RAW)
+            .replace("false", "true")
+            .replace("Flagged", "Complete");
+        let items = parse_items(&read, ItemKind::Mail).unwrap();
+        assert!(items[0].flags.is_read && !items[0].flags.is_flagged);
+    }
+
+    #[test]
+    fn mime_larger_than_the_xml_structure_budget_round_trips() {
+        let mut raw = RAW.to_vec();
+        raw.resize(1 << 20, b'a');
+        let items = parse_items(&mail(&raw), ItemKind::Mail).unwrap();
+        assert_eq!(items[0].raw, raw);
+    }
+
+    #[test]
+    fn malformed_xml_items_and_bad_base64_never_fall_back_to_raw_text() {
+        let source = mail(RAW);
+        for bad in [
+            source.replace(&STANDARD.encode(RAW), "not-base64!"),
+            mail(b"not a message"),
+            source.replace("2024-02-29", "2023-02-29"),
+            source.replace("08:00:00Z", "08:00:00"),
+            source.replace("false", "yes"),
+            source.replace("Flagged", "Unknown"),
+            source.replace("Finance", " "),
+            source.replace("t:String", "t:Other"),
+            source.replace("m&amp;1", ""),
+            source.replace("</t:IsRead>", "</t:IsRead><t:IsRead>true</t:IsRead>"),
+            source.replace("</t:Message>", ""),
+            source.replace("Success", "Error"),
+            source.replace("services/2006/types", "other"),
+            format!("{source}{source}"),
+        ] {
+            assert!(parse_items(&bad, ItemKind::Mail).is_err());
+        }
+    }
+
+    #[test]
+    fn sync_keeps_read_changes_and_rejects_incomplete_changes() {
+        let content = r#"<m:Changes>
+            <t:Create><t:Message><t:ItemId Id="one"/></t:Message></t:Create>
+            <t:ReadFlagChange><t:ItemId Id="two"/><t:IsRead>true</t:IsRead></t:ReadFlagChange>
+            <t:Delete><t:ItemId Id="three"/></t:Delete></m:Changes>"#;
+        let parse =
+            |s: &str| sync_changes(&single(&soap("SyncFolderItems", s), "SyncFolderItems")?);
+        let changes = parse(content).unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[1], ("two".into(), String::new(), false));
+        assert_eq!(changes[2], ("three".into(), String::new(), true));
+        assert!(parse(&content.replace("true", "bad")).is_err());
+        assert!(parse(&content.replace("t:ItemId", "t:FolderId")).is_err());
+    }
 }

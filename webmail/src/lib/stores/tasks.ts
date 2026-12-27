@@ -1,13 +1,23 @@
 import { writable } from 'svelte/store';
+import { localeCode, t } from '$lib/i18n';
 import { taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
-import type { Task, JmapMethodResponse } from '$lib/types/jmap';
+import type { Task, JmapSession } from '$lib/types/jmap';
 
 export const tasks = writable<Task[]>([]);
 export const viewMode = writable<'kanban' | 'list'>('kanban');
 export const searchText = writable<string>('');
 export const statusFilter = writable<string | null>(null);
 
+export function isTaskAccessLoss(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return false;
+	return ('status' in error && (error.status === 401 || error.status === 403)) ||
+		('jmapType' in error && (error.jmapType === 'forbidden' || error.jmapType === 'accountNotFound'));
+}
+
+let resetRevision = 0;
+
 export function reset() {
+	resetRevision++;
 	tasksLoadSeq += 1;
 	tasks.set([]);
 	viewMode.set('kanban');
@@ -29,19 +39,22 @@ let tasksLoadSeq = 0;
 export interface LoadTasksOptions {
 	isCurrent?: () => boolean;
 	signal?: AbortSignal;
+	acceptSession?: (session: JmapSession) => boolean;
 }
 
 export async function fetchTasks(
 	filter?: Record<string, unknown>,
-	isCurrent?: () => boolean
+	isCurrent?: () => boolean,
+	acceptSession?: LoadTasksOptions['acceptSession']
 ): Promise<Task[]> {
 	if (isCurrent && !isCurrent()) return [];
-	await loadSession();
+	const session = await loadSession();
 	if (isCurrent && !isCurrent()) return [];
+	if (acceptSession && !acceptSession(session)) throw new DOMException('Access changed', 'AbortError');
 	const f = filter || {};
-	const ids = await taskQuery(f, 500);
+	const ids = await taskQuery(f, 500, { verify: true });
 	if (isCurrent && !isCurrent()) return [];
-	const list = ids && ids.length > 0 ? (await taskGet(ids)) || [] : [];
+	const list = ids.length > 0 ? await taskGet(ids, { verify: true }) : [];
 	if (isCurrent && !isCurrent()) return [];
 	return list;
 }
@@ -49,32 +62,50 @@ export async function fetchTasks(
 export async function loadTasks(
 	filter?: Record<string, unknown>,
 	opts?: LoadTasksOptions
-): Promise<void> {
+): Promise<boolean> {
 	const seq = ++tasksLoadSeq;
+	const revision = resetRevision;
 	const stillCurrent = () =>
 		seq === tasksLoadSeq &&
 		!opts?.signal?.aborted &&
 		(opts?.isCurrent ? opts.isCurrent() : true);
-	if (!stillCurrent()) return;
-	const list = await fetchTasks(filter, stillCurrent);
-	if (!stillCurrent()) return; // superseded by a newer load, aborted, or caller unmounted
-	tasks.set(list);
+	if (!stillCurrent()) return false;
+	try {
+		const list = await fetchTasks(filter, stillCurrent, opts?.acceptSession);
+		if (!stillCurrent()) return false;
+		tasks.set(list);
+		return true;
+	} catch (error) {
+		const current = stillCurrent();
+		// A superseded read can still revoke access within this session.
+		if (revision === resetRevision && isTaskAccessLoss(error)) {
+			tasksLoadSeq++;
+			tasks.set([]);
+		}
+		if (!current) return false;
+		throw error;
+	}
+}
+
+// A privacy or session reset can happen while discovery is in flight.
+async function writeTask(create: Record<string, Partial<Task>> | null, update: Record<string, Partial<Task>> | null, destroy: string[] | null) {
+	const revision = resetRevision;
+	await loadSession();
+	if (revision !== resetRevision) throw new DOMException('Task view retired', 'AbortError');
+	return taskSet(create, update, destroy, { verify: true });
 }
 
 export async function createTask(taskData: Partial<Task>): Promise<string | undefined> {
-	await loadSession();
-	const result = (await taskSet({ k1: taskData as Task }, null, null)) as JmapMethodResponse;
+	const result = await writeTask({ k1: taskData }, null, null);
 	return result.created?.k1?.id;
 }
 
 export async function updateTask(id: string, patch: Partial<Task>): Promise<void> {
-	await loadSession();
-	await taskSet(null, { [id]: patch }, null);
+	await writeTask(null, { [id]: patch }, null);
 }
 
 export async function deleteTask(id: string): Promise<void> {
-	await loadSession();
-	await taskSet(null, null, [id]);
+	await writeTask(null, null, [id]);
 }
 
 /**
@@ -109,10 +140,10 @@ export function groupByStatus(taskList: Task[]): Record<string, Task[]> {
 
 export function priorityLabel(p: number): string {
 	switch (p) {
-		case 9: return 'High';
-		case 5: return 'Medium';
-		case 1: return 'Low';
-		default: return 'None';
+		case 9: return t('tasks.board.priorityHigh');
+		case 5: return t('tasks.board.priorityMedium');
+		case 1: return t('tasks.board.priorityLow');
+		default: return t('tasks.board.priorityNone');
 	}
 }
 
@@ -127,10 +158,10 @@ export function priorityColor(p: number): string {
 
 export function statusLabel(s: string): string {
 	switch (s) {
-		case 'needs-action': return 'To Do';
-		case 'in-progress': return 'In Progress';
-		case 'completed': return 'Done';
-		case 'cancelled': return 'Cancelled';
+		case 'needs-action': return t('tasks.board.needsAction');
+		case 'in-progress': return t('tasks.board.inProgress');
+		case 'completed': return t('tasks.board.completed');
+		case 'cancelled': return t('tasks.board.cancelled');
 		default: return s;
 	}
 }
@@ -139,7 +170,7 @@ export function formatDateShort(d?: string): string {
 	if (!d) return '';
 	const date = new Date(d);
 	if (isNaN(date.getTime())) return '';
-	return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+	return date.toLocaleDateString(localeCode(), { month: 'short', day: 'numeric' });
 }
 
 export function isOverdue(d?: string): boolean {

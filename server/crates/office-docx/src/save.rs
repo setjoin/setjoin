@@ -1,4 +1,4 @@
-//! Independent-copy save: rebuild only `word/document.xml`, raw-copy every
+//! Independent-copy save: rebuild one selected XML part, raw-copy every
 //! other entry, and never overwrite an existing destination file.
 
 use std::fs::OpenOptions;
@@ -21,6 +21,16 @@ pub(crate) fn rewrite_package(
     document_xml: &[u8],
     limits: &Limits,
 ) -> Result<Vec<u8>, SaveError> {
+    rewrite_part(original, DOCUMENT_PART, document_xml, limits)
+}
+
+/// Replace one existing part of an inspected package.
+pub(crate) fn rewrite_part(
+    original: &[u8],
+    part: &str,
+    replacement: &[u8],
+    limits: &Limits,
+) -> Result<Vec<u8>, SaveError> {
     let mut source = ZipArchive::new(Cursor::new(original))
         .map_err(|error| SaveError::Package(format!("reopen original package: {error}")))?;
     let comment = source.comment().to_vec();
@@ -30,6 +40,9 @@ pub(crate) fn rewrite_package(
             .set_raw_comment(comment.into_boxed_slice())
             .map_err(|error| SaveError::Package(format!("copy archive comment: {error}")))?;
     }
+    // Count the replacement instead of the old part, even when it compresses well.
+    let limit = limits.max_total_uncompressed_bytes as u64;
+    let mut total = replacement.len() as u64;
     for index in 0..source.len() {
         let file = source
             .by_index_raw(index)
@@ -38,20 +51,32 @@ pub(crate) fn rewrite_package(
             .name()
             .map_err(|error| SaveError::Package(format!("entry {index} name: {error}")))?
             .into_owned();
-        if name == DOCUMENT_PART {
+        if name == part {
             let options = file.options();
             drop(file);
             writer
                 .start_file(name, options)
-                .map_err(|error| SaveError::Package(format!("start document part: {error}")))?;
+                .map_err(|error| SaveError::Package(format!("start {part}: {error}")))?;
             writer
-                .write_all(document_xml)
-                .map_err(|error| SaveError::Package(format!("write document part: {error}")))?;
+                .write_all(replacement)
+                .map_err(|error| SaveError::Package(format!("write {part}: {error}")))?;
         } else {
+            total = total
+                .checked_add(file.size())
+                .ok_or(SaveError::TotalUncompressedTooLarge {
+                    bytes: u64::MAX,
+                    limit,
+                })?;
             writer
                 .raw_copy_file(file)
                 .map_err(|error| SaveError::Package(format!("copy entry {name}: {error}")))?;
         }
+    }
+    if total > limit {
+        return Err(SaveError::TotalUncompressedTooLarge {
+            bytes: total,
+            limit,
+        });
     }
     let cursor = writer
         .finish()
@@ -104,4 +129,41 @@ pub(crate) fn save_as_new_file(
         });
     }
     Ok(bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn rejects_zip64_total_overflow_at_max_limit() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+        writer.start_file(DOCUMENT_PART, options).expect("document");
+        let other = "word/media/image.png";
+        writer
+            .start_file(other, options.large_file(true))
+            .expect("ZIP64 entry");
+        let mut original = writer.finish().expect("finish ZIP").into_inner();
+
+        // The last filename is in the central directory. The ZIP64 extra field
+        // starts with its ID and length, then the declared uncompressed size.
+        let extra = original
+            .windows(other.len())
+            .rposition(|w| w == other.as_bytes())
+            .expect("central entry")
+            + other.len();
+        assert_eq!(&original[extra..extra + 2], &[1, 0]);
+        original[extra + 4..extra + 12].copy_from_slice(&u64::MAX.to_le_bytes());
+
+        let limits = Limits {
+            max_total_uncompressed_bytes: usize::MAX,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            rewrite_package(&original, b"x", &limits),
+            Err(SaveError::TotalUncompressedTooLarge { .. })
+        ));
+    }
 }

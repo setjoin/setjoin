@@ -61,6 +61,118 @@ pub(crate) fn body(message: &[u8]) -> (String, String) {
     )
 }
 
+/// Remove top-level `Bcc:` and `Resent-Bcc:` header fields (including folded
+/// SP/HTAB continuation lines) while preserving exact line endings and leaving
+/// the body (everything from the first blank line onward) untouched byte-for-byte.
+pub fn strip_bcc_headers(raw: &[u8]) -> Vec<u8> {
+    strip_submission_fields(raw, false)
+}
+
+pub(crate) fn submission_sender(raw: &[u8]) -> Option<Option<String>> {
+    let mut from = false;
+    let mut sender = false;
+    for line in raw.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if line.contains(&b'\r') {
+            return None;
+        }
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
+            continue;
+        }
+        let field = &line[..line.iter().position(|b| *b == b':')?];
+        if field.eq_ignore_ascii_case(b"from") {
+            if from {
+                return None;
+            }
+            from = true;
+        } else if field.eq_ignore_ascii_case(b"sender") {
+            if sender {
+                return None;
+            }
+            sender = true;
+        } else if field != field.trim_ascii_end() {
+            return None;
+        }
+    }
+    if !from {
+        return None;
+    }
+    if !sender {
+        return Some(None);
+    }
+    let value = mime::checked_header(raw, "Sender").ok()?;
+    let addr = mime::parse_address(&value).ok()?;
+    Some(Some(text(addr.address)?))
+}
+
+pub(crate) fn delegated_wire(raw: &[u8], from: &str, sender: Option<&str>) -> Vec<u8> {
+    let mut out = format!("From: <{from}>\r\n").into_bytes();
+    if let Some(sender) = sender {
+        out.extend_from_slice(format!("Sender: <{sender}>\r\n").as_bytes());
+    }
+    out.extend_from_slice(&strip_submission_fields(raw, true));
+    out
+}
+
+fn strip_submission_fields(raw: &[u8], delegated: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0;
+    let mut skipping = false;
+    while pos < raw.len() {
+        let rest = &raw[pos..];
+        let (line_end, content_end) = match rest.iter().position(|&b| b == b'\n') {
+            Some(lf) => {
+                let c_end = if lf > 0 && rest[lf - 1] == b'\r' {
+                    lf - 1
+                } else {
+                    lf
+                };
+                (lf + 1, c_end)
+            }
+            None => (rest.len(), rest.len()),
+        };
+        let content = &rest[..content_end];
+        if content.is_empty() {
+            out.extend_from_slice(rest);
+            break;
+        }
+        let first = content[0];
+        if first == b' ' || first == b'\t' {
+            if !skipping {
+                out.extend_from_slice(&rest[..line_end]);
+            }
+        } else {
+            skipping = match content.iter().position(|&b| b == b':') {
+                Some(colon) => {
+                    let name = content[..colon].trim_ascii_end();
+                    name.eq_ignore_ascii_case(b"bcc")
+                        || name.eq_ignore_ascii_case(b"resent-bcc")
+                        || delegated
+                            && [
+                                "From",
+                                "Sender",
+                                "Resent-From",
+                                "Resent-Sender",
+                                "Return-Path",
+                                "Disposition-Notification-To",
+                            ]
+                            .iter()
+                            .any(|f| name.eq_ignore_ascii_case(f.as_bytes()))
+                }
+                None => false,
+            };
+            if !skipping {
+                out.extend_from_slice(&rest[..line_end]);
+            }
+        }
+        pos += line_end;
+    }
+    out
+}
+
 fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
     let crlf = msg
         .windows(4)
@@ -136,7 +248,70 @@ pub(crate) fn attachments(message: &[u8]) -> Vec<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::attachments;
+    use super::{attachments, strip_bcc_headers};
+
+    #[test]
+    fn strip_bcc_headers_covers_positions_folding_obs_and_endings() {
+        // First header (CRLF).
+        let msg = b"Bcc: secret@ex.test\r\nFrom: a@ex.test\r\n\r\nHello\r\n";
+        assert_eq!(strip_bcc_headers(msg), b"From: a@ex.test\r\n\r\nHello\r\n");
+
+        // Last header before \r\n\r\n (no extra blank line added).
+        let msg = b"From: a@ex.test\r\nBcc: secret@ex.test\r\n\r\nHello\r\n";
+        assert_eq!(strip_bcc_headers(msg), b"From: a@ex.test\r\n\r\nHello\r\n");
+
+        // Lowercase, obs-syntax whitespace before colon, multiple Bcc, folded SP/HTAB, Resent-Bcc.
+        let msg = concat!(
+            "From: a@ex.test\r\n",
+            "  continued-from\r\n",
+            "bcc: one@ex.test\r\n",
+            "Bcc : two@ex.test,\r\n",
+            " three@ex.test,\r\n",
+            "\tfour@ex.test\r\n",
+            "Resent-Bcc:\tfive@ex.test\r\n",
+            "To: bob@ex.test\r\n",
+            "\r\n",
+            "Bcc: keep me\r\n",
+            "Resent-Bcc: keep me too\r\n",
+        );
+        let expected = concat!(
+            "From: a@ex.test\r\n",
+            "  continued-from\r\n",
+            "To: bob@ex.test\r\n",
+            "\r\n",
+            "Bcc: keep me\r\n",
+            "Resent-Bcc: keep me too\r\n",
+        );
+        assert_eq!(strip_bcc_headers(msg.as_bytes()), expected.as_bytes());
+
+        // LF-only endings preserved verbatim.
+        let lf = b"From: a@ex.test\nBcc: hidden@ex.test\nTo: bob@ex.test\n\nBcc: body\n";
+        assert_eq!(
+            strip_bcc_headers(lf),
+            b"From: a@ex.test\nTo: bob@ex.test\n\nBcc: body\n"
+        );
+
+        // Header-only message (with and without trailing LF).
+        assert_eq!(
+            strip_bcc_headers(b"From: a@ex.test\r\nBcc: hidden@ex.test\r\n"),
+            b"From: a@ex.test\r\n"
+        );
+        assert_eq!(
+            strip_bcc_headers(b"From: a@ex.test\r\nBcc: hidden@ex.test"),
+            b"From: a@ex.test\r\n"
+        );
+
+        // Non-colon header line is preserved untouched.
+        let malformed = b"NotAHeader\r\nBcc: hidden@ex.test\r\n\r\nBody";
+        assert_eq!(strip_bcc_headers(malformed), b"NotAHeader\r\n\r\nBody");
+
+        // Byte-for-byte identity when no Bcc or Resent-Bcc header is present.
+        let clean = b"From: a@ex.test\r\nSubject: Hi\r\n\r\nBcc: body only\r\n";
+        assert_eq!(strip_bcc_headers(clean), clean.as_slice());
+
+        // Empty input.
+        assert_eq!(strip_bcc_headers(b""), b"");
+    }
 
     #[test]
     fn attachments_extracts_disposition_only_filename_and_decoded_size() {
@@ -235,6 +410,28 @@ mod tests {
         assert_eq!(
             attachments(cte_encoded.as_bytes()),
             vec![serde_json::json!({"filename": "raw.bin", "size_bytes": 4})]
+        );
+    }
+}
+
+#[cfg(test)]
+mod delegated_submission {
+    use super::{delegated_wire, submission_sender};
+    #[test]
+    fn replace_originator_and_preserve_binary_body() {
+        let raw=b"From: Personal Name <shared@example.test>\r\nSender: <actor@example.test>\r\nBcc: one@example.test,\r\n two@example.test\r\n\r\n\xffbody";
+        assert_eq!(
+            submission_sender(raw),
+            Some(Some("actor@example.test".into()))
+        );
+        assert_eq!(
+            delegated_wire(raw, "shared@example.test", None),
+            b"From: <shared@example.test>\r\n\r\n\xffbody"
+        );
+        assert_eq!(submission_sender(b"From: a@x\r\nFrom: b@x\r\n\r\n"), None);
+        assert_eq!(
+            submission_sender(b"From: a@x\r\nSender: b@x\r\nSender: b@x\r\n\r\n"),
+            None
         );
     }
 }

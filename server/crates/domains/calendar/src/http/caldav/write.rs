@@ -21,7 +21,12 @@ fn timestamp(unix: Option<i64>) -> String {
         .unwrap_or_else(|_| "0001-01-01T00:00:00Z".into())
 }
 fn object(event: &setjoin_calendar_format::Event) -> Value {
-    let mut obj = json!({"uid":event.uid,"title":event.title,"description":event.description,"location":event.location,"start":timestamp(event.start),"end":timestamp(event.end),"isAllDay":event.all_day,"timeZone":event.timezone,"status":event.status,"recurrenceRule":event.rrule,"attendees":event.attendees});
+    let zone = if event.timezone.is_empty() {
+        "UTC"
+    } else {
+        &event.timezone
+    };
+    let mut obj = json!({"uid":event.uid,"title":event.title,"description":event.description,"location":event.location,"start":timestamp(event.start),"end":timestamp(event.end),"isAllDay":event.all_day,"timeZone":zone,"status":event.status,"recurrenceRule":event.rrule,"attendees":event.attendees});
     if let Some(org_email) = event
         .migration
         .get("organizer_email")

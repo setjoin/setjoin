@@ -5,10 +5,43 @@
 //! `TxFactory`; request ids name targets but never grant authority.
 #![forbid(unsafe_code)]
 pub mod ad;
+pub mod ad_diff_planner;
+pub mod ad_uac_sync_guard;
+pub mod delta_token_replay_guard;
+pub mod dirsync_anchor_immutable_pin_guard;
+pub mod dirsync_attr_immutable_pin_guard;
+pub mod dirsync_attr_schema_cap_guard;
+pub mod dirsync_delta_cookie_fresh_guard;
+pub mod dirsync_delta_cursor_guard;
+pub mod dirsync_delta_token_bind_guard;
+pub mod dirsync_group_cycle_cap_guard;
+pub mod dirsync_group_nesting_cap_guard;
+pub mod dirsync_group_owner_pin_guard;
+pub mod dirsync_password_hash_ttl_guard;
+pub mod dirsync_proxy_addr_dup_ban_guard;
+pub mod dirsync_scim_filter_depth_guard;
+pub mod dirsync_soft_delete_cap_guard;
+pub mod dirsync_soft_delete_floor_guard;
+pub mod dirsync_soft_restore_pin_guard;
+pub mod dirsync_upn_collision_ban_guard;
+pub mod group_claim_overage_guard;
+pub mod group_nesting_cycle_guard;
+pub mod group_writeback_cap_guard;
 pub mod ldap;
+pub mod ldap_delta_cookie_guard;
+pub mod object_sid_spoof_guard;
 pub mod observers;
+pub mod opath_filter;
+pub mod pwd_hash_sync_guard;
 pub mod scim;
+pub mod scim_bulk_op_cap_guard;
+pub mod scim_filter_depth_guard;
+pub mod scim_filter_expr_cap_guard;
+pub mod scim_group_member_cap_guard;
+pub mod scim_patch_op_cap_guard;
+pub mod split_domain;
 pub mod sql;
+pub mod upn_suffix_allow_guard;
 
 pub use sql::SQL_CONTRACTS;
 

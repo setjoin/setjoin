@@ -1,0 +1,407 @@
+use std::ops::Range;
+
+use roxmltree::Node;
+
+use super::xml::{append, parse, patch, Patch, MAX_ITEMS};
+use super::{NoteKind, ReferenceError as Error, Result};
+use crate::package::WML_NS as W;
+
+pub(super) struct Anchor {
+    pub kind: NoteKind,
+    pub id: i32,
+    pub value: Range<usize>,
+    pub remove: Range<usize>,
+    pub paragraph: usize,
+}
+
+pub(super) struct Field {
+    pub tags: Vec<Tag>, // Empty only for BIBLIOGRAPHY.
+    pub paragraph: usize,
+    pub range: Range<usize>,
+    pub result: Range<usize>,
+    pub closing: String,
+    pub text_slots: Vec<Range<usize>>,
+}
+
+pub(super) struct Tag {
+    pub id: String,
+    token: Range<usize>,
+    switch: Option<Range<usize>>,
+}
+
+pub(super) fn run_text(n: &Node<'_, '_>) -> bool {
+    n.tag_name().namespace() == Some(W)
+        && matches!(n.tag_name().name(), "t" | "tab" | "br" | "cr")
+        && n.parent().is_some_and(|r| r.has_tag_name((W, "r")))
+}
+
+#[derive(Default)]
+pub(super) struct Body {
+    pub paragraphs: Vec<Range<usize>>,
+    pub anchors: Vec<Anchor>,
+    pub fields: Vec<Field>,
+}
+
+pub(super) fn note_id(node: Node<'_, '_>) -> Result<(i32, Range<usize>)> {
+    let attr = node
+        .attribute_node((W, "id"))
+        .ok_or(Error::Invalid("note id"))?;
+    let id = attr
+        .value()
+        .parse()
+        .map_err(|_| Error::Invalid("note id"))?;
+    let range = attr.range_value();
+    if node.document().input_text().get(range.clone()) != Some(attr.value()) {
+        return Err(Error::Invalid("note id range"));
+    }
+    Ok((id, range))
+}
+
+fn paragraph_index(node: Node<'_, '_>, paragraphs: &[Range<usize>]) -> Result<usize> {
+    let start = node.range().start;
+    let index = paragraphs.partition_point(|p| p.end <= start);
+    if !paragraphs.get(index).is_some_and(|p| p.contains(&start)) {
+        return Err(Error::Unsupported("reference outside a body paragraph"));
+    }
+    Ok(index)
+}
+
+impl Body {
+    pub fn scan(xml: &str) -> Result<Self> {
+        let doc = parse(xml, W, "document")?;
+        let root = doc.root_element();
+        let mut bodies = root.children().filter(|n| n.has_tag_name((W, "body")));
+        let body = bodies.next().ok_or(Error::Invalid("body"))?;
+        if bodies.next().is_some() {
+            return Err(Error::Invalid("multiple bodies"));
+        }
+        let mut out = Self::default();
+        for p in body.children().filter(|n| n.has_tag_name((W, "p"))) {
+            out.paragraphs.push(p.range());
+        }
+        let mut complex = None;
+        let mut simple_end = 0;
+        let mut remaining_tags = MAX_ITEMS;
+        for n in body
+            .descendants()
+            .filter(|n| n.tag_name().namespace() == Some(W))
+        {
+            let name = n.tag_name().name();
+            match name {
+                "footnoteReference" | "endnoteReference" => {
+                    if complex.is_some() || n.range().start < simple_end {
+                        return Err(Error::Unsupported("note inside a field"));
+                    }
+                    let kind = if name == "footnoteReference" {
+                        NoteKind::Footnote
+                    } else {
+                        NoteKind::Endnote
+                    };
+                    let (id, value) = note_id(n)?;
+                    if id <= 0 {
+                        return Err(Error::Invalid("reserved note reference"));
+                    }
+                    let run = n
+                        .parent()
+                        .filter(|r| r.has_tag_name((W, "r")))
+                        .ok_or(Error::Invalid("note run"))?;
+                    out.anchors.push(Anchor {
+                        kind,
+                        id,
+                        value,
+                        remove: n.range(),
+                        paragraph: paragraph_index(run, &out.paragraphs)?,
+                    });
+                }
+                "fldSimple" => {
+                    if complex.is_some() || n.range().start < simple_end {
+                        return Err(Error::Unsupported("nested fields"));
+                    }
+                    simple_end = n.range().end;
+                    let code = n
+                        .attribute((W, "instr"))
+                        .ok_or(Error::Invalid("field instruction"))?;
+                    if let Some(tags) = instruction(code, &mut remaining_tags)? {
+                        let (result, closing) =
+                            super::xml::replace_contents(xml, n, String::new())?;
+                        out.fields.push(Field {
+                            tags,
+                            paragraph: paragraph_index(n, &out.paragraphs)?,
+                            range: n.range(),
+                            result,
+                            closing,
+                            text_slots: Vec::new(),
+                        });
+                    }
+                }
+                "fldChar" => {
+                    if n.range().start < simple_end {
+                        return Err(Error::Unsupported("nested fields"));
+                    }
+                    let run = n
+                        .parent()
+                        .filter(|r| r.has_tag_name((W, "r")))
+                        .ok_or(Error::Invalid("field run"))?;
+                    if run
+                        .children()
+                        .filter(Node::is_element)
+                        .any(|child| child != n && !child.has_tag_name((W, "rPr")))
+                    {
+                        return Err(Error::Unsupported("field delimiter sharing a run"));
+                    }
+                    match n.attribute((W, "fldCharType")) {
+                        Some("begin") if complex.is_none() => {
+                            complex = Some((run.range().start, String::new(), None))
+                        }
+                        Some("separate") => {
+                            let (_, _, separator) =
+                                complex.as_mut().ok_or(Error::Invalid("field separator"))?;
+                            if separator.replace(run.range().end).is_some() {
+                                return Err(Error::Invalid("field separator"));
+                            }
+                        }
+                        Some("end") => {
+                            let (start, code, separator) =
+                                complex.take().ok_or(Error::Invalid("field end"))?;
+                            if let Some(tags) = instruction(&code, &mut remaining_tags)? {
+                                let paragraph = paragraph_index(n, &out.paragraphs)?;
+                                if start < out.paragraphs[paragraph].start {
+                                    return Err(Error::Unsupported("multi-paragraph field"));
+                                }
+                                let result = separator
+                                    .ok_or(Error::Invalid("missing field separator"))?
+                                    ..run.range().start;
+                                if result.start > result.end {
+                                    return Err(Error::Invalid("field result"));
+                                }
+                                out.fields.push(Field {
+                                    tags,
+                                    paragraph,
+                                    range: start..run.range().end,
+                                    result,
+                                    closing: String::new(),
+                                    text_slots: Vec::new(),
+                                });
+                            }
+                        }
+                        _ => return Err(Error::Unsupported("nested or malformed field")),
+                    }
+                }
+                "instrText" => {
+                    if let Some((_, code, None)) = &mut complex {
+                        code.push_str(n.text().unwrap_or_default());
+                    } else {
+                        return Err(Error::Invalid("field code"));
+                    }
+                }
+                _ => {}
+            }
+            if out.anchors.len() + out.fields.len() > MAX_ITEMS {
+                return Err(Error::Limit);
+            }
+        }
+        if complex.is_some() {
+            return Err(Error::Invalid("unterminated field"));
+        }
+        // Field results are disjoint and ordered. Keep runs and their properties,
+        // bookmarks and comments intact when replacing the cached text.
+        let mut slots = body
+            .descendants()
+            .filter(run_text)
+            .map(|n| n.range())
+            .peekable();
+        for field in &mut out.fields {
+            while slots.peek().is_some_and(|s| s.start < field.result.end) {
+                if let Some(slot) = slots.next().filter(|s| s.start >= field.result.start) {
+                    field.text_slots.push(slot);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub(super) fn insert(xml: &str, paragraph: usize, markup: String) -> Result<Patch> {
+    let doc = parse(xml, W, "document")?;
+    let p = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name((W, "body")))
+        .and_then(|body| {
+            body.children()
+                .filter(|n| n.has_tag_name((W, "p")))
+                .nth(paragraph)
+        })
+        .ok_or(Error::Index)?;
+    append(xml, p, markup)
+}
+
+/// Keep the original marker, its run properties and any custom attributes.
+/// When sharing a run with text, move only the marker and copy the formatting.
+pub(super) fn move_marker(xml: &str, a: &Anchor, paragraph: usize) -> Result<Vec<Patch>> {
+    let doc = parse(xml, W, "document")?;
+    let marker = doc
+        .descendants()
+        .find(|n| n.range() == a.remove && n.is_element())
+        .ok_or(Error::Index)?;
+    let run = marker.parent().ok_or(Error::Invalid("marker run"))?;
+    let dest = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name((W, "body")))
+        .and_then(|body| {
+            body.children()
+                .filter(|n| n.has_tag_name((W, "p")))
+                .nth(paragraph)
+        })
+        .ok_or(Error::Index)?;
+    let parent = run.parent().ok_or(Error::Invalid("marker parent"))?;
+    if parent
+        .namespaces()
+        .any(|ns| dest.lookup_namespace_uri(ns.name()) != Some(ns.uri()))
+        || parent.default_namespace() != dest.default_namespace()
+    {
+        return Err(Error::Unsupported("conflicting marker namespace bindings"));
+    }
+    let (remove, markup) = if run.children().all(|child| {
+        child == marker
+            || child.has_tag_name((W, "rPr"))
+            || child.is_text() && child.text().is_none_or(|s| s.trim().is_empty())
+    }) {
+        (run.range(), xml[run.range()].to_owned())
+    } else {
+        let (open, name) =
+            crate::model::opening_tag(&xml[run.range()]).ok_or(Error::Invalid("marker run"))?;
+        let props = run
+            .children()
+            .find(|n| n.has_tag_name((W, "rPr")))
+            .map_or("", |n| &xml[n.range()]);
+        (
+            a.remove.clone(),
+            format!("{open}{props}{}</{name}>", &xml[a.remove.clone()]),
+        )
+    };
+    Ok(vec![(remove, String::new()), append(xml, dest, markup)?])
+}
+
+pub(super) fn move_paragraph(xml: &str, body: &Body, from: usize, to: usize) -> Result<String> {
+    let source = body.paragraphs.get(from).ok_or(Error::Index)?.clone();
+    let dest = body.paragraphs.get(to).ok_or(Error::Index)?;
+    let doc = parse(xml, W, "document")?;
+    if doc
+        .descendants()
+        .any(|n| n.has_tag_name((W, "sectPr")) && source.contains(&n.range().start))
+    {
+        return Err(Error::Unsupported("moving a section boundary"));
+    }
+    let at = if from < to { dest.end } else { dest.start };
+    patch(
+        xml,
+        vec![
+            (at..at, xml[source.clone()].to_owned()),
+            (source, String::new()),
+        ],
+    )
+}
+
+fn instruction(code: &str, remaining: &mut usize) -> Result<Option<Vec<Tag>>> {
+    let mut offset = 0;
+    let mut words = code.split_inclusive(char::is_whitespace).filter_map(|s| {
+        let start = offset;
+        offset += s.len();
+        let word = s.trim_end();
+        (!word.is_empty()).then_some((word, start..start + word.len()))
+    });
+    let Some((command, _)) = words.next() else {
+        return Ok(None);
+    };
+    if command.eq_ignore_ascii_case("BIBLIOGRAPHY") {
+        return Ok(Some(Vec::new()));
+    }
+    if !command.eq_ignore_ascii_case("CITATION") {
+        return Ok(None);
+    }
+    if code.len() > 4096 {
+        return Err(Error::Limit);
+    }
+    let mut tag = |s: Option<(&str, Range<usize>)>, switch| -> Result<Tag> {
+        *remaining = remaining.checked_sub(1).ok_or(Error::Limit)?;
+        let (raw, token) = s.ok_or(Error::Invalid("missing citation tag"))?;
+        let id = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw);
+        super::sources::check_tag(id)?;
+        Ok(Tag {
+            id: id.to_owned(),
+            token,
+            switch,
+        })
+    };
+    let mut tags = vec![tag(words.next(), None)?];
+    while let Some((word, range)) = words.next() {
+        if word.eq_ignore_ascii_case(r"\m") {
+            tags.push(tag(words.next(), Some(range))?);
+        }
+    }
+    Ok(Some(tags))
+}
+
+/// Change just one occurrence. Removing the primary source promotes the first
+/// additional tag while retaining the field's other switches.
+pub(super) fn edit_citation(
+    xml: &str,
+    index: usize,
+    replacement: Option<&str>,
+) -> Result<Vec<Patch>> {
+    let body = Body::scan(xml)?;
+    let mut offset = 0;
+    let field = body
+        .fields
+        .iter()
+        .find(|field| {
+            if index < offset + field.tags.len() {
+                return true;
+            }
+            offset += field.tags.len();
+            false
+        })
+        .ok_or(Error::Index)?;
+    let tag = field.tags.get(index - offset).ok_or(Error::Index)?;
+    let mut changes = Vec::new();
+    if let Some(id) = replacement {
+        super::sources::check_tag(id)?;
+        changes.push((tag.token.clone(), id.to_owned()));
+    } else if let Some(switch) = &tag.switch {
+        changes.push((switch.start..tag.token.end, String::new()));
+    } else if let Some(next) = field.tags.get(1) {
+        let switch = next
+            .switch
+            .as_ref()
+            .ok_or(Error::Invalid("citation switch"))?;
+        changes.push((tag.token.clone(), next.id.clone()));
+        changes.push((switch.start..next.token.end, String::new()));
+    } else {
+        return Ok(vec![(field.range.clone(), String::new())]);
+    }
+    let doc = parse(xml, W, "document")?;
+    let mut nodes = doc
+        .descendants()
+        .filter(|n| n.is_element() && field.range.contains(&n.range().start));
+    let first = nodes.next().ok_or(Error::Invalid("citation"))?;
+    if first.has_tag_name((W, "fldSimple")) {
+        let attr = first
+            .attribute_node((W, "instr"))
+            .ok_or(Error::Invalid("field instruction"))?;
+        let mut escaped = String::new();
+        crate::model::push_escaped_attr(&mut escaped, &patch(attr.value(), changes)?);
+        return Ok(vec![(attr.range_value(), escaped)]);
+    }
+    let codes: Vec<_> = nodes.filter(|n| n.has_tag_name((W, "instrText"))).collect();
+    let code: String = codes.iter().filter_map(Node::text).collect();
+    let mut text = super::xml::escaped(&patch(&code, changes)?);
+    codes
+        .into_iter()
+        .map(|n| super::xml::replace_contents(xml, n, std::mem::take(&mut text)))
+        .collect()
+}

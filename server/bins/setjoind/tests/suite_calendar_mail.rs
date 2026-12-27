@@ -8,6 +8,7 @@ pub mod mailbox_io_oracle;
 pub mod mailboxes_oracle;
 pub mod migration_oracle;
 pub mod offline_oracle;
+mod rules_offline;
 pub mod rules_oracle;
 
 #[path = "calendar.rs"]

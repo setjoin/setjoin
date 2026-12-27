@@ -8,7 +8,7 @@
 -- the mailboxes id sequence well ahead of the users sequence before the first
 -- provision, so the created user_id and mailbox_id can never coincide.
 BEGIN;
-SELECT plan(49);
+SELECT plan(50);
 
 -- Force the mailbox id source ahead of the user id source so the rows this
 -- reducer creates have user_id != mailbox_id by construction.
@@ -177,6 +177,11 @@ SELECT is(
   (SELECT count(*) FROM mailboxes m JOIN users u ON u.id = m.user_id
    WHERE u.email = 'carol@prov.test' AND m.is_primary AND m.type = 'personal'),
   1::BIGINT, 'self-heal created exactly one primary personal mailbox');
+SELECT throws_ok(
+  $$UPDATE public.mailboxes SET is_primary = FALSE
+    WHERE user_id = (SELECT id FROM public.users WHERE email = 'carol@prov.test')
+      AND is_primary$$,
+  'BZ014', NULL, 'cannot demote the only primary mailbox after self-heal');
 SELECT is(
   (SELECT authority_kind FROM user_lifecycle_authorities
    WHERE user_id = (SELECT id FROM users WHERE email = 'carol@prov.test')),

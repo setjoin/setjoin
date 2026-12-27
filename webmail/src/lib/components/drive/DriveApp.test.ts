@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import DriveApp from './DriveApp.svelte';
 
 const h = vi.hoisted(() => ({
-	listSpaces: vi.fn(), tree: vi.fn(), changesPage: vi.fn(), treePage: vi.fn(), listVersions: vi.fn(), changes: vi.fn(), createSpace: vi.fn(), createNode: vi.fn(),
-	renameNode: vi.fn(), trashNode: vi.fn(), restoreNode: vi.fn(), destroyNode: vi.fn(), spaceAsOf: vi.fn(),
+	getNodeAccess: vi.fn(), getNodesMeta: vi.fn(), listDriveQuickView: vi.fn(), history: vi.fn(), listSpaces: vi.fn(), tree: vi.fn(), changesPage: vi.fn(), treePage: vi.fn(), listVersions: vi.fn(), changes: vi.fn(), createSpace: vi.fn(), createNode: vi.fn(),
+	renameNode: vi.fn(), trashNode: vi.fn(), restoreNode: vi.fn(), restoreVersion: vi.fn(), destroyNode: vi.fn(), spaceAsOf: vi.fn(),
 	fetchVersionContent: vi.fn(), searchNodes: vi.fn(), listBranches: vi.fn(), lockFile: vi.fn(), unlockFile: vi.fn(),
 	watch: vi.fn(), unwatch: vi.fn(), loadWatches: vi.fn(), showToast: vi.fn(), subscribeEvent: vi.fn(),
 	watchHandler: undefined as undefined | ((event: { nodeId?: number; op?: string }) => void),
@@ -12,9 +13,10 @@ const h = vi.hoisted(() => ({
 
 vi.mock('$lib/drive/api', async () => ({
 	...(await vi.importActual<typeof import('$lib/drive/api')>('$lib/drive/api')),
-	listSpaces: h.listSpaces, tree: h.tree, changesPage: h.changesPage, treePage: h.treePage, listVersions: h.listVersions, changes: h.changes,
+	getNodeAccess: h.getNodeAccess, getNodesMeta: h.getNodesMeta, listDriveQuickView: h.listDriveQuickView,
+	history: h.history, listSpaces: h.listSpaces, tree: h.tree, changesPage: h.changesPage, treePage: h.treePage, listVersions: h.listVersions, changes: h.changes,
 	createSpace: h.createSpace, createNode: h.createNode, renameNode: h.renameNode, trashNode: h.trashNode,
-	restoreNode: h.restoreNode, destroyNode: h.destroyNode, spaceAsOf: h.spaceAsOf,
+	restoreNode: h.restoreNode, restoreVersion: h.restoreVersion, destroyNode: h.destroyNode, spaceAsOf: h.spaceAsOf,
 	fetchVersionContent: h.fetchVersionContent, searchNodes: h.searchNodes, listBranches: h.listBranches,
 	lockFile: h.lockFile, unlockFile: h.unlockFile,
 }));
@@ -25,13 +27,6 @@ vi.mock('$lib/jmap/websocket', () => ({ subscribeEvent: h.subscribeEvent }));
 vi.mock('$lib/components/ui', async () => ({ ...(await vi.importActual<typeof import('$lib/components/ui')>('$lib/components/ui')), showToast: h.showToast }));
 vi.mock('$lib/drive/uploadOrchestrator.svelte', () => ({
 	uploadOrchestrator: { uploads: [], start: vi.fn(), remove: vi.fn() }, uploadErrorMessage: () => 'Upload failed',
-}));
-vi.mock('$lib/drive/versionSave.svelte', () => ({
-	VersionSaveFlow: class {
-		saveAsBranchPrompt = null; showChangeNote = false;
-		handleFilePicked = vi.fn(); requestUploadNewVersion = vi.fn(); dismissSaveAsBranch = vi.fn(); confirmSaveAsBranch = vi.fn();
-		submitChangeNote = vi.fn(); cancelChangeNote = vi.fn();
-	},
 }));
 vi.mock('$lib/drive/opener.svelte', () => ({ inAppRenderer: { current: null, open: vi.fn(), close: vi.fn() } }));
 
@@ -44,6 +39,7 @@ const version = { id: 21, parentVersionId: null, conflictOf: null, sha256: 'a'.r
 describe('DriveApp', () => {
 	beforeEach(() => {
 		for (const mock of Object.values(h)) if (typeof mock === 'function' && 'mockReset' in mock) (mock as ReturnType<typeof vi.fn>).mockReset();
+		h.history.mockRejectedValue({ status: 404 });
 		h.listSpaces.mockResolvedValue([space]); h.tree.mockResolvedValue([folder, file]); h.listVersions.mockResolvedValue([version]);
 		h.changes.mockResolvedValue({ changed: [], newState: 2 }); h.createSpace.mockResolvedValue({ id: 8 }); h.createNode.mockResolvedValue({ id: 30 });
 		h.renameNode.mockResolvedValue(undefined); h.trashNode.mockResolvedValue(undefined); h.restoreNode.mockResolvedValue(undefined); h.destroyNode.mockResolvedValue(undefined);
@@ -82,6 +78,40 @@ describe('DriveApp', () => {
 			expect(screen.getByText('first part')).toBeTruthy();
 			expect(screen.queryByText('Roadmap.docx')).toBeNull();
 			expect(h.changes).not.toHaveBeenCalled();
+		} finally { await view.unmount(); }
+	});
+
+	it('replays an uncommitted sync from the previous cursor after failed folder navigation', async () => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		const view = render(DriveApp);
+		const coordinator = getWebmailSyncCoordinator('member');
+		const scope = { kind: 'space', id: '7' } as const;
+		const wakeup = { scopeKind: 'space', scopeId: '7', seq: 8 };
+		const navigation = Promise.withResolvers<typeof file[]>();
+		try {
+			await screen.findByText(file.name);
+			h.tree.mockReturnValueOnce(navigation.promise);
+			await fireEvent.click(screen.getAllByRole('button', { name: /Plans/ })[0]);
+			expect(h.tree).toHaveBeenLastCalledWith(7, { parent: 11, deleted: false });
+			h.changesPage.mockResolvedValue({ changed: [{ seq: 8 }], newState: 8, hasMore: false, bytes: 60 });
+			h.treePage.mockResolvedValueOnce({ nodes: [{ ...file, name: 'Discarded.docx' }], head: 8, hasMore: false, bytes: 80 })
+				.mockResolvedValueOnce({ nodes: [{ ...file, name: 'Updated.docx' }], head: 8, hasMore: false, bytes: 80 });
+
+			coordinator.handleWakeup(wakeup);
+			await vi.waitFor(() => expect(h.treePage).toHaveBeenCalledOnce());
+			await coordinator.flush();
+			expect(coordinator.getState('drive-online:7', scope)?.lastAppliedSeq).toBe(0);
+			navigation.reject(new Error('folder down'));
+			await screen.findByText(/Could not open "Plans"/);
+			expect(screen.getByText(file.name)).toBeInTheDocument();
+			expect(screen.queryByText('Discarded.docx')).toBeNull();
+
+			coordinator.handleWakeup(wakeup);
+			await screen.findByText('Updated.docx');
+			await coordinator.flush();
+			expect(h.changesPage.mock.calls.map(call => call[1])).toEqual([space.changeSeq, space.changeSeq]);
+			expect(h.treePage.mock.calls.map(call => call[3])).toEqual([0, 0]);
+			expect(coordinator.getState('drive-online:7', scope)?.lastAppliedSeq).toBe(8);
 		} finally { await view.unmount(); }
 	});
 
@@ -137,6 +167,28 @@ describe('DriveApp', () => {
 		expect(h.showToast).toHaveBeenCalledWith(expect.stringContaining('Plans'), expect.objectContaining({ actionLabel: 'Undo' }));
 	});
 
+	it('retains a rejected space name and submits the corrected name once', async () => {
+		const { DriveError } = await import('$lib/drive/api');
+		const pending = Promise.withResolvers<{ id: number }>();
+		h.createSpace.mockReturnValueOnce(pending.promise);
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'New space' }));
+		const dialog = screen.getByRole('dialog', { name: 'New space' });
+		const input = screen.getByLabelText('Name');
+		await fireEvent.input(input, { target: { value: 'Product' } });
+		const save = dialog.querySelector('.sj-btn--primary') as HTMLButtonElement;
+		await fireEvent.click(save);
+		await fireEvent.click(save);
+		expect(h.createSpace).toHaveBeenCalledOnce();
+		pending.reject(new DriveError({ status: 422, code: 'BZ141', detail: 'invalid space name' }));
+		await vi.waitFor(() => expect(dialog.querySelector('[role="alert"]')).toHaveTextContent(/not available/));
+		expect(input).toHaveValue('Product');
+		await fireEvent.input(input, { target: { value: 'Product 2' } });
+		await fireEvent.click(save);
+		expect(h.createSpace).toHaveBeenCalledTimes(2);
+		expect(h.createSpace).toHaveBeenLastCalledWith({ name: 'Product 2', classification: 'regular' });
+	});
+
 	it('creates a classified space through the warning dialog', async () => {
 		render(DriveApp);
 		await vi.waitFor(() => expect(screen.getAllByText('Product').length).toBeGreaterThan(0));
@@ -150,15 +202,28 @@ describe('DriveApp', () => {
 		await vi.waitFor(() => expect(h.createSpace).toHaveBeenCalledWith({ name: 'Regulated', classification: 'gxp' }));
 	});
 
-	it('switches to deleted items and restores and permanently deletes rows', async () => {
+	it('switches to deleted items, restores with notice, and confirms permanent deletion before calling destroyNode', async () => {
 		render(DriveApp);
 		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
 		await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
 		await vi.waitFor(() => expect(h.tree).toHaveBeenLastCalledWith(7, { parent: null, deleted: true }));
 		await fireEvent.click(screen.getAllByLabelText('Restore')[0]);
-		await fireEvent.click(screen.getAllByLabelText('Delete permanently')[0]);
 		await vi.waitFor(() => expect(h.restoreNode).toHaveBeenCalledWith(11));
-		expect(h.destroyNode).toHaveBeenCalledWith(11);
+		await vi.waitFor(() => expect(screen.getByText(/Restored "Plans"/)).toBeTruthy());
+
+		await fireEvent.click(screen.getAllByLabelText('Delete permanently')[0]);
+		expect(h.destroyNode).not.toHaveBeenCalled();
+		const dialog = await screen.findByRole('dialog', { name: 'Delete permanently' });
+		expect(dialog.textContent).toContain('Plans');
+		expect(dialog.textContent).toContain('everything inside it');
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete permanently' })).toBeNull());
+		expect(h.destroyNode).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getAllByLabelText('Delete permanently')[0]);
+		const confirmDialog = await screen.findByRole('dialog', { name: 'Delete permanently' });
+		await fireEvent.click(confirmDialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
+		await vi.waitFor(() => expect(h.destroyNode).toHaveBeenCalledWith(11));
 	});
 
 	it('runs a scoped search, opens a file result, and clears the search', async () => {
@@ -187,8 +252,23 @@ describe('DriveApp', () => {
 		expect(screen.queryByText('Historic roadmap')).toBeNull();
 
 		h.tree.mockRejectedValueOnce(new Error('tree failed'));
-		await fireEvent.click(screen.getByRole('button', { name: 'Product' }));
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Product' })[0]);
 		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('An error occurred'));
+	});
+
+	it('ignores a late historical listing after selecting another space', async () => {
+		const late = Promise.withResolvers<{ items: unknown[] }>();
+		h.spaceAsOf.mockReturnValueOnce(late.promise);
+		h.listSpaces.mockResolvedValue([space, { ...space, id: 8, name: 'Design' }]);
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'View as of…' }));
+		await fireEvent.input(screen.getByLabelText('View as of…', { selector: 'input' }), { target: { value: '2024-06-15T12:00' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Design' }));
+		late.resolve({ items: [{ ...file, name: 'Old snapshot', versionId: 18, liveNow: true }] });
+		await late.promise;
+		await tick();
+		expect(screen.queryByText('Old snapshot')).toBeNull();
 	});
 
 	it('announces named and generic live watch events', async () => {
@@ -207,6 +287,203 @@ describe('DriveApp', () => {
 		expect(container.querySelector('.sj-skeleton')).not.toBeNull();
 		expect(container.querySelector('.sj-spinner')).toBeNull();
 		expect(screen.getByRole('status', { name: 'Loading files…' }).getAttribute('aria-busy')).toBe('true');
+	});
+
+	it('keeps the original file button mounted during restore as new version and returns focus on Escape', async () => {
+		h.listVersions.mockResolvedValue([version, { ...version, id: 20 }]);
+		h.restoreVersion.mockResolvedValue({ versionId: 22, headVersionId: 22, conflict: false, replayed: false, wormPending: false });
+		render(DriveApp);
+		const trigger = await screen.findByRole('button', { name: /Roadmap.docx/ });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		const refresh = Promise.withResolvers<typeof file[]>();
+		h.tree.mockClear().mockReturnValueOnce(refresh.promise);
+		const restore = await screen.findByRole('button', { name: 'Restore as new version' });
+		restore.focus();
+		await fireEvent.click(restore);
+		await vi.waitFor(() => expect(h.tree).toHaveBeenCalledOnce());
+		expect(h.restoreVersion).toHaveBeenCalledWith(file.id, 20, expect.objectContaining({ baseVersionId: 21 }));
+		expect(trigger).toBeInTheDocument();
+		refresh.resolve([{ ...file, headVersionId: 22 }]);
+		await vi.waitFor(() => expect(document.querySelector('[data-drive-node-id="11"]')).toBeNull());
+		expect(restore).toHaveFocus();
+		await fireEvent.keyDown(restore, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+	});
+
+	it('drops late shared items after switching to my shares', async () => {
+		const late = Promise.withResolvers<unknown[]>();
+		h.listDriveQuickView.mockReturnValueOnce(late.promise).mockResolvedValueOnce([]);
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Shared with me' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'My shares' }));
+		const empty = await screen.findByText('You have not shared any items yet.');
+		late.resolve([{ kind: 'shared', nodeId: '32', spaceId: '7', name: 'Shared.docx', spaceName: 'Product', nodeKind: 'file' }]);
+		await late.promise;
+		await tick();
+		expect(empty).toBeInTheDocument();
+	});
+
+	it('keeps root sync rows out while shared folder access is pending', async () => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		const access = Promise.withResolvers<unknown>();
+		h.listDriveQuickView.mockResolvedValue([{
+			kind: 'shared', nodeId: '32', spaceId: '7', name: 'Design', spaceName: 'Product', nodeKind: 'folder',
+		}]);
+		h.getNodeAccess.mockReturnValueOnce(access.promise);
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Shared with me' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /Design/ }));
+		h.changesPage.mockResolvedValueOnce({ changed: [{seq: 67}], newState: 67, hasMore: false, bytes: 100 });
+		h.treePage.mockResolvedValueOnce({ nodes: [file], head: 67, hasMore: false, bytes: 150 });
+		const coordinator = getWebmailSyncCoordinator('member');
+		coordinator.handleWakeup({ scopeKind: 'space', scopeId: '7', seq: 67 });
+		await vi.waitFor(() => expect(h.treePage).toHaveBeenCalledOnce());
+		await coordinator.flush();
+		expect(screen.queryByText(file.name)).toBeNull();
+		h.tree.mockResolvedValueOnce([{ ...file, parentId: 32, name: 'Shared child' }]);
+		access.resolve({ nodeId: '32', spaceId: '7', capabilities: [] });
+		await screen.findByText('Shared child');
+		expect(h.tree).toHaveBeenLastCalledWith(7, { parent: 32, deleted: false });
+	});
+
+	it('discards the previous listing before opening a shared folder', async () => {
+		h.listDriveQuickView.mockResolvedValue([{
+			kind: 'shared', nodeId: '32', spaceId: '7', name: 'Design', spaceName: 'Product', nodeKind: 'folder',
+		}]);
+		render(DriveApp);
+		await screen.findByText(file.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Shared with me' }));
+		h.getNodeAccess.mockResolvedValueOnce({ nodeId: '32', spaceId: '7', capabilities: [] });
+		h.tree.mockRejectedValueOnce(new Error('offline'));
+		await fireEvent.click(await screen.findByRole('button', { name: /Design/ }));
+		await screen.findByRole('alert');
+		expect(screen.queryByText(file.name)).toBeNull();
+		expect(screen.queryByRole('button', { name: 'New folder' })).toBeNull();
+	});
+
+	it('uses the authorized main head for shared files even when a branch is newer', async () => {
+		h.listDriveQuickView.mockResolvedValue([{
+			kind: 'shared', nodeId: '32', spaceId: '7', name: 'Shared.docx', spaceName: 'Product', nodeKind: 'file',
+		}]);
+		const meta = { ...file, nodeId: 32, name: 'Shared.docx', parentId: 31 };
+		h.getNodesMeta.mockResolvedValueOnce([meta]).mockResolvedValueOnce([]);
+		h.listVersions.mockResolvedValue([{ ...version, id: 25, branchId: 3 }, version]);
+		h.restoreVersion.mockResolvedValue({ versionId: 26, headVersionId: 26, replayed: false });
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Shared with me' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /Shared.docx/ }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore as new version' }));
+		expect(h.restoreVersion).toHaveBeenCalledWith(32, 25, expect.objectContaining({ baseVersionId: 21 }));
+		expect(await screen.findByText(/Not found/)).toBeTruthy();
+		expect(screen.queryByLabelText('Version 25')).toBeNull();
+	});
+
+	it('uses the receipt head immediately and the refreshed head for the next restore', async () => {
+		const old = { ...version, id: 20 };
+		const restored = { ...version, id: 22 };
+		const newer = { ...version, id: 23 };
+		h.listVersions.mockResolvedValueOnce([version, old]).mockResolvedValue([newer, restored, version, old]);
+		h.restoreVersion.mockResolvedValueOnce({ versionId: 22, headVersionId: 22, conflict: false, replayed: false })
+			.mockResolvedValueOnce({ versionId: 24, headVersionId: 23, conflict: true, replayed: false });
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: /Roadmap.docx/ }));
+		const listing = Promise.withResolvers<typeof file[]>();
+		h.tree.mockReturnValueOnce(listing.promise).mockResolvedValue([{ ...file, headVersionId: 23 }]);
+		const restore = await screen.findByRole('button', { name: 'Restore as new version' });
+		await fireEvent.click(restore);
+		expect(await screen.findByText('Restored as a new version.')).toBeTruthy();
+		await vi.waitFor(() => expect(screen.getByLabelText('Version 22')).toHaveAttribute('aria-current', 'true'));
+		listing.resolve([{ ...file, headVersionId: 23 }]);
+		await vi.waitFor(() => expect(screen.getByLabelText('Version 23')).toHaveAttribute('aria-current', 'true'));
+		await fireEvent.click(restore);
+		expect(h.restoreVersion).toHaveBeenLastCalledWith(file.id, 20, expect.objectContaining({ baseVersionId: 23 }));
+		expect(await screen.findByText(/Conflicting changes saved separately/)).toBeTruthy();
+		expect(screen.getByLabelText('Version 23')).toHaveAttribute('aria-current', 'true');
+	});
+
+	it.each([401, 403, 404, 504])('handles restore failure %s without a blind retry', async (status) => {
+		h.listVersions.mockResolvedValue([version, { ...version, id: 20 }]);
+		h.restoreVersion.mockRejectedValue({ status });
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: /Roadmap.docx/ }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore as new version' }));
+		const message = status === 401 ? /session has expired/ : status === 403 ? /permission/
+			: status === 404 ? /Not found/ : /before confirmation/;
+		expect(await screen.findByText(message)).toBeTruthy();
+		if (status === 504) expect(h.listVersions).toHaveBeenCalledTimes(2);
+		else expect(screen.queryByText('Initial')).toBeNull();
+		expect(h.restoreVersion).toHaveBeenCalledOnce();
+	});
+
+	it.each([401, 404])('clears stale versions when the post-save refresh returns %s', async (status) => {
+		h.listVersions.mockResolvedValueOnce([version, { ...version, id: 20 }]).mockRejectedValue({ status });
+		h.restoreVersion.mockResolvedValue({ versionId: 22, headVersionId: 22, replayed: true });
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: /Roadmap.docx/ }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore as new version' }));
+		expect(await screen.findByText(status === 401 ? /session has expired/ : /Not found/)).toBeTruthy();
+		expect(screen.queryByText('Initial')).toBeNull();
+	});
+
+	it.each([401, 504, 201])('reports the actual point-in-time restore outcome %s', async (status) => {
+		h.spaceAsOf.mockResolvedValue({ items: [{ ...file, versionId: 18, liveNow: true }] });
+		if (status === 201) h.restoreVersion.mockResolvedValue({ versionId: 22, headVersionId: 22, replayed: true });
+		else h.restoreVersion.mockRejectedValue({ status });
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'View as of…' }));
+		await fireEvent.input(screen.getByLabelText('View as of…', { selector: 'input' }), {
+			target: { value: '2024-06-15T12:00' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Restore this version' }));
+		expect(await screen.findByText(status === 201 ? /already saved/ :
+			status === 401 ? /session has expired/ : /before confirmation/)).toBeTruthy();
+		expect(h.restoreVersion).toHaveBeenCalledOnce();
+	});
+
+	it.each([false, true])('restores focus after zoom changes inline history to an overlay (row replaced: %s)', async (replaceRow) => {
+		const media = Object.assign(new EventTarget(), { matches: false });
+		vi.stubGlobal('matchMedia', (query: string) => query.includes('1279') ? media : new EventTarget());
+		try {
+			render(DriveApp);
+			const trigger = await screen.findByRole('button', { name: /Roadmap.docx/ });
+			trigger.focus();
+			await fireEvent.click(trigger);
+			expect(screen.getByRole('heading', { name: /Roadmap.docx/ })).toHaveFocus();
+			media.matches = true;
+			media.dispatchEvent(Object.assign(new Event('change'), { matches: true }));
+			const overlay = await screen.findByRole('dialog', { name: /Roadmap.docx/ });
+			expect(overlay).toHaveFocus();
+			const target = replaceRow ? trigger.cloneNode(true) as HTMLButtonElement : trigger;
+			if (replaceRow) trigger.replaceWith(target);
+			await fireEvent.keyDown(overlay, { key: 'Escape' });
+			expect(overlay).not.toBeInTheDocument();
+			expect(target).toHaveFocus();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('clears the previous file trigger when opening a search result', async () => {
+		h.searchNodes.mockResolvedValue({ items: [{ ...file, sizeBytes: file.size }] });
+		render(DriveApp);
+		const trigger = await screen.findByRole('button', { name: /Roadmap.docx/ });
+		await fireEvent.click(trigger);
+		const search = screen.getByRole('searchbox', { name: 'Search files' });
+		await fireEvent.input(search, { target: { value: 'road' } });
+		await vi.waitFor(() => expect(document.querySelector('.drive-app__search-row')).toBeTruthy());
+		await fireEvent.click(document.querySelector('.drive-app__search-row')!);
+		await vi.waitFor(() => expect(h.listVersions).toHaveBeenCalledTimes(2));
+		const row = await screen.findByRole('button', { name: /Roadmap.docx/ });
+		expect(row).not.toBe(trigger);
+		const heading = screen.getByRole('heading', { name: /Roadmap.docx/ });
+		heading.focus();
+		await fireEvent.keyDown(heading, { key: 'Escape' });
+		expect(heading).not.toBeInTheDocument();
+		expect(row).not.toHaveFocus();
+		expect(search).toHaveFocus();
 	});
 
 	it('on narrow viewports (<=1279px), opens VersionDrawer as overlay and opens BranchPanel on demand with stacked Escape', async () => {
@@ -228,7 +505,7 @@ describe('DriveApp', () => {
 			await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
 			await fireEvent.click(screen.getByText('Roadmap.docx'));
 
-			const versionDialog = await screen.findByRole('dialog', { name: 'Version history' });
+			const versionDialog = await screen.findByRole('dialog', { name: 'Version history · Word document (DOCX) · Roadmap.docx' });
 			expect(versionDialog).toBeTruthy();
 			expect(screen.queryByRole('dialog', { name: 'Branches' })).toBeNull();
 
@@ -238,12 +515,160 @@ describe('DriveApp', () => {
 
 			await fireEvent.keyDown(document, { key: 'Escape' });
 			expect(screen.queryByRole('dialog', { name: 'Branches' })).toBeNull();
-			expect(screen.getByRole('dialog', { name: 'Version history' })).toBeTruthy();
+			expect(screen.getByRole('dialog', { name: 'Version history · Word document (DOCX) · Roadmap.docx' })).toBeTruthy();
 
 			await fireEvent.keyDown(document, { key: 'Escape' });
-			expect(screen.queryByRole('dialog', { name: 'Version history' })).toBeNull();
+			expect(screen.queryByRole('dialog', { name: 'Version history · Word document (DOCX) · Roadmap.docx' })).toBeNull();
 		} finally {
 			vi.unstubAllGlobals();
 		}
+	});
+
+	it('clears currentFolderCapabilities on listing 403/404 and 401 so New folder and Upload vanish', async () => {
+		const { DriveError } = await import('$lib/drive/api');
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'New folder' })).toBeTruthy());
+		expect(screen.getByRole('button', { name: 'Upload' })).toBeTruthy();
+
+		h.tree.mockRejectedValueOnce(new DriveError({ status: 403, code: 'BZ140', detail: 'forbidden' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+		await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'New folder' })).toBeNull());
+		expect(screen.queryByRole('button', { name: 'Upload' })).toBeNull();
+	});
+
+	it.each(['refresh', 'navigation'])('focuses the error Close button when a folder %s removes the drawer', async (path) => {
+		const { DriveError } = await import('$lib/drive/api');
+		h.listVersions.mockResolvedValue([version, { ...version, id: 20 }]);
+		h.restoreVersion.mockResolvedValue({ versionId: 22, headVersionId: 22, conflict: false });
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: /Roadmap.docx/ }));
+		const restore = await screen.findByRole('button', { name: 'Restore as new version' });
+		h.tree.mockRejectedValueOnce(new DriveError({ status: 403, code: 'BZ140', detail: 'forbidden' }));
+		await fireEvent.click(path === 'refresh' ? restore : screen.getAllByRole('button', { name: /Plans/ })[0]);
+		await vi.waitFor(() => expect(restore).not.toBeInTheDocument());
+		expect(document.activeElement).toHaveAccessibleName('Close');
+		expect(document.activeElement).toHaveAccessibleDescription(/permission/);
+	});
+
+	it('fails closed on 401 session expiry by clearing listing and write abilities', async () => {
+		const { DriveError } = await import('$lib/drive/api');
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		h.tree.mockRejectedValueOnce(new DriveError({ status: 401, code: '', detail: 'unauthorized' }));
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Product' })[0]);
+		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('session has expired'));
+		expect(screen.queryByText('Roadmap.docx')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'New folder' })).toBeNull();
+	});
+
+	it('keeps confirmed folder D1 on failed navigation to D2, shows D2 error + retry, and commits D2 on success (T23-2 & T23-4)', async () => {
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getAllByText('Plans').length).toBeGreaterThan(0));
+		const upBtn = screen.getByTestId('drive-breadcrumb-up') as HTMLButtonElement;
+		expect(upBtn.disabled).toBe(true);
+
+		h.tree.mockRejectedValueOnce(new Error('folder down'));
+		await fireEvent.click(screen.getAllByRole('button', { name: /Plans/ })[0]);
+		await vi.waitFor(() => expect(screen.getByText(/Could not open "Plans"/)).toBeTruthy());
+		expect(screen.getByText('Roadmap.docx')).toBeTruthy();
+		expect(upBtn.disabled).toBe(true);
+
+		h.tree.mockResolvedValueOnce([{ ...file, id: 99, parentId: 11, name: 'InsidePlans.docx' }]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await vi.waitFor(() => expect(screen.getByText('InsidePlans.docx')).toBeTruthy());
+		expect(upBtn.disabled).toBe(false);
+		expect(document.querySelector('.drive-app__crumb[aria-current="page"]')?.textContent).toContain('Plans');
+
+		h.tree.mockResolvedValueOnce([folder, file]);
+		await fireEvent.click(upBtn);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		expect(upBtn.disabled).toBe(true);
+	});
+
+	it('drops late listVersions responses from an earlier file during selectFile and refreshSelectedFile (T23-1)', async () => {
+		const f2 = { ...file, id: 13, name: 'Second.docx', headVersionId: 31 };
+		h.tree.mockResolvedValue([folder, file, f2]);
+		const v1 = Promise.withResolvers<typeof version[]>();
+		const v2 = Promise.withResolvers<typeof version[]>();
+		h.listVersions.mockImplementation((id: number) => (id === 12 ? v1.promise : v2.promise));
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Second.docx')).toBeTruthy());
+		await fireEvent.click(screen.getByText('Roadmap.docx'));
+		await fireEvent.click(screen.getByText('Second.docx'));
+		v2.resolve([{ ...version, id: 31, note: 'Fresh v31' }]);
+		await vi.waitFor(() => expect(screen.getByText(/Fresh v31/)).toBeTruthy());
+		v1.resolve([{ ...version, id: 21, note: 'Stale v21' }]);
+		await new Promise((r) => setTimeout(r, 10));
+		expect(screen.getByText(/Fresh v31/)).toBeTruthy();
+		expect(screen.queryByText(/Stale v21/)).toBeNull();
+	});
+
+	it('retries the failed second file without exposing the first version', async () => {
+		h.tree.mockResolvedValue([file, { ...file, id: 13, name: 'Second.docx', headVersionId: 31 }]);
+		h.listVersions.mockResolvedValueOnce([version]).mockRejectedValueOnce(new Error('offline'))
+			.mockResolvedValueOnce([{ ...version, id: 31, note: 'Recovered' }]);
+		render(DriveApp);
+		await fireEvent.click(await screen.findByText(file.name));
+		await screen.findByText(/Initial/);
+		await fireEvent.click(screen.getByText('Second.docx'));
+		await screen.findByText(/Could not load versions for "Second.docx"/);
+		expect(screen.queryByText(/Initial/)).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await screen.findByText(/Recovered/);
+		expect(h.listVersions).toHaveBeenLastCalledWith(13);
+	});
+
+	it('keeps new-folder error inside the dialog, retains the name, and prevents duplicate submit', async () => {
+		const pendingCreate = Promise.withResolvers<{ id: number }>();
+		h.createNode.mockReturnValueOnce(pendingCreate.promise);
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'New folder' })).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'New folder' }));
+		const dialog = screen.getByRole('dialog', { name: 'New folder' });
+		const input = dialog.querySelector('input') as HTMLInputElement;
+		await fireEvent.input(input, { target: { value: 'DuplicateMe' } });
+		const saveBtn = dialog.querySelector('.sj-btn--primary') as HTMLButtonElement;
+		await fireEvent.click(saveBtn);
+		await fireEvent.click(saveBtn);
+		expect(h.createNode).toHaveBeenCalledTimes(1);
+		const { DriveError } = await import('$lib/drive/api');
+		pendingCreate.reject(new DriveError({ status: 409, code: 'BZ147', detail: 'duplicate' }));
+		await vi.waitFor(() => expect(dialog.querySelector('[role="alert"]')).toBeTruthy());
+		expect(input.value).toBe('DuplicateMe');
+		expect(dialog.querySelector('[role="alert"]')).toHaveTextContent(/already exists/);
+		await fireEvent.input(input, { target: { value: 'Unique' } });
+		await fireEvent.click(saveBtn);
+		expect(h.createNode).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'Unique' }));
+	});
+
+	it('exposes distinct accessible names for search input and scope selector and shows scope clarity (T23-5)', async () => {
+		h.searchNodes.mockResolvedValue({ items: [{ id: 12, spaceId: 7, parentId: null, kind: 'file', name: 'Roadmap.docx', sizeBytes: 4096 }] });
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		const input = screen.getByRole('searchbox', { name: 'Search files' });
+		const scopeSelect = screen.getByRole('combobox', { name: 'Search scope' });
+		expect(input).not.toBe(scopeSelect);
+		await fireEvent.input(input, { target: { value: 'road' } });
+		await vi.waitFor(() => expect(screen.getByText(/Results from: Current space: Product/)).toBeTruthy());
+		await vi.waitFor(() => expect(h.searchNodes).toHaveBeenCalledWith('road', expect.objectContaining({ spaceId: 7 })));
+		h.searchNodes.mockResolvedValue({ items: [{ ...file, name: 'Other space result', spaceId: 8 }] });
+		await fireEvent.change(scopeSelect, { target: { value: 'all' } });
+		await screen.findByText('Other space result');
+		expect(h.searchNodes).toHaveBeenLastCalledWith('road', expect.objectContaining({ spaceId: null }));
+	});
+
+	it('re-reads listing and shows unknown-outcome error when destroyNode times out with 502', async () => {
+		const { DriveError } = await import('$lib/drive/api');
+		h.destroyNode.mockRejectedValueOnce(new DriveError({ status: 502, code: '', detail: 'bad gateway' }));
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+		await vi.waitFor(() => expect(h.tree).toHaveBeenLastCalledWith(7, { parent: null, deleted: true }));
+		const before = h.tree.mock.calls.length;
+		await fireEvent.click(screen.getAllByLabelText('Delete permanently')[0]);
+		const dialog = await screen.findByRole('dialog', { name: 'Delete permanently' });
+		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
+		await vi.waitFor(() => expect(h.tree.mock.calls.length).toBeGreaterThan(before));
+		await vi.waitFor(() => expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('timed out'));
 	});
 });

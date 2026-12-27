@@ -96,12 +96,12 @@ CREATE OR REPLACE FUNCTION bump_email_state(p_mailbox_id BIGINT) RETURNS BIGINT 
 DECLARE
   v_state BIGINT;
 BEGIN
-  UPDATE mailboxes SET jmap_email_state = jmap_email_state + 1
+  UPDATE public.mailboxes SET jmap_email_state = jmap_email_state + 1
   WHERE id = p_mailbox_id
   RETURNING jmap_email_state INTO v_state;
   RETURN v_state;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- adjust_folder_counters() was removed (V077): it maintained the dead
 -- folders.total_count/unread_count/size_bytes columns (never read — JMAP/IMAP use

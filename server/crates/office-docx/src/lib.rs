@@ -1,6 +1,6 @@
 //! First narrow, independently verifiable Setjoin DOCX slice (B01 / #993).
 //!
-//! The crate edits **only** the explicitly supported body subset described
+//! B01 [`Document`] edits **only** the explicitly supported body subset described
 //! below. It is a pure library: no authentication, database, migrations,
 //! Drive authority, feature toggle, deployment or runtime wiring. The accepted
 //! direction is ADR-043: Setjoin owns document semantics, generic libraries
@@ -67,22 +67,135 @@
 //! Paragraph or run moves/reordering, style-definition/theme edits, changes to
 //! an existing paragraph's properties or an existing run's formatting (replace
 //! runs with explicit or kept formatting instead), and non-body parts remain
-//! outside this slice. Tables, images/drawings, headers/footers,
+//! outside this slice. The opt-in [`flow`] editor handles tables and images.
+//! [`complex_objects`] inventories complex objects and permits bounded
+//! label and text edits on independently verified DOCX copies.
+//! For B01 [`Document`], tables, images/drawings, headers/footers,
 //! footnotes/endnotes, comments, hyperlinks, fields, content controls,
 //! bookmarks, lists/numbering, tracked revisions, text boxes, equations,
-//! embedded objects, macros, custom XML, pagination/layout, font shaping,
-//! print and spreadsheet/presentation formats open read-only where they
-//! appear. This crate does **not** claim native Microsoft Word / Office LTSC
-//! 2024 reopen or rendering qualification; that real-machine comparison
-//! remains unverified and requires separately approved isolation. No runtime
-//! or Drive version integration is wired here.
+//! embedded objects, macros, custom XML, pagination/layout elements, font
+//! shaping, print and spreadsheet/presentation formats open read-only where
+//! they appear in the DOCX package subset. The separate layout engine below
+//! does not change that package contract. This crate does **not** claim native
+//! Microsoft Word / Office LTSC 2024 reopen or rendering qualification; that
+//! real-machine comparison remains unverified and requires separately approved
+//! isolation. No runtime or Drive version integration is wired here.
+//!
+//! # B02 deterministic pagination layout engine
+//!
+//! The [`pagination`] module adds a separate, pure fixed-font layout engine
+//! (issue `#1024`, unblocking Word layout work). It accepts an explicit
+//! [`pagination::LayoutDocument`] built from editable body paragraphs
+//! ([`pagination::LayoutDocument::from_document`]) or authored directly, plus a
+//! caller-supplied [`pagination::FontMetricsTable`]. It implements CJK/Latin
+//! mixed line breaking with Kinsoku shori, line/paragraph spacing, indents,
+//! widow/orphan control, keep-with-next/keep-lines-together, multi-section
+//! page size/orientation/margins, distinct first/even/odd headers and footers,
+//! and continuous or section-restarted page numbering with dynamic page/total
+//! fields. Requested font families absent from the metric table emit a
+//! structured [`pagination::MissingFont`] diagnostic and use an explicit
+//! fallback; pagination never inserts a manual page break instead. This module
+//! is not wired into runtime services and does not change the B01 package
+//! edit/read-only contract (header/footer parts, section-break paragraphs and
+//! manual page breaks in DOCX remain read-only for edits).
+//!
+//! # Heading navigation and TOCs (B05 / #1070)
+//!
+//! [`toc::Engine`] inspects, inserts and refreshes complex table-of-contents
+//! fields on independent DOCX copies, using B02 for displayed page numbers.
+//! Locked results are preserved and reported. This API leaves the B01
+//! [`Document`] read-only rules in force.
+//!
+//! # Templates and long documents (B14 / #1073)
+//!
+//! [`templates::TemplateDocument`] provides independent style resolution,
+//! template preview, atomic changes and undo over bounded DOCX/DOTX packages.
+//! Its list, section and control model is separate from B01 and pagination.
+//!
+//! # Mail merge (B09 / #1026, B10 / #1131, B11 / #1160, B12 / #1172)
+//!
+//! [`mail_merge`] adds a pure-library CSV/XLSX data-table reader, one shared
+//! placeholder mapping and isolated per-recipient previews with provenance
+//! (explicit encoding, SHA-256 content version, selected worksheet), leading
+//! zero/date preservation, strict per-row diagnostics and fail-closed formula
+//! status (B09), plus per-recipient independent DOCX, `CleanCopy` PDF and
+//! protected editable draft generation with surgical failed-row-only retries
+//! (B10), batch approval (B11) and synthetic delivery (B12).
+//! There is no UI wiring, outbound email, SMTP or runtime integration.
+//! Native Word/Excel/Outlook Classic LTSC 2024 comparison remains unverified.
+//!
+//! # Contract PDF export (B08 / #1072)
+//!
+//! [`export_pdf`] adds a pure-Rust, zero-new-dependency PDF 1.4 exporter over
+//! B01 [`Document`], B02 [`pagination::LayoutDocument`] and B04
+//! [`review::ReviewDocument`]. It supports [`PdfMarkupMode::CleanCopy`] (which
+//! strips deleted/moved-from text, comments, author names, timestamps, revision
+//! IDs and markup metadata before pagination/rendering) vs
+//! [`PdfMarkupMode::WithMarkup`] (margin change bars, callouts and
+//! `/Subtype /Text` annotations for selected revisions/comments without
+//! shifting body pagination), strict 1-based page ranges, WinAnsi Helvetica plus
+//! Type0/CIDFontType0 `UniGB-UTF16-H` + `/ToUnicode` Unicode/CJK text, and
+//! strictly validated `http`/`https`/`mailto` clickable `/Link` annotations.
 
 #![forbid(unsafe_code)]
 
+pub mod bookmark_ref_guard;
+pub mod bookmark_ref_integrity;
+pub mod branch_merge;
+pub mod captions;
+pub mod comment_anchor_guard;
+pub mod comment_threads;
+pub mod comments_part_guard;
+pub mod complex_objects;
+pub mod content_control_guard;
+pub mod custom_xml_part_guard;
+pub mod drawing_rel_guard;
 mod error;
+pub mod exchange;
+pub mod export_pdf;
+pub mod flow;
+pub mod font_table_part_guard;
+pub mod footnote_integrity_guard;
+pub mod footnote_ref_guard;
+pub mod footnote_ref_integrity;
+pub mod footnotes_part_guard;
+pub mod header_footer_guard;
+pub mod header_footer_sections;
+pub mod hyperlink_scheme_guard;
+pub mod hyperlinks_rel_guard;
+pub mod ltsc_2024_roundtrip;
+pub mod macro_activex_guard;
+pub mod mail_merge;
+pub mod mail_merge_eval;
+pub mod mail_merge_sanitizer;
+pub mod media_embed_budget_guard;
 mod model;
+pub mod numbering_depth_cap;
+pub mod numbering_list_plan;
+pub mod numbering_part_guard;
 mod package;
+pub mod pagination;
+pub mod redline_review_gate;
+pub mod references;
+pub mod review;
+pub mod review_pipeline;
+pub mod revision_id_guard;
 mod save;
+pub mod sections_part_guard;
+pub mod settings_part_guard;
+pub mod style_cascade;
+pub mod style_cascade_guard;
+pub mod style_inheritance_cap;
+pub mod styles_part_guard;
+pub mod table_cell_merge;
+pub mod table_nesting_guard;
+pub mod templates;
+pub mod theme_part_guard;
+pub mod three_way_merge;
+pub mod toc;
+pub mod toc_footnote_plan;
+pub mod tracked_changes;
+pub mod tracked_changes_guard;
 mod wordml;
 
 #[cfg(test)]
@@ -91,6 +204,20 @@ mod proptest_test;
 use std::path::Path;
 
 pub use error::{EditError, OpenError, ReadOnlyReason, SaveCopyError, SaveError};
+pub use export_pdf::{
+    export_document_pdf, export_layout_pdf, export_review_pdf, validate_hyperlink_uri,
+    CommentFilter, MarkupOptions, PageRange, PdfExportError, PdfExportOptions, PdfExportResult,
+    PdfHyperlink, PdfMarkupMode, PdfPageSelection,
+};
+pub use mail_merge::{
+    apply_user_draft_edit, compute_data_table_content_sha256, generate_batch, parse_csv,
+    parse_xlsx, retry_failed_rows, BatchConfigError, BatchError, BatchGenerationConfig,
+    BatchOutputLimits, BatchRowError, BatchRowResult, BatchRowStatus, CsvOptions, DataSourceFormat,
+    DataTable, DataVersion, DraftUserEdit, FieldMapping, FormulaPolicy, FormulaStatus,
+    GeneratedArtifact, GeneratedRecipientItem, MailMergeAttachment, MailMergeAttachmentSpec,
+    MailMergeBatchResult, MailMergeDraft, MailMergeError, MailMergeTemplate, MergeMapping,
+    PreviewOutcome, RecipientPreview, RowDiagnostic, SourceEncoding, XlsxOptions,
+};
 pub use model::{Paragraph, ParagraphFormat, Run, RunDraft, RunFonts, RunFormat, RunStyle};
 
 use model::{parse_edit_text, EditableDocument};
@@ -147,7 +274,7 @@ impl Document {
 
     /// Open bytes as a DOCX with explicit resource bounds.
     pub fn open_with_limits(bytes: &[u8], limits: &Limits) -> Result<Self, OpenError> {
-        let inspection = package::inspect(bytes, limits)?;
+        let inspection = package::inspect(bytes, limits, package::InspectionMode::Body)?;
         if !inspection.reasons.is_empty() {
             return Ok(Self {
                 original: bytes.to_vec(),

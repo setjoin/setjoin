@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import CalendarApp from './CalendarApp.svelte';
 import TasksApp from './TasksApp.svelte';
@@ -160,7 +160,7 @@ interface PendingTaskQuery {
 	kind: 'calendar' | 'board';
 	month: string;
 	filter: Record<string, unknown>;
-	deferred: Deferred<Task[]>;
+	deferred: Deferred<Task[] | 'forbidden' | 'accountNotFound'>;
 }
 
 function createHarness() {
@@ -256,7 +256,7 @@ function createHarness() {
 						responses.push([name, { ids: auto.map((t) => t.id), total: auto.length }, callId]);
 					} else {
 						const isCal = 'afterDue' in filter || 'beforeDue' in filter;
-						const deferred = createDeferred<Task[]>();
+						const deferred = createDeferred<Task[] | 'forbidden' | 'accountNotFound'>();
 						pendingTaskQueries.push({
 							kind: isCal ? 'calendar' : 'board',
 							month: isCal ? rangeMonthKey(filter.afterDue, filter.beforeDue) : 'board',
@@ -264,6 +264,7 @@ function createHarness() {
 							deferred,
 						});
 						const list = await deferred.promise;
+						if (typeof list === 'string') return jmapOk([['error', { type: list }, callId]]);
 						indexTasks(list);
 						responses.push([name, { ids: list.map((t) => t.id), total: list.length }, callId]);
 					}
@@ -325,6 +326,80 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		resetTaskLists();
 		calendarSubscriptions.reset();
 		vi.unstubAllGlobals();
+	});
+
+	it.each([
+		['forbidden', false], ['forbidden', true],
+		['accountNotFound', false], ['accountNotFound', true],
+	] as const)('clears same-range deadlines and the drawer on %s (overlap %s)', async (error, overlap) => {
+		const h = createHarness();
+		h.setAutoEvents(() => []);
+		h.setAutoTasks(() => [{ ...JUNE_TASK, reminderAt: '2026-06-15T10:00:00Z' }]);
+		render(CalendarApp);
+		await fireEvent.click(await screen.findByText(JUNE_TASK.title));
+		await screen.findByRole('dialog', { name: JUNE_TASK.title });
+
+		h.setAutoTasks(null);
+		selectedDate.set(new Date('2026-06-16T12:00:00'));
+		await waitFor(() => expect(h.pendingTaskQueries).toHaveLength(1));
+		if (overlap) {
+			selectedDate.set(new Date('2026-06-17T12:00:00'));
+			await waitFor(() => expect(h.pendingTaskQueries).toHaveLength(2));
+		}
+		h.pendingTaskQueries[0].deferred.resolve(error);
+		await waitFor(() => expect(screen.queryAllByText(JUNE_TASK.title)).toHaveLength(0));
+		expect(screen.queryByRole('dialog', { name: JUNE_TASK.title })).toBeNull();
+		if (overlap) {
+			h.pendingTaskQueries[1].deferred.resolve([JUNE_TASK]);
+			await flushMicrotasks();
+			expect(screen.queryByText(JUNE_TASK.title)).toBeNull();
+		}
+	});
+
+	it.each([
+		['completed', { status: 'completed' }],
+		['cancelled', { status: 'cancelled' }],
+		['rescheduled outside the view', { dueAt: '2026-08-15T12:00:00' }],
+	] as const)('updates the open calendar reminder and closes it when %s', async (_, change) => {
+		const h = createHarness();
+		const reminderAt = '2026-06-15T00:15:00+08:00';
+		h.setAutoEvents(() => []);
+		h.setAutoTasks(() => [{ ...JUNE_TASK, reminderAt }]);
+		render(CalendarApp);
+		await fireEvent.click(await screen.findByText(JUNE_TASK.title));
+		const localTime = new Date(reminderAt).toLocaleTimeString('en-US', {
+			hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+		});
+		const drawer = await screen.findByRole('dialog', { name: JUNE_TASK.title });
+		expect(drawer).toHaveTextContent('Reminder');
+		expect(drawer).toHaveTextContent(localTime);
+
+		const coordinator = getWebmailSyncCoordinator('member');
+		async function refresh(seq: number) {
+			coordinator.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq, dataTypes: ['Task'] });
+			await coordinator.flush();
+		}
+		h.setAutoTasks(() => [{ ...JUNE_TASK, reminderAt: null }]);
+		await refresh(1);
+		await waitFor(() => expect(drawer).not.toHaveTextContent('Reminder'));
+		expect(drawer).toBeVisible();
+		h.setAutoTasks(() => [{ ...JUNE_TASK, ...change }]);
+		await refresh(2);
+		await waitFor(() => expect(screen.queryByText(JUNE_TASK.title)).toBeNull());
+	});
+
+	it('refreshes calendar deadlines on a task-only wakeup', async () => {
+		const h = createHarness();
+		h.setAutoEvents(() => [JUNE_EVENT]);
+		h.setAutoTasks(() => [JUNE_TASK]);
+		render(CalendarApp);
+		await screen.findByText('June Deadline');
+		h.setAutoTasks(() => [{ ...JUNE_TASK, title: 'Revised deadline' }]);
+		const coordinator = getWebmailSyncCoordinator('member');
+		coordinator.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 1, dataTypes: ['Task'] });
+		await coordinator.flush();
+		await screen.findByText('Revised deadline');
+		expect(screen.queryByText('June Deadline')).toBeNull();
 	});
 
 	it('normal-order control: June -> July displays July event and deadline cleanly', async () => {
@@ -636,7 +711,14 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		const tasksView = render(TasksApp);
 		await waitFor(() => expect(screen.getByText('Archive invoices')).toBeInTheDocument());
 
-		const statusSelect = screen.getByLabelText('Filter by status') as HTMLSelectElement;
+		// The shell exposes a compact toolbar and a desktop sidebar. jsdom
+		// does not apply container queries, so check both projections explicitly.
+		const shell = tasksView.container.querySelector<HTMLElement>('[data-pim-shell]')!;
+		const sidebar = shell.querySelector<HTMLElement>('aside')!;
+		const topbar = shell.querySelector<HTMLElement>('header')!;
+		const statusSelect = within(sidebar).getByLabelText('Filter by status') as HTMLSelectElement;
+		const compactStatus = within(topbar).getByLabelText('Filter by status');
+		expect(screen.getAllByLabelText('Filter by status')).toHaveLength(2);
 		await fireEvent.change(statusSelect, { target: { value: 'needs-action' } });
 		const searchInput = screen.getByLabelText('Search tasks') as HTMLInputElement;
 		await fireEvent.input(searchInput, { target: { value: 'board' } });
@@ -647,6 +729,7 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		});
 		expect(searchInput.value).toBe('board');
 		expect(statusSelect.value).toBe('needs-action');
+		expect(compactStatus).toHaveValue('needs-action');
 		expect(get(tasksSearchText)).toBe('board');
 		expect(get(tasksStatusFilter)).toBe('needs-action');
 
@@ -658,6 +741,7 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		// Search input, active filter, and matching Kanban card must stay intact.
 		expect(searchInput.value).toBe('board');
 		expect(statusSelect.value).toBe('needs-action');
+		expect(compactStatus).toHaveValue('needs-action');
 		expect(get(tasksSearchText)).toBe('board');
 		expect(get(tasksStatusFilter)).toBe('needs-action');
 		expect(screen.getByText('Prepare board deck')).toBeInTheDocument();

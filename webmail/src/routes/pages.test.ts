@@ -40,7 +40,7 @@ describe('App Layout', () => {
 		expect(main).toHaveAttribute('aria-busy', 'true');
 		expect(main).toHaveAccessibleName();
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(document.title);
-		expect(screen.getByRole('status')).toHaveAccessibleName(/loading/i);
+		expect(screen.getByRole('status', { name: /loading/i })).toBeInTheDocument();
 	});
 
 	it('renders nav items when authenticated', async () => {

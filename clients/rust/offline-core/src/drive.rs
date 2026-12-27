@@ -889,10 +889,11 @@ impl OfflineCore {
             tiny_http::Server::http("127.0.0.1:0")
                 .map_err(|e| OfflineError::Database(format!("loopback bind: {e}")))?,
         );
-        let port = match server.server_addr() {
-            tiny_http::ListenAddr::IP(a) => a.port(),
-            _ => return Err(OfflineError::Database("loopback: non-IP addr".into())),
-        };
+        let port = server
+            .server_addr()
+            .to_ip()
+            .ok_or_else(|| OfflineError::Database("loopback: non-IP addr".into()))?
+            .port();
         let tickets: Arc<Mutex<StdHashMap<String, Manifest>>> =
             Arc::new(Mutex::new(StdHashMap::new()));
         let stop = Arc::new(AtomicBool::new(false));

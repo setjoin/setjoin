@@ -8,6 +8,10 @@ const loadSession = vi.fn();
 const mailboxGet = vi.fn();
 const emailQuery = vi.fn();
 const emailGet = vi.fn();
+const emailSet = vi.fn();
+vi.mock('$lib/jmap/offline-client', () => ({
+	emailSet: (...args: unknown[]) => emailSet(...args),
+}));
 const emailSubmissionQuery = vi.fn();
 const emailSubmissionGet = vi.fn();
 const emailBundles = vi.fn();
@@ -51,7 +55,9 @@ vi.mock('$lib/jmap/savedsearches', () => ({
 	savedSearchDelete: (...a: unknown[]) => savedSearchDelete(...a),
 }));
 
+import { protectRead, readMail } from '$lib/mail/protectedMail';
 import { InboxStore } from './inboxStore.svelte';
+import { EmailActionStore } from './emailActionStore.svelte';
 
 // ── Fixtures ──
 function mb(id: string, overrides: Partial<Mailbox> = {}): Mailbox {
@@ -90,6 +96,21 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.useRealTimers();
+});
+
+it('revokes current and retained encrypted cards before returning to the same mailbox', () => {
+	const store = new InboxStore();
+	store.accountOverride = '42';
+	const mail = em('1', { cryptoType: 'smime-encrypted', decryptState: 'decrypted', bodyText: 'private' });
+	store.selectedEmail = protectRead(mail, '42', store.workspaceSignal);
+	store.threadEmails = [store.selectedEmail];
+	const retained = store.threadEmails[0];
+	expect(readMail(retained, '42', 'preview').email.bodyText).toBe('private');
+	store.accountOverride = null;
+	expect(store.selectedEmail).toBeNull();
+	expect(store.threadEmails).toEqual([]);
+	store.accountOverride = '42';
+	expect(readMail(retained, '42', 'preview').error?.code).toBe('unauthorized');
 });
 
 describe('InboxStore.loadEmails — standard Email/query path', () => {
@@ -870,16 +891,21 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		expect(s.hasMore).toBe(true);
 	});
 
-	it('re-anchors when a concurrent move removes an earlier row (the skipped row is fetched again)', async () => {
+	it.each([
+		['q1', 'q2'],
+		[undefined, undefined],
+		['q1', undefined],
+		[undefined, 'q2'],
+	])('re-anchors after deletion of an earlier row (states %s → %s)', async (first, next) => {
 		// Page 1 was [e1, e2] of 4; another client moves e1 out, so page 2 at
 		// offset 2 is [e4] of 3. Appending would show e1 and never load e3.
 		emailQuery
-			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
-			.mockResolvedValueOnce({ ids: ['e4'], total: 3, position: 2, queryState: 'q2' })
-			.mockResolvedValueOnce({ ids: ['e2', 'e3', 'e4'], total: 3, position: 0, queryState: 'q2' });
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: first })
+			.mockResolvedValueOnce({ ids: ['e4'], total: 3, position: 2, queryState: next })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 3, position: 0, queryState: next });
 		emailGet
 			.mockResolvedValueOnce([em('e1'), em('e2')])
-			.mockResolvedValueOnce([em('e2'), em('e3'), em('e4')]);
+			.mockResolvedValueOnce([em('e2'), em('e3')]);
 		const s = new InboxStore();
 		s.mailboxes = MAILBOXES;
 		s.view = 'inbox';
@@ -888,10 +914,11 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		await s.loadEmails(false);
 
 		expect(emailQuery).toHaveBeenCalledTimes(3);
-		expect(s.emails.map((e) => e.id)).toEqual(['e2', 'e3', 'e4']);
-		expect(s.currentPosition).toBe(3);
+		expect(emailQuery.mock.calls[2][3]).toBeUndefined();
+		expect(s.emails.map((e) => e.id)).toEqual(['e2', 'e3']);
+		expect(s.currentPosition).toBe(2);
 		expect(s.totalEmails).toBe(3);
-		expect(s.hasMore).toBe(false);
+		expect(s.hasMore).toBe(true);
 	});
 
 	it('re-anchors when the server query state moved even though the total did not', async () => {
@@ -911,6 +938,89 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 
 		expect(emailQuery).toHaveBeenCalledTimes(3);
 		expect(s.emails.map((e) => e.id)).toEqual(['e0', 'e2']);
+	});
+
+	it('restarts when query state changes across a page that omitted it', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 3, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['b'], total: 3, position: 1 })
+			.mockResolvedValueOnce({ ids: ['c'], total: 3, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['d'], total: 3, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('a')])
+			.mockResolvedValueOnce([em('b')])
+			.mockResolvedValueOnce([em('d')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+		expect(s.emails.map(e => e.id)).toEqual(['a', 'b']);
+		await s.loadEmails(false);
+
+		expect(emailQuery.mock.calls.map(call => call[3])).toEqual([undefined, 1, 2, undefined]);
+		expect(s.emails.map(e => e.id)).toEqual(['d']);
+	});
+
+	it('keeps the last total for pagination and change detection when a page omits it', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 3, position: 0 })
+			.mockResolvedValueOnce({ ids: ['b'], position: 1 })
+			.mockResolvedValueOnce({ ids: ['c'], total: 4, position: 2 })
+			.mockResolvedValueOnce({ ids: ['d'], total: 4, position: 0 });
+		emailGet
+			.mockResolvedValueOnce([em('a')])
+			.mockResolvedValueOnce([em('b')])
+			.mockResolvedValueOnce([em('d')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+		expect(s.totalEmails).toBe(3);
+		expect(s.hasMore).toBe(true);
+		expect(s.emails.map(e => e.id)).toEqual(['a', 'b']);
+		await s.loadEmails(false);
+
+		expect(emailQuery.mock.calls.map(call => call[3])).toEqual([undefined, 1, 2, undefined]);
+		expect(s.emails.map(e => e.id)).toEqual(['d']);
+	});
+
+	it('stops paging when an omitted total accompanies an empty page', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 3, position: 0 })
+			.mockResolvedValueOnce({ ids: [], position: 1 });
+		emailGet.mockResolvedValueOnce([em('a')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(s.totalEmails).toBe(3);
+		expect(s.currentPosition).toBe(1);
+		expect(s.hasMore).toBe(false);
+	});
+
+	it('restarts on duplicates within a continuation and deduplicates the reset page once', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a'], total: 4, position: 0 })
+			.mockResolvedValueOnce({ ids: ['b', 'b'], total: 4, position: 1 })
+			.mockResolvedValueOnce({ ids: ['c', 'a', 'c'], total: 4, position: 0 });
+		emailGet
+			.mockResolvedValueOnce([em('a')])
+			.mockResolvedValueOnce([em('a'), em('c')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery.mock.calls.map(call => call[3])).toEqual([undefined, 1, undefined]);
+		expect(emailGet.mock.calls.map(call => call[0])).toEqual([['a'], ['c', 'a']]);
+		expect(s.emails.map(e => e.id)).toEqual(['c', 'a']);
+		expect(s.currentPosition).toBe(3);
+		expect(s.hasMore).toBe(true);
 	});
 
 	it('appends a normal next page when total, query state and IDs are unchanged', async () => {
@@ -956,11 +1066,11 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 		expect(s.currentPosition).toBe(2);
 	});
 
-	it('re-anchors when a page repeats an id even though total and query state are unchanged', async () => {
+	it.each(['q1', undefined])('re-anchors when a page repeats an id at the same total (query state %s)', async (queryState) => {
 		emailQuery
-			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
-			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState: 'q1' })
-			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' });
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState })
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState });
 		emailGet
 			.mockResolvedValueOnce([em('e1'), em('e2')])
 			.mockResolvedValueOnce([em('e1'), em('e2')]);
@@ -1016,6 +1126,49 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 	});
 });
 
+describe('InboxStore follow-up reads', () => {
+	it.each([true, false])('keeps an unflag when Email/get finishes before confirmation: %s', async readFirst => {
+		const s = new InboxStore();
+		const actions = new EmailActionStore(s);
+		const scheduled = () => em('a', {
+			keywords: { $flagged: true, $seen: true },
+			flagDueAt: '2026-06-14T17:00:00Z', flagReminderAt: '2026-06-14T16:00:00Z',
+			bodyText: 'Full message',
+		});
+		const row = { ...scheduled(), bodyText: undefined };
+		emailSet.mockReset();
+		s.selectedEmail = row;
+		s.threadEmails = [scheduled()];
+		let finishRead!: (emails: Email[]) => void;
+		let finishWrite!: () => void;
+		emailGet.mockReturnValueOnce(new Promise<Email[]>(resolve => { finishRead = resolve; }));
+		emailSet.mockReturnValueOnce(new Promise<void>(resolve => { finishWrite = resolve; })
+			.then(() => ({ kind: 'online', response: { updated: { a: null } } })));
+		const read = s.loadSelectedEmail(row, () => true);
+		const write = actions.dispatch({ type: 'star', email: row });
+		await vi.waitFor(() => expect(emailSet).toHaveBeenCalled());
+		if (readFirst) {
+			finishRead([scheduled()]);
+			await read;
+		}
+		finishWrite();
+		await write;
+		if (!readFirst) {
+			finishRead([scheduled()]);
+			await read;
+		}
+		expect(s.selectedEmail.bodyText).toBe('Full message');
+		for (const copy of [s.selectedEmail, s.threadEmails[0]]) {
+			expect(copy).toMatchObject({ keywords: { $flagged: false, $seen: true } });
+			expect(copy.flagDueAt).toBeUndefined();
+			expect(copy.flagReminderAt).toBeUndefined();
+		}
+		emailGet.mockResolvedValueOnce([scheduled()]);
+		await s.loadSelectedEmail(row, () => true);
+		expect(s.selectedEmail.flagDueAt).toBe(scheduled().flagDueAt);
+	});
+});
+
 describe('InboxStore.loadThread — conversation-view depth', () => {
 	it('fetches the thread and sorts messages oldest→newest into threadEmails', async () => {
 		threadGet.mockResolvedValue([{ id: 't1', emailIds: ['a', 'b', 'c'] }]);
@@ -1030,18 +1183,65 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 
 		await s.loadThread(opened);
 
-		expect(threadGet).toHaveBeenCalledWith(['t1'], null);
+		expect(threadGet).toHaveBeenCalledWith(['t1'], null, expect.any(AbortSignal));
 		expect(s.threadEmails.map((e) => e.id)).toEqual(['a', 'b', 'c']);
 	});
 
-	it('falls back to the opened id when Thread/get has no email ids', async () => {
-		threadGet.mockResolvedValue([{ id: 't1', emailIds: [] }]);
-		emailGet.mockResolvedValue([em('opened', { threadId: 't1' })]);
+	it.each([
+		{ id: 'wrong', emailIds: ['opened', 'b'] },
+		{ id: 't1', emailIds: ['b'] },
+		{ id: 't1', emailIds: [] },
+	])('rejects mismatched Thread/get metadata %j before fetching cards', async (thread) => {
+		threadGet.mockResolvedValue([thread]);
 		const s = new InboxStore();
 		const opened = em('opened', { threadId: 't1' });
 		s.selectedEmail = opened;
 		await s.loadThread(opened);
-		expect(emailGet.mock.calls[0][0]).toEqual(['opened']);
+		expect(emailGet).not.toHaveBeenCalled();
+		expect(s.threadEmails).toEqual([opened]);
+	});
+
+	it.each([
+		[em('b', { threadId: 't1' })],
+		[em('a', { threadId: 't1' }), em('b', { threadId: 'wrong' })],
+		[em('a', { threadId: 't1' }), em('extra', { threadId: 't1' })],
+		[em('a', { threadId: 't1' }), em('b', { threadId: 't1' }), em('b', { threadId: 't1' })],
+	])('rejects inconsistent Email/get cards (case %#)', async (...cards) => {
+		const s = new InboxStore();
+		const opened = em('a', { threadId: 't1', subject: 'Selected' });
+		s.selectedEmail = opened;
+		threadGet.mockResolvedValue([{ id: 't1', emailIds: ['a', 'b'] }]);
+		emailGet.mockResolvedValue(cards);
+		await s.loadThread(opened);
+		expect(s.threadEmails).toEqual([opened]);
+	});
+
+	it('keeps a pending conversation when an action refreshes the same selection', async () => {
+		const s = new InboxStore();
+		const opened = em('a', { threadId: 't1' });
+		s.selectedEmail = opened;
+		threadGet.mockResolvedValue([{ id: 't1', emailIds: ['a', 'b'] }]);
+		emailGet.mockResolvedValue([opened, em('b', { threadId: 't1' })]);
+
+		const pending = s.loadThread(opened);
+		s.selectedEmail = { ...opened, keywords: { $seen: true } };
+		await pending;
+
+		expect(s.selectedEmail.keywords?.$seen).toBe(true);
+		expect(s.threadEmails.map(e => e.id)).toEqual(['a', 'b']);
+	});
+
+	it.each([null, em('b')])('ignores a late read before the reopened message starts loading its thread (case %#)', async (intermediate) => {
+		const s = new InboxStore();
+		const opened = em('a');
+		s.selectedEmail = opened;
+		threadGet.mockResolvedValue([{ id: 'a', emailIds: ['a'] }]);
+		emailGet.mockResolvedValue([opened]);
+		const pending = s.loadThread(opened);
+		s.selectedEmail = intermediate;
+		s.selectedEmail = opened;
+		await pending;
+		expect(s.threadEmails).toEqual([]);
 	});
 
 	it('drops Email/get results when selection changes after Thread/get', async () => {
@@ -1059,6 +1259,36 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		expect(s.threadEmails).toEqual([]);
 	});
 
+	it('ignores a late failure while opening another message in the same thread', async () => {
+		const s = new InboxStore();
+		const first = em('a', { threadId: 't1' });
+		s.selectedEmail = first;
+		threadGet.mockRejectedValueOnce(new Error('old read'));
+		const pending = s.loadThread(first);
+		s.selectedEmail = em('b', { threadId: 't1' });
+		await pending;
+		expect(s.threadEmails).toEqual([]);
+	});
+
+	it('keeps the refreshed conversation when an older read of the same message finishes last', async () => {
+		const s = new InboxStore();
+		const opened = em('a', { threadId: 't1' });
+		s.selectedEmail = opened;
+		let finish!: (rows: Email[]) => void;
+		threadGet
+			.mockResolvedValueOnce([{ id: 't1', emailIds: ['a', 'b'] }])
+			.mockResolvedValueOnce([{ id: 't1', emailIds: ['a'] }]);
+		emailGet
+			.mockImplementationOnce(() => new Promise<Email[]>(resolve => { finish = resolve; }))
+			.mockResolvedValueOnce([opened]);
+		const pending = s.loadThread(opened);
+		await vi.waitFor(() => expect(emailGet).toHaveBeenCalledOnce());
+		await s.loadThread(opened);
+		finish([opened, em('b', { threadId: 't1' })]);
+		await pending;
+		expect(s.threadEmails.map(email => email.id)).toEqual(['a']);
+	});
+
 	it('uses email.id as the thread id when threadId is absent (single-message thread)', async () => {
 		threadGet.mockResolvedValue([{ id: 'solo', emailIds: ['solo'] }]);
 		emailGet.mockResolvedValue([em('solo', { receivedAt: '2026-06-14T10:00:00Z' })]);
@@ -1068,8 +1298,31 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 
 		await s.loadThread(opened);
 
-		expect(threadGet).toHaveBeenCalledWith(['solo'], null);
+		expect(threadGet).toHaveBeenCalledWith(['solo'], null, expect.any(AbortSignal));
 		expect(s.threadEmails.map((e) => e.id)).toEqual(['solo']);
+	});
+
+	it('replays a confirmed unflag on the detached fallback when the thread read fails', async () => {
+		const s = new InboxStore();
+		const opened = em('a', {
+			threadId: 'tx', keywords: { $flagged: true, $seen: true },
+			flagDueAt: '2026-06-14T17:00:00Z', flagReminderAt: '2026-06-14T16:00:00Z',
+		});
+		s.selectedEmail = opened;
+		let fail!: (error: Error) => void;
+		threadGet.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+		const read = s.loadThread(opened);
+		s.selectedEmail = { ...opened, keywords: { ...opened.keywords } };
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { updated: { a: null } } });
+		await new EmailActionStore(s).dispatch({ type: 'star', email: s.selectedEmail });
+		expect(opened.flagDueAt).toBeDefined();
+		fail(new Error('thread unavailable'));
+		await read;
+		expect(s.threadEmails).toHaveLength(1);
+		const [card] = s.threadEmails;
+		expect(card).toMatchObject({ id: 'a', keywords: { $flagged: false, $seen: true } });
+		expect(card.flagDueAt).toBeUndefined();
+		expect(card.flagReminderAt).toBeUndefined();
 	});
 
 	it('falls back to the single email when the thread fetch fails', async () => {

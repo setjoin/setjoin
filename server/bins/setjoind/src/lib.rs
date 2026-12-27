@@ -33,13 +33,24 @@
 //! }
 //! ```
 
+mod exchange_protocols;
+pub use exchange_protocols::{
+    parse_exchange_protocols, AuthAuthorityProtocolHost, ExchangeDenial, ExchangeHostProvider,
+    ExchangeSession,
+};
 mod router;
 pub use router::{Config, Gateway, HEALTH_PATH, PUBLIC_HEALTHZ_PATH};
 pub use routes::RouteTable;
 pub mod activation;
+pub mod admission_guard_chain;
+pub mod admission_http_adapter;
 pub mod cert_monitor;
+pub mod exchange_protocols_admin_http;
+pub mod exchange_runtime_boot;
+pub mod exchange_service_host;
 pub mod http_limits;
 pub mod imap_runtime;
+pub mod jmap_admission_hook;
 pub mod oidc_namespace;
 pub mod routes;
 pub mod runtime;
@@ -893,7 +904,7 @@ use setjoin_http_adapters::{
     acme, assist, blob_retention, caldav, calendar, carddav, catchall, chat, chat_b, chat_channels,
     chat_compliance, chat_unfurl, compliance, configuration, contacts, dav_auth, drive,
     drive_native, exchange, exchange_deletion, f15, f16, federation_typing, http_gate, jmap,
-    link_protect, mailboxes, meet, meet_livekit, proxy, retention_audit, rtc, search_facade,
+    link_protect, mailboxes, meet, meet_livekit, notes, proxy, retention_audit, rtc, search_facade,
     setup_control, subscription_sync, surface, Body, BoxError, BoxFuture, Intercept,
     RequestContext, TrustedProxies,
 };

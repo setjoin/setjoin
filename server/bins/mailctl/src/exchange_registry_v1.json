@@ -2,7 +2,7 @@
   "schemaVersion": "setjoin.exchange.projection/v1",
   "registryVersion": 1,
   "catalogVersion": 1,
-  "sourceDigest": "cf6f4a008b80a10314b120fb058802bae42386c92af7fa187d18745cf7f50f09",
+  "sourceDigest": "b76179d92bb2bea9686bfed7dd7cc4cc2944e62ef1b624e7e1400b7622396941",
   "generatedFrom": [
     "registry-v1.json",
     "discovery-catalog-v1.json",
@@ -1147,6 +1147,22 @@
       "setjoinRelease": "build-bound",
       "admission": "unassessed",
       "digest": "26c4218b97c770ad8b0b7a5e976f5c95949299a909aace622d6cdc252c19a963"
+    },
+    {
+      "id": "EXSE-CU1-ONPREM",
+      "productFamily": "Exchange Server SE",
+      "namedCU": "CU1",
+      "buildAllowlist": [],
+      "topology": "on_premises",
+      "directoryAuthority": "active_directory",
+      "powerShellRuntime": "windows_powershell_5_1",
+      "cloudAdapterVersion": "none",
+      "collectorVersion": "1",
+      "catalogVersion": 1,
+      "registryVersion": 1,
+      "setjoinRelease": "build-bound",
+      "admission": "unassessed",
+      "digest": "62fdce3e33a65a16d9df35faf1cb670428a02660b3b4964d92e22c09306d62eb"
     }
   ],
   "redactionProfiles": [

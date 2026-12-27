@@ -46,6 +46,7 @@ const ALL_CONTRACTS: &[&[SqlContract]] = &[
     setjoin_mail_security::SQL_CONTRACTS,
     setjoin_mailboxes::SQL_CONTRACTS,
     setjoin_meet::SQL_CONTRACTS,
+    setjoin_notes::SQL_CONTRACTS,
     setjoin_conditional_access::SQL_CONTRACTS,
     setjoin_compliance::SQL_CONTRACTS,
     setjoin_directory_sync::SQL_CONTRACTS,

@@ -38,9 +38,24 @@ if base is None:
     print("reducer-upgrade-delivery: PASS (no comparison base)")
     sys.exit(0)
 
-diff = git("diff", "--name-status", "--diff-filter=ADM", "--no-renames", "-z", f"{base}...HEAD", "--", "sql")
+# An explicit local mode includes new, untracked migrations without staging them.
+worktree = os.environ.get("REDUCER_UPGRADE_WORKTREE") == "1"
+revision = git("merge-base", base, "HEAD").decode().strip() if worktree else f"{base}...HEAD"
+diff = git("diff", "--name-status", "--diff-filter=ADM", "--no-renames", "-z", revision, "--", "sql")
 fields = iter(diff.split(b"\0")[:-1])
 changes = {os.fsdecode(path): status for status, path in zip(fields, fields)}
+if worktree:
+    for path in git("ls-files", "--others", "--exclude-standard", "-z", "--", "sql").split(b"\0")[:-1]:
+        changes[os.fsdecode(path)] = "A"
+
+
+def current_sql(path):
+    if worktree:
+        with open(os.path.join(repo, path), encoding="utf-8") as source:
+            return source.read()
+    return git("show", f"HEAD:{path}").decode("utf-8")
+
+
 paths = [path for path, status in changes.items() if status != b"D"]
 if any(path.startswith("sql/auth/") for path in paths):
     sys.exit("reducer-upgrade-delivery: the standalone auth SQL tree is retired")
@@ -149,13 +164,27 @@ delivered = {
     sig
     for path in paths
     if re.fullmatch(r"sql/dbschema/V0*(?:[2-9]|[1-9][0-9]+)__[^/]+\.sql", path)
-    for sig in extract_definitions(git("show", f"HEAD:{path}").decode("utf-8"))
+    for sig in extract_definitions(current_sql(path))
 }
+
+# The E04 migration labels each embedded definition with its canonical source.
+# Compare the entire declaration (including argument types) and body.
+for path in paths:
+    if path == "sql/dbschema/V018__notes_shared_members_attachments.sql":
+        migration = current_sql(path)
+        parts = re.split(r"^-- Source: (sql/reducers/\w+\.sql)$", migration, flags=re.M)
+        if len(parts) == 1:
+            sys.exit("reducer-upgrade-delivery: V018 has no source markers")
+        for source, section in zip(parts[1::2], parts[2::2]):
+            canonical = extract_definitions(current_sql(source))
+            embedded = extract_definitions(section)
+            if not embedded or any(defs != canonical.get(sig) for sig, defs in embedded.items()):
+                sys.exit(f"reducer-upgrade-delivery: V018 definition drift in {source}")
+        print(f"reducer-upgrade-delivery: V018 matches {(len(parts) - 1) // 2} canonical definitions")
 
 missing = []
 for path in reducers:
-    sql = git("show", f"HEAD:{path}")
-    head_defs = extract_definitions(sql.decode("utf-8"))
+    head_defs = extract_definitions(current_sql(path))
     base_sql = show_optional(merge_base, path)
     base_defs = extract_definitions(base_sql) if base_sql is not None else {}
     changed_sigs = {

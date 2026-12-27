@@ -87,6 +87,7 @@ BEGIN
         'drive',     check_user_app_entitlement(v_user_id, 'drive'),
         'chat',      check_user_app_entitlement(v_user_id, 'chat'),
         'meet',      check_user_app_entitlement(v_user_id, 'meet'),
+        'notes',     check_user_app_entitlement(v_user_id, 'notes'),
         -- Mirror the Mine and Pending views in /api/me/approvals. Admin
         -- visibility alone does not make a request a personal assignment.
         'approvals', v_user_id IS NOT NULL AND NOT is_guest_account(v_user_id)
@@ -135,7 +136,9 @@ CREATE OR REPLACE FUNCTION effective_capabilities(
     p_mailbox_id BIGINT,
     p_device_id  BIGINT
 ) RETURNS JSONB AS $$
-    SELECT effective_capabilities(p_mailbox_id)
+BEGIN
+    RETURN effective_capabilities(p_mailbox_id)
         || jsonb_build_object('offline',
              offline_effective_policy(p_mailbox_id, p_device_id));
-$$ LANGUAGE sql STABLE;
+END;
+$$ LANGUAGE plpgsql STABLE;

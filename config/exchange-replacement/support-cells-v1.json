@@ -15,6 +15,21 @@
       "registryVersion": 1,
       "setjoinRelease": "build-bound",
       "admission": "unassessed"
+    },
+    {
+      "id": "EXSE-CU1-ONPREM",
+      "productFamily": "Exchange Server SE",
+      "namedCU": "CU1",
+      "buildAllowlist": [],
+      "topology": "on_premises",
+      "directoryAuthority": "active_directory",
+      "powerShellRuntime": "windows_powershell_5_1",
+      "cloudAdapterVersion": "none",
+      "collectorVersion": "1",
+      "catalogVersion": 1,
+      "registryVersion": 1,
+      "setjoinRelease": "build-bound",
+      "admission": "unassessed"
     }
   ]
 }

@@ -13,6 +13,7 @@ use crate::ooxml::{
     parse_xml, part_text, P14_NS, PKG_REL_NS, PM_NS, R_NS, SECTION_EXT_URI,
 };
 use crate::slide::{self, ParsedShape};
+use crate::transition::SlideTransition;
 
 pub(crate) const PPTX_MAIN_CT: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
@@ -284,6 +285,7 @@ pub enum EditError {
     SlideIdSpaceExhausted,
     SlidePartSpaceExhausted,
     RelationshipIdSpaceExhausted,
+    InvalidEdit(String),
     Integrity(String),
 }
 
@@ -338,6 +340,7 @@ impl fmt::Display for EditError {
             Self::RelationshipIdSpaceExhausted => {
                 formatter.write_str("no unused presentation relationship id remains")
             }
+            Self::InvalidEdit(detail) => write!(formatter, "invalid edit: {detail}"),
             Self::Integrity(detail) => write!(formatter, "post-edit integrity check failed: {detail}"),
         }
     }
@@ -398,11 +401,13 @@ pub struct ShapeSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlideSnapshot {
+    pub animations: crate::AnimationTimeline,
     pub index: usize,
     pub id: SlideId,
     pub part: String,
     pub hidden: bool,
     pub shapes: Vec<ShapeSnapshot>,
+    pub transition: Option<SlideTransition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -530,11 +535,13 @@ pub(crate) struct Relationship {
 }
 
 pub(crate) struct SlideState {
+    pub animations: crate::AnimationTimeline,
     pub id: SlideId,
     pub rid: String,
     pub part: String,
     pub hidden: bool,
     pub shapes: Vec<ParsedShape>,
+    pub transition: Option<SlideTransition>,
     pub layout_target_raw: String,
 }
 
@@ -570,6 +577,7 @@ impl PresentationState {
                 .iter()
                 .enumerate()
                 .map(|(index, slide)| SlideSnapshot {
+                    animations: slide.animations.clone(),
                     index,
                     id: slide.id,
                     part: slide.part.clone(),
@@ -593,6 +601,7 @@ impl PresentationState {
                                 .collect(),
                         })
                         .collect(),
+                    transition: slide.transition.clone(),
                 })
                 .collect(),
             sections: self
@@ -1567,11 +1576,13 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
             first_layout_part = Some(layout_rel.resolved.clone());
         }
         slides.push(SlideState {
+            animations: parsed.animations,
             id: slide_id,
             rid,
             part,
             hidden: parsed.hidden,
             shapes: parsed.shapes,
+            transition: parsed.transition,
             layout_target_raw: layout_rel.target.clone(),
         });
     }

@@ -1,0 +1,36 @@
+BEGIN;
+SELECT plan(9);
+\ir _a03_shared.sql
+
+UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+VALUES('mail.external_send','A03 approval',1,'{"external":true,"recipient_domain":"outside.example"}',
+  true,jsonb_build_object('kind','named','user_id',:reviewer));
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))
+  #>>'{created,x,heldForApproval}','true','external message held');
+SELECT id AS req FROM approval_requests WHERE requester_user_id=:actor AND status='pending' \gset
+SELECT mail_delegation_admin_revoke(:reviewer,:s,:actor,'remove permission');
+SELECT mail_delegation_admin_grant(:reviewer,:s,:'personal','send_as','new grant');
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','reviewed'),'apply_failed','decision survives revoked replay');
+SELECT is((SELECT status FROM approval_requests WHERE id=:req),'apply_failed','failure stored');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:r),0::bigint,'no local release');
+SELECT is((SELECT count(*) FROM outbound_queue_hot WHERE mailbox_id=:s),0::bigint,'no external release');
+
+SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('denial',:'item'::jsonb));
+SELECT id AS denied_req,payload->>'p_source_message_id' AS denied_stage FROM approval_requests
+ WHERE requester_user_id=:actor AND status='pending' \gset
+SELECT is(mail_external_approval_decide(:denied_req,:reviewer,'deny','test'),'denied','inline denial completes');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:s AND id=:denied_stage),0::bigint,
+  'denial retires the exact inline stage');
+
+SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('expired',:'item'::jsonb));
+UPDATE approval_requests SET expires_at=now()-interval '1 second'
+ WHERE requester_user_id=:actor AND status='pending'
+ RETURNING id AS expired_req,payload->>'p_source_message_id' AS expired_stage \gset
+SELECT approval_expire_due();
+SELECT is((SELECT status FROM approval_requests WHERE id=:expired_req),'expired','inline hold expired');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:s AND id=:expired_stage),0::bigint,
+  'expiry retires the exact inline stage');
+
+SELECT * FROM finish();
+ROLLBACK;

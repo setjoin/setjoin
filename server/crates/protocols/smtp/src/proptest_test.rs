@@ -26,6 +26,20 @@ proptest! {
     #![proptest_config(cfg())]
 
     #[test]
+    fn esmtp_parameters_and_sasl_handle_arbitrary_text(text in ".{0,256}") {
+        use crate::{envelope::Envelope, framing::Transfer, oauth::Bearer};
+        let mail = Envelope::mail(&format!("FROM:<sender@example.test> {text}")).unwrap_or_default();
+        let _ = mail.rcpt(&format!("TO:<recipient@example.test> {text}"));
+        let _ = Envelope::mail(&format!("FROM:<{text}> SMTPUTF8"));
+        let _ = Bearer::parse("XOAUTH2", text.as_bytes());
+        let _ = Bearer::parse("OAUTHBEARER", text.as_bytes());
+        if let Ok(Transfer::Bdat { size, last }) = Transfer::parse("BDAT", &text, &mail, None) {
+            prop_assert!(size <= mail.size.unwrap_or(crate::framing::MAX_MESSAGE));
+            prop_assert!(size > 0 || last);
+        }
+    }
+
+    #[test]
     fn smtp_framing_command_and_data_never_panic_on_arbitrary_bytes(
         raw in proptest::collection::vec(any::<u8>(), 0..512),
     ) {

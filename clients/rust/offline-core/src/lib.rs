@@ -1,9 +1,17 @@
+pub mod a01;
+pub mod a02;
 pub mod blob;
 pub mod cipher;
+pub mod conflict;
+pub mod diagnostics;
 pub mod drive;
 pub mod migrations;
+pub mod multi_space;
+pub mod on_demand;
+pub mod restore;
 pub mod schema;
 pub mod store;
+pub mod transfer_policy;
 
 pub use store::OfflineError;
 
@@ -30,6 +38,8 @@ pub struct OfflineCore {
     // reaches open connections directly for the byte-plane import/fetch/push/
     // serve paths — it never re-keys or re-opens, only reads/writes rows.
     pub(crate) stores: Mutex<HashMap<String, (Connection, String)>>,
+    a01_workspace: a01::A01Workspace,
+    a02_owner: Mutex<Option<Arc<str>>>,
     /// Loopback render servers, one per app_key (drive.rs, ARCH-017). pub(crate).
     pub(crate) serves: Mutex<HashMap<String, drive::ServeHandle>>,
 }
@@ -51,6 +61,8 @@ impl OfflineCore {
             guard,
             registered,
             stores: Mutex::new(HashMap::new()),
+            a01_workspace: a01::A01Workspace::default(),
+            a02_owner: Mutex::new(None),
             serves: Mutex::new(HashMap::new()),
         })
     }
@@ -155,7 +167,16 @@ impl OfflineCore {
             | AuthAction::Insert { table_name }
             | AuthAction::Update { table_name, .. }
             | AuthAction::Delete { table_name } => {
-                if table_name.to_ascii_lowercase().starts_with("oc_attachment") {
+                let name = table_name.to_ascii_lowercase();
+                // A01/A02 owner-scoped cache, draft, outbox, and admission/license
+                // state are reachable only through the native fixed-SQL A01/A02
+                // APIs (which enforce owner/account/lock/license/send-right gates).
+                // Renderer SQL must not bypass those gates directly.
+                if name.starts_with("oc_attachment")
+                    || name.starts_with("a01_")
+                    || name.starts_with("a02_")
+                    || name == "mail_owners"
+                {
                     Authorization::Deny
                 } else {
                     Authorization::Allow
@@ -303,6 +324,10 @@ impl OfflineCore {
             .lock()
             .map_err(|_| OfflineError::Database("lock poisoned".into()))?;
         if let Some((conn, path)) = guard.remove(&app_key) {
+            if app_key == a01::MAIL_APP_KEY {
+                self.a01_workspace.invalidate(None);
+                self.invalidate_a02(None);
+            }
             drop(conn); // close before deleting
             wipe_db_files(&path)?;
         }

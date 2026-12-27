@@ -1,15 +1,17 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { migrationAccess } from '../../routes/settings/migration/migrationAccess';
 	import { goto } from '$app/navigation';
 	import { t } from '$lib/i18n';
 	import { requestTour } from '$lib/onboarding/tour.svelte';
 	import { focusTrap } from '$lib/actions/focusTrap';
-	import { adminConsoles as adminConsolesStore, user } from '$lib/stores/auth';
+	import { adminConsoles as adminConsolesStore, adminPermissions, user } from '$lib/stores/auth';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
 	import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
 	import { showToast } from '$lib/components/ui';
-	import { GUEST_APPS, RAIL_ADMIN, RAIL_APPS, type AdminConsoleId } from '$lib/nav/navConfig';
+	import { adminNavigation } from '$lib/admin/guard';
+	import { GUEST_APPS, RAIL_APPS, type AdminConsoleId } from '$lib/nav/navConfig';
 	import { formatShortcutById, isApplePlatform } from '$lib/shortcuts/registry';
 	import type { AppId } from '$lib/types/jmap';
 	import Icon, { type IconName } from './Icon.svelte';
@@ -54,6 +56,7 @@
 		calendar: ['calendar', 'events', 'schedule', '日历', '日程', 'kalender', 'termine'],
 		contacts: ['contacts', 'people', 'address book', '联系人', '通讯录', 'kontakte'],
 		tasks: ['tasks', 'todo', 'checklist', '任务', '待办', 'aufgaben'],
+		notes: ['notes', 'notebooks', '笔记', 'notizen'],
 		approvals: ['approvals', 'requests', 'workflow', '审批', 'genehmigungen'],
 		drive: ['drive', 'files', 'documents', 'cloud', '云盘', '文件', 'dateien'],
 		chat: ['chat', 'messages', 'channels', '聊天', '消息', 'nachrichten'],
@@ -207,8 +210,7 @@
 			action: () => onShowShortcuts?.(),
 		});
 
-		for (const admin of RAIL_ADMIN) {
-			if (!resolvedAdminConsoles.includes(admin.id)) continue;
+		for (const admin of adminNavigation(resolvedAdminConsoles, $adminPermissions).destinations) {
 			list.push({
 				label: t(`admin.console.${admin.id}`),
 				icon: admin.icon,
@@ -227,6 +229,18 @@
 			keywords: ['settings', 'preferences', '设置', '偏好', 'einstellungen'],
 			action: () => void goto('/settings'),
 		});
+
+		for (const path of ['notifications', 'about', 'migration']) {
+			if (path === 'migration' && (!hasMail || !$migrationAccess.ready || $migrationAccess.denied)) continue;
+			list.push({
+				label: t('shell.page.settings_' + path),
+				icon: 'Settings',
+				shortcut: '',
+				category: 'settings',
+				keywords: [path, 'settings', '设置', 'einstellungen'],
+				action: () => void goto('/settings/' + path),
+			});
+		}
 
 		if (hasMail) {
 			list.push({

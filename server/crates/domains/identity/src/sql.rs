@@ -1287,7 +1287,7 @@ pub const RP_ACCOUNT_L196: SqlContract = SqlContract {
 pub const RP_ACCOUNT_L218: SqlContract = SqlContract {
     id: "identity.rp_account_l218",
     domain: "identity",
-    sql: "SELECT u.id FROM users u WHERE u.enabled AND (lower(u.email)=lower($1) OR lower(u.ad_upn)=lower($1) OR EXISTS(SELECT 1 FROM aliases a JOIN mailboxes mb ON mb.id=a.mailbox_id WHERE mb.user_id=u.id AND lower(a.email)=lower($1))) AND identity_address_claim_count(lower($1))=1 AND NOT identity_address_quarantined(lower($1)) LIMIT 1",
+    sql: "SELECT u.id FROM public.users u WHERE u.enabled AND (lower(u.email)=lower($1) OR lower(u.ad_upn)=lower($1) OR EXISTS(SELECT 1 FROM public.aliases a JOIN public.mailboxes mb ON mb.id=a.mailbox_id WHERE mb.user_id=u.id AND lower(a.email)=lower($1))) AND public.identity_address_claim_count(lower($1))=1 AND NOT public.identity_address_quarantined(lower($1)) LIMIT 1",
     params: &[Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::WorkerBypass,

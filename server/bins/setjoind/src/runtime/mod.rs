@@ -1,6 +1,9 @@
 //! Run the selected setjoind listeners and supervised tasks under one shutdown deadline.
 
+mod ldap;
+mod ldap_paged_signer;
 pub mod routes;
+mod srs_hmac_signer;
 pub mod workers;
 
 use std::sync::Arc;
@@ -14,6 +17,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::activation::{Activated, SdNotify};
+use crate::exchange_runtime_boot::{ExchangeRuntimeBoot, ServiceBackend};
 use crate::{Config, Gateway, TrustedProxies};
 
 /// Default unified graceful shutdown drain budget across all active subsystems.
@@ -53,6 +57,10 @@ pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>, String
 /// Composition inputs for [`run_with_options`].
 pub struct RuntimeOptions {
     pub subsystems: Subsystems,
+    pub exchange_protocols: setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags,
+    /// Legacy provider alone cannot satisfy the TLS service preflight.
+    pub exchange_host_provider: Option<Arc<dyn crate::ExchangeHostProvider>>,
+    pub exchange_backend: Option<ServiceBackend>,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
     /// Use [`spawn_listen_hub`] so cancelling `shutdown` leaves LISTEN
     /// available until this runtime has drained its peers.
@@ -88,6 +96,9 @@ impl RuntimeOptions {
     ) -> Self {
         Self {
             subsystems,
+            exchange_protocols: Default::default(),
+            exchange_host_provider: None,
+            exchange_backend: None,
             auth_authority: None,
             listen_hub: None,
             activated,
@@ -146,20 +157,13 @@ pub async fn run_with_options(
         .filter(|s| !s.is_empty())
         .map(|dsn| AppPool::from_dsn(&dsn, 2).map_err(|e| e.0))
         .transpose()?;
-    configuration
-        .refresh_proxies(configuration_exec.as_ref())
-        .await;
-
     let listen = std::env::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8090".into());
     let trusted = std::env::var("GATEWAY_TRUSTED_PROXIES").unwrap_or_default();
-    let activated = options.activated;
+    let has_https = options.activated.https.is_some();
     if subsystems.http {
-        crate::tls_runtime::guard_activation(
-            &|name| std::env::var(name).ok(),
-            activated.https.is_some(),
-        )?;
+        crate::tls_runtime::guard_activation(&|name| std::env::var(name).ok(), has_https)?;
     }
-    let tls_frontend = if subsystems.http && activated.https.is_some() {
+    let tls_frontend = if subsystems.http && has_https {
         let verifier = crate::tls_runtime::client_verifier(configuration_exec.as_ref()).await?;
         Some(
             setjoin_tls::Frontend::from_env_with_client_verifier(
@@ -173,6 +177,13 @@ pub async fn run_with_options(
     } else {
         None
     };
+
+    let backend = options.exchange_backend.take();
+    let exchange = ExchangeRuntimeBoot::prepare(&mut options, tls_frontend.as_ref(), backend)?;
+    let activated = options.activated;
+    configuration
+        .refresh_proxies(configuration_exec.as_ref())
+        .await;
 
     let federation = if subsystems.protocols {
         setjoin_federation::runtime::Runtime::prepare(activated.federation, &|name| {
@@ -614,6 +625,11 @@ pub async fn run_with_options(
         storage.recover().await;
     }
 
+    let gal_config = if subsystems.protocols {
+        ldap::configure(configuration_exec.as_ref()).await?
+    } else {
+        None
+    };
     let imap_on = subsystems.protocols && (activated.imap.is_some() || activated.imaps.is_some());
     let smtp_protocols = if subsystems.protocols {
         crate::smtp_runtime::active_protocols(
@@ -627,6 +643,9 @@ pub async fn run_with_options(
     let mut security_protocols = Vec::new();
     if imap_on {
         security_protocols.push("imap");
+    }
+    if gal_config.is_some() {
+        security_protocols.push("ldap");
     }
     security_protocols.extend(smtp_protocols);
 
@@ -648,7 +667,7 @@ pub async fn run_with_options(
         .await
         {
             Ok((gate, watchers)) => (Some(gate), Some(watchers)),
-            Err(error) if !imap_on => {
+            Err(error) if !imap_on && gal_config.is_none() => {
                 eprintln!("threat gate unavailable: {error}");
                 (None, None)
             }
@@ -721,7 +740,7 @@ pub async fn run_with_options(
             .and_then(|l| l.local_addr().ok())
             .map(|a| a.to_string())
             .unwrap_or_else(|| listen.clone());
-        let (route_table, edge_limit) = routes::build(
+        let (mut route_table, edge_limit) = routes::build(
             &settings,
             routes::RouteDeps {
                 approval_key,
@@ -782,6 +801,10 @@ pub async fn run_with_options(
                 .parse()
                 .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?;
         }
+        if let Some(boot) = &exchange {
+            boot.bind_report(&mut route_table);
+        }
+        // Only ExchangeRuntimeBoot installs protocols on its TLS copy.
         let mut gateway = Gateway::new(config, route_table)?
             .with_http_limits(http_limits)
             .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?
@@ -845,6 +868,21 @@ pub async fn run_with_options(
         None
     };
 
+    let gal = if let Some(config) = gal_config {
+        config
+            .start(
+                shared_tx_factory.as_ref(),
+                options.worker_pool.as_ref(),
+                threat_gate.clone(),
+                session_worker
+                    .as_ref()
+                    .map(|(denylist, _)| denylist.as_ref()),
+                options.listen_hub.as_ref(),
+            )
+            .await?
+    } else {
+        None
+    };
     let imap = if subsystems.protocols {
         crate::imap_runtime::start_with_tx_factory(
             activated.imap,
@@ -1399,6 +1437,17 @@ pub async fn run_with_options(
             ("federation-residue-reap", Ok(()))
         });
     }
+    if let Some(runtime) = gal {
+        let rx = watch_stop_rx.clone();
+        let stop = root_stop.clone();
+        bg_tasks.spawn(async move {
+            let result = runtime.run(rx).await;
+            if result.is_err() {
+                stop.cancel();
+            }
+            ("ldap-listener", result)
+        });
+    }
     if let Some(runtime) = imap {
         let rx = watch_stop_rx.clone();
         bg_tasks.spawn(async move {
@@ -1462,23 +1511,22 @@ pub async fn run_with_options(
     // Serve HTTP/HTTPS (or wait for shutdown when HTTP subsystem is disabled).
     let serve_stop = root_stop.clone();
     let serving = async move {
-        match (gateway_opt, http_listener, activated.https, tls_frontend) {
-            (Some(gateway), Some(listener), Some(https), Some(frontend)) => {
-                let tls_gateway = gateway.clone();
-                tokio::join!(
-                    gateway.serve_until(listener, serve_stop.clone().cancelled_owned()),
-                    tls_gateway.serve_tls_until(https, frontend, serve_stop.cancelled_owned()),
-                );
-            }
-            (Some(gateway), Some(listener), _, _) => {
-                gateway
-                    .serve_until(listener, serve_stop.cancelled_owned())
-                    .await;
-            }
-            _ => {
-                serve_stop.cancelled().await;
-            }
-        }
+        let (Some(gateway), Some(listener)) = (gateway_opt, http_listener) else {
+            return serve_stop.cancelled().await;
+        };
+        let tls_gateway = gateway.clone();
+        tokio::join!(
+            gateway.serve_until(listener, serve_stop.cancelled()),
+            async {
+                if let Some(boot) = exchange {
+                    boot.serve_until(tls_gateway, serve_stop.cancelled()).await;
+                } else if let (Some(https), Some(frontend)) = (activated.https, tls_frontend) {
+                    tls_gateway
+                        .serve_tls_until(https, frontend, serve_stop.cancelled())
+                        .await;
+                }
+            },
+        );
     };
     tokio::pin!(serving);
     let mut serving_done = false;

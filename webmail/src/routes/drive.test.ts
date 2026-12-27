@@ -147,7 +147,7 @@ describe('Drive App', () => {
 		expect(quotaBar).toBeTruthy();
 	});
 
-	it('a BZ148 quota-exceeded upload error surfaces drive.upload.quotaExceeded in an aria-live=polite region', async () => {
+	it('reports a BZ148 quota error outside the polite notice banner', async () => {
 		const { uploadFile } = await import('$lib/drive/upload');
 		const { DriveError } = await vi.importActual<typeof import('$lib/drive/api')>('$lib/drive/api');
 		vi.mocked(uploadFile).mockRejectedValue(new DriveError({ status: 413, code: 'BZ148', detail: 'space quota exceeded' }));
@@ -161,11 +161,12 @@ describe('Drive App', () => {
 		Object.defineProperty(fileInput, 'files', { value: [file], configurable: true });
 		await fireEvent.change(fileInput);
 
-		// The message surfaces in TWO places by design (the aria-live banner AND
-		// the per-file upload-tray item) — scope to the live region specifically.
-		const liveRegion = container.querySelector('.drive-app__banner[aria-live="polite"]') as HTMLElement;
-		expect(liveRegion).toBeTruthy();
-		await waitFor(() => expect(liveRegion).toHaveTextContent(t('drive.upload.quotaExceeded')));
+		// The per-file upload tray also shows the error. Check the page alert.
+		await waitFor(() => {
+			const alert = container.querySelector('.drive-app__error [role="alert"]');
+			expect(alert).toHaveTextContent(t('drive.upload.quotaExceeded'));
+			expect(alert?.closest('[aria-live="polite"]')).toBeNull();
+		});
 	});
 
 	it('a BZ149 hard-lock error on "upload new version" offers save-as-branch; confirming creates a branch then re-uploads with its id', async () => {
@@ -266,6 +267,9 @@ describe('Drive App', () => {
 		vi.mocked(uploadFile).mockResolvedValue({ versionId: 900, conflict: false, branchId: null, headVersionId: 900, wormPending: true });
 
 		const { container } = await renderAsUser(DriveApp);
+		const banner = container.querySelector('.drive-app__banner[aria-live="polite"]');
+		expect(banner).toBeInTheDocument();
+		expect(banner?.textContent).toBe('');
 		await waitFor(() => expect(screen.getByText('Quality Records')).toBeInTheDocument());
 		await fireEvent.click(screen.getByText('Quality Records'));
 		await waitFor(() => expect(container.querySelector('input[type="file"][multiple]')).toBeTruthy());
@@ -277,6 +281,8 @@ describe('Drive App', () => {
 		await fireEvent.input(screen.getByLabelText(t('drive.version.changeNotePrompt')), { target: { value: 'note' } });
 		await fireEvent.click(screen.getByRole('button', { name: t('drive.version.changeNoteSave') }));
 
-		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(t('drive.version.wormPendingBanner')));
+		await waitFor(() => expect(banner).toHaveTextContent(t('drive.version.wormPendingBanner')));
+		expect(screen.getByRole('status')).toBe(banner);
+		expect(container.querySelector('.drive-app__error')).toBeNull();
 	});
 });

@@ -8,7 +8,7 @@
 -- read is scoped by r.mailbox_id = p_mailbox_id (the mailbox id). The foreign-row
 -- test proves another mailbox's reminders never leak.
 BEGIN;
-SELECT plan(9);
+SELECT plan(21);
 
 CREATE TEMP TABLE _rg AS
   SELECT mk_account('rgA') AS mbA, mk_account('rgB') AS mbB;
@@ -76,5 +76,84 @@ SELECT is(
   (SELECT jmap_reminder_state::TEXT FROM mailboxes WHERE id = (SELECT mbA FROM _rg)),
   'the envelope state mirrors mailboxes.jmap_reminder_state');
 
+-- Run the request calls with forced isolation and divergent actor/mailbox IDs.
+SELECT mba AS mb, user_id AS actor FROM _rg JOIN mailboxes ON id = mba \gset
+SELECT is((SELECT count(*) FROM pg_class WHERE relrowsecurity AND relforcerowsecurity
+  AND oid IN ('tasks'::regclass,'reminders'::regclass,'scheduled_actions'::regclass,'messages'::regclass)),
+  4::bigint, 'all four tables keep forced RLS');
+SELECT ok(has_table_privilege('setjoin_app','scheduled_actions','INSERT')
+  AND has_table_privilege('setjoin_app','scheduled_actions','DELETE')
+  AND has_table_privilege('setjoin_app','reminders','UPDATE'), 'request grants remain present');
+
+-- Repeat the migration ACL assertions after the reducer and privilege reloads.
+SELECT ok(NOT has_schema_privilege('setjoin_worker','public','CREATE'),
+  'temporary schema grant was withdrawn');
+SELECT is((SELECT count(*) FROM pg_catalog.pg_proc p WHERE p.oid IN (
+    'public.scan_due_reminders()'::regprocedure,
+    'public.scheduled_action_remind(public.scheduled_actions)'::regprocedure,
+    'public.mail_work_outbox_dispatch_internal(bigint)'::regprocedure)
+  AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+  AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+  AND NOT EXISTS (SELECT FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner)))
+                  WHERE grantee=0 AND privilege_type='EXECUTE')),
+  3::bigint, 'only the worker runtime may scan or dispatch');
+SELECT is((SELECT count(*) FROM pg_catalog.pg_proc p WHERE p.oid IN (
+    'public.task_assignee_set_status(bigint,bigint,text)'::regprocedure,
+    'public.mail_work_outbox_dispatch_internal(bigint)'::regprocedure)
+  AND p.prosecdef AND p.proowner='setjoin_worker'::regrole
+  AND p.proconfig=ARRAY['search_path=pg_catalog, public']
+  AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=(p.proname='task_assignee_set_status')),
+  2::bigint, 'definers retain worker ownership, pinned paths and distinct caller grants');
+
+-- Capture the partition access path for PG17 review. EXPLAIN on the
+-- outer PL/pgSQL call alone would hide this join.
+CREATE FUNCTION pg_temp.flag_join_plan(p_mailbox_id bigint) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+  v_line text;
+  v_plan text := '';
+BEGIN
+  FOR v_line IN EXECUTE $query$
+    EXPLAIN (ANALYZE, COSTS OFF, BUFFERS)
+    SELECT m.subject FROM public.reminders r INNER JOIN public.messages m
+      ON m.id=r.source_id AND m.mailbox_id=$1 AND m.is_flagged AND NOT m.is_deleted
+    WHERE r.mailbox_id=$1 AND r.source_type='flag' AND r.dismissed_at IS NULL
+      AND r.fired_at IS NOT NULL AND (r.snoozed_until IS NULL OR r.snoozed_until <= now())
+    ORDER BY r.fire_at DESC, r.id DESC LIMIT 100
+  $query$ USING p_mailbox_id LOOP
+    v_plan := v_plan || v_line || chr(10);
+  END LOOP;
+  RETURN v_plan;
+END;
+$$;
+INSERT INTO messages (mailbox_id,folder_id,message_id,subject,from_addr,size_bytes,thread_id,raw_ref,received_at,is_flagged)
+VALUES (:mb,get_tag_id('Inbox',:mb),'<flag@rg.test>','Live subject','a@rg.test',10,'flag-rg','s3://flag-rg',now(),true)
+RETURNING id AS msg \gset
+INSERT INTO reminders(mailbox_id,source_type,source_id,fire_at,fired_at,title)
+VALUES (:mb,'flag',:msg,now(),now(),'Follow up');
+
+CREATE FUNCTION pg_temp.reminder_requests(p_actor bigint,p_mb bigint) RETURNS SETOF text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $test$
+BEGIN
+  IF current_user <> 'setjoin_app' OR NOT pg_catalog.row_security_active('public.reminders'::regclass) THEN
+    RAISE EXCEPTION 'expected constrained request role';
+  END IF;
+  PERFORM set_config('app.current_user_id', p_actor::text, true);
+  PERFORM set_config('app.current_mailbox_id', p_mb::text, true);
+  RETURN NEXT diag(pg_temp.flag_join_plan(p_mb));
+  RETURN NEXT is(reminders_get(p_mb,1,ARRAY['flag']) #>> '{list,0,title}', 'Live subject', 'RLS allows live owner subject');
+  RETURN NEXT is(reminders_get(p_mb, 1, ARRAY['event']) #>> '{list,0,id}', '8705',
+  'scope filtering precedes LIMIT even with a more recent task');
+  RETURN NEXT throws_ok(format($$SELECT reminder_dismiss(%s,8701,ARRAY['event'])$$, p_mb),
+  'BZ038', NULL, 'disallowed dismiss is indistinguishable from a missing ID');
+  RETURN NEXT throws_ok(format($$SELECT reminder_snooze(%s,8701,now()+interval '1 hour',ARRAY['event'])$$, p_mb),
+  'BZ038', NULL, 'disallowed snooze is indistinguishable from a missing ID');
+  RETURN NEXT is(reminder_dismiss_all(p_mb, ARRAY['event'])->>'dismissed', '2', 'only allowed sources dismissed');
+  RETURN NEXT is(reminders_get(p_mb, 1, ARRAY['task']) #>> '{list,0,id}', '8701', 'disallowed task unchanged');
+  RETURN NEXT is(reminder_snooze(p_mb,8701,now()+interval '1 hour',ARRAY['task'])->>'snoozed', 'true',
+  'request role can enqueue a scoped wakeup');
+END;
+$test$;
+ALTER FUNCTION pg_temp.reminder_requests(bigint,bigint) OWNER TO setjoin_app;
+SELECT * FROM pg_temp.reminder_requests(:actor,:mb);
 SELECT * FROM finish();
 ROLLBACK;

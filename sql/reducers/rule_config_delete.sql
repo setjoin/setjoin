@@ -60,7 +60,7 @@ BEGIN
                )
             RETURNING r.mailbox_id,
                       r.is_transport_rule,
-                      jsonb_build_object('name', r.name, 'mailbox_id', r.mailbox_id,
+                      jsonb_build_object('mailbox_id', r.mailbox_id,
                                          'is_transport_rule', r.is_transport_rule)
               INTO v_mailbox_id, v_is_transport, v_before;
 

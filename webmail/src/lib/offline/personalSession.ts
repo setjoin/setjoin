@@ -11,16 +11,17 @@ import { parsePreviewProjection } from './e5AdminPreview';
 import { MAIL_SCHEMA_VERSION } from './migrations';
 import { metadataHostCurrent, metadataOnlyHost } from './metadataBridge';
 
+import { rotateLoginActivity } from './mailLogin';
+export { mailLoginGeneration, mailLoginSignal } from './mailLogin';
+
 const MAIL = 'urn:ietf:params:jmap:mail';
 const VENDOR = 'urn:setjoin:params:jmap:mail';
 const SUBMISSION = 'urn:ietf:params:jmap:submission';
-const login = writable(0);
 const metadataCredentials = writable(0);
 const revoked = writable(0);
 const leaseStore = writable<PersonalLease | null>(null);
 const issues = writable(0);
 const issueView = writable<number | null>(0);
-export const mailLoginGeneration = readonly(login);
 export const metadataCredentialRevision = readonly(metadataCredentials);
 export const mailAuthorityRevision = readonly(revoked);
 export const personalLease = readonly(leaseStore);
@@ -49,12 +50,6 @@ function loginHistory() {
 let pairing = loginHistory();
 
 let generation = 0;
-let loginActivity = new AbortController();
-
-/** Cancel unfinished auth work at teardown, including a deferred proof. */
-export function mailLoginSignal(): AbortSignal {
-	return loginActivity.signal;
-}
 
 let credentials = 0;
 let readGeneration = 0;
@@ -175,9 +170,18 @@ export function revokeMailPolicy(): void {
 	clearMailPolicy();
 }
 
+// Only opaque reminder IDs and firing instants are persisted in this tab.
+export function reminderSessionKey(): string | null {
+	return principal?.userId && !principal.impersonating
+		? `setjoin.reminders.seen.${principal.userId}` : null;
+}
+
 export function endMailLogin(): void {
-	const expired = loginActivity;
-	loginActivity = new AbortController();
+	const key = reminderSessionKey();
+	if (key) {
+		try { sessionStorage.removeItem(key); } catch { /* Storage unavailable. */ }
+	}
+	const publish = rotateLoginActivity();
 	generation++;
 	principal = null;
 	pairing = loginHistory();
@@ -188,8 +192,7 @@ export function endMailLogin(): void {
 	// Synchronous control listeners must already see withdrawn proofs and
 	// a closed personal lease, even before the next layout effect runs.
 	controls.set(null);
-	login.set(generation);
-	expired.abort();
+	publish(generation);
 }
 
 export function updateMailIdentity(profile: Profile, online: boolean, impersonating: boolean): void {

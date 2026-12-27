@@ -13,6 +13,7 @@ impl<'a> Call<'a> {
                 "Task/get" => "properties must be an array of strings",
                 "Task/query" => "limit must be an integer",
                 "Task/changes" => "sinceState must be a string",
+                "Task/set" if self.args["create"].is_object() => "dueAt must be RFC 3339",
                 "Task/set" => "destroy[0] must be a string",
                 "TaskComment/get" => "invalid taskId",
                 "TaskComment/set" => "comment body is required",
@@ -43,7 +44,7 @@ impl<'a> Call<'a> {
                 let mut task = json!({"id":id.to_string(),"title":row["title"],"description":null,
                     "status":"needs-action","priority":0,"startAt":null,"dueAt":null,"reminderAt":null,"completedAt":null,
                     "assigneeUserId":null,"assigneeEmail":null,"assigneeName":null,"parentId":null,
-                    "linkedMessageId":null,"linkedEventId":null,"categories":[],"recurrenceRule":null,
+                    "linkedMessageId":null,"linkedMessageReceivedAt":null,"linkedEventId":null,"categories":[],"recurrenceRule":null,
                     "sortOrder":0,"checklist":[],"createdAt":row["created_at"],"updatedAt":row["updated_at"]});
                 if shared {
                     let owner = e.mailbox(m)?;
@@ -117,13 +118,15 @@ impl<'a> Call<'a> {
         let id = generated_id(&task)?;
         let timestamp = e.stamp(&task["created_at"])?;
         let n = if self.step == Step::Repeat { 2 } else { 1 };
-        e.insert(
-            "tasks",
-            json!({"id":id}),
-            json!({"mailbox_id":mailbox,"list_id":list,
+        let mut fields = json!({"mailbox_id":mailbox,"list_id":list,
             "title":title,"status":"needs-action","priority":0,"categories":[],"checklist":[],
-            "jmap_state":n,"sort_order":n,"created_at":timestamp,"updated_at":timestamp}),
-        )?;
+            "jmap_state":n,"sort_order":n,"created_at":timestamp,"updated_at":timestamp});
+        if self.case.name == "task-set-offsets" {
+            fields["start_at"] = json!("2030-02-02T00:00:00+00:00");
+            fields["due_at"] = json!("2030-02-02T02:00:00+00:00");
+            fields["reminder_at"] = json!("2030-02-02T01:00:00+00:00");
+        }
+        e.insert("tasks", json!({"id":id}), fields)?;
         let state = e.journal(mailbox, "Task", id, "created", None)?;
         let result = if let Some(list) = list {
             let seq = self.list_push(e, list, Some(id))?;

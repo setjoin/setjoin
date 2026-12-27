@@ -15,7 +15,9 @@ as `$3`. The audit action catalog checks the actor even when the target is zero.
 The ten routes under `/me/sharing` and `/admin/sharing` use
 [`DriveRoute`](../../http-adapters/src/drive.rs). Self-service derives ownership
 from the active principal and live primary mailbox, including on a concurrent
-mailbox change. Request identity fields cannot change that scope. Admin actions
+mailbox change. The self-service delegate list covers only the primary mailbox,
+matching grant and revoke. Admin oversight lists all owned mailboxes.
+Request identity fields cannot change that scope. Admin actions
 check current, unexpired permissions and the applicable domain scope. Sharing
 audit reads require permission.
 
@@ -90,6 +92,15 @@ Unconfigured preview storage returns 503 before writing an audit event.
 `app.current_user_id`. The [HTTP adapter](../../http-adapters/src/drive/b.rs)
 handles versions, branches, history, Office, exports, search, audit, alarms,
 activity and trash. The native-token route uses the identity signer.
+
+Version listing uses `drive_file_versions_list` through the scoped read
+pipeline. Authorized empty lists return HTTP 200. Missing or inaccessible
+versions, history and original content return the Drive HTTP 404 problem
+with code `BZ139`. The content reducer still returns SQL NULL for absent
+metadata. The HTTP adapter projects that absence without a storage read.
+Version authors may lack a display name. Save and restore keep HTTP 201
+for both creation and replay. Use `headVersionId` for subsequent main saves
+even if the receipt identifies an older version or a conflict branch.
 
 [Version checkouts](../../../../sql/DOX.md#drive-version-checkouts) apply to
 the exact file and ref. A null branch ID means main. A live hard checkout

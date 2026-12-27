@@ -1599,7 +1599,7 @@ async fn agent_read_mail_and_calendar_end_to_end() {
         .unwrap();
     assert_eq!(carol_denied.status(), 404);
 
-    // Freebusy with sharing.defaults ON: Bob sees busy intervals, Carol ('none') gets empty intervals.
+    // Freebusy with sharing.defaults ON: Bob sees busy intervals, Carol ('none') gets incomplete coverage.
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'sharing.defaults'",
@@ -1648,10 +1648,8 @@ async fn agent_read_mail_and_calendar_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert!(carol_fb["entries"][0]["intervals"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert_eq!(carol_fb["entries"], json!([]));
+    assert_eq!(carol_fb["truncated"], true);
 
     // 8. Verify metadata-only agent_audit_log recorded every read and zero sensitive bodies leaked.
     let alice_audit: Value = client

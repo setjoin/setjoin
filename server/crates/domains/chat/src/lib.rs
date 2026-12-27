@@ -1,9 +1,44 @@
 //! F12 administrative compliance authority and user chat contracts.
 #![forbid(unsafe_code)]
 
+pub mod bot_slash_cmd_guard;
+pub mod channel_export_plan;
+pub mod channel_federation_policy;
+pub mod channel_invite_link_guard;
+pub mod channel_retention_guard;
+pub mod channel_topic_sanitize_guard;
 pub mod channels;
+pub mod chat_lifecycle_facade;
+pub mod direct_msg_block_guard;
+pub mod edit_history_guard;
+pub mod file_preview_mime_guard;
+pub mod guest_expiry_sweep;
+pub mod guest_invite_fence;
 pub mod members;
+pub mod mention_fanout_guard;
+pub mod message_edit_ledger;
+pub mod message_rate_guard;
+pub mod offline_sync;
+pub mod outbound_webhook_guard;
+pub mod pin_limit_guard;
+pub mod pinned_msg_quota_guard;
+pub mod presence_typing_policy;
+pub mod reaction_emoji_cap_guard;
+pub mod reaction_pin_policy;
+pub mod reaction_rate_guard;
+pub mod retention_purge_fence;
+pub mod retention_purge_plan;
+pub mod slash_rate_guard;
 pub mod sql;
+pub mod thread_depth_budget;
+pub mod thread_lock_acl_guard;
+pub mod thread_reply_depth_cap;
+pub mod thread_summary;
+pub mod thread_unread_cursor;
+pub mod upload_scan_gate;
+pub mod webhook_egress_guard;
+pub mod webhook_replay_guard;
+pub mod webhook_token_rotate_guard;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};

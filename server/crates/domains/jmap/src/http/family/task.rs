@@ -1,8 +1,8 @@
 //! #373 Task/* and TaskComment/* (frozen Go tasks.go).
 use super::args::{decode, Kind};
 use super::seam::{
-    not_found, parse_id_list, read, read_sql, resolve, set_batch, set_sql, since_state, write,
-    write_sql, Sql, Type,
+    not_found, parse_id_list, parse_rfc3339, read, read_sql, resolve, set_batch, set_sql,
+    since_state, write, write_sql, Sql, Type,
 };
 use super::{parse_id, Answer, Cx, Gate, Method, MethodError, Reply};
 
@@ -98,6 +98,38 @@ fn task_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     })
 }
 
+fn validate_dates(value: &serde_json::Value, names: &[&str]) -> Result<(), MethodError> {
+    for name in names {
+        if let Some(date) = value.get(*name).filter(|date| !date.is_null()) {
+            if date.as_str().and_then(parse_rfc3339).is_none() {
+                return Err(MethodError::new(
+                    "invalidArguments",
+                    &format!("{name} must be RFC 3339"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_task_dates(raw: Option<&str>) -> Result<(), MethodError> {
+    if let Some(serde_json::Value::Object(items)) = raw.and_then(|s| serde_json::from_str(s).ok()) {
+        for item in items.values() {
+            validate_dates(
+                item,
+                &[
+                    "startAt",
+                    "dueAt",
+                    "reminderAt",
+                    "completedAt",
+                    "linkedMessageReceivedAt",
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn task_query<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
@@ -119,6 +151,9 @@ fn task_query<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             i32::try_from(args.int("position")).map_err(|_| MethodError::server_fail())?;
         let limit = limit as i32;
         let filter = args.raw("filter");
+        if let Some(value) = filter.and_then(|s| serde_json::from_str(s).ok()) {
+            validate_dates(&value, &["beforeDue", "afterDue"])?;
+        }
         let sort = args.raw("sort");
         let raw = read(
             cx,
@@ -168,6 +203,8 @@ fn task_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
+        validate_task_dates(args.raw("create"))?;
+        validate_task_dates(args.raw("update"))?;
         let raw = set_batch(
             cx,
             &scope,

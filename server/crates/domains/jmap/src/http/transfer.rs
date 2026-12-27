@@ -206,17 +206,9 @@ impl JmapCommands {
             return fail(403, "attachment transfer is not allowed by current policy");
         }
         let generation = format!("{:x}", Sha256::digest(raw.as_bytes()));
-        let primary_mailbox = Some(mailbox.get());
-        if !super::download_allowed(
-            &services.worker,
-            tx,
-            &user,
-            primary_mailbox,
-            &args.account,
-            &args.hash,
-        )
-        .await
-        .unwrap_or(false)
+        if !super::download_allowed(&services.worker, &user, &args.account, &args.hash)
+            .await
+            .unwrap_or(false)
         {
             return plain404(ctx, id);
         }

@@ -14,6 +14,8 @@ from pathlib import Path
 import all_mail_admission
 import all_mail_upgrade as all_mail
 import calendar_schedule_upgrade as scheduling
+import rule_audit_admission
+import rule_audit_upgrade as rule_audit
 import compliance_hold as hold
 import deleted_retention as retention
 import mailbox_entitlement as mailbox
@@ -148,6 +150,7 @@ def load_owned_catalog(
     dsn,
     catalog,
     *,
+    v002_routines=False,
     v002_wrapper=False,
     v003_hold=False,
     v004_adapters=False,
@@ -155,6 +158,7 @@ def load_owned_catalog(
     v006_retention=False,
     calendar_predecessor=False,
     mail_predecessor=False,
+    rule_predecessor=False,
 ):
     # Build the requested prefix using the installer's dedicated DDL ownership.
     # Canonical reducers supply the baseline and fixture deltas ship their
@@ -181,6 +185,10 @@ def load_owned_catalog(
         if catalog[-1][0] != 9:
             raise AssertionError("V010 bootstrap needs an empty V009 catalog")
         all_mail_admission.bootstrap(dsn)
+    if rule_predecessor:
+        if catalog[-1][0] != 10:
+            raise AssertionError("V011 bootstrap needs an empty V010 catalog")
+        rule_audit_admission.bootstrap(dsn)
     if v002_wrapper and catalog[-1][0] == 2:
         mailbox.bootstrap(dsn)
     if v003_hold and catalog[-1][0] == 3:
@@ -204,22 +212,47 @@ def load_owned_catalog(
         stdout=subprocess.DEVNULL,
         check=True,
     )
+
+    # HEAD replay also replaces helpers on prefixes without a legacy wrapper
+    # or SCIM writer. Restore those helpers without reviving retired entry points.
+    before_v020 = catalog[-1][0] < 20 <= CATALOG[-1][0]
+
+    def restore_predecessor(path, include_legacy):
+        if include_legacy:
+            load("--single-transaction", "--file", str(path))
+        elif before_v020:
+            _, helpers = path.read_text(encoding="utf-8").split(
+                "-- Pre-V020 helpers retained after the retirement."
+            )
+            load("--single-transaction", stdin=helpers)
+
+    restore_predecessor(mailbox.ROUTINES_PREDECESSOR, v002_routines)
+    if before_v020 and not v002_routines:
+        # V003+ preimages have always used the Notes-era gate after replay.
+        gate = mailbox.routine_definition(
+            mailbox.V012.read_text(encoding="utf-8"), mailbox.ENTITLEMENT_SIG
+        )
+        load(stdin=gate.group())
     if v002_wrapper:
         load("--single-transaction", "--file", str(mailbox.PREDECESSOR))
     if v003_hold:
         load("--single-transaction", "--file", str(hold.PREDECESSOR))
     if v004_adapters:
         load("--single-transaction", "--file", str(adapters.PREDECESSOR))
-    if v005_identity:
-        load("--single-transaction", "--file", str(identity.PREDECESSOR))
+    restore_predecessor(identity.PREDECESSOR, v005_identity)
     load(stdin=local)
     if v006_retention:
         # Restore V006 grants after the current worker-only provisioning pass.
         load("--single-transaction", "--file", str(retention.PREDECESSOR))
+    if catalog[-1][0] < 19:
+        for definition in scheduling.replay_pre_v019():
+            load(stdin=definition)
     if calendar_predecessor:
         load("--single-transaction", "--file", str(scheduling.PREDECESSOR))
     if mail_predecessor:
         load("--single-transaction", "--file", str(all_mail.PREDECESSOR))
+    if rule_predecessor:
+        load("--single-transaction", "--file", str(rule_audit.PREDECESSOR))
     # Narrow handover of the freshly replayed fixture. Preserve extension
     # members and the worker-owned definers installed by provisioning.
     load(
@@ -394,8 +427,10 @@ def exercise_upgrades(binary, dsn, pending, exercise):
     v008 = product and len(CATALOG) >= 8
     v009 = product and len(CATALOG) >= 9
     v010 = product and len(CATALOG) >= 10
+    v011 = product and len(CATALOG) >= 11
     prefixes = []
     if product:
+        mailbox.check_sources(v012=len(CATALOG) >= 12)
         prefixes.append(CATALOG[:2])
         fresh = mailbox.snapshot(dsn)["routines"]
         assert len(fresh) == 5 and all(r[0] != "check_app_entitlement" for r in fresh)
@@ -428,6 +463,11 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             raise AssertionError("V010 catalog mismatch")
         all_mail.check_sources()
         prefixes.append(CATALOG[:9])
+    if v011:
+        if CATALOG[10] != (11, rule_audit.MIGRATION.name):
+            raise AssertionError("V011 catalog mismatch")
+        rule_audit.check_sources()
+        prefixes.append(CATALOG[:10])
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]
@@ -468,7 +508,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             # on the immediate predecessor of each retirement.
             trials = ((True, [], apply),) if start == 1 else paths
             for historical, checks, success in trials:
-                wrapper = product and start <= 2 and historical
+                old_entitlements = product and start <= 2
+                wrapper = old_entitlements and historical
                 legacy = v004 and (start < 3 or (start == 3 and historical))
                 # V001 supplies the backfill even with current-only V004
                 # replay. Restore the two adapters on both V002/V003 inputs.
@@ -478,9 +519,11 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                 old_retention = check_retention and historical
                 check_scheduling = (v008 and start == 7) or (v009 and start == 8)
                 check_mail = v010 and start == 9
+                check_rule = v011 and start == 10
                 load_owned_catalog(
                     dsn,
                     prefix,
+                    v002_routines=old_entitlements,
                     v002_wrapper=wrapper,
                     v003_hold=legacy,
                     v004_adapters=old_adapters,
@@ -488,6 +531,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     v006_retention=old_retention,
                     calendar_predecessor=check_scheduling and historical,
                     mail_predecessor=check_mail and historical,
+                    rule_predecessor=check_rule and historical,
                 )
                 check_catalog(dsn, prefix)
                 if product:
@@ -533,6 +577,14 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                             all_mail_admission.exercise(
                                 owner, "", "operator lock unavailable"
                             )
+                if check_rule:
+                    rules_pre = rule_audit.snapshot(dsn, version=10, historical=historical)
+                    if historical:
+                        rule_audit_admission.installed(owner)
+                        with advisory_lock(dsn, 21840):
+                            rule_audit_admission.exercise(
+                                owner, "", "operator lock unavailable"
+                            )
                 for case in [*checks, success]:
                     check_catalog(dsn, prefix)
                     step = dict(case, schema_from=start)
@@ -560,6 +612,11 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         step["all_mail_query_oid"] = inbox["routines"][
                             "jmap_email_query"
                         ]["oid"]
+                    if check_rule and case.get("schema_fault"):
+                        step["rule_audit_oids"] = {
+                            name: data["oid"]
+                            for name, data in rules_pre["routines"].items()
+                        }
                     exercise(step, owner)
                     applied = case is success
                     if product:
@@ -575,7 +632,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         assert retained["routines"] == original["routines"]
                         assert retained["data"] == original["data"]
                     if v006:
-                        identity.verify_step(dsn, people, applied)
+                        identity.verify_step(dsn, people, versions if applied else [])
                     if check_retention:
                         retention.verify_step(
                             dsn, mail, legacy=old_retention, applied=applied
@@ -592,6 +649,14 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         all_mail.verify_step(
                             dsn,
                             inbox,
+                            historical=historical,
+                            applied=applied,
+                            latest=CATALOG[-1][0],
+                        )
+                    if check_rule:
+                        rule_audit.verify_step(
+                            dsn,
+                            rules_pre,
                             historical=historical,
                             applied=applied,
                             latest=CATALOG[-1][0],
@@ -615,6 +680,12 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     if all_mail.snapshot(dsn, version=CATALOG[-1][0]) != installed:
                         raise AssertionError("V010 replay changed the installed query")
                     check_catalog(dsn, CATALOG)
+                if check_rule:
+                    installed_rules = rule_audit.snapshot(dsn, version=CATALOG[-1][0])
+                    exercise(current, owner)
+                    if rule_audit.snapshot(dsn, version=CATALOG[-1][0]) != installed_rules:
+                        raise AssertionError("V011 replay changed installed rule routines")
+                    check_catalog(dsn, CATALOG)
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
         stamps = (
@@ -631,6 +702,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             final_people = identity.snapshot(dsn, legacy=False, applied=True)
         if v010:
             last_mail = all_mail.snapshot(dsn, version=CATALOG[-1][0])
+        if v011:
+            last_rules = rule_audit.snapshot(dsn, version=CATALOG[-1][0])
         exercise(current, owner)
         assert sql(dsn, stamps) == before
         if product:
@@ -643,6 +716,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             assert identity.snapshot(dsn, legacy=False, applied=True) == final_people
         if v010 and all_mail.snapshot(dsn, version=CATALOG[-1][0]) != last_mail:
             raise AssertionError("final V010 snapshot changed")
+        if v011 and rule_audit.snapshot(dsn, version=CATALOG[-1][0]) != last_rules:
+            raise AssertionError("final V011 snapshot changed")
         check_catalog(dsn, CATALOG)
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)

@@ -4,6 +4,7 @@
 	import { onDestroy, type Snippet } from 'svelte';
 	import { IconButton } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
+	import QuickCommandBar from './QuickCommandBar.svelte';
 	import { t } from '$lib/i18n';
 	import { formatShortcutById, isApplePlatform } from '$lib/shortcuts/registry';
 
@@ -56,7 +57,19 @@
 <header class="sj-topbar">
 	{#if showBurger}
 		<span class="sj-burger-lg">
-			<IconButton label={t('shell.menu')} size="md" variant="ghost" class="sj-burger-lg" data-tour="apps" onclick={onBurger}>
+			<IconButton
+				label={t('shell.menu')}
+				size="md"
+				variant="ghost"
+				class="sj-burger-lg"
+				data-tour="apps"
+				aria-haspopup="dialog"
+				onclick={(event) => {
+					// Some touch browsers don't focus a button before dispatching click.
+					event.currentTarget.focus({ preventScroll: true });
+					onBurger?.();
+				}}
+			>
 				<Icon name="Menu" size={18} strokeWidth={1.75} />
 			</IconButton>
 		</span>
@@ -96,6 +109,7 @@
 			<span class="sj-topbar-command-label">{t('command_palette.trigger_label')}</span>
 			<kbd class="sj-topbar-command-kbd">{shortcutHint}</kbd>
 		</button>
+		<QuickCommandBar />
 	{/if}
 
 	{#if actions}
@@ -120,6 +134,9 @@
 	}
 
 	.sj-topbar-title {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
 		font-size: var(--text-md);
 		font-weight: 600;
 		padding: 0 2px;

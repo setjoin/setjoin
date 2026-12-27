@@ -2,9 +2,10 @@
 import { httpRequest, typedFetch } from "$lib/http";
 import { adminEdgeClient, toEdgeProblemError, type components } from "$lib/edge/client";
 import type { EffectiveCapabilitiesPayload } from "$lib/types/jmap";
-import { problemDetail } from "$lib/errors";
+import { problemDetail, translateWithFallback } from "$lib/errors";
 import type { Recipient } from "$lib/types/delivery";
 import { adminFetch } from "./transport";
+import { mailJson, mailResponse, mailboxBlob, requireRows, validId, verifyReceipt, type MailRequest } from "./mailReceipts";
 import { roleInstant } from "./jitStatus";
 import { decodeMAMPolicyListResponse } from "./mamPolicies";
 import {
@@ -191,20 +192,24 @@ export interface AdminUser {
   isSelf: boolean;
 }
 
+function asMailRequest(request?: MailRequest | AbortSignal): MailRequest | undefined {
+  if (!request) return undefined;
+  return "aborted" in request ? { signal: request } : request;
+}
+
 export async function adminUserList(
   q?: string,
   limit = 50,
   offset = 0,
-  signal?: AbortSignal,
+  request?: MailRequest | AbortSignal,
 ): Promise<AdminUser[]> {
   const params = new URLSearchParams();
   if (q) params.set("q", q);
   params.set("limit", String(limit));
   params.set("offset", String(offset));
-  const res = await adminFetch("/admin/users?" + params.toString(), { signal });
-  // Go marshals a nil slice as `null` — normalize so an empty result (e.g. a
-  // non-matching ?q= filter) doesn't wedge the page render on users.length.
-  return ((await res.json()) ?? []) as AdminUser[];
+  const rows = await mailJson<AdminUser[] | null>("/admin/users?" + params.toString(), asMailRequest(request), 200);
+  // Older servers can encode an empty user list as null.
+  return requireRows(rows ?? [], row => typeof row.email === "string");
 }
 
 export async function adminUserCreate(data: {
@@ -242,6 +247,9 @@ export async function adminUserResetPassword(
   await adminFetch(`/admin/users/${id}/password`, {
     method: "PUT",
     body: JSON.stringify({ password, mustChange }),
+    // Surface the server's actionable password-policy rejection in the reset
+    // dialog instead of a generic status string; never echo raw 5xx bodies.
+    onError: problemDetail,
   });
 }
 
@@ -263,6 +271,7 @@ export async function adminUserAddAlias(
   const res = await adminFetch(`/admin/users/${id}/aliases`, {
     method: "POST",
     body: JSON.stringify({ email }),
+    onError: problemDetail,
   });
   return (await res.json()) as { id: number };
 }
@@ -738,6 +747,7 @@ export async function adminDeptCreate(data: {
   const res = await adminFetch("/admin/departments", {
     method: "POST",
     body: JSON.stringify(data),
+    onError: problemDetail,
   });
   return (await res.json()) as { id: number };
 }
@@ -754,11 +764,15 @@ export async function adminDeptUpdate(
   await adminFetch(`/admin/departments/${id}`, {
     method: "PUT",
     body: JSON.stringify(data),
+    onError: problemDetail,
   });
 }
 
 export async function adminDeptDelete(id: number): Promise<void> {
-  await adminFetch(`/admin/departments/${id}`, { method: "DELETE" });
+  await adminFetch(`/admin/departments/${id}`, {
+    method: "DELETE",
+    onError: problemDetail,
+  });
 }
 
 export async function adminDeptAssignUser(
@@ -960,12 +974,17 @@ export interface AdminFolder {
 export async function adminMailboxList(
   q?: string,
   userId?: number,
+  request?: MailRequest | AbortSignal,
 ): Promise<AdminMailbox[]> {
   const sp = new URLSearchParams();
   if (q) sp.set("q", q);
   if (userId) sp.set("user_id", String(userId));
-  const res = await adminFetch("/admin/mailboxes?" + sp.toString());
-  return (await res.json()) as AdminMailbox[];
+  const result = await mailJson<AdminMailbox[]>("/admin/mailboxes?" + sp.toString(), asMailRequest(request), 200);
+  return requireRows(result, row => typeof row.email === "string" && row.email.trim().length > 0
+    && typeof row.displayName === "string" && typeof row.userEmail === "string"
+    && (row.userId === null || validId(row.userId)) && typeof row.enabled === "boolean"
+    && Number.isSafeInteger(row.usedBytes) && row.usedBytes >= 0
+    && Number.isSafeInteger(row.quotaBytes) && row.quotaBytes >= 0);
 }
 
 export async function adminMailboxCreate(data: {
@@ -974,13 +993,14 @@ export async function adminMailboxCreate(data: {
   displayName: string;
   type: "personal";
   quotaBytes?: number;
-}): Promise<{ id: number }> {
-  const res = await adminFetch("/admin/mailboxes", {
+}, request?: MailRequest): Promise<{ id: number }> {
+  const result = await mailJson<{ id: number }>("/admin/mailboxes", request, 201, {
     method: "POST",
     body: JSON.stringify(data),
     onError: problemDetail,
   });
-  return (await res.json()) as { id: number };
+  verifyReceipt(validId(result?.id));
+  return { id: result.id };
 }
 
 export async function adminMailboxUpdate(
@@ -988,78 +1008,99 @@ export async function adminMailboxUpdate(
   // PUT resets either missing purge value to the global default.
   patch: Pick<AdminMailbox, "deletedPurgeDays" | "spamPurgeDays"> &
     Partial<Pick<AdminMailbox, "displayName" | "quotaBytes" | "enabled" | "litigationHold">>,
+  request?: MailRequest,
 ): Promise<void> {
-  await adminFetch(`/admin/mailboxes/${id}`, {
+  verifyReceipt(validId(id));
+  await mailResponse(`/admin/mailboxes/${id}`, request, 204, {
     method: "PUT",
     body: JSON.stringify(patch),
     onError: problemDetail,
   });
 }
 
-export async function adminMailboxDelete(id: number): Promise<void> {
-  await adminFetch(`/admin/mailboxes/${id}`, { method: "DELETE" });
+export async function adminMailboxDelete(id: number, request?: MailRequest): Promise<void> {
+  verifyReceipt(validId(id));
+  await mailResponse(`/admin/mailboxes/${id}`, request, 204, { method: "DELETE" });
 }
 
 export async function adminMailboxFolders(
   mbId: number,
+  request?: MailRequest,
 ): Promise<AdminFolder[]> {
-  const res = await adminFetch(`/admin/mailboxes/${mbId}/folders`);
-  return (await res.json()) as AdminFolder[];
+  verifyReceipt(validId(mbId));
+  const result = await mailJson<AdminFolder[]>(`/admin/mailboxes/${mbId}/folders`, request, 200);
+  return requireRows(result, row => row.mailboxId === mbId && typeof row.path === "string" && row.path.length > 0
+    && typeof row.name === "string" && typeof row.role === "string"
+    && Number.isSafeInteger(row.unreadCount) && row.unreadCount >= 0
+    && Number.isSafeInteger(row.totalCount) && row.totalCount >= 0);
 }
 
 export async function adminMailboxCreateFolder(
   mbId: number,
   data: { name: string; parentId?: number },
+  request?: MailRequest,
 ): Promise<{ id: number }> {
-  const res = await adminFetch(`/admin/mailboxes/${mbId}/folders`, {
+  verifyReceipt(validId(mbId));
+  const result = await mailJson<{ id: number }>(`/admin/mailboxes/${mbId}/folders`, request, 201, {
     method: "POST",
     body: JSON.stringify(data),
   });
-  return (await res.json()) as { id: number };
+  verifyReceipt(validId(result?.id));
+  return { id: result.id };
 }
 
 export async function adminMailboxDeleteFolder(
   mbId: number,
   folderId: number,
+  request?: MailRequest,
 ): Promise<void> {
-  await adminFetch(`/admin/mailboxes/${mbId}/folders/${folderId}`, {
+  verifyReceipt(validId(mbId) && validId(folderId));
+  await mailResponse(`/admin/mailboxes/${mbId}/folders/${folderId}`, request, 204, {
     method: "DELETE",
   });
 }
+
+type ImportSummary = {
+  imported: number;
+  failed: Array<{ index?: number; file?: string; error: string }>;
+};
+type ImportWire = { imported: number; failed: ImportSummary["failed"] | null };
 
 export async function adminMailboxImport(
   mbId: number,
   file: File,
   folderId?: number,
-): Promise<{
-  imported: number;
-  failed: Array<{ index?: number; file?: string; error: string }>;
-}> {
+  request?: MailRequest,
+): Promise<ImportSummary> {
+  verifyReceipt(validId(mbId) && (folderId === undefined || validId(folderId)));
   const form = new FormData();
   form.append("file", file);
   if (folderId) form.append("folder_id", String(folderId));
-  const res = await adminFetch(`/admin/mailboxes/${mbId}/import`, {
+  const result = await mailJson<ImportWire>(`/admin/mailboxes/${mbId}/import`, request, 200, {
     method: "POST",
     body: form,
   });
-  return (await res.json()) as {
-    imported: number;
-    failed: Array<{ index?: number; file?: string; error: string }>;
-  };
+  verifyReceipt(Number.isSafeInteger(result?.imported) && result.imported >= 0);
+  const failed = result.failed === null ? [] : result.failed;
+  verifyReceipt(Array.isArray(failed) && failed.every(item => typeof item?.error === "string"
+    && (item.index === undefined || (Number.isSafeInteger(item.index) && item.index >= 0))
+    && (item.file === undefined || typeof item.file === "string")));
+  return { imported: result.imported, failed };
 }
 
 export async function adminMailboxExport(
   mbId: number,
   format: "mbox" | "eml",
   folderId?: number,
+  request?: MailRequest,
 ): Promise<Blob> {
+  verifyReceipt(validId(mbId) && (folderId === undefined || validId(folderId)));
   const sp = new URLSearchParams();
   sp.set("format", format);
   if (folderId) sp.set("folder_id", String(folderId));
-  const res = await adminFetch(
-    `/admin/mailboxes/${mbId}/export?` + sp.toString(),
-  );
-  return await res.blob();
+
+  return mailboxBlob(`/admin/mailboxes/${mbId}/export?` + sp.toString(), request,
+    format === "mbox" ? "application/mbox" : "application/zip");
 }
 
 // ── Reports ──
@@ -1461,10 +1502,31 @@ export async function adminLDAPSetConfig(
   });
 }
 
+// The Rust LDAP dry run reports its three public failure classes as 500s.
+// Translate exact known classifications locally. All other 5xx details stay private.
+async function ldapTestConnectionError(res: Response): Promise<string> {
+  const mediaType = res.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (res.status !== 500 || mediaType !== "application/problem+json") {
+    return problemDetail(res);
+  }
+  const body = await res.json().catch(() => null);
+  if (body?.status !== 500) return problemDetail(res);
+  switch (body.detail) {
+    case "Could not reach the directory server. Check the host, port, and network path.":
+      return translateWithFallback("admin.ldap.error.network", "Could not reach the directory server. Check the host, port, and network path.");
+    case "Bind failed. Check the bind DN and password.":
+      return translateWithFallback("admin.ldap.error.bind_auth", "Bind failed. Check the bind DN and password.");
+    case "Directory search failed. Check the base DN and user filter.":
+      return translateWithFallback("admin.ldap.error.search", "Directory search failed. Check the base DN and user filter.");
+    default:
+      return problemDetail(res);
+  }
+}
+
 export async function adminLDAPTestConnection(): Promise<{ checked: number }> {
   const res = await adminFetch("/admin/ldap/test-connection", {
     method: "POST",
-    onError: problemDetail,
+    onError: ldapTestConnectionError,
   });
   return (await res.json()) as { checked: number };
 }
@@ -1884,6 +1946,8 @@ export interface IdentityTransitionPreview {
   targetLinkGeneration?: string;
   preview?: {
     type?: "directory_to_local" | "source_to_source";
+    personId?: string;
+    oldSourceId?: string;
     targetSourceId?: string;
     targetLinkId?: string;
   };
@@ -1905,6 +1969,7 @@ export interface IdentityTransitionDetail {
   correlationId: string;
   personId: string;
   type: string;
+  targetLinkId?: string | null;
   state: string;
   transitionGeneration: string;
   previewVersion: string;
@@ -1990,10 +2055,15 @@ async function identityProblemDetail(res: Response): Promise<string> {
   return evidence.length > 0 ? `${detail} — ${evidence.join(" · ")}` : detail;
 }
 
-async function identityV2List<T>(
+interface IdentityV2ListPage<T> {
+  items: T[];
+  nextCursor?: string;
+}
+
+async function identityV2ListPage<T>(
   kind: "sources" | "people" | "conflicts" | "transitions" | "events",
   params?: Record<string, string | undefined>,
-): Promise<T[]> {
+): Promise<IdentityV2ListPage<T>> {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params ?? {})) {
     if (value) query.set(key, value);
@@ -2002,20 +2072,68 @@ async function identityV2List<T>(
   const res = await adminFetch(`/admin/identity/v2/${kind}${suffix}`, {
     onError: identityProblemDetail,
   });
-  const body = (await res.json()) as { items?: T[] };
-  return body.items ?? [];
+  const body: unknown = await res.json();
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new Error("Invalid identity list response");
+  }
+  const { items, nextCursor } = body as {
+    items?: unknown;
+    nextCursor?: unknown;
+  };
+  if (!Array.isArray(items) || items.length > 500) {
+    throw new Error("Invalid identity list response");
+  }
+  if (
+    nextCursor !== undefined &&
+    (typeof nextCursor !== "string" ||
+      nextCursor.length === 0 ||
+      Array.from(nextCursor).length > 4096)
+  ) {
+    throw new Error("Invalid identity list response");
+  }
+  return nextCursor !== undefined
+    ? { items: items as T[], nextCursor }
+    : { items: items as T[] };
+}
+
+async function identityV2List<T>(
+  kind: "sources" | "people" | "conflicts" | "transitions" | "events",
+  params?: Record<string, string | undefined>,
+): Promise<T[]> {
+  // Array callers use an empty result to offer setup or report zero matches.
+  // Keep the first populated page contract, even across sparse pages.
+  let page = await identityV2ListPage<T>(kind, params);
+  const seen = new Set<string>();
+  while (!page.items.length && page.nextCursor) {
+    if (seen.has(page.nextCursor) || seen.size >= 10) {
+      throw new Error("Incomplete identity list response");
+    }
+    seen.add(page.nextCursor);
+    page = await identityV2ListPage<T>(kind, { ...params, cursor: page.nextCursor });
+  }
+  return page.items;
 }
 
 export const adminIdentitySources = (filter?: string) =>
   identityV2List<IdentityV2Source>("sources", { filter });
+export const adminIdentitySourcesPage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Source>("sources", { filter, cursor });
 export const adminIdentityPeople = (filter?: string) =>
   identityV2List<IdentityV2Person>("people", { filter });
+export const adminIdentityPeoplePage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Person>("people", { filter, cursor });
 export const adminIdentityConflicts = (filter?: string) =>
   identityV2List<IdentityV2Conflict>("conflicts", { filter });
+export const adminIdentityConflictsPage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Conflict>("conflicts", { filter, cursor });
 export const adminIdentityTransitions = (filter?: string) =>
   identityV2List<IdentityV2Transition>("transitions", { filter });
+export const adminIdentityTransitionsPage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Transition>("transitions", { filter, cursor });
 export const adminIdentityEvents = (filter?: string) =>
   identityV2List<IdentityV2Event>("events", { filter });
+export const adminIdentityEventsPage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Event>("events", { filter, cursor });
 
 export async function adminIdentitySourceDetail(
   sourceKey: string,
@@ -2617,6 +2735,7 @@ export async function adminCreateEAPolicy(
   const res = await adminFetch("/admin/email-address-policies", {
     method: "POST",
     body: emailAddressPolicyBody(data),
+    onError: problemDetail,
   });
   return (await res.json()) as EmailAddressPolicy;
 }
@@ -2628,18 +2747,23 @@ export async function adminUpdateEAPolicy(
   const res = await adminFetch(`/admin/email-address-policies/${id}`, {
     method: "PUT",
     body: emailAddressPolicyBody(data),
+    onError: problemDetail,
   });
   return (await res.json()) as EmailAddressPolicy;
 }
 
 export async function adminDeleteEAPolicy(id: number): Promise<void> {
-  await adminFetch(`/admin/email-address-policies/${id}`, { method: "DELETE" });
+  await adminFetch(`/admin/email-address-policies/${id}`, {
+    method: "DELETE",
+    onError: problemDetail,
+  });
 }
 
 export async function adminReorderEAPolicies(ids: number[]): Promise<void> {
   await adminFetch("/admin/email-address-policies/reorder", {
     method: "POST",
     body: JSON.stringify({ order: ids }),
+    onError: problemDetail,
   });
 }
 
@@ -2658,6 +2782,7 @@ export async function adminPreviewEAPolicy(
     {
       method: "POST",
       body: JSON.stringify({ policyId, userId, mailboxId }),
+      onError: problemDetail,
     },
   );
   return (await res.json()) as {
@@ -3528,7 +3653,7 @@ export async function adminGetScopeSet(id: number): Promise<ScopeSet> {
     set: ScopeSet;
     members: ScopeSetMember[];
   };
-  return { ...data.set, members: data.members ?? [] };
+  return { ...data.set, members: data.members };
 }
 
 export async function adminCreateScopeSet(
@@ -4097,9 +4222,16 @@ export async function adminDeleteChatRetentionPolicy(
     allowStatuses: [409],
     onError: problemDetail,
   });
-  if (res.status === 409)
-    return (await res.json()) as ChatPolicyExposureConflict;
-  return null;
+  if (res.status !== 409) return null;
+  const conflict = (await res.json()) as ChatPolicyExposureConflict | null;
+  if (
+    conflict?.code !== "exposure" ||
+    !Number.isSafeInteger(conflict.exposedChannels) ||
+    conflict.exposedChannels <= 0
+  ) {
+    throw new Error(translateWithFallback("errors.generic", "Something went wrong"));
+  }
+  return conflict;
 }
 
 /** GET /admin/chat-channels?q=&userId=&limit=&offset= — participant-projecting (verify C3). */
@@ -4692,28 +4824,41 @@ export interface ExchangeAssessmentRun {
   completedAt: string | null;
 }
 
-export async function adminExchangeRegistry(): Promise<ExchangeRegistryProjection> {
-  const res = await adminFetch("/admin/exchange-replacement/registry", {
+// GET projections use camelCase. The three write reducers return database rows.
+type ProjectCreation = { id: number; domain_id: number };
+type RunUpdate = { id: number; project_id: number; generation: number };
+type RunAudit = Record<"claims" | "attestations" | "evidence" | "publications", Record<string, unknown>[]>;
+
+export async function adminExchangeRegistry(request?: MailRequest): Promise<ExchangeRegistryProjection> {
+  const result = await mailJson<ExchangeRegistryProjection>("/admin/exchange-replacement/registry", request, 200, {
     onError: problemDetail,
   });
-  return (await res.json()) as ExchangeRegistryProjection;
+  verifyReceipt(validId(result?.registryVersion) && typeof result.sourceDigest === "string"
+    && Array.isArray(result.capabilities) && Array.isArray(result.supportCells));
+  const ids = new Set<string>();
+  for (const item of result.capabilities) {
+    verifyReceipt(typeof item?.id === "string" && item.id.length > 0 && !ids.has(item.id)
+      && typeof item.outcome?.en === "string" && typeof item.outcome?.zh === "string");
+    ids.add(item.id);
+  }
+  return result;
 }
 
-export async function adminExchangeProjects(): Promise<
-  ExchangeAssessmentProject[]
-> {
-  const res = await adminFetch("/admin/exchange-replacement/projects", {
+export async function adminExchangeProjects(request?: MailRequest): Promise<ExchangeAssessmentProject[]> {
+  const result = await mailJson<ExchangeAssessmentProject[]>("/admin/exchange-replacement/projects", request, 200, {
     onError: problemDetail,
   });
-  return (await res.json()) as ExchangeAssessmentProject[];
+  return requireRows(result, project => validId(project.domainId) && typeof project.name === "string"
+    && typeof project.state === "string");
 }
 
 export async function adminCreateExchangeProject(input: {
   domainId: number;
   name: string;
   retentionUntil?: string;
-}): Promise<ExchangeAssessmentProject> {
-  const res = await adminFetch("/admin/exchange-replacement/projects", {
+}, request?: MailRequest): Promise<ProjectCreation> {
+  verifyReceipt(validId(input.domainId));
+  const result = await mailJson<ProjectCreation>("/admin/exchange-replacement/projects", request, 201, {
     method: "POST",
     headers: {
       "X-Audit-Reason": "Create Exchange replacement assessment project",
@@ -4722,17 +4867,19 @@ export async function adminCreateExchangeProject(input: {
     body: JSON.stringify(input),
     onError: problemDetail,
   });
-  return (await res.json()) as ExchangeAssessmentProject;
+  verifyReceipt(validId(result?.id) && result.domain_id === input.domainId);
+  return { id: result.id, domain_id: input.domainId };
 }
 
 export async function adminExchangeRuns(
   projectId: number,
+  request?: MailRequest,
 ): Promise<ExchangeAssessmentRun[]> {
-  const res = await adminFetch(
-    `/admin/exchange-replacement/projects/${projectId}/runs`,
+  verifyReceipt(validId(projectId));
+  const result = await mailJson<ExchangeAssessmentRun[]>(`/admin/exchange-replacement/projects/${projectId}/runs`, request, 200,
     { onError: problemDetail },
   );
-  return (await res.json()) as ExchangeAssessmentRun[];
+  return requireRows(result, run => run.projectId === projectId && validId(run.generation) && typeof run.state === "string");
 }
 
 export async function adminCreateExchangeRun(
@@ -4745,9 +4892,10 @@ export async function adminCreateExchangeRun(
     catalogVersion: number;
     collectorVersion: string;
   },
-): Promise<ExchangeAssessmentRun> {
-  const res = await adminFetch(
-    `/admin/exchange-replacement/projects/${projectId}/runs`,
+  request?: MailRequest,
+): Promise<RunUpdate> {
+  verifyReceipt(validId(projectId));
+  const result = await mailJson<RunUpdate>(`/admin/exchange-replacement/projects/${projectId}/runs`, request, 201,
     {
       method: "POST",
       headers: {
@@ -4758,16 +4906,18 @@ export async function adminCreateExchangeRun(
       onError: problemDetail,
     },
   );
-  return (await res.json()) as ExchangeAssessmentRun;
+  verifyReceipt(validId(result?.id) && result.project_id === projectId && validId(result.generation));
+  return { id: result.id, project_id: projectId, generation: result.generation };
 }
 export async function adminExchangeTransitionRun(
   runId: number,
   expectedGeneration: number,
   state: string,
   errorCode?: string,
-): Promise<ExchangeAssessmentRun> {
-  const res = await adminFetch(
-    `/admin/exchange-replacement/runs/${runId}/transition`,
+  request?: MailRequest,
+): Promise<RunUpdate> {
+  verifyReceipt(validId(runId) && validId(expectedGeneration));
+  const result = await mailJson<RunUpdate>(`/admin/exchange-replacement/runs/${runId}/transition`, request, 200,
     {
       method: "POST",
       headers: {
@@ -4777,7 +4927,9 @@ export async function adminExchangeTransitionRun(
       onError: problemDetail,
     },
   );
-  return (await res.json()) as ExchangeAssessmentRun;
+  verifyReceipt(result?.id === runId && validId(result.project_id) && validId(result.generation)
+    && result.generation === expectedGeneration + 1 && "state" in result && result.state === state);
+  return { id: result.id, project_id: result.project_id, generation: result.generation };
 }
 export async function adminExchangeDecision(
   runId: number,
@@ -4789,12 +4941,13 @@ export async function adminExchangeDecision(
     reason: string;
     waiverExpiresAt?: string;
   },
+  request?: MailRequest,
 ): Promise<Record<string, unknown>> {
+  verifyReceipt(validId(runId) && validId(input.expectedGeneration));
   // HTTP header values are byte strings in browsers; the operator's reason can
   // contain CJK and belongs in the reducer-validated JSON body. Keep the routing
   // audit header stable ASCII so valid localized input cannot fail before fetch.
-  const res = await adminFetch(
-    `/admin/exchange-replacement/runs/${runId}/decisions`,
+  const result = await mailJson<Record<string, unknown>>(`/admin/exchange-replacement/runs/${runId}/decisions`, request, 200,
     {
       method: "POST",
       headers: { "X-Audit-Reason": "Record Exchange assessment decision" },
@@ -4802,7 +4955,9 @@ export async function adminExchangeDecision(
       onError: problemDetail,
     },
   );
-  return await res.json();
+  verifyReceipt(result?.run_id === runId && result.capability_id === input.capabilityId
+    && result.outcome_mapping === input.outcomeMapping && result.decision === input.decision);
+  return result;
 }
 export async function adminExchangeAttest(
   runId: number,
@@ -4811,9 +4966,10 @@ export async function adminExchangeAttest(
     subjectDigest: string;
     statement: Record<string, unknown>;
   },
+  request?: MailRequest,
 ): Promise<Record<string, unknown>> {
-  const res = await adminFetch(
-    `/admin/exchange-replacement/runs/${runId}/attestations`,
+  verifyReceipt(validId(runId));
+  const result = await mailJson<Record<string, unknown>>(`/admin/exchange-replacement/runs/${runId}/attestations`, request, 201,
     {
       method: "POST",
       headers: { "X-Audit-Reason": `Create ${input.kind} attestation` },
@@ -4821,14 +4977,16 @@ export async function adminExchangeAttest(
       onError: problemDetail,
     },
   );
-  return await res.json();
+  verifyReceipt(result?.run_id === runId && result.kind === input.kind && result.subject_digest === input.subjectDigest);
+  return result;
 }
 export async function adminExchangeResolveClaims(
   runId: number,
   expectedGeneration: number,
+  request?: MailRequest,
 ): Promise<Record<string, unknown>> {
-  const res = await adminFetch(
-    `/admin/exchange-replacement/runs/${runId}/claims/resolve`,
+  verifyReceipt(validId(runId) && validId(expectedGeneration));
+  const result = await mailJson<Record<string, unknown>>(`/admin/exchange-replacement/runs/${runId}/claims/resolve`, request, 201,
     {
       method: "POST",
       headers: {
@@ -4838,28 +4996,30 @@ export async function adminExchangeResolveClaims(
       onError: problemDetail,
     },
   );
-  return await res.json();
+  verifyReceipt(result?.run_id === runId && result.run_generation === expectedGeneration
+    && typeof result.projection_digest === "string" && /^[0-9a-f]{64}$/.test(result.projection_digest));
+  return result;
 }
 export async function adminExchangeAudit(
   runId: number,
-): Promise<{
-  claims: Record<string, unknown>[];
-  attestations: Record<string, unknown>[];
-  evidence: Record<string, unknown>[];
-  publications: Record<string, unknown>[];
-}> {
-  const res = await adminFetch(
-    `/admin/exchange-replacement/runs/${runId}/audit`,
+  request?: MailRequest,
+): Promise<RunAudit> {
+  verifyReceipt(validId(runId));
+  const result = await mailJson<RunAudit>(`/admin/exchange-replacement/runs/${runId}/audit`, request, 200,
     { onError: problemDetail },
   );
-  return await res.json();
+  for (const rows of [result?.claims, result?.attestations, result?.evidence, result?.publications]) {
+    verifyReceipt(Array.isArray(rows) && rows.every(row => row?.run_id === runId));
+  }
+  return result;
 }
 export async function adminExchangePublish(
   runId: number,
   projectionDigest: string,
+  request?: MailRequest,
 ): Promise<Record<string, unknown>> {
-  const res = await adminFetch(
-    `/admin/exchange-replacement/runs/${runId}/publications`,
+  verifyReceipt(validId(runId));
+  const result = await mailJson<Record<string, unknown>>(`/admin/exchange-replacement/runs/${runId}/publications`, request, [200, 201],
     {
       method: "POST",
       headers: {
@@ -4869,7 +5029,8 @@ export async function adminExchangePublish(
       onError: problemDetail,
     },
   );
-  return await res.json();
+  verifyReceipt(result?.run_id === runId && result.projection_digest === projectionDigest);
+  return result;
 }
 export * from './agentAccess';
 
@@ -4881,9 +5042,11 @@ export async function adminExchangeDelete(
     artifactId?: number;
     reason: string;
   },
+  request?: MailRequest,
 ): Promise<Record<string, unknown>> {
-  const res = await adminFetch(
-    `/admin/exchange-replacement/projects/${projectId}/deletions`,
+  verifyReceipt(validId(projectId) && (input.scope === "project" ? input.runId === undefined : validId(input.runId))
+    && (input.scope === "artifact" ? validId(input.artifactId) : input.artifactId === undefined));
+  const result = await mailJson<Record<string, unknown>>(`/admin/exchange-replacement/projects/${projectId}/deletions`, request, 202,
     {
       method: "POST",
       headers: { "X-Audit-Reason": "Request Exchange assessment deletion" },
@@ -4891,5 +5054,7 @@ export async function adminExchangeDelete(
       onError: problemDetail,
     },
   );
-  return await res.json();
+  verifyReceipt(result?.project_id === projectId && result.scope === input.scope
+    && result.run_id === (input.runId ?? null) && result.artifact_id === (input.artifactId ?? null));
+  return result;
 }

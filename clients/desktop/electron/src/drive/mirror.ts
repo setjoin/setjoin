@@ -6,6 +6,8 @@
 // frozen contract, not modified here). `index` is the SAME SqlMirrorIndex
 // instance the engine uses (service.ts wires one DB per space to both), which
 // is how a nodeId-keyed ContentStore call resolves a disk path.
+import { isReservedRootEntryName } from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
+import type { RootSession } from './windowsRoot.js';
 import { randomUUID } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import * as fs from 'node:fs';
@@ -36,6 +38,7 @@ export interface MirrorHttp {
 }
 
 export interface FolderMirrorDeps {
+	selection?: RootSession;
 	root: string;
 	spaceId: number;
 	http: MirrorHttp;
@@ -145,7 +148,7 @@ export class FolderMirror implements MirrorContentStore {
 			path.posix.isAbsolute(portable) ||
 			path.win32.isAbsolute(relPath) ||
 			relPath.includes('\\') ||
-			segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..')
+			segments.some((segment) => isReservedRootEntryName(segment) || segment.length === 0 || segment === '.' || segment === '..')
 		) {
 			throw new UnsafeMirrorPathError(`unsafe Drive mirror path: ${JSON.stringify(relPath)}`);
 		}
@@ -1594,6 +1597,7 @@ export class FolderMirror implements MirrorContentStore {
 			await this.recordIssue('invalid-name', relPath, 'name is not valid on this platform — kept server-side only');
 			return; // swallow: engine has no try/catch around putLocal (see class doc)
 		}
+		await this.deps.selection?.check(nodeId, relPath, plan);
 		if (!alreadyTracked) {
 			await this.resolveCollision(relPath, plan.contentSha256, plan.size);
 		}
@@ -1604,6 +1608,7 @@ export class FolderMirror implements MirrorContentStore {
 	/** C2: materialize a specific NON-head version at an explicit sibling path
 	 *  (an orphan local file with no server node_id of its own). */
 	async materializeVersion(versionId: number, relPath: string, contentSha256: string, size: number): Promise<void> {
+		if (this.deps.selection) throw new Error('Non-head version outside selected scope');
 		await this.writeDownload(relPath, { contentSha256, size, headVersionId: versionId });
 	}
 

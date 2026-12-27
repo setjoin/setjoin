@@ -10,6 +10,7 @@ import {
 	type ScopeKey,
 	type ScopeKind,
 	type ScopeRevokedEvent,
+	type RevocationScopeKind,
 	type SyncWakeup,
 } from './types.js';
 
@@ -37,6 +38,15 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 export function isValidScopeKind(raw: unknown): raw is ScopeKind {
 	return typeof raw === 'string' && SCOPE_KIND_SET.has(raw);
+}
+
+export function isValidRevocationScopeKind(raw: unknown): raw is RevocationScopeKind {
+	return raw === 'notes' || isValidScopeKind(raw);
+}
+
+function positiveBigint(raw: unknown): raw is string {
+	return typeof raw === 'string' && /^[1-9][0-9]{0,18}$/.test(raw)
+		&& (raw.length < 19 || raw <= '9223372036854775807');
 }
 
 export function isValidScopeId(raw: unknown): raw is string {
@@ -130,11 +140,21 @@ export function validateSyncWakeup(raw: unknown, onReject?: ValidationWarnFn): S
  */
 export function validateScopeRevoked(raw: unknown, onReject?: ValidationWarnFn): ScopeRevokedEvent | null {
 	if (!isPlainObject(raw)) return reject(onReject, 'scope_revoked: non-object or forbidden keys');
-	if (!isValidScopeKind(raw.scopeKind)) {
+	if (!isValidRevocationScopeKind(raw.scopeKind)) {
 		return reject(onReject, 'scope_revoked: invalid scopeKind', { scopeKind: String(raw.scopeKind) });
 	}
 	if (!isValidScopeId(raw.scopeId)) {
 		return reject(onReject, 'scope_revoked: invalid scopeId');
+	}
+
+	if (raw.scopeKind === 'notes') {
+		const { scopeId, aclVersion, reason } = raw;
+		if (!positiveBigint(scopeId) || !positiveBigint(aclVersion) || 'subtreeAnchorId' in raw
+			|| (reason !== 'notes_member_revoked' && reason !== 'notes_role_changed'
+				&& reason !== 'notes_attachment_revoked')) {
+			return reject(onReject, 'scope_revoked: invalid Notes control');
+		}
+		return { scopeKind: 'notes', scopeId, aclVersion, reason };
 	}
 
 	let subtreeAnchorId: string | undefined;

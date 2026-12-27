@@ -3,7 +3,7 @@
 -- txn lock enforcement (§5.4, I-12), conflict -> auto-branch (§5.2, I-9).
 -- WORM storage wiring is P5 (Locked resolution R5): retain_until bookkeeping
 -- here, wormPending always false.
-CREATE OR REPLACE FUNCTION drive_file_put_version(
+CREATE OR REPLACE FUNCTION public.drive_file_put_version(
   p_user_id        BIGINT,
   p_file_node_id   BIGINT,
   p_content_sha256 TEXT,
@@ -125,7 +125,7 @@ BEGIN
       'branchId', v_auto_branch_id,
       'headVersionId', (SELECT head_version_id FROM drive_files
                          WHERE node_id = p_file_node_id AND space_id = v_space),
-      'wormPending', false);
+      'replayed', true, 'wormPending', false);
   END IF;
 
   -- Manifest shape (BZ141): array of {sha256,size}; Σsize = p_size; every chunk
@@ -266,6 +266,6 @@ BEGIN
   RETURN jsonb_build_object('versionId', v_vid, 'conflict', v_conflict,
     'branchId', CASE WHEN v_conflict THEN v_auto_branch_id ELSE p_branch_id END,
     'headVersionId', (SELECT head_version_id FROM drive_files WHERE node_id = p_file_node_id),
-    'wormPending', false);
+    'replayed', false, 'wormPending', false);
 END;
 $$ LANGUAGE plpgsql;

@@ -8,6 +8,59 @@ const PERSONAL_PROGRAM_BYTES: usize = 16 << 10;
 const MAX_ENTRIES: usize = 20;
 const MAX_DEPTH: usize = 8;
 
+/// Condition fields accepted by the Rust pre-validator and the SQL reducer.
+pub const CONDITION_FIELDS: [&str; 9] = [
+    "list_id",
+    "to_or_cc",
+    "from_addr",
+    "subject",
+    "body",
+    "spam_score",
+    "size_bytes",
+    "has_attachments",
+    "sender_domain",
+];
+/// Text comparison operators accepted by the Rust pre-validator and the SQL reducer.
+pub const TEXT_OPERATORS: [&str; 7] = [
+    "equals",
+    "not_equals",
+    "contains",
+    "not_contains",
+    "starts_with",
+    "matches_regex",
+    "in_list",
+];
+/// Numeric, size and flag operators accepted by the Rust pre-validator and the SQL reducer.
+pub const NON_TEXT_OPERATORS: [&str; 5] = ["gt", "lt", "gt_bytes", "lt_bytes", "is_true"];
+/// Action types accepted by the Rust pre-validator and `rule_validate_actions`.
+pub const ACTION_TYPES: [&str; 13] = [
+    "move_to",
+    "archive",
+    "mute_thread",
+    "flag",
+    "mark_read",
+    "categorize",
+    "delete",
+    "discard",
+    "forward_to",
+    "add_header",
+    "bcc",
+    "append_footer",
+    "redirect",
+];
+/// Send-time actions forbidden on self-service personal rules.
+pub const PERSONAL_FORBIDDEN_ACTIONS: [&str; 5] = [
+    "forward_to",
+    "redirect",
+    "bcc",
+    "append_footer",
+    "add_header",
+];
+/// Wire value used when a create request omits `runOn`.
+pub const DEFAULT_RUN_ON: &str = "server";
+/// Persisted `run_on` values accepted by the schema and wire enum.
+pub const RUN_ON_VALUES: [&str; 3] = ["server", "client", "both"];
+
 pub fn validate_personal_program_size(
     conditions: usize,
     actions: usize,
@@ -21,12 +74,29 @@ pub fn validate_personal_program_size(
     Ok(())
 }
 
-pub(crate) fn run_on(value: &RunOn) -> &'static str {
+/// Persisted wire label for a `run_on` value.
+pub fn run_on(value: &RunOn) -> &'static str {
     match value {
         RunOn::Server => "server",
         RunOn::Client => "client",
         RunOn::Both => "both",
     }
+}
+
+/// Preserve every explicit `run_on` value; only an omitted value defaults to `server`.
+/// In particular, `client` is never silently rewritten to `server`.
+pub(crate) fn run_on_or_default(value: Option<&RunOn>) -> &'static str {
+    value.map_or(DEFAULT_RUN_ON, run_on)
+}
+
+/// Server delivery executes `server` and `both` rules; `client` is explicitly client-only.
+pub fn server_executes(value: &RunOn) -> bool {
+    matches!(value, RunOn::Server | RunOn::Both)
+}
+
+/// The client engine executes `client` and `both` rules; `server` is explicitly server-only.
+pub fn client_executes(value: &RunOn) -> bool {
+    matches!(value, RunOn::Client | RunOn::Both)
 }
 
 pub fn validate_name(name: Option<&str>, personal: bool) -> Result<(), &'static str> {
@@ -49,36 +119,11 @@ fn validate_leaf(leaf: &RuleConditionLeaf, personal: bool) -> Result<(), &'stati
             Err("invalid protected condition")
         };
     }
-    if !matches!(
-        leaf.field.as_str(),
-        "list_id"
-            | "to_or_cc"
-            | "from_addr"
-            | "subject"
-            | "body"
-            | "spam_score"
-            | "size_bytes"
-            | "has_attachments"
-            | "sender_domain"
-    ) {
+    if !CONDITION_FIELDS.contains(&leaf.field.as_str()) {
         return Err("unknown rule condition field");
     }
-    let text_op = matches!(
-        leaf.op.as_str(),
-        "equals"
-            | "not_equals"
-            | "contains"
-            | "not_contains"
-            | "starts_with"
-            | "matches_regex"
-            | "in_list"
-    );
-    if !text_op
-        && !matches!(
-            leaf.op.as_str(),
-            "gt" | "lt" | "gt_bytes" | "lt_bytes" | "is_true"
-        )
-    {
+    let text_op = TEXT_OPERATORS.contains(&leaf.op.as_str());
+    if !text_op && !NON_TEXT_OPERATORS.contains(&leaf.op.as_str()) {
         return Err("unknown rule condition operator");
     }
     if matches!(leaf.field.as_str(), "list_id" | "to_or_cc")
@@ -148,30 +193,10 @@ pub fn validate_programs(
         }
         for action in actions {
             let kind = action.r#type.as_str();
-            if personal
-                && matches!(
-                    kind,
-                    "forward_to" | "redirect" | "bcc" | "append_footer" | "add_header"
-                )
-            {
+            if personal && PERSONAL_FORBIDDEN_ACTIONS.contains(&kind) {
                 return Err("send-time action is not allowed on personal rules (organize-only)");
             }
-            if !matches!(
-                kind,
-                "move_to"
-                    | "archive"
-                    | "mute_thread"
-                    | "flag"
-                    | "mark_read"
-                    | "categorize"
-                    | "delete"
-                    | "discard"
-                    | "forward_to"
-                    | "add_header"
-                    | "bcc"
-                    | "append_footer"
-                    | "redirect"
-            ) {
+            if !ACTION_TYPES.contains(&kind) {
                 return Err("unknown rule action type");
             }
         }
@@ -283,6 +308,157 @@ mod tests {
         assert!(validate_personal_program_size(16 << 10, 16 << 10).is_ok());
         assert!(validate_personal_program_size((16 << 10) + 1, 0).is_err());
         assert!(validate_personal_program_size(0, (16 << 10) + 1).is_err());
+    }
+
+    #[test]
+    fn run_on_preserves_every_value_and_defaults_only_when_omitted() {
+        let cases = [
+            (None, "server"),
+            (Some(RunOn::Server), "server"),
+            (Some(RunOn::Client), "client"),
+            (Some(RunOn::Both), "both"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                run_on_or_default(input.as_ref()),
+                expected,
+                "explicit {input:?}"
+            );
+        }
+        assert_eq!(RUN_ON_VALUES, ["server", "client", "both"]);
+        assert_eq!(run_on(&RunOn::Server), RUN_ON_VALUES[0]);
+        assert_eq!(run_on(&RunOn::Client), RUN_ON_VALUES[1]);
+        assert_eq!(run_on(&RunOn::Both), RUN_ON_VALUES[2]);
+        for (value, server, client) in [
+            (RunOn::Server, true, false),
+            (RunOn::Client, false, true),
+            (RunOn::Both, true, true),
+        ] {
+            assert_eq!(
+                server_executes(&value),
+                server,
+                "server execution for {value:?}"
+            );
+            assert_eq!(
+                client_executes(&value),
+                client,
+                "client execution for {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_prevalidation_covers_supported_and_rejects_unknown_actions() {
+        let unique = ACTION_TYPES
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), ACTION_TYPES.len());
+        assert_eq!(ACTION_TYPES.len(), 13);
+        let forbidden = PERSONAL_FORBIDDEN_ACTIONS
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(forbidden.len(), PERSONAL_FORBIDDEN_ACTIONS.len());
+        assert!(forbidden.is_subset(&unique));
+
+        let action = |name: &str| {
+            let mut params = std::collections::BTreeMap::new();
+            match name {
+                "move_to" => {
+                    params.insert("folder".to_owned(), "Inbox".to_owned());
+                }
+                "forward_to" | "redirect" | "bcc" => {
+                    params.insert("address".to_owned(), "target@example.test".to_owned());
+                }
+                "categorize" => {
+                    params.insert("category".to_owned(), "Updates".to_owned());
+                }
+                "add_header" => {
+                    params.insert("value".to_owned(), "synthetic".to_owned());
+                }
+                "append_footer" => {
+                    params.insert("text".to_owned(), "synthetic footer".to_owned());
+                }
+                _ => {}
+            }
+            RuleAction {
+                r#type: name.to_owned(),
+                params: (!params.is_empty()).then_some(params),
+            }
+        };
+        for name in ACTION_TYPES {
+            let actions = vec![action(name)];
+            assert!(
+                validate_programs(None, Some(&actions), false).is_ok(),
+                "admin must accept {name}"
+            );
+            assert_eq!(
+                validate_programs(None, Some(&actions), true).is_ok(),
+                !forbidden.contains(name),
+                "personal rule decision for {name}"
+            );
+        }
+        for name in [
+            "reply",
+            "reject",
+            "play_sound",
+            "highlight_color",
+            "desktop_notification",
+            "local_move",
+            "FORWARD_TO",
+            "",
+        ] {
+            let actions = vec![action(name)];
+            assert!(
+                validate_programs(None, Some(&actions), false).is_err(),
+                "unknown action {name:?} must be rejected for admin rules"
+            );
+            assert!(
+                validate_programs(None, Some(&actions), true).is_err(),
+                "unknown action {name:?} must be rejected for personal rules"
+            );
+        }
+    }
+
+    #[test]
+    fn condition_lists_contain_no_duplicates_or_unknown_entries() {
+        let fields = CONDITION_FIELDS
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(fields.len(), CONDITION_FIELDS.len());
+        let operators = TEXT_OPERATORS
+            .into_iter()
+            .chain(NON_TEXT_OPERATORS)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            operators.len(),
+            TEXT_OPERATORS.len() + NON_TEXT_OPERATORS.len()
+        );
+        for field in CONDITION_FIELDS {
+            let leaf = serde_json::from_value(json!({
+                "field": field,
+                "op": "equals",
+                "value": "synthetic",
+            }))
+            .expect("condition leaf");
+            assert!(validate_leaf(&leaf, true).is_ok(), "{field}");
+        }
+        for operator in TEXT_OPERATORS {
+            let leaf = serde_json::from_value(json!({
+                "field": "subject",
+                "op": operator,
+                "value": "synthetic",
+            }))
+            .expect("condition leaf");
+            assert!(validate_leaf(&leaf, true).is_ok(), "{operator}");
+        }
+        for operator in NON_TEXT_OPERATORS {
+            let mut raw = json!({"field": "spam_score", "op": operator});
+            if operator != "is_true" {
+                raw["value"] = json!("1");
+            }
+            let leaf = serde_json::from_value(raw).expect("condition leaf");
+            assert!(validate_leaf(&leaf, true).is_ok(), "{operator}");
+        }
     }
 
     #[test]

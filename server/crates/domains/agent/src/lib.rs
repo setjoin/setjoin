@@ -3,6 +3,35 @@
 
 pub mod actions;
 pub mod admin;
+pub mod agent_cost_token_budget_guard;
+pub mod agent_delegated_scope_cap_guard;
+pub mod agent_delegation_depth_guard;
+pub mod agent_egress_allow_pin_guard;
+pub mod agent_egress_domain_allow_guard;
+pub mod agent_egress_domain_pin_guard;
+pub mod agent_egress_header_strip_guard;
+pub mod agent_file_path_jail_guard;
+pub mod agent_grant_scope_cap_guard;
+pub mod agent_memory_tenant_fence_guard;
+pub mod agent_memory_tenant_pin_guard;
+pub mod agent_oauth_consent_guard;
+pub mod agent_outbound_url_pin_guard;
+pub mod agent_prompt_bound_guard;
+pub mod agent_prompt_inj_fence_guard;
+pub mod agent_prompt_inject_delim_guard;
+pub mod agent_prompt_inject_fence_guard;
+pub mod agent_prompt_inject_guard;
+pub mod agent_rate_budget_guard;
+pub mod agent_sandbox_egress_guard;
+pub mod agent_secret_redact_egress_guard;
+pub mod agent_sql_readonly_fence_guard;
+pub mod agent_tool_allowlist_guard;
+pub mod agent_tool_allowlist_pin_guard;
+pub mod agent_tool_rate_budget_guard;
+pub mod agent_tool_rate_burst_guard;
+pub mod agent_tool_scope_pin_guard;
+pub mod agent_webhook_egress_guard;
+pub mod agent_webhook_sign_pin_guard;
 pub mod calendar;
 pub mod chat;
 pub mod cimd;
@@ -14,6 +43,7 @@ pub mod mcp;
 pub mod oauth;
 pub mod recommendations;
 pub mod sql;
+pub mod tool_arg_schema_guard;
 
 pub use setjoin_edge_contract::generated::{
     AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentChatPostMessageRequest,

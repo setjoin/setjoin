@@ -266,7 +266,12 @@ impl<'a> Call<'a> {
             // This path takes mailbox IDs despite the parameter name.
             // User IDs are in a distinct range from both mailbox IDs.
             "CalendarEvent/freeBusy" => {
-                self.ok(json!([{"userId":fx.a.user.to_string(),"intervals":[]}]))
+                self.ok(json!([
+                    {"userId":fx.a.mailbox.to_string(),"state":"known","intervals":[{
+                        "start":"2026-11-22T10:00:00+00:00","end":"2026-11-22T11:00:00+00:00","status":"busy"
+                    }]},
+                    {"state":"unknown","intervals":null}
+                ]))
             }
             // #923: a past Monday with midpoint 00:00 UTC. Adjacent meetings
             // leave 30 minutes. A midnight start blocks the last 15 minutes
@@ -312,17 +317,8 @@ impl<'a> Call<'a> {
                 let mailbox = fx.f.mailbox;
                 let email = &e.mailbox(mailbox)?["email"];
                 let status = "tentative";
-                let old = e.original(
-                    "calendar_events",
-                    json!({"calendar_id":seed[0],"id":seed[1]}),
-                )?;
-                let seq = e.edit_event(
-                    mailbox,
-                    seed[0],
-                    seed[1],
-                    json!({"sequence":old["sequence"].as_i64().unwrap()+1}),
-                    true,
-                )?;
+                // RSVP updates participation and journal state, never organizer SEQUENCE.
+                let seq = e.edit_event(mailbox, seed[0], seed[1], json!({}), true)?;
                 e.patch(
                     "event_attendees",
                     json!({"event_id":seed[1],"id":seed[2],"email":email}),
@@ -415,8 +411,8 @@ impl Effects {
         let timestamp = self.stamp(&row["created_at"])?;
         let text = (uid == "ics-import-1@static.test").then_some("");
         self.insert("calendar_events",key,json!({"id":id,"component_type":"VEVENT","title":title,"description":text,"location":text,"rrule":text,
-            "start_at":start,"end_at":end,"all_day":false,"timezone":(!detached).then_some(text.unwrap_or("UTC")),"status":"confirmed",
-            "transp":"OPAQUE","classification":"PUBLIC","is_meeting":false,"sequence":0,"jmap_state":1,
+            "start_at":start,"end_at":end,"all_day":false,"timezone":(!detached).then_some("UTC"),"status":"confirmed",
+            "transp":"OPAQUE","classification":"PUBLIC","is_meeting":false,"sequence":i32::from(detached),"jmap_state":1,
             "parent_event_uid":detached.then_some(uid),"etag":fresh_etag(&Value::Null,&row)?,
             "created_at":timestamp,"updated_at":timestamp}))?;
         self.journal(

@@ -3,7 +3,7 @@ use crate::jmap_family_oracle::{run, Case};
 use setjoin_conformance::harness::BoxError;
 
 const SEED_OWN_AND_FOREIGN_REMINDER: &[&str] = &[
-    "INSERT INTO reminders (mailbox_id, source_type, source_id, fire_at, fired_at, title, body) VALUES ({a.mailbox}, 'flag', 101, '2026-01-01T00:00:00Z'::timestamptz, '2026-01-01T00:00:00Z'::timestamptz, 'Own reminder', 'Body') RETURNING id",
+    "WITH source AS (INSERT INTO messages (mailbox_id,folder_id,message_id,subject,from_addr,size_bytes,thread_id,raw_ref,received_at,is_flagged) VALUES ({a.mailbox},get_tag_id('Inbox',{a.mailbox}),'<flag@rem.test>','Own reminder','boss@rem.test',100,'thr-flag','s3://flag',now(),TRUE) RETURNING id) INSERT INTO reminders (mailbox_id, source_type, source_id, fire_at, fired_at, title, body) SELECT {a.mailbox}, 'flag', id, '2026-01-01T00:00:00Z'::timestamptz, '2026-01-01T00:00:00Z'::timestamptz, 'Follow up', NULL FROM source RETURNING id",
     "INSERT INTO reminders (mailbox_id, source_type, source_id, fire_at, fired_at, title, body) VALUES ({f.mailbox}, 'flag', 102, '2026-01-01T00:00:00Z'::timestamptz, '2026-01-01T00:00:00Z'::timestamptz, 'Foreign reminder', 'Foreign body') RETURNING id",
 ];
 
@@ -228,6 +228,23 @@ const REMINDER_SNOOZE_DELEGATE_PERSONAL: Case = Case {
     )
 };
 
+const MAIL_REVOKED: &[&str] =
+    &["INSERT INTO user_app_entitlements (user_id,app,enabled) VALUES ({a.user},'mail',false)"];
+const REVOKED_DISMISS: Case = Case {
+    name: "reminder-dismiss-revoked",
+    kind: "foreign-object",
+    between: MAIL_REVOKED,
+    notify: &[],
+    ..REMINDER_DISMISS_SUCCESS
+};
+const REVOKED_SNOOZE: Case = Case {
+    name: "reminder-snooze-revoked",
+    kind: "foreign-object",
+    between: MAIL_REVOKED,
+    notify: &[],
+    ..REMINDER_SNOOZE_SUCCESS
+};
+
 macro_rules! jmap_test {
     ($name:ident, $case:expr) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -237,6 +254,8 @@ macro_rules! jmap_test {
     };
 }
 
+jmap_test!(reminder_dismiss_revoked, REVOKED_DISMISS);
+jmap_test!(reminder_snooze_revoked, REVOKED_SNOOZE);
 jmap_test!(reminder_get_success, REMINDER_GET_SUCCESS);
 jmap_test!(reminder_get_cross_tenant, REMINDER_GET_CROSS_TENANT);
 jmap_test!(reminder_get_invalid_input, REMINDER_GET_INVALID);

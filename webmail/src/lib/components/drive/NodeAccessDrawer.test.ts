@@ -34,12 +34,28 @@ function detail(overrides: Partial<DriveNodeAccess> = {}): DriveNodeAccess {
 	};
 }
 
+function grantPreview(preset: 'viewer' | 'editor' = 'viewer', propagation: 'self' | 'subtree' = 'subtree') {
+	const capabilities = ['traverse', 'list_children', 'read_metadata', 'preview', 'download'];
+	if (preset === 'editor') capabilities.push('create_child', 'modify_content', 'rename', 'move', 'delete');
+	return {
+		nodeId: '12', spaceId: '7', subjectKind: 'user', subjectUserId: '23', subjectGroupId: null,
+		subjectGeneration: null, preset, propagation, capabilities, startsAt: null, expiresAt: null, maxUses: null,
+	};
+}
+
+async function selectBob() {
+	render(NodeAccessDrawer, { node, onClose: vi.fn() });
+	await fireEvent.click(await screen.findByRole('button', { name: 'Add people' }));
+	await fireEvent.input(screen.getByLabelText('Person or group'), { target: { value: 'Bo' } });
+	await fireEvent.click(await screen.findByRole('button', { name: /Bob/ }));
+}
+
 describe('NodeAccessDrawer', () => {
 	beforeEach(() => {
 		user.set({ email: 'manager@example.test', userId: 1, isAdmin: false, hasMailbox: true });
 		h.get.mockReset().mockResolvedValue(detail());
 		h.search.mockReset().mockResolvedValue([{ kind: 'user', id: '23', label: 'Bob', secondary: 'bob@example.test' }]);
-		h.preview.mockReset().mockResolvedValue({ requestable: true });
+		h.preview.mockReset().mockResolvedValue(grantPreview());
 		h.grant.mockReset().mockResolvedValue({ grantId: '33', epoch: '9', replayed: false });
 		h.revoke.mockReset().mockResolvedValue({ grantId: '31', epoch: '9', state: 'revoked' });
 		h.previewInheritance.mockReset().mockResolvedValue({ nodeId: '12', spaceId: '7', epoch: '8', requestedBreak: true, currentBreak: false, changed: true, affectedNodeCount: 5, affectedPrincipalCount: 2, currentManagerSourceCount: 1, mayRemoveOfflineContent: true });
@@ -62,20 +78,49 @@ describe('NodeAccessDrawer', () => {
 	});
 
 	it('previews then submits the exact preset grant and refreshes authority', async () => {
-		render(NodeAccessDrawer, { node, onClose: vi.fn() });
-		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
-		await fireEvent.click(screen.getByRole('button', { name: 'Add people' }));
-		await fireEvent.input(screen.getByLabelText('Person or group'), { target: { value: 'Bo' } });
-		await vi.waitFor(() => expect(screen.getByRole('button', { name: /Bob/ })).toBeTruthy());
-		await fireEvent.click(screen.getByRole('button', { name: /Bob/ }));
+		h.preview.mockResolvedValueOnce(grantPreview('editor', 'self'));
+		await selectBob();
 		await fireEvent.click(screen.getByRole('radio', { name: /Editor/ }));
 		await fireEvent.click(screen.getByRole('radio', { name: /This item only/ }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
 		await vi.waitFor(() => expect(h.preview).toHaveBeenCalledWith(12, { subjectKind: 'user', subjectId: '23', preset: 'editor', scope: 'self' }));
 		expect(screen.getByText(/Grant Bob Editor access/)).toBeTruthy();
 		await fireEvent.click(screen.getByRole('button', { name: 'Grant access' }));
-		await vi.waitFor(() => expect(h.grant).toHaveBeenCalledWith(12, expect.objectContaining({ expectedEpoch: '8', idempotencyKey: '00000000-0000-4000-8000-000000000001' })));
+		await vi.waitFor(() => expect(h.grant).toHaveBeenCalledWith(12, {
+			subjectKind: 'user', subjectId: '23', preset: 'editor', scope: 'self',
+			expectedEpoch: '8', idempotencyKey: '00000000-0000-4000-8000-000000000001',
+		}));
 		expect(h.get).toHaveBeenCalledTimes(2);
+	});
+
+	it('requires a fresh preview when the preset changes while review is pending', async () => {
+		const pending = Promise.withResolvers<ReturnType<typeof grantPreview>>();
+		h.preview.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(grantPreview('editor'));
+		await selectBob();
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		expect(h.preview).toHaveBeenCalledWith(12, expect.objectContaining({ preset: 'viewer' }));
+		await fireEvent.click(screen.getByRole('radio', { name: /Editor/ }));
+		pending.resolve(grantPreview());
+		expect(await screen.findByRole('alert')).toHaveTextContent('Permissions changed while you were editing');
+		expect(screen.queryByRole('button', { name: 'Grant access' })).toBeNull();
+		expect(h.grant).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Grant access' }));
+		expect(h.preview).toHaveBeenCalledTimes(2);
+		expect(h.grant).toHaveBeenCalledWith(12, expect.objectContaining({ preset: 'editor' }));
+	});
+
+	it.each([
+		{ nodeId: '13' }, { spaceId: '8' }, { subjectKind: 'group' }, { subjectUserId: '50' },
+		{ subjectGroupId: '4' }, { preset: 'editor' }, { propagation: 'self' }, { maxUses: 1 },
+	])('blocks a grant when the preview differs from the draft %o', async override => {
+		h.preview.mockResolvedValueOnce({ ...grantPreview(), ...override });
+		await selectBob();
+		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
+		await screen.findByRole('alert');
+		expect(screen.queryByRole('button', { name: 'Grant access' })).toBeNull();
+		expect(h.grant).not.toHaveBeenCalled();
 	});
 
 	it('fails closed when manage_acl is absent but still explains the caller effective source', async () => {
@@ -90,12 +135,7 @@ describe('NodeAccessDrawer', () => {
 
 	it('retains the grant draft and forces review after a stale epoch conflict', async () => {
 		h.grant.mockRejectedValueOnce(new DriveError({ status: 409, code: 'BZ254', detail: 'epoch conflict' }));
-		render(NodeAccessDrawer, { node, onClose: vi.fn() });
-		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
-		await fireEvent.click(screen.getByRole('button', { name: 'Add people' }));
-		await fireEvent.input(screen.getByLabelText('Person or group'), { target: { value: 'Bo' } });
-		await vi.waitFor(() => screen.getByRole('button', { name: /Bob/ }));
-		await fireEvent.click(screen.getByRole('button', { name: /Bob/ }));
+		await selectBob();
 		await fireEvent.click(screen.getByRole('button', { name: 'Review grant' }));
 		await vi.waitFor(() => screen.getByRole('button', { name: 'Grant access' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Grant access' }));
@@ -185,7 +225,7 @@ describe('NodeAccessDrawer', () => {
 
 	it('resumes inheritance using the preview epoch and the narrower no-offline-impact copy', async () => {
 		const onChanged = vi.fn();
-		h.get.mockResolvedValue(detail({ inheritanceBroken: true }));
+		h.get.mockResolvedValue(detail({ inheritanceBroken: true, epoch: '12' }));
 		h.previewInheritance.mockResolvedValue({ nodeId: '12', spaceId: '7', epoch: '12', requestedBreak: false, currentBreak: true, changed: true, affectedNodeCount: 3, affectedPrincipalCount: 1, currentManagerSourceCount: 1, mayRemoveOfflineContent: false });
 		render(NodeAccessDrawer, { node, onClose: vi.fn(), onChanged });
 		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Resume inheriting' })).toBeTruthy());
@@ -239,5 +279,133 @@ describe('NodeAccessDrawer', () => {
 		await vi.waitFor(() => expect(h.previewRequest).toHaveBeenCalledOnce());
 		expect(h.createRequest).not.toHaveBeenCalled();
 		expect(screen.getByRole('alert')).toBeTruthy();
+	});
+
+	it('derives the self-permission subtitle only from capabilities/sources, never from grants[0] presets (D7)', async () => {
+		h.get.mockResolvedValue(detail({
+			capabilities: ['read_metadata'],
+			sources: [{ capability: 'read_metadata', sourceKind: 'space_role', sourceId: '7', anchorNodeId: null }],
+			grants: [
+				{ grantId: '31', anchorNodeId: '12', anchorName: 'Roadmap.docx', subjectKind: 'user', subjectId: '22', subjectLabel: 'Alice', preset: 'editor', capabilities: ['modify_content'], propagation: 'self', source: 'direct', relation: 'direct', usedCount: 0, createdAt: '2026-08-03T10:00:00Z' },
+				{ grantId: '32', anchorNodeId: '11', anchorName: 'Plans', subjectKind: 'group', subjectId: '4', subjectLabel: 'Finance', preset: 'viewer', capabilities: ['preview'], propagation: 'subtree', source: 'group', relation: 'inherited', usedCount: 0, createdAt: '2026-08-02T10:00:00Z' },
+			],
+		}));
+		const { container } = render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
+		const subtitle = container.querySelector('.nad__heading span')?.textContent ?? '';
+		expect(subtitle).toContain('Your access: Read properties (Space role)');
+		expect(subtitle).not.toContain('Editor');
+		expect(subtitle).not.toContain('Viewer');
+		// Inherited row shows real source label + anchorName (no fake ChevronRight).
+		expect(screen.getByText(/Group grant · Plans · Viewer/)).toBeTruthy();
+	});
+
+	it('falls back to neutral effectiveSummary placeholder when capabilities are absent', async () => {
+		h.get.mockResolvedValue(detail({ capabilities: [] }));
+		const { container } = render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
+		const subtitle = container.querySelector('.nad__heading span')?.textContent ?? '';
+		expect(subtitle).toBe('Effective access');
+		expect(subtitle).not.toContain('Your access');
+	});
+
+	it('includes both person and object in revoke confirmation and restores focus on Add people toggle', async () => {
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
+		const addBtn = screen.getByRole('button', { name: 'Add people' });
+		expect(addBtn.getAttribute('aria-expanded')).toBe('false');
+		expect(addBtn.getAttribute('aria-controls')).toBe('drive-access-add-panel');
+		await fireEvent.click(addBtn);
+		expect(addBtn.getAttribute('aria-expanded')).toBe('true');
+		const input = screen.getByLabelText('Person or group');
+		await vi.waitFor(() => expect(document.activeElement).toBe(input));
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		await vi.waitFor(() => expect(addBtn.getAttribute('aria-expanded')).toBe('false'));
+		await vi.waitFor(() => expect(document.activeElement).toBe(addBtn));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove access' }));
+		const dialog = screen.getByRole('dialog', { name: 'Remove access' });
+		expect(dialog.textContent).toContain('Alice');
+		expect(dialog.textContent).toContain('Roadmap.docx');
+	});
+
+	it('shows search hint, empty state, and retryable error while using searchACLSubjects(nodeId, q)', async () => {
+		h.search.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce([{ kind: 'user', id: '23', label: 'Bob', secondary: 'bob@example.test' }]);
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Add people' }));
+		expect(screen.getByText('Type at least 2 characters to search.')).toBeTruthy();
+
+		const input = screen.getByLabelText('Person or group');
+		await fireEvent.input(input, { target: { value: 'zz' } });
+		await vi.waitFor(() => expect(screen.getByText('No matching people or groups found.')).toBeTruthy());
+		expect(h.search).toHaveBeenCalledWith(12, 'zz');
+
+		await fireEvent.input(input, { target: { value: 'Bo' } });
+		await vi.waitFor(() => expect(screen.getByText('Could not search for people. Try again.')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: /Bob/ })).toBeTruthy());
+	});
+
+	it('shows request summary and trimmed <8 character validation reason', async () => {
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Request access' }));
+		expect(screen.getByText(/Roadmap\.docx.*60 minutes/)).toBeTruthy();
+		await fireEvent.input(screen.getByLabelText('Business reason'), { target: { value: '   abc   ' } });
+		expect(screen.getByText('Enter at least 8 characters after trimming leading and trailing spaces.')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Submit request' })).toBeDisabled();
+		await fireEvent.input(screen.getByLabelText('Business reason'), { target: { value: '  abcdef😀  ' } });
+		expect(screen.getByRole('button', { name: 'Submit request' })).toBeDisabled();
+	});
+
+	it.each([
+		{ nodeId: '13' }, { epoch: '12' }, { currentBreak: true }, { changed: false },
+		{ affectedNodeCount: -1 }, { affectedPrincipalCount: 1.5 }, { affectedNodeCount: Number.MAX_SAFE_INTEGER + 1 }
+	])('rejects a stale or invalid inheritance preview %o', async (override) => {
+		h.previewInheritance.mockResolvedValueOnce({
+			nodeId: '12', spaceId: '7', requestedBreak: true, epoch: '8', currentBreak: false,
+			changed: true, affectedNodeCount: 5, affectedPrincipalCount: 2, ...override
+		});
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Stop inheriting' }));
+		await screen.findByRole('alert');
+		expect(screen.queryByRole('dialog', { name: 'Stop inheriting' })).toBeNull();
+		expect(h.setInheritance).not.toHaveBeenCalled();
+	});
+
+	it('surfaces initial inheritance preview failure inline with retry and clears stale preview', async () => {
+		h.previewInheritance.mockRejectedValueOnce(new DriveError({ status: 503, code: '', detail: 'down' }));
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await vi.waitFor(() => expect(screen.getByText('Alice')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Stop inheriting' }));
+		await vi.waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
+		expect(screen.queryByRole('dialog', { name: 'Stop inheriting' })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await vi.waitFor(() => expect(screen.getByRole('dialog', { name: 'Stop inheriting' })).toBeTruthy());
+	});
+
+	it('resets state on node switch and drops late getNodeAccess responses (T24-X)', async () => {
+		const node1 = Promise.withResolvers<DriveNodeAccess>();
+		const node2 = Promise.withResolvers<DriveNodeAccess>();
+		h.get.mockReturnValueOnce(node1.promise).mockReturnValueOnce(node2.promise);
+		const view = render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await vi.waitFor(() => expect(h.get).toHaveBeenCalledWith(12));
+		await view.rerender({ node: { ...node, id: 99, name: 'Budget.xlsx' }, onClose: vi.fn() });
+		await vi.waitFor(() => expect(h.get).toHaveBeenCalledWith(99));
+		node2.resolve(detail({
+			nodeId: '99',
+			nodeName: 'Budget.xlsx',
+			grants: [{ grantId: '91', anchorNodeId: '99', anchorName: 'Budget.xlsx', subjectKind: 'user', subjectId: '50', subjectLabel: 'CurrentUser99', preset: 'viewer', capabilities: ['preview'], propagation: 'self', source: 'direct', relation: 'direct', usedCount: 0, createdAt: '2026-08-03T10:00:00Z' }],
+		}));
+		await vi.waitFor(() => expect(screen.getByText('CurrentUser99')).toBeTruthy());
+		node1.resolve(detail({
+			nodeId: '12',
+			nodeName: 'Roadmap.docx',
+			grants: [{ grantId: '31', anchorNodeId: '12', anchorName: 'Roadmap.docx', subjectKind: 'user', subjectId: '22', subjectLabel: 'StaleUser12', preset: 'editor', capabilities: ['modify_content'], propagation: 'self', source: 'direct', relation: 'direct', usedCount: 0, createdAt: '2026-08-03T10:00:00Z' }],
+		}));
+		await new Promise((r) => setTimeout(r, 10));
+		expect(screen.getByText('CurrentUser99')).toBeTruthy();
+		expect(screen.queryByText('StaleUser12')).toBeNull();
 	});
 });

@@ -1,0 +1,210 @@
+import { setImmediate } from 'node:timers/promises';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { page } from '$app/state';
+import { setLocale, t } from '$lib/i18n';
+import { rotateLoginActivity } from '$lib/offline/mailLogin';
+import VersionsPage from './+page.svelte';
+
+const mocks = await vi.hoisted(async () => {
+	const { writable } = await import('svelte/store');
+	type Account = { userId: number; accountType: 'guest' | 'member' };
+	return {
+		user: writable<Account | null>(null),
+		authIdentity: (account: Account) => String(account.userId),
+		authGeneration: writable(0),
+		discoveryRevision: writable(0),
+		sessionResolved: writable(false),
+		isGuestSession: writable(false),
+		effectiveCaps: writable({ enabledApps: ['drive'] }),
+		httpRequest: vi.fn<typeof import('$lib/http').httpRequest>()
+	};
+});
+
+vi.mock('$app/state', async () => {
+	const { SvelteURL } = await import('svelte/reactivity');
+	return { page: { url: new SvelteURL('https://setjoin.test/drive/versions') } };
+});
+vi.mock('$lib/stores/auth', () => mocks);
+vi.mock('$lib/stores/session', () => mocks);
+vi.mock('$lib/http', () => ({ httpRequest: mocks.httpRequest }));
+
+const file = {
+	nodeId: 42, kind: 'file', name: 'Minutes', deletedAt: null, traverseOnly: false,
+	capabilities: ['read_metadata'], headVersionId: 3
+};
+const versions = [
+	{ id: 9, parentVersionId: 1, branchId: 7, note: 'Proposal' },
+	{ id: 3, parentVersionId: 1, branchId: null, note: 'Approved', authorName: 'Ada' },
+	{ id: 1, parentVersionId: null, branchId: null, note: null }
+];
+const branches = [
+	{ id: 7, name: 'Review', status: 'review', headVersionId: 9, forkedFromVersionId: 1 }
+];
+const request = mocks.httpRequest;
+
+beforeEach(() => {
+	page.url.search = '?fileId=42';
+	mocks.user.set({ userId: 1, accountType: 'member' });
+	mocks.sessionResolved.set(true);
+	mocks.isGuestSession.set(false);
+	mocks.effectiveCaps.set({ enabledApps: ['drive'] });
+	request.mockReset().mockImplementation(async path => {
+		// Match the synchronous locale read in httpRequest's default options.
+		t('errors.session_expired');
+		switch (path) {
+			case '/api/drive/nodes?ids=42': return Response.json([file]);
+			case '/api/drive/files/42/versions': return Response.json(versions);
+			case '/api/drive/files/42/branches?all=1': return Response.json(branches);
+			default: throw new Error(`Unexpected request ${path}`);
+		}
+	});
+});
+
+afterEach(() => setLocale('en'));
+
+describe('/drive/versions', () => {
+	it('waits for a resolved member session and hides the graph when Drive is revoked', async () => {
+		mocks.sessionResolved.set(false);
+		render(VersionsPage);
+		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+		expect(screen.getByRole('heading', { level: 1 })).toHaveClass('sr-only');
+		expect(request).not.toHaveBeenCalled();
+		mocks.sessionResolved.set(true);
+		expect(await screen.findByText('Minutes')).toBeVisible();
+		mocks.effectiveCaps.set({ enabledApps: [] });
+		await tick();
+		expect(screen.queryByText('Minutes')).toBeNull();
+		expect(screen.queryByText('Approved')).toBeNull();
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(request).toHaveBeenCalledTimes(3);
+	});
+
+	it.each(['signed out', 'guest account', 'guest session', 'Drive disabled'])('blocks reads for %s', mode => {
+		if (mode === 'signed out') mocks.user.set(null);
+		if (mode === 'guest account') mocks.user.set({ userId: 2, accountType: 'guest' });
+		if (mode === 'guest session') mocks.isGuestSession.set(true);
+		if (mode === 'Drive disabled') mocks.effectiveCaps.set({ enabledApps: [] });
+		render(VersionsPage);
+		expect(screen.getByRole('alert')).toBeVisible();
+		expect(request).not.toHaveBeenCalled();
+	});
+
+	it.each(['', '0', '-1', '01', '1.5', '1e2', '42%20', '9007199254740992', '42&fileId=42'])(
+		'rejects missing, ambiguous or invalid file IDs (%s)', value => {
+			page.url.search = value ? `?fileId=${value}` : '';
+			render(VersionsPage);
+			expect(screen.getByRole('alert')).toBeVisible();
+			expect(screen.getByRole('link')).toHaveAttribute('href', '/drive');
+			expect(request).not.toHaveBeenCalled();
+		}
+	);
+
+	it('renders the real read-only graph with the server head and switches language without reloading', async () => {
+		render(VersionsPage);
+		expect(await screen.findByRole('heading', { level: 2 })).toHaveTextContent('Version graph');
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Version history');
+		expect(screen.getByText('Approved').closest('li')).toHaveAttribute('aria-current', 'true');
+		expect(screen.getByText('Forked from #1 · New base Main #3')).toBeVisible();
+		expect(screen.getByRole('list', { name: 'Replay in this order' })).toHaveTextContent('#9 Proposal');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(request.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true);
+		setLocale('zh');
+		await tick();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('版本历史');
+		expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('版本图');
+		setLocale('de');
+		await tick();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Versionsverlauf');
+		expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Versionsgraph');
+		expect(request).toHaveBeenCalledTimes(3);
+	});
+
+	it.each([{ nodeId: 7 }, { kind: 'folder' }, { deletedAt: '2026-01-01' }, { traverseOnly: true }, { capabilities: [] }])(
+		'stops at inaccessible or mismatched metadata %j', async override => {
+			request.mockResolvedValueOnce(Response.json([{ ...file, ...override }]));
+			render(VersionsPage);
+			expect(await screen.findByRole('alert')).toBeVisible();
+			expect(screen.queryByText('Minutes')).toBeNull();
+			expect(request).toHaveBeenCalledTimes(1);
+		}
+	);
+
+	it('shows an empty graph only for a file with no head and no versions', async () => {
+		request.mockResolvedValueOnce(Response.json([{ ...file, headVersionId: null }]))
+			.mockResolvedValueOnce(Response.json([])).mockResolvedValueOnce(Response.json([]));
+		render(VersionsPage);
+		expect(await screen.findByText('No versions yet.')).toBeVisible();
+	});
+
+	it.each([
+		{ history: versions.slice(0, 1), refs: branches },
+		{ history: versions, refs: [...branches, ...branches] },
+		{ history: versions, refs: [{ ...branches[0], headVersionId: 0 }] }
+	])('rejects an absent main head or invalid branch references ($#)', async ({ history, refs }) => {
+		request.mockResolvedValueOnce(Response.json([file]))
+			.mockResolvedValueOnce(Response.json(history)).mockResolvedValueOnce(Response.json(refs));
+		render(VersionsPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load file history.');
+		expect(screen.queryByText('Minutes')).toBeNull();
+	});
+
+	it('shows no partial data or raw errors and retries all reads', async () => {
+		request.mockResolvedValueOnce(Response.json([file]))
+			.mockResolvedValueOnce(Response.json(versions))
+			.mockResolvedValueOnce(Response.json({ detail: 'private diagnostic' }, { status: 503 }));
+		render(VersionsPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load file history.');
+		expect(screen.queryByText('private diagnostic')).toBeNull();
+		expect(screen.queryByText('Approved')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+		expect(await screen.findByText('Approved')).toBeVisible();
+		expect(request).toHaveBeenCalledTimes(6);
+	});
+
+	it('aborts stale reads on same-route navigation and ignores a late metadata response', async () => {
+		const first = Promise.withResolvers<Response>();
+		request.mockReturnValueOnce(first.promise);
+		page.url.search = '?fileId=8';
+		render(VersionsPage);
+		const signal = request.mock.calls[0][1]?.signal;
+		page.url.search = '?fileId=42';
+		expect(await screen.findByText('Approved')).toBeVisible();
+		expect(signal?.aborted).toBe(true);
+		first.resolve(Response.json([{ ...file, nodeId: 8, name: 'Old file' }]));
+		await setImmediate();
+		expect(screen.getByText('Minutes')).toBeVisible();
+		expect(request).toHaveBeenCalledTimes(4);
+	});
+
+	it.each(['logout', 'unmount', 'account change'])('aborts both history reads on %s', async event => {
+		const pending = Promise.withResolvers<Response>();
+		request.mockResolvedValueOnce(Response.json([file])).mockReturnValueOnce(pending.promise);
+		const { unmount } = render(VersionsPage);
+		await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+		const signals = request.mock.calls.slice(1).map(([, options]) => options?.signal);
+		expect(signals.map(signal => signal?.aborted)).toEqual([false, false]);
+		if (event === 'logout') rotateLoginActivity()(1);
+		if (event === 'unmount') unmount();
+		if (event === 'account change') {
+			request.mockResolvedValueOnce(Response.json([]));
+			mocks.user.set({ userId: 2, accountType: 'member' });
+			await screen.findByRole('alert');
+		}
+		expect(signals.map(signal => signal?.aborted)).toEqual([true, true]);
+		pending.resolve(Response.json(versions));
+		await setImmediate();
+		expect(screen.queryByText('Approved')).toBeNull();
+	});
+
+	it('clears a completed graph as soon as the login ends', async () => {
+		render(VersionsPage);
+		expect(await screen.findByText('Approved')).toBeVisible();
+		rotateLoginActivity()(2);
+		await tick();
+		expect(screen.queryByText('Minutes')).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(request).toHaveBeenCalledTimes(3);
+	});
+});

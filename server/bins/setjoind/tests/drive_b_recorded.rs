@@ -1,4 +1,5 @@
 //! Drive branches, versions, exports and Office launch at the mounted gateway.
+#![forbid(unsafe_code)]
 use crate::drive_checks::{clock, notices, patch, push, rows, uuid, Window};
 use crate::drive_effects::{id, new_id, one, problem, same_rows, utc, Effects};
 use setjoin_conformance::check;
@@ -456,6 +457,11 @@ async fn restore_version_foreign() -> Result<(), BoxError> {
 #[tokio::test]
 async fn restore_version_invalid() -> Result<(), BoxError> {
     run("restore_version", "invalid").await
+}
+
+#[tokio::test]
+async fn restore_version_explicit_base_retry() -> Result<(), BoxError> {
+    run("restore_version", "base_retry").await
 }
 
 #[tokio::test]
@@ -1160,7 +1166,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let mut private_schema = None;
     let mut commit_wire = None;
     let mut partial_wire = None;
-    let mut partial_armed = None;
+    let mut partial_injected = None;
     let mut race_task = None;
     let mut server = None;
     let exercise = async {
@@ -1205,6 +1211,33 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             .await?;
         }
 
+        if matches!(route, "list_versions" | "history") {
+            c.execute(
+                "UPDATE users SET display_name='Drive author' WHERE id=$1",
+                &[&s.account.user],
+            )
+            .await?;
+        }
+        if route == "list_versions" && case == "success" {
+            let branch: i64 = c
+                .query_one(
+                    "SELECT drive_branch_create($1,$2,'Draft',$3)",
+                    &[&s.account.user, &s.node, &s.version],
+                )
+                .await?
+                .get(0);
+            c.query_one(
+                "SELECT drive_file_put_version($1,$2,repeat('b',64),0,NULL,$3,'[]',NULL,'laptop',$4)",
+                &[&s.account.user, &s.node, &s.version, &branch],
+            ).await?;
+            for label in ["Reviewed", "Approved"] {
+                c.query_one(
+                    "SELECT drive_version_label_set($1,$2,$3)",
+                    &[&s.account.user, &s.version, &label],
+                )
+                .await?;
+            }
+        }
         let _fixture_list_branches: i64 = if route == "list_branches" {
             c.query_one(
                 "SELECT drive_branch_create($1,$2,'Fixture branch',$3)",
@@ -1812,6 +1845,9 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             )
             .await?;
         }
+        if route == "restore_version" && case == "base_retry" {
+            wire = json!({"baseVersionId": s.version}).to_string();
+        }
         if route == "restore_version" && case == "whitespace" {
             wire = " \n\t".into();
         }
@@ -2031,10 +2067,10 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         }
         if case == "partial_rows" {
             ledger("Plan Drive partial-row DB proxy")?;
-            let (dsn, armed, task) = drive_wire::partial_rows(&request_dsn).await;
+            let (dsn, injected, task) = drive_wire::partial_rows(&request_dsn).await;
             request_dsn = dsn;
             partial_wire = Some(task);
-            partial_armed = Some(armed);
+            partial_injected = Some(injected);
         }
         if let Some(schema) = private_schema.as_ref() {
             if matches!(
@@ -2046,9 +2082,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             }
         }
 
-        if let Some(armed) = partial_armed.as_ref() {
-            armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
         io.lock().unwrap().clear();
         let adapter = {
             let __tx_app = common::patient_exec(&request_dsn, 2)?
@@ -2165,7 +2198,10 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         }
         let mut baseline = before;
         let mut cursor = None::<String>;
-        let attempts = if matches!(case, "repeat" | "audit_repeat" | "branch_retry") {
+        let attempts = if matches!(
+            case,
+            "repeat" | "audit_repeat" | "branch_retry" | "base_retry"
+        ) {
             2
         } else if matches!((route, case), ("history", "page") | ("content", "framing")) {
             3
@@ -2208,6 +2244,12 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             } else {
                 request.await?
             };
+            if let Some(injected) = &partial_injected {
+                assert!(
+                    injected.load(std::sync::atomic::Ordering::SeqCst),
+                    "version row never reached the proxy"
+                );
+            }
             if let Some(task) = race_task.take() {
                 task.await??;
                 ledger("Reaped Drive metadata revocation barrier")?;
@@ -2473,7 +2515,7 @@ async fn plant_private(
                 END $$"),
             "fault" => {
                 let table = match route {
-                    "list_versions" | "content" | "consume_export" => Some("drive_file_versions"),
+                    "content" | "consume_export" => Some("drive_file_versions"),
                     "list_branches" => Some("drive_file_branches"),
                     _ => None,
                 };
@@ -2496,6 +2538,7 @@ async fn plant_private(
                         "search" => "drive_search_nodes",
                         "audit" => "drive_audit_query",
                         "audit_actions" => "drive_audit_actions",
+                        "list_versions" => "drive_file_versions_list",
                         "history" => "drive_file_history_query",
                         "office_choices" => "office_choice_query",
                         "list_alarms" | "verify_audit" => "drive_has_admin_perm",

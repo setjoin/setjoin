@@ -132,6 +132,28 @@ macro_rules! fault {
     };
 }
 include!("rules_oracle/cases.rs");
+
+#[test]
+fn admin_denied_registration_coverage() {
+    let mut actual = setjoin_edge_contract::routes::rule_registrations()
+        .filter(|(_, path)| path.starts_with("/admin/"))
+        .collect::<Vec<_>>();
+    let mut expected = common::rule_audit::ADMIN
+        .iter()
+        .map(|&(method, path, _, _)| (method, path))
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 16);
+    assert_eq!(actual.iter().filter(|(m, _)| *m == "GET").count(), 6);
+}
+
+#[tokio::test]
+async fn admin_denied_insert_failure_then_recovery() -> Result<(), common::BoxError> {
+    rules_oracle::run("admin-update", "denied-repeat", Some("denial-insert")).await
+}
+
 fault!(family_no_audit, "admin-create", "no-audit");
 fault!(family_double_bump, "admin-create", "double-bump");
 fault!(family_no_tenant_filter, "personal-list", "no-tenant-filter");

@@ -34,6 +34,8 @@ test.describe('Tasks CRUD @user-parallel', () => {
     const dialog = page.getByRole('dialog', { name: 'New task' });
     await expect(dialog).toBeVisible({ timeout: 10000 });
     await dialog.getByLabel('Title').fill(title);
+    await dialog.locator('input[name="dueAt"]').fill('2031-05-04T17:30');
+    await dialog.locator('input[name="reminderAt"]').fill('2031-05-04T16:45');
     // Debounced galSearch dropdown (role=listbox/option) — pick bob from the GAL.
     await dialog.getByLabel('Assignee').fill('bob');
     await dialog.getByRole('option', { name: /bob@test\.local/ }).click();
@@ -62,9 +64,9 @@ test.describe('Tasks CRUD @user-parallel', () => {
         (res.request().postData() ?? '').includes('Task/set'),
       { timeout: 10000 },
     );
-    await subRow.getByRole('checkbox', { name: 'Mark task done' }).click();
+    await subRow.getByRole('checkbox', { name: 'Mark task done — ' + subTitle, exact: true }).click();
     await committed;
-    await expect(subRow.getByRole('checkbox', { name: 'Mark task done' })).toBeChecked({ timeout: 10000 });
+    await expect(subRow.getByRole('checkbox', { name: 'Reopen task — ' + subTitle, exact: true })).toBeChecked({ timeout: 10000 });
 
     // ── PERSISTENCE: reload (viewMode resets to kanban), re-enter list view ──
     page = await reloadAfterServiceWorkerControl(page);
@@ -79,11 +81,18 @@ test.describe('Tasks CRUD @user-parallel', () => {
     await expect(parentRow).toContainText('1/1 done');
     // ...and the subtask's own done-state persisted.
     await expect(
-      page.locator('tr', { hasText: subTitle }).getByRole('checkbox', { name: 'Mark task done' })
+      page.locator('tr', { hasText: subTitle }).getByRole('checkbox', { name: 'Reopen task — ' + subTitle, exact: true })
     ).toBeChecked({ timeout: 10000 });
 
+    await parentRow.getByRole('button', { name: 'Edit task — ' + title, exact: true }).click();
+    const edit = page.getByRole('dialog', { name: 'Edit task' });
+    await expect(edit.locator('input[name="dueAt"]')).toHaveValue('2031-05-04T17:30');
+    await expect(edit.locator('input[name="reminderAt"]')).toHaveValue('2031-05-04T16:45');
+    await page.keyboard.press('Escape');
+    await expect(edit).toBeHidden();
+
     // Recurrence persisted: detail dialog shows the Weekly preset.
-    await parentRow.click();
+    await parentRow.getByRole('button', { name: 'View task — ' + title, exact: true }).click();
     const detail = page.getByRole('dialog', { name: title });
     await expect(detail).toBeVisible({ timeout: 10000 });
     await expect(detail.getByText('Weekly')).toBeVisible();

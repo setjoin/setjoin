@@ -23,7 +23,7 @@ and 5 MiB for personal certificates. Keep field selection in each adapter.
 
 [Approval governance](../domains/approvals/DOX.md) owns the personal queue,
 policy inputs, active grants and signed email contract. Keep policy audit
-and generation changes in the same reducer. Only an uncertain applied mail
+and generation changes in the same reducer. External mail can commit `apply_failed` on either the signed link or member path. Only an uncertain applied mail
 release carries an operation lookup ID. A rolled-back group delivery failure
 returns retryable HTTP 503 (`BZ333`) without a lookup ID. Suppress signed paths on errors.
 

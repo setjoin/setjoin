@@ -706,8 +706,6 @@ impl AuthServer {
             }
         };
         let family = family.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let jti =
-            login::random_jti().map_err(|_| Self::failure(500, "token issue failed", path))?;
         let refresh_jti =
             login::random_jti().map_err(|_| Self::failure(500, "token issue failed", path))?;
         let now = std::time::SystemTime::now()
@@ -716,7 +714,7 @@ impl AuthServer {
             .as_secs() as i64;
         let mut access = user.claims(
             "access",
-            &jti,
+            "",
             &family,
             &self.config.issuer,
             now,
@@ -752,13 +750,12 @@ impl AuthServer {
         // preserving full-TTL cookie persistence ("always") unless set by password login.
         let (sif, _) = self.session_controls(ca_policy_id).await;
         Self::apply_session_claims(&mut access, &mut refresh, now, device_claim.as_ref(), sif);
+        let (access, refresh, jti) = self
+            .sign_session(access, &refresh)
+            .map_err(|_| Self::failure(500, "token issue failed", path))?;
         Ok(MfaTokens {
-            access: self
-                .sign(&access)
-                .map_err(|_| Self::failure(500, "token issue failed", path))?,
-            refresh: self
-                .sign(&refresh)
-                .map_err(|_| Self::failure(500, "token issue failed", path))?,
+            access,
+            refresh,
             family,
             jti,
             factors,

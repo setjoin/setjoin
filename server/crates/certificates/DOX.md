@@ -24,3 +24,27 @@ F06 and SMTP both depend on this foundation and remain independent.
 F21 (#494) also composes the first-block metadata/key-byte helpers through F06
 compatibility re-exports. These grant no trust. Identity self-service HTTP tests
 cover their use. SMTP framing and preamble refusal remain in its inbound verifier.
+
+## Self-signed certificates and CSRs
+
+`self_signed::generate` takes `CertificateParams::new(not_before, not_after)`
+with explicit positive Unix seconds, ordered strictly within 3,650 days and
+encodable through year 9999. It generates one fresh ECDSA key (P-256/SHA-256
+by default or P-384/SHA-384) for a self-signed v3 certificate and a PKCS#10
+request. The request carries the same subject, public key and requested
+extensions. Validity belongs to the certificate. The 16-byte serial comes from
+the OS CSPRNG or the caller. Clearing its high bit must leave a nonzero value.
+
+Supply a CN (1–64 characters) or SANs (up to 256 ASCII DNS names and IP
+literals combined). A DNS wildcard must occupy the entire leftmost label and
+be followed by at least two labels. For example, `*.example.com` is valid
+and `*.com` is rejected.
+Without a CN the issuer and subject use the serialNumber attribute and the
+SAN is critical. Leaf keys have digitalSignature and server/client authentication.
+RFC 5480 excludes keyEncipherment for EC keys. Explicit CA mode uses keyCertSign
+and a subject key identifier without leaf EKUs.
+
+All output stays in memory as DER and PEM. The PKCS#8 key is unencrypted.
+The result redacts it in Debug and clears its private buffers on drop. Callers
+protect any exported copies. Generation never installs trust or persists keys.
+From `server/` run `cargo test --locked --offline -p setjoin-certificates --lib self_signed`.

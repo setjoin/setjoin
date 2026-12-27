@@ -559,6 +559,15 @@ def extract_live_roots_from_sql(
                 if col in known_cols or not known_cols:
                     roots.add((tname, col))
 
+        # Direct JSONB object fields on pending mail holds and schedules.
+        for cm in re.finditer(
+            rf"\b(?:{qual_pat})\.([a-zA-Z_][a-zA-Z0-9_]*)\s*->>\s*"
+            r"'(?:prepared_raw_ref|p_raw_ref)'\s*=\s*p_sha256\b",
+            raw_subquery,
+            re.IGNORECASE,
+        ):
+            roots.add((tname, cm.group(1).lower()))
+
         # Match JSONB array traversal paired with an actual digest comparison
         # on the element alias (e.g., elem->>'sha256' = p_sha256 or
         # elem->>'objectRef' = p_sha256), never merely array traversal.

@@ -79,3 +79,7 @@ setjoin-conformance = { path = "../../../tests/conformance" }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "identity_continuity_e2e"
+path = "tests/identity_continuity_e2e.rs"

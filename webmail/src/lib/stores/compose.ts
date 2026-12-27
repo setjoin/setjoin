@@ -1,4 +1,8 @@
+import { mailLoginGeneration } from '$lib/offline/mailLogin';
+import { mailTeardownPending } from '$lib/offline/personalSession';
 import { writable, get } from 'svelte/store';
+import type { EncryptionMode } from '$lib/mail/protectedMail';
+import type { SensitivityChoice } from '$lib/mail/sensitivity';
 
 export interface ComposeAttachment {
 	name: string;
@@ -12,18 +16,22 @@ export interface ComposeOpts {
 	cc?: string;
 	bcc?: string;
 	from?: string;
+	delegateMode?: 'send_as' | 'send_on_behalf';
 	/** #13 shared-mailbox use-surface: the delegated mailbox's accountId when
 	 *  composing FROM a shared-mailbox workspace — threads through ComposeStore
-	 *  to mailboxGet/Email-set/EmailSubmission-set so the draft/send/Sent-copy
-	 *  all land in the SHARED mailbox, not the caller's own. Absent = personal. */
+	 *  to scope mailbox reads and submission. The server determines Sent
+	 *  copy placement from mailbox policy. Absent = personal. */
 	accountId?: string;
 	replyToAddr?: string;
 	subject?: string;
 	body?: string;
 	replyTo?: string;
+	/** Preserve the source restriction even if a fresh reply fetch lacks metadata. */
+	omitReplyQuote?: boolean;
 	expanded?: boolean;
 	priority?: 'high' | 'normal' | 'low';
-	sensitivity?: 'normal' | 'personal' | 'private' | 'confidential';
+	sensitivity?: SensitivityChoice;
+	encryptionMode?: EncryptionMode;
 	categories?: string[];
 	attachments?: ComposeAttachment[];
 	scheduledAt?: string;
@@ -45,12 +53,14 @@ export interface ComposeLiveSnapshot {
 	cc: string;
 	bcc: string;
 	from: string;
+	delegateMode?: ComposeOpts['delegateMode'];
 	accountId: string | null;
 	replyToAddr: string;
 	subject: string;
 	body: string;
 	priority: 'high' | 'normal' | 'low';
-	sensitivity: 'normal' | 'personal' | 'private' | 'confidential';
+	sensitivity: SensitivityChoice;
+	encryptionMode?: EncryptionMode;
 	categories: string[];
 	scheduledAt: string;
 	readReceipt: boolean;
@@ -60,7 +70,8 @@ export interface ComposeLiveSnapshot {
 	editingDraftId: string | null;
 }
 
-export type ComposeSnapshotReader = () => ComposeLiveSnapshot;
+// A mounted editor can suppress recovery while an accepted send awaits Undo.
+export type ComposeSnapshotReader = () => ComposeLiveSnapshot | null;
 
 /** Gmail-style multi-compose cap. A 4th concurrent compose is refused — the caller
  *  toasts and asks the user to close one (design fix, binding). */
@@ -100,12 +111,14 @@ function createComposeStore() {
 			cc: opts.cc ?? '',
 			bcc: opts.bcc ?? '',
 			from: opts.from ?? '',
+			delegateMode: opts.delegateMode,
 			accountId: opts.accountId ?? null,
 			replyToAddr: opts.replyToAddr ?? '',
 			subject: opts.subject ?? '',
 			body: opts.body ?? '',
 			priority: opts.priority ?? 'normal',
 			sensitivity: opts.sensitivity ?? 'normal',
+			encryptionMode: opts.encryptionMode,
 			categories: opts.categories ? [...opts.categories] : [],
 			scheduledAt: opts.scheduledAt ?? '',
 			readReceipt: opts.readReceipt ?? false,
@@ -114,6 +127,16 @@ function createComposeStore() {
 			voteResponse: opts.voteResponse ?? '',
 			editingDraftId: opts.draftId ?? null
 		};
+	}
+
+	// A pending inline submission can suppress its snapshot. Keep the ID
+	// alongside the draft so navigation still restores the correct editor.
+	function collectSessionSnapshots() {
+		return get(store).sessions.flatMap(session => {
+			const reader = snapshotReaders.get(session.id);
+			const draft = reader ? reader() : snapshotFromOpts(session.opts);
+			return draft ? [{ id: session.id, draft }] : [];
+		});
 	}
 
 	// Ignore a late request for a closed editor instead of minimizing its peers.
@@ -142,6 +165,7 @@ function createComposeStore() {
 		 * user to close one.
 		 */
 		open(opts: ComposeOpts = {}): number | null {
+			if (mailTeardownPending()) return null;
 			let newId: number | null = null;
 			update((s) => {
 				if (s.sessions.length >= MAX_COMPOSE_SESSIONS) return s; // capped — no-op
@@ -180,13 +204,10 @@ function createComposeStore() {
 				}
 			};
 		},
+		collectSessionSnapshots,
 		/** Collect live snapshots across all open compose sessions (maximized + minimized). */
 		collectLiveSnapshots(): ComposeLiveSnapshot[] {
-			const sessions = get(store).sessions;
-			return sessions.map((session) => {
-				const reader = snapshotReaders.get(session.id);
-				return reader ? reader() : snapshotFromOpts(session.opts);
-			});
+			return collectSessionSnapshots().map(({ draft }) => draft);
 		},
 		/** Minimize a session to the dock. No id → minimize the current maximized one. */
 		minimize(id?: number) {
@@ -221,6 +242,8 @@ function createComposeStore() {
 }
 
 export const composeStore = createComposeStore();
+// Retire minimized editors and their live snapshot callbacks synchronously.
+mailLoginGeneration.subscribe(() => composeStore.reset());
 
 export function reset() {
 	composeStore.reset();

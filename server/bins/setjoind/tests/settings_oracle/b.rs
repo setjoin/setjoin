@@ -763,7 +763,7 @@ pub(super) fn sync(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxE
         return Ok(Reply::Problem(500, "database error"));
     }
     let caps = json!({"apps":{"mail":true,"calendar":true,"contacts":true,"tasks":true,
-        "drive":true,"chat":true,"meet":false,"approvals":false},
+        "drive":true,"chat":true,"meet":false,"notes":false,"approvals":false},
         "features":{"device_lockdown":false,"external_labels":true,"guest_accounts":false,"guest_invite":false},
         "offline":offline});
     Ok(Reply::Json(json!({"effectiveCapabilities":caps})))

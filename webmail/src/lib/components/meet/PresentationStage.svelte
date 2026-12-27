@@ -24,6 +24,7 @@
 	//  - temporary ink is visibly temporary: the tool's accessible name and
 	//    first-use notice say it is never saved to the document or a replay.
 	import type { PresentationStore } from '$lib/meet/presentationStore.svelte';
+	import type { PresentationStageController } from './presentationStageController';
 	import PresentationRail from './PresentationRail.svelte';
 	import { Button, Dialog, IconButton, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -31,11 +32,15 @@
 
 	let {
 		presentation,
+		controller,
+		onOfficePage,
 		presenterLabel = '',
 		handoffTargets = [],
 		onFallback,
 	}: {
 		presentation: PresentationStore;
+		controller?: PresentationStageController;
+		onOfficePage?: Parameters<PresentationStageController['navigate']>[1];
 		/** Display name of the CURRENT presenter, when the caller can resolve
 		 *  one; falls back to the checkpoint's presenter participant id. */
 		presenterLabel?: string;
@@ -76,6 +81,13 @@
 	 *  typing anywhere else is unaffected by construction. */
 	function handleKeydown(e: KeyboardEvent): void {
 		if (isTypingTarget(e.target)) return;
+		if (controller) {
+			if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+				e.preventDefault();
+				controller.navigate(e.key === 'ArrowLeft' ? -1 : 1, onOfficePage);
+			}
+			return;
+		}
 		if (e.key === 'ArrowLeft' && isPresenter) {
 			e.preventDefault();
 			presentation.navigate(-1);
@@ -163,6 +175,30 @@
 	<div class="sr-only" role="status" aria-live="polite">{presentation.politeMessage}</div>
 	<div class="sr-only" role="alert" aria-live="assertive">{presentation.assertiveMessage}</div>
 
+	{#if controller}
+		<div class="pres-stage__main">
+			{#if $controller?.frame}
+				{@const frame = $controller.frame}
+				{@const disabled = $controller.role !== 'audience' && !onOfficePage}
+				<div class="pres-stage__canvas-wrap">
+					<div class="pres-stage__reading-text">{frame.lines.join('\n')}</div>
+				</div>
+				<div class="pres-stage__controls">
+					<IconButton label={t('meet.presentation.stage.prev')} disabled={disabled || !frame.pageIndex} onclick={() => controller?.navigate(-1, onOfficePage)}>
+						<Icon name="ChevronLeft" size={16} />
+					</IconButton>
+					<span role="status">{t('meet.presentation.stage.pageOf', { n: String(frame.pageIndex + 1), total: String(frame.pageCount) })}</span>
+					<IconButton label={t('meet.presentation.stage.next')} disabled={disabled || frame.pageIndex + 1 >= frame.pageCount} onclick={() => controller?.navigate(1, onOfficePage)}>
+						<Icon name="ChevronRight" size={16} />
+					</IconButton>
+					{#if !$controller.followPresenter}
+						<Button variant="secondary" size="sm" onclick={() => controller?.refollow()}>{t('meet.presentation.stage.resync')}</Button>
+					{/if}
+				</div>
+			{/if}
+			<Button variant="ghost" size="sm" onclick={onFallback}>{t('meet.presentation.stage.fallback')}</Button>
+		</div>
+	{:else}
 	<div class="pres-stage__main">
 		{#if presentation.pageState === 'stale'}
 			<!-- partial/degraded truth: last validated page stays visible,
@@ -345,9 +381,10 @@
 	{#if isPresenter && presentation.railOpen}
 		<PresentationRail {presentation} />
 	{/if}
+	{/if}
 </div>
 
-{#if showHandoff}
+{#if showHandoff && !controller}
 	<Dialog open={true} title={t('meet.presentation.stage.handoffTitle')} onClose={() => (showHandoff = false)}>
 		{#snippet children()}
 			<div class="pres-stage__handoff">

@@ -49,7 +49,7 @@ it('creates and edits an unfiltered policy and previews the same conditions thro
 	await fireEvent.input(create.getByLabelText('Name'), { target: { value: 'All staff' } });
 	await fireEvent.click(create.getByRole('button', { name: 'Save' }));
 	await screen.findByText('All staff');
-	await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+	await fireEvent.click(screen.getByRole('button', { name: 'Edit All staff' }));
 	const edit = within(screen.getByRole('dialog', { name: 'Edit Policy' }));
 	expect(await edit.findByText('Matches 7 recipients')).toBeInTheDocument();
 	await fireEvent.input(edit.getByLabelText('Name'), { target: { value: 'All mailboxes' } });

@@ -154,3 +154,36 @@ with legacy handles.
 SQL contracts are collected in SQL_CONTRACTS. The pgTAP suite
 sql/tests/rule_personal_and_template_crud.pg checks partial writes, rollback of
 audit/state/notify, template scope, and FORCE RLS.
+
+## Offline A07 contract checks
+
+`tests/delivery_oracle.rs` is DB-free: it exercises production `input::*` and
+`authority::*` APIs and pins exact SQL/contract fragments in `sql/reducers/`,
+`sql/dbschema/` (including the merged `V011` migration, zero new DDL) and
+`protocols/smtp` (the `with_flags` branch keeps rules and vacation enabled).
+The DB-free `bins/setjoind/tests/rules_offline.rs` checks the static
+denied-operation projection, admin route table and metadata-only audit
+expectations. Live HTTP/preview/audit execution runs through `rules_oracle`
+with real PostgreSQL commit cuts. The [A07 pgTAP case](../../../../sql/tests/rules_a07.pg)
+checks delivery order, an exception, disabled and client rules, automatic replies,
+a repeated forward claim and the exact mailbox audit projection in one rollback.
+It exercises a stored forwarding action. It grants no permission to import one.
+
+For migration, pair GetInboxRules with an Outlook inventory including local
+rules missing from EWS. Preserve Outlook `IsLocalRule` as `ClientOnly` in the
+[normalized inventory](src/exchange_rule_migrator.rs) and set `client_only`
+on the [decoded rule](../../admin-adapters/src/migration_runner/ews_oof_rule_migrator.rs).
+Only explicit `false` permits a server draft. Missing or null classification
+requires manual review and blocks server evaluation. EWS `IsNotSupported`
+alone does not identify a local rule.
+Review the whole local rule by source index, including disabled rules.
+A blocked stop withholds subsequent drafts. In a server-only evaluation a
+client rule has no effect, including its stop.
+
+Outlook Classic comparison remains pending. With approval, use independent
+synthetic copies, close both clients and inject the three sample subjects
+in fixture order with a local reply recipient and isolated capture for forwards.
+Record sample IDs and digests, both builds, role, locale, region, settings,
+classification and reply counts per side. Record retries separately from new
+deliveries. Keep unexplained differences open and cite approval for intentional
+differences. Database replay cannot establish native behavior.

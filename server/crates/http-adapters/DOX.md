@@ -8,12 +8,32 @@ Derive actor and mailbox scope from verified credentials. Retain the host's memb
 
 Session admission follows the EdgeContract mount. A literal root pattern such as `/api/openapi.full.json` keeps its leading segment. Mounted API patterns receive the inner path.
 
-[Drive and sharing](../domains/drive/DOX.md) return results only after the read transaction commits. A missing oversight user returns 404 and a failed lookup returns 500. Sharing defaults accept a complete document up to 1 MiB on the admin route. ACL, lock and watch commands use separate field sets with a 16 KiB bound. A version save under another editor's hard checkout returns 423 with `holderId`.
+[Drive and sharing](../domains/drive/DOX.md) return results only after the read transaction commits. A missing oversight user returns 404 and a failed lookup returns 500. Sharing defaults accept a complete document up to 1 MiB on the admin route. ACL, lock and watch commands use separate field sets with a 16 KiB bound. The [Drive version handlers](../domains/drive/DOX.md#sub-router-b-275) preserve 201 replay receipts and report missing original content as 404 with `BZ139`. A version save under another editor's hard checkout returns 423 with `holderId`.
 
 Drive native-token issuance uses the same response functions for local signing
 and the delegated Auth service. Return the request ID, no-store directive
 and API headers on success and on refusal. Keep the CSRF check before
 credential processing and forward PolicyGate challenges unchanged.
+
+[Notes](src/notes.rs) serves the 37 `/api/notes/*` routes (family 23) behind
+`feature.notes` (missing/off -> 404) and the explicit fail-closed `notes`
+entitlement (403 + best-effort `app_blocked` audit; a lookup error returns
+503 without an audit). Writes require exactly one nonzero
+`Idempotency-Key` UUID and strict bounded JSON; errors use no-store RFC 9457
+Problem Details with uniform 404 `notes_not_found`, the BZ334–BZ345 mapping and
+unexpected privilege errors mapped to 500. Cross-section moves require an
+explicit target tree version; page creation reads the section id from
+`/api/notes/sections/{id}/pages`.
+Membership and attachment DELETE require one strong `If-Match` tag
+(`"acl-12"` or `"page-7"`). Attachment POST and pages-with-attachments
+accept multipart data with strict JSON `metadata` and up to eight `files`
+totalling at most 100 MiB. The caller needs live access before upload and
+again at publication. Downloads check the current generation even for
+HEAD, Range and conditional requests. Cancellation before headers returns
+404. Storage failures return 503. All download responses use
+`Cache-Control: private, no-store`.
+JSON bodies use a 512 KiB cap except POST `/api/notes/imports` (2 MiB).
+See [Outlook imports](../domains/notes/DOX.md#outlook-imports) and the [Notes contract](../domains/notes/DOX.md).
 
 The [CardDAV directory](../domains/calendar/carddav.DOX.md#global-address-list)
 uses the worker credential for visibility-filtered reads. Propagate query, row
@@ -23,6 +43,19 @@ invalidates the whole cache so the next request reads the owned definition.
 Verify both paths with the `carddav` and `caldav` targets.
 
 Verify listener behavior through `setjoind` integration suites, including `suite_misc`, `suite_serial_mailsec_jmap` and `suite_calendar_mail`. Run the family-isolation guard and the library tests with their assigned database wrappers.
+
+## Exchange requests
+
+[setjoind](../../bins/setjoind/DOX.md#exchange-http) selects exact raw paths
+for the optional Exchange and Drive Git router. The request host supplies a
+sealed mailbox principal for Autodiscover, EWS and MAPI, authorized device
+state for ActiveSync and a live address book policy for OAB. Check the policy
+against the validated publication before revealing allowed methods.
+Bind each Git grant to the exact mount and gateway authority. Never read a
+discovery body. Check the live Drive grant, method and singleton LFS media
+type before buffering a batch. Reauthorize specific operation targets in the
+owning transaction. Verify with
+`cargo test --locked -p setjoin-http-adapters --lib exchange_protocol_router`.
 
 ## Request and error contracts (#760)
 
@@ -39,3 +72,11 @@ broken Drive chunk returns 500 and an oversized chunk returns 413.
 The [static file responder](src/catchall/static_file.rs) selects the
 representation and evaluates its validators before using the
 [shared range parser](../http-wire/DOX.md#responses).
+
+## JMAP calendar delivery
+
+[The adapter](src/jmap/imip.rs) preserves the verified sender check before
+upload. It passes revision identifiers to the [queue reducer](../../../sql/reducers/calendar_enqueue_imip.sql)
+under a fresh user transaction. The verified actor mailbox scopes the queue
+lookup. A downgraded shared writer cannot enqueue. Errors log the rejection category and SQLSTATE when available.
+Agent Access keeps its existing queue path. Booking mail is separate.

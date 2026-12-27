@@ -289,6 +289,7 @@ fn element_has_only_text(node: Node<'_, '_>) -> bool {
 /// cells are left untouched.
 pub(crate) fn rewrite_defined_names(
     raw: &str,
+    sheet_names: &[String],
     edited_sheet: &str,
     edit: GridEdit,
 ) -> Result<FragmentRewrite> {
@@ -311,6 +312,22 @@ pub(crate) fn rewrite_defined_names(
             )));
         }
         let name = entry.attribute("name").unwrap_or("<unnamed>").to_owned();
+        let scope_sheet: Option<&str> = match entry.attribute("localSheetId") {
+            Some(raw_id) => {
+                let id = raw_id.trim().parse::<usize>().map_err(|_| {
+                    Error::Invalid(format!(
+                        "defined name {name:?} has invalid localSheetId {raw_id:?}"
+                    ))
+                })?;
+                let target = sheet_names.get(id).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "defined name {name:?} localSheetId {id} is out of range"
+                    ))
+                })?;
+                Some(target.as_str())
+            }
+            None => None,
+        };
         if !element_has_only_text(entry) {
             return Err(Error::Unsupported(format!(
                 "defined name {name:?} contains nested elements; row/column edits are refused"
@@ -323,7 +340,7 @@ pub(crate) fn rewrite_defined_names(
             [node] => {
                 let text = node.text().unwrap_or_default();
                 let (translated, changed) =
-                    translate_formula_references(text, None, edited_sheet, edit)
+                    translate_formula_references(text, scope_sheet, edited_sheet, edit)
                         .map_err(|error| with_context(error, &format!("defined name {name:?}")))?;
                 if translated.chars().count() > MAX_FORMULA_CHARS {
                     return Err(Error::Conflict(format!(
@@ -773,7 +790,7 @@ mod tests {
     fn defined_names_rewrite_only_qualified_references_and_keep_xml_escaping() {
         let raw = "<definedNames><definedName name=\"Total\">'Data &amp; Set'!$B$2:$B$5</definedName><definedName name=\"Answer\">42</definedName><definedName name=\"Label\">\"Grid!A1\"</definedName></definedNames>";
         let edit = GridEdit::InsertRows { at: 3, count: 2 };
-        let rewritten = rewrite_defined_names(raw, "Data & Set", edit).expect("rewrite names");
+        let rewritten = rewrite_defined_names(raw, &[], "Data & Set", edit).expect("rewrite names");
         let FragmentRewrite::Replaced(text) = rewritten else {
             panic!("expected replacement");
         };
@@ -784,23 +801,24 @@ mod tests {
         assert!(text.contains("<definedName name=\"Label\">\"Grid!A1\"</definedName>"));
 
         let edit = GridEdit::DeleteColumns { at: 2, count: 1 };
-        let rewritten = rewrite_defined_names(raw, "Data & Set", edit).expect("rewrite names");
+        let rewritten = rewrite_defined_names(raw, &[], "Data & Set", edit).expect("rewrite names");
         let FragmentRewrite::Replaced(text) = rewritten else {
             panic!("expected replacement");
         };
         assert!(text.contains("<definedName name=\"Total\">#REF!</definedName>"));
 
         // No reference change leaves the raw fragment byte-identical.
-        let unchanged = rewrite_defined_names(raw, "Other", edit).expect("no change");
+        let unchanged = rewrite_defined_names(raw, &[], "Other", edit).expect("no change");
         assert_eq!(unchanged, FragmentRewrite::Unchanged);
         // Sheet-relative names and unparseable fragments refuse the edit.
         assert!(rewrite_defined_names(
             "<definedNames><definedName name=\"Rel\">A1</definedName></definedNames>",
+            &[],
             "Grid",
             edit
         )
         .is_err());
-        assert!(rewrite_defined_names("<definedNames><broken>", "Grid", edit).is_err());
+        assert!(rewrite_defined_names("<definedNames><broken>", &[], "Grid", edit).is_err());
     }
 
     #[test]

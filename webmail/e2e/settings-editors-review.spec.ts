@@ -3,7 +3,7 @@ import AxeBuilder from '@axe-core/playwright';
 
 /**
  * #905 browser review: real Chromium against the built SPA with route-mocked
- * settings envelopes. Covers T65 (German welcome-email long copy at 320/390/768,
+ * settings envelopes. Covers T65 (German welcome-email long copy at 320/390/768/1280,
  * keyboard insertion, reachable actions, test-save-discard receipts) and T34/T35
  * (quick steps, templates, read-only rules, signatures) at narrow widths with
  * touch and keyboard. No backend, database or real mail is required.
@@ -877,15 +877,15 @@ test.use({
 	viewport: { width: 390, height: 900 },
 });
 
-test.describe('Welcome email editor in German at narrow widths @admin', () => {
+test.describe('Welcome email editor in German @admin', () => {
 	test.use({ locale: 'de-DE', viewport: { width: 390, height: 900 } });
 
-	test('long German copy stays inside 320/390/768 with reachable fields, caret, tabs and actions', async ({
+	test('long German copy stays inside 320/390/768/1280 with reachable fields, caret, tabs and actions', async ({
 		page,
 	}) => {
 		test.setTimeout(90_000);
 		await installMocks(page, { locale: 'de' });
-		for (const width of [320, 390, 768]) {
+		for (const width of [320, 390, 768, 1280]) {
 			await page.setViewportSize({ width, height: 900 });
 			await page.goto('/admin/system/welcome-email');
 			await expect(page.getByRole('heading', { name: 'Willkommens-E-Mail' })).toBeVisible();
@@ -976,9 +976,9 @@ test.describe('Welcome email editor in German at narrow widths @admin', () => {
 				start: expectedCaret,
 				end: expectedCaret,
 			});
-			await expect(page.locator('.sr-only[role="status"]')).toHaveText(
-				'{{DisplayName}} eingefügt',
-			);
+			await expect(
+				page.locator('.sr-only[role="status"]').filter({ hasText: '{{DisplayName}} eingefügt' }),
+			).toHaveText('{{DisplayName}} eingefügt');
 			await expect(subject).toHaveValue(MODIFIED_DE_SUBJECT);
 			await expect(html).toHaveValue(MODIFIED_DE_HTML);
 

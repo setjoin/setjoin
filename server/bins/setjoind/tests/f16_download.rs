@@ -362,6 +362,17 @@ impl Representation {
         attachment: Option<&str>,
         head: bool,
     ) -> Result<(), BoxError> {
+        self.check_attachment(response, bytes, attachment, head, false)
+            .await
+    }
+    pub async fn check_attachment(
+        self,
+        response: Response<Incoming>,
+        bytes: &[u8],
+        attachment: Option<&str>,
+        head: bool,
+        delegated: bool,
+    ) -> Result<(), BoxError> {
         let headers = response.headers();
         let mut media = Some("text/plain");
         let mut range = None;
@@ -407,7 +418,9 @@ impl Representation {
             .map(|hash| format!("\"{hash}\""));
         let disposition = attachment.map(|hash| format!("attachment; filename=\"{hash}\""));
         let modified = (attachment.is_none() && status != 416).then_some(MODIFIED);
-        let cache = if attachment.is_some() && status < 400 {
+        let cache = if delegated && status < 400 {
+            "private, no-store"
+        } else if attachment.is_some() && status < 400 {
             "private, max-age=31536000, immutable, no-transform"
         } else {
             "no-store"

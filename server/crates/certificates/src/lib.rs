@@ -1,7 +1,42 @@
-//! Shared Go certificate/PEM profile; parsing grants no trust.
+//! Certificate generation and shared Go certificate/PEM profile. Parsing grants no trust.
 #![forbid(unsafe_code)]
+pub mod acme_account_key_guard;
+pub mod acme_challenge_token_guard;
+pub mod acme_renew_cadence_guard;
+pub mod ca_chain_depth_guard;
 pub mod certificate;
+pub mod crl_delta_freshness_guard;
+pub mod crl_issuer_pin_guard;
+pub mod crl_size_fetch_guard;
+pub mod est_enroll_policy_guard;
+pub mod hybrid_trust;
+pub mod key_usage_constraint_guard;
+pub mod ocsp_must_staple_guard;
+pub mod ocsp_nonce_freshness_guard;
+pub mod ocsp_responder_pin_guard;
+pub mod ocsp_staple_freshness_guard;
+pub mod pkcs10_key_usage_floor_guard;
+pub mod pkcs12_import_budget_guard;
+pub mod scep_csr_policy_guard;
+pub mod self_signed;
 pub mod trust;
+pub mod x509_crl_delta_fresh_guard;
+pub mod x509_crl_freshness_pin_guard;
+pub mod x509_eku_chain_intersect_guard;
+pub mod x509_eku_purpose_pin_guard;
+pub mod x509_issuer_crl_uri_pin_guard;
+pub mod x509_key_len_rsa_floor_guard;
+pub mod x509_key_usage_strict_guard;
+pub mod x509_name_constraints_guard;
+pub mod x509_name_constraints_pin_guard;
+pub mod x509_ocsp_staple_fresh_guard;
+pub mod x509_path_len_const_guard;
+pub mod x509_policy_mapping_ban_guard;
+pub mod x509_san_dns_pin_guard;
+pub mod x509_san_dns_wildcard_guard;
+pub mod x509_san_wildcard_ban_guard;
+pub mod x509_subject_key_id_pin_guard;
+pub mod x509_validity_span_cap_guard;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 

@@ -52,6 +52,7 @@ CREATE OR REPLACE FUNCTION public.rule_template_create(
 ) RETURNS bigint LANGUAGE plpgsql SECURITY INVOKER AS $$
 DECLARE
     v_id bigint;
+    v_after jsonb;
 BEGIN
     PERFORM public.rule_template_require_pipeline(p_actor);
     PERFORM public.rule_validate_conditions(p_conditions, false, true);
@@ -60,10 +61,11 @@ BEGIN
     INSERT INTO public.rule_templates(name, description, category, conditions, actions, parameters, enabled, sort_order)
     VALUES (p_name, p_description, p_category, p_conditions, p_actions,
             COALESCE(p_parameters, '[]'), COALESCE(p_enabled, true), COALESCE(p_sort_order, 0))
-    RETURNING id INTO v_id;
+    RETURNING id, jsonb_build_object('enabled', enabled, 'sort_order', sort_order)
+    INTO v_id, v_after;
 
     PERFORM public.audit_write(p_actor, 'rule_template_create', 'rule_template', v_id,
-        NULL, jsonb_build_object('name', p_name, 'category', p_category), NULL, NULL, 'core');
+        NULL, v_after, NULL, NULL, 'core');
     RETURN v_id;
 END;
 $$;
@@ -110,10 +112,8 @@ BEGIN
     WHERE id = p_id RETURNING * INTO v_after;
 
     PERFORM public.audit_write(p_actor, 'rule_template_update', 'rule_template', p_id,
-        jsonb_build_object('name', v_before.name, 'category', v_before.category,
-                           'enabled', v_before.enabled, 'sort_order', v_before.sort_order),
-        jsonb_build_object('name', v_after.name, 'category', v_after.category,
-                           'enabled', v_after.enabled, 'sort_order', v_after.sort_order),
+        jsonb_build_object('enabled', v_before.enabled, 'sort_order', v_before.sort_order),
+        jsonb_build_object('enabled', v_after.enabled, 'sort_order', v_after.sort_order),
         NULL, NULL, 'core');
     RETURN true;
 END;
@@ -123,15 +123,16 @@ $$;
 CREATE OR REPLACE FUNCTION public.rule_template_delete(p_actor bigint, p_id bigint)
 RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER AS $$
 DECLARE
-    v_name text;
+    v_before jsonb;
 BEGIN
     PERFORM public.rule_template_require_pipeline(p_actor);
-    DELETE FROM public.rule_templates WHERE id = p_id AND NOT is_system RETURNING name INTO v_name;
+    DELETE FROM public.rule_templates WHERE id = p_id AND NOT is_system
+    RETURNING jsonb_build_object('enabled', enabled, 'sort_order', sort_order) INTO v_before;
     IF NOT FOUND THEN
         RETURN false;
     END IF;
     PERFORM public.audit_write(p_actor, 'rule_template_delete', 'rule_template', p_id,
-        jsonb_build_object('name', v_name), NULL, NULL, NULL, 'core');
+        v_before, NULL, NULL, NULL, 'core');
     RETURN true;
 END;
 $$;

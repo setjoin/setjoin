@@ -2,7 +2,7 @@
 -- task_activity membership arm + personal-view split (jmap_task.sql).
 -- Plan: 2026-07-08-shared-team-task-lists.md, Task 4.
 BEGIN;
-SELECT plan(24);
+SELECT plan(29);
 
 -- A = owner/creator, B = member, C = stranger.
 SELECT mk_account('lttA') AS mba \gset
@@ -175,5 +175,27 @@ RELEASE SAVEPOINT write_revocation;
 SELECT is(:'set_result'::TEXT, 'BZ132'::TEXT, 'mid-batch revocation rejects the task set');
 SELECT is(:'later_write'::BOOLEAN, FALSE, 'mid-batch revocation prevents later task writes');
 
+INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, size_bytes,
+  thread_id, raw_ref, received_at, is_flagged, flag_due_at, flag_reminder_at)
+VALUES (:mbb, get_tag_id('Inbox', :mbb), '<a08@tsk.test>', 'Private mail', 'a@tsk.test', 100,
+  'thr-a08', 's3://raw-a08', now(), true, now(), now()) RETURNING id AS mid \gset
+SELECT jsonb_build_object('a',jsonb_build_object('title','Follow up',
+  'linkedMessageId',:mid::text,'linkedMessageReceivedAt',now())) AS linked \gset
+SELECT is(task_list_task_set(:ua,:lid,:'linked'::jsonb) #>> '{notCreated,a,type}', 'notFound',
+  'foreign mailbox link rejected even on the same board');
+SELECT is(task_list_task_set(:ub,:lid,:'linked'::jsonb #- '{a,linkedMessageReceivedAt}') #>> '{notCreated,a,type}',
+  'notFound', 'shared task also requires a complete link');
+SELECT task_list_task_set(:ub,:lid,:'linked'::jsonb) #>> '{created,a,id}' AS linked_id \gset
+UPDATE tasks SET assignee_user_id=:ua WHERE id=:linked_id AND mailbox_id=:mbb;
+SELECT ok((SELECT e->>'linkedMessageId' IS NULL AND e->>'linkedMessageReceivedAt' IS NULL
+  FROM jsonb_array_elements(task_list_tasks(:ua,:lid)->'list') e WHERE e->>'id'=:'linked_id'),
+  'other members cannot read the reference');
+WITH assigned AS (
+  SELECT e FROM jsonb_array_elements(public.tasks_assigned_to_me(:ua)) e WHERE e->>'id'=:'linked_id'
+)
+SELECT ok(COALESCE((SELECT NOT (e ?| ARRAY['linkedMessageId','linkedMessageReceivedAt','source_dedup_key','sourceDedupKey'])
+  FROM assigned), FALSE), 'assignee projection has no mail reference or creation key');
+SELECT is((SELECT count(*) FROM jsonb_array_elements(public.tasks_assigned_to_me(:ua)) e
+  WHERE e->>'id'=:'linked_id'), 1::bigint, 'linked assignment is present exactly once');
 SELECT * FROM finish();
 ROLLBACK;

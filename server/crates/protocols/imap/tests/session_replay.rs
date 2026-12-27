@@ -118,13 +118,15 @@ impl Connection {
                 self.idle = None;
                 return vec![error];
             }
-            if line.trim() == "DONE" {
+            if line.trim_ascii().eq_ignore_ascii_case("DONE") {
                 let reply = success(tag, "IDLE");
                 self.idle = None;
                 return vec![reply];
             }
             return vec![];
         }
+        // A second DONE after IDLE completion is a standalone command line.
+        let line = line.trim_matches(' ');
         if let Some(lines) = model.command(line) {
             return lines;
         }

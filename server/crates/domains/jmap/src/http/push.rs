@@ -126,8 +126,18 @@ impl<G: AuthzKeySource + 'static> PushPolicyGate for PolicyGate<G> {
     }
 }
 
+/// Revalidate the session at upgrade and before dispatching a JMAP request.
+pub type SessionPreflight =
+    for<'a> fn(
+        &'a setjoin_authz::principals::TxFactory,
+        &'a setjoin_authz::Authorized,
+        &'a RequestContext,
+    )
+        -> crate::ports::BoxFuture<'a, Option<setjoin_authz::principals::UserPrincipal>>;
+
 pub struct WebSocketRoute {
     pub commands: Arc<JmapCommands>,
+    pub preflight: Option<SessionPreflight>,
     pub hub: Arc<super::hub::PushHub>,
     pub sync_hub: Option<Arc<super::sync_hub::SyncWakeupHub>>,
     pub(super) disable_sync_hub: bool,
@@ -164,7 +174,25 @@ impl WebSocketRoute {
         self
     }
 
-    pub(super) fn resolve_sync_hub(&self) -> Option<Arc<super::sync_hub::SyncWakeupHub>> {
+    /// Resolve on the runtime thread, sharing both the explicit listener and
+    /// lazy direct-DSN slot with WS/SSE. Never create a second Notes hub.
+    pub fn notes_sync_resolver(&self) -> super::sync_hub::NotesSyncResolver {
+        let explicit = self.sync_hub.clone();
+        let disabled = self.disable_sync_hub;
+        let slot = self.lazy_sync_hub.clone();
+        let dsn = self.direct_dsn.clone();
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            if disabled {
+                return None;
+            }
+            explicit
+                .clone()
+                .or_else(|| resolve_lazy_sync_hub(&slot, &dsn, &commands))
+        })
+    }
+
+    pub fn resolve_sync_hub(&self) -> Option<Arc<super::sync_hub::SyncWakeupHub>> {
         if self.disable_sync_hub {
             return None;
         }
@@ -181,6 +209,7 @@ impl WebSocketRoute {
     ) -> Self {
         Self {
             commands,
+            preflight: None,
             hub: super::hub::PushHub::new(direct_dsn.clone()),
             sync_hub: None,
             disable_sync_hub: false,
@@ -248,6 +277,7 @@ impl WebSocketRoute {
         mut request: Request<Body>,
         context: RequestContext,
     ) -> BoxFuture<Response<Body>> {
+        let preflight = self.preflight;
         let (commands, hub, sync_hub, registry, clients, gate) = (
             self.commands.clone(),
             self.hub.clone(),
@@ -417,6 +447,23 @@ impl WebSocketRoute {
                 }
             };
             let identity = admission.to_push_identity();
+            let Some(mailbox_id) = admission.primary_mailbox() else {
+                return plain(
+                    &request,
+                    &context,
+                    StatusCode::FORBIDDEN,
+                    "no primary mailbox\n",
+                );
+            };
+            if preflight.is_some()
+                && super::ws_request::authorize(
+                    &commands, &identity, &context, mailbox_id, preflight,
+                )
+                .await
+                .is_none()
+            {
+                return problem_response(&request, &context, 403, "forbidden", "");
+            }
             let has = |name: &str, want: &str| {
                 request
                     .headers()
@@ -471,14 +518,6 @@ impl WebSocketRoute {
                 return response;
             }
             let user = admission.user_id();
-            let Some(mailbox_id) = admission.primary_mailbox() else {
-                return plain(
-                    &request,
-                    &context,
-                    StatusCode::FORBIDDEN,
-                    "no primary mailbox\n",
-                );
-            };
             let mailbox = mailbox_id.get();
             let Ok(actor) = ActorId::new(user) else {
                 return plain(
@@ -605,6 +644,17 @@ impl WebSocketRoute {
                         Some((g, c, w, e)) => (Some(g), Some(c), Some(w), Some(e)),
                         None => (None, None, None, None),
                     };
+                if let Some(guard) = &hub_guard {
+                    if !guard.initialize_notes().await {
+                        let _ = socket
+                            .close(Some(CloseFrame {
+                                code: CloseCode::Restart,
+                                reason: "revocation snapshot unavailable".into(),
+                            }))
+                            .await;
+                        return;
+                    }
+                }
                 let (attach_reply_tx, mut attach_reply_rx) =
                     tokio::sync::mpsc::channel::<String>(16);
                 let attach_sem = Arc::new(tokio::sync::Semaphore::new(4));
@@ -924,7 +974,9 @@ impl WebSocketRoute {
                             };
                             super::sync_hub::format_scope_detach_response(env.id.as_deref().unwrap_or_default(), &detached)
                         }
-                        "Request" => super::ws_request::execute(&commands, &identity, &env).await,
+                        "Request" => super::ws_request::execute(
+                            &commands, &identity, &env, &context, mailbox_id, preflight,
+                        ).await,
                         _=>r#"{"@type":"error","type":"urn:ietf:params:jmap:error:unknownType","status":400,"detail":"unknown @type"}"#.to_owned(),
                     };
                     if socket.send(Message::Text(reply.into())).await.is_err() {

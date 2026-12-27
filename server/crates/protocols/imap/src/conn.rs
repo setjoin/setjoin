@@ -53,14 +53,19 @@ impl Conn {
 
     /// One `\n`-terminated line, newline kept. A partial line at EOF is an error.
     pub(crate) async fn read_line(&mut self) -> Result<Vec<u8>, LineError> {
+        self.read_line_limited(MAX_LINE).await
+    }
+
+    pub(crate) async fn read_line_limited(&mut self, limit: usize) -> Result<Vec<u8>, LineError> {
+        let limit = limit.min(MAX_LINE);
         loop {
-            let scan = self.buf.len().min(MAX_LINE);
+            let scan = self.buf.len().min(limit);
             if let Some(i) = self.buf[..scan].iter().position(|b| *b == b'\n') {
                 return Ok(self.buf.drain(..=i).collect());
             }
-            if self.buf.len() >= MAX_LINE {
+            if self.buf.len() >= limit {
                 // Callers must close the stream or discard the rest of the line.
-                self.buf.drain(..MAX_LINE);
+                self.buf.drain(..limit);
                 return Err(LineError::TooLong);
             }
             match self.read_some().await {

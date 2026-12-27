@@ -204,4 +204,12 @@ describe('MigrationReceipt presentation', () => {
 		expect(connector).toHaveTextContent(/failed.*unknown/i);
 		expect(connector).toHaveTextContent(/skip.*unknown/i);
 	});
+
+	it('reports unavailable sources and counts without an empty category list', async () => {
+		await mount(makeReceipt('importing', [], {}));
+		expect(screen.getByText(/^source unavailable$/i)).toBeVisible();
+		expect(screen.getByText(/^item counts unavailable$/i)).toBeVisible();
+		expect(screen.queryByRole('heading', { name: /^(mail|calendar|contacts|connector)$/i })).toBeNull();
+		expect(screen.queryAllByRole('list')).toHaveLength(0);
+	});
 });

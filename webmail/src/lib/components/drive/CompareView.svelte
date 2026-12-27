@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import type { DriveVersion } from '$lib/drive/api';
+	import { editorErrorKey, isAccessLostError, isUnauthorizedError } from '$lib/drive/errors';
 	import { fetchVersionContent, fetchVersionPreview } from '$lib/drive/api';
 	import { formatBytes } from '$lib/utils/display';
 	import { formatDateTime } from '$lib/i18n';
@@ -13,10 +14,12 @@
 		left,
 		right,
 		fileName,
+		onSessionExpired,
 	}: {
 		left: DriveVersion;
 		right: DriveVersion;
 		fileName: string;
+		onSessionExpired?: () => void;
 	} = $props();
 
 	let mode = $derived(comparePaneMode(left, right, fileName));
@@ -30,10 +33,7 @@
 	let rightUrl = $state('');
 	let leftText = $state('');
 	let rightText = $state('');
-	// A rejected side (e.g. a stale 'ready' prop meeting a preview 404)
-	// degrades the comparison to the metadata-only note instead of leaking the
-	// succeeded side's resource or surfacing an unhandled rejection.
-	let degraded = $state(false);
+	let failure = $state('');
 
 	interface SidePayload {
 		url: string;
@@ -43,7 +43,8 @@
 	async function loadSide(attempt: ViewAttempt, currentMode: string, version: DriveVersion): Promise<SidePayload> {
 		const res =
 			currentMode === 'officeRendition' ? await fetchVersionPreview(version.id) : await fetchVersionContent(version.id);
-		const blob = await (res as unknown as { blob(): Promise<Blob> }).blob();
+		if (res.status >= 400) throw res;
+		const blob = await res.blob();
 		if (currentMode === 'text') {
 			const text = await blob.text();
 			const acquired = await attempt.acquire('compare-text', () => valueResource(text));
@@ -55,9 +56,9 @@
 
 	$effect(() => {
 		const currentMode = mode;
+		failure = '';
 		if (currentMode === 'metadataOnly') return;
 		const attempt = openViewAttempt();
-		degraded = false;
 		leftUrl = '';
 		rightUrl = '';
 		leftText = '';
@@ -70,7 +71,13 @@
 				if (attempt.closed) return;
 				if (l.status === 'rejected' || r.status === 'rejected') {
 					attempt.releaseAll();
-					degraded = true;
+					const errors = [l, r].flatMap(side => side.status === 'rejected' ? [side.reason] : []);
+					if (errors.some(isUnauthorizedError)) {
+						failure = 'drive.errors.sessionExpired';
+						onSessionExpired?.();
+					} else {
+						failure = editorErrorKey(errors.find(isAccessLostError), 'drive.compare.noPreview');
+					}
 					return;
 				}
 				leftUrl = l.value.url;
@@ -97,8 +104,8 @@
 			</tr>
 			<tr>
 				<th>{t('drive.compare.author')}</th>
-				<td>#{left.author}</td>
-				<td>#{right.author}</td>
+				<td>{left.authorName?.trim() || t('drive.history.unknownAuthor')}</td>
+				<td>{right.authorName?.trim() || t('drive.history.unknownAuthor')}</td>
 			</tr>
 			<tr>
 				<th>{t('drive.compare.note')}</th>
@@ -118,7 +125,9 @@
 		</tbody>
 	</table>
 
-	{#if mode === 'metadataOnly' || degraded}
+	{#if failure && failure !== 'drive.compare.noPreview'}
+		<p role="alert">{t(failure)}</p>
+	{:else if mode === 'metadataOnly' || failure}
 		<p class="cv__no-preview">{t('drive.compare.noPreview')}</p>
 	{:else}
 		<div class="cv__panes">

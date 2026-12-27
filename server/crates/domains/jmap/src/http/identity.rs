@@ -175,26 +175,17 @@ pub async fn response_call(
                 }
             }
             let mut list = vec![p];
-            for (prefix, entries, delete) in [
-                ("a", crate::identity::aliases(tx_factory, user).await, true),
-                (
-                    "d",
-                    crate::identity::delegated(tx_factory, user).await,
-                    false,
-                ),
-            ] {
-                let Ok(entries) = entries else {
-                    return unavailable();
-                };
-                for a in entries {
-                    let mut row = json!({"id":format!("{prefix}{}",a.id),"name":a.name,"email":a.email,"isDefault":false,"mayDelete":delete});
-                    for (name, value) in [("signature", a.signature), ("replyTo", a.reply)] {
-                        if let Some(value) = value.filter(|s| !s.is_empty()) {
-                            row[name] = json!(value);
-                        }
+            let Ok(entries) = crate::identity::aliases(tx_factory, user).await else {
+                return unavailable();
+            };
+            for a in entries {
+                let mut row = json!({"id":format!("a{}",a.id),"name":a.name,"email":a.email,"isDefault":false,"mayDelete":true});
+                for (name, value) in [("signature", a.signature), ("replyTo", a.reply)] {
+                    if let Some(value) = value.filter(|s| !s.is_empty()) {
+                        row[name] = json!(value);
                     }
-                    list.push(row);
                 }
+                list.push(row);
             }
             let not_found: Option<Vec<String>> = ids.as_ref().map(|req_ids| {
                 let want: HashSet<&str> = req_ids.iter().map(String::as_str).collect();

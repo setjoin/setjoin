@@ -9,7 +9,11 @@
 -- mailbox_id; divergent ids keep a stray user_id-vs-mailbox_id confusion
 -- observable. mb1/mb2 are the account MAILBOX ids the reducers take.
 BEGIN;
-SELECT plan(20);
+SELECT plan(41);
+
+SELECT ok(NOT EXISTS (SELECT FROM reminders WHERE source_type='flag' AND (title <> 'Follow up' OR body IS NOT NULL))
+  AND NOT EXISTS (SELECT FROM scheduled_actions WHERE action_kind='remind' AND payload->>'source_type'='flag'
+    AND payload ?| ARRAY['title','body']), 'V020 leaves no stored flag subject or body');
 
 -- ── Fixtures: two mailboxes (the second proves cross-account rejection) ──
 CREATE TEMP TABLE _mb AS
@@ -32,12 +36,12 @@ VALUES ((SELECT id FROM calendars WHERE mailbox_id = (SELECT mb1 FROM _mb)),
 INSERT INTO tasks (mailbox_id, title, reminder_at)
 VALUES ((SELECT mb1 FROM _mb), 'File report', now() - interval '3 minutes');
 
--- A flagged message past flag_due_at (due) — A2's flag-as-reminder source. This
--- exercises the scan_due_reminders() flag branch, which V083 unblocks by adding
--- messages.flag_due_at. ENUM-ENFORCEMENT: the `flag` source_type the scan emits
+-- A flagged message past flag_reminder_at (due) — A2's flag-as-reminder source. This
+-- exercises the scan_due_reminders() flag branch, which uses
+-- messages.flag_reminder_at. ENUM-ENFORCEMENT: the `flag` source_type the scan emits
 -- must be fired by the handler, exactly like event/task.
 INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, size_bytes,
-                      thread_id, raw_ref, received_at, is_read, is_flagged, flag_due_at)
+                      thread_id, raw_ref, received_at, is_read, is_flagged, flag_reminder_at)
 VALUES ((SELECT mb1 FROM _mb), get_tag_id('Inbox', (SELECT mb1 FROM _mb)), '<flag-rem-1@rem.test>',
         'Reply by EOD', 'boss@rem.test', 100, 'thr-flag-96001', 's3://raw-flag-96001', now(), FALSE, TRUE,
         now() - interval '1 minute');
@@ -51,12 +55,24 @@ SELECT is(
 SELECT is(
   (SELECT count(*) FROM scheduled_actions
    WHERE action_kind='remind' AND mailbox_id=(SELECT mb1 FROM _mb) AND (payload->>'source_type')='flag'),
-  1::BIGINT, 'flagged message past flag_due_at enqueues a remind action');
+  1::BIGINT, 'flagged message past flag_reminder_at enqueues a remind action');
 -- Idempotent: a re-scan adds none (already-enqueued guard).
 SELECT scan_due_reminders();
 SELECT is(
   (SELECT count(*) FROM scheduled_actions WHERE action_kind='remind' AND mailbox_id=(SELECT mb1 FROM _mb)),
   3::BIGINT, 're-scan is idempotent (no duplicate remind actions)');
+
+-- Sources revoked after claim cannot fire or advance the ledger.
+SAVEPOINT revoke_sources;
+INSERT INTO public.user_app_entitlements(user_id,app,enabled)
+SELECT mb.user_id, app, false FROM public.mailboxes mb CROSS JOIN unnest(ARRAY['tasks','calendar']) app
+ WHERE mb.id=(SELECT mb1 FROM _mb)
+ON CONFLICT (user_id,app) DO UPDATE SET enabled=false;
+SELECT public.scheduled_action_remind(sa) FROM public.scheduled_actions sa
+ WHERE mailbox_id=(SELECT mb1 FROM _mb) AND payload->>'source_type' IN ('event','task');
+SELECT count(*) AS revoked_count FROM public.reminders WHERE mailbox_id=(SELECT mb1 FROM _mb) \gset
+ROLLBACK TO SAVEPOINT revoke_sources;
+SELECT is(:revoked_count::bigint,0::bigint,'revoked calendar and tasks grants prevent delivery');
 
 -- ── Fire the remind handler on the task action → ledger row + state bump ──
 CREATE TEMP TABLE _rem_base AS SELECT jmap_reminder_state AS s0 FROM mailboxes WHERE id=(SELECT mb1 FROM _mb);
@@ -115,6 +131,33 @@ SELECT is(
   (SELECT count(*) FROM reminders WHERE mailbox_id=(SELECT mb1 FROM _mb) AND source_type='flag' AND fired_at IS NOT NULL),
   1::BIGINT, 'one flag-source reminders ledger row created (fired_at set)');
 
+SELECT ok(NOT EXISTS (SELECT 1 FROM scheduled_actions WHERE mailbox_id=(SELECT mb1 FROM _mb)
+  AND payload->>'source_type'='flag' AND payload ? 'title'), 'queue has no subject');
+SELECT is((SELECT title FROM reminders WHERE mailbox_id=(SELECT mb1 FROM _mb) AND source_type='flag'),
+  'Follow up', 'ledger has no subject');
+SELECT mb1 AS mb FROM _mb \gset
+SELECT id AS rid FROM reminders WHERE mailbox_id=:mb AND source_type='flag' \gset
+SELECT is(reminders_get(:mb, 1, ARRAY['flag']) #>> '{list,0,title}', 'Reply by EOD', 'live subject only');
+SELECT reminder_snooze(:mb,:rid,now()+interval '1 hour');
+SELECT jmap_reminder_state AS s1 FROM mailboxes WHERE id=:mb \gset
+SELECT reminder_snooze(:mb,:rid,now()+interval '1 hour');
+SELECT is((SELECT jmap_reminder_state FROM mailboxes WHERE id=:mb), :s1::bigint, 'same snooze is inert');
+-- Retain a snapshot to replay a stale claim even after the queue row is deleted.
+CREATE TEMP TABLE _old_wake AS SELECT sa AS action FROM public.scheduled_actions sa
+ WHERE mailbox_id=:mb AND payload->>'kind'='snooze_wakeup' AND fire_at=now()+interval '1 hour';
+SELECT reminder_snooze(:mb,:rid,now()+interval '2 hours');
+SELECT scheduled_action_remind(action) FROM _old_wake;
+SELECT ok((SELECT fired_at < snoozed_until FROM reminders WHERE id=:rid), 'superseded wake ignored');
+SELECT scheduled_action_remind(sa) FROM scheduled_actions sa WHERE mailbox_id=:mb
+  AND payload->>'kind'='snooze_wakeup' AND fire_at=now()+interval '2 hours';
+SELECT is((SELECT count(*) FROM reminders WHERE mailbox_id=:mb AND source_type='flag'),1::bigint,
+  'wake updates the single original row');
+SELECT is((SELECT fired_at FROM reminders WHERE id=:rid), now()+interval '2 hours', 'wake stores exact instant');
+SELECT scheduled_action_remind(sa) FROM scheduled_actions sa WHERE mailbox_id=:mb
+  AND payload->>'kind'='snooze_wakeup' AND fire_at=now()+interval '2 hours';
+SELECT is((SELECT jmap_reminder_state FROM mailboxes WHERE id=:mb), :s1::bigint+2,
+  'one reschedule and one wake, reclaim has no push');
+
 -- ── Window actions: dismiss / snooze / dismiss-all ──
 SELECT lives_ok(
   $$ SELECT reminder_dismiss((SELECT mb1 FROM _mb), (SELECT id FROM reminders WHERE mailbox_id=(SELECT mb1 FROM _mb) AND source_type='task')) $$,
@@ -149,10 +192,84 @@ UPDATE scheduled_actions SET fire_at = now() - interval '1 minute'
 WHERE action_kind='remind' AND mailbox_id=(SELECT mb1 FROM _mb) AND (payload->>'source_type')='event';
 SELECT scheduled_action_remind(sa) FROM scheduled_actions sa
   WHERE action_kind='remind' AND mailbox_id=(SELECT mb1 FROM _mb) AND (payload->>'source_type')='event';
+CREATE TEMP TABLE _claimed_flag AS SELECT sa AS action FROM public.scheduled_actions sa
+ WHERE mailbox_id=:mb AND payload->>'kind'='snooze_wakeup' AND fire_at=now()+interval '2 hours';
 SELECT lives_ok($$ SELECT reminder_dismiss_all((SELECT mb1 FROM _mb)) $$, 'reminder_dismiss_all runs');
 SELECT is(
   (SELECT count(*) FROM reminders WHERE mailbox_id=(SELECT mb1 FROM _mb) AND dismissed_at IS NULL),
   0::BIGINT, 'dismiss_all clears all active reminders for the owner');
 
+-- Exercise replacement with pending and promoted actions in the dismissed task ledger.
+SELECT id AS task_rid FROM public.reminders WHERE mailbox_id=:mb AND source_type='task' \gset
+CREATE TEMP VIEW _task_wakes AS
+  SELECT id,fire_at FROM public.scheduled_actions WHERE mailbox_id=:mb AND action_kind='remind'
+    AND status IN ('pending','enqueued') AND payload @> jsonb_build_object('kind','snooze_wakeup','reminder_id',:task_rid::bigint);
+SELECT reminder_snooze(:mb,:task_rid,now()+interval '1 hour');
+UPDATE public.scheduled_actions SET status='enqueued' WHERE mailbox_id=:mb AND id IN (SELECT id FROM _task_wakes);
+SELECT reminder_snooze(:mb,:task_rid,now()+interval '2 hours');
+SELECT is((SELECT array_agg(fire_at) FROM _task_wakes),ARRAY[now()+interval '2 hours'],'T2 replaces enqueued T1');
+SELECT reminder_snooze(:mb,:task_rid,now()+interval '1 hour');
+SELECT is((SELECT array_agg(fire_at) FROM _task_wakes),ARRAY[now()+interval '1 hour'],'T1 replaces pending T2');
+SELECT ok((SELECT dismissed_at IS NULL AND snoozed_until=now()+interval '1 hour' FROM public.reminders WHERE id=:task_rid),
+ 'T1 to T2 to T1 restores ledger instant');
+UPDATE public.scheduled_actions SET status='processing' WHERE mailbox_id=:mb AND id IN (SELECT id FROM _task_wakes);
+SELECT reminder_snooze(:mb,:task_rid,now()+interval '1 hour');
+SELECT is((SELECT count(*) FROM _task_wakes),1::bigint,'a processing arm alone cannot acknowledge a retry');
+SELECT reminder_dismiss(:mb,:task_rid);
+SELECT is((SELECT count(*) FROM _task_wakes),0::bigint,'dismiss cancels active wakeups');
+SELECT reminder_snooze(:mb,:task_rid,now()+interval '1 hour');
+SELECT ok((SELECT dismissed_at IS NULL AND snoozed_until=now()+interval '1 hour' FROM public.reminders WHERE id=:task_rid),
+ 'same-time snooze after dismiss clears dismissal');
+SELECT is((SELECT array_agg(fire_at) FROM _task_wakes),ARRAY[now()+interval '1 hour'],'same-time snooze after dismiss creates a wakeup');
+UPDATE public.scheduled_actions SET status='done' WHERE mailbox_id=:mb AND id IN (SELECT id FROM _task_wakes);
+SELECT reminder_snooze(:mb,:task_rid,now()+interval '1 hour');
+SELECT is((SELECT count(*) FROM _task_wakes),1::bigint,'terminal rows cannot satisfy same-time snooze');
+
+-- Claimed work survives cancellation and must revalidate before first fire.
+UPDATE tasks SET reminder_at=now() WHERE mailbox_id=:mb;
+UPDATE messages SET flag_reminder_at=now() WHERE mailbox_id=:mb;
+SELECT count(*) FROM scan_due_reminders();
+UPDATE scheduled_actions SET status='processing' WHERE mailbox_id=:mb AND fire_at=now();
+UPDATE tasks SET status='completed' WHERE mailbox_id=:mb;
+UPDATE messages SET is_flagged=false WHERE mailbox_id=:mb;
+SELECT scheduled_action_remind(sa) FROM scheduled_actions sa WHERE mailbox_id=:mb AND status='processing';
+SELECT is((SELECT count(*) FROM reminders WHERE mailbox_id=:mb AND fire_at=now()),0::bigint,
+  'completed and unflagged sources suppress processing actions');
+UPDATE reminders SET dismissed_at=NULL, fired_at=NULL WHERE id=:rid;
+SELECT scheduled_action_remind(action) FROM _claimed_flag;
+SELECT ok((SELECT fired_at IS NULL FROM reminders WHERE id=:rid), 'wake also refuses an unflagged source');
+-- Replay the exact historical scrub statements in this rolled-back fixture.
+UPDATE public.reminders SET title='old subject', body='old body' WHERE id=:rid AND mailbox_id=:mb;
+UPDATE public.scheduled_actions SET payload=payload||'{"title":"old subject","body":"old body"}'
+ WHERE mailbox_id=:mb AND action_kind='remind' AND payload->>'source_type'='flag';
+SELECT count(*) AS seeded FROM public.scheduled_actions WHERE mailbox_id=:mb AND payload->>'title'='old subject' \gset
+DO $fixture$
+BEGIN
+    LOOP
+        WITH batch AS (
+            SELECT id, mailbox_id FROM public.reminders
+            WHERE source_type = 'flag' AND (title <> 'Follow up' OR body IS NOT NULL)
+            ORDER BY id LIMIT 1000 FOR UPDATE
+        )
+        UPDATE public.reminders r SET title = 'Follow up', body = NULL
+        FROM batch b WHERE r.id = b.id AND r.mailbox_id = b.mailbox_id;
+        EXIT WHEN NOT FOUND;
+    END LOOP;
+    LOOP
+        WITH batch AS (
+            SELECT id, mailbox_id FROM public.scheduled_actions
+            WHERE action_kind = 'remind' AND payload->>'source_type' = 'flag'
+              AND payload ?| ARRAY['title','body']
+            ORDER BY id LIMIT 1000 FOR UPDATE
+        )
+        UPDATE public.scheduled_actions a SET payload = a.payload - 'title' - 'body'
+        FROM batch b WHERE a.id = b.id AND a.mailbox_id IS NOT DISTINCT FROM b.mailbox_id;
+        EXIT WHEN NOT FOUND;
+    END LOOP;
+END;
+$fixture$;
+SELECT ok(:seeded > 0 AND (SELECT title='Follow up' AND body IS NULL FROM public.reminders WHERE id=:rid)
+  AND NOT EXISTS (SELECT FROM public.scheduled_actions WHERE mailbox_id=:mb AND payload->>'source_type'='flag'
+    AND payload ?| ARRAY['title','body']), 'legacy flag subjects and bodies are scrubbed from both stores');
 SELECT * FROM finish();
 ROLLBACK;

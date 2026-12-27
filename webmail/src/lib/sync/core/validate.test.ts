@@ -1,3 +1,4 @@
+import { SyncCoordinator } from './coordinator.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
 	MAX_ATTACHED_SCOPES,
@@ -156,5 +157,40 @@ describe('sync/core/validate — fail-closed untrusted frame validation', () => 
 		expect(validateOfflineWipe({ appKey: 'mail', deviceId: -3 }, warn)).toBeNull();
 		expect(validateOfflineWipe({ appKey: 'mail', deviceId: Number.NaN }, warn)).toBeNull();
 		expect(warn).toHaveBeenCalledTimes(3);
+	});
+});
+
+describe('Notes membership control', () => {
+	const event = {
+		scopeKind: 'notes', scopeId: '9007199254740993',
+		aclVersion: '9223372036854775807', reason: 'notes_role_changed'
+	};
+
+	it('retains BIGINT precision and never admits Notes as an attachable scope', () => {
+		expect(validateScopeRevoked(event)).toEqual(event);
+		expect(validateScopeAttachList([event])).toBeNull();
+		expect(validateSyncWakeup({ ...event, seq: 1 })).toBeNull();
+		for (const invalid of [0, 1, '0', '01', '9223372036854775808', '-1', '1.0']) {
+			expect(validateScopeRevoked({ ...event, aclVersion: invalid })).toBeNull();
+			expect(validateScopeRevoked({ ...event, scopeId: invalid })).toBeNull();
+		}
+		expect(validateScopeRevoked({ ...event, reason: 'other' })).toBeNull();
+		expect(validateScopeRevoked({ ...event, subtreeAnchorId: null })).toBeNull();
+	});
+
+	it('fences rendering before asynchronous listeners, even without a registered scope', async () => {
+		const hub = new SyncCoordinator();
+		const fence = vi.fn();
+		const queued = vi.fn();
+		hub.onNotesInvalidated(fence);
+		hub.onScopeRevoked(queued);
+		const done = hub.handleScopeRevoked(event);
+		expect(fence).toHaveBeenCalledOnce();
+		expect(queued).not.toHaveBeenCalled();
+		await done;
+		expect(queued).toHaveBeenCalledWith(event);
+		hub.handleReconnect();
+		expect(fence).toHaveBeenCalledTimes(2);
+		hub.dispose();
 	});
 });

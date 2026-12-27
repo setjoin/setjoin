@@ -83,7 +83,11 @@ impl Step<'_> {
             ("content-disposition", disposition.as_str()),
             ("accept-ranges", "bytes"),
         ];
-        let mut cache = "private, max-age=31536000, immutable, no-transform";
+        let mut cache = if case == "jmap-download-delegated" {
+            "private, no-store"
+        } else {
+            "private, max-age=31536000, immutable, no-transform"
+        };
         let mut media = Some("text/plain");
         if status != 416 {
             headers.push(("etag", &etag));

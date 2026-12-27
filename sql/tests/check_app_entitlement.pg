@@ -75,7 +75,7 @@ SELECT is((SELECT user_id FROM account_scope(:ms)), NULL::bigint,
   'the shared mailbox has no owning user');
 SELECT is(effective_capabilities(:ms) -> 'apps',
   '{"mail":false,"calendar":false,"contacts":false,"tasks":false,
-    "drive":false,"chat":false,"meet":false,"approvals":false}'::jsonb,
+    "drive":false,"chat":false,"meet":false,"notes":false,"approvals":false}'::jsonb,
   'a shared mailbox never inherits the authenticated member app grants');
 SELECT is(check_user_app_entitlement(NULL::bigint, 'mail'), FALSE,
   'a null user has no grants');

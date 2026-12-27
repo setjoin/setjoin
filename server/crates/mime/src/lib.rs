@@ -3,12 +3,46 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::result_unit_err)]
 mod addr;
+pub mod attachment_filename_guard;
+pub mod boundary_nest_cap_guard;
 mod bytes;
+pub mod calendar_invite_ics_guard;
+pub mod content_disp_param_guard;
+pub mod content_type_param_guard;
 mod date;
+pub mod encoded_word_charset_guard;
+pub mod header_dup_critical_guard;
+pub mod header_folding_abuse_guard;
+pub mod header_param_inject_guard;
+pub mod inline_cid_ref_cap_guard;
+pub mod inline_image_svg_guard;
+pub mod journal_envelope;
 mod media;
+pub mod mime_boundary_collision_guard;
+pub mod mime_boundary_nesting_guard;
+pub mod mime_charset_confusable_guard;
+pub mod mime_cte_smuggle_ban_guard;
+pub mod mime_encoded_word_depth_guard;
+pub mod mime_encoded_word_len_guard;
+pub mod mime_encoded_word_spoof_guard;
+pub mod mime_filename_ext_double_guard;
+pub mod mime_filename_spoof_ext_guard;
+pub mod mime_filename_spoof_rlo_guard;
+pub mod mime_header_line_fold_guard;
+pub mod mime_inline_cid_spoof_guard;
+pub mod mime_nested_multipart_depth_guard;
+pub mod mime_nested_rfc822_depth_guard;
+pub mod mime_rtf_winmail_cap_guard;
+pub mod mime_transfer_enc_downgrade_guard;
+pub mod mime_uuencode_inline_ban_guard;
+pub mod multipart_boundary_cap_guard;
+pub mod nested_multipart_depth_guard;
 pub mod office;
 mod rewrite;
+pub mod rfc2047_encoded_word_cap_guard;
+pub mod rfc2231_param_decode_guard;
 mod transfer;
+pub mod transfer_enc_smuggle_guard;
 mod walk;
 
 pub use addr::{parse_address, parse_address_list as parse_address_list_raw, Address};

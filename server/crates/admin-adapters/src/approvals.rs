@@ -108,8 +108,10 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                         cap.decide(&tx, &cap_user, operation).await
                     };
                     return match outcome {
-                        CommandOutcome::Committed(_) => {
-                            let verb = if cap.decision() == "approve" {
+                        CommandOutcome::Committed(status) => {
+                            let verb = if status == "apply_failed" {
+                                "approved, but sending authority is unavailable and delivery failed"
+                            } else if cap.decision() == "approve" {
                                 "approved"
                             } else {
                                 "denied"
@@ -855,8 +857,11 @@ async fn worker_decide_mail(
         let rows = tx
             .query_contract(contract, &[&request_id, &actor, &decision, &comment])
             .await?;
-        let status =
-            setjoin_approvals::validated_status(setjoin_approvals::result_text(&rows)?, decision)?;
+        let status = setjoin_approvals::validated_mail_status(
+            consumer,
+            setjoin_approvals::result_text(&rows)?,
+            decision,
+        )?;
         // Group release returns applied only after a member copy survives
         // delivery. A zero-delivery error must roll back the decision and hold.
         if status == "applied" {

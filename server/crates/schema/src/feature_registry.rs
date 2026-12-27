@@ -1,4 +1,4 @@
-// Generated typed Admin surface switch registry (V334, ARCH-041).
+// Generated typed Admin surface switch registry (V335, ARCH-041).
 // Shared cycle-free between `setjoin-schema`, `setjoin-boot`, and `setjoin-platform`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,9 +50,9 @@ pub struct SwitchMetadata {
 }
 
 pub const COMPILED_REGISTRY_DIGEST: &str =
-    "7a95f54230a74dc2b344ef090679deabbec1e798c9e94a59b0a5d96ffa457cc1";
+    "ec5efd043d1476237a775674d19818a803f81df037d0a7de754799be446836fe";
 
-pub const SWITCHES: [SwitchMetadata; 97] = [
+pub const SWITCHES: [SwitchMetadata; 98] = [
     SwitchMetadata {
         key: "approval.group_moderation",
         category: SwitchCategory::SecurityPolicy,
@@ -614,6 +614,14 @@ pub const SWITCHES: [SwitchMetadata; 97] = [
         display_group: "Mail Authentication & Transport Security",
     },
     SwitchMetadata {
+        key: "feature.notes",
+        category: SwitchCategory::Workload,
+        default_enabled: false,
+        requires_sidecar: None,
+        sidecars: &[],
+        display_group: "Sidecar-Free Workplace Apps",
+    },
+    SwitchMetadata {
         key: "feature.office_editing",
         category: SwitchCategory::Workload,
         default_enabled: false,
@@ -831,7 +839,7 @@ pub const SWITCHES: [SwitchMetadata; 97] = [
     },
 ];
 
-pub const DEFINITIONS: [(&str, bool); 97] = [
+pub const DEFINITIONS: [(&str, bool); 98] = [
     ("approval.group_moderation", false),
     ("approval.guest_invite", false),
     ("approval.mail_external", false),
@@ -902,6 +910,7 @@ pub const DEFINITIONS: [(&str, bool); 97] = [
     ("feature.meet_semantic_recording", false),
     ("feature.ml_spam", true),
     ("feature.mta_sts", true),
+    ("feature.notes", false),
     ("feature.office_editing", false),
     ("feature.office_local_open", false),
     ("feature.office_managed_delivery", false),

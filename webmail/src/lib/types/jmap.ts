@@ -12,6 +12,7 @@ export type AppId =
   | "calendar"
   | "contacts"
   | "tasks"
+  | "notes"
   | "approvals"
   | "drive"
   | "chat"
@@ -23,6 +24,7 @@ export const APP_IDS = [
   "calendar",
   "contacts",
   "tasks",
+  "notes",
   "approvals",
   "drive",
   "chat",
@@ -40,6 +42,7 @@ export interface EffectiveCapabilitiesPayload {
   offline?: unknown;
   apps: Partial<Record<AppId, boolean>>;
   features: {
+    assist?: boolean;
     device_lockdown?: boolean;
     external_labels?: boolean;
     guest_accounts?: boolean;
@@ -255,6 +258,8 @@ export interface JmapMethodResponse {
   id?: string;
   /** QuickStep/apply echoes the applied quick-step id. */
   applied?: string;
+  /** EmailSubmission/cancel can succeed at the method level without cancelling delivery. */
+  cancelled?: boolean;
   /** TaskList/get — the caller's owned + member lists. */
   lists?: unknown[];
   /** TaskList/tasks — the per-list sync token (task_lists.state_seq). */
@@ -300,6 +305,7 @@ export interface Email {
   threadId?: string;
   mailboxIds: Record<string, boolean>;
   from?: EmailAddress[];
+  sender?: EmailAddress[] | null;
   to?: EmailAddress[];
   cc?: EmailAddress[];
   bcc?: EmailAddress[];
@@ -320,6 +326,8 @@ export interface Email {
   textBody?: { partId: string; type: string }[];
   priority?: number;
   sensitivity?: string;
+  /** Optional local action policy. No server enforcement is implied. */
+  sensitivityPolicy?: import('$lib/mail/sensitivity').SensitivityPolicy;
   readReceiptRequested?: boolean;
   deliveryReceiptRequested?: boolean;
   voteOptions?: string[];
@@ -645,6 +653,8 @@ export interface ContactCard {
   // ARCH-004: a GAL/directory person's full address set (primary ∪ aliases ∪ UPN).
   // Present only on GAL result cards, not on personal contacts.
   addresses?: DirectoryAddress[];
+  source?: "local" | "directory";
+  visibility?: "local" | "org";
 }
 
 // ── Personal contact groups (A4 — user-created distribution lists) ──
@@ -668,6 +678,17 @@ export interface ExpandedRecipient {
   email: string;
 }
 
+export interface Reminder {
+  id: string;
+  sourceType: "event" | "task" | "flag";
+  sourceId: string;
+  fireAt: string;
+  firedAt: string | null;
+  snoozedUntil?: string | null;
+  title: string;
+  body: string | null;
+}
+
 // ── Tasks ──
 
 export interface Task {
@@ -676,9 +697,9 @@ export interface Task {
   description?: string;
   status: "needs-action" | "in-progress" | "completed" | "cancelled";
   priority: number;
-  startAt?: string;
-  dueAt?: string;
-  reminderAt?: string;
+  startAt?: string | null;
+  dueAt?: string | null;
+  reminderAt?: string | null;
   completedAt?: string;
   assigneeUserId?: string;
   assigneeEmail?: string;

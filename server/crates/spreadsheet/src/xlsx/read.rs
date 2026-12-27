@@ -7,13 +7,17 @@ use roxmltree::Node;
 use zip::ZipArchive;
 
 use super::{
-    is_canonical_worksheet_part, is_theme_part, resolve_target, APP_PART, CONTENT_TYPES_PART,
-    CONTENT_TYPE_WORKBOOK, CORE_PART, REL_TYPE_CORE_PROPERTIES, REL_TYPE_EXTENDED_PROPERTIES,
-    REL_TYPE_OFFICE_DOCUMENT, REL_TYPE_SHARED_STRINGS, REL_TYPE_STYLES, REL_TYPE_THEME,
-    REL_TYPE_WORKSHEET, ROOT_RELS_PART, SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART,
-    WORKBOOK_RELS_PART,
+    is_canonical_worksheet_part, is_table_part, is_theme_part, resolve_target, sheet_rels_part,
+    APP_PART, CONTENT_TYPES_PART, CONTENT_TYPE_WORKBOOK, CORE_PART, REL_TYPE_CORE_PROPERTIES,
+    REL_TYPE_EXTENDED_PROPERTIES, REL_TYPE_OFFICE_DOCUMENT, REL_TYPE_SHARED_STRINGS,
+    REL_TYPE_STYLES, REL_TYPE_TABLE, REL_TYPE_THEME, REL_TYPE_WORKSHEET, ROOT_RELS_PART,
+    SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
 };
 use crate::address::CellAddr;
+use crate::charts::package as charts;
+use crate::collab::package as annotations;
+use crate::conditional_format::{parse_conditional_formatting, ConditionalFormatRule};
+use crate::data_model::Feature;
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
 use crate::formula::{normalize_formula, scan_sheet_references, sheet_names_equal};
@@ -21,7 +25,10 @@ use crate::limits::Limits;
 use crate::model::{
     Cell, ExtraPart, Row, Sheet, SheetLayout, Workbook, WorkbookMeta, MAX_FORMULA_CHARS,
 };
+use crate::pivot::package as pivots;
 use crate::styles::StyleTable;
+use crate::table::{parse_table_xml, validate_tables, TableDef};
+use crate::validation::{parse_data_validations, DataValidationRule};
 use crate::value::{is_supported_error, validate_text, CellValue};
 use crate::xml::{
     attr_value, has_relationship_attr, leaf_text, parse_xml, rel_id, remove_attr, start_tag_slice,
@@ -29,6 +36,8 @@ use crate::xml::{
 };
 
 const MAX_CELLS_ERROR: &str = "cell count";
+
+type ArrayAnchorMap = BTreeMap<CellAddr, Option<CellAddr>>;
 
 fn is_element(node: Node<'_, '_>) -> bool {
     node.is_element()
@@ -172,6 +181,8 @@ struct RawSheet {
 }
 
 struct WorkbookRels {
+    annotations: BTreeSet<String>,
+    caches: BTreeMap<String, String>,
     worksheets: BTreeMap<String, String>,
     styles: Option<(String, String)>,
     shared_strings: Option<(String, String)>,
@@ -188,6 +199,8 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         )));
     }
     let mut worksheets: BTreeMap<String, String> = BTreeMap::new();
+    let mut caches = BTreeMap::new();
+    let mut annotations = BTreeSet::new();
     let mut worksheet_paths: BTreeSet<String> = BTreeSet::new();
     let mut styles: Option<(String, String)> = None;
     let mut shared_strings: Option<(String, String)> = None;
@@ -228,6 +241,11 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         }
         let resolved = resolve_target("xl", target)?;
         match rel_type {
+            kind if annotations::is_people(&id, kind, &resolved)
+                && annotations.insert(resolved.clone()) => {}
+            pivots::CACHE_REL => {
+                caches.insert(id, resolved);
+            }
             REL_TYPE_WORKSHEET => {
                 if !is_canonical_worksheet_part(&resolved) {
                     return Err(Error::Unsupported(format!(
@@ -288,6 +306,8 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         }
     }
     Ok(WorkbookRels {
+        annotations,
+        caches,
         worksheets,
         styles,
         shared_strings,
@@ -609,6 +629,91 @@ fn validate_cols(node: Node<'_, '_>, styles: &StyleTable, context: &str) -> Resu
     Ok(())
 }
 
+struct ParsedSheet {
+    note_drawing: bool,
+    rows: BTreeMap<u32, Row>,
+    layout: SheetLayout,
+    array_anchors: ArrayAnchorMap,
+    data_validations: Vec<DataValidationRule>,
+    conditional_formats: Vec<ConditionalFormatRule>,
+    table_part_rel_ids: Vec<String>,
+    drawing_id: Option<String>,
+}
+
+fn parse_sheet_rels(
+    xml: &str,
+    part: &str,
+    sheet_id: u32,
+    annotations: &mut BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
+    let document = parse_xml(xml, part)?;
+    let root = document.root_element();
+    if root.tag_name().name() != "Relationships" || root.tag_name().namespace() != Some(REL_NS) {
+        return Err(Error::Invalid(format!(
+            "{part}: root must be a package Relationships element"
+        )));
+    }
+    let mut tables = BTreeMap::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_targets = BTreeSet::new();
+    for child in element_children(root) {
+        if child.tag_name().namespace() != Some(REL_NS) || child.tag_name().name() != "Relationship"
+        {
+            return Err(Error::Unsupported(format!(
+                "{part}: unexpected relationship child <{}>",
+                child.tag_name().name()
+            )));
+        }
+        let id = attr_value(child, "Id")
+            .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Id")))?
+            .to_owned();
+        if !seen_ids.insert(id.clone()) {
+            return Err(Error::Invalid(format!(
+                "{part}: duplicate relationship id {id:?}"
+            )));
+        }
+        let rel_type = attr_value(child, "Type")
+            .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Type")))?;
+        let target = attr_value(child, "Target")
+            .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Target")))?;
+        if let Some(mode) = attr_value(child, "TargetMode") {
+            if mode != "Internal" {
+                return Err(Error::Unsupported(format!(
+                    "{part}: external worksheet relationship {id:?} is not supported"
+                )));
+            }
+        }
+        let resolved = resolve_target("xl/worksheets", target)?;
+        if annotations::is_annotation(sheet_id, &id, rel_type, &resolved) {
+            annotations.insert(resolved);
+            continue;
+        }
+        if !matches!(
+            rel_type,
+            REL_TYPE_TABLE | pivots::TABLE_REL | charts::DRAWING_REL
+        ) {
+            return Err(Error::Unsupported(format!(
+                "{part}: worksheet relationship type {rel_type:?} is outside the supported profile"
+            )));
+        }
+        if (rel_type == REL_TYPE_TABLE && !is_table_part(&resolved))
+            || (rel_type == charts::DRAWING_REL && !charts::drawing_path(&resolved))
+            || (rel_type == pivots::TABLE_REL && !pivots::table_path(&resolved))
+        {
+            return Err(Error::Unsupported(format!(
+                "{part}: non-canonical table part {resolved:?} is not supported"
+            )));
+        }
+        if !seen_targets.insert(resolved.clone()) {
+            return Err(Error::Invalid(format!(
+                "{part}: table part {resolved:?} is referenced twice"
+            )));
+        }
+        tables.insert(id, resolved);
+    }
+    Ok(tables)
+}
+
 fn parse_sheet(
     part: &str,
     xml: &str,
@@ -617,7 +722,7 @@ fn parse_sheet(
     styles: &StyleTable,
     limits: &Limits,
     total_cells: &mut usize,
-) -> Result<(BTreeMap<u32, Row>, SheetLayout)> {
+) -> Result<ParsedSheet> {
     let document = parse_xml(xml, part)?;
     let root = document.root_element();
     if root.tag_name().name() != "worksheet" || root.tag_name().namespace() != Some(MAIN_NS) {
@@ -633,6 +738,12 @@ fn parse_sheet(
     };
     let mut sheet_data: Option<Node<'_, '_>> = None;
     let mut seen_layout: BTreeSet<&str> = BTreeSet::new();
+    let mut data_validations: Vec<DataValidationRule> = Vec::new();
+    let mut conditional_formats: Vec<ConditionalFormatRule> = Vec::new();
+    let mut next_cf_id: u32 = 1;
+    let mut total_cf_sqref: usize = 0;
+    let mut table_part_rel_ids: Vec<String> = Vec::new();
+    let mut drawing_id = None;
     for child in element_children(root) {
         require_main_element(child, part)?;
         let name = child.tag_name().name();
@@ -685,6 +796,49 @@ fn parse_sheet(
                     .after_data
                     .push((name.to_owned(), raw_of(xml, child)));
             }
+            "dataValidations" => {
+                if !seen_layout.insert(name) {
+                    return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
+                }
+                data_validations = parse_data_validations(child, part)?;
+            }
+            "conditionalFormatting" => {
+                let mut parsed = parse_conditional_formatting(
+                    child,
+                    part,
+                    &mut next_cf_id,
+                    conditional_formats.len(),
+                    &mut total_cf_sqref,
+                )?;
+                conditional_formats.append(&mut parsed);
+            }
+            "drawing" => {
+                if drawing_id.is_some() || child.attributes().len() != 1 || child.has_children() {
+                    return Err(Error::Unsupported("non-canonical worksheet drawing".into()));
+                }
+                drawing_id = Some(
+                    rel_id(child)
+                        .ok_or_else(|| Error::Invalid("missing drawing r:id".into()))?
+                        .to_owned(),
+                );
+            }
+            "tableParts" => {
+                if !seen_layout.insert(name) {
+                    return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
+                }
+                for tp in element_children(child) {
+                    require_main_element(tp, part)?;
+                    if tp.tag_name().name() != "tablePart" {
+                        return Err(Error::Unsupported(format!(
+                            "{part}: unexpected tableParts child <{}>",
+                            tp.tag_name().name()
+                        )));
+                    }
+                    let rid = rel_id(tp)
+                        .ok_or_else(|| Error::Invalid(format!("{part}: tablePart missing r:id")))?;
+                    table_part_rel_ids.push(rid.to_owned());
+                }
+            }
             "printOptions" | "pageMargins" | "pageSetup" | "headerFooter" => {
                 if !seen_layout.insert(name) {
                     return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
@@ -698,6 +852,10 @@ fn parse_sheet(
                     .after_data
                     .push((name.to_owned(), raw_of(xml, child)));
             }
+            "legacyDrawing"
+                if raw_of(xml, child) == annotations::DRAWING
+                    && rel_id(child) == Some("sjNotesDrawing")
+                    && seen_layout.insert(name) => {}
             "sheetProtection" => {
                 return Err(Error::Unsupported(format!(
                     "{part}: protected worksheets are not supported for editing"
@@ -712,7 +870,7 @@ fn parse_sheet(
     }
     let sheet_data =
         sheet_data.ok_or_else(|| Error::Invalid(format!("{part}: missing <sheetData>")))?;
-    let rows = parse_sheet_data(
+    let (rows, array_anchors) = parse_sheet_data(
         sheet_data,
         xml,
         part,
@@ -722,7 +880,16 @@ fn parse_sheet(
         limits,
         total_cells,
     )?;
-    Ok((rows, layout))
+    Ok(ParsedSheet {
+        note_drawing: seen_layout.contains("legacyDrawing"),
+        rows,
+        layout,
+        array_anchors,
+        data_validations,
+        conditional_formats,
+        table_part_rel_ids,
+        drawing_id,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -735,9 +902,10 @@ fn parse_sheet_data(
     styles: &StyleTable,
     limits: &Limits,
     total_cells: &mut usize,
-) -> Result<BTreeMap<u32, Row>> {
+) -> Result<(BTreeMap<u32, Row>, ArrayAnchorMap)> {
     check_no_unqualified_attrs(node, part)?;
     let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
+    let mut array_anchors: BTreeMap<CellAddr, Option<CellAddr>> = BTreeMap::new();
     let mut previous_row = 0u32;
     for row_node in element_children(node) {
         require_main_element(row_node, part)?;
@@ -793,6 +961,8 @@ fn parse_sheet_data(
         }
         let open = remove_attr(&remove_attr(start_tag, "r"), "spans");
         let mut row = Row {
+            hidden: parse_bool_attr(row_node.attribute("hidden").unwrap_or("0"))
+                .ok_or_else(|| Error::Invalid("invalid row visibility".into()))?,
             open,
             cells: BTreeMap::new(),
         };
@@ -814,7 +984,7 @@ fn parse_sheet_data(
                     limits.max_cells
                 )));
             }
-            let (column, cell) = parse_cell(
+            let (column, cell, array_ref_end) = parse_cell(
                 cell_node,
                 row_index,
                 &mut previous_column,
@@ -823,6 +993,11 @@ fn parse_sheet_data(
                 shared_strings,
                 styles,
             )?;
+            if let Some(end_opt) = array_ref_end {
+                if let Ok(addr) = CellAddr::new(row_index, column) {
+                    array_anchors.insert(addr, end_opt);
+                }
+            }
             if row.cells.insert(column, cell).is_some() {
                 return Err(Error::Invalid(format!(
                     "{part}: duplicate cell in row {row_index}, column {column}"
@@ -831,8 +1006,93 @@ fn parse_sheet_data(
         }
         rows.insert(row_index, row);
     }
+    // Reject overlapping imported `t="array" ref="..."` ranges fail-closed so
+    // follower-cache clearing cannot silently drop authored values or conflict.
+    let imported_rects: Vec<(CellAddr, CellAddr)> = array_anchors
+        .iter()
+        .filter_map(|(anchor, end_opt)| end_opt.map(|end| (*anchor, end)))
+        .collect();
+    let mut inspection_work: usize = 0;
+    for i in 0..imported_rects.len() {
+        let (a_start, a_end) = imported_rects[i];
+        for &(b_start, b_end) in &imported_rects[i + 1..] {
+            inspection_work = inspection_work.saturating_add(1);
+            if inspection_work > limits.max_cells {
+                return Err(Error::LimitExceeded(format!(
+                    "{part}: array formula range validation exceeded {} work units",
+                    limits.max_cells
+                )));
+            }
+            if b_start.row() > a_end.row() {
+                break;
+            }
+            let overlaps = a_start.row() <= b_end.row()
+                && a_end.row() >= b_start.row()
+                && a_start.column() <= b_end.column()
+                && a_end.column() >= b_start.column();
+            if overlaps {
+                return Err(Error::Unsupported(format!(
+                    "{part}: overlapping array formula ranges {}:{} and {}:{} are not supported",
+                    a_start.to_a1(),
+                    a_end.to_a1(),
+                    b_start.to_a1(),
+                    b_end.to_a1()
+                )));
+            }
+        }
+    }
+    // Follower cells inside an imported `t="array" ref="..."` range that carry
+    // no formula of their own are Excel's cached display outputs for the array
+    // formula, not user-authored blockers. Clear their literal values so
+    // recalculating reproduces the live spill instead of a false `#SPILL!`.
+    for (anchor, end_opt) in &array_anchors {
+        let Some(end) = end_opt else {
+            continue;
+        };
+        if *end == *anchor {
+            continue;
+        }
+        let mut empty_rows = Vec::new();
+        for (&row_index, row) in rows.range_mut(anchor.row()..=end.row()) {
+            inspection_work = inspection_work.saturating_add(1);
+            if inspection_work > limits.max_cells {
+                return Err(Error::LimitExceeded(format!(
+                    "{part}: array formula follower cleanup exceeded {} work units",
+                    limits.max_cells
+                )));
+            }
+            let mut to_remove = Vec::new();
+            for (&column, cell) in row.cells.range_mut(anchor.column()..=end.column()) {
+                inspection_work = inspection_work.saturating_add(1);
+                if inspection_work > limits.max_cells {
+                    return Err(Error::LimitExceeded(format!(
+                        "{part}: array formula follower cleanup exceeded {} work units",
+                        limits.max_cells
+                    )));
+                }
+                if row_index == anchor.row() && column == anchor.column() {
+                    continue;
+                }
+                if cell.formula.is_none() {
+                    cell.value = CellValue::Empty;
+                    if cell.style.is_none() {
+                        to_remove.push(column);
+                    }
+                }
+            }
+            for column in to_remove {
+                row.cells.remove(&column);
+            }
+            if row.cells.is_empty() && row.open == "<row>" {
+                empty_rows.push(row_index);
+            }
+        }
+        for row_index in empty_rows {
+            rows.remove(&row_index);
+        }
+    }
     let _ = xml;
-    Ok(rows)
+    Ok((rows, array_anchors))
 }
 
 fn parse_cell(
@@ -843,7 +1103,7 @@ fn parse_cell(
     sheet_names: &[String],
     shared_strings: &[String],
     styles: &StyleTable,
-) -> Result<(u32, Cell)> {
+) -> Result<(u32, Cell, Option<Option<CellAddr>>)> {
     if let Some(name) = unexpected_unqualified_attr(cell_node, &["r", "s", "t"]) {
         return Err(Error::Unsupported(format!(
             "{part}: cell attribute {name:?} is outside the supported profile"
@@ -927,7 +1187,7 @@ fn parse_cell(
                 "{part}: formula cells with inline strings are not supported"
             )));
         }
-        if let Some(name) = unexpected_unqualified_attr(formula_node, &["t"]) {
+        if let Some(name) = unexpected_unqualified_attr(formula_node, &["t", "ref"]) {
             return Err(Error::Unsupported(format!(
                 "{part}: formula attribute {name:?} is not supported"
             )));
@@ -940,13 +1200,58 @@ fn parse_cell(
                 "{part}: namespaced formula attributes are not supported"
             )));
         }
-        if let Some(kind) = attr_value(formula_node, "t") {
-            if kind != "normal" {
+        let kind = attr_value(formula_node, "t");
+        let array_ref_attr = attr_value(formula_node, "ref");
+        let array_anchor_info: Option<Option<CellAddr>> = match kind {
+            None | Some("normal") => {
+                if array_ref_attr.is_some() {
+                    return Err(Error::Unsupported(format!(
+                        "{part}: formula attribute \"ref\" is only supported on t=\"array\" formulas"
+                    )));
+                }
+                None
+            }
+            Some("array") => {
+                let anchor_addr = CellAddr::new(row_index, column)?;
+                let end_opt = match array_ref_attr {
+                    None => None,
+                    Some(reference) => {
+                        let (start_text, end_text) = match reference.split_once(':') {
+                            Some((s, e)) => (s, e),
+                            None => (reference, reference),
+                        };
+                        let start = CellAddr::from_a1(start_text).map_err(|_| {
+                            Error::Invalid(format!(
+                                "{part}: invalid array formula ref {reference:?}"
+                            ))
+                        })?;
+                        let end = CellAddr::from_a1(end_text).map_err(|_| {
+                            Error::Invalid(format!(
+                                "{part}: invalid array formula ref {reference:?}"
+                            ))
+                        })?;
+                        if start.row() > end.row() || start.column() > end.column() {
+                            return Err(Error::Invalid(format!(
+                                "{part}: array formula ref {reference:?} is reversed"
+                            )));
+                        }
+                        if start != anchor_addr {
+                            return Err(Error::Unsupported(format!(
+                                "{part}: array formula ref {reference:?} does not start at anchor {}",
+                                anchor_addr.to_a1()
+                            )));
+                        }
+                        Some(end)
+                    }
+                };
+                Some(end_opt)
+            }
+            Some(other) => {
                 return Err(Error::Unsupported(format!(
-                    "{part}: formula type {kind:?} (shared/array/dataTable) is not supported"
+                    "{part}: formula type {other:?} (shared/dataTable) is not supported"
                 )));
             }
-        }
+        };
         match cell_type {
             None | Some("n") | Some("str") | Some("b") | Some("e") => {}
             Some(other) => {
@@ -977,7 +1282,8 @@ fn parse_cell(
             }
         }
         let cached = match value_node {
-            Some(value_node) => parse_formula_cache(value_node, cell_type, part)?,
+            Some(value_node) => parse_formula_cache(value_node, cell_type, part)?
+                .map(|value| crate::eval::guard_imported_cache(formula, value)),
             None => None,
         };
         return Ok((
@@ -988,6 +1294,7 @@ fn parse_cell(
                 cached,
                 style,
             },
+            array_anchor_info,
         ));
     }
 
@@ -1006,6 +1313,7 @@ fn parse_cell(
                 cached: None,
                 style,
             },
+            None,
         ));
     }
 
@@ -1085,6 +1393,7 @@ fn parse_cell(
                 cached: None,
                 style,
             },
+            None,
         ));
     }
 
@@ -1096,6 +1405,7 @@ fn parse_cell(
             cached: None,
             style,
         },
+        None,
     ))
 }
 
@@ -1143,6 +1453,45 @@ fn parse_formula_cache(
 }
 
 /// Parse `xl/workbook.xml` into metadata, sheet descriptors and the active index.
+fn calculation_settings(
+    meta: &WorkbookMeta,
+) -> Result<(
+    Option<crate::CalcMode>,
+    Option<crate::IterationSettings>,
+    bool,
+)> {
+    let mut mode = None;
+    let mut iteration = None;
+    let mut full = false;
+    for (name, value) in meta.calc_pr.iter().flatten() {
+        let invalid = || Error::Invalid(format!("invalid calcPr {name}"));
+        match name.as_str() {
+            "calcMode" => {
+                mode = Some(match value.as_str() {
+                    "auto" => crate::CalcMode::Automatic,
+                    "manual" => crate::CalcMode::Manual,
+                    "autoNoTable" => crate::CalcMode::AutomaticExceptTables,
+                    _ => return Err(invalid()),
+                })
+            }
+            "fullCalcOnLoad" => full = parse_bool_attr(value).ok_or_else(invalid)?,
+            "iterate" | "iterateCount" | "iterateDelta" => {
+                let settings = iteration.get_or_insert_with(crate::IterationSettings::default);
+                match name.as_str() {
+                    "iterate" => settings.iterate = parse_bool_attr(value).ok_or_else(invalid)?,
+                    "iterateCount" => {
+                        settings.max_iterations = value.trim().parse().map_err(|_| invalid())?
+                    }
+                    _ => settings.max_change = value.trim().parse().map_err(|_| invalid())?,
+                }
+                settings.validate()?;
+            }
+            _ => {}
+        }
+    }
+    Ok((mode, iteration, full))
+}
+
 fn parse_workbook_xml(
     xml: &str,
     worksheet_rels: &BTreeMap<String, String>,
@@ -1185,12 +1534,7 @@ fn parse_workbook_xml(
                 for attribute in child.attributes() {
                     if attribute.name() == "date1904" && attribute.namespace().is_none() {
                         match parse_bool_attr(attribute.value()) {
-                            Some(true) => {
-                                return Err(Error::Unsupported(
-                                    "the 1904 date system is not supported".to_owned(),
-                                ));
-                            }
-                            Some(false) => {}
+                            Some(enabled) => meta.date_1904 = enabled,
                             None => {
                                 return Err(Error::Invalid(format!(
                                     "{WORKBOOK_PART}: invalid date1904 value {:?}",
@@ -1372,10 +1716,12 @@ fn parse_workbook_xml(
                             entry.tag_name().name()
                         )));
                     }
-                    if attr_value(entry, "localSheetId").is_some() {
-                        return Err(Error::Unsupported(format!(
-                            "{WORKBOOK_PART}: sheet-scoped defined names are not supported"
-                        )));
+                    if let Some(raw_scope) = attr_value(entry, "localSheetId") {
+                        raw_scope.trim().parse::<usize>().map_err(|_| {
+                            Error::Invalid(format!(
+                                "{WORKBOOK_PART}: invalid definedName localSheetId {raw_scope:?}"
+                            ))
+                        })?;
                     }
                 }
                 meta.defined_names = Some(raw_of(xml, child));
@@ -1391,18 +1737,32 @@ fn parse_workbook_xml(
                         "{WORKBOOK_PART}: <calcPr> child elements are not supported"
                     )));
                 }
+                if child.range().len() > crate::calc_mode::MAX_CALC_PR_BYTES {
+                    return Err(Error::LimitExceeded("calcPr exceeds XML byte limit".into()));
+                }
                 let mut attrs = Vec::new();
+                let mut prefixes = BTreeSet::new();
+                let mut namespace_bytes = 0usize;
                 for attribute in child.attributes() {
-                    if attribute.namespace().is_some() {
-                        return Err(Error::Unsupported(format!(
-                            "{WORKBOOK_PART}: namespaced calcPr attribute {:?} is not supported",
-                            attribute.name()
-                        )));
+                    let name = &xml[attribute.range_qname()];
+                    if let (Some(uri), Some((prefix, _))) =
+                        (attribute.namespace(), name.split_once(':'))
+                    {
+                        if prefix != "xml" && prefixes.insert(prefix) {
+                            namespace_bytes = namespace_bytes.saturating_add(uri.len());
+                            if namespace_bytes > crate::calc_mode::MAX_CALC_PR_BYTES {
+                                return Err(Error::LimitExceeded(
+                                    "calcPr namespace byte limit".into(),
+                                ));
+                            }
+                            attrs.push((format!("xmlns:{prefix}"), uri.to_owned()));
+                        }
                     }
-                    attrs.push((attribute.name().to_owned(), attribute.value().to_owned()));
+                    attrs.push((name.to_owned(), attribute.value().to_owned()));
                 }
                 meta.calc_pr = Some(attrs);
             }
+            "pivotCaches" => {} // Resolved with the package relationships below.
             "externalReferences" => {
                 return Err(Error::Unsupported(
                     "external workbook references are not supported".to_owned(),
@@ -1450,6 +1810,38 @@ fn app_has_sheet_indexed_metadata(xml: &str) -> Result<bool> {
 
 /// Read and validate an XLSX package.
 pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
+    read_checked(bytes, limits).map_err(|feature| match feature {
+        Feature::Package(error) => error,
+        other => Error::Unsupported(format!("read-only model source: {other:?}")),
+    })
+}
+
+pub(crate) fn read_checked(
+    bytes: &[u8],
+    limits: &Limits,
+) -> std::result::Result<Workbook, Feature> {
+    let archive = open_archive(bytes, limits).map_err(Feature::Package)?;
+    // Refuse model streams before decompressing them or considering any cached cells.
+    for name in archive.file_names() {
+        let part = name.map_err(|e| {
+            Feature::Package(Error::Invalid(format!("invalid ZIP entry name: {e}")))
+        })?;
+        let lower = part.trim_start_matches('/').to_ascii_lowercase();
+        if lower.starts_with("xl/model/") && !lower.ends_with('/') {
+            return Err(Feature::BinaryModel {
+                part: part.into_owned(),
+            });
+        }
+        if lower.starts_with("customxml/") && !lower.ends_with('/') {
+            return Err(Feature::CustomXml {
+                part: part.into_owned(),
+            });
+        }
+    }
+    read_archive(archive, limits).map_err(Feature::Package)
+}
+
+fn open_archive<'a>(bytes: &'a [u8], limits: &Limits) -> Result<ZipArchive<Cursor<&'a [u8]>>> {
     if bytes.len() > limits.max_package_bytes {
         return Err(Error::LimitExceeded(format!(
             "package is {} bytes; limit is {}",
@@ -1457,7 +1849,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits.max_package_bytes
         )));
     }
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
+    let archive = ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| Error::Invalid(format!("not a readable XLSX/ZIP package: {error}")))?;
     let entry_count = archive.len();
     if entry_count > limits.max_entries {
@@ -1466,8 +1858,14 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits.max_entries
         )));
     }
+    Ok(archive)
+}
+
+fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Result<Workbook> {
+    let entry_count = archive.len();
     let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_uncompressed: usize = 0;
+    let mut chart_bytes = 0;
     for index in 0..entry_count {
         let mut file = archive
             .by_index(index)
@@ -1499,7 +1897,18 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         let remaining = limits
             .max_uncompressed_bytes
             .saturating_sub(total_uncompressed);
-        let part_limit = remaining.min(limits.max_part_bytes);
+        let chart_part = name.starts_with("xl/charts/") || name.starts_with("xl/drawings/");
+        let mut part_limit = remaining.min(limits.max_part_bytes);
+        if chart_part {
+            part_limit = part_limit
+                .min(crate::charts::MAX_XML_BYTES)
+                .min(crate::charts::MAX_BOOK_XML.saturating_sub(chart_bytes));
+            if declared > part_limit as u64 {
+                return Err(Error::LimitExceeded(
+                    "chart XML exceeds remaining budget".into(),
+                ));
+            }
+        }
         let mut data = Vec::new();
         let read_result = {
             let mut limited = (&mut file).take((part_limit as u64).saturating_add(1));
@@ -1521,6 +1930,11 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             }
         })?;
         if data.len() > part_limit {
+            if chart_part {
+                return Err(Error::LimitExceeded(
+                    "chart XML exceeds remaining budget".into(),
+                ));
+            }
             if part_limit == limits.max_part_bytes {
                 return Err(Error::LimitExceeded(format!(
                     "part {name:?} exceeds {} uncompressed bytes",
@@ -1541,6 +1955,9 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
                 limits.max_uncompressed_bytes
             )));
         }
+        if chart_part {
+            chart_bytes += data.len();
+        }
         entries.insert(name, data);
     }
 
@@ -1559,8 +1976,8 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
 
     validate_content_types(read_part_utf8(&entries, CONTENT_TYPES_PART)?)?;
     let root_rels = parse_root_rels(read_part_utf8(&entries, ROOT_RELS_PART)?)?;
-    let workbook_rels = parse_workbook_rels(read_part_utf8(&entries, WORKBOOK_RELS_PART)?)?;
-    let (meta, raw_sheets, active) = parse_workbook_xml(
+    let mut workbook_rels = parse_workbook_rels(read_part_utf8(&entries, WORKBOOK_RELS_PART)?)?;
+    let (mut meta, raw_sheets, active) = parse_workbook_xml(
         read_part_utf8(&entries, WORKBOOK_PART)?,
         &workbook_rels.worksheets,
         limits,
@@ -1588,9 +2005,57 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     ]
     .into_iter()
     .collect();
+    let mut sheet_table_rels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut reports = Vec::new();
+    let mut drawings = BTreeMap::new();
+    let mut seen_table_parts: BTreeSet<String> = BTreeSet::new();
     for sheet in &raw_sheets {
         expected.insert(sheet.part.clone());
+        if let Some(rels_path) = sheet_rels_part(&sheet.part) {
+            if entries.contains_key(&rels_path) {
+                let rels_xml = read_part_utf8(&entries, &rels_path)?;
+                let mut table_rels = parse_sheet_rels(
+                    rels_xml,
+                    &rels_path,
+                    sheet.sheet_id,
+                    &mut workbook_rels.annotations,
+                )?;
+                table_rels.retain(|id, path| {
+                    if charts::drawing_path(path) {
+                        drawings
+                            .entry(sheet.name.clone())
+                            .or_insert_with(Vec::new)
+                            .push((id.clone(), path.clone()));
+                        false
+                    } else if pivots::table_path(path) {
+                        reports.push((sheet.name.clone(), path.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                expected.insert(rels_path);
+                for table_path in table_rels.values() {
+                    if !seen_table_parts.insert(table_path.clone()) {
+                        return Err(Error::Invalid(format!(
+                            "table part {table_path:?} is referenced by more than one worksheet"
+                        )));
+                    }
+                    expected.insert(table_path.clone());
+                }
+                sheet_table_rels.insert(sheet.part.clone(), table_rels);
+            }
+        }
     }
+    expected.extend(workbook_rels.annotations.iter().cloned());
+    meta.pivots = pivots::read(
+        &entries,
+        &mut expected,
+        &workbook_rels.caches,
+        reports,
+        meta.date_1904,
+    )?;
+    let chart_defs = charts::read(&entries, &mut expected, &drawings, &meta)?;
     if let Some((_, path)) = &workbook_rels.styles {
         expected.insert(path.clone());
     }
@@ -1651,10 +2116,14 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
 
     let sheet_names: Vec<String> = raw_sheets.iter().map(|sheet| sheet.name.clone()).collect();
     let mut sheets: Vec<Sheet> = Vec::new();
+    let mut array_anchors: BTreeMap<(usize, CellAddr), Option<CellAddr>> = BTreeMap::new();
+    let mut tables: Vec<TableDef> = Vec::new();
+    let mut data_validations: Vec<Vec<DataValidationRule>> = Vec::new();
+    let mut conditional_formats: Vec<Vec<ConditionalFormatRule>> = Vec::new();
     let mut total_cells: usize = 0;
-    for raw in raw_sheets {
+    for (sheet_index, raw) in raw_sheets.into_iter().enumerate() {
         let xml = read_part_utf8(&entries, &raw.part)?;
-        let (rows, layout) = parse_sheet(
+        let mut parsed = parse_sheet(
             &raw.part,
             xml,
             &sheet_names,
@@ -1663,14 +2132,101 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits,
             &mut total_cells,
         )?;
+        if parsed.drawing_id.as_ref()
+            != drawings
+                .get(&raw.name)
+                .and_then(|v| v.first())
+                .map(|(id, _)| id)
+        {
+            return Err(Error::Invalid("unmatched worksheet drawing".into()));
+        }
+        for row in parsed.rows.values_mut() {
+            for cell in row.cells.values_mut() {
+                if let CellValue::Date(date) = &mut cell.value {
+                    *date = date.in_system(meta.date_1904);
+                }
+            }
+        }
+        if parsed.note_drawing != annotations::has_drawing(&workbook_rels.annotations, raw.sheet_id)
+        {
+            return Err(Error::Invalid("legacy note drawing link mismatch".into()));
+        }
+        for rule in &mut parsed.conditional_formats {
+            if let Some(dxf_id) = rule.dxf_id {
+                if let Some(style) = styles.dxf(dxf_id) {
+                    rule.style = style.clone();
+                }
+            }
+        }
+        for (addr, end_opt) in parsed.array_anchors {
+            array_anchors.insert((sheet_index, addr), end_opt);
+        }
+        let table_rels = sheet_table_rels.get(&raw.part);
+        let mut used_table_rids: BTreeSet<&str> = BTreeSet::new();
+        for rid in &parsed.table_part_rel_ids {
+            let rel_map = table_rels.ok_or_else(|| {
+                Error::Invalid(format!(
+                    "{}: tablePart {rid:?} has no worksheet relationships part",
+                    raw.part
+                ))
+            })?;
+            let table_path = rel_map.get(rid).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "{}: tablePart references missing relationship {rid:?}",
+                    raw.part
+                ))
+            })?;
+            if !used_table_rids.insert(rid.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "{}: duplicate tablePart relationship {rid:?}",
+                    raw.part
+                )));
+            }
+            if tables.len() >= crate::table::MAX_TABLES {
+                return Err(Error::LimitExceeded(format!(
+                    "workbook exceeds {} structured tables",
+                    crate::table::MAX_TABLES
+                )));
+            }
+            let table_xml = read_part_utf8(&entries, table_path)?;
+            tables.push(parse_table_xml(table_xml, table_path, sheet_index, rid)?);
+        }
+        if let Some(rel_map) = table_rels {
+            for rid in rel_map.keys() {
+                if !used_table_rids.contains(rid.as_str()) {
+                    return Err(Error::Unsupported(format!(
+                        "{}: unreferenced table relationship {rid:?}",
+                        raw.part
+                    )));
+                }
+            }
+        }
+        data_validations.push(parsed.data_validations);
+        conditional_formats.push(parsed.conditional_formats);
         sheets.push(Sheet {
+            annotations: Default::default(),
             name: raw.name,
             sheet_id: raw.sheet_id,
             rel_id: raw.rel_id,
             part: raw.part,
-            rows,
-            layout,
+            rows: parsed.rows,
+            layout: parsed.layout,
         });
+    }
+    validate_tables(&tables, sheets.len())?;
+    // Validate that every sheet-scoped defined name references an existing sheet.
+    if let Some(raw_names) = meta.defined_names.as_deref() {
+        for entry in crate::names::parse_defined_names(Some(raw_names))? {
+            if let Some(scope) = entry.local_sheet_id {
+                if scope >= sheets.len() {
+                    return Err(Error::Invalid(format!(
+                        "{WORKBOOK_PART}: definedName {:?} localSheetId {scope} is outside 0..{}",
+                        entry.name,
+                        sheets.len()
+                    )));
+                }
+            }
+        }
     }
 
     let mut extras: Vec<ExtraPart> = Vec::new();
@@ -1701,14 +2257,8 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     // A source package that asks for recalculation on open keeps that request
     // across a clean save; otherwise a re-open followed by save would silently
     // drop `fullCalcOnLoad` while formula caches are still absent.
-    let full_calc_on_load = meta.calc_pr.as_ref().is_some_and(|attributes| {
-        attributes.iter().any(|(name, value)| {
-            name == "fullCalcOnLoad"
-                && (value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
-        })
-    });
-
-    Ok(Workbook {
+    let (mode, iteration, full_calc_on_load) = calculation_settings(&meta)?;
+    let mut book = Workbook {
         sheets,
         active,
         meta,
@@ -1720,7 +2270,23 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         sheet_indexed_metadata,
         drop_caches_on_save: false,
         full_calc_on_load,
-    })
+        calc: crate::recalc::CalcState {
+            mode,
+            iteration,
+            array_anchors,
+            ..Default::default()
+        },
+        tables,
+        data_validations,
+        conditional_formats,
+        undo: crate::undo::UndoHistory::default(),
+    };
+    annotations::read(&mut book, &entries, &workbook_rels.annotations)?;
+    crate::pivot::display::quarantine(&mut book)?;
+    for def in chart_defs {
+        book.add_chart(def)?;
+    }
+    Ok(book)
 }
 
 #[cfg(test)]
@@ -1876,6 +2442,7 @@ mod tests {
             limits,
             &mut total_cells,
         )
+        .map(|parsed| (parsed.rows, parsed.layout))
     }
 
     fn parse_sheet_xml(xml: &str) -> Result<(BTreeMap<u32, Row>, SheetLayout)> {
@@ -2948,11 +3515,31 @@ mod tests {
             ),
             (
                 worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"shared\">1</f></c></row>"),
-                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"shared\" (shared/array/dataTable) is not supported",
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"shared\" (shared/dataTable) is not supported",
             ),
             (
-                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\">1</f></c></row>"),
-                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"array\" (shared/array/dataTable) is not supported",
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"dataTable\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"dataTable\" (shared/dataTable) is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f ref=\"A1:B2\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula attribute \"ref\" is only supported on t=\"array\" formulas",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"B2:C3\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: array formula ref \"B2:C3\" does not start at anchor A1",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"B2:A1\">1</f></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: array formula ref \"B2:A1\" is reversed",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:B2\">Sheet1:Sheet2!A1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): 3D sheet references in formulas are not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:B2\">[Book.xlsx]Sheet1!A1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): external workbook and structured references in formulas are not supported",
             ),
             (
                 worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"s\"><f>1</f></c></row>"),
@@ -3233,10 +3820,6 @@ mod tests {
                 format!("{WORKBOOK_PART}: duplicate <workbookPr>"),
             ),
             (
-                workbook_xml("<workbookPr date1904=\"1\"/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
-                "the 1904 date system is not supported".to_owned(),
-            ),
-            (
                 workbook_xml("<workbookPr date1904=\"maybe\"/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
                 format!("{WORKBOOK_PART}: invalid date1904 value \"maybe\""),
             ),
@@ -3349,8 +3932,8 @@ mod tests {
                 format!("{WORKBOOK_PART}: definedNames child <foo> is not supported"),
             ),
             (
-                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><definedNames><definedName name=\"x\" localSheetId=\"0\">First!$A$1</definedName></definedNames>"),
-                format!("{WORKBOOK_PART}: sheet-scoped defined names are not supported"),
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><definedNames><definedName name=\"x\" localSheetId=\"abc\">First!$A$1</definedName></definedNames>"),
+                format!("{WORKBOOK_PART}: invalid definedName localSheetId \"abc\""),
             ),
             (
                 workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr/><calcPr/>"),
@@ -3359,10 +3942,6 @@ mod tests {
             (
                 workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr><foo/></calcPr>"),
                 format!("{WORKBOOK_PART}: <calcPr> child elements are not supported"),
-            ),
-            (
-                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr xmlns:x=\"urn:x\" x:foo=\"1\"/>"),
-                format!("{WORKBOOK_PART}: namespaced calcPr attribute \"foo\" is not supported"),
             ),
             (
                 workbook_xml("<externalReferences/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),

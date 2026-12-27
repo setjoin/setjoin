@@ -6,17 +6,23 @@ use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 
 use super::{
-    is_canonical_worksheet_part, is_theme_part, APP_PART, CONTENT_TYPES_PART, CONTENT_TYPE_APP,
-    CONTENT_TYPE_CORE, CONTENT_TYPE_SHARED_STRINGS, CONTENT_TYPE_STYLES, CONTENT_TYPE_THEME,
-    CONTENT_TYPE_WORKBOOK, CONTENT_TYPE_WORKSHEET, CORE_PART, REL_TYPE_CORE_PROPERTIES,
-    REL_TYPE_EXTENDED_PROPERTIES, REL_TYPE_OFFICE_DOCUMENT, REL_TYPE_SHARED_STRINGS,
-    REL_TYPE_STYLES, REL_TYPE_THEME, REL_TYPE_WORKSHEET, ROOT_RELS_PART, SHARED_STRINGS_PART,
-    STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
+    is_canonical_worksheet_part, is_theme_part, sheet_rels_part, APP_PART, CONTENT_TYPES_PART,
+    CONTENT_TYPE_APP, CONTENT_TYPE_CORE, CONTENT_TYPE_SHARED_STRINGS, CONTENT_TYPE_STYLES,
+    CONTENT_TYPE_TABLE, CONTENT_TYPE_THEME, CONTENT_TYPE_WORKBOOK, CONTENT_TYPE_WORKSHEET,
+    CORE_PART, REL_TYPE_CORE_PROPERTIES, REL_TYPE_EXTENDED_PROPERTIES, REL_TYPE_OFFICE_DOCUMENT,
+    REL_TYPE_SHARED_STRINGS, REL_TYPE_STYLES, REL_TYPE_TABLE, REL_TYPE_THEME, REL_TYPE_WORKSHEET,
+    ROOT_RELS_PART, SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
 };
 use crate::address::CellAddr;
+use crate::charts::package as charts;
+use crate::collab::package as annotations;
+use crate::conditional_format::{serialize_conditional_formatting, ConditionalFormatRule};
 use crate::error::{Error, Result};
 use crate::formula::{scan_sheet_references, sheet_names_equal};
 use crate::model::{Cell, Row, Sheet, Workbook, MAX_FORMULA_CHARS};
+use crate::pivot::package as pivots;
+use crate::table::{serialize_table_xml, validate_tables, TableDef};
+use crate::validation::{serialize_data_validations, DataValidationRule};
 use crate::value::{is_xml_safe_text, validate_text, CellValue};
 use crate::xml::{
     escape_attr, escape_text, set_attr, CONTENT_TYPES_NS, MAIN_NS, OFFICE_REL_NS, REL_NS,
@@ -34,6 +40,7 @@ fn write_cell(
     cell: &Cell,
     shared_index: &BTreeMap<String, usize>,
     write_caches: bool,
+    array_ref: Option<&str>,
 ) -> Result<()> {
     let mut open = format!("<c r=\"{}\"", address.to_a1());
     if let Some(style) = cell.style {
@@ -41,7 +48,14 @@ fn write_cell(
     }
     if let Some(formula) = &cell.formula {
         let cached = if write_caches {
-            cell.cached.as_ref()
+            // Extended errors need rich-data metadata. Leave them for Excel to recalculate.
+            cell.cached.as_ref().filter(|value| match value {
+                CellValue::Error(literal) => matches!(
+                    literal.as_str(),
+                    "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A"
+                ),
+                _ => true,
+            })
         } else {
             None
         };
@@ -62,7 +76,13 @@ fn write_cell(
         }
         out.push_str(&open);
         out.push('>');
-        out.push_str("<f>");
+        if let Some(reference) = array_ref {
+            out.push_str("<f t=\"array\" ref=\"");
+            out.push_str(&escape_attr(reference));
+            out.push_str("\">");
+        } else {
+            out.push_str("<f>");
+        }
         out.push_str(&escape_text(formula));
         out.push_str("</f>");
         match cached {
@@ -143,6 +163,7 @@ fn write_row(
     row: &Row,
     shared_index: &BTreeMap<String, usize>,
     write_caches: bool,
+    array_refs: &BTreeMap<CellAddr, String>,
 ) -> Result<()> {
     let open = set_attr(&row.open, "r", &row_index.to_string());
     if row.cells.is_empty() {
@@ -166,7 +187,8 @@ fn write_row(
     for (column, cell) in &row.cells {
         let address = CellAddr::new(row_index, *column)
             .map_err(|error| Error::Invalid(format!("row {row_index} column {column}: {error}")))?;
-        write_cell(out, address, cell, shared_index, write_caches)?;
+        let array_ref = array_refs.get(&address).map(String::as_str);
+        write_cell(out, address, cell, shared_index, write_caches, array_ref)?;
     }
     out.push_str("</row>");
     Ok(())
@@ -201,20 +223,43 @@ fn ensure_root_attrs(
     out
 }
 
+struct SheetLinks<'a> {
+    tables: &'a [&'a str],
+    drawing: bool,
+}
+
 fn write_sheet(
     sheet: &Sheet,
     shared_index: &BTreeMap<String, usize>,
     write_caches: bool,
+    array_refs: &BTreeMap<CellAddr, String>,
+    validations: &[DataValidationRule],
+    cf_rules: &[ConditionalFormatRule],
+    links: SheetLinks<'_>,
 ) -> Result<String> {
+    let table_rel_ids = links.tables;
     let mut out = String::with_capacity(1024);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-    let root_attrs = ensure_root_attrs(&sheet.layout.root_attrs, false);
+    let root_attrs = ensure_root_attrs(
+        &sheet.layout.root_attrs,
+        links.drawing || !table_rel_ids.is_empty() || !sheet.legacy_notes().is_empty(),
+    );
+    if !sheet.legacy_notes().is_empty()
+        && root_attrs
+            .iter()
+            .any(|(name, value)| name == "xmlns:r" && value != OFFICE_REL_NS)
+    {
+        return Err(Error::Unsupported(
+            "legacy drawing namespace collision".into(),
+        ));
+    }
     out.push_str("<worksheet");
     out.push_str(&attr_list(&root_attrs));
     out.push('>');
 
     // Schema order: sheetPr, dimension, sheetViews, sheetFormatPr, cols,
-    // sheetData, mergeCells, printOptions, pageMargins, pageSetup, headerFooter.
+    // sheetData, mergeCells, conditionalFormatting, dataValidations,
+    // printOptions, pageMargins, pageSetup, headerFooter, drawing, tableParts.
     for (name, xml) in &sheet.layout.before_data {
         if name == "sheetPr" {
             out.push_str(xml);
@@ -242,15 +287,68 @@ fn write_sheet(
     } else {
         out.push_str("<sheetData>");
         for (row_index, row) in &sheet.rows {
-            write_row(&mut out, *row_index, row, shared_index, write_caches)?;
+            write_row(
+                &mut out,
+                *row_index,
+                row,
+                shared_index,
+                write_caches,
+                array_refs,
+            )?;
         }
         out.push_str("</sheetData>");
     }
-    for (_, xml) in &sheet.layout.after_data {
-        out.push_str(xml);
+    for (name, xml) in &sheet.layout.after_data {
+        if name == "mergeCells" {
+            out.push_str(xml);
+        }
+    }
+    if !cf_rules.is_empty() {
+        out.push_str(&serialize_conditional_formatting(cf_rules));
+    }
+    if let Some(dv_xml) = serialize_data_validations(validations) {
+        out.push_str(&dv_xml);
+    }
+    for (name, xml) in &sheet.layout.after_data {
+        if name != "mergeCells" {
+            out.push_str(xml);
+        }
+    }
+    if links.drawing {
+        out.push_str(r#"<drawing r:id="rDrawing"/>"#);
+    }
+    if !sheet.legacy_notes().is_empty() {
+        out.push_str(annotations::DRAWING);
+    }
+    if !table_rel_ids.is_empty() {
+        out.push_str(&format!("<tableParts count=\"{}\">", table_rel_ids.len()));
+        for rid in table_rel_ids {
+            out.push_str(&format!("<tablePart r:id=\"{}\"/>", escape_attr(rid)));
+        }
+        out.push_str("</tableParts>");
     }
     out.push_str("</worksheet>");
     Ok(out)
+}
+
+fn write_sheet_rels(tables: &[&TableDef], reports: &str) -> String {
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
+    out.push_str(&format!("<Relationships xmlns=\"{REL_NS}\">"));
+    for table in tables {
+        let file = table
+            .part
+            .strip_prefix("xl/")
+            .unwrap_or(table.part.as_str());
+        out.push_str(&format!(
+            "<Relationship Id=\"{}\" Type=\"{REL_TYPE_TABLE}\" Target=\"../{}\"/>",
+            escape_attr(&table.rel_id),
+            escape_attr(file)
+        ));
+    }
+    out.push_str(reports);
+    out.push_str("</Relationships>");
+    out
 }
 
 fn write_shared_strings(strings: &[String], occurrences: usize) -> String {
@@ -310,22 +408,33 @@ fn write_workbook_xml(workbook: &Workbook) -> Result<String> {
     }
     let (drop_caches, full_calc) = workbook.write_hints();
     let recalc = full_calc || drop_caches;
-    let mut calc_attrs: Vec<(String, String)> = workbook
-        .meta
-        .calc_pr
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(name, _)| name != "fullCalcOnLoad")
-        .collect();
+    let mut attrs = workbook.meta.calc_pr.clone().unwrap_or_default();
+    let mut set = |key: &str, value: String| {
+        if let Some((_, old)) = attrs.iter_mut().find(|(name, _)| name == key) {
+            *old = value;
+        } else {
+            attrs.push((key.to_owned(), value));
+        }
+    };
+    if let Some(mode) = workbook.calc.mode {
+        set("calcMode", mode.xml().to_owned());
+    }
+    if let Some(settings) = workbook.calc.iteration {
+        set("iterate", u8::from(settings.iterate).to_string());
+        set("iterateCount", settings.max_iterations.to_string());
+        set("iterateDelta", settings.max_change.to_string());
+    }
     if recalc {
-        calc_attrs.push(("fullCalcOnLoad".to_owned(), "1".to_owned()));
+        set("fullCalcOnLoad", "1".to_owned());
     }
-    if workbook.meta.calc_pr.is_some() || !calc_attrs.is_empty() {
-        out.push_str("<calcPr");
-        out.push_str(&attr_list(&calc_attrs));
-        out.push_str("/>");
+    if workbook.meta.calc_pr.is_some() || !attrs.is_empty() {
+        let element = format!("<calcPr{}/>", attr_list(&attrs));
+        if element.len() > crate::calc_mode::MAX_CALC_PR_BYTES {
+            return Err(Error::LimitExceeded("calcPr exceeds XML byte limit".into()));
+        }
+        out.push_str(&element);
     }
+    out.push_str(&pivots::workbook_links(workbook, false)?);
     out.push_str("</workbook>");
     Ok(out)
 }
@@ -368,6 +477,8 @@ fn write_workbook_rels(workbook: &Workbook) -> Result<String> {
             escape_attr(target)
         ));
     }
+    out.push_str(&pivots::workbook_links(workbook, true)?);
+    out.push_str(&annotations::workbook_link(workbook, &used)?);
     let style_rel = match &workbook.style_rel_id {
         Some(id) => id.clone(),
         None => allocate_rel_id(&mut used),
@@ -448,6 +559,15 @@ fn write_content_types(workbook: &Workbook) -> String {
             escape_attr(path)
         ));
     }
+    for table in &workbook.tables {
+        out.push_str(&format!(
+            "<Override PartName=\"/{}\" ContentType=\"{CONTENT_TYPE_TABLE}\"/>",
+            escape_attr(&table.part)
+        ));
+    }
+    out.push_str(&pivots::content_types(workbook));
+    out.push_str(&charts::content_types(workbook));
+    out.push_str(&annotations::content_types(workbook));
     if workbook.extras.iter().any(|part| part.name == CORE_PART) {
         out.push_str(&format!(
             "<Override PartName=\"/{CORE_PART}\" ContentType=\"{CONTENT_TYPE_CORE}\"/>"
@@ -468,6 +588,7 @@ fn validate_workbook(workbook: &Workbook) -> Result<()> {
             "a workbook must contain at least one worksheet".to_owned(),
         ));
     }
+    validate_tables(&workbook.tables, workbook.sheets.len())?;
     if workbook.active >= workbook.sheets.len() {
         return Err(Error::Conflict(format!(
             "active sheet index {} is outside 0..{}",
@@ -658,11 +779,21 @@ fn validate_workbook(workbook: &Workbook) -> Result<()> {
 
 /// Validate the model and emit a deterministic XLSX package.
 pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
+    let staged;
+    let workbook = if workbook.pivot_tables().is_empty() {
+        workbook
+    } else {
+        staged = crate::pivot::display::stage(workbook)?;
+        &staged
+    };
     validate_workbook(workbook)?;
     let (drop_caches, _full_calc) = workbook.write_hints();
-    // `full_calc_on_load` alone keeps existing caches; only an actual value or
-    // formula edit (`drop_caches_on_save`) discards them.
+    // A load-time calculation request alone keeps existing caches. Edits
+    // affecting formula results, including metadata reads, discard them.
     let write_caches = !drop_caches;
+    // A manual edit can leave a prior spill over a newly authored literal.
+    // Do not serialize that literal as an array follower to erase on reopen.
+    let stale_extents = workbook.drop_caches_on_save && write_caches;
 
     let mut shared: Vec<String> = Vec::new();
     let mut shared_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -683,7 +814,30 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
         }
     }
 
-    let styles_xml = workbook.styles.render()?;
+    // Register any non-empty conditional-formatting differential styles in `<dxfs>`
+    // without touching styles.xml when no CF styling is present.
+    let mut styles_with_dxfs: Option<crate::styles::StyleTable> = None;
+    let mut resolved_cf_by_sheet: Vec<Vec<ConditionalFormatRule>> =
+        Vec::with_capacity(workbook.conditional_formats.len());
+    for rules in &workbook.conditional_formats {
+        let mut out_rules = rules.clone();
+        for rule in &mut out_rules {
+            let has_style = rule.style.bold.is_some()
+                || rule.style.italic.is_some()
+                || rule.style.font_color.is_some()
+                || rule.style.fill_color.is_some()
+                || rule.style.number_format.is_some();
+            if has_style && rule.dxf_id.is_none() {
+                let st = styles_with_dxfs.get_or_insert_with(|| workbook.styles.clone());
+                rule.dxf_id = Some(st.register_dxf(&rule.style)?);
+            }
+        }
+        resolved_cf_by_sheet.push(out_rules);
+    }
+    let styles_xml = match &styles_with_dxfs {
+        Some(st) => st.render()?,
+        None => workbook.styles.render()?,
+    };
     let shared_xml = write_shared_strings(&shared, occurrences);
     let workbook_xml = write_workbook_xml(workbook)?;
     let workbook_rels = write_workbook_rels(workbook)?;
@@ -692,14 +846,93 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     let root_rels = write_root_rels(has_core, has_app);
     let content_types = write_content_types(workbook);
     let mut sheet_xml: Vec<(String, String)> = Vec::new();
-    for sheet in &workbook.sheets {
+    let mut sheet_rels_xml: Vec<(String, String)> = Vec::new();
+    for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
+        let mut array_refs: BTreeMap<CellAddr, String> = BTreeMap::new();
+        // Explicit array-formula anchors preserve `t="array"` metadata (and
+        // their declared range when no live calculation has replaced it).
+        for ((anchor_sheet, anchor), end_opt) in &workbook.calc.array_anchors {
+            if *anchor_sheet != sheet_index {
+                continue;
+            }
+            let reference = match end_opt {
+                Some(end) if !stale_extents && *end != *anchor => {
+                    format!("{}:{}", anchor.to_a1(), end.to_a1())
+                }
+                _ => anchor.to_a1(),
+            };
+            array_refs.insert(*anchor, reference);
+        }
+        // Live computed spill ranges override declared refs with their exact
+        // active extent; blocked anchors fall back to their own cell address.
+        if write_caches {
+            for ((spill_sheet, anchor), range) in &workbook.calc.spill.ranges {
+                if *spill_sheet == sheet_index {
+                    array_refs.insert(
+                        *anchor,
+                        if stale_extents {
+                            anchor.to_a1()
+                        } else {
+                            range.to_a1_ref()
+                        },
+                    );
+                }
+            }
+            for (blocked_sheet, anchor) in workbook.calc.spill.blocked.keys() {
+                if *blocked_sheet == sheet_index {
+                    array_refs.insert(*anchor, anchor.to_a1());
+                }
+            }
+        }
+        let sheet_tables: Vec<&TableDef> = workbook
+            .tables
+            .iter()
+            .filter(|table| table.sheet_index == sheet_index)
+            .collect();
+        let table_rel_ids: Vec<&str> = sheet_tables
+            .iter()
+            .map(|table| table.rel_id.as_str())
+            .collect();
+        let validations = workbook
+            .data_validations
+            .get(sheet_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let cf_rules = resolved_cf_by_sheet
+            .get(sheet_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let drawing = charts::sheet_link(workbook, sheet_index)?;
         sheet_xml.push((
             sheet.part.clone(),
-            write_sheet(sheet, &shared_index, write_caches)?,
+            write_sheet(
+                sheet,
+                &shared_index,
+                write_caches,
+                &array_refs,
+                validations,
+                cf_rules,
+                SheetLinks {
+                    tables: &table_rel_ids,
+                    drawing: !drawing.is_empty(),
+                },
+            )?,
         ));
+        let mut links = pivots::sheet_links(workbook, sheet_index)? + &drawing;
+        links.push_str(&annotations::sheet_links(workbook, sheet, sheet_index)?);
+        if !sheet_tables.is_empty() || !links.is_empty() {
+            if let Some(rels_path) = sheet_rels_part(&sheet.part) {
+                sheet_rels_xml.push((rels_path, write_sheet_rels(&sheet_tables, &links)));
+            }
+        }
     }
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    pivots::write(workbook, &mut entries)?;
+    charts::write(workbook, &mut entries)?;
+    let before_annotations = entries.len();
+    annotations::write(workbook, &mut entries)?;
+    let annotated = entries.len() != before_annotations;
     entries.push((CONTENT_TYPES_PART.to_owned(), content_types.into_bytes()));
     entries.push((ROOT_RELS_PART.to_owned(), root_rels.into_bytes()));
     for extra in &workbook.extras {
@@ -712,7 +945,18 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     for (name, xml) in sheet_xml {
         entries.push((name, xml.into_bytes()));
     }
+    for (name, xml) in sheet_rels_xml {
+        entries.push((name, xml.into_bytes()));
+    }
+    for table in &workbook.tables {
+        entries.push((table.part.clone(), serialize_table_xml(table).into_bytes()));
+    }
 
+    if annotated && entries.len() > crate::Limits::default().max_entries {
+        return Err(Error::LimitExceeded(
+            "annotated workbook ZIP entry count".into(),
+        ));
+    }
     let options = SimpleFileOptions::DEFAULT
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o644);
@@ -758,6 +1002,7 @@ mod tests {
 
     fn second_sheet() -> Sheet {
         Sheet {
+            annotations: Default::default(),
             name: "Second".to_owned(),
             sheet_id: 2,
             rel_id: "rId2".to_owned(),
@@ -785,6 +1030,26 @@ mod tests {
     }
 
     #[test]
+    fn formula_error_caches_only_write_classic_errors() {
+        for (literal, expected) in [
+            ("#FIELD!", r#"<c r="A1"><f>B1</f></c>"#),
+            ("#CALC!", r#"<c r="A1"><f>B1</f></c>"#),
+            ("#DIV/0!", r#"<c r="A1" t="e"><f>B1</f><v>#DIV/0!</v></c>"#),
+            ("#N/A", r#"<c r="A1" t="e"><f>B1</f><v>#N/A</v></c>"#),
+        ] {
+            let formula = Cell {
+                formula: Some("B1".to_owned()),
+                cached: Some(CellValue::Error(literal.to_owned())),
+                ..cell(CellValue::Empty)
+            };
+            let mut out = String::new();
+            write_cell(&mut out, addr("A1"), &formula, &BTreeMap::new(), true, None)
+                .expect("formula error cache");
+            assert_eq!(out, expected, "{literal}");
+        }
+    }
+
+    #[test]
     fn write_cell_covers_formula_caches_literals_and_errors() {
         let mut shared = BTreeMap::new();
         shared.insert("Hello".to_owned(), 0usize);
@@ -796,7 +1061,7 @@ mod tests {
             cached: Some(CellValue::Boolean(false)),
             style: Some(2),
         };
-        write_cell(&mut out, addr("B2"), &cached_bool, &shared, true).expect("bool cache");
+        write_cell(&mut out, addr("B2"), &cached_bool, &shared, true, None).expect("bool cache");
         assert_eq!(
             out,
             "<c r=\"B2\" s=\"2\" t=\"b\"><f>IF(1,TRUE,FALSE)</f><v>0</v></c>"
@@ -809,7 +1074,7 @@ mod tests {
             cached: Some(CellValue::Boolean(true)),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &cached_true, &shared, true).expect("true cache");
+        write_cell(&mut out, addr("A1"), &cached_true, &shared, true, None).expect("true cache");
         assert_eq!(out, "<c r=\"A1\" t=\"b\"><f>TRUE()</f><v>1</v></c>");
 
         let mut out = String::new();
@@ -819,7 +1084,8 @@ mod tests {
             cached: Some(CellValue::Number(2.0)),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &cached_number, &shared, true).expect("number cache");
+        write_cell(&mut out, addr("A1"), &cached_number, &shared, true, None)
+            .expect("number cache");
         assert_eq!(out, "<c r=\"A1\"><f>1+1</f><v>2</v></c>");
 
         let mut out = String::new();
@@ -829,7 +1095,7 @@ mod tests {
             cached: Some(CellValue::Text("Hi".to_owned())),
             style: None,
         };
-        write_cell(&mut out, addr("C3"), &cached_text, &shared, true).expect("text cache");
+        write_cell(&mut out, addr("C3"), &cached_text, &shared, true, None).expect("text cache");
         assert_eq!(out, "<c r=\"C3\" t=\"str\"><f>A1</f><v>Hi</v></c>");
 
         let mut out = String::new();
@@ -839,7 +1105,7 @@ mod tests {
             cached: Some(CellValue::Error("#DIV/0!".to_owned())),
             style: None,
         };
-        write_cell(&mut out, addr("D4"), &cached_error, &shared, true).expect("error cache");
+        write_cell(&mut out, addr("D4"), &cached_error, &shared, true, None).expect("error cache");
         assert_eq!(out, "<c r=\"D4\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>");
 
         let mut out = String::new();
@@ -849,7 +1115,8 @@ mod tests {
             cached: Some(CellValue::Empty),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &empty_cache, &shared, true).expect("empty cache omitted");
+        write_cell(&mut out, addr("A1"), &empty_cache, &shared, true, None)
+            .expect("empty cache omitted");
         assert_eq!(out, "<c r=\"A1\"><f>1</f></c>");
 
         let mut out = String::new();
@@ -859,7 +1126,8 @@ mod tests {
             cached: Some(CellValue::Number(2.0)),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &dropped_cache, &shared, false).expect("caches dropped");
+        write_cell(&mut out, addr("A1"), &dropped_cache, &shared, false, None)
+            .expect("caches dropped");
         assert_eq!(out, "<c r=\"A1\"><f>1+1</f></c>");
 
         let mut out = String::new();
@@ -870,7 +1138,7 @@ mod tests {
             cached: Some(CellValue::Date(date)),
             style: None,
         };
-        let error = write_cell(&mut out, addr("A1"), &cached_date, &shared, true)
+        let error = write_cell(&mut out, addr("A1"), &cached_date, &shared, true, None)
             .expect_err("date cache must fail");
         assert_eq!(
             error.to_string(),
@@ -879,7 +1147,7 @@ mod tests {
 
         let mut out = String::new();
         let missing_shared = cell(CellValue::Text("Missing".to_owned()));
-        let error = write_cell(&mut out, addr("A1"), &missing_shared, &shared, true)
+        let error = write_cell(&mut out, addr("A1"), &missing_shared, &shared, true, None)
             .expect_err("missing shared index");
         assert_eq!(
             error.to_string(),
@@ -888,13 +1156,13 @@ mod tests {
 
         let mut out = String::new();
         let text = cell(CellValue::Text("Hello".to_owned()));
-        write_cell(&mut out, addr("A1"), &text, &shared, true).expect("shared text");
+        write_cell(&mut out, addr("A1"), &text, &shared, true, None).expect("shared text");
         assert_eq!(out, "<c r=\"A1\" t=\"s\"><v>0</v></c>");
 
         let mut out = String::new();
         let mut empty = cell(CellValue::Empty);
         empty.style = Some(1);
-        write_cell(&mut out, addr("A1"), &empty, &shared, true).expect("empty style");
+        write_cell(&mut out, addr("A1"), &empty, &shared, true, None).expect("empty style");
         assert_eq!(out, "<c r=\"A1\" s=\"1\"/>");
 
         let mut out = String::new();
@@ -904,6 +1172,7 @@ mod tests {
             &cell(CellValue::Number(1.5)),
             &shared,
             true,
+            None,
         )
         .expect("number literal");
         assert_eq!(out, "<c r=\"A1\"><v>1.5</v></c>");
@@ -915,6 +1184,7 @@ mod tests {
             &cell(CellValue::Date(date)),
             &shared,
             true,
+            None,
         )
         .expect("date literal");
         assert!(out.starts_with("<c r=\"A1\"><v>"));
@@ -927,6 +1197,7 @@ mod tests {
             &cell(CellValue::Boolean(true)),
             &shared,
             true,
+            None,
         )
         .expect("bool literal");
         assert_eq!(out, "<c r=\"A1\" t=\"b\"><v>1</v></c>");
@@ -938,6 +1209,7 @@ mod tests {
             &cell(CellValue::Error("#N/A".to_owned())),
             &shared,
             true,
+            None,
         )
         .expect("error literal");
         assert_eq!(out, "<c r=\"A1\" t=\"e\"><v>#N/A</v></c>");
@@ -946,48 +1218,51 @@ mod tests {
     #[test]
     fn write_row_handles_self_closing_open_and_invalid_positions() {
         let shared = BTreeMap::new();
+        let no_arrays = BTreeMap::new();
 
         let mut out = String::new();
         let mut row = Row {
             open: "<row r=\"1\"/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Number(2.0)));
-        write_row(&mut out, 1, &row, &shared, true).expect("self-closing row with cells");
+        write_row(&mut out, 1, &row, &shared, true, &no_arrays)
+            .expect("self-closing row with cells");
         assert_eq!(out, "<row r=\"1\"><c r=\"A1\"><v>2</v></c></row>");
 
         let mut out = String::new();
         let mut row = Row {
             open: "<row r=\"1\" ht=\"20\">".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Number(3.0)));
-        write_row(&mut out, 1, &row, &shared, true).expect("open row with cells");
+        write_row(&mut out, 1, &row, &shared, true, &no_arrays).expect("open row with cells");
         assert_eq!(out, "<row r=\"1\" ht=\"20\"><c r=\"A1\"><v>3</v></c></row>");
 
         let mut out = String::new();
         let row = Row {
             open: "<row/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
-        write_row(&mut out, 5, &row, &shared, true).expect("empty self-closing row");
+        write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty self-closing row");
         assert_eq!(out, "<row r=\"5\"/>");
 
         let mut out = String::new();
         let row = Row {
             open: "<row ht=\"20\">".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
-        write_row(&mut out, 5, &row, &shared, true).expect("empty open row");
+        write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty open row");
         assert_eq!(out, "<row ht=\"20\" r=\"5\"/>");
 
         let mut out = String::new();
         let mut row = Row {
             open: "<row/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Empty));
-        let error = write_row(&mut out, 0, &row, &shared, true).expect_err("invalid row");
+        let error =
+            write_row(&mut out, 0, &row, &shared, true, &no_arrays).expect_err("invalid row");
         assert_eq!(
             error.to_string(),
             "invalid spreadsheet package: row 0 column 1: invalid spreadsheet package: row 0 is outside 1..=1048576"
@@ -996,10 +1271,11 @@ mod tests {
         let mut out = String::new();
         let mut row = Row {
             open: "<row/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(0, cell(CellValue::Empty));
-        let error = write_row(&mut out, 1, &row, &shared, true).expect_err("invalid column");
+        let error =
+            write_row(&mut out, 1, &row, &shared, true, &no_arrays).expect_err("invalid column");
         assert_eq!(
             error.to_string(),
             "invalid spreadsheet package: row 1 column 0: invalid spreadsheet package: column 0 is outside 1..=16384"

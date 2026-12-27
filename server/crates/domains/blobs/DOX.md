@@ -99,7 +99,7 @@ separation in shared authz. `JWT_MAIL_ATTACHMENT_SECRET` falls back to
 `JWT_SECRET`. `JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET` verifies the retiring key.
 Every request repeats origin JTI/family/watermark, fingerprint/platform/wipe,
 effective offline-policy generation and blob ownership checks. Responses retain
-the immutable cache policy, strong ETag, attachment disposition and sandbox.
+a strong ETag, attachment disposition and sandbox.
 Live S3 size is checked independently of the shared small-object cache. A missing
 object or size mismatch returns plain 404 before immutable headers are set.
 Conditional and range reads are native (#419), including strong/weak ETag lists,
@@ -112,8 +112,10 @@ the response is consumed and cancellation drops the current read. Delegates are 
 The request credential sets authenticated user scope for FORCE-RLS grants. Read,
 send_as, send_on_behalf and full_access admit the exact selected shared mailbox,
 while manage_calendar alone does not. Each request rechecks grants, so revocation
-denies the next range or conditional read before any bytes or 304. Own attachments
-remain readable across the actor's mailboxes even with another account selector.
+denies the next range or conditional read before any bytes or 304. Only attachments on the exact selected mailbox qualify. Redemption checks the
+enabled actor, enabled mailbox, lifecycle, live grant and non-deleted message
+including its partition timestamp. Delegated responses use `private, no-store`.
+Matching personal transfers keep immutable caching.
 Normal `/api/blobs` accepts an owned mail attachment or an avatar
 linked through the user's personal address book and verified by
 `blob_uploaded_by`. An upload alone gives no download authority. Deduplicated
@@ -182,3 +184,14 @@ or failed delete defers that key for retry. While the lease and time budget
 permit, cleanup continues with other keys and orphaned extracted text before
 reporting the deferred count to the supervisor. Cancellation stops new work.
 See `bins/setjoind/tests/blob_mark_and_sweep_gc.rs` and `tests/garbage_collection.rs`.
+
+## Notes attachment transfer (V018, #1037)
+
+[Notes](../notes/DOX.md) supplies a measured private spool to
+`publish_spool`. The staged object follows F16 accounting, retention and
+promotion. Preserve staging on unknown accounting or pending recovery.
+A committed `notes_page_attachments.blob_sha256` is an independent GC root.
+Membership loss never removes that reference. The adapter obtains a fresh
+canonical size and uses `serve_live_ranges` without the small-object cache.
+Its cancellation token interrupts each pending frame, including a lazy
+multipart part open. Dropping the response releases the registration.

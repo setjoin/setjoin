@@ -44,7 +44,7 @@ BEGIN
   -- R2: mailbox_id is the reducer's auth-derived p_mailbox_id, never req.*.
   -- ponytail: upsert op on same (mailbox_id, datatype, state_seq, entity_id) — a
   -- same-seq same-id dup (rare, same batch) keeps latest op; collapse is at READ time.
-  INSERT INTO jmap_changes_journal (
+  INSERT INTO public.jmap_changes_journal (
     mailbox_id, datatype, state_seq, entity_id, op, collection_id, resource_uid, imap_uid
   )
   VALUES (
@@ -56,7 +56,7 @@ BEGIN
                   resource_uid  = COALESCE(EXCLUDED.resource_uid,  jmap_changes_journal.resource_uid),
                   imap_uid      = COALESCE(EXCLUDED.imap_uid,      jmap_changes_journal.imap_uid);
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- Email journal helper (V296, #554): stamps messages.imap_modseq from the same
 -- monotonic mailboxes.jmap_email_state currency (R3: ownership in WHERE) and
@@ -81,7 +81,7 @@ DECLARE
 BEGIN
   IF p_message_id IS NOT NULL AND p_op IS DISTINCT FROM 'resync' THEN
     IF p_op IN ('created', 'updated', 'destroyed') THEN
-      UPDATE messages
+      UPDATE public.messages
          SET imap_modseq = v_modseq
        WHERE id = p_message_id
          AND mailbox_id = p_mailbox_id
@@ -89,16 +89,19 @@ BEGIN
         INTO v_msg_uid, v_msg_tag_id, v_msg_received_at;
 
       IF v_msg_received_at IS NOT NULL THEN
-        UPDATE message_tags
+        UPDATE public.message_tags
            SET imap_modseq = v_modseq
          WHERE message_id = p_message_id
-           AND received_at = v_msg_received_at;
+           AND received_at = v_msg_received_at
+           AND EXISTS (SELECT 1 FROM public.messages m
+                       WHERE m.id = p_message_id AND m.received_at = v_msg_received_at
+                         AND m.mailbox_id = p_mailbox_id);
       END IF;
     END IF;
     v_uid    := COALESCE(v_uid, v_msg_uid);
     v_tag_id := COALESCE(v_tag_id, v_msg_tag_id);
 
-    UPDATE tags
+    UPDATE public.tags
        SET imap_modseq = GREATEST(COALESCE(imap_modseq, 0), v_modseq)
      WHERE mailbox_id = p_mailbox_id
        AND (
@@ -107,7 +110,7 @@ BEGIN
            v_msg_received_at IS NOT NULL
            AND id IN (
              SELECT tag_id
-               FROM message_tags
+               FROM public.message_tags
               WHERE message_id = p_message_id
                 AND received_at = v_msg_received_at
            )
@@ -115,9 +118,9 @@ BEGIN
        );
   END IF;
 
-  PERFORM append_change(
+  PERFORM public.append_change(
     p_mailbox_id, 'email', p_state_seq, p_message_id, p_op,
     v_tag_id, NULL, v_uid
   );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

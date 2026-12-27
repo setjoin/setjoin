@@ -1,6 +1,7 @@
 //! Deliver one real row, then a real PostgreSQL protocol error to the client.
+#![forbid(unsafe_code)]
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -39,24 +40,24 @@ pub async fn partial_rows(dsn: &str) -> (String, Arc<AtomicBool>, JoinHandle<()>
             ));
         }
     }
-    let armed = Arc::new(AtomicBool::new(false));
-    let enabled = armed.clone();
+    let injected = Arc::new(AtomicBool::new(false));
+    let trigger = injected.clone();
     let task = tokio::spawn(async move {
         let mut children = JoinSet::new();
         loop {
             tokio::select! {
-                accepted=listener.accept()=>{let Ok((client,_))=accepted else{break};let host=host.clone();let enabled=enabled.clone();children.spawn(async move{let _=relay(client,&host,port,enabled).await;});},
+                accepted=listener.accept()=>{let Ok((client,_))=accepted else{break};let host=host.clone();let injected=trigger.clone();children.spawn(async move{let _=relay(client,&host,port,injected).await;});},
                 _=children.join_next(),if !children.is_empty()=>{}
             }
         }
     });
-    (proxied, armed, task)
+    (proxied, injected, task)
 }
 async fn relay(
     mut client: TcpStream,
     host: &str,
     port: u16,
-    armed: Arc<AtomicBool>,
+    injected: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let mut server = TcpStream::connect((host, port)).await?;
     let len = client.read_u32().await?;
@@ -71,10 +72,11 @@ async fn relay(
     let (sr, mut sw) = server.into_split();
     let mut cr = cr;
     let mut sr = sr;
-    let target = Arc::new(AtomicBool::new(false));
-    let request_target = target.clone();
-    let statements = Mutex::new(HashSet::<Vec<u8>>::new());
-    let requests = async move {
+    // The GUC preamble and the query are pipelined. Match BindComplete
+    // in order so a preamble row cannot trigger the partial-row fault.
+    let binds = Mutex::new(VecDeque::new());
+    let requests = async {
+        let mut statements = HashSet::<Vec<u8>>::new();
         loop {
             let tag = cr.read_u8().await?;
             let len = cr.read_u32().await?;
@@ -87,36 +89,24 @@ async fn relay(
                 let mut parts = data.split(|b| *b == 0);
                 let name = parts.next().unwrap_or(&[]).to_vec();
                 let sql = parts.next().unwrap_or(&[]);
-                let hit = sql
-                    .windows(b"FROM drive_file_versions".len())
-                    .any(|v| v == b"FROM drive_file_versions");
-                let mut statements = statements.lock().unwrap();
-                if hit {
+                let target = b"drive_file_versions_list";
+                if sql.windows(target.len()).any(|v| v == target) {
                     statements.insert(name);
-                    request_target.store(true, Ordering::SeqCst);
                 } else {
                     statements.remove(&name);
                 }
             }
             if tag == b'B' {
                 let name = data.split(|b| *b == 0).nth(1).unwrap_or(&[]);
-                if statements.lock().unwrap().contains(name) {
-                    request_target.store(true, Ordering::SeqCst);
-                }
-            }
-            if tag == b'Q'
-                && data
-                    .windows(b"FROM drive_file_versions".len())
-                    .any(|v| v == b"FROM drive_file_versions")
-            {
-                request_target.store(true, Ordering::SeqCst);
+                binds.lock().unwrap().push_back(statements.contains(name));
             }
             sw.write_u8(tag).await?;
             sw.write_u32(len).await?;
             sw.write_all(&data).await?;
         }
     };
-    let responses = async move {
+    let responses = async {
+        let mut target = false;
         loop {
             let tag = sr.read_u8().await?;
             let len = sr.read_u32().await?;
@@ -128,7 +118,11 @@ async fn relay(
             cw.write_u8(tag).await?;
             cw.write_u32(len).await?;
             cw.write_all(&data).await?;
-            if tag == b'D' && target.load(Ordering::SeqCst) && armed.load(Ordering::SeqCst) {
+            if tag == b'2' {
+                target = binds.lock().unwrap().pop_front().unwrap_or(false);
+            }
+            if tag == b'D' && target {
+                injected.store(true, Ordering::SeqCst);
                 let error = b"SERROR\0VERROR\0CP0001\0Mdrive3 partial wire fault\0\0";
                 cw.write_u8(b'E').await?;
                 cw.write_u32(error.len() as u32 + 4).await?;
@@ -137,7 +131,7 @@ async fn relay(
                 return Ok(());
             }
             if tag == b'Z' {
-                target.store(false, Ordering::SeqCst);
+                target = false;
             }
         }
     };

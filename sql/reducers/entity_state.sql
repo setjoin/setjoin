@@ -10,9 +10,9 @@
 -- Current token for (mailbox, datatype); 0 when the counter has never been bumped.
 CREATE OR REPLACE FUNCTION entity_state(p_mailbox_id BIGINT, p_datatype TEXT)
 RETURNS BIGINT AS $$
-  SELECT COALESCE((SELECT seq FROM jmap_entity_state
+  SELECT COALESCE((SELECT seq FROM public.jmap_entity_state
                     WHERE mailbox_id = p_mailbox_id AND datatype = p_datatype), 0);
-$$ LANGUAGE sql STABLE;
+$$ LANGUAGE sql STABLE SET search_path = pg_catalog, public;
 
 -- Advance + return the new token. Atomic (UPSERT ... seq+1 RETURNING), monotonic,
 -- survives destroys (the counter never regresses — a destroyed row is journaled at
@@ -22,10 +22,10 @@ CREATE OR REPLACE FUNCTION bump_entity_state(p_mailbox_id BIGINT, p_datatype TEX
 RETURNS BIGINT AS $$
 DECLARE v_seq BIGINT;
 BEGIN
-  INSERT INTO jmap_entity_state (mailbox_id, datatype, seq)
+  INSERT INTO public.jmap_entity_state (mailbox_id, datatype, seq)
   VALUES (p_mailbox_id, p_datatype, 1)
   ON CONFLICT (mailbox_id, datatype) DO UPDATE SET seq = jmap_entity_state.seq + 1
   RETURNING seq INTO v_seq;
   RETURN v_seq;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

@@ -91,17 +91,36 @@ the actual responses separately. Preserve the original failed results.
 
 ## CI posture & graduation criteria
 
-Webmail browser CI uses a two-tier posture:
+The [administrator decision](https://github.com/setjoin/setjoin/issues/707#issuecomment-8082802261)
+approves the `browser-complete` check alongside `aggregate`. The
+[runner guide](../../.github/CI-RUNNERS.md#browser-complete) explains how to
+verify the required contexts on GitHub.
 
-1. **PR static gate (`.github/workflows/webmail.yml`):** runs on `pull_request` and `push` to `main` on `ubuntu-24.04`. Enforces `svelte-check`, ESLint, Stylelint, Vitest coverage thresholds + changed-code coverage, static SPA server unit tests, `test:e2e:csp` (meta CSP on static build), `test:e2e:pr` (mocked/static PR browser gate), and `test:e2e:selftest`, without provisioning PostgreSQL, SeaweedFS, Rust services, or LiveKit.
-2. **Full-stack nightly & manual gate (`.github/workflows/browser-complete.yml`):** runs `scripts/dev/e2e-browser-complete.sh` on `schedule` (`0 4 * * *`) and `workflow_dispatch` on GitHub-hosted `ubuntu-24.04` runners (`timeout-minutes: 90`, `persist-credentials: false`, no `pull_request` or `merge_group` triggers). Provisions disposable PostgreSQL 17 (bootstrapped via `scripts/ci/e2e-test-db-guard.sh --bootstrap`), pinned SeaweedFS (`weed`), prebuilt `setjoind`/`setjoin-mailctl` binaries (`E2E_SKIP_RUST_BUILD=1`), and pinned `livekit/livekit-server:v1.13.5`, emits per-phase runtime and retry-flake telemetry to `$GITHUB_STEP_SUMMARY` via `webmail/e2e/scripts/summarize-browser-complete.mjs`, and retains reports, traces, and failure screenshots for 14 days.
+- On every PR, [PR pre-check](../../.github/workflows/pr-precheck.yml) runs
+  `npm run test:e2e:tools` in `webmail/` under the name `browser-complete`.
+  These synthetic cases test the evidence tools and earn no browser credit.
+  [Webmail](../../.github/workflows/webmail.yml) separately checks matching
+  changes with svelte-check, ESLint, Stylelint, Vitest coverage, the static
+  SPA server, CSP, mocked browser journeys and fixture self-tests.
+- On `merge_group` with `checks_requested`, [Browser Complete E2E](../../.github/workflows/browser-complete.yml)
+  reports `browser-complete` for the queue SHA. It runs all six phases, including
+  on documentation changes. Scheduled runs at 04:00 UTC and manual dispatches
+  run the same matrix under their original full-stack name. Run IDs separate
+  those invocations from one another and from queue work.
+- Each full run uses GitHub-hosted Ubuntu 24.04 with a 90-minute job timeout,
+  a disposable PostgreSQL 17 database checked by `e2e-test-db-guard.sh`,
+  pinned SeaweedFS, prebuilt Rust services and LiveKit. The matrix checks
+  the source inventory. The hosted summary uses `--gate` to fail on incomplete
+  or inconsistent evidence, including missing timing or a missing verdict.
+  The summary and 14-day artifact upload also run after failures. Local
+  `--require-verdict` remains a diagnostic report.
 
-Promoting `browser-complete.yml` into the merge queue (`#707`) requires all four explicit graduation criteria:
+The administrator reviewed the following graduation criteria in [#707](https://github.com/setjoin/setjoin/issues/707).
 
-1. `>= 7` consecutive green nightly runs on `main`;
-2. Zero retry-flakes across all 6 phases (enforced by `check-complete-browser-evidence.mjs`);
-3. Total wall-clock runtime within the GitHub-hosted runner budget (`<= 35` minutes);
-4. Explicit human repository-administrator approval and GitHub ruleset update (`#707`).
+1. Seven consecutive qualifying nights on `main` or [three consecutive full dispatches on one revision](#same-revision-candidate-review), all on their first attempt.
+2. Zero retry-flakes across all six phases, checked by `check-complete-browser-evidence.mjs`.
+3. At most 35 minutes per completed qualifying workflow.
+4. Explicit human administrator approval followed by a verified ruleset update.
 
 The step summary runs before artifact upload. Its total covers the browser
 matrix. A recorded matrix time over 35 minutes already exceeds the workflow
@@ -115,6 +134,27 @@ The full link-protect SMTP/Safe Browsing flow is an external credential/service
 gate and is intentionally absent from the default protocol `all` lane. Use
 `scripts/dev/e2e.sh link-protect` only with its explicit credentials; the local
 `scripts/dev/e2e.sh link-protect-local` lane covers the in-process token contract.
+
+### Team actions (#901)
+
+Keep the width, height and language in the individual title of each repeated
+interaction. The full-stack evidence check compares the source position
+and test title within each project. Each of the six profiles must remain
+distinct even without its parent suite name.
+
+The Webmail Tasks, Approvals and Chat owners run `design-system-patterns.spec.ts`, group `Team actions (#901) @admin`, with `fixtures/team-actions.ts`. The tag selects admin-chromium in the existing PR browser project. The fixture supplies a synthetic ordinary member or guest, empty storage, blocked service workers, intercepted HTTP and local mock sockets. Use the loopback production build. No external request, live delivery or privilege change is part of this check.
+
+| Owner and route | Setup and observable result |
+| --- | --- |
+| Tasks · `/tasks` | Two personal tasks plus an assigned task and a shared list. Verify independent board and table keyboard actions, the two suggestion popups, draft recovery, cancellation and focus, one confirmed deletion and a new copy. Verify scope and status at the compact boundary with the rail present and status-only assigned rows. |
+| Approvals · `/approvals` | Two eligible rows, ID-only self control and an own request. Hold an older 60-second poll across a decision and selection switch. Check the named receipt, retained second draft, tab and rail pending-count badges and no restored action. On mobile verify Back before removing a selection by polling, then check the notice and surviving focus target. |
+| Chat · `/chat` | Chat members with and without Contacts, same-name directory entries, a guest and two public channels. Check the reviewed target, mixed-ID refusal, isolated external address, denial, failed read, retry, verified empty and independent 204 joins. |
+
+Merge checks include `npm run check`, `npm run lint`, `npm run lint:css`, `npm run test:coverage`, changed-line enforcement, production build, static server tests and `test:e2e:csp`, `test:e2e:pr` and `test:e2e:selftest`. Reproduce the group with `npm run test:e2e:pr -- --project admin-chromium --grep 'Team actions'`. Keep the full gates intact.
+
+Additional release-blocking checks belong to each feature owner on isolated GitHub-hosted Ubuntu 24.04 Chromium. Use the same candidate and fixture at 1440×900, 768×1024, 390×844, 320×720, 640×360 landscape and 1024×768 forced colors. Check long labels, status-only roles, visible priority, keyboard order, live English/Chinese/German changes, focus outlines, overflow, scrolling, contrast, center hit testing, 44 CSS pixel coarse-pointer controls and scoped axe findings. Exercise denied, uncertain, partial-refresh and same-user re-login paths including Drive approval narrowing, restricted mail references, refused federation and no stale navigation. A second write requires a supported fresh read after an uncertain result. Restoration never reuses the old ID or repeats a copy attempt.
+
+Retain the revision and fixture hashes, selector, first-attempt counts, environment, visible outcomes, request counts, synthetic screenshots and measured results with `vitest.json`, `changed-coverage.json`, coverage summary, `playwright-pr-browser.json`, CSP report and failure artifacts. Missing, skipped, flaky or stale evidence leaves the affected release on hold. These checks do not authorize promotion.
 
 ## Offline nightly review
 
@@ -150,7 +190,7 @@ to the same run. Keep the source-bound verdict from that revision.
   traces, credentials and screenshots. Keep the archive private.
 
 Only the first attempt of the scheduled `browser-complete.yml` workflow
-on Setjoin's `main` can count. The budget applies to the entire workflow,
+on Setjoin's `main` can count toward the nightly streak. The budget applies to the entire workflow,
 from `run_started_at` to the completed attempt's `updated_at`. The
 matrix time in `timing.json` is a separate value. A gap, ambiguous night,
 failed run, missing or mismatched report, retry or overrun resets the
@@ -168,6 +208,42 @@ Exit 0 means seven qualifying nights are ready for administrator review.
 The [dated W0 record](../../docs/verification/2026-12-20-browser-complete-w0.md)
 shows a week with a broken streak. The [local checks](#local-stack-checks)
 exercise the positive and negative cases before browser discovery.
+
+### Same-revision candidate review
+
+For [#707](https://github.com/setjoin/setjoin/issues/707), either a verified
+scheduled week or a batch of three consecutive full manual dispatches can
+go to a human administrator. The second route measures repeatability of a
+single revision. It contributes **zero nights** to the separate scheduled
+series. Keep the nightly trigger and continue collecting that evidence.
+
+Before starting a batch, record the candidate branch, full SHA and start
+time. Dispatch the existing hosted workflow on that branch once at a time.
+Wait for completion before starting the next run. Stop on any failure,
+retry, incomplete artifact, overrun or revision change. Preserve the failed
+attempt. A corrected revision starts its own batch. Never re-run a failed
+job for credit. A branch change after the batch requires fresh evidence for
+the new revision.
+
+From GitHub, export the **entire** batch in creation order, including
+unsuccessful runs. Check the workflow history for intervening runs on the
+candidate and account for gaps in workflow run numbers, which are shared
+across branches. Preserve the original numeric `run_number` as well as the
+index fields and verified files above. The offline tool cannot detect an
+omission from a hand-picked export. Use a trusted index and retain the links
+for independent verification.
+
+```sh
+npm run --silent test:e2e:nightlies -- --candidate "$FULL_SHA" /private/archive/candidate.json
+```
+
+The batch must contain exactly three distinct first attempts of
+`workflow_dispatch` for one branch and revision. Each must pass the same
+six-phase evidence checks and entire-workflow budget as a scheduled night.
+The output has `mode: candidate` and a list of runs, never a nightly streak.
+Only exit 0 permits administrator review. Record the human decision in
+[#707](https://github.com/setjoin/setjoin/issues/707) before any trigger
+or ruleset change. The checker cannot grant promotion.
 
 ## Project routing — tags, not skips
 
@@ -244,16 +320,34 @@ mailboxes retain their manual refresh contract.
 - `approve-by-email.spec.ts` uses empty browser storage and a synthetic v1 signing vector for the isolated HTTP host. `start-test-stack.sh` supplies the dedicated approval root only to the combined or HTTP/worker process. The standard browser stack runs without an approval notifier. The Rust mail suite checks actual notification delivery. GET leaves the hold intact. A bodyless confirmation POST delivers it once. Replay cannot deliver again. Keep signed actions out of diagnostics. This file turns off trace recording because both network URLs and the confirmation form carry the signed action. The browser fault guard still records every failure and redacts the action from summaries.
 - `approval-policies.spec.ts` checks six policy tabs and the scoped audit view. It creates a disabled guest policy, verifies the update through a fresh read and deletes only the captured ID through the product API. At a 390px viewport the editor must fit the named manager fallback and the rest of its controls inside the dialog.
 
-## Calendar availability
+## Assessment and mailbox operations
 
-[Calendar directory availability](calendar-availability.spec.ts) runs in the
-PR Chromium project and the serial member project. It opens a fresh context
-with a synthetic calendar, directory and JMAP responses. Pick a known alias,
-then let the next read withhold availability for the exact selected window.
-The picker must keep the draft unchanged and withdraw the recommendation.
-One dispatcher checks origin and method before serving any fixture. An unexpected
-method, update or request fails the test. No account setup,
-event creation or invitation is needed.
+The static PR build runs the six-view [assessment flow](exchange-replacement.spec.ts),
+[historical run checks](assessment-history.spec.ts) and
+[mailbox operations](mailbox-scopes.spec.ts). Each uses an empty storage state
+and synthetic HTTP replies. The tests verify scope, keyboard confirmation,
+localized headings, compact layout and the selected mailbox in a synthetic
+download. No external Exchange instance, provider login, real message
+transfer or publication is involved.
+
+T54 adds [admin migration visibility](migration-admin.spec.ts) on the same
+static build: synthetic admin jobs, source-config and start routes at 320, 390
+and 768 px. It checks the 320 px empty-list CTA scroll/focus, rejected and
+network-failed source saves, a failed M365 disconnect retaining Connected and
+the tenant id, and a failed jobs refresh retaining rows with keyboard Retry.
+No external migration source, real credentials or real job data are used.
+T55 extends the same synthetic file with CSV validation/confirmation and
+cancellable batches: IMAP rows with quoted commas in the source address and password, an invalid-row count, 44 px select-all
+and confirm controls, a snapshot dialog that sends nothing before confirm,
+Escape/Keep jobs preserving selection, a keyboard-opened confirmation with
+per-item results, and a 390 px mixed 204/409/aborted run whose results stay in
+the dialog and the results panel; `Retry remaining` re-reads the job list
+before a new confirmation and never re-posts a confirmed id. Permission-loss
+retry gating, stale-list confirmed-id fencing, the retry checking state and
+keyboard-focus restoration are covered by the T55 Vitest state-machine/page
+suites; they are not yet separate static-browser cases. The spec is registered
+in the `admin-chromium` PR project roster alongside the other shared
+browser-config entries.
 
 ## Migration receipts
 
@@ -266,6 +360,17 @@ static PR build. Only reads of the latest receipt are expected. Cover calendar
 counts, recovery after a failed read, a paused job after reload, keyboard
 dismissal of cancellation and editing source settings on compact and wide
 screens. The fixture sends no credentials or files to another service.
+
+## Calendar availability
+
+[Calendar directory availability](calendar-availability.spec.ts) runs in the
+PR Chromium project and the serial member project. It opens a fresh context
+with a synthetic calendar, directory and JMAP responses. Pick a known alias,
+then let the next read withhold availability for the exact selected window.
+The picker must keep the draft unchanged and withdraw the recommendation.
+One dispatcher checks origin and method before serving any fixture. An unexpected
+method, update or request fails the test. No account setup,
+event creation or invitation is needed.
 
 ## Calendar import receipts
 
@@ -303,7 +408,7 @@ the product APIs.
 
 1. **Await the network ACK for persistence.** Optimistic UI renders before the write commits; `page.reload()` aborts in-flight POSTs and silently loses the mutation. Capture `page.waitForResponse(...Email/set|Task/set|your call...)` BEFORE the triggering click, await it after, then reload. Never `networkidle`, never `waitForTimeout` as synchronization.
 2. **Dedicated users for destructive arranges.** Quota/toggle/pref mutations use a NON-alice account (send-quota uses bob) and restore in `afterEach` — alice is the shared protagonist and parallel specs read her state.
-3. **Tear down through the product API, strictly.** Raw SQL teardown fights product invariants (primary-mailbox trigger, FK webs). Capture created ids from the create ACK response and `request.delete(...)` in `afterEach`, asserting 204 — a broken delete path is a product bug the spec must surface (admin-crud found three).
+3. **Tear down through the product API, strictly.** Raw SQL teardown fights product invariants (primary-mailbox trigger, FK webs). Capture created ids from the create ACK response and `request.delete(...)` in `afterEach`, asserting 204 — a broken delete path is a product bug the spec must surface (admin-crud found three). In the provisioning journey, keep the administrator signed in. Use an empty second browser context with its own error guard for the new user. Verify both current identities and close the new user context before deleting the account.
 4. **psql for arrange/assert, not teardown.** `helpers.psql(sql)` hits the live DB synchronously — great for seeding preconditions and asserting persisted rows (remember: JMAP destroy is trash-first, then tombstone via `deleted_at`; count live rows with `deleted_at IS NULL`).
 5. **Run-generated data is hygiene-cleaned per run** (`global.setup.ts` deletes `E2E %`/`e2e-%`/`dbg-%`-named reminders/events/tasks/tags/contacts, cleans `reminders`, `calendar_events`, `tasks`, user `tags`, `contacts`, `rules`, `rule_applications`, `user_sender_list`, `booking_pages`, and `email_templates` owned by `e2e-w0`..`e2e-w3`, resets only `@test.local` login events, immediately restores one deterministic success + failure per seeded test user, and removes only the Alice→Bob/Admin delegation rows owned by this suite). Reminders are removed before their source events so an interrupted prior run cannot leave a fixed overlay over the next run; login-history assertions must retain their seeded failure evidence; delegation reset likewise makes an interrupted grant/revoke journey rerunnable. Name artifacts with those prefixes + `Date.now()`.
 6. **Toasts pause on hover.** Playwright's cursor rests where it last clicked; a toast under it never auto-dismisses (and interrupts clicks through it). `page.mouse.move(0, 0)` before waiting a toast out.
@@ -390,7 +495,7 @@ The contact photo journey checks both a confirmed edit and a rejected edit after
 
 - The CA phase registers a fresh desktop for the dedicated device member. The test administrator enrolls and approves that device through the console API, then revokes it in teardown. The member sends one authenticated Core/echo. Plain-browser rejection, report-only success and the visible banner remain separate checks. This exercises the server contract using a test client. Packaged native client qualification is separate.
 - [admin-logs-review.spec.ts](admin-logs-review.spec.ts) runs in the PR static browser gate under `@admin` with empty storage and intercepted admin envelopes (no database). It covers dashboard live metrics at 390/768 and the 320 jump to `#health-problems`; the real `auth_event_log` provider/event vocabulary, touch Details and 320 layout; audit read-only export disclosure, 403 verify list preservation/retry and complete-invalid classification; restricted alerts; `summary.total` vs the 100-row jobs page and touch error disclosure; trace seconds, labels, keyboard/touch timeline at 320/390/768 and no page overflow; a Chinese trace pass for shared Pagination, sending status and nested OutboundTimeline recipient copy; threats 320 summary, real outcome risk filters and zoned time; and touch acknowledge. Computed styles assert caption/primary tokens in light and dark and 44px coarse targets; targeted axe-core WCAG scans cover each reviewed page/state. It does not prove live gateway/data authorization.
-- [settings-editors-review.spec.ts](settings-editors-review.spec.ts) runs in the PR static browser gate under `@admin` with empty storage and route-mocked settings envelopes (no database). It covers T65 German welcome-email long copy at 320/390/768: unchanged and edited overflow, focused-body placeholder insertion at the caret with focus/caret restored to the German body only, forward Tab order through chips/preview/test/save/discard, disjoint in-viewport actions, and test-send success (dirty draft not saved), rejected test and save failures preserving edits, explicit save and discard receipts. It also covers T34/T35: named quick-step/template save and delete feedback with drafts/rows kept on failure or un-saved-switch "Keep editing"; read-only rule reasons linked to switches by `aria-describedby`, wrapped raw details at 320, keyboard toggle and delete 409 recovery; signatures `role=status` loading before empty, read-failure vs empty with retry, save-failure draft preservation and unique delete names. Long-content 320px checks require no page/scroll-container overflow and 44px touch targets; axe-core runs with serious/critical impact as the gate. The matching layout fixes wrap German welcome tabs and long template/signature names, make the scrollable welcome HTML preview focusable and wrap rule JSON inside the row. It does not prove live authorization, delivery or database state.
+- [settings-editors-review.spec.ts](settings-editors-review.spec.ts) runs in the PR static browser gate under `@admin` with empty storage and route-mocked settings envelopes (no database). It covers T65 German welcome-email long copy at 320/390/768/1280: unchanged and edited overflow, focused-body placeholder insertion at the caret with focus/caret restored to the German body only, forward Tab order through chips/preview/test/save/discard, disjoint in-viewport actions, and test-send success (dirty draft not saved), rejected test and save failures preserving edits, explicit save and discard receipts. It also covers T34/T35: named quick-step/template save and delete feedback with drafts/rows kept on failure or un-saved-switch "Keep editing"; read-only rule reasons linked to switches by `aria-describedby`, wrapped raw details at 320, keyboard toggle and delete 409 recovery; signatures `role=status` loading before empty, read-failure vs empty with retry, save-failure draft preservation and unique delete names. Long-content 320px checks require no page/scroll-container overflow and 44px touch targets; axe-core runs with serious/critical impact as the gate. The matching layout fixes wrap German welcome tabs and long template/signature names, make the scrollable welcome HTML preview focusable and wrap rule JSON inside the row. It does not prove live authorization, delivery or database state.
 - With no external Assist provider, the summary test requires the specific unconfigured-provider response and the visible failure message in the Summary panel.
 - The admin route matrix derives the list from the console catalog. DMARC, MAM, Terms, Drive and System require successful initial reads and matching rendered content after loading.
 - The parallel contact journey checks the local photo preview, the save response and the decoded photo after reload. It removes the created contact with `ContactCard/set`. The 401 recovery case starts in a separate browser session and expires only that context. A slow mutation stays intercepted through its response.
@@ -444,6 +549,14 @@ gate over the ordinary local stack. It exercises OFF and mixed flag states,
 web/electron choice projection, viewer denial, WOPI CheckFileInfo/GetFile/lock
 conflict/save/idempotent replay, a stale-base Drive branch, signed History
 pagination/tamper rejection, and provider ready/draining/removed transitions.
+With two independent editors on the same file, the V013 save contract
+rejects a write while the other editor holds a live lock (409 BZ325).
+The test checks the original head, version count and zero receipts, then
+releases the competing lock. The primary save and its replay must produce
+one new version and one receipt. After the primary unlocks, the second
+editor locks its original base again. Its stale save must branch without
+moving the accepted head. Recheck both version and receipt totals.
+
 The same journey proves that removal fences active WOPI launches while Drive
 bytes, versions, and History remain available, then restores every feature OFF.
 It uses a test-only proof-disabled provider solely inside the disposable DB;

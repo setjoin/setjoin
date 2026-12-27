@@ -53,6 +53,8 @@ setjoin-http-adapters = { path = "../../crates/http-adapters" }
 setjoin-http-wire = { path = "../../crates/http-wire", features = ["artifact"] }
 setjoin-identity = { path = "../../crates/domains/identity", features = ["in-process-authority"] }
 setjoin-imap = { path = "../../crates/protocols/imap" }
+setjoin-jmap = { path = "../../crates/domains/jmap" }
+setjoin-ldap = { path = "../../crates/protocols/ldap" }
 setjoin-mail-security = { path = "../../crates/domains/mail-security" }
 setjoin-mailboxes = { path = "../../crates/domains/mailboxes" }
 setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }
@@ -118,9 +120,9 @@ setjoin-config-secret = { path = "../../crates/config-secret" }
 setjoin-conformance = { path = "../../tests/conformance" }
 setjoin-db = { path = "../../crates/db" }
 setjoin-guests = { path = "../../crates/domains/guests" }
-setjoin-jmap = { path = "../../crates/domains/jmap" }
 setjoin-meet = { path = "../../crates/domains/meet" }
 setjoin-mime = { path = "../../crates/mime" }
+setjoin-notes = { path = "../../crates/domains/notes" }
 setjoin-office = { path = "../../crates/domains/office" }
 setjoin-push = { path = "../../crates/push", features = ["test-loopback"] }
 setjoin-user-settings = { path = "../../crates/domains/user-settings" }
@@ -178,6 +180,10 @@ name = "drive_dispatch"
 path = "tests/drive_dispatch.rs"
 
 [[test]]
+name = "exchange_protocol_mount"
+path = "tests/exchange_protocol_mount.rs"
+
+[[test]]
 name = "identity_source_runtime"
 path = "tests/identity_source_runtime.rs"
 
@@ -200,6 +206,18 @@ path = "tests/meet_c_dispatch.rs"
 [[test]]
 name = "meet_dispatch"
 path = "tests/meet_dispatch.rs"
+
+[[test]]
+name = "notes_e01"
+path = "tests/notes_e01.rs"
+
+[[test]]
+name = "notes_e02"
+path = "tests/notes_e02.rs"
+
+[[test]]
+name = "notes_e03"
+path = "tests/notes_e03.rs"
 
 [[test]]
 name = "setup_control_recorded"

@@ -1,0 +1,511 @@
+//! Request-scoped Exchange and Drive Git services. The gateway supports
+//! Autodiscover, EWS and MAPI. All other services require full HTTP dispatch.
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE, TRANSFER_ENCODING};
+use hyper::{HeaderMap, Request, Response, StatusCode};
+use serde_json::Value;
+use setjoin_authz::auth_authority::{AuthAuthority, AuthFuture};
+use setjoin_authz::principals::MailboxPrincipal;
+use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
+use setjoin_contracts::ids::{ActorId, Generation};
+use setjoin_drive::git_smart_http::ObjectFormat;
+use setjoin_http_adapters::{
+    autodiscover_oab_dispatch::{AutodiscoverOabService, MailboxSettings},
+    drive_git_repo_adapter::Repository,
+    drive_git_service::DriveGitService,
+    eas_dispatch::{self, EasDispatchService},
+    ews_dispatch::{EwsDispatchService, EwsHost},
+    exchange_protocol_router::{Endpoint, ExchangeProtocolRouter, ProtocolHost},
+    mapi_dispatch::{self as mapi, MapiDispatchService},
+    mapi_http_handler::ValidatedRequest,
+    Body, RequestContext,
+};
+use setjoin_http_wire::{
+    autodiscover::Settings, eas_provision::State, ews_soap, mapi_http, response,
+};
+use tokio::sync::Mutex;
+
+use crate::{ExchangeDenial, ExchangeHostProvider, ExchangeSession};
+use ExchangeDenial::{Forbidden, Unauthorized};
+
+/// Both keys come from the backend. The credential's original grant and
+/// the current permission must be looked up independently on every call.
+pub struct ServiceGrant<H> {
+    pub authenticated: AuthorityKey,
+    pub current: AuthorityKey,
+    pub host: H,
+}
+
+/// Resolve the token's protocol entitlement, including scope and any device,
+/// transport or exact repository binding. Return None for missing services,
+/// denied targets or lookup failures. Never grant access from `sub` alone.
+pub trait ExchangeBackend: Send + Sync {
+    type Host: ServiceHost;
+
+    fn resolve<'a>(
+        &'a self,
+        endpoint: Endpoint<'a>,
+        actor: ActorId,
+        claims: &'a Value,
+        ctx: &'a RequestContext,
+    ) -> AuthFuture<'a, Option<ServiceGrant<Self::Host>>>;
+}
+
+/// The backend retains the session for this authenticated transport only.
+/// Invalidate it on revocation and disconnect. Client correlation IDs are
+/// never session identifiers.
+pub struct MapiBinding<'a> {
+    pub mailbox_dn: &'a str,
+    pub scope: mapi::Scope<'a>,
+    pub session: &'a Mutex<mapi::Session<'static>>,
+}
+
+pub type DeviceBinding<'a> = (
+    eas_dispatch::Binding<'a>,
+    eas_dispatch::Session<'a, 'static>,
+);
+
+/// Supply only the admitted endpoint's operations. Recheck operation targets
+/// in their owning transactions. Keep the device locked through publication.
+/// Keep the admitted principal and service bindings stable across lookups.
+pub trait ServiceHost: ProtocolHost + Send + Sync + 'static {
+    type Ews: EwsHost;
+    type Git: Repository + Sync;
+
+    fn directory(&self) -> Option<MailboxSettings<'_>> {
+        None
+    }
+    fn ews_backend(&self) -> Option<&Self::Ews> {
+        None
+    }
+    fn repository_backend(&self) -> Option<&Self::Git> {
+        None
+    }
+    fn device(&mut self) -> Option<DeviceBinding<'_>> {
+        None
+    }
+    fn transport(&self) -> Option<MapiBinding<'_>> {
+        None
+    }
+    fn execute<'a>(
+        &'a self,
+        _principal: &'a MailboxPrincipal,
+        _scope: mapi::Scope<'a>,
+        _operation: mapi::Operation<'a>,
+    ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
+        Box::pin(async { Err(mapi::DispatchError::Forbidden) })
+    }
+}
+
+/// Install with `Gateway::with_exchange_host_provider`. Enabling a surface
+/// never installs a grant. `AuthAuthority` supports Bearer introspection only.
+pub struct ServiceExchangeHostProvider<B> {
+    authority: Option<Arc<dyn AuthAuthority>>,
+    backend: Option<Arc<B>>,
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
+    let data = token.trim_end_matches('=');
+    let valid = values.next().is_none()
+        && scheme.eq_ignore_ascii_case("Bearer")
+        && !data.is_empty()
+        && data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b));
+    valid.then_some(token)
+}
+
+impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
+    pub fn new(authority: Option<Arc<dyn AuthAuthority>>, backend: Option<Arc<B>>) -> Self {
+        Self { authority, backend }
+    }
+
+    async fn admit(
+        &self,
+        endpoint: Endpoint<'_>,
+        headers: &HeaderMap,
+        ctx: &RequestContext,
+    ) -> Result<ServiceGrant<B::Host>, ExchangeDenial> {
+        let token = bearer(headers).ok_or(Unauthorized)?;
+        let claims = self
+            .authority
+            .as_ref()
+            .ok_or(Unauthorized)?
+            .introspect_token(token)
+            .await
+            .map_err(|_| Unauthorized)?;
+        if claims["active"] != true
+            || claims["aud"] != "mailserver-gateway"
+            || claims["token_type"] != "Bearer"
+        {
+            return Err(Unauthorized);
+        }
+        let actor = claims["sub"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .and_then(|id| ActorId::new(id).ok())
+            .ok_or(Unauthorized)?;
+        let grant = self
+            .backend
+            .as_ref()
+            .ok_or(Forbidden)?
+            .resolve(endpoint, actor, &claims, ctx)
+            .await
+            .ok_or(Forbidden)?;
+        let key = grant.authenticated;
+        if key.actor != actor
+            || key.generation == Generation(0)
+            || key.check_current(grant.current).is_err()
+        {
+            return Err(Forbidden);
+        }
+        let host = &grant.host;
+        match endpoint {
+            Endpoint::InfoRefs(mount) | Endpoint::LfsBatch(mount) => {
+                let repo = host.repository_backend().ok_or(Forbidden)?;
+                if !matches!(key.scope, ResourceScope::Drive(_))
+                    || repo.mount() != mount
+                    || repo.format() != ObjectFormat::Sha256
+                    || key
+                        .check_current(repo.live_grant().ok_or(Forbidden)?.access.current)
+                        .is_err()
+                {
+                    return Err(Forbidden);
+                }
+            }
+            _ => {
+                let p = host.mailbox().ok_or(Forbidden)?;
+                if p.actor() != actor
+                    || ResourceScope::Mailbox(p.mailbox()) != key.scope
+                    || p.generation() != key.generation
+                {
+                    return Err(Forbidden);
+                }
+                match endpoint {
+                    Endpoint::Autodiscover | Endpoint::Oab(_) => {
+                        let settings = host.directory().ok_or(Forbidden)?;
+                        if p.require_read().is_err()
+                            || settings.scope.mailbox != p.mailbox()
+                            || settings.scope.tenant_id <= 0
+                            || settings.scope.email != settings.discovery.email
+                            || (matches!(endpoint, Endpoint::Oab(_))
+                                && (settings.book.is_none()
+                                    || !settings.abp_id.is_some_and(|id| id > 0)))
+                        {
+                            return Err(Forbidden);
+                        }
+                    }
+                    Endpoint::Ews => {
+                        let live = host
+                            .ews_backend()
+                            .ok_or(Forbidden)?
+                            .current_authority(p)
+                            .await
+                            .ok_or(Forbidden)?;
+                        key.check_current(live).map_err(|_| Forbidden)?;
+                    }
+                    Endpoint::Eas => {
+                        if p.require_read().is_err()
+                            || p.require_owner().is_err()
+                            || p.impersonator().is_some()
+                            || p.agent_grant_id().is_some()
+                        {
+                            return Err(Forbidden);
+                        }
+                    }
+                    Endpoint::Mapi => {
+                        if host.transport().ok_or(Forbidden)?.mailbox_dn.is_empty()
+                            || p.require_read().is_err()
+                        {
+                            return Err(Forbidden);
+                        }
+                    }
+                    Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => return Err(Forbidden),
+                }
+            }
+        }
+        Ok(grant)
+    }
+
+    /// Full-request dispatch for hosts that own the HTTP stream. The current
+    /// ExchangeHostProvider callback itself receives headers only.
+    pub async fn dispatch(
+        &self,
+        router: &ExchangeProtocolRouter,
+        mut request: Request<Body>,
+        ctx: &RequestContext,
+        id: &str,
+    ) -> Result<Response<Body>, ExchangeDenial> {
+        let uri = request.uri().clone();
+        let path = uri.path();
+        let Some(endpoint) =
+            ExchangeProtocolRouter::recognize(path).filter(|_| router.matches(path))
+        else {
+            return Ok(response::empty_response(
+                StatusCode::NOT_FOUND,
+                ctx.identity.proto,
+                id,
+            ));
+        };
+        request.headers_mut().remove(COOKIE);
+        let mut grant = self.admit(endpoint, request.headers(), ctx).await?;
+        let host = &mut grant.host;
+        Ok(match endpoint {
+            Endpoint::Autodiscover | Endpoint::Oab(_) => {
+                let settings = host.directory().ok_or(Forbidden)?;
+                AutodiscoverOabService { enabled: true }
+                    .handle(request, host.mailbox(), ctx, id, |_| Some(settings))
+                    .await
+            }
+            Endpoint::Ews => dispatch_ews(host, request, ctx, id).await?,
+            Endpoint::Mapi => dispatch_mapi(host, grant.current, request).await?,
+            Endpoint::Eas => {
+                let (binding, session) = checked_device(host, grant.current)?;
+                // This is the same singleton header introspected by admit.
+                EasDispatchService { enabled: true }
+                    .handle(
+                        request,
+                        |credential| match credential {
+                            eas_dispatch::Credentials::Bearer(_) => Some(binding),
+                            _ => None,
+                        },
+                        Some(session),
+                    )
+                    .await
+            }
+            Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => DriveGitService {
+                enabled: true,
+                authenticated: Some(grant.authenticated),
+            }
+            .handle(request, host.repository_backend().ok_or(Forbidden)?)
+            .await
+            .map(full),
+        })
+    }
+}
+
+fn checked_device(
+    host: &mut impl ServiceHost,
+    key: AuthorityKey,
+) -> Result<DeviceBinding<'_>, ExchangeDenial> {
+    let (binding, session) = host.device().ok_or(Forbidden)?;
+    // Device::binding is private. EasDispatchService::handle compares it to
+    // this exact binding before parsing the query or dispatching any command.
+    if !matches!(key.scope, ResourceScope::Mailbox(m) if m.get() == binding.owner.mailbox_id)
+        || key.actor.get() != binding.owner.user_id
+        || binding.owner.tenant_id <= 0
+        || !(1..=32).contains(&binding.device_id.len())
+        || !binding.device_id.bytes().all(|b| b.is_ascii_alphanumeric())
+        || binding.enrollment_generation == Generation(0)
+        || binding.revocation_generation == Generation(0)
+        || session.live_binding != Some(binding)
+        || session
+            .gal_scope
+            .is_some_and(|scope| scope.tenant_id != binding.owner.tenant_id)
+        || matches!(
+            session.device.provisioner.state(),
+            State::Denied | State::WipeAcked
+        )
+    {
+        return Err(Forbidden);
+    }
+    Ok((binding, session))
+}
+
+async fn dispatch_ews(
+    host: &impl ServiceHost,
+    request: Request<Body>,
+    ctx: &RequestContext,
+    id: &str,
+) -> Result<Response<Body>, ExchangeDenial> {
+    Ok(EwsDispatchService { enabled: true }
+        .handle(
+            request,
+            host.mailbox(),
+            ctx,
+            id,
+            host.ews_backend().ok_or(Forbidden)?,
+        )
+        .await)
+}
+
+async fn dispatch_mapi(
+    host: &impl ServiceHost,
+    current: AuthorityKey,
+    request: Request<Body>,
+) -> Result<Response<Body>, ExchangeDenial> {
+    let principal = host.mailbox().ok_or(Forbidden)?;
+    let binding = host.transport().ok_or(Forbidden)?;
+    let mut session = binding.session.lock().await;
+    let admission = mapi::Admission {
+        principal,
+        current,
+        mailbox_dn: binding.mailbox_dn,
+        scope: binding.scope,
+        session: &mut session,
+    };
+    Ok(MapiDispatchService { enabled: true }
+        .dispatch(
+            request,
+            async move |_| Some(admission),
+            async |p, scope, op| host.execute(p, scope, op).await,
+        )
+        .await)
+}
+
+fn full(bytes: Vec<u8>) -> Body {
+    Full::new(Bytes::from(bytes))
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+struct GatewayHost<H> {
+    grant: ServiceGrant<H>,
+    headers: HeaderMap,
+    ctx: RequestContext,
+}
+
+impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B> {
+    fn authenticate<'a>(
+        &'a self,
+        endpoint: Endpoint<'a>,
+        headers: &'a HeaderMap,
+        ctx: &'a RequestContext,
+    ) -> AuthFuture<'a, Result<ExchangeSession, ExchangeDenial>> {
+        Box::pin(async move {
+            match endpoint {
+                Endpoint::Ews | Endpoint::Mapi | Endpoint::Autodiscover => {}
+                // These protocols must use ServiceExchangeHostProvider::dispatch.
+                // Only EasDispatchService sees DeviceId and enforces device
+                // policy, evidence, wipe state and the version floor together.
+                Endpoint::Eas => return Err(Forbidden),
+                // AutodiscoverOabService calls PublishedBook::download to
+                // enforce both tenant_id and abp_id.
+                Endpoint::Oab(_) => return Err(Forbidden),
+                // DriveGitService and DriveGitRepoAdapter recheck revocation
+                // after buffering and before publication, validate SHA-256
+                // ref OIDs and enforce the LFS batch checks.
+                Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => return Err(Forbidden),
+            }
+            let grant = self.admit(endpoint, headers, ctx).await?;
+            let mut headers = if endpoint == Endpoint::Autodiscover {
+                HeaderMap::new()
+            } else {
+                headers.clone()
+            };
+            headers.remove(COOKIE);
+            Ok(ExchangeSession {
+                authenticated: grant.authenticated,
+                current: grant.current,
+                host: Box::new(GatewayHost {
+                    grant,
+                    headers,
+                    ctx: ctx.clone(),
+                }),
+            })
+        })
+    }
+}
+
+impl<H: ServiceHost> GatewayHost<H> {
+    // The router has dechunked the entity and MAPI can re-encode it. The
+    // buffered body supplies its own length. Preserve correlation headers.
+    fn post(&self, path: &'static str, body: Vec<u8>) -> Request<Body> {
+        let mut headers = self.headers.clone();
+        headers.remove(TRANSFER_ENCODING);
+        headers.remove(CONTENT_LENGTH);
+        let mut request = Request::new(full(body));
+        *request.method_mut() = hyper::Method::POST;
+        *request.uri_mut() = hyper::Uri::from_static(path);
+        *request.headers_mut() = headers;
+        request
+    }
+}
+
+// The wire error has no authorization variant. Denials and unexpected
+// statuses fail as InvalidStatus. MapiHttpHandler returns HTTP 500 for any
+// callback error and never publishes the rejected payload.
+fn mapi_error(status: StatusCode) -> mapi_http::Error {
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE => {
+            mapi_http::Error::LimitExceeded
+        }
+        StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            mapi_http::Error::InvalidHeader
+        }
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+            mapi_http::Error::UnsupportedRequestType
+        }
+        _ => mapi_http::Error::InvalidStatus,
+    }
+}
+
+impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
+    fn mailbox(&self) -> Option<&MailboxPrincipal> {
+        self.grant.host.mailbox()
+    }
+    fn autodiscover(&self) -> Option<Settings<'_>> {
+        Some(self.grant.host.directory()?.discovery)
+    }
+    fn ews<'a>(
+        &'a self,
+        _: &'a MailboxPrincipal,
+        _: ews_soap::Operation,
+        body: Vec<u8>,
+    ) -> AuthFuture<'a, Option<Response<Body>>> {
+        Box::pin(async move {
+            let request = self.post("/EWS/Exchange.asmx", body);
+            let id = response::request_id(
+                self.headers.get("x-request-id"),
+                setjoin_http_adapters::jmap::random().unwrap_or_default(),
+            );
+            Some(
+                dispatch_ews(&self.grant.host, request, &self.ctx, &id)
+                    .await
+                    .unwrap_or_else(|_| {
+                        response::empty_response(
+                            StatusCode::FORBIDDEN,
+                            self.ctx.identity.proto,
+                            &id,
+                        )
+                    }),
+            )
+        })
+    }
+    fn mapi<'a>(
+        &'a self,
+        _: &'a MailboxPrincipal,
+        request: ValidatedRequest<'a>,
+    ) -> AuthFuture<'a, Result<Vec<u8>, mapi_http::Error>> {
+        Box::pin(async move {
+            let post = self.post("/mapi/emsmdb/", mapi_http::encode_request(&request.frame)?);
+            let reply = dispatch_mapi(&self.grant.host, self.grant.current, post)
+                .await
+                .map_err(|_| mapi_http::Error::InvalidStatus)?;
+            if !reply.status().is_success() {
+                return Err(mapi_error(reply.status()));
+            }
+            let bytes = reply
+                .into_body()
+                .collect()
+                .await
+                .map_err(|_| mapi_http::Error::Truncated)?
+                .to_bytes();
+            Ok(bytes
+                .strip_prefix(b"DONE\r\n\r\n")
+                .ok_or(mapi_http::Error::Truncated)?
+                .to_vec())
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/exchange_service_host.rs"]
+mod tests;

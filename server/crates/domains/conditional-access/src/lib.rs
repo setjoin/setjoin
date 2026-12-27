@@ -8,15 +8,46 @@
 //! Responses render in `encoding/json` field order (structs) or sorted key order (maps),
 //! HTML-escaped, with the trailing newline of Go's `Encoder`.
 #![forbid(unsafe_code)]
+pub mod ca_browser_persistence_ttl_guard;
+pub mod ca_country_geo_block_guard;
+pub mod ca_device_compliance_floor_guard;
+pub mod ca_device_trust_floor_guard;
+pub mod ca_geo_impossible_travel_guard;
+pub mod ca_impossible_travel_cap_guard;
+pub mod ca_legacy_auth_block_guard;
+pub mod ca_legacy_proto_block_guard;
+pub mod ca_named_app_exclude_guard;
+pub mod ca_named_location_cidr_guard;
+pub mod ca_risky_country_block_guard;
+pub mod ca_session_risk_stepup_guard;
+pub mod ca_session_signin_freq_guard;
+pub mod ca_token_binding_pop_guard;
+pub mod ca_token_lifetime_cap_guard;
+pub mod ca_token_replay_jti_guard;
 mod cmd;
+pub mod compliant_device_grace_guard;
 pub mod console;
+pub mod continuous_access_eval_guard;
+pub mod device_cert_pin_guard;
+pub mod device_trust_floor_guard;
 pub mod exchange;
+pub mod impossible_travel_guard;
+pub mod ip_geo_fence_guard;
+pub mod legacy_auth_block_guard;
+pub mod location_named_range_guard;
 pub mod locations;
+pub mod mam_policy_floor_guard;
 pub mod policies;
 pub mod policy;
 pub mod risk;
+pub mod risk_score_policy_guard;
+pub mod risk_signin_stepup_guard;
+pub mod session_lifetime_cap_guard;
+pub mod signin_freq_window_guard;
 pub mod sql;
 pub mod strengths;
+pub mod token_binding_ip_shift_guard;
+pub mod token_protect_pop_guard;
 
 pub use sql::SQL_CONTRACTS;
 

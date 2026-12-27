@@ -11,6 +11,8 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - **Children**: [src/lib/components/ui/AGENTS.md](src/lib/components/ui/AGENTS.md) and [e2e/AGENTS.md](e2e/AGENTS.md).
 ## DOX sections
 
+For [personal compose](src/lib/components/ComposeScreen.svelte), show the staged sender and attachment names and sizes only on a queued submission. Keep the summary in its originating editor. A queued draft has no send receipt. The hosted command queue and [native A02 store](../clients/AGENTS.md#a02-offline-send) remain separate.
+
 - [1. Purpose](DOX.md#1-purpose)
 - [2. Ownership](DOX.md#2-ownership)
 - [3. Local Contracts](DOX.md#3-local-contracts)
@@ -20,7 +22,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
   - [Keyboard and touch](DOX.md#accessibility), [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui) and [input descriptions](src/lib/components/ui/DOX.md#forms)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
-  - [e2e suite](DOX.md#e2e-suite), [continuation checks](e2e/DOX.md#continuation-document), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly evidence](e2e/DOX.md#offline-nightly-review)
+  - [e2e suite](DOX.md#e2e-suite), [continuation checks](e2e/DOX.md#continuation-document), [local stack checks](e2e/DOX.md#local-stack-checks) and [browser queue](e2e/DOX.md#ci-posture--graduation-criteria) and [nightly and candidate evidence](e2e/DOX.md#offline-nightly-review)
   - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api) and [guest invitation acceptance](src/routes/guest-invite/accept/+page.svelte) — disclosure, policy checks and activation outcomes
   - [Public booking](DOX.md#public-booking) — local weeks, conflict recovery, verification and cancellation receipts
   - [Booking availability](DOX.md#booking-availability) — owner schedules, save checks and public links
@@ -30,34 +32,46 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Dependency policy](DOX.md#dependency-policy)
   - [Commit discipline](DOX.md#commit-discipline)
 - [4. Features / Capabilities](DOX.md#4-features--capabilities)
-  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — app and console menus, focus return, Assist and guest Meet discovery
+  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — [app and console menus](DOX.md#global-navigation-and-admin-menus-w03-893), focus return, Assist and guest Meet discovery
   - [Login and first-boot setup](DOX.md#login-srcroutespagesvelte) — hints, verification, support and readiness
-  - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte) covers All Mail scope, virtual list keyboard navigation and sender actions, [navigation, search, draft exit and notification archive](DOX.md#inbox-workflows-902)
+  - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte) covers [session and mailbox isolation](DOX.md#mail-session-isolation-989), All Mail scope, virtual list keyboard navigation and sender actions, [navigation, search, draft exit and notification archive](DOX.md#inbox-workflows-902)
   - [Deleted mail recovery](DOX.md#deleted-mail-recovery), [quarantine decisions](DOX.md#quarantine-decisions) and [retention settings](DOX.md#retention-settings) — mailbox scope, permissions, confirmation and receipts
-  - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte) and [draft exit checks](e2e/DOX.md#inbox-and-draft-checks-902)
+  - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte), [mail sensitivity](DOX.md#mail-sensitivity), [protected mail](DOX.md#protected-and-encrypted-mail-1022), [sent copy](src/lib/mail/sentCopy.svelte.ts), [organization templates](DOX.md#organization-templates) and [draft exit checks](e2e/DOX.md#inbox-and-draft-checks-902)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) covers local time, [directory availability](../server/crates/domains/jmap/DOX.md#personal-calendar-availability), session changes, narrow controls, partial saves, agenda printing, [picker regression](e2e/DOX.md#calendar-availability) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
   - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte) — initial address book selection, contact editing, merge and deletion receipts
-  - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — create confirmation, board refresh and restore copy
+  - [Opening notes from Mail](DOX.md#notes) covers private quick notes, mail link status and retries.
+  - [Notes pages and sharing](DOX.md#notes-sharing) covers page order, rich text, capability gating, ephemeral editor state, independent attachments and live revocation.
+  - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — scope filters, editor guards, confirmed reads, exact receipts and restore copy
   - [Directory (`src/routes/directory/+page.svelte`)](DOX.md#directory-srcroutesdirectorypagesvelte)
-  - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6)
-  - [Approvals](DOX.md#approvals-srcroutesapprovalspagesvelte) — supported requests, decision outcomes and mail delivery references
-  - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1)
+  - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6) — vault lock across reconnect and [U09 reader checks](e2e/tasks-u09.report.md)
+  - [Approvals](DOX.md#approvals-srcroutesapprovalspagesvelte) — request drafts, queue checks, decision receipts and mail delivery references
+  - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1) — [Selection, access and sharing](DOX.md#webmail-13-drive-operations-and-sharing-903), [Version history, restore receipts, Office keyboard access and XLSX tab restoration](DOX.md#office-editor-entry-points)
+    - [Windows sync roots](../clients/DOX.md#drive-roots) use the shared visibility and capacity policy.
   - [Guest G4 Drive view-only behavior](DOX.md#guest-g4-drive-view-only-behavior)
-  - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only)
+  - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only) — verified DM participants and channel membership
   - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording) — joining by link, checking creation receipts and leaving the public wait
   - [Apps launcher](DOX.md#apps-launcher-srcroutesappspagesvelte) — current capabilities, retry and guest limits
   - [Installation and restricted devices](DOX.md#installation-and-restricted-devices) — platform choices, contact and reference feedback
   - [User settings and live personal rule previews](DOX.md#user-settings)
     - [Personal migration](DOX.md#personal-migration) covers setup, status and file receipts.
+    - [Personal preferences, delegation and replies](DOX.md#personal-preferences-delegation-and-automatic-replies-904)
     - [Account security](DOX.md#account-security-settings) — independent reads, factor state, session receipts and confirmation
+  - [Directory administration](DOX.md#directory-administration-w18-908) covers account and role reviews, guest invitations and chat retention.
+  - [Agent consent, delegation and approval policy](DOX.md#agent-authorization-and-approval-policy-w06-896) covers return targets, receipts and revocation scope.
   - [Personal role activation](DOX.md#admin-console-srcroutesadmin) covers eligibility, pending requests and expiry.
+  - [Role activation and conditional access](DOX.md#admin-console-srcroutesadmin) cover eligibility, risk reset receipts, coverage drafts, restores and sign-in evidence.
   - [Admin evidence review](e2e/DOX.md#evidence-review) covers selection and custody receipts
   - [Device registry and command confirmations](e2e/DOX.md#device-selection) and [offline policy authority](DOX.md#offline-policies-and-pending-approvals)
+  - [Identity review](DOX.md#identity-review) covers selection, plan validity and verification.
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
+  - [Admin console, user and mailbox edits, configuration import, Mail Rules / DLP, S/MIME and TLS (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
+    - [Assessment scope](DOX.md#exchange-replacement-assessment) and [mailbox transfers](DOX.md#mailbox-transfers-and-folders) cover receipts and confirmations.
+    - [Admin migration](DOX.md#admin-console-srcroutesadmin) covers source credentials, CSV validation and cancellation receipts.
+    - [Health, deployment and backups](DOX.md#recovery-912) covers job tracking and branding confirmation.
     - [Outbound queue](DOX.md#admin-console-srcroutesadmin) covers retry, confirmed bounce and uncertain receipts.
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)
     - [Personal sync issues](DOX.md#personal-sync-issues-and-retries-756), [delegated mail writes](DOX.md#delegated-offline-writes), [device cleanup](DOX.md#device-cleanup-and-sign-in) and [draft ownership](DOX.md#draft-and-message-ownership)
 - [5. Work Guidance](DOX.md#5-work-guidance)
   - [Architecture review (2026-06-19) — decisions & deferred candidates](DOX.md#architecture-review-2026-06-19--decisions--deferred-candidates)
 - [6. Verification](DOX.md#6-verification)
-- [7. Child DOX Index](DOX.md#7-child-dox-index) — keyboard regions, approval workflows and browser evidence
+- [7. Child DOX Index](DOX.md#7-child-dox-index) — keyboard regions, approval workflows, [team actions](e2e/DOX.md#team-actions-901) and browser evidence

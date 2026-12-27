@@ -1,0 +1,31 @@
+BEGIN;
+SELECT plan(10);
+\ir _a03_shared.sql
+
+SELECT grant_instance AS old_instance FROM mailbox_delegates WHERE mailbox_id=:s AND permission='send_as' \gset
+SELECT throws_ok(format('UPDATE mailbox_delegates SET grant_instance=gen_random_uuid() WHERE mailbox_id=%s',:s),
+  '42501',NULL,'grant UUID immutable even under worker');
+SELECT throws_ok(format('UPDATE mailbox_delegates SET permission=''full_access'' WHERE mailbox_id=%s',:s),
+  '42501',NULL,'no permission rewrite');
+SELECT mail_delegation_admin_revoke(:reviewer,:s,:actor,'remove authority');
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by,grant_instance)
+VALUES(:s,:actor,'full_access',:reviewer,:'old_instance');
+SELECT isnt((SELECT grant_instance FROM mailbox_delegates WHERE mailbox_id=:s),:'old_instance'::uuid,'cannot reuse grant generation');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_mailbox_id',:s::text,true);
+SELECT is((SELECT count(*) FROM mailbox_delegates WHERE mailbox_id=:s),1::bigint,'read visibility remains');
+SELECT throws_ok(format('INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (%s,%s,''read'',%s)',
+  :s,:reviewer,:actor),'42501',NULL,'unbound mailbox scope cannot grant');
+WITH deleted AS (DELETE FROM mailbox_delegates WHERE mailbox_id=:s RETURNING 1)
+SELECT is(count(*),0::bigint,'delegate cannot revoke') FROM deleted;
+SELECT throws_ok(format('UPDATE mailboxes SET delegated_sent_policy=''delegate_only'' WHERE id=%s',:s),
+  '42501',NULL,'full access cannot set policy');
+WITH bumped AS (UPDATE mailboxes SET jmap_email_state=jmap_email_state+1 WHERE id=:s RETURNING 1)
+SELECT is(count(*),1::bigint,'state bump allowed') FROM bumped;
+SELECT throws_ok(format('INSERT INTO scheduled_actions(mailbox_id,action_kind,fire_at) VALUES (%s,''send'',now())',:s),
+  '42501',NULL,'app cannot forge action');
+SELECT lives_ok(format('INSERT INTO scheduled_actions(mailbox_id,action_kind,fire_at) VALUES (%s,''snooze'',now())',:s),
+  'ordinary actions preserved');
+
+SELECT * FROM finish();
+ROLLBACK;

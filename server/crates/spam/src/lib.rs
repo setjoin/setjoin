@@ -1,6 +1,37 @@
 //! Shared keyed FTRL models and the inbound connection's bounded scoring batch.
 #![forbid(unsafe_code)]
+pub mod allowlist_blocklist_guard;
+pub mod arc_dmarc_override_guard;
+pub mod auth_results_spoof_guard;
+pub mod bayes_poison_rate_guard;
+pub mod bayes_token_budget_guard;
+pub mod dkim_align_score_guard;
+pub mod dnsbl_query_budget_guard;
+pub mod header_forge_detect_guard;
+pub mod header_score_cap_guard;
 pub mod model;
+pub mod rbl_dnsbl_timeout_guard;
+pub mod received_hop_trust_guard;
+pub mod reputation_decay_cap_guard;
+pub mod spam_arc_cv_fail_reject_guard;
+pub mod spam_arc_seal_override_guard;
+pub mod spam_attachment_entropy_guard;
+pub mod spam_bayes_token_poison_guard;
+pub mod spam_bimi_selector_pin_guard;
+pub mod spam_dkim_canonical_cap_guard;
+pub mod spam_dkim_replay_window_guard;
+pub mod spam_greylist_subnet_cap_guard;
+pub mod spam_list_unsub_spoof_guard;
+pub mod spam_reply_to_mismatch_guard;
+pub mod spam_sender_id_pra_guard;
+pub mod spam_sender_reputation_floor_guard;
+pub mod spam_spf_helo_align_guard;
+pub mod spam_spf_void_lookup_cap_guard;
+pub mod spam_uribl_redirect_guard;
+pub mod spam_url_redirect_depth_guard;
+pub mod spf_dmarc_weight_guard;
+pub mod surbl_uri_extract_cap_guard;
+pub mod url_shortener_risk_guard;
 use model::{Model, SIZE};
 use std::{
     collections::HashMap,

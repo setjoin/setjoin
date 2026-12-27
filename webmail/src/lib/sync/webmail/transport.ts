@@ -150,7 +150,7 @@ export class WebmailWakeupTransport implements WakeupTransport {
 
 		const handleScopeRevoked = (payload: Record<string, unknown>) => {
 			const evt = validateScopeRevoked(payload, this.#onWarning);
-			if (evt) this.#emitRevoke(evt);
+			if (evt && evt.scopeKind !== 'notes') this.#emitRevoke(evt);
 		};
 
 		if (this.#guestHub) {

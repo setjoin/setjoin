@@ -39,9 +39,9 @@ BEGIN
   END IF;
 
   SELECT COALESCE(MAX(jmap_state), 0) INTO v_state
-  FROM tasks WHERE mailbox_id = p_mailbox_id;
+  FROM public.tasks WHERE mailbox_id = p_mailbox_id;
 
-  PERFORM app_notify(
+  PERFORM public.app_notify(
     'task:' || p_mailbox_id,
     jsonb_build_object(
       'event',   p_event,
@@ -52,4 +52,4 @@ BEGIN
 
   RETURN v_state;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

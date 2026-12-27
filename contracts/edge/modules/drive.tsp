@@ -446,6 +446,7 @@ model DriveRestoreVersionRequest {
 }
 
 model PutVersionResult {
+  replayed?: boolean;
   versionId: int64;
   conflict: boolean;
   branchId: int64 | null;
@@ -461,6 +462,7 @@ model DriveVersion {
   size: int64;
   contentType?: string | null;
   author: int64;
+  authorName?: string | null;
   deviceLabel?: string | null;
   note?: string | null;
   previewStatus: string;

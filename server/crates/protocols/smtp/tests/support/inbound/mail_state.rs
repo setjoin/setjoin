@@ -336,6 +336,14 @@ impl State {
                         json!({"mailbox_id":mailbox,"actor_user_id":null,"action":"message_delivered"}),
                     );
                 }
+                // The occurrence reducer commits after delivery. observe.sql
+                // orders these independent audit records by insertion ID.
+                if matches!(policy.calendar, imip::Change::Exclude) {
+                    push(
+                        &mut self.mail["audit"],
+                        json!({"mailbox_id":mailbox,"actor_user_id":null,"action":"calendar_occurrence_cancelled"}),
+                    );
+                }
             }
             let mb = self.mail["mailboxes"]
                 .as_array_mut()

@@ -4,7 +4,10 @@ import {
 	recordSend,
 	getSendCount,
 	suggestRecipients,
-	removeRecipient
+	removeRecipient,
+	requiresDirectoryValidation,
+	emailDomain,
+	cardPrimaryEmail
 } from './contactRanking';
 import { user } from '$lib/stores/auth';
 
@@ -131,5 +134,60 @@ describe('auto-complete cache', () => {
 		expect(localStorage.getItem('setjoin-contact-frequencies')).toBeNull();
 		expect(getSendCount('legacy@x.test')).toBe(0);
 		expect(suggestRecipients('legacy')).toHaveLength(0);
+	});
+
+	it('persists valid source metadata, ignores tampered sources, never downgrades directory, and flags legacy local-domain entries', () => {
+		recordSend('dir@corp.test', 'Dir Alex', 'directory');
+		recordSend('dir@corp.test'); // reinforcement keeps source
+		recordSend('dir@corp.test', 'Dir Alex', 'external'); // must NOT downgrade directory
+		recordSend('dir@corp.test', 'Dir Alex', 'local'); // must NOT downgrade directory to local
+		recordSend('ext@vendor.test', 'Ext Alex', 'external');
+		recordSend('loc@personal.test', 'Local Alex', 'local');
+		recordSend('tampered@vendor.test', 'Tampered', 'org' as never);
+
+		expect(suggestRecipients('dir@corp.test')[0]).toMatchObject({ email: 'dir@corp.test', source: 'directory' });
+		expect(suggestRecipients('ext@vendor.test')[0]).toMatchObject({ email: 'ext@vendor.test', source: 'external' });
+		expect(suggestRecipients('loc@personal.test')[0]).toMatchObject({ email: 'loc@personal.test', source: 'local' });
+		expect(suggestRecipients('tampered@vendor.test')[0].source).toBeUndefined();
+
+		const localDomains = ['corp.test'];
+		expect(requiresDirectoryValidation({ email: 'dir@corp.test', source: 'directory' }, localDomains)).toBe(true);
+		expect(requiresDirectoryValidation({ email: 'legacy@corp.test' }, localDomains)).toBe(true);
+		expect(requiresDirectoryValidation({ email: 'legacy@vendor.test' }, localDomains)).toBe(false);
+		expect(requiresDirectoryValidation({ email: 'ext@vendor.test', source: 'external' }, localDomains)).toBe(false);
+		expect(requiresDirectoryValidation({ email: 'loc@corp.test', source: 'local' }, localDomains)).toBe(false);
+	});
+
+	it('parses emailDomain safely across angle brackets, quoted display names, uppercase, subdomains, and malformed inputs', () => {
+		expect(emailDomain('User@Sub.Corp.TEST')).toBe('sub.corp.test');
+		expect(emailDomain("o'connor@corp.test")).toBe('corp.test');
+		expect(emailDomain("user@bad'domain.test")).toBe('');
+		expect(emailDomain('Alice <alice@corp.test>')).toBe('corp.test');
+		expect(emailDomain('"alex@corp.test" <e1@vendor.test>')).toBe('vendor.test');
+		expect(emailDomain('"evil@corp.test" <a@b@c.test>')).toBe('');
+		expect(emailDomain('Alice <bad addr@corp.test>')).toBe('');
+		expect(emailDomain('Alice <"quoted"@corp.test>')).toBe('');
+		expect(emailDomain('<missing-close@corp.test')).toBe('');
+		expect(emailDomain('no-at-sign')).toBe('');
+		expect(emailDomain('@domain.test')).toBe('');
+		expect(emailDomain('local@')).toBe('');
+		expect(emailDomain('   ')).toBe('');
+	});
+
+	it('prefers is_primary and falls back to GAL addresses[] in cardPrimaryEmail', () => {
+		expect(cardPrimaryEmail({
+			emails: [
+				{ address: 'secondary@p.test' },
+				{ address: 'primary@p.test', is_primary: true },
+			]
+		})).toBe('primary@p.test');
+		expect(cardPrimaryEmail({
+			addresses: [
+				{ email: 'alias@corp.test' },
+				{ email: 'main@corp.test', isPrimary: true },
+			]
+		})).toBe('main@corp.test');
+		expect(cardPrimaryEmail({ addresses: [{ email: 'only@corp.test' }] })).toBe('only@corp.test');
+		expect(cardPrimaryEmail({})).toBe('');
 	});
 });

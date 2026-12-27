@@ -17,12 +17,12 @@ CREATE OR REPLACE FUNCTION bump_tag_mailbox_state(p_mailbox_id BIGINT) RETURNS B
 DECLARE
     v_state BIGINT;
 BEGIN
-    UPDATE mailboxes SET jmap_tag_state = jmap_tag_state + 1
+    UPDATE public.mailboxes SET jmap_tag_state = jmap_tag_state + 1
     WHERE id = p_mailbox_id
     RETURNING jmap_tag_state INTO v_state;
     RETURN v_state;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- Replace message location: remove all location-group tags,
 -- add the specified tag as the new location.

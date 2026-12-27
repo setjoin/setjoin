@@ -10,6 +10,9 @@ const labels = new Map<string, string>([
 	['/apps', 'shell.page.apps'],
 	['/blocked', 'shell.page.blocked'],
 	['/directory', 'shell.page.directory'],
+	['/office/word', 'drive.office.docx'],
+	['/office/excel', 'drive.office.xlsx'],
+	['/office/powerpoint', 'drive.office.pptx'],
 	['/quarantine', 'shell.page.quarantine'],
 	['/recover', 'shell.page.recover'],
 	['/security-event', 'shell.page.security_event'],
@@ -34,6 +37,74 @@ const labels = new Map<string, string>([
 	['/settings/signatures', 'shell.page.settings_signatures'],
 	['/settings/storage', 'shell.page.settings_storage'],
 	['/settings/templates', 'shell.page.settings_templates'],
+	['/admin/exchange-migration', 'shell.page.admin_exchange_migration'],
+	['/drive/versions', 'shell.page.drive_versions'],
+	['/notes/imports', 'shell.page.notes_imports'],
+	['/admin/retention-holds', 'shell.page.admin_retention_holds'],
+	['/drive/git', 'shell.page.drive_git'],
+	['/settings/mail-sharing', 'shell.page.settings_mail_sharing'],
+	['/calendar/resources', 'shell.page.calendar_resources'],
+	['/meet/recordings', 'shell.page.meet_recordings'],
+	['/drive/conflicts', 'shell.page.drive_conflicts'],
+	['/admin/supervision-review', 'shell.page.admin_supervision_review'],
+	['/settings/oof-schedule', 'shell.page.settings_oof_schedule'],
+	['/office/excel/validation', 'shell.page.office_excel_validation'],
+	['/office/powerpoint/slides', 'shell.page.office_powerpoint_slides'],
+	['/meet/breakout-rooms', 'shell.page.meet_breakout_rooms'],
+	['/settings/impersonation-policy', 'shell.page.settings_impersonation_policy'],
+	['/admin/public-folders', 'shell.page.admin_public_folders'],
+	['/office/word/comments', 'shell.page.office_word_comments'],
+	['/settings/mobile-devices', 'shell.page.settings_mobile_devices'],
+	['/settings/archive-mailbox', 'shell.page.settings_archive_mailbox'],
+	['/admin/hybrid-coexistence', 'shell.page.admin_hybrid_coexistence'],
+	['/drive/git-reflog', 'shell.page.drive_git_reflog'],
+	['/meet/recording-watermark', 'shell.page.meet_recording_watermark'],
+	['/settings/calendar-freebusy', 'shell.page.settings_calendar_freebusy'],
+	['/admin/federation-policy', 'shell.page.admin_federation_policy'],
+	['/notes/section-locks', 'shell.page.notes_section_locks'],
+	['/admin/dane-tlsa', 'shell.page.admin_dane_tlsa'],
+	['/calendar/room-conflicts', 'shell.page.calendar_room_conflicts'],
+	['/admin/webhook-security', 'shell.page.admin_webhook_security'],
+	['/notes/search-index', 'shell.page.notes_search_index'],
+	['/office/excel/security-scan', 'shell.page.office_excel_security_scan'],
+	['/admin/autodiscover-srv', 'shell.page.admin_autodiscover_srv'],
+	['/admin/mdm-compliance', 'shell.page.admin_mdm_compliance'],
+	['/drive/git-push-cert', 'shell.page.drive_git_push_cert'],
+	['/office/powerpoint/presenter-isolation', 'shell.page.office_powerpoint_presenter_isolation'],
+	['/admin/transport-dlp', 'shell.page.admin_transport_dlp'],
+	['/meet/breakout-timer', 'shell.page.meet_breakout_timer'],
+	['/office/word/macro-refusal', 'shell.page.office_word_macro_refusal'],
+	['/admin/journal-envelope', 'shell.page.admin_journal_envelope'],
+	['/admin/mta-sts-cache', 'shell.page.admin_mta_sts_cache'],
+	['/meet/caption-sync', 'shell.page.meet_caption_sync'],
+	['/admin/guest-federation', 'shell.page.admin_guest_federation'],
+	['/admin/require-tls', 'shell.page.admin_require_tls'],
+	['/admin/dkim-rotation', 'shell.page.admin_dkim_rotation'],
+	['/admin/ediscovery-hold', 'shell.page.admin_ediscovery_hold'],
+	['/settings/shared-sendas', 'shell.page.settings_shared_sendas'],
+	['/admin/mailflow-loop-depth', 'shell.page.admin_mailflow_loop_depth'],
+	['/admin/spam-verdict-floor', 'shell.page.admin_spam_verdict_floor'],
+	['/drive/git-notes-policy', 'shell.page.drive_git_notes_policy'],
+	['/office/excel/sparkline-budget', 'shell.page.office_excel_sparkline_budget'],
+	['/admin/oof-loop-guard', 'shell.page.admin_oof_loop_guard'],
+	['/admin/dlp-rule-priority', 'shell.page.admin_dlp_rule_priority'],
+	['/settings/auto-forward-loop', 'shell.page.settings_auto_forward_loop'],
+	['/calendar/resource-booking', 'shell.page.calendar_resource_booking'],
+	['/drive/git-submodule-policy', 'shell.page.drive_git_submodule_policy'],
+	['/admin/abq-quarantine', 'shell.page.admin_abq_quarantine'],
+	['/drive/git-archive', 'shell.page.drive_git_archive'],
+	['/drive/git-bundle', 'shell.page.drive_git_bundle'],
+	['/drive/git-subrepo', 'shell.page.drive_git_subrepo'],
+	['/office/excel/pivot-cache', 'shell.page.office_excel_pivot_cache'],
+	['/office/word/comment-anchor', 'shell.page.office_word_comment_anchor'],
+	['/office/word/styles-part', 'shell.page.office_word_styles_part'],
+	['/drive/git-tag-gpg', 'shell.page.drive_git_tag_gpg'],
+	['/drive/git-blob-size', 'shell.page.drive_git_blob_size'],
+	['/office/excel/print-area', 'shell.page.office_excel_print_area'],
+	['/settings/online-archive-search', 'shell.page.settings_online_archive_search'],
+	['/office/addin-approval', 'shell.page.office_addin_approval'],
+	['/office/word/table-safety', 'shell.page.office_word_table_safety'],
+	['/tasks/my-day-planner', 'shell.page.tasks_my_day_planner'],
 	['/admin/updates/server', 'shell.page.admin_server_updates'],
 	['/admin/identity/audit', 'shell.page.admin_identity_audit'],
 	['/admin/identity/conflicts', 'shell.page.admin_identity_conflicts'],
@@ -71,7 +142,7 @@ export function pageTitle(pathname: string, errorStatus = 0): string {
 	if (!key) return t('shell.view_unknown');
 	if (key === 'shell.page.settings_about') return t(key);
 	const area = path === '/admin' || path.startsWith('/admin/') ? ' · ' + t('app.admin') : '';
-	return t(key) + area + ' · Setjoin';
+	return (t(key) + area + ' · Setjoin').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').replaceAll('\u034f', '');
 }
 
 export function homeLabelFor(href: string): string {
@@ -84,6 +155,8 @@ export function homeLabelFor(href: string): string {
 			return t('shell.error_go_to_contacts');
 		case '/tasks':
 			return t('shell.error_go_to_tasks');
+		case '/notes':
+			return t('shell.error_go_to_notes');
 		case '/approvals':
 			return t('shell.error_go_to_approvals');
 		case '/drive':

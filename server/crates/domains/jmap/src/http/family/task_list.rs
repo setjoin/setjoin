@@ -403,6 +403,8 @@ fn task_list_task_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
         let creates = args.raw("create").filter(|r| *r != "null");
         let updates = args.raw("update").filter(|r| *r != "null");
+        super::task::validate_task_dates(creates)?;
+        super::task::validate_task_dates(updates)?;
         let mut bad_destroy: Vec<String> = Vec::new();
         let destroys: Option<String> = match args.strings("destroy") {
             Some(items) if !items.is_empty() => {

@@ -161,6 +161,25 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		expect(document.querySelector('form[action="https://office.test/browser/editor.html"]')).toBeNull();
 	});
 
+	it('explains why editing is unavailable without a head or a write grant', async () => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		officeChoices.mockResolvedValue({ choices: [{ providerId: 'Writer', available: true }] });
+		const { rerender } = render(VersionDrawer, {
+			node: node({ headVersionId: undefined }), versions: [], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		const launch = await screen.findByRole('button', { name: 'Edit in Writer' });
+		expect(launch).toHaveAttribute('aria-disabled', 'true');
+		expect(launch).toHaveAccessibleDescription(/Online editing requires a saved version/);
+		await fireEvent.click(launch);
+		expect(officeLaunch).not.toHaveBeenCalled();
+		await rerender({ canWrite: false });
+		expect(launch).not.toBeInTheDocument();
+		expect(screen.getByRole('heading', { level: 2 })).toHaveAccessibleDescription(/View only/);
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it('surfaces web launch errors and keeps the existing version actions available', async () => {
 		listBranches.mockResolvedValue([]);
 		officeChoices.mockResolvedValue({
@@ -356,8 +375,46 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 			onView: noop,
 		});
 		await vi.waitFor(() => expect(openForEdit).toHaveBeenCalled());
-		await fireEvent.click(screen.getByRole('button', { name: 'Check out' }));
+		const checkout = screen.getByRole('button', { name: 'Check out' });
+		await vi.waitFor(() => expect(checkout).toHaveAttribute('aria-disabled', 'false'));
+		await fireEvent.click(checkout);
 		expect(checkOut).toHaveBeenCalled();
+	});
+
+	it('ignores an old checkout rejection after write access returns on the same file', async () => {
+		const old = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		openForEdit.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		const { rerender } = render(VersionDrawer, {
+			node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		await rerender({ canWrite: false });
+		await rerender({ canWrite: true });
+		expect(openForEdit).toHaveBeenCalledTimes(2);
+		const checkout = screen.getByRole('button', { name: 'Check out' });
+		old.reject({ status: 403 });
+		// Let the stale catch/finally and Svelte's DOM update both settle.
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(checkout).toHaveAttribute('aria-disabled', 'true');
+		expect(screen.queryByRole('alert')).toBeNull();
+		current.resolve();
+		await vi.waitFor(() => expect(checkout).toHaveAttribute('aria-disabled', 'false'));
+	});
+
+	it('keeps a hard checkout through a head refresh', async () => {
+		listBranches.mockResolvedValue([]);
+		mockMode = 'hard';
+		const { rerender } = render(VersionDrawer, {
+			node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		closeLock.mockClear();
+		await rerender({ node: node({ headVersionId: 24 }), versions: [version({ id: 24 })] });
+		expect(closeLock).not.toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: 'Check in' })).toBeTruthy();
 	});
 
 	it('shows "Check in" when holding a lock; clicking it releases', async () => {
@@ -375,7 +432,9 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 			onView: noop,
 		});
 		await vi.waitFor(() => expect(listBranches).toHaveBeenCalled());
-		await fireEvent.click(screen.getByRole('button', { name: 'Check in' }));
+		const checkin = screen.getByRole('button', { name: 'Check in' });
+		await vi.waitFor(() => expect(checkin).toHaveAttribute('aria-disabled', 'false'));
+		await fireEvent.click(checkin);
 		expect(closeLock).toHaveBeenCalled();
 	});
 
@@ -460,9 +519,9 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 				occurredAt: '2026-07-10T02:00:00Z',
 				sourceRank: 1,
 				sourceId: 'v-20',
-				source: 'versions',
-				kind: 'version_created',
-				details: { summary: 'Saved from the desktop client' },
+				source: 'version',
+				kind: 'version.accepted',
+				details: { authorName: 'Rowan', summary: 'Saved from the desktop client' },
 			}],
 			hasMore: true,
 			nextCursor: 'next/1',
@@ -498,7 +557,8 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		expect(screen.getByRole('tab', { name: 'Current' })).toBeTruthy();
 		expect(screen.getByRole('tab', { name: 'Details' })).toBeTruthy();
 		await fireEvent.click(screen.getByRole('tab', { name: 'Timeline' }));
-		expect(screen.getByText('Saved version')).toBeTruthy();
+		expect(screen.getByText('Version accepted')).toBeTruthy();
+		expect(screen.getByText('Rowan')).toBeTruthy();
 		expect(screen.getByText('History is 45 seconds behind.')).toBeTruthy();
 		expect(screen.getByText('Unavailable sources: audit.')).toBeTruthy();
 		expect(screen.getByText('Saved from the desktop client')).toBeTruthy();
@@ -529,6 +589,53 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		expect(screen.queryByRole('tab', { name: 'Timeline' })).toBeNull();
 		expect(screen.queryByRole('tab', { name: 'Details' })).toBeNull();
 		expect(screen.getByText('Current')).toBeTruthy();
+	});
+
+	it.each([{ status: 401, code: '' }, { status: 404, code: 'BZ139' }, { status: 404, code: '', detail: 'file not found' }])('surfaces history denial $status/$code', async (error) => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue(error);
+		const onSessionExpired = vi.fn();
+		const onAccessLost = vi.fn();
+		render(VersionDrawer, {
+			node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: false, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop,
+			onView: noop, onSessionExpired, onAccessLost,
+		});
+		expect(await screen.findByRole('alert')).toHaveTextContent(error.status === 401 ? /session has expired/ : /Not found/);
+		if (error.status === 401) expect(onSessionExpired).toHaveBeenCalledOnce();
+		else expect(onAccessLost).toHaveBeenCalledWith(error);
+	});
+
+	it('shows version provenance and attributes dotted events without inferring a change actor', async () => {
+		const occurredAt = '2024-06-15T12:00:00Z';
+		listBranches.mockResolvedValue([]);
+		history.mockResolvedValue({
+			items: [
+				{ source: 'branch', kind: 'branch.created', details: { createdByName: 'Lee' } },
+				{ source: 'branch', kind: 'branch.resolved', details: { resolvedByName: 'Kim' } },
+				{ source: 'office', kind: 'office.save', details: { authorName: 'Ali', resultVersionId: 20 } },
+				{ source: 'office', kind: 'office.save.branch', details: { authorName: 'Bo' } },
+				{ source: 'office', kind: 'office.save.reject', details: { authorName: null } },
+				{ source: 'audit', kind: 'node.rename', details: { actorName: 'Kai' } },
+				{ source: 'change', kind: 'update', details: {} },
+			].map((item, index) => ({ ...item, occurredAt, sourceRank: index, sourceId: index })),
+			hasMore: false, nextCursor: null, generatedAt: occurredAt,
+			coverage: { mode: 'direct', coveredSources: ['office'], omissions: [], freshnessSeconds: 0 },
+		});
+		render(VersionDrawer, {
+			node: node(), versions: [version({ createdAt: occurredAt, deviceLabel: 'Laptop', authorName: 'Sam' })],
+			loading: false, classification: 'regular', canWrite: false,
+			onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		expect(screen.getByText('Sam')).toBeTruthy();
+		expect(screen.getByText('Laptop')).toBeTruthy();
+		expect(screen.getByText('Based on version 19')).toBeTruthy();
+		await fireEvent.click(await screen.findByRole('tab', { name: 'Timeline' }));
+		for (const label of ['Branch created', 'Branch resolved', 'Office save accepted', 'Office save branched',
+			'Office save rejected', 'Renamed', 'Updated', 'Lee', 'Kim', 'Ali', 'Bo', 'Kai', 'Unknown author']) {
+			expect(screen.getByText(label)).toBeTruthy();
+		}
+		expect(screen.getAllByText('Office')).toHaveLength(3);
 	});
 
 	it('shows a retryable history error without removing version actions', async () => {

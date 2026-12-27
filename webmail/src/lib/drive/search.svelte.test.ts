@@ -85,4 +85,16 @@ describe('DriveSearchStore', () => {
 		expect(store.loading).toBe(false);
 		expect(store.error).toBe(null);
 	});
+
+	it('clears stale results immediately when a new query or scope change starts', async () => {
+		searchNodes.mockResolvedValueOnce({ items: [{ id: 1, spaceId: 7, parentId: null, kind: 'file', name: 'old.docx', createdAt: '' }] });
+		const store = new DriveSearchStore();
+		store.query('old', { spaceId: 7 });
+		await vi.advanceTimersByTimeAsync(300);
+		expect(store.results).toHaveLength(1);
+
+		store.query('old', { spaceId: null });
+		expect(store.results).toEqual([]);
+		expect(store.loading).toBe(true);
+	});
 });

@@ -176,6 +176,9 @@ BEGIN
         RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
       END IF;
 
+      PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
+      PERFORM 1 FROM public.mailboxes WHERE id=v_mb_id OR (user_id=p_user_id AND is_primary)
+        ORDER BY id FOR UPDATE;
       SELECT * INTO v_mb_row FROM public.mailboxes WHERE id = v_mb_id AND enabled = TRUE;
       IF NOT FOUND THEN
         RAISE EXCEPTION 'mailbox unavailable' USING ERRCODE = 'BZ002';
@@ -206,6 +209,7 @@ BEGIN
         v_src_id BIGINT := NULL;
         v_src_rec TIMESTAMPTZ := NULL;
         v_sent_id BIGINT;
+        v_shared_id BIGINT;
         v_draft_tag_id BIGINT;
         v_cur_state BIGINT;
       BEGIN
@@ -299,6 +303,10 @@ BEGIN
           v_src_id, v_src_rec
         );
 
+        -- send() returns the canonical id. D-only evidence belongs to D.
+        IF v_is_owner OR v_mb_row.delegated_sent_policy<>'delegate_only' THEN
+          v_shared_id := v_sent_id;
+        END IF;
         IF v_sent_id IS NULL THEN
           v_final_status := 'awaiting_org_approval';
           v_result_summary := jsonb_build_object(
@@ -316,14 +324,14 @@ BEGIN
           );
         ELSE
           IF v_draft_id IS NOT NULL THEN
-            IF v_has_att THEN
+            IF v_is_owner AND v_has_att THEN
               INSERT INTO public.message_attachments
                 (message_id, received_at, blob_sha256, content_type, filename, content_id, disposition, size_bytes)
               SELECT v_sent_id, ms.received_at, ma.blob_sha256, ma.content_type, ma.filename,
                      ma.content_id, ma.disposition, ma.size_bytes
                 FROM public.message_attachments ma, public.messages ms
                WHERE ma.message_id = v_draft_id AND ma.received_at = v_src_rec
-                 AND ms.id = v_sent_id;
+                 AND ms.id=v_sent_id AND ms.mailbox_id=v_mb_id AND ms.received_at=now();
             END IF;
             SELECT mt.tag_id INTO v_draft_tag_id
               FROM public.message_tags mt
@@ -332,8 +340,8 @@ BEGIN
                AND t.mailbox_id = v_mb_id AND mt.is_primary = TRUE
              LIMIT 1;
             SELECT jmap_email_state INTO v_cur_state FROM public.mailboxes WHERE id = v_mb_id;
-            PERFORM public.delete_draft_message(v_draft_id, v_src_rec, v_mb_id, FALSE);
-            IF v_cur_state IS NOT NULL THEN
+            PERFORM public.delete_draft_message(v_draft_id, v_src_rec, v_mb_id, v_shared_id IS NULL);
+            IF v_shared_id IS NOT NULL AND v_cur_state IS NOT NULL THEN
               PERFORM public.append_email_change(
                 v_mb_id, v_cur_state, v_draft_id, 'destroyed',
                 COALESCE(v_draft_tag_id, v_draft_msg.folder_id), v_draft_msg.imap_uid
@@ -343,7 +351,7 @@ BEGIN
 
           INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
           VALUES (
-            v_mb_id, p_user_id, 'email_set', v_sent_id,
+            v_mb_id, p_user_id, 'email_set', v_shared_id,
             jsonb_strip_nulls(jsonb_build_object(
               'operation', 'agent_mail_send',
               'agent_grant_id', v_grant_txt,
@@ -353,7 +361,7 @@ BEGIN
 
           v_final_status := 'executed';
           v_result_summary := jsonb_build_object(
-            'sentMessageId', v_sent_id::TEXT,
+            'sentMessageId', v_shared_id::TEXT,
             'mailboxId', v_mb_id
           );
         END IF;

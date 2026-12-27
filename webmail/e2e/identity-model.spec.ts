@@ -114,7 +114,9 @@ test.describe('Identity model modernization @admin', () => {
     ));
     await page.setViewportSize({ width: 375, height: 812 });
     await page.goto('/admin/identity');
-    await page.getByRole('tab', { name: 'Identity model' }).click();
+    const sections = page.getByRole('combobox', { name: 'Identity sections' });
+    await sections.selectOption({ label: 'Identity model' });
+    await expect(sections).toHaveValue('overview');
     await Promise.all(mobileOverviewResponses);
     await expect.poll(
       () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
@@ -151,7 +153,7 @@ test.describe('Identity model modernization @admin', () => {
       retryable: false,
     });
     await expect(page.getByRole('alert').filter({ hasText: 'BZ234' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Execute exact preview' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Authorize exact preview' })).toHaveCount(0);
   });
 });
 

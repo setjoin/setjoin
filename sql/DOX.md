@@ -239,7 +239,7 @@ Allocate the next consecutive version after the last active file in `dbschema/`.
 - The historical V080 cutover populated scheduled actions once and removed the timer side channel and three older cron entry points. Current installs start at V001 and [remove that backfill in V005](#v005-retired-entry-points) without running it.
 - V081 (Track A — read-receipt privacy) adds `user_notification_prefs.read_receipt_policy TEXT NOT NULL DEFAULT 'ask' CHECK (read_receipt_policy IN ('ask','always','never'))` and the STABLE `get_read_receipt_policy(p_user_id)` resolver (reads the global `device_fingerprint IS NULL` row, default `'ask'`). The reducer `send_read_receipt()` enforces it as a hard gate (see Outbound sending).
 - V082 (A1 — compose parity) adds `user_signatures.default_for TEXT NOT NULL DEFAULT 'none' CHECK (default_for IN ('new','reply','both','none'))` — the new-vs-reply default discriminator. The atomic single-role flip is the `set_signature_default` reducer (see User signatures). The `user_signatures` table is **migration-only** (frozen homes V051 = CREATE TABLE, V082 = this column); it has no `schema/` mirror (see D1 — the hybrid was deferred because V051 is a bare CREATE TABLE that would collide on fresh load), so it is not a convergence target.
-- V083 (A2 — triage parity + Archive + LINK-PROTECT egress) adds: `messages.flag_due_at`/`flag_reminder_at` (follow-up flag instants; A6's scan fires them) + partial reminder index; the `quick_steps` table (per-mailbox action macros) loaded by `reducers/quick_steps.sql` (`quick_step_{list,set,delete,apply}` + the `quick_step_action_allowed` allowlist guard, errors `BZ040`–`BZ043`); and `outbound_queue`/`outbound_queue_hot.forward_unwrap_links BOOLEAN` (set by `apply_action`'s `forward_to` branch; the Go egress un-rewrites link-protect redirects on forward — `linkprotect.UnwrapMessageBody`). The Archive **view** is read-side only: `jmap_email_query`'s `inArchive` filter (no location-group tag); `jmap_email_set_update`/`jmap_email_get` carry the `flagDueAt`/`flagReminderAt` patch+projection. R4 is by `p_mailbox_id` propagation (no native RLS), consistent with the repo's DATABASE_SECURITY model.
+- V083 (A2 — triage parity + Archive + LINK-PROTECT egress) adds: `messages.flag_due_at`/`flag_reminder_at` (follow-up flag instants; only flag_reminder_at fires) + partial reminder index; the `quick_steps` table (per-mailbox action macros) loaded by `reducers/quick_steps.sql` (`quick_step_{list,set,delete,apply}` + the `quick_step_action_allowed` allowlist guard, errors `BZ040`–`BZ043`); and `outbound_queue`/`outbound_queue_hot.forward_unwrap_links BOOLEAN` (set by `apply_action`'s `forward_to` branch; the Go egress un-rewrites link-protect redirects on forward — `linkprotect.UnwrapMessageBody`). The Archive **view** is read-side only: `jmap_email_query`'s `inArchive` filter (no location-group tag); `jmap_email_set_update`/`jmap_email_get` carry the `flagDueAt`/`flagReminderAt` patch+projection. R4 is by `p_mailbox_id` propagation (no native RLS), consistent with the repo's DATABASE_SECURITY model.
 - V084 (A3 — calendar Outlook parity) widens two CHECK constraints: `calendar_acls.permission` gains `'freebusy'` (the Outlook "Free/Busy only" sharing level — title/location/description redacted in the shared-read path), and `mailbox_delegates.permission` gains `'manage_calendar'` (lets a delegate respond to meeting requests on a manager's behalf without full_access). Both constraints are dropped-by-name and recreated with the full widened value set (preserving the existing values, including `mailbox_delegates`' `'read'`). Loads the A3 reducers `calendar_sharing.sql` (shared reads + share CRUD), `calendar_recurrence.sql` (occurrence/following/series edit), and adds `jmap_calendar_resource_list` + `jmap_calendar_event_send_update` + the `p_on_behalf_of` arg on `jmap_calendar_event_rsvp`. **Bug class fixed alongside (pre-existing, account-scope-is-a-mailbox-id confusion — see CONTEXT.md → Account scope and ADR-003):** the account-scope param (named `p_account_id` at the time of this A3 fix; renamed to `p_mailbox_id` in ADR-003 step 2 — current names used below) is the caller's **primary mailbox id** (`parseAccountID`), never a `users.id`. Several reducers wrongly scoped ownership by `mailboxes.user_id = p_mailbox_id`, which matches zero rows in production and silently breaks the feature. Fixed: `calendar_itip.sql` (`jmap_calendar_event_rsvp` ×2, `calendar_send_invite`, and the latent NULL-guarded `calendar_process_itip_reply`/`_cancel` predicates → `mb.id`/`id = p_mailbox_id`); `calendar_freebusy.sql` (`calendar_check_conflict` + `calendar_book_resource` — rooms are **org-shared**, never owned by the booker, so the per-calendar ownership coupling is dropped; auth is now an R1 caller-mailbox existence check `mailboxes.id = p_mailbox_id` + the calendar's own existence, with booking governed by `booking_policy`); `jmap_contact.sql` (`gal_search` resolves the searcher's domain by `mb.id = p_mailbox_id`); `jmap_identity.sql` (`jmap_identity_set_update` scopes the alias by `m.id = p_mailbox_id`); `jmap_calendar.sql` (`set_destroy` scopes the delete to the already-validated `v_cal_id`; `set_update`'s state bump scopes by `mailbox_id = p_mailbox_id`). Regression-guarded by divergent-id pgTAP fixtures.
 - V085 (A4 — personal contact groups) adds `contact_groups` + `contact_group_members` (mailbox-owned named recipient lists; see `schema/011_contacts.sql`) and the `jmap_contact_group.sql` reducers. Errors BZ044/BZ045.
 - V086 (A5 — Out-of-Office parity) adds `vacation_settings.body_external` / `body_external_html` (separate reply body for senders outside the org) and `external_audience TEXT NOT NULL DEFAULT 'all' CHECK (IN ('all','contacts','none'))`. Idempotent (`ADD COLUMN IF NOT EXISTS` + named-constraint guard) because the same columns also ship in `schema/020_vacation.sql` for the fresh-load path. Loads the `set_vacation.sql` reducer (`set_vacation`/`get_vacation`). R4 by `p_mailbox_id` propagation (no native RLS) — consistent with V083. Errors BZ046 (invalid audience) / BZ047 (start>end). `deliver()` (`deliver_group_vacation.sql`) now selects the internal vs external body by sender locality and ENFORCES every `external_audience` value: `none` suppresses external replies, `contacts` replies only to external senders in the OWNER's address book (`contacts`⋈`addressbooks` by the owner's `mailbox_id`), `all` replies to every external sender.
@@ -421,6 +421,45 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 
 ## Features / Capabilities
 
+### Mail tasks and reminders (V020)
+
+Apply [V020](dbschema/V020__a08_mail_task_reminders_and_ref_separation.sql) after V019 with the direct DDL owner.
+V020 takes the operator lock (21322, 21840) before the secondary lock (21322, 21845).
+Only the isolated owner may upgrade populated catalogs. Other direct logins
+must own empty users and mailboxes tables and see all their rows. The worker
+must start and finish without CREATE on public. The transaction scrubs stored
+flag subjects under worker ownership.
+
+The [role provisioner](../scripts/provision-roles.sql) keeps reminder scans,
+reminder dispatch and mail-work dispatch worker-only after every reload.
+The worker owns the definers. Task, reminder, notification and journal
+functions bind application objects to public and pin pg_catalog and public.
+The migration checks each delivered signature, owner posture and runtime grants.
+The scope checks in [the assignee suite](tests/tasks_assigned.pg) use
+transaction-local app-owned functions and decoy relations. The assignee status writer also admits setjoin_app
+with the authenticated user check. [Role assertions](tests/reminders_get.pg)
+cover the final grants. The mailbox-scoped
+partial unique index covers new message-derived task creations. The original SHA-256
+key survives detachment and hard deletion but never appears in a task response.
+[Task reducers](reducers/jmap_task.sql) check live mail access and both parts of
+the message key before resolving duplicates. Other board members and assignees
+receive no message reference. A user-triggered mail-work task keeps a subject
+snapshot as its title. Only mail_work_action_links holds the shared reference.
+
+Owner completion or cancellation clears follow-up fields after the last open
+linked task, including any recurring successor. A change to a reminder instant,
+unflag, Trash move or task closure cancels pending work and dismisses active rows.
+Processing actions lock the source before the ledger and recheck its grant,
+live state and Trash membership where applicable. Active keys are unique per
+mailbox across pending, enqueued and processing work. Completed work cannot
+block a new arm. A new snooze replaces unclaimed wakeups. A retry is inert
+only while the same live reminder has a matching unclaimed wakeup.
+Snooze reuses the original row and only a successful delivery bumps reminder state.
+The Rust and SQL source filters intersect before limiting rows or mutating them.
+On PG17 check the flag join across received_at partitions with EXPLAIN ANALYZE
+and verify the scrub against a pre-V020 fixture. Rollback requires restoring the
+pre-upgrade backup to recover scrubbed content.
+
 ### Newsletter bundles — list_id infrastructure (B5.1) + bundle query (B5.2)
 
 - **`messages.list_id TEXT`** (`schema/052_newsletter_list_id.sql`, wired by V078) — normalized RFC 2919 List-Id header value (bare domain token, lowercase). Non-NULL ⇒ message belongs to a groupable newsletter bundle. Populated at delivery time by `deliver()` (via `p_list_id DEFAULT NULL` parameter) and `import_message()` (via `p_list_id DEFAULT NULL` parameter), both using `normalize_list_id()` to normalize the raw header value.
@@ -433,12 +472,98 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 
 ### App entitlements (B8)
 
-- **`user_app_entitlements`** (`schema/051_user_app_entitlements.sql`, wired by V077) — per-user access rows for `mail`, `calendar`, `contacts`, `tasks`, `chat`, `drive`, and `meet`. Effective access intersects the explicit row with the global app toggle; guest results also intersect the guest-program toggle `feature.guest_accounts`. When the row is absent, members default allow and guests default deny. `check_user_app_entitlement(p_user_id, p_app)` owns the user-level decision.
+- **`user_app_entitlements`** (`schema/051_user_app_entitlements.sql`, wired by V077) — per-user access rows for `mail`, `calendar`, `contacts`, `tasks`, `chat`, `drive`, `meet`, and `notes`. Effective access intersects the explicit row with the global app toggle; guest results also intersect the guest-program toggle `feature.guest_accounts`. When the row is absent, members default allow and guests default deny, except `notes` (V012) which is fail-closed: an explicit enabled row AND `feature.notes` are both required, and Guests never receive Notes. `check_user_app_entitlement(p_user_id, p_app)` owns the user-level decision.
 - **Index** `user_app_entitlements_app_idx ON (app) WHERE enabled = FALSE` — admin "who is blocked from this app?" scans hit only blocked rows.
 - **B8.2** `effective_capabilities(p_mailbox_id)` resolves the mailbox owner through `account_scope` and calls `check_user_app_entitlement(user_id, app)` for each application. It returns application and feature flags. Mail honors explicit entitlements even without a global switch. The two-argument `effective_capabilities(p_mailbox_id, p_device_id)` overload adds the device-specific `offline` block. A missing mailbox raises `BZ001`.
 - **B8.4** [V003](dbschema/V003__retire_mailbox_entitlement_wrapper.sql) retires `public.check_app_entitlement(bigint,text)`. The request gate already calls the user authority. A scoped mailbox read uses the invoker resolver. Missing or invisible mailboxes raise `BZ001`. A visible shared mailbox has no owning user and receives no personal app grants.
 - During fresh bootstrap the administrator must own the ledger, see an empty user table and have no entitlement routines before reducer replay. For an installed V002 catalog the direct owner must verify the standard resolver bodies, dependencies and app and worker execution rights. V003 refuses changed definitions, grants and remaining callers. It drops only the verified wrapper with `RESTRICT` and records version 3 in the caller transaction. A current resolver without the wrapper is also valid. See the [operator rehearsal](../server/bins/mailctl/DOX.md#direct-database-commands-354).
 - **B8.5 complete:** `set_app_entitlement(p_target_user_id BIGINT, p_app TEXT, p_enabled BOOLEAN, p_admin_user_id BIGINT) RETURNS VOID` (`reducers/set_app_entitlement.sql`, loaded by V077) — admin CRUD. Validates target user exists (raises BZ033 `entitlement_user_not_found` if not), upserts `user_app_entitlements` row, and appends one `admin_audit_log` row (`action='set_app_entitlement'`, `target_type='user'`, `target_id=p_target_user_id`, `after_state={app, enabled}`). The `app` CHECK constraint on the table rejects unknown values. VOLATILE. Used by `admin.AppEntitlementHandler.Set`. Admin REST surface: `GET/PUT /admin/users/{id}/app-access[/{app}]`.
+
+### Notes (E03 / V012, #999)
+
+- **Schema V012** (`dbschema/V012__notes_notebooks_sections_pages.sql`, generated from the reducer modules + DDL template): adds `notes_notebooks`, `notes_sections`, `notes_pages`, `notes_operation_receipts`, and `notes_audit_log`; all five use `ENABLE` + `FORCE ROW LEVEL SECURITY`. It also extends `user_app_entitlements_app_check` with `notes`, seeds the default-OFF `feature.notes` toggle, registers the V335 feature-registry projection (`registry_digest = ec5efd043d1476237a775674d19818a803f81df037d0a7de754799be446836fe`), and restates explicit runtime ACLs for upgrade paths where `provision-roles.sql` ran before V012.
+- **Tables and invariants:** notebooks are `standard` or the single per-owner `quick_notes` container (partial unique index; title 1..200; structural trigger guards protect quick containers/default sections); sections belong to a notebook (`RESTRICT`, unique `(notebook_id, position)`, one default, `tree_version`); pages carry canonical v1 content (`doc`/`paragraph`/`text`/`bulletList`/`orderedList`/`listItem`/`taskList`/`taskItem`, marks `bold`/`italic`/`link`, 256 KiB/2000-node/32-depth/8-list-depth ceilings), derived `search_text` ≤64 KiB, `revision`, position rebalance/`tree_version` bumps, categories ≤20 × 64 chars, six-colour palette, and conflict-copy metadata (`conflict_of_page_id`, `conflict_base_revision`) with notebook-scoped conflict and owner-scoped copied composite FKs and detached-conflict base-revision cleanup; operation receipts key `(owner_user_id, operation_id)` with a 64-hex digest and closed outcome vocabulary; audit log is append-only with zero RLS policies and worker-only table/sequence grants (app has none).
+- **RLS/helpers:** helper functions live in `sql/reducers/notes_helpers.sql` (codec/categories/title/colour/link/search/position helpers, `notes_account_active`, `notes_notebook_role`, `notes_audit_actions`) and `notes_audit_write.sql` (worker-owned SECURITY DEFINER audit append with actor GUC check and no content); policies use `notes_account_active`/`notes_notebook_role` plus owner predicates (`notes_notebooks_select` admits the owner directly for `INSERT ... RETURNING`; receipts require active Notes). Reducer files `notes_notebooks.sql`, `notes_sections.sql`, `notes_pages.sql`, `notes_page_position.sql`, `notes_tree.sql`, `notes_search.sql`, `notes_receipts.sql`, `notes_quick_notes.sql`, `notes_purge_user.sql`, and `notes_prune_operation_receipts.sql` are embedded verbatim into V012. Preserve historical migrations and deliver subsequent reducer changes in a forward migration.
+- **Authority/transactions:** notebook/section/page writes lock `(owner, operation_id)` advisory, target section, and page/parent/subtree rows in deterministic order (scoped to locked sections); page delete locks every affected section (including conflict/copied reference holders) before locking descendants and referencing pages in ascending UUID order. Move tree-version expectations (including the same-section `expectedTreeVersion` shorthand) resolve inside the reducer after receipt replay; state bumps, audit append, and `app_notify` on the affected Notes channels commit in the same transaction. Stale save creates a conflict copy and bumps `tree_version` once, while `baseRevision` ahead of the current revision raises BZ335; replay of the same key/digest rebuilds the full first-response JSON shape and changed digest raises BZ339. Reads (`notes_tree`, `notes_page_get`, `notes_notebooks_list`) bind `p_user_id` to the actor GUC; page delete and user purge clear conflict metadata (and purge clears self-parent references) before FK `SET NULL`; empty standard notebooks project `"sections": []`; error band BZ334–BZ343 is documented in [reducer error codes](../docs/reducer-error-codes.md#BZ334).
+- **Lifecycle:** `rust_admin_user_delete` and `scim_delete_user` call `notes_purge_user(bigint)` before deleting users (worker-only, clears notes tables + receipts); `notes_prune_operation_receipts(integer)` is the bounded retention sweep (worker-only). `scripts/provision-roles.sql` restates Notes table/sequence carve-outs, worker-only function revocation and `setjoin_worker` ownership of Notes SECURITY DEFINER helpers after blanket grants.
+- **Tests:** `tests/notes_core.pg` (191 assertions, canonical codec/CRUD/search/quick-notes/conflict copy/idempotency/limits) and `tests/rls_notes.pg` (69 assertions, live denied/allowed writer and uniform 404 no-oracle); `tests/feature_toggle_registry.pg` uses the V335 digest. `server/tests/conformance/tests/reducer_concurrency.rs` adds C-01/C-02/C-03/C-04/C-07 database race proofs (no `40P01` deadlocks). `server/crates/domains/notes` owns the Rust codec/contracts/helpers; `server/crates/http-adapters/src/notes.rs` serves `/api/notes/*` (37 routes after V021, family 23, feature `feature.notes`).
+
+### Notes sharing V018
+
+[V018](dbschema/V018__notes_shared_members_attachments.sql) requires the complete
+V001–V017 ledger. It preserves the Notes toggle, private and Quick Notes
+containers, and V015 owner-only mail references. A temporary worker-owned
+definer backfills and checks all creators under FORCE RLS before the new
+guard makes them immutable. The runner drops it in the same transaction.
+
+- Only owners manage structure or membership. Editors save through the
+  worker-owned reducer. Conflict copies retain the notebook owner and
+  credit the editor. The directory projection requires both current access
+  and a page or authorized upload referencing the author.
+- `notes_notebook_members` carries a numeric scope per membership lifetime.
+  Effective updates rotate the private grant. One worker trigger journals
+  updates and deletions, including cascades. Search returns the caller's
+  scope and ACL version. Authorize each target before replay. BZ334 hides
+  unavailable targets and BZ339 rejects obsolete grants. BZ344 reports an
+  authorized stale precondition.
+- `notes_page_attachments` is a separate FORCE RLS table and live GC root.
+  A final publish locks sorted digests and catalog/GC rows before inserting
+  references. Missing or purging bytes abort with BZ345. Confirmed copies
+  use locked source references, fresh IDs and no inherited mail or uploader.
+  Erasure revokes memberships, removes doomed roots and mail references,
+  clears surviving attribution, then deletes owned content and receipts.
+  Audit and revocation records remain.
+- [Sharing tests](tests/notes_sharing.pg) cover replay, independent file
+  grants, cascade and erasure. Use `REDUCER_UPGRADE_WORKTREE=1` with
+  `scripts/guards/check-reducer-upgrade-delivery.sh` for uncommitted SQL.
+  Source markers in V018 bind each definition to its canonical reducer.
+
+### Outlook imports
+
+[V021](dbschema/V021__notes_outlook_import.sql) embeds the E02 (#1036) reducers.
+The preflight takes mailctl's (21322, 21840) operator lock and the V021
+secondary lock (21322, 21850). Only an isolated migration owner or a direct
+bootstrap login with unrestricted visibility of its empty users and mailboxes
+can proceed. The migration login requires USAGE and SET on the worker role.
+The worker must have BYPASSRLS without superuser privileges and must lack
+CREATE on the public schema before and after the migration.
+The app must lack superuser, BYPASSRLS and role creation.
+
+Keep the three owner-scoped tables under mandatory FORCE RLS. Only the active
+owner can see the batch, items or page source. The app has SELECT, INSERT and
+UPDATE. The worker has SELECT and DELETE. Account erasure removes items, batches
+and sources before pages. The package SHA-256 identifies request bytes and
+never participates in blob retention. Invoker page reads require both runtime
+roles to have EXECUTE on `notes_import_origin`.
+
+Each write locks the operation before the batch. Creation serializes quota
+admission per owner. Runs lock distinct source hashes in ascending order before
+ensuring Quick Notes or locking a standard section, then lock pages by UUID.
+Updates lock the observed section and recheck it and the page revision after
+locking the page. A deleted target fails closed. The owner, source account key
+and source item ID identify a single page. The SHA-256 digest covers normalized
+title, canonical v1 content, normalized categories and color. Timestamp drift
+alone is a duplicate. A changed digest requires explicit resolution in either
+time direction. Copies inherit neither provenance nor mail references. A copy
+entering a different shared notebook also omits the original page ID.
+
+Only canonical v1 content can become a page. Unsupported fields, HTML bodies,
+tag-like markup, attachment references and file paths quarantine the record.
+Source identifiers are opaque and never used as paths. An invalid correction
+leaves the quarantined record unchanged.
+
+Raw JSONB text is limited to 256 KiB per item and 2 MiB per batch, including
+corrections. Terminal states erase raw payloads. Batch counters, revisions,
+receipt metadata, audit and notifications commit together. Invoker reducers call
+`notes_authorized_replay` with the request batch ID and, for item commands,
+the item ID. Creation alone has an empty target. Replay checks those IDs
+against the receipt in addition to actor, entitlement, kind and digest, even
+after pruning. Notebook operations retain V018 role, attachment and grant checks.
+Worker-only
+`notes_prune_import_batches` uses `notes_import_batches_retain_days` (default 30)
+and removes terminal batches only. Source links clear the batch ID on pruning
+and cascade on page deletion. See [pgTAP](tests/notes_e02.pg) and the
+[HTTP contract](../server/crates/domains/notes/DOX.md#outlook-imports).
 
 ### Inbound delivery
 
@@ -464,29 +589,73 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 
 **"Intent deferred to a future moment", not a clock.** One infrastructure replaces the scattered per-kind timer reducers (snooze, scheduled-send/undo-send) and the never-firing reminder scan. Spec: `retired-docs:superpowers/specs/2026-06-16-scheduled-actions-design.md`. CONTEXT.md → ScheduledAction. Vocabulary: `scheduled_action`, `action_kind`, `fire_at`, **dispatcher**, **handler** — never "timer".
 
-- **Tables** (`schema/053_scheduled_actions.sql`, V080): `scheduled_actions` (`id uuid`, `action_kind`, `fire_at`, `payload jsonb` (handler-private; the dispatcher never reads it), `status` {pending|processing|done|failed}, `attempts`, `locked_until`/`locked_by` (crash-recovery lease), `last_error`, `dedup_key` (egress idempotency), `mailbox_id` (owner)) + the append-only `scheduled_action_log` (status transitions, `outcome` {claimed|done|failed|expired|retry}). Indexes: `scheduled_actions_due_idx (fire_at) WHERE status='pending'`, partial-UNIQUE `scheduled_actions_dedup_idx (dedup_key) WHERE dedup_key IS NOT NULL`, `scheduled_actions_reclaim_idx (locked_until) WHERE status='processing'`.
-- **Dispatcher** (`reducers/scheduled_actions_dispatch.sql`) — run by the Go cron worker (`dispatch-scheduled-actions`, @every 1m) on its **privileged connection**. **No `SECURITY DEFINER`/`BYPASSRLS`** (spec §3 — the worker connection is the privilege boundary; this repo enforces R4 by `p_mailbox_id`/`mailbox_id` parameter propagation, not native RLS, so there are no per-user policies to bypass). Four functions:
+- **Tables** (`schema/053_scheduled_actions.sql`, V080): `scheduled_actions` (`id uuid`, `action_kind`, `fire_at`, `payload jsonb` (handler-private; the dispatcher never reads it), `status` {pending|enqueued|processing|done|failed}, `attempts`, `locked_until`/`locked_by` (crash-recovery lease), `last_error`, `dedup_key` (egress idempotency), `mailbox_id` (owner)) + the append-only `scheduled_action_log` (status transitions, `outcome` {claimed|done|failed|expired|retry}). Indexes: `scheduled_actions_due_idx (fire_at) WHERE status='pending'`, partial-UNIQUE `scheduled_actions_dedup_idx (mailbox_id, dedup_key)` on non-null keys for pending, enqueued and processing actions, `scheduled_actions_reclaim_idx (locked_until) WHERE status='processing'`.
+- **Dispatcher** (`reducers/scheduled_actions_dispatch.sql`) — run by the Rust worker (`dispatch-scheduled-actions`, @every 1m) on its **privileged connection**. The worker connection performs cross-mailbox dispatch. The request pool uses mailbox predicates and forced RLS. Four functions:
   - `claim_scheduled_actions(p_worker_id, p_batch)` — the optimistic claim (`UPDATE … WHERE status='pending' AND fire_at<=now() … FOR UPDATE SKIP LOCKED RETURNING`). **Exactly-once**: two concurrent workers never claim the same row.
-  - `reclaim_expired_scheduled_actions()` — a crashed `processing` row (expired `locked_until`) → back to `pending` (logged `expired`). Safe only because the `send` handler is idempotent (`dedup_key`).
+  - `reclaim_expired_scheduled_actions()` — a crashed `processing` row (expired `locked_until`) → back to `pending` (logged `expired`). Safe only because the `send` handler is idempotent (`send_handed_off_at` and `dedup_key`).
   - `run_scheduled_action(p_action)` — the thin kind→handler router (the ONLY place that knows kinds). **Adding a kind never edits the dispatcher** — it edits this switch + adds a handler. `BZ036` on an unknown kind. A `_test_outcome` payload key is a documented test hook (production payloads never set it).
   - `dispatch_scheduled_actions(p_worker_id, p_batch)` — reclaim → claim batch → run each → §5 status machine (ok→done; permanent_fail or attempts≥MAX_ATTEMPTS(5)→terminal failed; else re-pending with `fire_at = now() + LEAST(1min·2^attempts, 1hr)` exponential capped backoff). Appends `scheduled_action_log`.
 - **Handlers** (one per file, each owns its failure contract; never inspect each other's payloads). Each returns `{status: ok|retry|permanent_fail, note}`:
-  - **`scheduled_action_send`** (`reducers/scheduled_action_send.sql`) — exactly-once SMTP egress. Moves the draft Scheduled→Sent and enqueues `outbound_queue_hot` keyed by `dedup_key` (= the action id). The `outbound_queue_hot.dedup_key` UNIQUE + an explicit "already enqueued?" guard make a post-crash reclaim a no-op.
+  - `scheduled_action_send` rechecks the durable action and dispatches local and external recipients through the [V017 handoff](#delegated-send-v017). The action marker survives hot queue drainage.
   - **`scheduled_action_snooze`** (`reducers/scheduled_action_snooze.sql`) — clears the Snoozed tag and restores Inbox via `transition_message_location`. Pure DB, idempotent.
-  - **`scheduled_action_remind`** (`reducers/scheduled_action_remind.sql`) — NEW firing for event VALARM (absolute triggers) + task `reminder_at` (+ A2 `flag_due_at` when present). Upserts the fire-once `reminders` ledger, then routes the `jmap_reminder_state` bump + `{event:'reminder_fired',reminderId,…}` push through `bump_reminder_state` (the reminder seam — passing the bespoke event name + `{reminderId}` via its optional `p_event`/`p_detail`; no longer inlines `UPDATE mailboxes` + `pg_notify`). `-- deps: bump_reminder_state`.
+  - **`scheduled_action_remind`** (`reducers/scheduled_action_remind.sql`) — Locks the live event, task or flagged message. Inserts the initial ledger entry or updates the matching snooze, then routes the `jmap_reminder_state` bump + `{event:'reminder_fired',reminderId,…}` push through `bump_reminder_state` (the reminder seam — passing the bespoke event name + `{reminderId}` via its optional `p_event`/`p_detail`; no longer inlines `UPDATE mailboxes` + `pg_notify`). `-- deps: bump_reminder_state`.
   - **`scheduled_action_dsn`** (`reducers/scheduled_action_dsn.sql`, V091) — the **`dsn`** handler: the bounce Delivery Status Notification relocated out of the synchronous `outbound_queue` AFTER UPDATE trigger (`schema/013_queues.sql` — which now ONLY enqueues this action via `enqueue_scheduled_action('dsn', …)`, no inline `deliver()`). Loads the bounced queue row by `payload->>'queue_id'`, resolves the ORIGINAL SENDER via `resolve_identity(from_addr)` (address-aware — alias/UPN safe; non-local/unknown → `permanent_fail`, formerly a silent swallow), builds the **byte-for-byte-preserved** multipart/report MIME, and `deliver()`s it to the sender's PRIMARY mailbox email (NOT the raw `from_addr`, which `deliver`'s recipient resolution can't match for a UPN). Idempotent on reclaim via a deterministic DSN Message-ID guard + `dedup_key='dsn:'||queue_id`. A `deliver()` raise propagates → dispatcher `retry` (NEVER a bounce-status rollback — the bounce status was committed independently by the Go egress worker). `-- deps: deliver, resolve_identity`.
 - **Writers** (`reducers/scheduled_action_enqueue.sql`): `enqueue_scheduled_action(p_kind, p_fire_at, p_payload, p_mailbox_id, p_dedup_key)` (defaults `send` dedup_key to the action id) / `cancel_scheduled_action(p_mailbox_id, p_kind, p_payload_match)` — the single front door callers use. `BZ036` bad kind, `BZ037` missing fire_at. Owner-scoped (R1/R2/R3).
-- **Reminders surface**: `reminders` ledger (`schema/053`, UNIQUE `(mailbox_id, source_type, source_id, fire_at)` = fire-once), `mailboxes.jmap_reminder_state`. `reducers/reminders_scan.sql` `scan_due_reminders()` (cron `scan-due-reminders` @every 1m) enqueues `remind` actions for due sources (flag branch guarded behind a `messages.flag_due_at` column-exists check until A2 lands; **relative-duration VALARM triggers + RRULE recurrence are DEFERRED** — A6 fires absolute triggers + non-recurring fire-times only). `reducers/reminders_get.sql` `reminders_get()` (Reminder/get). `reducers/reminders_actions.sql` `reminder_dismiss` / `reminder_dismiss_all` / `reminder_snooze` (window actions; owner-scoped R3; `BZ038` not-found/ownership, `BZ039` past-snooze; bump+push via `bump_reminder_state`).
+- **Reminders surface**: `reminders` ledger (`schema/053`, UNIQUE `(mailbox_id, source_type, source_id, fire_at)` = fire-once), `mailboxes.jmap_reminder_state`. `reducers/reminders_scan.sql` `scan_due_reminders()` (cron `scan-due-reminders` @every 1m) enqueues `remind` actions for due sources (flag branch uses `messages.flag_reminder_at` on live flagged mail, **relative-duration VALARM triggers + RRULE recurrence are DEFERRED** — A6 fires absolute triggers + non-recurring fire-times only). `reducers/reminders_get.sql` `reminders_get()` (Reminder/get). `reducers/reminders_actions.sql` `reminder_dismiss` / `reminder_dismiss_all` / `reminder_snooze` (window actions; owner-scoped R3; `BZ038` not-found/ownership, `BZ039` past-snooze; bump+push via `bump_reminder_state`).
 - **Admin**: `reducers/scheduled_actions_admin.sql` `failed_scheduled_actions(p_limit)` — cross-mailbox observability over terminal-failed actions ("why didn't my scheduled mail send"); admin-gated at the Go route layer (RequireAdmin, same model as `mailbox_effective_type`).
 - **BZ codes**: BZ036 (bad action_kind), BZ037 (fire_at required), BZ038 (reminder not found/ownership), BZ039 (reminder past-snooze).
 - [V005](#v005-retired-entry-points) drops the historical backfill. Use `message_snooze` and `message_schedule` for explicit writes. A tag alone does not authorize creating work.
 
+### Delegated send (V017)
+
+The [migration](dbschema/V017__a03_shared_send.sql) requires exactly versions 1 through 16.
+It adds Sent policy, Sender, grant UUID and the durable action handoff timestamp.
+There are no new tables. Grants rotate on replacement. Only bound owners can
+write grants through application RLS. An enabled, domain-authorized sharing
+administrator manages unbound mailboxes through the worker and supplies a reason.
+The policy trigger checks the worker, actor and stored domain. The setter restores
+both transaction settings even when the command fails.
+
+Regenerate V017 from the signature table in the [reducer registry](reducers/README.md#v017-delegated-submission)
+with `node scripts/generate-a03-v017.mjs` after editing a delivered function.
+The registry includes the agent confirmation path and the live blob queries.
+The application can request a sanitized owner schedule under both authenticated
+scopes. Provisioning restores worker ownership of that entry point. It inserts
+the action UUID and deduplication key together. The app caller cannot update a
+send action through a worker-owned function. A redundant pending
+action can be cancelled after another action handed off the same source. That
+cleanup leaves the completed message, tags and journal intact.
+
+The worker verifies the actor, selected mailbox and selector, then locks the
+matching grant generation. It evaluates delegated transport rules and DLP before
+allocating Sent UIDs. Each retained mailbox pays its own storage quota and receives
+its own attachment metadata. The submitting mailbox pays daily quota once.
+An applicable hold rules out delegate-only delivery. An unheld draft can still
+be scheduled by its owner or sent with a shared Sent copy under either mailbox
+litigation hold or domain retention hold. Delegated dispatch cannot retire a
+held source. Inline staging checks whether litigation hold would mark the new
+row held, and denial or expiry checks the stored row before deletion.
+
+The shared audit
+and DLP message columns stay null when the shared mailbox retains no Sent copy.
+Delegate-only delivery uses the personal copy for queue evidence and a shared
+audit record for first response. Publication always uses the submitting mailbox.
+
+A due action reserves its handoff in the same transaction as delivery. Revocation
+and grant replacement terminate stale work. Encrypted release requires matching
+policy, wire and source evidence. Changed encrypted policy raises BZ005 and
+leaves the request pending. Plain approval re-evaluates current policy from
+the original recipients. Denial and expiry retire unchanged, unheld inline
+stages. GC protects prepared wire in pending approval and scheduled action
+payloads independently of the editable draft. Replay authority failures preserve the reviewer
+decision as apply_failed. See the [verification and scope inventory](A03_VERIFICATION.md).
+
 ### Scheduled send / undo send
 
-- **`message_schedule()`** (`reducers/message_lifecycle.sql`) — schedules a message for future delivery or an undo-send window. **Two facts (§6)**: moves the draft to the Scheduled tag AND enqueues a `send` `scheduled_action` (`payload={message_id,received_at,undo}`, `dedup_key` defaulted to the action id) via `enqueue_scheduled_action`. No `tags.timer_type`.
-- **`message_cancel()`** (`reducers/message_lifecycle.sql`) — cancels the pending `send` action (`cancel_scheduled_action`), removes the Scheduled tag, restores Drafts.
+- `message_schedule()` binds the exact source and worker evidence to a Scheduled membership and UUID-keyed send action.
+- `message_cancel()` locks the pending action before source mutation. Editable sources return to Drafts. A submit-only inline cancellation deletes the exact source and returns `restore=memory`.
 - **`undo_send()`** (`reducers/message_lifecycle.sql`) — retracts a single owner-scoped copy during its initial undo window. It claims the unexpired queue row or scheduled action before changing the message, removes Sent, restores Drafts and records the unsent [submission outcome](#policy-replay-and-protection). A worker release closes the window permanently. Legacy queue rows without a local key require an unambiguous wire id in that mailbox.
-- **`jmap_email_submission_set()`** (`reducers/jmap_email_submission.sql`) — JMAP EmailSubmission/set entry point; dispatches to `send()` (immediate) or `message_schedule()` (scheduled via `sendAt`, which enqueues a `send` action). Supports `onSuccessUpdateEmail` (B3 tag-on-send). **Phase D signing seam (additive):** the 4th param `p_signed_raw_ref JSONB DEFAULT NULL` is a `creationId → signed-blob-ref` map; per submission, if a signed ref is supplied (and differs from the draft's current `raw_ref`), the reducer locks the draft `FOR UPDATE`, orphans the old unsigned blob into `orphaned_message_blobs` if no other message references it (raw_ref is NOT ref-counted; dedup keys on both `id` and `received_at` since `messages` is partitioned by `received_at`), then swaps `messages.raw_ref` + the `v_msg` snapshot — so BOTH the immediate `send()` (snapshot) and the scheduled path (`message_schedule()` re-reads the row) carry the signed wire artifact. Body columns (`body_text`/`body_html`/`body_tsv`) stay the cleartext display/search cache. NULL/omitted = byte-for-byte unchanged. The Phase-C worker-sign plumbing (`signSMIME`/BZ075 synchronous guard/`p_sign_smime`) was REMOVED in Phase D3 (V016): the reducer no longer parses `signSMIME` — the Go handler signs at submission, swaps `raw_ref` via this seam, and surfaces a missing/unusable cert as a per-creation `notCreated` (`smime_no_cert`) before the reducer runs.
+- `jmap_email_submission_set()` validates explicit envelope subsets and dispatches or schedules each authorized draft or inline creation. Worker preparation carries the verified identity, source fingerprint, processed raw reference, size and encryption flag. Only editable drafts accept success patches.
 - **`jmap_email_submission_get()` / `_query()`** — the Scheduled view reads pending `send` `scheduled_actions` (`sendAt`=`fire_at`; `undoSendBefore`=`fire_at` when `payload->>'undo'='true'`), NOT `tags.timer_type`.
 
 ### Message snooze
@@ -512,6 +681,14 @@ The older `public.all_mail(bigint)` entry is retained unchanged in V001 and has 
 Apply V010 with the direct schema runner and the standard V009 ledger. On upgrade, the owner must recognize the prior or current function body and exact descriptor and grants. A missing or incompatible installed query stops the transaction. The empty bootstrap path checks ownership, visibility and absence of data before creating the reader. It grants execution to the application and worker roles. The operator lock, replacement, validation and ledger entry share the transaction. Leave V001 through V009 unchanged.
 
 [Isolation tests](tests/jmap_all_mail_rls.pg) cover the real scoped read. [Upgrade rehearsals](../server/bins/mailctl/DOX.md#all-mail-rehearsal) cover rollback and retry.
+
+### Rule audit metadata (V011)
+
+[The forward migration](dbschema/V011__rule_audit_metadata.sql) delivers the 7 modified rule and rule-template reducers (`rule_config_create/10`, `rule_config_delete/2`, `rule_config_template_create/5`, `rule_config_update/11`, `rule_template_create/9`, `rule_template_update/11`, `rule_template_delete/2`) in place with byte-for-byte bodies matching `sql/reducers/`. Admin audit projections drop rule/template `name` and `category` and keep only structural metadata (`mailbox_id`, `is_transport_rule`, `enabled`, `priority`, `sort_order`, `source`). Denied rule/template/replay console routes record only `{actor_id, surface, operation}` via the accompanying `setjoind` binary changes.
+
+Apply V011 through the direct schema runner on the standard V010 ledger (`[1..10]`). Preflight validates all 7 functions without `RETURN`-skip control flow: owner upgrades fail closed on missing routines, overloads, attribute/ACL drift, or mismatched SHA-256 hashes (accepting each function's pinned V010 or V011 `prosrc` hash); fresh bootstraps require absent target routines, five empty owned tables (`users`, `mailboxes`, `messages`, `rules`, `admin_audit_log`), and no non-system rows in owned `rule_templates` (V001 pre-seeds built-in `is_system = true` templates) under the same unrestricted bootstrap role assumption as V010. Top-level `REVOKE ALL ... FROM PUBLIC` and `GRANT EXECUTE ... TO setjoin_app, setjoin_worker` enforce ACLs idempotently on both paths, postcondition verifies OID invariance on owner upgrades, and a single top-level `INSERT INTO public.schema_migrations (version) VALUES (11)` commits with the runner transaction. Leave V001 through V010 and historical audit rows unchanged.
+
+[Upgrade rehearsals](../server/bins/mailctl/DOX.md#rule-audit-rehearsal) cover predecessor rollback, retry, and negative admission checks.
 
 ### JMAP Email (RFC 8621 §4)
 
@@ -609,7 +786,7 @@ The `CalendarEvent/set` **create** path used to be the one place the Go gateway 
 
 - **`jmap_calendar_get_shared(p_viewer_id, p_owner_email)` / `jmap_calendar_event_get_shared(p_viewer_id, p_owner_email, p_after, p_before)`** — the ACL-aware shared READ path. The viewer is always the authenticated `user.UserID` (never a body-supplied id; the gateway's `parseAccountID` same-mailbox guard is untouched). Returns only calendars/events the viewer holds a `calendar_acls` grant on, resolved by owner email. **Redaction contract (SECURITY):** the event detail path (`jmap_calendar_event_get_shared`) is the ONLY reducer that returns event detail to a non-owner, so it is the sole redaction seam. It redacts `title`→'Busy' + strips `location`/`description`/`recurrenceRule` (exposing only the time block) when EITHER the grant is `freebusy` OR the event's `classification <> 'PUBLIC'` (a PRIVATE/CONFIDENTIAL event; V082) — so a `read`+ viewer never sees a private event's detail. Any NEW non-owner read path MUST redact the same way. Both STABLE/read-only (no state bump).
 - **`jmap_calendar_share_get(p_mailbox_id, p_calendar_id)` / `jmap_calendar_share_set(p_mailbox_id, p_calendar_id, p_grants, p_revokes)`** — share CRUD on a calendar the account owns (or holds an `admin` grant on). Levels ∈ {freebusy,read,write,admin}; `share_set` upserts grants / deletes revokes, maintains `calendars.is_shared`, bumps state + pushes. `BZ001` for forbidden callers / unknown calendar.
-- **`jmap_calendar_event_set_occurrence(p_mailbox_id, p_master_id, p_recurrence_id, p_scope, p_patch)`** — occurrence-vs-series EDIT and DELETE (`retired-docs:superpowers/plans/archive/2026-07-08-recurring-event-occurrence-edit.md`, complete). `this` = upsert (`ON CONFLICT` against the V001-baseline unique constraint `calendar_events_calendar_id_uid_recurrence_key`, `NULLS NOT DISTINCT`) an override event (shared uid, `recurrence_override` set) + append the occurrence to the master `exdate`; `following` = strip any existing `UNTIL`/`COUNT` then `UNTIL`-split the master one second before the occurrence + INSERT a new (tail) master, re-parenting post-split overrides/exdates onto it; `series` = patch the master in place. `p_patch = {"excluded":true}` deletes instead of edits: `this` drops/skips the override row, `following` truncates with no tail master (drops detached occurrences/exdates at-or-after the cut), `series` destroys the whole series (master + siblings — the same cleanup `jmap_calendar_event_set_destroy` performs for a direct destroy of a recurring master). `BZ001` cross-account; `BZ123` when `p_recurrence_id` isn't a real occurrence (not an RDATE/EXDATE/existing override/`expand_recurrence` slot). The override upsert copies `color`/`classification`/`valarm`/attendees from the master (patch-present guards mirror `jmap_calendar_event_set_update`). `scope='this'` on an `is_meeting` master with attendees also returns `invitePayload` (REQUEST for an edit, CANCEL for `excluded:true`, `recurrenceId` UTC-Z) — the Go `CalendarEvent/setOccurrence` handler enqueues it through the same send-update egress path (`sendUpdateInvite`/`serializeAndEnqueueInvite`/`outbound_queue`) `CalendarEvent/sendUpdate` uses. Bumps calendar state + pushes. `jmap_calendar_event_get` emits the master's real RFC 8984 `recurrenceOverrides` map (one entry per override, diffed against the master; `{"excluded":true}` per pure EXDATE) and the override row's own `recurrenceId` — no bogus placeholder. `caldav_changes` (RFC 6578) dedups a `changed` entry by uid so one occurrence edit (which bumps both the master row and its override sibling in one transaction) surfaces as ONE delta entry keyed to the master's live etag, and a uid with any live representation is never reported `removed` even if one of its rows was destroyed in the window. CalDAV read/write: see `server/AGENTS.md` → CalDAV resource model. Inbound iTIP (`caldav/itip.go`): a RECURRENCE-ID `REQUEST`/`CANCEL` applies to the recipient's local master via this same `'this'` path instead of the whole-series dedup/cancel.
+- **`jmap_calendar_event_set_occurrence`** edits a real occurrence or rejects it with `BZ123`. The [V019 actor wrapper](#shared-scheduling-v019) admits shared writers for `this`. All other cross-account edits fail with `BZ001`. The first override inherits the master and attendee roster, subsequent patches preserve unchanged override fields. Only a changed instance with recipients produces a REQUEST or CANCEL, with a UTC recurrence ID. The owner can split `following` with UNTIL and move tail exceptions, or patch the entire `series`. With `excluded:true` the former truncates the tail and the latter removes the master and siblings. `jmap_calendar_event_get` emits the master's real RFC 8984 `recurrenceOverrides` map (one entry per override, diffed against the master; `{"excluded":true}` per pure EXDATE) and the override row's own `recurrenceId` — no bogus placeholder. `caldav_changes` (RFC 6578) dedups a `changed` entry by uid so one occurrence edit (which bumps both the master row and its override sibling in one transaction) surfaces as ONE delta entry keyed to the master's live etag, and a uid with any live representation is never reported `removed` even if one of its rows was destroyed in the window. CalDAV read/write: see `server/AGENTS.md` → CalDAV resource model. For [inbound iTIP](#rust-smtp-imip-transactions-526), a RECURRENCE-ID `REQUEST`/`CANCEL` applies to the recipient's local master via this same `'this'` path instead of the whole-series dedup/cancel.
 
 ### Calendar free/busy & resource booking
 
@@ -617,9 +794,9 @@ The `CalendarEvent/set` **create** path used to be the one place the Go gateway 
 - **Helper functions** — `day_of_week_num`, `positional_week`, `nth_day_of_week_in_month`, `day_in_byday`, `nth_month_day`, `is_excluded`, `is_byweekno_match` (all IMMUTABLE).
 - `calendar_free_busy(p_mailbox_id, …)` returns recurring and single busy intervals for the requested target mailboxes. Sharing defaults gate the caller’s visibility. `calendar_find_free_slots` passes the authenticated mailbox positionally.
 - `calendar_free_busy_multi(p_mailbox_id, …)` serves `POST /api/calendar/free-busy` for personal and resource calendars. A missing caller mailbox raises `BZ001`. The batch test covers divergent mailbox and user IDs.
-- **`calendar_check_conflict()`** — returns event IDs that overlap a proposed slot (excludes cancelled + self). Conflicts are scoped solely to the target `p_calendar_id`. Auth is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`) plus the calendar's existence — **not** per-calendar ownership, because rooms are org-shared resources whose `mailbox_id` differs from the booker. (A prior `mailboxes.user_id = p_mailbox_id` ownership PERFORM was a type-confusion bug — `p_mailbox_id` is a mailbox id — that broke `decline-conflict` for every room; fixed.)
-- [`calendar_find_free_slots()`](#scheduling-windows) ranks candidates by conflict count and score.
-- **`calendar_book_resource()`** — books a room/equipment calendar with conflict detection (returns `status` confirmed/tentative on success, `{type:'conflict', conflictingEventIds}` for a declined overlap, `{type:'forbidden'}` for a personal calendar). Rooms are **org-shared** — any authenticated caller may book one — so authorization is governed by `booking_policy`, not per-calendar ownership; the only auth gate is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`, BZ001 if absent). The Go `calendarEventSet` create path calls it per `role='resource'` attendee.
+- `calendar_check_conflict` detects actual occurrences on owned or resource calendars. Cancelled instances and the specified event are excluded.
+- [`calendar_find_free_slots`](#scheduling-windows) ranks known candidates by conflict count and score. Unknown coverage returns no suggestions.
+- `calendar_book_resource` requires ownership of the source event. Room policy determines confirmation, tentative booking or conflict. A detached event's UID includes its original UTC instant.
 - **`jmap_calendar_resource_list(p_mailbox_id)`** — A3: bookable room/equipment calendars for the RoomFinder (`{id,name,email,resourceType,capacity,bookingPolicy}`); excludes personal calendars. STABLE, read-only.
 
 #### Scheduling windows
@@ -639,6 +816,48 @@ independent of the directory reader.
 [pgTAP](tests/calendar_find_free_slots.pg) covers working hours, time zones,
 daylight saving transitions and interval boundaries. The [JMAP cases](../server/bins/setjoind/tests/jmap_family_369.rs)
 check the same method over HTTP and WebSocket.
+
+#### Shared scheduling V019
+
+[The A04 migration](dbschema/V019__a04_shared_calendar_imip_dst.sql) takes
+the operator lock and requires the V001 through V018 ledger with a lock
+timeout capped at five seconds. Upgrades require direct `setjoin_owner`.
+A direct bootstrap administrator must own the unrestricted, empty users and
+mailboxes tables. The transaction checks isolated runtime roles, function
+ownership, settings and grants, retired overloads and the removal of worker
+schema creation rights before recording V019. It installs functions only.
+
+The [mailbox](reducers/calendar_freebusy.sql) and [calendar](reducers/calendar_freebusy_multi.sql)
+readers keep request order. A missing or ineligible target and a denied personal
+calendar produce exactly `{"state":"unknown","intervals":null}`. Require
+enabled, entitled primary callers with lifecycle access. Hidden owners can
+read themselves. Primary availability is organization-wide with
+`sharing.defaults` off and follows effective grants with it on. A named
+secondary calendar requires its own grant. Room and equipment calendars
+remain bookable. Indeterminate conflict checks return SQL NULL and block
+booking. Shared reads mask private and confidential details and withhold
+partial lists on timing errors.
+
+[Single-occurrence edits](reducers/calendar_recurrence.sql) lock the owner
+calendar, the explicit write or admin grant for a shared actor, and the
+series. Changes advance the greatest applicable revision. A cancellation
+removes the override, adds EXDATE and records the original instant and
+sequence in the owner mailbox audit log. The master sequence and siblings
+stay independent. A newer authenticated REQUEST may reopen a cancelled
+instant only with retained cancellation evidence. An imported EXDATE or
+expired evidence keeps the instant excluded. Unchanged edits have no effects.
+Share batches apply other targets before changing the caller's own grant.
+For the same resolved user the last valid grant wins and a revoke takes
+precedence. Share reductions emit revocation before the grant changes.
+JMAP create, replacement and update reject invalid named zones with
+`invalidArguments` before changing the event or deleting a replacement.
+[Queue admission](reducers/calendar_enqueue_imip.sql) rechecks shared access
+and locks each revision key. The deduplication column has no dedicated
+index. Filter by the actor's indexed mailbox ID in the same probe.
+
+[Shared scheduling](tests/calendar_shared_schedule.pg) and [SMTP](tests/rust_smtp_imip.pg)
+cover delivery, replay, privacy and room conflicts. Native Outlook Classic
+parity for A04-01, A04-02, A04-03 and A04-04 remains pending.
 
 #### Verified calendar availability
 
@@ -664,14 +883,16 @@ event details or an explanation specific to the target.
 Use half-open intervals. Clip and merge overlapping or touching busy spans.
 Tentative events block even when marked transparent. Cancelled events and
 transparent confirmed events leave time free. Expand supported date-level
-rules in UTC, selecting positions over complete frequency periods. Match
+rules in the [event time zone](reducers/expand_recurrence_tz.sql), selecting
+positions over complete local frequency periods. Legacy SQL NULL and empty zones use UTC. The first offset resolves
+folds and the pre-transition offset resolves gaps. An invalid stored zone leaves coverage unknown. Match
 exceptions by calendar, UID and exact original instant. Apply RDATE,
 EXDATE and moved occurrences at their actual instants. A legacy
 `recurrence_id` without a matching `recurrence_override`, an orphaned
 exception or uncertain timing leaves that person’s page unknown.
 
 Bound candidate rows and in-window occurrences to 4,096 each per person,
-expansion to 36,600 UTC dates and merged busy spans to 256 per person.
+expansion to 36,600 local dates and merged busy spans to 256 per person.
 Over-budget coverage is unknown. Never publish a partial busy list.
 Rank only fully verified common openings at a 15-minute stride. Finish
 the first window reaching 20 cumulative openings, then order checked
@@ -715,6 +936,25 @@ repeated application. No release action is part of this fixture.
 - Spec: `retired-docs:superpowers/specs/2026-07-09-drive-v1-spec.md`. Plan: `retired-docs:superpowers/plans/archive/2026-07-09-drive-P1-core.md`.
 
 ### Drive version checkouts
+
+[V016](dbschema/V016__p03_drive_version_history.sql) delivers file history
+and save receipts without new storage. The version list and history run with
+invoker rights, bind the authenticated user, check live metadata access and
+enforce the Chat history floor. A trashed file remains readable. A purged,
+missing or inaccessible file raises BZ139. An accessible empty file returns
+an empty list. Only `drive_node_actor_label` crosses identity RLS to resolve a
+visible participant's display name. It repeats the file and audit gates,
+including the space membership or admin requirement for audit events.
+Audit states and space events require `view_audit`. Office receipts use the
+same-file result version's author. Rejected receipts and change rows carry
+no attribution. See [request-role tests](tests/rls_drive_p03.pg).
+
+A fresh save returns `replayed: false`. A deduplicated save returns
+`replayed: true` with the original version and the current main head.
+An explicit restore base makes the same retry identifiable. Without a base
+the restore reducer takes a fresh snapshot on every call. V013 Office
+receipts report replay by provider operation key, so a new key can return
+`false` even when Drive reuses a version.
 
 [`drive_file_put_version`](reducers/drive_file_put_version.sql) checks the
 actor's `modify_content` capability and serializes saves on the target ref.
@@ -1672,6 +1912,17 @@ audit and notify. Active-store deletion leaves tombstones and
 Focused pgTAP lives in `exchange_replacement_schema.pg` and the three
 `exchange_assessment_*.pg` files.
 
+### Exchange assessment V022
+
+V022 updates registry v1 in place. The registry guard compares each version
+with its last seed in numeric migration order. `EXSE-CU1-ONPREM` remains
+unassessed with no admitted builds. Existing runs retain their bound digest.
+The [four worker-owned reducers](reducers/README.md#exchange-assessment-v022)
+use one statement timestamp each. Resolution treats an invalid stored mapping
+or expiry as stale even for pending and rejected decisions. Both publication
+paths recheck every decision under the authorized run lock and reject invalid
+expiry with `BZ320` even when the snapshot generation still matches.
+
 ### Office foundation and Drive History (V220–V221 plus V223 registry compatibility)
 
 V220 adds six FORCE-RLS Office control/receipt tables, file-history indexing,
@@ -1683,7 +1934,7 @@ responses; direct RLS reads of the lock table are deny-all and only reducers may
 return the current value to an authenticated, current launch. Accepted saves
 delegate to `drive_file_put_version`; stale bases create ordinary Drive branches
 and never move Main. `drive_file_history_query` is the current permission-filtered
-direct projection over immutable versions, branches, audit and Office receipts.
+direct projection over immutable versions, branches, audit, change events and Office receipts. See [V016 history visibility](#drive-version-checkouts).
 V221 is the generated feature-registry projection for those flags. pgTAP:
 `tests/office_foundation.pg` (RLS, launch, lock, replay, revoke, stale branch,
 history). Provider configuration stores only non-secret HTTPS discovery/editor/
@@ -3023,7 +3274,16 @@ charge before import. #544: the gate takes the delivered envelope recipient and
 accepts only a body attendee who owns the mailbox it resolves to (alias, mailbox
 address or catch-all as `deliver()` resolves it); the user/primary mailbox derive
 from that attendee and the rate charge follows only a match; apply re-proves ownership. Occurrence cancellation locks the target
-under recipient mailbox+UID+authenticated organizer before the original reducer.
+under recipient mailbox, UID and authenticated organizer. [SMTP authentication](../server/crates/protocols/smtp/src/inbound/DOX.md#imip)
+binds occurrence REQUEST and CANCEL to the organizer or an authorized
+SENT-BY sender. A calendar write or admin grant applies only to one public
+occurrence. Series REQUEST and CANCEL require the organizer or an active
+`manage_calendar` or `full_access` mailbox delegate. Lock the involved
+mailboxes in ID order before calendars and take event write locks directly.
+A known UID must match the stored organizer. Both preserve the supplied sequence and
+suppress invitation egress. A stale REQUEST cannot undo cancellation. REPLY
+matches the exact override first, ignores stale or cancelled instances and
+preserves organizer sequence, as does local RSVP.
 These cross-tenant transport functions belong only to `setjoin_worker`, including
 after role provisioning. No schema change. Proof: `tests/rust_smtp_imip.pg` and
 `setjoin-smtp` target `suite_misc` group `session::imip` for socket, row and notification checks.

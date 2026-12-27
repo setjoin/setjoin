@@ -3,7 +3,7 @@
 --   2. rule_dry_run read-only condition evaluation (matching, non-matching, transport, missing)
 --   3. rule_config_update & rule_config_delete on NULL-mailbox transport rules (org-wide admin vs domain-scoped vs non-admin)
 BEGIN;
-SELECT plan(33);
+SELECT plan(95);
 
 SELECT mk_account('rules267-admin') AS mb_admin \gset
 SELECT mk_account('rules267-scoped') AS mb_scoped \gset
@@ -96,6 +96,7 @@ FROM public.mailboxes WHERE id IN (:ou_mb, :set_mb);
 INSERT INTO public.admin_role_assignments(user_id, role_group_id, granted_by, eligible, scope_type, scope_id)
 SELECT user_id, :rg_org, :u_admin, false, scope_type, scope_id FROM scoped_rules_admins;
 INSERT INTO public.rules(mailbox_id, name) SELECT mailbox_id, scope_type FROM scoped_rules_admins;
+SELECT COALESCE(max(id), 0) AS scoped_mark FROM public.admin_audit_log \gset
 
 SELECT throws_ok(format(
     $$SELECT public.rule_config_create(%s,NULL,'Scoped transport',true,0,'server',true,'[]','[]',false)$$, user_id),
@@ -118,6 +119,7 @@ SELECT throws_ok(format(
     $$SELECT public.rule_config_template_create(%s,%s,'Scoped instantiation','[]','[]')$$, user_id, mailbox_id),
     '42501', 'global mail.pipeline permission required', scope_type || ' cannot instantiate a template through the admin route')
 FROM scoped_rules_admins;
+SELECT NOT EXISTS (SELECT FROM public.admin_audit_log WHERE id > :scoped_mark) AS scoped_audit_silent \gset
 
 -- 3. rule_dry_run evaluation
 SELECT id AS inbox_tag FROM tags WHERE mailbox_id = :mb_user AND name = 'Inbox' \gset
@@ -148,6 +150,329 @@ SELECT is(rule_dry_run(999999999), NULL::jsonb, 'rule_dry_run returns NULL for m
 -- Clean delete of transport rule by org-wide admin (non-admin blocked)
 SELECT is(rule_config_delete(:u_user, :tr_id), false, 'non-admin cannot delete transport rule');
 SELECT is(rule_config_delete(:u_admin, :tr_id), true, 'org-wide mail.pipeline admin can delete transport rule');
+
+-- #754 story 27, approved 2026-12-22. Only typed change metadata may enter
+-- the administrator ledger. Inspect every new event, including unexpected
+-- actions and null actors. Compare whole JSON values without printing payloads.
+-- The command under test always finishes before the assertion reads its rows.
+CREATE FUNCTION pg_temp.rule_audit_mark() RETURNS bigint LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(max(id), 0) FROM public.admin_audit_log
+$$;
+
+CREATE FUNCTION pg_temp.one_rule_event(
+    p_mark bigint, p_actor bigint, p_action text, p_type text, p_id bigint,
+    p_before jsonb, p_after jsonb
+) RETURNS boolean LANGUAGE sql STABLE AS $$
+    SELECT count(*) = 1 AND count(*) FILTER (
+        WHERE user_id = p_actor AND action = p_action
+          AND target_type = p_type AND target_id = p_id
+          AND occurred_at = transaction_timestamp()
+          AND ip IS NULL AND notes IS NULL AND checksum IS NOT NULL
+          AND before_state IS NOT DISTINCT FROM p_before
+          AND after_state IS NOT DISTINCT FROM p_after
+    ) = 1
+    FROM public.admin_audit_log WHERE id > p_mark
+$$;
+
+SELECT ok(:'scoped_audit_silent'::boolean, '754 OU and scope-set refusals append no SQL change event');
+
+-- mk_account shares a fixture domain. Use a distinct domain for the other owner.
+SELECT mk_auth_user('probe754-owner@authtest.local') AS foreign_actor \gset
+INSERT INTO public.mailboxes(id, user_id, domain_id, email, display_name, type, is_primary)
+SELECT nextval('mk_account_mb_seq'), id, domain_id, email, display_name, 'personal', true
+FROM public.users WHERE id = :foreign_actor
+RETURNING id AS foreign_mb \gset
+SELECT ok((SELECT domain_id <> :d_scoped AND user_id <> id FROM public.mailboxes
+           WHERE id = :foreign_mb AND user_id = :foreign_actor),
+    '754 fixtures separate the domains, actor IDs and mailbox IDs');
+
+-- Literal expectations come from the approved metadata contract, independently
+-- of the stored rule program and the current reducer projection.
+SELECT '{"mailbox_id":null,"is_transport_rule":true,"enabled":false,"priority":0}'::jsonb AS org_off,
+       '{"mailbox_id":null,"is_transport_rule":true,"enabled":true,"priority":7}'::jsonb AS org_on,
+       jsonb_build_object('mailbox_id', :mb_admin, 'is_transport_rule', false,
+                          'enabled', false, 'priority', 0) AS local_off,
+       jsonb_build_object('mailbox_id', :mb_admin, 'is_transport_rule', false,
+                          'enabled', true, 'priority', 0) AS local_on,
+       '{"enabled":true,"sort_order":0}'::jsonb AS template_default,
+       '{"enabled":false,"sort_order":7}'::jsonb AS template_edited,
+       '{"operator":"AND","conditions":[{"field":"subject","op":"contains","value":"probe754-leaf"}]}'::jsonb AS probe_conditions,
+       '[{"type":"forward_to","params":{"address":"probe754-bound@example.test"}}]'::jsonb AS probe_actions
+\gset
+
+UPDATE public.audit_policy SET level = 'lean' WHERE id = 1;
+SELECT pg_temp.rule_audit_mark() AS audit_start \gset
+SELECT public.rule_config_create(:u_admin, NULL, 'probe754-transport', false, 0, 'server', true,
+    :'probe_conditions', :'probe_actions', false) AS transport \gset
+SELECT ok(pg_temp.one_rule_event(:audit_start, :u_admin, 'rule_config_create', 'rule', :transport,
+    NULL, :'org_off'), '754 transport create records false, zero and JSON null mailbox at lean level');
+
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_config_update(:u_admin, :transport, NULL, 'probe754-renamed', true, 7,
+    NULL, NULL, NULL, NULL, NULL) AS edited \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_config_update', 'rule', :transport,
+    :'org_off', :'org_on'), '754 transport edit records only the locked and resulting metadata');
+SELECT ok(:'edited'::boolean AND (SELECT name = 'probe754-renamed' AND enabled AND priority = 7
+    AND conditions = :'probe_conditions'::jsonb AND actions = :'probe_actions'::jsonb
+    FROM public.rules WHERE id = :transport AND mailbox_id IS NULL AND is_transport_rule),
+    '754 authoritative rule retains its renamed title and nested program');
+
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_config_update(:u_admin, :transport, :mb_admin, NULL, false, 0,
+    NULL, false, NULL, NULL, NULL) AS converted \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_config_update', 'rule', :transport,
+    :'org_on', :'local_off'), '754 transport to personal conversion projects both scopes exactly');
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_config_update(:u_admin, :transport, 0, NULL, NULL, NULL,
+    NULL, true, NULL, NULL, NULL) AS promoted \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_config_update', 'rule', :transport,
+    :'local_off', :'org_off'), '754 personal to transport conversion preserves omitted false and zero');
+SELECT ok(:'converted'::boolean AND :'promoted'::boolean AND (
+    SELECT array_agg(action ORDER BY id) = ARRAY['rule.update','rule.delete']::text[]
+    FROM public.mailbox_audit_log WHERE mailbox_id = :mb_admin AND actor_user_id = :u_admin
+      AND details->>'rule_id' = :'transport'),
+    '754 both conversions retain the original mailbox history');
+
+-- Authorized organization provisioning differs from editing another owner's source.
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_config_create(:u_admin, :foreign_mb, 'probe754-provisioned', NULL, NULL,
+    'server', false, '[]', '[]', false) AS foreign_rule \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_config_create', 'rule', :foreign_rule, NULL,
+    jsonb_build_object('mailbox_id', :foreign_mb, 'is_transport_rule', false, 'enabled', true, 'priority', 0)),
+    '754 authorized provisioning names the destination mailbox and the actual admin actor');
+
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_create(:u_admin, 'probe754-template', 'probe754-description', 'forwarding',
+    '[{"field":"subject","op":"contains","value":"{{probe754key}}"}]', :'probe_actions',
+    '[{"key":"probe754key","type":"text","label":"probe754-label"}]', NULL, NULL) AS custom \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_create', 'rule_template', :custom,
+    NULL, :'template_default'), '754 template create records effective defaults without name or category');
+
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_create(:u_admin, 'probe754-disabled', NULL, 'general',
+    '[]', '[]', '[]', false, 0) AS disabled_template \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_create', 'rule_template', :disabled_template,
+    NULL, '{"enabled":false,"sort_order":0}'), '754 template create preserves explicit false and zero');
+
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_config_template_create(:u_admin, :mb_admin, 'probe754-copy',
+    :'probe_conditions', :'probe_actions') AS copy_id \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_config_template_create', 'rule', :copy_id,
+    NULL, jsonb_build_object('mailbox_id', :mb_admin, 'source', 'template')),
+    '754 template instantiation identifies the new rule and its fixed source');
+SELECT ok((SELECT name = 'probe754-copy' AND conditions = :'probe_conditions'::jsonb
+    AND actions = :'probe_actions'::jsonb FROM public.rules WHERE id = :copy_id AND mailbox_id = :mb_admin)
+    AND (SELECT count(*) = 1 FROM public.mailbox_audit_log WHERE mailbox_id = :mb_admin
+    AND actor_user_id = :u_admin AND action = 'rule.create' AND details = jsonb_build_object('rule_id', :copy_id)),
+    '754 bound programs and the independent owner audit survive instantiation');
+
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_update(:u_admin, :custom, NULL, NULL, false, NULL,
+    NULL, NULL, NULL, false, 7) AS reordered \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_update', 'rule_template', :custom,
+    :'template_default', :'template_edited'), '754 template update records actual old and new preferences');
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_update(:u_admin, :custom, 'probe754-edit', NULL, false, 'automation',
+    NULL, NULL, NULL, NULL, NULL) AS renamed \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_update', 'rule_template', :custom,
+    :'template_edited', :'template_edited'), '754 title and category edits keep equal projected sides');
+SELECT ok(:'reordered'::boolean AND :'renamed'::boolean AND (SELECT name = 'probe754-edit'
+    AND description = 'probe754-description' AND category = 'automation' AND NOT enabled AND sort_order = 7
+    AND conditions->0->>'value' = '{{probe754key}}' AND parameters->0->>'key' = 'probe754key'
+    AND actions = :'probe_actions'::jsonb FROM public.rule_templates WHERE id = :custom),
+    '754 template content, bindings and category remain in the authoritative template');
+
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_visibility_set(:u_admin, :custom, NULL, true) AS global_hide \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_visibility_set', 'rule_template', :custom,
+    NULL, '{"user_id":null,"hidden":true}'), '754 global visibility has SQL NULL before and JSON null user');
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_visibility_set(:u_admin, :custom, :foreign_actor, true) AS hide_user \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_visibility_set', 'rule_template', :custom,
+    NULL, jsonb_build_object('user_id', :foreign_actor, 'hidden', true)),
+    '754 visibility distinguishes the affected user from the administrator');
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_visibility_set(:u_admin, :custom, :foreign_actor, true) AS repeat_hide \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_visibility_set', 'rule_template', :custom,
+    NULL, jsonb_build_object('user_id', :foreign_actor, 'hidden', true))
+    AND (SELECT count(*) = 1 FROM public.rule_template_visibility
+         WHERE template_id = :custom AND user_id = :foreign_actor AND hidden),
+    '754 repeated hide keeps a single override and one event for this call');
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_visibility_set(:u_admin, :custom, :foreign_actor, false) AS show_user \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_visibility_set', 'rule_template', :custom,
+    NULL, jsonb_build_object('user_id', :foreign_actor, 'hidden', false)),
+    '754 removing a user override records false');
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_visibility_set(:u_admin, :custom, :foreign_actor, false) AS repeat_show \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_visibility_set', 'rule_template', :custom,
+    NULL, jsonb_build_object('user_id', :foreign_actor, 'hidden', false))
+    AND (SELECT count(*) = 1 AND bool_and(user_id IS NULL AND hidden) FROM public.rule_template_visibility
+         WHERE template_id = :custom),
+    '754 repeated show still audits once and preserves the global override');
+
+UPDATE public.audit_policy SET level = 'full' WHERE id = 1;
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_config_forwarding_save(:u_admin, :mb_admin, NULL, NULL,
+    'probe754-first@example.test', true)::bigint AS forwarding \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_config_create', 'rule', :forwarding,
+    NULL, :'local_on'), '754 full-level forwarding creation has just the delegated rule event');
+SELECT actions AS observed FROM public.rules WHERE id = :forwarding AND mailbox_id = :mb_admin \gset
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_config_forwarding_save(:u_admin, :mb_admin, :forwarding, :'observed',
+    'probe754-next@example.test', false) AS edit_result \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_config_update', 'rule', :forwarding,
+    :'local_on', :'local_on'), '754 forwarding edit excludes both destinations and the observed actions');
+SELECT actions AS replacement FROM public.rules WHERE id = :forwarding AND mailbox_id = :mb_admin \gset
+SELECT ok(:'edit_result' = :'forwarding'
+    AND :'observed'::jsonb = '[{"type":"forward_to","params":{"address":"probe754-first@example.test"}}]'::jsonb
+    AND :'replacement'::jsonb = '[{"type":"forward_to","params":{"address":"probe754-next@example.test"}},{"type":"discard"}]'::jsonb,
+    '754 the checked snapshot and replacement are distinct and the stored action order survives');
+
+-- Snapshot only synthetic fixture state. Rollbacks and denials must preserve
+-- the programs, visibility, scoped state counters, both audit streams and sync.
+CREATE TEMP VIEW rule754_effects AS SELECT
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM public.rules r
+     WHERE mailbox_id IN (:mb_admin, :foreign_mb) OR id = :transport
+        OR (is_transport_rule AND name LIKE 'probe754-%')) AS rules,
+    (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM public.rule_templates t
+     WHERE id = :custom OR name LIKE 'probe754-%') AS templates,
+    (SELECT jsonb_agg(to_jsonb(v) ORDER BY v.user_id) FROM public.rule_template_visibility v
+     WHERE template_id = :custom) AS visibility,
+    (SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id IN (:mb_admin, :foreign_mb)) AS owner_events,
+    public.entity_state(:mb_admin, 'Rule') AS owner_state,
+    public.entity_state(:foreign_mb, 'Rule') AS foreign_state,
+    (SELECT count(*) FROM public.notify_intents WHERE channel = 'sync'
+     AND payload IN ('mailbox:' || :mb_admin || ':0:Rule', 'mailbox:' || :foreign_mb || ':0:Rule')) AS bells,
+    (SELECT count(*) FROM public.admin_audit_log WHERE id > :audit_start) AS admin_events;
+CREATE TEMP TABLE rule754_prior AS TABLE rule754_effects;
+
+SELECT is(public.rule_config_update(:foreign_actor, :transport, NULL, 'probe754-denied',
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL), false, '754 foreign user cannot update a transport rule');
+SELECT is(public.rule_config_delete(:foreign_actor, :transport), false,
+    '754 foreign user cannot delete a transport rule');
+SELECT is(public.rule_config_update(:u_admin, :foreign_rule, NULL, 'probe754-denied',
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL), false, '754 foreign mailbox source edit stays refused');
+SELECT is(public.rule_config_delete(:u_admin, :foreign_rule), false,
+    '754 foreign mailbox source deletion stays refused');
+SELECT throws_ok(format($$SELECT public.rule_config_create(%s,NULL,'probe754-denied',true,0,
+    'server',true,'[]','[]',false)$$, :foreign_actor), '42501', 'global mail.pipeline permission required',
+    '754 foreign user cannot create a transport rule');
+SELECT throws_ok(format($$SELECT public.rule_config_template_create(%s,%s,'probe754-denied','[]','[]')$$,
+    :u_admin, :foreign_mb), 'BZ162', 'mailbox_id required for template instantiation',
+    '754 template copy requires the authenticated primary mailbox');
+SELECT throws_ok(format($$SELECT public.rule_template_create(%s,'probe754-denied',NULL,
+    'general','[]','[]','[]',true,0)$$, :foreign_actor), '42501', 'global mail.pipeline permission required',
+    '754 foreign user cannot create organization templates');
+SELECT throws_ok(format($$SELECT public.rule_template_update(%s,%s,'probe754-denied',NULL,
+    false,NULL,NULL,NULL,NULL,NULL,NULL)$$, :foreign_actor, :custom),
+    '42501', 'global mail.pipeline permission required', '754 foreign user cannot edit the template');
+SELECT throws_ok(format('SELECT public.rule_template_delete(%s,%s)', :foreign_actor, :custom),
+    '42501', 'global mail.pipeline permission required', '754 foreign user cannot delete the template');
+SELECT throws_ok(format('SELECT public.rule_template_visibility_set(%s,%s,%s,true)',
+    :foreign_actor, :custom, :u_admin), '42501', 'global mail.pipeline permission required',
+    '754 foreign user cannot change another user''s template visibility');
+SELECT is(public.rule_config_forwarding_save(:u_admin, :foreign_mb, NULL, NULL,
+    'probe754-denied@example.test', true), 'missing', '754 forwarding cannot target another owner');
+SELECT is(public.rule_config_forwarding_save(:u_admin, :mb_admin, :forwarding, :'observed',
+    'probe754-stale@example.test', true), 'conflict', '754 stale forwarding snapshot is rejected');
+SELECT is(public.rule_config_forwarding_save(:u_admin, :mb_admin, NULL, NULL, 'probe754-invalid', true),
+    'invalid', '754 malformed forwarding input is rejected');
+SELECT throws_ok(format($$SELECT public.rule_config_update(%s,%s,NULL,NULL,NULL,NULL,NULL,
+    NULL,NULL,'[{"type":"move_to"}]',NULL)$$, :u_admin, :transport), '22P02',
+    'move_to requires exactly one of folder or role', '754 invalid rule edit is rejected');
+SELECT ok((SELECT to_jsonb(a) = to_jsonb(b) FROM rule754_prior a CROSS JOIN rule754_effects b),
+    '754 rejected SQL commands emit no admin event and leave both mailboxes and templates unchanged');
+
+-- Reuse identical valid commands for late failure and successful staging.
+-- Every value interpolated below comes from this transaction's synthetic data.
+CREATE TEMP TABLE rule754_commands (seq int PRIMARY KEY, operation text, statement text);
+INSERT INTO rule754_commands VALUES
+(1, 'rule create', format($$SELECT public.rule_config_create(%s,NULL,'probe754-staged',
+    true,0,'server',true,'[]','[]',false)$$, :u_admin)),
+(2, 'rule update', format($$SELECT public.rule_config_update(%s,%s,NULL,'probe754-staged',
+    true,2,NULL,NULL,NULL,NULL,NULL)$$, :u_admin, :transport)),
+(3, 'rule delete', format('SELECT public.rule_config_delete(%s,%s)', :u_admin, :copy_id)),
+(4, 'template copy', format($$SELECT public.rule_config_template_create(%s,%s,'probe754-staged',
+    '[]','[]')$$, :u_admin, :mb_admin)),
+(5, 'template create', format($$SELECT public.rule_template_create(%s,'probe754-staged',NULL,
+    'general','[]','[]','[]',true,0)$$, :u_admin)),
+(6, 'template update', format('SELECT public.rule_template_update(%s,%s,NULL,NULL,false,
+    NULL,NULL,NULL,NULL,true,2)', :u_admin, :custom)),
+(7, 'visibility', format('SELECT public.rule_template_visibility_set(%s,%s,NULL,false)', :u_admin, :custom)),
+(8, 'template delete', format('SELECT public.rule_template_delete(%s,%s)', :u_admin, :custom)),
+(9, 'forwarding create', format($$SELECT public.rule_config_forwarding_save(%s,%s,NULL,NULL,
+    'probe754-staged@example.test',true)$$, :u_admin, :mb_admin)),
+(10, 'forwarding edit', format($$SELECT public.rule_config_forwarding_save(%s,%s,%s,%L,
+    'probe754-staged@example.test',true)$$, :u_admin, :mb_admin, :forwarding, :'replacement'));
+
+CREATE FUNCTION pg_temp.rule754_reject_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'synthetic rule audit failure';
+END;
+$$;
+CREATE TRIGGER rule754_reject_audit BEFORE INSERT ON public.admin_audit_log
+FOR EACH ROW EXECUTE FUNCTION pg_temp.rule754_reject_audit();
+SELECT throws_ok(statement, 'P0001', 'synthetic rule audit failure',
+    '754 core audit failure aborts ' || operation) FROM rule754_commands ORDER BY seq;
+DROP TRIGGER rule754_reject_audit ON public.admin_audit_log;
+SELECT ok((SELECT to_jsonb(a) = to_jsonb(b) FROM rule754_prior a CROSS JOIN rule754_effects b),
+    '754 an audit error leaves no rule, template, cascade, state or bell changes');
+
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SAVEPOINT rule754_staging;
+DO $stage$
+DECLARE
+    v_statement text;
+BEGIN
+    FOR v_statement IN SELECT statement FROM rule754_commands ORDER BY seq LOOP
+        EXECUTE v_statement;
+    END LOOP;
+END;
+$stage$;
+SELECT array_agg(action ORDER BY id) IS NOT DISTINCT FROM ARRAY[
+    'rule_config_create','rule_config_update','rule_config_delete','rule_config_template_create',
+    'rule_template_create','rule_template_update','rule_template_visibility_set','rule_template_delete',
+    'rule_config_create','rule_config_update'
+]::text[] AS staged_in_order FROM public.admin_audit_log WHERE id > :mark \gset
+ROLLBACK TO rule754_staging;
+RELEASE SAVEPOINT rule754_staging;
+SELECT ok(:'staged_in_order'::boolean, '754 all ten writers stage their expected events in order after recovery');
+SELECT ok((SELECT to_jsonb(a) = to_jsonb(b) FROM rule754_prior a CROSS JOIN rule754_effects b),
+    '754 savepoint rollback restores the exact prior state including visibility and both audit streams');
+
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_template_delete(:u_admin, :custom) AS deleted_template \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_template_delete', 'rule_template', :custom,
+    :'template_edited', NULL), '754 template deletion projects actual preferences and SQL NULL after');
+SELECT ok(:'deleted_template'::boolean AND NOT EXISTS (
+    SELECT FROM public.rule_template_visibility WHERE template_id = :custom),
+    '754 custom template deletion removes its visibility override');
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_config_delete(:u_admin, :copy_id) AS deleted_copy \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_config_delete', 'rule', :copy_id,
+    jsonb_build_object('mailbox_id', :mb_admin, 'is_transport_rule', false), NULL),
+    '754 mailbox deletion retains only its previous scope');
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT public.rule_config_delete(:u_admin, :transport) AS deleted_transport \gset
+SELECT ok(pg_temp.one_rule_event(:mark, :u_admin, 'rule_config_delete', 'rule', :transport,
+    '{"mailbox_id":null,"is_transport_rule":true}', NULL),
+    '754 transport deletion has JSON null mailbox and SQL NULL after');
+SELECT ok(:'deleted_copy'::boolean AND :'deleted_transport'::boolean AND NOT EXISTS (
+    SELECT FROM public.rules WHERE id IN (:copy_id, :transport)), '754 both deleted rules are gone');
+SELECT pg_temp.rule_audit_mark() AS mark \gset
+SELECT is(public.rule_config_delete(:u_admin, :transport), false, '754 repeated rule deletion is refused');
+SELECT is(public.rule_template_delete(:u_admin, :custom), false, '754 repeated template deletion is refused');
+SELECT is(pg_temp.rule_audit_mark(), :mark::bigint, '754 repeated deletions leave the ledger unchanged');
+
+SELECT ok(NOT EXISTS (
+    SELECT FROM public.admin_audit_log a WHERE id > :audit_start
+      AND (to_jsonb(a)::text LIKE '%probe754%' OR to_jsonb(a)::text LIKE '%Forward incoming mail%'
+           OR to_jsonb(a)::text LIKE '%@%' OR to_jsonb(a)::text LIKE '%"category"%')
+), '754 neither raw synthetic markers nor forwarding names, addresses or categories enter any new row');
+SELECT ok((SELECT count(*) = 20 AND bool_and(valid IS TRUE)
+           FROM public.verify_audit_chain(:audit_start::bigint + 1, NULL)),
+    '754 all 20 new events remain attributable and verify after refusals and rollback');
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -32,6 +32,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { userTags, buildTagTree } from '$lib/stores/tagHelpers';
 	import type { Mailbox, SavedSearch } from '$lib/types/jmap';
+	import { mailIdentity } from '$lib/mail/identity';
 	import type { DelegatedAccount } from '$lib/jmap/client';
 
 	type Hue = (typeof TAG_COLORS)[number];
@@ -69,6 +70,8 @@
 		/** #13 shared-mailbox use-surface: every MAIL-delegated mailbox (session
 		 *  accounts other than the caller's own). Renders the SHARED MAILBOXES
 		 *  section only when non-empty. */
+		primaryEmail?: string;
+		primaryId?: string;
 		sharedMailboxes?: DelegatedAccount[];
 		/** Open a shared mailbox's workspace (/inbox?mbx=<id>) intent. */
 		onSelectShared?: (id: string) => void;
@@ -115,6 +118,8 @@
 		onSelectSaved = () => {},
 		onDeleteSaved = () => {},
 		isDeletingSaved = () => false,
+		primaryEmail = '',
+		primaryId = '',
 		sharedMailboxes = [],
 		onSelectShared = () => {},
 		sharedContext = false,
@@ -127,6 +132,28 @@
 		inDrawer = false,
 		activeSavedId = null,
 	}: Props = $props();
+
+	const switcherId = $props.id();
+	const primary = $derived(mailIdentity('primary', primaryId, primaryEmail));
+	const scope = $derived(sharedContext ? mailIdentity('shared', activeSharedId ?? '', sharedName) : primary);
+	const choices = $derived([
+		{ ...primary, id: null, address: primaryEmail },
+		...sharedMailboxes.map(acct => ({ ...mailIdentity('shared', acct.id, acct.name), id: acct.id, address: acct.name }))
+	]);
+
+	function moveFocus(event: KeyboardEvent) {
+		const group = (event.currentTarget as HTMLButtonElement).parentElement;
+		if (!group) return;
+		const buttons = [...group.querySelectorAll('button')];
+		const index = buttons.indexOf(event.currentTarget as HTMLButtonElement);
+		if (index < 0) return;
+		const next = event.key === 'ArrowDown' ? index + 1 : event.key === 'ArrowUp' ? index - 1
+			: event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : null;
+		if (next === null) return;
+		event.preventDefault();
+		event.stopPropagation();
+		buttons[(next + buttons.length) % buttons.length].focus();
+	}
 
 	/** The 4 views a shared-mailbox workspace exposes (#13 design pin). */
 	let visibleViews = $derived(
@@ -229,16 +256,22 @@
 	     header block (shared mailbox name + a "Shared" badge + a back-to-my-mail
 	     X). Signal 2 is the page's persistent info strip; signal 3 is the
 	     compose From Select — three REDUNDANT signals per the design pin. -->
-	{#if sharedContext}
-		<div class="sj-mail-sidebar__shared-header">
+	{#if sharedMailboxes.length > 0}
+		<div class="sj-mail-sidebar__shared-header" data-identity={scope.key}>
 			<div class="sj-mail-sidebar__shared-header-row">
-				<Icon name="Users" size={15} />
-				<span class="sj-mail-sidebar__shared-name">{sharedName}</span>
-				<IconButton label={t('inbox.shared.back')} size="sm" onclick={onBackToMyMail}>
-					<Icon name="X" size={14} />
-				</IconButton>
+				<span class="sj-mail-sidebar__shared-name">{sharedContext ? sharedName : primaryEmail}</span>
+				{#if sharedContext}
+					<IconButton label={t('inbox.shared.back')} size="sm" onclick={onBackToMyMail}>
+						<Icon name="X" size={14} />
+					</IconButton>
+				{/if}
 			</div>
-			<span class="sj-mail-sidebar__shared-badge">{t('inbox.shared.badge')}</span>
+			<div class="sj-mail-sidebar__scope">
+				<span class="sj-mail-sidebar__shared-badge">{sharedContext ? t('inbox.shared.badge') : scope.title}</span>
+				{#if sharedContext ? activeSharedId : primaryId}
+					<span>{sharedContext ? activeSharedId : primaryId}</span>
+				{/if}
+			</div>
 		</div>
 	{/if}
 
@@ -366,17 +399,27 @@
 		{/if}
 	{/if}
 
-	<!-- SHARED MAILBOXES (#13 use-surface) — renders only with ≥1 MAIL delegate
-	     grant. Each row opens that mailbox's workspace at /inbox?mbx=<id>. -->
 	{#if sharedMailboxes.length > 0}
-		<div class="sj-mail-sidebar__tags-header">
-			<span>{t('inbox.shared.section')}</span>
+		<div class="sj-mail-sidebar__accounts">
+			<div class="sj-mail-sidebar__tags-header">{t('inbox.shared.section')}</div>
+			<div role="group" aria-label={t('mail_scope.switch')}>
+				{#each choices as choice, index (choice.key)}
+					{@const rowId = `${switcherId}-mailbox-${index}`}
+					<button type="button" data-identity={choice.key} onkeydown={moveFocus}
+						aria-labelledby={rowId} aria-describedby={rowId + '-scope'}
+						aria-current={choice.id === activeSharedId ? 'true' : undefined}
+						onclick={() => {
+							if (choice.id === activeSharedId) return;
+							if (choice.id === null) onBackToMyMail();
+							else onSelectShared(choice.id);
+						}}>
+						<span id={rowId}>{choice.address}</span>
+						<span id={rowId + '-scope'} class="sj-mail-sidebar__description">{choice.description}</span>
+					</button>
+				{/each}
+			</div>
+			<p>{t('mail_scope.notice')}</p>
 		</div>
-		{#each sharedMailboxes as acct (acct.id)}
-			<SidebarItem label={acct.name} active={acct.id === activeSharedId} onclick={() => onSelectShared(acct.id)}>
-				{#snippet icon()}<Icon name="Users" size={16} />{/snippet}
-			</SidebarItem>
-		{/each}
 	{/if}
 </nav>
 
@@ -435,13 +478,65 @@
 		min-width: 0;
 		font-size: var(--text-sm);
 		font-weight: 600;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
+	}
+	.sj-mail-sidebar__scope {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		overflow-wrap: anywhere;
+		font-size: var(--text-sm);
+	}
+	.sj-mail-sidebar__description {
+		display: block;
+		font-weight: var(--weight-medium);
+	}
+	.sj-mail-sidebar__accounts {
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		overflow-wrap: anywhere;
+	}
+	.sj-mail-sidebar__accounts button {
+		display: block;
+		width: 100%;
+		min-height: var(--sidebar-item-height);
+		padding: var(--space-2);
+		border: 1px solid transparent;
+		border-radius: var(--radius-sm);
+		background: transparent;
+		font: inherit;
+		color: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.sj-mail-sidebar__accounts button:hover { background: var(--surface-hover); }
+	.sj-mail-sidebar__accounts button:active { background: var(--surface-pressed); }
+	.sj-mail-sidebar__accounts button[aria-current] {
+		font-weight: var(--weight-medium);
+		background: var(--surface-selected);
+		color: var(--accent-fg-on-subtle);
+		border-inline-start-color: var(--accent);
+	}
+	.sj-mail-sidebar__accounts button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.sj-mail-sidebar__accounts button { min-height: var(--touch-target-min); }
+	}
+
+	@media (forced-colors: active) {
+		.sj-mail-sidebar__accounts button { border-color: ButtonBorder; }
+		.sj-mail-sidebar__accounts button[aria-current] {
+			border-color: Highlight;
+			background: Highlight;
+			color: HighlightText;
+			forced-color-adjust: none;
+		}
+		.sj-mail-sidebar__accounts button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 	}
 	.sj-mail-sidebar__shared-badge {
 		align-self: flex-start;
-		font-size: var(--text-2xs);
+		font-size: var(--text-sm);
+		overflow-wrap: anywhere;
 		font-weight: 600;
 		letter-spacing: var(--tracking-caps);
 		text-transform: uppercase;

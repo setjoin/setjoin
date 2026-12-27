@@ -208,6 +208,7 @@ const CANONICAL_HEADER_NAMES: Record<string, string> = {
 	accept: 'Accept',
 	'content-type': 'Content-Type',
 	'idempotency-key': 'Idempotency-Key',
+	'if-match': 'If-Match',
 	range: 'Range',
 	'x-audit-reason': 'X-Audit-Reason',
 	'x-captcha-answer': 'X-Captcha-Answer',

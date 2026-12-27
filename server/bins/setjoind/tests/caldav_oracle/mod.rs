@@ -177,6 +177,12 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
         {
             owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,description,location,start_at,end_at,status,etag) VALUES(2,{CAL},'cal4-event','CAL4 café, planning','first\nsecond','Room; A','2026-12-01T09:00:00Z','2026-12-01T10:00:00Z','confirmed','cal4-etag')")).await?;
         }
+        if route == "freebusy" && label == "unknown-zone" {
+            owner.execute(
+                "UPDATE calendar_events SET timezone='Invalid/Zone' WHERE id=2 AND calendar_id=$1",
+                &[&CAL],
+            ).await?;
+        }
         if route == "delete" {
             let target = if label == "cross-tenant" { OTHER } else { CAL };
             owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag) VALUES(9942690,{target},'cal4-delete','Delete me','2100-01-02T10:00:00Z','2100-01-02T11:00:00Z','cal4-existing')")).await?;
@@ -228,7 +234,7 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             let body = if fault == Some("read-busy") {
                 "RAISE EXCEPTION 'calendar unavailable'"
             } else {
-                r#"RETURN jsonb_build_array(jsonb_build_object('userId', p_user_ids[1]::text,
+                r#"RETURN jsonb_build_array(jsonb_build_object('state','known','userId', p_user_ids[1]::text,
                    'intervals', '[
                        {"status":"busy","start":"2026-12-01T09:00:00Z","end":"2026-12-01T10:00:00Z"},
                        {"status":"busy","start":"2026-12-01T11:00:00Z","end":"2026-12-01T12:00:00Z[UTC]"}

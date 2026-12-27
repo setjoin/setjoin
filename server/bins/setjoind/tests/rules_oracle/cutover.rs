@@ -1,4 +1,5 @@
-use crate::common::{self, BoxError, TestBody};
+use super::edge_expectations::audit;
+use crate::common::{self, rule_audit, BoxError, TestBody};
 use bytes::Bytes;
 use futures_util::{stream, FutureExt as _};
 use http_body_util::{BodyExt as _, StreamBody};
@@ -252,12 +253,9 @@ pub async fn run() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("rules833-cutover") else {
         return Ok(());
     };
-    let owner = db.connect().await?;
+    let mut owner = db.connect().await?;
     let receipts = crate::common::operation_receipts(&owner).await?;
-    let started: String = owner
-        .query_one("SELECT clock_timestamp()::text", &[])
-        .await?
-        .get(0);
+    let started = rule_audit::Window::open(&owner).await?;
     let account = fixture::account(&owner, "rules833-owner").await?;
     let scoped = fixture::account(&owner, "rules833-scoped").await?;
     let roles = [
@@ -397,11 +395,24 @@ pub async fn run() -> Result<(), BoxError> {
         assert_eq!(row.get::<_, Vec<String>>(1), ["rule.create", "rule.delete", "rule.retro_apply", "rule.update", "rule.update", "rule.update"]);
 
         let fwd = "/api/admin/rules?forwarding=1";
+        let mixed = rule_audit::Window::open(&owner).await?;
         admin.json("POST", &format!("{fwd}&from_template=1"), json!({"address":"desk@internal"}))
             .await?.problem(400)?;
+        mixed.check(&owner, &[]).await?;
+        let create = rule_audit::Window::open(&owner).await?;
         let created = admin.json("POST", fwd, json!({"address":"desk@internal","keepOriginal":false})).await?;
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
         let forwarding = created.body["id"].as_i64().ok_or("missing forwarding id")?;
+        let enabled = json!({
+            "mailbox_id":account.mailbox, "is_transport_rule":false, "enabled":true, "priority":0
+        });
+        let disabled = json!({
+            "mailbox_id":account.mailbox, "is_transport_rule":false, "enabled":false, "priority":0
+        });
+        let event = |action, before, after| {
+            audit(account.user, action, "rule", forwarding, before, after)
+        };
+        create.check(&owner, &[event("rule_config_create", Value::Null, enabled.clone())]).await?;
         let list = admin.send("GET", fwd, common::full("")).await?;
         assert_eq!(list.headers["x-setjoin-manage-forwarding"], "true");
         let rule = list.body.as_array().ok_or("forwarding list")?.iter()
@@ -409,10 +420,18 @@ pub async fn run() -> Result<(), BoxError> {
         assert_eq!(rule["forwardingKeepOriginal"], false);
         let edit = json!({"address":"next@internal","keepOriginal":true,"observedActions":rule["actions"]});
         let admin_path = format!("/api/admin/rules/{forwarding}");
+        let patch = rule_audit::Window::open(&owner).await?;
         assert_eq!(admin.json("PATCH", &admin_path, edit.clone()).await?.status, StatusCode::NO_CONTENT);
+        patch.check(&owner, &[event("rule_config_update", enabled.clone(), enabled.clone())]).await?;
+        let stale = rule_audit::Window::open(&owner).await?;
         admin.json("PATCH", &admin_path, edit).await?.problem(409)?;
+        stale.check(&owner, &[]).await?;
+        let disable = rule_audit::Window::open(&owner).await?;
         assert_eq!(admin.json("PUT", &admin_path, json!({"enabled":false})).await?.status, StatusCode::NO_CONTENT);
+        disable.check(&owner, &[event("rule_config_update", enabled, disabled)]).await?;
+        let invalid = rule_audit::Window::open(&owner).await?;
         personal.json("PUT", &format!("/api/settings/rules/{forwarding}"), json!({"enabled":true})).await?.problem(400)?;
+        invalid.check(&owner, &[]).await?;
         let audit_count: i64 = owner.query_one(
             "SELECT count(*) FROM public.admin_audit_log WHERE user_id=$1 AND target_type='rule' AND target_id=$2",
             &[&account.user, &forwarding],
@@ -478,7 +497,11 @@ pub async fn run() -> Result<(), BoxError> {
             "actions":[{"type":"mark_read"}]
         });
         let templates = "/api/admin/rule-templates";
+        let create_window = rule_audit::Window::open(&owner).await?;
         scoped_admin.json("POST", templates, template.clone()).await?.problem(403)?;
+        let create_denial = create_window.check(&owner, &[
+            rule_audit::denied(scoped.user, "rule_template", "create"),
+        ]).await;
         let created = admin.bounded_admin_write(
             &owner, account.user, &template_name, "POST", templates, &template,
         ).await?;
@@ -517,7 +540,11 @@ pub async fn run() -> Result<(), BoxError> {
         let list = personal.send("GET", "/api/settings/rule-templates", common::full("")).await?;
         assert_eq!(list.status, StatusCode::OK);
         assert!(visible(&list.body), "per-user visibility takes precedence over the global override");
+        let visibility_window = rule_audit::Window::open(&owner).await?;
         scoped_admin.json("POST", &format!("{target}/visibility"), json!({"hidden":true})).await?.problem(403)?;
+        let visibility_denial = visibility_window.check(&owner, &[
+            rule_audit::denied(scoped.user, "rule_template", "visibility_set"),
+        ]).await;
         let toggle = admin.bounded_admin_write(
             &owner, account.user, &template_name, "PUT", &target,
             &json!({"enabled":false,"sortOrder":0}),
@@ -552,7 +579,17 @@ pub async fn run() -> Result<(), BoxError> {
             "UPDATE public.admin_role_groups SET permissions=ARRAY['mail.pipeline','mail.security']
              WHERE name IN ($1,$2)", &[&roles[0], &roles[1]],
         ).await?;
+        let previews = rule_audit::Window::open(&owner).await?;
         check_unsaved_previews(&owner, account.mailbox, &personal, &admin, &scoped_admin).await?;
+        let preview_events = previews.check(&owner, &[
+            rule_audit::denied(scoped.user, "transport_policy", "replay"),
+            rule_audit::access(account.user, "rules.admin_replay"),
+            rule_audit::denied(scoped.user, "dlp_policy", "replay"),
+            rule_audit::access(account.user, "dlp.admin_replay"),
+        ]).await;
+        create_denial?;
+        visibility_denial?;
+        preview_events?;
         Ok::<(), BoxError>(())
     }).catch_unwind().await;
 
@@ -595,16 +632,13 @@ pub async fn run() -> Result<(), BoxError> {
             &[&roles[0], &roles[1]],
         )
         .await?;
-    owner
-        .batch_execute(&format!(
-            "BEGIN; SET LOCAL session_replication_role=replica;
-        DELETE FROM public.admin_audit_log WHERE user_id IN ({},{})
-          OR (action='console.denied' AND occurred_at >= '{}'::timestamptz
-              AND before_state->>'actor'='x@test' AND notes LIKE '/admin/rule-templates%');
-        COMMIT;",
-            account.user, scoped.user, started
-        ))
-        .await?;
+    rule_audit::remove(
+        &mut owner,
+        started.last,
+        &[account.user, scoped.user],
+        "x@test",
+    )
+    .await?;
     assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     for account in [&account, &scoped] {
         fixture::remove(&owner, account).await?;

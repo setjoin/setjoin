@@ -13,7 +13,7 @@ for operator database access. Server-family dependencies belong in the server.
   `approval`, `role`, plus `login` and `logout` (credential configuration).
 - #354: direct DB (`schema`, `bootstrap-admin`, `scim`, `smime`, `push`, `sources`).
 - #355: `backup`, `backup-db`, `restore`, backup worker and release replacement.
-- #355 also owns all offline tools: `dane`, `entitlement`, `exchange-a0`, `exchange`.
+- #355 also owns offline tools: `dane`, `entitlement`, `exchange-a0`, `exchange`.
 
 ## API and operator configuration
 
@@ -191,6 +191,45 @@ APNs and Web Push to those peers. Ordinary builds ignore both fixture
 environment variables. Keep the no-override URL refusal, empty VAPID public
 key parameter and existing `mailto:` prefix behavior covered.
 
+## Office copy inspection (#992)
+
+Run `mailctl office inspect facts.json copy.docx` before opening an approved
+synthetic copy. Supply an independent snapshot of the original version and
+current permissions. The command never retrieves credentials, launches an
+editor or writes a file. The snapshot is advisory and cannot authorize a save.
+
+The UTF-8 JSON file (16 KiB maximum) must use the named objects shown below.
+Positional arrays, duplicate keys and unknown fields are rejected at every level.
+Both inputs must be regular files. Inspection rejects symlinks at the final
+path component and checks the opened file against the original device and inode.
+Replace the digest placeholder with the original's recorded 64 hex digits
+and use its actual size in bytes.
+
+```json
+{
+  "original": {"spaceId": 7, "nodeId": 42, "versionId": 9, "contentSha256": "<recorded SHA-256>"},
+  "displayName": "synthetic.docx",
+  "declaredMime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "declaredSize": 1234,
+  "permissions": {"read": "allowed", "edit": "denied", "download": "unknown"}
+}
+```
+
+Use `allowed`, `denied` or `unknown` for each permission. Without confirmed
+read access the copy is never opened. JSON output identifies the original,
+detected format and generation, [package support](../../crates/mime/DOX.md#office-package-preflight-992),
+reasons and permitted fallback suggestions. Exit 0 means package-level
+`editable`. The selected editor may further restrict support. Exit 2 means
+`read_only`, `external_required` or `blocked`. Exit 1 means inspection failed,
+including nonregular inputs and copies over 20 MiB. Never treat an error as
+approval. Preserve the original and save edits only to a new version after
+checking live authority and the base again.
+
+Run `cargo test --locked -p setjoin-mailctl --test suite_misc strict_json_responses_and_requests`
+on a GitHub-hosted Linux runner. The process fixture checks all four outcomes,
+byte preservation and rejection of symlinks and oversized files for both inputs.
+Native Office LTSC 2024 comparison remains pending.
+
 ## Offline tools (#355)
 
 Offline dispatch creates no API client or database connection. DANE uses the
@@ -325,7 +364,9 @@ The [calendar fixture](tests/calendar_schedule_upgrade.py) also compares V007
 and V008 predecessors against the [canonical window and availability functions](../../../sql/DOX.md#scheduling-windows).
 The historical path restores the V007 slot body only for that prefix and
 removes the newer reader from these two empty disposable predecessors.
-The replay path keeps already installed current definitions. Both paths
+For prefixes before V019 the replay path installs the exact V008 and V009
+definitions admitted by the historical digest checks. After V019 the same
+checks compare installed bodies with current reducer sources. Both paths
 check the function identities, bodies and execution privileges before
 ledger insertion, after rollback, after apply and on the next no-op.
 
@@ -355,3 +396,14 @@ pre-ledger failure, rollback, successful apply and subsequent no-op.
 [Admission probes](tests/all_mail_admission.py) use a disposable database and
 roll back each case. Each negative case must reach the migration and match
 its expected refusal. A failed setup or changed catalog fails the test.
+
+### Rule audit rehearsal
+
+The V010 preimage checks [V011 rule audit metadata](../../../sql/DOX.md#rule-audit-metadata-v011)
+against both the [pinned predecessor](tests/v010_rule_audit_predecessor.sql) and
+the current reducer bodies. [The upgrade fixture](tests/rule_audit_upgrade.py)
+verifies OID invariance, descriptors, and grants across all 7 routines and tests
+pre-ledger failure, rollback, apply, and replay no-op. [Admission probes](tests/rule_audit_admission.py)
+exercise fresh-bootstrap and installed-owner negative refusals (including
+prosrc hash drift) on a disposable database. Metadata leak coverage lives in
+`sql/tests/rules_wave4c.pg` (canary scan and 20-event chain check).

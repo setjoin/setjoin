@@ -6,17 +6,49 @@
 //! JSON strings use standard JSON escaping. Clients read named fields.
 #![forbid(unsafe_code)]
 pub mod access_reviews;
+pub mod address_book_policy;
+pub mod admin_api_ip_allow_guard;
+pub mod admin_api_ip_allowlist_guard;
+pub mod admin_api_key_scope_cap_guard;
+pub mod admin_audit_retention_guard;
+pub mod admin_audit_sink_pin_guard;
+pub mod admin_breakglass_alert_pin_guard;
+pub mod admin_breakglass_notify_pin_guard;
+pub mod admin_consent_grant_pin_guard;
+pub mod admin_emergency_rotate_guard;
+pub mod admin_jit_approval_ttl_guard;
+pub mod admin_jit_elevation_cap_guard;
+pub mod admin_jit_elevation_ttl_guard;
+pub mod admin_role_assign_cap_guard;
+pub mod admin_role_elevation_quorum_guard;
+pub mod admin_role_expiry_guard;
+pub mod admin_role_expiry_sweep_guard;
+pub mod admin_session_geo_pin_guard;
+pub mod admin_session_idle_pin_guard;
+pub mod api_key_rotation_guard;
+pub mod api_key_scope_floor_guard;
+pub mod audit_export_scope_guard;
+pub mod break_glass_account_guard;
+pub mod break_glass_use_guard;
 pub mod idv2;
 pub mod idv2_ops;
 pub mod idv2_source;
 pub mod idv2_transitions;
 pub mod idv2_upgrade;
 pub mod idv2_writes;
+pub mod just_in_time_approval_guard;
 pub mod lifecycle;
+pub mod mfa_exemption_policy_guard;
 pub mod org_policies;
+pub mod password_policy_floor_guard;
+pub mod privilege_escalation_guard;
+pub mod role_assign_quorum_guard;
 pub mod roles;
 pub mod scope_sets;
+pub mod service_acct_scopes_guard;
+pub mod service_principal_cert_pin_guard;
 pub mod sod;
+pub mod sod_matrix_change_guard;
 pub mod sql;
 
 /// Static typed SQL contract catalog for `setjoin-admin-identity` (#546d).
@@ -51,8 +83,8 @@ pub const SIGN_IN: [&str; 5] = [
     "audit.read",
 ];
 pub const USERS_CREATE: [&str; 1] = ["users.create"];
-pub const APPS: [&str; 7] = [
-    "mail", "calendar", "contacts", "tasks", "chat", "drive", "meet",
+pub const APPS: [&str; 8] = [
+    "mail", "calendar", "contacts", "tasks", "chat", "drive", "meet", "notes",
 ];
 
 pub(crate) fn invalid() -> StatementFailure {

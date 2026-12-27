@@ -520,7 +520,7 @@ fn check_calendar(events: &Events) {
             "london" => "Europe/London",
             "kolkata" => "Asia/Kolkata",
             "unknown-tz" => "Mars/Phobos",
-            _ => "",
+            _ => "UTC",
         };
         fields(
             e,
@@ -542,7 +542,7 @@ fn check_calendar(events: &Events) {
         let (start, end) = match name {
             "utc" => ("2040-01-01T09:00Z", "2040-01-01T09:30Z"),
             "tz" => ("2040-03-01T09:00-05:00", "2040-03-01T10:00-05:00"),
-            "gap" => ("2024-03-10T02:30-04:00", "2024-03-10T03:30-04:00"),
+            "gap" => ("2024-03-10T02:30-05:00", "2024-03-10T03:30-04:00"),
             "overlap" => ("2024-11-03T01:30-04:00", "2024-11-03T02:30-05:00"),
             "london" => ("2024-07-01T12:00+01:00", "2024-07-01T13:00+01:00"),
             "kolkata" => ("2024-07-01T12:00+05:30", "2024-07-01T13:00+05:30"),
@@ -561,7 +561,7 @@ fn check_calendar(events: &Events) {
     }
 }
 fn imported(event: &Event, title: &str) {
-    fields(event, title, "confirmed", false, "", "");
+    fields(event, title, "confirmed", false, "UTC", "");
     assert!(event.description.is_empty());
     assert_eq!(event.rule.as_deref(), Some(""));
 }

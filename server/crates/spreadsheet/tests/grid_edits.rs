@@ -781,14 +781,26 @@ fn rejected_grid_edits_are_atomic_and_keep_the_original_bytes() {
         true,
     );
 
-    // Spill and R1C1 reference shapes are outside the translation profile:
-    // the edit is refused and the model is not touched.
+    // Single-cell spill references translate while preserving `#`; range spill
+    // syntax and R1C1 reference shapes are outside the translation profile:
     let mut spill = Workbook::with_sheet_name("S").expect("fresh sheet");
     spill
         .set_formula(0, a1("C1"), "A1#")
         .expect("set spill formula");
-    assert_rejected_without_mutation(&mut spill, |wb| wb.insert_rows(0, 1, 1), true);
-    assert_rejected_without_mutation(&mut spill, |wb| wb.delete_columns(0, 1, 1), true);
+    spill
+        .insert_rows(0, 1, 1)
+        .expect("insert shifts A1# to A2#");
+    assert_formula(&spill, 0, "C2", "A2#");
+    spill
+        .delete_columns(0, 1, 1)
+        .expect("deleting anchor turns A2# into #REF!");
+    assert_formula(&spill, 0, "B2", "#REF!");
+
+    let mut range_spill = Workbook::with_sheet_name("S").expect("fresh sheet");
+    range_spill
+        .set_formula(0, a1("C1"), "SUM(A1:B2#)")
+        .expect("set range spill formula");
+    assert_rejected_without_mutation(&mut range_spill, |wb| wb.insert_rows(0, 1, 1), true);
 
     let mut r1c1 = Workbook::with_sheet_name("S").expect("fresh sheet");
     r1c1.set_formula(0, a1("C1"), "R1C1+1")

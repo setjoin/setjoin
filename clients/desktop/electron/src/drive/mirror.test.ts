@@ -2,7 +2,7 @@ import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, wri
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CHUNK_SIZE, SHA256_EMPTY, type LocalChange, type MirrorContentStore, type NodeMeta } from '../../../../../webmail/src/lib/drive/sync/types.js';
 import { applySchema, SqlMirrorIndex } from '../../../../../webmail/src/lib/drive/sync/schema.js';
 import { memDb } from '../../../../../webmail/src/lib/drive/sync/schema.test.js';
@@ -93,6 +93,27 @@ describe('FolderMirror', () => {
 	});
 	afterEach(async () => {
 		await rm(dir, { recursive: true, force: true });
+	});
+
+	it('denies unapproved heads before collision handling and never uploads the root marker', async () => {
+		const name = 'existing.txt';
+		await seedNode(index, { nodeId: 1, name });
+		await writeFile(path.join(dir, name), 'original');
+		await writeFile(path.join(dir, '.setjoin-sync-root.json'), 'private');
+		const mirror = new FolderMirror({
+			root: dir, spaceId: SPACE, http: fakeHttp(), index,
+			selection: {
+				root: dir, refresh: async () => {}, includes: () => false,
+				check: async () => { throw new Error('denied'); },
+			},
+		});
+		await expect(mirror.putLocal(1, { headVersionId: 7, size: 0, contentSha256: SHA256_EMPTY })).rejects.toThrow('denied');
+		await expect(mirror.materializeVersion(8, 'branch', SHA256_EMPTY, 0)).rejects.toThrow();
+		expect((await readdir(dir)).sort()).toEqual(['.setjoin-sync-root.json', name]);
+		expect(await readFile(path.join(dir, name), 'utf8')).toBe('original');
+		const lookup = vi.spyOn(index, 'findByPathCI');
+		await mirror.scanLocal();
+		expect(lookup.mock.calls).toEqual([[SPACE, name]]);
 	});
 
 	it('putLocal is crash-safe: a throw mid-download leaves no visible file; re-run completes', async () => {
