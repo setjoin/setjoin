@@ -3,6 +3,8 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { page } from '$app/state';
+	import { firstEnabledApp } from '$lib/stores/session';
+	import { homeLabelFor } from '$lib/nav/pageTitle';
 	import { goto } from '$app/navigation';
 	import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client';
 	import { buildLoginHrefWithReturnTo } from '$lib/auth/returnTo';
@@ -67,7 +69,7 @@
 		Number.isFinite(expiresAtMs) ? Math.max(0, Math.floor((expiresAtMs - nowMs) / 1000)) : 0
 	);
 	let isExpiredClient = $derived(
-		preview?.status === 'pending' && Number.isFinite(expiresAtMs) && remainingSeconds <= 0
+		preview?.status === 'pending' && remainingSeconds <= 0
 	);
 	let effectiveStatus = $derived.by(() => {
 		if (outcomeUnknown) return 'unknown';
@@ -75,6 +77,9 @@
 		if (!preview) return '';
 		return isExpiredClient ? 'expired' : preview.status;
 	});
+	const supportedTool = $derived(preview !== null && [
+		'mail_send', 'mail_trash', 'calendar_propose_mutate', 'drive_share', 'drive_delete', 'chat_post_message'
+	].includes(preview.toolName));
 	let canDecide = $derived(
 		preview !== null &&
 			preview.agentAccessEnabled !== false &&
@@ -197,6 +202,10 @@
 		outcomeUnknownDetail = '';
 	}
 
+	const returnLabel = $derived(
+		$firstEnabledApp === '/inbox' ? t('agent.confirm.back_to_inbox') : homeLabelFor($firstEnabledApp)
+	);
+
 	function signInHref(): string {
 		const url = page.url;
 		if (!url) return '/';
@@ -213,7 +222,8 @@
 
 	function goToSignIn() {
 		clearLocalAuthSession();
-		void goto(signInHref());
+		const href = signInHref();
+		void goto(href === '/' ? '/?returnInvalid=1' : href);
 	}
 
 	async function loadPreview(id: string) {
@@ -242,6 +252,10 @@
 			);
 			if (generation !== viewGeneration || controller.signal.aborted) return;
 			if (data) {
+				if (data.actionId !== id) {
+					errorState = 'not_found';
+					return;
+				}
 				if (data.agentAccessEnabled === false) {
 					errorState = 'disabled';
 					return;
@@ -342,11 +356,14 @@
 
 	function refreshStatus() {
 		if (!preview || deciding !== null) return;
-		void loadPreview(preview.actionId);
+		void loadPreview(actionId);
 	}
 
 	async function submitDecision(decision: 'approve' | 'reject') {
-		if (!preview || deciding !== null || outcomeUnknown) return;
+		if (!preview || !canDecide || preview.actionId !== actionId) return;
+		if (decision === 'approve' && !supportedTool) return;
+		nowMs = Date.now();
+		if (isExpiredClient) return;
 		// Guard against a store update that has not flushed into the effect yet.
 		if (identityKey !== lastIdentityKey) return;
 
@@ -472,8 +489,8 @@
 						icon="Shield"
 					>
 						{#snippet action()}
-							<Button variant="secondary" onclick={() => goto('/')}>
-								{t('agent.confirm.back_to_inbox')}
+							<Button variant="secondary" onclick={() => goto($firstEnabledApp)}>
+								{returnLabel}
 							</Button>
 						{/snippet}
 					</EmptyState>
@@ -508,8 +525,8 @@
 						icon="AlertTriangle"
 					>
 						{#snippet action()}
-							<Button variant="secondary" onclick={() => goto('/')}>
-								{t('agent.confirm.back_to_inbox')}
+							<Button variant="secondary" onclick={() => goto($firstEnabledApp)}>
+								{returnLabel}
 							</Button>
 						{/snippet}
 					</EmptyState>
@@ -524,8 +541,8 @@
 								<Button variant="primary" onclick={() => loadPreview(actionId)}>
 									{t('common.retry')}
 								</Button>
-								<Button variant="secondary" onclick={() => goto('/')}>
-									{t('agent.confirm.back_to_inbox')}
+								<Button variant="secondary" onclick={() => goto($firstEnabledApp)}>
+									{returnLabel}
 								</Button>
 							</div>
 						{/snippet}
@@ -580,31 +597,6 @@
 			{/if}
 
 			<Card title={preview.summary}>
-				<dl class="confirm-meta" data-testid="agent-confirm-meta">
-					<div class="confirm-meta__row">
-						<dt>{t('agent.confirm.grant_label')}</dt>
-						<dd>{preview.grantName} <span class="mono">({preview.agentGrantId})</span></dd>
-					</div>
-					<div class="confirm-meta__row">
-						<dt>{t('agent.confirm.client_label')}</dt>
-						<dd class="mono">{preview.clientId}</dd>
-					</div>
-					<div class="confirm-meta__row">
-						<dt>{t('agent.confirm.tool_label')}</dt>
-						<dd class="mono">{preview.toolName}</dd>
-					</div>
-					<div class="confirm-meta__row">
-						<dt>{t('agent.confirm.scope_label')}</dt>
-						<dd class="mono">{preview.requiredScope}</dd>
-					</div>
-					<div class="confirm-meta__row">
-						<dt>{t('agent.confirm.digest_label')}</dt>
-						<dd class="mono" data-testid="agent-confirm-digest">{preview.payloadSha256}</dd>
-					</div>
-				</dl>
-			</Card>
-
-			<Card title={t('agent.confirm.payload_title')}>
 				<div class="confirm-payload" data-testid="agent-confirm-payload">
 					{#if preview.toolName === 'mail_send'}
 						<dl class="confirm-meta">
@@ -649,7 +641,7 @@
 							<div class="confirm-body-block" data-testid="agent-confirm-mail-attachments">
 								<span class="confirm-body-label">{t('agent.confirm.field.attachments')}</span>
 								<ul class="confirm-list">
-									{#each formatMailAttachments(preview.payload.attachments) as att (att.blobSha256 || att.filename)}
+									{#each formatMailAttachments(preview.payload.attachments) as att, index (index)}
 										<li>
 											<span>{att.filename}</span>
 											{#if att.contentType}
@@ -803,18 +795,43 @@
 							{/if}
 						</div>
 					{:else}
-						<pre class="confirm-body-pre">{JSON.stringify(preview.payload, null, 2)}</pre>
+						<p role="alert">{t('agent.confirm.unsupported_tool')}</p>
 					{/if}
 				</div>
 			</Card>
 
-			{#if preview.errorDetail}
+			<Card title={t('agent.confirm.payload_title')}>
+				<dl class="confirm-meta" data-testid="agent-confirm-meta">
+					<div class="confirm-meta__row">
+						<dt>{t('agent.confirm.grant_label')}</dt>
+						<dd>{preview.grantName} <span class="mono">({preview.agentGrantId})</span></dd>
+					</div>
+					<div class="confirm-meta__row">
+						<dt>{t('agent.confirm.client_label')}</dt>
+						<dd class="mono">{preview.clientId}</dd>
+					</div>
+					<div class="confirm-meta__row">
+						<dt>{t('agent.confirm.tool_label')}</dt>
+						<dd class="mono">{preview.toolName}</dd>
+					</div>
+					<div class="confirm-meta__row">
+						<dt>{t('agent.confirm.scope_label')}</dt>
+						<dd class="mono">{preview.requiredScope}</dd>
+					</div>
+					<div class="confirm-meta__row">
+						<dt>{t('agent.confirm.digest_label')}</dt>
+						<dd class="mono" data-testid="agent-confirm-digest">{preview.payloadSha256}</dd>
+					</div>
+				</dl>
+			</Card>
+
+			{#if supportedTool && preview.errorDetail}
 				<Card title={t('agent.confirm.error_title')}>
 					<p class="confirm-error-detail" data-testid="agent-confirm-error-detail">{preview.errorDetail}</p>
 				</Card>
 			{/if}
 
-			{#if preview.resultSummary}
+			{#if supportedTool && preview.resultSummary}
 				<Card title={t('agent.confirm.result_title')}>
 					<pre class="confirm-body-pre" data-testid="agent-confirm-result-summary">{JSON.stringify(preview.resultSummary, null, 2)}</pre>
 				</Card>
@@ -836,7 +853,7 @@
 					<div class="confirm-actions__buttons">
 						<Button
 							variant="primary"
-							disabled={!canDecide}
+							disabled={!canDecide || !supportedTool}
 							onclick={() => submitDecision('approve')}
 							data-testid="agent-confirm-approve-btn"
 						>
@@ -858,8 +875,8 @@
 						>
 							{t('agent.confirm.refresh_status')}
 						</Button>
-						<Button variant="ghost" onclick={() => goto('/')}>
-							{t('agent.confirm.back_to_inbox')}
+						<Button variant="ghost" onclick={() => goto($firstEnabledApp)}>
+							{returnLabel}
 						</Button>
 					</div>
 				</div>
@@ -871,6 +888,7 @@
 <style>
 	.confirm-page {
 		min-height: 100%;
+		overflow-wrap: anywhere;
 		padding: var(--space-6) var(--space-4);
 		background: var(--surface-page);
 	}
@@ -894,9 +912,17 @@
 		font-size: var(--text-sm);
 	}
 	.confirm-header-badges {
+		max-width: 100%;
+		flex-wrap: wrap;
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
+	}
+	.confirm-header-badges :global(.badge) {
+		height: auto;
+		min-height: var(--space-5);
+		max-width: 100%;
+		white-space: normal;
 	}
 	.confirm-loading {
 		display: flex;
@@ -1029,8 +1055,14 @@
 			grid-template-columns: minmax(0, 1fr);
 			gap: var(--space-1);
 		}
-		.confirm-actions__buttons > :global(button) {
+		.confirm-actions__buttons > :global(button),
+		.confirm-error-actions > :global(button) {
 			flex: 1 1 auto;
+			max-width: 100%;
+			height: auto;
+			min-height: var(--control-height);
+			padding-block: var(--space-2);
+			white-space: normal;
 		}
 	}
 </style>

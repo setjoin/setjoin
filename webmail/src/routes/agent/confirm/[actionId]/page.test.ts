@@ -32,6 +32,7 @@ const mocks = await vi.hoisted(async () => {
 		},
 		user: writable<AuthUser | null>(alice),
 		authenticated: writable(true),
+		firstEnabledApp: writable('/inbox'),
 		authInitializing: writable(false),
 		authGeneration: writable(1),
 		authIdentity: (v: Pick<AuthUser, 'email' | 'userId'>): string =>
@@ -41,6 +42,11 @@ const mocks = await vi.hoisted(async () => {
 
 vi.mock('$app/state', () => ({
 	page: mocks.page,
+}));
+
+vi.mock('$lib/stores/session', async (original) => ({
+	...await original<typeof import('$lib/stores/session')>(),
+	firstEnabledApp: mocks.firstEnabledApp,
 }));
 
 vi.mock('$app/navigation', () => ({
@@ -153,6 +159,7 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 	beforeEach(() => {
 		localStorage.setItem('locale', 'en');
 		mocks.goto.mockReset();
+		mocks.firstEnabledApp.set('/inbox');
 		mocks.clearLocalAuthSession.mockReset();
 		mocks.httpRequest.mockReset();
 		mocks.page.params = { actionId: mocks.actionId };
@@ -213,7 +220,7 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Back to Inbox' }));
 
-		expect(mocks.goto).toHaveBeenCalledWith('/');
+		expect(mocks.goto).toHaveBeenCalledWith('/inbox');
 		expect(getCount).toBe(1);
 	});
 
@@ -545,6 +552,42 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeDisabled();
 	});
 
+	it('shows recipients before technical identifiers and excludes unreviewed fields', async () => {
+		mocks.httpRequest.mockResolvedValue(json(pendingAction({
+			payload: { to: ['recipient@example.test'], privateNote: 'hidden-test-value' },
+		})));
+		render(ConfirmPage);
+		const payload = await screen.findByTestId('agent-confirm-payload');
+		expect(payload).toHaveTextContent('recipient@example.test');
+		expect(payload.compareDocumentPosition(screen.getByTestId('agent-confirm-meta')))
+			.toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+		expect(document.body).not.toHaveTextContent('hidden-test-value');
+	});
+
+	it('refuses a mismatched preview and offers the enabled application when mail is unavailable', async () => {
+		mocks.firstEnabledApp.set('/calendar');
+		mocks.httpRequest.mockResolvedValue(json(pendingAction({ actionId: 'other' })));
+		render(ConfirmPage);
+		await fireEvent.click(await screen.findByRole('button', { name: /calendar/i }));
+		expect(mocks.goto).toHaveBeenCalledWith('/calendar');
+		expect(screen.queryByTestId('agent-confirm-approve-btn')).toBeNull();
+	});
+
+	it('checks expiry at click time even before the countdown ticks', async () => {
+		const expiry = Date.now() + 60000;
+		mocks.httpRequest.mockResolvedValue(json(pendingAction({ expiresAt: new Date(expiry).toISOString() })));
+		render(ConfirmPage);
+		const approve = await screen.findByTestId('agent-confirm-approve-btn');
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(expiry);
+		try {
+			await fireEvent.click(approve);
+			expect(approve).toBeDisabled();
+			expect(mocks.httpRequest).toHaveBeenCalledTimes(1);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
 	it('renders calendar_propose_mutate with its action, event target, time, location and attendees', async () => {
 		const http: HttpRequestMock = async () =>
 			json(
@@ -580,7 +623,7 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 		expect(screen.getByTestId('agent-confirm-digest')).toHaveTextContent('a'.repeat(64));
 	});
 
-	it('falls back to the raw immutable payload for unknown tools without inventing fields', async () => {
+	it('withholds unrecognized payloads and prevents approving an unverifiable action', async () => {
 		const http: HttpRequestMock = async () =>
 			json(
 				pendingAction({
@@ -600,8 +643,11 @@ describe('/agent/confirm/[actionId] safety and receipts', () => {
 			expect(screen.getByTestId('agent-confirm-payload')).toBeInTheDocument();
 		});
 		const text = screen.getByTestId('agent-confirm-payload').textContent ?? '';
-		expect(text).toContain('unknown-target-896');
-		expect(text).toContain('raw-payload-only');
+		expect(text).toContain('cannot be previewed safely');
+		expect(text).not.toContain('unknown-target-896');
+		expect(text).not.toContain('raw-payload-only');
+		expect(screen.getByTestId('agent-confirm-approve-btn')).toBeDisabled();
+		expect(screen.getByTestId('agent-confirm-reject-btn')).toBeEnabled();
 		expect(text).not.toContain('sentMessageId');
 		expect(text).not.toContain('errorDetail');
 	});

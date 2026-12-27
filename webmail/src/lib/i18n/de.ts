@@ -2501,7 +2501,7 @@ const de: Record<string, string> = {
     "Sie sind nicht berechtigt, die Agent-Zugriffs-Governance anzuzeigen.",
   "admin.agent_access.feature.title": "Agent-Zugriffstür (feature.agent_access)",
   "admin.agent_access.feature.description":
-    "Standardmäßig deaktiviert. Das Deaktivieren blockiert sofort MCP-/Agenten-Endpunkte und bricht alle offenen Bestätigungen ab.",
+    "Bei Neuinstallationen ist der Agentenzugriff standardmäßig aktiviert. Jeder Agent benötigt weiterhin eine Freigabe durch den Benutzer. Das Deaktivieren blockiert sofort MCP- und Agenten-REST-Anfragen und bricht alle offenen Bestätigungen ab.",
   "admin.agent_access.feature.enabled": "Aktiviert",
   "admin.agent_access.feature.disabled": "Deaktiviert",
   "admin.agent_access.feature.reason_label": "Audit-Grund (erforderlich, sofern durch Audit-Richtlinie vorgegeben)",
@@ -7241,6 +7241,7 @@ const de: Record<string, string> = {
   "sharing.mail_section": "Wer meine E-Mails sehen kann",
   "sharing.only_you": "Nur Sie können das sehen",
   "sharing.revoke": "Zugriff entfernen",
+  "sharing.revoke_all": "Alle Stellvertretungsrechte von {delegate} für {mailbox} werden entfernt. Zur Wiederherstellung müssen Sie jedes Recht erneut erteilen.",
   "sharing.revoke_aria":
     "Zugriff entfernen — {delegate} — {permission} — Postfach {mailbox}",
   "sharing.my_mailbox": "Mein Postfach",
@@ -7250,7 +7251,7 @@ const de: Record<string, string> = {
   "sharing.my_default_row": "Mein Standard — {audience}",
   "sharing.default_revoke_title": "Standardmäßige Kalenderfreigabe entfernen?",
   "sharing.default_revoke_body":
-    "Dadurch wird Ihre standardmäßige Kalenderfreigabe für {audience} mit der Stufe {level} entfernt. Personen, die sich auf diese Standardfreigabe verlassen, verlieren diesen Kalenderzugriff. Sie können später in der Kalenderfreigabe eine neue Standardfreigabe festlegen.",
+    "Dadurch wird Ihre standardmäßige Kalenderfreigabe für {audience} mit der Stufe {level} entfernt. Andere Freigaben und geerbte Standardregeln können weiterhin Zugriff gewähren. Sie können später in der Kalenderfreigabe eine neue Standardfreigabe festlegen.",
   "sharing.default_revoke_confirm": "Standardzugriff entfernen",
   "sharing.delegate_access": "Zugriff delegieren",
   "sharing.delegate_title": "Postfachzugriff delegieren",
@@ -9738,6 +9739,7 @@ const de: Record<string, string> = {
   "agent.confirm.digest_label": "Nutzlast-SHA-256",
   "agent.confirm.expires_in": "Läuft ab in {countdown}",
   "agent.confirm.expired_label": "Abgelaufen",
+  "agent.confirm.unsupported_tool": "Diese Aktion kann nicht sicher angezeigt werden. Sie können sie ablehnen oder zurückgehen.",
   "agent.confirm.payload_title": "Unveränderliche Aktionsnutzlast",
   "agent.confirm.field.from": "Von",
   "agent.confirm.field.to": "An",
@@ -9847,6 +9849,9 @@ const de: Record<string, string> = {
   "agent.oauth.invalid_title": "Ungültige Autorisierungsanfrage",
   "agent.oauth.invalid_body": "Fehlende oder ungültige OAuth-2.1-Autorisierungsparameter.",
   "agent.oauth.load_error": "OAuth-Autorisierungsanfrage konnte nicht geprüft werden.",
+  "agent.oauth.approved": "Zugriff gewährt. Sie werden zum Client weitergeleitet.",
+  "agent.oauth.denied": "Zugriff verweigert. Sie werden zum Client weitergeleitet.",
+  "agent.oauth.cancelled": "Überprüfung abgebrochen. Kein Zugriff gewährt.",
   "agent.oauth.approve_error": "OAuth-Autorisierung konnte nicht abgeschlossen werden.",
   "agent.oauth.outcome_unknown_title": "Autorisierungsergebnis unbekannt",
   "agent.oauth.outcome_unknown_body":
