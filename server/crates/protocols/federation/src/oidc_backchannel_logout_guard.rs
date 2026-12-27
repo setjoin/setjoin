@@ -360,6 +360,8 @@ impl<'a, P: LogoutProvider> OidcBackchannelLogoutGuard<'a, P> {
         if bucket.is_sealed(now) {
             return Err(Denied);
         }
+        let valid_now = bucket.valid_clock(now);
+        let last_now = bucket.last_now;
         let confirmed = matches!(observation, Observation::Replayed);
         if let Some(entry) = bucket
             .entries
@@ -373,7 +375,7 @@ impl<'a, P: LogoutProvider> OidcBackchannelLogoutGuard<'a, P> {
                         entry.fence = Fence::Replayed;
                         return Err(Denied);
                     }
-                    if now < end || !bucket.valid_clock(now) {
+                    if now < end || !valid_now {
                         return Err(Denied);
                     }
                 }
@@ -382,9 +384,9 @@ impl<'a, P: LogoutProvider> OidcBackchannelLogoutGuard<'a, P> {
                         entry.fence = Fence::Replayed;
                         return Err(Denied);
                     }
-                    if !bucket.valid_clock(now) {
+                    if !valid_now {
                         // Do not poison an already-expired slot on a bad clock.
-                        if bucket.last_now < end {
+                        if last_now < end {
                             entry.fence = Fence::ReplayedUntil(end);
                         }
                         return Err(Denied);
