@@ -27,6 +27,7 @@ pub mod envelope_sender_spf_guard;
 pub mod etrn_queue_acl_guard;
 pub mod exchange_transport_policy;
 mod framing;
+pub mod greeting_rate_shield_guard;
 pub mod inbound;
 pub mod mail_auth;
 pub mod mailflow_diagnostic;
