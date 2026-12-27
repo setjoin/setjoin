@@ -169,15 +169,8 @@ impl JmapCommands {
         raw_id: String,
         req: Request<Body>,
         ctx: RequestContext,
+        authorized: &setjoin_authz::Authorized,
     ) -> Response<Body> {
-        let (req, authorized) = match self
-            .admission
-            .admit_http(req, &ctx, crate::ports::AdmissionScope::Member)
-            .await
-        {
-            Ok(ok) => ok,
-            Err(response) => return response,
-        };
         let (parts, body) = req.into_parts();
         let Ok(rand_bytes) = super::random_bytes() else {
             let fallback_id = reply::request_id(parts.headers.get("x-request-id"), [0; 16]);
@@ -225,7 +218,7 @@ impl JmapCommands {
         } else {
             Bytes::new()
         };
-        self.try_message(route, &raw_id, &parts, &bytes, &ctx, &a, &authorized)
+        self.try_message(route, &raw_id, &parts, &bytes, &ctx, &a, authorized)
             .await
     }
 
