@@ -328,6 +328,21 @@ Live authorization, browser clipping, durable offline storage, SQL and task
 writes, UI and native OneNote/Outlook Classic comparison remain pending.
 `feature.notes` stays OFF.
 
+## Cross-system references (H07 Stage A, #1190)
+
+`src/cross_ref_relink.rs` verifies a proposed mapping against a trusted
+inventory in memory. Supply a positive authenticated tenant ID and separate
+pinned HTTPS origins without ports or trailing slashes. Use opaque resource
+paths without bearer secrets. Absolute URLs and root-relative paths share a
+key within each system. Paths accept only unreserved ASCII segments and
+exclude dot segments, escapes, queries and fragments.
+
+`verify` returns one operation per mapped source in inventory order and
+reports every unmapped live occurrence verbatim. A share requires explicit
+reissue with the same or narrower audience and a fresh path. Preserve old
+revocation times and revoke replaced links when applying a reissue. Check
+live permissions and issue credentials separately. Stage A performs no writes.
+
 ## Out of scope (W2+)
 
 Tier-2 external search and release
