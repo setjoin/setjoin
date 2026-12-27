@@ -563,7 +563,7 @@ mod tests {
                     },
                     SEND,
                     0,
-                    no_lookup
+                    allow
                 ),
                 Err(Denial::Forbidden)
             );
@@ -859,7 +859,7 @@ mod tests {
             ..larger
         };
         assert_eq!(
-            g.check(&unrepresentable, SEND, MAX_TIME, no_lookup),
+            g.check(&unrepresentable, SEND, MAX_TIME, allow),
             Err(Denial::InvalidUsage)
         );
         for op in [
@@ -868,10 +868,7 @@ mod tests {
                 sent_copy_bytes: u64::MAX,
             },
         ] {
-            assert_eq!(
-                g.check(&larger, op, MAX_TIME, no_lookup),
-                Err(Denial::Overflow)
-            );
+            assert_eq!(g.check(&larger, op, MAX_TIME, allow), Err(Denial::Overflow));
         }
         assert_eq!(
             g.check(&larger, SEND, MAX_TIME, |_| Err(Denial::Forbidden)),
