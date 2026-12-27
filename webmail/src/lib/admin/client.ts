@@ -1946,6 +1946,8 @@ export interface IdentityTransitionPreview {
   targetLinkGeneration?: string;
   preview?: {
     type?: "directory_to_local" | "source_to_source";
+    personId?: string;
+    oldSourceId?: string;
     targetSourceId?: string;
     targetLinkId?: string;
   };
@@ -1967,6 +1969,7 @@ export interface IdentityTransitionDetail {
   correlationId: string;
   personId: string;
   type: string;
+  targetLinkId?: string | null;
   state: string;
   transitionGeneration: string;
   previewVersion: string;
@@ -2097,7 +2100,18 @@ async function identityV2List<T>(
   kind: "sources" | "people" | "conflicts" | "transitions" | "events",
   params?: Record<string, string | undefined>,
 ): Promise<T[]> {
-  return (await identityV2ListPage<T>(kind, params)).items;
+  // Array callers use an empty result to offer setup or report zero matches.
+  // Keep the first populated page contract, even across sparse pages.
+  let page = await identityV2ListPage<T>(kind, params);
+  const seen = new Set<string>();
+  while (!page.items.length && page.nextCursor) {
+    if (seen.has(page.nextCursor) || seen.size >= 10) {
+      throw new Error("Incomplete identity list response");
+    }
+    seen.add(page.nextCursor);
+    page = await identityV2ListPage<T>(kind, { ...params, cursor: page.nextCursor });
+  }
+  return page.items;
 }
 
 export const adminIdentitySources = (filter?: string) =>
