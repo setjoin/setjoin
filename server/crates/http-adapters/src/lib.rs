@@ -17,6 +17,7 @@ pub mod autodiscover_oab_dispatch;
 pub mod drive_git_service;
 pub mod eas_dispatch;
 pub mod ews_dispatch;
+pub mod exchange_se_conformance;
 pub mod mapi_dispatch;
 pub mod routes;
 pub use forwarded::{ClientIdentity, TrustedProxies};
