@@ -826,10 +826,10 @@ mod tests {
 
     #[test]
     fn user_generation_is_independent_of_preauth_connection_generation() {
+        let (_, live, _) = fixture();
         let b = Binding {
-            tenant_id: 7,
-            conn_id: 11,
             generation: Generation(5),
+            ..live.binding
         };
         let valid = Actor {
             domain_id: Some(7),
