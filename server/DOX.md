@@ -1213,6 +1213,7 @@ See the listener contract for Groups, Resources, TLS and paging.
 - End-user own-rule CRUD at `/settings/rules*` (`user/user_rules.go`, non-transport, own-mailbox-scoped)
 - **Rule rescue (#767).** Inbound delivery and sweeps record personal rule applications. A qualifying Inbox return or accepted user reply protects the message and sender in replay for the rest of the 168-hour window. See the [SQL contract](../sql/DOX.md#rule-attribution-and-rescue).
 - **Preview a personal rule (#766).** `POST /api/settings/rules/replay` checks the admitted owner's primary mailbox in a read-only transaction. See [preview and protection](crates/domains/rules/DOX.md#personal-rule-preview).
+- [Server rule delivery (A07 Stage A, #978)](crates/domains/mail/DOX.md#server-rule-delivery) plans synthetic classifications, retries and vacation replies in `setjoin-rules`.
 - **Apply rule retroactively (#834).** `POST /settings/rules/{id}/apply` accepts a `90d`, `1y` or `all` window and returns 202 with a sweep handle. `GET /settings/rules/apply/{actionId}` reports progress and the initial message estimate. The WorkQueue consumer evaluates at most 200 messages per transaction and 5,000 per sweep. Organize-only execution suppresses forwarding rules and send-time actions. The scheduled-action dispatcher handles outstanding pre-V321 sweeps. See the [rules contract](crates/domains/rules/DOX.md).
 
 **DNS wizard**
