@@ -37,3 +37,7 @@ path = "tests/suite_misc.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "federation_policy_e2e"
+path = "tests/federation_policy_e2e.rs"

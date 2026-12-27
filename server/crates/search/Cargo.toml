@@ -47,3 +47,7 @@ path = "tests/suite_misc.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "search_acl_isolation_e2e"
+path = "tests/search_acl_isolation_e2e.rs"

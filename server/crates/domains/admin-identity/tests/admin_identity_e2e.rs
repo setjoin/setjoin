@@ -1,0 +1,247 @@
+#![forbid(unsafe_code)]
+
+use setjoin_admin_identity::{
+    idv2::{encode_cursor, parse_list, Cursor, TRANSITIONS},
+    idv2_transitions::Op,
+    just_in_time_approval_guard::{Binding, Denial, Guard, Role, Status},
+    roles, sql,
+};
+use setjoin_contracts::ids::{ActorId, Generation};
+use std::process::Command;
+
+#[test]
+fn identity_management_is_confined_to_security_roles() {
+    for class in ["audit", "system", "security"] {
+        assert!(Role::new(class, &["users.read"]).is_ok());
+        for permission in [roles::ROLES_MANAGE[0], "identity.write"] {
+            assert!(roles::is_known(permission));
+            let role = Role::new(class, &["users.read", permission]);
+            if class == "security" {
+                assert!(role.is_ok());
+            } else {
+                assert!(matches!(role, Err(Denial::Forbidden)));
+            }
+        }
+    }
+}
+
+#[test]
+fn stale_or_foreign_evidence_cannot_revoke_the_current_role() {
+    let current = Binding {
+        tenant_id: 11,
+        requester_id: ActorId::new(42).unwrap(),
+        role_id: 7,
+        generation: Generation(3),
+    };
+    let mut guard = Guard::new(current).unwrap();
+    for other in [
+        Binding {
+            tenant_id: 12,
+            ..current
+        },
+        Binding {
+            role_id: 8,
+            ..current
+        },
+        Binding {
+            generation: Generation(2),
+            ..current
+        },
+    ] {
+        assert_eq!(
+            guard.observe(other, Status::Eligible),
+            Err(Denial::Forbidden)
+        );
+        assert_eq!(
+            guard.observe(other, Status::Revoked),
+            Err(Denial::Forbidden)
+        );
+        assert_eq!(guard.observe(current, Status::Eligible), Ok(()));
+    }
+    assert_eq!(
+        guard.observe(current, Status::Revoked),
+        Err(Denial::Revoked)
+    );
+    assert_eq!(
+        guard.observe(current, Status::Eligible),
+        Err(Denial::Revoked)
+    );
+}
+
+#[test]
+fn transition_cursor_cannot_cross_actor_or_domain_boundaries() {
+    let list = |query: &str, actor, scope| {
+        parse_list(query, &TRANSITIONS, actor, scope, 1000).map_err(|e| (e.status, e.detail))
+    };
+    let first = list("state=previewed", 42, 11).unwrap();
+    let position = Cursor {
+        time: "2026-01-01T00:00:00Z".into(),
+        id: "d52ef28c-94fa-42be-8d39-859771042960".into(),
+        ..Cursor::default()
+    };
+    let token = encode_cursor(TRANSITIONS.resource, &first.binding, 1000, &position);
+    let query = format!("state=previewed&cursor={token}");
+    let next = list(&query, 42, 11).unwrap();
+    assert!(next.had_cursor);
+    assert_eq!(next.cursor.id, position.id);
+    for (actor, scope) in [(43, 11), (42, 12), (42, 0)] {
+        assert_eq!(
+            list(&query, actor, scope).err(),
+            Some((
+                400,
+                "identity list cursor does not match the requested filters".into()
+            ))
+        );
+    }
+}
+
+// The conformance crate is not a dependency here. Bind the exported SQL
+// contracts in one rollback-only psql session on the explicit test DSN.
+struct Db(String);
+
+impl Db {
+    fn for_case(case: &str) -> Option<Self> {
+        match std::env::var("TEST_DB_DSN") {
+            Ok(dsn) if !dsn.is_empty() => Some(Self(dsn)),
+            _ => {
+                eprintln!("CONFORMANCE-SKIP (reason=no-db case={case})");
+                None
+            }
+        }
+    }
+}
+
+#[test]
+fn scoped_roles_and_directory_transition_preconditions() -> std::io::Result<()> {
+    let Some(db) = Db::for_case("admin_identity_e2e") else {
+        return Ok(());
+    };
+    let script = format!(
+        r#"
+BEGIN;
+SET LOCAL statement_timeout = '30s';
+SELECT pg_advisory_xact_lock(x'5345544A4F494E54'::bigint);
+DO $case$
+DECLARE
+    home bigint;
+    away bigint;
+    home_role bigint;
+    away_role bigint;
+    actor bigint;
+    outsider bigint;
+    target bigint;
+    visible bigint[];
+    found_role bigint;
+    status_code integer;
+    body text;
+    tid text;
+    version bigint;
+    preview_sql constant text := $sql$ {preview} $sql$;
+    cancel_sql constant text := $sql$ {cancel} $sql$;
+    role_sql constant text := $sql$ {role} $sql$;
+BEGIN
+    INSERT INTO domains(name,is_local) VALUES ('home.example.org',true) RETURNING id INTO home;
+    INSERT INTO domains(name,is_local) VALUES ('away.example.org',true) RETURNING id INTO away;
+    INSERT INTO users(username,email,domain_id,display_name,enabled)
+        VALUES ('admin-home','admin@home.example.org',home,'Home',true) RETURNING id INTO actor;
+    INSERT INTO users(username,email,domain_id,display_name,enabled)
+        VALUES ('admin-away','admin@away.example.org',away,'Away',true) RETURNING id INTO outsider;
+    INSERT INTO admin_role_groups(name,permissions,domain_scope)
+        VALUES ('Home identity',ARRAY['users.read','identity.write'],home) RETURNING id INTO home_role;
+    INSERT INTO admin_role_groups(name,permissions,domain_scope)
+        VALUES ('Away identity',ARRAY['users.read','identity.write'],away) RETURNING id INTO away_role;
+    INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by)
+        VALUES (actor,home_role,actor),(outsider,away_role,outsider);
+
+    EXECUTE $sql$SELECT array_agg(id) FROM ({roles}) scoped $sql$ INTO visible USING home;
+    IF visible IS DISTINCT FROM ARRAY[home_role] THEN
+        RAISE EXCEPTION 'unexpected scoped role list: %', visible;
+    END IF;
+    EXECUTE role_sql INTO found_role USING away_role,away;
+    IF found_role IS DISTINCT FROM away_role THEN RAISE EXCEPTION 'own role hidden'; END IF;
+    EXECUTE role_sql INTO found_role USING away_role,home;
+    IF found_role IS NOT NULL THEN RAISE EXCEPTION 'foreign role exposed'; END IF;
+
+    BEGIN
+        EXECUTE preview_sql USING actor,actor,'local account',gen_random_uuid()::text;
+        RAISE EXCEPTION 'preview accepted a local account';
+    EXCEPTION WHEN SQLSTATE 'BZ234' THEN
+        IF SQLERRM <> 'person is not directory lifecycle-owned' THEN RAISE; END IF;
+    END;
+    IF EXISTS (SELECT FROM identity_transitions WHERE user_id=actor) THEN
+        RAISE EXCEPTION 'local account acquired a transition';
+    END IF;
+
+    SELECT (identity_source_scim_apply(id,generation,gen_random_uuid(),gen_random_uuid()::text,
+        jsonb_build_object('operation','upsert','email','member@home.example.org',
+                           'displayName','Member','enabled',true))->>'userId')::bigint
+        INTO STRICT target FROM identity_sources WHERE source_key='legacy:scim';
+    UPDATE users SET password_hash=gen_random_uuid()::text WHERE id=target AND domain_id=home;
+    EXECUTE preview_sql INTO STRICT status_code,body
+        USING outsider,target,'foreign preview',gen_random_uuid()::text;
+    IF status_code IS DISTINCT FROM 404 OR body IS NOT NULL THEN
+        RAISE EXCEPTION 'foreign preview was not concealed';
+    END IF;
+    EXECUTE preview_sql INTO STRICT status_code,body
+        USING actor,target,'directory conversion',gen_random_uuid()::text;
+    tid := body::jsonb->>'transitionId';
+    version := (body::jsonb->>'transitionGeneration')::bigint;
+    IF status_code IS DISTINCT FROM 200 OR tid IS NULL OR version IS NULL OR version <= 1 THEN
+        RAISE EXCEPTION 'missing initial preview or generation';
+    END IF;
+    EXECUTE cancel_sql INTO STRICT status_code,body
+        USING outsider,tid,version,'foreign cancellation',gen_random_uuid()::text;
+    IF status_code IS DISTINCT FROM 404 OR body IS NOT NULL THEN
+        RAISE EXCEPTION 'foreign transition was not concealed';
+    END IF;
+    BEGIN
+        EXECUTE cancel_sql USING actor,tid,version-1,'stale cancellation',gen_random_uuid()::text;
+        RAISE EXCEPTION 'stale cancellation succeeded';
+    EXCEPTION WHEN SQLSTATE 'BZ235' THEN
+        IF SQLERRM <> 'identity transition generation is stale' THEN RAISE; END IF;
+    END;
+    IF NOT EXISTS (SELECT FROM identity_transitions WHERE id=tid::uuid AND user_id=target
+                   AND state='previewed' AND transition_generation=version)
+       OR (SELECT count(*) FROM identity_link_events WHERE user_id=target AND transition_id=tid::uuid
+           AND action='transition_previewed') <> 1
+       OR EXISTS (SELECT FROM identity_link_events WHERE user_id=target AND transition_id=tid::uuid
+                  AND action='transition_cancelled') THEN
+        RAISE EXCEPTION 'refused cancellation changed preview or audit history';
+    END IF;
+    EXECUTE cancel_sql INTO STRICT status_code,body
+        USING actor,tid,version,'current cancellation',gen_random_uuid()::text;
+    IF status_code IS DISTINCT FROM 200 OR body::jsonb->>'state' IS DISTINCT FROM 'cancelled'
+       OR (body::jsonb->>'transitionGeneration')::bigint IS DISTINCT FROM version+1
+       OR (SELECT count(*) FROM identity_link_events WHERE user_id=target AND transition_id=tid::uuid
+           AND action='transition_cancelled' AND actor_user_id=actor) <> 1 THEN
+        RAISE EXCEPTION 'current cancellation did not advance and audit exactly once';
+    END IF;
+END
+$case$;
+ROLLBACK;
+"#,
+        roles = sql::ROLES_LIST.sql,
+        role = sql::ROLE_GET.sql,
+        preview = sql::IDV2_TRANSITION_PREVIEW.sql,
+        cancel = Op::Cancel.contract().sql,
+    );
+    let status = Command::new("psql")
+        .args([
+            "-X",
+            "-w",
+            "-q",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            &db.0,
+            "-c",
+            &script,
+        ])
+        .env("PGCONNECT_TIMEOUT", "15")
+        .status()?;
+    assert!(
+        status.success(),
+        "identity contract checks failed: {status}"
+    );
+    Ok(())
+}
