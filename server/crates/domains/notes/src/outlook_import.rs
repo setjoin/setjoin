@@ -1,4 +1,6 @@
 //! E02 HTTP command boundary. The database classifies each source record.
+pub mod plan;
+
 use super::{
     deadline, decode_required, envelope, failed, parse_optional_uuid, parse_uuid, rejected,
     request_digest, sql, uuid_text, NotesError,
@@ -9,6 +11,8 @@ use setjoin_pg::{CommandOutcome, StatementFailure, ToSql};
 use sha2::{Digest as _, Sha256};
 
 pub const IMPORT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const MAX_ITEMS: usize = 500;
+const MAX_RECORD_BYTES: usize = 262_144;
 const MAX_RUN_CHUNK: i32 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,18 +31,19 @@ pub(super) fn check_json(value: &Value, depth: usize) -> Result<(), NotesError> 
     if depth > 16 {
         return Err(NotesError::InvalidDocument);
     }
+    let next = depth.checked_add(1).ok_or(NotesError::InvalidDocument)?;
     match value {
         Value::Object(map) => {
             for (key, val) in map {
                 if key.chars().any(char::is_control) {
                     return Err(NotesError::InvalidDocument);
                 }
-                check_json(val, depth + 1)?;
+                check_json(val, next)?;
             }
         }
         Value::Array(items) => {
             for item in items {
-                check_json(item, depth + 1)?;
+                check_json(item, next)?;
             }
         }
         Value::String(s) if s.chars().any(char::is_control) => {
@@ -50,14 +55,16 @@ pub(super) fn check_json(value: &Value, depth: usize) -> Result<(), NotesError> 
 }
 
 fn check_records(items: &[Value]) -> Result<(), NotesError> {
-    if !(1..=500).contains(&items.len()) {
+    if !(1..=MAX_ITEMS).contains(&items.len()) {
         return Err(NotesError::InvalidRequest);
     }
-    let mut total = 0;
+    let mut total = 0usize;
     for item in items {
         let size = item.to_string().len();
-        total += size;
-        if size > 256 * 1024 || total > IMPORT_BODY_LIMIT {
+        total = total
+            .checked_add(size)
+            .ok_or(NotesError::DocumentTooLarge)?;
+        if size > MAX_RECORD_BYTES || total > IMPORT_BODY_LIMIT {
             return Err(NotesError::DocumentTooLarge);
         }
     }
@@ -90,16 +97,23 @@ fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
     check_json(&body, 1)?;
     let keys: &[&str] = match action {
         BatchCreate => {
-            let items = body["items"].as_array().ok_or(NotesError::InvalidRequest)?;
+            let items = body
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or(NotesError::InvalidRequest)?;
             check_records(items)?;
-            let standard = match body["targetMode"].as_str() {
+            let standard = match body.get("targetMode").and_then(Value::as_str) {
                 Some("quick_notes") => false,
                 Some("section") => true,
                 _ => return Err(NotesError::InvalidRequest),
             };
             for key in ["targetSectionId", "targetNotebookId"] {
                 if standard {
-                    parse_uuid(body[key].as_str().ok_or(NotesError::InvalidRequest)?)?;
+                    let id = body
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .ok_or(NotesError::InvalidRequest)?;
+                    parse_uuid(id)?;
                 } else if body.get(key).is_some() {
                     return Err(NotesError::InvalidRequest);
                 }
