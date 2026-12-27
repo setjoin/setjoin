@@ -131,9 +131,9 @@ fn percentile(samples: &[f64], k: f64, exclusive: bool) -> StatResult {
     }
     let n = samples.len() as f64;
     let (steps, offset) = if exclusive {
-        // Check k directly. A rounded position can mask an excluded endpoint.
+        // Check k before clamping so values just outside the interval still fail.
         let denominator = n + 1.0;
-        if k <= 1.0 / denominator || k >= n / denominator {
+        if k < 1.0 / denominator || k > n / denominator {
             return Err(StatError::Num);
         }
         (denominator, 1.0)
@@ -143,7 +143,7 @@ fn percentile(samples: &[f64], k: f64, exclusive: bool) -> StatResult {
 
     // Recognize exact grid fractions such as 29/100 before interpolation.
     // Even a one-ulp position error can pull in a very distant neighbor.
-    let position = k.mul_add(steps, -offset);
+    let position = k.mul_add(steps, -offset).clamp(0.0, n - 1.0);
     let nearest = position.round();
     let position = if steps > 0.0 && k == (nearest + offset) / steps {
         nearest
@@ -233,9 +233,11 @@ mod tests {
         assert_eq!(PercentileInc(0.0).evaluate(&data), Ok(1.0));
         assert_eq!(PercentileInc(1.0).evaluate(&data), Ok(9.0));
         assert_eq!(PercentileInc(0.75).evaluate(&data), Ok(7.5));
+        assert_eq!(PercentileExc(0.25).evaluate(&data), Ok(1.0));
         assert_eq!(PercentileExc(0.375).evaluate(&data), Ok(3.5));
+        assert_eq!(PercentileExc(0.75).evaluate(&data), Ok(9.0));
         assert_eq!(PercentileInc(0.5).evaluate(&[7.0]), Ok(7.0));
-        assert_eq!(PercentileExc(0.5).evaluate(&[7.0]), Err(Num));
+        assert_eq!(PercentileExc(0.5).evaluate(&[7.0]), Ok(7.0));
         assert_eq!(PercentileInc(0.5).evaluate(&[]), Err(Num));
         assert_eq!(PercentileInc(-0.1).evaluate(&data), Err(Num));
         assert_eq!(PercentileInc(1.1).evaluate(&data), Err(Num));
@@ -244,15 +246,15 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_bounds_are_open_even_one_float_from_each_endpoint() {
+    fn exclusive_percentiles_accept_endpoints_and_reject_adjacent_outside_values() {
         for n in [2, 3, 5, 10] {
             let data = vec![3.0; n];
             let lower = 1.0 / (n as f64 + 1.0);
             let upper = n as f64 / (n as f64 + 1.0);
-            for k in [0.0, lower.next_down(), lower, upper, upper.next_up(), 1.0] {
+            for k in [0.0, lower.next_down(), upper.next_up(), 1.0] {
                 assert_eq!(PercentileExc(k).evaluate(&data), Err(Num), "n={n} k={k}");
             }
-            for k in [lower.next_up(), upper.next_down()] {
+            for k in [lower, lower.next_up(), upper.next_down(), upper] {
                 assert_eq!(PercentileExc(k).evaluate(&data), Ok(3.0), "n={n} k={k}");
             }
         }
@@ -265,6 +267,7 @@ mod tests {
         assert_eq!(PercentileInc(0.29).evaluate(&data), Ok(0.0));
         let data = [-1e300, 0.0, 1.0, 2.0, 3.0];
         assert_eq!(PercentileExc(1.0 / 3.0).evaluate(&data), Ok(0.0));
+        assert_eq!(PercentileExc(2.0 / 3.0).evaluate(&[-1e300, 0.0]), Ok(0.0));
     }
 
     #[test]
@@ -278,8 +281,11 @@ mod tests {
         assert_eq!(QuartileExc(1.9).evaluate(&data), Ok(2.5));
         assert_eq!(QuartileExc(2.0).evaluate(&data), Ok(6.0));
         assert_eq!(QuartileExc(3.0).evaluate(&data), Ok(8.75));
-        for q in [0.0, 1.0, 3.0, 4.0] {
-            assert_eq!(QuartileExc(q).evaluate(&[1.0, 2.0, 3.0]), Err(Num));
+        let data = [1.0, 2.0, 3.0];
+        assert_eq!(QuartileExc(1.0).evaluate(&data), Ok(1.0));
+        assert_eq!(QuartileExc(3.0).evaluate(&data), Ok(3.0));
+        for q in [0.0, 4.0] {
+            assert_eq!(QuartileExc(q).evaluate(&data), Err(Num));
         }
     }
 

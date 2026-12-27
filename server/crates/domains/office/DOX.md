@@ -998,10 +998,10 @@ This library has no workbook or runtime integration.
 
 - `VAR.S` and `STDEV.S` require two observations. `VAR.P` and `STDEV.P`
   require one. Insufficient observations give `#DIV/0!`.
-- `PERCENTILE.INC` admits both endpoints of `[0, 1]`. Stage A requires
-  `1/(n+1) < k < n/(n+1)` for `PERCENTILE.EXC`, excluding both endpoints
-  that the workbook engine accepts. `QUARTILE.INC` and `QUARTILE.EXC`
-  apply the same rules to `trunc(q)/4` after rejecting negative arguments.
+- `PERCENTILE.INC` accepts `[0, 1]`. For `n` observations, `PERCENTILE.EXC`
+  accepts Excel's closed interval `[1/(n+1), n/(n+1)]`. The endpoints return
+  the minimum and maximum, respectively. `QUARTILE.INC` and `QUARTILE.EXC`
+  apply the corresponding bounds to `trunc(q)/4` after rejecting negative arguments.
   Empty percentile inputs, invalid bounds, over-budget samples and
   non-finite arguments or results give `#NUM!`.
 - `RANK.EQ` returns the first tied position and `RANK.AVG` the mean tied
