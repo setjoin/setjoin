@@ -44,6 +44,20 @@ Verify both paths with the `carddav` and `caldav` targets.
 
 Verify listener behavior through `setjoind` integration suites, including `suite_misc`, `suite_serial_mailsec_jmap` and `suite_calendar_mail`. Run the family-isolation guard and the library tests with their assigned database wrappers.
 
+## MAPI ICS admission
+
+The unmounted [ICS adapter](src/mapi_ics_sync_adapter.rs) (#1557) defaults
+off. The host authorizes the tenant and folder, supplies a sealed mailbox
+principal and serializes each [checkpoint](../http-wire/DOX.md#mapi-ics-checkpoints)
+through delivery. An empty OST batch requires `require_read()`. Any edit or
+delete requires `require_mutate()` (owner or `full_access`). Read-only and
+send-only delegates receive 403 before the adapter reads the request body
+when they submit changes. Keep the original OST payloads and supply the offline
+base key plus independent saved and current item keys. The first conflict
+in batch order returns 409 with a local `ConflictDetected` error identifying
+the item and reason. Retain both versions for resolution. Reset and watermark
+errors also withhold `PendingSync`. Persist a successor only after delivery.
+
 ## Exchange requests
 
 Both EWS entry points use the [wire operation table](../http-wire/DOX.md#ews-soap-dispatch).

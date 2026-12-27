@@ -10,7 +10,7 @@ use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, S
 use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_http_wire::{
     input::read_body,
-    mapi_ics_sync_state::{Delta, Error, Restore, SyncState},
+    mapi_ics_sync_state::{Delta, Error, OstChange, SyncScope, SyncState, WatermarkError},
     mapi_rop::MAX_BUFFER_SIZE,
 };
 
@@ -24,9 +24,14 @@ pub struct MapiIcsSyncAdapter {
 }
 
 /// The host supplies the last delivered state and the complete authoritative
-/// successor for the same scope. For initial sync use an empty mailbox state.
+/// successor for the same scope. Tenant and folder come from the authorized
+/// host context, never from a header or checkpoint. Retain all OST payloads
+/// until successful resolution. For initial sync use an empty scoped state.
 pub struct Admission<'a> {
     pub principal: &'a MailboxPrincipal,
+    pub tenant_id: i64,
+    pub folder_id: u64,
+    pub changes: &'a [OstChange<'a>],
     pub floor: &'a SyncState,
     pub next: SyncState,
 }
@@ -46,24 +51,46 @@ impl MapiIcsSyncAdapter {
         admission: Option<Admission<'_>>,
     ) -> Response<Body> {
         if !self.enabled {
-            return response(Err(StatusCode::NOT_FOUND));
+            return response(Err(Refusal::Http(StatusCode::NOT_FOUND)));
         }
         let Some(admission) = admission else {
-            return response(Err(StatusCode::UNAUTHORIZED));
+            return response(Err(Refusal::Http(StatusCode::UNAUTHORIZED)));
         };
-        let Ok(grant) = admission.principal.require_read() else {
-            return response(Err(StatusCode::FORBIDDEN));
-        };
-        response(
-            authenticated(
-                request,
-                grant.mailbox().get(),
-                admission.floor,
-                admission.next,
-            )
-            .await,
+        handle_scoped(
+            request,
+            SyncScope {
+                tenant_id: admission.tenant_id,
+                mailbox_id: admission.principal.mailbox().get(),
+                folder_id: admission.folder_id,
+            },
+            admission.floor,
+            admission.next,
+            admission.changes,
+            || admission.principal.require_read().is_ok(),
+            || admission.principal.require_mutate().is_ok(),
         )
+        .await
     }
+}
+
+async fn handle_scoped(
+    request: Request<Body>,
+    scope: SyncScope,
+    floor: &SyncState,
+    next: SyncState,
+    changes: &[OstChange<'_>],
+    require_read: impl FnOnce() -> bool,
+    require_mutate: impl FnOnce() -> bool,
+) -> Response<Body> {
+    let allowed = if changes.is_empty() {
+        require_read()
+    } else {
+        require_mutate()
+    };
+    if !allowed {
+        return response(Err(Refusal::Http(StatusCode::FORBIDDEN)));
+    }
+    response(authenticated(request, scope, floor, next, changes).await)
 }
 
 fn validate_headers(headers: &HeaderMap) -> Result<Option<usize>, StatusCode> {
@@ -101,50 +128,51 @@ fn validate_headers(headers: &HeaderMap) -> Result<Option<usize>, StatusCode> {
     Ok(Some(len))
 }
 
+enum Refusal {
+    Http(StatusCode),
+    Sync(Error),
+}
+
 async fn authenticated(
     mut request: Request<Body>,
-    mailbox_id: i64,
+    scope: SyncScope,
     floor: &SyncState,
     next: SyncState,
-) -> Result<PendingSync, StatusCode> {
+    changes: &[OstChange<'_>],
+) -> Result<PendingSync, Refusal> {
     if request.method() != Method::POST {
-        return Err(StatusCode::METHOD_NOT_ALLOWED);
+        return Err(Refusal::Http(StatusCode::METHOD_NOT_ALLOWED));
     }
-    let declared = validate_headers(request.headers())?;
+    let declared = validate_headers(request.headers()).map_err(Refusal::Http)?;
     let bytes = read_body(&mut request, MAX_BUFFER_SIZE)
         .await
-        .map_err(|code| if code == 413 { LARGE } else { BAD })?;
+        .map_err(|code| {
+            if code == 413 {
+                Refusal::Http(LARGE)
+            } else {
+                Refusal::Sync(Error::ResetRequired)
+            }
+        })?;
     if declared.is_some_and(|len| len != bytes.len()) {
-        return Err(BAD);
+        return Err(Refusal::Sync(Error::ResetRequired));
     }
-    advance(mailbox_id, &bytes, floor, next).map_err(|error| match error {
-        Error::InvalidMailbox | Error::WrongMailbox => StatusCode::FORBIDDEN,
-        Error::Rollback => StatusCode::CONFLICT,
-        Error::TooManyRanges => LARGE,
-        Error::InvalidCheckpoint | Error::InvalidRange | Error::UnsortedOrOverlapping => BAD,
-    })
+    advance(scope, &bytes, floor, next, changes).map_err(Refusal::Sync)
 }
 
 fn advance(
-    mailbox_id: i64,
+    scope: SyncScope,
     checkpoint: &[u8],
     floor: &SyncState,
     next: SyncState,
+    changes: &[OstChange<'_>],
 ) -> Result<PendingSync, Error> {
-    let Restore::Resume(mut state) = SyncState::restore(mailbox_id, checkpoint, Some(floor))?
-    else {
-        // Full sync requires a separate host decision. Never reset on bad input.
-        return Err(Error::InvalidCheckpoint);
-    };
-    // A valid but invented higher watermark could silently skip changes.
-    if &state != floor {
-        return Err(Error::InvalidCheckpoint);
-    }
-    let delta = state.advance(next)?;
+    let mut state = SyncState::restore(scope, checkpoint, floor)?;
+    let delta = state.advance(next, changes)?;
     Ok(PendingSync { state, delta })
 }
 
-fn response(result: Result<PendingSync, StatusCode>) -> Response<Body> {
+// Retain typed failures locally. Never expose item identities or keys over HTTP.
+fn response(result: Result<PendingSync, Refusal>) -> Response<Body> {
     let mut reply = Response::new(
         Empty::<Bytes>::new()
             .map_err(|never| match never {})
@@ -155,7 +183,16 @@ fn response(result: Result<PendingSync, StatusCode>) -> Response<Body> {
             reply.extensions_mut().insert(pending);
             StatusCode::NO_CONTENT
         }
-        Err(status) => status,
+        Err(Refusal::Http(status)) => status,
+        Err(Refusal::Sync(error)) => {
+            reply.extensions_mut().insert(error);
+            match error {
+                Error::InvalidWatermark(WatermarkError::WrongScope) => StatusCode::FORBIDDEN,
+                Error::InvalidWatermark(_) | Error::ConflictDetected { .. } => StatusCode::CONFLICT,
+                Error::TooManyRanges | Error::TooManyIds => LARGE,
+                Error::ResetRequired | Error::InvalidRange | Error::UnsortedOrOverlapping => BAD,
+            }
+        }
     };
     *reply.status_mut() = status;
     let headers = reply.headers_mut();
@@ -179,7 +216,16 @@ mod tests {
     use super::*;
     use http_body_util::StreamBody;
     use hyper::body::Frame;
-    use setjoin_http_wire::mapi_ics_sync_state::CounterRange;
+    use setjoin_authz::principals::{DelegatePermission, MailboxAuthority};
+    use setjoin_http_wire::mapi_ics_sync_state::{
+        ConflictKind, CounterRange, MessageId, OstOperation,
+    };
+
+    const SCOPE: SyncScope = SyncScope {
+        tenant_id: 1,
+        mailbox_id: 7,
+        folder_id: 42,
+    };
 
     fn range(first: u64, last: u64) -> CounterRange {
         CounterRange {
@@ -191,10 +237,10 @@ mod tests {
 
     #[test]
     fn advances_sparse_changes_and_removes_ids_without_committing() -> Result<(), Error> {
-        let floor = SyncState::new(7, &[range(1, 2), range(5, 6)], &[range(1, 4)])?;
+        let floor = SyncState::new(SCOPE, &[range(1, 2), range(5, 6)], &[range(1, 4)], &[])?;
         let checkpoint = floor.checkpoint()?;
-        let next = SyncState::new(7, &[range(1, 8)], &[range(2, 5)])?;
-        let pending = advance(7, &checkpoint, &floor, next.clone())?;
+        let next = SyncState::new(SCOPE, &[range(1, 8)], &[range(2, 5)], &[range(1, 1)])?;
+        let pending = advance(SCOPE, &checkpoint, &floor, next.clone(), &[])?;
         assert_eq!(pending.state, next);
         assert_eq!(pending.state.cnset_seen().watermark([1; 16]), Some(8));
         assert_eq!(
@@ -209,13 +255,13 @@ mod tests {
 
     #[test]
     fn rejects_untrusted_progress_and_id_only_replay() -> Result<(), Error> {
-        let floor = SyncState::new(7, &[range(1, 4)], &[range(1, 2)])?;
-        let next = SyncState::new(7, &[range(1, 8)], &[])?;
-        let stale_ids = SyncState::new(7, &[range(1, 4)], &[range(1, 3)])?;
-        for bytes in [next.checkpoint()?, stale_ids.checkpoint()?, Vec::new()] {
+        let floor = SyncState::new(SCOPE, &[range(1, 4)], &[range(1, 2)], &[])?;
+        let next = SyncState::new(SCOPE, &[range(1, 8)], &[range(1, 2)], &[])?;
+        let stale_ids = SyncState::new(SCOPE, &[range(1, 4)], &[range(1, 3)], &[])?;
+        for bytes in [next.checkpoint()?, stale_ids.checkpoint()?] {
             assert!(matches!(
-                advance(7, &bytes, &floor, next.clone()),
-                Err(Error::InvalidCheckpoint)
+                advance(SCOPE, &bytes, &floor, next.clone(), &[]),
+                Err(Error::InvalidWatermark(WatermarkError::FloorMismatch))
             ));
         }
         Ok(())
@@ -264,9 +310,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegated_sync_requires_mutation_for_ost_edits_and_deletes() -> Result<(), Error> {
+        use DelegatePermission::{FullAccess, ManageCalendar, Read, SendAs, SendOnBehalf};
+
+        let floor = SyncState::new(SCOPE, &[range(1, 2)], &[range(1, 1)], &[])?;
+        let next = SyncState::new(SCOPE, &[range(1, 3)], &[range(1, 1)], &[])?;
+        let checkpoint = floor.checkpoint()?;
+        let key = [1; 22];
+        for permission in [Read, SendAs, SendOnBehalf, FullAccess, ManageCalendar] {
+            let authority = MailboxAuthority::Delegated([permission].into());
+            let sync = async |changes: &[OstChange<'_>]| {
+                handle_scoped(
+                    post(checkpoint.clone()),
+                    SCOPE,
+                    &floor,
+                    next.clone(),
+                    changes,
+                    || {
+                        assert!(changes.is_empty());
+                        authority.can_read()
+                    },
+                    || {
+                        assert!(!changes.is_empty());
+                        authority.can_mutate()
+                    },
+                )
+                .await
+            };
+            let reply = sync(&[]).await;
+            if permission == ManageCalendar {
+                refused(reply, 403).await;
+            } else {
+                assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+                assert!(reply.extensions().get::<PendingSync>().is_some());
+            }
+
+            for operation in [OstOperation::Edit, OstOperation::Delete] {
+                let reply = sync(&[OstChange {
+                    item: MessageId {
+                        replica: [1; 16],
+                        counter: 1,
+                    },
+                    operation,
+                    base_key: &key,
+                    floor_key: &key,
+                    current_key: Some(&key),
+                }])
+                .await;
+                if permission == FullAccess {
+                    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+                    assert!(reply.extensions().get::<PendingSync>().is_some());
+                } else {
+                    refused(reply, 403).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn validates_post_and_singleton_media_before_reading() -> Result<(), Error> {
-        let floor = SyncState::new(7, &[], &[])?;
-        let check = async |req| response(authenticated(req, 7, &floor, floor.clone()).await);
+        let floor = SyncState::new(SCOPE, &[], &[], &[])?;
+        let check =
+            async |req| response(authenticated(req, SCOPE, &floor, floor.clone(), &[]).await);
         let mut get = post(Vec::new());
         *get.method_mut() = Method::GET;
         let reply = check(get).await;
@@ -318,9 +424,10 @@ mod tests {
 
     #[tokio::test]
     async fn bounds_declared_and_streamed_bytes_and_refuses_damage() -> Result<(), Error> {
-        let floor = SyncState::new(7, &[], &[])?;
-        let check = async |req| response(authenticated(req, 7, &floor, floor.clone()).await);
-        for (length, status) in [("32769", 413), ("+20", 400), ("19", 400)] {
+        let floor = SyncState::new(SCOPE, &[], &[], &[])?;
+        let check =
+            async |req| response(authenticated(req, SCOPE, &floor, floor.clone(), &[]).await);
+        for (length, status) in [("32769", 413), ("+38", 400), ("37", 400)] {
             let mut req = post(floor.checkpoint()?);
             req.headers_mut()
                 .insert(header::CONTENT_LENGTH, HeaderValue::from_static(length));
@@ -330,19 +437,26 @@ mod tests {
         for _ in 0..2 {
             duplicate
                 .headers_mut()
-                .append(header::CONTENT_LENGTH, HeaderValue::from_static("20"));
+                .append(header::CONTENT_LENGTH, HeaderValue::from_static("38"));
         }
         refused(check(duplicate).await, 400).await;
         refused(check(post(vec![0; MAX_BUFFER_SIZE])).await, 400).await;
         let mut damaged = floor.checkpoint()?;
         damaged.pop();
-        refused(check(post(damaged)).await, 400).await;
+        for bytes in [damaged, vec![], vec![0; 38]] {
+            let reply = check(post(bytes)).await;
+            assert_eq!(
+                reply.extensions().get::<Error>(),
+                Some(&Error::ResetRequired)
+            );
+            refused(reply, 400).await;
+        }
         Ok(())
     }
 
     #[tokio::test]
     async fn requires_a_complete_stream_even_after_a_valid_checkpoint() -> Result<(), Error> {
-        let floor = SyncState::new(7, &[], &[])?;
+        let floor = SyncState::new(SCOPE, &[], &[], &[])?;
         for (tail, status) in [
             (Err("broken stream".into()), 400),
             (Ok(Frame::data(Bytes::from(vec![0; MAX_BUFFER_SIZE]))), 413),
@@ -350,30 +464,101 @@ mod tests {
             let frames = [Ok(Frame::data(Bytes::from(floor.checkpoint()?))), tail];
             let mut req = post(Vec::new());
             *req.body_mut() = StreamBody::new(futures_util::stream::iter(frames)).boxed();
-            let result = authenticated(req, 7, &floor, floor.clone()).await;
+            let result = authenticated(req, SCOPE, &floor, floor.clone(), &[]).await;
             refused(response(result), status).await;
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn binds_checkpoint_floor_and_successor_to_verified_mailbox() -> Result<(), Error> {
-        let floor = SyncState::new(7, &[range(1, 6)], &[])?;
-        let foreign = SyncState::new(8, &[range(1, 6)], &[])?;
-        let stale = SyncState::new(7, &[range(1, 2), range(4, 6)], &[])?;
-        for (body, saved, next, status) in [
-            (&foreign, &floor, &floor, 403),
-            (&floor, &foreign, &floor, 403),
-            (&floor, &floor, &foreign, 403),
-            (&stale, &floor, &floor, 409),
-            (&floor, &floor, &stale, 409),
+    async fn conflicts_do_not_issue_pending_sync() -> Result<(), Error> {
+        let floor = SyncState::new(SCOPE, &[range(1, 2)], &[range(1, 1)], &[])?;
+        let deleted = SyncState::new(SCOPE, &[range(1, 3)], &[], &[range(1, 1)])?;
+        let edited = SyncState::new(SCOPE, &[range(1, 3)], &[range(1, 1)], &[])?;
+        let item = MessageId {
+            replica: [1; 16],
+            counter: 1,
+        };
+        let checkpoint = floor.checkpoint()?;
+        let key = [1; 22];
+        let other = [2; 22];
+        for (next, current_key, kind) in [
+            (deleted, None, ConflictKind::EditVsDelete),
+            (edited, Some(&other[..]), ConflictKind::ConcurrentEdit),
         ] {
-            let result = authenticated(post(body.checkpoint()?), 7, saved, next.clone()).await;
-            refused(response(result), status).await;
+            let changes = [OstChange {
+                item,
+                operation: OstOperation::Edit,
+                base_key: &key,
+                floor_key: &key,
+                current_key,
+            }];
+            let reply = response(
+                authenticated(post(checkpoint.clone()), SCOPE, &floor, next, &changes).await,
+            );
+            assert_eq!(
+                reply.extensions().get::<Error>(),
+                Some(&Error::ConflictDetected { item, kind })
+            );
+            refused(reply, 409).await;
+            assert_eq!(floor.checkpoint()?, checkpoint);
         }
-        let next = SyncState::new(7, &[range(1, 7)], &[])?;
-        let reply =
-            response(authenticated(post(floor.checkpoint()?), 7, &floor, next.clone()).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn binds_checkpoint_floor_and_successor_to_verified_scope() -> Result<(), Error> {
+        let floor = SyncState::new(SCOPE, &[range(1, 6)], &[], &[])?;
+        for scope in [
+            SyncScope {
+                tenant_id: 2,
+                ..SCOPE
+            },
+            SyncScope {
+                mailbox_id: 8,
+                ..SCOPE
+            },
+            SyncScope {
+                folder_id: 43,
+                ..SCOPE
+            },
+        ] {
+            let foreign = SyncState::new(scope, &[range(1, 7)], &[], &[])?;
+            for (body, saved, next) in [
+                (&foreign, &floor, &floor),
+                (&floor, &foreign, &floor),
+                (&floor, &floor, &foreign),
+                (&foreign, &foreign, &foreign),
+            ] {
+                let result =
+                    authenticated(post(body.checkpoint()?), SCOPE, saved, next.clone(), &[]).await;
+                let reply = response(result);
+                assert_eq!(
+                    reply.extensions().get::<Error>(),
+                    Some(&Error::InvalidWatermark(WatermarkError::WrongScope))
+                );
+                refused(reply, 403).await;
+            }
+        }
+        let stale = SyncState::new(SCOPE, &[range(1, 2), range(4, 6)], &[], &[])?;
+        for (body, next, reason) in [
+            (&stale, &floor, WatermarkError::FloorMismatch),
+            (&floor, &stale, WatermarkError::CnRegression),
+            (&floor, &floor, WatermarkError::Replay),
+        ] {
+            let result =
+                authenticated(post(body.checkpoint()?), SCOPE, &floor, next.clone(), &[]).await;
+            let reply = response(result);
+            assert_eq!(
+                reply.extensions().get::<Error>(),
+                Some(&Error::InvalidWatermark(reason))
+            );
+            refused(reply, 409).await;
+        }
+        let next = SyncState::new(SCOPE, &[range(1, 7)], &[], &[])?;
+        let reply = response(
+            authenticated(post(floor.checkpoint()?), SCOPE, &floor, next.clone(), &[]).await,
+        );
         assert_eq!(reply.status(), 204);
         let pending = reply.extensions().get::<PendingSync>().unwrap();
         assert_eq!(pending.state, next);

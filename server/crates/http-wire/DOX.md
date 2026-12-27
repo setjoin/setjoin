@@ -17,6 +17,20 @@ parts exactly and domains case-insensitively. Both v2 address forms preserve
 literal and percent-encoded plus signs. The offline transcript verifier applies
 additional host and public address checks to network destinations.
 
+## MAPI ICS checkpoints
+
+[SyncState](src/mapi_ics_sync_state.rs) (#1557) accepts an ICS2 checkpoint
+only when it matches the host's last delivered state for the authorized
+tenant, mailbox and folder. Missing, damaged and mailbox-only ICS1 bytes
+require an explicit reset. Keep the saved state until recovery succeeds.
+CnsetSeen grows by at least one change and retains all earlier intervals.
+IDs leaving IdsetGiven enter the retired set until they return. These two
+sets share a limit of 512 ranges and 1,048,576 IDs. CnsetSeen has a separate
+512-range limit. Each OST batch may contain only one operation per message
+(replica GUID and counter). A repeated ID raises `DuplicateMessageId` and
+leaves the checkpoint unchanged. The [adapter](../http-adapters/DOX.md#mapi-ics-admission)
+returns 409 for this conflict and withholds the successor.
+
 ## Errors and JSON output
 
 The shared `problem::Problem` builder wraps [Edge `ProblemDetails`](../edge-contract/DOX.md).
