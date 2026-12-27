@@ -50,6 +50,7 @@ pub mod service_principal_cert_pin_guard;
 pub mod sod;
 pub mod sod_matrix_change_guard;
 pub mod sql;
+pub mod team_cutover_delta;
 
 /// Static typed SQL contract catalog for `setjoin-admin-identity` (#546d).
 pub use sql::SQL_CONTRACTS;
