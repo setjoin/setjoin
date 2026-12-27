@@ -2492,7 +2492,7 @@ const en: Record<string, string> = {
     "You do not have permission to view Agent Access governance.",
   "admin.agent_access.feature.title": "Agent Access Door (feature.agent_access)",
   "admin.agent_access.feature.description":
-    "Disabled by default. Turning Agent Access OFF immediately blocks MCP/agent REST endpoints and cancels all open confirmation requests.",
+    "New installations start with Agent Access on. Each agent still needs a user grant. Turning access off immediately blocks MCP and agent REST requests and cancels all open confirmation requests.",
   "admin.agent_access.feature.enabled": "Enabled",
   "admin.agent_access.feature.disabled": "Disabled",
   "admin.agent_access.feature.reason_label": "Audit reason (optional unless required by audit policy)",
@@ -7093,9 +7093,10 @@ const en: Record<string, string> = {
   "sharing.subtitle":
     "Who can see your calendar and mail, and who can act on your behalf",
   "sharing.calendar_section": "Who can see my calendar",
-  "sharing.mail_section": "Who can see my mail",
+  "sharing.mail_section": "Who can see my primary mailbox",
   "sharing.only_you": "Only you can see this",
   "sharing.revoke": "Remove access",
+  "sharing.revoke_all": "This removes all delegate permissions for {delegate} on your primary mailbox ({mailbox}). To restore access, grant each permission again.",
   "sharing.revoke_aria":
     "Remove access — {delegate} — {permission} — mailbox {mailbox}",
   "sharing.my_mailbox": "My mailbox",
@@ -7105,12 +7106,12 @@ const en: Record<string, string> = {
   "sharing.my_default_row": "My default — {audience}",
   "sharing.default_revoke_title": "Remove default calendar sharing?",
   "sharing.default_revoke_body":
-    "This removes your default calendar sharing rule for {audience} at {level}. Anyone who relied on this default will lose that calendar access. You can set a new default later in Calendar sharing.",
+    "This removes your default calendar sharing rule for {audience} at {level}. Other grants and inherited defaults may still give access. You can set a new default later in Calendar sharing.",
   "sharing.default_revoke_confirm": "Remove default access",
   "sharing.delegate_access": "Delegate access",
   "sharing.delegate_title": "Delegate mailbox access",
   "sharing.delegate_intro":
-    "Delegates can act on your mailbox at the level you pick. You can remove access at any time.",
+    "Delegates can act on your primary mailbox at the level you pick. You can remove access at any time.",
   "sharing.current_delegates": "People with access",
   "sharing.delegates_empty": "No one else has access",
   "sharing.grantee_email": "Person (email)",
@@ -9549,6 +9550,7 @@ const en: Record<string, string> = {
   "agent.confirm.digest_label": "Payload SHA-256",
   "agent.confirm.expires_in": "Expires in {countdown}",
   "agent.confirm.expired_label": "Expired",
+  "agent.confirm.unsupported_tool": "This action cannot be previewed safely. You can reject it or return without approving.",
   "agent.confirm.payload_title": "Immutable Action Payload",
   "agent.confirm.field.from": "From",
   "agent.confirm.field.to": "To",
@@ -9653,6 +9655,9 @@ const en: Record<string, string> = {
   "agent.oauth.invalid_title": "Invalid Authorization Request",
   "agent.oauth.invalid_body": "Missing or invalid OAuth 2.1 authorization parameters.",
   "agent.oauth.load_error": "Unable to validate OAuth authorization request.",
+  "agent.oauth.approved": "Authorization granted. Returning to the client.",
+  "agent.oauth.denied": "Authorization denied. Returning to the client.",
+  "agent.oauth.cancelled": "Verification cancelled. No authorization was granted.",
   "agent.oauth.approve_error": "Unable to complete OAuth authorization.",
   "agent.oauth.outcome_unknown_title": "Authorization result unknown",
   "agent.oauth.outcome_unknown_body":

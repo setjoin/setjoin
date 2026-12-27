@@ -54,6 +54,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
     - [Personal migration](DOX.md#personal-migration) covers setup, status and file receipts.
     - [Account security](DOX.md#account-security-settings) — independent reads, factor state, session receipts and confirmation
   - [Directory administration](DOX.md#directory-administration-w18-908) covers account and role reviews, guest invitations and chat retention.
+  - [Agent consent, delegation and approval policy](DOX.md#agent-authorization-and-approval-policy-w06-896) covers return targets, receipts and revocation scope.
   - [Personal role activation](DOX.md#admin-console-srcroutesadmin) covers eligibility, pending requests and expiry.
   - [Admin evidence review](e2e/DOX.md#evidence-review) covers selection and custody receipts
   - [Device registry and command confirmations](e2e/DOX.md#device-selection) and [offline policy authority](DOX.md#offline-policies-and-pending-approvals)
