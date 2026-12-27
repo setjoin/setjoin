@@ -225,6 +225,17 @@ impl JmapRuntimeGuardChain<'_> {
                 if live.binding != expected || budget.binding != expected {
                     return Err(Denial::WrongBinding);
                 }
+                // Latch terminal fences on both long-lived guards before request validation.
+                let mime_obs = mime.observe(live);
+                if let Some(fence) = budget.fence {
+                    quota
+                        .observe_fence(budget.binding, fence)
+                        .map_err(Denial::Quota)?;
+                }
+                mime_obs.map_err(Denial::Mime)?;
+                if let Some(fence) = budget.fence {
+                    return Err(Denial::Quota(quota::Denial::Fenced(fence)));
+                }
                 mime.admit(principals.user, principals.mailbox, live, request, now)
                     .map_err(Denial::Mime)?;
                 // MIME admission bounds this exact batch. Reserve only after

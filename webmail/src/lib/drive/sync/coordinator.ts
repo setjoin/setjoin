@@ -108,7 +108,11 @@ export function DriveSyncCoordinator(request: DriveSyncRequest) {
 	if (
 		!plan.ok || plan.halted || plan.resyncRequired || outsideAllowlist ||
 		plan.conflicts.length || plan.blocked.length ||
-		plan.diagnostics.some(({ code }) => code === 'remote_scope_mismatch') ||
+		plan.diagnostics.some(({ code }) =>
+			code === 'scan_integrity' || code === 'mapping_integrity' ||
+			code === 'remote_snapshot_integrity' || code === 'remote_scope_mismatch' ||
+			code === 'remote_partial_listing' || code === 'blocked_unreadable' ||
+			code === 'deferred' || code === 'ambiguous_move') ||
 		!remote.complete || !observations.localScan?.complete || observations.localScan.issues?.length ||
 		feed?.status !== 'ok' || plan.cursor.next !== feed.nextCursor ||
 		(feed.changes.length > 0 && !plan.cursor.advanced)
