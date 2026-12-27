@@ -769,15 +769,20 @@
 		beginEditor();
 	}
 
+	let openedFreeBusyOnly = $state(false);
+
 	function openDetailModal(event: CalendarEvent) {
 		modalMode = 'detail';
+		openedFreeBusyOnly = $calendars.find((c) => c.id === event.calendarId)?.shareLevel === 'freebusy';
 		editingEvent = event;
 		dialogError = '';
 		showModal = true;
 	}
 
 	$effect(() => {
-		if (editingEvent?.isReadOnly && !$calendars.some((c) => c.id === editingEvent?.calendarId)) {
+		if (!editingEvent?.isReadOnly) return;
+		const calendar = $calendars.find((c) => c.id === editingEvent?.calendarId);
+		if (!calendar || (calendar.shareLevel === 'freebusy') !== openedFreeBusyOnly) {
 			closeModal();
 		}
 	});

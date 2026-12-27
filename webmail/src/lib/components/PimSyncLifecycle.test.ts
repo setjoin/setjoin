@@ -123,7 +123,7 @@ const TASK_RECONNECT: Task = {
 };
 
 function createLifecycleHarness() {
-	let sharedAccess = true;
+	let sharedAccess: 'read' | 'freebusy' | null = 'read';
 	let currentEvents: CalendarEvent[] = [CAL_INIT_EVENT];
 	let currentContacts: ContactCard[] = [CONTACT_INIT];
 	let currentTasks: Task[] = [TASK_INIT];
@@ -205,10 +205,13 @@ function createLifecycleHarness() {
 						responses.push([name, { list: [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }], state: 'c1' }, callId]);
 					}
 				} else if (name === 'Calendar/getShared') {
-					const list = sharedAccess ? [{ id: 'shared', name: 'Shared' }] : [];
+					const list = sharedAccess ? [{ id: 'shared', name: 'Shared', shareLevel: sharedAccess }] : [];
 					responses.push([name, { list }, callId]);
 				} else if (name === 'CalendarEvent/getShared') {
-					const event = { ...CAL_INIT_EVENT, id: 'other', calendarId: 'shared', title: 'Shared appointment' };
+					const event = { ...CAL_INIT_EVENT, id: 'other', calendarId: 'shared',
+						...(sharedAccess === 'read'
+							? { title: 'Shared appointment', location: 'Private room', description: 'Private notes' }
+							: { title: 'Busy' }) };
 					responses.push([name, { list: [event] }, callId]);
 				} else if (name === 'Identity/get') {
 					responses.push([name, { list: [], state: 'i1' }, callId]);
@@ -383,8 +386,8 @@ function createLifecycleHarness() {
 		pendingTaskSet,
 		recordedContactFilters,
 		recordedGalQueries,
-		revokeCalendar() {
-			sharedAccess = false;
+		setSharedAccess(level: 'freebusy' | null) {
+			sharedAccess = level;
 		},
 		holdCalendarInitOnce() {
 			holdNextCalendarGet = true;
@@ -485,21 +488,25 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 	});
 
 	describe('CalendarApp', () => {
-		it('removes revoked details and printable occurrences on reconnect', async () => {
+		it.each(['freebusy', null] as const)('clears shared details on reconnect when access becomes %s', async (level) => {
 			const h = createLifecycleHarness();
 			const view = render(CalendarApp);
 			await screen.findByText(/Cal Initial Event/);
 			await openSharedCalendar('alice@example.test');
 			await calendarEvents.reload();
 			await fireEvent.click(await screen.findByText(/Shared appointment/));
-			expect(await screen.findByRole('dialog')).toBeInTheDocument();
+			const dialog = await screen.findByRole('dialog');
+			expect(dialog).toHaveTextContent('Private room');
+			expect(dialog).toHaveTextContent('Private notes');
 
-			h.revokeCalendar();
+			h.setSharedAccess(level);
 			await triggerControlledReconnect();
 			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 			expect(screen.queryByText(/Shared appointment/)).toBeNull();
-			expect(calendarEvents.events).toEqual([CAL_INIT_EVENT]);
-			expect(get(calendarEvents.sharedOwners)).toEqual([]);
+			expect(calendarEvents.events).toEqual(level
+				? [CAL_INIT_EVENT, expect.objectContaining({ calendarId: 'shared', title: 'Busy' })]
+				: [CAL_INIT_EVENT]);
+			expect(get(calendarEvents.sharedOwners)).toEqual(level ? ['alice@example.test'] : []);
 			view.unmount();
 		});
 

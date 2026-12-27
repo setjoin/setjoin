@@ -1,6 +1,7 @@
 import { registerAuthSessionTeardown } from '$lib/stores/auth';
 import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { writable, derived, get } from 'svelte/store';
+import { SvelteSet } from 'svelte/reactivity';
 import {
 	calendarGet,
 	calendarEventGet,
@@ -262,8 +263,15 @@ async function refreshSharedOwner(owner: string, opening: boolean): Promise<Cale
 		const retained = previous.filter((c) => !c.isShared || c.ownerEmail !== owner);
 		const merged = mergeCalendars(retained, shared);
 		const ids = new Set(merged.map((c) => c.id));
-		const removed = new Set(previous.filter((c) => !ids.has(c.id)).map((c) => c.id));
-		if (removed.size) calendarEvents.removeCalendars(removed);
+		const invalidated = new SvelteSet<string>();
+		for (const calendar of previous) {
+			if (!calendar.isShared || calendar.ownerEmail !== owner) continue;
+			const next = shared.find((c) => c.id === calendar.id);
+			if (!next || (next.shareLevel === 'freebusy') !== (calendar.shareLevel === 'freebusy')) {
+				invalidated.add(calendar.id);
+			}
+		}
+		if (invalidated.size) calendarEvents.removeCalendars(invalidated);
 		calendars.set(merged);
 		selectedCalendarIds.update((selected) => {
 			const kept = selected.filter((id) => ids.has(id));

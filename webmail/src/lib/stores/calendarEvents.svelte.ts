@@ -27,6 +27,7 @@ export class CalendarEventsStore {
 	// one) can resolve OUT OF ORDER, letting a query that STARTED pre-commit land last
 	// and overwrite the store with stale results. Only the newest load may write.
 	#loadSeq = 0;
+	#invalidatedCalendars = new SvelteSet<string>();
 	#dataVersion = 0;
 	#lastRange: { start: Date; end: Date } | null = null;
 	#loadedRangeKey: string | null = null;
@@ -79,10 +80,17 @@ export class CalendarEventsStore {
 			// the previous overlay even when the new window is empty or revoked.
 			const owners = get(this.sharedOwners);
 			if (owners.length) {
-				const windows = await Promise.all(owners.map((owner) =>
+				this.#invalidatedCalendars.clear();
+				const windows = await Promise.allSettled(owners.map((owner) =>
 					calendarEventGetShared(owner, filter.after, filter.before)
 				));
-				if (isCurrent()) this.mergeShared(windows.flat());
+				if (!isCurrent()) return;
+				const active = get(this.sharedOwners);
+				this.mergeShared(windows.flatMap((window, index) => {
+					if (!active.includes(owners[index])) return [];
+					if (window.status === 'rejected') throw window.reason;
+					return window.value.filter((event) => !this.#invalidatedCalendars.has(event.calendarId));
+				}));
 			}
 		} catch (err) {
 			if (!isCurrent()) return;
@@ -157,15 +165,15 @@ export class CalendarEventsStore {
 	}
 
 	removeCalendars(ids: ReadonlySet<string>): void {
-		// A pending occurrence window may still contain the revoked calendars.
-		this.#loadSeq++;
-		this.loading = false;
+		// Fence only stale occurrences in the current window. Other calendars still load.
+		for (const id of ids) this.#invalidatedCalendars.add(id);
 		this.events = this.events.filter((event) => !ids.has(event.calendarId));
 	}
 
 	reset(): void {
 		this.#loadSeq++; // invalidate any in-flight load so it can't resurrect cleared events
 		this.sharedOwners.set([]);
+		this.#invalidatedCalendars.clear();
 		this.#dataVersion++;
 		this.#lastRange = null;
 		this.#loadedRangeKey = null;

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
+import { SvelteDate } from 'svelte/reactivity';
 
 // Mock the JMAP client so the store actions can be asserted against the right helpers.
 vi.mock('$lib/jmap/client', () => ({
@@ -121,8 +122,33 @@ describe('calendar store — A3 actions', () => {
 		expect(calendarEvents.events).toEqual([]);
 	});
 
-	it('discards occurrences still in flight at revocation', async () => {
+	it('keeps the new date range for personal and remaining shared calendars during an empty reopen', async () => {
 		const owner = 'alice@x.test';
+		await openSharedCalendar(owner);
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([{ id: 'b', name: 'Bob' }]);
+		await openSharedCalendar('bob@x.test');
+		await calendarEvents.load(new SvelteDate('2026-05-01'), new SvelteDate('2026-06-01'));
+
+		let release!: () => void;
+		vi.mocked(client.calendarEventQuery).mockImplementationOnce(() => new Promise((resolve) => {
+			release = () => resolve(['personal']);
+		}));
+		const start = '2026-06-10T10:00:00Z';
+		vi.mocked(client.calendarEventGet).mockResolvedValueOnce([{ id: 'personal', calendarId: 'mine', start }]);
+		vi.mocked(client.calendarEventGetShared).mockResolvedValueOnce([{ id: 'other', calendarId: 'b', start }]);
+		const loading = calendarEvents.load(new SvelteDate('2026-06-01'), new SvelteDate('2026-07-01'));
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
+		await openSharedCalendar(owner);
+		release();
+		await loading;
+		expect(calendarEvents.events.map((event) => event.id)).toEqual(['personal', 'other']);
+		expect(client.calendarEventGetShared).toHaveBeenLastCalledWith('bob@x.test', expect.any(String), expect.any(String));
+		expect(calendarEvents.loading).toBe(false);
+	});
+
+	it.each(['revoked', 'freebusy'])('discards in-flight details when access becomes %s', async (access) => {
+		const owner = 'alice@x.test';
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([{ id: 'c9', name: 'Alice', shareLevel: 'read' }]);
 		await openSharedCalendar(owner);
 		let release!: () => void;
 		vi.mocked(client.calendarEventGetShared).mockImplementationOnce(() => new Promise((resolve) => {
@@ -130,7 +156,9 @@ describe('calendar store — A3 actions', () => {
 		}));
 		const loading = calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
 		await vi.waitFor(() => expect(client.calendarEventGetShared).toHaveBeenCalledOnce());
-		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce(access === 'revoked'
+			? []
+			: [{ id: 'c9', name: 'Alice', shareLevel: 'freebusy' }]);
 		await openSharedCalendar(owner);
 		release();
 		await loading;
