@@ -1698,6 +1698,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Online archive (U12, #1021)](crates/domains/mail/DOX.md#online-archive-u12-stage-a-1021) checks owner-scoped search results, revocation and restore plans in memory.
 - [Protected mail](crates/domains/mail/DOX.md#protected-mail-u14-stage-a-1022) checks S/MIME and OME send plans and identity-bound content release in memory.
 - [Outlook Web add-in guard](crates/domains/conditional-access/DOX.md#outlook-web-add-in-guard) rechecks mailbox capabilities, host events and send approval in memory (#1156, I09).
+- [Classic incremental sync](crates/domains/mail/DOX.md#classic-incremental-sync-a10-1014) checks paired mailbox traces, reconnect positions and send retries offline for A10.
 - [Channel history import](crates/domains/platform/DOX.md#channel-history-import) checks scope, sequence, retries and notification suppression in memory.
 - [Mail merge dispatch](crates/domains/rules/DOX.md#mail-merge-dispatch) models B12 confirmation and pause/resume in memory.
 - [Journal delivery policy](crates/domains/compliance/DOX.md#journal-delivery-failures) covers Stage A dead letters, alerts, participant checks and mailbox-specific replay receipts.

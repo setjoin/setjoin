@@ -310,3 +310,20 @@ Failures stop sending or leave ciphertext opaque.
 
 Synthetic checks model provider evidence only. Live encryption, decryption,
 delivery and isolated Outlook Classic comparison remain unverified.
+
+## Classic incremental sync (A10 #1014)
+
+[`setjoin_mailboxes::classic_sync`](src/classic_sync.rs) checks 13 observations
+per isolated copy in memory. Server, Classic and Setjoin views must agree on
+folder and message identities, read state and attachment digests. Classic keeps
+its saved position during outages and catches up on reconnect. An expired
+session cannot replay a send. Retries must preserve one receipt, submission
+and delivery even after deletion. Positions are normalized within each copy.
+[MAPI checkpoints](../../http-wire/DOX.md#mapi-ics-checkpoints) remain separate.
+
+Compare independent copies of one synthetic sample and settings manifest.
+Retain redacted steps, builds, client results and differences with the run.
+Only approved direct Windows Classic observations can support a verdict.
+Record profile changes separately from full cache downloads. Native comparison
+remains pending. Remote unit filter in `server/` is
+`cargo test --locked -p setjoin-mailboxes --lib classic_sync::tests`.
