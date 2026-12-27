@@ -15,6 +15,8 @@ pub mod archive_retention_hold_guard;
 pub mod auto_archive_move_guard;
 pub mod auto_forward_gate;
 pub mod auto_forward_loop_guard;
+#[path = "../../mail/src/classic_directory_calendar.rs"]
+pub mod classic_directory_calendar;
 #[path = "../../mail/src/classic_sync.rs"]
 pub mod classic_sync;
 pub mod cutover_preflight;

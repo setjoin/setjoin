@@ -1689,6 +1689,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 ### Mail and channel history
 
   - [Organization address map review](crates/domains/mail/DOX.md#organization-address-maps) covers U06 (#1019) destination disclosure, copy fallback and confirmation checks in memory.
+  - [Classic directory, delegation and calendar](crates/domains/mail/DOX.md#classic-directory-delegation-and-calendar) checks synthetic A11 (#1057) observations and scopes proposed availability reads in memory.
   - [Monthly report PDF draft](crates/domains/mail-security/DOX.md#monthly-report-pdf-draft) covers offline approval and duplicate checks for I01 Stage A.
 - [Shared mailbox offline access](crates/domains/mail/DOX.md#shared-mailbox-offline-access) covers A13 (#1015) grant expiry, residual copies and reconnect checks in memory.
 - [Personal address book and calendar sync](crates/domains/mail/DOX.md#personal-address-book-and-calendar-sync) checks synthetic projections, offline conflicts, deletion and account removal in memory (A15, #1016).

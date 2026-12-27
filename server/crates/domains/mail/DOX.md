@@ -327,3 +327,20 @@ Only approved direct Windows Classic observations can support a verdict.
 Record profile changes separately from full cache downloads. Native comparison
 remains pending. Remote unit filter in `server/` is
 `cargo test --locked -p setjoin-mailboxes --lib classic_sync::tests`.
+
+## Classic directory, delegation and calendar
+
+The [A11 verifier](src/classic_directory_calendar.rs) (#1057, Stage A) builds
+as `setjoin_mailboxes::classic_directory_calendar`. It checks two same-name
+directory entries, shared folder access and one synthetic series with moved
+and cancelled instances. The attendee exposes limited details and the room
+or equipment exposes only free/busy. SendAs and SendOnBehalf require
+per-attempt recipient `From` and `Sender` checks, then an old-session rejection
+and confirmed non-delivery after revocation. A missing `GetUserAvailability`
+operation must have a trace for the exact query. Nothing registers a service,
+grants rights or sends mail.
+
+[Unit tests](src/classic_directory_calendar_tests.rs) cover offline evidence
+only. Approved isolated Windows Classic comparison remains pending. Record
+direct access, profile reuse and cache redownload separately. IMAP, EWS alone
+and proxy fallback cannot establish direct access.
