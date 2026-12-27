@@ -1,6 +1,6 @@
 # Shared MIME byte parser
 
-`setjoin-mime` handles message bytes and the pure Office package preflight
+`setjoin-mime` handles message bytes and pure Office and PDF preflights
 without database, network, storage or credential access. Mailbox imports
 re-export it as `setjoin_mailboxes::mimeutil`. Other consumers depend on the
 crate directly. SMTP uses the same decoder for indexed fields, calendar text,
@@ -131,6 +131,21 @@ The module does not claim an original Office application reopens these files.
 Known detector limits remain: field semantics, arbitrary embedded
 formats, legacy OLE2 or ODF protection details, digital signatures, full OOXML
 schema validation, and content that hides activity outside the scanned markers.
+
+## PdfSet admission (P01)
+
+[`inspect_pdf_package`](src/pdf.rs) rejects empty or oversized inputs,
+a missing `%PDF-` marker, versions outside 1.0–1.7 and 2.0, and a missing
+`%%EOF` after the header. Defaults allow 64 MiB and require the complete
+markers within the first and last 1,024 bytes respectively.
+
+The byte scan matches entire PDF names, including `#xx` escapes. Encryption,
+JavaScript (`/JS` or `/JavaScript`), Launch, OpenAction, XFA, EmbeddedFiles
+and RichMedia force read-only access in that order, once per reason.
+Rejected inputs skip this scan. Markers in comments or strings can cause a
+conservative match. Compressed objects and PDF structure are outside this
+check. `SafeEditable` only qualifies the input for the
+[Office sidecar](../domains/office/DOX.md#pdfset-sidecar-p01).
 
 ## Verification
 

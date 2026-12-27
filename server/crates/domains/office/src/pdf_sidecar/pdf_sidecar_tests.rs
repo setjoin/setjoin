@@ -1,0 +1,340 @@
+use super::*;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use PdfSidecarError::*;
+
+const SAFE: &str = "source file.pdf";
+const RISKY: &str = "risky.pdf";
+const INVALID: &str = "invalid.pdf";
+
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new() -> io::Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("setjoin-pdf-{}-{id}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let workspace = Self(dir);
+        fs::write(workspace.0.join(SAFE), b"%PDF-1.7\n%%EOF")?;
+        fs::write(workspace.0.join(RISKY), b"%PDF-2.0\n/JS\n%%EOF")?;
+        fs::write(workspace.0.join(INVALID), b"broken")?;
+        Ok(workspace)
+    }
+
+    fn service<E: PdfEngineSidecar>(&self, engine: E) -> PdfResult<PdfSidecarService<E>> {
+        PdfSidecarService::new(engine, &self.0, PdfAdmissionLimits::default())
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn file(name: &str) -> PdfFileRequest {
+    PdfFileRequest { file: name.into() }
+}
+
+fn render(name: &str) -> PdfRenderRequest {
+    PdfRenderRequest {
+        file: name.into(),
+        out: "page.png".into(),
+        page: NonZeroU32::MIN,
+        dpi: NonZeroU32::from(std::num::NonZeroU8::MAX),
+    }
+}
+
+fn edit(name: &str, out: impl Into<PathBuf>) -> PdfEditRequest {
+    PdfEditRequest {
+        file: name.into(),
+        out: out.into(),
+        edits: vec![
+            PdfPageEdit::RotateClockwise(NonZeroU32::MIN),
+            PdfPageEdit::Delete(NonZeroU32::MIN),
+        ],
+    }
+}
+
+fn combine(names: &[&str]) -> PdfCombineRequest {
+    PdfCombineRequest {
+        files: names.iter().map(PathBuf::from).collect(),
+        out: "joined.pdf".into(),
+    }
+}
+
+#[derive(Default)]
+struct Spy(Cell<usize>);
+
+impl Spy {
+    fn record<T>(&self, response: T) -> PdfResult<T> {
+        self.0.set(self.0.get() + 1);
+        Ok(response)
+    }
+}
+
+impl PdfEngineSidecar for Spy {
+    fn info(&self, _: &Admitted<PdfFileRequest>) -> PdfResult<PdfInfoResponse> {
+        self.record(PdfInfoResponse { page_count: 2 })
+    }
+
+    fn render_page(&self, req: &Admitted<PdfRenderRequest>) -> PdfResult<PdfOutput> {
+        self.record(PdfOutput {
+            path: req.request().out.clone(),
+        })
+    }
+
+    fn edit_pages(&self, req: &Admitted<PdfEditRequest>) -> PdfResult<PdfOutput> {
+        self.record(PdfOutput {
+            path: req.request().out.clone(),
+        })
+    }
+
+    fn combine(&self, req: &Admitted<PdfCombineRequest>) -> PdfResult<PdfOutput> {
+        self.record(PdfOutput {
+            path: req.request().out.clone(),
+        })
+    }
+
+    fn audit_redactions(&self, _: &Admitted<PdfFileRequest>) -> PdfResult<PdfAuditResponse> {
+        self.record(PdfAuditResponse {
+            faux_redaction_count: 3,
+        })
+    }
+}
+
+#[test]
+fn rejected_inputs_never_reach_an_engine() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let service = workspace.service(Spy::default())?;
+    let rejected = || AdmissionRejected(PdfRejectionReason::MissingHeader);
+    assert_eq!(service.info(file(INVALID)), Err(rejected()));
+    assert_eq!(service.render_page(render(INVALID)), Err(rejected()));
+    assert_eq!(service.audit_redactions(file(INVALID)), Err(rejected()));
+    assert_eq!(
+        service.edit_pages(edit(INVALID, "copy.pdf")),
+        Err(rejected())
+    );
+    assert_eq!(service.combine(combine(&[SAFE, INVALID])), Err(rejected()));
+    assert_eq!(
+        service.combine(combine(&[])),
+        Err(AdmissionRejected(PdfRejectionReason::Empty))
+    );
+    assert_eq!(service.engine.0.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn read_only_allows_inspection_but_blocks_every_write() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let service = workspace.service(Spy::default())?;
+    let read_only = || AdmissionReadOnly(vec![PdfReadOnlyReason::JavaScript]);
+    assert_eq!(
+        service.edit_pages(edit(RISKY, "copy.pdf")),
+        Err(read_only())
+    );
+    for inputs in [[RISKY, SAFE], [SAFE, RISKY]] {
+        assert_eq!(service.combine(combine(&inputs)), Err(read_only()));
+    }
+    assert_eq!(service.engine.0.get(), 0);
+    for input in [SAFE, RISKY] {
+        assert_eq!(service.info(file(input))?.page_count, 2);
+        service.render_page(render(input))?;
+        assert_eq!(
+            service.audit_redactions(file(input))?.faux_redaction_count,
+            3
+        );
+    }
+    service.edit_pages(edit(SAFE, "copy.pdf"))?;
+    service.combine(combine(&[SAFE, SAFE]))?;
+    assert_eq!(service.engine.0.get(), 8);
+    Ok(())
+}
+
+#[test]
+fn disabled_cli_still_requires_admission() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let mut service = workspace.service(PdfcraftCliSidecar {
+        binary_path: None,
+        timeout: Duration::from_secs(2),
+        max_output_bytes: 100,
+    })?;
+    assert_eq!(service.info(file(SAFE)), Err(Disabled));
+    assert_eq!(
+        service.info(file("absent.pdf")),
+        Err(Io(io::ErrorKind::NotFound))
+    );
+    service.limits.max_bytes = 3;
+    assert_eq!(
+        service.info(file(SAFE)),
+        Err(AdmissionRejected(PdfRejectionReason::Oversized))
+    );
+    Ok(())
+}
+
+#[test]
+fn workspace_rejects_traversal_outside_paths_and_overwrites() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let outside = Workspace::new()?;
+    let service = workspace.service(Spy::default())?;
+    for path in [
+        PathBuf::from("sub/../source file.pdf"),
+        outside.0.join(SAFE),
+    ] {
+        assert_eq!(
+            service.info(PdfFileRequest { file: path.clone() }),
+            Err(PathOutsideRoot)
+        );
+        assert_eq!(service.edit_pages(edit(SAFE, path)), Err(PathOutsideRoot));
+    }
+    assert_eq!(service.edit_pages(edit(SAFE, SAFE)), Err(PathOutsideRoot));
+    assert_eq!(service.engine.0.get(), 0);
+    service.info(PdfFileRequest {
+        file: service.work_root.join(SAFE),
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_escaping_symlinks_and_dangling_outputs() -> PdfResult<()> {
+    use std::os::unix::fs::symlink;
+    let workspace = Workspace::new()?;
+    let outside = Workspace::new()?;
+    let service = workspace.service(Spy::default())?;
+    symlink(outside.0.join(SAFE), workspace.0.join("link"))?;
+    symlink(&outside.0, workspace.0.join("dir"))?;
+    symlink(outside.0.join("absent"), workspace.0.join("dangling"))?;
+    assert_eq!(service.info(file("link")), Err(PathOutsideRoot));
+    for out in ["link", "dir/new.pdf", "dangling"] {
+        assert_eq!(service.edit_pages(edit(SAFE, out)), Err(PathOutsideRoot));
+    }
+    assert_eq!(service.engine.0.get(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+mod cli {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn cli(workspace: &Workspace, body: &str) -> PdfResult<PdfSidecarService<PdfcraftCliSidecar>> {
+        let binary = workspace.0.join("fake pdfcraft-cli");
+        fs::write(&binary, format!("#!/bin/sh\nset -eu\n{body}\n"))?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        workspace.service(PdfcraftCliSidecar {
+            binary_path: Some(binary),
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 128,
+        })
+    }
+
+    #[test]
+    fn exact_argv_and_typed_results_for_all_operations() -> PdfResult<()> {
+        let workspace = Workspace::new()?;
+        fs::copy(workspace.0.join(SAFE), workspace.0.join("other.pdf"))?;
+        let service = cli(
+            &workspace,
+            r#"
+            case "$1" in
+            info)
+                [ "$#" = 2 ] && [ "$2" = "$PWD/risky.pdf" ] || exit 11
+                printf '{"page_count":7}' ;;
+            render)
+                [ "$#" = 8 ] && [ "$2" = "$PWD/risky.pdf" ] &&
+                [ "$3 $4 $5 $6 $7" = "--page 1 --dpi 255 --out" ] &&
+                [ "$8" = "$PWD/page.png" ] || exit 12
+                printf png > "$8" ;;
+            edit)
+                [ "$#" = 8 ] && [ "$2" = "$PWD/source file.pdf" ] &&
+                [ "$3" = --out ] && [ "$4" = "$PWD/copy.pdf" ] &&
+                [ "$5 $6 $7 $8" = "--rotate 1:90 --delete 1" ] || exit 13
+                printf copy > "$4" ;;
+            combine)
+                [ "$#" = 5 ] && [ "$2" = "$PWD/other.pdf" ] &&
+                [ "$3" = "$PWD/source file.pdf" ] && [ "$4" = --out ] &&
+                [ "$5" = "$PWD/joined.pdf" ] || exit 14
+                printf combined > "$5" ;;
+            audit)
+                [ "$#" = 2 ] && [ "$2" = "$PWD/risky.pdf" ] || exit 15
+                printf '{"faux_redaction_count":4}' ;;
+            *) exit 16 ;;
+            esac
+        "#,
+        )?;
+        assert_eq!(service.info(file(RISKY))?.page_count, 7);
+        assert_eq!(
+            service.audit_redactions(file(RISKY))?.faux_redaction_count,
+            4
+        );
+        let image = service.render_page(render(RISKY))?;
+        let copy = service.edit_pages(edit(SAFE, "copy.pdf"))?;
+        let joined = service.combine(combine(&["other.pdf", SAFE]))?;
+        assert_eq!(fs::read(image.path)?, b"png");
+        assert_eq!(fs::read(copy.path)?, b"copy");
+        assert_eq!(fs::read(joined.path)?, b"combined");
+        Ok(())
+    }
+
+    #[test]
+    fn json_must_be_one_object_with_a_valid_required_count() -> PdfResult<()> {
+        let workspace = Workspace::new()?;
+        let service = cli(&workspace, "/bin/cat reply")?;
+        for bad in [
+            "not JSON",
+            "null",
+            "[]",
+            "{}",
+            r#"{"unknown":0}"#,
+            r#"{"page_count":1,"faux_redaction_count":0} trailing"#,
+            r#"{"page_count":1,"page_count":2,"faux_redaction_count":0}"#,
+            r#"{"page_count":"1","faux_redaction_count":"0"}"#,
+            r#"{"page_count":0,"faux_redaction_count":-1}"#,
+            r#"{"page_count":4294967296,"faux_redaction_count":0.5}"#,
+        ] {
+            fs::write(workspace.0.join("reply"), bad)?;
+            assert_eq!(service.info(file(SAFE)), Err(MalformedOutput), "{bad}");
+            assert_eq!(
+                service.audit_redactions(file(SAFE)),
+                Err(MalformedOutput),
+                "{bad}"
+            );
+        }
+        fs::write(workspace.0.join("reply"), r#"{"faux_redaction_count":0}"#)?;
+        assert_eq!(
+            service.audit_redactions(file(SAFE))?.faux_redaction_count,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_exit_and_output_limits() -> PdfResult<()> {
+        let workspace = Workspace::new()?;
+        let mut service = cli(&workspace, r#"printf '{"page_count":1}'"#)?;
+        service.engine.max_output_bytes = br#"{"page_count":1}"#.len();
+        assert_eq!(service.info(file(SAFE))?.page_count, 1);
+        service.engine.max_output_bytes -= 1;
+        assert_eq!(service.info(file(SAFE)), Err(OutputLimitExceeded));
+        let service = cli(&workspace, "exit 23")?;
+        assert_eq!(service.info(file(SAFE)), Err(NonZeroExit(Some(23))));
+        let service = cli(&workspace, "exit 0")?;
+        assert_eq!(service.render_page(render(SAFE)), Err(MalformedOutput));
+        let mut service = cli(&workspace, r#"printf abcd > "$8""#)?;
+        service.engine.max_output_bytes = 3;
+        assert_eq!(service.render_page(render(SAFE)), Err(OutputLimitExceeded));
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_covers_both_blocked_reads_and_early_eof() -> PdfResult<()> {
+        let workspace = Workspace::new()?;
+        for script in ["while :; do :; done", "exec 1>&-; while :; do :; done"] {
+            let mut service = cli(&workspace, script)?;
+            service.engine.timeout = Duration::from_millis(100);
+            assert_eq!(service.info(file(SAFE)), Err(Timeout));
+        }
+        Ok(())
+    }
+}

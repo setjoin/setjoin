@@ -22,6 +22,31 @@ checks configuration, permissions, audits and provider qualification.
 [office_recorded](../../../bins/setjoind/tests/office_recorded.rs) exercises
 live WOPI sessions with HTTPS discovery, storage and Drive revisions.
 
+## PdfSet sidecar (P01)
+
+[`PdfSidecarService`](src/pdf_sidecar.rs) checks each input with
+[MIME admission](../../mime/DOX.md#pdfset-admission-p01) before dispatch to
+`PdfEngineSidecar`. Rejection blocks every operation. Read-only inputs allow
+info, rendering and redaction audits. Editing and combining require every
+input to be `SafeEditable`. No production route or Drive write is enabled.
+
+Use a blocking worker and a private work root. The caller must keep inputs
+and directories immutable during the call and discard the workspace on
+failure. Paths resolve under the canonical root. Parent traversal, escaping
+symlinks and existing output names are refused.
+
+`PdfcraftCliSidecar` clears the inherited environment and requires a
+configured executable. It bounds stdout,
+kills and reaps the child on timeout, and checks output file size after
+exit. Info requires a positive `page_count` fitting `u32`. Audit requires
+an unsigned `faux_redaction_count` fitting `u64`. Both require a single
+JSON object with unique keys. Edits use `--delete N` and `--rotate N:90`
+in request order. Pages are one-based.
+
+The [service and Unix fixture tests](src/pdf_sidecar/pdf_sidecar_tests.rs)
+cover admission, confinement, argv, timeouts, limits and malformed replies.
+Compatibility with a real pdfcraft-cli release remains unverified.
+
 ## Desktop handoff (#1062)
 
 [`desktop_handoff`](src/desktop_handoff.rs) is a pure P04 library contract.
