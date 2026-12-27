@@ -1123,12 +1123,15 @@ the current member session. Each discovery generation owns a new in-memory
 The [outline](src/lib/notes/outline.ts) groups rows by parent in server order.
 Owners can create subpages and [move a subtree](src/lib/components/notes/MoveNotePage.svelte)
 within one notebook using both section versions and an optional sibling anchor.
-Moves require matching page and section tree versions and the same source parent.
+Moves require non-negative safe integer section versions, a matching page
+version and the same source parent.
 The entire subtree must fit within eight levels. Only a moved or unchanged receipt
-matching the requested page, section and parent confirms a move.
+matching the notebook, page, section and parent confirms a move. Both section
+versions must advance by one for a move or stay equal for an unchanged result.
 Add files to a subpage after creation because multipart creation has no parent field.
 The [editor](src/lib/components/notes/NotePageEditor.svelte) edits v1 paragraphs,
-ordered and bulleted lists, link marks and task status. Confirmed writes clear old
+ordered and bulleted lists, direct list and task text, link marks and task status.
+The 2,000-node limit includes the root and text added to empty paragraphs. Confirmed writes clear old
 hits and repeat the active search. See `NotePageEditor.test.ts` and `store.test.ts`.
 
 Owners create shared notebooks, select visible directory members and confirm an

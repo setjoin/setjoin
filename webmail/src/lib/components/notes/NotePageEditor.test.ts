@@ -102,6 +102,46 @@ describe('Note editor', () => {
 		expect(done).toBeDisabled();
 	});
 
+	it('renders and edits direct list and task text without wrapping or dropping marks', async () => {
+		const marks = [{ type: 'link', attrs: { href: 'https://example.test' } }];
+		const content = { type: 'doc', content: [
+			{ type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'text', text: 'List', marks }] }] },
+			{ type: 'taskList', content: [{ type: 'taskItem', content: [{ type: 'text', text: 'Task' }] }] }
+		] };
+		const reader = fixture('viewer').store;
+		reader.page = { ...reader.page!, content };
+		const view = render(NotePageEditor, { store: reader });
+		expect(screen.getByRole('link', { name: 'List' })).toHaveAttribute('href', 'https://example.test');
+		expect(screen.getByText('Task')).toBeVisible();
+		view.unmount();
+
+		const { store, api } = fixture('editor');
+		store.page = { ...store.page!, content };
+		const save = vi.spyOn(api, 'save').mockResolvedValue({ outcome: 'saved' });
+		render(NotePageEditor, { store });
+		for (const block of content.content) {
+			const leaf = block.content[0].content[0];
+			await fireEvent.input(screen.getByDisplayValue(leaf.text), { target: { value: leaf.text + ' edited' } });
+			leaf.text += ' edited';
+		}
+		await click('Save');
+		expect(save).toHaveBeenCalledWith('page', expect.objectContaining({ content }));
+	});
+
+	it('blocks a new leaf at 2,000 nodes but permits editing existing leaves', async () => {
+		const { store } = fixture('editor');
+		store.page = { ...store.page!, content: plainDocument('x\n'.repeat(999)) };
+		const { container } = render(NotePageEditor, { store });
+		await click('Edit links');
+		const fields = container.querySelectorAll('textarea');
+		expect(fields).toHaveLength(1000);
+		expect(fields[0]).toBeEnabled();
+		expect(fields[999]).toBeDisabled();
+		expect(container.querySelectorAll('input')[1000]).toBeDisabled();
+		await fireEvent.input(fields[0], { target: { value: 'Updated' } });
+		expect(store.dirty).toBe(true);
+	}, 20000);
+
 	it('keeps empty paragraphs sparse and edits only the selected paragraph', async () => {
 		const large = plainDocument('\n'.repeat(1003));
 		expect(draftDocument(large)).toEqual(large);
@@ -127,6 +167,24 @@ describe('Note editor', () => {
 		expect(store.write).not.toHaveBeenCalled();
 	});
 
+	it.each([undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('blocks invalid source and target versions %s', async version => {
+		const { store } = fixture('owner');
+		Object.assign(store.tree!.sections[1], { treeVersion: version });
+		const view = render(NotePageEditor, { store });
+		await fireEvent.click(screen.getByText('Move page', { selector: 'summary' }));
+		await select('Section', 'other');
+		expect(screen.getByRole('button', { name: 'Move page' })).toBeDisabled();
+		expect(screen.getByRole('combobox', { name: 'Section' })).toBeEnabled();
+		view.unmount();
+
+		Object.assign(store.tree!.sections[0], { treeVersion: version });
+		Object.assign(store.page!, { treeVersion: version });
+		render(NotePageEditor, { store });
+		await fireEvent.click(screen.getByText('Move page', { selector: 'summary' }));
+		expect(screen.getByRole('combobox', { name: 'Section' })).toBeDisabled();
+		expect(store.write).not.toHaveBeenCalled();
+	});
+
 	it('allows a two-level subtree under level six but excludes level seven', async () => {
 		const { store, row } = fixture('owner');
 		store.tree!.sections[1].pages = Array.from({ length: 7 }, (_, i) =>
@@ -140,12 +198,16 @@ describe('Note editor', () => {
 
 	it.each([
 		{ outcome: 'deleted' }, { pageId: 'different-page' }, { sectionId: 'other' },
-		{ parentPageId: 'wrong' }, { parentPageId: undefined }
+		{ parentPageId: 'wrong' }, { parentPageId: undefined },
+		{ notebookId: 'wrong' }, { notebookId: undefined }, { sourceTreeVersion: 4 },
+		{ targetTreeVersion: 4 }, { sourceTreeVersion: undefined }, { targetTreeVersion: 5 },
+		{ outcome: 'unchanged', sourceTreeVersion: 5, targetTreeVersion: 4 }
 	])('keeps the move pending for an invalid receipt %o', async invalid => {
 		const { store } = fixture('owner');
 		vi.mocked(store.write).mockRestore();
 		vi.mocked(httpRequest).mockResolvedValueOnce(Response.json({
-			outcome: 'moved', pageId: 'page', sectionId: 'section', parentPageId: null, ...invalid
+			outcome: 'moved', pageId: 'page', sectionId: 'section', parentPageId: null,
+			notebookId: 'book', sourceTreeVersion: 6, targetTreeVersion: 6, ...invalid
 		}));
 		render(NotePageEditor, { store });
 		await fireEvent.click(screen.getByText('Move page', { selector: 'summary' }));
@@ -184,7 +246,8 @@ describe('Note editor', () => {
 		expect(screen.getByRole('button', { name: 'Move page' })).toBeEnabled();
 		const reload = vi.spyOn(store, 'load').mockImplementation(() => {});
 		vi.mocked(httpRequest).mockResolvedValueOnce(Response.json({
-			outcome: 'moved', pageId: 'page', sectionId: 'section', parentPageId: null
+			outcome: 'moved', pageId: 'page', sectionId: 'section', parentPageId: null,
+			notebookId: 'book', sourceTreeVersion: 7, targetTreeVersion: 7
 		}));
 		await click('Move page');
 		await vi.waitFor(() => expect(reload).toHaveBeenCalledWith('book', 'page', ''));
@@ -197,6 +260,7 @@ describe('Note editor', () => {
 		const { store, api } = fixture('owner');
 		const move = vi.spyOn(api, 'move');
 		const receipt = { outcome: cross ? 'moved' : 'unchanged', pageId: 'page',
+			notebookId: 'book', sourceTreeVersion: cross ? 6 : 5, targetTreeVersion: cross ? 10 : 5,
 			sectionId: cross ? 'other' : 'section', parentPageId: cross ? 'destination' : null };
 		vi.mocked(httpRequest).mockResolvedValueOnce(Response.json(receipt));
 		expect(outline(store.tree!.sections[0]).map(row => [row.id, row.depth])).toEqual([
@@ -212,7 +276,7 @@ describe('Note editor', () => {
 		}
 		await select('Insert before', cross ? 'anchor' : 'first');
 		await click('Move page');
-		expect(move).toHaveBeenCalledWith('page', {
+		expect(move).toHaveBeenCalledWith('page', 'book', {
 			targetSectionId: cross ? 'other' : 'section', targetParentPageId: cross ? 'destination' : null,
 			beforePageId: cross ? 'anchor' : 'first', expectedSourceTreeVersion: 5,
 			expectedTargetTreeVersion: cross ? 9 : 5

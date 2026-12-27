@@ -11,6 +11,10 @@ export type Attachments = Schema['Notes.NoteAttachmentList'];
 export type Attachment = Schema['Notes.NoteAttachment'];
 export type Mutation = Schema['Notes.NoteMutation'];
 
+export function validTreeVersion(value: unknown): value is number {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 export function noteText(node: unknown): string {
 	if (!node || typeof node !== 'object') return '';
 	if ('text' in node && typeof node.text === 'string') return node.text;
@@ -43,6 +47,12 @@ export type NoteNode = {
 	attrs?: { checked?: boolean; start?: number };
 	marks?: { type: string; attrs?: { href: string } }[];
 };
+
+export const MAX_NOTE_NODES = 2_000;
+
+export function nodeCount(node: NoteNode): number {
+	return 1 + (node.content?.reduce((sum, child) => sum + nodeCount(child), 0) ?? 0);
+}
 
 export function draftDocument(content: Note['content']) {
 	return structuredClone(content) as NoteNode;

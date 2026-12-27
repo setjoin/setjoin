@@ -4,7 +4,7 @@
 	import { untrack } from 'svelte';
 	import { Button, Checkbox, Input, Select, Textarea } from '$lib/components/ui';
 	import type { NotesStore } from '$lib/notes/store.svelte';
-	import { draftDocument, hasRichText, linksValid, noteText, plainDocument, validLink, type NoteNode } from '$lib/notes/types';
+	import { draftDocument, hasRichText, linksValid, MAX_NOTE_NODES, nodeCount, noteText, plainDocument, validLink, type NoteNode } from '$lib/notes/types';
 	import { t } from '$lib/i18n';
 	import { outline, parentOptions } from '$lib/notes/outline';
 	import MoveNotePage from './MoveNotePage.svelte';
@@ -22,6 +22,7 @@
 	const section = $derived(store.tree?.sections.find(s => s.id === (page?.sectionId ?? store.draftSection)));
 	let title = $state(page?.title ?? '');
 	let text = $state(original);
+	const remaining = $derived(MAX_NOTE_NODES - nodeCount(rich ? doc : plainDocument(text)));
 	let files = $state.raw<File[]>([]);
 	let sharing = $state(false);
 	const canEdit = $derived(page ? page.permissions.canEdit : !!store.draftSection);
@@ -40,7 +41,13 @@
 		}
 	}
 
+	function canAppend(kind: string) {
+		const cost = kind === 'paragraph' ? 1 : rich && doc.content?.at(-1)?.type === kind ? 2 : 3;
+		return !store.blocked && remaining >= cost;
+	}
+
 	function append(kind: string) {
+		if (!canAppend(kind)) return;
 		format();
 		const blocks = doc.content ??= [];
 		const paragraph = { type: 'paragraph', content: [] };
@@ -68,6 +75,7 @@
 	}
 
 	function save() {
+		if (remaining < 0) return;
 		const content = rich ? (page && JSON.stringify(doc) === initial ? page.content : $state.snapshot(doc))
 			: page && original === text ? page.content : plainDocument(text);
 		const body = { title, content, ...(parent ? { parentPageId: parent } : {}) };
@@ -80,15 +88,17 @@
 </script>
 
 {#snippet renderNode(node: NoteNode)}
-	{#if node.type === 'paragraph'}
-		{#each node.content?.length ? node.content : [undefined] as leaf, i (i)}
+	{#if node.type === 'paragraph' || node.type === 'text'}
+		{@const leaves = node.type === 'text' ? [node] : node.content}
+		{#each leaves?.length ? leaves : [undefined] as leaf, i (i)}
+			{@const disabled = store.blocked || (!leaf && remaining <= 0)}
 			{@const href = leaf?.marks?.find(mark => mark.type === 'link')?.attrs?.href ?? ''}
 			{#if canEdit}
 				<Textarea label={t('notes.body')} rows={2} value={leaf?.text ?? ''}
-					oninput={e => { editableLeaf(node, i).text = e.currentTarget.value; }} disabled={store.blocked} />
-				<Input label={t('notes.link')} value={href} maxlength={2048} disabled={store.blocked}
+					oninput={e => { if (!disabled) (leaf ?? editableLeaf(node, i)).text = e.currentTarget.value; }} {disabled} />
+				<Input label={t('notes.link')} value={href} maxlength={2048} {disabled}
 					error={href && !validLink(href) ? t('notes.invalidLink') : undefined}
-					oninput={e => setLink(editableLeaf(node, i), e.currentTarget.value)} />
+					oninput={e => { if (!disabled) setLink(leaf ?? editableLeaf(node, i), e.currentTarget.value); }} />
 			{:else if validLink(href)}
 				<a {href} rel="noreferrer noopener" target="_blank">{leaf?.text}</a>
 			{:else}
@@ -132,10 +142,10 @@
 		<Button variant="secondary" disabled={store.blocked} onclick={format}>{t('notes.links')}</Button>
 	{/if}
 	<div>
-		<Button variant="secondary" disabled={store.blocked} onclick={() => append('paragraph')}>{t('notes.paragraph')}</Button>
-		<Button variant="secondary" disabled={store.blocked} onclick={() => append('bulletList')}>{t('notes.bullet')}</Button>
-		<Button variant="secondary" disabled={store.blocked} onclick={() => append('orderedList')}>{t('notes.number')}</Button>
-		<Button variant="secondary" disabled={store.blocked} onclick={() => append('taskList')}>{t('notes.task')}</Button>
+		<Button variant="secondary" disabled={!canAppend('paragraph')} onclick={() => append('paragraph')}>{t('notes.paragraph')}</Button>
+		<Button variant="secondary" disabled={!canAppend('bulletList')} onclick={() => append('bulletList')}>{t('notes.bullet')}</Button>
+		<Button variant="secondary" disabled={!canAppend('orderedList')} onclick={() => append('orderedList')}>{t('notes.number')}</Button>
+		<Button variant="secondary" disabled={!canAppend('taskList')} onclick={() => append('taskList')}>{t('notes.task')}</Button>
 	</div>
 	{#if !page && section?.pages.length}
 		<Select label={t('notes.parent')} bind:value={parent} disabled={store.blocked || !!files.length}
@@ -150,7 +160,7 @@
 		</label>
 	{/if}
 	<div>
-		<Button disabled={store.blocked || !title.trim() || !store.dirty || (rich && !linksValid(doc))} onclick={save}>{t('common.save')}</Button>
+		<Button disabled={store.blocked || !title.trim() || !store.dirty || remaining < 0 || (rich && !linksValid(doc))} onclick={save}>{t('common.save')}</Button>
 		<Button variant="secondary" disabled={store.blocked}
 			onclick={() => store.load(store.tree?.notebook.id, page?.id)}>{t('common.cancel')}</Button>
 	</div>

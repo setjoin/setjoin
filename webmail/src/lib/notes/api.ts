@@ -1,5 +1,5 @@
 import { EDGE_DEFAULT_ALLOW_STATUSES, createEdgeClient, toEdgeProblemError, type components } from '$lib/edge/client';
-import type { Attachment, Mutation } from './types';
+import { validTreeVersion, type Attachment, type Mutation } from './types';
 
 const edge = createEdgeClient({ cache: 'no-store', timeoutMs: 120_000,
 	allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 403] });
@@ -25,6 +25,11 @@ function mutation(res: Result<Mutation>): Mutation {
 function removed(res: Result<unknown>): Mutation {
 	if (!res.response.ok) throw toEdgeProblemError(res.error, res.response);
 	return { outcome: 'deleted' };
+}
+
+function matchesVersion(actual: unknown, expected: unknown, moved: boolean) {
+	return validTreeVersion(actual) && validTreeVersion(expected)
+		&& actual === expected + (moved ? 1 : 0);
 }
 
 function parts(metadata: object, files: File[]) {
@@ -69,11 +74,15 @@ export function notesApi(signal: AbortSignal, key = crypto.randomUUID()) {
 				: edge.POST('/api/notes/sections/{id}/pages', { signal, params, body })
 			).then(mutation);
 		},
-		move: async (pageId: string, body: components['schemas']['Notes.MovePageRequest']) => {
+		move: async (pageId: string, notebookId: string, body: components['schemas']['Notes.MovePageRequest']) => {
 			const receipt = result<Mutation>(await edge.POST('/api/notes/{pageId}/move', {
 				signal, params: { path: { pageId }, header }, body
 			}));
-			if ((receipt?.outcome !== 'moved' && receipt?.outcome !== 'unchanged')
+			const moved = receipt?.outcome === 'moved';
+			if ((!moved && receipt?.outcome !== 'unchanged')
+				|| !notebookId || receipt.notebookId !== notebookId
+				|| !matchesVersion(receipt.sourceTreeVersion, body.expectedSourceTreeVersion, moved)
+				|| !matchesVersion(receipt.targetTreeVersion, body.expectedTargetTreeVersion, moved)
 				|| receipt.pageId !== pageId || receipt.sectionId !== body.targetSectionId
 				|| receipt.parentPageId !== (body.targetParentPageId ?? null)) {
 				throw new Error('Invalid note move receipt');
