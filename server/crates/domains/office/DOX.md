@@ -1404,6 +1404,19 @@ Treat errors and any Stop violation as blocking. Present every Warning and
 Information violation even when the edit is permitted. Rule indices follow
 input order. Run `cargo test --locked -p setjoin-office --lib xlsx_table_validation`
 in `server/` for the in-memory cases.
+## X16 forecast verifier (#1090 Stage A)
+
+[`Formula::evaluate` and `Formula::verify`](src/xlsx_stat_forecast_verify.rs)
+work on decoded cells in memory. They independently check `SLOPE`, `INTERCEPT`,
+`RSQ`, `CORREL`, `FORECAST.LINEAR` and single-predictor `TREND` against the
+[X16 contract](../../spreadsheet/DOX.md#regression-and-forecasting-x16-1090).
+Each range is limited to 65,536 cells before filtering. Input errors propagate
+in argument order. Paired statistics check lengths before excluding positions
+with a nonnumeric cell. `TREND` requires dense vectors and accepts an omitted
+time index or target vector. Verification compares ordered numeric results
+within `1e-10 * max(1, abs(expected))` and requires exact error literals.
+The module's unit tests use synthetic data. Workbook recalculation, spill
+placement and native Excel qualification remain separate.
 
 ## MS Compatibility gradient (#1535)
 

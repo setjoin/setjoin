@@ -73,6 +73,7 @@ pub mod xlsx_spill_recovery;
 pub mod xlsx_stat_cont_verify;
 pub mod xlsx_stat_desc_verify;
 pub mod xlsx_stat_discrete_verify;
+pub mod xlsx_stat_forecast_verify;
 pub mod xlsx_stat_spread_verify;
 pub mod xlsx_stat_tests_verify;
 pub mod xlsx_table_validation;
