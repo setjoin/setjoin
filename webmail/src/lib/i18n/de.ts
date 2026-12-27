@@ -1168,6 +1168,23 @@ const de: Record<string, string> = {
   "tasks.createdBy": "Erstellt von {name}",
 
   // ── Settings ──
+  "settings.appearance_density": "Darstellung und Dichte",
+  "settings.language_pending": "Wechsel zu {name}…",
+  "settings.language_failed": "{target} konnte nicht geladen werden. {current} bleibt aktiv.",
+  "settings.language_help": "Die gewählte Sprache bestimmt die Oberfläche sowie Datums- und Zahlenformate in diesem Browser.",
+  "settings.regional": "Regionales Format",
+  "settings.sample_date": "Datum",
+  "settings.sample_time": "Uhrzeit",
+  "settings.sample_number": "Zahl",
+  "settings.write_group": "Schreiben",
+  "settings.receive_group": "Empfangen",
+  "settings.share_group": "Freigaben und Termine",
+  "settings.capacity_group": "Speicher und Übertragung",
+  "settings.managed_help": "Für Passwortänderungen, App-Passwörter und Webhooks wenden Sie sich an Ihre IT-Administration. Bei Single Sign-on ändern Sie Ihr Passwort beim Identitätsanbieter.",
+  "settings.window_failed": "{target} konnte nicht gespeichert werden. Gespeichert ist {saved}.",
+  "settings.window_loading_error": "Offline-Zeitraum konnte nicht geladen werden.",
+  "settings.window_pending": "{target} wird gespeichert. Gespeichert ist {saved}.",
+  "settings.device_unverified": "Geräteregistrierung oder Richtlinie konnte nicht bestätigt werden.",
   "settings.title": "Einstellungen",
   "settings.general": "Allgemein",
   "settings.security": "Sicherheit",
@@ -1245,7 +1262,7 @@ const de: Record<string, string> = {
   "settings.snooze_morning": "„Morgen früh“-Erinnerungszeit",
   "settings.keyboard_shortcuts": "Tastaturkürzel",
   "settings.keyboard_shortcuts_desc":
-    "e Archivieren · s Erinnern · c Verfassen · / Suche",
+    "e Archivieren · z Erinnern · c Verfassen · / Suche",
   "settings.desktop_notifications": "Desktop-Benachrichtigungen",
   "settings.desktop_notifications_desc":
     "Nur für Nachrichten mit dem Tag „Urgent“",
@@ -4824,6 +4841,7 @@ const de: Record<string, string> = {
     "Wählen Sie eine gültige Zielgruppe für externe Antworten.",
   "autoReply.load_failed":
     "Ihre automatischen Antworten konnten nicht geladen werden. Bitte erneut versuchen.",
+  "autoReply.choose_duration": "Dauer wählen",
   "autoReply.duration_label": "Wie lange sollen Antworten aktiv bleiben?",
   "autoReply.duration_indefinite": "Bis ich sie ausschalte",
   "autoReply.duration_range": "Innerhalb eines Datumsbereichs",

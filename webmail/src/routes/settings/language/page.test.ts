@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import * as i18n from '$lib/i18n';
 import LanguagePage from './+page.svelte';
 
 beforeEach(() => {
@@ -84,4 +85,26 @@ describe('language settings — structural (Task 10)', () => {
 		const cards = container.querySelectorAll('.card');
 		expect(cards.length).toBeGreaterThanOrEqual(1);
 	});
+});
+
+it('reports the pending language, preserves the current locale on failure and retries in place', async () => {
+	i18n.setLocale('en');
+	let reject!: () => void;
+	const change = vi.spyOn(i18n, 'switchLocale').mockImplementationOnce(() =>
+		new Promise<void>((_, fail) => { reject = () => fail(new Error('offline')); })
+	);
+	try {
+		render(LanguagePage);
+		await fireEvent.click(screen.getByRole('button', { name: 'Deutsch' }));
+		expect(screen.getByText('Switching to Deutsch…')).toBeVisible();
+		reject();
+		expect(await screen.findByRole('alert')).toHaveTextContent('Still using English');
+		expect(screen.getByRole('button', { name: 'English' })).toHaveAttribute('aria-pressed', 'true');
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('1.234,56')).toBeVisible();
+		expect(localStorage.getItem('locale')).toBe('de');
+	} finally {
+		change.mockRestore();
+		i18n.setLocale('en');
+	}
 });

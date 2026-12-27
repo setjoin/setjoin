@@ -39,7 +39,8 @@ const ReauthRequiredError = vi.hoisted(
 		}
 );
 
-vi.mock('$lib/stores/auth', () => ({
+vi.mock('$lib/stores/auth', async (importOriginal) => ({
+	...await importOriginal<typeof import('$lib/stores/auth')>(),
 	user: mocks.user,
 	checkAuth: mocks.checkAuth,
 	authIdentity: mocks.authIdentity,

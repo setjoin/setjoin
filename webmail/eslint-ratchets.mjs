@@ -388,12 +388,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/settings/language/+page.svelte": {
-		"occurrences": [
-			"{#each locales as lang}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/settings/notifications/+page.svelte": {
 		"occurrences": [
 			"{#each dayNames as day, i}"
@@ -818,7 +812,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	},
 	"src/routes/inbox/+page.svelte": {
 		"occurrences": [
-			"new Date()",
 			"new URLSearchParams()",
 			"new URLSearchParams()"
 		],

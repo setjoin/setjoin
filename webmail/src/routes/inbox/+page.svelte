@@ -34,6 +34,7 @@
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
+	import { tomorrowMorning } from '$lib/stores/tagHelpers';
 	import { registerShortcut, EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
 	import { consumePendingPushAction } from '$lib/native/pushAction.svelte';
 	import { markProductInteractive, markProductReady } from '$lib/performance/marks';
@@ -1378,8 +1379,7 @@
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.star, () => { if (store.selectedEmail) starEmail(); }));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.snooze, () => {
 			if (!store.selectedEmail) return;
-			const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(8, 0, 0, 0); // tomorrow 8:00 (quick snooze)
-			snoozeEmail(d);
+			snoozeEmail(tomorrowMorning());
 		}));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.search, () => {
 			const el = document.querySelector<HTMLInputElement>('input[data-mail-search]');

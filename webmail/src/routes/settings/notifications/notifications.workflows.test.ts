@@ -559,6 +559,17 @@ describe('notification settings workflows', () => {
 		expect(screen.getByRole('switch', { name: 'Enable push notifications' })).not.toBeChecked();
 	});
 
+	it('keeps the device status on the saved preference until the account edit succeeds', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ preferences: [initial] })));
+		push.permissionState.mockReturnValue('granted');
+		push.readStatus.mockResolvedValue({ permission: 'granted', subscribed: true });
+		render(Page);
+		await fireEvent.click(await screen.findByRole('switch', { name: 'Enable push notifications' }));
+		expect(screen.getByTestId('push-receive-state')).toHaveTextContent('can receive');
+		await fireEvent.click(screen.getByTestId('notif-save'));
+		await waitFor(() => expect(screen.getByTestId('push-receive-state')).toHaveTextContent("can't receive"));
+	});
+
 	it('submits push enable once, announces the result, and moves focus to the status', async () => {
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ preferences: [initial] })));
 		const pending = Promise.withResolvers<'granted'>();

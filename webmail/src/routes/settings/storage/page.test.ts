@@ -116,7 +116,26 @@ describe('storage settings page', () => {
 		const { getByRole, queryByText } = render(Page, ALLOWED);
 		await waitFor(() => getByRole('slider'));
 		expect((getByRole('slider') as HTMLInputElement).disabled).toBe(false);
-		expect(queryByText(/isn.t enabled/i)).toBeNull();
+		expect(queryByText(/denied offline mail/i)).toBeNull();
+	});
+
+	it('serializes slider changes and retries the last failure from the confirmed stop', async () => {
+		const offline = await import('$lib/api/offline');
+		let finish!: () => void;
+		vi.mocked(offline.saveOfflineWindow)
+			.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }))
+			.mockRejectedValueOnce(new Error('offline'));
+		const { findByRole } = render(Page, ALLOWED);
+		const slider = await findByRole('slider') as HTMLInputElement;
+		for (const value of ['2', '3', '4']) await fireEvent.input(slider, { target: { value } });
+		expect(offline.saveOfflineWindow).toHaveBeenCalledTimes(1);
+		finish();
+		await findByRole('alert');
+		expect(offline.saveOfflineWindow).toHaveBeenLastCalledWith('365d');
+		expect(slider.value).toBe('2');
+		await fireEvent.click(await findByRole('button', { name: /retry/i }));
+		await waitFor(() => expect(slider.value).toBe('4'));
+		expect(offline.saveOfflineWindow).toHaveBeenCalledTimes(3);
 	});
 
 	it('persists the window when the slider moves', async () => {
@@ -205,7 +224,7 @@ describe('storage settings page', () => {
 		} as never);
 		await waitFor(() => getByRole('slider'));
 		expect((getByRole('slider') as HTMLInputElement).disabled).toBe(true);
-		expect(await findByText(/isn.t enabled/i)).toBeTruthy();
+		expect(await findByText(/denied offline mail/i)).toBeTruthy();
 	});
 
 	it('EDGE — empty mailbox: every window reads 0 B needed, no overflow/danger', async () => {
