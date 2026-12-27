@@ -42,6 +42,7 @@ pub mod pptx_media_trim;
 pub mod pptx_morph_transition;
 pub mod pptx_playback;
 pub mod pptx_remote_present;
+pub mod pptx_roundtrip;
 pub mod pptx_slide_objects;
 pub mod pptx_transition_timing;
 pub mod pptx_zoom_nav;
