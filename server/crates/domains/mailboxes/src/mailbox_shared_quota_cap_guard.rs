@@ -258,6 +258,7 @@ impl MailboxSharedQuotaCapGuard {
         authorize: impl FnOnce(Binding) -> Result<(), Denial>,
     ) -> Result<Decision, Denial> {
         self.observe(live)?;
+        authorize(self.binding)?;
         if !(self.last_now..=MAX_TIME).contains(&now) {
             return Err(Denial::InvalidTime);
         }
@@ -291,7 +292,6 @@ impl MailboxSharedQuotaCapGuard {
         if used > MAX_QUOTA_BYTES {
             return Err(Denial::InvalidUsage);
         }
-        authorize(self.binding)?;
 
         // A valid observation counts even on a quota refusal. A later stale
         // counter cannot reclaim retained bytes within this generation.
@@ -568,7 +568,7 @@ mod tests {
                 Err(Denial::Forbidden)
             );
             assert_eq!(
-                g.check(&live(), Operation::ChangePolicy(wrong), 0, no_lookup),
+                g.check(&live(), Operation::ChangePolicy(wrong), 0, allow),
                 Err(Denial::Forbidden)
             );
             assert_eq!(
@@ -715,7 +715,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                g.check(&incomplete, SEND, MAX_TIME, no_lookup),
+                g.check(&incomplete, SEND, MAX_TIME, allow),
                 Err(Denial::Unavailable)
             );
         }
@@ -778,7 +778,7 @@ mod tests {
         };
         for now in [-1, 3, MAX_TIME + 1, i64::MAX] {
             assert_eq!(
-                g.check(&larger, SEND, now, no_lookup),
+                g.check(&larger, SEND, now, allow),
                 Err(Denial::InvalidTime)
             );
         }
@@ -798,7 +798,7 @@ mod tests {
                     &s,
                     Operation::ChangePolicy(policy(60, 80, 100)),
                     MAX_TIME,
-                    no_lookup
+                    allow
                 ),
                 Err(Denial::InvalidPolicy)
             );
@@ -807,7 +807,7 @@ mod tests {
                     &larger,
                     Operation::ChangePolicy(invalid),
                     MAX_TIME,
-                    no_lookup
+                    allow
                 ),
                 Err(Denial::InvalidPolicy)
             );
@@ -820,7 +820,7 @@ mod tests {
                 },
                 SEND,
                 MAX_TIME,
-                no_lookup
+                allow
             ),
             Err(Denial::InvalidPolicy)
         );
@@ -829,7 +829,7 @@ mod tests {
                 &larger,
                 Operation::Receive { bytes: 0 },
                 MAX_TIME,
-                no_lookup
+                allow
             ),
             Err(Denial::InvalidUsage)
         );
@@ -841,9 +841,29 @@ mod tests {
             ..larger
         };
         assert_eq!(
-            g.check(&overflow, SEND, MAX_TIME, no_lookup),
+            g.check(&overflow, SEND, MAX_TIME, allow),
             Err(Denial::Overflow)
         );
+        let deny = |_: Binding| Err(Denial::Forbidden);
+        for (snap, op, ts) in [
+            (overflow, SEND, MAX_TIME),
+            (
+                live(),
+                Operation::ChangePolicy(policy(60, 80, u64::MAX)),
+                MAX_TIME,
+            ),
+            (live(), SEND, -1),
+            (
+                Snapshot {
+                    usage: None,
+                    ..live()
+                },
+                SEND,
+                MAX_TIME,
+            ),
+        ] {
+            assert_eq!(g.check(&snap, op, ts, deny), Err(Denial::Forbidden));
+        }
         let unrepresentable = Snapshot {
             usage: Some(Usage {
                 active_bytes: 0,

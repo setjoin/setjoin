@@ -135,9 +135,7 @@ impl Guard {
         })
     }
 
-    /// Feed committed evidence even without a request, principal or clock.
-    /// Wipe supersedes revocation and neither can be cleared by a stale event.
-    pub fn observe(&mut self, device: Device) -> Result<(), Denial> {
+    fn observe_terminal(&mut self, device: Device) -> Result<(), Denial> {
         if device.binding != self.binding {
             return Err(Denial::BindingMismatch);
         }
@@ -154,6 +152,13 @@ impl Guard {
         if let Some(reason) = self.closed {
             return Err(reason);
         }
+        Ok(())
+    }
+
+    /// Feed committed evidence even without a request, principal or clock.
+    /// Wipe supersedes revocation and neither can be cleared by a stale event.
+    pub fn observe(&mut self, device: Device) -> Result<(), Denial> {
+        self.observe_terminal(device)?;
         match device.state {
             Some(State::Allowed) => Ok(()),
             Some(State::Quarantined) => Err(Denial::Quarantined),
@@ -175,8 +180,13 @@ impl Guard {
         if device.remote_wipe == RemoteWipe::None {
             device.remote_wipe = live.sync.remote_wipe();
         }
-        self.observe(device)?;
+        self.observe_terminal(device)?;
         access.require_direct_user(self.binding)?;
+        match device.state {
+            Some(State::Allowed) => {}
+            Some(State::Quarantined) => return Err(Denial::Quarantined),
+            _ => return Err(Denial::DeviceNotAllowed),
+        }
         if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(Denial::InvalidClock);
         }
@@ -837,6 +847,27 @@ mod tests {
             assert_eq!(
                 guard().admit(live, access(), REQUEST, 0, |_, _| result),
                 Err(InvalidReference)
+            );
+        }
+    }
+
+    #[test]
+    fn unauthorized_caller_gets_forbidden_before_transient_device_state() {
+        let bad_access = Access {
+            direct: false,
+            ..access()
+        };
+        for state in [None, Some(State::Quarantined), Some(State::Blocked)] {
+            let mut g = guard();
+            let device = Device { state, ..DEVICE };
+            let live = Live {
+                device,
+                sync: &Sync::default(),
+                policy: POLICY,
+            };
+            assert_eq!(
+                g.admit(live, bad_access, REQUEST, 0, |_, _| panic!("resolve")),
+                Err(Denial::Forbidden)
             );
         }
     }

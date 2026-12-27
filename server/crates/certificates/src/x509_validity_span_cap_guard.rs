@@ -130,9 +130,7 @@ impl X509ValiditySpanCapGuard {
         }
     }
 
-    /// Record terminal evidence even without a clock, policy or principal.
-    /// A successful observation alone never admits a leaf.
-    pub fn observe(&mut self, binding: &Binding, status: Status) -> Result<(), Denial> {
+    fn observe_terminal(&mut self, binding: &Binding, status: Status) -> Result<(), Denial> {
         if !self.expected.matches(binding) {
             return Err(Denial::BindingMismatch);
         }
@@ -140,13 +138,22 @@ impl X509ValiditySpanCapGuard {
             return Err(reason);
         }
         let reason = match status {
-            Status::Good => return Ok(()),
-            Status::Unknown => return Err(Denial::Unknown),
+            Status::Good | Status::Unknown => return Ok(()),
             Status::Revoked => Denial::Revoked,
             Status::Compromised => Denial::Compromised,
         };
         self.terminal = Some(reason);
         Err(reason)
+    }
+
+    /// Record terminal evidence even without a clock, policy or principal.
+    /// A successful observation alone never admits a leaf.
+    pub fn observe(&mut self, binding: &Binding, status: Status) -> Result<(), Denial> {
+        self.observe_terminal(binding, status)?;
+        if matches!(status, Status::Unknown) {
+            return Err(Denial::Unknown);
+        }
+        Ok(())
     }
 
     /// Check the inclusive X.509 validity window at trusted Unix second `now`.
@@ -160,8 +167,11 @@ impl X509ValiditySpanCapGuard {
         now: i64,
         authorize: impl FnOnce(i64) -> Result<(), Denial>,
     ) -> Result<(), Denial> {
-        self.observe(live.binding, live.status)?;
+        self.observe_terminal(live.binding, live.status)?;
         authorize(self.expected.tenant_id)?;
+        if matches!(live.status, Status::Unknown) {
+            return Err(Denial::Unknown);
+        }
         if !(self.last_now..=MAX_UNIX_SECS).contains(&now) {
             return Err(Denial::InvalidClock);
         }
@@ -398,6 +408,10 @@ mod tests {
             status: Status::Unknown,
             ..current
         };
+        assert_eq!(
+            guard.evaluate(unknown, 100, |_| Err(Ineligible)),
+            Err(Ineligible)
+        );
         assert_eq!(guard.evaluate(unknown, 100, direct), Err(Unknown));
         assert_eq!(
             guard.evaluate(current, 100, |_| Err(Ineligible)),
