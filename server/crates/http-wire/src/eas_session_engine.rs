@@ -77,6 +77,8 @@ pub struct Session<'a> {
     partnership: Partnership<'a>,
     policy_version: u64,
     provisioner: Provisioner<'a>,
+    // Policy replacement revokes keys but cannot recall previously synced data.
+    has_been_active: bool,
     sync: sync::DeviceState,
     // Only Provisioner issues wire policy keys. Revoking an unacknowledged
     // offer can advance its issuer independently of the private sync issuer.
@@ -101,6 +103,7 @@ impl<'a> Session<'a> {
             partnership,
             policy_version,
             provisioner: Provisioner::for_session(policy).map_err(Error::Provision)?,
+            has_been_active: false,
             sync: sync::DeviceState::default(),
             sync_policy: None,
             hierarchy: SyncKey(0),
@@ -143,10 +146,17 @@ impl<'a> Session<'a> {
         result.map_err(Error::Provision)
     }
 
-    /// Explicit administrative requests require an active partnership.
+    /// Administrative wipes can preempt denial or policy renewal.
+    /// During negotiation, only previously active partnerships are eligible.
     /// Trusted retry-limit evidence can still preempt any negotiation.
     pub fn request_wipe(&mut self) -> Result<(), Error> {
-        if self.state() != PartnershipState::Active {
+        use PartnershipState::*;
+        let eligible = match self.state() {
+            Active | Quarantined | Blocked => true,
+            Unprovisioned | ProvisionPending => self.has_been_active,
+            WipePending | WipeAcknowledged | Wiped => false,
+        };
+        if !eligible {
             return Err(Error::Provision(provision::Error::InvalidTransition));
         }
         self.provisioner.request_wipe();
@@ -173,7 +183,9 @@ impl<'a> Session<'a> {
     // Mirror it even when the triggering command failed authorization.
     fn reconcile(&mut self) -> Result<(), Error> {
         let state = self.state();
-        if state != PartnershipState::Active {
+        if state == PartnershipState::Active {
+            self.has_been_active = true;
+        } else {
             self.sync_policy = None;
             self.reset_hierarchy();
         }
@@ -739,9 +751,19 @@ mod tests {
     }
 
     #[test]
-    fn illegal_transitions_do_not_advance_or_reopen_the_partnership() {
+    fn administrative_wipe_rejects_initial_negotiation_without_disrupting_it() {
         let mut session = Session::new(PHONE, 1, POLICY).unwrap();
         assert_eq!(session.request_wipe(), Err(ILLEGAL));
+        assert_eq!(session.state(), PartnershipState::Unprovisioned);
+        let key = offer(&mut session, ACCESS);
+        assert_eq!(session.request_wipe(), Err(ILLEGAL));
+        assert_eq!(session.state(), PartnershipState::ProvisionPending);
+        activate(&mut session, ACCESS, key);
+    }
+
+    #[test]
+    fn illegal_transitions_do_not_advance_or_reopen_the_partnership() {
+        let mut session = Session::new(PHONE, 1, POLICY).unwrap();
         assert_eq!(
             session.provision(AckPolicy(PolicyKey(1), Applied), ACCESS),
             Err(BAD_ACK)
@@ -751,7 +773,6 @@ mod tests {
             Err(Error::Provision(provision::Error::UnexpectedWipeAck))
         );
         let key = offer(&mut session, ACCESS);
-        assert_eq!(session.request_wipe(), Err(ILLEGAL));
         let active = activate(&mut session, ACCESS, key);
         assert_eq!(
             session.provision(AckPolicy(key, Applied), ACCESS),
@@ -884,24 +905,26 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
+    const DENIAL_CASES: [(Evidence<'static>, PartnershipState); 2] = [
+        (
+            Evidence {
+                pin: None,
+                ..DEVICE
+            },
+            PartnershipState::Quarantined,
+        ),
+        (
+            Evidence {
+                encrypted: Some(false),
+                ..DEVICE
+            },
+            PartnershipState::Blocked,
+        ),
+    ];
+
     #[test]
     fn quarantine_and_block_are_sticky_until_a_trusted_policy_change() {
-        for (evidence, state) in [
-            (
-                Evidence {
-                    pin: None,
-                    ..DEVICE
-                },
-                PartnershipState::Quarantined,
-            ),
-            (
-                Evidence {
-                    encrypted: Some(false),
-                    ..DEVICE
-                },
-                PartnershipState::Blocked,
-            ),
-        ] {
+        for (evidence, state) in DENIAL_CASES {
             let (mut session, active) = ready();
             let denied = Error::Provision(provision::Error::Denied);
             assert_eq!(
@@ -930,6 +953,57 @@ mod tests {
                 },
                 Error::NeedsProvision,
             );
+        }
+    }
+
+    fn assert_administrative_wipe(session: &mut Session<'_>, active: Access<'_>) {
+        assert_eq!(session.request_wipe(), Ok(()));
+        assert_eq!(session.state(), PartnershipState::WipePending);
+        assert_eq!(session.request_wipe(), Err(ILLEGAL));
+        blocked(
+            session,
+            active,
+            Error::Provision(provision::Error::WipePending),
+        );
+        assert_eq!(session.provision(RequestPolicy, ACCESS), Ok(WipeCommand));
+    }
+
+    #[test]
+    fn administrative_wipe_preempts_quarantine_and_block() {
+        for (evidence, state) in DENIAL_CASES {
+            let (mut session, active) = ready();
+            let denied = Access {
+                evidence: &evidence,
+                ..active
+            };
+            assert_eq!(
+                session.send_mail(denied, MAIL),
+                Err(Error::Provision(provision::Error::Denied))
+            );
+            assert_eq!(session.state(), state);
+            assert_administrative_wipe(&mut session, active);
+        }
+    }
+
+    #[test]
+    fn administrative_wipe_preempts_policy_renewal_before_and_after_offer() {
+        for state in [
+            PartnershipState::Unprovisioned,
+            PartnershipState::ProvisionPending,
+        ] {
+            let (mut session, active) = ready();
+            session.replace_policy(2, POLICY).unwrap();
+            if state == PartnershipState::ProvisionPending {
+                offer(
+                    &mut session,
+                    Access {
+                        policy_version: 2,
+                        ..ACCESS
+                    },
+                );
+            }
+            assert_eq!(session.state(), state);
+            assert_administrative_wipe(&mut session, active);
         }
     }
 
