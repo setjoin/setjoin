@@ -51,5 +51,9 @@ path = "tests/domain_seams.rs"
 workspace = true
 
 [[test]]
+name = "mail_security_spf_dkim_e2e"
+path = "tests/mail_security_spf_dkim_e2e.rs"
+
+[[test]]
 name = "dmarc_dane_policy_e2e"
 path = "tests/dmarc_dane_policy_e2e.rs"
