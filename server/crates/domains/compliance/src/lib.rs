@@ -26,6 +26,7 @@ pub mod ediscovery_export_manifest;
 pub mod ediscovery_hold;
 pub mod ediscovery_hold_cap;
 pub mod ediscovery_hold_cap_guard;
+pub mod ediscovery_query_cost_guard;
 pub mod ediscovery_search_scope_guard;
 pub mod exchange_governance_engine;
 pub mod export;
