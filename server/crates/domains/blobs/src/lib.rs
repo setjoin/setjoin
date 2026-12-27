@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod content;
+pub mod file_cutover_revoke;
 pub mod gc;
 pub mod http;
 pub mod promotion;

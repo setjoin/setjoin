@@ -6,6 +6,21 @@ cleanup policy in `src/gc.rs`. [Deferred promotion](#deferred-promotion) runs in
 `src/promotion.rs`. The gateway binds verified principals and
 credentials to the database interfaces. PL/pgSQL remains authoritative.
 
+## File cutover recovery
+
+H10 Stage A (#1169) uses [FileCutover](src/file_cutover_revoke.rs) in memory.
+Create one verifier per trusted tenant, space and cutover epoch. Load known
+revocations and baseline adds, then replay each file's revisions in order.
+Adds and updates carry the full grant set. A revoke takes effect immediately
+for that file and grant ID, even before an add or across delete and recreation.
+Use a fresh grant ID for a reissue.
+
+Supply blob ownership independently of the event scope. Compare the complete
+scoped inventory of measured SHA-256 values against one physical copy per
+live digest. Check `Reconciliation::matches()` for missing and extra copies
+even when totals agree. This offline check has no storage or authorization
+side effects.
+
 ## Selection and admission
 
 Edge selects three F16 registrations. GET and PUT use `/api/blobs/{sha256}`.
