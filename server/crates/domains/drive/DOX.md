@@ -100,6 +100,21 @@ requires a newer observation of the same corrupt revision and a known empty
 upload queue at both checks. Keep files, journal and the quarantined index.
 Revalidate under the device lock before acting. The module performs no I/O.
 See the [client recovery model](../../../../clients/DOX.md#f16-drive-sync-diagnostics-1121).
+## Transfer policy (F12 Stage A, #1119)
+
+Keep one [transfer controller](src/transfer_bandwidth_policy.rs) per verified
+account across reconnects. Supply trusted missing chunks, storage growth and
+link observations. Account and space quotas include reservations. All spaces
+share the per-second rate and cumulative metered budget. Dispatch charges
+retries. Only receiver-confirmed prefixes advance progress. A user pause
+blocks dispatch and verification until explicitly cleared, while outstanding
+acknowledgements can still settle.
+
+Resume with the original operation and plan. Reconcile any pending grant
+before retrying. The controller checks the assembled length and SHA-256,
+including reused content, and returns the save operation once. This state
+is in memory. The caller still owns durable recovery, live access checks and
+the [version save](#sub-router-b-275). The module's unit tests use no I/O.
 
 ## Sub-router B (#275)
 
