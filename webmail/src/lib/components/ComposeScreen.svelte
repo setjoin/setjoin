@@ -898,7 +898,15 @@
 
 	function handleDialogKeydown(e: KeyboardEvent) {
 		if (e.defaultPrevented || e.isComposing || e.key === 'Process') return;
-		if (exitPromptOpen || nestedLayerOpen(e)) return;
+		if (exitPromptOpen) return;
+		if (e.key === 'Escape' && compose.galShow && !hasActiveEscapeLayer() &&
+			e.target instanceof Element && e.target.closest('.gal-dropdown')) {
+			compose.onGalKeydown(compose.galTarget, e);
+			e.stopPropagation();
+			document.getElementById(`${uid}-${compose.galTarget}`)?.focus();
+			return;
+		}
+		if (nestedLayerOpen(e)) return;
 		if ((showSignatureMenu || showTemplateMenu) && (e.key === 'Escape' || e.key === 'Enter')) {
 			if (e.key === 'Escape') {
 				e.preventDefault();
@@ -1291,7 +1299,7 @@
 	}
 
 	async function handleSend() {
-		if (sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
+		if (sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly ||
 			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
@@ -1937,7 +1945,7 @@
 					<label class="cp-label" for={`${uid}-to`}>{t('compose.to')}</label>
 					<input id={`${uid}-to`} class="cp-input" class:cp-input--error={formErrors.to} type="text" bind:value={compose.to} maxlength="254" placeholder={t('compose.to_placeholder')}
 						role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'to'} aria-controls="cmp-gal-to" aria-activedescendant={compose.galShow && compose.galTarget === 'to' && compose.galActive >= 0 ? `cmp-gal-to-${compose.galActive}` : undefined}
-						oninput={(e) => compose.onGalInput('to', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'to')} onkeydown={(e) => compose.onGalKeydown('to', e)} />
+						oninput={(e) => compose.onGalInput('to', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('to')} onkeydown={(e) => compose.onGalKeydown('to', e)} />
 					{#if formErrors.to}<span class="cp-field-error">{formErrors.to}</span>{/if}
 					{#if !showCc && !showBcc}
 						<span class="cp-reveal-btns">
@@ -1953,7 +1961,7 @@
 						<label class="cp-label" for={`${uid}-cc`}>{t('compose.cc')}</label>
 						<input id={`${uid}-cc`} class="cp-input" type="text" bind:value={compose.cc}
 							role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'cc'} aria-controls="cmp-gal-cc" aria-activedescendant={compose.galShow && compose.galTarget === 'cc' && compose.galActive >= 0 ? `cmp-gal-cc-${compose.galActive}` : undefined}
-							oninput={(e) => compose.onGalInput('cc', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'cc')} onkeydown={(e) => compose.onGalKeydown('cc', e)} />
+							oninput={(e) => compose.onGalInput('cc', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('cc')} onkeydown={(e) => compose.onGalKeydown('cc', e)} />
 						{@render galDropdown('cc')}
 					</div>
 				{/if}
@@ -1963,7 +1971,7 @@
 						<label class="cp-label" for={`${uid}-bcc`}>{t('compose.bcc')}</label>
 						<input id={`${uid}-bcc`} class="cp-input" type="text" bind:value={compose.bcc}
 							role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'bcc'} aria-controls="cmp-gal-bcc" aria-activedescendant={compose.galShow && compose.galTarget === 'bcc' && compose.galActive >= 0 ? `cmp-gal-bcc-${compose.galActive}` : undefined}
-							oninput={(e) => compose.onGalInput('bcc', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'bcc')} onkeydown={(e) => compose.onGalKeydown('bcc', e)} />
+							oninput={(e) => compose.onGalInput('bcc', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('bcc')} onkeydown={(e) => compose.onGalKeydown('bcc', e)} />
 						{@render galDropdown('bcc')}
 					</div>
 				{/if}
@@ -2166,7 +2174,7 @@
 				{/if}
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
-						disabled={!fromSelectValue || sensitivityBlocked || !!encryptionError || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
+						disabled={!fromSelectValue || sensitivityBlocked || !!encryptionError || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />

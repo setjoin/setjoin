@@ -98,6 +98,19 @@ export interface ComposeSignature {
 export type RecipientSource = 'local' | 'directory' | 'group' | 'external';
 export type RecipientVisibility = 'local' | 'org' | 'members';
 
+type RecipientField = 'to' | 'cc' | 'bcc' | 'replyTo';
+type RecipientEdit = { target: RecipientField; value: string; start: number; end: number };
+
+function singleAddress(email: string): boolean {
+	return typeof email === 'string' && !/[,;<>]/.test(email) && !!emailDomain(email);
+}
+
+// The editable list uses commas and angle brackets as syntax. Keep ambiguous
+// labels in confirmation metadata only so they cannot introduce recipients.
+function recipientText(email: string, name?: string | null): string {
+	return name && !/[,<>\r\n]/.test(name) ? `${name} <${email}>` : email;
+}
+
 export interface RecipientConfirmationEntry {
 	displayName: string;
 	email: string;
@@ -263,7 +276,7 @@ export class ComposeStore {
 	personalError = $state(false);
 	localDomains = $state<string[]>([]);
 	galValidated = $state(false);
-	galTarget = $state<'to' | 'cc' | 'bcc' | 'replyTo'>('to');
+	galTarget = $state<RecipientField>('to');
 	galShow = $state(false);
 	galActive = $state(-1);
 	cacheSuggestions = $state<RecipientSuggestion[]>([]);
@@ -274,7 +287,14 @@ export class ComposeStore {
 	// Debounce handles — plain (non-reactive) fields; cleared in teardown().
 	#galTimer: ReturnType<typeof setTimeout> | null = null;
 	#galSeq = 0;
-	#ownerToken = 0;
+	#recipientEdit: RecipientEdit | null = null;
+	// Equal text can represent a later edit or a different group selection.
+	#pendingGroups = new SvelteMap<RecipientField, symbol>();
+	// Cancelling a lookup does not resolve the query left in the draft.
+	#unresolvedGroups = new SvelteSet<string>();
+	get expandingGroup() {
+		return this.#pendingGroups.size > 0 || this.#unresolvedGroups.size > 0;
+	}
 	#validatedDirectoryEmails = new SvelteSet<string>();
 	#observedOrgDomains = new SvelteSet<string>();
 	#recipientSources = new SvelteMap<string, RecipientCacheSource>();
@@ -559,12 +579,14 @@ export class ComposeStore {
 		delegation?: { mode: 'send_as' | 'send_on_behalf'; submitOnly: boolean },
 	): Promise<{ emailId: string; held: boolean; copy?: SentCopy } | { emailId: string; queued: true }> {
 		this.#checkProtection();
-		if (this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
+		if (this.expandingGroup || this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
 		const copy = this.sentCopy.choice === null ? null : this.sentCopy;
 		if (copy && (copy.invalid || (copy.custom && scheduleMode !== 'now'))) {
 			throw new SentCopyUnavailable();
 		}
-		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(allowed);
+		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(
+			() => !this.expandingGroup && allowed()
+		);
 		const account = copy?.accountId ?? sender;
 		const inline = delegation?.submitOnly;
 		const options = inline || copy || this.encryptionMode !== 'standard' ? { current, onlineOnly: true } : { current };
@@ -694,7 +716,7 @@ export class ComposeStore {
 		return c.displayName?.trim() || [c.firstName, c.lastName].filter(Boolean).join(' ').trim();
 	}
 
-	#metaKey(field: 'to' | 'cc' | 'bcc' | 'replyTo', email: string): string {
+	#metaKey(field: RecipientField, email: string): string {
 		return `${field}\0${email.toLowerCase().trim()}`;
 	}
 
@@ -706,7 +728,15 @@ export class ComposeStore {
 		);
 	}
 
-	#pruneFieldMeta(field: 'to' | 'cc' | 'bcc' | 'replyTo', raw: string) {
+	#pruneUnresolvedGroups(field: RecipientField, raw: string) {
+		if (!this.#unresolvedGroups.size) return;
+		const present = this.parseAddrList(raw).map(({ email }) => this.#metaKey(field, email));
+		for (const key of this.#unresolvedGroups) {
+			if (key.startsWith(`${field}\0`) && !present.includes(key)) this.#unresolvedGroups.delete(key);
+		}
+	}
+
+	#pruneFieldMeta(field: RecipientField, raw: string) {
 		const present = this.parseAddrList(raw).map((addr) => addr.email.toLowerCase().trim());
 		const prefix = `${field}\0`;
 		for (const key of [...this.#recipientMeta.keys()]) {
@@ -767,9 +797,21 @@ export class ComposeStore {
 		};
 	}
 
-	onGalInput(target: 'to' | 'cc' | 'bcc' | 'replyTo', val: string) {
+	focusRecipient(target: RecipientField) {
+		if (target !== this.galTarget) this.#dismissGalDropdown();
 		this.galTarget = target;
-		this.galQuery = val;
+	}
+
+	onGalInput(target: RecipientField, val: string, selectionStart?: number | null) {
+		this.#pendingGroups.delete(target);
+		this.#pruneUnresolvedGroups(target, val);
+		const caret = selectionStart ?? val.length;
+		this.galTarget = target;
+		const start = val.slice(0, caret).lastIndexOf(',') + 1;
+		const comma = val.indexOf(',', caret);
+		const end = comma < 0 ? val.length : comma;
+		this.#recipientEdit = { target, value: val, start, end };
+		this.galQuery = val.slice(start, end).trim();
 		this.galActive = -1;
 		this.#pruneFieldMeta(target, val);
 		const signal = this.mailboxSignal;
@@ -785,7 +827,7 @@ export class ComposeStore {
 		this.personalError = false;
 		this.galValidated = false;
 		this.#validatedDirectoryEmails.clear();
-		const q = val.trim();
+		const q = this.galQuery;
 		// Cache + group suggestions resolve instantly (localStorage / in-memory),
 		// minus unvalidated directory / legacy local-org-domain entries.
 		this.refreshLocalSuggestions(q);
@@ -844,6 +886,7 @@ export class ComposeStore {
 	}
 
 	#dismissGalDropdown() {
+		this.#recipientEdit = null;
 		if (this.#galTimer) {
 			clearTimeout(this.#galTimer);
 			this.#galTimer = null;
@@ -892,7 +935,7 @@ export class ComposeStore {
 
 	// Activate the option at flat index `i` across the merged dropdown.
 	async pickAt(i: number) {
-		if (i < 0) return;
+		if (!this.galShow || i < 0) return;
 		if (i < this.groupSuggestions.length) {
 			await this.pickGroup(this.groupSuggestions[i]);
 			return;
@@ -911,28 +954,47 @@ export class ComposeStore {
 		if (gi < this.galResults.length) this.pickContact(this.galResults[gi]);
 	}
 
-	#appendRecipientTo(target: 'to' | 'cc' | 'bcc' | 'replyTo', display: string) {
+	#appendRecipientTo(target: RecipientField, display: string) {
 		if (target === 'to') this.to = this.to ? this.to + ', ' + display : display;
 		else if (target === 'cc') this.cc = this.cc ? this.cc + ', ' + display : display;
 		else if (target === 'bcc') this.bcc = this.bcc ? this.bcc + ', ' + display : display;
-		else if (target === 'replyTo') this.replyTo = display;
+		else if (target === 'replyTo') {
+			this.replyTo = display;
+			this.#pruneUnresolvedGroups(target, '');
+		}
 	}
 
 	appendRecipient(display: string) {
+		this.#pendingGroups.delete(this.galTarget);
 		this.#appendRecipientTo(this.galTarget, display);
 	}
 
-	// A person picked from an @-mention in the body always goes to To. Force
-	// galTarget FIRST — appendRecipient writes to whatever galTarget currently is,
-	// so a stray Cc/Bcc/Reply-To focus would otherwise leak the mention into the
-	// wrong field. No-op on a person with no address (the chip is still inserted).
+	#insertSuggestion(target: RecipientField, display: string, edit: RecipientEdit | null) {
+		if (edit && (edit.target !== target || this[target] !== edit.value)) return false;
+		this.#pendingGroups.delete(target);
+		if (edit && target !== 'replyTo') {
+			const prefix = edit.value.slice(0, edit.start);
+			const suffix = edit.value.slice(edit.end);
+			// Only the replaced entry is resolved, even if a member has the same address.
+			this.#pruneUnresolvedGroups(target, prefix + suffix);
+			this[target] = (prefix ? prefix + ' ' : '') + display + suffix;
+			this.#pruneFieldMeta(target, this[target]);
+		} else {
+			this.#appendRecipientTo(target, display);
+		}
+		return true;
+	}
+
+	// A body mention ends the recipient search even when To already has focus.
 	mentionRecipient(label: string, email: string) {
+		this.#dismissGalDropdown();
 		this.galTarget = 'to';
-		if (!email) return;
-		this.appendRecipient(label ? `${label} <${email}>` : email);
+		if (!singleAddress(email)) return;
+		this.appendRecipient(recipientText(email, label));
 	}
 
 	pickCacheSuggestion(s: RecipientSuggestion) {
+		if (!singleAddress(s.email)) return;
 		const norm = s.email.toLowerCase().trim();
 		if (requiresDirectoryValidation(s, this.#localOrgDomains()) && !this.#isValidatedDirectoryEmail(norm)) {
 			return;
@@ -940,9 +1002,8 @@ export class ComposeStore {
 		const target = this.galTarget;
 		const source = this.cacheSuggestionSource(s);
 		const visibility = source === 'directory' ? 'org' : 'local';
-		const display = s.name ? `${s.name} <${s.email}>` : s.email;
-		if (target === 'replyTo') this.replyTo = s.email;
-		else this.#appendRecipientTo(target, display);
+		const display = target === 'replyTo' ? s.email : recipientText(s.email, s.name);
+		if (!this.#insertSuggestion(target, display, this.#recipientEdit)) return;
 		const recordedSource = this.#isValidatedDirectoryEmail(s.email) ? 'directory' : s.source;
 		this.#recordRecipientSource(norm, recordedSource);
 		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: s.name || s.email, source, visibility });
@@ -952,11 +1013,21 @@ export class ComposeStore {
 	// "Send to group" (Outlook behavior): expand the group and append every member.
 	async pickGroup(g: ContactGroup) {
 		const target = this.galTarget;
-		const owner = this.#ownerToken;
+		const edit = this.#recipientEdit;
+		const original = this[target];
+		if (edit && edit.target === target && edit.value === original) {
+			const [query] = this.parseAddrList(original.slice(edit.start, edit.end));
+			if (query) this.#unresolvedGroups.add(this.#metaKey(target, query.email));
+		}
+		const ticket = Symbol();
+		this.#pendingGroups.set(target, ticket);
 		this.#dismissGalDropdown();
 		try {
 			const recipients = await expandGroup(g.id);
-			if (this.#closed || owner !== this.#ownerToken) return;
+			if (this.#closed || this.#pendingGroups.get(target) !== ticket || this[target] !== original) return;
+			if (!recipients.length || recipients.some((r) => !singleAddress(r.email))) return;
+			const display = recipients.map((r) => recipientText(r.email, r.name)).join(', ');
+			if (!this.#insertSuggestion(target, display, edit)) return;
 			for (const r of recipients) {
 				const norm = r.email.toLowerCase().trim();
 				this.#recipientMeta.set(this.#metaKey(target, norm), {
@@ -964,10 +1035,11 @@ export class ComposeStore {
 					source: 'group',
 					visibility: 'members'
 				});
-				this.#appendRecipientTo(target, r.name ? `${r.name} <${r.email}>` : r.email);
 			}
 		} catch {
 			// Expansion failed — leave the field untouched rather than inserting a bad token.
+		} finally {
+			if (this.#pendingGroups.get(target) === ticket) this.#pendingGroups.delete(target);
 		}
 	}
 
@@ -976,17 +1048,21 @@ export class ComposeStore {
 		e.stopPropagation();
 		removeRecipient(email, this.sharedAccountId);
 		this.refreshLocalSuggestions(this.galQuery.trim());
-		this.galShow = this.suggestionCount() > 0;
+		if (this.suggestionCount() === 0) return this.#dismissGalDropdown();
+		this.galShow = true;
 		this.galActive = -1;
 	}
 
 	// Keyboard navigation for the GAL combobox (ArrowDown/Up/Enter/Escape).
-	onGalKeydown(target: 'to' | 'cc' | 'bcc' | 'replyTo', e: KeyboardEvent) {
-		const total = this.suggestionCount();
-		if (this.galTarget !== target || !this.galShow || total === 0) {
-			if (e.key === 'Escape' && this.galShow) this.galShow = false;
+	onGalKeydown(target: RecipientField, e: KeyboardEvent) {
+		if (!this.galShow) return;
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			this.#dismissGalDropdown();
 			return;
 		}
+		const total = this.suggestionCount();
+		if (this.galTarget !== target || total === 0) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			this.galActive = (this.galActive + 1) % total;
@@ -996,9 +1072,6 @@ export class ComposeStore {
 		} else if (e.key === 'Enter' && this.galActive >= 0) {
 			e.preventDefault();
 			void this.pickAt(this.galActive);
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			this.galShow = false;
 		}
 	}
 
@@ -1023,12 +1096,11 @@ export class ComposeStore {
 
 	#pickCard(c: ContactCard, source: 'local' | 'directory', visibility: 'local' | 'org') {
 		const addr = this.contactPrimaryEmail(c);
-		if (!addr) return;
+		if (!singleAddress(addr)) return;
 		const target = this.galTarget;
 		const name = this.#contactDisplayName(c);
-		const display = name ? `${name} <${addr}>` : addr;
-		if (target === 'replyTo') this.replyTo = addr;
-		else this.#appendRecipientTo(target, display);
+		const display = target === 'replyTo' ? addr : recipientText(addr, name);
+		if (!this.#insertSuggestion(target, display, this.#recipientEdit)) return;
 		const norm = addr.toLowerCase().trim();
 		this.#recordRecipientSource(norm, source);
 		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: name || addr, source, visibility });
@@ -1329,12 +1401,14 @@ export class ComposeStore {
 		this.sharedAccountId = null;
 		this.sentCopy = new SentCopy(null, this.mailboxSignal);
 		this.draftSaveError = false;
+		this.#unresolvedGroups.clear();
 		this.#clearSuggestions();
 		this.batchDone = 0;
 		this.batchTotal = 0;
 	}
 
 	#clearSuggestions() {
+		this.#recipientEdit = null;
 		this.mailtipsWarnings = [];
 		this.#dlpSeq++;
 		this.dlpTip = { violated: false };
@@ -1353,7 +1427,7 @@ export class ComposeStore {
 		this.groupSuggestions = [];
 		this.galValidated = false;
 		this.#galSeq += 1;
-		this.#ownerToken += 1;
+		this.#pendingGroups.clear();
 		this.#validatedDirectoryEmails.clear();
 		this.#observedOrgDomains.clear();
 		this.#recipientSources.clear();
@@ -1518,6 +1592,8 @@ export class ComposeStore {
 	// Clear the autocomplete/mailtips debounce timers — the component's onDestroy
 	// calls this so they never fire after unmount.
 	teardown() {
+		this.#pendingGroups.clear();
+		this.#unresolvedGroups.clear();
 		this.#closed = true;
 		this.#login.removeEventListener('abort', this.#retire);
 		this.#mailbox.abort();
