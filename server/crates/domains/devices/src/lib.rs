@@ -12,6 +12,7 @@ pub mod client_version_policy;
 pub mod eas_app_allowlist_guard;
 pub mod eas_attach_policy;
 pub mod eas_attachment_fetch_guard;
+pub mod eas_autodi_pox_host_pin_guard;
 pub mod eas_autodi_redirect_guard;
 pub mod eas_autodi_xml_depth_guard;
 pub mod eas_calendar_sync_cap;
