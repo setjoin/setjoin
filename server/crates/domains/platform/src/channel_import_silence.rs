@@ -6,6 +6,8 @@
 use jiff::Timestamp;
 use std::collections::HashSet;
 
+const MAX_SOURCE_ID_BYTES: usize = 256;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Channel {
     pub tenant_id: i64,
@@ -43,6 +45,7 @@ pub enum ImportError {
     ScopeMismatch,
     InvalidSourceId,
     InvalidSequence,
+    InvalidImportTimestamp,
     InvalidLiveTimestamp,
 }
 
@@ -90,8 +93,8 @@ impl ChannelImportGate {
     }
 
     /// Pass the server's original acceptance time for a live send, including
-    /// on retry. Imported timestamps are preserved independently of sequence.
-    /// A duplicate returns None without consuming a sequence or dispatching.
+    /// on retry. Imports preserve timestamps up to and including acceptance.
+    /// A valid duplicate returns None without consuming a sequence or dispatching.
     pub fn admit<'a>(
         &mut self,
         message: Message<'a>,
@@ -100,19 +103,30 @@ impl ChannelImportGate {
         if message.channel != self.channel {
             return Err(ImportError::ScopeMismatch);
         }
-        if message.source_message_id.trim().is_empty() {
+        let source_id = message.source_message_id;
+        if source_id.is_empty()
+            || source_id.len() > MAX_SOURCE_ID_BYTES
+            || source_id.trim() != source_id
+            || source_id.chars().any(char::is_control)
+        {
             return Err(ImportError::InvalidSourceId);
+        }
+        if message.sequence <= 0 {
+            return Err(ImportError::InvalidSequence);
+        }
+        if message.origin == Origin::Imported && message.sent_at > accepted_at {
+            return Err(ImportError::InvalidImportTimestamp);
         }
         if message.origin == Origin::Live && message.sent_at != accepted_at {
             return Err(ImportError::InvalidLiveTimestamp);
         }
-        if self.seen.contains(message.source_message_id) {
+        if self.seen.contains(source_id) {
             return Ok(None);
         }
         if message.sequence <= self.last_sequence {
             return Err(ImportError::InvalidSequence);
         }
-        self.seen.insert(message.source_message_id.to_owned());
+        self.seen.insert(source_id.to_owned());
         self.last_sequence = message.sequence;
         Ok(Some(AdmittedMessage(message)))
     }
@@ -204,9 +218,56 @@ mod tests {
     }
 
     #[test]
+    fn future_import_does_not_reserve_the_id_or_sequence() -> Result<(), ImportError> {
+        let mut gate = ChannelImportGate::new(CHANNEL, 0)?;
+        assert_eq!(
+            gate.admit(historical(), Timestamp::UNIX_EPOCH),
+            Err(ImportError::InvalidImportTimestamp)
+        );
+        assert!(gate.admit(historical(), NOW)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_live_replay_ids_cannot_change_state_or_notify() -> Result<(), ImportError> {
+        let mut gate = ChannelImportGate::new(CHANNEL, 0)?;
+        assert!(gate.admit(historical(), NOW)?.is_some());
+        let seen = gate.seen.clone();
+        let overlong = "x".repeat(MAX_SOURCE_ID_BYTES + 1);
+        for source_message_id in [
+            "",
+            " archive:42",
+            "archive:42 ",
+            "archive:42\r\n",
+            "archive:42\0",
+            "archive:\t42",
+            &overlong,
+        ] {
+            let replay = Message {
+                source_message_id,
+                sequence: 43,
+                sent_at: NOW,
+                origin: Origin::Live,
+                ..historical()
+            };
+            assert_eq!(gate.admit(replay, NOW), Err(ImportError::InvalidSourceId));
+            assert_eq!(gate.seen, seen);
+            assert_eq!(gate.last_sequence, 42);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replay_skips_before_ordering_and_cannot_be_reissued_live() -> Result<(), ImportError> {
         let mut gate = ChannelImportGate::new(CHANNEL, 0)?;
         assert!(gate.admit(historical(), NOW)?.is_some());
+        for sequence in [-1, 0] {
+            let retry = Message {
+                sequence,
+                ..historical()
+            };
+            assert_eq!(gate.admit(retry, NOW), Err(ImportError::InvalidSequence));
+        }
         assert_eq!(gate.admit(historical(), NOW)?, None);
         let replay = Message {
             sequence: 99,

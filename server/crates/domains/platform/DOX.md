@@ -30,9 +30,12 @@ interfaces. `suite_serial_platform` and `suite_serial_drain` in
 
 [`ChannelImportGate`](src/channel_import_silence.rs) (#1184, H06 Stage A)
 keeps one in-memory sequence and set of source message IDs per authorized
-tenant and channel. Reuse the gate across batches and retries. Duplicates
-return no message. New IDs must advance the sequence. Imports preserve the
-source timestamp and suppress mentions, push, email, webhooks and badge
+tenant and channel. Reuse the gate across batches and retries. Source IDs
+must be 1–256 bytes with no surrounding whitespace or control characters.
+All sequences must be positive, including retries. Valid duplicates return
+no message. New IDs must advance the sequence. Imports reject timestamps
+later than acceptance. Accepted imports preserve the source timestamp
+and suppress mentions, push, email, webhooks and badge
 increments. Live sends must match the original server acceptance timestamp
 and retain only the requested effects. The module's unit tests cover these
 decisions. Stage A adds no route, durable state or delivery worker.
