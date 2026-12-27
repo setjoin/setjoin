@@ -67,6 +67,7 @@ pub mod smtp_max_rcpt_tarpit_guard;
 pub mod smtp_mta_sts_enforce_guard;
 pub mod smtp_pipelining_order_guard;
 pub mod smtp_pipelining_sync_ban_guard;
+pub mod smtp_rcpt_domain_relay_guard;
 pub mod smtp_rcpt_tarpit_cap_guard;
 pub mod smtp_vrfy_expn_block_guard;
 pub mod srs_envelope_rewrite;
