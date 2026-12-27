@@ -255,7 +255,9 @@ impl Guard {
                 _ => return Err(Error::InvalidAttribute),
             }
             match (level, id, kind) {
-                (1, 0x9006, 6) if len == 4 => self.charge_bytes(len)?,
+                (1, 0x9006, 8) if len == 4 && data == &0x0001_0000u32.to_le_bytes() => {
+                    self.charge_bytes(len)?
+                }
                 (1, 0x9007, 6) if len == 8 => {
                     codepage = Reader(data).dword()?;
                     self.charge_bytes(len)?;
@@ -613,7 +615,7 @@ mod tests {
 
     const HEADER: &[u8] = &[0x78, 0x9f, 0x3e, 0x22, 0x34, 0x12];
     const VERSION: &[u8] = &[
-        0x78, 0x9f, 0x3e, 0x22, 0x34, 0x12, 1, 6, 0x90, 6, 0, 4, 0, 0, 0, 0, 0, 1, 0, 1, 0,
+        0x78, 0x9f, 0x3e, 0x22, 0x34, 0x12, 1, 6, 0x90, 8, 0, 4, 0, 0, 0, 0, 0, 1, 0, 1, 0,
     ];
 
     fn attr(raw: &mut Vec<u8>, level: u8, tag: u32, data: &[u8]) {
@@ -1118,5 +1120,17 @@ mod tests {
             let _ = check(&rtf(b"LZFu", bytes.len() as u32, rtf_crc(&bytes), &bytes));
             let _ = check(&attachment(&[(0x3707_001f, &bytes)]));
         }
+    }
+
+    #[test]
+    fn tnef_version_requires_atp_dword_0x00010000() {
+        let mut wrong_kind = VERSION.to_vec();
+        wrong_kind[9] = 6;
+        assert_eq!(check(&wrong_kind), Err(Error::InvalidAttribute));
+        let mut wrong_ver = VERSION.to_vec();
+        wrong_ver[16] = 2;
+        wrong_ver[19] = 3;
+        assert_eq!(check(&wrong_ver), Err(Error::InvalidAttribute));
+        assert_eq!(check(VERSION), Ok(()));
     }
 }

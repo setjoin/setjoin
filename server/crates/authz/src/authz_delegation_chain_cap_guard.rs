@@ -83,6 +83,25 @@ pub struct Live<'a> {
     pub actors: &'a [Actor<'a>],
 }
 
+const UNCLASSIFIABLE_ADMIN_SCOPES: &[&str] = &[
+    "users.impersonate",
+    "mail.export",
+    "chat.ediscovery",
+    "chat.compliance_view",
+    "chat.compliance_manage",
+    "federation.manage",
+    "guests.view",
+    "guests.manage",
+    "directory.groups.read",
+    "directory.groups.manage",
+    "drive.view",
+    "drive.manage",
+    "office.view",
+    "office.manage",
+    "apps.view",
+    "apps.manage",
+];
+
 // Same case-sensitive ASCII vocabulary as oauth_scope_narrow_guard. Validate
 // before membership checks, preserving empty entries and duplicates.
 fn valid_scopes(mut scopes: &[&str]) -> bool {
@@ -94,7 +113,7 @@ fn valid_scopes(mut scopes: &[&str]) -> bool {
             || !scope
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'_' | b'-' | b'/'))
-            || scope == "users.impersonate"
+            || UNCLASSIFIABLE_ADMIN_SCOPES.contains(&scope)
             || rest.contains(&scope)
         {
             return false;
@@ -269,29 +288,13 @@ impl<'a> AuthzDelegationChainCapGuard<'a> {
         requested_scopes: &[&str],
         now: i64,
     ) -> Result<(), Denial> {
-        self.observe(live.binding, live.evidence)?;
+        let observed = self.observe(live.binding, live.evidence);
         if presented != self.binding {
             return Err(Denial::WrongBinding);
         }
-        if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
-            return Err(Denial::InvalidTime);
-        }
-        live.policy.validate(self.ceiling.max_depth)?;
-        require_subset(live.policy.allowed_scopes, self.ceiling.allowed_scopes)
-            .map_err(|_| Denial::InvalidPolicy)?;
-        if self.hops.len() > live.policy.max_depth {
-            return Err(Denial::DepthLimit);
-        }
-        // The pinned chain is transitive. Recheck the widest delegated set
-        // against live policy even when the request needs only one scope.
+        observed?;
         let first = self.hops.first().ok_or(Denial::InvalidChain)?;
         let leaf = self.hops.last().ok_or(Denial::InvalidChain)?;
-        require_subset(first.granted_scopes, live.policy.allowed_scopes)?;
-        if !valid_scopes(requested_scopes) {
-            return Err(Denial::InvalidScope);
-        }
-        require_subset(requested_scopes, leaf.granted_scopes)?;
-
         let (root, actors) = live.actors.split_first().ok_or(Denial::Ineligible)?;
         if actors.len() != self.hops.len() {
             return Err(Denial::Ineligible);
@@ -304,6 +307,22 @@ impl<'a> AuthzDelegationChainCapGuard<'a> {
         for (actor, hop) in actors.iter().zip(self.hops) {
             actor.require_permissions(self.binding.tenant_id, hop.granted_scopes)?;
         }
+        if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
+            return Err(Denial::InvalidTime);
+        }
+        live.policy.validate(self.ceiling.max_depth)?;
+        require_subset(live.policy.allowed_scopes, self.ceiling.allowed_scopes)
+            .map_err(|_| Denial::InvalidPolicy)?;
+        if self.hops.len() > live.policy.max_depth {
+            return Err(Denial::DepthLimit);
+        }
+        // The pinned chain is transitive. Recheck the widest delegated set
+        // against live policy even when the request needs only one scope.
+        require_subset(first.granted_scopes, live.policy.allowed_scopes)?;
+        if !valid_scopes(requested_scopes) {
+            return Err(Denial::InvalidScope);
+        }
+        require_subset(requested_scopes, leaf.granted_scopes)?;
         self.last_now = now;
         Ok(())
     }
@@ -671,7 +690,7 @@ mod tests {
                 tenant_id: 8,
                 ..BINDING
             };
-            assert_eq!(g.authorize(invalid, other, &[], -1), Err(reason));
+            assert_eq!(g.authorize(invalid, other, &[], -1), Err(WrongBinding));
             assert_eq!(g.observe(BINDING, Evidence::default()), Err(reason));
             assert_eq!(
                 g.authorize(live(&actors), BINDING, READ, i64::MAX),
@@ -845,5 +864,16 @@ mod tests {
         let actors = users.each_ref().map(actor);
         let result = guard().authorize(live(&actors), BINDING, &["private.scope"], 0);
         assert_eq!(format!("{result:?}"), "Err(ScopeEscalation)");
+    }
+
+    #[test]
+    fn unclassifiable_admin_scopes_are_rejected_and_authz_precedes_scope_oracles() {
+        for scope in UNCLASSIFIABLE_ADMIN_SCOPES {
+            assert!(!valid_scopes(&[scope]), "must reject {scope}");
+        }
+        assert_eq!(
+            guard().authorize(live(&[]), BINDING, &["private.scope"], -1),
+            Err(Ineligible)
+        );
     }
 }
