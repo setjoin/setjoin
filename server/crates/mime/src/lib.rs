@@ -16,6 +16,7 @@ mod media;
 pub mod nested_multipart_depth_guard;
 pub mod office;
 mod rewrite;
+pub mod rfc2047_encoded_word_cap_guard;
 mod transfer;
 pub mod transfer_enc_smuggle_guard;
 mod walk;

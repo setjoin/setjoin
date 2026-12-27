@@ -9,6 +9,7 @@ pub mod appendlimit_guard;
 mod auth;
 pub mod compress_deflate_budget;
 pub mod compress_ratio_guard;
+pub mod condstore_modseq_cap_guard;
 pub mod condstore_sync_guard;
 mod conn;
 pub mod connection_budget;
