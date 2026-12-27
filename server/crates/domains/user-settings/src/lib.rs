@@ -1,6 +1,7 @@
 //! User mail settings and profile (F19): `/settings/*` and `/user/*` routes. Foundation
 //! dependencies only (`authz`, `contracts`, `db`, `pg`) and no other family crate.
 #![forbid(unsafe_code)]
+pub mod collab_a11y_prefs;
 pub mod prefs;
 pub mod profile;
 pub mod security;

@@ -13,6 +13,23 @@ or a reducer for changes spanning multiple statements.
 | [Account settings](src/security.rs) (#308) | GET `/user/sessions`, `/user/devices`, `/user/login-history`, `/user/security-score`. DELETE `/user/sessions/{id}`. POST `/user/sessions/revoke-all` and `/user/sign-ins/secure-account`. |
 | [Profile](src/profile.rs) (#309) | POST `/user/profile` and GET `/user/quota`. |
 
+## Collaboration accessibility
+
+[G25 Stage A](src/collab_a11y_prefs.rs) (#1195) validates terminal preferences in
+memory. Supply the authenticated tenant independently of the current tenant floor
+and the user's settings. Both records must match that positive tenant ID. A missing
+accessibility block inherits all defaults. A replacement may change the font and
+language, increase caption size or contrast and enable additional assistive features.
+It cannot lower any minimum, switch off required flags or bind a toggle for
+mandatory captions. Use `captions_required()` to disable built-in caption toggles.
+Revalidate when policy changes.
+
+Caption size is 12–72 px and contrast is 4.5:1–21:1 in tenths. Language tags
+support a two- or three-letter language, optional script and optional region.
+Shortcuts use modified ASCII letters. Reject reserved commands, repeated actions
+and chords that collide after case normalization. This module has no route,
+storage or authority to start caption capture.
+
 ## HTTP and database behavior
 
 JSON requests use the shared [wire parser](../../http-wire/DOX.md). Require a single
