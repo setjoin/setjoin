@@ -1155,6 +1155,20 @@ defines the domain errors and comparison rules. Logs, exponentials, powers
 and roots allow relative error up to 2e-15. Other results and errors must
 match exactly, and all zero results must be positive zero. Unit tests use
 synthetic inputs. Stage A has no workbook or runtime integration.
+## XLSX spill recovery (C04 Stage A, #1076)
+
+[`xlsx_spill_recovery`](src/xlsx_spill_recovery.rs) exposes `analyze_spill`
+for a proposed shape on the current layout. After each batch of edits, call
+`plan_spill_recovery` to recalculate a private copy using the
+[spreadsheet engine](../../spreadsheet/DOX.md#dynamic-array-spill-and-spill-recovery-c04-1076).
+The preview preserves authored cells and formulas. Blocked anchors display
+`#SPILL!` until the target clears. Adopt the preview as a whole so that
+followers and dependent values change together.
+
+`changes` compares placements with the input's last calculation. Edits
+already calculated in automatic mode appear in the input. This library
+does not change the pinned handoff's formula error policy or save files.
+Verify with `cargo test --locked -p setjoin-office --lib xlsx_spill_recovery`.
 
 ## MS Compatibility gradient (#1535)
 

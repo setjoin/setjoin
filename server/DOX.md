@@ -1597,6 +1597,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [X04 numeric verifier](crates/domains/office/DOX.md#x04-numeric-verifier-1083) checks combinatorics, matrices and series sums in memory.
 - [X03 math verifier](crates/domains/office/DOX.md#x03-math-verifier-1082-stage-a) checks scalar trigonometric and hyperbolic results in memory.
 - [XLSX numeric verifier](crates/domains/office/DOX.md#xlsx-numeric-verifier-x02-stage-a-1081) checks scalar results and worksheet errors in memory.
+- [XLSX spill recovery](crates/domains/office/DOX.md#xlsx-spill-recovery-c04-stage-a-1076) previews collisions and recovery after workbook edits.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.

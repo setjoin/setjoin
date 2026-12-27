@@ -57,6 +57,7 @@ pub mod xlsx_math_trig_verify;
 pub mod xlsx_pivot_chart_bind;
 pub mod xlsx_pivot_refresh;
 pub mod xlsx_rand_sequence;
+pub mod xlsx_spill_recovery;
 pub mod xlsx_stat_cont_verify;
 pub mod xlsx_stat_desc_verify;
 pub mod xlsx_stat_discrete_verify;
