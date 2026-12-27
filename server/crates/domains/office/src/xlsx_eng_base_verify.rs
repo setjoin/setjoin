@@ -93,6 +93,9 @@ fn padded(digits: String, places: Option<f64>) -> Result<String, &'static str> {
 }
 
 pub fn hex2bin(digits: &str, places: Option<f64>) -> Result<String, &'static str> {
+    if places.is_some_and(|p| !p.is_finite()) {
+        return Err(NUM);
+    }
     match decode(digits, 16)? {
         n @ -512..=-1 => Ok(format!("{:b}", n & 0x3FF)),
         n @ 0..=511 => padded(format!("{n:b}"), places),
@@ -101,6 +104,9 @@ pub fn hex2bin(digits: &str, places: Option<f64>) -> Result<String, &'static str
 }
 
 pub fn oct2hex(digits: &str, places: Option<f64>) -> Result<String, &'static str> {
+    if places.is_some_and(|p| !p.is_finite()) {
+        return Err(NUM);
+    }
     let n = decode(digits, 8)?;
     if n < 0 {
         // Extend the octal sign through the full 40-bit hexadecimal word.
@@ -417,6 +423,14 @@ mod tests {
         for places in [-1.0, 0.0, 1.0, 11.0, f64::NAN, f64::INFINITY] {
             assert_eq!(hex2bin("2", Some(places)), Err(NUM));
             assert_eq!(oct2hex("20", Some(places)), Err(NUM));
+        }
+    }
+
+    #[test]
+    fn negative_inputs_reject_non_finite_places() {
+        for places in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(hex2bin("FFFFFFFFFF", Some(places)), Err(NUM));
+            assert_eq!(oct2hex("7777777777", Some(places)), Err(NUM));
         }
     }
 
