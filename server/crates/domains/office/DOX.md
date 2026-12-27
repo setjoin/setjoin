@@ -433,6 +433,20 @@ both refs, retries, reopen and further editing, quota, failed storage,
 permission revocation, fencing and lock rejection. It does not qualify S3
 or a native spreadsheet application.
 
+## MS Compatibility gradient (#1535)
+
+[`evaluate_gradient`](src/office_compat_oracle.rs) accepts WordSet (`wordcraft`),
+then SlideSet (`deckcraft`), then GridSet (`gridcraft`). A run may stop after any
+stage. Supply the complete Office 2024 LTSC corpus and build ID, both engine
+commits and ordered observations keyed by dimension and input SHA-256. The
+collector owns the input hashes and canonical representation of each check.
+
+Each fixture scores by exact matches against LTSC. A lower score or a critical
+mismatch recommends rollback. Formula values and lossless XML are always
+critical. Missing evidence blocks qualification. Either outcome blocks later
+stages. A passing unchanged commit keeps the current engine. Results are
+in-memory recommendations only. Synthetic tests establish no native parity.
+
 ## Third-party sidecar catalog
 
 [`craft_sidecar_catalog`](src/craft_sidecar_catalog.rs) records the 20 default-OFF
