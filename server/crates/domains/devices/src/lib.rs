@@ -19,6 +19,7 @@ pub mod eas_folder_sync_cap;
 pub mod eas_mail_sync_window_guard;
 pub mod eas_oof_settings_guard;
 pub mod eas_ping_backoff_guard;
+pub mod eas_ping_heartbeat_cap_guard;
 pub mod eas_ping_heartbeat_guard;
 pub mod eas_policy_ack_guard;
 pub mod eas_policykey_guard;
