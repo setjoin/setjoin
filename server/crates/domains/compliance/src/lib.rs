@@ -12,6 +12,7 @@ pub mod audit_search_scope_guard;
 pub mod auto_expand_archive;
 pub mod chat;
 pub mod chat_export;
+pub mod compliance_archive_legal_tag_guard;
 pub mod compliance_archive_purge_ban_guard;
 pub mod compliance_audit_export_sign_guard;
 pub mod compliance_auto_label_pin_guard;
