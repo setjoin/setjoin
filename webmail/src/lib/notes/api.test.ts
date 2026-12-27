@@ -1,9 +1,50 @@
 import { describe, expect, it, vi } from 'vitest';
 import { httpRequest } from '$lib/http';
 import { notesApi } from './api';
+import { NotesStore } from './store.svelte';
 import type { Attachment } from './types';
 
 vi.mock('$lib/http', () => ({ httpRequest: vi.fn() }));
+vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));
+
+describe('Quick note writes', () => {
+	it.each([
+		{ status: 429, body: { status: 429 } },
+		{ status: 408, body: { status: 408 } },
+		{ status: 503, body: { status: 503 } },
+		{ status: 400, body: { status: 400, retryable: true } },
+		{ status: 201, body: undefined },
+		{ status: 201, body: {} },
+		{ status: 201, body: { pageId: 'one' } },
+		{ status: 201, body: { outcome: 'created', pageId: '' } },
+		{ status: 201, body: { outcome: 'created', pageId: '  ' } },
+		{ status: 201, body: { outcome: 'created', pageId: 42 } }
+	])('keeps the draft and retries the same write after HTTP $status with $body', async ({ status, body }) => {
+		const request = vi.mocked(httpRequest).mockClear()
+			.mockResolvedValueOnce(body === undefined ? new Response(null, { status }) : Response.json(body, { status }))
+			.mockResolvedValueOnce(Response.json({ outcome: 'created', pageId: 'one' }, { status: 201 }))
+			.mockResolvedValueOnce(Response.json({ notebooks: [] }))
+			.mockResolvedValueOnce(Response.json({ id: 'one', mailRefs: [], permissions: {} }));
+		const store = new NotesStore(() => true);
+		store.newQuick();
+		store.dirty = true;
+		store.write(api => api.createQuick({ title: 'Plan' }));
+		await vi.waitFor(() => expect(store.retry).toBeDefined());
+		expect(store.draftQuick).toBe(true);
+		expect(store.dirty).toBe(true);
+		expect(request).toHaveBeenCalledTimes(1);
+		const first = request.mock.calls[0][1];
+		const key = new Headers(first?.headers).get('Idempotency-Key');
+		expect(key).toBeTruthy();
+
+		store.retry?.();
+		await vi.waitFor(() => expect(store.page?.id).toBe('one'));
+		const retry = request.mock.calls[1][1];
+		expect(new Headers(retry?.headers).get('Idempotency-Key')).toBe(key);
+		expect(retry?.body).toEqual(first?.body);
+		expect(store.dirty).toBe(false);
+	});
+});
 
 const file: Attachment = {
 	id: 'file#1', generation: 'a/b+%', filename: 'note.bin',

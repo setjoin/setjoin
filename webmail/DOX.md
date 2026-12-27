@@ -1144,6 +1144,22 @@ and Teams remain pending.
 
 ---
 
+### Notes
+
+For private notes (#998), the [message menu](src/lib/components/mail/MessageCard.svelte) sends only the
+selected mailbox, message ID and original receive timestamp to the idempotent
+quick-note endpoint. Mail checks the returned page's sharing status
+before opening it in [Notes](src/lib/components/notes/NotesApp.svelte). Shared
+pages require a second explicit action. Retry reuses the original request and
+key within the same message and discovery generation. Once the page ID is
+known, retry only reads the page. Creating a notebook selects it even when
+a quick note was open. The private list filters
+by category and retains only titles, page IDs and pagination state. Quick
+containers are absent from the notebook picker, so reopen by authorized page
+read. The editor saves body, categories and color against the page revision,
+shows server timestamps in local time and displays only mail link status.
+An inaccessible link never supplies a preview. Sharing remains a separate copy.
+
 ### Notes sharing
 
 The [Notes route](src/routes/notes/+page.svelte) requires explicit Notes access in
