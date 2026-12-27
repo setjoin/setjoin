@@ -1143,6 +1143,23 @@ const en: Record<string, string> = {
   "tasks.createdBy": "Created by {name}",
 
   // ── Settings ──
+  "settings.appearance_density": "Appearance and density",
+  "settings.language_pending": "Switching to {name}…",
+  "settings.language_failed": "Could not load {target}. Still using {current}.",
+  "settings.language_help": "This browser uses your selected language for the interface, dates and numbers.",
+  "settings.regional": "Regional format",
+  "settings.sample_date": "Date",
+  "settings.sample_time": "Time",
+  "settings.sample_number": "Number",
+  "settings.write_group": "Writing",
+  "settings.receive_group": "Receiving",
+  "settings.share_group": "Sharing and scheduling",
+  "settings.capacity_group": "Storage and transfer",
+  "settings.managed_help": "To change your password or manage app passwords and webhooks, contact your organization’s administrator. For single sign-on, change your password with your identity provider.",
+  "settings.window_failed": "Could not save {target}. Saved window: {saved}.",
+  "settings.window_loading_error": "Could not load the offline window.",
+  "settings.window_pending": "Saving {target}. Saved window: {saved}.",
+  "settings.device_unverified": "Device registration or policy could not be verified.",
   "settings.title": "Settings",
   "settings.general": "General",
   "settings.security": "Security",
@@ -1219,7 +1236,7 @@ const en: Record<string, string> = {
   "settings.snooze_morning": '"Tomorrow morning" snooze time',
   "settings.keyboard_shortcuts": "Keyboard shortcuts",
   "settings.keyboard_shortcuts_desc":
-    "e archive · s snooze · c compose · / search",
+    "e archive · z snooze · c compose · / search",
   "settings.desktop_notifications": "Desktop notifications",
   "settings.desktop_notifications_desc": "Only for messages tagged Urgent",
   "settings.signatures_card": "Signatures",
@@ -1285,6 +1302,7 @@ const en: Record<string, string> = {
   "settings.push_status_not_asked": "Notifications are not enabled on this device yet.",
   "settings.push_status_not_subscribed":
     "This browser allows notifications, but this device isn't subscribed yet.",
+  "settings.push_registration_unconfirmed": "This browser is subscribed, but server registration is unconfirmed.",
   "settings.push_status_can_receive": "This device can receive mail notifications.",
   "settings.push_status_cannot_receive": "This device can't receive mail notifications.",
   "settings.push_subscribe_denied":
@@ -4812,6 +4830,7 @@ const en: Record<string, string> = {
     "The start date must be on or before the end date.",
   "autoReply.audience_error": "Pick a valid audience for external replies.",
   "autoReply.load_failed": "Could not load your automatic replies. Try again.",
+  "autoReply.choose_duration": "Choose a duration",
   "autoReply.duration_label": "How long should replies stay on?",
   "autoReply.duration_indefinite": "Until I turn them off",
   "autoReply.duration_range": "During a date range",
@@ -5615,7 +5634,7 @@ const en: Record<string, string> = {
   "offline.e5.saveall.unavailable": "{n} attachments unavailable",
   "offline.e5.saveall.announce":
     "{completed} of {total} downloaded. {failed} failed, {cancelled} cancelled, {expired} expired.",
-  "offline.e5.settings.window_effective": "Offline window: the last {n} days",
+  "offline.e5.settings.window_effective": "Saved preference: {n}",
   "offline.e5.settings.manage_storage": "Manage storage and offline window",
   "offline.e5.settings.background_sync": "Background sync",
   "offline.e5.settings.refresh_label": "Automatic mail refresh (metadata and bodies)",
@@ -6268,10 +6287,9 @@ const en: Record<string, string> = {
   "settings.offline.on": "Offline mail on",
   "settings.offline.awaiting": "Awaiting approval",
   "settings.offline.not_available": "Not available",
-  "settings.offline.window_caption":
-    "Caching the last {n} days of mail on this device.",
+  "settings.offline.window_caption": "Device policy allows up to {n} days of offline mail.",
   "settings.offline.opt_in_label": "Cache mail on this device",
-  "settings.offline.window_label": "Days of mail to keep offline",
+  "settings.offline.window_label": "Preferred offline window",
   "settings.offline.request_approval": "Request approval",
   "settings.offline.requested":
     "Approval requested — your administrator has been notified.",

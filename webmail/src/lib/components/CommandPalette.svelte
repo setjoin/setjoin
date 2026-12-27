@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { migrationAccess } from '../../routes/settings/migration/migrationAccess';
 	import { goto } from '$app/navigation';
 	import { t } from '$lib/i18n';
 	import { requestTour } from '$lib/onboarding/tour.svelte';
@@ -228,6 +229,18 @@
 			keywords: ['settings', 'preferences', '设置', '偏好', 'einstellungen'],
 			action: () => void goto('/settings'),
 		});
+
+		for (const path of ['notifications', 'about', 'migration']) {
+			if (path === 'migration' && (!hasMail || !$migrationAccess.ready || $migrationAccess.denied)) continue;
+			list.push({
+				label: t('shell.page.settings_' + path),
+				icon: 'Settings',
+				shortcut: '',
+				category: 'settings',
+				keywords: [path, 'settings', '设置', 'einstellungen'],
+				action: () => void goto('/settings/' + path),
+			});
+		}
 
 		if (hasMail) {
 			list.push({

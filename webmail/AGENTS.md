@@ -52,6 +52,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Installation and restricted devices](DOX.md#installation-and-restricted-devices) — platform choices, contact and reference feedback
   - [User settings and live personal rule previews](DOX.md#user-settings)
     - [Personal migration](DOX.md#personal-migration) covers setup, status and file receipts.
+    - [Personal preferences, delegation and replies](DOX.md#personal-preferences-delegation-and-automatic-replies-904)
     - [Account security](DOX.md#account-security-settings) — independent reads, factor state, session receipts and confirmation
   - [Directory administration](DOX.md#directory-administration-w18-908) covers account and role reviews, guest invitations and chat retention.
   - [Agent consent, delegation and approval policy](DOX.md#agent-authorization-and-approval-policy-w06-896) covers return targets, receipts and revocation scope.

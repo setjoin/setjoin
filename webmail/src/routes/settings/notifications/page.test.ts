@@ -145,7 +145,7 @@ describe('Notifications Page — push subscribe (QoL #9)', () => {
 		expect(requestPermission).not.toHaveBeenCalled();
 	});
 
-	it('shows the granted state only when permission is granted and a subscription exists', async () => {
+	it('offers registration for an unconfirmed browser subscription', async () => {
 		vi.stubGlobal('Notification', { permission: 'granted', requestPermission: vi.fn() });
 		vi.stubGlobal('PushManager', class {});
 		vi.stubGlobal('navigator', {
@@ -158,10 +158,10 @@ describe('Notifications Page — push subscribe (QoL #9)', () => {
 		});
 		render(NotificationsPage);
 		await waitFor(() => {
-			expect(screen.getByText('Notifications are enabled on this device.')).toBeTruthy();
+			expect(screen.getByText(/server registration is unconfirmed/)).toBeTruthy();
 		});
-		expect(screen.getByText('This device can receive mail notifications.')).toBeTruthy();
-		expect(screen.queryByText('Enable mail notifications')).toBeNull();
+		expect(screen.queryByText('This device can receive mail notifications.')).toBeNull();
+		expect(screen.getByText('Enable mail notifications')).toBeTruthy();
 	});
 
 	it('does not claim notifications are enabled when permission is granted but no subscription exists', async () => {
