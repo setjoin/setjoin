@@ -78,6 +78,7 @@ pub mod self_service;
 pub mod guest_invite;
 pub mod mfa_fido_uv_floor_guard;
 pub mod mfa_otp_drift_cap_guard;
+pub mod mfa_push_number_match_guard;
 pub mod mfa_recovery_code_cap_guard;
 pub mod passkey_resident_cap_guard;
 pub mod password_spray_bucket_guard;
