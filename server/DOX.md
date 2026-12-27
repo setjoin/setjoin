@@ -1557,6 +1557,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [DOCX contract pagination](crates/domains/office/DOX.md#docx-contract-pagination-b02-stage-a-1024) checks synthetic CJK/Latin reflow, paragraph placement and physical print ranges in memory.
 - [DOCX complex objects](crates/domains/office/DOX.md#docx-complex-objects-b15-stage-a-1132) checks B15 editability, inert handling and round-trip identity in memory.
 - [Mail merge preview](crates/domains/office/DOX.md#mail-merge-preview-b09-stage-a-1026) checks scoped CSV and XLSX selections and returns isolated previews or row diagnostics in memory.
+- [Document exchange](crates/domains/office/DOX.md#document-exchange-b16-stage-a-1027) binds B16 choices to one Drive version and verifies the original and separate copy in memory.
 - [Mail merge generation plan](crates/domains/office/DOX.md#mail-merge-generation-plan-b10-1131) checks preview bindings and policy before returning per-recipient DOCX, PDF and draft outputs.
 - [DOCX caption integrity](crates/domains/office/DOX.md#docx-caption-integrity-b06-stage-a-1130) tracks figure and table numbering and stable cross-reference IDs in memory.
 - [DOCX review relay](crates/domains/office/DOX.md#docx-review-relay-b04-stage-a-1025) checks two reviewers’ turns, anchored discussions and author-scoped revision decisions in memory.

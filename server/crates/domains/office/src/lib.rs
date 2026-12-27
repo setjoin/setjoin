@@ -10,6 +10,7 @@ pub mod docx_coedit_session;
 pub mod docx_complex_objects;
 pub mod docx_contract_pdf_gate;
 pub mod docx_drive_handoff_guard;
+pub mod docx_exchange;
 pub mod docx_handoff;
 pub mod docx_mail_merge_plan;
 pub mod docx_mail_merge_preview;
