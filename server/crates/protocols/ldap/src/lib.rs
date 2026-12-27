@@ -29,6 +29,7 @@ pub mod ldap_bind_dn_syntax_guard;
 pub mod ldap_channel_binding_guard;
 pub mod ldap_filter_depth_cap_guard;
 pub mod ldap_paged_size_floor_guard;
+pub mod ldap_sync_cookie_cap_guard;
 pub mod ldap_vlv_offset_cap_guard;
 pub mod memberof_backlink_eval;
 pub mod moddn_scope_acl_guard;
