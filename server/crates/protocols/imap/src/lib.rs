@@ -58,6 +58,7 @@ pub mod sort_thread;
 pub mod sort_thread_depth_cap;
 pub mod sort_thread_depth_guard;
 pub mod special_use_mapper;
+pub mod status_batch_cap_guard;
 pub mod thread_references_plan;
 mod tls;
 mod tracker {

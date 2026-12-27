@@ -16,6 +16,7 @@ pub mod eas_calendar_sync_cap;
 pub mod eas_cert_enroll_guard;
 pub mod eas_contacts_sync_cap;
 pub mod eas_folder_sync_cap;
+pub mod eas_folder_sync_cap_guard;
 pub mod eas_mail_sync_window_guard;
 pub mod eas_oof_schedule_guard;
 pub mod eas_oof_settings_guard;

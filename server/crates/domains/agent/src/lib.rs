@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod oauth;
 pub mod recommendations;
 pub mod sql;
+pub mod tool_arg_schema_guard;
 
 pub use setjoin_edge_contract::generated::{
     AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentChatPostMessageRequest,

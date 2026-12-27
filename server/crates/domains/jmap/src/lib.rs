@@ -10,6 +10,7 @@ pub mod email_query;
 pub mod email_query_budget_guard;
 pub mod email_set;
 pub mod email_set_batch_cap_guard;
+pub mod event_source_cap_guard;
 pub mod failure;
 pub mod http;
 pub mod http_blob;
