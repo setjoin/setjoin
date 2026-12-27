@@ -217,6 +217,7 @@ pub struct Guard<H> {
     host: H,
     terminal: Option<Terminal>,
     held_floor: bool,
+    max_window_floor: i64,
     last_now: i64,
     last_this_update: i64,
 }
@@ -249,6 +250,7 @@ impl<H: Host> Guard<H> {
             host,
             terminal: None,
             held_floor,
+            max_window_floor: MAX_WINDOW_SECS,
             last_now: 0,
             last_this_update: 0,
         })
@@ -310,6 +312,7 @@ impl<H: Host> Guard<H> {
 
         // Retain valid policy tightening and expiry even on a rejected staple.
         self.held_floor |= policy.mandatory;
+        self.max_window_floor = self.max_window_floor.min(policy.max_window_secs);
         self.last_now = now;
         let (this, next) = match request.staple {
             Staple::Missing if !self.held_floor => return Ok(Decision::Omit),
@@ -330,7 +333,7 @@ impl<H: Host> Guard<H> {
             } => (this_update, next_update.ok_or(Denial::InvalidWindow)?),
         };
         let window = next.checked_sub(this).ok_or(Denial::InvalidWindow)?;
-        if this < 0 || next > MAX_UNIX_SECS || !(1..=policy.max_window_secs).contains(&window) {
+        if this < 0 || next > MAX_UNIX_SECS || !(1..=self.max_window_floor).contains(&window) {
             return Err(Denial::InvalidWindow);
         }
         if now < this {
@@ -575,8 +578,15 @@ mod tests {
                 Ok(Decision::Staple)
             );
         }
+        // Once STRICT tightened max_window_floor to 100s, a stale wider policy
+        // must not re-admit a wider staple window; test rollback within 100s.
         assert_eq!(
             g.check(&USER, &admin(), full, limit, 199),
+            Err(Denial::InvalidWindow)
+        );
+        let older_tight = response(Status::Good, 99, Some(199));
+        assert_eq!(
+            g.check(&USER, &admin(), older_tight, limit, 199),
             Err(Denial::UpdateRollback)
         );
         assert_eq!(
@@ -856,5 +866,35 @@ mod tests {
             .map(|(key, _)| key.split('"').nth(1).unwrap())
             .collect();
         assert_eq!(security, SECURITY_PERMISSIONS.iter().copied().collect());
+    }
+
+    #[test]
+    fn stale_looser_max_window_cannot_widen_tightened_floor() {
+        let mut g = guard(None);
+        let tight = Policy {
+            mandatory: true,
+            max_window_secs: 100,
+            allow_soft_fail: false,
+        };
+        let loose = Policy {
+            mandatory: false,
+            max_window_secs: MAX_WINDOW_SECS,
+            allow_soft_fail: false,
+        };
+        assert_eq!(
+            g.check(&USER, &admin(), good(), tight, 100),
+            Ok(Decision::Staple)
+        );
+        assert_eq!(g.max_window_floor, 100);
+        let wide = response(Status::Good, 100, Some(100 + MAX_WINDOW_SECS));
+        assert_eq!(
+            g.check(&USER, &admin(), wide, loose, 100),
+            Err(Denial::InvalidWindow)
+        );
+        assert_eq!(g.max_window_floor, 100);
+        assert_eq!(
+            g.check(&USER, &admin(), response(Status::Good, 100, Some(200)), loose, 100),
+            Ok(Decision::Staple)
+        );
     }
 }

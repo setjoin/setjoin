@@ -219,6 +219,7 @@ pub struct LdapModifyDnMoveGuard<'a, D: DnDigest> {
     owner: i64,
     base: &'a str,
     ceiling: Policy,
+    held_floor: Policy,
     state: State,
     last_now: i64,
 }
@@ -263,6 +264,7 @@ impl<'a, D: DnDigest> LdapModifyDnMoveGuard<'a, D> {
             owner: user.id,
             base,
             ceiling,
+            held_floor: ceiling,
             state: State::Active,
             last_now: 0,
         })
@@ -337,7 +339,12 @@ impl<'a, D: DnDigest> LdapModifyDnMoveGuard<'a, D> {
             if now < 0 || now == i64::MAX || now < self.last_now {
                 return Err(InvalidClock);
             }
-            self.check_move(live.policy, request.operation, lookup)
+            self.held_floor.max_dn_bytes =
+                self.held_floor.max_dn_bytes.min(live.policy.max_dn_bytes);
+            self.held_floor.max_rdn_depth =
+                self.held_floor.max_rdn_depth.min(live.policy.max_rdn_depth);
+            self.held_floor.allow_cross_ou &= live.policy.allow_cross_ou;
+            self.check_move(self.held_floor, request.operation, lookup)
         })();
         let recorded = audit(decision);
         let change = decision?;
@@ -1109,12 +1116,13 @@ mod tests {
         }
         let op = modify(LEAF, "cn=研发", Some(OTHER));
         assert_eq!(preflight(&op), Err(CrossOu));
+        let mut mg = guard();
         let live = Live {
             policy: MOVES,
             ..LIVE
         };
         assert_eq!(
-            g.admit_with(
+            mg.admit_with(
                 live,
                 queued(&op),
                 || Some(access()),
@@ -1369,5 +1377,78 @@ mod tests {
         ] {
             assert_eq!(preflight(&op), Err(LimitExceeded));
         }
+    }
+
+    #[test]
+    fn stale_looser_policy_cannot_roll_back_held_floor() {
+        let mut g = guard();
+        let tight = Policy {
+            allow_cross_ou: false,
+            max_dn_bytes: LEAF.len() + 20,
+            max_rdn_depth: 5,
+        };
+        let rename = modify(LEAF, "cn=a", None);
+        assert_eq!(
+            g.admit_with(
+                Live {
+                    policy: tight,
+                    ..LIVE
+                },
+                queued(&rename),
+                || Some(access()),
+                1,
+                |_| Some(CLEAR),
+                |_| true
+            ),
+            Ok(Change::Rename)
+        );
+        let cross_ou = modify(LEAF, "cn=b", Some(OTHER));
+        assert_eq!(
+            g.admit_with(
+                Live {
+                    policy: MOVES,
+                    ..LIVE
+                },
+                queued(&cross_ou),
+                || Some(access()),
+                2,
+                |_| Some(Snapshot {
+                    same_parent: false,
+                    ..CLEAR
+                }),
+                |_| true
+            ),
+            Err(CrossOu)
+        );
+        let too_long = modify(LEAF, &format!("cn={}", "x".repeat(40)), None);
+        assert_eq!(
+            g.admit_with(
+                Live {
+                    policy: MOVES,
+                    ..LIVE
+                },
+                queued(&too_long),
+                || Some(access()),
+                2,
+                |_| Some(CLEAR),
+                |_| true
+            ),
+            Err(LimitExceeded)
+        );
+        let too_deep = modify(LEAF, "cn=c", Some(&format!("{}{BASE}", "ou=x,".repeat(6))));
+        assert_eq!(
+            g.admit_with(
+                Live {
+                    policy: MOVES,
+                    ..LIVE
+                },
+                queued(&too_deep),
+                || Some(access()),
+                2,
+                |_| Some(CLEAR),
+                |_| true
+            ),
+            Err(LimitExceeded)
+        );
     }
 }
