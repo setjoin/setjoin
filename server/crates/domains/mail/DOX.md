@@ -17,3 +17,16 @@ Compose requires Mail and a writable personal mailbox.
 The module has no route, persistence or dispatch. Browser keyboard, narrow
 screen and zoom behavior, sign-in persistence and Outlook Classic comparison
 remain unverified.
+
+## Account switch isolation
+
+[U10 Stage A (#989)](../mailboxes/src/account_switch_guard.rs) runs in memory
+in `setjoin-mailboxes`. A switch immediately retires the previous view. Only
+the latest selection can activate with matching tenant, owner, generation,
+mailbox, primary or alias sender, and folder. Check the original ticket and
+fresh evidence together before showing results, reading or writing cache,
+applying autocomplete, or sending. Logout permanently closes the guard.
+
+Synthetic unit cases cover colliding IDs, late replies and logout. Client
+integration, persistent cache removal and Outlook Classic comparison remain
+unverified. This models session switching and imports no Outlook profiles.
