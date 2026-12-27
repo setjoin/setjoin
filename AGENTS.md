@@ -50,7 +50,7 @@ Read [execution and cleanup](docs/guides/TASK_EXECUTION_AND_CLEANUP.md) before b
 - **Priority order:** Tier 1 Core & Exchange (auth, mail, JMAP/SQL/RLS, Exchange Open-Spec GA) → Tier 2 10-App suite & `MIT OR Apache-2.0` third-party sidecars ([ARCH-048](docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md)) → Tier 3 other work including Odoo/ERP rewrites.
 - **Rolling 2-wave ceiling:** Cap total active Codex builders at 23 across 2 rolling waves (`<= 11` Wave A / `<= 12` Wave B). Pause new writers when `>= 3` finished branches await a serialized verification lane; resume at `<= 1`.
 - **Serialized single-owner resources:** Reserve `sql/dbschema/V0xx` numbers centrally (never renumber merged migrations); one writer owns `webmail/src/lib/i18n/{en,zh,de}.ts` together; coordinate lockfiles, shared contracts, and `CONTEXT.md` from the lead.
-- **Verification posture:** Authorized supplementary verification hosts may run rapid PG17/Rust/Webmail checks (`TZ=UTC`, `PGTZ=UTC`, `REQUIRE_DB=1`). GitHub-hosted Actions (`aggregate`, `browser-complete`, guards, and PG18 target-profile qualification) remain mandatory for merge-queue and GA claims.
+- **Verification posture:** Authorized supplementary verification hosts may run rapid PG17/Rust/Webmail checks (`TZ=UTC`, `PGTZ=UTC`, `REQUIRE_DB=1`). GitHub-hosted Actions (`aggregate`, `browser-complete`, guards, PG17 CI) remain mandatory for merge-queue checks; PG18 target-profile qualification applies separately before Core GA claims.
 - **Cross-family reviews:** Astra High for consequential plans/specs; Gemini Neon XHigh for high-risk SQL/RLS/authz/crypto/protocol/sidecar code; Codex Fast or Neon XHigh for routine UI/docs/catalog changes.
 
 ## Agent skills
