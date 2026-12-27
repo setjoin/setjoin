@@ -53,6 +53,7 @@ pub mod dmarc_report_quota;
 pub mod dmarc_rua_parser;
 pub mod dmarc_rua_size_cap_guard;
 pub mod dmarc_rua_target_guard;
+pub mod dmarc_rua_target_pin_guard;
 pub mod exchange_smime_facade;
 pub mod http;
 pub mod mta_sts_cache_pin_guard;
