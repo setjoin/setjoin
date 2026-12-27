@@ -219,6 +219,21 @@ CSV audit export reads 1,000-row pages with a 50,000-row ceiling. Escape
 formula cells before CSV quoting. A failed or forbidden first page leaves
 the 200 response with its header row.
 
+## PdfSet envelopes (#1532)
+
+Use one in-memory [`EnvelopeSlot`](src/pdf_envelope.rs) per signed PDF version.
+Load a fresh `AuthorizedVersion` from the sealed user's domain, download manifest
+and V023 file history. The [tenant key](../../authz/DOX.md#pdfset-envelope-keys)
+authenticates the space, file, version and protection flags at wrap time.
+Check the stored frame SHA-256 and the original Drive size and SHA-256 on open.
+The caller supplies already signed bytes and retains responsibility for export grants.
+
+Serialize slot changes with protection updates. Deletion and same-key replacement
+require an authentic original and a current clear tag, Legal Hold and WORM state.
+The wrap-time flags remain historical after release. Unit tests cover exact bytes,
+scope, tampering, key failures and all protection combinations. Stage B adds no
+route or durable write. V023 remains authoritative for actual Drive mutations.
+
 ## Files-On-Demand (F08 Stage A, #1151)
 
 Use one [in-memory policy](src/files_on_demand_policy.rs) per authorized local

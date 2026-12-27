@@ -192,6 +192,14 @@ headers cannot supply a peer. Cookie forwarding uses `AUTH_TRUST_PROXY`,
 `AUTH_TRUSTED_PROXY_CIDRS` and the loopback rule. Delegated requests
 replace `X-Forwarded-For` with the resolved address.
 
+## PdfSet envelope keys
+
+[`PdfEnvelopeKey`](src/pdf_envelope_key.rs) checks a dedicated tenant KEK against
+an independently provisioned SHA-256 pin. Supply only active keys and serialize
+revocation with use. Revocation drops the zeroizing key. The handle checks
+tenant and key ID before invoking the [Stage A codec](../config-secret/DOX.md#pdfset-envelope-encryption-1532).
+[Drive tests](../domains/drive/src/pdf_envelope.rs) cover missing, revoked and wrong keys.
+
 ## Authserver first-party verification (#333)
 
 `token::validate_first_party` exposes the configured signature, existing claim
