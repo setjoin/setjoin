@@ -5,6 +5,7 @@ CREATE OR REPLACE FUNCTION drive_space_set_quota(
 ) RETURNS VOID AS $$
 DECLARE v_old BIGINT;
 BEGIN
+  PERFORM public.drive_tree_lock(p_space_id);
   IF NOT drive_has_admin_perm(p_user_id, 'drive.manage') THEN
     RAISE EXCEPTION 'drive.manage required' USING ERRCODE='BZ140',
       HINT='{"type":"forbidden","detail":"quota is a drive.manage admin knob"}';

@@ -10,6 +10,13 @@ BEGIN
     RAISE EXCEPTION 'branch not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"branch not found"}';
   END IF;
+  PERFORM public.drive_tree_lock(v_space);
+  SELECT status INTO v_status FROM public.drive_file_branches
+   WHERE id = p_branch_id AND space_id = v_space AND file_node_id = v_file;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'branch not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"branch not found"}';
+  END IF;
   PERFORM public.drive_require_node_capability(
     p_user_id,v_file,'modify_content');
   IF v_status NOT IN ('open','review') THEN
@@ -29,7 +36,7 @@ BEGIN
   END IF;
 
   BEGIN
-    UPDATE drive_file_branches SET name = v_name WHERE id = p_branch_id;
+    UPDATE drive_file_branches SET name = v_name WHERE id = p_branch_id AND space_id = v_space;
   EXCEPTION WHEN unique_violation THEN
     RAISE EXCEPTION 'branch name taken' USING ERRCODE='BZ150',
       HINT='{"type":"branchError","detail":"a branch with this name already exists on this file"}';

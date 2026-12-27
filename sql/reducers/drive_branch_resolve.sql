@@ -8,6 +8,7 @@ CREATE OR REPLACE FUNCTION drive_branch_resolve(
   p_user_id BIGINT, p_branch_id BIGINT, p_verb TEXT, p_new_name TEXT DEFAULT NULL
 ) RETURNS JSONB AS $$
 DECLARE
+  v_space_id BIGINT;
   v_branch drive_file_branches%ROWTYPE;
   v_main_head BIGINT;
   v_node_parent BIGINT; v_node_name TEXT; v_node_space BIGINT;
@@ -21,7 +22,15 @@ BEGIN
       HINT='{"type":"invalidArguments","detail":"verb must be ff|adopt|keep_both|discard"}';
   END IF;
 
-  SELECT * INTO v_branch FROM drive_file_branches WHERE id = p_branch_id FOR UPDATE;
+  SELECT b.space_id INTO v_space_id FROM public.drive_file_branches b
+   WHERE b.id = p_branch_id AND public.drive_user_has_space_access(p_user_id,b.space_id);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'branch not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"branch not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space_id);
+  SELECT * INTO v_branch FROM public.drive_file_branches
+   WHERE id = p_branch_id AND space_id = v_space_id FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'branch not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"branch not found"}';
@@ -63,7 +72,7 @@ BEGIN
   SELECT f.head_version_id, n.parent_id, n.name, n.space_id
     INTO v_main_head, v_node_parent, v_node_name, v_node_space
     FROM drive_files f JOIN drive_nodes n ON n.id = f.node_id
-   WHERE f.node_id = v_branch.file_node_id FOR UPDATE OF f;
+   WHERE f.node_id = v_branch.file_node_id AND f.space_id = v_space_id FOR UPDATE OF f;
   SELECT * INTO v_head FROM drive_file_versions WHERE id = v_branch.head_version_id;
 
   CASE p_verb
@@ -96,7 +105,6 @@ BEGIN
      WHERE node_id = v_branch.file_node_id;
 
   WHEN 'keep_both' THEN
-    PERFORM drive_tree_lock(v_branch.space_id);
     -- The sibling inherits the original file's current parent. Re-read that
     -- placement under the same structural lock used by move/create so a
     -- concurrent reparent cannot leave the new node outside closure.
@@ -159,7 +167,7 @@ BEGIN
   END CASE;
 
   UPDATE drive_file_branches SET status = CASE WHEN p_verb = 'discard' THEN 'discarded' ELSE 'merged' END,
-         resolved_by = p_user_id, resolved_at = now() WHERE id = p_branch_id;
+         resolved_by = p_user_id, resolved_at = now() WHERE id = p_branch_id AND space_id = v_space_id;
   PERFORM drive_access_audit(p_user_id, v_branch.space_id,
           CASE WHEN p_verb = 'discard' THEN 'branch.discard' ELSE 'branch.merge' END,
           'branch', p_branch_id, NULL, jsonb_build_object('verb', p_verb, 'name', v_branch.name), NULL, NULL);

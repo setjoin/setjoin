@@ -17,6 +17,13 @@ BEGIN
     RAISE EXCEPTION 'space not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"space not found"}';
   END IF;
+  PERFORM public.drive_tree_lock(v_space);
+  SELECT n.kind, n.deleted_at INTO v_kind, v_deleted FROM public.drive_nodes n
+   WHERE n.id = p_folder_node_id AND n.space_id = v_space;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'folder not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"folder not found"}';
+  END IF;
   IF NOT public.drive_runtime_has_node_capability(
        p_user_id,p_folder_node_id,'manage_acl') THEN
     RAISE EXCEPTION 'manager role required' USING ERRCODE='BZ140',

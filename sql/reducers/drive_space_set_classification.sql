@@ -4,6 +4,7 @@ CREATE OR REPLACE FUNCTION drive_space_set_classification(
 ) RETURNS VOID AS $$
 DECLARE v_authorized BOOLEAN; v_old TEXT;
 BEGIN
+  PERFORM public.drive_tree_lock(p_space_id);
   v_authorized:=public.drive_runtime_has_space_root_capability(
     p_user_id,p_space_id,'manage_acl');
   IF NOT v_authorized AND NOT drive_has_admin_perm(p_user_id, 'drive.manage') THEN

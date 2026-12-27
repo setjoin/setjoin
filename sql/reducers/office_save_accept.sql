@@ -16,14 +16,24 @@ DECLARE
   v_next_status text;
   v_result jsonb;
   v_class text;
+  v_space bigint;
 BEGIN
   IF p_operation_key IS NULL OR length(p_operation_key) NOT BETWEEN 1 AND 200
      OR p_token_hash !~ '^[0-9a-f]{64}$' OR p_content_sha256 !~ '^[0-9a-f]{64}$' THEN
     RAISE EXCEPTION 'invalid Office save' USING ERRCODE='BZ322',
       HINT='{"type":"invalidArguments","detail":"invalid Office save arguments"}';
   END IF;
+  -- drive_file_put_version re-enters this tree. Acquire it before launch,
+  -- session and WOPI rows, in the same order as revoke and cohort finish.
+  SELECT space_id INTO v_space FROM public.office_editor_launches
+   WHERE id=p_launch_id AND token_hash=p_token_hash AND revoked_at IS NULL AND expires_at>now();
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space);
   SELECT * INTO v_launch FROM public.office_editor_launches
-   WHERE id=p_launch_id AND token_hash=p_token_hash AND revoked_at IS NULL AND expires_at>now()
+   WHERE id=p_launch_id AND space_id=v_space AND token_hash=p_token_hash AND revoked_at IS NULL AND expires_at>now()
    FOR UPDATE;
   IF NOT FOUND OR v_launch.expires_at<=clock_timestamp() THEN
     RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',

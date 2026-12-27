@@ -54,7 +54,7 @@ DECLARE
   -- scrub's match key (see federation_outbox_redact_purged.sql).
   v_fed_origin_keys jsonb;
 BEGIN
-  IF current_setting('transaction_isolation') <> 'read committed' THEN
+  IF p_dry_run IS NOT TRUE AND current_setting('transaction_isolation') <> 'read committed' THEN
     RAISE EXCEPTION 'Chat purge requires READ COMMITTED' USING ERRCODE='25001';
   END IF;
   v_enabled := COALESCE((SELECT enabled FROM public.feature_toggles
@@ -75,7 +75,7 @@ BEGIN
              AND a.created_at + make_interval(days => public.chat_effective_retention(c.id)) <= now()))
        ORDER BY c.id);
     -- Include every referenced space and its own binding (which can differ
-    -- from the message channel) in the sorted L3 -> L5 reservation.
+    -- from the message channel) in the sorted L3 -> L4 -> L5 reservation.
     SELECT space_ids, channel_bindings INTO v_spaces, v_bindings
       FROM public.drive_cleanup_lock_set(ARRAY(
         SELECT DISTINCT n.space_id FROM public.chat_message_attachments a
@@ -84,7 +84,7 @@ BEGIN
          WHERE m.channel_id = ANY(v_candidates)
            AND m.created_at + make_interval(days => public.chat_effective_retention(m.channel_id)) <= now()
          ORDER BY n.space_id
-      ), v_candidates, false);
+      ), v_candidates, false, p_lock_channels => true);
     PERFORM public.drive_cleanup_pin_spaces(v_spaces, v_bindings);
   END IF;
   -- Fresh READ COMMITTED snapshot after the lock waits. Preview bypasses

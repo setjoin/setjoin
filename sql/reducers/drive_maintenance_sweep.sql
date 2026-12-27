@@ -116,6 +116,10 @@ BEGIN
   -- retention even under a concurrent offline_policies increase.
   v_retention_days := GREATEST(v_retention_days, public.effective_journal_retention_days(90));
 
+  -- An alarm can append alarm.fire. Evaluate before pinning any Drive rows
+  -- and use retryable reservations while we hold an audit lock.
+  v_fired := public.drive_alarm_evaluate();
+
   -- Reserve both tiers and every candidate invalidation space before L6.
   -- Reserve all L3/L5 once. After trash cleanup, lock
   -- generation rows in space order. Never trust UPDATE's physical order.
@@ -123,7 +127,7 @@ BEGIN
     FROM public.drive_cleanup_lock_set(ARRAY(
       SELECT DISTINCT i.space_id FROM public.drive_access_invalidations i
        WHERE i.created_at < now() - make_interval(days => v_retention_days)
-    ), '{}', true);
+    ), '{}', true, p_after_alarm => v_fired > 0);
   -- ponytail: single INSERT...SELECT, inline — reuses drive_chunk_gc_queue,
   -- no new deletion path. Order vs. the claims DELETE below doesn't matter:
   -- this only cares whether a NON-expired claim exists, which that DELETE
@@ -175,10 +179,6 @@ BEGIN
    USING floors g
    WHERE i.space_id = ANY(v_acl_spaces) AND i.space_id=g.space_id AND i.cursor<g.retained_after_cursor;
   GET DIAGNOSTICS v_access_journal=ROW_COUNT;
-
-  -- ── audit-alarm evaluation (P6 Task 5, spec §9.3) ───────────────────────
-  -- Task 10: the evaluator itself now lives in drive_alarm_evaluate().
-  v_fired := drive_alarm_evaluate();
 
   RETURN jsonb_build_object('journalPruned', v_journal,
                             'accessJournalPruned',v_access_journal,'claimsPruned', v_claims,

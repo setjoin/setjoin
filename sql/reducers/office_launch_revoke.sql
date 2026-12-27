@@ -3,10 +3,18 @@ CREATE OR REPLACE FUNCTION office_launch_revoke(
 ) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
-DECLARE v_launch public.office_editor_launches%ROWTYPE;
+DECLARE v_launch public.office_editor_launches%ROWTYPE; v_space bigint;
 BEGIN
+  SELECT space_id INTO v_space FROM public.office_editor_launches
+   WHERE id=p_launch_id AND file_node_id=p_file_node_id
+     AND (actor_user_id=p_user_id OR public.drive_has_admin_perm(p_user_id,'office.manage'));
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space);
   SELECT * INTO v_launch FROM public.office_editor_launches
-   WHERE id=p_launch_id AND file_node_id=p_file_node_id FOR UPDATE;
+   WHERE id=p_launch_id AND file_node_id=p_file_node_id AND space_id=v_space FOR UPDATE;
   IF NOT FOUND OR (v_launch.actor_user_id<>p_user_id
       AND NOT public.drive_has_admin_perm(p_user_id,'office.manage')) THEN
     RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',

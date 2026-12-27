@@ -232,6 +232,8 @@ BEGIN
     v_node_id := public.drive_node_create(p_user_id, v_space_id, p_parent_id, 'file', btrim(p_name), v_eff_ctype);
   END IF;
 
+  -- Chunk registration can lock space and ACL rows before the nested save.
+  PERFORM public.drive_tree_lock(v_space_id);
   IF p_size > 0 THEN
     IF v_acl_mode = 'acl' THEN
       PERFORM public.drive_chunk_register_bound(p_user_id, v_space_id, v_node_id, v_acl_epoch, p_content_sha256, p_size::int);

@@ -31,21 +31,30 @@ CREATE OR REPLACE FUNCTION drive_preview_attach(
 DECLARE
   v_space BIGINT; v_class TEXT; v_scope TEXT;
 BEGIN
+  PERFORM public.work_queue_require_worker();
   IF p_status NOT IN ('ready','failed','unsupported') THEN
     RAISE EXCEPTION 'invalid preview status' USING ERRCODE='BZ141',
       HINT='{"type":"invalidArguments","detail":"status must be ready, failed, or unsupported"}';
   END IF;
 
-  SELECT v.space_id, s.classification INTO v_space, v_class
+  SELECT v.space_id INTO v_space FROM public.drive_file_versions v
+   WHERE v.id = p_version_id AND public.rls_caller_is_privileged();
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'version not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"version not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space);
+  -- Match destruction's parent-before-manifest order, even for failed renders.
+  SELECT s.classification INTO v_class
     FROM drive_file_versions v JOIN drive_spaces s ON s.id = v.space_id
-   WHERE v.id = p_version_id;
-  IF v_space IS NULL THEN
+   WHERE v.id = p_version_id AND v.space_id = v_space FOR NO KEY UPDATE OF v;
+  IF NOT FOUND THEN
     RAISE EXCEPTION 'version not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"version not found"}';
   END IF;
 
   IF p_status <> 'ready' THEN
-    UPDATE drive_file_versions SET preview_status = p_status WHERE id = p_version_id;
+    UPDATE drive_file_versions SET preview_status = p_status WHERE id = p_version_id AND space_id = v_space;
     RETURN;
   END IF;
 
@@ -71,6 +80,16 @@ BEGIN
 
   v_scope := CASE WHEN v_class = 'regular' THEN 'g' ELSE 's' || v_space END;
 
+  -- A direct unlink may already hold a preview tuple and be waiting for
+  -- its parent SHARE. Yield the whole replacement instead of waiting back.
+  BEGIN
+    PERFORM 1 FROM public.drive_version_chunks vc
+     WHERE vc.version_id = p_version_id AND vc.stream = 'preview'
+     ORDER BY vc.ordinal FOR UPDATE OF vc NOWAIT;
+  EXCEPTION WHEN lock_not_available THEN
+    RAISE EXCEPTION 'preview manifest busy during replacement' USING ERRCODE='40001';
+  END;
+
   INSERT INTO drive_chunks (scope_key, sha256, size_bytes, storage_ref)
   SELECT v_scope, c->>'sha256', (c->>'size')::integer,
          'drive/' || v_scope || '/' || (c->>'sha256')
@@ -84,6 +103,6 @@ BEGIN
 
   UPDATE drive_file_versions
      SET preview_sha256 = p_preview_sha256, preview_status = 'ready'
-   WHERE id = p_version_id;
+   WHERE id = p_version_id AND space_id = v_space;
 END;
 $$ LANGUAGE plpgsql;

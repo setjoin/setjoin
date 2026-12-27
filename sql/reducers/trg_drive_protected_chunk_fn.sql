@@ -10,9 +10,11 @@ BEGIN
       FROM public.drive_file_versions v
      WHERE v.id = OLD.version_id AND (public.rls_caller_is_privileged()
         OR public.drive_member_role(v.space_id,
-             NULLIF(current_setting('app.current_user_id', true), '')::bigint) IN ('manager','editor'));
+             NULLIF(current_setting('app.current_user_id', true), '')::bigint) IN ('manager','editor'))
+     FOR SHARE OF v;
     IF FOUND THEN
-      -- Only verify prior L3 admission. Never wait on the parent version.
+      -- The parent SHARE conflicts with the tag writer's NO KEY UPDATE.
+      -- Re-read protection after the wait, without acquiring any L3 key.
       PERFORM public.drive_version_lock_holds(v_version.space_id, v_version.file_node_id);
       IF (SELECT effective FROM public.drive_version_protection_state(
             v_version.space_id, v_version.created_at, v_version.delete_protected, v_version.file_node_id)) IS NOT FALSE THEN

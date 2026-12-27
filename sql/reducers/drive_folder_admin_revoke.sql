@@ -14,13 +14,15 @@ BEGIN
     RAISE EXCEPTION 'space not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"space not found"}';
   END IF;
+  PERFORM public.drive_tree_lock(v_space);
   IF NOT public.drive_runtime_has_node_capability(
        p_user_id,p_folder_node_id,'manage_acl') THEN
     RAISE EXCEPTION 'manager role required' USING ERRCODE='BZ140',
       HINT='{"type":"forbidden","detail":"manager role required"}';
   END IF;
 
-  DELETE FROM drive_folder_admins WHERE node_id = p_folder_node_id AND user_id = p_grantee;
+  DELETE FROM drive_folder_admins
+   WHERE node_id = p_folder_node_id AND space_id = v_space AND user_id = p_grantee;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'folder admin not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"folder admin not found"}';

@@ -954,12 +954,14 @@ cross-channel attachments. The tag writer requires an enabled owner or manager.
 Organization-wide view access alone cannot distinguish bound and unknown IDs.
 
 V023 orders transaction locks by custodian advisory key (L1), case hold row
-(L2), channel advisory keys (L3), then channel rows where membership or
-direct hold writes need them (L4). Cleanup uses only L3 for Chat. Drive
+(L2), channel advisory keys (L3), then channel rows where membership,
+direct holds or Chat purge need them (L4). Chat purge locks its candidate
+rows in ascending ID order before any Drive tree. Drive-only cleanup
+uses only L3 for Chat. Drive
 takes tree keys (L5), space, node, file and version rows (L6), then ACL
 generations (L5.5). Non-key channel changes use FOR NO KEY UPDATE so audit
-foreign keys can still take KEY SHARE.
-Reserve all IDs ascending within each level before advancing. Membership
+foreign keys can still take KEY SHARE. Reserve all IDs ascending within
+each level before advancing. Membership
 inserts take L1 and L3 before the channel FK. Only successful inserts extend
 case coverage. Releases take the custodian key before locking the hold row
 and reserve all covered channels before stamping release.
@@ -975,9 +977,26 @@ advisory locks, then pins space bindings FOR SHARE. A changed binding raises
 invalidations and both trash tiers, including parents that become leaves
 later. New spaces wait for the next tick. Chat drains reserve the candidate
 channels and attachment spaces once across all passes, then recheck hold
-and retention in a fresh READ COMMITTED statement. Preview takes no write locks.
-Maintenance finishes trash cleanup before locking generation rows in space
-order. Provisioning preserves worker-only execution on all six cleanup functions.
+and retention in a fresh READ COMMITTED statement. Dry-run preview also
+supports repeatable-read transactions and takes no write locks.
+
+Version saves, checkout, branch, folder, label and Office mutations reserve
+the tree before taking row or audit locks. Protection changes lock the
+space and version before appending to the audit chain. Chunk unlink takes
+FOR SHARE on the version. A tag writer that waited for an unlink checks
+the committed content size before accepting protection. Setting a tag on
+nonempty content requires READ COMMITTED for this check. Preview replacement
+and destruction lock the parent first and report 40001 on busy manifest rows.
+
+Maintenance evaluates alarms before cleanup. Firing an alarm holds an audit
+lock until commit, so conflicting channel or tree reservations raise 40001
+instead of waiting behind a writer that needs that audit lock. Trash cleanup
+precedes ordered generation updates. The directory invalidation bridge uses
+an AFTER INSERT transition table to reserve the sorted union of spaces across
+all groups. Upstream row triggers can issue several INSERTs in one transaction.
+Later invocations use nonblocking reservations and raise 40001 on contention.
+Provisioning preserves the six cleanup function restrictions and the
+worker-only chunk trigger function.
 
 Partial tier-two cleanup returns false, retains manifests and mandatory FK
 dependencies, and moves a deleted head to the newest protected version with

@@ -122,6 +122,10 @@ worker transactions in a disposable database clone. Supply a privileged
 `TEST_DB_DSN` and a loaded, idle `LANE_TEMPLATE_DB` or an idle test database
 as the template. `REQUIRE_DB=1` makes a missing DSN fatal. The test checks
 blocking, both hold acquisition orders, retained references and logical quota.
+It also covers Chat attachment sends and renames during purge, ACL saves,
+multi-group invalidation, checkout against keep-both, labels against tags
+and firing alarms, preview replacement against destruction, and both orders
+of tag acquisition and direct content unlink.
 
 [Version checkouts](../../../../sql/DOX.md#drive-version-checkouts) apply to
 the exact file and ref. A null branch ID means main. A live hard checkout

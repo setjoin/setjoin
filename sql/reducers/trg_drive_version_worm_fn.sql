@@ -21,7 +21,18 @@ BEGIN
     RAISE EXCEPTION 'version protected from deletion' USING ERRCODE='BZ145',
       HINT='{"type":"immutable","detail":"version protected from deletion"}';
   END IF;
-  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  IF TG_OP = 'DELETE' THEN
+    -- A direct unlink can own a child tuple before its trigger asks for
+    -- SHARE on this parent. Never wait on that child while cascading.
+    BEGIN
+      PERFORM 1 FROM public.drive_version_chunks vc
+       WHERE vc.version_id = OLD.id ORDER BY vc.stream, vc.ordinal
+       FOR UPDATE OF vc NOWAIT;
+    EXCEPTION WHEN lock_not_available THEN
+      RAISE EXCEPTION 'version manifest busy during destruction' USING ERRCODE='40001';
+    END;
+    RETURN OLD;
+  END IF;
 
   -- A caller-settable GUC must never authorize a tag change. The worker
   -- reducer owns the transition. Allow the users FK to clear only attribution.

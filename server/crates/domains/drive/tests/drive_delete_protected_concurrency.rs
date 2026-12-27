@@ -47,10 +47,22 @@ async fn id(client: &Client, sql: &'static str, args: &[i64]) -> i64 {
 // while the second is waiting, so an inverted earlier lock forms a real
 // cycle. A fast return without contention also fails the test.
 async fn contend(a: &Client, b: &Client, gate: Call<'_>, first: Call<'_>, second: Call<'_>) {
+    contend_result(a, b, gate, first, second, None).await;
+}
+
+async fn contend_result(
+    a: &Client,
+    b: &Client,
+    gate: Call<'_>,
+    first: Call<'_>,
+    second: Call<'_>,
+    expected: Option<&str>,
+) {
     let pid: i32 = checked(b.query_one("SELECT pg_backend_pid()", &[]).await).get(0);
     checked(a.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await);
     run(a, gate).await;
-    let waiter = run(b, second);
+    let params: Vec<_> = second.1.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
+    let waiter = b.query(second.0, &params);
     tokio::pin!(waiter);
     let overlap = async {
         loop {
@@ -69,12 +81,21 @@ async fn contend(a: &Client, b: &Client, gate: Call<'_>, first: Call<'_>, second
         }
     };
     tokio::select! {
-        _ = &mut waiter => panic!("no contention for {}", second.0),
+        result = &mut waiter => {
+            checked(result);
+            panic!("no contention for {}", second.0);
+        }
         _ = overlap => {}
     }
     run(a, first).await;
     checked(a.batch_execute("COMMIT").await);
-    waiter.await;
+    match (waiter.await, expected) {
+        (Err(err), Some(code)) if err.code().is_some_and(|state| state.code() == code) => {}
+        (result, expected) => {
+            checked(result);
+            assert!(expected.is_none(), "missing {expected:?} for {}", second.0);
+        }
+    }
 }
 
 const CHANNEL: &str =
@@ -85,6 +106,15 @@ const CUSTODIAN: &str = "SELECT chat_case_hold_set($1,$2,$3,NULL,'custodian')";
 const RELEASE: &str = "SELECT chat_case_hold_release($1,$2,'released')";
 const MAINTAIN: &str = "SELECT drive_maintenance_sweep()";
 const MOVE: &str = "SELECT drive_node_move($1,$2,$3)";
+const TREE: &str = "SELECT drive_tree_lock($1)";
+const PURGE: &str = "SELECT * FROM chat_purge_expired(1000,false)";
+const LABEL: &str = "SELECT drive_version_label_set($1,$2,'retain')";
+const TAG: &str = "SELECT drive_version_set_delete_protection($1,$2,true)";
+const DESTROY: &str = "SELECT drive_node_destroy_hard($1)";
+const UNLINK: &str = "DELETE FROM drive_version_chunks WHERE version_id=$1 AND stream='content'";
+const SEND: &str = "SELECT (chat_message_send($1,$2,'attached',NULL,'{}'::bigint[],NULL,
+    jsonb_build_array(jsonb_build_object('name','attached.txt','size',0,
+    'sha256',repeat('a',64),'manifest','[]'::jsonb)))->>'messageId')::bigint";
 
 async fn channel(c: &Client, owner: i64) -> i64 {
     let cid = id(
@@ -377,6 +407,461 @@ async fn hold_races(a: &Client, b: &Client, owner: i64, case_id: i64) {
     }
 }
 
+// Holding the message channel while purge starts forces it to stop at L4.
+// Both sending and renaming then need the bound space in the same transaction.
+async fn chat_attachment_races(a: &Client, b: &Client, owner: i64) {
+    for rename in [false, true] {
+        let cid = channel(a, owner).await;
+        let msg = id(a, SEND, &[owner, cid]).await;
+        let file = id(
+            a,
+            "SELECT file_node_id FROM chat_message_attachments WHERE message_id=$1",
+            &[msg],
+        )
+        .await;
+        run(
+            a,
+            (
+                "UPDATE chat_messages SET created_at=now()-interval '10 days'
+                 WHERE channel_id=$1 AND id=$2",
+                &[cid, msg],
+            ),
+        )
+        .await;
+        let write = if rename {
+            "SELECT chat_channel_update($1,$2,'renamed')"
+        } else {
+            SEND
+        };
+        checked(
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await,
+        );
+        assert_eq!(
+            id(
+                b,
+                "SELECT count(*) FROM chat_purge_expired(1000,true)
+                 WHERE channel_id=$1 AND purged_count=1",
+                &[cid],
+            )
+            .await,
+            1
+        );
+        checked(b.batch_execute("COMMIT").await);
+        contend(
+            a,
+            b,
+            (
+                "SELECT id FROM chat_channels WHERE id=$1 FOR NO KEY UPDATE",
+                &[cid],
+            ),
+            (write, &[owner, cid]),
+            (PURGE, &[]),
+        )
+        .await;
+        let rows = run(
+            a,
+            (
+                "SELECT s.name,c.last_purged_seq,
+                   (SELECT count(*) FROM drive_nodes WHERE id=$2),
+                   (SELECT count(*) FROM chat_message_attachments WHERE channel_id=c.id)
+                 FROM chat_channels c JOIN drive_spaces s ON s.chat_channel_id=c.id WHERE c.id=$1",
+                &[cid, file],
+            ),
+        )
+        .await;
+        assert_eq!(rows[0].get::<_, i64>(1), 1);
+        assert_eq!(rows[0].get::<_, i64>(2), 0);
+        assert_eq!(rows[0].get::<_, i64>(3), i64::from(!rename));
+        if rename {
+            assert_eq!(rows[0].get::<_, String>(0), "renamed");
+        }
+    }
+}
+
+struct File {
+    space: i64,
+    node: i64,
+    version: i64,
+}
+
+async fn file_fixture(a: &Client, owner: i64) -> File {
+    let space = id(
+        a,
+        "SELECT drive_space_create($1,gen_random_uuid()::text,'regular')",
+        &[owner],
+    )
+    .await;
+    let node = id(
+        a,
+        "SELECT drive_node_create($1,$2,NULL,'file','source.bin')",
+        &[owner, space],
+    )
+    .await;
+    run(
+        a,
+        (
+            "SELECT drive_chunk_register($1,$2,lpad(to_hex($3::bigint),64,'0'),13)",
+            &[owner, space, node],
+        ),
+    )
+    .await;
+    let version = id(
+        a,
+        "WITH chunk AS (SELECT lpad(to_hex($2::bigint),64,'0') AS sha)
+         SELECT (drive_file_put_version($1,$2,sha,13,NULL,NULL,
+           jsonb_build_array(jsonb_build_object('sha256',sha,'size',13)),NULL,NULL)
+           ->>'versionId')::bigint FROM chunk",
+        &[owner, node],
+    )
+    .await;
+    File {
+        space,
+        node,
+        version,
+    }
+}
+
+async fn age_sibling(a: &Client, owner: i64, space: i64) -> i64 {
+    let sibling = id(
+        a,
+        "SELECT drive_node_create($1,$2,NULL,'file','expired.bin')",
+        &[owner, space],
+    )
+    .await;
+    run(
+        a,
+        (
+            "UPDATE drive_nodes SET deleted_at=now()-interval '40 days'
+             WHERE space_id=$1 AND id=$2",
+            &[space, sibling],
+        ),
+    )
+    .await;
+    sibling
+}
+
+async fn acl_save_race(a: &Client, b: &Client, owner: i64) {
+    let f = file_fixture(a, owner).await;
+    let expired = age_sibling(a, owner, f.space).await;
+    run(
+        a,
+        (
+            "UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1 AND owner_user_id=$2",
+            &[f.space, owner],
+        ),
+    )
+    .await;
+    // Pin the generation only after acquiring the tree. A save that gets
+    // the generation first would deadlock when the sweep reaches its floor.
+    contend(
+        a,
+        b,
+        (TREE, &[f.space]),
+        (MAINTAIN, &[]),
+        (
+            "SELECT drive_file_put_version($1,$2,repeat('c',64),0,NULL,$3,'[]',NULL,NULL)",
+            &[owner, f.node, f.version],
+        ),
+    )
+    .await;
+    let rows = run(
+        a,
+        (
+            "SELECT t.purged_at IS NOT NULL,f.head_version_id,s.used_bytes
+             FROM drive_spaces s JOIN drive_files f ON f.space_id=s.id
+             JOIN drive_nodes t ON t.space_id=s.id WHERE f.node_id=$1 AND t.id=$2",
+            &[f.node, expired],
+        ),
+    )
+    .await;
+    assert!(rows[0].get::<_, bool>(0));
+    assert_ne!(rows[0].get::<_, i64>(1), f.version);
+    assert_eq!(rows[0].get::<_, i64>(2), 13);
+}
+
+async fn group_grant(a: &Client, owner: i64, file: &File) -> i64 {
+    let group = id(
+        a,
+        "INSERT INTO directory_groups(domain_id,name,kind,state,visibility)
+         SELECT domain_id,gen_random_uuid()::text,'static','active','members'
+         FROM users WHERE id=$1 RETURNING id",
+        &[owner],
+    )
+    .await;
+    run(
+        a,
+        (
+            "INSERT INTO drive_acl_grants(space_id,node_id,subject_kind,subject_group_id,
+               subject_generation,preset,capabilities,propagation,source,created_by)
+             VALUES($1,$2,'group',$3,1,'viewer',drive_acl_preset_capabilities('viewer'),
+                    'self','group',$4)",
+            &[file.space, file.node, group, owner],
+        ),
+    )
+    .await;
+    group
+}
+
+async fn group_batch_race(a: &Client, b: &Client, owner: i64) {
+    let low = file_fixture(a, owner).await;
+    let high = file_fixture(a, owner).await;
+    let low_group = group_grant(a, owner, &low).await;
+    let high_group = group_grant(a, owner, &high).await;
+    // The second insert names the high space first. It must wait at low
+    // without holding high, which the first transaction still needs.
+    contend(
+        a,
+        b,
+        (TREE, &[low.space]),
+        (
+            "INSERT INTO directory_group_invalidations(group_id,generation,reason)
+             VALUES($1,2,'group_update')",
+            &[high_group],
+        ),
+        (
+            "INSERT INTO directory_group_invalidations(group_id,user_id,generation,reason)
+             VALUES($1,NULL,3,'group_update'),($2,$3,4,'member_add')",
+            &[high_group, low_group, owner],
+        ),
+    )
+    .await;
+    let rows = run(
+        a,
+        (
+            "SELECT count(*) FILTER (WHERE space_id=$1 AND principal_id=$3),
+                    count(*) FILTER (WHERE space_id=$2 AND principal_kind='all')
+             FROM drive_access_invalidations WHERE reason='group_membership'",
+            &[low.space, high.space, owner],
+        ),
+    )
+    .await;
+    assert_eq!(rows[0].get::<_, i64>(0), 1);
+    assert_eq!(rows[0].get::<_, i64>(1), 2);
+
+    // Separate inserts from upstream row triggers do not share a transition
+    // table. After locking high, the bridge must abort rather than wait on low.
+    checked(a.batch_execute("BEGIN").await);
+    run(a, (TREE, &[low.space])).await;
+    checked(b.batch_execute("BEGIN").await);
+    let insert = "INSERT INTO directory_group_invalidations(group_id,generation,reason)
+                  VALUES($1,5,'group_update')";
+    run(b, (insert, &[high_group])).await;
+    let busy = b.query(insert, &[&low_group]).await.unwrap_err();
+    assert_eq!(busy.code().map(|code| code.code()), Some("40001"));
+    checked(b.batch_execute("ROLLBACK").await);
+    checked(a.batch_execute("COMMIT").await);
+}
+
+async fn branch_and_audit_races(a: &Client, b: &Client, owner: i64) {
+    let f = file_fixture(a, owner).await;
+    let branch = id(
+        a,
+        "SELECT drive_branch_create($1,$2,'review',$3)",
+        &[owner, f.node, f.version],
+    )
+    .await;
+    contend(
+        a,
+        b,
+        (TREE, &[f.space]),
+        (
+            "SELECT drive_file_lock($1,$2,'soft',$3)",
+            &[owner, f.node, branch],
+        ),
+        (
+            "SELECT drive_branch_resolve($1,$2,'keep_both')",
+            &[owner, branch],
+        ),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_file_versions WHERE space_id=$1",
+            &[f.space],
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        id(
+            a,
+            "SELECT used_bytes FROM drive_spaces WHERE id=$1",
+            &[f.space],
+        )
+        .await,
+        26
+    );
+
+    contend(
+        a,
+        b,
+        (TREE, &[f.space]),
+        (TAG, &[owner, f.version]),
+        (LABEL, &[owner, f.version]),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_version_labels l JOIN drive_file_versions v ON v.id=l.version_id
+             WHERE v.id=$1 AND v.delete_protected AND l.label='retain'",
+            &[f.version],
+        )
+        .await,
+        1
+    );
+
+    let expired = age_sibling(a, owner, f.space).await;
+    let alarm = id(
+        a,
+        "INSERT INTO drive_audit_alarms(space_id,action_pattern,threshold,created_by)
+         VALUES($1,'label.set',1,$2) RETURNING id",
+        &[f.space, owner],
+    )
+    .await;
+    // When the alarm wins the audit key but another writer already owns
+    // the tree, rollback must be retryable and leave no alarm receipt.
+    checked(a.batch_execute("BEGIN").await);
+    run(a, (TREE, &[f.space])).await;
+    let busy = b.query(MAINTAIN, &[]).await.unwrap_err();
+    assert_eq!(busy.code().map(|code| code.code()), Some("40001"));
+    checked(a.batch_execute("COMMIT").await);
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_audit_log
+             WHERE target_type='alarm' AND target_id=$1 AND action='alarm.fire'",
+            &[alarm],
+        )
+        .await,
+        0
+    );
+    // The alarm must wait at audit before it can own a tree or space row.
+    contend(
+        a,
+        b,
+        (
+            "SELECT pg_advisory_xact_lock(hashtext('drive_audit_' || $1::bigint::text))",
+            &[f.space],
+        ),
+        (
+            "SELECT drive_version_label_set($1,$2,'after-alarm')",
+            &[owner, f.version],
+        ),
+        (MAINTAIN, &[]),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_audit_log l JOIN drive_nodes n ON n.space_id=l.space_id
+             WHERE l.target_type='alarm' AND l.target_id=$1 AND l.action='alarm.fire'
+               AND n.id=$2 AND n.purged_at IS NOT NULL",
+            &[alarm, expired],
+        )
+        .await,
+        1
+    );
+}
+
+async fn preview_races(a: &Client, b: &Client, owner: i64) {
+    const PREVIEW: &str = "SELECT drive_preview_attach($1,repeat('e',64),
+        jsonb_build_array(jsonb_build_object('sha256',repeat('e',64),'size',9)))";
+    for replace_first in [true, false] {
+        let f = file_fixture(a, owner).await;
+        run(
+            a,
+            (
+                "SELECT drive_preview_attach($1,repeat('d',64),
+                 jsonb_build_array(jsonb_build_object('sha256',repeat('d',64),'size',8)))",
+                &[f.version],
+            ),
+        )
+        .await;
+        run(
+            a,
+            (
+                "UPDATE drive_nodes SET deleted_at=now(),purged_at=now()
+                 WHERE id=$1 AND space_id=$2",
+                &[f.node, f.space],
+            ),
+        )
+        .await;
+        if replace_first {
+            contend(
+                a,
+                b,
+                (TREE, &[f.space]),
+                (PREVIEW, &[f.version]),
+                (DESTROY, &[f.node]),
+            )
+            .await;
+        } else {
+            contend_result(
+                a,
+                b,
+                (TREE, &[f.space]),
+                (DESTROY, &[f.node]),
+                (PREVIEW, &[f.version]),
+                Some("BZ139"),
+            )
+            .await;
+        }
+        assert_eq!(
+            id(
+                a,
+                "SELECT count(*) FROM drive_version_chunks WHERE version_id=$1",
+                &[f.version],
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            id(
+                a,
+                "SELECT count(*) FROM drive_chunks c JOIN drive_chunk_gc_queue q USING(scope_key,sha256)
+                 WHERE c.scope_key='g' AND c.sha256 IN (repeat('d',64),repeat('e',64))
+                   AND c.ref_count=0",
+                &[],
+            )
+            .await,
+            2
+        );
+    }
+}
+
+async fn manifest_races(a: &Client, b: &Client, owner: i64) {
+    for tag_first in [true, false] {
+        let f = file_fixture(a, owner).await;
+        let tag_ids = [owner, f.version];
+        let unlink_ids = [f.version];
+        let tag: Call<'_> = (TAG, &tag_ids);
+        let unlink: Call<'_> = (UNLINK, &unlink_ids);
+        let (gate, waiter) = if tag_first {
+            (tag, unlink)
+        } else {
+            (unlink, tag)
+        };
+        contend_result(a, b, gate, ("SELECT 1", &[]), waiter, Some("BZ145")).await;
+        let rows = run(
+            a,
+            (
+                "SELECT v.delete_protected,c.ref_count,EXISTS(
+                   SELECT 1 FROM drive_version_chunks vc WHERE vc.version_id=v.id AND vc.stream='content')
+                 FROM drive_file_versions v JOIN drive_chunks c ON c.scope_key='g'
+                   AND c.sha256=lpad(to_hex(v.file_node_id),64,'0') WHERE v.id=$1",
+                &[f.version],
+            ),
+        )
+        .await;
+        assert_eq!(rows[0].get::<_, bool>(0), tag_first);
+        assert_eq!(rows[0].get::<_, i64>(1), i64::from(tag_first));
+        assert_eq!(rows[0].get::<_, bool>(2), tag_first);
+    }
+}
+
 async fn exercise(config: Config) {
     let a = connect(&config).await;
     let b = connect(&config).await;
@@ -416,7 +901,13 @@ async fn exercise(config: Config) {
     )
     .await;
     membership(&a, &b, owner, member, case_id).await;
+    chat_attachment_races(&a, &b, owner).await;
     maintenance(&a, &b, owner).await;
+    acl_save_race(&a, &b, owner).await;
+    group_batch_race(&a, &b, owner).await;
+    branch_and_audit_races(&a, &b, owner).await;
+    preview_races(&a, &b, owner).await;
+    manifest_races(&a, &b, owner).await;
     hold_races(&a, &b, owner, case_id).await;
 }
 

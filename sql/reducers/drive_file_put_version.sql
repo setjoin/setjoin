@@ -27,12 +27,23 @@ DECLARE
   v_auto_branch_id BIGINT;
   v_bname TEXT; v_candidate TEXT; v_bn INT;
 BEGIN
+  -- The first lookup only identifies the tree. Re-read the file and ACL
+  -- generation under that reservation before locking any ref or checkout.
+  SELECT n.space_id INTO v_space FROM public.drive_nodes n
+   WHERE n.id = p_file_node_id AND n.kind = 'file' AND n.deleted_at IS NULL
+     AND public.drive_user_has_space_access(p_user_id,n.space_id);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space);
   SELECT n.space_id,s.classification,s.retention_days,s.acl_mode,g.epoch,
          CASE WHEN s.classification = 'regular' THEN 'g' ELSE 's' || s.id END
     INTO v_space,v_class,v_ret,v_acl_mode,v_acl_epoch,v_scope
     FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id
     JOIN drive_acl_generations g ON g.space_id=s.id
-   WHERE n.id = p_file_node_id AND n.kind = 'file' AND n.deleted_at IS NULL;
+   WHERE n.id = p_file_node_id AND n.space_id = v_space
+     AND n.kind = 'file' AND n.deleted_at IS NULL;
   IF v_space IS NULL THEN
     RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
       HINT='{"type":"notFound","detail":"file not found"}';

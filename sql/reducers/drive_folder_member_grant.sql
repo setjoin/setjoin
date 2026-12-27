@@ -12,6 +12,7 @@ CREATE OR REPLACE FUNCTION drive_folder_member_grant(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE v_node_space BIGINT; v_kind TEXT; v_deleted TIMESTAMPTZ; v_cur_role TEXT;
 BEGIN
+  PERFORM public.drive_tree_lock(p_space_id);
   IF EXISTS(SELECT 1 FROM public.drive_spaces s
              WHERE s.id=p_space_id AND s.acl_mode='acl') THEN
     RETURN public.drive_acl_compat_folder_member_set(

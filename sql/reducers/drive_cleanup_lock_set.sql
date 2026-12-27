@@ -3,6 +3,7 @@
 -- pin these bindings before L6 mutations and before the ACL retention leg.
 CREATE OR REPLACE FUNCTION public.drive_cleanup_lock_set(
   p_extra_spaces bigint[], p_extra_channels bigint[], p_include_trash boolean,
+  p_lock_channels boolean DEFAULT false, p_after_alarm boolean DEFAULT false,
   OUT space_ids bigint[], OUT channel_bindings bigint[]
 ) LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
@@ -36,12 +37,31 @@ BEGIN
      WHERE n.space_id = ANY(space_ids)
     ORDER BY 1
   );
-  -- L3 is shared by all hold writers. Never lock channel rows for cleanup.
+  -- A firing alarm has already taken an audit key. Never wait behind
+  -- a writer holding a channel or tree key and waiting to append its audit.
   FOREACH v_id IN ARRAY v_channels LOOP
-    PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_id::text));
+    IF p_after_alarm THEN
+      IF NOT pg_try_advisory_xact_lock(hashtext('chat_hold_chan_' || v_id::text)) THEN
+        RAISE EXCEPTION 'channel busy after alarm' USING ERRCODE='40001';
+      END IF;
+    ELSE
+      PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_id::text));
+    END IF;
   END LOOP;
+  -- Only Chat purge updates channel state. Reserve its candidate rows
+  -- after every L3 and before any L5, compatibly with audit FK readers.
+  IF p_lock_channels THEN
+    PERFORM c.id FROM public.chat_channels c WHERE c.id = ANY(p_extra_channels)
+     ORDER BY c.id FOR NO KEY UPDATE OF c;
+  END IF;
   FOREACH v_id IN ARRAY space_ids LOOP
-    PERFORM public.drive_tree_lock(v_id);
+    IF p_after_alarm THEN
+      IF NOT pg_try_advisory_xact_lock(hashtextextended('setjoin:drive-tree:' || v_id::text, 0)) THEN
+        RAISE EXCEPTION 'Drive tree busy after alarm' USING ERRCODE='40001';
+      END IF;
+    ELSE
+      PERFORM public.drive_tree_lock(v_id);
+    END IF;
   END LOOP;
   -- pg_locks alone also sees session-level locks. Bind this exact reservation
   -- to the current transaction and expire it automatically at transaction end.
@@ -50,5 +70,5 @@ BEGIN
     'bindings', channel_bindings, 'channels', v_channels)::text, true);
 END;
 $$;
-REVOKE ALL ON FUNCTION public.drive_cleanup_lock_set(bigint[],bigint[],boolean) FROM PUBLIC, setjoin_app;
-GRANT EXECUTE ON FUNCTION public.drive_cleanup_lock_set(bigint[],bigint[],boolean) TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.drive_cleanup_lock_set(bigint[],bigint[],boolean,boolean,boolean) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.drive_cleanup_lock_set(bigint[],bigint[],boolean,boolean,boolean) TO setjoin_worker;

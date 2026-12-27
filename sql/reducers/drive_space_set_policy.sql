@@ -21,6 +21,7 @@ DECLARE
   v_class  TEXT;
   v_policy JSONB := COALESCE(p_export_policy, '{}'::jsonb);
 BEGIN
+  PERFORM public.drive_tree_lock(p_space_id);
   IF NOT public.drive_runtime_has_space_root_capability(
        p_user_id,p_space_id,'manage_acl')
      AND NOT drive_has_admin_perm(p_user_id, 'drive.manage') THEN

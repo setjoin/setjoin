@@ -449,7 +449,8 @@ BEGIN
         ('public.admin_switch_update(bigint,text,boolean,text,text,boolean)'),
         ('public.feature_toggle_set(text,boolean,bigint,inet,text)'),
         -- V023 cleanup remains worker-only after the blanket function grant.
-        ('public.drive_cleanup_lock_set(bigint[],bigint[],boolean)'),
+        ('public.drive_cleanup_lock_set(bigint[],bigint[],boolean,boolean,boolean)'),
+        ('public.trg_drive_protected_chunk_fn()'),
         ('public.drive_cleanup_pin_spaces(bigint[],bigint[])'),
         ('public.drive_sweep_age_trash(bigint[],bigint[])'),
         ('public.drive_version_cleanup_pinned(bigint,bigint)'),

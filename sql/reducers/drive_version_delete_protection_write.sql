@@ -10,6 +10,7 @@ DECLARE
   v_file bigint;
   v_bound boolean;
   v_before boolean;
+  v_size bigint;
   v_created_at timestamptz;
   v_state record;
   v_result jsonb;
@@ -66,13 +67,28 @@ BEGIN
       HINT='{"type":"forbidden","detail":"space owner or manager required"}';
   END IF;
 
-  SELECT v.delete_protected INTO v_before FROM public.drive_file_versions v
+  SELECT v.delete_protected, v.size_bytes INTO v_before, v_size FROM public.drive_file_versions v
    WHERE v.id = p_version_id AND v.space_id = v_space AND v.file_node_id = v_file
      AND public.drive_version_can_protect(p_user_id, v.space_id, v.file_node_id)
    FOR NO KEY UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'version protection forbidden' USING ERRCODE='BZ140',
       HINT='{"type":"forbidden","detail":"space owner or manager required"}';
+  END IF;
+
+  -- If unlink won the parent lock, do not certify a now-incomplete manifest.
+  -- This separate statement sees the committed unlink after the lock wait.
+  IF p_protected AND v_size > 0 AND current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'content protection requires READ COMMITTED' USING ERRCODE='25001';
+  END IF;
+  IF p_protected AND v_size > 0 AND v_size IS DISTINCT FROM (
+    SELECT sum(c.size_bytes) FROM public.drive_version_chunks vc
+      JOIN public.drive_chunks c ON c.scope_key = vc.scope_key AND c.sha256 = vc.chunk_sha256
+     WHERE vc.version_id = p_version_id AND vc.stream = 'content'
+       AND public.drive_version_can_protect(p_user_id, v_space, v_file)
+  ) THEN
+    RAISE EXCEPTION 'version content is incomplete' USING ERRCODE='BZ145',
+      HINT='{"type":"immutable","detail":"version content is incomplete"}';
   END IF;
 
   UPDATE public.drive_file_versions v
