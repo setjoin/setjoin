@@ -288,6 +288,40 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		expect(screen.queryByRole('button', { name: /Prepare launch/ })).toBeNull();
 	});
 
+	it('keeps task reminders private across reconnect and announces only new firings after unlock', async () => {
+		h.reminderGet.mockResolvedValue([first]);
+		render(RemindersWindow);
+		await screen.findByText(first.title);
+		const live = screen.getByRole('status');
+		expect(live).toHaveTextContent(first.title);
+
+		setPrivacyLock(true);
+		await settled();
+		expect(live.textContent).toBe('');
+		offline.workOffline = false;
+		await settled();
+		expect(offline.needsUnlock).toBe(false);
+		expect(live.textContent).toBe('');
+		expect(screen.queryByText(first.title)).toBeNull();
+
+		h.reminderGet.mockResolvedValue([first, third]);
+		await h.refresh?.();
+		for (const state of ['unlocking', 'failed', 'cancelled'] as const) {
+			offline.setLockState(state);
+			await settled();
+			expect(live.textContent).toBe('');
+			expect(screen.queryByText(first.body)).toBeNull();
+			expect(screen.queryByText(third.title)).toBeNull();
+			expect(screen.queryByRole('button', { name: /Prepare launch|Notify support/ })).toBeNull();
+		}
+
+		offline.setLockState('unlocked');
+		await settled();
+		expect(screen.getByText(first.title)).toBeVisible();
+		expect(live).toHaveTextContent(third.title);
+		expect(live).not.toHaveTextContent(first.title);
+	});
+
 	it('announces reminders received while locked once unlocked, without leaking them while locked', async () => {
 		h.reminderGet.mockResolvedValueOnce([]);
 		setPrivacyLock(true);
