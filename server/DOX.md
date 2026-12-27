@@ -1556,6 +1556,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Microsoft 365 text and statistics verifier](crates/domains/office/DOX.md#microsoft-365-text-and-statistics-verifier-x31-stage-a-1140) computes offline reference results for seven worksheet functions.
 - [XLSX entity field verification](crates/domains/office/DOX.md#xlsx-entity-fields-x30-stage-a-1139) covers FIELDVALUE and dot paths in tenant-scoped snapshots.
 - [XLSX lexical evaluation](crates/domains/office/DOX.md#xlsx-lexical-evaluation-x10-stage-a-1138) covers bounded numeric expressions and array callbacks in memory.
+- [XLSX array verifier](crates/domains/office/DOX.md#xlsx-array-verifier-x08-stage-a-1137) checks captured slicing, stacking and wrapping results in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
