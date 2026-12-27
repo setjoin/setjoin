@@ -158,7 +158,7 @@ impl Verifier<'_> {
         let key = match self.scalar(key)?.as_ref() {
             Text(s) if s.len() <= "filename".len() => s.to_ascii_lowercase(),
             Error(e) => return Ok(Error(e.clone())),
-            _ => return Ok(value_error()),
+            _ => String::new(),
         };
         let loc = match target {
             None if key == "filename" => return Ok(Text(String::new())),
@@ -173,7 +173,8 @@ impl Verifier<'_> {
                 }
             }
             Some(Argument::Value(Error(e))) if e == "#REF!" => return Ok(Error(e.clone())),
-            _ => return Ok(value_error()),
+            Some(arg @ Argument::Value(_)) => return self.scalar(arg).map(|_| value_error()),
+            Some(Argument::Array) => return Ok(value_error()),
         };
         let CellLocation {
             sheet_index,
@@ -579,11 +580,21 @@ mod tests {
             check.evaluate("CELL", &[key("row"), missing]),
             Ok(Error("#REF!".into()))
         );
+        for selector in [key("directory"), Value(Number(1.0))] {
+            assert_eq!(
+                check.evaluate("CELL", &[selector, Value(Error("#REF!".into()))]),
+                Ok(Error("#REF!".into()))
+            );
+        }
         assert_eq!(
             check.evaluate("UNKNOWN", &[]),
             Err(VerifyError::UnknownFunction)
         );
         for bad in [Number(f64::NAN), Error("#CYCLE!".into())] {
+            assert_eq!(
+                check.evaluate("CELL", &[key("address"), Value(bad.clone())]),
+                Err(VerifyError::InvalidValue)
+            );
             assert_eq!(
                 check.evaluate("ISERROR", &[Value(bad)]),
                 Err(VerifyError::InvalidValue)
