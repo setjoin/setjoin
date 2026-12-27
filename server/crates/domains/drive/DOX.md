@@ -184,6 +184,20 @@ Serialize local writes with eviction. Only clean, unpinned copies may enter
 `Evicting`. Keep their bytes charged until removal succeeds, or cancel if the
 copy remains intact. The policy performs no I/O. Its unit tests cover digest
 checks, pin and sync ordering, failed eviction and shared quota accounting.
+## Collaborative saves (F13 Stage A, #1120)
+
+Share one [`CollabFile`](src/collab_save_conflict.rs) across sessions for a
+file on main. Supply a fresh edit grant and nondecreasing time in seconds on
+each call. Open pins the app, version and revision and acquires the lock.
+Only the holder can renew before expiry. At expiry the first valid open
+advances the lock epoch. Retain the last issued epoch across reconstruction.
+
+Reserve a fresh draft version ID for each edit. After a successful save use
+the returned handle. Denied saves disclose no head. A stale base or lost
+lock returns a conflict proposal with the draft's source and current head.
+Drive must recheck authority before any write. Sibling creation requires
+explicit resolution under [ARCH-046](../../../../docs/adr/ARCH-046-drive-office-branches-and-post-ga-git-spaces.md).
+Stage A runs in memory and enables no routes.
 
 ## Sharing, locks, watches and the drive-watch worker (#276)
 
