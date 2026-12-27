@@ -243,13 +243,17 @@ fn entity<'a>(
 ) -> Result<(Option<Frame>, &'a [u8]), Error> {
     for _ in 0..=MimeLimits::MAX.max_message_depth {
         let (block, body) = header_block(raw, stack)?;
-        let content = field(block, "Content-Type")?;
+        let content = field_pair(block, "Content-Type")?;
         let default = if digest_part {
             "message/rfc822"
         } else {
             "text/plain"
         };
-        let value = content.as_deref().unwrap_or(default).as_bytes();
+        let value = content
+            .as_ref()
+            .map(|(literal, _)| literal.as_str())
+            .unwrap_or(default)
+            .as_bytes();
         validate_content_type(value).map_err(|_| Error::InvalidContentType)?;
         let (kind, mut params) =
             crate::parse_media_type(value).map_err(|_| Error::InvalidContentType)?;
@@ -257,8 +261,8 @@ fn entity<'a>(
         if !multipart && !matches!(kind.as_slice(), b"message/rfc822" | b"message/global") {
             return Ok((None, body));
         }
-        if let Some(encoding) = field(block, "Content-Transfer-Encoding")? {
-            let token = encoding.trim_ascii();
+        if let Some(encoding) = field_pair(block, "Content-Transfer-Encoding")? {
+            let token = encoding.0.trim_ascii();
             if !["7bit", "8bit", "binary"]
                 .iter()
                 .any(|s| token.eq_ignore_ascii_case(s))
@@ -271,6 +275,18 @@ fn entity<'a>(
                 .remove(b"boundary".as_slice())
                 .ok_or(Error::InvalidBoundary)?;
             validate_boundary(&boundary)?;
+            if let Some((_, collapsed)) = content.as_ref() {
+                let (_, mut collapsed_params) =
+                    crate::parse_media_type(collapsed.as_bytes())
+                        .map_err(|_| Error::InvalidBoundary)?;
+                if collapsed_params
+                    .remove(b"boundary".as_slice())
+                    .as_deref()
+                    != Some(boundary.as_slice())
+                {
+                    return Err(Error::InvalidBoundary);
+                }
+            }
             let frame = Frame {
                 boundary,
                 digest: kind == b"multipart/digest",
@@ -309,23 +325,38 @@ fn header_block<'a>(raw: &'a [u8], stack: &[Frame]) -> Result<(&'a str, &'a [u8]
 }
 
 // The header guard proved singleton uniqueness and the field byte limit.
-// Preserve all folded whitespace, including inside quoted boundaries.
-fn field(block: &str, wanted: &str) -> Result<Option<String>, Error> {
+// Return both literal RFC 5322 unfolding and setjoin_mime::unfold_headers-style
+// collapsed unfolding so parser differentials inside quoted boundaries fail closed.
+fn field_pair(block: &str, wanted: &str) -> Result<Option<(String, String)>, Error> {
     let mut lines = block.split("\r\n");
     while let Some(line) = lines.next() {
         let Some((name, first)) = line.split_once(':') else {
             continue;
         };
         if name.eq_ignore_ascii_case(wanted) {
-            let mut value = String::new();
-            let folds = lines.take_while(|s| s.starts_with([' ', '\t']));
-            for part in std::iter::once(first).chain(folds) {
-                value
+            let mut literal = String::new();
+            literal
+                .try_reserve(first.len())
+                .map_err(|_| Error::Allocation)?;
+            literal.push_str(first);
+            let mut collapsed = String::new();
+            collapsed
+                .try_reserve(first.len())
+                .map_err(|_| Error::Allocation)?;
+            collapsed.push_str(first);
+            for part in lines.take_while(|s| s.starts_with([' ', '\t'])) {
+                literal
                     .try_reserve(part.len())
                     .map_err(|_| Error::Allocation)?;
-                value.push_str(part);
+                literal.push_str(part);
+                let trimmed = part.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r'));
+                collapsed
+                    .try_reserve(1usize.checked_add(trimmed.len()).ok_or(Error::Overflow)?)
+                    .map_err(|_| Error::Allocation)?;
+                collapsed.push(' ');
+                collapsed.push_str(trimmed);
             }
-            return Ok(Some(value));
+            return Ok(Some((literal, collapsed)));
         }
     }
     Ok(None)
@@ -391,11 +422,32 @@ mod tests {
     #[test]
     fn folded_and_extended_declarations_preserve_exact_bytes() {
         let raw = concat!(
-            "Content-Type:\tMultipart/Mixed;\r\n\tBOUNDARY=\"A\r\n  b\"\r\n\r\n",
+            "Content-Type:\tMultipart/Mixed;\r\n\tBOUNDARY=\"A  b\"\r\n\r\n",
             "preamble\r\n--A  b \t\r\n\r\nmid--A  b--\r\n--A  b--\r\n"
         );
         assert!(check(raw).is_ok());
+        let header_end = crate::bytes::find(raw.as_bytes(), b"\r\n\r\n").unwrap();
+        let ct = crate::header_value(&raw.as_bytes()[..header_end], b"content-type").unwrap();
+        let (_, crate_params) = crate::parse_media_type(&ct).unwrap();
+        assert_eq!(crate_params.get(b"boundary".as_slice()).map(Vec::as_slice), Some(b"A  b".as_slice()));
         assert!(check(&raw.replace("--A  b", "--A b")).is_err());
+        // Reject folds inside quoted boundary values that unfold differently in setjoin_mime::unfold_headers.
+        for folded_diff in [
+            concat!(
+                "Content-Type:\tMultipart/Mixed;\r\n\tBOUNDARY=\"A\r\n  b\"\r\n\r\n",
+                "preamble\r\n--A  b \t\r\n\r\nmid--A  b--\r\n--A  b--\r\n"
+            ),
+            concat!(
+                "Content-Type: multipart/mixed; boundary=\"A\r\n b \r\n c\"\r\n\r\n",
+                "--A b  c\r\n\r\nbody\r\n--A b  c--"
+            ),
+            concat!(
+                "Content-Type: multipart/mixed; boundary=\"A\r\n\tb\"\r\n\r\n",
+                "--A\tb\r\n\r\nbody\r\n--A\tb--"
+            ),
+        ] {
+            assert_eq!(check(folded_diff), Err(InvalidBoundary));
+        }
         let extended = concat!(
             "Content-Type: multipart/mixed; boundary*=UTF-8''%3D%3Futf-8%3FQ%3Fx%3F%3D\r\n\r\n",
             "--=?utf-8?Q?x?=\r\n\r\nbody\r\n--=?utf-8?Q?x?=--"
