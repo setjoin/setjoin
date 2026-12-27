@@ -212,3 +212,19 @@ evidence](../agent/DOX.md#grant-review-evidence). Two distinct scope denials
 or human rejections prompt review. Only unused scopes qualify for removal
 after step-up and revision checks. [Unit tests](../agent/src/mail/smart_rules/tests.rs)
 use fixed inputs. No routes, UI, storage or mutations are enabled.
+
+## Shared mailbox offline access
+
+[A13 Stage A #1015](../mailboxes/src/shared_offline.rs) runs in memory in
+`setjoin-mailboxes`. Each message part needs a separate offline grant matching
+the tenant, actor, device, mailbox and generation of the shared read. Reconnect
+before either right expires or the approved interval since the last live check
+ends. Offline opens never extend that interval.
+
+The plan reports remaining seconds and local copy count. A denial closes the
+entry and directs the host to hide and purge residual copies. Reconnect requires
+a fresh check before display and separate approval of every unsent action.
+The guard performs no deletion or submission. Runtime integration and isolated
+Outlook Classic comparison remain unverified.
+
+Remote verification from `server/` uses `cargo test --locked -p setjoin-mailboxes --lib shared_offline::tests`.
