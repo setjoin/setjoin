@@ -55,6 +55,7 @@ pub mod retention;
 pub mod retention_delete_block_guard;
 pub mod retention_hold_override_guard;
 pub mod retention_label_cascade;
+pub mod retention_label_conflict_guard;
 pub mod retention_lock_plan;
 pub mod retention_lock_policy_guard;
 pub mod retention_mrm;

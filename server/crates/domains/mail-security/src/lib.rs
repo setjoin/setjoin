@@ -46,6 +46,7 @@ pub mod exchange_smime_facade;
 pub mod http;
 pub mod mta_sts_cache_pin_guard;
 pub mod mta_sts_enforcement_guard;
+pub mod mta_sts_policy_fetch_guard;
 pub mod mtasts_cache_guard;
 pub mod phish_url_rewrite_guard;
 pub mod quarantine;
