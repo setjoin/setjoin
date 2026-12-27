@@ -23,8 +23,10 @@ vi.mock('$lib/stores/contacts', async (importOriginal) => {
 	};
 });
 
-const fromMail = vi.hoisted(() => vi.fn());
-vi.mock('$lib/notes/api', () => ({ notesApi: () => ({ fromMail }) }));
+const { fromMail, page, notesApi } = vi.hoisted(() => ({
+	fromMail: vi.fn(), page: vi.fn(), notesApi: vi.fn()
+}));
+vi.mock('$lib/notes/api', () => ({ notesApi }));
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 
 // U3 Item A: tracker-image detection + count + load-but-strip banner.
@@ -65,7 +67,62 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-describe('Mail to private Notes', () => {
+describe('Mail to Notes', () => {
+	const pageId = '11111111-1111-4111-8111-111111111111';
+	const email = { ...makeEmail('<p>private mail</p>'), id: '998' };
+
+	beforeEach(() => {
+		const username = 'member@example.test';
+		user.set({ email: username, accountType: 'member', isAdmin: false, hasMailbox: true });
+		jmapSession.set({ username, effectiveCapabilities: { apps: { notes: true } } } as never);
+		notesApi.mockReset().mockReturnValue({ fromMail, page });
+		page.mockReset().mockResolvedValue({ id: pageId, isShared: false });
+	});
+
+	async function openNote() {
+		render(MessageCard, { email, accountId: '42', expanded: true, onToggle: noop, onReply: noop, onForward: noop });
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Open note' }));
+	}
+
+	it('warns before navigating to an existing shared page', async () => {
+		fromMail.mockResolvedValue({ outcome: 'existing', pageId });
+		page.mockResolvedValue({ id: pageId, isShared: true });
+		await openNote();
+		const open = await screen.findByRole('button', { name: 'Open shared note' });
+		expect(screen.getByRole('alert')).toHaveTextContent('Other members can see your edits');
+		expect(page).toHaveBeenCalledWith(pageId);
+		expect(goto).not.toHaveBeenCalled();
+		await fireEvent.click(open);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(fromMail).toHaveBeenCalledTimes(1);
+	});
+
+	it('retries an unknown write with the original key and request only on demand', async () => {
+		fromMail.mockRejectedValueOnce(new TypeError('connection closed')).mockResolvedValue({ pageId });
+		await openNote();
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(fromMail).toHaveBeenCalledTimes(1);
+		const key = notesApi.mock.calls[0][1];
+		expect(key).toBeTruthy();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(notesApi.mock.calls[1][1]).toBe(key);
+		expect(fromMail.mock.calls[1][0]).toBe(fromMail.mock.calls[0][0]);
+	});
+
+	it('blocks an unverified destination and retries only the read', async () => {
+		fromMail.mockResolvedValue({ pageId });
+		page.mockResolvedValueOnce({ id: pageId });
+		await openNote();
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(goto).not.toHaveBeenCalled();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/notes?page=' + pageId));
+		expect(fromMail).toHaveBeenCalledTimes(1);
+		expect(page).toHaveBeenCalledTimes(2);
+	});
+
 	afterEach(() => {
 		user.set(null);
 		jmapSession.set(null);
@@ -74,16 +131,9 @@ describe('Mail to private Notes', () => {
 	});
 
 	it.each([false, true])('sends only the mail key and fences navigation on session change %s', async changed => {
-		const username = 'member@example.test';
-		user.set({ email: username, accountType: 'member', isAdmin: false, hasMailbox: true });
-		jmapSession.set({ username, effectiveCapabilities: { apps: { notes: true } } } as never);
-		const email = { ...makeEmail('<p>private mail</p>'), id: '998' };
-		const pageId = '11111111-1111-4111-8111-111111111111';
 		let resolve!: (value: { pageId: string }) => void;
 		fromMail.mockReturnValue(new Promise(done => { resolve = done; }));
-		render(MessageCard, { email, accountId: '42', expanded: true, onToggle: noop, onReply: noop, onForward: noop });
-		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
-		await fireEvent.click(screen.getByRole('menuitem', { name: 'Open private note' }));
+		await openNote();
 		await waitFor(() => expect(fromMail).toHaveBeenCalledWith({
 			mailboxId: 42, messageId: 998, receivedAt: email.receivedAt
 		}));

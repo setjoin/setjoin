@@ -68,6 +68,26 @@ describe('Notes security epoch', () => {
 		expect(store.category).toBe('');
 	});
 
+	it('selects the created notebook instead of reopening the previous quick note', async () => {
+		const store = new NotesStore(() => true);
+		const notebook = { id: 'new' };
+		const page = vi.fn().mockResolvedValue({
+			id: 'old', notebookId: 'hidden', containerKind: 'quick_notes', mailRefs: [], permissions: {}
+		});
+		const tree = vi.fn().mockResolvedValue({ notebook });
+		const api = {
+			page, tree, books: async () => ({ notebooks: [{ id: 'first' }, notebook] }),
+			createBook: async () => ({ outcome: 'created', notebookId: 'new' })
+		};
+		calls.mockReturnValueOnce(api).mockReturnValueOnce(api).mockReturnValueOnce(api);
+		store.load(undefined, 'old');
+		await vi.waitFor(() => expect(store.page?.id).toBe('old'));
+		store.write(client => client.createBook('New', true));
+		await vi.waitFor(() => expect(store.tree?.notebook.id).toBe('new'));
+		expect(store.page).toBeUndefined();
+		expect(page).toHaveBeenCalledTimes(1);
+	});
+
 	it('reopens a new quick note even when there are no visible notebooks', async () => {
 		const store = new NotesStore(() => true);
 		const page = vi.fn().mockResolvedValue({ id: 'one', mailRefs: [], permissions: { canDownloadAttachments: false } });

@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity';
 import { EdgeProblemError } from '$lib/edge/client';
 import { notesApi, type NotesApi } from './api';
 import type { Attachment, Attachments, Hits, Members, Mutation, Note, Notebook, Tree } from './types';
@@ -157,7 +158,7 @@ export class NotesStore {
 		void this.run(async api => {
 			const { items, nextCursor } = await api.quick(category, cursor);
 			// Keep only navigation data, never mail previews or duplicate bodies.
-			const pages = new Map(previous.map(item => [item.pageId, item]));
+			const pages = new SvelteMap(previous.map(item => [item.pageId, item] as const));
 			for (const { pageId, title } of items) pages.set(pageId, { pageId, title });
 			return () => {
 				this.category = category;
@@ -196,7 +197,8 @@ export class NotesStore {
 	write(send: Write) {
 		const book = this.tree?.notebook.id;
 		const page = this.page?.id;
-		const quick = this.draftQuick || this.page?.containerKind === 'quick_notes';
+		const draftQuick = this.draftQuick;
+		const quickBook = this.page?.containerKind === 'quick_notes' ? this.page.notebookId : undefined;
 		void this.run(async api => {
 			const value = await send(api);
 			return () => {
@@ -204,7 +206,10 @@ export class NotesStore {
 				this.#clearPage();
 				this.members = undefined;
 				this.quick = undefined;
-				this.load(quick ? undefined : value.notebookId ?? book, value.pageId ?? page);
+				const quickPage = value.pageId && (draftQuick ||
+					(quickBook && (!value.notebookId || value.notebookId === quickBook)));
+				const changedBook = value.notebookId && value.notebookId !== book;
+				this.load(quickPage ? undefined : value.notebookId ?? book, value.pageId ?? (changedBook ? undefined : page));
 			};
 		}, crypto.randomUUID());
 	}

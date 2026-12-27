@@ -2,6 +2,7 @@
 <script lang="ts">
 	import { get } from 'svelte/store';
 	import {
+		Button,
 		IconButton,
 		Avatar,
 		Badge,
@@ -29,6 +30,7 @@
 	import { t } from '$lib/i18n';
 	import type { Email, Attachment } from '$lib/types/jmap';
 	import { goto } from '$app/navigation';
+	import { EdgeProblemError } from '$lib/edge/client';
 	import { onDestroy } from 'svelte';
 	import { user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, jmapSession } from '$lib/stores/session';
@@ -350,24 +352,55 @@
 		&& $effectiveCaps.enabledApps.includes('notes') && !access.error && !isCiphertext(source)
 		&& !!email.receivedAt && [accountId, email.id].every(id => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))));
 	let openingNote = $state(false);
+	type NoteRequest = {
+		generation: number;
+		ref: { mailboxId: number; messageId: number; receivedAt: string };
+		key: ReturnType<typeof crypto.randomUUID>;
+		pageId?: string;
+		shared?: boolean;
+	};
+	let pendingNote = $state.raw<NoteRequest>();
+	const pending = $derived(canOpenNote && pendingNote && pendingNote.generation === $discoveryRevision
+		&& pendingNote.ref.mailboxId === Number(accountId) && pendingNote.ref.messageId === Number(email.id)
+		&& pendingNote.ref.receivedAt === email.receivedAt ? pendingNote : undefined);
 	const lifetime = new AbortController();
 	onDestroy(() => lifetime.abort());
 
 	async function openNote() {
 		if (!canOpenNote || openingNote || !email.receivedAt) return;
-		const generation = $discoveryRevision;
-		const ref = { mailboxId: Number(accountId), messageId: Number(email.id), receivedAt: email.receivedAt };
+		const request: NoteRequest = pending ?? {
+			generation: $discoveryRevision, key: crypto.randomUUID(),
+			ref: { mailboxId: Number(accountId), messageId: Number(email.id), receivedAt: email.receivedAt }
+		};
+		const { generation, ref, key } = request;
+		let pageId = request.pageId;
 		const current = () => !lifetime.signal.aborted && generation === get(discoveryRevision) && canOpenNote
 			&& ref.mailboxId === Number(accountId) && ref.messageId === Number(email.id) && ref.receivedAt === email.receivedAt;
 		openingNote = true;
 		try {
 			const { notesApi } = await import('$lib/notes/api');
 			if (!current()) return;
-			const { pageId } = await notesApi(lifetime.signal).fromMail(ref);
+			const api = notesApi(lifetime.signal, key);
+			pageId ??= (await api.fromMail(ref)).pageId;
+			if (!current()) return;
 			if (!pageId) throw new Error('Missing note ID');
-			if (current()) await goto('/notes?page=' + encodeURIComponent(pageId));
-		} catch {
-			if (current()) showToast(t('notes.failed'), { variant: 'danger' });
+			const page = await api.page(pageId);
+			if (!current()) return;
+			if (page.id !== pageId || typeof page.isShared !== 'boolean') throw new Error('Unverified note');
+			if (page.isShared && !request.shared) {
+				pendingNote = { ...request, pageId, shared: true };
+				return;
+			}
+			await goto('/notes?page=' + encodeURIComponent(pageId));
+			pendingNote = undefined;
+		} catch (error) {
+			if (!current()) return;
+			if (error instanceof EdgeProblemError && error.status < 500) {
+				pendingNote = undefined;
+				showToast(t('notes.failed'), { variant: 'danger' });
+			} else {
+				pendingNote = { ...request, pageId };
+			}
 		} finally {
 			openingNote = false;
 		}
@@ -375,7 +408,7 @@
 
 	const moreMenuItems = $derived<MenuItem[]>([
 		{ id: 'inspect-delivery', label: 'Inspect delivery' },
-		...(canOpenNote ? [{ id: 'private-note', label: t('notes.openQuick'), disabled: openingNote }] : [])
+		...(canOpenNote && !pending ? [{ id: 'private-note', label: t('notes.openQuick'), disabled: openingNote }] : [])
 	]);
 	function handleMoreMenuSelect(id: string) {
 		if (id === 'private-note') void openNote();
@@ -490,6 +523,14 @@
 			</div>
 		</div>
 
+		{#if pending}
+			<div role="alert">
+				{t(pending.shared ? 'notes.sharedWarning' : pending.pageId ? 'notes.failed' : 'notes.unknown')}
+				<Button size="sm" disabled={openingNote} onclick={() => void openNote()}>
+					{t(pending.shared ? 'notes.openShared' : 'common.retry')}
+				</Button>
+			</div>
+		{/if}
 		<EmailAnnotations email={email} />
 
 		<!-- Vote buttons -->
