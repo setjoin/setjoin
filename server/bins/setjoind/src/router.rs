@@ -700,10 +700,7 @@ async fn handle(
             );
         }
     }
-    if exchange {
-        if !exchange_enabled {
-            return catchall::not_found(&req, &request_context(identity));
-        }
+    if exchange_enabled {
         let default =
             exchange_protocols::AuthAuthorityProtocolHost::new(shared.auth_authority.clone());
         return exchange_protocols::dispatch(
@@ -719,6 +716,9 @@ async fn handle(
             return response;
         }
         csrf_verified = true;
+    }
+    if exchange {
+        return catchall::not_found(&req, &request_context(identity));
     }
     if blocked_auth {
         return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
