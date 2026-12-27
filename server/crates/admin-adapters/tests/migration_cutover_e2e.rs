@@ -217,3 +217,69 @@ fn batches_with_identical_delivery_ids_and_bytes_cannot_exchange_owners() {
         );
     }
 }
+
+#[test]
+fn restore_reconciles_new_delivery_owner_and_attachment_after_folder_mapping() {
+    use setjoin_admin_adapters::migration_cutover_verify::{
+        verify_recovery, Attachment, Difference, Ledger, Mapping, Message, RecoveryAction,
+        RecoveryDrill, RecoveryFailure, Snapshot,
+    };
+
+    let delivery = |id: &str, folder: &str, owner: &str, digest| Message {
+        id: id.into(),
+        owner: owner.into(),
+        content_sha256: [1; 32],
+        attachments: vec![Attachment {
+            sha256: [digest; 32],
+            size_bytes: 42,
+        }],
+        folder: folder.into(),
+        tags: Default::default(),
+        received_unix_ms: 1234,
+        sent_unix_ms: None,
+        read: false,
+        flagged: false,
+    };
+    let owner = "team@example.org";
+    let inventory = |messages| Snapshot {
+        messages,
+        unsupported: vec![],
+    };
+    let source = inventory(vec![delivery("old", "Legacy", owner, 2)]);
+    let target = inventory(vec![delivery("old", "Team", owner, 2)]);
+    let mapping = Mapping {
+        folders: [("Legacy".into(), "Team".into())].into(),
+        ..Mapping::default()
+    };
+    let accepted = delivery("new", "Team", owner, 3);
+    let check = |new| {
+        let recovered = inventory(vec![new, delivery("old", "Team", owner, 2)]);
+        verify_recovery(
+            &source,
+            &target,
+            &mapping,
+            &RecoveryDrill {
+                cutover_succeeded_at: 1,
+                target_accepted_at: 2,
+                new_mail: &accepted,
+                failed_at: 3,
+                recovery_completed_at: 4,
+                action: RecoveryAction::RestoreAndReconcile,
+                recovered: &recovered,
+                source_pending: 0,
+                target_pending: 0,
+            },
+        )
+    };
+    assert_eq!(
+        check(delivery("new", "Team", "team@example.net", 2)),
+        Err(RecoveryFailure::Reconciliation(Ledger {
+            by_id: [(
+                "new".into(),
+                vec![Difference::Owner, Difference::Attachments]
+            )]
+            .into(),
+        }))
+    );
+    assert_eq!(check(delivery("new", "Team", owner, 3)), Ok(()));
+}
