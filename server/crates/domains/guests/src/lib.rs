@@ -27,6 +27,7 @@ pub mod guest_session_idle_cap_guard;
 pub mod guest_session_lifetime_cap_guard;
 pub mod guest_session_scope_guard;
 pub mod guest_share_link_ttl_guard;
+pub mod guest_sponsor_attest_ttl_guard;
 pub mod guest_sponsor_transfer_guard;
 pub mod guest_teams_share_cap_guard;
 pub mod sql;
