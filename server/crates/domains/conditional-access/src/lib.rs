@@ -22,6 +22,7 @@ pub mod risk_score_policy_guard;
 pub mod session_lifetime_cap_guard;
 pub mod sql;
 pub mod strengths;
+pub mod token_binding_ip_shift_guard;
 
 pub use sql::SQL_CONTRACTS;
 

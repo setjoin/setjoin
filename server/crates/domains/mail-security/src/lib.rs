@@ -30,6 +30,7 @@ pub mod dmarc_align_policy_guard;
 pub mod dmarc_pct_enforcement_guard;
 pub mod dmarc_report_quota;
 pub mod dmarc_rua_parser;
+pub mod dmarc_rua_target_guard;
 pub mod exchange_smime_facade;
 pub mod http;
 pub mod mta_sts_enforcement_guard;
