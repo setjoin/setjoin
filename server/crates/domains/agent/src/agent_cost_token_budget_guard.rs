@@ -670,8 +670,16 @@ mod tests {
         bad.revoked = true;
         assert_eq!(g.attempt(first(), 1, Start(usage(10, 10))), Ok(()));
         assert_eq!(
-            g.apply_for(|| panic!("principal consulted"), bad, -1, Finish),
+            g.apply_for(|| caller(first()), bad, -1, Finish),
             Err(Revoked)
+        );
+        assert_eq!(
+            g.apply_for(|| caller(other()), bad, -1, Finish),
+            Err(Forbidden)
+        );
+        assert_eq!(
+            g.apply_for(|| caller(other()), live(3, "missing"), -1, Finish),
+            Err(Forbidden)
         );
         assert_eq!(g.attempt(first(), i64::MAX, Charge(ONE)), Err(Revoked));
         bad.kill_switch = true;

@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(guard.check(&live(), TARGET, READ_CHECK, 2, allow), Ok(()));
         for now in [-1, 1, MAX_TIME + 1, i64::MAX] {
             assert_eq!(
-                guard.check(&live(), TARGET, READ_CHECK, now, no_lookup),
+                guard.check(&live(), TARGET, READ_CHECK, now, |_| Err(Forbidden)),
                 Err(Forbidden)
             );
             assert_eq!(
@@ -1008,7 +1008,7 @@ mod tests {
         ] {
             let snapshot = Snapshot { policy, ..live() };
             assert_eq!(
-                guard.check(&snapshot, TARGET, READ_CHECK, MAX_TIME, no_lookup),
+                guard.check(&snapshot, TARGET, READ_CHECK, MAX_TIME, |_| Err(Forbidden)),
                 Err(Forbidden)
             );
             assert_eq!(
@@ -1163,7 +1163,11 @@ mod tests {
             },
         ] {
             assert_eq!(
-                guard.check(&snapshot, TARGET, READ_CHECK, 50, no_lookup),
+                guard.check(&snapshot, TARGET, READ_CHECK, 50, |_| Err(Forbidden)),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                guard.check(&snapshot, TARGET, READ_CHECK, 50, allow),
                 Err(Unavailable)
             );
         }

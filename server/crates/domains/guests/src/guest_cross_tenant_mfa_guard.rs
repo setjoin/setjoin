@@ -1060,7 +1060,11 @@ mod tests {
         };
         assert_eq!(g.check(live(), home(0), 59, guest), Ok(()));
         assert_eq!(g.check(live(), home(0), 60, guest), Err(LocalMfaRequired));
-        assert_eq!(g.check(live(), home(0), 59, unexpected), Err(Forbidden));
+        let non_guest = || Actor {
+            guest: false,
+            ..guest()
+        };
+        assert_eq!(g.check(live(), home(0), 59, non_guest), Err(Forbidden));
         assert_eq!(g.check(live(), home(0), 59, guest), Err(InvalidTime));
         assert_eq!(g.check(live(), home(60), 60, guest), Err(LocalMfaRequired));
 
@@ -1112,11 +1116,16 @@ mod tests {
             policy: Some(tight),
             ..live()
         };
+        let non_guest = || Actor {
+            guest: false,
+            ..guest()
+        };
         for now in [i64::MIN, -1, MAX_UTC_SECS + 1, i64::MAX] {
             assert_eq!(
-                g.check(restricted, home(0), now, unexpected),
-                Err(InvalidTime)
+                g.check(restricted, home(0), now, non_guest),
+                Err(Forbidden)
             );
+            assert_eq!(g.check(restricted, home(0), now, guest), Err(InvalidTime));
         }
         for at in [i64::MIN, -1, 101, i64::MAX] {
             assert_eq!(g.check(restricted, local(at), 100, guest), Err(InvalidTime));
