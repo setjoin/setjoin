@@ -285,6 +285,22 @@ Limits are 1,000 slides, sections and links each, 32 return levels and
 changes. This library has no route, persistence or display integration.
 
 Run `cargo test --locked -p setjoin-office --lib pptx_zoom_nav` in `server/`.
+## PPTX transition timing (#1104)
+
+`pptx_transition_timing::validate` plans one slide in memory using the
+[D05 transition model](../../presentation-format/DOX.md#slide-transitions-sound-timing-and-unknown-preservation-1104).
+The host supplies the slide-local relationship, embedded bytes and codec
+from media preflight. Start requires a matching SHA-256 and audio MIME.
+Stop and silence take no binding. External sounds are refused even when
+muted. Stop a loop on cancellation, replacement, slide change or show exit.
+
+The timer starts after the effect and accepts 0 through 86,400,000 ms.
+Reduced motion skips the effect while preserving the delay. Mute stops
+sound. Neither preference edits the slide. Pass the first eligible click
+to `advance_due` on the same monotonic clock. The earlier trigger wins,
+with click winning ties. Discard the plan after navigation or cancellation.
+With both triggers disabled, wait for explicit navigation. Stage A has
+no player integration. Unit tests live in `pptx_transition_timing.rs`.
 
 ## PPTX version handoff (#1068)
 
