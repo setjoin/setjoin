@@ -361,6 +361,22 @@ WOPI routing splits escaped URI segments before decoding the file ID.
 An encoded slash stays inside that ID and fails numeric parsing. Check for
 400 with no storage read or dispatch to the contents route.
 
+## DOCX caption integrity (B06 Stage A, #1130)
+
+[`CaptionEngine`](src/docx_caption_xref.rs) numbers figures and tables in
+document order per label and optional chapter. Moves take a final zero-based
+index and the destination chapter. The host saves and reloads the typed
+`Snapshot` with both ID counters and all reference bindings. Deleting a node
+leaves each reference in `BrokenLink` state even if its number is reused.
+The [DOCX format library](../../office-docx/DOX.md#captions-and-cross-references-b06--1130)
+owns Word fields and package I/O. Its limits of 2,048 captions, 4,096
+references and 4,096 bytes of caption text also apply here.
+
+Resolve by reference ID and use `Resolved::verify` to check target identity,
+display text and page independently. Structural edits and reload invalidate
+pages. Supply fresh layout with `set_page` before expecting a page verdict.
+The module's unit tests exercise edits, broken links, reload and limits.
+
 ## Native DOCX version handoff (#1066)
 
 `docx_handoff` is a domain API for callers that already have a P02

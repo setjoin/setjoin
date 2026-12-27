@@ -4,6 +4,7 @@
 pub mod coauthor;
 pub mod craft_sidecar_catalog;
 pub mod desktop_handoff;
+pub mod docx_caption_xref;
 pub mod docx_complex_objects;
 pub mod docx_handoff;
 pub mod docx_mail_merge_plan;
