@@ -72,7 +72,7 @@ pub fn evaluate(name: &str, args: &[f64], system: DateSystem) -> Calc<f64> {
             };
             let (issue, settlement) = interval(issue, settlement)?;
             let first = date(first)?;
-            if issue.serial >= first.serial || rate < 0.0 || par <= 0.0 {
+            if issue.serial >= first.serial || rate <= 0.0 || par <= 0.0 {
                 return Err(NUM);
             }
             let (basis, from_issue) = match rest {
@@ -606,6 +606,12 @@ mod tests {
                 60. * days / year,
             );
         }
+    }
+
+    #[test]
+    fn accrint_rejects_zero_rate() {
+        let args = [43831., 44013., 44197., 0.0, 1000., 2.];
+        assert_eq!(evaluate("ACCRINT", &args, Excel1900), Err(NUM));
     }
 
     #[test]
