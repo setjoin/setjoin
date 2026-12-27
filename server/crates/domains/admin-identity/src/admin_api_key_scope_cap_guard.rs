@@ -876,10 +876,7 @@ mod tests {
             Err(Denial::Forbidden)
         );
         assert!(t.entries.is_empty());
-        let matching_revoked = Request {
-            binding: b,
-            ..bad
-        };
+        let matching_revoked = Request { binding: b, ..bad };
         assert_eq!(
             g.admit_with(&mut t, facts, matching_revoked, -1, |_, _| unreachable!()),
             Err(Denial::Revoked)
