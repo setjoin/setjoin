@@ -1299,6 +1299,25 @@ search returns `NonConvergence`. Each run allows up to 65,536 iterations and
 `rollback` or dropping the manager restores the original workbook. Only
 `commit` retains edits in memory. The module's unit tests use synthetic
 workbooks. No runtime route, persistence or native Excel qualification is added.
+## XLSX tables, names and validation (C05 Stage A, #1077)
+
+Pass the complete decoded inventory to [`xlsx_table_validation::Engine::new`](src/xlsx_table_validation.rs).
+The workbook supplies sheet indices and the date system. This check does
+not import stored rules, run formulas, mutate cells or change the XLSX handoff.
+Tables and static range names share one case-insensitive workbook namespace.
+Table rectangles on one sheet cannot share a cell. Each table needs a header
+and at least one data row. Column lookup trims and lowercases the header
+and returns only data rows.
+
+Supply resolved list entries and ordered numeric bounds. The engine checks
+the complete batch before accepting edits, including aggregate header and
+list budgets. Whole bounds must be integral, Decimal comparisons are exact,
+Date uses Excel serials or strict `YYYY-MM-DD` input, and TextLength counts
+UTF-16 units. Empty cells and empty strings require `allow_blank`.
+Treat errors and any Stop violation as blocking. Present every Warning and
+Information violation even when the edit is permitted. Rule indices follow
+input order. Run `cargo test --locked -p setjoin-office --lib xlsx_table_validation`
+in `server/` for the in-memory cases.
 
 ## MS Compatibility gradient (#1535)
 

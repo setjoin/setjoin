@@ -1606,6 +1606,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX sum and rounding verifier](crates/domains/office/DOX.md#xlsx-sum-and-rounding-verifier-x01-stage-a-1080) checks decoded ranges and decimal rounding in memory.
 - [XLSX copy guards and style limits](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [C09 workbook and formula preflight](crates/domains/office/DOX.md#xlsx-scale-limits-c09-stage-a-1078).
 - [XLSX what-if analysis](crates/domains/office/DOX.md#xlsx-what-if-analysis-c13-stage-a-1079) guards data table placement, Goal Seek convergence and scenario rollback in memory.
+- [XLSX tables, names and validation](crates/domains/office/DOX.md#xlsx-tables-names-and-validation-c05-stage-a-1077) checks decoded declarations and candidate values in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
