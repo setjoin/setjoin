@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod chat_attachment_revoke;
 pub mod core;
+pub mod files_on_demand_policy;
 pub mod git_archive_cap;
 pub mod git_blob_gc_plan;
 pub mod git_blob_size_guard;

@@ -131,6 +131,17 @@ CSV audit export reads 1,000-row pages with a 50,000-row ceiling. Escape
 formula cells before CSV quoting. A failed or forbidden first page leaves
 the 200 response with its header row.
 
+## Files-On-Demand (F08 Stage A, #1151)
+
+Use one [in-memory policy](src/files_on_demand_policy.rs) per authorized local
+cache. Verify downloaded bytes against the trusted version SHA-256 before
+pinning. Admit edits before publishing them locally. Only a committed sync
+matching the latest bytes clears dirty state, and pins survive edits and sync.
+Serialize local writes with eviction. Only clean, unpinned copies may enter
+`Evicting`. Keep their bytes charged until removal succeeds, or cancel if the
+copy remains intact. The policy performs no I/O. Its unit tests cover digest
+checks, pin and sync ordering, failed eviction and shared quota accounting.
+
 ## Sharing, locks, watches and the drive-watch worker (#276)
 
 The [ACL adapter](../../http-adapters/src/drive/acl.rs) and
