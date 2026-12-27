@@ -2,7 +2,9 @@
 //! The caller owns authorization, signed checkpoints, write fences and durable
 //! reconciliation. This module performs no I/O and grants no write permissions.
 
-use std::collections::BTreeMap;
+use serde::Serialize;
+use setjoin_contracts::go_time::parse_rfc3339_jiff;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub enum MigrationError {
     InvalidPage,
     UnexpectedTombstone,
     ResetExhausted,
+    MeetingMismatch,
 }
 
 impl fmt::Display for MigrationError {
@@ -58,6 +61,187 @@ impl fmt::Display for MigrationError {
 }
 
 impl std::error::Error for MigrationError {}
+
+/// The original UID and the master's binary GlobalObjectId (CleanGlobalObjectId
+/// for an instance). Resolve the parent before comparison. Never substitute a
+/// target item ID, case-fold the UID or compare an instance-specific GOID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SeriesIdentity<'a> {
+    pub uid: &'a str,
+    pub global_object_id: &'a [u8],
+}
+
+impl SeriesIdentity<'_> {
+    fn valid_master(&self) -> bool {
+        // MS-OXOCAL PidLidGlobalObjectId. A master has no instance date.
+        // Keep CreationTime and Data opaque and compare all bytes verbatim.
+        const BYTE_ARRAY_ID: [u8; 16] = [
+            0x04, 0, 0, 0, 0x82, 0, 0xe0, 0, 0x74, 0xc5, 0xb7, 0x10, 0x1a, 0x82, 0xe0, 0x08,
+        ];
+        let Some((header, data)) = self.global_object_id.split_at_checked(40) else {
+            return false;
+        };
+        !self.uid.is_empty()
+            && self.uid.trim() == self.uid
+            && !self.uid.chars().any(char::is_control)
+            && header[..16] == BYTE_ARRAY_ID
+            && header[16..20] == [0; 4]
+            && header[28..36] == [0; 8]
+            && u32::try_from(data.len()).is_ok_and(|size| header[36..] == size.to_le_bytes())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum OccurrenceKind {
+    MasterStart,
+    RecurrenceId,
+    ExDate,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MeetingException<'a> {
+    pub master: SeriesIdentity<'a>,
+    /// Original scheduled start, even for an occurrence moved to another day.
+    pub original_start: &'a str,
+}
+
+/// Complete expansion for the same bounded reconciliation window on both
+/// sides, before exclusions or overrides. Keep every input row, including
+/// repeated EXDATE values from different properties.
+pub struct RecurringMeeting<'a> {
+    pub master: SeriesIdentity<'a>,
+    pub original_starts: &'a [&'a str],
+    pub recurrence_ids: &'a [MeetingException<'a>],
+    pub exdates: &'a [MeetingException<'a>],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum MeetingSide {
+    Source,
+    Target,
+}
+
+/// Indices refer to the original input slice. Every bad row is reported,
+/// even if the same defect is present on both sides.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub enum MeetingDiff {
+    InvalidMaster(MeetingSide),
+    UidChanged,
+    GlobalObjectIdChanged,
+    InvalidTime(MeetingSide, OccurrenceKind, usize),
+    ForeignMaster(MeetingSide, OccurrenceKind, usize),
+    Orphan(MeetingSide, OccurrenceKind, usize),
+    Duplicate(MeetingSide, OccurrenceKind, usize),
+    ExcludedOverride(MeetingSide, usize),
+    Missing {
+        side: MeetingSide,
+        kind: OccurrenceKind,
+        start_utc: String,
+    },
+}
+
+// Accept iCalendar basic UTC and explicitly zoned EWS timestamps. Do not
+// guess the timezone of a floating date or truncate fractional seconds.
+fn occurrence_utc(raw: &str) -> Option<String> {
+    let expanded;
+    let value = if raw.len() == 16 && raw.is_ascii() && raw.ends_with('Z') {
+        expanded = format!(
+            "{}-{}-{}:{}:{}",
+            &raw[..4],
+            &raw[4..6],
+            &raw[6..11],
+            &raw[11..13],
+            &raw[13..]
+        );
+        expanded.as_str()
+    } else {
+        raw
+    };
+    if value.ends_with("-00:00") {
+        return None;
+    }
+    let (civil, _, instant) = parse_rfc3339_jiff(value)?;
+    (civil.year() > 0).then(|| instant.to_string())
+}
+
+impl RecurringMeeting<'_> {
+    fn occurrences(
+        &self,
+        side: MeetingSide,
+        diffs: &mut Vec<MeetingDiff>,
+    ) -> [BTreeSet<String>; 3] {
+        use OccurrenceKind::*;
+        if !self.master.valid_master() || self.original_starts.is_empty() {
+            diffs.push(MeetingDiff::InvalidMaster(side));
+        }
+        let mut starts = BTreeSet::new();
+        for (index, raw) in self.original_starts.iter().enumerate() {
+            let Some(start) = occurrence_utc(raw) else {
+                diffs.push(MeetingDiff::InvalidTime(side, MasterStart, index));
+                continue;
+            };
+            if !starts.insert(start) {
+                diffs.push(MeetingDiff::Duplicate(side, MasterStart, index));
+            }
+        }
+        let mut overrides = BTreeSet::new();
+        let mut exclusions = BTreeSet::new();
+        for (kind, rows) in [(RecurrenceId, self.recurrence_ids), (ExDate, self.exdates)] {
+            for (index, row) in rows.iter().enumerate() {
+                if row.master != self.master {
+                    diffs.push(MeetingDiff::ForeignMaster(side, kind, index));
+                }
+                let Some(start) = occurrence_utc(row.original_start) else {
+                    diffs.push(MeetingDiff::InvalidTime(side, kind, index));
+                    continue;
+                };
+                if !starts.contains(&start) {
+                    diffs.push(MeetingDiff::Orphan(side, kind, index));
+                }
+                let inserted = if kind == ExDate {
+                    if overrides.contains(&start) {
+                        diffs.push(MeetingDiff::ExcludedOverride(side, index));
+                    }
+                    exclusions.insert(start)
+                } else {
+                    overrides.insert(start)
+                };
+                if !inserted {
+                    diffs.push(MeetingDiff::Duplicate(side, kind, index));
+                }
+            }
+        }
+        [starts, overrides, exclusions]
+    }
+
+    #[must_use]
+    pub fn compare(&self, target: &RecurringMeeting<'_>) -> Vec<MeetingDiff> {
+        use MeetingSide::*;
+        use OccurrenceKind::*;
+        let mut diffs = Vec::new();
+        if self.master.uid != target.master.uid {
+            diffs.push(MeetingDiff::UidChanged);
+        }
+        if self.master.global_object_id != target.master.global_object_id {
+            diffs.push(MeetingDiff::GlobalObjectIdChanged);
+        }
+        let source = self.occurrences(Source, &mut diffs);
+        let target = target.occurrences(Target, &mut diffs);
+        for (kind, (a, b)) in [MasterStart, RecurrenceId, ExDate]
+            .into_iter()
+            .zip(source.iter().zip(&target))
+        {
+            for (side, missing) in [(Target, a.difference(b)), (Source, b.difference(a))] {
+                diffs.extend(missing.map(|start| MeetingDiff::Missing {
+                    side,
+                    kind,
+                    start_utc: start.clone(),
+                }));
+            }
+        }
+        diffs
+    }
+}
 
 /// Local, per-folder replay position. EWS SyncState is opaque and is only
 /// compared for equality. The sequence keeps increasing across a full rescan.
@@ -94,6 +278,7 @@ pub enum ResetStatus {
 
 #[derive(Default)]
 struct Folder {
+    meeting_diffs: BTreeMap<String, Vec<MeetingDiff>>,
     watermark: Watermark,
     pending: Option<SyncPage>,
     caught_up: bool,
@@ -200,10 +385,17 @@ impl MigrationShadow {
             }
             _ => return Err(MigrationError::InvalidTransition),
         };
-        if matches!(next, Phase::Shadow | Phase::Cutover)
-            && self.folders.values().any(|folder| !folder.caught_up)
-        {
-            return Err(MigrationError::SyncIncomplete);
+        if matches!(next, Phase::Shadow | Phase::Cutover) {
+            if self.folders.values().any(|folder| !folder.caught_up) {
+                return Err(MigrationError::SyncIncomplete);
+            }
+            if self
+                .folders
+                .values()
+                .any(|folder| !folder.meeting_diffs.is_empty())
+            {
+                return Err(MigrationError::MeetingMismatch);
+            }
         }
         if matches!(next, Phase::Cutover | Phase::RolledBack) {
             self.authority_epoch = self
@@ -234,6 +426,35 @@ impl MigrationShadow {
 
     pub fn reset_status(&self, folder: &str) -> Result<ResetStatus, MigrationError> {
         Ok(self.folder(folder)?.reset)
+    }
+
+    /// Reconcile before publishing the containing page. Only a clean retry
+    /// of the same source item clears its blocker, including across rescans.
+    pub fn reconcile_meeting(
+        &mut self,
+        folder: &str,
+        source_id: &str,
+        source: &RecurringMeeting<'_>,
+        target: &RecurringMeeting<'_>,
+    ) -> Result<(), MigrationError> {
+        let folder = self.syncing_folder(folder)?;
+        if source_id.trim().is_empty() {
+            return Err(MigrationError::InvalidInventory);
+        }
+        let diffs = source.compare(target);
+        if !diffs.is_empty() {
+            folder.meeting_diffs.insert(source_id.to_owned(), diffs);
+            return Err(MigrationError::MeetingMismatch);
+        }
+        folder.meeting_diffs.remove(source_id);
+        Ok(())
+    }
+
+    pub fn meeting_diffs(
+        &self,
+        folder: &str,
+    ) -> Result<&BTreeMap<String, Vec<MeetingDiff>>, MigrationError> {
+        Ok(&self.folder(folder)?.meeting_diffs)
     }
 
     /// Stage a response against the exact cursor used to request it. Publish
@@ -336,6 +557,197 @@ mod tests {
         journal_reversible: true,
         source_checkpoint_reconciled: true,
     };
+
+    const GOID: [u8; 44] = [
+        4, 0, 0, 0, 130, 0, 224, 0, 116, 197, 183, 16, 26, 130, 224, 8, 0, 0, 0, 0, // master
+        1, 2, 3, 4, 5, 6, 7, 1, // creation time
+        0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 255, 16, 0,
+    ];
+    const MASTER: SeriesIdentity<'static> = SeriesIdentity {
+        uid: "Team-42@Example.org",
+        global_object_id: &GOID,
+    };
+    const MOVED: MeetingException<'static> = MeetingException {
+        master: MASTER,
+        original_start: "20240229T233000Z",
+    };
+    const DELETED: MeetingException<'static> = MeetingException {
+        master: MASTER,
+        original_start: "2024-03-07T23:30:00Z",
+    };
+    const SERIES: RecurringMeeting<'static> = RecurringMeeting {
+        master: MASTER,
+        original_starts: &[MOVED.original_start, DELETED.original_start],
+        recurrence_ids: &[MOVED],
+        exdates: &[DELETED],
+    };
+
+    #[test]
+    fn malformed_master_or_instance_goid_cannot_pass_even_if_copied_verbatim() {
+        for uid in ["", " ", " team@example.org", "team\n@example.org"] {
+            assert!(!SeriesIdentity { uid, ..MASTER }.valid_master());
+        }
+        for index in [0, 16, 28, 36] {
+            let mut bytes = GOID;
+            bytes[index] ^= 1;
+            let bad = RecurringMeeting {
+                master: SeriesIdentity {
+                    global_object_id: &bytes,
+                    ..MASTER
+                },
+                ..SERIES
+            };
+            assert!(bad
+                .compare(&bad)
+                .contains(&MeetingDiff::InvalidMaster(MeetingSide::Source)));
+        }
+    }
+
+    #[test]
+    fn uid_and_global_object_id_are_exact_and_block_until_reconciled() {
+        let mut run = at(Phase::InitialCopy, 4);
+        let mut other = GOID;
+        other[43] ^= 1;
+        let changed = RecurringMeeting {
+            master: SeriesIdentity {
+                uid: "team-42@example.org",
+                global_object_id: &other,
+            },
+            ..SERIES
+        };
+        let check = |run: &mut MigrationShadow, id, target: &RecurringMeeting<'_>| {
+            run.reconcile_meeting("inbox", id, &SERIES, target)
+        };
+        assert_eq!(check(&mut run, "a", &changed), Err(MeetingMismatch));
+        let diffs = &run.meeting_diffs("inbox").unwrap()["a"];
+        assert!(diffs.contains(&MeetingDiff::UidChanged));
+        assert!(diffs.contains(&MeetingDiff::GlobalObjectIdChanged));
+        check(&mut run, "b", &SERIES).unwrap();
+        assert_eq!(
+            run.transition(4, Transition::EnterShadow),
+            Err(MeetingMismatch)
+        );
+        check(&mut run, "a", &SERIES).unwrap();
+        run.transition(4, Transition::EnterShadow).unwrap();
+        assert_eq!(check(&mut run, "b", &changed), Err(MeetingMismatch));
+        assert_eq!(run.transition(4, Transition::Cutover), Err(MeetingMismatch));
+        assert_eq!(run.authority_epoch(), 4);
+        check(&mut run, "b", &SERIES).unwrap();
+        assert!(run.meeting_diffs("inbox").unwrap().is_empty());
+        run.transition(4, Transition::Cutover).unwrap();
+        assert_eq!(check(&mut run, "a", &SERIES), Err(SyncDisabled));
+    }
+
+    #[test]
+    fn matching_bad_snapshots_cannot_hide_orphans_or_foreign_masters() {
+        use MeetingSide::*;
+        use OccurrenceKind::*;
+        let bad = RecurringMeeting {
+            recurrence_ids: &[
+                MeetingException {
+                    original_start: "20240301T233000Z",
+                    ..MOVED
+                },
+                MeetingException {
+                    master: SeriesIdentity {
+                        uid: "other",
+                        ..MASTER
+                    },
+                    ..MOVED
+                },
+            ],
+            exdates: &[MeetingException {
+                master: SeriesIdentity {
+                    global_object_id: b"other",
+                    ..MASTER
+                },
+                original_start: "20240308T233000Z",
+            }],
+            ..SERIES
+        };
+        let diffs = bad.compare(&bad);
+        for side in [Source, Target] {
+            assert!(diffs.contains(&MeetingDiff::Orphan(side, RecurrenceId, 0)));
+            assert!(diffs.contains(&MeetingDiff::ForeignMaster(side, RecurrenceId, 1)));
+            assert!(diffs.contains(&MeetingDiff::ForeignMaster(side, ExDate, 0)));
+            assert!(diffs.contains(&MeetingDiff::Orphan(side, ExDate, 0)));
+        }
+    }
+
+    #[test]
+    fn normalized_utc_sets_report_each_duplicate_and_conflict() {
+        use MeetingSide::Target;
+        use OccurrenceKind::*;
+        let moved = MeetingException {
+            original_start: "2024-03-01T05:00:00+05:30",
+            ..MOVED
+        };
+        let deleted = MeetingException {
+            original_start: "2024-03-07T18:30:00.000-05:00",
+            ..DELETED
+        };
+        let equivalent = RecurringMeeting {
+            original_starts: &[deleted.original_start, moved.original_start],
+            recurrence_ids: &[moved],
+            exdates: &[deleted],
+            ..SERIES
+        };
+        assert!(SERIES.compare(&equivalent).is_empty());
+        let repeated = RecurringMeeting {
+            recurrence_ids: &[MOVED, moved],
+            exdates: &[DELETED, deleted, DELETED, moved],
+            ..SERIES
+        };
+        let diffs = SERIES.compare(&repeated);
+        assert!(diffs.contains(&MeetingDiff::Duplicate(Target, RecurrenceId, 1)));
+        assert!(diffs.contains(&MeetingDiff::Duplicate(Target, ExDate, 1)));
+        assert!(diffs.contains(&MeetingDiff::Duplicate(Target, ExDate, 2)));
+        assert!(diffs.contains(&MeetingDiff::ExcludedOverride(Target, 3)));
+        assert!(diffs.contains(&MeetingDiff::Missing {
+            side: MeetingSide::Source,
+            kind: ExDate,
+            start_utc: "2024-02-29T23:30:00Z".into(),
+        }));
+    }
+
+    #[test]
+    fn malformed_or_lost_exceptions_report_the_original_position_and_missing_instant() {
+        use MeetingSide::Target;
+        use OccurrenceKind::*;
+        for raw in [
+            "",
+            "20240307",
+            "20240307T233000",
+            "20240332T233000Z",
+            "2024-03-07T23:30:00-00:00",
+            "2024-03-07T23:30:60Z",
+        ] {
+            let target = RecurringMeeting {
+                recurrence_ids: &[],
+                exdates: &[MeetingException {
+                    original_start: raw,
+                    ..DELETED
+                }],
+                ..SERIES
+            };
+            assert_eq!(
+                SERIES.compare(&target),
+                [
+                    MeetingDiff::InvalidTime(Target, ExDate, 0),
+                    MeetingDiff::Missing {
+                        side: Target,
+                        kind: RecurrenceId,
+                        start_utc: "2024-02-29T23:30:00Z".into()
+                    },
+                    MeetingDiff::Missing {
+                        side: Target,
+                        kind: ExDate,
+                        start_utc: DELETED.original_start.into()
+                    },
+                ]
+            );
+        }
+    }
 
     fn page(through: u64, token: &str) -> SyncPage {
         SyncPage {
