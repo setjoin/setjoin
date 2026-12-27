@@ -82,8 +82,9 @@
 		return parts.length > 0 ? parts.join(', ') : null;
 	});
 	const trimmedRequestReason = $derived(requestReason.trim());
-	const showRequestTooShort = $derived(requestReason.length > 0 && trimmedRequestReason.length < 8);
-	const searchTrimmedLen = $derived(query.trim().length);
+	const reasonValid = $derived([...trimmedRequestReason].length >= 8);
+	const showRequestTooShort = $derived(requestReason.length > 0 && !reasonValid);
+	const searchTrimmedLen = $derived([...query.trim()].length);
 
 	/** The drawer is non-modal on wide screens, but becomes an overlay below
 	 * 1280px. Activate modal semantics and the shared focus trap only there. */
@@ -137,6 +138,7 @@
 		try {
 			const nextAccess = await api.getNodeAccess(targetNodeId);
 			if (reqId !== accessRequestSeq || currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+			if (nextAccess.nodeId !== String(targetNodeId)) throw new Error(t('drive.access.changedWhileEditing'));
 			access = nextAccess;
 			if (!keepDraft) resetGrant();
 		} catch (e) {
@@ -215,7 +217,7 @@
 		const currentNodeGen = nodeGen;
 		const generation = ++searchGeneration;
 		const value = query.trim();
-		if (value.length < 2) {
+		if (searchTrimmedLen < 2) {
 			subjects = [];
 			searching = false;
 			searchError = '';
@@ -332,6 +334,14 @@
 		}
 	}
 
+	async function checkedPreview(id: number, requestedBreak: boolean) {
+		const preview = await api.previewNodeInheritance(id, requestedBreak);
+		if (preview.nodeId !== String(id) || preview.spaceId !== access?.spaceId || preview.requestedBreak !== requestedBreak) {
+			throw new Error(t('drive.access.changedWhileEditing'));
+		}
+		return preview;
+	}
+
 	async function previewInheritance(value: boolean) {
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
@@ -340,7 +350,7 @@
 		inheritancePreview = null;
 		inheritancePreviewRequestedBreak = value;
 		try {
-			const preview = await api.previewNodeInheritance(targetNodeId, value);
+			const preview = await checkedPreview(targetNodeId, value);
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			inheritancePreview = preview;
 		} catch (e) {
@@ -375,7 +385,7 @@
 				await load(true);
 				if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 				try {
-					const refreshed = await api.previewNodeInheritance(targetNodeId, requestedBreak);
+					const refreshed = await checkedPreview(targetNodeId, requestedBreak);
 					if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 					inheritancePreview = refreshed;
 				} catch {
@@ -390,10 +400,10 @@
 	}
 
 	async function submitRequest() {
-		if (!access || !$user?.userId || requestReason.trim().length < 8) return;
+		if (!access || !$user?.userId || requesting || !reasonValid) return;
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
-		const reason = requestReason.trim();
+		const reason = trimmedRequestReason;
 		const userId = String($user.userId);
 		requesting = true;
 		mutationError = '';
@@ -507,7 +517,7 @@
 					</div>
 				{/if}
 				{#if explainOpen}<div class="nad-explain">{#if access.sources.length === 0}<p>{t('drive.access.noSource')}</p>{:else}<ul>{#each access.sources as source, i (`${source.capability}-${source.sourceKind}-${i}`)}<li><strong>{t(`drive.access.capability.${source.capability}`)}</strong><span>{t(`drive.access.source.${source.sourceKind}`)}</span></li>{/each}</ul>{/if}</div>{/if}
-				{#if requestOpen}<div class="nad-form"><p class="nad__request-summary">{t('drive.access.requestSummary', { name: node.name })}</p><Input label={t('drive.access.requestReason')} bind:value={requestReason} minlength={8} maxlength={1000} />{#if showRequestTooShort}<p class="nad__status" role="status">{t('drive.access.requestReasonTooShort')}</p>{/if}{#if mutationError}<p class="nad__error-text" role="alert">{mutationError}</p>{/if}<Button variant="primary" disabled={requesting || trimmedRequestReason.length < 8} onclick={submitRequest}>{requesting ? t('common.loading') : t('drive.access.submitRequest')}</Button></div>{/if}
+				{#if requestOpen}<div class="nad-form"><p class="nad__request-summary">{t('drive.access.requestSummary', { name: node.name })}</p><Input label={t('drive.access.requestReason')} bind:value={requestReason} minlength={8} maxlength={1000} />{#if showRequestTooShort}<p class="nad__status" role="status">{t('drive.access.requestReasonTooShort')}</p>{/if}{#if mutationError}<p class="nad__error-text" role="alert">{mutationError}</p>{/if}<Button variant="primary" disabled={requesting || !reasonValid} onclick={submitRequest}>{requesting ? t('common.loading') : t('drive.access.submitRequest')}</Button></div>{/if}
 			</section>
 		</div>
 	{/if}

@@ -7466,10 +7466,14 @@ const de: Record<string, string> = {
     "Das Entfernen dieser {level}-Überschreibung kann den Zugriff erweitern, falls eine Gruppen-, Abteilungs- oder Organisationsvorgabe gilt.",
   "admin.sharing.delete_confirm_user_note": "Benutzer: {email}",
   "admin.sharing.delete_confirm_action": "Entfernen bestätigen",
+  "admin.sharing.fallback":
+    "Dieselbe Zielgruppe nach dem Entfernen — {fallback}. Andere Zielgruppen und direkte Freigaben können den Zugriff beeinflussen.",
   "admin.sharing.deleted_reread":
-    "Regel entfernt. Autoritative Liste aktualisiert ({count} verbleibende passende Standards).",
-  "admin.sharing.deleted_reread_none":
-    "Regel entfernt. Autoritative Liste aktualisiert (in diesem Bereich keine passenden Standards mehr; niedrigere Standards oder explizite Freigaben können weiterhin gelten).",
+    "Regel entfernt. Erneut geprüft für {audience} — {fallback}. Andere Zielgruppen und direkte Freigaben können ebenfalls gelten.",
+  "admin.sharing.removed":
+    "Regel entfernt. Prüfen Sie die aktualisierten Standards für jeden Eigentümer.",
+  "admin.sharing.unverified":
+    "Entfernung nicht bestätigt. Aktualisieren und prüfen Sie die Regeln erneut.",
   "admin.sharing.deleted_reread_failed":
     "Regel entfernt, aber das Aktualisieren der autoritativen Liste ist fehlgeschlagen. Vor Annahmen zum effektiven Zugriff neu laden.",
   "admin.sharing.audit.clear_filter": "Identitätsfilter entfernen",
@@ -7984,7 +7988,7 @@ const de: Record<string, string> = {
   "drive.access.requestSummary":
     'Download-Zugriff auf „{name}" wird angefordert (nur dieses Element, 60 Minuten). Ein geschäftlicher Grund mit mindestens 8 Zeichen ist erforderlich.',
   "drive.access.requestReasonTooShort":
-    "Geben Sie mindestens 8 Zeichen (ohne Leerzeichen) ein, um die Anfrage zu senden.",
+    "Geben Sie mindestens 8 Zeichen ohne führende und abschließende Leerzeichen ein.",
   "drive.access.inheritancePreviewFailed":
     "Vererbungsänderung konnte nicht als Vorschau geladen werden.",
   "drive.access.people": "Personen mit Zugriff",
@@ -8329,7 +8333,7 @@ const de: Record<string, string> = {
   // ── P6 Task 13: Namenssuche ──────────────────────────────────────────────
   "drive.search.label": "Dateien durchsuchen",
   "drive.search.placeholder": "Nach Name suchen…",
-  "drive.search.scope.all": "Alle Bereiche",
+  "drive.search.scope.all": "Alle zugänglichen Bereiche",
   "drive.search.scope.label": "Suchbereich",
   "drive.search.scope.current": "Aktueller Bereich: {name}",
   "drive.search.scope.showing": "Ergebnisse aus: {scope}",

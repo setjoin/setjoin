@@ -103,7 +103,9 @@ describe('admin sharing console', () => {
 	});
 
 	it('delete confirms with precedence/broaden warning, cancels cleanly, then fires DELETE and re-reads defaults', async () => {
-		const calls = stubFetch();
+		clearToasts();
+		const rules = [...DEFAULTS];
+		const calls = stubFetch(rules);
 		await renderAsUser(SharingPage, {}, { isAdmin: true });
 		setSharingPerms();
 		await waitFor(() => expect(screen.getByText(/Whole domain — test.local/)).toBeTruthy());
@@ -113,6 +115,7 @@ describe('admin sharing console', () => {
 		expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
 		const dialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
 		expect(dialog.textContent).toContain('rule #11');
+		expect(dialog.textContent).toContain('Same audience after removal — None');
 		expect(dialog.textContent).toContain('may broaden access');
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
@@ -122,6 +125,7 @@ describe('admin sharing console', () => {
 		const getsBeforeConfirm = calls.filter((c) => c.method === 'GET' && c.url.includes('/api/admin/sharing/defaults')).length;
 		await fireEvent.click(screen.getByLabelText('Delete default'));
 		const confirmDialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
+		rules.pop();
 		await fireEvent.click(confirmDialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
 		await waitFor(() => {
 			expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/api/admin/sharing/defaults/11'))).toBe(true);
@@ -129,6 +133,16 @@ describe('admin sharing console', () => {
 		await waitFor(() => {
 			expect(calls.filter((c) => c.method === 'GET' && c.url.includes('/api/admin/sharing/defaults')).length).toBeGreaterThan(getsBeforeConfirm);
 		});
+	});
+
+	it('does not verify removal if the same rule returns on reread', async () => {
+		clearToasts();
+		stubFetch();
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await fireEvent.click(await screen.findByLabelText('Delete default'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm removal' }));
+		await waitFor(() => expect(toasts.some(item => item.message.includes('Could not verify removal'))).toBe(true));
 	});
 
 	it('warns when deleting a user none override may broaden access and re-reads oversight', async () => {
@@ -140,13 +154,15 @@ describe('admin sharing console', () => {
 			ownerLabel: 'alice@test.local',
 			level: 'none'
 		};
-		const calls = stubFetch([DEFAULTS[0], userOverride], {
+		clearToasts();
+		const rules = [DEFAULTS[0], userOverride];
+		const calls = stubFetch(rules, {
 			users: [{ id: 42, email: 'alice@test.local', displayName: 'Alice' }],
 			oversight: {
 				userId: 42,
 				email: 'alice@test.local',
 				displayName: 'Alice',
-				defaults: [DEFAULTS[0], userOverride],
+				defaults: rules,
 				calendarGrants: [],
 				delegates: []
 			}
@@ -163,10 +179,14 @@ describe('admin sharing console', () => {
 		const dialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
 		expect(dialog.textContent).toContain('may broaden access');
 		expect(dialog.textContent).toContain('alice@test.local');
+		expect(dialog.textContent).toContain('Same audience after removal — Whole domain');
+		expect(dialog.textContent).toContain('Free-busy');
+		rules.splice(0, 2, { ...DEFAULTS[0], level: 'read' });
 		const oversightGetsBefore = calls.filter((c) => c.url.includes('/api/admin/sharing/users/42')).length;
 		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
 		await waitFor(() => expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/api/admin/sharing/defaults/12'))).toBe(true));
 		await waitFor(() => expect(calls.filter((c) => c.url.includes('/api/admin/sharing/users/42')).length).toBeGreaterThan(oversightGetsBefore));
+		await waitFor(() => expect(toasts.some(item => item.message.includes('Full detail'))).toBe(true));
 	});
 
 	it('shows honest reread-failed toast when post-delete defaults reread fails', async () => {

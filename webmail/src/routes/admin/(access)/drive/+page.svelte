@@ -194,11 +194,21 @@
 		void loadLocks();
 	}
 
+	function activeLock(lock: DriveLockRow) {
+		const now = Date.now();
+		return Number.isSafeInteger(lock.nodeId) && lock.nodeId > 0 &&
+			Number.isSafeInteger(lock.holderId) && lock.holderId > 0 &&
+			Date.parse(lock.acquiredAt) <= now && now < Date.parse(lock.expiresAt);
+	}
+
 	async function confirmBreak() {
 		const target = breakTarget;
 		if (!canView || !canManage || !target || loading || !locksVerified || locksError || locksUnavailableError || unavailableError) return;
 		if (selectedSpace === null || spaceId === null || selectedSpace.id !== spaceId) return;
-		if (!locks.some((lock) => lock.nodeId === target.nodeId)) return;
+		if (!locks.includes(target) || !activeLock(target)) {
+			await loadLocks();
+			return;
+		}
 		const targetSpaceId = spaceId;
 		const generation = lockRequestSeq;
 		breakTarget = null;
@@ -351,7 +361,7 @@
 									{formatDateTime(lock.expiresAt)}
 								{:else if col.key === 'actions'}
 									{#if canManage}
-										<Button variant="ghost" size="sm" onclick={() => (breakTarget = lock)}>
+										<Button variant="ghost" size="sm" disabled={!activeLock(lock)} onclick={() => (breakTarget = lock)}>
 											{t('drive.admin.lockList.break')}
 										</Button>
 									{/if}

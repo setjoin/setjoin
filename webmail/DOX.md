@@ -1315,6 +1315,16 @@ capabilities, named grants and explicit link recipients. Lock selection, audit
 identity and sharing fallback checks use current observations.
 
 Drive stays default-OFF. This model performs no writes or cache deletion.
+
+In the UI, `DriveApp` discards late shared and historical listings on navigation.
+`NodeAccessDrawer` checks the node, space and direction before showing inheritance
+impact. Count Unicode code points after trimming the access request reason.
+Admin Drive checks the selected checkout and its lifetime again at confirmation.
+Admin Sharing compares defaults for the same audience before and after removal.
+Personal rules use the owner's oversight projection. Organization rules show the
+domain baseline. Other audiences and explicit grants still require server resolution.
+The DriveApp, NodeAccessDrawer, drive-admin and sharing-admin component tests
+cover these transitions.
 Live server authorization, revocation and fallback behavior, UI integration,
 keyboard and touch access, narrow layouts and browser E2E verification remain pending.
 

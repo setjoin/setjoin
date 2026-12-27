@@ -7297,10 +7297,14 @@ const en: Record<string, string> = {
     "Removing this {level} override may broaden access if a group, department, or org default applies.",
   "admin.sharing.delete_confirm_user_note": "User: {email}",
   "admin.sharing.delete_confirm_action": "Confirm removal",
+  "admin.sharing.fallback":
+    "Same audience after removal — {fallback}. Other matching audiences and direct grants may affect individual access.",
   "admin.sharing.deleted_reread":
-    "Rule removed. Refreshed authoritative list ({count} remaining matching defaults).",
-  "admin.sharing.deleted_reread_none":
-    "Rule removed. Refreshed authoritative list (no matching defaults remain at this scope; lower-precedence defaults or explicit grants may still apply).",
+    "Rule removed. Rechecked {audience} — {fallback}. Other audiences and direct grants may also apply.",
+  "admin.sharing.removed":
+    "Rule removed. Review the refreshed defaults for each owner.",
+  "admin.sharing.unverified":
+    "Could not verify removal. Refresh the rules and check again.",
   "admin.sharing.deleted_reread_failed":
     "Rule removed, but refreshing the authoritative list failed. Reload before assuming effective access.",
   "admin.sharing.audit.clear_filter": "Clear identity filter",
@@ -7794,7 +7798,7 @@ const en: Record<string, string> = {
   "drive.access.requestSummary":
     'Requesting download access to "{name}" (this item only, 60 minutes). A business reason of at least 8 characters is required.',
   "drive.access.requestReasonTooShort":
-    "Enter at least 8 non-space characters to submit your request.",
+    "Enter at least 8 characters after trimming leading and trailing spaces.",
   "drive.access.inheritancePreviewFailed":
     "Could not preview inheritance change.",
   "drive.access.people": "People with access",
@@ -8119,7 +8123,7 @@ const en: Record<string, string> = {
   // ── P6 Task 13: name search ──────────────────────────────────────────────
   "drive.search.label": "Search files",
   "drive.search.placeholder": "Search by name…",
-  "drive.search.scope.all": "All spaces",
+  "drive.search.scope.all": "All accessible spaces",
   "drive.search.scope.label": "Search scope",
   "drive.search.scope.current": "Current space: {name}",
   "drive.search.scope.showing": "Results from: {scope}",

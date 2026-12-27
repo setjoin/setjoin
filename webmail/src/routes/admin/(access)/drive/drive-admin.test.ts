@@ -34,8 +34,8 @@ function lockRow(overrides: Partial<DriveLockRow> = {}): DriveLockRow {
 		holderName: 'Bob',
 		mode: 'hard',
 		branchId: null,
-		acquiredAt: '2026-07-10T07:00:00Z',
-		expiresAt: '2026-07-10T15:00:00Z',
+		acquiredAt: new Date(Date.now() - 60000).toISOString(),
+		expiresAt: new Date(Date.now() + 60000).toISOString(),
 		deviceLabel: null,
 		...overrides,
 	};
@@ -92,6 +92,20 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 		await renderWithPerms(['drive.view']);
 		await waitFor(() => expect(screen.getByText('report.docx')).toBeInTheDocument());
 		expect(screen.queryByRole('button', { name: t('drive.admin.lockList.break') })).not.toBeInTheDocument();
+	});
+
+	it('refreshes instead of breaking a checkout that expired during confirmation', async () => {
+		const lock = lockRow();
+		listSpacesAdmin.mockResolvedValue(SPACES);
+		listLocks.mockResolvedValueOnce({ locks: [lock] }).mockResolvedValue({ locks: [] });
+		await renderWithPerms(['drive.view', 'drive.manage']);
+		const name = t('drive.admin.lockList.break');
+		await fireEvent.click(await screen.findByRole('button', { name }));
+		vi.spyOn(Date, 'now').mockReturnValue(Date.parse(lock.expiresAt));
+		await fireEvent.click(screen.getAllByRole('button', { name })[1]);
+		expect(unlockFile).not.toHaveBeenCalled();
+		expect(listLocks).toHaveBeenCalledTimes(2);
+		expect(listLocks).toHaveBeenLastCalledWith(1);
 	});
 
 	it('breaking a checkout confirms then calls unlockFile with break:true', async () => {

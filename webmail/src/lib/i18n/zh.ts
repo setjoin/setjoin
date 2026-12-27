@@ -7008,10 +7008,14 @@ const zh: Record<string, string> = {
     "如果存在适用的组、部门或组织默认规则，移除此 {level} 覆盖可能会扩大访问范围。",
   "admin.sharing.delete_confirm_user_note": "用户：{email}",
   "admin.sharing.delete_confirm_action": "确认移除",
+  "admin.sharing.fallback":
+    "移除后，同一受众的默认权限为 {fallback}。其他匹配的受众规则和直接授权也可能影响个人权限。",
   "admin.sharing.deleted_reread":
-    "规则已移除。已重新读取权威列表（剩余 {count} 条匹配默认规则）。",
-  "admin.sharing.deleted_reread_none":
-    "规则已移除。已重新读取权威列表（该范围内无剩余匹配默认规则；更低优先级默认规则或显式授权仍可能生效）。",
+    "规则已移除。已复核 {audience} 的默认权限为 {fallback}。其他受众规则和直接授权也可能生效。",
+  "admin.sharing.removed":
+    "规则已移除。请在刷新后的列表中核对各所有者的默认权限。",
+  "admin.sharing.unverified":
+    "未能核实规则已移除。请刷新规则并重新核对。",
   "admin.sharing.deleted_reread_failed":
     "规则已移除，但重新读取权威列表失败。在刷新确认前请勿假定当前有效权限。",
   "admin.sharing.audit.clear_filter": "清除身份筛选",
@@ -7484,7 +7488,7 @@ const zh: Record<string, string> = {
   "drive.access.requestSummary":
     '正在申请"{name}"的下载权限（仅此项目，60 分钟）。需填写至少 8 个字符的业务原因。',
   "drive.access.requestReasonTooShort":
-    "请输入至少 8 个非空白字符后再提交申请。",
+    "去除首尾空白后，理由至少需要 8 个字符。",
   "drive.access.inheritancePreviewFailed": "无法预览继承变更。",
   "drive.access.people": "有权访问的人员",
   "drive.access.direct": "直接权限",
@@ -7793,7 +7797,7 @@ const zh: Record<string, string> = {
   // ── P6 任务13：文件名搜索 ────────────────────────────────────────────────
   "drive.search.label": "搜索文件",
   "drive.search.placeholder": "按名称搜索…",
-  "drive.search.scope.all": "全部空间",
+  "drive.search.scope.all": "全部可访问空间",
   "drive.search.scope.label": "搜索范围",
   "drive.search.scope.current": "当前空间：{name}",
   "drive.search.scope.showing": "结果范围：{scope}",

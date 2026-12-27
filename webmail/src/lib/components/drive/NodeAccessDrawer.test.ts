@@ -313,8 +313,19 @@ describe('NodeAccessDrawer', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Request access' }));
 		expect(screen.getByText(/Roadmap\.docx.*60 minutes/)).toBeTruthy();
 		await fireEvent.input(screen.getByLabelText('Business reason'), { target: { value: '   abc   ' } });
-		expect(screen.getByText('Enter at least 8 non-space characters to submit your request.')).toBeTruthy();
-		expect((screen.getByRole('button', { name: 'Submit request' }) as HTMLButtonElement).disabled).toBe(true);
+		expect(screen.getByText('Enter at least 8 characters after trimming leading and trailing spaces.')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Submit request' })).toBeDisabled();
+		await fireEvent.input(screen.getByLabelText('Business reason'), { target: { value: '  abcdef😀  ' } });
+		expect(screen.getByRole('button', { name: 'Submit request' })).toBeDisabled();
+	});
+
+	it('rejects an inheritance preview for a different node', async () => {
+		h.previewInheritance.mockResolvedValueOnce({ nodeId: '13', spaceId: '7', requestedBreak: true, epoch: '8' });
+		render(NodeAccessDrawer, { node, onClose: vi.fn() });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Stop inheriting' }));
+		await screen.findByRole('alert');
+		expect(screen.queryByRole('dialog', { name: 'Stop inheriting' })).toBeNull();
+		expect(h.setInheritance).not.toHaveBeenCalled();
 	});
 
 	it('surfaces initial inheritance preview failure inline with retry and clears stale preview', async () => {
