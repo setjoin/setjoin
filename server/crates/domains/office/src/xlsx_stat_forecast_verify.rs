@@ -107,6 +107,9 @@ fn check_range(cells: &[CellValue]) -> Result<(), &str> {
         return Err(VALUE);
     }
     for cell in cells {
+        if matches!(cell, CellValue::Number(n) if !n.is_finite()) {
+            return Err(NUM);
+        }
         if let CellValue::Error(error) = cell {
             return Err(if is_supported_error(error) {
                 error
@@ -131,15 +134,20 @@ fn scalar(cell: &CellValue) -> Result<f64, &str> {
     match cell {
         CellValue::Empty => Ok(0.0),
         CellValue::Boolean(flag) => Ok(if *flag { 1.0 } else { 0.0 }),
-        CellValue::Text(text) if text.len() <= 3 * MAX_TEXT_UNITS => {
+        CellValue::Text(text) => {
+            if text.encode_utf16().nth(MAX_TEXT_UNITS).is_some() {
+                return Err(VALUE);
+            }
             let text = text.trim();
             let percent = text.strip_suffix('%');
             let value = percent
                 .unwrap_or(text)
                 .trim()
                 .parse::<f64>()
-                .map_err(|_| VALUE)?;
-            finite(if percent.is_some() {
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or(VALUE)?;
+            Ok(if percent.is_some() {
                 value / 100.0
             } else {
                 value
@@ -366,8 +374,8 @@ mod tests {
         assert_eq!(Slope(&y, &x).evaluate(), Err("#REF!"));
         assert_eq!(Rsq(&[], &x).evaluate(), Err("#DIV/0!"));
         let bad = [N(f64::NAN)];
-        assert_eq!(Correl(&bad, &[]).evaluate(), Err("#N/A"));
-        assert_eq!(Intercept(&bad, &bad).evaluate(), Err("#DIV/0!"));
+        assert_eq!(Correl(&bad, &[]).evaluate(), Err("#NUM!"));
+        assert_eq!(Intercept(&bad, &bad).evaluate(), Err("#NUM!"));
         assert_eq!(
             ForecastLinear(&N(1.0), &[Empty], &[Empty, Empty]).evaluate(),
             Err("#N/A")
@@ -417,6 +425,43 @@ mod tests {
         ] {
             assert!(formula.verify(&[Error("#DIV/0!".into())]));
             assert!(!formula.verify(&[Error("#NUM!".into())]));
+        }
+    }
+
+    #[test]
+    fn scalar_rejects_non_finite_text() {
+        for text in ["NaN", "inf", "-inf", "infinity", "inf%"] {
+            assert_eq!(scalar(&Text(text.into())), Err("#VALUE!"), "{text}");
+        }
+    }
+
+    #[test]
+    fn scalar_limits_utf16_units_before_trimming() {
+        let at_limit = "\u{3000}".repeat(MAX_TEXT_UNITS - 1) + "1";
+        assert_eq!(scalar(&Text(at_limit)), Ok(1.0));
+        for spaces in [MAX_TEXT_UNITS, 32_768] {
+            assert_eq!(scalar(&Text(" ".repeat(spaces) + "1")), Err("#VALUE!"));
+        }
+    }
+
+    #[test]
+    fn non_finite_numbers_fail_before_pair_filtering() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let numbers = [N(1.0), N(2.0), N(bad)];
+            for other in [Empty, Text("x".into()), Boolean(true)] {
+                let mixed = [N(3.0), N(5.0), other];
+                for (y, x) in [(&numbers, &mixed), (&mixed, &numbers)] {
+                    for formula in [
+                        Slope(y, x),
+                        Intercept(y, x),
+                        Rsq(y, x),
+                        Correl(y, x),
+                        ForecastLinear(&N(4.0), y, x),
+                    ] {
+                        assert_eq!(formula.evaluate(), Err("#NUM!"), "{formula:?}");
+                    }
+                }
+            }
         }
     }
 
