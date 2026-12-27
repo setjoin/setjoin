@@ -2,6 +2,8 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { identitySections } from '$lib/components/admin/identity/sections';
 	import { page } from '$app/state';
 	import {
 		adminAuthMethodList, adminAuthMethodUpdate,
@@ -44,7 +46,7 @@
 	let testingConn = $state(false);
 	let testResult = $state<{ ok: boolean; msg: string } | null>(null);
 
-	let activeTab = $state('auth');
+	let activeTab = $derived(page.url?.searchParams?.get('section') === 'overview' ? 'overview' : 'auth');
 	let showAdvanced = $state(false);
 	let showConflicts = $state(false);
 	let bulkConflictDecision = $state<'accept_remote' | 'keep_local' | null>(null);
@@ -444,11 +446,16 @@
 		{ id: 'groups', label: t('identity.page.tabGroups') },
 	]);
 
-	const AUTH_COLUMNS = $derived<TableColumn[]>([
-		{ key: 'name', label: t('identity.page.colMethod'), sortable: false },
-		{ key: 'priority', label: t('identity.page.colPriority'), sortable: false },
-		{ key: 'enabled', label: t('identity.page.colEnabled'), sortable: false },
-	]);
+	function selectTask(event: Event & { currentTarget: HTMLSelectElement }) {
+		const select = event.currentTarget;
+		const section = identitySections().find((item) => item.id === select.value);
+		if (section && section.id !== 'overview') {
+			select.value = activeTab;
+			void goto(section.href);
+			return;
+		}
+		onTabChange(select.value);
+	}
 
 	const CONFLICT_COLUMNS = $derived<TableColumn[]>([
 		{ key: 'email', label: t('identity.page.colUser'), sortable: false },
@@ -491,7 +498,15 @@
 		</div>
 	{/if}
 
-	<Tabs items={tabItems} active={activeTab} onChange={onTabChange} />
+	<div class="desktop-tasks"><Tabs items={tabItems} active={activeTab} onChange={onTabChange} /></div>
+	<div class="mobile-tasks">
+		<Select label={t('identity.console.sections')} value={activeTab} onchange={selectTask}>
+			{#each tabItems as item (item.id)}<option value={item.id}>{item.label}</option>{/each}
+			{#each identitySections() as section (section.id)}
+				{#if section.id !== 'overview'}<option value={section.id}>{section.label}</option>{/if}
+			{/each}
+		</Select>
+	</div>
 
 	{#if !canWrite}
 		<div class="alert alert-info" role="status">{t('identity.page.readOnlyPage')}</div>
@@ -507,16 +522,14 @@
 			{#if authMethods.length === 0}
 				<EmptyState title={t('identity.page.noAuthMethods')} />
 			{:else}
-				{@const rows = authMethods as unknown as Record<string, unknown>[]}
-				<Table columns={AUTH_COLUMNS} rows={rows}>
-					{#snippet cell(row, col)}
-						{@const m = row as unknown as AuthMethod}
-						{#if col.key === 'name'}<span class="sj-bold">{m.name}</span>
-						{:else if col.key === 'priority'}{m.priority}
-						{:else if col.key === 'enabled'}<Switch bind:checked={m.enabled} label="" aria-label={t('identity.page.authSwitchLabel', { name: m.name })} onchange={(e) => toggleAuthMethod(m, e.currentTarget.checked)} disabled={!canWrite || !!authBusy[m.slug]} />
-						{/if}
-					{/snippet}
-				</Table>
+				<ul class="auth-methods">
+					{#each authMethods as m (m.slug)}
+						<li>
+							<div><strong>{m.name}</strong><small>{t('identity.page.colPriority')} {m.priority}</small></div>
+							<Switch bind:checked={m.enabled} label={m.enabled ? t('identity.console.on') : t('identity.console.off')} aria-label={t('identity.page.authSwitchLabel', { name: m.name })} onchange={(e) => toggleAuthMethod(m, e.currentTarget.checked)} disabled={!canWrite || !!authBusy[m.slug]} />
+						</li>
+					{/each}
+				</ul>
 			{/if}
 		</Card>
 
@@ -836,11 +849,20 @@
 {/if}
 
 <style>
-	.sj-page { max-width: 980px; }
+	.sj-page { max-width: 980px; min-width: 0; }
+	.auth-methods { list-style: none; padding: 0; margin: 0; }
+	.auth-methods li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); padding: var(--space-3); overflow-wrap: anywhere; }
+	.auth-methods li + li { border-top: 1px solid var(--border-subtle); }
+	.auth-methods small { display: block; color: var(--text-caption); }
+	.mobile-tasks { display: none; }
+
+	@media (max-width: 680px) {
+		.desktop-tasks { display: none; }
+		.mobile-tasks { display: block; }
+	}
 	.sj-page-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
 	.sj-page-head-left { flex: 1 1 260px; min-width: 0; }
 	.sj-page-head-left h1 { margin: 0; font-size: clamp(20px, 16px + 1.2vw, 24px); font-weight: 600; letter-spacing: var(--tracking-display); color: var(--text-primary); }
-	.sj-bold { font-weight: 500; }
 	.sj-muted { font-size: var(--text-sm); color: var(--text-tertiary); margin-left: 12px; }
 	.sj-ad-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
 	.sj-check-row { display: flex; gap: 16px; margin-bottom: 12px; flex-wrap: wrap; }

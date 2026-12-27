@@ -42,6 +42,7 @@ export interface EffectiveCapabilitiesPayload {
   offline?: unknown;
   apps: Partial<Record<AppId, boolean>>;
   features: {
+    assist?: boolean;
     device_lockdown?: boolean;
     external_labels?: boolean;
     guest_accounts?: boolean;
@@ -304,6 +305,7 @@ export interface Email {
   threadId?: string;
   mailboxIds: Record<string, boolean>;
   from?: EmailAddress[];
+  sender?: EmailAddress[] | null;
   to?: EmailAddress[];
   cc?: EmailAddress[];
   bcc?: EmailAddress[];

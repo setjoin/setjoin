@@ -750,7 +750,7 @@ describe('/admin/agent-access governance page', () => {
 		expect([...savedScopes].sort()).toEqual(['calendar:read', 'mail:write_local']);
 	});
 
-	it('keeps a stable accessible switch name, links the default-off consequence description, and toggles once', async () => {
+	it('distinguishes a disabled switch from the fresh-install default and keeps its name when toggled', async () => {
 		const { container } = render(AgentAccessAdminPage);
 		await waitFor(() => {
 			expect(container.querySelector('[data-agent-feature-toggle]')).toBeTruthy();
@@ -764,6 +764,8 @@ describe('/admin/agent-access governance page', () => {
 		expect(description).toBeVisible();
 		expect(description.id).not.toBe('');
 		expect(featureSwitch).toHaveAttribute('aria-describedby', description.id);
+		expect(featureSwitch).toHaveAccessibleDescription(/new installations start with agent access on/i);
+		expect(description).toHaveTextContent(/cancels all open confirmation requests/i);
 		expect(screen.getByText('Disabled')).toBeTruthy();
 
 		await fireEvent.click(featureSwitch);

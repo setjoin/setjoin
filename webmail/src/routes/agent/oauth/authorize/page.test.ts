@@ -26,6 +26,7 @@ const mocks = await vi.hoisted(async () => {
 			totp_enabled: false,
 		}),
 		authenticated: writable(true),
+		firstEnabledApp: writable('/inbox'),
 		authInitializing: writable(false),
 		authGeneration: writable(1),
 		authIdentity: (v: Pick<AuthUser, 'email' | 'userId'>): string =>
@@ -35,6 +36,11 @@ const mocks = await vi.hoisted(async () => {
 
 vi.mock('$app/state', () => ({
 	page: mocks.page,
+}));
+
+vi.mock('$lib/stores/session', async (original) => ({
+	...await original<typeof import('$lib/stores/session')>(),
+	firstEnabledApp: mocks.firstEnabledApp,
 }));
 
 vi.mock('$app/navigation', () => ({
@@ -131,6 +137,7 @@ describe('/agent/oauth/authorize consent page', () => {
 	beforeEach(() => {
 		localStorage.setItem('locale', 'en');
 		mocks.goto.mockReset();
+		mocks.firstEnabledApp.set('/inbox');
 		mocks.clearLocalAuthSession.mockReset();
 		mocks.beginMFAReauth.mockReset();
 		mocks.fetchPasskeyCredentials.mockReset().mockResolvedValue([]);
@@ -223,6 +230,8 @@ describe('/agent/oauth/authorize consent page', () => {
 				'http://127.0.0.1:4199/callback?code=sjc_test123&state=st-ui-1',
 			);
 		});
+		expect(screen.getByRole('status')).toHaveTextContent('Authorization granted');
+		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeDisabled();
 	});
 
 	it('redirects with access_denied when user clicks Deny', async () => {
@@ -236,6 +245,65 @@ describe('/agent/oauth/authorize consent page', () => {
 		expect(assignSpy).toHaveBeenCalledWith(
 			'http://127.0.0.1:4199/callback?error=access_denied&state=st-ui-1',
 		);
+		expect(screen.getByRole('status')).toHaveTextContent('Authorization denied');
+		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeDisabled();
+	});
+
+	it('reports cancellation of step-up without redirecting or granting consent', async () => {
+		mocks.httpRequest.mockImplementation(async (_path: string, opts?: RequestOptions) =>
+			isGet(opts) ? json(PREVIEW_OK) : json({ type: 'reauth_required' }, 403)
+		);
+		render(OAuthAuthorizePage);
+		await fireEvent.click(await screen.findByTestId('agent-oauth-approve-btn'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+		expect(screen.getByRole('status')).toHaveTextContent('Verification cancelled');
+		expect(mocks.httpRequest).toHaveBeenCalledTimes(2);
+		expect(assignSpy).not.toHaveBeenCalled();
+	});
+
+	it('returns to consent after dismissing a passkey-only prompt', async () => {
+		mocks.fetchPasskeyCredentials.mockResolvedValueOnce([{ uv_capable: true }]);
+		mocks.provePossessionWebAuthn.mockRejectedValueOnce(new Error('Dismissed'));
+		mocks.httpRequest.mockResolvedValueOnce(json(PREVIEW_OK))
+			.mockResolvedValueOnce(json({ type: 'reauth_required' }, 403));
+		render(OAuthAuthorizePage);
+		await fireEvent.click(await screen.findByTestId('agent-oauth-approve-btn'));
+		await fireEvent.click(await screen.findByTestId('mfa-reauth-passkey'));
+		expect(await screen.findByText('Dismissed')).toBeVisible();
+		expect(screen.getByTestId('agent-oauth-deny-btn')).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		expect(screen.queryByTestId('mfa-reauth-form')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Verification cancelled');
+		expect(screen.getByTestId('agent-oauth-deny-btn')).toBeEnabled();
+		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeEnabled();
+		expect(mocks.httpRequest).toHaveBeenCalledTimes(2);
+		expect(assignSpy).not.toHaveBeenCalled();
+	});
+
+	it('requires reopening an unsafe login continuation', async () => {
+		mocks.page.url.searchParams.set('state', 's'.repeat(4096));
+		mocks.authenticated.set(false);
+		render(OAuthAuthorizePage);
+		await fireEvent.click(await screen.findByTestId('agent-oauth-sign-in-btn'));
+		expect(mocks.goto).toHaveBeenCalledWith('/?returnInvalid=1');
+		expect(mocks.httpRequest).not.toHaveBeenCalled();
+	});
+
+	it.each(['offline', 'timeout', 502, 504])('locks both decisions on %s during approval', async (reason) => {
+		mocks.httpRequest.mockResolvedValueOnce(json(PREVIEW_OK));
+		if (typeof reason === 'number') {
+			mocks.httpRequest.mockResolvedValueOnce(problem(reason, 'Gateway failure'));
+		} else {
+			mocks.httpRequest.mockRejectedValueOnce(
+				reason === 'timeout' ? new DOMException('timeout', 'AbortError') : new TypeError('offline'),
+			);
+		}
+		render(OAuthAuthorizePage);
+		await fireEvent.click(await screen.findByTestId('agent-oauth-approve-btn'));
+		expect(await screen.findByTestId('agent-oauth-outcome-unknown')).toBeVisible();
+		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeDisabled();
+		expect(screen.getByTestId('agent-oauth-deny-btn')).toBeDisabled();
+		expect(assignSpy).not.toHaveBeenCalled();
 	});
 
 	it('renders disabled state when feature.agent_access is OFF', async () => {
@@ -416,7 +484,7 @@ describe('/agent/oauth/authorize consent page', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Back to Inbox' }));
 
-		expect(mocks.goto).toHaveBeenCalledWith('/');
+		expect(mocks.goto).toHaveBeenCalledWith('/inbox');
 		expect(getCount).toBe(1);
 	});
 
@@ -589,21 +657,7 @@ describe('/agent/oauth/authorize consent page', () => {
 	it('renders a clear unknown-outcome receipt when approval returns 503 operation outcome unknown', async () => {
 		const http: HttpRequestMock = async (_path, opts) => {
 			if (isGet(opts)) return json(PREVIEW_OK);
-			return new Response(
-				JSON.stringify({
-					type: 'about:blank',
-					title: 'Service Unavailable',
-					status: 503,
-					detail: 'operation outcome unknown',
-				}),
-				{
-					status: 503,
-					headers: {
-						'Content-Type': 'application/problem+json',
-						'x-operation-id': 'op-oauth-896',
-					},
-				},
-			);
+			return json({ error: 'server_error', error_description: 'operation outcome unknown' }, 503);
 		};
 		mocks.httpRequest.mockImplementation(http);
 
@@ -624,6 +678,7 @@ describe('/agent/oauth/authorize consent page', () => {
 			'operation outcome unknown',
 		);
 		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeDisabled();
+		expect(screen.getByTestId('agent-oauth-deny-btn')).toBeDisabled();
 		expect(screen.queryByTestId('agent-oauth-submit-error')).not.toBeInTheDocument();
 		expect(assignSpy).not.toHaveBeenCalled();
 	});

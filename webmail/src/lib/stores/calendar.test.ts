@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
+import { SvelteDate } from 'svelte/reactivity';
 
 // Mock the JMAP client so the store actions can be asserted against the right helpers.
 vi.mock('$lib/jmap/client', () => ({
+	resetJmapAuthContext: vi.fn(),
 	loadSession: vi.fn(async () => ({})),
 	calendarGet: vi.fn(async () => []),
 	calendarEventQuery: vi.fn(async () => []),
@@ -26,6 +28,7 @@ vi.mock('$lib/jmap/client', () => ({
 	calendarEventRsvpOnBehalf: vi.fn(async () => ({}))
 }));
 
+import { clearLocalAuthSession } from '$lib/stores/auth';
 import * as client from '$lib/jmap/client';
 import {
 	shareCalendar,
@@ -41,6 +44,8 @@ import {
 	listResources,
 	sendMeetingUpdate,
 	calendars,
+	selectedCalendarIds,
+	visibleCalendarIds,
 	identities,
 	loadCalendars,
 	loadIdentities,
@@ -75,13 +80,257 @@ describe('calendar store — A3 actions', () => {
 	});
 
 	it('openSharedCalendar passes ownerEmail (never a viewer id) and merges read-only calendars', async () => {
+		calendars.set([{ id: 'mine', name: 'Mine' }]);
+		selectedCalendarIds.set(['mine']);
 		await openSharedCalendar('alice@x.test');
 		expect(client.calendarGetShared).toHaveBeenCalledWith('alice@x.test');
-		expect(client.calendarEventGetShared).toHaveBeenCalledWith('alice@x.test');
+		expect(get(visibleCalendarIds)).toEqual(['mine', 'c9']);
+		const start = new Date('2026-06-01');
+		const end = new Date('2026-07-01');
+		await calendarEvents.load(start, end);
+		expect(client.calendarEventGetShared).toHaveBeenCalledTimes(1);
+		expect(client.calendarEventGetShared).toHaveBeenCalledWith('alice@x.test', start.toISOString(), end.toISOString());
 		// The returned shared calendar is merged into the store, tagged read-only.
 		const cals = get(calendars);
 		expect(cals.some((c) => c.id === 'c9' && c.isReadOnly)).toBe(true);
 		expect(calendarEvents.events.some((e) => e.id === 'e9' && e.isReadOnly)).toBe(true);
+	});
+
+	it('replaces read access and drops cached details when reopened through an alias', async () => {
+		const calendar = { id: 'c9', name: 'Alice' };
+		vi.mocked(client.calendarGetShared)
+			.mockResolvedValueOnce([{ ...calendar, shareLevel: 'read' }])
+			.mockResolvedValueOnce([{ ...calendar, shareLevel: 'freebusy' }]);
+		await openSharedCalendar('alice@x.test');
+		vi.mocked(client.calendarEventGetShared).mockResolvedValueOnce([
+			{ id: 'e9', calendarId: 'c9', start: '2026-06-15T10:00:00Z', title: 'Private details' }
+		]);
+		await calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
+		expect(calendarEvents.events[0].title).toBe('Private details');
+
+		await openSharedCalendar('alias@x.test');
+		expect(get(calendars)).toEqual([expect.objectContaining({ id: 'c9', shareLevel: 'freebusy' })]);
+		expect(get(calendarEvents.sharedOwners)).toEqual(['alias@x.test']);
+		expect(calendarEvents.events).toEqual([]);
+	});
+
+	it.each(['freebusy', 'revoked'] as const)('ignores a late alias grant after a primary refresh returns %s', async (access) => {
+		const calendar = { id: 'c9', name: 'Alice' };
+		await openSharedCalendar('alice@x.test');
+		let release!: () => void;
+		vi.mocked(client.calendarGetShared).mockImplementationOnce(() => new Promise((resolve) => {
+			release = () => resolve([{ ...calendar, shareLevel: 'read' }]);
+		}));
+		const opening = openSharedCalendar('alias@x.test');
+		await vi.waitFor(() => expect(client.calendarGetShared).toHaveBeenCalledTimes(2));
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce(
+			access === 'revoked' ? [] : [{ ...calendar, shareLevel: access }]
+		);
+		await loadCalendars();
+		release();
+		expect(await opening).toEqual([]);
+		expect(get(calendars)).toEqual(access === 'revoked' ? [] : [
+			expect.objectContaining({ id: 'c9', shareLevel: access, ownerEmail: 'alice@x.test' })
+		]);
+		expect(get(calendarEvents.sharedOwners)).toEqual(access === 'revoked' ? [] : ['alice@x.test']);
+	});
+
+	it('drops a failed permission refresh and continues loading personal and authorized events', async () => {
+		const mine = { id: 'mine', name: 'Mine' };
+		const bob = { id: 'b', name: 'Bob' };
+		vi.mocked(client.calendarGet).mockResolvedValueOnce([mine]).mockResolvedValueOnce([mine]);
+		await loadCalendars();
+		await openSharedCalendar('alice@x.test');
+		await calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
+		expect(calendarEvents.events[0].calendarId).toBe('c9');
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([bob])
+			.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce([bob]);
+		await openSharedCalendar('bob@x.test');
+		await loadCalendars();
+		expect(calendarEvents.events).toEqual([]);
+		expect(get(calendarEvents.sharedOwners)).toEqual(['bob@x.test']);
+		expect(get(visibleCalendarIds)).toEqual(['mine', 'b']);
+
+		const start = '2026-06-15T10:00:00Z';
+		const personal = { id: 'personal', calendarId: 'mine', start };
+		const shared = { id: 'other', calendarId: 'b', start };
+		vi.mocked(client.calendarEventQuery).mockResolvedValueOnce([personal.id]);
+		vi.mocked(client.calendarEventGet).mockResolvedValueOnce([personal]);
+		vi.mocked(client.calendarEventGetShared).mockResolvedValueOnce([shared]);
+		await calendarEvents.reload();
+		expect(calendarEvents.events).toEqual([personal, { ...shared, isReadOnly: true }]);
+	});
+
+	it('clears shared calendars and cached events through production auth teardown', async () => {
+		await openSharedCalendar('alice@x.test');
+		await calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
+		expect(calendarEvents.events).toHaveLength(1);
+		clearLocalAuthSession();
+		expect(get(calendarEvents.sharedOwners)).toEqual([]);
+		expect(get(calendars)).toEqual([]);
+		expect(calendarEvents.events).toEqual([]);
+		await calendarEvents.reload();
+		expect(client.calendarEventGetShared).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['reopen', 'refresh'])('removes revoked calendars and cached details on %s', async (action) => {
+		const owner = 'alice@x.test';
+		await openSharedCalendar(owner);
+		await calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
+		expect(calendarEvents.events).toHaveLength(1);
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
+		if (action === 'refresh') await loadCalendars();
+		else await openSharedCalendar(owner);
+		expect(get(calendarEvents.sharedOwners)).toEqual([]);
+		expect(get(calendars)).toEqual([]);
+		expect(get(selectedCalendarIds)).toEqual([]);
+		expect(calendarEvents.events).toEqual([]);
+	});
+
+	it('keeps the new date range for personal and remaining shared calendars during an empty reopen', async () => {
+		const owner = 'alice@x.test';
+		await openSharedCalendar(owner);
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([{ id: 'b', name: 'Bob' }]);
+		await openSharedCalendar('bob@x.test');
+		await calendarEvents.load(new SvelteDate('2026-05-01'), new SvelteDate('2026-06-01'));
+
+		let release!: () => void;
+		vi.mocked(client.calendarEventQuery).mockImplementationOnce(() => new Promise((resolve) => {
+			release = () => resolve(['personal']);
+		}));
+		const start = '2026-06-10T10:00:00Z';
+		vi.mocked(client.calendarEventGet).mockResolvedValueOnce([{ id: 'personal', calendarId: 'mine', start }]);
+		vi.mocked(client.calendarEventGetShared).mockResolvedValueOnce([{ id: 'other', calendarId: 'b', start }]);
+		const loading = calendarEvents.load(new SvelteDate('2026-06-01'), new SvelteDate('2026-07-01'));
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
+		await openSharedCalendar(owner);
+		release();
+		await loading;
+		expect(calendarEvents.events.map((event) => event.id)).toEqual(['personal', 'other']);
+		expect(client.calendarEventGetShared).toHaveBeenLastCalledWith('bob@x.test', expect.any(String), expect.any(String));
+		expect(calendarEvents.loading).toBe(false);
+	});
+
+	it.each(['revoked', 'freebusy'])('discards in-flight details when access becomes %s', async (access) => {
+		const owner = 'alice@x.test';
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([{ id: 'c9', name: 'Alice', shareLevel: 'read' }]);
+		await openSharedCalendar(owner);
+		let release!: () => void;
+		vi.mocked(client.calendarEventGetShared).mockImplementationOnce(() => new Promise((resolve) => {
+			release = () => resolve([{ id: 'old', calendarId: 'c9', start: '2026-06-10T10:00:00Z' }]);
+		}));
+		const loading = calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'));
+		await vi.waitFor(() => expect(client.calendarEventGetShared).toHaveBeenCalledOnce());
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce(access === 'revoked'
+			? []
+			: [{ id: 'c9', name: 'Alice', shareLevel: 'freebusy' }]);
+		await openSharedCalendar(owner);
+		release();
+		await loading;
+		expect(calendarEvents.events).toEqual([]);
+		expect(calendarEvents.loading).toBe(false);
+	});
+
+	it('keeps a newer owner and rejects a stale grant after revocation', async () => {
+		await openSharedCalendar('alice@x.test');
+		let release!: () => void;
+		vi.mocked(client.calendarGetShared).mockImplementationOnce(() => new Promise((resolve) => {
+			release = () => resolve([{ id: 'c9', name: 'Alice' }]);
+		}));
+		const refreshing = loadCalendars();
+		await vi.waitFor(() => expect(client.calendarGetShared).toHaveBeenCalledTimes(2));
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([{ id: 'b', name: 'Bob' }]);
+		await openSharedCalendar('bob@x.test');
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
+		await openSharedCalendar('alice@x.test');
+		release();
+		await refreshing;
+		expect(get(visibleCalendarIds)).toEqual(['b']);
+		expect(get(selectedCalendarIds)).toEqual(['b']);
+		expect(get(calendarEvents.sharedOwners)).toEqual(['bob@x.test']);
+	});
+
+	it('renders successful shared windows even when another owner returns invalidArguments', async () => {
+		await openSharedCalendar('alice@x.test');
+		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([{ id: 'b', name: 'Bob' }]);
+		await openSharedCalendar('bob@x.test');
+		const error = new Error('invalidArguments');
+		const event = { id: 'other', calendarId: 'b', start: '2026-06-15T10:00:00Z' };
+		vi.mocked(client.calendarEventGetShared).mockRejectedValueOnce(error).mockResolvedValueOnce([event]);
+		await expect(calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'))).rejects.toBe(error);
+		expect(calendarEvents.events).toEqual([{ ...event, isReadOnly: true }]);
+		expect(calendarEvents.loading).toBe(false);
+	});
+
+	it('propagates invalid shared timing through the event load', async () => {
+		await openSharedCalendar('alice@x.test');
+		const error = new Error('invalidArguments');
+		vi.mocked(client.calendarEventGetShared).mockRejectedValueOnce(error);
+		await expect(calendarEvents.load(new Date('2026-06-01'), new Date('2026-07-01'))).rejects.toBe(error);
+		expect(calendarEvents.loading).toBe(false);
+	});
+
+	it('refreshes shared occurrences after a move and cancellation without replaying invitations', async () => {
+		const owner = 'alice@x.test';
+		await openSharedCalendar(owner);
+		await openSharedCalendar(owner);
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual(['c9']);
+		const first = { id: 'series', calendarId: 'c9', start: '2026-03-02T14:00:00Z' };
+		const second = { ...first, start: '2026-03-09T13:00:00Z' };
+		const moved = { ...second, id: 'override', start: '2026-03-09T15:00:00Z' };
+		vi.mocked(client.calendarEventGetShared)
+			.mockResolvedValueOnce([first, second])
+			.mockResolvedValueOnce([first, moved, moved])
+			.mockResolvedValueOnce([first])
+			.mockResolvedValueOnce([]);
+		await calendarEvents.load(new Date('2026-03-01'), new Date('2026-04-01'));
+		expect(calendarEvents.events.map((e) => e.start)).toEqual([first.start, second.start]);
+		await calendarEvents.reload();
+		expect(calendarEvents.events.map((e) => e.start)).toEqual([first.start, moved.start]);
+		await calendarEvents.reload();
+		expect(calendarEvents.events.map((e) => e.start)).toEqual([first.start]);
+		await calendarEvents.reload();
+		expect(calendarEvents.events).toEqual([]);
+		expect(client.calendarEventGetShared).toHaveBeenCalledTimes(4);
+		expect(client.calendarEventSendUpdate).not.toHaveBeenCalled();
+		expect(client.calendarEventSetOccurrence).not.toHaveBeenCalled();
+		expect(client.calendarEventSet).not.toHaveBeenCalled();
+	});
+
+	it('drops a late shared response after a newer empty window and forgets owners on reset', async () => {
+		await openSharedCalendar('alice@x.test');
+		let release!: () => void;
+		vi.mocked(client.calendarEventGetShared)
+			.mockImplementationOnce(() => new Promise((resolve) => {
+				release = () => resolve([{ id: 'old', calendarId: 'c9', start: '2026-03-09T13:00:00Z' }]);
+			}))
+			.mockResolvedValueOnce([]);
+		const pending = calendarEvents.load(new Date('2026-03-01'), new Date('2026-04-01'));
+		await vi.waitFor(() => expect(client.calendarEventGetShared).toHaveBeenCalledTimes(1));
+		await calendarEvents.reload();
+		release();
+		await pending;
+		expect(calendarEvents.events).toEqual([]);
+		reset();
+		await calendarEvents.load(new Date('2026-03-01'), new Date('2026-04-01'));
+		expect(client.calendarEventGetShared).toHaveBeenCalledTimes(2);
+	});
+
+	it('does not open a previous session’s shared calendar after reset', async () => {
+		let release!: () => void;
+		vi.mocked(client.calendarGetShared).mockImplementationOnce(() => new Promise((resolve) => {
+			release = () => resolve([{ id: 'c9', name: 'Previous' }]);
+		}));
+		const opening = openSharedCalendar('alice@x.test');
+		await vi.waitFor(() => expect(client.calendarGetShared).toHaveBeenCalledTimes(1));
+		reset();
+		release();
+		expect(await opening).toEqual([]);
+		expect(get(calendars)).toEqual([]);
+		expect(get(selectedCalendarIds)).toEqual([]);
+		await calendarEvents.load(new Date('2026-03-01'), new Date('2026-04-01'));
+		expect(client.calendarEventGetShared).not.toHaveBeenCalled();
 	});
 
 	it('listDelegations calls calendarDelegateList and returns the list', async () => {

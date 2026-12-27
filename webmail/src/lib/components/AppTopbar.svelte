@@ -57,7 +57,19 @@
 <header class="sj-topbar">
 	{#if showBurger}
 		<span class="sj-burger-lg">
-			<IconButton label={t('shell.menu')} size="md" variant="ghost" class="sj-burger-lg" data-tour="apps" onclick={onBurger}>
+			<IconButton
+				label={t('shell.menu')}
+				size="md"
+				variant="ghost"
+				class="sj-burger-lg"
+				data-tour="apps"
+				aria-haspopup="dialog"
+				onclick={(event) => {
+					// Some touch browsers don't focus a button before dispatching click.
+					event.currentTarget.focus({ preventScroll: true });
+					onBurger?.();
+				}}
+			>
 				<Icon name="Menu" size={18} strokeWidth={1.75} />
 			</IconButton>
 		</span>
