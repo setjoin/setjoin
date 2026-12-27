@@ -54,3 +54,7 @@ path = "tests/suite_misc.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "authz_policy_edge_e2e"
+path = "tests/authz_policy_edge_e2e.rs"

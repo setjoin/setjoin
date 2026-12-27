@@ -34,3 +34,7 @@ path = "tests/suite_misc.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "imap_command_bounds_e2e"
+path = "tests/imap_command_bounds_e2e.rs"

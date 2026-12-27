@@ -63,3 +63,7 @@ path = "tests/interop.rs"
 [[test]]
 name = "suite_misc"
 path = "tests/suite_misc.rs"
+
+[[test]]
+name = "smtp_relay_guards_e2e"
+path = "tests/smtp_relay_guards_e2e.rs"
