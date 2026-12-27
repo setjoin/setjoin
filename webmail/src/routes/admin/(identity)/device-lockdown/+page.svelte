@@ -72,6 +72,7 @@
 	let byUserQuery = $state('');
 	let byUserEntries = $state<DeviceRow[]>([]);
 	let byUserLoading = $state(false);
+	let lookupGeneration = 0;
 	let byUserError = $state('');
 
 	const emptyKind = $derived(queueEmptyKind({ state: stateFilter, query: searchQuery }));
@@ -159,6 +160,9 @@
 			}
 			const device = target.device_name || String(target.id);
 			const refreshUser = submittedUser === String(target.user_id) && submittedUser === byUserQuery.trim();
+			// Supersede any pre-revoke read before starting the authoritative refresh.
+			++lookupGeneration;
+			byUserLoading = false;
 			if (!refreshUser) submittedUser = '';
 			await Promise.all([load(), refreshUser ? lookupUser() : undefined]);
 			liveMsg = t('admin.device_lockdown.revoked_announce', { device });
@@ -174,21 +178,24 @@
 
 	async function lookupUser() {
 		if (!validUser || byUserLoading) return;
-		submittedUser = byUserQuery.trim();
+		const generation = ++lookupGeneration;
+		const user = byUserQuery.trim();
+		submittedUser = user;
 		byUserEntries = [];
 		byUserLoading = true;
 		byUserError = '';
 		try {
-			const res = await adminFetch(`/admin/devices?user_id=${submittedUser}`);
+			const res = await adminFetch(`/admin/devices?user_id=${user}`);
 			const rows: DeviceRow[] = await res.json();
-			if (!Array.isArray(rows) || rows.some((row) => String(row.user_id) !== submittedUser)) {
+			if (generation !== lookupGeneration) return;
+			if (!Array.isArray(rows) || rows.some((row) => String(row.user_id) !== user)) {
 				throw new Error(t('errors.request_failed'));
 			}
 			byUserEntries = rows;
 		} catch (e) {
-			byUserError = parseError(e).message;
+			if (generation === lookupGeneration) byUserError = parseError(e).message;
 		} finally {
-			byUserLoading = false;
+			if (generation === lookupGeneration) byUserLoading = false;
 		}
 	}
 

@@ -129,6 +129,22 @@ describe('conditional access policy page', () => {
 		})));
 	});
 
+	it.each([
+		{ action: 'require_acr', params: { acr: 'mfa' } },
+		{ action: 'step_up', params: { methods: ['totp', 'webauthn'] } },
+		{ action: 'require_terms', params: { tou_id: 17 } },
+	])('preserves legacy $action parameters on save', async ({ action, params }) => {
+		api.fetch.mockResolvedValueOnce(response([{ ...policies[0], action, actions: { action, ...params } }]));
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Block risky' }));
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Save' }));
+		const update = api.fetch.mock.calls.find(([, init]) => init?.method === 'PUT');
+		expect(update?.[0]).toBe('/admin/conditional-access/policies/21');
+		expect(JSON.parse(String(update?.[1]?.body)).actions).toEqual({
+			operator: 'all', grants: [{ type: action, ...params }],
+		});
+	});
+
 	it('edits an existing policy and surfaces an exact backend save hint', async () => {
 		await renderPage();
 		await fireEvent.click(screen.getByRole('button', { name: 'Block risky' }));
@@ -160,6 +176,24 @@ describe('conditional access policy page', () => {
 		await waitFor(() => expect(api.fetch).toHaveBeenCalledWith('/admin/conditional-access/policies/21/restore', { method: 'POST' }));
 		expect(await screen.findByText('Restored Block risky · Report-only')).toBeVisible();
 		expect(screen.queryByTestId('trash-row')).toBeNull();
+	});
+
+	it.each(['restore', 'readback'])('withholds confirmation for HTTP 202 on %s', async (stage) => {
+		await renderPage();
+		await fireEvent.click(within(screen.getByTestId('trash-section')).getByText('Deleted policies'));
+		const restore = await screen.findByTestId('trash-restore-btn');
+		if (stage === 'restore') {
+			api.fetch.mockResolvedValueOnce(response({}, true, 202));
+		} else {
+			api.fetch.mockResolvedValueOnce(new Response(null, { status: 204 }))
+				.mockResolvedValueOnce(response(policies, true, 202));
+		}
+		await fireEvent.click(restore);
+		expect(await screen.findByText(/Could not verify the result/)).toBeVisible();
+		if (stage === 'restore') {
+			expect(api.fetch).toHaveBeenLastCalledWith('/admin/conditional-access/policies/21/restore', { method: 'POST' });
+		}
+		expect(screen.queryByText(/Restored Block risky/)).toBeNull();
 	});
 
 	it('withholds restoration when the policy is both active and deleted', async () => {

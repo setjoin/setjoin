@@ -2,9 +2,11 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { parseError, problemDetail } from '$lib/errors';
 	import { Card, Badge, Button, Input, Dialog, EmptyState, Spinner, showToast } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
+	import { isRecord, safePositiveInt } from '$lib/components/ca/trace-evidence';
 	import { t } from '$lib/i18n';
 
 	// ── Types ──
@@ -55,13 +57,21 @@
 		checking = true;
 		try {
 			const res = await adminFetch('/admin/conditional-access/policies');
-			if (!res.ok) return;
-			const policies: { name: string; conditions: { location_in?: number; location_trusted?: boolean } }[] = await res.json();
+			if (res.status !== 200) return;
+			const policies: unknown = await res.json();
 			if (generation !== reviewGeneration || deleteTarget?.id !== loc.id) return;
-			references = policies.filter(({ conditions }) =>
-				conditions.location_in === loc.id ||
-				(loc.is_trusted && typeof conditions.location_trusted === 'boolean')
-			).map(({ name }) => name);
+			if (!Array.isArray(policies)) return;
+			const names: string[] = [];
+			for (const policy of policies) {
+				if (!isRecord(policy) || typeof policy.name !== 'string' || !isRecord(policy.conditions)) return;
+				const { location_in, location_trusted } = policy.conditions;
+				if (location_in !== undefined && safePositiveInt(location_in) === undefined) return;
+				if (location_trusted !== undefined && typeof location_trusted !== 'boolean') return;
+				if (location_in === loc.id || (loc.is_trusted && location_trusted !== undefined)) {
+					names.push(policy.name);
+				}
+			}
+			references = names;
 		} catch {
 			// A failed reference read cannot establish that no policies use the location.
 		} finally {
@@ -91,7 +101,11 @@
 		listError = '';
 		try {
 			const res = await adminFetch('/admin/conditional-access/named-locations?include_deleted=1');
+			if (res.status !== 200) throw new Error(String(res.status));
 			const all: NamedLocation[] = await res.json();
+			if (new SvelteSet(all.map((row) => row.id)).size !== all.length) {
+				throw new Error(t('errors.request_failed'));
+			}
 			locations = all.filter((l) => !l.deleted_at);
 			deletedLocations = all.filter((l) => !!l.deleted_at);
 		} catch (e) {
@@ -185,9 +199,13 @@
 		restoring = true;
 		restored = null;
 		try {
-			await adminFetch(`/admin/conditional-access/named-locations/${loc.id}/restore`, {
+			const res = await adminFetch(`/admin/conditional-access/named-locations/${loc.id}/restore`, {
 				method: 'POST', onError: problemDetail
 			});
+			const receipt = res.status === 200 ? await res.json() : null;
+			if (safePositiveInt(loc.id) === undefined || receipt?.id !== loc.id) {
+				throw new Error(t('admin.ca.unverified', { name: loc.name }));
+			}
 			await load();
 			if (!listError) restored = locations.find((row) => row.id === loc.id) ?? null;
 			if (!restored) showToast(t('admin.ca.unverified', { name: loc.name }), { variant: 'danger' });

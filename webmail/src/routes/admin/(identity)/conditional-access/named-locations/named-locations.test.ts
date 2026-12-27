@@ -242,6 +242,24 @@ describe('named-locations page — SOFT-DELETE', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
+	it.each([
+		{ conditions: [] },
+		{ conditions: { location_in: '1' } },
+		{ conditions: { location_trusted: 'false' } },
+	])('blocks deletion on malformed policy conditions (%#)', async ({ conditions }) => {
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([makeLocation()]))
+			.mockResolvedValueOnce(Response.json([{ name: 'Office gate', conditions }]));
+		vi.stubGlobal('fetch', fetchMock);
+		render(NamedLocationsPage);
+		await fireEvent.click(await screen.findByTestId('nl-delete-btn-1'));
+		expect(await screen.findByText('Could not verify policy references.')).toBeVisible();
+		const confirm = screen.getByTestId('nl-delete-confirm-btn');
+		expect(confirm).toBeDisabled();
+		await fireEvent.click(confirm);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
 	it('reloads deleted locations after DELETE and keeps same-name rows separately restorable', async () => {
 		const old = makeLocation({ id: 2, deleted_at: '2026-01-01T12:00:00Z' });
 		const fetchMock = vi.fn<typeof fetch>()
@@ -281,6 +299,25 @@ describe('named-locations page — SOFT-DELETE', () => {
 		expect(await screen.findByRole('alert')).toHaveTextContent(detail);
 		expect(screen.getByTestId('nl-card-1')).toBeInTheDocument();
 		expect(screen.getByTestId('nl-restore-btn-2')).toBeEnabled();
+	});
+
+	it.each([
+		{ id: 2, contradictory: false },
+		{ id: 1, contradictory: true },
+	])('withholds restore confirmation for an inconsistent receipt or snapshot (%#)', async ({ id, contradictory }) => {
+		const deleted = makeLocation({ deleted_at: '2026-01-02T00:00:00Z' });
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([deleted]))
+			.mockResolvedValueOnce(Response.json({ id }))
+			.mockResolvedValueOnce(Response.json(contradictory ? [makeLocation(), deleted] : [makeLocation()]));
+		vi.stubGlobal('fetch', fetchMock);
+		render(Toast);
+		render(NamedLocationsPage);
+		await fireEvent.click(await screen.findByTestId('nl-trash-toggle'));
+		await fireEvent.click(screen.getByTestId('nl-restore-btn-1'));
+		expect(await screen.findByText(/Could not verify the result/)).toBeVisible();
+		expect(screen.queryByRole('link', { name: 'Restored Corporate HQ' })).toBeNull();
+		expect(fetchMock).toHaveBeenCalledTimes(contradictory ? 3 : 2);
 	});
 
 	it('loads deleted locations on entry and reloads the active row after restore', async () => {

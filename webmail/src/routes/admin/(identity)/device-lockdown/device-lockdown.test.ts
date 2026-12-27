@@ -139,6 +139,33 @@ describe('device lockdown admin page', () => {
 		expect(await screen.findByText(/all caught up/i)).toBeVisible();
 	});
 
+	it('supersedes a pending user lookup when revoking from the queue', async () => {
+		const pending = Promise.withResolvers<ReturnType<typeof response>>();
+		render(DeviceLockdownPage);
+		const view = await screen.findByRole('button', { name: "View Alice's devices" });
+		client.adminFetch.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(view);
+		expect(screen.getByRole('button', { name: 'Look up' })).toBeDisabled();
+		await fireEvent.click(screen.getAllByRole('tab')[0]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Revoke Alice Mac' }));
+		await fireEvent.input(screen.getByLabelText('Reason (required)'), { target: { value: 'Lost device' } });
+		await fireEvent.input(screen.getByLabelText(/type revoke/i), { target: { value: 'REVOKE' } });
+		client.adminFetch.mockResolvedValueOnce(response({ device_id: 11, state: 'revoked' }))
+			.mockResolvedValueOnce(response([]))
+			.mockResolvedValueOnce(response([{ ...rows[0], enroll_state: 'revoked' }]));
+		await fireEvent.click(screen.getByRole('button', { name: 'Revoke & wipe' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(client.adminFetch).toHaveBeenLastCalledWith('/admin/devices?user_id=42');
+		await fireEvent.click(screen.getByRole('tab', { name: 'By user' }));
+		expect(await screen.findByText('Revoked')).toBeVisible();
+		pending.resolve(response([rows[0]]));
+		await pending.promise;
+		await fireEvent.click(screen.getAllByRole('tab')[0]);
+		await fireEvent.click(screen.getByRole('tab', { name: 'By user' }));
+		expect(screen.getByText('Revoked')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Revoke Alice Mac' })).toBeNull();
+	});
+
 	it('labels filtered counts as matches', async () => {
 		render(DeviceLockdownPage);
 		await screen.findByText('2 devices waiting');

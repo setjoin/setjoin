@@ -41,6 +41,8 @@
 	interface Grant {
 		type: string;         // 'block' | 'allow' | 'notify' | 'step_up' | 'require_acr' | 'require_strength'
 		acr?: string;         // for require_acr
+		methods?: string[];
+		tou_id?: number;
 		strength_id?: number; // for require_strength
 	}
 
@@ -226,12 +228,13 @@
 		// ponytail: parse grant-array from actions blob if present, else derive from legacy action field.
 		let grants: Grant[] = [{ type: p.action || 'block' }];
 		let grant_operator: 'all' | 'one' = 'all';
-		const acts = p.actions as { operator?: string; grants?: Grant[]; action?: string } | null;
+		const acts = p.actions as (Omit<Grant, 'type'> & { operator?: string; grants?: Grant[]; action?: string }) | null;
 		if (acts && Array.isArray(acts.grants)) {
 			grants = structuredClone($state.snapshot(acts.grants));
 			grant_operator = acts.operator === 'one' ? 'one' : 'all';
 		} else if (acts?.action) {
-			grants = [{ type: acts.action }];
+			const { action, acr, methods, tou_id, strength_id } = acts;
+			grants = [{ type: action, acr, methods, tou_id, strength_id }];
 		}
 		form = {
 			name: p.name,
@@ -416,6 +419,11 @@
 				}
 				return;
 			}
+			// The restore adapter commits with 204. A 202 is still pending.
+			if (res.status !== 204 && res.status !== 200) {
+				receipt = t('admin.ca.unverified', { name: p.name });
+				return;
+			}
 			await loadDeleted();
 			const restored = policies.find((row) => row.id === p.id);
 			receipt = !listError && restored && ['on', 'off', 'report_only'].includes(restored.state)
@@ -433,7 +441,7 @@
 		listError = '';
 		try {
 			const res = await adminFetch('/admin/conditional-access/policies?include_deleted=1');
-			if (!res.ok) throw new Error(String(res.status));
+			if (res.status !== 200) throw new Error(String(res.status));
 			const all: Policy[] = await res.json();
 			// Active and deleted policies share one ID space. Reject ambiguous snapshots.
 			if (new SvelteSet(all.map((row) => row.id)).size !== all.length) {
