@@ -9,6 +9,7 @@ pub mod ad_diff_planner;
 pub mod ad_uac_sync_guard;
 pub mod delta_token_replay_guard;
 pub mod dirsync_delta_cursor_guard;
+pub mod dirsync_soft_delete_cap_guard;
 pub mod dirsync_soft_delete_floor_guard;
 pub mod group_claim_overage_guard;
 pub mod group_nesting_cycle_guard;
