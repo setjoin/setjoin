@@ -27,6 +27,7 @@ pub mod gates;
 pub mod groups;
 pub mod impersonation_grant_guard;
 pub mod jwks;
+pub mod jwt_alg_confusion_guard;
 pub mod kerberos;
 pub mod mailbox;
 pub mod mfa_stepup_freshness_guard;

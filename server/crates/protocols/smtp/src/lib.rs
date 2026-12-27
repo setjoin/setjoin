@@ -59,6 +59,7 @@ pub mod smime_policy_guard;
 pub mod smtp_dsn_envid_guard;
 pub mod smtp_pipelining_order_guard;
 pub mod smtp_rcpt_tarpit_cap_guard;
+pub mod smtp_vrfy_expn_block_guard;
 pub mod srs_envelope_rewrite;
 pub mod starttls_strip_detect_guard;
 pub mod submission;
