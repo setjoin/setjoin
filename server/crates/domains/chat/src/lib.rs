@@ -11,6 +11,7 @@ pub mod channel_topic_sanitize_guard;
 pub mod channels;
 pub mod chat_lifecycle_facade;
 pub mod direct_msg_block_guard;
+pub mod dm_group_send_policy;
 pub mod edit_history_guard;
 pub mod file_preview_mime_guard;
 pub mod guest_expiry_sweep;

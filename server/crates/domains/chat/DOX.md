@@ -64,6 +64,18 @@ private grants. Standard channels follow the roster. Team removal drops all
 private grants and rejects removal of the last owner. For visibility and
 access, `visible_channel` returns `None` for missing or hidden channels, even
 for team owners. Stage A changes no live routes or persistence.
+## Internal DM and group sends
+
+[G07 Stage A](src/dm_group_send_policy.rs) (#1167) is an in-memory preflight.
+Use the verified sender and current membership for the exact tenant and thread.
+Direct messages check both users' blocks. Cross-tenant initiation and sends also
+require both tenants' permission and a current grant for the ordered user pair.
+
+Only `Decision::Send` permits a new write. Keep one retry window per sender
+across sessions. It holds up to 4,096 IDs and rejects new IDs when full.
+Retries recheck access and compare the body, mention IDs and attachment hashes
+within the original tenant, thread, sender and client UUID. Admission does
+not confirm a commit. This stage leaves HTTP and durable writes unchanged.
 
 ## History and synchronization
 
