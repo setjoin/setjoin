@@ -771,6 +771,12 @@
 
 	let openedFreeBusyOnly = $state(false);
 
+	// Shared occurrences omit privacy. A redacted block can also replace
+	// a public event that was already named Busy but had visible details.
+	function isBusyBlock(event: CalendarEvent) {
+		return event.title === 'Busy' && !event.location && !event.description && !event.recurrenceRule;
+	}
+
 	function openDetailModal(event: CalendarEvent) {
 		modalMode = 'detail';
 		openedFreeBusyOnly = $calendars.find((c) => c.id === event.calendarId)?.shareLevel === 'freebusy';
@@ -794,7 +800,8 @@
 			event.isReadOnly && event.calendarId === opened.calendarId &&
 			event.id === opened.id && event.start === opened.start
 		);
-		if (!refreshed || refreshed.privacy !== opened.privacy) closeModal();
+		if (!refreshed || refreshed.privacy !== opened.privacy ||
+			(isBusyBlock(refreshed) && !isBusyBlock(opened))) closeModal();
 		else if (refreshed !== opened) editingEvent = refreshed;
 	});
 

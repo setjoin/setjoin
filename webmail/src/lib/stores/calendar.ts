@@ -1,7 +1,7 @@
 import { registerAuthSessionTeardown } from '$lib/stores/auth';
 import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { writable, derived, get } from 'svelte/store';
-import { SvelteSet } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
 	calendarGet,
 	calendarEventGet,
@@ -62,7 +62,10 @@ export const visibleCalendarIds = derived(visibleCalendars, ($cals) => $cals.map
 
 let calendarsLoadSeq = 0;
 let sharedRequestSeq = 0;
-const sharedRequests = new Map<string, number>();
+const sharedRequests = new SvelteMap<string, number>();
+// Keep generations even after revocation so an older, previously unknown alias
+// cannot restore permissions after the primary address has finished refreshing.
+const permissionGeneration = new SvelteMap<string, number>();
 
 export async function loadCalendars(): Promise<void> {
 	const seq = ++calendarsLoadSeq;
@@ -72,7 +75,7 @@ export async function loadCalendars(): Promise<void> {
 	if (seq !== calendarsLoadSeq) return;
 	const owners = get(sharedOwners);
 	if (owners.length) {
-		await Promise.all(owners.map((owner) => refreshSharedOwner(owner, false)));
+		await Promise.allSettled(owners.map((owner) => refreshSharedOwner(owner, false)));
 		if (seq !== calendarsLoadSeq) return;
 		const selected = get(selectedCalendarIds);
 		// Keep owners opened while the refresh was pending.
@@ -96,6 +99,7 @@ export async function loadCalendars(): Promise<void> {
 export function reset() {
 	calendarsLoadSeq += 1;
 	sharedRequests.clear();
+	permissionGeneration.clear();
 	identitiesLoadSeq += 1;
 	calendars.set([]);
 	calendarEvents.reset();
@@ -252,52 +256,67 @@ export async function openSharedCalendar(ownerEmail: string): Promise<Calendar[]
 async function refreshSharedOwner(owner: string, opening: boolean): Promise<Calendar[]> {
 	const request = ++sharedRequestSeq;
 	sharedRequests.set(owner, request);
+	for (const calendar of get(calendars)) {
+		if (calendar.isShared && calendar.ownerEmail === owner) {
+			permissionGeneration.set(calendar.id, request);
+		}
+	}
 	try {
 		if (opening) await loadSession();
 		if (sharedRequests.get(owner) !== request) return [];
-		const result = await calendarGetShared(owner);
+		const result = await calendarGetShared(owner).catch((error) => {
+			// Purge only the failed owner's grants before reconnect reloads events.
+			if (sharedRequests.get(owner) === request) applySharedCalendars(owner, [], request, opening);
+			throw error;
+		});
 		if (sharedRequests.get(owner) !== request) return [];
-
-		const shared = result.map((c) => ({ ...c, ownerEmail: owner }));
-		const previous = get(calendars);
-		// getShared returns the owner's full list. A matching calendar ID also
-		// identifies a previously opened address for the same owner.
-		const aliases = new SvelteSet([owner]);
-		for (const calendar of previous) {
-			if (calendar.isShared && calendar.ownerEmail && shared.some((c) => c.id === calendar.id)) {
-				aliases.add(calendar.ownerEmail);
-			}
-		}
-		for (const alias of aliases) {
-			if ((sharedRequests.get(alias) ?? request) < request) sharedRequests.delete(alias);
-		}
-		const retained = previous.filter((c) => !c.isShared || !c.ownerEmail || !aliases.has(c.ownerEmail));
-		const merged = mergeCalendars(retained, shared);
-		const ids = new Set(merged.map((c) => c.id));
-		const invalidated = new SvelteSet<string>();
-		for (const calendar of previous) {
-			if (!calendar.isShared || !calendar.ownerEmail || !aliases.has(calendar.ownerEmail)) continue;
-			const next = shared.find((c) => c.id === calendar.id);
-			if (!next || (next.shareLevel === 'freebusy') !== (calendar.shareLevel === 'freebusy')) {
-				invalidated.add(calendar.id);
-			}
-		}
-		if (invalidated.size) calendarEvents.removeCalendars(invalidated);
-		calendars.set(merged);
-		selectedCalendarIds.update((selected) => {
-			const kept = selected.filter((id) => ids.has(id));
-			if (!opening || !shared.length) return kept;
-			if (!selected.length) return [...ids];
-			return [...new Set([...kept, ...shared.map((c) => c.id)])];
-		});
-		sharedOwners.update((owners) => {
-			const active = owners.filter((email) => !aliases.has(email) || (email === owner && shared.length));
-			return shared.length && !active.includes(owner) ? [...active, owner] : active;
-		});
+		if (result.some((c) => (permissionGeneration.get(c.id) ?? 0) > request)) return [];
+		applySharedCalendars(owner, result, request, opening);
 		return result;
 	} finally {
 		if (sharedRequests.get(owner) === request) sharedRequests.delete(owner);
 	}
+}
+
+function applySharedCalendars(owner: string, result: Calendar[], request: number, opening: boolean) {
+	for (const calendar of result) permissionGeneration.set(calendar.id, request);
+	const shared = result.map((c) => ({ ...c, ownerEmail: owner }));
+	const previous = get(calendars);
+	// getShared returns the owner's full list. A matching calendar ID also
+	// identifies a previously opened address for the same owner.
+	const aliases = new SvelteSet([owner]);
+	for (const calendar of previous) {
+		if (calendar.isShared && calendar.ownerEmail && shared.some((c) => c.id === calendar.id)) {
+			aliases.add(calendar.ownerEmail);
+		}
+	}
+	for (const alias of aliases) {
+		if ((sharedRequests.get(alias) ?? request) < request) sharedRequests.delete(alias);
+	}
+	const retained = previous.filter((c) => !c.isShared || !c.ownerEmail || !aliases.has(c.ownerEmail));
+	const merged = mergeCalendars(retained, shared);
+	const ids = new Set(merged.map((c) => c.id));
+	const invalidated = new SvelteSet<string>();
+	for (const calendar of previous) {
+		if (!calendar.isShared || !calendar.ownerEmail || !aliases.has(calendar.ownerEmail)) continue;
+		permissionGeneration.set(calendar.id, request);
+		const next = shared.find((c) => c.id === calendar.id);
+		if (!next || (next.shareLevel === 'freebusy') !== (calendar.shareLevel === 'freebusy')) {
+			invalidated.add(calendar.id);
+		}
+	}
+	if (invalidated.size) calendarEvents.removeCalendars(invalidated);
+	calendars.set(merged);
+	selectedCalendarIds.update((selected) => {
+		const kept = selected.filter((id) => ids.has(id));
+		if (!opening || !shared.length) return kept;
+		if (!selected.length) return [...ids];
+		return [...new Set([...kept, ...shared.map((c) => c.id)])];
+	});
+	sharedOwners.update((owners) => {
+		const active = owners.filter((email) => !aliases.has(email) || (email === owner && shared.length));
+		return shared.length && !active.includes(owner) ? [...active, owner] : active;
+	});
 }
 
 export async function listDelegations(): Promise<Delegation[]> {

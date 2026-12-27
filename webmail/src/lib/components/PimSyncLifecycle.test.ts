@@ -210,9 +210,10 @@ function createLifecycleHarness() {
 					responses.push([name, { list }, callId]);
 				} else if (name === 'CalendarEvent/getShared') {
 					const event = { ...CAL_INIT_EVENT, id: 'other', calendarId: 'shared',
+						isReadOnly: true, isAllDay: false, timeZone: 'UTC', status: 'confirmed', recurrenceRule: null,
 						...(sharedAccess === 'read' && sharedOccurrence === 'public'
 							? { title: 'Shared appointment', location: 'Private room', description: 'Private notes' }
-							: { title: 'Busy', privacy: 'private' }) };
+							: { title: 'Busy', location: null, description: null }) };
 					responses.push([name, { list: sharedOccurrence === 'removed' ? [] : [event] }, callId]);
 				} else if (name === 'Identity/get') {
 					responses.push([name, { list: [], state: 'i1' }, callId]);
