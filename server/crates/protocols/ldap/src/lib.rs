@@ -44,6 +44,7 @@ pub mod search_timeout_guard;
 pub mod sort_key_allowlist;
 mod tls;
 pub mod vlv_cursor_cap;
+pub mod vlv_sort_control_guard;
 pub mod vlv_sort_plan;
 pub mod vlv_window_budget_guard;
 pub mod vlv_window_cap_guard;

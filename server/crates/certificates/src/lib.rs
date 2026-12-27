@@ -7,6 +7,7 @@ pub mod crl_delta_freshness_guard;
 pub mod hybrid_trust;
 pub mod key_usage_constraint_guard;
 pub mod ocsp_staple_freshness_guard;
+pub mod scep_csr_policy_guard;
 pub mod self_signed;
 pub mod trust;
 use base64::Engine as _;
