@@ -272,8 +272,8 @@ impl<U, A> SpfVoidLookupCapGuard<U, A> {
         })
     }
 
-    /// Record trusted stops even in the absence of a usable clock or actor.
-    /// Quarantine takes precedence over revocation for this generation.
+    /// Record trusted terminal stops even without a usable clock or actor.
+    /// Quarantine is transient and enforced after authorization in `begin`.
     pub fn observe(&mut self, live: Live) -> Result<(), Denial> {
         if live.binding != self.binding {
             return Err(Denial::BindingMismatch);
@@ -284,7 +284,6 @@ impl<U, A> SpfVoidLookupCapGuard<U, A> {
             (s.immutable, Denial::Immutable),
             (s.locked, Denial::Locked),
             (s.compromised, Denial::Compromised),
-            (s.quarantined, Denial::Quarantined),
             (s.revoked, Denial::Revoked),
             (s.disabled, Denial::Disabled),
             (s.aborted, Denial::Aborted),
@@ -307,14 +306,10 @@ impl<U, A> SpfVoidLookupCapGuard<U, A> {
         if request.binding != self.binding {
             return Err(Denial::BindingMismatch);
         }
-        let quarantined = match self.observe(live) {
-            Ok(()) => false,
-            Err(Denial::Quarantined) => true,
-            Err(reason) => return Err(reason),
-        };
+        self.observe(live)?;
         let tenant = self.binding.tenant_id;
         authorize((self.access)(user, admin, tenant), tenant)?;
-        if quarantined {
+        if live.status.quarantined {
             return Err(Denial::Quarantined);
         }
 
@@ -749,7 +744,15 @@ mod tests {
             assert_eq!(g.observe(live()), Ok(()));
             stop.status.legal_hold = false;
             stop.status.quarantined = true;
-            assert_eq!(g.observe(stop), Err(Quarantined));
+            assert_eq!(g.observe(stop), Ok(()));
+            assert_eq!(
+                g.check(&false, &admin(), stop, MAIL, -1, &[]),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                g.check(&true, &admin(), stop, MAIL, -1, &[]),
+                Err(Quarantined)
+            );
             assert_eq!(
                 g.check(&false, &admin(), live(), other, -1, &[]),
                 Err(BindingMismatch)
@@ -758,7 +761,7 @@ mod tests {
                 g.check(&true, &admin(), foreign, MAIL, 0, &[]),
                 Err(BindingMismatch)
             );
-            assert_eq!(g.observe(live()), Err(Quarantined));
+            assert_eq!(g.observe(live()), Ok(()));
             stop.status.legal_hold = true;
             assert_eq!(g.observe(stop), Err(LegalHold));
             assert_eq!(
@@ -783,19 +786,27 @@ mod tests {
             g.check(&false, &admin(), bad, invalid, -1, &[HIT; 11]),
             Err(Forbidden)
         );
-        bad.status.disabled = true;
-        assert_eq!(g.observe(bad), Err(Disabled));
-        bad.status.revoked = true;
-        assert_eq!(g.observe(bad), Err(Revoked));
         bad.status.quarantined = true;
         assert_eq!(
             g.check(&false, &admin(), bad, invalid, -1, &[]),
             Err(Forbidden)
         );
-        assert_eq!(g.observe(live()), Err(Quarantined));
         assert_eq!(
             g.check(&true, &admin(), bad, invalid, -1, &[]),
             Err(Quarantined)
+        );
+        assert_eq!(g.observe(live()), Ok(()));
+        bad.status.disabled = true;
+        assert_eq!(g.observe(bad), Err(Disabled));
+        assert_eq!(
+            g.check(&false, &admin(), bad, invalid, -1, &[]),
+            Err(Disabled)
+        );
+        bad.status.revoked = true;
+        assert_eq!(g.observe(bad), Err(Revoked));
+        assert_eq!(
+            g.check(&true, &admin(), bad, invalid, -1, &[]),
+            Err(Revoked)
         );
         bad.status.compromised = true;
         assert_eq!(g.observe(bad), Err(Compromised));
