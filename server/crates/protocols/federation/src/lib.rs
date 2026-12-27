@@ -17,6 +17,7 @@ pub mod oidc_backchannel_logout_guard;
 pub mod oidc_discovery_pin_guard;
 pub mod oidc_logout_uri_pin_guard;
 pub mod oidc_nonce_binding_guard;
+pub mod oidc_nonce_replay_ban_guard;
 pub mod oidc_nonce_replay_guard;
 pub mod oidc_pkce_challenge_guard;
 pub mod oidc_pkce_downgrade_guard;
