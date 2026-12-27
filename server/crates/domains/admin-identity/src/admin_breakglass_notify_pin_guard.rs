@@ -402,6 +402,12 @@ impl<'a> Guard<'a> {
         self.observe(live.evidence)?;
         let operator = authorize(self.binding)?;
         let floor = self.held_floor.tighten(live.policy)?;
+        let usable_channels = self.sinks.iter().fold(0u8, |mask, sink| {
+            mask | (sink.channel as u8 & floor.allowed_channels)
+        });
+        if usable_channels.count_ones() < 2 {
+            return Err(Denial::InvalidPolicy);
+        }
         if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(Denial::InvalidTime);
         }
@@ -958,6 +964,21 @@ mod tests {
                 Err(InvalidTime)
             );
         }
+        assert_eq!(
+            g.attempt(
+                Live {
+                    policy: Policy {
+                        allowed_channels: Sms as u8 | Channel::Push as u8,
+                        ..POLICY
+                    },
+                    ..live(&acks())
+                },
+                admit(),
+                200,
+                allow
+            ),
+            Err(InvalidPolicy)
+        );
         assert!(g.held_floor == TIGHT);
         assert_eq!(g.last_now, 105);
         assert_eq!(
