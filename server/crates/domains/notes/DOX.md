@@ -254,6 +254,13 @@ copies and mail references on each read. Missing or revoked media blocks
 playback and sharing while visible notes retain their offsets and show
 `Missing` or `Revoked`.
 
+`src/note_audio_anchor.rs` binds each block once to a recording ID, SHA-256
+and original offset. Supply the verified actor and current page snapshot on
+each call. Revalidation keeps binding order and reports `BrokenAnchor` for
+unavailable blocks or media. Trims change only the projected playback time.
+Seek checks verify the observed media and compare absolute drift against an
+inclusive millisecond tolerance. The exact recording end is a valid mark.
+
 `tests/e09_audio_marks.rs` uses synthetic inputs only. Live authorization,
 device capture, playback, sharing, persistence and isolated OneNote comparison
 remain pending. No SQL or runtime wiring is added. `feature.notes` stays OFF.
