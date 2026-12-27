@@ -847,6 +847,24 @@ cell of a range.
 `INFO` exposes only worksheet count and calculation mode. `CELL` exposes
 coordinates, contents, type and format classification. The filename is always
 empty. Neither function reads host metadata. Stage A adds no runtime wiring.
+## X24 engineering verifier (#1098 Stage A)
+
+[`xlsx_eng_complex_verify`](src/xlsx_eng_complex_verify.rs) computes in-memory
+reference values from scalar arguments independently of the
+[worksheet evaluator](../../spreadsheet/DOX.md#x24-engineering-functions-1098).
+It adds no workbook dispatch or runtime wiring. Complex text accepts decimal
+and exponent components with an optional lowercase `i` or `j`. Plain reals
+carry no suffix preference. `IMSUM` and `IMPRODUCT` take 1–255 operands.
+The verifier returns `#VALUE!` for malformed text or conflicting suffixes,
+`#DIV/0!` for a zero divisor and `#NUM!` for non-finite values, undefined
+arguments or failure to converge.
+
+`BESSELJ` truncates nonnegative orders through 100,000 and accepts |x| ≤ 1024.
+It uses a bounded power series through |x| = 8 and checks agreement between
+successive backward recurrences above that point. `ERF` and `ERFC` use a
+central series and a continued fraction for the tail. `erf_between` evaluates
+two-limit intervals using the smaller tail when both limits lie beyond ±1
+on the same side. Unit tests live in the module.
 
 ## MS Compatibility gradient (#1535)
 
