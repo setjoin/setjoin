@@ -1969,6 +1969,7 @@ export interface IdentityTransitionDetail {
   correlationId: string;
   personId: string;
   type: string;
+  targetLinkId?: string | null;
   state: string;
   transitionGeneration: string;
   previewVersion: string;

@@ -135,7 +135,7 @@ describe('admin identity workflows', () => {
 			apiVersion: 'setjoin.io/v1',
 			kind: 'IdentitySource',
 			metadata: { sourceKey: 'legacy:ad', displayName: 'Corporate AD' },
-			spec: { type: 'ad', capabilities: ['immutableSubject'] },
+			spec: { type: 'ad', capabilities: { immutableSubject: true } },
 		};
 		const sourceDetail = {
 			sourceKey: 'legacy:ad',
@@ -652,6 +652,9 @@ describe('admin identity workflows', () => {
 			expect.objectContaining({
 				apiVersion: 'setjoin.io/v1',
 				kind: 'IdentitySource',
+				spec: expect.objectContaining({
+					capabilities: { provisionLifecycle: true, immutableSubject: true },
+				}),
 			})
 		));
 		expect(screen.getByText('Create draft')).toBeInTheDocument();
@@ -1648,7 +1651,7 @@ describe('admin identity workflows', () => {
 			apiVersion: 'setjoin.io/v1',
 			kind: 'IdentitySource',
 			metadata: { sourceKey: 'corp-ldap', displayName: 'Corporate LDAP (reviewed)' },
-			spec: { type: 'ldap', capabilities: ['provisionLifecycle'] },
+			spec: { type: 'ldap', capabilities: { provisionLifecycle: true } },
 		};
 		await fireEvent.input(screen.getByLabelText('Source document'), {
 			target: { value: JSON.stringify(changedDocument, null, 2) },
@@ -1661,7 +1664,7 @@ describe('admin identity workflows', () => {
 			create: false,
 			changed: true,
 			currentGeneration: '7',
-			desired: { ...changedDocument, spec: { capabilities: ['provisionLifecycle'], type: 'ldap' } },
+			desired: { ...changedDocument, spec: { capabilities: { provisionLifecycle: true }, type: 'ldap' } },
 			operations: ['update mapping'],
 		});
 		await fireEvent.click(plan);
@@ -1712,6 +1715,24 @@ describe('admin identity workflows', () => {
 		expect(await screen.findByText('Create draft')).toBeInTheDocument();
 	});
 
+	it.each([
+		{ changed: 'false', currentGeneration: '7' },
+		{ changed: undefined, currentGeneration: '7' },
+		{ changed: true, currentGeneration: 'invalid' },
+		{ changed: true, currentGeneration: '0' },
+		{ changed: true, currentGeneration: 7 },
+	])('rejects malformed source update plan %j', async (fields) => {
+		api.identitySourcePlan.mockImplementationOnce(async (desired) => ({
+			sourceKey: desired.metadata.sourceKey, create: false, desired, operations: [], ...fields,
+		}));
+		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+		const plan = await screen.findByRole('button', { name: 'Plan source' });
+		await waitFor(() => expect(plan).toBeEnabled());
+		await fireEvent.click(plan);
+		expect(await screen.findByRole('alert')).toHaveTextContent('source or generation');
+		expect(screen.queryByRole('button', { name: 'Save draft' })).toBeNull();
+	});
+
 	it('rejects a plan with a different endpoint under the same source key', async () => {
 		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
 		const textarea = await screen.findByLabelText('Source document') as HTMLTextAreaElement;
@@ -1750,7 +1771,7 @@ describe('admin identity workflows', () => {
 			apiVersion: 'setjoin.io/v1',
 			kind: 'IdentitySource',
 			metadata: { sourceKey: 'corp-ldap', displayName: 'Corporate LDAP' },
-			spec: { type: 'ldap', capabilities: ['immutableSubject'] },
+			spec: { type: 'ldap', capabilities: { immutableSubject: true } },
 		};
 		await fireEvent.input(screen.getByLabelText('Source document'), {
 			target: { value: JSON.stringify(repairedDocument, null, 2) },
@@ -2231,7 +2252,7 @@ describe('admin identity workflows', () => {
 		expect(api.identityDetail).not.toHaveBeenCalled();
 	});
 
-	it('rejects an empty elevation id or missing elevation expiry before any command', async () => {
+	it('requires a usable elevation id, explicit false flags and valid expiry before any command', async () => {
 		const previewFixture = await api.identityPreview('fixture');
 		const validElevation = {
 			challengeId: 'challenge-id',
@@ -2254,6 +2275,9 @@ describe('admin identity workflows', () => {
 		const cases = [
 			[{ elevationId: '   ' }, /no longer usable/i],
 			[{ elevationId: '' }, /no longer usable/i],
+			[{ invalidated: undefined }, /no longer usable/i],
+			[{ consumed: undefined }, /no longer usable/i],
+			[{ replayed: undefined }, /no longer usable/i],
 			[{ expiresAt: 'not-a-date' }, /expired/i],
 			[{ expiresAt: undefined as unknown as string }, /expired/i],
 		] as const;
@@ -2304,6 +2328,9 @@ describe('admin identity workflows', () => {
 
 	it.each([
 		{ change: 'digest changed', patch: { previewDigest: 'f'.repeat(64) }, message: /transition changed after verification/i },
+		{ change: 'mode changed', patch: { type: 'directory_to_local' }, message: /transition changed after verification/i },
+		{ change: 'destination changed', patch: { targetLinkId: '10' }, message: /transition changed after verification/i },
+		{ change: 'destination disappeared', patch: { targetLinkId: null }, message: /transition changed after verification/i },
 		{ change: 'live preview expired', patch: { previewExpiresAt: '2000-01-01T00:00:00Z' }, message: /reviewed preview changed/i },
 	])('stops after MFA when the $change', async ({ patch, message }) => {
 		const previewFixture = await api.identityPreview('fixture');
@@ -2311,8 +2338,11 @@ describe('admin identity workflows', () => {
 		await renderIdentityConsole();
 		await screen.findByText(/alice@example\.test/);
 		await fireEvent.input(screen.getByLabelText('User ID'), { target: { value: '42' } });
+		await fireEvent.input(screen.getByLabelText('Target provisioning link ID (optional)'), {
+			target: { value: '9' },
+		});
 		await fireEvent.input(screen.getByLabelText('Audited reason'), {
-			target: { value: 'Reviewed directory retirement' },
+			target: { value: 'Reviewed source migration' },
 		});
 		await fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
 		await screen.findByRole('region', { name: /Exact preview/ });
@@ -2320,6 +2350,8 @@ describe('admin identity workflows', () => {
 		const dialog = await screen.findByRole('dialog');
 		api.identityDetail.mockResolvedValueOnce({
 			...baseDetail,
+			type: 'source_to_source',
+			targetLinkId: '9',
 			state: 'previewed',
 			transitionGeneration: previewFixture.transitionGeneration,
 			...patch,

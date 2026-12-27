@@ -69,6 +69,8 @@
 		action: TransitionAction;
 		actionLabel: string;
 		transitionId: string;
+		transitionType: string;
+		targetLinkId: string | null;
 		personId: string;
 		personLabel: string;
 		sourceLabel: string;
@@ -159,7 +161,7 @@
 		metadata: { sourceKey: 'corp-ldap', displayName: 'Corporate LDAP' },
 		spec: {
 			type: 'ldap',
-			capabilities: ['provisionLifecycle', 'immutableSubject'],
+			capabilities: { provisionLifecycle: true, immutableSubject: true },
 			endpoint: { host: 'ldap.example.test', port: 636, tls: 'ldaps' },
 			subjectAttribute: 'entryUUID',
 			baseDN: 'dc=example,dc=test',
@@ -784,7 +786,10 @@
 				revision !== sourceInputRevision || requestId !== sourcePlanRequestId
 			) return;
 			if (next.sourceKey !== document.metadata.sourceKey || !sameJson(document, next.desired) ||
-				(next.create ? next.currentGeneration !== undefined : !next.currentGeneration?.trim())) {
+				typeof next.changed !== 'boolean' || typeof next.create !== 'boolean' ||
+				(next.create
+					? next.currentGeneration !== undefined
+					: typeof next.currentGeneration !== 'string' || !/^[1-9][0-9]*$/.test(next.currentGeneration))) {
 				sourcePlanError = { key: 'identity.console.planMismatch' };
 				return;
 			}
@@ -1278,11 +1283,14 @@
 	function buildStepUpContext(action: TransitionAction, target: StepUpTarget): StepUpContext | null {
 		const reasonSnapshot = transitionReason.trim();
 		const personId = action === 'request' ? transitionUserId.trim() : (transitionDetail?.personId ?? '');
-		if (!reasonSnapshot || !personId) return null;
+		const reviewed = action === 'request' ? transitionPreview?.preview : transitionDetail;
+		if (!reasonSnapshot || !personId || !reviewed?.type) return null;
 		return {
 			action,
 			actionLabel: stepUpActionLabel(action),
 			transitionId: target.transitionId,
+			transitionType: reviewed.type,
+			targetLinkId: reviewed.targetLinkId ?? null,
 			personId,
 			personLabel: transitionPersonLabel(personId),
 			sourceLabel: transitionSourceLabel(target.transitionId, personId),
@@ -1524,7 +1532,7 @@
 		if (elevation.transitionId !== target.transitionId) {
 			return t('identity.console.elevationMismatchTransition');
 		}
-		if (elevation.invalidated || elevation.consumed || elevation.replayed) {
+		if (elevation.invalidated !== false || elevation.consumed !== false || elevation.replayed !== false) {
 			return t('identity.console.elevationUnusable');
 		}
 		if (!isUnexpired(elevation.expiresAt)) {
@@ -1626,7 +1634,8 @@
 			const digestMatches = action === 'rollback'
 				? live.rollback.previewDigest === target.previewDigest
 				: live.previewDigest === target.previewDigest;
-			if (!digestMatches) {
+			if (!digestMatches || live.type !== context.transitionType ||
+				(live.targetLinkId ?? null) !== context.targetLinkId) {
 				throw new Error(t('identity.console.transitionChanged'));
 			}
 			const reasonText = context.reason;
