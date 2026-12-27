@@ -60,6 +60,15 @@ type before buffering a batch. Reauthorize specific operation targets in the
 owning transaction. Verify with
 `cargo test --locked -p setjoin-http-adapters --lib exchange_protocol_router`.
 
+The in-memory [Exchange GA scorecard](src/exchange_ga_scorecard.rs) (#1527)
+implements the [ARCH-048](../../../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md#5-exchange-clean-room-ga-exit-gate)
+gate for 4 clients × 7 live journeys. Each pair must appear once. Outlook
+2024 LTSC, Android Outlook and iOS Outlook need evidence for all 21 passes,
+including revocation across all six protocols and zero lost or duplicated
+messages at cutover. The iOS Mail probe reports outcomes separately and
+never blocks GA. V1 excludes public folders (#990), Hybrid deployments,
+database availability groups and Exchange PowerShell cmdlets.
+
 ## Request and error contracts (#760)
 
 `RequestContext::problem` passes the listener scheme and request ID to the
