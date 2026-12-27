@@ -19,6 +19,7 @@ pub mod eas_cert_enroll_guard;
 pub mod eas_contacts_sync_cap;
 pub mod eas_folder_sync_cap;
 pub mod eas_folder_sync_cap_guard;
+pub mod eas_item_ops_cap_guard;
 pub mod eas_itemops_move_cap_guard;
 pub mod eas_mail_sync_window_guard;
 pub mod eas_mime_trunc_guard;

@@ -19,6 +19,7 @@ pub mod sni_hostname_policy_guard;
 pub mod tls13_zero_rtt_replay_guard;
 pub mod tls_client_auth_eku_guard;
 pub mod tls_key_update_cap_guard;
+pub mod tls_key_update_rate_guard;
 pub mod tls_session_ticket_key_guard;
 
 pub use policy::{

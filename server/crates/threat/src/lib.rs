@@ -1,5 +1,6 @@
 pub mod archive_bomb_guard;
 pub mod attachment_hash_fence_guard;
+pub mod attachment_ole_macro_guard;
 mod denylist;
 pub mod html_smuggling_guard;
 pub mod macro_doc_policy_guard;
