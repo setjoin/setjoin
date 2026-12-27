@@ -2,6 +2,7 @@
 //! LiveKit SFU, Egress and ASR sidecars are peripherals and never stored here.
 #![forbid(unsafe_code)]
 
+pub mod artifact_authz;
 pub mod breakout_allocator;
 pub mod breakout_broadcast_guard;
 pub mod breakout_room_cap_guard;
