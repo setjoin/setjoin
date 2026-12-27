@@ -67,7 +67,7 @@
 		<!-- Reports tree -->
 		<div class="reports-section">
 			{#if reports.length > 0}
-				<h3>{t('directory.org.reports', { count: String(reports.length) })}</h3>
+				<h2>{t('directory.org.reports', { count: String(reports.length) })}</h2>
 				<div class="reports-tree">
 					{#each buildTree(reports, null) as node}
 						{@render TreeNode(node)}
@@ -143,7 +143,7 @@
 	.chain-title {
 		color: var(--text-tertiary);
 	}
-	.reports-section h3 {
+	.reports-section h2 {
 		font-size: var(--text-md);
 		margin: 0 0 0.75rem;
 		color: var(--text-secondary);

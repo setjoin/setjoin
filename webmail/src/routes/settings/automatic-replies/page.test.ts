@@ -65,6 +65,16 @@ describe('Automatic replies settings page (A5)', () => {
 		clearToasts();
 	});
 
+	it('requires an explicit duration when enabling previously disabled undated replies', async () => {
+		vi.stubGlobal('fetch', mockFetch({ enabled: false }));
+		render(AutoRepliesPage);
+		await fireEvent.click(await screen.findByRole('switch'));
+		expect(screen.getByTestId('ar-save')).toBeDisabled();
+		await fireEvent.change(screen.getByLabelText(/how long/i), { target: { value: 'indefinite' } });
+		await fireEvent.click(screen.getByTestId('ar-save'));
+		await waitFor(() => expect(putBodies[0]).toMatchObject({ enabled: true, start_date: null, end_date: null }));
+	});
+
 	it('loads existing config and renders the enable switch + subject', async () => {
 		vi.stubGlobal(
 			'fetch',

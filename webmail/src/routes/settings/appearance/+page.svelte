@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { t } from '$lib/i18n';
+	import { effectiveCaps } from '$lib/stores/session';
 	import { goto } from '$app/navigation';
 	import { Button, Card, showToast } from '$lib/components/ui';
 	import { requestTour } from '$lib/onboarding/tour.svelte';
@@ -66,7 +67,8 @@
 </script>
 
 <div class="sj-appearance-page">
-	<h1 class="sj-page-title">{t('settings.title')}</h1>
+	<a href="/settings">{t('shell.back_to_settings')}</a>
+	<h1 class="sj-page-title">{t('settings.appearance_density')}</h1>
 
 	<Card title={t('settings.appearance_card')}>
 		<h2 class="sj-section-label">{t('settings.theme')}</h2>
@@ -148,10 +150,12 @@
 		</div>
 	</Card>
 
-	<Card title={t('onboarding.replay_card_title')}>
-		<p class="sj-section-desc">{t('onboarding.replay_desc')}</p>
-		<Button onclick={replayTour}>{t('onboarding.replay')}</Button>
-	</Card>
+	{#if $effectiveCaps.enabledApps.includes('mail')}
+		<Card title={t('onboarding.replay_card_title')}>
+			<p class="sj-section-desc">{t('onboarding.replay_desc')}</p>
+			<Button onclick={replayTour}>{t('onboarding.replay')}</Button>
+		</Card>
+	{/if}
 </div>
 
 <style>

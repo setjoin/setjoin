@@ -71,13 +71,13 @@
 </script>
 
 <div class="directory-page">
+	<h1>{t('directory.title')}</h1>
 	<div class="tab-bar">
 		<Tabs items={tabItems} active={tab} onChange={(id) => (tab = id as 'browse' | 'org')} />
 	</div>
 	{#if tab === 'browse'}
 		<div class="browse-layout" class:chosen={!!selected}>
 			<aside class="sidebar">
-				<h1>{t('directory.title')}</h1>
 				{#if loading}
 					<ListSkeleton label={t('directory.members.loading')} />
 				{:else if failed}
@@ -112,9 +112,9 @@
 			{/if}
 		</div>
 	{:else}
-		<div class="org-layout">
+		<section class="org-layout" aria-label={t('directory.tab.org')}>
 			<OrgChart userId="" />
-		</div>
+		</section>
 	{/if}
 </div>
 
@@ -153,6 +153,10 @@
 	.sidebar:has(+ .members) {
 		flex: 0 0 32%;
 		border-inline-end: 1px solid var(--border-default);
+	}
+
+	h1 {
+		padding: var(--space-3) var(--space-4) 0;
 	}
 
 	h1,

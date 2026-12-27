@@ -111,6 +111,7 @@ vi.mock("./security/session-lockdown", () => ({
 }));
 vi.mock("./drive/service", () => ({
   MirrorService: class {
+    activeRoots() { return []; }
     isRunning(): boolean {
       return false;
     }
@@ -206,7 +207,7 @@ describe("main.ts drive confinement composition (Astra r2 item 1)", () => {
     // admitted later, post-validation, via drive_mirror_configure).
     expect(nativeBindingMock.driveSetConfinement).toHaveBeenCalledTimes(1);
     expect(nativeBindingMock.driveSetConfinement).toHaveBeenCalledWith(
-      ["/tmp/setjoin-electron-test/setjoin Drive"],
+      process.platform === "win32" ? [] : ["/tmp/setjoin-electron-test/setjoin Drive"],
       [],
     );
   });

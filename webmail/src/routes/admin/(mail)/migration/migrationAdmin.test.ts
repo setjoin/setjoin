@@ -92,6 +92,7 @@ function makeHarness() {
 			response({ ids: ['101'], status: 'pending' }, 201)
 		),
 		now: () => now,
+		onCredentialsCleared: vi.fn(),
 		onAcceptedAll: vi.fn(),
 	};
 	const admin = createMigrationAdmin(mocks as unknown as MigrationAdminDeps);
@@ -109,7 +110,7 @@ function makeHarness() {
 
 function addTargets(admin: ReturnType<typeof createMigrationAdmin>, count: number) {
 	for (let i = 1; i <= count; i += 1) {
-		admin.addTarget({ sourceEmail: `source${i}@test`, targetEmail: `target${i}@test` });
+		admin.addTarget({ sourceEmail: `source${i}@test`, targetEmail: `target${i}@test`, password: `fixture-${i}` });
 	}
 }
 
@@ -519,6 +520,151 @@ describe('T54 source reads and save receipts', () => {
 			imap_ssl: false,
 			tls_mode: 'none',
 		});
+	});
+
+	it('invalidates credentials on IMAP endpoint edits and reloads, including edits reverted before Start', async () => {
+		const { admin, mocks } = makeHarness();
+		await admin.loadSource();
+		addTargets(admin, 1);
+		await admin.loadSource();
+		expect(admin.canStart).toBe(true);
+		for (const change of [
+			() => { admin.forms.imap.host = 'other.test'; },
+			() => { admin.forms.imap.port = 143; },
+			() => { admin.forms.imap.tlsMode = 'none'; },
+			() => admin.loadSource(),
+		]) {
+			mocks.onCredentialsCleared.mockClear();
+			await change();
+			expect(mocks.onCredentialsCleared).toHaveBeenCalled();
+			expect(admin.targets).toEqual([{ sourceEmail: 'source1@test', targetEmail: 'target1@test' }]);
+			expect(admin.canStart).toBe(false);
+			await admin.startMigration();
+			expect(mocks.startMigration).not.toHaveBeenCalled();
+			admin.targets[0].password = 'replacement';
+		}
+		admin.forms.imap.host = 'other.test';
+		admin.forms.imap.host = 'imap.source.test';
+		expect(admin.canStart).toBe(false);
+	});
+
+	it.each(['future_mode', '', undefined, null, 1])('rejects unsupported saved EWS auth mode %s', async authMode => {
+		const { admin, mocks } = makeHarness();
+		mocks.getSourceConfig.mockResolvedValueOnce({ ...sourceConfigs.ews, authMode });
+		admin.switchSource('ews');
+		await flush();
+		expect(admin.sourceRead.phase).toBe('error');
+		expect(admin.forms.authMode).toBeNull();
+		admin.forms.ews.password = 'service';
+		addTargets(admin, 1);
+		expect(admin.canStart).toBe(false);
+		await admin.saveSource();
+		await admin.startMigration();
+		expect(mocks.saveEws).not.toHaveBeenCalled();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
+	});
+
+	it('clears unsupported EWS auth even when the draft changed during the read', async () => {
+		const { admin, mocks } = makeHarness();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		admin.switchSource('ews');
+		admin.forms.ews.url = 'https://draft.test/EWS/Exchange.asmx';
+		admin.forms.ews.password = 'service';
+		addTargets(admin, 1);
+		pending.resolve({ ...sourceConfigs.ews, authMode: 'future_mode' });
+		await flush();
+
+		expect(admin.sourceRead.errorKey).toBe('source.read_invalid');
+		expect(admin.forms.ews.url).toBe('https://draft.test/EWS/Exchange.asmx');
+		expect(admin.forms.ews.password).toBe('service');
+		expect(admin.forms.authMode).toBeNull();
+		expect(admin.canStart).toBe(false);
+		await admin.saveSource();
+		expect(mocks.saveEws).not.toHaveBeenCalled();
+	});
+
+	it('serializes EWS writes and blocks Start until the latest save succeeds', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('ews');
+		await flush();
+		const first = deferred<void>();
+		const latest = deferred<void>();
+		mocks.saveEws.mockReturnValueOnce(first.promise).mockReturnValueOnce(latest.promise);
+		admin.forms.ews.password = 'service';
+		admin.setAuthMode('per_user');
+		const saveA = admin.saveSource();
+		admin.setAuthMode('impersonation');
+		addTargets(admin, 1);
+		const saveB = admin.saveSource();
+		expect(mocks.saveEws).toHaveBeenCalledTimes(1);
+		expect(admin.canStart).toBe(false);
+
+		first.resolve();
+		await saveA;
+		await flush();
+		expect(mocks.saveEws).toHaveBeenNthCalledWith(2, expect.objectContaining({ authMode: 'impersonation' }));
+		expect(admin.receiptFor('ews').phase).toBe('saving');
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
+
+		latest.resolve();
+		await saveB;
+		expect(admin.receiptFor('ews').phase).toBe('saved');
+		expect(admin.canStart).toBe(true);
+	});
+
+	it('does not confirm Start from a GET overlapping a failed EWS save', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('ews');
+		await flush();
+		admin.forms.ews.password = 'service';
+		addTargets(admin, 1);
+		const pending = deferred<void>();
+		mocks.saveEws.mockReturnValueOnce(pending.promise);
+		const save = admin.saveSource();
+		const read = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(read.promise);
+		const reload = admin.loadSource();
+		pending.reject(statusError(503));
+		await save;
+		read.resolve(sourceConfigs.ews);
+		await reload;
+		expect(admin.canStart).toBe(false);
+		await admin.loadSource();
+		expect(admin.canStart).toBe(true);
+	});
+
+	it('requires the saved EWS mode and URL, including while a different draft is being saved', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('ews');
+		await flush();
+		admin.setAuthMode('per_user');
+		addTargets(admin, 1);
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		admin.forms.ews.password = 'service';
+		const saving = deferred<void>();
+		mocks.saveEws.mockReturnValueOnce(saving.promise);
+		const save = admin.saveSource();
+		admin.setAuthMode('impersonation');
+		await admin.startMigration();
+		saving.resolve();
+		await save;
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
+
+		admin.setAuthMode('per_user');
+		admin.targets[0].password = 'replacement';
+		expect(admin.canStart).toBe(true);
+		admin.forms.ews.url = 'https://other.test/EWS/Exchange.asmx';
+		expect(admin.forms.ews.password).toBe('');
+		expect(admin.targets[0].password).toBeUndefined();
+		admin.targets[0].password = 'other';
+		await admin.startMigration();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
 	});
 
 	it('does not overwrite input edited while a source read was in flight', async () => {
@@ -932,12 +1078,28 @@ describe('T54 M365 disconnect and recheck', () => {
 });
 
 describe('T54 start command state machine', () => {
+	it('never forwards an IMAP password to another source', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.addTarget({ sourceEmail: 'one@test', targetEmail: 'two@test', password: 'fixture-only' });
+		admin.switchSource('m365');
+		mocks.startMigration.mockResolvedValueOnce(response({}, 400));
+		await admin.startMigration();
+		expect(mocks.startMigration.mock.calls[0][0]).toMatchObject({
+			source_type: 'm365',
+			targets: [{ source_email: 'one@test', target_email: 'two@test', password: '' }],
+		});
+		admin.switchSource('imap');
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledTimes(1);
+	});
+
 	it('St1: double submit sends one POST; full 201 reports accepted ids, clears the list, and survives a failed jobs refresh', async () => {
 		const { admin, mocks } = makeHarness();
 		mocks.readJobs.mockResolvedValueOnce(response([job(1)]));
 		await admin.refreshJobs();
-		addTargets(admin, 3);
 		admin.forms.imap.host = 'imap.start.test';
+		addTargets(admin, 3);
 		const pending = deferred<Response>();
 		mocks.startMigration.mockReturnValueOnce(pending.promise);
 
@@ -952,9 +1114,9 @@ describe('T54 start command state machine', () => {
 			imap_port: 993,
 			imap_ssl: true,
 			targets: [
-				{ source_email: 'source1@test', target_email: 'target1@test', password: '' },
-				{ source_email: 'source2@test', target_email: 'target2@test', password: '' },
-				{ source_email: 'source3@test', target_email: 'target3@test', password: '' },
+				{ source_email: 'source1@test', target_email: 'target1@test', password: 'fixture-1' },
+				{ source_email: 'source2@test', target_email: 'target2@test', password: 'fixture-2' },
+				{ source_email: 'source3@test', target_email: 'target3@test', password: 'fixture-3' },
 			],
 		});
 
@@ -1180,7 +1342,7 @@ describe('T54 start command state machine', () => {
 		expect(admin.start.errorKey).toBeNull();
 		expect(admin.lastAccepted).toBeNull();
 		expect(admin.targets).toHaveLength(2);
-		expect(admin.canStart).toBe(true);
+		expect(admin.canStart).toBe(false);
 		expect(mocks.startMigration).toHaveBeenCalledTimes(1);
 	});
 

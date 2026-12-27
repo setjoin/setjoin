@@ -291,7 +291,7 @@ pub const USER_CLEAR_DEFAULT: SqlContract = SqlContract {
 pub const OVERVIEW_DELEGATES: SqlContract = SqlContract {
     id: "drive.overview_delegates",
     domain: "drive",
-    sql: "SELECT jsonb_build_object('userId',u.id,'email',u.email,'name',u.display_name,'permission',md.permission,'grantedAt',md.granted_at::text)::text FROM mailbox_delegates md JOIN mailboxes m ON m.id=md.mailbox_id JOIN users u ON u.id=md.user_id WHERE m.user_id=$1 ORDER BY u.email,md.permission",
+    sql: "SELECT jsonb_build_object('userId',u.id,'email',u.email,'name',u.display_name,'permission',md.permission,'grantedAt',md.granted_at::text)::text FROM mailbox_delegates md JOIN mailboxes m ON m.id=md.mailbox_id JOIN users u ON u.id=md.user_id WHERE m.user_id=$1 AND m.is_primary=true ORDER BY u.email,md.permission",
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::WorkerBypass,
