@@ -258,7 +258,8 @@ fn ordered(rules: &[ExchangeRule]) -> Result<Vec<&ExchangeRule>, Error> {
     for kind in [TransportRule, InboxRule] {
         let mut tier = BTreeMap::new();
         for r in rules.iter().filter(|r| r.kind == kind) {
-            if (kind == TransportRule && r.client_only)
+            if r.client_only.is_none()
+                || (kind == TransportRule && r.client_only == Some(true))
                 || !valid_text(&r.name, 200)
                 || !(0..=100).contains(&r.priority)
                 || !matches!(
@@ -544,7 +545,7 @@ pub fn evaluate<'a>(
         }
         let mut outcome = if !rule.enabled {
             Outcome::Disabled
-        } else if rule.client_only {
+        } else if rule.client_only == Some(true) {
             Outcome::ClientOnly
         } else {
             decision(rule, message, &result.headers, &mut budget)?
@@ -578,7 +579,7 @@ mod tests {
         serde_json::from_value(json!({
             "Name": "private rule", "Kind": kind, "Priority": priority, "Enabled": true,
             "Mode": (kind == TransportRule).then_some("Enforce"),
-            "StopProcessingRules": true, "Predicates": predicates, "Actions": actions,
+            "ClientOnly": false, "StopProcessingRules": true, "Predicates": predicates, "Actions": actions,
         }))
         .unwrap()
     }
@@ -699,6 +700,18 @@ mod tests {
     }
 
     #[test]
+    fn unclassified_rules_cannot_run_on_the_server() {
+        for kind in [InboxRule, TransportRule] {
+            let mut unknown = rule(kind, 1, json!([]), json!([]));
+            unknown.client_only = None;
+            assert_eq!(
+                run(&[unknown], &message(&[])).err(),
+                Some(Error::InvalidRule)
+            );
+        }
+    }
+
+    #[test]
     fn client_only_stop_is_visible_but_cannot_act_or_block_server_rules() {
         let mut local = rule(
             InboxRule,
@@ -706,7 +719,7 @@ mod tests {
             json!([]),
             json!([{"Name":"MarkAsRead","Value":true}]),
         );
-        local.client_only = true;
+        local.client_only = Some(true);
         let rules = [local, rule(InboxRule, 2, json!([]), json!([]))];
         let result = run(&rules, &message(&[])).unwrap();
         assert!(result.effects.is_empty());

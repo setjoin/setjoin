@@ -41,8 +41,8 @@ pub struct ExchangeRule {
     /// For transport rules, derive this from State independently of Mode.
     pub enabled: bool,
     /// Carry Outlook Rules.Item(...).IsLocalRule through normalized inventories.
-    #[serde(default, alias = "IsLocalRule")]
-    pub client_only: bool,
+    #[serde(alias = "IsLocalRule")]
+    pub client_only: Option<bool>,
     /// Required for transport. Audit modes must never become enforcing rules.
     pub mode: Option<String>,
     pub stop_processing_rules: bool,
@@ -136,12 +136,18 @@ fn translate(source_index: usize, rule: &ExchangeRule, blocked_stop: bool) -> Ru
             "specify Enforce for transport rules and omit Mode for inbox rules",
         );
     }
-    if rule.client_only {
-        report(
+    match rule.client_only {
+        Some(false) => {}
+        Some(true) => report(
             Source::Rule,
             "ClientOnly",
             "requires Outlook on the client, review the entire rule before server migration",
-        );
+        ),
+        None => report(
+            Source::Rule,
+            "ClientOnly",
+            "verify whether the rule requires Outlook before server migration",
+        ),
     }
     if !personal && rule.stop_processing_rules {
         report(
@@ -426,7 +432,7 @@ mod tests {
             name: "Example".into(),
             priority,
             enabled: true,
-            client_only: false,
+            client_only: Some(false),
             mode: (kind == TransportRule).then(|| "Enforce".into()),
             stop_processing_rules: true,
             predicates: vec![],
@@ -439,6 +445,21 @@ mod tests {
             name: name.into(),
             value,
         }
+    }
+
+    #[test]
+    fn legacy_inventory_without_client_only_classification_requires_review() {
+        let legacy = serde_json::from_value(json!({
+            "Kind":"InboxRule", "Name":"legacy", "Priority":1, "Enabled":true,
+            "StopProcessingRules":false, "Predicates":[],
+            "Actions":[{"Name":"MarkAsRead","Value":true}]
+        }))
+        .unwrap();
+        let plan = translate_rules(&[legacy]);
+        assert!(plan[0].translated.is_none());
+        assert_eq!(plan[0].remediation.len(), 1);
+        assert_eq!(plan[0].remediation[0].source, Source::Rule);
+        assert_eq!(plan[0].remediation[0].name, "ClientOnly");
     }
 
     #[test]
@@ -500,7 +521,7 @@ mod tests {
     fn inbox_conditions_preserve_alternatives_exceptions_and_literal_substrings() {
         let source = serde_json::from_value(json!({
             "Kind":"InboxRule", "Name":"File", "Enabled":true, "Priority":3,
-            "StopProcessingRules":false,
+            "ClientOnly":false, "StopProcessingRules":false,
             "Predicates":[
                 {"Name":"From","Value":["a@example.test","b@example.test"]},
                 {"Name":"SubjectOrBodyContainsWords","Value":"50%_off\\sale"},
@@ -712,7 +733,7 @@ mod tests {
     fn transport_without_mode_or_with_unresolved_clauses_requires_review() {
         let source = serde_json::from_value(json!({
             "Kind":"TransportRule", "Name":"Block", "Enabled":false, "Priority":0,
-            "StopProcessingRules":true,
+            "ClientOnly":false, "StopProcessingRules":true,
             "Predicates":[{"Name":"SenderDomainIs","Value":"*.example.test"}],
             "Actions":[{"Name":"DeleteMessage","Value":true},{"Name":"FutureAction"}]
         }))

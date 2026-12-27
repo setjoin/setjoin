@@ -173,8 +173,9 @@ For migration, pair GetInboxRules with an Outlook inventory including local
 rules missing from EWS. Preserve Outlook `IsLocalRule` as `ClientOnly` in the
 [normalized inventory](src/exchange_rule_migrator.rs) and set `client_only`
 on the [decoded rule](../../admin-adapters/src/migration_runner/ews_oof_rule_migrator.rs).
-Older inventories without this field default to false and cannot establish
-completeness. EWS `IsNotSupported` alone does not identify a local rule.
+Only explicit `false` permits a server draft. Missing or null classification
+requires manual review and blocks server evaluation. EWS `IsNotSupported`
+alone does not identify a local rule.
 Review the whole local rule by source index, including disabled rules.
 A blocked stop withholds subsequent drafts. In a server-only evaluation a
 client rule has no effect, including its stop.

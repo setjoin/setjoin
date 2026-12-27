@@ -1,6 +1,6 @@
 -- A07. No client, SMTP worker or committed queue entries.
 BEGIN;
-SELECT plan(7);
+SELECT plan(12);
 SET LOCAL app.skip_rules = 'false';
 SET LOCAL app.skip_vacation = 'false';
 SELECT mk_account('a07-owner') AS mb, mk_account('a07-sender') AS sender_mb \gset
@@ -30,13 +30,37 @@ $$;
 SELECT pg_temp.a07_receive(:'recipient', :'sender', 'order') AS hit \gset
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:sender_mb AND body_text='A07 reply'),
           1::bigint, 'a stopping rule still allows the first internal vacation reply');
-SELECT apply_rules(:hit, now(), :mb, 'server');
-SELECT pg_temp.a07_receive(:'recipient', :'sender', 'order-hold') AS held \gset
-SELECT pg_temp.a07_receive(:'recipient', :'sender', 'other') AS missed \gset
+SELECT ok((SELECT categories = ARRAY['Orders'] AND NOT is_flagged AND NOT is_read
+             FROM messages WHERE mailbox_id=:mb AND id=:hit),
+          'initial delivery categorizes the hit and stops the fallback');
+SELECT results_eq(
+    $$SELECT message_id, rcpt_addrs FROM outbound_queue WHERE rcpt_addrs @> ARRAY['archive@a07.test']$$,
+    $$VALUES ('<order@a07.test>'::text, ARRAY['archive@a07.test'])$$,
+    'initial delivery queues exactly one forward');
+SELECT results_eq(
+    format($q$SELECT details, actor_user_id IS NULL, message_id IS NULL FROM mailbox_audit_log
+               WHERE mailbox_id=%s AND action='rule.match'$q$, :mb),
+    format($q$SELECT jsonb_build_object('rule_id', id), TRUE, TRUE FROM rules
+               WHERE mailbox_id=%s AND name='process'$q$, :mb),
+    'initial delivery audits exactly one process match');
 
+SELECT apply_rules(:hit, now(), :mb, 'server');
 SELECT ok((SELECT categories = ARRAY['Orders'] AND NOT is_flagged AND NOT is_read
              FROM messages WHERE mailbox_id=:mb AND id=:hit),
           'the higher priority match stops the fallback even on replay');
+SELECT results_eq(
+    $$SELECT message_id, rcpt_addrs FROM outbound_queue WHERE rcpt_addrs @> ARRAY['archive@a07.test']$$,
+    $$VALUES ('<order@a07.test>'::text, ARRAY['archive@a07.test'])$$,
+    'replay leaves exactly the original forward');
+SELECT results_eq(
+    format($q$SELECT details, actor_user_id IS NULL, message_id IS NULL FROM mailbox_audit_log
+               WHERE mailbox_id=%s AND action='rule.match'$q$, :mb),
+    format($q$SELECT jsonb_build_object('rule_id', id), TRUE, TRUE FROM rules
+               WHERE mailbox_id=%s AND name='process'$q$, :mb),
+    'replay leaves exactly the original process match audit');
+
+SELECT pg_temp.a07_receive(:'recipient', :'sender', 'order-hold') AS held \gset
+SELECT pg_temp.a07_receive(:'recipient', :'sender', 'other') AS missed \gset
 SELECT ok((SELECT cardinality(categories)=0 AND is_flagged AND NOT is_read
              FROM messages WHERE mailbox_id=:mb AND id=:held),
           'the exception bypasses both the first action and its stop');

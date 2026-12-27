@@ -306,7 +306,7 @@ fn translate_rule(rule: &EwsInboxRule<'_>) -> Result<RuleInput, ReviewReason> {
         name: rule.name.into(),
         priority: rule.priority,
         enabled: rule.enabled,
-        client_only: rule.client_only,
+        client_only: Some(rule.client_only),
         mode: None,
         stop_processing_rules: rule.stop_processing,
         predicates,
