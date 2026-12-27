@@ -404,9 +404,11 @@ Admin tile if live consoles have no known permitted page. Without a live
 console, the existing admin entry handles role activation.
 The [admin layout](src/routes/admin/+layout.svelte) waits for member discovery
 and requires an admin identity, the matching console and any declared page
-permission before mounting a console page or Assist. The switcher and redirects
-use the same permitted destinations as the launcher. With live consoles but
-no known destination, a denied route returns to Apps. The selected console
+permission before mounting a console page or Assist. The rail, global drawer,
+command palette and switcher share the launcher's permitted destinations.
+Denied links prefer a permitted page in the requested console, then the first
+permitted console in rail order. With live consoles but no known destination,
+a denied route returns to Apps. The selected console
 follows the committed URL when a switch is cancelled. The global menu and Assist focus their triggers
 before opening so touch activation also supports focus return. Assist presets
 use the shared minimum touch size on narrow screens and coarse pointers.
@@ -2760,7 +2762,7 @@ gateway.
 | Alerts    | `alerts/+page.svelte`   | Active alerts with org-wide scope and empty disclaimers: logs console + `audit.read` required (otherwise an explicit restricted state); read-only audit actors can view but not mutate. Rows show severity badge+dot, alert text, full localized last-check time or Unknown, and row-level Acknowledge/Undo that rechecks before writing, keeps the row pending, and shows inline failure/retry/reconcile without hiding the list. Tests: `alerts.test.ts`. |
 | Auth log  | `auth-log/+page.svelte` | Authentication log served by the shared `AuthenticationEventsPanel.svelte` (also mounted in `/admin/logs` Auth tab): provider/event options are exactly the `auth_event_log` CHECK values and localized; email substring, time scope (Any/1h/6h/24h/7d), exact `provider/event/email/since/limit` parameters, default 200 and explicit larger read to 10,000 with count/earlier-entry notice. Time/IP use caption tokens and `localeCode()` 24h date+seconds+zone; mobile keeps user/event and expands Details via a ≥44px coarse target; the table is a labelled keyboard scroll region. Request/generation/access fences drop stale responses and reset on access loss. Tests: `auth-log.test.ts`, `logs-page.test.ts`, `availability.test.ts`. |
 
-**Admin layout:** `admin/+layout.svelte` — M2-derived app rail, four-console sidebar (SidebarItem), content column ≤980px, mobile hamburger drawer, RBAC route guard, Assist toggle (gated on `effectiveCapabilities.features.assist`). |
+**Admin layout:** `admin/+layout.svelte` — M2-derived app rail, five-console sidebar (SidebarItem), content column ≤980px, mobile hamburger drawer, RBAC route guard, Assist toggle for resolved members on authorized admin pages. V311 retired the Assist feature flag. |
 
 ---
 
@@ -3396,11 +3398,11 @@ remain pending. No product acceptance or rollout is granted.
 
 **Admin console model (`src/lib/admin/consoles.ts`):**
 
-- `ConsoleId` type, `ConsoleNavItem`/`ConsoleDef` interfaces, `CONSOLES` constant array (four consoles with all nav items — system console includes the `offline` nav item added in offline #2a), `navForConsoles(ids)` filter helper. Mirrors the Go `admin.ConsoleID` values. Single source of truth for the sidebar, rail icons, and route guards.
+- `CONSOLES` defines the five consoles and their sidebar items. The Mail dashboard and Background Jobs share the same any-of read grants with the jobs page.
 
 **Admin route guard (`src/lib/admin/guard.ts`):**
 
-- `consoleForPath(pathname)` — longest-prefix match resolving any `/admin/...` path to a `ConsoleId` (null if unknown). `allowedPath(pathname, consoles)` — true when the path's console is in the user's set; unknown paths default to allowed (no false lockout). `firstConsolePath(consoles)` — first navigable path for a console set. UX-only layer-1 guard; the real security boundary is the server-side 403.
+- `consoleForPath(pathname)` resolves sidebar entries, known detail routes and explicit deep links. Unknown paths return null. `adminNavigation(ids, permissions).allowedPath(pathname)` denies unknown paths and checks required consoles and page grants. Deep links outside the sidebar never become landing pages. The server enforces authorization.
 - **JIT dormant-admin gate (D10)** sends an admin with zero live consoles to `/admin/my-roles`. Wait for capability discovery. Guests cannot enter. Without an Access console, a signed-in member can view only this self-service page and return to Apps. Do not mount administrative controls or the assistant there. Failed discovery offers recovery. The [layout tests](src/routes/admin/layout.test.ts) distinguish direct entry, redirects, limited consoles and account changes.
 
 **Threat review model (`src/lib/admin/threatView.ts`, `threatReview.ts`):**

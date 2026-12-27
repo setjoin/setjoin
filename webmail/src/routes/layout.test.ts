@@ -1867,7 +1867,7 @@ describe('Command Palette & Keyboard Shortcuts integration (#699)', () => {
 			username: 'alice@test.local',
 			capabilities: {
 				'urn:setjoin:params:jmap:mail': {
-					admin: { consoles: ['mail', 'logs'], permissions: [] },
+					admin: { consoles: ['mail', 'logs'], permissions: ['queue.read', 'audit.read'] },
 				},
 			},
 			effectiveCapabilities: {

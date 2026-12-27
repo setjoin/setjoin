@@ -4,10 +4,11 @@
 	import { Tooltip } from '$lib/components/ui';
 	import Icon, { type IconName } from '$lib/components/Icon.svelte';
 	import type { AppId } from '$lib/types/jmap';
-	import { GUEST_APPS, RAIL_APPS, RAIL_ADMIN } from '$lib/nav/navConfig';
+	import { adminNavigation } from '$lib/admin/guard';
+	import { GUEST_APPS, RAIL_APPS } from '$lib/nav/navConfig';
 	import type { AdminConsoleId } from '$lib/nav/navConfig';
 	import { t } from '$lib/i18n';
-	import { user } from '$lib/stores/auth';
+	import { adminPermissions, user } from '$lib/stores/auth';
 
 	interface Props {
 		enabledApps: AppId[];
@@ -50,7 +51,7 @@
 				(!guestSession || GUEST_APPS.includes(a.id))
 		)
 	);
-	let visibleAdmin = $derived(guestSession ? [] : RAIL_ADMIN.filter((a) => adminConsoles.includes(a.id)));
+	let visibleAdmin = $derived(guestSession ? [] : adminNavigation(adminConsoles, $adminPermissions).destinations);
 	let themeLabel = $derived(theme === 'light' ? t('shell.dark_mode') : t('shell.light_mode'));
 	let themeIcon: IconName = $derived(theme === 'light' ? 'Moon' : 'Sun');
 

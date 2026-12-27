@@ -73,7 +73,7 @@
 	const admin = $derived(member && $user?.isAdmin === true);
 	const canRenderRoute = $derived(admin && navigation.consoles.length > 0 && navigation.allowedPath(page.url.pathname));
 
-	const canAssist = $derived(canRenderRoute && $sessionResolved && $jmapSession?.effectiveCapabilities?.features?.assist === true);
+	const canAssist = $derived(canRenderRoute && $sessionResolved);
 	$effect(() => {
 		if (!canAssist) assistOpen = false;
 	});
@@ -109,7 +109,7 @@
 			return;
 		}
 		if (!canRenderRoute) {
-			goto(navigation.firstPath ?? '/apps');
+			goto(activeConsole?.path ?? navigation.firstPath ?? '/apps');
 		}
 	});
 

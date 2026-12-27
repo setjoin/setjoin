@@ -47,6 +47,11 @@ export interface ConsoleDef {
   items: ConsoleNavItem[];
 }
 
+// Any one grant satisfies the jobs_db::MAIL_CONSOLE read gate.
+export const MAIL_CONSOLE_READ_PERMISSIONS = [
+  "domains.read", "queue.read", "reports.read", "mail.pipeline", "mail.security",
+] as const;
+
 /**
  * The five admin consoles in declared order (matching Go's declaredOrder).
  * Every existing admin route is assigned to exactly one console.
@@ -57,7 +62,7 @@ export const CONSOLES: ConsoleDef[] = [
     icon: "ServerCog",
     label: "admin.console.mail",
     items: [
-      { label: "admin.sidebar.dashboard", path: "/admin", perm: ["domains.read", "queue.read", "reports.read", "mail.pipeline", "mail.security"], icon: "LayoutGrid" },
+      { label: "admin.sidebar.dashboard", path: "/admin", perm: MAIL_CONSOLE_READ_PERMISSIONS, icon: "LayoutGrid" },
       {
         label: "admin.sidebar.queue",
         path: "/admin/queue",
@@ -66,6 +71,7 @@ export const CONSOLES: ConsoleDef[] = [
       {
         label: "admin.sidebar.background_jobs",
         path: "/admin/background-jobs",
+        perm: MAIL_CONSOLE_READ_PERMISSIONS,
         icon: "ListChecks",
       },
       { label: "admin.sidebar.domains", path: "/admin/domains", icon: "Link" },

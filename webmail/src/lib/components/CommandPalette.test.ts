@@ -153,7 +153,7 @@ describe('CommandPalette', () => {
 			username: 'alice@example.com',
 			capabilities: {
 				'urn:setjoin:params:jmap:mail': {
-					admin: { consoles: ['logs', 'access'], permissions: [] },
+					admin: { consoles: ['logs', 'access'], permissions: ['audit.read', 'roles.manage'] },
 				},
 			},
 			effectiveCapabilities: {
@@ -167,7 +167,7 @@ describe('CommandPalette', () => {
 					chat: true,
 					meet: false,
 				},
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		} as never);
 
@@ -395,7 +395,7 @@ describe('CommandPalette', () => {
 		expect(css).toContain('var(--tracking-caps)');
 	});
 
-	it('navigates to the first auth console page from the auth admin command', async () => {
+	it('navigates to the granted identity page from the auth admin command', async () => {
 		user.set({ email: 'operator@example.test', isAdmin: true, hasMailbox: false });
 		jmapSession.set({
 			apiUrl: '/jmap',
@@ -408,7 +408,7 @@ describe('CommandPalette', () => {
 			username: 'operator@example.test',
 			capabilities: {
 				'urn:setjoin:params:jmap:mail': {
-					admin: { consoles: ['auth'], permissions: [] },
+					admin: { consoles: ['mail', 'auth'], permissions: ['queue.read', 'identity.write'] },
 				},
 			},
 			effectiveCapabilities: {
@@ -429,7 +429,7 @@ describe('CommandPalette', () => {
 		render(CommandPalette, { open: true, onclose: onClose });
 
 		await fireEvent.click(screen.getByText('Auth admin'));
-		expect(gotoMock).toHaveBeenCalledWith('/admin/users');
+		expect(gotoMock).toHaveBeenCalledWith('/admin/identity');
 		expect(onClose).toHaveBeenCalled();
 	});
 });

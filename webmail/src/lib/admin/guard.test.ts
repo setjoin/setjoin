@@ -2,6 +2,16 @@ import { describe, it, expect } from 'vitest';
 import { consoleForPath, adminNavigation } from './guard';
 
 describe('consoleForPath', () => {
+	it('accounts for every admin page, including deep links outside the sidebar', () => {
+		const pages = Object.keys(import.meta.glob('/src/routes/admin/**/+page.svelte'));
+		expect(pages.length).toBeGreaterThan(0);
+		for (const page of pages) {
+			const path = page.replace('/src/routes', '').replace('/+page.svelte', '')
+				.replace(/\/\([^)]+\)/g, '').replace(/\[[^\]]+\]/g, '42');
+			expect(consoleForPath(path), page).not.toBeNull();
+		}
+	});
+
 	it('maps /admin/threats to logs', () => {
 		expect(consoleForPath('/admin/threats')).toBe('logs');
 	});
@@ -58,9 +68,34 @@ describe('adminNavigation', () => {
 		expect(nav.allowedPath('/admin/queue')).toBe(false);
 		expect(nav.allowedPath('/admin/users/42')).toBe(false);
 		expect(nav.allowedPath('/admin/identity')).toBe(true);
-		expect(nav.allowedPath('/admin/xyz')).toBe(true);
+		expect(nav.allowedPath('/admin/xyz')).toBe(false);
+		expect(nav.allowedPath('/admin/identity/unknown')).toBe(false);
+		expect(nav.allowedPath('/admin/identity/people/42')).toBe(true);
 		expect(nav.firstPath).toBe('/admin/identity');
 		expect(adminNavigation(['auth'], ['users.read']).allowedPath('/admin/users/42')).toBe(true);
+	});
+
+	it('checks console and page grants for deep links without adding them to the sidebar', () => {
+		const path = '/admin/mdm-compliance';
+		expect(adminNavigation(['auth'], ['mam.read']).allowedPath(path)).toBe(false);
+		expect(adminNavigation(['mail'], ['queue.read']).allowedPath(path)).toBe(false);
+		const nav = adminNavigation(['mail'], ['mam.read']);
+		expect(nav.allowedPath(path)).toBe(true);
+		expect(nav.consoles.flatMap(c => c.items.map(item => item.path))).not.toContain(path);
+		expect(adminNavigation(['access'], ['federation.manage']).allowedPath('/admin/guest-federation')).toBe(true);
+		const grants = ['exchange.assessment.read'];
+		expect(adminNavigation(['mail'], grants).allowedPath('/admin/exchange-migration')).toBe(false);
+		expect(adminNavigation(['mail', 'system'], grants).allowedPath('/admin/exchange-migration')).toBe(true);
+	});
+
+	it('requires a Mail read grant for Background Jobs', () => {
+		const path = '/admin/background-jobs';
+		for (const grant of ['domains.read', 'queue.read', 'reports.read', 'mail.pipeline', 'mail.security']) {
+			expect(adminNavigation(['mail'], [grant]).allowedPath(path)).toBe(true);
+		}
+		const nav = adminNavigation(['mail'], ['queue.write', 'exchange.assessment.read']);
+		expect(nav.allowedPath(path)).toBe(false);
+		expect(nav.consoles.flatMap(c => c.items.map(item => item.path))).not.toContain(path);
 	});
 
 	it('uses rail order and skips consoles without known destinations', () => {

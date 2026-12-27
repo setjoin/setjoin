@@ -1,19 +1,49 @@
 import { RAIL_ADMIN } from '$lib/nav/navConfig';
 import { CONSOLES, hasItemPermission, type ConsoleId, type ConsoleNavItem } from './consoles';
 
-// Resolve before filtering so a denied child cannot inherit a parent's grant.
-export function routeForPath(pathname: string) {
-	let best: { id: ConsoleId; item: ConsoleNavItem } | null = null;
+// Deep links have page grants but are not sidebar entries or landing pages.
+const deepLinks: { id: ConsoleId; perm: string; paths: string[]; alsoRequires?: ConsoleId }[] = [
+	{ id: 'mail', perm: 'mam.read', paths: ['abq-quarantine', 'mdm-compliance'] },
+	{ id: 'mail', perm: 'mail.pipeline', paths: [
+		'autodiscover-srv', 'hybrid-coexistence', 'journal-envelope', 'mailflow-loop-depth',
+		'oof-loop-guard', 'public-folders'
+	] },
+	{ id: 'mail', perm: 'mail.security', paths: [
+		'dane-tlsa', 'dkim-rotation', 'mta-sts-cache', 'require-tls', 'spam-verdict-floor', 'transport-dlp'
+	] },
+	{ id: 'mail', perm: 'compliance.write', paths: [
+		'dlp-rule-priority', 'ediscovery-hold', 'retention-holds', 'supervision-review'
+	] },
+	{ id: 'mail', perm: 'exchange.assessment.read', paths: ['exchange-migration'], alsoRequires: 'system' },
+	{ id: 'access', perm: 'federation.manage', paths: ['federation-policy', 'guest-federation'] },
+	{ id: 'access', perm: 'chat.compliance_view', paths: ['webhook-security'] }
+];
+
+// Only known detail routes inherit a sidebar grant.
+const details = [
+	/^\/admin\/users\/\d+$/,
+	/^\/admin\/mam\/devices\/[^/]+$/,
+	/^\/admin\/updates\/server$/,
+	/^\/admin\/conditional-access\/(auth-strengths|coverage|named-locations|simulate|templates|why)$/,
+	/^\/admin\/identity\/(audit|(conflicts|people|sources|transitions)(\/[^/]+)?)$/
+];
+
+interface AdminRoute {
+	id: ConsoleId;
+	item: Pick<ConsoleNavItem, 'path' | 'perm'>;
+	alsoRequires?: ConsoleId;
+}
+
+export function routeForPath(pathname: string): AdminRoute | null {
+	const detail = details.some(pattern => pattern.test(pathname));
 	for (const { id, items } of CONSOLES) {
 		for (const item of items) {
 			if (pathname === item.path) return { id, item };
-			if (item.path !== '/admin' && pathname.startsWith(item.path + '/') &&
-				(!best || item.path.length > best.item.path.length)) {
-				best = { id, item };
-			}
+			if (detail && item.path !== '/admin' && pathname.startsWith(item.path + '/')) return { id, item };
 		}
 	}
-	return best;
+	const link = deepLinks.find(group => group.paths.some(path => pathname === '/admin/' + path));
+	return link ? { id: link.id, item: { path: pathname, perm: link.perm }, alsoRequires: link.alsoRequires } : null;
 }
 
 export function consoleForPath(pathname: string): ConsoleId | null {
@@ -31,15 +61,16 @@ export function adminNavigation(ids: readonly ConsoleId[], permissions: readonly
 		const landing = granted.find(item => item.path === path) ?? granted[0];
 		return [{ ...def, items, path: landing?.path ?? null }];
 	});
-	const destinations = consoles.filter(c => c.path !== null);
+	const destinations = consoles.flatMap(c => c.path === null ? [] : [{ ...c, path: c.path }]);
 	return {
 		consoles,
 		destinations,
 		firstPath: destinations[0]?.path ?? null,
 		allowedPath(pathname: string) {
 			const route = routeForPath(pathname);
-			// Leave unknown paths to the router and server.
-			return !route || consoles.some(c => c.id === route.id && c.items.includes(route.item));
+			return route !== null && ids.includes(route.id)
+				&& (!route.alsoRequires || ids.includes(route.alsoRequires))
+				&& hasItemPermission(route.item.perm, permissions);
 		}
 	};
 }

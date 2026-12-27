@@ -39,6 +39,10 @@ function session(consoles: ConsoleId[] = [], isGuest = false, permissions: strin
 	return {
 		apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '',
 		state: '1', username: member.email, accounts: {}, primaryAccounts: {}, isGuest,
+		effectiveCapabilities: {
+			apps: {},
+			features: { device_lockdown: false, external_labels: true, guest_accounts: false, guest_invite: false }
+		},
 		capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles, permissions } } }
 	};
 }
@@ -242,12 +246,20 @@ describe('authenticated my-roles entry', () => {
 		expect(screen.queryByText('Other admin page')).toBeNull();
 	});
 
-	it.each(['/admin', '/admin/users', '/admin/users/42'])('redirects %s without mounting the page or Assist', async path => {
+	it.each(['/admin', '/admin/users', '/admin/users/42', '/admin/unknown', '/admin/mdm-compliance'])('redirects %s without mounting the page or Assist', async path => {
 		user.set(admin);
-		jmapSession.set({ ...session(['auth'], false, ['identity.write']), effectiveCapabilities: { apps: {}, features: { assist: true } } });
+		jmapSession.set(session(['auth'], false, ['identity.write']));
 		open(path);
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/admin/identity'));
 		expectNoConsole();
+		expect(screen.queryByText('Other admin page')).toBeNull();
+	});
+
+	it('keeps a denied Users deep link in Auth when Mail is also granted', async () => {
+		user.set(admin);
+		jmapSession.set(session(['mail', 'auth'], false, ['queue.read', 'identity.write']));
+		open('/admin/users');
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/admin/identity'));
 		expect(screen.queryByText('Other admin page')).toBeNull();
 	});
 
@@ -260,17 +272,15 @@ describe('authenticated my-roles entry', () => {
 		expect(goto).toHaveBeenCalledWith('/admin/identity');
 	});
 
-	it('hides Assist without an explicit grant and closes it on revocation', async () => {
+	it('shows Assist on an authorized page and closes it when the page grant is revoked', async () => {
 		user.set(admin);
 		const doc = session(['auth'], false, ['users.read']);
 		jmapSession.set(doc);
 		open('/admin/users');
 		expect(screen.getByText('Other admin page')).toBeVisible();
-		expect(screen.queryByRole('button', { name: 'Assist' })).toBeNull();
-		jmapSession.set({ ...doc, effectiveCapabilities: { apps: {}, features: { assist: true } } });
 		await fireEvent.click(await screen.findByRole('button', { name: 'Assist' }));
 		expect(screen.getByRole('dialog', { name: 'Assist' })).toBeVisible();
-		jmapSession.set({ ...doc, effectiveCapabilities: { apps: {}, features: { assist: false } } });
+		jmapSession.set(session(['auth'], false, ['identity.write']));
 		await tick();
 		expect(screen.queryByRole('button', { name: 'Assist' })).toBeNull();
 		expect(screen.queryByRole('dialog')).toBeNull();
@@ -278,7 +288,7 @@ describe('authenticated my-roles entry', () => {
 
 	it('restores the Assist trigger after an unfocused tap and Escape', async () => {
 		user.set(admin);
-		jmapSession.set({ ...session(['auth'], false, ['users.read']), effectiveCapabilities: { apps: {}, features: { assist: true } } });
+		jmapSession.set(session(['auth'], false, ['users.read']));
 		open('/admin/users');
 		const trigger = screen.getByRole('button', { name: 'Assist' });
 		await fireEvent.click(trigger);
