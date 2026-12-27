@@ -145,6 +145,9 @@ const zh: Record<string, string> = {
   "inbox.list.inbox": "收件箱为空",
   "inbox.list.drafts": "暂无草稿",
   "inbox.list.search": "没有匹配的邮件",
+  "inbox.list.cache_unavailable": "离线收件箱不可用。请联网验证权限并同步邮件。",
+  "inbox.list.local_empty": "本地索引中没有可显示的邮件。未下载的邮件仍可能匹配。",
+  "inbox.list.local_scope": "此处仅能搜索已缓存的邮件头和摘要。请联网查看完整正文。",
   "inbox.list.clear_search": "清除搜索",
   "inbox.list.work": "没有符合当前工作筛选条件的邮件",
   "inbox.list.clear_work": "清除工作筛选",
@@ -560,6 +563,7 @@ const zh: Record<string, string> = {
   "compose.toolbar.delete_column": "删除列",
   "compose.toolbar.delete_table": "删除表格",
   "compose.scheduled_send": "定时发送",
+  "compose.reselect_sender": "请重新选择发件人",
   "compose.from_label": "发件人",
   // #13 共享邮箱使用界面 — 发件人下拉框的共享邮箱选项 + 说明文字。
   "compose.on_behalf_of": "代表 {name}",

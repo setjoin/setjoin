@@ -28,6 +28,11 @@ in the ordered response and preserve earlier successful changes.
 
 Request identity comes from verified admission. The domain compares
 an account ID with the admitted mailbox or resolves a delegated grant.
+The [host session check](../../../bins/setjoind/DOX.md#library-preflight-helpers)
+runs before member HTTP handlers consume a body, at WebSocket upgrade and
+again for each JMAP Request frame. Both transports reject an entire
+impersonated batch before dispatch if any call differs from `Email/query`
+or `Core/echo`. Uploads reject impersonation even without the host hook.
 `JmapScope` carries actor, mailbox and generation for operation envelopes.
 Callers can derive this metadata from a verified mailbox owner with
 `JmapScope::from_owner`. `JmapScope::from_principal` copies those fields from

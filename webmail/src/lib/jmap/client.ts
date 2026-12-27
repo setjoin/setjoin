@@ -697,6 +697,7 @@ export const FULL_EMAIL_PROPS = [
   "threadId",
   "mailboxIds",
   "from",
+  "sender",
   "to",
   "cc",
   "bcc",
@@ -1036,7 +1037,7 @@ export async function calendarGetShared(
     ["Calendar/getShared", { accountId, ownerEmail }, "0"],
   ]);
   return (
-    ((data.methodResponses[0][1] as JmapMethodResponse).list as Calendar[]) ??
+    (assertOk(data.methodResponses[0][1] as JmapMethodResponse).list as Calendar[]) ??
     []
   );
 }
@@ -1051,7 +1052,7 @@ export async function calendarEventGetShared(
   if (before) args.before = before;
   const data = await jmapCall([["CalendarEvent/getShared", args, "0"]]);
   return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
+    (assertOk(data.methodResponses[0][1] as JmapMethodResponse)
       .list as CalendarEvent[]) ?? []
   );
 }
@@ -1958,9 +1959,12 @@ export async function emailSubmissionSet(
   stillCurrent?: () => boolean,
 ): Promise<JmapMethodResponse> {
   const account = mailAccount(acct);
+  const inline = Object.values(create).some(item =>
+    item !== null && typeof item === "object" && Object.hasOwn(item, "inlineEmail")
+  );
   const data = await jmapCall([
     ["EmailSubmission/set", { accountId: account, create }, "0"],
-  ], undefined, undefined, stillCurrent);
+  ], inline ? [...usingFor(["EmailSubmission/set"]), VENDOR] : undefined, undefined, stillCurrent);
   return writeResponse(data, "EmailSubmission/set", account, stillCurrent);
 }
 

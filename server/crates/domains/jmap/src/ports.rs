@@ -27,6 +27,11 @@ pub struct RequestContext {
 pub struct JmapScope(AuthorityKey);
 
 impl JmapScope {
+    /// Primary scope of an already authenticated HTTP session.
+    pub fn from_authorized(auth: &Authorized) -> Self {
+        Self::from_session(auth.context().database_scope())
+    }
+
     /// Derive envelope metadata from a verified owner, never from request IDs.
     pub fn from_owner(principal: &MailboxPrincipal) -> Result<Self, PrincipalError> {
         principal.require_owner()?;

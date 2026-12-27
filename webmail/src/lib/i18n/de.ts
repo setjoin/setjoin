@@ -160,6 +160,9 @@ const de: Record<string, string> = {
   "inbox.list.inbox": "Ihr Posteingang ist leer",
   "inbox.list.drafts": "Keine Entwürfe",
   "inbox.list.search": "Keine passenden Nachrichten",
+  "inbox.list.cache_unavailable": "Offline-Posteingang nicht verfügbar. Stellen Sie eine Verbindung her, um den Zugriff zu prüfen und Nachrichten zu synchronisieren.",
+  "inbox.list.local_empty": "Im lokalen Index gibt es nichts anzuzeigen. Noch nicht heruntergeladene Nachrichten könnten passen.",
+  "inbox.list.local_scope": "Hier können Sie nur lokal gespeicherte Kopfzeilen und Vorschauen durchsuchen. Für vollständige Nachrichten ist eine Verbindung erforderlich.",
   "inbox.list.clear_search": "Suche löschen",
   "inbox.list.work": "Keine Nachrichten mit diesem Arbeitsstatus",
   "inbox.list.clear_work": "Statusfilter entfernen",
@@ -612,6 +615,7 @@ const de: Record<string, string> = {
   "compose.toolbar.delete_column": "Spalte löschen",
   "compose.toolbar.delete_table": "Tabelle löschen",
   "compose.scheduled_send": "Geplant senden",
+  "compose.reselect_sender": "Absender erneut auswählen",
   "compose.from_label": "Von",
   // #13 Freigegebene-Postfächer-Nutzungsoberfläche — From-Select-Zeilen + Hinweistext.
   "compose.on_behalf_of": "Im Auftrag von {name}",

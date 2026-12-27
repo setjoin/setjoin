@@ -160,6 +160,9 @@ const en: Record<string, string> = {
   "inbox.list.inbox": "Your inbox is empty",
   "inbox.list.drafts": "No drafts",
   "inbox.list.search": "No matching messages",
+  "inbox.list.cache_unavailable": "Offline Inbox unavailable. Reconnect to verify access and sync mail.",
+  "inbox.list.local_empty": "Nothing to show in the local index. Messages that haven’t downloaded may still match.",
+  "inbox.list.local_scope": "Only cached headers and previews are searchable here. Reconnect for full messages.",
   "inbox.list.clear_search": "Clear search",
   "inbox.list.work": "No messages match this work filter",
   "inbox.list.clear_work": "Clear work filter",
@@ -590,6 +593,7 @@ const en: Record<string, string> = {
   "compose.toolbar.delete_column": "Delete column",
   "compose.toolbar.delete_table": "Delete table",
   "compose.scheduled_send": "Schedule send",
+  "compose.reselect_sender": "Choose a sender again",
   "compose.from_label": "From",
   // #13 shared-mailbox use-surface — From Select shared-mailbox rows + caption.
   "compose.on_behalf_of": "On behalf of {name}",
