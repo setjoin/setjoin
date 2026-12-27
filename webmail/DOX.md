@@ -1381,6 +1381,19 @@ Members see Approvals when `apps.approvals` is true. `ApprovalsApp.svelte` reads
 
 ---
 
+### PdfSet
+
+[PdfSet / 版集](src/routes/pdf/+page.svelte) (#1533) requires a matching member
+session with an explicit PDF grant. The Phase A shell edits sample page
+references in memory. Selection follows the page ID through moves and history.
+Deleted pages stay in the rail for restoration. Rendering belongs to #1521.
+
+The [verification badge](src/lib/components/pdf/PdfSetToolbar.svelte) starts
+unverified. The [gate](src/lib/pdf/operations.ts) requires a true burn and a
+successful audit with zero faux redactions and zero recoverable text in the
+affected areas. Overlays always fail. The badge grants no save permission.
+See [ARCH-048](../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md).
+
 ### Drive (`src/routes/drive/+page.svelte`, P1)
 
 - **Office foundation and Drive history.** `VersionDrawer.svelte` loads `/drive/files/{id}/history` into Current, Timeline and Details. Only an absent history route (uncoded 404) falls back to the version list. A coded BZ139 or lost access clears the selected file. A 401 clears session data. Office choices are also progressive: web exposes only reducer-authorized online providers; Electron additionally asks the native bridge for installed apps after the server authorizes local-open. Online launch POSTs the short-lived token to the configured HTTPS editor, never in its URL; native local-open passes only `(spaceId,nodeId,appId)`, never a renderer path or credential. `/admin/(system)/office` is the provider task hub: configure, SSRF-safe qualify with a real synthetic save receipt, and explicit activate remain distinct `office.view`/`office.manage` actions. `/admin/(system)/apps` is the `apps.view`/`apps.manage` curated Collabora CODE test card: it requests a fixed install, polls authoritative operation state, shows digest/license/support ownership and stops at `connected_inactive`. Neither UI can directly enable an unqualified provider; every mutation requires an audit reason.
