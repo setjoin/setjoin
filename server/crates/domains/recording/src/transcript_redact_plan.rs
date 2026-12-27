@@ -1,14 +1,17 @@
-//! In-memory preview for one authenticated viewer of a completed Meet transcript.
-//! Supply the complete, trusted snapshot and review for the same revision. Keep
-//! authorization, consent, hold and retention current through delivery. Withhold
-//! the transcript on error. This neither changes originals nor grants playback.
+//! In-memory excerpts for one viewer of a completed Meet transcript. Rebuild
+//! recap and search from the same redacted output on each read. Keep grants,
+//! consent, reviews, hold and retention current through delivery. Clear both
+//! views on error. This neither changes originals nor grants playback.
 #![forbid(unsafe_code)]
 
 use crate::transcript_retention_plan::{
     plan_transcript_retention, Action, Consent, LegalHold, Participant,
     PlanError as RetentionError, RecordingSnapshot, RetentionPolicy, SpeakerSegment, MAX_SEGMENTS,
 };
-use setjoin_contracts::ids::{ActorId, RecordingId};
+use setjoin_contracts::{
+    authority::{AuthorityKey, ResourceScope},
+    ids::{ActorId, RecordingId, VersionId},
+};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -44,6 +47,28 @@ pub struct TranscriptSnapshot<'a> {
     pub pii_pts_us: &'a [Range<u64>],
 }
 
+/// A candidate citation and the authenticated viewer's meeting authority.
+#[derive(Clone, Copy)]
+pub struct ExcerptRequest {
+    pub tenant_id: i64,
+    pub recording: RecordingId,
+    pub version: VersionId,
+    pub authority: AuthorityKey,
+}
+
+/// Independently resolved current grant, transcript and reviews for one version.
+pub struct ExcerptSnapshot<'a> {
+    pub tenant_id: i64,
+    pub authority: AuthorityKey,
+    pub version: VersionId,
+    pub transcript: TranscriptSnapshot<'a>,
+    pub retention: RetentionPolicy,
+    /// An empty inventory is safe only after checking the entire timeline.
+    pub time_review_complete: bool,
+    /// Positive tenant limit on all input cues, including hidden ones.
+    pub max_cues: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanError {
     Retention(RetentionError),
@@ -75,9 +100,58 @@ impl TranscriptRedactionPlan {
     }
 }
 
+/// Authorize the exact recap/search use, including membership, processor
+/// approval and consent, on every read. Match queries only against the returned
+/// text. Never look up original cues to construct hits or surrounding context.
+pub fn plan_transcript_excerpts<'a>(
+    request: ExcerptRequest,
+    now_secs: i64,
+    authorize: impl FnOnce(ExcerptRequest) -> Option<ExcerptSnapshot<'a>>,
+) -> Result<TranscriptRedactionPlan, PlanError> {
+    if now_secs < 0
+        || request.tenant_id <= 0
+        || !matches!(request.authority.scope, ResourceScope::Meeting(_))
+        || !(1..=i64::MAX as u64).contains(&request.authority.generation.0)
+    {
+        return Err(PlanError::AccessDenied);
+    }
+    let current = authorize(request).ok_or(PlanError::AccessDenied)?;
+    if request.tenant_id != current.tenant_id
+        || request.recording != current.transcript.recording
+        || request.version != current.version
+        || request.authority.check_current(current.authority).is_err()
+        || !current.time_review_complete
+    {
+        return Err(PlanError::AccessDenied);
+    }
+    if !(1..=MAX_SEGMENTS).contains(&current.max_cues)
+        || current.transcript.segments.len() > current.max_cues
+    {
+        return Err(PlanError::LimitExceeded);
+    }
+
+    let mut plan = plan_transcript_redaction(
+        current.transcript,
+        current.retention,
+        now_secs,
+        current.authority.actor,
+    )?;
+    // Drop fully masked cues before matching. Partial masks can expand the
+    // text, so bound the complete excerpt set independently of input bytes.
+    plan.segments.retain(|row| row.speaker_number.is_some());
+    let mut remaining = MAX_TRANSCRIPT_BYTES;
+    for row in &plan.segments {
+        remaining = remaining
+            .checked_sub(row.text.len())
+            .ok_or(PlanError::LimitExceeded)?;
+    }
+    Ok(plan)
+}
+
+/// Shared with the export guard after each caller checks the meeting grant.
 /// Any time intersection masks the whole row. Interpolating byte positions
 /// from speech duration could expose words on either side of a boundary.
-pub fn plan_transcript_redaction(
+pub(crate) fn plan_transcript_redaction(
     snapshot: TranscriptSnapshot<'_>,
     policy: RetentionPolicy,
     now_secs: i64,
@@ -111,11 +185,12 @@ pub fn plan_transcript_redaction(
         return Err(PlanError::AccessDenied);
     }
 
-    let windows = validated_windows(&snapshot)?;
+    let mut windows = validated_windows(&snapshot)?;
     let mut bytes_left = MAX_TRANSCRIPT_BYTES;
     let mut spans_left = MAX_SPANS
         .checked_sub(windows.len())
         .ok_or(PlanError::LimitExceeded)?;
+    merge_spans(&mut windows);
     let mut pending = windows.iter().peekable();
     let mut speakers = BTreeMap::new();
     let mut segments = Vec::with_capacity(snapshot.segments.len());
@@ -135,8 +210,8 @@ pub fn plan_transcript_redaction(
             start_us,
             end_us,
         } = row.speech;
-        // Retention validated playback order. Keep a long window pending
-        // across rows, even if shorter windows are nested inside it.
+        // Retention rejects inverted, overlapping or unordered speech.
+        // Keep the current window pending across every row it intersects.
         while pending.next_if(|w| w.end <= start_us).is_some() {}
         let masked = pending.peek().is_some_and(|w| w.start < end_us)
             || !retention.can_read_segment(snapshot.recording, viewer, index);
@@ -190,8 +265,19 @@ fn validated_windows(snapshot: &TranscriptSnapshot<'_>) -> Result<Vec<Range<u64>
             .ok_or(PlanError::InvalidWindow)?;
         windows.push(start_us..end_us);
     }
-    windows.sort_unstable_by_key(|w| w.start);
     Ok(windows)
+}
+
+/// Merge only after validating and charging every original half-open span.
+fn merge_spans<T: Copy + Ord>(spans: &mut Vec<Range<T>>) {
+    spans.sort_unstable_by_key(|span| span.start);
+    spans.dedup_by(|next, previous| {
+        if next.start > previous.end {
+            return false;
+        }
+        previous.end = previous.end.max(next.end);
+        true
+    });
 }
 
 fn reviewed_text(row: &TranscriptSegment<'_>, masked: bool) -> Result<Option<Box<str>>, PlanError> {
@@ -230,14 +316,10 @@ fn reviewed_text(row: &TranscriptSegment<'_>, masked: bool) -> Result<Option<Box
     // Emit one marker per connected union. Never copy a secret into the
     // output buffer or size that buffer from the unredacted line.
     let mut spans = spans.to_vec();
-    spans.sort_unstable_by_key(|span| span.start);
-    let mut pending = spans.into_iter().peekable();
+    merge_spans(&mut spans);
     let mut visible = String::new();
     let mut cursor = 0;
-    while let Some(mut span) = pending.next() {
-        while let Some(next) = pending.next_if(|next| next.start <= span.end) {
-            span.end = span.end.max(next.end);
-        }
+    for span in spans {
         if span.start == 0 && span.end == text.len() {
             return Ok(None);
         }
@@ -256,6 +338,7 @@ fn reviewed_text(row: &TranscriptSegment<'_>, masked: bool) -> Result<Option<Box
 mod tests {
     use super::*;
     use crate::transcript_retention_plan::Retention;
+    use setjoin_contracts::ids::{Generation, MeetingId};
     use std::slice::from_ref;
 
     const POLICY: RetentionPolicy = RetentionPolicy {
@@ -302,6 +385,225 @@ mod tests {
 
     fn plan(input: TranscriptSnapshot<'_>) -> Result<TranscriptRedactionPlan, PlanError> {
         plan_transcript_redaction(input, POLICY, 10, participant(7).actor)
+    }
+
+    fn request() -> ExcerptRequest {
+        ExcerptRequest {
+            tenant_id: 5,
+            recording: RecordingId::new(1).unwrap(),
+            version: VersionId::new(3).unwrap(),
+            authority: AuthorityKey {
+                actor: participant(7).actor,
+                scope: ResourceScope::Meeting(MeetingId::new(11).unwrap()),
+                generation: Generation(4),
+            },
+        }
+    }
+
+    fn grant(transcript: TranscriptSnapshot<'_>) -> ExcerptSnapshot<'_> {
+        let req = request();
+        ExcerptSnapshot {
+            tenant_id: req.tenant_id,
+            authority: req.authority,
+            version: req.version,
+            transcript,
+            retention: POLICY,
+            time_review_complete: true,
+            max_cues: MAX_SEGMENTS,
+        }
+    }
+
+    fn excerpts(current: ExcerptSnapshot<'_>) -> Result<TranscriptRedactionPlan, PlanError> {
+        plan_transcript_excerpts(request(), 10, |_| Some(current))
+    }
+
+    #[test]
+    fn excerpts_require_a_current_meeting_grant_even_for_silence() {
+        let roster = [participant(7), participant(8)];
+        let current = || grant(snapshot(&roster, &[]));
+        let denied = Some(PlanError::AccessDenied);
+        assert_eq!(
+            plan_transcript_excerpts(request(), 10, |_| None).err(),
+            denied
+        );
+        let check = |change: fn(&mut ExcerptSnapshot<'_>)| {
+            let mut live = current();
+            change(&mut live);
+            assert_eq!(excerpts(live).err(), denied);
+        };
+        check(|s| s.tenant_id = 6);
+        check(|s| s.authority.scope = ResourceScope::Meeting(MeetingId::new(12).unwrap()));
+        check(|s| s.authority.actor = participant(8).actor);
+        check(|s| s.authority.generation = Generation(5));
+        check(|s| s.transcript.recording = RecordingId::new(2).unwrap());
+        check(|s| s.version = VersionId::new(4).unwrap());
+        check(|s| s.time_review_complete = false);
+
+        // Matching invalid values on both sides cannot establish a grant.
+        let invalid = |req: ExcerptRequest| {
+            let mut live = current();
+            live.tenant_id = req.tenant_id;
+            live.authority = req.authority;
+            assert_eq!(
+                plan_transcript_excerpts(req, 10, |_| Some(live)).err(),
+                denied
+            );
+        };
+        for tenant_id in [0, -1] {
+            invalid(ExcerptRequest {
+                tenant_id,
+                ..request()
+            });
+        }
+        let mut req = request();
+        req.authority.scope = ResourceScope::User(req.authority.actor);
+        invalid(req);
+        for generation in [0, u64::MAX] {
+            let mut req = request();
+            req.authority.generation = Generation(generation);
+            invalid(req);
+        }
+    }
+
+    #[test]
+    fn recap_and_search_see_only_reviewed_visible_text() -> Result<(), PlanError> {
+        let roster = [
+            participant(7),
+            Participant {
+                consent: Consent::Withdrawn,
+                ..participant(8)
+            },
+        ];
+        let rows = [
+            TranscriptSegment {
+                pii_bytes: Some(&[6..9, 3..7, 4..5]),
+                ..row(7, 0, 10, "ok secret done")
+            },
+            row(7, 10, 20, "secret by time"),
+            TranscriptSegment {
+                pii_bytes: Some(&[3..6, 0..3]),
+                ..row(7, 20, 25, "secret")
+            },
+            TranscriptSegment {
+                pii_bytes: None,
+                ..row(7, 25, 30, "secret unreviewed")
+            },
+            row(8, 30, 40, "secret withdrawn"),
+            row(7, 40, 50, "public"),
+        ];
+        let plan = excerpts(grant(TranscriptSnapshot {
+            consent_gaps_pts_us: &[117..120, 110..114],
+            pii_pts_us: &[113..118, 115..116],
+            ..snapshot(&roster, &rows)
+        }))?;
+        let texts: Vec<_> = plan.segments().iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(texts, ["ok [redacted] done", "public"]);
+        assert!(!texts.iter().any(|text| text.contains("secret")));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_spans_cannot_disappear_inside_a_mask_or_return_a_prefix() {
+        let roster = [participant(7)];
+        let first = row(7, 0, 10, "public");
+        let last = row(7, 10, 20, "secret");
+        let (start, end) = (5, 2);
+        let spans = [0..6, start..end];
+        let rows = [
+            first,
+            TranscriptSegment {
+                pii_bytes: Some(&spans),
+                ..last
+            },
+        ];
+        let mask = 110..120;
+        assert_eq!(
+            excerpts(grant(TranscriptSnapshot {
+                pii_pts_us: from_ref(&mask),
+                ..snapshot(&roster, &rows)
+            }))
+            .err(),
+            Some(PlanError::InvalidPiiRange)
+        );
+        let (start, end) = (117, 111);
+        assert_eq!(
+            excerpts(grant(TranscriptSnapshot {
+                consent_gaps_pts_us: from_ref(&mask),
+                pii_pts_us: &[112..114, start..end],
+                ..snapshot(&roster, &[first, last])
+            }))
+            .err(),
+            Some(PlanError::InvalidWindow)
+        );
+        for (start, end) in [(9, 15), (15, 10), (10, 10)] {
+            let rows = [first, row(7, start, end, "secret")];
+            assert_eq!(
+                excerpts(grant(snapshot(&roster, &rows))).err(),
+                Some(PlanError::Retention(RetentionError::InvalidSegmentRange))
+            );
+        }
+    }
+
+    #[test]
+    fn excerpt_limits_charge_hidden_cues_and_unmerged_windows() -> Result<(), PlanError> {
+        let roster = [participant(7)];
+        let rows = [row(7, 0, 10, "hidden"), row(7, 10, 20, "visible")];
+        let mask = 100..110;
+        let current = || {
+            grant(TranscriptSnapshot {
+                consent_gaps_pts_us: from_ref(&mask),
+                ..snapshot(&roster, &rows)
+            })
+        };
+        for max_cues in [0, 1, MAX_SEGMENTS + 1, usize::MAX] {
+            assert_eq!(
+                excerpts(ExcerptSnapshot {
+                    max_cues,
+                    ..current()
+                })
+                .err(),
+                Some(PlanError::LimitExceeded)
+            );
+        }
+        let exact = excerpts(ExcerptSnapshot {
+            max_cues: 2,
+            ..current()
+        })?;
+        assert_eq!(exact.segments().len(), 1);
+
+        let windows = vec![100..110; MAX_SPANS];
+        let byte = 0..1;
+        let hidden = TranscriptSegment {
+            pii_bytes: Some(from_ref(&byte)),
+            ..rows[0]
+        };
+        assert_eq!(
+            excerpts(grant(TranscriptSnapshot {
+                pii_pts_us: &windows,
+                ..snapshot(&roster, &[hidden])
+            }))
+            .err(),
+            Some(PlanError::LimitExceeded)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn redaction_markers_count_toward_the_excerpt_byte_limit() {
+        // The source fits exactly. Replacing just one byte expands it past the cap.
+        let text = "x".repeat(MAX_SEGMENT_BYTES);
+        let count = u64::try_from(MAX_TRANSCRIPT_BYTES / MAX_SEGMENT_BYTES).unwrap();
+        let mut rows: Vec<_> = (0..count).map(|i| row(7, i, i + 1, &text)).collect();
+        let mask = 0..1;
+        rows[0].pii_bytes = Some(from_ref(&mask));
+        assert_eq!(
+            excerpts(grant(TranscriptSnapshot {
+                duration_us: count,
+                ..snapshot(&[participant(7)], &rows)
+            }))
+            .err(),
+            Some(PlanError::LimitExceeded)
+        );
     }
 
     #[test]
