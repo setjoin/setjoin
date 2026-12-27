@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { SvelteSet } from 'svelte/reactivity';
 	import { onMount, tick, untrack } from 'svelte';
+	import { MAIL_CONSOLE_READ_PERMISSIONS } from '$lib/admin/consoles';
 	import { adminConsoles, adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
 	import { jmapSession } from '$lib/stores/session';
 	import { adminFetch } from '$lib/admin/client';
@@ -35,15 +36,6 @@
 
 	const PAGE_SIZE = 100;
 	const MAX_OFFSET = 1_000_000;
-	// Mirrors the backend jobs DB gate (`jobs_db::MAIL_CONSOLE`): any one of
-	// these permissions authorizes the read routes, not only `queue.read`.
-	const MAIL_CONSOLE_READ_PERMISSIONS = [
-		'domains.read',
-		'queue.read',
-		'reports.read',
-		'mail.pipeline',
-		'mail.security'
-	] as const;
 
 	// Per-section reactive state — never a single global `loading` (D2).
 	interface QueueState {

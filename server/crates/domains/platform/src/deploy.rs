@@ -111,6 +111,11 @@ pub struct Wizard {
     inner: Arc<Inner>,
     stop: CancellationToken,
 }
+#[derive(Debug)]
+pub enum StartError {
+    Active,
+    Fenced,
+}
 /// Strict node host (#542, owner-approved security fix 2026-11-05): a DNS hostname, an IPv4
 /// literal or a bracketed IPv6 literal, with an optional `:port`. Frozen Go interpolated the
 /// raw field into remote shell commands. Everything else (quotes, `;`, whitespace, newlines,
@@ -388,8 +393,12 @@ impl Wizard {
         nodes: Vec<Node>,
         user: UserPrincipal,
         _admin: &AdminPermissionProof,
-    ) -> Result<(), String> {
+    ) -> Result<(), StartError> {
         let mut state = self.inner.state.lock().await;
+        // Keep admission and installation of the new run under the same lock.
+        if state.run.is_some() {
+            return Err(StartError::Active);
+        }
         if state.fenced && state.fence_persisted && self.inner.fence_row_absent().await {
             // The operator resolved the fence (DELETE FROM deploy_remote_fence).
             state.fenced = false;
@@ -400,10 +409,7 @@ impl Wizard {
             state.fence_persisted = true;
         }
         if state.fenced {
-            return Err("previous deployment ended with unconfirmed remote termination".into());
-        }
-        if state.run.is_some() {
-            return Err("deployment already in progress".into());
+            return Err(StartError::Fenced);
         }
         let (done_tx, done) = watch::channel(false);
         let run = Run {

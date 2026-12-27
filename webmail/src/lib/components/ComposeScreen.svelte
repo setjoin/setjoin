@@ -218,7 +218,7 @@
 	const nonempty = (value: string) => typeof value === 'string' && value.trim().length > 0;
 	let fromSelectValue = $state('own');
 	const closeBlocked = $derived(cancellingInline || (sending && (submitOnly || compose.sentCopy.choice !== null)));
-	const discardBlocked = $derived(exitSaveBusy || compose.draftSaving || sending || pendingInline || cancellingInline);
+	const discardBlocked = $derived(exitSaveBusy || compose.draftSaving || sending || pendingInline || cancellingInline || writeState === 'queued');
 	const draftBlocked = $derived(sensitivityBlocked || encryptionRequested || submitOnly || !fromSelectValue);
 	let senderSelection = $state<'default' | 'restore' | 'reselect'>('default');
 	let recoveredMode = $state<ComposeOpts['delegateMode']>();
@@ -898,7 +898,15 @@
 
 	function handleDialogKeydown(e: KeyboardEvent) {
 		if (e.defaultPrevented || e.isComposing || e.key === 'Process') return;
-		if (exitPromptOpen || nestedLayerOpen(e)) return;
+		if (exitPromptOpen) return;
+		if (e.key === 'Escape' && compose.galShow && !hasActiveEscapeLayer() &&
+			e.target instanceof Element && e.target.closest('.gal-dropdown')) {
+			compose.onGalKeydown(compose.galTarget, e);
+			e.stopPropagation();
+			document.getElementById(`${uid}-${compose.galTarget}`)?.focus();
+			return;
+		}
+		if (nestedLayerOpen(e)) return;
 		if ((showSignatureMenu || showTemplateMenu) && (e.key === 'Escape' || e.key === 'Enter')) {
 			if (e.key === 'Escape') {
 				e.preventDefault();
@@ -1291,7 +1299,7 @@
 	}
 
 	async function handleSend() {
-		if (sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
+		if (sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly ||
 			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
@@ -1937,7 +1945,7 @@
 					<label class="cp-label" for={`${uid}-to`}>{t('compose.to')}</label>
 					<input id={`${uid}-to`} class="cp-input" class:cp-input--error={formErrors.to} type="text" bind:value={compose.to} maxlength="254" placeholder={t('compose.to_placeholder')}
 						role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'to'} aria-controls="cmp-gal-to" aria-activedescendant={compose.galShow && compose.galTarget === 'to' && compose.galActive >= 0 ? `cmp-gal-to-${compose.galActive}` : undefined}
-						oninput={(e) => compose.onGalInput('to', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'to')} onkeydown={(e) => compose.onGalKeydown('to', e)} />
+						oninput={(e) => compose.onGalInput('to', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('to')} onkeydown={(e) => compose.onGalKeydown('to', e)} />
 					{#if formErrors.to}<span class="cp-field-error">{formErrors.to}</span>{/if}
 					{#if !showCc && !showBcc}
 						<span class="cp-reveal-btns">
@@ -1953,7 +1961,7 @@
 						<label class="cp-label" for={`${uid}-cc`}>{t('compose.cc')}</label>
 						<input id={`${uid}-cc`} class="cp-input" type="text" bind:value={compose.cc}
 							role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'cc'} aria-controls="cmp-gal-cc" aria-activedescendant={compose.galShow && compose.galTarget === 'cc' && compose.galActive >= 0 ? `cmp-gal-cc-${compose.galActive}` : undefined}
-							oninput={(e) => compose.onGalInput('cc', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'cc')} onkeydown={(e) => compose.onGalKeydown('cc', e)} />
+							oninput={(e) => compose.onGalInput('cc', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('cc')} onkeydown={(e) => compose.onGalKeydown('cc', e)} />
 						{@render galDropdown('cc')}
 					</div>
 				{/if}
@@ -1963,7 +1971,7 @@
 						<label class="cp-label" for={`${uid}-bcc`}>{t('compose.bcc')}</label>
 						<input id={`${uid}-bcc`} class="cp-input" type="text" bind:value={compose.bcc}
 							role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'bcc'} aria-controls="cmp-gal-bcc" aria-activedescendant={compose.galShow && compose.galTarget === 'bcc' && compose.galActive >= 0 ? `cmp-gal-bcc-${compose.galActive}` : undefined}
-							oninput={(e) => compose.onGalInput('bcc', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'bcc')} onkeydown={(e) => compose.onGalKeydown('bcc', e)} />
+							oninput={(e) => compose.onGalInput('bcc', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('bcc')} onkeydown={(e) => compose.onGalKeydown('bcc', e)} />
 						{@render galDropdown('bcc')}
 					</div>
 				{/if}
@@ -2155,9 +2163,18 @@
 				{#if replyContextFailed}<span class="reply-context-indicator">{t('compose.replyContextUnavailable')}</span>{/if}
 				{#if error && !filing}<p class="compose-error-text" role="alert">{error}</p>{/if}
 
+				{#if writeState === 'queued' && compose.queuedSummary}
+					<div role="status" class="queued-summary">
+						<span>{t('mail.submission_queued')}</span>
+						<span>{t('compose.from_label')} <bdi>{compose.queuedSummary.sender}</bdi></span>
+						{#each compose.queuedSummary.files as file (file)}
+							<span><Icon name="Paperclip" size={14} /> <bdi>{file.name}</bdi> ({formatBytes(file.size)})</span>
+						{/each}
+					</div>
+				{/if}
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
-						disabled={!fromSelectValue || sensitivityBlocked || !!encryptionError || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
+						disabled={!fromSelectValue || sensitivityBlocked || !!encryptionError || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />
@@ -2218,13 +2235,15 @@
 						{/if}
 					</span>
 					<span class="send-bar-spacer"></span>
-					<span class="cp-undo-hint">{t('compose.undoHint', { n: String(onSendUndoWindowSeconds) })}</span>
-					{#if writeState === 'queued' || writeState === 'draft' || writeState === 'unknown'}
+					{#if writeState !== 'queued' && writeState !== 'draft' && writeState !== 'unknown'}
+						<span class="cp-undo-hint">{t('compose.undoHint', { n: String(onSendUndoWindowSeconds) })}</span>
+					{/if}
+					{#if (writeState === 'queued' && !compose.queuedSummary) || writeState === 'draft' || writeState === 'unknown'}
 						<span role="status" class="send-upload-gate">
 							{writeState === 'queued' ? t('mail.submission_queued')
 								: writeState === 'draft' ? t('mail.draft_queued') : t('mail.write_unknown')}
 						</span>
-					{:else if compose.draftSaveError || localSaveError}
+					{:else if writeState !== 'queued' && (compose.draftSaveError || localSaveError)}
 						<span class="draft-save-error" role="button" tabindex="0" onclick={() => { void saveDraft(); }} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void saveDraft(); } }}>
 							{t('compose.draftNotSaved')}</span>
 					{/if}
@@ -2589,6 +2608,15 @@
 	.att-retry:hover { text-decoration: underline; }
 	.att-retry:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.send-upload-gate { font-size: var(--text-xs); color: var(--text-caption); }
+	.queued-summary {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		overflow-wrap: anywhere;
+		max-block-size: 6em;
+		overflow: auto;
+		color: var(--text-primary);
+	}
 	.att-remove { background: none; border: none; cursor: pointer; color: var(--text-secondary); font-size: var(--text-xs); border-radius: var(--radius-sm); }
 	.att-remove:hover { color: var(--danger-fg); }
 	.att-remove:focus-visible { outline: none; box-shadow: var(--focus-ring); }

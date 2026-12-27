@@ -39,9 +39,10 @@ describe('OrgChart', () => {
 		expect(arrow!.textContent).not.toContain('▸');
 	});
 
-	it('renders report avatars via the M1 Avatar primitive', async () => {
+	it('groups report avatars under a second-level heading', async () => {
 		const { container } = render(OrgChart, { props: { userId: '' } });
 		await screen.findByText('Frank Report');
+		expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('1');
 		expect(container.querySelector('.avatar')).not.toBeNull();
 	});
 

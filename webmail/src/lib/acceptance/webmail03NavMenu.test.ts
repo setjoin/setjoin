@@ -16,6 +16,7 @@ const admin = {
 	features: capabilities,
 	entitlements: capabilities,
 	consoles: ['mail', 'system', 'logs', 'auth', 'access'],
+	permissions: ['domains.read', 'system.config', 'audit.read', 'users.read', 'identity.write', 'roles.manage'],
 	adminPages: [
 		'/admin', '/admin/mam/devices', '/admin/system', '/admin/system/welcome-email',
 		'/admin/office', '/admin/audit', '/admin/users', '/admin/identity', '/admin/roles',
