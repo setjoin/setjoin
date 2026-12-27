@@ -318,7 +318,11 @@ cross-sheet recalculation and save parity remain **pending**.
    zero-based sheet positions. Each edit recalculates a private copy.
    `insert_sheet`, `copy_sheet` and `move_sheet` first verify the expected
    sheet list, then round-trip the candidate before adopting its new order.
-   Copy inserts after the source. Move takes a final index. Keep the original
+   Copy inserts after the source and refuses sheets that own structured
+   tables or charts. Move takes a final index. `set_format` accepts up to
+   256 UTF-8 bytes per font name and 1024 per number format. It round-trips
+   the candidate before adoption, enforcing the 4 MiB uncompressed part limit
+   on the accumulated `xl/styles.xml`. Keep the original
    launch pin for authorization. The manifest and receipt describe the output
    sheet IDs and names. Both open and `prepare`
    perform full engine recalculation before serialization and again on

@@ -20,6 +20,8 @@ const LIMITS: Limits = Limits {
     max_cells: 8192,
 };
 const MAX_MANIFEST: usize = 8192;
+const MAX_FONT_NAME_BYTES: usize = 256;
+const MAX_NUMBER_FORMAT_BYTES: usize = 1024;
 
 /// All local refusals precede storage and database writes. Retain the input.
 #[derive(Debug, PartialEq)]
@@ -322,7 +324,22 @@ impl Edit {
         addr: CellAddr,
         format: &CellFormat,
     ) -> Result<(), Refusal> {
-        self.apply(|book| book.set_cell_format(sheet, addr, format))
+        if format
+            .font_name
+            .as_ref()
+            .is_some_and(|name| name.len() > MAX_FONT_NAME_BYTES)
+            || format.number_format.len() > MAX_NUMBER_FORMAT_BYTES
+        {
+            return Err(Refusal::Limit);
+        }
+        let mut candidate = self.workbook.clone();
+        candidate.set_cell_format(sheet, addr, format)?;
+        // Styles accumulate even when replacing a single cell's format.
+        // Reopen to enforce the part limit on the actual escaped xl/styles.xml.
+        let sheets = self.edited_sheets.as_ref().unwrap_or(&self.pin.sheets);
+        checked_bytes(&mut candidate, sheets)?;
+        self.workbook = candidate;
+        Ok(())
     }
 
     pub fn set_active_sheet(&mut self, index: usize) -> Result<(), Refusal> {
@@ -352,6 +369,19 @@ impl Edit {
     }
 
     pub fn copy_sheet(&mut self, source: usize, name: Option<&str>) -> Result<usize, Refusal> {
+        // The engine copies cells but leaves workbook-owned objects behind.
+        let book = &self.workbook;
+        if book
+            .tables()
+            .iter()
+            .any(|table| table.sheet_index == source)
+            || book
+                .charts()
+                .iter()
+                .any(|chart| book.sheet_index(&chart.definition().sheet) == Some(source))
+        {
+            return Err(Refusal::Unfaithful);
+        }
         self.restructure(|book| book.copy_sheet(source, name))
     }
 

@@ -11,7 +11,7 @@ import {
 	type OfficeDocument, type OfficePdf
 } from '$lib/office/nativeOfficeApi';
 import { downloadBlob } from '$lib/utils/downloadBlob';
-import Excel from './+page.svelte';
+import Excel, { parseActiveTab } from './+page.svelte';
 
 vi.mock('$app/state', async () => {
 	const { SvelteURL } = await import('svelte/reactivity');
@@ -77,6 +77,21 @@ async function show() {
 }
 
 describe('/office/excel', () => {
+	it('defaults to the first tab when the workbook view or attribute is missing', () => {
+		expect(parseActiveTab(undefined, 2)).toBe(0);
+		expect(parseActiveTab(null, 2)).toBe(0);
+	});
+
+	it.each([' 1 ', '+1', '\t+001\n', '\u00851'])('accepts unsigned activeTab %j', saved => {
+		expect(parseActiveTab(saved, 2)).toBe(1);
+	});
+
+	it.each(['', ' ', '+', '-0', '-1', '+ 1', '1.0', '1e0', '0x1', '2', '4294967296'])(
+		'rejects malformed or out-of-range activeTab %j', saved => {
+			expect(() => parseActiveTab(saved, 2)).toThrow('invalid-xlsx');
+		}
+	);
+
 	it('shows the loading skeleton and waits for session resolution before opening Drive', async () => {
 		sessionResolved.set(false);
 		render(Excel);

@@ -15,6 +15,15 @@
 		if (!condition) throw new Error('invalid-xlsx');
 	}
 
+	export function parseActiveTab(saved: string | null | undefined, count: number) {
+		// Match Rust str::trim and u32 decimal parsing, including an optional plus.
+		if (saved == null) return 0;
+		const digits = /^\p{White_Space}*\+?(\d+)\p{White_Space}*$/u.exec(saved)?.[1];
+		const index = Number(digits);
+		requireValid(index < count);
+		return index;
+	}
+
 	// Native open returns a ZIP, not a grid model. Read only the XML needed for
 	// inspection, within the native XLSX handoff limits. Never re-encode a preview.
 	function workbookParts(content: string) {
@@ -105,9 +114,8 @@
 		let remaining = 8192;
 		const tabs = workbook.querySelectorAll('sheets > sheet');
 		requireValid(tabs.length && tabs.length <= 32);
-		const saved = workbook.querySelector('bookViews > workbookView')?.getAttribute('activeTab') ?? '0';
-		const activeIndex = Number(saved);
-		requireValid(/^\d+$/.test(saved) && activeIndex < tabs.length);
+		const saved = workbook.querySelector('bookViews > workbookView')?.getAttribute('activeTab');
+		const activeIndex = parseActiveTab(saved, tabs.length);
 		for (const tab of tabs) {
 			signal.throwIfAborted();
 			const id = tab.getAttribute('r:id');

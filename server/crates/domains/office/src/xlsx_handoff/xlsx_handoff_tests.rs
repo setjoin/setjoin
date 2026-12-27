@@ -190,6 +190,87 @@ fn structural_edits_keep_the_source_pin_and_publish_the_reopened_sheet_order() {
 }
 
 #[test]
+fn copying_a_table_or_chart_sheet_is_atomic() {
+    use setjoin_spreadsheet::charts::{
+        ChartDefinition, ChartRange, ChartSeries, ChartSource, SeriesName,
+    };
+
+    let mut book = Workbook::with_sheet_name("Data").unwrap();
+    book.add_sheet("Report").unwrap();
+    book.add_sheet("Plain").unwrap();
+    for (addr, value) in [
+        ("A1", CellValue::Text("Region".into())),
+        ("B1", CellValue::Text("Sales".into())),
+        ("A2", CellValue::Text("East".into())),
+        ("B2", CellValue::Number(7.0)),
+    ] {
+        book.set_cell_value(0, CellAddr::from_a1(addr).unwrap(), value)
+            .unwrap();
+    }
+    book.add_table(
+        0,
+        "Revenue",
+        a1(),
+        CellAddr::from_a1("B2").unwrap(),
+        1,
+        0,
+        false,
+    )
+    .unwrap();
+    book.add_chart(ChartDefinition::new(
+        "Sales",
+        "Report",
+        a1(),
+        ChartSource::Ranges(vec![ChartSeries {
+            name: SeriesName::Cell(ChartRange::parse("Data!B1").unwrap()),
+            categories: ChartRange::parse("Data!A2").unwrap(),
+            values: ChartRange::parse("Data!B2").unwrap(),
+        }]),
+    ))
+    .unwrap();
+    book.recalculate().unwrap();
+    let bytes = book.to_bytes().unwrap();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    assert_eq!(edit.copy_sheet(2, Some("Another")), Ok(3));
+    let good = edit.prepare().unwrap();
+    for source in [0, 1] {
+        assert_eq!(edit.copy_sheet(source, None), Err(Refusal::Unfaithful));
+        assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+    }
+}
+
+#[test]
+fn oversized_format_inputs_and_style_part_leave_the_previous_version_intact() {
+    let bytes = sample();
+    let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();
+    let good = edit.prepare().unwrap();
+    for format in [
+        CellFormat::general().with_font_name("a".repeat(MAX_FONT_NAME_BYTES + 1)),
+        CellFormat::number_format("0".repeat(MAX_NUMBER_FORMAT_BYTES + 1)),
+    ] {
+        assert_eq!(edit.set_format(0, a1(), &format), Err(Refusal::Limit));
+        assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+    }
+
+    // Fill the uncompressed part exactly to the limit with compressible whitespace.
+    let part = "xl/styles.xml";
+    let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let size = archive.by_name(part).unwrap().size() as usize;
+    let end = "</styleSheet>";
+    let padded = rewrite(
+        &bytes,
+        part,
+        end,
+        &(" ".repeat(LIMITS.max_part_bytes - size) + end),
+    );
+    let mut edit = Edit::open(&launch(&padded), 42, &padded).unwrap();
+    let good = edit.prepare().unwrap();
+    let format = CellFormat::general().with_font_name("New Font");
+    assert_eq!(edit.set_format(0, a1(), &format), Err(Refusal::Limit));
+    assert_eq!(edit.prepare().unwrap().bytes(), good.bytes());
+}
+
+#[test]
 fn rejected_sheet_changes_leave_the_last_good_version_intact() {
     let bytes = sample();
     let mut edit = Edit::open(&launch(&bytes), 42, &bytes).unwrap();

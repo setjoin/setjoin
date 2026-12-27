@@ -1452,8 +1452,10 @@ external saves or document comments.
 
 The read-only grid and formula bar at `/office/excel` restore the first
 workbook view's zero-based `activeTab` on open, recalculation and version
-change. A missing attribute selects the first tab. Invalid or out-of-range
-indices block the preview and save. Browsing tabs leaves XLSX bytes intact.
+change. A missing attribute selects the first tab. The reader accepts unsigned
+decimal digits with an optional leading `+` and surrounding whitespace.
+Invalid or out-of-range indices block the preview and save. Browsing tabs
+leaves XLSX bytes intact.
 
 `OfficeEntry.test.ts` covers keyboard and announcement behavior in Drive
 with mocked handoffs. Cross-family parity verification with native Windows
