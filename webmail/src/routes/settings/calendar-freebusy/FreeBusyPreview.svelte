@@ -156,9 +156,11 @@
 		max-width: 100%;
 		white-space: normal;
 	}
+
 	@media (pointer: coarse), (max-width: 767px) {
 		.body :global(select), .actions :global(button) { min-height: var(--touch-target-min); }
 	}
+
 	@media (forced-colors: active) {
 		.warning { border-color: Highlight; }
 		p, dd, .warning p { color: CanvasText; }
