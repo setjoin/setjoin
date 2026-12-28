@@ -315,10 +315,7 @@ impl EwsStreamingNotifyAdapter {
         let Ok(owner) = Owner::checked(principal) else {
             return reject(StatusCode::FORBIDDEN);
         };
-        authenticated(request, owner, ctx, request_id, async move |id| {
-            lookup(principal, id).await
-        })
-        .await
+        authenticated_with_principal(request, owner, principal, ctx, request_id, lookup).await
     }
 }
 
@@ -358,6 +355,70 @@ fn content_length(headers: &HeaderMap) -> Result<Option<usize>, StatusCode> {
         .ok_or(StatusCode::PAYLOAD_TOO_LARGE)
 }
 
+async fn authenticated_with_principal(
+    mut request: Request<Body>,
+    owner: Owner,
+    principal: &MailboxPrincipal,
+    ctx: &RequestContext,
+    request_id: &str,
+    mut lookup: impl AsyncFnMut(&MailboxPrincipal, &str) -> Result<Arc<Subscription>, LookupError>,
+) -> Response<Body> {
+    let reject = |status| response::empty_response(status, ctx.identity.proto, request_id);
+    if request.headers().contains_key(header::CONTENT_ENCODING) {
+        return reject(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    if !request
+        .uri()
+        .path()
+        .eq_ignore_ascii_case("/EWS/Exchange.asmx")
+    {
+        return reject(StatusCode::NOT_FOUND);
+    }
+    if request.method() != Method::POST {
+        let mut reply = reject(StatusCode::METHOD_NOT_ALLOWED);
+        reply
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("POST"));
+        return reply;
+    }
+    if !soap_content_type(request.headers()) {
+        return reject(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let length = match content_length(request.headers()) {
+        Ok(length) => length,
+        Err(status) => return reject(status),
+    };
+    let body = match input::read_body(&mut request, wire::MAX_REQUEST_BYTES).await {
+        Ok(body) if length.is_none_or(|n| n == body.len()) => body,
+        Err(413) => return reject(StatusCode::PAYLOAD_TOO_LARGE),
+        _ => return reject(StatusCode::BAD_REQUEST),
+    };
+    let Ok(operations) = wire::decode_subscriptions(&body) else {
+        return reject(StatusCode::BAD_REQUEST);
+    };
+    let mut subscriptions = Vec::with_capacity(operations.len());
+    for operation in operations {
+        let subscription = match lookup(principal, operation.subscription_id).await {
+            Ok(subscription) => subscription,
+            Err(LookupError::NotFound) => return reject(StatusCode::NOT_FOUND),
+            Err(LookupError::Unavailable) => return reject(StatusCode::SERVICE_UNAVAILABLE),
+        };
+        subscriptions.push((subscription, operation));
+    }
+    let stream = match stream_body(subscriptions, owner).await {
+        Ok(stream) => stream,
+        Err(status) => return reject(status),
+    };
+    let mut reply = response::empty_response(StatusCode::OK, ctx.identity.proto, request_id);
+    reply.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/xml; charset=utf-8"),
+    );
+    *reply.body_mut() = stream;
+    reply
+}
+
+#[cfg(test)]
 async fn authenticated(
     mut request: Request<Body>,
     owner: Owner,
