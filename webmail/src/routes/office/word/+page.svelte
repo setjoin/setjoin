@@ -511,6 +511,7 @@
 		background: var(--warning-bg);
 	}
 	.warning p { margin: 0; }
+
 	@media (forced-colors: active) {
 		.compatibility, .warning { border-bottom-color: CanvasText; }
 	}
