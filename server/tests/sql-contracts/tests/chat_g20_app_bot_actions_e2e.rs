@@ -5,16 +5,7 @@ use setjoin_chat::{
 };
 use setjoin_contracts::ids::Digest;
 
-// Compile the Stage A gate in this test target without a family crate dependency.
-// Its only Agent inputs are these two bounds from agent_rate_budget_guard.rs.
-mod agent_rate_budget_guard {
-    pub const MAX_TENANT_EVENTS: usize = 4_096;
-    pub const MAX_WINDOW_MS: i64 = 86_400_000;
-}
-#[path = "../../agent/src/collab_bot_policy.rs"]
-pub mod collab_bot_policy;
-
-use collab_bot_policy::{
+use setjoin_agent::collab_bot_policy::{
     Action::{self, DeleteMessage, ExternalEgress, PostLocalMessage, ReadMessages},
     Binding, Budget, Client, CollabBotPolicy, Denial, Installation, Request,
 };

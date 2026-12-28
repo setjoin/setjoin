@@ -25,7 +25,7 @@ use setjoin_drive::{
     sync_root_relocation::Access,
     transfer_bandwidth_policy::TransferId,
 };
-use std::{cell::Cell, net::Ipv4Addr, sync::Arc};
+use std::{cell::Cell, sync::Arc};
 use tokio::sync::{watch, OnceCell};
 
 struct NoKeys;
@@ -78,7 +78,7 @@ async fn issue_owner() -> UserPrincipal {
         .mint_capability_user(
             ActorId::new(actor).unwrap(),
             row.get(2),
-            &Ipv4Addr::LOCALHOST.to_string(),
+            "",
         )
         .await;
 
