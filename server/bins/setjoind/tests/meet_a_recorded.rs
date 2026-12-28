@@ -798,11 +798,14 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             check::same("room rows", &expect.state, &after)?;
             check::same("room core audit", &json!([]), &audit)?;
             check::same("room push", &json!(expect.pushes), &pushes)?;
-            // The close reducer aggregates siblings without an ORDER BY.
-            if route == "bo_close" && !expect.calls.is_empty() {
+            // Neither lookup orders siblings. Keep the main room last for end.
+            if (route == "bo_close" && !expect.calls.is_empty())
+                || (route == "end" && case == "breakouts")
+            {
                 assert_eq!(calls.len(), expect.calls.len());
                 for group in [&mut calls, &mut expect.calls] {
-                    group[..2].sort_by_key(|call| call["body"]["room"].to_string());
+                    group[..seeded.breakouts.len()]
+                        .sort_by_key(|call| call["body"]["room"].to_string());
                 }
             }
             check::same("SFU calls", &json!(expect.calls), &json!(calls))?;
@@ -1056,15 +1059,11 @@ impl Action<'_> {
                     b["state"] = json!("closed");
                     b["closed_at"] = t;
                     changed = true;
-                    // meeting_end stamps left_at on every participant. V130 permits
-                    // child reads only while a live membership still exists.
-                    if !end {
-                        exp.calls.push(room_call(
-                            "DeleteRoom",
-                            b["room_name"].as_str().unwrap(),
-                            None,
-                        ));
-                    }
+                    exp.calls.push(room_call(
+                        "DeleteRoom",
+                        b["room_name"].as_str().unwrap(),
+                        None,
+                    ));
                 }
                 for p in exp.state["meeting_participants"]
                     .as_array_mut()
