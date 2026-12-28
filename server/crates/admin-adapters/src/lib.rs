@@ -46,7 +46,8 @@ pub mod sidecar_admin;
 pub mod smime_trust;
 pub mod user_settings;
 
-// Stage A's policy resolves its catalog at the crate root.
+// #1536 P2-1. Keep the crate-root import for the shared Stage A source
+// until the adapter can depend on setjoin-office directly (see DOX.md).
 use sidecar_admin::craft_sidecar_catalog;
 
 use setjoin_http_adapters::{

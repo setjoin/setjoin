@@ -1,17 +1,19 @@
 //! #1536 Stage B. Process-local qualification only. No engine launch or route registration.
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use setjoin_authz::principals::{AdminPrincipal, PrincipalError, TxFactory};
+use setjoin_authz::principals::{AdminPermissionProof, AdminPrincipal, PrincipalError, TxFactory};
 use setjoin_authz::token::KeySource;
-use setjoin_http_wire::{input, response};
+use setjoin_http_wire::{input, query::segment_path, response};
 use setjoin_pg::AppPool;
 use setjoin_platform::APPS_MANAGE;
 use tokio::sync::mpsc;
 
+use crate::problems::{conflict, problem};
 use crate::{deny, Body, BoxFuture, Intercept, RequestContext};
 
 // Share both pure Stage A sources without adding an Office crate dependency.
@@ -20,7 +22,10 @@ pub mod craft_sidecar_catalog;
 #[path = "../../domains/office/src/sidecar_admin_policy.rs"]
 pub mod sidecar_admin_policy;
 
-use craft_sidecar_catalog::{lookup, validate_catalog, CRAFT_SIDECAR_CATALOG};
+use craft_sidecar_catalog::{
+    lookup, validate_catalog, CraftAppTier, CraftLicense, CraftSidecarAppEntry,
+    CRAFT_SIDECAR_CATALOG,
+};
 use sidecar_admin_policy::{ArtifactPin, ArtifactQualification, SidecarAdminPolicy};
 
 #[derive(Default)]
@@ -66,6 +71,27 @@ struct Config {
     revision: u64,
 }
 
+#[derive(Serialize)]
+struct CatalogEntry {
+    app_id: &'static str,
+    repo: &'static str,
+    license: &'static str,
+    tier: &'static str,
+    server_eligible: bool,
+    forbidden_dep_classes: &'static [&'static str],
+    qualification_status: &'static str,
+    #[serde(flatten)]
+    config: Config,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply {
+    One(CatalogEntry),
+    All(Vec<CatalogEntry>),
+    Saved(Config),
+}
+
 /// The audit channel receives only successful changes and canonical identifiers.
 #[derive(Debug, Serialize)]
 #[serde(tag = "event", rename = "sidecar.qualification_changed")]
@@ -92,7 +118,7 @@ pub enum Error {
 }
 
 impl Error {
-    fn response(self, c: &RequestContext, id: &str) -> Response<Body> {
+    fn response(self, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
         let (status, detail) = match self {
             Self::Disabled => (404, "sidecar administration disabled"),
             Self::Forbidden => (403, "forbidden"),
@@ -100,10 +126,10 @@ impl Error {
             Self::RejectedApp => (422, "ineligible sidecar"),
             Self::Unqualified => (422, "unqualified sidecar release"),
             Self::InvalidDigest => (422, "invalid sidecar digest"),
-            Self::RevisionConflict => (409, "sidecar revision conflict"),
+            Self::RevisionConflict => return conflict("sidecar revision conflict", path, c, id),
             Self::Unavailable => (503, "sidecar administration unavailable"),
         };
-        c.problem(status, detail, id)
+        problem(status, detail, path, c, id)
     }
 }
 
@@ -142,7 +168,11 @@ impl SidecarAdmin {
         Ok(())
     }
 
-    fn authorize(&self, admin: Option<&AdminPrincipal>, domain_id: i64) -> Result<Grant, Error> {
+    fn authorize(
+        &self,
+        admin: Option<&AdminPrincipal>,
+        domain_id: i64,
+    ) -> Result<(Grant, AdminPermissionProof), Error> {
         self.gate()?;
         let admin = admin.ok_or(Error::Forbidden)?;
         let proof = admin
@@ -157,11 +187,13 @@ impl SidecarAdmin {
         {
             return Err(Error::Forbidden);
         }
-        Ok(Grant {
+        self.check_scope(domain_id, scope)?;
+        let grant = Grant {
             actor_id: proof.actor().get(),
             domain_id,
             scope,
-        })
+        };
+        Ok((grant, proof))
     }
 
     fn check_scope(&self, domain_id: i64, scope: Option<i64>) -> Result<(), Error> {
@@ -185,6 +217,10 @@ impl SidecarAdmin {
             };
         }
         let digest = update.digest.as_deref().ok_or(Error::InvalidDigest)?;
+        self.verify_digest(app_id, digest)
+    }
+
+    fn verify_digest(&self, app_id: &str, digest: &str) -> Result<(), Error> {
         let hex = digest.strip_prefix("sha256:").ok_or(Error::InvalidDigest)?;
         if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(Error::InvalidDigest);
@@ -204,23 +240,61 @@ impl SidecarAdmin {
             .map_err(|_| Error::Unqualified)
     }
 
-    fn execute(&self, grant: Grant, app_id: &str, update: Option<Update>) -> Result<Config, Error> {
+    fn catalog(&self, grant: Grant, app_id: Option<&str>) -> Result<Reply, Error> {
+        self.gate()?;
+        self.check_scope(grant.domain_id, grant.scope)?;
+        validate_catalog(CRAFT_SIDECAR_CATALOG).map_err(|_| Error::RejectedApp)?;
+        // Capture one revision snapshot. Never call the host inventory under the lock.
+        let configs = self.apps.lock().map_err(|_| Error::Unavailable)?.clone();
+        let project = |app: &CraftSidecarAppEntry| {
+            let config = configs.get(app.id).cloned().unwrap_or_default();
+            let verified = config
+                .digest
+                .as_deref()
+                .is_some_and(|digest| self.verify_digest(app.id, digest).is_ok());
+            CatalogEntry {
+                app_id: app.id,
+                repo: app.repo,
+                license: match app.license {
+                    CraftLicense::MitOrApache2 => "MIT OR Apache-2.0",
+                    CraftLicense::Apache2Only => "Apache-2.0",
+                    CraftLicense::Agpl3Only => "AGPL-3.0-only",
+                },
+                tier: match app.tier {
+                    CraftAppTier::CoreOfficeEngine => "core_office_engine",
+                    CraftAppTier::ThirdPartySidecar => "third_party_sidecar",
+                    CraftAppTier::OperatorDesktopOnly => "operator_desktop_only",
+                },
+                server_eligible: app.sidecar_allowed_in_server,
+                forbidden_dep_classes: app.forbidden_dep_classes,
+                qualification_status: if verified { "qualified" } else { "unqualified" },
+                config,
+            }
+        };
+        match app_id {
+            Some(id) => Ok(Reply::One(project(lookup(id).ok_or(Error::RejectedApp)?))),
+            None => Ok(Reply::All(
+                CRAFT_SIDECAR_CATALOG.iter().map(project).collect(),
+            )),
+        }
+    }
+
+    fn writable_app(app_id: &str) -> Result<&'static CraftSidecarAppEntry, Error> {
+        lookup(app_id)
+            .filter(|app| app.sidecar_allowed_in_server)
+            .ok_or(Error::RejectedApp)
+    }
+
+    fn execute(&self, grant: Grant, app_id: &str, command: Update) -> Result<Config, Error> {
         self.gate()?;
         self.check_scope(grant.domain_id, grant.scope)?;
         // Stage A validates exact dual licensing, exclusions, canonical repos
         // and the dependency class policy for every catalog entry.
         validate_catalog(CRAFT_SIDECAR_CATALOG).map_err(|_| Error::RejectedApp)?;
-        let app = lookup(app_id)
-            .filter(|app| app.sidecar_allowed_in_server)
-            .ok_or(Error::RejectedApp)?;
-        if let Some(command) = &update {
-            self.qualify(app.id, command)?;
-        }
+        let app = Self::writable_app(app_id)?;
+        self.qualify(app.id, &command)?;
         let mut apps = self.apps.lock().map_err(|_| Error::Unavailable)?;
         let current = apps.get(app.id).map_or_else(Config::default, Clone::clone);
-        let Some(command) = update else {
-            return Ok(current);
-        };
         if command.expected_revision != current.revision {
             return Err(Error::RevisionConflict);
         }
@@ -257,38 +331,38 @@ pub struct SidecarAdminRoute<K: KeySource> {
     pub control: Arc<SidecarAdmin>,
 }
 
-fn target<'a>(method: &Method, path: &'a str) -> Option<(i64, &'a str)> {
-    if !matches!(*method, Method::GET | Method::PUT) {
-        return None;
-    }
+fn target<'a>(method: &Method, path: &'a str) -> Option<(i64, Option<&'a str>)> {
     let rest = path
         .strip_prefix("/admin/domains/")
         .or_else(|| path.strip_prefix("/api/admin/domains/"))?;
-    let (domain, app) = rest.split_once("/sidecars/")?;
-    if domain.starts_with('0')
-        || !domain.bytes().all(|b| b.is_ascii_digit())
-        || app.is_empty()
-        || app.contains('/')
-    {
+    let (domain, suffix) = rest.split_once('/')?;
+    if domain.starts_with('0') || !domain.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some((domain.parse().ok()?, app))
+    let domain_id = domain.parse().ok()?;
+    match *method {
+        Method::GET if suffix == "sidecars" => Some((domain_id, None)),
+        Method::GET | Method::PUT => {
+            let app = suffix.strip_prefix("sidecars/")?;
+            (!app.is_empty() && !app.contains('/')).then_some((domain_id, Some(app)))
+        }
+        _ => None,
+    }
 }
 
 impl<K: KeySource + 'static> Intercept for SidecarAdminRoute<K> {
-    fn requires_session(&self, _: &Request<Body>) -> bool {
-        true
+    fn requires_session(&self, req: &Request<Body>) -> bool {
+        self.matches(req)
     }
 
     fn matches(&self, req: &Request<Body>) -> bool {
-        target(req.method(), req.uri().path())
-            .is_some_and(|(domain_id, _)| domain_id == self.control.config.domain_id)
+        self.control.config.enabled && target(req.method(), req.uri().path()).is_some()
     }
 
     fn admits_member(&self, headers: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
         let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
         Box::pin(async move {
-            setjoin_authz::authorize_request(&exec, &keys, &issuer, &headers, scheme)
+            setjoin_authz::authorize_console_request(&exec, &keys, &issuer, &headers, scheme)
                 .await
                 .is_some()
         })
@@ -299,64 +373,111 @@ impl<K: KeySource + 'static> Intercept for SidecarAdminRoute<K> {
         let factory = self.tx_factory.clone();
         let control = self.control.clone();
         Box::pin(async move {
+            let id = response::request_id(
+                req.headers().get("x-request-id"),
+                crate::jmap::random().unwrap_or_default(),
+            );
+            let uri = req.uri().clone();
+            let go_path = segment_path(uri.path());
+            let refuse = |error: Error| error.response(&go_path, &c, &id);
             if let Err(error) = control.gate() {
-                return error.response(&c, "");
+                return refuse(error);
             }
-            let Some((domain_id, app_id)) = target(req.method(), req.uri().path()) else {
-                return c.problem(404, "not found", "");
+            let Some((domain_id, app_id)) = target(req.method(), uri.path()) else {
+                return problem(404, "not found", &go_path, &c, &id);
             };
-            let app_id = app_id.to_owned();
-            let auth = match deny::admit(&exec, &keys, &issuer, &req, deny::Scope::Member).await {
+            let write = req.method() == Method::PUT;
+            if write
+                && (["host", "origin", "referer", "sec-fetch-site"]
+                    .iter()
+                    .any(|&name| req.headers().get_all(name).iter().nth(1).is_some())
+                    || !setjoin_authz::csrf::allows(req.headers(), c.identity.proto))
+            {
+                return refuse(Error::Forbidden);
+            }
+            let admission = deny::admit_console(&exec, &keys, &issuer, &req, deny::Scope::Member);
+            let auth = match admission.await {
                 Ok(auth) => auth,
-                Err(refusal) => return deny::answer(refusal, req, &c).await,
+                Err(refusal) => {
+                    // Keep the native challenge and revocation envelopes on admission errors.
+                    if let Ok(value) = id.parse() {
+                        req.headers_mut().insert("x-request-id", value);
+                    }
+                    return deny::answer(refusal, req, &c).await;
+                }
             };
             let Some(random) = crate::jmap::random() else {
-                return Error::Unavailable.response(&c, "");
-            };
-            let id = response::request_id(req.headers().get("x-request-id"), random);
-            if !auth.context().signed_admin() {
-                return Error::Forbidden.response(&c, &id);
-            }
-            if req.uri().query().is_some() {
-                return Error::InvalidRequest.response(&c, &id);
-            }
-            // Bound the upload before minting the live proof. Nothing awaits
-            // client input between the permission check and the mutation.
-            let body = if req.method() == Method::PUT {
-                let Ok(bytes) = input::read_body(&mut req, 1024).await else {
-                    return Error::InvalidRequest.response(&c, &id);
-                };
-                Some(bytes)
-            } else {
-                None
+                return refuse(Error::Unavailable);
             };
             let ip = c.identity.client_ip.to_string();
-            let admin = match factory.mint_admin_from_authorized(&auth, &ip).await {
-                Ok(admin) => Some(admin),
-                Err(PrincipalError::Unavailable(_)) => return Error::Unavailable.response(&c, &id),
-                Err(_) => None,
+            let Ok(user) = factory.mint_user_from_authorized(&auth, &ip).await else {
+                return refuse(Error::Unavailable);
             };
-            let grant = match control.authorize(admin.as_ref(), domain_id) {
-                Ok(grant) => grant,
-                Err(error) => return error.response(&c, &id),
-            };
-            let update = if let Some(bytes) = body {
-                let Ok(input::Object(command)) = input::parse_json::<input::Object<Update>>(&bytes)
-                else {
-                    return Error::InvalidRequest.response(&c, &id);
-                };
-                Some(command)
+            // Bound the upload before minting live authority. Defer reporting any
+            // body error until after RBAC, so it cannot disclose domain reach.
+            let signed_admin = auth.context().signed_admin();
+            let body = if write && signed_admin {
+                input::read_body(&mut req, 1024).await.ok()
             } else {
                 None
             };
-            match control.execute(grant, &app_id, update) {
-                Ok(config) => match serde_json::to_string(&config) {
-                    Ok(body) => {
-                        response::json_response(body, StatusCode::OK, c.identity.proto, &id)
-                    }
-                    Err(_) => Error::Unavailable.response(&c, &id),
-                },
-                Err(error) => error.response(&c, &id),
+            let admin = if signed_admin {
+                match factory.mint_admin_from_authorized(&auth, &ip).await {
+                    Ok(admin) => Some(admin),
+                    Err(PrincipalError::Unavailable(_)) => return refuse(Error::Unavailable),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let (grant, proof) = match control.authorize(admin.as_ref(), domain_id) {
+                Ok(authorized) => authorized,
+                Err(Error::Forbidden) => {
+                    let _ = setjoin_platform::console_denied(
+                        &factory, &user, &go_path, "apps.manage", random,
+                    )
+                    .await;
+                    return refuse(Error::Forbidden);
+                }
+                Err(error) => return refuse(error),
+            };
+            if req.uri().query().is_some() {
+                return refuse(Error::InvalidRequest);
+            }
+            let result = if write {
+                let Some(app_id) = app_id else {
+                    return refuse(Error::InvalidRequest);
+                };
+                if let Err(error) = SidecarAdmin::writable_app(app_id) {
+                    return refuse(error);
+                }
+                let reason = req
+                    .headers()
+                    .get("x-audit-reason")
+                    .and_then(|v| v.to_str().ok());
+                if reason.is_none_or(|v| v.trim().is_empty())
+                    && setjoin_platform::reason_required(&factory, &proof, "apps").await
+                {
+                    setjoin_platform::missing_reason(&factory, &user, &ip, "apps.manage", random)
+                        .await;
+                    return problem(400, "reason_required", &go_path, &c, &id);
+                }
+                let Some(bytes) = body else {
+                    return refuse(Error::InvalidRequest);
+                };
+                let Ok(input::Object(command)) = input::parse_json::<input::Object<Update>>(&bytes)
+                else {
+                    return refuse(Error::InvalidRequest);
+                };
+                control.execute(grant, app_id, command).map(Reply::Saved)
+            } else {
+                control.catalog(grant, app_id)
+            };
+            match result
+                .and_then(|reply| serde_json::to_string(&reply).map_err(|_| Error::Unavailable))
+            {
+                Ok(body) => response::json_response(body, StatusCode::OK, c.identity.proto, &id),
+                Err(error) => refuse(error),
             }
         })
     }
@@ -365,10 +486,24 @@ impl<K: KeySource + 'static> Intercept for SidecarAdminRoute<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::problems::response_projection::{assert_problem, context, REQUEST_ID};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use bytes::Bytes;
     use craft_sidecar_catalog::{
         EXCLUDED_AGPL_APPS, EXCLUDED_NON_APP_REPOS, FORBIDDEN_DEP_CLASSES,
     };
+    use futures_util::FutureExt;
+    use http_body_util::{BodyExt, Full};
+    use hyper::header::HeaderValue;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use serde_json::{json, Value};
+    use setjoin_authz::token::VerifyingKey;
+    use setjoin_conformance::fixture as accounts;
+    use setjoin_conformance::harness::{BoxError, Db};
     use sidecar_admin_policy::ResolvedDependency;
+    use std::panic::AssertUnwindSafe;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const APP: &str = "pdfcraft";
     const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -377,12 +512,14 @@ mod tests {
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
     struct Inventory {
+        domain_id: i64,
         digest: &'static str,
         license: &'static str,
         classes: &'static [&'static str],
     }
 
     const VALID: Inventory = Inventory {
+        domain_id: 7,
         digest: DIGEST,
         license: "MIT OR Apache-2.0",
         classes: &[],
@@ -390,7 +527,7 @@ mod tests {
 
     impl ReleaseInventory for Inventory {
         fn approved(&self, domain_id: i64, app_id: &str) -> Option<ApprovedRelease<'_>> {
-            if domain_id != 7 || app_id == "gridcraft" {
+            if domain_id != self.domain_id || app_id == "gridcraft" {
                 return None;
             }
             let app = lookup(app_id)?;
@@ -438,6 +575,13 @@ mod tests {
         }
     }
 
+    fn entry(control: &SidecarAdmin, app: &str) -> Result<CatalogEntry, Error> {
+        match control.catalog(local(), Some(app))? {
+            Reply::One(entry) => Ok(entry),
+            _ => Err(Error::InvalidRequest),
+        }
+    }
+
     fn shadow() -> Update {
         Update {
             state: Qualification::Shadow,
@@ -451,10 +595,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let control = SidecarAdmin::new(SidecarAdminConfig::default(), Arc::new(VALID), tx);
         assert!(matches!(control.authorize(None, 7), Err(Error::Disabled)));
-        assert_eq!(
-            control.execute(local(), APP, Some(shadow())),
-            Err(Error::Disabled)
-        );
+        assert!(matches!(control.catalog(local(), None), Err(Error::Disabled)));
+        assert_eq!(control.execute(local(), APP, shadow()), Err(Error::Disabled));
         assert!(rx.try_recv().is_err());
     }
 
@@ -474,11 +616,11 @@ mod tests {
             },
         ] {
             assert_eq!(
-                control.execute(foreign, APP, Some(shadow())),
+                control.execute(foreign, APP, shadow()),
                 Err(Error::Forbidden)
             );
         }
-        assert_eq!(control.execute(local(), APP, None), Ok(Config::default()));
+        assert_eq!(entry(&control, APP).map(|e| e.config), Ok(Config::default()));
         assert!(rx.try_recv().is_err());
     }
 
@@ -492,7 +634,7 @@ mod tests {
             .chain(["tokencraft", "boxcraft", "other", "storytold/pdfcraft"])
         {
             assert_eq!(
-                control.execute(local(), id, Some(shadow())),
+                control.execute(local(), id, shadow()),
                 Err(Error::RejectedApp)
             );
         }
@@ -503,10 +645,11 @@ mod tests {
     fn verifies_inventory_and_rechecks_on_promotion() -> Result<(), Error> {
         let (mut control, mut rx) = fixture(VALID);
         assert_eq!(
-            control.execute(local(), "gridcraft", Some(shadow())),
+            control.execute(local(), "gridcraft", shadow()),
             Err(Error::Unqualified)
         );
-        let initial = control.execute(local(), APP, Some(shadow()))?;
+        let initial = control.execute(local(), APP, shadow())?;
+        assert_eq!(entry(&control, APP)?.qualification_status, "qualified");
         assert!(rx.try_recv().is_ok());
         for inventory in [
             Inventory {
@@ -527,24 +670,25 @@ mod tests {
             },
         ] {
             control.inventory = Arc::new(inventory);
+            assert_eq!(entry(&control, APP)?.qualification_status, "unqualified");
             let promote = Update {
                 state: Qualification::Canary,
                 expected_revision: 1,
                 ..shadow()
             };
             assert_eq!(
-                control.execute(local(), APP, Some(promote)),
+                control.execute(local(), APP, promote),
                 Err(Error::Unqualified)
             );
         }
-        assert_eq!(control.execute(local(), APP, None)?, initial);
+        assert_eq!(entry(&control, APP)?.config, initial);
         assert!(rx.try_recv().is_err());
         // Invalidated evidence must not trap the app in shadow mode.
         let input::Object(disable) = input::parse_json::<input::Object<Update>>(
             br#"{"state":"disabled","expected_revision":1}"#,
         )
         .map_err(|_| Error::InvalidRequest)?;
-        let disabled = control.execute(local(), APP, Some(disable))?;
+        let disabled = control.execute(local(), APP, disable)?;
         assert_eq!(disabled.state, Qualification::Disabled);
         assert_eq!(disabled.digest, None);
         assert_eq!(disabled.revision, 2);
@@ -566,7 +710,7 @@ mod tests {
                 ..shadow()
             };
             assert_eq!(
-                control.execute(local(), APP, Some(command)),
+                control.execute(local(), APP, command),
                 Err(Error::InvalidDigest)
             );
         }
@@ -574,7 +718,7 @@ mod tests {
         for digest in [None, Some(OTHER.to_owned())] {
             let command = Update { digest, ..shadow() };
             assert_eq!(
-                control.execute(local(), APP, Some(command)),
+                control.execute(local(), APP, command),
                 Err(Error::InvalidDigest)
             );
         }
@@ -584,13 +728,10 @@ mod tests {
     #[test]
     fn revision_and_audit_are_per_successful_change() -> Result<(), Error> {
         let (control, mut rx) = fixture(VALID);
-        let initial = control.execute(local(), APP, Some(shadow()))?;
+        let initial = control.execute(local(), APP, shadow())?;
         assert_eq!(initial.revision, 1);
         assert_eq!(initial.digest.as_deref(), Some(DIGEST));
-        assert_eq!(
-            control.execute(local(), "wordcraft", None)?,
-            Config::default()
-        );
+        assert_eq!(entry(&control, "wordcraft")?.config, Config::default());
         let event = rx.try_recv().map_err(|_| Error::Unavailable)?;
         assert_eq!(
             serde_json::to_value(event).map_err(|_| Error::Unavailable)?,
@@ -607,11 +748,11 @@ mod tests {
                 ..shadow()
             };
             assert_eq!(
-                control.execute(local(), APP, Some(stale)),
+                control.execute(local(), APP, stale),
                 Err(Error::RevisionConflict)
             );
         }
-        assert_eq!(control.execute(local(), APP, None)?, initial);
+        assert_eq!(entry(&control, APP)?.config, initial);
         assert!(rx.try_recv().is_err());
         let mut revision = 1;
         for state in [
@@ -625,7 +766,7 @@ mod tests {
                 digest,
                 expected_revision: revision,
             };
-            let saved = control.execute(local(), APP, Some(command))?;
+            let saved = control.execute(local(), APP, command)?;
             revision += 1;
             assert_eq!((saved.state, saved.revision), (state, revision));
             assert_eq!(
@@ -633,7 +774,7 @@ mod tests {
                 revision
             );
         }
-        assert_eq!(control.execute(local(), APP, None)?.digest, None);
+        assert_eq!(entry(&control, APP)?.config.digest, None);
         Ok(())
     }
 
@@ -642,10 +783,10 @@ mod tests {
         let (control, rx) = fixture(VALID);
         drop(rx);
         assert_eq!(
-            control.execute(local(), APP, Some(shadow())),
+            control.execute(local(), APP, shadow()),
             Err(Error::Unavailable)
         );
-        assert_eq!(control.execute(local(), APP, None), Ok(Config::default()));
+        assert_eq!(entry(&control, APP).map(|e| e.config), Ok(Config::default()));
     }
 
     #[test]
@@ -665,10 +806,10 @@ mod tests {
             ..shadow()
         };
         assert_eq!(
-            control.execute(local(), APP, Some(update)),
+            control.execute(local(), APP, update),
             Err(Error::RevisionConflict)
         );
-        assert_eq!(control.execute(local(), APP, None)?, last);
+        assert_eq!(entry(&control, APP)?.config, last);
         assert!(rx.try_recv().is_err());
         Ok(())
     }
@@ -676,7 +817,7 @@ mod tests {
     #[test]
     fn http_contract_rejects_claims_and_ambiguous_inputs() {
         let path = "/api/admin/domains/7/sidecars/pdfcraft";
-        assert_eq!(target(&Method::PUT, path), Some((7, APP)));
+        assert_eq!(target(&Method::PUT, path), Some((7, Some(APP))));
         assert_eq!(target(&Method::POST, path), None);
         assert_eq!(
             target(&Method::GET, "/admin/domains/0/sidecars/pdfcraft"),
@@ -686,11 +827,393 @@ mod tests {
             r#"{"state":"disabled","expected_revision":0,"license":"MIT OR Apache-2.0"}"#,
             r#"{"state":"disabled","expected_revision":0,"domain_id":7}"#,
             r#"{"state":"disabled","expected_revision":0,"admin":true}"#,
-            r#"{"state":"disabled","expected_revision":0,"env":"secret"}"#,
+            r#"{"state":"disabled","expected_revision":0,"env":"ignored"}"#,
             r#"{"state":"disabled","expected_revision":0,"expected_revision":1}"#,
             r#"["disabled",null,0]"#,
         ] {
             assert!(input::parse_json::<input::Object<Update>>(body.as_bytes()).is_err());
+        }
+    }
+
+    const ISSUER: &str = "https://issuer.test";
+    const ITEM: &str = "/admin/domains/7/sidecars/pdfcraft";
+    const HOST: &str = "console.test";
+    const ORIGIN: &str = "https://console.test";
+
+    struct TestKeys(EcdsaKeyPair);
+
+    impl KeySource for TestKeys {
+        async fn key(&self, kid: &str) -> Option<VerifyingKey> {
+            if kid != "sidecar-test" {
+                return None;
+            }
+            VerifyingKey::from_sec1(self.0.public_key().as_ref())
+        }
+    }
+
+    impl TestKeys {
+        fn new() -> Result<Self, BoxError> {
+            let rng = SystemRandom::new();
+            let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+            let der = EcdsaKeyPair::generate_pkcs8(alg, &rng).map_err(|_| "generate test key")?;
+            let key =
+                EcdsaKeyPair::from_pkcs8(alg, der.as_ref(), &rng).map_err(|_| "load test key")?;
+            Ok(Self(key))
+        }
+
+        fn bearer(&self, user: i64, email: &str, admin: bool) -> Result<HeaderValue, BoxError> {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","kid":"sidecar-test"}"#);
+            let claims = json!({
+                "iss": ISSUER, "aud": setjoin_authz::token::AUDIENCE, "typ": "access",
+                "uid": user, "email": email, "admin": admin, "iat": now, "exp": now + 300
+            });
+            let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+            let input = format!("{header}.{payload}");
+            let signature = self
+                .0
+                .sign(&SystemRandom::new(), input.as_bytes())
+                .map_err(|_| "sign test session")?;
+            let signature = URL_SAFE_NO_PAD.encode(signature.as_ref());
+            Ok(format!("Bearer {input}.{signature}").parse()?)
+        }
+    }
+
+    fn route(
+        exec: AppPool,
+        enabled: bool,
+        domain_id: i64,
+    ) -> Result<(SidecarAdminRoute<TestKeys>, mpsc::Receiver<AuditEvent>), BoxError> {
+        let (tx, rx) = mpsc::channel(4);
+        let inventory = Arc::new(Inventory { domain_id, ..VALID });
+        let config = SidecarAdminConfig { enabled, domain_id };
+        let route = SidecarAdminRoute {
+            tx_factory: TxFactory::new(exec.clone()),
+            exec,
+            keys: Arc::new(TestKeys::new()?),
+            issuer: ISSUER.into(),
+            control: Arc::new(SidecarAdmin::new(config, inventory, tx)),
+        };
+        Ok((route, rx))
+    }
+
+    fn request(method: Method, path: &str, body: &str) -> Result<Request<Body>, BoxError> {
+        let body = Full::new(Bytes::copy_from_slice(body.as_bytes()))
+            .map_err(|never| match never {})
+            .boxed();
+        Ok(Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", HOST)
+            .header("x-request-id", REQUEST_ID)
+            .header("content-type", "application/json")
+            .body(body)?)
+    }
+
+    #[tokio::test]
+    async fn off_is_invisible_and_on_matches_both_domains() -> Result<(), BoxError> {
+        let pool = AppPool::from_dsn_with("", 1, Default::default())?;
+        let (off, _rx) = route(pool.clone(), false, 7)?;
+        let (on, _rx) = route(pool, true, 7)?;
+        for domain in [7, 8] {
+            for prefix in ["", "/api"] {
+                let list = format!("{prefix}/admin/domains/{domain}/sidecars");
+                let item = format!("{list}/{APP}");
+                let paths = [
+                    (Method::GET, &list),
+                    (Method::GET, &item),
+                    (Method::PUT, &item),
+                ];
+                for (method, path) in paths {
+                    let req = request(method, path, "")?;
+                    assert!(!off.matches(&req));
+                    assert!(!off.requires_session(&req));
+                    assert!(on.matches(&req));
+                    assert!(on.requires_session(&req));
+                    let res = on.handle(req, context()).await;
+                    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+                    assert_eq!(res.headers()["x-request-id"], REQUEST_ID);
+                    assert!(res.headers().contains_key("www-authenticate"));
+                }
+                assert!(!on.matches(&request(Method::PUT, &list, "")?));
+                assert!(!on.matches(&request(Method::GET, &format!("{list}/"), "")?));
+                assert!(!on.matches(&request(Method::GET, &format!("{item}/extra"), "")?));
+            }
+        }
+        let req = request(Method::PUT, ITEM, "{")?;
+        assert_problem(
+            off.handle(req, context()).await,
+            404,
+            "sidecar administration disabled",
+            ITEM,
+            Some("en"),
+            json!({}),
+        )
+        .await;
+        let mut req = request(Method::POST, ITEM, "")?;
+        req.headers_mut().remove("x-request-id");
+        let res = on.handle(req, context()).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(res.headers()["x-request-id"].as_bytes().len(), 36);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn put_checks_csrf_and_duplicates_before_admission() -> Result<(), BoxError> {
+        let pool = AppPool::from_dsn_with("", 1, Default::default())?;
+        let (route, mut rx) = route(pool, true, 7)?;
+        for (name, value, duplicate) in [
+            ("origin", "https://other.test", false),
+            ("referer", "https://other.test/page", false),
+            ("sec-fetch-site", "cross-site", false),
+            ("host", HOST, true),
+            ("origin", ORIGIN, true),
+            ("referer", "https://console.test/page", true),
+            ("sec-fetch-site", "same-origin", true),
+        ] {
+            let mut req = request(Method::PUT, ITEM, "{")?;
+            if duplicate {
+                req.headers_mut()
+                    .insert(name, HeaderValue::from_static(value));
+                assert!(setjoin_authz::csrf::allows(
+                    req.headers(),
+                    context().identity.proto
+                ));
+            }
+            req.headers_mut()
+                .append(name, HeaderValue::from_static(value));
+            assert_problem(
+                route.handle(req, context()).await,
+                403,
+                "forbidden",
+                ITEM,
+                Some("en"),
+                json!({}),
+            )
+            .await;
+        }
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    async fn call(
+        route: &SidecarAdminRoute<TestKeys>,
+        bearer: &HeaderValue,
+        method: Method,
+        path: &str,
+        body: &str,
+        status: u16,
+    ) -> Result<Value, BoxError> {
+        let mut req = request(method, path, body)?;
+        let headers = req.headers_mut();
+        headers.insert("authorization", bearer.clone());
+        headers.insert("origin", HeaderValue::from_static(ORIGIN));
+        headers.insert(
+            "x-audit-reason",
+            HeaderValue::from_static("qualification review"),
+        );
+        assert!(route.matches(&req));
+        assert!(route.requires_session(&req));
+        let res = route.handle(req, context()).await;
+        assert_eq!(res.status().as_u16(), status, "{path}");
+        assert_eq!(res.headers()["x-request-id"], REQUEST_ID);
+        let content_type = if status == 200 {
+            "application/json"
+        } else {
+            "application/problem+json"
+        };
+        assert_eq!(res.headers()["content-type"], content_type);
+        let bytes = res.into_body().collect().await?.to_bytes();
+        let value: Value = serde_json::from_slice(&bytes)?;
+        if status != 200 {
+            assert_eq!(value["status"], status);
+            let path = path.split('?').next().ok_or("missing path")?;
+            assert_eq!(value["instance"], path.strip_prefix("/api").unwrap_or(path));
+        }
+        Ok(value)
+    }
+
+    async fn check_catalog(
+        route: &SidecarAdminRoute<TestKeys>,
+        admin: &HeaderValue,
+        list: &str,
+    ) -> Result<(), BoxError> {
+        let entries = call(route, admin, Method::GET, list, "", 200).await?;
+        let entries = entries.as_array().ok_or("expected catalog array")?;
+        assert_eq!(entries.len(), 20);
+        assert_eq!(entries.len(), CRAFT_SIDECAR_CATALOG.len());
+        for (index, (item, app)) in entries.iter().zip(CRAFT_SIDECAR_CATALOG).enumerate() {
+            let tier = match index {
+                0..=3 => "core_office_engine",
+                4..=18 => "third_party_sidecar",
+                _ => "operator_desktop_only",
+            };
+            assert_eq!(
+                item,
+                &json!({
+                    "app_id": app.id, "repo": format!("storytold/{}", app.id),
+                    "license": "MIT OR Apache-2.0", "tier": tier,
+                    "server_eligible": app.id != "boxcraft",
+                    "forbidden_dep_classes": FORBIDDEN_DEP_CLASSES,
+                    "qualification_status": "unqualified",
+                    "state": "disabled", "digest": null, "revision": 0
+                })
+            );
+            if matches!(app.id, "pdfcraft" | "boxcraft") {
+                let path = format!("/api{list}/{}", app.id);
+                let single = call(route, admin, Method::GET, &path, "", 200).await?;
+                assert_eq!(&single, item);
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_writes(
+        route: &SidecarAdminRoute<TestKeys>,
+        admin: &HeaderValue,
+        list: &str,
+    ) -> Result<(), BoxError> {
+        let item = format!("{list}/{APP}");
+        let desktop = format!("{list}/boxcraft");
+        let disable = r#"{"state":"disabled","expected_revision":0}"#;
+        let shadow = json!({"state":"shadow","digest":DIGEST,"expected_revision":0}).to_string();
+        for command in [disable, shadow.as_str()] {
+            let res = call(route, admin, Method::PUT, &desktop, command, 422).await?;
+            assert_eq!(res["detail"], "ineligible sidecar");
+        }
+        for invalid in [
+            "{",
+            "[]",
+            r#"{"state":"enabled","expected_revision":0,"actor":1}"#,
+        ] {
+            call(route, admin, Method::PUT, &item, invalid, 400).await?;
+        }
+        let too_large = format!("{disable}{}", " ".repeat(1025));
+        call(route, admin, Method::PUT, &item, &too_large, 400).await?;
+        let invalid = r#"{"state":"canary","digest":"latest","expected_revision":0}"#;
+        let error = call(route, admin, Method::PUT, &item, invalid, 422).await?;
+        assert_eq!(error["detail"], "invalid sidecar digest");
+
+        let saved = call(route, admin, Method::PUT, &item, &shadow, 200).await?;
+        assert_eq!(
+            saved,
+            json!({"state":"shadow","digest":DIGEST,"revision":1})
+        );
+        let stale = call(route, admin, Method::PUT, &item, disable, 409).await?;
+        assert_eq!(stale["type"], "https://setjoin.com/errors/conflict");
+        let current = call(route, admin, Method::GET, &item, "", 200).await?;
+        assert_eq!(current["state"], "shadow");
+        assert_eq!(current["digest"], DIGEST);
+        assert_eq!(current["revision"], 1);
+        assert_eq!(current["qualification_status"], "qualified");
+        let entries = call(route, admin, Method::GET, list, "", 200).await?;
+        assert_eq!(entries[0], current);
+        assert_eq!(entries[19]["state"], "disabled");
+        assert_eq!(entries[19]["revision"], 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_catalog_and_changes_require_live_domain_authority() -> Result<(), BoxError> {
+        let Some(db) = Db::for_case("sidecar_admin_http") else {
+            return Ok(());
+        };
+        let mut owner = db.connect().await?;
+        let pool = AppPool::from_dsn(db.app_dsn(), 3)?;
+        let account = accounts::account(&owner, "sidecar-admin").await?;
+        let user = account.user;
+        let domain = account.domain;
+        let role = format!("sidecar-admin-{user}");
+        let email = format!("sidecar-{user}@console.test");
+        let result = AssertUnwindSafe(async {
+            let (route, mut rx) = route(pool, true, domain)?;
+            let admin = route.keys.bearer(user, &email, true)?;
+            let member = route.keys.bearer(user, &email, false)?;
+            let list = format!("/admin/domains/{domain}/sidecars");
+            let query = format!("/api{list}?extra=1");
+            let foreign = format!("/admin/domains/{}/sidecars/{APP}", domain + 1);
+            owner
+                .execute(
+                    "INSERT INTO admin_role_groups(name, permissions, domain_scope) \
+                     VALUES ($1, '{users.read}', $2)",
+                    &[&role, &domain],
+                )
+                .await?;
+            owner
+                .execute(
+                    "INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by) \
+                     SELECT $1, id, $1 FROM admin_role_groups WHERE name = $2",
+                    &[&user, &role],
+                )
+                .await?;
+            // The same signed session sees the live grant change. Before that,
+            // even an invalid query must receive the audited permission denial.
+            call(&route, &admin, Method::GET, &query, "", 403).await?;
+            owner
+                .execute(
+                    "UPDATE admin_role_groups SET permissions = '{apps.manage}' \
+                     WHERE name = $1 AND domain_scope = $2",
+                    &[&role, &domain],
+                )
+                .await?;
+            call(&route, &member, Method::GET, &list, "", 403).await?;
+            call(&route, &admin, Method::GET, &query, "", 400).await?;
+            call(&route, &admin, Method::PUT, &foreign, "{", 403).await?;
+            let denied = owner
+                .query(
+                    "SELECT notes, before_state->>'missingPermission' FROM admin_audit_log \
+                     WHERE action = 'console.denied' AND before_state->>'actor' = $1 \
+                     AND notes = before_state->>'target' ORDER BY id",
+                    &[&email],
+                )
+                .await?;
+            assert_eq!(denied.len(), 3);
+            for (row, path) in denied.iter().zip([&list, &list, &foreign]) {
+                assert_eq!(row.get::<_, &str>(0), path.as_str());
+                assert_eq!(row.get::<_, &str>(1), "apps.manage");
+            }
+            check_catalog(&route, &admin, &list).await?;
+            assert!(rx.try_recv().is_err());
+            check_writes(&route, &admin, &list).await?;
+            let event = rx.try_recv()?;
+            assert_eq!((event.actor_id, event.domain_id), (user, domain));
+            assert_eq!((event.app_id, event.revision), (APP, 1));
+            assert!(rx.try_recv().is_err());
+            Ok::<(), BoxError>(())
+        })
+        .catch_unwind()
+        .await;
+
+        owner
+            .execute(
+                "DELETE FROM admin_role_assignments WHERE user_id = $1 \
+                 AND role_group_id IN (SELECT id FROM admin_role_groups WHERE name = $2)",
+                &[&user, &role],
+            )
+            .await?;
+        owner
+            .execute(
+                "DELETE FROM admin_role_groups WHERE name = $1 AND domain_scope = $2",
+                &[&role, &domain],
+            )
+            .await?;
+        // Mirror the conformance fixture's owner-only append-only log cleanup.
+        let cleanup = owner.transaction().await?;
+        cleanup
+            .batch_execute("SET LOCAL session_replication_role = replica")
+            .await?;
+        cleanup
+            .execute(
+                "DELETE FROM admin_audit_log WHERE action = 'console.denied' \
+                 AND before_state->>'actor' = $1",
+                &[&email],
+            )
+            .await?;
+        cleanup.commit().await?;
+        accounts::remove(&owner, &account).await?;
+        match result {
+            Ok(outcome) => outcome,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
     }
 }

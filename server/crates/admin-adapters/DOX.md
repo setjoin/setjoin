@@ -28,12 +28,34 @@ and 5 MiB for personal certificates. Keep field selection in each adapter.
 
 ## Sidecar administration (#1536 Stage B)
 
-[SidecarAdminRoute](src/sidecar_admin.rs) is unmounted and defaults OFF
-(`Disabled`, HTTP 404). A host binds one shared control instance per domain.
-GET and PUT on `/admin/domains/{domain}/sidecars/{app}` accept the optional
-`/api` prefix. Both require a signed administrator and live `apps.manage`
-authority over the configured domain. A global grant cannot widen an
+[SidecarAdminRoute](src/sidecar_admin.rs) is unmounted and defaults OFF.
+While OFF it claims no requests or sessions. Direct calls return 404.
+When enabled, it matches every positive canonical domain ID with or without
+the `/api` prefix. Each control instance serves one configured domain.
+Check signed administrator status, live `apps.manage` and domain reach
+before reporting query or JSON errors. A global grant cannot widen an
 enforced domain restriction. Object-confined grants alone are insufficient.
+Permission and scope denials return 403 and attempt a `console.denied`
+audit with the unprefixed path. Responses carry `X-Request-ID`.
+
+GET `/admin/domains/{domain}/sidecars` returns a JSON array of all 20 entries
+in catalog order. Appending `/{app}` returns one object with `app_id`, `repo`,
+`license`, `tier`, `server_eligible`, `forbidden_dep_classes`,
+`qualification_status`, `state`, `digest` and `revision`. Tiers are
+`core_office_engine`, `third_party_sidecar` and `operator_desktop_only`.
+Reads report `unqualified` unless the saved digest still matches approved
+inventory and passes Stage A validation. A failed recheck leaves the saved
+state intact. Desktop-only `boxcraft` always reads as disabled and ineligible.
+PUT on its item path returns 422 even for a disable request.
+
+PUT on an item rejects repeated Host, Origin, Referer or Sec-Fetch-Site
+headers and applies the shared CSRF check before console admission (403).
+Supply a nonblank `X-Audit-Reason` when the `apps` area requires one.
+If the header is absent or blank, the [platform helper](../domains/platform/src/lib.rs)
+checks the policy through the host's admin worker pool. Omitting a required
+reason triggers a best-effort `sensitive_action.reason_missing` audit and
+HTTP 400 `reason_required`. If the policy read fails, the helper allows
+the write without a reason. The change event omits the reason text.
 
 PUT accepts a closed JSON object of at most 1 KiB with `expected_revision`,
 `state` and optional `digest`. Each server app starts `disabled` at revision
@@ -49,6 +71,14 @@ previous and new state, revision and digest. Revision conflicts return 409.
 A full or closed audit channel returns 503 without changing state. The
 host drains the channel. State and revisions live only in memory and reset
 on restart. This adapter neither launches engines nor changes runtime flags.
+
+The route tests cover matching and CSRF without a database. The
+`sidecar_admin_http` conformance case uses signed sessions and a disposable
+database to check live grants, denial audits, catalog reads and PUT effects.
+
+Tracked follow-up #1536 P2-1 — once `Cargo.toml` unlocks, add the
+`setjoin-office` dependency and replace both cross-crate `#[path]` includes
+and the crate-root catalog import with Office exports.
 
 ## Approval routes
 
