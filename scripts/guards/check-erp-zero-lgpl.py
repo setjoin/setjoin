@@ -6,6 +6,7 @@ Scan the checkout offline, including untracked files. Exit 0 for a clean scan,
 Run with --self-test to check isolated fixtures instead of the checkout.
 """
 
+import ast
 import json
 import re
 import stat
@@ -36,7 +37,8 @@ SPECIAL = ("license", "copying", "dockerfile", "pipfile", "requirements")
 ERP = re.compile(r"(?:^|[/_.-])erp(?:[/_.-]|$)", re.I)
 NAME = re.compile(r"(?<![a-zA-Z0-9])(?:Calendar|Chat)Set(?![a-z])")
 LGPL = re.compile(r"(?<![a-z])lgpl|gnu\s+(?:lesser|library)\s+general\s+public", re.I)
-ODOO = re.compile(r"(?<![a-z0-9])(?:odoo(?:rpc|js|lib)?|openerp)(?![a-z])", re.I)
+ODOO_MODULE = r"(?:odoo(?:rpc|js|lib)?|openerp)"
+ODOO = re.compile(rf"(?<![a-z0-9]){ODOO_MODULE}(?![a-z])", re.I)
 ADDON = re.compile(
     r"__manifest__\.py|__openerp__\.py|ir\.model\.access\.csv|(?<![a-z0-9])l10n_\w+",
     re.I,
@@ -51,14 +53,37 @@ LICENSE = re.compile(
     re.I | re.M,
 )
 RUNTIME = re.compile(
-    r"\bfrom\s+(?:odoo|openerp)[.\w]*\s+import\b"
-    r"|\b(?:from|import|require)\s*\(?\s*['\"](?:@|[\w./-]+/)?(?:odoo|openerp)"
-    r"|\b(?:import|use|extern\s+crate|pip3?\s+install)\s+(?:odoo|openerp)"
+    rf"\b(?:from|import|require)\s*\(?\s*['\"](?:@|[\w./-]+/)?{ODOO_MODULE}\b"
+    rf"|\b(?:use|extern\s+crate|pip3?\s+install)\s+{ODOO_MODULE}\b"
     r"|(?:github\.com/|docker\.io/|@)(?:odoo|openerp)/"
-    r"|(?:odoo|openerp)(?:::|-bin\b|\.(?:addons|models|api|com|define|tools)\b)"
+    r"|\b(?:odoo|openerp)(?:::|-bin\b|\.(?:addons|models|api|com|define|tools)\b)"
     r"|<\s*(?:odoo|openerp)\b",
     re.I,
 )
+# Non-Python sources can contain embedded Python, such as shell commands.
+EMBEDDED_RUNTIME = re.compile(
+    rf"\bfrom\s+{ODOO_MODULE}\b(?:\.\w+)*\s+import\b"
+    r"|\bimport\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*"
+    rf"{ODOO_MODULE}\b|{RUNTIME.pattern}",
+    re.I,
+)
+
+
+def python_imports(text: str, relative: str) -> list[str]:
+    """Check absolute module roots, ignoring aliases and imported attributes."""
+    findings = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            modules = [node.module]
+        else:
+            continue
+        roots = (name.partition(".")[0] for name in modules)
+        if any(re.fullmatch(ODOO_MODULE, root, re.I) for root in roots):
+            location = f"{relative}:{node.lineno}:{node.col_offset + 1}"
+            findings.append(f"{location}:odoo-dependency")
+    return findings
 
 
 def inspect_file(path: Path, relative: str) -> list[str]:
@@ -67,6 +92,7 @@ def inspect_file(path: Path, relative: str) -> list[str]:
     if "\0" in text:
         raise ValueError("binary input")
     # Avoid expensive regular expressions on unrelated files in the checkout.
+    findings: list[str] = []
     rules: dict[str, re.Pattern[str]] = {}
     if "Set" in text:
         rules["forbidden-name"] = NAME
@@ -80,8 +106,13 @@ def inspect_file(path: Path, relative: str) -> list[str]:
             versioned = ERP.search(relative) and re.search(r"\blgpl[- ]?v?\d", lower)
             rules["lgpl"] = LGPL if suffix not in SOURCE or versioned else LICENSE
         if "odoo" in lower or "openerp" in lower:
-            rules["odoo-dependency"] = RUNTIME if suffix in SOURCE else ODOO
-    findings: list[str] = []
+            if suffix == ".py":
+                findings.extend(python_imports(text, relative))
+                rules["odoo-dependency"] = RUNTIME
+            elif suffix in SOURCE:
+                rules["odoo-dependency"] = EMBEDDED_RUNTIME
+            else:
+                rules["odoo-dependency"] = ODOO
     for rule, pattern in rules.items():
         for match in pattern.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
@@ -125,7 +156,7 @@ def verify(root: Path) -> tuple[int, list[str]]:
                 findings.extend(inspect_file(path, relative))
                 if suffix not in DOCS or special:
                     scanned += 1
-    except (OSError, ValueError):
+    except (OSError, SyntaxError, ValueError):
         return 2, [f"{relative}:unreadable or invalid input"]
     if not scanned:
         return 2, ["no input files"]
@@ -146,7 +177,20 @@ def self_test() -> tuple[int, list[str]]:
         ("webmail/package.json", '{"dependencies":{"odoo":"1"}}', "odoo-dependency"),
         ("requirements.txt", "OdooRPC==0.10", "odoo-dependency"),
         ("erp/main.py", "from odoo import models", "odoo-dependency"),
+        ("erp/main.py", "import os, odoo", "odoo-dependency"),
+        ("erp/main.py", "import os as system, openerp.core as erp", "odoo-dependency"),
+        ("erp/main.py", "import os, \\\n    odoo.service as svc", "odoo-dependency"),
+        ("erp/main.py", "from odoo.service import db", "odoo-dependency"),
+        ("erp/main.py", "import odoo_oracle", ""),
+        ("erp/main.py", "from odoo_oracle.models import Record", ""),
+        ("erp/main.py", "import os as odoo, openerp_oracle as oracle", ""),
+        ("erp/main.py", "from oracle import odoo", ""),
+        ("erp/main.py", "import os, odoorpc", "odoo-dependency"),
+        ("erp/run.sh", "python3 -c 'from odoo import api'", "odoo-dependency"),
+        ("erp/run.sh", "python3 -c 'import os, odoo'", "odoo-dependency"),
+        ("erp/run.sh", "python3 -c 'import os, odoo_oracle'", ""),
         ("erp/app.ts", "import { App } from '@odoo/owl'", "odoo-dependency"),
+        ("erp/app.ts", "import oracle from 'odoo_oracle'", ""),
         ("erp/core.rs", "// SPDX-License-Identifier: LGPL-3.0-only", "lgpl"),
         ("erp/module.py", "metadata = {'terms': 'LGPL-3'}", "lgpl"),
         ("erp/COPYING", "GNU LESSER GENERAL PUBLIC LICENSE", "lgpl"),
@@ -176,6 +220,11 @@ def self_test() -> tuple[int, list[str]]:
         (invalid / "erp.sql").write_bytes(b"\xff")
         if verify(invalid)[0] != 2:
             failures.append("invalid encoding")
+        malformed = root / "malformed"
+        malformed.mkdir()
+        (malformed / "main.py").write_text("import odoo,", encoding="utf-8")
+        if verify(malformed)[0] != 2:
+            failures.append("invalid Python import")
     return (1 if failures else 0), failures
 
 
