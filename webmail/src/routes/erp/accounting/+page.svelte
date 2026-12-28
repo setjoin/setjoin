@@ -1,25 +1,63 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { getAbortSignal } from 'svelte';
+	import {
+		AccountingError, type createV031AccountingClient, type FiscalPeriodTransitionRequest
+	} from '$lib/api/erp/v031Accounting';
 	import JournalVoucher from '$lib/components/erp/double-entry/JournalVoucher.svelte';
 	import type { Voucher } from '$lib/components/erp/double-entry/voucher';
 	import FiscalPeriods from '$lib/components/erp/fiscal-periods/FiscalPeriods.svelte';
-	import type { FiscalPeriod, FxSnapshot } from '$lib/components/erp/fiscal-periods/validator';
-	import { Card } from '$lib/components/ui';
+	import { copy } from '$lib/components/erp/fiscal-periods/copy';
+	import {
+		canAccessPeriod, validPeriod, type CompanyScope, type FiscalPeriod, type FxSnapshot
+	} from '$lib/components/erp/fiscal-periods/validator';
+	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 
-	let { data = { enabled: false } }: { data?: { enabled?: unknown } } = $props();
+	interface AccountingSnapshot {
+		tenantId: string;
+		actorId: string;
+		period: FiscalPeriod;
+		fx?: FxSnapshot;
+		voucher?: Voucher;
+		accounts?: { cash: string; revenue: string };
+	}
+
+	interface PageData extends CompanyScope {
+		enabled?: unknown;
+		tenantId?: string;
+		snapshot?: AccountingSnapshot | null;
+		liveClient?: Pick<ReturnType<typeof createV031AccountingClient>, 'fiscalPeriodTransition'>;
+	}
+
+	let { data = { enabled: false } }: { data?: PageData } = $props();
+	const fiscal = $derived(copy[$locale]);
 
 	const labels = $derived({
-		en: { title: 'Accounting preview', chart: 'Chart of accounts', cash: 'Cash', revenue: 'Sales revenue' },
-		zh: { title: '会计预览', chart: '会计科目表', cash: '库存现金', revenue: '主营业务收入' },
-		de: { title: 'Buchhaltungsvorschau', chart: 'Kontenplan', cash: 'Kasse', revenue: 'Umsatzerlöse' }
+		en: {
+			title: 'Accounting preview', chart: 'Chart of accounts', cash: 'Cash', revenue: 'Sales revenue',
+			live: 'Live accounting', company: 'Company', pending: 'Submitting period change…',
+			success: 'Closing started.', error: 'Could not confirm the change. Check the period before retrying.',
+			stale: 'Accounting unavailable. Check your company and access.'
+		},
+		zh: {
+			title: '会计预览', chart: '会计科目表', cash: '库存现金', revenue: '主营业务收入',
+			live: '实时会计', company: '公司', pending: '正在提交会计期间更改…',
+			success: '已开始结账。', error: '无法确认更改。请先核对会计期间，再重试。',
+			stale: '会计信息不可用。请检查当前公司和访问权限。'
+		},
+		de: {
+			title: 'Buchhaltungsvorschau', chart: 'Kontenplan', cash: 'Kasse', revenue: 'Umsatzerlöse',
+			live: 'Live-Buchhaltung', company: 'Unternehmen', pending: 'Abschluss wird gestartet…',
+			success: 'Abschluss gestartet.', error: 'Änderung unbestätigt. Vor erneutem Versuch die Periode prüfen.',
+			stale: 'Buchhaltung nicht verfügbar. Bitte Unternehmen und Zugriffsrechte prüfen.'
+		}
 	}[$locale]);
 
 	// Both local previews share the same synthetic company and identity.
 	const companyId = 'preview-company';
 	const actorId = 'preview-reviewer';
-	const company = { status: 'active', companyId, identityId: actorId } as const;
 	const membership = { companyId, actorId, revoked: false };
 	const accounts = { cash: '1001', revenue: '6001' };
 	const voucher: Voucher = {
@@ -36,21 +74,98 @@
 		companyId, baseCurrency: voucher.currency, requiredCurrencies: [], rates: [],
 		asOf: period.end + 'T23:59:59Z', maxAgeMs: 0
 	};
+	const demo = { accounts, voucher, period, fx, actorId, membership };
+
+	// Current membership comes from the host, independently of retained records.
+	const view = $derived.by(() => {
+		if (data?.enabled !== true) return null;
+		const { snapshot, liveClient, tenantId } = data;
+		if (!liveClient && snapshot === undefined && tenantId === undefined &&
+			data.activeCompanyId === undefined && data.actorId === undefined && data.membership === undefined) {
+			return demo;
+		}
+		if (!snapshot || !tenantId || snapshot.tenantId !== tenantId || snapshot.actorId !== data.actorId ||
+			!canAccessPeriod(data, snapshot.period, snapshot.fx) || !validPeriod(snapshot.period) ||
+			(snapshot.voucher && snapshot.voucher.companyId !== data.activeCompanyId)) return null;
+		return { ...snapshot, membership: data.membership };
+	});
+
+	// Equivalent refreshes keep the submission lock. Losing access ends this lifetime
+	// even if the same company and period are subsequently selected again.
+	const client = $derived(data?.enabled === true ? data.liveClient : undefined);
+	const context = $derived(view && client ? JSON.stringify([
+		data.tenantId, view.actorId, view.period.companyId, view.period.id, view.period.state
+	]) : null);
+	let status = $state<'idle' | 'pending' | 'success' | 'error' | 'stale'>('idle');
+	let lifetime: AbortSignal;
+	$effect.pre(() => {
+		void context;
+		void client;
+		lifetime = getAbortSignal();
+		status = 'idle';
+	});
+
+	// V031 only provides commands. Never mutate on mount or send preview values.
+	async function startClosing() {
+		const sender = client;
+		if (!sender || !context || !data.tenantId || view?.period.state !== 'open' ||
+			(status !== 'idle' && status !== 'error')) return;
+		const source = context;
+		const signal = lifetime;
+		const stillCurrent = () => !signal.aborted && client === sender && context === source;
+		const request: FiscalPeriodTransitionRequest = {
+			tenantId: data.tenantId, companyId: view.period.companyId, periodId: view.period.id, state: 'closing'
+		};
+		status = 'pending';
+		try {
+			await sender.fiscalPeriodTransition(request, { enabled: true, signal, stillCurrent });
+			if (stillCurrent()) status = 'success';
+		} catch (error) {
+			if (!stillCurrent()) return;
+			const denied = error instanceof AccountingError && [401, 403].includes(error.problem.status);
+			status = denied || (error instanceof DOMException && error.name === 'AbortError') ? 'stale' : 'error';
+		}
+	}
 </script>
 
 {#if data?.enabled === true}
 	<div class="accounting" lang={$locale}>
-		<h1>{labels.title}</h1>
-		<Card title={labels.chart}>
-			<dl>
-				<dt>{accounts.cash}</dt>
-				<dd>{labels.cash}</dd>
-				<dt>{accounts.revenue}</dt>
-				<dd>{labels.revenue}</dd>
-			</dl>
-		</Card>
-		<JournalVoucher enabled {company} {voucher} />
-		<FiscalPeriods enabled activeCompanyId={companyId} {actorId} {membership} {period} {fx} canReopen />
+		<h1>{client ? labels.live : labels.title}</h1>
+		{#if !view || status === 'stale'}
+			<p role="status">{labels.stale}</p>
+		{:else if client}
+			<Card title={fiscal.title}>
+				<p>{labels.company} <bdi>{view.period.companyId}</bdi> · <bdi>{view.period.id}</bdi>
+					· {view.period.start} – {view.period.end}</p>
+				{#if status === 'error'}
+					<p role="alert">{labels.error}</p>
+				{:else}
+					<p role="status">{status === 'idle' ? fiscal.state[view.period.state] : labels[status]}</p>
+				{/if}
+				{#if view.period.state === 'open'}
+					<Button disabled={status === 'pending' || status === 'success'} onclick={() => void startClosing()}>
+						{fiscal.action.open}
+					</Button>
+				{/if}
+			</Card>
+		{:else}
+			{@const company = { status: 'active', companyId: view.period.companyId, identityId: view.actorId } as const}
+			{#if view.accounts}
+				<Card title={labels.chart}>
+					<dl>
+						<dt>{view.accounts.cash}</dt>
+						<dd>{labels.cash}</dd>
+						<dt>{view.accounts.revenue}</dt>
+						<dd>{labels.revenue}</dd>
+					</dl>
+				</Card>
+			{/if}
+			{#key data.tenantId}
+				<JournalVoucher enabled {company} voucher={view.voucher} />
+				<FiscalPeriods enabled activeCompanyId={company.companyId} actorId={view.actorId}
+					membership={view.membership} period={view.period} fx={view.fx} canReopen={view === demo} />
+			{/key}
+		{/if}
 	</div>
 {/if}
 
