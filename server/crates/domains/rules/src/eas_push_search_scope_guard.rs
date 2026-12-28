@@ -250,7 +250,7 @@ impl Guard {
                 if !access.authority.is_owner() {
                     return Err(Denial::Forbidden);
                 }
-                if start > end || end >= MAX_RESULTS as u32 || !valid_text(text) {
+                if start > end || end - start >= MAX_RESULTS as u32 || !valid_text(text) {
                     return Err(Denial::InvalidSearch);
                 }
                 check_rows(binding, scope, rows)
@@ -753,6 +753,7 @@ mod tests {
         let invalid = Err(Denial::InvalidSearch);
         assert_eq!(query(&"é".repeat(512), 0, 99), Ok(()));
         assert_eq!(query(&"a ".repeat(32), 99, 99), Ok(()));
+        assert_eq!(query("a", u32::MAX - 99, u32::MAX), Ok(()));
         assert_eq!(query(&"é".repeat(513), 0, 0), invalid);
         assert_eq!(query(&"a ".repeat(33), 0, 0), invalid);
         for text in [
@@ -768,7 +769,7 @@ mod tests {
         ] {
             assert_eq!(query(text, 0, 0), invalid);
         }
-        for (start, end) in [(1, 0), (0, 100), (0, u32::MAX)] {
+        for (start, end) in [(1, 0), (0, 100), (100, 200), (0, u32::MAX)] {
             assert_eq!(query("a", start, end), invalid);
         }
     }
