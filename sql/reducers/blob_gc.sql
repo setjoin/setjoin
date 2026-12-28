@@ -434,6 +434,14 @@ BEGIN
     END IF;
 
     RETURN EXISTS (
+        SELECT 1 FROM public.recoverable_item_versions rv
+         WHERE rv.raw_ref = p_sha256 AND length(rv.raw_ref) = 64 AND rv.raw_ref ~ '^[0-9a-f]{64}$'
+    ) OR EXISTS (
+        SELECT 1 FROM public.recoverable_item_versions rv
+          CROSS JOIN LATERAL jsonb_array_elements(rv.attachment_blobs) elem
+         WHERE rv.attachment_blobs @> jsonb_build_array(jsonb_build_object('sha256',p_sha256))
+           AND elem->>'sha256' = p_sha256
+    ) OR EXISTS (
         SELECT 1 FROM public.notes_page_attachments npa
          WHERE npa.blob_sha256 = p_sha256
     ) OR EXISTS (
@@ -514,6 +522,12 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
     WITH live_shas(sha256) AS (
+        SELECT rv.raw_ref FROM public.recoverable_item_versions rv
+         WHERE length(rv.raw_ref) = 64 AND rv.raw_ref ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT elem->>'sha256' FROM public.recoverable_item_versions rv
+          CROSS JOIN LATERAL jsonb_array_elements(rv.attachment_blobs) elem
+        UNION
         SELECT npa.blob_sha256 FROM public.notes_page_attachments npa
         UNION
         SELECT ma.blob_sha256 FROM public.message_attachments ma
@@ -618,6 +632,20 @@ BEGIN
         RETURN v_sources;
     END IF;
 
+    IF EXISTS (
+        SELECT 1 FROM public.recoverable_item_versions rv
+         WHERE rv.raw_ref = p_sha256 AND length(rv.raw_ref) = 64 AND rv.raw_ref ~ '^[0-9a-f]{64}$'
+    ) THEN
+        v_sources := array_append(v_sources, 'recoverable_item_versions.raw_ref');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.recoverable_item_versions rv
+          CROSS JOIN LATERAL jsonb_array_elements(rv.attachment_blobs) elem
+         WHERE rv.attachment_blobs @> jsonb_build_array(jsonb_build_object('sha256',p_sha256))
+           AND elem->>'sha256' = p_sha256
+    ) THEN
+        v_sources := array_append(v_sources, 'recoverable_item_versions.attachment_blobs');
+    END IF;
     IF EXISTS (SELECT 1 FROM public.notes_page_attachments npa WHERE npa.blob_sha256 = p_sha256) THEN
         v_sources := array_append(v_sources, 'notes_page_attachments.blob_sha256');
     END IF;
