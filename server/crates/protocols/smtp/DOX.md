@@ -118,6 +118,12 @@ TLS floor, CA chain verdict, revocation status, SAN and leaf pin. Rejection
 allows no plaintext retry. The module performs no I/O. Callers retain sender
 authorization and header stripping. Listener relay policy is unchanged.
 
+### Coexistence fence (#1565)
+
+The [guard](src/accepted_domains_coexistence_guard.rs) checks a live company
+and mailbox grant per RCPT, pins relay to its connector and checks X-Loop
+and Delivered-To against the recipient and local primary.
+
 ## Commit and side effects
 
 Write raw objects before the reducer transaction. Resolve user and mailbox
