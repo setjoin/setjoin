@@ -174,7 +174,10 @@ impl CaChainDepthGuard {
     }
 }
 
-fn check_constraints(cert: &X509Certificate<'_>, ca_below: Option<usize>) -> Result<(), Denial> {
+pub(crate) fn check_constraints(
+    cert: &X509Certificate<'_>,
+    ca_below: Option<usize>,
+) -> Result<(), Denial> {
     // Decode the entire extension. A malformed constraint must never look
     // like an absent (unlimited) pathLenConstraint.
     let extension = cert
@@ -214,7 +217,7 @@ fn check_constraints(cert: &X509Certificate<'_>, ca_below: Option<usize>) -> Res
     Ok(())
 }
 
-fn check_profile(cert: &X509Certificate<'_>, now: i64) -> Result<(), Denial> {
+pub(crate) fn check_profile(cert: &X509Certificate<'_>, now: i64) -> Result<(), Denial> {
     if cert.issuer().iter_attributes().next().is_none()
         || cert.signature_value.unused_bits != 0
         || cert.signature_value.data.is_empty()

@@ -25,6 +25,32 @@ F21 (#494) also composes the first-block metadata/key-byte helpers through F06
 compatibility re-exports. These grant no trust. Identity self-service HTTP tests
 cover their use. SMTP framing and preamble refusal remain in its inbound verifier.
 
+## S/MIME and TLS chain pinning (Stage B #1022/#982)
+
+[`SmimeTlsChainPinGuard`](src/smime_tls_chain_pin_guard.rs) checks one direct
+owner and one purpose per issuance. Require a unique current registration for
+the leaf DER SHA-256 across tenants. The trusted lookup must report conflicts
+or deny access before calling the guard. Match the session generation separately
+from the certificate generation. Provision the leaf and anchor DER fingerprints
+and each issuer's SHA-256 SPKI pin independently of the presented chain.
+
+Supply a leaf-first path of 2–16 certificates. Only the pinned anchor may be
+self-issued. The leaf needs explicit BasicConstraints, critical KeyUsage and
+one matching EKU for S/MIME signing, encryption, TLS server or TLS client use.
+Every CA must permit that purpose, certificate signing and direct CRL signing.
+The trusted `Verifier` authenticates this exact path, identity, signatures and
+CRL coverage. A missing verdict denies use. Bound inputs before buffering.
+
+Supply one complete direct DER CRL per non-anchor in path order. The guard
+checks the signer pin, issuer name, serial, list number and signed update times.
+Certificate and CRL windows include the start and exclude the end in Unix
+seconds. CRLs must be at most 30 days old. Serialize checks, retain the clock
+and each issuer's latest list across uses, and replay trusted history and
+terminal events after restart. Rotate generation on reissue or policy change.
+
+[Unit tests](src/smime_tls_chain_pin_guard/tests.rs) use synthetic DER and a
+test verifier. This offline guard has no runtime wiring or persistence.
+
 ## Self-signed certificates and CSRs
 
 `self_signed::generate` takes `CertificateParams::new(not_before, not_after)`
