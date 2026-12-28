@@ -193,9 +193,12 @@ fn every_source_must_match_and_foreign_revocations_cannot_poison_a_session() {
         c.policy.binding = foreign;
         c.policy.offline_grace_secs = 0;
         assert_eq!(c.run(&mut g, Offline), Err(BindingMismatch));
-        let mut c = check(101);
-        c.proof.binding = foreign;
-        assert_eq!(c.run(&mut g, Offline), Err(BindingMismatch));
+        for compromised in [false, true] {
+            let mut c = check(101);
+            c.proof.binding = foreign;
+            c.proof.compromised = compromised;
+            assert_eq!(c.run(&mut g, Offline), Err(BindingMismatch));
+        }
         assert_eq!(check(101).run(&mut g, Offline), Ok(()));
     }
 }
@@ -292,6 +295,24 @@ fn live_revocation_ends_grace_even_in_the_same_second() {
     c.policy.binding = next;
     c.proof.binding = next;
     assert_eq!(c.run(&mut fresh, Offline), Err(OfflineExpired));
+}
+
+#[test]
+fn known_revocation_precedes_missing_authority_and_leaves_the_clock_unchanged() {
+    let mut g = guard();
+    assert_eq!(check(101).run(&mut g, Online), Ok(()));
+    let mut live = check(102).live;
+    live.session_revoked = true;
+    assert_eq!(g.observe(live), Err(Revoked));
+
+    for now in [102, 100, EXPIRES] {
+        let c = check(now);
+        assert_eq!(
+            g.evaluate(c.actor, None, Some(c.policy), Some(c.proof), Offline, now),
+            Err(Revoked)
+        );
+        assert_eq!(g.last_now, 101);
+    }
 }
 
 #[test]
@@ -416,6 +437,19 @@ fn each_known_platform_requires_its_own_current_posture() {
 }
 
 #[test]
+fn compromise_revokes_the_session_even_after_a_new_clean_attestation() {
+    for access in [Online, Offline] {
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        let mut c = check(102);
+        c.proof.compromised = true;
+        assert_eq!(c.run(&mut g, access), Err(Revoked));
+        assert_eq!(check(103).run(&mut g, Online), Err(Revoked));
+        assert_eq!(check(104).run(&mut g, Offline), Err(Revoked));
+    }
+}
+
+#[test]
 fn failed_posture_ends_grace_and_requires_newer_evidence_and_online_recovery() {
     let proof = check(102).proof;
     for bad in [
@@ -429,10 +463,6 @@ fn failed_posture_ends_grace_and_requires_newer_evidence_and_online_recovery() {
         },
         Attestation {
             screen_lock_enabled: false,
-            ..proof
-        },
-        Attestation {
-            compromised: true,
             ..proof
         },
     ] {

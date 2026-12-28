@@ -212,6 +212,9 @@ impl OfflinePostureGuard {
         access: Access,
         now: i64,
     ) -> Result<(), Denial> {
+        if self.revoked {
+            return Err(Denial::Revoked);
+        }
         if let Some(record) = live {
             self.observe(record)?;
         }
@@ -247,10 +250,13 @@ impl OfflinePostureGuard {
         {
             return Err(Denial::InvalidAttestation);
         }
+        if proof.compromised {
+            self.revoked = true;
+            return Err(Denial::Revoked);
+        }
         if proof.os_version < policy.min_os_version
             || !proof.encrypted
             || !proof.screen_lock_enabled
-            || proof.compromised
         {
             self.failed_posture_at = self.failed_posture_at.max(Some(proof.attested_at));
             self.last_online_at = None;
