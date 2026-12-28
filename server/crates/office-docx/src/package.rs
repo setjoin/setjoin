@@ -574,7 +574,8 @@ pub(crate) fn inspect_content_types(
             detail: "root element is not a content-types Types element".to_string(),
         });
     }
-    let mut main_type: Option<String> = None;
+    let mut overrides = BTreeSet::new();
+    let mut main_type = None;
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(CONTENT_TYPES_NS) {
             continue;
@@ -602,8 +603,30 @@ pub(crate) fn inspect_content_types(
                 )),
             );
         }
-        if child.tag_name().name() == "Override" && part_name == "/word/document.xml" {
-            main_type = Some(content_type.to_string());
+        if child.tag_name().name() == "Override" {
+            let part = part_name
+                .strip_prefix('/')
+                .filter(|name| {
+                    validate_entry_name(name).is_ok()
+                        && !name.ends_with('/')
+                        && !name.contains("//")
+                        && !content_type.trim().is_empty()
+                })
+                .ok_or_else(|| OpenError::InvalidXml {
+                    part: CONTENT_TYPES_PART.into(),
+                    detail: "Override requires an absolute PartName and a ContentType".into(),
+                })?;
+            // OPC part names compare without regard to ASCII case. Check all
+            // declarations before using the main type, regardless of order.
+            if !overrides.insert(part.to_ascii_lowercase()) {
+                return Err(OpenError::InvalidXml {
+                    part: CONTENT_TYPES_PART.into(),
+                    detail: format!("duplicate Override for {part_name}"),
+                });
+            }
+            if part == DOCUMENT_PART {
+                main_type = Some(content_type);
+            }
         }
     }
     let Some(main_type) = main_type else {
@@ -625,7 +648,10 @@ pub(crate) fn inspect_content_types(
         return Ok(());
     }
     if lower.contains("wordprocessingml") && lower.ends_with(".main+xml") {
-        push_reason(reasons, ReadOnlyReason::UnsupportedContentType(main_type));
+        push_reason(
+            reasons,
+            ReadOnlyReason::UnsupportedContentType(main_type.into()),
+        );
         return Ok(());
     }
     Err(OpenError::NotWordDocument(format!(
@@ -642,6 +668,8 @@ fn inspect_relationships(
     mut images: Option<&mut BTreeSet<String>>,
 ) -> Result<(), OpenError> {
     let document = parse_xml(rels_part, text)?;
+    let package = rels_part == PACKAGE_RELS_PART;
+    let mut main_count = 0;
     let mut ids = BTreeSet::new();
     let root = document.root_element();
     if root.tag_name().namespace() != Some(PACKAGE_RELS_NS)
@@ -697,10 +725,23 @@ fn inspect_relationships(
             continue;
         }
         let id = child.attribute("Id").unwrap_or_default();
-        if images.is_some() && (id.is_empty() || id.len() > 256 || !ids.insert(id)) {
-            return Err(OpenError::InvalidDocument(
-                "invalid or duplicate relationship Id".into(),
-            ));
+        if (package || images.is_some())
+            && (id.is_empty()
+                || id.len() > 256
+                || (package && id.contains(char::is_whitespace))
+                || !ids.insert(id))
+        {
+            if !package {
+                return Err(OpenError::InvalidDocument(
+                    "invalid or duplicate relationship Id".into(),
+                ));
+            }
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: invalid or duplicate relationship Id"
+                )),
+            );
         }
         let image = images.is_some()
             && rel_type
@@ -731,7 +772,18 @@ fn inspect_relationships(
             );
             continue;
         };
-        if rels_part == PACKAGE_RELS_PART && header_footer_part(&resolved) {
+        if package && rel_type == OFFICE_DOCUMENT_REL {
+            main_count += 1;
+            if resolved != DOCUMENT_PART {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{rels_part}: officeDocument must target {DOCUMENT_PART}, found {resolved}"
+                    )),
+                );
+            }
+        }
+        if package && header_footer_part(&resolved) {
             push_reason(
                 reasons,
                 ReadOnlyReason::UnsupportedRelationship(format!(
@@ -758,6 +810,14 @@ fn inspect_relationships(
                 )),
             );
         }
+    }
+    if package && main_count != 1 {
+        push_reason(
+            reasons,
+            ReadOnlyReason::UnsupportedStructure(format!(
+                "{rels_part}: expected exactly one internal officeDocument relationship"
+            )),
+        );
     }
     Ok(())
 }
@@ -790,7 +850,7 @@ pub(crate) fn relationship_source(part: &str) -> Option<(&str, &str)> {
 pub(crate) fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
     let (base, _) = relationship_source(rels_part)?;
     let target = target.trim();
-    if target.is_empty() || target.contains('\\') || target.contains(':') || target.contains('#') {
+    if target.is_empty() || target.starts_with("//") || target.contains(['\\', ':', '#']) {
         return None;
     }
     let relative = if let Some(stripped) = target.strip_prefix('/') {

@@ -68,10 +68,10 @@ pub struct Section {
 }
 
 impl Section {
-    /// Select using one-based page numbers, including any displayed numbering
-    /// restart. A distinct first page takes precedence over even parity.
+    /// Section pages are one-based. Displayed numbering can restart at zero.
+    /// A distinct first page takes precedence over even parity.
     pub fn for_page(&self, section_page: u32, displayed_page: u32) -> Result<&PageBindings, Error> {
-        if section_page == 0 || displayed_page == 0 {
+        if section_page == 0 {
             return Err(Error::Invalid("page number"));
         }
         if self.title_page && section_page == 1 {
@@ -517,8 +517,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.len(), 4);
+        assert_eq!(s[0].for_page(1, 0), Ok(&s[0].even));
         assert_eq!(s[0].for_page(1, 2), Ok(&s[0].even));
         let last = &s[3];
+        assert_eq!(last.for_page(1, 0), Ok(&last.first));
         assert_eq!(last.for_page(1, 2), Ok(&last.first));
         assert_eq!(last.for_page(2, 4), Ok(&last.even));
         assert_eq!(last.for_page(2, 3), Ok(&last.default));
@@ -575,7 +577,9 @@ mod tests {
             );
             assert_eq!(s[1].for_page(2, 2).unwrap().header.is_none(), enabled);
             assert!(s[1].for_page(0, 1).is_err());
-            assert!(s[1].for_page(1, 0).is_err());
+            assert!(s[1].for_page(0, 0).is_err());
+            let zero = if enabled { &s[1].even } else { &s[1].default };
+            assert_eq!(s[1].for_page(1, 0), Ok(zero));
         }
     }
 

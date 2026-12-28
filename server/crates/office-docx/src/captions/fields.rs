@@ -126,7 +126,7 @@ fn read_reference(
             target,
             kind,
         },
-        value.parse().ok().filter(|&n| n > 0),
+        value.parse().ok(),
     ))
 }
 
