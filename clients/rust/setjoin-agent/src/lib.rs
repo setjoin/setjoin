@@ -1,5 +1,8 @@
 //! Cross-platform Setjoin Agent Access CLI and `mcp-stdio` bridge (`#728`, ARCH-039).
 
+#![forbid(unsafe_code)]
+
+pub mod agent_bounds_guard;
 pub mod auth;
 pub mod cli;
 pub mod config;
