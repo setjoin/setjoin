@@ -269,27 +269,50 @@ impl StreamingSubscription {
         now_secs: u64,
         event: Event<Change<'_>>,
     ) -> Result<(), Error> {
+        self.enqueue_batch(mailbox_id, now_secs, &[event])
+    }
+
+    /// Validate and encode the whole journal interval before publishing any
+    /// change. A rejected suffix cannot replace existing events with a resync.
+    pub fn enqueue_batch(
+        &mut self,
+        mailbox_id: i64,
+        now_secs: u64,
+        events: &[Event<Change<'_>>],
+    ) -> Result<(), Error> {
         self.active(mailbox_id, now_secs)?;
-        let watermark = event.watermark;
-        let tail = self
+        if events.len() > MAX_QUEUE_CAPACITY {
+            return Err(Error::InvalidCapacity);
+        }
+        let mut tail = self
             .pending
             .back()
             .map_or(self.cursor.watermark(), |e| e.watermark);
-        if watermark <= tail {
-            return Err(Error::InvalidWatermark);
+        let mut staged = Vec::with_capacity(events.len());
+        for event in events {
+            if event.watermark <= tail {
+                return Err(Error::InvalidWatermark);
+            }
+            tail = event.watermark;
+            staged.push(Event {
+                watermark: tail,
+                payload: Pending::Change(encode_change(event)?),
+            });
         }
-        let xml = encode_change(event)?;
-        let payload = if self.pending.len() == self.capacity
+        if self.pending.len() + staged.len() > self.capacity
             || matches!(
                 self.pending.front().map(|e| &e.payload),
                 Some(Pending::Missed)
-            ) {
+            )
+        {
             self.pending.clear();
-            Pending::Missed
+            self.pending.push_back(Event {
+                watermark: tail,
+                payload: Pending::Missed,
+            });
         } else {
-            Pending::Change(xml)
-        };
-        self.pending.push_back(Event { watermark, payload });
+            self.pending.extend(staged);
+        }
         Ok(())
     }
 
@@ -416,7 +439,7 @@ fn append_item(xml: &mut String, item: Item<'_>, prefix: &str) -> Result<(), Err
     Ok(())
 }
 
-fn encode_change(event: Event<Change<'_>>) -> Result<String, Error> {
+fn encode_change(event: &Event<Change<'_>>) -> Result<String, Error> {
     let Change {
         kind,
         item,
@@ -908,6 +931,42 @@ mod tests {
         assert!(!data.xml.contains("StatusEvent"));
         assert_eq!(sub.poll(OWNER, &live, 9, 89)?, None);
         assert_eq!(sub.poll(OWNER, &live, 9, 90)?.unwrap().watermark, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn journal_batch_is_atomic_even_when_a_prefix_would_overflow() -> Result<(), Error> {
+        let mut sub = subscription(2)?;
+        let connection = sub.open(OWNER, request(1), 4, 0)?;
+        sub.enqueue(OWNER, 1, change(5))?;
+        let mut invalid = change(8);
+        invalid.payload.timestamp = "bad";
+        assert_eq!(
+            sub.enqueue_batch(OWNER, 1, &[change(6), change(7), invalid]),
+            Err(Error::InvalidChange)
+        );
+        assert_eq!(
+            sub.enqueue_batch(OWNER, 1, &[change(6), change(6)]),
+            Err(Error::InvalidWatermark)
+        );
+        let oversized: Vec<_> = (6..).map(change).take(MAX_QUEUE_CAPACITY + 1).collect();
+        assert_eq!(
+            sub.enqueue_batch(OWNER, 1, &oversized),
+            Err(Error::InvalidCapacity)
+        );
+        let first = sub.poll(OWNER, &connection, 4, 1)?.unwrap();
+        assert_eq!((first.kind, first.watermark), (FrameKind::Events, 5));
+        assert!(!first.more_events);
+        sub.enqueue_batch(OWNER, 2, &[change(6), change(7)])?;
+        let both = sub.poll(OWNER, &connection, 5, 2)?.unwrap();
+        assert_eq!(both.xml.matches("<t:NewMailEvent>").count(), 2);
+        assert_eq!(both.watermark, 7);
+        sub.enqueue_batch(OWNER, 3, &[change(8), change(9), change(10)])?;
+        let missed = sub.poll(OWNER, &connection, 7, 3)?.unwrap();
+        assert_eq!(
+            (missed.kind, missed.watermark),
+            (FrameKind::Status(StatusEvent::Missed), 10)
+        );
         Ok(())
     }
 

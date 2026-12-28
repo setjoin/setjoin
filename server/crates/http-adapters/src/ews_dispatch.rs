@@ -515,9 +515,19 @@ async fn call_adapter(
         }
         Route::Streaming => {
             let mut reply = streaming::EwsStreamingNotifyAdapter { enabled: true }
-                .handle(replay(request), admitted, ctx, request_id, async |p, id| {
-                    host.subscription(p, id).await
-                })
+                .handle(
+                    replay(request),
+                    admitted,
+                    ctx,
+                    request_id,
+                    async |p, ids| {
+                        let mut handles = Vec::with_capacity(ids.len());
+                        for &id in ids {
+                            handles.push(host.subscription(p, id).await?);
+                        }
+                        Ok(handles)
+                    },
+                )
                 .await;
             if reply.status() == StatusCode::OK {
                 reply.extensions_mut().insert(NotificationStream(()));

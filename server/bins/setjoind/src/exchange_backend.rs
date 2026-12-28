@@ -229,9 +229,10 @@ impl ProductionExchangeBackend {
             return Err(Unauthorized);
         }
         if reply.status() == StatusCode::OK {
-            if let Service::Ews(ews) = &grant.host.service {
-                if let Some(lease) = ews.opened.get().cloned() {
-                    return Ok(reply.map(|body| grant.host.watch(body, lease)));
+            if let Service::Ews(ews) = &mut grant.host.service {
+                let leases = ews.take_opened();
+                if !leases.is_empty() {
+                    return Ok(reply.map(|body| AccountHost::watch(grant.host, body, leases)));
                 }
             }
         }
@@ -521,7 +522,7 @@ impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
                 Endpoint::Ews => Service::Ews(Ews {
                     hierarchy_key: self.hierarchy_key,
                     subscriptions: self.subscriptions.clone(),
-                    opened: std::sync::OnceLock::new(),
+                    opened: Mutex::default(),
                 }),
                 Endpoint::Eas | Endpoint::Oab(_) => Service::Qualification,
                 Endpoint::Mapi => {
@@ -1570,8 +1571,33 @@ type Subscriptions = Arc<Mutex<BTreeMap<String, Arc<InboxLease>>>>;
 struct Ews {
     hierarchy_key: [u8; 32],
     subscriptions: Subscriptions,
-    // Only this request's successful GetStreamingEvents lookup sets this.
-    opened: std::sync::OnceLock<Arc<InboxLease>>,
+    // Successful GetStreamingEvents lookups for this request only.
+    opened: Mutex<Vec<Arc<InboxLease>>>,
+}
+
+impl Ews {
+    async fn open_subscription(
+        &self,
+        id: &str,
+        account: &Account,
+        family: &str,
+    ) -> Result<Arc<streaming::Subscription>, streaming::LookupError> {
+        let lease = self
+            .subscriptions
+            .lock()
+            .await
+            .get(id)
+            .filter(|lease| lease.matches(account, family))
+            .cloned()
+            .ok_or(streaming::LookupError::NotFound)?;
+        let handle = lease.handle.clone();
+        self.opened.lock().await.push(lease);
+        Ok(handle)
+    }
+
+    fn take_opened(&mut self) -> Vec<Arc<InboxLease>> {
+        std::mem::take(self.opened.get_mut())
+    }
 }
 
 struct InboxLease {
@@ -1585,6 +1611,7 @@ struct InboxLease {
     revoked: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct InboxCursor {
     revision: i64,
     watermark: u64,
@@ -1596,11 +1623,11 @@ impl InboxLease {
             && tokio::time::Instant::now() < self.expires
     }
 
-    fn matches(&self, host: &AccountHost) -> bool {
+    fn matches(&self, account: &Account, family: &str) -> bool {
         self.active()
-            && self.tenant == host.account.tenant
-            && self.owner == host.account.key
-            && self.family == host.session.evidence.token_family()
+            && self.tenant == account.tenant
+            && self.owner == account.key
+            && self.family == family
     }
 
     async fn revoke(&self) {
@@ -1608,6 +1635,51 @@ impl InboxLease {
             .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.handle.revoke().await;
     }
+
+    // A previous connection's last read can finish after a reconnect.
+    // Compare the original cursor and publish the complete page and new
+    // cursor in one non-suspending step. A busy queue retries next tick.
+    async fn publish(
+        &self,
+        principal: &MailboxPrincipal,
+        previous: InboxCursor,
+        revision: i64,
+        events: &[Event<notify::Change<'_>>],
+    ) -> Option<()> {
+        let mut cursor = self.cursor.lock().await;
+        if !self.active() {
+            return None;
+        }
+        if *cursor == previous && self.handle.try_enqueue_batch(principal, events).ok()? {
+            *cursor = InboxCursor {
+                revision,
+                watermark: events.last().map_or(previous.watermark, |e| e.watermark),
+            };
+        }
+        Some(())
+    }
+}
+
+async fn recheck_leases(leases: &[Arc<InboxLease>], live: Option<(&Account, &str)>) -> bool {
+    // Losing the session revokes every lease. An individual unsubscribe
+    // ends the shared response but leaves the other subscriptions reusable.
+    // Mark all affected leases before the first cancellable queue cleanup.
+    let mut invalid = Vec::new();
+    for lease in leases {
+        if !live.is_some_and(|(account, family)| lease.matches(account, family)) {
+            lease
+                .revoked
+                .store(true, std::sync::atomic::Ordering::Release);
+            invalid.push(lease);
+        }
+    }
+    if invalid.is_empty() {
+        return !leases.is_empty();
+    }
+    for lease in invalid {
+        let _ = lease.handle.revoke().await;
+    }
+    false
 }
 
 fn subscription_response(id: Option<&str>) -> String {
@@ -1631,13 +1703,14 @@ impl AccountHost {
         let Service::Ews(ews) = &self.service else {
             return Err(DispatchError::Forbidden);
         };
+        let auth = &self.session.evidence;
         let unavailable = DispatchError::Unavailable;
         match request {
             SubscriptionRequest::Unsubscribe { subscription_id } => {
                 let mut registry = ews.subscriptions.lock().await;
                 if !registry
                     .get(&subscription_id)
-                    .is_some_and(|lease| lease.matches(self))
+                    .is_some_and(|lease| lease.matches(&self.account, auth.token_family()))
                 {
                     return Err(DispatchError::Forbidden);
                 }
@@ -1676,7 +1749,6 @@ impl AccountHost {
         let id = setjoin_pg::operation_hex(OperationId(
             response::random_operation().ok_or(unavailable)?,
         ));
-        let auth = &self.session.evidence;
         let lifetime = auth
             .expires_at()
             .ok_or(unavailable)?
@@ -1717,11 +1789,28 @@ impl AccountHost {
         );
         Ok(subscription_response(Some(&id)))
     }
+}
+
+// Keep the delivery loop independent of the backing store. The production
+// host always reads the live session and the mailbox-scoped journal.
+trait InboxWatch: Send + Sync + 'static {
+    fn live(&self) -> impl std::future::Future<Output = Option<(&Account, &str)>> + Send;
+    fn refresh_inbox(
+        &self,
+        lease: &InboxLease,
+    ) -> impl std::future::Future<Output = Option<()>> + Send;
+}
+
+impl InboxWatch for AccountHost {
+    async fn live(&self) -> Option<(&Account, &str)> {
+        self.live_key(&self.principal).await?;
+        Some((&self.account, self.session.evidence.token_family()))
+    }
 
     // Read a complete bounded journal interval. Revoke on retention gaps,
     // resync markers or overflow instead of silently advancing the cursor.
     async fn refresh_inbox(&self, lease: &InboxLease) -> Option<()> {
-        let mut cursor = lease.cursor.lock().await;
+        let previous = *lease.cursor.lock().await;
         let rows = self.mailbox_rows(
             "SELECT m.jmap_email_state, j.state_seq, j.op, j.entity_id::text, j.collection_id,
                     to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
@@ -1733,13 +1822,15 @@ impl AccountHost {
                 AND t.name = 'Inbox' AND t.tag_type = 'system'
               ORDER BY j.state_seq, j.entity_id LIMIT 129",
             &[(&self.principal.mailbox().get(), Type::INT8), (&self.principal.actor().get(), Type::INT8),
-                (&lease.inbox, Type::INT8), (&cursor.revision, Type::INT8)],
+                (&lease.inbox, Type::INT8), (&previous.revision, Type::INT8)],
         ).await.ok()?;
         let revision: i64 = rows.first()?.try_get(0).ok()?;
-        if rows.len() > 128 || revision < cursor.revision {
+        if rows.len() > 128 || revision < previous.revision {
             return None;
         }
-        let mut seen = cursor.revision;
+        let mut seen = previous.revision;
+        let mut watermark = previous.watermark;
+        let folder = lease.inbox.to_string();
         let mut events = Vec::new();
         for row in &rows {
             let Some(seq) = row.try_get::<_, Option<i64>>(1).ok()? else {
@@ -1752,10 +1843,18 @@ impl AccountHost {
             match row.try_get::<_, &str>(2).ok()? {
                 "created" => {
                     if row.try_get::<_, Option<i64>>(4).ok()? == Some(lease.inbox) {
-                        events.push((
-                            row.try_get::<_, &str>(3).ok()?,
-                            row.try_get::<_, &str>(5).ok()?,
-                        ));
+                        watermark = watermark.checked_add(1)?;
+                        events.push(Event {
+                            watermark,
+                            payload: notify::Change {
+                                item: notify::Item {
+                                    id: row.try_get(3).ok()?,
+                                    parent_folder_id: &folder,
+                                },
+                                kind: notify::ChangeKind::NewMail,
+                                timestamp: row.try_get(5).ok()?,
+                            },
+                        });
                     }
                 }
                 "updated" | "destroyed" => {}
@@ -1765,55 +1864,38 @@ impl AccountHost {
         if seen != revision {
             return None;
         }
-        let folder = lease.inbox.to_string();
-        for (id, timestamp) in events {
-            let watermark = cursor.watermark.checked_add(1)?;
-            lease
-                .handle
-                .enqueue(
-                    &self.principal,
-                    Event {
-                        watermark,
-                        payload: notify::Change {
-                            item: notify::Item {
-                                id,
-                                parent_folder_id: &folder,
-                            },
-                            kind: notify::ChangeKind::NewMail,
-                            timestamp,
-                        },
-                    },
-                )
-                .await
-                .ok()?;
-            cursor.watermark = watermark;
-        }
-        cursor.revision = revision;
-        Some(())
+        lease
+            .publish(&self.principal, previous, revision, &events)
+            .await
     }
+}
 
+impl AccountHost {
     // Drive journal reads only while the client is polling the response.
-    // Dropping the body also drops the adapter's exclusive connection.
-    fn watch(self, body: Body, lease: Arc<InboxLease>) -> Body {
+    // Dropping the body releases all of the adapter's exclusive connections.
+    fn watch(host: impl InboxWatch, body: Body, leases: Vec<Arc<InboxLease>>) -> Body {
         use futures_util::{stream, Stream};
-        let frames = stream::unfold((self, body, lease), |(host, mut body, lease)| async move {
-            loop {
-                let next =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await;
-                if host.live_key(&host.principal).await.is_none() || !lease.matches(&host) {
-                    lease.revoke().await;
-                    return None;
-                }
-                match next {
-                    Ok(frame) => return Some((frame?, (host, body, lease))),
-                    Err(_) if host.refresh_inbox(&lease).await.is_none() => {
-                        lease.revoke().await;
+        let frames = stream::unfold(
+            (host, body, leases),
+            |(host, mut body, leases)| async move {
+                loop {
+                    let next =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await;
+                    if !recheck_leases(&leases, host.live().await).await {
                         return None;
                     }
-                    Err(_) => {}
+                    if let Ok(frame) = next {
+                        return Some((frame?, (host, body, leases)));
+                    }
+                    for lease in &leases {
+                        if host.refresh_inbox(lease).await.is_none() {
+                            lease.revoke().await;
+                            return None;
+                        }
+                    }
                 }
-            }
-        });
+            },
+        );
         // Body requires Sync. The DB future is Send and is polled exclusively
         // through the stream's mutable reference, without a lock across await.
         let mut frames = Mutex::new(Box::pin(frames));
@@ -2537,18 +2619,8 @@ impl EwsHost for AccountHost {
         if self.mailbox_scope(principal).is_none() || self.live_key(principal).await.is_none() {
             return Err(streaming::LookupError::NotFound);
         }
-        let lease = ews
-            .subscriptions
-            .lock()
+        ews.open_subscription(id, &self.account, self.session.evidence.token_family())
             .await
-            .get(id)
-            .filter(|lease| lease.matches(self))
-            .cloned()
-            .ok_or(streaming::LookupError::NotFound)?;
-        ews.opened
-            .set(lease.clone())
-            .map_err(|_| streaming::LookupError::Unavailable)?;
-        Ok(lease.handle.clone())
     }
 }
 
@@ -2556,7 +2628,7 @@ impl EwsHost for AccountHost {
 mod tests {
     use super::*;
     use crate::exchange_protocols::{dispatch, BoundProvider};
-    use http_body_util::{BodyExt, Empty};
+    use http_body_util::{BodyExt, Empty, Full};
     use setjoin_http_adapters::{exchange_protocol_router::ExchangeProtocolRouter, ClientIdentity};
 
     #[test]
@@ -2960,6 +3032,295 @@ mod tests {
                 xml.contains("<m:SubscriptionId>inbox-id</m:SubscriptionId>"),
                 id.is_some()
             );
+        }
+    }
+
+    enum LiveCheck {
+        Accept,
+        Cancelled(Arc<std::sync::atomic::AtomicBool>),
+        Unsubscribe(Arc<InboxLease>),
+        SessionLost,
+    }
+
+    struct WatchProbe {
+        account: Arc<Account>,
+        check: LiveCheck,
+    }
+
+    impl InboxWatch for WatchProbe {
+        async fn live(&self) -> Option<(&Account, &str)> {
+            match &self.check {
+                LiveCheck::Accept => {}
+                LiveCheck::Cancelled(started) => {
+                    started.store(true, std::sync::atomic::Ordering::Release);
+                    return std::future::pending().await;
+                }
+                LiveCheck::Unsubscribe(lease) => lease.revoke().await,
+                LiveCheck::SessionLost => return None,
+            }
+            Some((&self.account, "streaming"))
+        }
+
+        async fn refresh_inbox(&self, _: &InboxLease) -> Option<()> {
+            panic!("a ready frame must be checked before any refresh")
+        }
+    }
+
+    async fn watched_stream(
+        ews: &mut Ews,
+        principal: &MailboxPrincipal,
+        account: &Arc<Account>,
+        ids: &[&str],
+        check: LiveCheck,
+    ) -> Body {
+        fn assert_send<T: Send>(value: T) -> T {
+            value
+        }
+        let fields = ids
+            .iter()
+            .map(|id| format!("<t:SubscriptionId>{id}</t:SubscriptionId>"))
+            .collect::<String>();
+        let xml = soap(&format!(
+            "<m:GetStreamingEvents><m:SubscriptionIds>{fields}</m:SubscriptionIds>\
+             <m:ConnectionTimeout>1</m:ConnectionTimeout></m:GetStreamingEvents>",
+        ));
+        let request = Request::post("/EWS/Exchange.asmx")
+            .header(header::CONTENT_TYPE, "text/xml")
+            .body(
+                Full::new(bytes::Bytes::from(xml))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap();
+        let ctx = RequestContext {
+            identity: ClientIdentity {
+                proto: "https",
+                client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            },
+        };
+        let adapter = streaming::EwsStreamingNotifyAdapter { enabled: true };
+        let reply = assert_send(adapter.handle(
+            request,
+            Some(principal),
+            &ctx,
+            "streaming",
+            async |p, requested| {
+                assert_eq!(p, principal);
+                assert_eq!(requested, ids);
+                let mut handles = Vec::new();
+                for &id in requested {
+                    handles.push(ews.open_subscription(id, account, "streaming").await?);
+                }
+                Ok(handles)
+            },
+        ))
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let leases = ews.take_opened();
+        assert_eq!(leases.len(), ids.len());
+        assert!(ews.take_opened().is_empty());
+        AccountHost::watch(
+            WatchProbe {
+                account: account.clone(),
+                check,
+            },
+            reply.into_body(),
+            leases,
+        )
+    }
+
+    fn incoming(watermark: u64) -> Event<notify::Change<'static>> {
+        Event {
+            watermark,
+            payload: notify::Change {
+                item: notify::Item {
+                    id: "private-item",
+                    parent_folder_id: "inbox",
+                },
+                kind: notify::ChangeKind::NewMail,
+                timestamp: "2026-01-02T03:04:05Z",
+            },
+        }
+    }
+
+    async fn next_xml(body: &mut Body) -> String {
+        let frame = body.frame().await.unwrap().unwrap();
+        std::str::from_utf8(frame.data_ref().unwrap())
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn streaming_request_opens_and_rechecks_both_inbox_leases() {
+        use setjoin_conformance::{fixture, harness};
+        use tokio::time::{Duration, Instant};
+
+        // Mint a sealed owner through the normal request pool. The streaming
+        // registry and the clock are local once the principal is available.
+        let Some(db) = harness::Db::for_case("ews_streaming_multiple_leases") else {
+            return;
+        };
+        let tx = harness::request_tx(db.app_dsn(), 2).unwrap();
+        let client = db.connect().await.unwrap();
+        let mailbox = fixture::account(&client, "streaming").await.unwrap();
+        let principal = tx
+            .mint_capability_mailbox(
+                ActorId::new(mailbox.user).unwrap(),
+                MailboxId::new(mailbox.mailbox).unwrap(),
+                "",
+                "",
+            )
+            .await;
+        fixture::remove(&client, &mailbox).await.unwrap();
+        let principal = principal.unwrap();
+        let account = Arc::new(Account {
+            key: AuthorityKey {
+                actor: principal.actor(),
+                scope: ResourceScope::Mailbox(principal.mailbox()),
+                generation: principal.generation(),
+            },
+            tenant: mailbox.domain,
+            email: "streaming@example.org".into(),
+            display_name: "Streaming".into(),
+        });
+        tokio::time::pause();
+        let mut ews = Ews {
+            hierarchy_key: [0; 32],
+            subscriptions: Subscriptions::default(),
+            opened: Mutex::default(),
+        };
+        for id in ["first", "second", "third"] {
+            let lease = InboxLease {
+                owner: account.key,
+                tenant: account.tenant,
+                family: "streaming".into(),
+                inbox: mailbox.inbox,
+                expires: Instant::now() + Duration::from_secs(120),
+                handle: Arc::new(streaming::Subscription::new(&principal, id, 0, 120, 1).unwrap()),
+                cursor: Mutex::new(InboxCursor {
+                    revision: 0,
+                    watermark: 0,
+                }),
+                revoked: false.into(),
+            };
+            ews.subscriptions
+                .lock()
+                .await
+                .insert(id.into(), Arc::new(lease));
+        }
+        let (first, second, third) = {
+            let registry = ews.subscriptions.lock().await;
+            (
+                registry["first"].clone(),
+                registry["second"].clone(),
+                registry["third"].clone(),
+            )
+        };
+        let pair = ["first", "second"];
+        assert!(matches!(
+            ews.open_subscription("first", &account, "foreign").await,
+            Err(streaming::LookupError::NotFound)
+        ));
+        let mut body =
+            watched_stream(&mut ews, &principal, &account, &pair, LiveCheck::Accept).await;
+        tokio::time::advance(Duration::from_secs(notify::HEARTBEAT_SECS)).await;
+        let frames = next_xml(&mut body).await + &next_xml(&mut body).await;
+        for id in pair {
+            assert!(frames.contains(&format!("<t:SubscriptionId>{id}</t:SubscriptionId>")));
+        }
+        drop(body);
+
+        // An invalid tail or a late reader must not move the journal cursor.
+        let original = *first.cursor.lock().await;
+        let mut invalid = incoming(2);
+        invalid.payload.timestamp = "invalid";
+        assert!(first
+            .publish(&principal, original, 2, &[incoming(1), invalid])
+            .await
+            .is_none());
+        assert_eq!(*first.cursor.lock().await, original);
+        first
+            .publish(&principal, original, 1, &[incoming(1)])
+            .await
+            .unwrap();
+        first
+            .publish(&principal, original, 3, &[incoming(3)])
+            .await
+            .unwrap();
+        let committed = *first.cursor.lock().await;
+        assert_eq!(
+            committed,
+            InboxCursor {
+                revision: 1,
+                watermark: 1
+            }
+        );
+
+        // Cancel after the adapter drained a page but before the live
+        // account check completes. Both connections must be reusable.
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut body = watched_stream(
+            &mut ews,
+            &principal,
+            &account,
+            &pair,
+            LiveCheck::Cancelled(started.clone()),
+        )
+        .await;
+        assert!(futures_util::poll!(body.frame()).is_pending());
+        assert!(started.load(std::sync::atomic::Ordering::Acquire));
+        drop(body);
+        first
+            .publish(&principal, committed, 2, &[incoming(2)])
+            .await
+            .unwrap();
+
+        // Lose a sibling during revalidation of that already-ready replay.
+        let mut body = watched_stream(
+            &mut ews,
+            &principal,
+            &account,
+            &pair,
+            LiveCheck::Unsubscribe(second.clone()),
+        )
+        .await;
+        assert!(body.frame().await.is_none());
+        assert!(first.active() && !second.active());
+        assert!(matches!(
+            ews.open_subscription("second", &account, "streaming").await,
+            Err(streaming::LookupError::NotFound)
+        ));
+        let mut body = watched_stream(
+            &mut ews,
+            &principal,
+            &account,
+            &["first"],
+            LiveCheck::Accept,
+        )
+        .await;
+        let replay = next_xml(&mut body).await;
+        assert!(replay.contains("<t:PreviousWatermark>0</t:PreviousWatermark>"));
+        assert!(replay.contains("<t:Watermark>1</t:Watermark>"));
+        let next = next_xml(&mut body).await;
+        assert!(next.contains("<t:PreviousWatermark>1</t:PreviousWatermark>"));
+        assert!(next.contains("<t:Watermark>2</t:Watermark>"));
+        drop(body);
+
+        let mut body = watched_stream(
+            &mut ews,
+            &principal,
+            &account,
+            &["first", "third"],
+            LiveCheck::SessionLost,
+        )
+        .await;
+        assert!(body.frame().await.is_none());
+        assert!(!first.active() && !third.active());
+        for id in ["first", "third"] {
+            assert!(matches!(
+                ews.open_subscription(id, &account, "streaming").await,
+                Err(streaming::LookupError::NotFound)
+            ));
         }
     }
 

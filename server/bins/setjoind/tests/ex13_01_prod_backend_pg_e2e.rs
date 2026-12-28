@@ -838,3 +838,135 @@ async fn production_ews_update_item_committed_keys_and_retries() -> Result<(), B
     )
     .await
 }
+
+async fn streaming_inbox(
+    pg: &Pg,
+    api: &Exchange,
+    own: &Account,
+    other: &Account,
+) -> Result<(), BoxError> {
+    let session = Session::issue(pg, own).await?;
+    let peer = Session::issue(pg, other).await?;
+    let request = |operation: &str| {
+        api.post(EWS)
+            .header("content-type", "text/xml")
+            .body(format!(
+                "<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/' \
+                 xmlns:m='http://schemas.microsoft.com/exchange/services/2006/messages' \
+                 xmlns:t='http://schemas.microsoft.com/exchange/services/2006/types'>\
+                 <s:Body>{operation}</s:Body></s:Envelope>"
+            ))
+    };
+    let subscribe = async || -> Result<String, BoxError> {
+        let reply = request(
+            "<m:Subscribe><m:StreamingSubscriptionRequest>\
+             <t:FolderIds><t:DistinguishedFolderId Id='inbox'/></t:FolderIds>\
+             <t:EventTypes><t:EventType>NewMailEvent</t:EventType></t:EventTypes>\
+             </m:StreamingSubscriptionRequest></m:Subscribe>",
+        )
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let xml = reply.text().await?;
+        assert!(xml.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+        let (_, rest) = xml
+            .split_once("<m:SubscriptionId>")
+            .ok_or("missing subscription")?;
+        let (id, _) = rest
+            .split_once("</m:SubscriptionId>")
+            .ok_or("truncated subscription")?;
+        assert!(!id.is_empty());
+        Ok(id.to_owned())
+    };
+    let stream = |a: &str, b: &str| {
+        request(&format!(
+            "<m:GetStreamingEvents><m:SubscriptionIds>\
+             <t:SubscriptionId>{a}</t:SubscriptionId><t:SubscriptionId>{b}</t:SubscriptionId>\
+             </m:SubscriptionIds><m:ConnectionTimeout>1</m:ConnectionTimeout></m:GetStreamingEvents>"
+        ))
+    };
+    let unsubscribe = async |id: &str| -> Result<(), BoxError> {
+        let reply = request(&format!(
+            "<m:Unsubscribe><m:SubscriptionId>{id}</m:SubscriptionId></m:Unsubscribe>"
+        ))
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(reply
+            .text()
+            .await?
+            .contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+        Ok(())
+    };
+    let first = subscribe().await?;
+    let second = subscribe().await?;
+    let third = subscribe().await?;
+    assert_ne!(first, second);
+    assert_ne!(second, third);
+    denied(stream(&first, &second), StatusCode::UNAUTHORIZED).await?;
+    for (req, status, code) in [
+        (
+            stream(&first, &second).bearer_auth(&peer.token),
+            StatusCode::NOT_FOUND,
+            "ErrorSubscriptionNotFound",
+        ),
+        (
+            stream(&first, "missing").bearer_auth(&session.token),
+            StatusCode::NOT_FOUND,
+            "ErrorSubscriptionNotFound",
+        ),
+        (
+            stream(&first, &first).bearer_auth(&session.token),
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidRequest",
+        ),
+    ] {
+        let reply = req.send().await?;
+        assert_eq!(reply.status(), status);
+        assert!(!reply.headers().contains_key("www-authenticate"));
+        let xml = reply.text().await?;
+        assert!(
+            xml.contains("<s:Fault>")
+                && xml.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>"))
+        );
+        assert!(!xml.contains(&first) && !xml.contains(&second));
+    }
+    let opened = stream(&first, &second)
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+    assert_eq!(opened.status(), StatusCode::OK);
+    assert_eq!(opened.headers()["cache-control"], "no-store");
+    assert!(!opened.headers().contains_key("content-length"));
+    let busy = stream(&third, &first)
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+    assert_eq!(busy.status(), StatusCode::CONFLICT);
+    assert!(busy
+        .text()
+        .await?
+        .contains("<e:ResponseCode>ErrorExceededConnectionCount</e:ResponseCode>"));
+    unsubscribe(&second).await?;
+    assert!(opened.bytes().await?.is_empty());
+    // The first stream closed as a unit. The rejected open released third.
+    let resumed = stream(&first, &third)
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    unsubscribe(&first).await?;
+    assert!(resumed.bytes().await?.is_empty());
+    unsubscribe(&third).await
+}
+
+#[tokio::test]
+async fn production_ews_streaming_releases_siblings_and_preserves_faults() -> Result<(), BoxError> {
+    exercise(
+        "production_ews_streaming_releases_siblings_and_preserves_faults",
+        streaming_inbox,
+    )
+    .await
+}
