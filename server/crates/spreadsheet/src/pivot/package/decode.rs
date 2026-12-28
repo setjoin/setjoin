@@ -233,7 +233,29 @@ fn state(table: Node<'_, '_>, def: &mut PivotDefinition) -> Result<(u64, Option<
 
 struct Field {
     name: String,
+    format_key: String,
     shared: Vec<CellValue>,
+}
+
+fn field_format(node: Node<'_, '_>, caption_attr: &str) -> Result<PivotFieldFormat> {
+    let caption = node.attribute(caption_attr);
+    if let Some(text) = caption {
+        validate_caption(text)?;
+    }
+    let num_fmt_id = node
+        .attribute("numFmtId")
+        .map(|s| {
+            if s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("invalid number format ID"));
+            }
+            s.parse::<u16>()
+                .map_err(|_| invalid("invalid number format ID"))
+        })
+        .transpose()?;
+    Ok(PivotFieldFormat {
+        caption: caption.map(str::to_owned),
+        num_fmt_id,
+    })
 }
 
 fn dictionary(node: Node<'_, '_>, limit: usize, alternate: bool) -> Result<Vec<CellValue>> {
@@ -251,6 +273,7 @@ fn fields(
     cache: Node<'_, '_>,
     def: &mut PivotDefinition,
     alternate: bool,
+    managed: bool,
 ) -> Result<(Vec<Field>, usize)> {
     let nodes = list(one(cache, "cacheFields")?, "cacheField", MAX_FIELDS)?;
     let mut fields: Vec<Field> = vec![];
@@ -264,6 +287,8 @@ fn fields(
         if !unique.insert(name.to_lowercase()) {
             return Err(invalid("duplicate cache field"));
         }
+        let mut format = field_format(n, "caption")?;
+        let mut format_key = name.clone();
         let mut shared = optional(n, "sharedItems")?
             .map(|s| dictionary(s, MAX_ITEMS, alternate))
             .transpose()?
@@ -284,6 +309,7 @@ fn fields(
             }
             let source = fields.get(base).ok_or_else(|| invalid("group base"))?;
             name = source.name.clone();
+            format_key = format!("{name} (group)");
             if !def.groups.contains_key(&name) {
                 return Err(Error::Unsupported("missing pivot bucket rule".into()));
             }
@@ -303,12 +329,40 @@ fn fields(
                 return Err(invalid("non-contiguous source fields"));
             }
             physical += 1;
+            // The writer supplies 14 for date dictionaries without an override.
+            // Subsecond serials in the same dictionary are encoded as numbers.
+            if managed
+                && format.num_fmt_id == Some(14)
+                && !shared.is_empty()
+                && (shared.iter().any(|v| matches!(v, CellValue::Date(_)))
+                    || shared.iter().all(CellValue::is_empty))
+                && shared.iter().all(|v| {
+                    matches!(
+                        v,
+                        CellValue::Date(_) | CellValue::Number(_) | CellValue::Empty
+                    )
+                })
+            {
+                format.num_fmt_id = None;
+            }
             if let Some(g) = group {
                 only(g, &[])?;
                 parents.insert(i, index(g, "par")?);
             }
         }
-        fields.push(Field { name, shared });
+        if format != PivotFieldFormat::default()
+            && def
+                .cache_fields
+                .insert(format_key.clone(), format)
+                .is_some()
+        {
+            return Err(invalid("duplicate cache field format"));
+        }
+        fields.push(Field {
+            name,
+            format_key,
+            shared,
+        });
     }
     if physical == 0
         || !parents.is_empty()
@@ -417,6 +471,15 @@ fn layout(
     }
     for (node, f) in nodes.iter().zip(fields) {
         only(*node, &["items"])?;
+        let format = field_format(*node, "name")?;
+        if format != PivotFieldFormat::default()
+            && def
+                .pivot_fields
+                .insert(f.format_key.clone(), format)
+                .is_some()
+        {
+            return Err(invalid("duplicate pivot field format"));
+        }
         if let Some(items) = optional(*node, "items")? {
             let mut hidden = BTreeSet::new();
             let mut seen = BTreeSet::new();
@@ -499,7 +562,19 @@ fn layout(
             return Err(Error::Unsupported("pivot showDataAs".into()));
         }
         let f = TotalsRowFunction::from_xml(n.attribute("subtotal").unwrap_or("sum"))?;
+        let i = def.values.len();
         def.values.push((field(index(n, "fld")?)?, f));
+        let mut format = field_format(n, "name")?;
+        if format
+            .caption
+            .as_ref()
+            .is_some_and(|text| text == &def.data_caption(i))
+        {
+            format.caption = None;
+        }
+        if format != PivotFieldFormat::default() {
+            def.data_fields.insert(i, format);
+        }
     }
     Ok(())
 }
@@ -561,7 +636,7 @@ pub(super) fn parse(
     label(name)?;
     let mut definition = PivotDefinition::new(name, source, sheet, anchor);
     let (version, fingerprint) = state(t, &mut definition)?;
-    let (fields, width) = fields(c, &mut definition, alternate)?;
+    let (fields, width) = fields(c, &mut definition, alternate, fingerprint.is_some())?;
     let physical = &fields[..width];
     validate_records(c, r, physical, alternate)?;
     definition.calculated_items = calculated_items(c, physical)?;
@@ -578,4 +653,34 @@ pub(super) fn parse(
         last_error: None,
         preserved,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_attributes_reject_malformed_or_oversized_values() -> Result<()> {
+        for id in ["", "-1", "+1", " 2", "2.0", "65536", "000000", "4294967296"] {
+            let xml = format!(r#"<dataField numFmtId="{id}"/>"#);
+            let doc = parse_xml(&xml, "pivot")?;
+            assert!(field_format(doc.root_element(), "name").is_err());
+        }
+        for text in [
+            " ",
+            "bad&#10;line",
+            "A&#x202e;B",
+            "_x000D_",
+            &"a".repeat(1025),
+        ] {
+            let xml = format!(r#"<pivotField name="{text}"/>"#);
+            let doc = parse_xml(&xml, "pivot")?;
+            assert!(field_format(doc.root_element(), "name").is_err());
+        }
+        let doc = parse_xml(r#"<cacheField caption="A &amp; B" numFmtId="0"/>"#, "pivot")?;
+        let format = field_format(doc.root_element(), "caption")?;
+        assert_eq!(format.caption.as_deref(), Some("A & B"));
+        assert_eq!(format.num_fmt_id, Some(0));
+        Ok(())
+    }
 }

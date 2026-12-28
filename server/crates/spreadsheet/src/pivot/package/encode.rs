@@ -143,10 +143,24 @@ fn axis_items(
     Ok(())
 }
 
+fn format_attrs(format: Option<&PivotFieldFormat>, caption_attr: &str) -> String {
+    let mut attrs = String::new();
+    if let Some(format) = format {
+        if let Some(caption) = &format.caption {
+            attrs.push_str(&format!(r#" {caption_attr}="{}""#, escape_attr(caption)));
+        }
+        if let Some(id) = format.num_fmt_id {
+            attrs.push_str(&format!(r#" numFmtId="{id}""#));
+        }
+    }
+    attrs
+}
+
 fn pivot_field(
     out: &mut String,
     def: &PivotDefinition,
     name: &String,
+    format_key: &str,
     items: Option<&BTreeMap<Item, usize>>,
     data: bool,
 ) {
@@ -157,7 +171,10 @@ fn pivot_field(
     } else {
         "axisPage"
     };
-    let flag = if data { r#" dataField="1""# } else { "" };
+    let mut flag = format_attrs(def.pivot_fields.get(format_key), "name");
+    if data {
+        flag.push_str(r#" dataField="1""#);
+    }
     if let Some(items) = items {
         out.push_str(&format!(r#"<pivotField axis="{axis}" showAll="0" multipleItemSelectionAllowed="1"{flag}><items count="{}">"#,items.len()+1));
         for (item, id) in items {
@@ -246,7 +263,11 @@ pub(super) fn build(
             && set
                 .iter()
                 .all(|v| matches!(v.value(), CellValue::Date(_) | CellValue::Empty));
-        let format = if dates { r#" numFmtId="14""# } else { "" };
+        let field = d.cache_fields.get(name);
+        let mut format = format_attrs(field, "caption");
+        if dates && field.and_then(|f| f.num_fmt_id).is_none() {
+            format.push_str(r#" numFmtId="14""#);
+        }
         let has_dates = set.iter().any(|v| date_text(book, v.value()).is_some());
         let numbers = set.iter().any(|v| {
             matches!(v.value(), CellValue::Number(_) | CellValue::Date(_))
@@ -275,6 +296,7 @@ pub(super) fn build(
             &mut table,
             d,
             name,
+            name,
             placed.then_some(&dict),
             d.values.iter().any(|(v, _)| v == name),
         );
@@ -285,12 +307,13 @@ pub(super) fn build(
     }
     for (name, formula) in &d.calculated_fields {
         indexes.insert(name.clone(), indexes.len());
+        let attrs = format_attrs(d.cache_fields.get(name), "caption");
         cache.push_str(&format!(
-            r#"<cacheField name="{}" databaseField="0" formula="{}"/>"#,
+            r#"<cacheField name="{}"{attrs} databaseField="0" formula="{}"/>"#,
             escape_attr(name),
             escape_attr(formula)
         ));
-        pivot_field(&mut table, d, name, None, true);
+        pivot_field(&mut table, d, name, name, None, true);
     }
     // Native discrete groups map indices in the source dictionary to bucket
     // indices. The extension keeps the rule needed when new rows arrive.
@@ -303,7 +326,9 @@ pub(super) fn build(
             .enumerate()
             .map(|(i, v)| (v, i))
             .collect();
-        cache.push_str(&format!(r#"<cacheField name="{} (group)" databaseField="0"><fieldGroup base="{i}"><discretePr count="{}">"#,escape_attr(name),dictionaries[i].len()));
+        let group_name = format!("{name} (group)");
+        let attrs = format_attrs(d.cache_fields.get(&group_name), "caption");
+        cache.push_str(&format!(r#"<cacheField name="{}"{attrs} databaseField="0"><fieldGroup base="{i}"><discretePr count="{}">"#,escape_attr(&group_name),dictionaries[i].len()));
         for item in dictionaries[i].keys() {
             let grouped = aggregate::group(book, item.value(), Some(g))?;
             let bucket = buckets
@@ -319,7 +344,7 @@ pub(super) fn build(
             cache.push_str(&scalar(item.value(), false));
         }
         cache.push_str("</groupItems></fieldGroup></cacheField>");
-        pivot_field(&mut table, d, name, Some(&buckets), false);
+        pivot_field(&mut table, d, name, &group_name, Some(&buckets), false);
         positions.insert(name, buckets);
     }
     cache.push_str("</cacheFields>");
@@ -370,11 +395,18 @@ pub(super) fn build(
     )?;
     axis(&mut table, "pageFields", &d.pages, &indexes, false);
     table.push_str(&format!(r#"<dataFields count="{}">"#, d.values.len()));
-    for (name, f) in &d.values {
+    for (i, (name, f)) in d.values.iter().enumerate() {
+        let caption = d.data_caption(i);
+        validate_caption(&caption)?;
+        let number = d
+            .data_fields
+            .get(&i)
+            .and_then(|field| field.num_fmt_id)
+            .map(|id| format!(r#" numFmtId="{id}""#))
+            .unwrap_or_default();
         table.push_str(&format!(
-            r#"<dataField name="{} of {}" fld="{}" subtotal="{}"/>"#,
-            f.as_xml(),
-            escape_attr(name),
+            r#"<dataField name="{}" fld="{}" subtotal="{}"{number}/>"#,
+            escape_attr(&caption),
             values[name],
             f.as_xml()
         ));

@@ -375,7 +375,7 @@ async fn assert_challenge(request: RequestBuilder, id: &str) {
     assert_eq!(challenge.headers()["x-request-id"], id);
     assert_eq!(
         challenge.headers()[header::WWW_AUTHENTICATE],
-        r#"Negotiate, Bearer realm="mailserver""#
+        r#"Bearer realm="mailserver""#
     );
     assert!(challenge.bytes().await.unwrap().is_empty());
 }
@@ -428,22 +428,22 @@ async fn exercise(client: &Client, url: &str, provider: &Provider, events: &mpsc
         (
             envelope("<t:FindFolder/>"),
             StatusCode::BAD_REQUEST,
-            "ErrorUnsupported",
+            "ErrorSchemaValidation",
         ),
         (
             envelope(&format!("{FIND}{SYNC}")),
             StatusCode::BAD_REQUEST,
-            "ErrorUnsupported",
+            "ErrorSchemaValidation",
         ),
         (
             format!("{}trailing", envelope(FIND)),
             StatusCode::BAD_REQUEST,
-            "ErrorUnsupported",
+            "ErrorInvalidRequest",
         ),
         (
             envelope("<m:GetItem/>"),
             StatusCode::BAD_REQUEST,
-            "ErrorUnsupported",
+            "ErrorSchemaValidation",
         ),
         (
             envelope("<m:Unknown/>"),

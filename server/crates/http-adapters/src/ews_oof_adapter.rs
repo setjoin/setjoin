@@ -146,7 +146,9 @@ async fn authenticated(
         Err(413) => return reject(StatusCode::PAYLOAD_TOO_LARGE),
         Err(_) => return reject(StatusCode::BAD_REQUEST),
     };
-    let operation = match decode(&body) {
+    // Escaped OOF messages borrow these buffers through dispatch.
+    let mut replies = Default::default();
+    let operation = match decode(&body, &mut replies) {
         Ok(operation) => operation,
         Err(status) => return reject(status),
     };
@@ -172,7 +174,7 @@ const MAX_ATTRIBUTES: usize = 64;
 const MAX_SUBSCRIPTION_IDS: usize = 100;
 const MAX_FOLDERS: usize = 100;
 
-fn decode(body: &[u8]) -> Result<EwsRequest<'_>, StatusCode> {
+fn decode<'a>(body: &'a [u8], replies: &'a mut [String; 2]) -> Result<EwsRequest<'a>, StatusCode> {
     use ews_soap::Operation::*;
     let operation = match ews_soap::classify_request(body) {
         Ok(operation) => operation,
@@ -182,9 +184,11 @@ fn decode(body: &[u8]) -> Result<EwsRequest<'_>, StatusCode> {
     };
     let mut xml = Soap::body(std::str::from_utf8(body).map_err(|_| BAD)?)?;
     match operation {
-        GetUserOofSettings | SetUserOofSettings => ews_oof_settings::decode_request(body)
-            .map(EwsRequest::Oof)
-            .map_err(|_| BAD),
+        GetUserOofSettings | SetUserOofSettings => {
+            ews_oof_settings::decode_request_with_buffers(body, replies)
+                .map(EwsRequest::Oof)
+                .map_err(|_| BAD)
+        }
         GetUserAvailability => ews_availability::decode_request(body)
             .map(EwsRequest::Availability)
             .map_err(|_| BAD),
@@ -596,10 +600,11 @@ mod tests {
 
     #[test]
     fn accepts_a_utf8_bom_before_the_declaration_or_envelope() {
+        let mut replies = Default::default();
         for prefix in ["\u{feff}", "\u{feff}<?xml version='1.0' encoding='UTF-8'?>"] {
             let xml = format!("{prefix}{}", envelope(UNSUBSCRIBE));
             assert!(matches!(
-                decode(xml.as_bytes()),
+                decode(xml.as_bytes(), &mut replies),
                 Ok(EwsRequest::Subscription(SubscriptionRequest::Unsubscribe {
                     subscription_id
                 })) if subscription_id == "opaque"
@@ -690,8 +695,61 @@ mod tests {
         assert_eq!(bytes, ews_oof_settings::encode_set_response());
     }
 
+    fn set_oof(internal: &str, external: &str) -> String {
+        envelope(&format!(
+            "<m:SetUserOofSettingsRequest>\
+             <t:Mailbox><t:Address>a@example.org</t:Address></t:Mailbox>\
+             <t:UserOofSettings><t:OofState>Enabled</t:OofState>\
+             <t:ExternalAudience>All</t:ExternalAudience>\
+             <t:InternalReply><t:Message>{internal}</t:Message></t:InternalReply>\
+             <t:ExternalReply><t:Message>{external}</t:Message></t:ExternalReply>\
+             </t:UserOofSettings></m:SetUserOofSettingsRequest>"
+        ))
+    }
+
+    #[tokio::test]
+    async fn dispatches_both_oof_replies_decoded_once_at_the_utf8_limit() {
+        let external = "&#x1F600;".repeat(ews_oof_settings::MAX_REPLY_BYTES / 4);
+        let xml = set_oof(
+            "&lt;&quot;Away&quot; &amp; &apos;Back&apos;&gt;&#10;&amp;lt;",
+            &external,
+        );
+        let reply = authenticated(post(xml), &context(), REQUEST_ID, async |operation| {
+            let EwsRequest::Oof(ews_oof_settings::Request::SetUserOofSettings { settings, .. }) =
+                operation
+            else {
+                panic!("expected SetUserOofSettings")
+            };
+            tokio::task::yield_now().await;
+            assert_eq!(
+                settings.internal_reply.unwrap().message,
+                "<\"Away\" & 'Back'>\n&lt;"
+            );
+            assert_eq!(
+                settings.external_reply.unwrap().message,
+                "\u{1f600}".repeat(ews_oof_settings::MAX_REPLY_BYTES / 4)
+            );
+            Ok(ews_oof_settings::encode_set_response())
+        })
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_or_oversized_oof_replies_before_dispatch() {
+        for invalid in ["&unknown;", "&amp", "&#0;", "&#xD800;", "&#x110000;"] {
+            refused(post(set_oof("&amp;", invalid)), BAD).await;
+        }
+        let over = "&#x1F600;".repeat(ews_oof_settings::MAX_REPLY_BYTES / 4) + "x";
+        refused(post(set_oof(&over, "&amp;")), BAD).await;
+        refused(post(set_oof("&amp;", &over)), BAD).await;
+        let mailbox = set_oof("&amp;", "Away").replace("a@example.org", "a&#64;example.org");
+        refused(post(mailbox), BAD).await;
+    }
+
     #[test]
     fn decodes_availability_conversation_and_item_fields() {
+        let mut replies = Default::default();
         let availability = envelope(
             "<m:GetUserAvailabilityRequest>\
             <m:MailboxDataArray><t:MailboxData><t:Email><t:Address>a@example.org</t:Address>\
@@ -701,7 +759,7 @@ mod tests {
             </t:FreeBusyViewOptions></m:GetUserAvailabilityRequest>",
         );
         assert!(
-            matches!(decode(availability.as_bytes()), Ok(EwsRequest::Availability(req))
+            matches!(decode(availability.as_bytes(), &mut replies), Ok(EwsRequest::Availability(req))
             if req.attendees.len() == 1 && req.attendees[0].address == "a@example.org")
         );
         let find = envelope(
@@ -709,7 +767,7 @@ mod tests {
             <t:DistinguishedFolderId Id='inbox'/></m:ParentFolderId></m:FindConversation>",
         );
         assert!(
-            matches!(decode(find.as_bytes()), Ok(EwsRequest::Conversation(
+            matches!(decode(find.as_bytes(), &mut replies), Ok(EwsRequest::Conversation(
             ews_conversation::Request::FindConversation(req))) if req.parent_folder ==
             ews_conversation::FolderId::Distinguished("inbox".into()))
         );
@@ -718,7 +776,7 @@ mod tests {
             <t:Message><t:Subject>Draft</t:Subject></t:Message></m:Items></m:CreateItem>",
         );
         assert!(
-            matches!(decode(create.as_bytes()), Ok(EwsRequest::CreateItem(
+            matches!(decode(create.as_bytes(), &mut replies), Ok(EwsRequest::CreateItem(
             ews_create_item::Request::CreateItem { messages, .. })) if messages.len() == 1
             && messages[0].subject.as_deref() == Some("Draft"))
         );
@@ -726,6 +784,7 @@ mod tests {
 
     #[test]
     fn pull_and_poll_keep_opaque_watermarks() {
+        let mut replies = Default::default();
         let xml = envelope(
             "<m:Subscribe><m:PullSubscriptionRequest SubscribeToAllFolders='true'>
              <t:EventTypes><t:EventType>CreatedEvent</t:EventType></t:EventTypes>
@@ -739,14 +798,14 @@ mod tests {
             folders: Folders::All,
             watermark,
             events,
-        }) = decode(xml.as_bytes()).unwrap()
+        }) = decode(xml.as_bytes(), &mut replies).unwrap()
         else {
             panic!("expected a pull subscription")
         };
         assert_eq!(watermark.as_deref(), Some("YWJjZA=="));
         assert_eq!(events, ["CreatedEvent"]);
         assert!(matches!(
-            decode(xml.replace(">10<", ">1441<").as_bytes()),
+            decode(xml.replace(">10<", ">1441<").as_bytes(), &mut replies),
             Err(BAD)
         ));
 
@@ -757,7 +816,7 @@ mod tests {
         let EwsRequest::Subscription(SubscriptionRequest::GetEvents {
             subscription_id,
             watermark,
-        }) = decode(poll.as_bytes()).unwrap()
+        }) = decode(poll.as_bytes(), &mut replies).unwrap()
         else {
             panic!("expected a poll")
         };
@@ -767,6 +826,7 @@ mod tests {
 
     #[test]
     fn checks_subscription_scope_callback_and_timeouts() {
+        let mut replies = Default::default();
         let push = envelope(
             "<m:Subscribe><m:PushSubscriptionRequest>\
             <t:FolderIds><t:DistinguishedFolderId Id='inbox'/></t:FolderIds>\
@@ -775,7 +835,7 @@ mod tests {
             </m:PushSubscriptionRequest></m:Subscribe>",
         );
         assert!(
-            matches!(decode(push.as_bytes()), Ok(EwsRequest::Subscription(
+            matches!(decode(push.as_bytes(), &mut replies), Ok(EwsRequest::Subscription(
             SubscriptionRequest::Subscribe { folders: Folders::Selected(ids),
                 delivery: Delivery::Push { status_frequency_minutes: 5, .. }, .. }
         )) if ids.len() == 1)
@@ -789,7 +849,7 @@ mod tests {
                 "<m:PushSubscriptionRequest SubscribeToAllFolders='true'>",
             ),
         ] {
-            assert!(matches!(decode(bad.as_bytes()), Err(BAD)));
+            assert!(matches!(decode(bad.as_bytes(), &mut replies), Err(BAD)));
         }
         let stream = envelope(
             "<m:GetStreamingEvents><m:SubscriptionIds>\
@@ -797,7 +857,7 @@ mod tests {
             <m:ConnectionTimeout>30</m:ConnectionTimeout></m:GetStreamingEvents>",
         );
         assert!(matches!(
-            decode(stream.as_bytes()),
+            decode(stream.as_bytes(), &mut replies),
             Ok(EwsRequest::Subscription(
                 SubscriptionRequest::GetStreamingEvents {
                     connection_timeout_minutes: 30,
@@ -806,7 +866,7 @@ mod tests {
             ))
         ));
         assert!(matches!(
-            decode(stream.replace(">30<", ">31<").as_bytes()),
+            decode(stream.replace(">30<", ">31<").as_bytes(), &mut replies),
             Err(BAD)
         ));
     }

@@ -26,14 +26,50 @@ pub struct MediaId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     PcmWav,
+    /// MPEG-1, 2 or 2.5 Layer III. The clock counts encoded frame samples,
+    /// including any encoder delay and padding.
+    Mp3,
     AacLc,
-    H264 { aac_lc_audio: bool },
+    H264 {
+        aac_lc_audio: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
     OnEnter,
     OnClick(Option<ObjectId>),
+}
+
+/// Keep the source clock intact. In units of 1/timescale milliseconds,
+/// both media ticks and whole milliseconds are integral. Adding two
+/// scaled u64 millisecond values takes at most 97 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceDuration {
+    ticks: u64,
+    timescale: u32,
+}
+
+impl SourceDuration {
+    fn new(ticks: u64, timescale: u32) -> Result<Self, MediaError> {
+        let duration = Self { ticks, timescale };
+        if ticks == 0 || timescale == 0 || duration.units() > duration.ms_units(u64::MAX) {
+            return Err(MediaError::Unplayable);
+        }
+        Ok(duration)
+    }
+
+    fn units(self) -> u128 {
+        u128::from(self.ticks) * 1000
+    }
+
+    fn ms_units(self, ms: u64) -> u128 {
+        u128::from(ms) * u128::from(self.timescale)
+    }
+
+    fn ceil_ms(self) -> u64 {
+        self.units().div_ceil(u128::from(self.timescale)) as u64
+    }
 }
 
 /// Times are absolute source milliseconds. The end is exclusive.
@@ -43,8 +79,11 @@ pub struct MediaClip {
     pub part: String,
     pub mime: String,
     pub codec: Codec,
+    duration: SourceDuration,
+    /// First whole millisecond at or beyond the exact source duration.
     pub duration_ms: u64,
     pub start_ms: u64,
+    /// First excluded whole millisecond. An omitted trim ends exactly at EOF.
     pub end_ms: u64,
     pub looping: bool,
     /// Includes the slide on which the clip starts.
@@ -53,6 +92,13 @@ pub struct MediaClip {
     pub volume: u32,
     pub muted: bool,
     pub start: Start,
+}
+
+impl MediaClip {
+    /// Exact encoded duration as (source ticks, ticks per second).
+    pub fn duration_ticks(&self) -> (u64, u32) {
+        (self.duration.ticks, self.duration.timescale)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,9 +176,17 @@ impl<'a> MediaDeck<'a> {
 
     /// Adjust the playback window in memory. Neither the package nor its
     /// compressed or decompressed media bytes are rewritten.
+    /// Explicit endpoints must not exceed the exact source duration.
     pub fn set_trim(&mut self, id: MediaId, start_ms: u64, end_ms: u64) -> Result<(), MediaError> {
         let clip = self.clips.get_mut(&id).ok_or(MediaError::UnknownClip)?;
-        (clip.start_ms, clip.end_ms) = timing::window(start_ms, end_ms, clip.duration_ms)?;
+        (clip.start_ms, clip.end_ms) = timing::window(start_ms, Some(end_ms), clip.duration)?;
+        Ok(())
+    }
+
+    /// Include the complete final sample, even when EOF falls between milliseconds.
+    pub fn set_trim_to_end(&mut self, id: MediaId, start_ms: u64) -> Result<(), MediaError> {
+        let clip = self.clips.get_mut(&id).ok_or(MediaError::UnknownClip)?;
+        (clip.start_ms, clip.end_ms) = timing::window(start_ms, None, clip.duration)?;
         Ok(())
     }
 

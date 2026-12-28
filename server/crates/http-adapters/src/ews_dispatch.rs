@@ -23,7 +23,7 @@ use setjoin_http_wire::{
 use crate::ews_batch_item_ops_adapter as batch;
 use crate::ews_delegate_ops_adapter as delegate;
 use crate::ews_folder_perms_adapter as folder;
-use crate::ews_handler::{authorize_operation, finish, read_operation, refusal, Target};
+use crate::ews_handler::{authorize_operation, finish, read_operation, refusal, Refusal, Target};
 use crate::ews_oof_adapter::{DispatchError, EwsOofAdapter, EwsRequest};
 use crate::ews_streaming_notify_adapter as streaming;
 use crate::{Body, RequestContext};
@@ -165,7 +165,7 @@ impl EwsDispatchService {
                     .path()
                     .eq_ignore_ascii_case("/EWS/Exchange.asmx")
             {
-                return Err(StatusCode::NOT_FOUND);
+                return Err(Refusal::Status(StatusCode::NOT_FOUND));
             }
             let (principal, authority, key) = binding.ok_or(StatusCode::UNAUTHORIZED)?;
             let check = async || {
@@ -186,7 +186,7 @@ impl EwsDispatchService {
             let scope = check().await?;
             let (operation, body) = read_operation(&mut request).await?;
             if check().await? != scope {
-                return Err(StatusCode::FORBIDDEN);
+                return Err(Refusal::Status(StatusCode::FORBIDDEN));
             }
             let target = authorize_operation(authority, operation, &body)?;
             let reply = run(principal, scope, target, request.map(|_| body)).await;
@@ -196,7 +196,7 @@ impl EwsDispatchService {
 
         let mut reply = match result {
             Ok(reply) => reply,
-            Err(status) => refusal(status, ctx, request_id),
+            Err(reason) => refusal(reason, ctx, request_id),
         };
         if reply.status() == StatusCode::UNAUTHORIZED {
             reply.headers_mut().insert(
@@ -346,7 +346,11 @@ mod tests {
     use setjoin_http_wire::{ews_create_item as item, ews_dispatch, ews_soap};
     use std::cell::Cell;
 
-    const BAD: StatusCode = StatusCode::BAD_REQUEST;
+    const INVALID: (StatusCode, Option<&str>) =
+        (StatusCode::BAD_REQUEST, Some("ErrorInvalidRequest"));
+    const SCHEMA: (StatusCode, Option<&str>) =
+        (StatusCode::BAD_REQUEST, Some("ErrorSchemaValidation"));
+    const DENIED: (StatusCode, Option<&str>) = (StatusCode::FORBIDDEN, Some("ErrorAccessDenied"));
     const SERVICE: EwsDispatchService = EwsDispatchService { enabled: true };
     const ROUTES: &[(&str, Route)] = &[
         ("FindFolder", Route::Read),
@@ -449,7 +453,10 @@ mod tests {
         Response::new(Body::default())
     }
 
-    async fn refused(request: Request<Body>, status: StatusCode) -> Result<(), BoxError> {
+    async fn refused(
+        request: Request<Body>,
+        (status, code): (StatusCode, Option<&str>),
+    ) -> Result<(), BoxError> {
         let (key, scope) = account()?;
         let reply = SERVICE
             .dispatch(
@@ -464,13 +471,9 @@ mod tests {
         check(&reply, status);
         let body = reply.into_body().collect().await?.to_bytes();
         let xml = std::str::from_utf8(&body)?;
-        let code = match status {
-            BAD | StatusCode::NOT_IMPLEMENTED => "ErrorUnsupported",
-            StatusCode::FORBIDDEN => "ErrorAccessDenied",
-            _ => {
-                assert!(body.is_empty());
-                return Ok(());
-            }
+        let Some(code) = code else {
+            assert!(body.is_empty());
+            return Ok(());
         };
         assert!(xml.contains("<s:Fault>"));
         assert!(xml.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
@@ -776,27 +779,38 @@ mod tests {
     #[tokio::test]
     async fn rejects_unknown_wrong_namespace_ambiguous_and_impersonated_operations(
     ) -> Result<(), BoxError> {
-        refused(post(soap("Unknown")), StatusCode::NOT_IMPLEMENTED).await?;
+        refused(
+            post(soap("Unknown")),
+            (StatusCode::NOT_IMPLEMENTED, Some("ErrorUnsupported")),
+        )
+        .await?;
         for attr in ["mailbox_id", "m:AccountId", "TenantId"] {
             let xml = soap("GetItem").replace("<m:GetItem/>", &format!("<m:GetItem {attr}='12'/>"));
-            refused(post(xml), StatusCode::FORBIDDEN).await?;
+            refused(post(xml), DENIED).await?;
         }
-        refused(post(soap("GetItem").replace("m:GetItem", "s:GetItem")), BAD).await?;
+        refused(
+            post(soap("GetItem").replace("m:GetItem", "s:GetItem")),
+            SCHEMA,
+        )
+        .await?;
         refused(
             post(soap("GetItem").replace("</s:Body>", "<m:MoveItem/></s:Body>")),
-            BAD,
+            SCHEMA,
         )
         .await?;
         for &(name, _) in ROUTES {
             let xml = soap(name);
-            for bad in [
-                xml.replace("</s:Body>", "<m:DeleteItem/></s:Body>"),
-                xml.replace("</s:Body>", "</s:Body><s:Body/>"),
-                xml.replace("/></s:Body>", " xmlns:m='urn:spoof'/></s:Body>"),
-                xml.replace("/></s:Body>", "></m:Other></s:Body>"),
-                format!("{xml}trailing"),
+            for (bad, expected) in [
+                (xml.replace("</s:Body>", "<m:DeleteItem/></s:Body>"), SCHEMA),
+                (xml.replace("</s:Body>", "</s:Body><s:Body/>"), SCHEMA),
+                (
+                    xml.replace("/></s:Body>", " xmlns:m='urn:spoof'/></s:Body>"),
+                    SCHEMA,
+                ),
+                (xml.replace("/></s:Body>", "></m:Other></s:Body>"), INVALID),
+                (format!("{xml}trailing"), INVALID),
             ] {
-                refused(post(bad), BAD).await?;
+                refused(post(bad), expected).await?;
             }
         }
         for name in [
@@ -808,7 +822,7 @@ mod tests {
         ] {
             let xml = soap("FindItem")
                 .replace("<s:Header/>", &format!("<s:Header><m:{name}/></s:Header>"));
-            refused(post(xml), StatusCode::FORBIDDEN).await?;
+            refused(post(xml), DENIED).await?;
         }
         Ok(())
     }
@@ -821,7 +835,7 @@ mod tests {
             header::CONTENT_LENGTH,
             (ews_soap::MAX_BODY_BYTES + 1).into(),
         );
-        refused(request, StatusCode::PAYLOAD_TOO_LARGE).await?;
+        refused(request, (StatusCode::PAYLOAD_TOO_LARGE, None)).await?;
 
         let mut exact = soap("FindItem").into_bytes();
         exact.resize(ews_soap::MAX_BODY_BYTES, b' ');
@@ -837,7 +851,7 @@ mod tests {
             Ok(Frame::data(Bytes::from_static(b" "))),
         ];
         *request.body_mut() = StreamBody::new(stream::iter(frames)).boxed();
-        refused(request, StatusCode::PAYLOAD_TOO_LARGE).await?;
+        refused(request, (StatusCode::PAYLOAD_TOO_LARGE, None)).await?;
 
         let mut request = post("");
         let frames = [
@@ -845,7 +859,7 @@ mod tests {
             Err("stream failure".into()),
         ];
         *request.body_mut() = StreamBody::new(stream::iter(frames)).boxed();
-        refused(request, BAD).await?;
+        refused(request, INVALID).await?;
         Ok(())
     }
 
@@ -869,7 +883,7 @@ mod tests {
 
         let mut missing = unreadable();
         missing.headers_mut().remove(header::CONTENT_TYPE);
-        refused(missing, StatusCode::UNSUPPORTED_MEDIA_TYPE).await?;
+        refused(missing, (StatusCode::UNSUPPORTED_MEDIA_TYPE, None)).await?;
         for (header, value) in [
             (header::CONTENT_TYPE, "text/xml"),
             (header::CONTENT_ENCODING, "gzip"),
@@ -878,7 +892,7 @@ mod tests {
             request
                 .headers_mut()
                 .append(header, HeaderValue::from_static(value));
-            refused(request, StatusCode::UNSUPPORTED_MEDIA_TYPE).await?;
+            refused(request, (StatusCode::UNSUPPORTED_MEDIA_TYPE, None)).await?;
         }
         for (header, value) in [
             (header::CONTENT_LENGTH, "1"),
@@ -891,13 +905,13 @@ mod tests {
             request
                 .headers_mut()
                 .append(header, HeaderValue::from_static(value));
-            refused(request, BAD).await?;
+            refused(request, INVALID).await?;
         }
         let mut request = post(soap("FindItem"));
         request
             .headers_mut()
             .insert(header::CONTENT_LENGTH, 1.into());
-        refused(request, BAD).await?;
+        refused(request, INVALID).await?;
         Ok(())
     }
 
