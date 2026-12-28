@@ -24,7 +24,7 @@ describe('audit metadata boundary', () => {
 		};
 		const row = metadata(raw);
 		expect(row).toStrictEqual(event);
-		expect(row).not.toBe(raw);
+		expect(row !== raw).toBe(true);
 		expect(Object.isFrozen(row)).toBe(true);
 		raw.id = 99;
 		expect(row?.id).toBe(1);
