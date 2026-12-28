@@ -187,14 +187,7 @@ async fn lock(tx: &mut WorkerTx, scope: FenceScope) -> Result<Option<StoredFence
     serialize(tx, scope).await?;
     let rows = tx
         .query(
-            "SELECT (j.progress->'ewsFenceV2')::text FROM migration_jobs j \
-             JOIN mailboxes m ON m.id=j.target_mailbox_id AND m.user_id=j.user_id \
-             JOIN migration_source_instances i ON i.job_id=j.id AND i.source_type='ews' \
-             WHERE j.id=$1 AND j.target_mailbox_id=$2 AND m.domain_id=$3 AND j.user_id=$4 \
-               AND j.status = 'completed' AND j.source_type = 'ews' AND m.enabled \
-               AND NOT EXISTS (SELECT 1 FROM migration_jobs newer \
-                 WHERE newer.target_mailbox_id=m.id AND newer.id>j.id AND newer.progress ? 'ewsFenceV2') \
-               AND jsonb_typeof(j.progress)='object' FOR UPDATE OF j,m",
+            include_str!("ews_cutover_lock.sql"),
             &[
                 (&scope.run_id, Type::INT8),
                 (&scope.mailbox_id, Type::INT8),

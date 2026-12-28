@@ -149,43 +149,51 @@ fn with_ews_job(test: &str, body: impl AsyncFnOnce(&OperatorConnection, FenceSco
         );
         db.batch("BEGIN").await.expect("start fixture");
         let (mailbox_id, holder_id) = account(&db, "ex13-owner").await;
-        let job = one(
-            &db,
-            "INSERT INTO public.migration_jobs(user_id, target_mailbox_id, source_type)
-             SELECT user_id, id, 'ews' FROM public.mailboxes WHERE id=$1 AND user_id=$2
-             RETURNING id",
-            &[(&mailbox_id, Type::INT8), (&holder_id, Type::INT8)],
-        )
-        .await;
-        let run_id: i64 = job.get(0);
-        let binding = one(
-            &db,
-            "SELECT m.domain_id,
-                    public.migration_source_bind(j.id, 'ews', 'ews:fixture', repeat('a',64))
-             FROM public.migration_jobs j JOIN public.mailboxes m
-               ON m.id=j.target_mailbox_id AND m.user_id=j.user_id
-             WHERE j.id=$1 AND m.id=$2 AND m.user_id=$3",
-            &[
-                (&run_id, Type::INT8),
-                (&mailbox_id, Type::INT8),
-                (&holder_id, Type::INT8),
-            ],
-        )
-        .await;
-        let scope = FenceScope {
-            run_id,
-            mailbox_id,
-            holder_id,
-            tenant_id: binding.get(0),
-        };
+        let scope = create_ews_job(&db, mailbox_id, holder_id).await;
         body(&db, scope).await;
         db.batch("ROLLBACK").await.expect("discard fixture");
     });
 }
 
-// A read-only delegate must fail both modes. Each send delegate must fail
-// the opposite mode even when presenting the correct address for it.
-async fn check_send_modes(db: &OperatorConnection, scope: FenceScope, user: i64, granted: &str) {
+async fn create_ews_job(db: &OperatorConnection, mailbox_id: i64, holder_id: i64) -> FenceScope {
+    let job = one(
+        db,
+        "INSERT INTO public.migration_jobs(user_id, target_mailbox_id, source_type)
+         SELECT user_id, id, 'ews' FROM public.mailboxes WHERE id=$1 AND user_id=$2
+         RETURNING id",
+        &[(&mailbox_id, Type::INT8), (&holder_id, Type::INT8)],
+    )
+    .await;
+    let run_id: i64 = job.get(0);
+    let binding = one(
+        db,
+        "SELECT m.domain_id,
+                public.migration_source_bind(j.id, 'ews', 'ews:fixture', repeat('a',64))
+         FROM public.migration_jobs j JOIN public.mailboxes m
+           ON m.id=j.target_mailbox_id AND m.user_id=j.user_id
+         WHERE j.id=$1 AND m.id=$2 AND m.user_id=$3",
+        &[
+            (&run_id, Type::INT8),
+            (&mailbox_id, Type::INT8),
+            (&holder_id, Type::INT8),
+        ],
+    )
+    .await;
+    FenceScope {
+        run_id,
+        mailbox_id,
+        holder_id,
+        tenant_id: binding.get(0),
+    }
+}
+
+// Always present the correct address for each mode, including after revocation.
+async fn check_send_modes(
+    db: &OperatorConnection,
+    scope: FenceScope,
+    user: i64,
+    granted: Option<&str>,
+) {
     for mode in ["send_as", "send_on_behalf"] {
         db.batch("SAVEPOINT submit_mode").await.expect("savepoint");
         let result = db
@@ -205,19 +213,19 @@ async fn check_send_modes(db: &OperatorConnection, scope: FenceScope, user: i64,
         db.batch("ROLLBACK TO submit_mode; RELEASE submit_mode")
             .await
             .expect("recover after expected authorization errors");
-        if mode == granted {
+        if Some(mode) == granted {
             let rows = result.expect("explicit send right");
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get::<_, &str>(0), mode);
         } else {
-            let denial = result.expect_err("unmapped send mode");
+            let denial = result.expect_err("ungranted or revoked send mode");
             assert!(denial.ends_with("(SQLSTATE BZ003)"), "{denial}");
         }
     }
 }
 
 #[test]
-fn delegate_mapping_preserves_only_explicit_rights_per_trustee() {
+fn delegate_mapping_preserves_only_explicit_rights_and_denies_sending_after_revoke() {
     with_ews_job("delegate_mapping", async |db, scope| {
         let folder = CalendarFolderPermission {
             calendar_id: 42,
@@ -262,7 +270,26 @@ fn delegate_mapping_preserves_only_explicit_rights_per_trustee() {
             .await;
             assert_eq!(row.get::<_, &str>(0), expected);
             assert_eq!(row.get::<_, i64>(1), scope.holder_id);
-            check_send_modes(db, scope, trustee, expected).await;
+            check_send_modes(db, scope, trustee, Some(expected)).await;
+
+            one(
+                db,
+                "SELECT public.mailbox_delegate_revoke($1, $2, $3)",
+                &[
+                    (&scope.holder_id, Type::INT8),
+                    (&scope.mailbox_id, Type::INT8),
+                    (&trustee, Type::INT8),
+                ],
+            )
+            .await;
+            let remaining = one(
+                db,
+                "SELECT count(*) FROM public.mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2",
+                &[(&scope.mailbox_id, Type::INT8), (&trustee, Type::INT8)],
+            )
+            .await;
+            assert_eq!(remaining.get::<_, i64>(0), 0);
+            check_send_modes(db, scope, trustee, None).await;
         }
     });
 }
@@ -390,6 +417,33 @@ struct StoredFence {
     properties: [u8; 32],
 }
 
+// Execute the adapter's lock query in the fixture transaction. Only an empty
+// result means the job was rejected. A missing or invalid checkpoint must fail.
+async fn lock_fenced_job(db: &OperatorConnection, scope: FenceScope) -> Option<StoredFence> {
+    let rows = db
+        .query(
+            include_str!(
+                "../../../crates/admin-adapters/src/migration_runner/ews_cutover_lock.sql"
+            ),
+            &[
+                (&scope.run_id, Type::INT8),
+                (&scope.mailbox_id, Type::INT8),
+                (&scope.tenant_id, Type::INT8),
+                (&scope.holder_id, Type::INT8),
+            ],
+        )
+        .await
+        .expect("lock EWS job");
+    match rows.as_slice() {
+        [] => None,
+        [row] => Some(
+            setjoin_contracts::json::parse_json(row.get::<_, &str>(0).as_bytes())
+                .expect("persisted EWS checkpoint"),
+        ),
+        _ => panic!("multiple rows for one EWS job"),
+    }
+}
+
 #[test]
 fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_evidence() {
     with_ews_job("persisted_write_fence", async |db, scope| {
@@ -406,7 +460,7 @@ fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_ev
             properties,
         };
         let progress = json!({"progress": {"ewsFenceV2": stored}});
-        let patch = async |phase: &str, patch: Value| {
+        let patch = async |scope: FenceScope, phase: &str, patch: Value| {
             let row = one(
                 db,
                 "SELECT public.migration_orchestrate(id, $3, $4::text::jsonb)->>'status'
@@ -422,30 +476,23 @@ fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_ev
             .await;
             assert_eq!(row.get::<_, &str>(0), "completed");
         };
-        patch("complete", json!({})).await;
-        patch("progress", progress).await;
-        patch("progress", json!({"progress":{"copied": 1}})).await;
+        patch(scope, "complete", json!({})).await;
+        patch(scope, "progress", progress).await;
+        patch(scope, "progress", json!({"progress":{"copied": 1}})).await;
 
         let row = one(
             db,
-            "SELECT (j.progress->'ewsFenceV2')::text, j.progress->>'copied'
-             FROM public.migration_jobs j
-             JOIN public.mailboxes m ON m.id=j.target_mailbox_id AND m.user_id=j.user_id
-             JOIN public.migration_source_instances i ON i.job_id=j.id AND i.source_type='ews'
-             WHERE j.id=$1 AND m.id=$2 AND m.domain_id=$3 AND m.user_id=$4 AND m.enabled
-               AND j.status='completed' AND j.source_type='ews' FOR UPDATE OF j,m",
+            "SELECT progress->>'copied' FROM public.migration_jobs
+             WHERE id=$1 AND target_mailbox_id=$2 AND user_id=$3",
             &[
                 (&scope.run_id, Type::INT8),
                 (&scope.mailbox_id, Type::INT8),
-                (&scope.tenant_id, Type::INT8),
                 (&scope.holder_id, Type::INT8),
             ],
         )
         .await;
-        assert_eq!(row.get::<_, &str>(1), "1");
-        let saved: StoredFence =
-            setjoin_contracts::json::parse_json(row.get::<_, &str>(0).as_bytes())
-                .expect("persisted EWS checkpoint");
+        assert_eq!(row.get::<_, &str>(0), "1");
+        let saved = lock_fenced_job(db, scope).await.expect("current fence");
         assert_eq!(saved.version, pinned);
         assert_eq!(saved.properties, properties);
         let restore = |checkpoint, version| MailboxFence::restore(checkpoint, version, None, &[]);
@@ -487,5 +534,32 @@ fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_ev
             restore(altered, pinned).err(),
             Some(FenceError::InvalidCheckpoint)
         );
+
+        // A newer completed job supersedes this run only once it saves a fence.
+        let newer = create_ews_job(db, scope.mailbox_id, scope.holder_id).await;
+        assert!(newer.run_id > scope.run_id);
+        patch(newer, "complete", json!({})).await;
+        let current = lock_fenced_job(db, scope).await.expect("still current");
+        assert_eq!(current.version, pinned);
+
+        let mut next =
+            MailboxFence::new(newer, pinned.fence_epoch, saved.checkpoint.authority_epoch)
+                .expect("successor migration");
+        next.freeze_source(next.version().expect("successor version"), 200)
+            .expect("freeze successor");
+        let successor = StoredFence {
+            checkpoint: next.checkpoint(),
+            version: next.version().expect("successor frozen version"),
+            properties,
+        };
+        patch(
+            newer,
+            "progress",
+            json!({"progress":{"ewsFenceV2": successor}}),
+        )
+        .await;
+        assert!(lock_fenced_job(db, scope).await.is_none(), "superseded job");
+        let current = lock_fenced_job(db, newer).await.expect("successor fence");
+        assert_eq!(current.version, successor.version);
     });
 }
