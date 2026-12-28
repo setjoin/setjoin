@@ -2,6 +2,7 @@ import type { Locale } from '$lib/i18n';
 
 const en = {
 	title: 'Subscription preview',
+	unavailable: 'This item is unavailable.',
 	notice: 'You can simulate changes here. Nothing is saved or billed.',
 	draft: 'Draft',
 	active: 'Active',
@@ -35,6 +36,7 @@ export const copy: Record<Locale, typeof en> = {
 	en,
 	zh: {
 		title: '订阅预览',
+		unavailable: '此项目不可用。',
 		notice: '您可以在此模拟变更。系统不会保存变更或收取费用。',
 		draft: '草稿',
 		active: '订阅中',
@@ -65,6 +67,7 @@ export const copy: Record<Locale, typeof en> = {
 	},
 	de: {
 		title: 'Abonnementvorschau',
+		unavailable: 'Dieser Eintrag ist nicht verfügbar.',
 		notice: 'Sie können Änderungen simulieren. Es wird nichts gespeichert oder abgerechnet.',
 		draft: 'Entwurf',
 		active: 'Aktiv',

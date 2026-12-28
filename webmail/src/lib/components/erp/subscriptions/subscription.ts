@@ -1,10 +1,22 @@
 // ARCH-049. This is a local projection only. CompanyTx and reducers own authorization and billing.
-export interface CompanyScope {
+interface SubscriptionIdentity {
 	readonly tenantId: string;
 	readonly companyId: string;
+	readonly identityId: string;
 }
 
-export interface SubscriptionSnapshot extends CompanyScope {
+/** The active session supplies the effective capability independently of the row. */
+export interface CompanyScope extends SubscriptionIdentity {
+	readonly canPreview: boolean;
+	readonly revoked: boolean;
+}
+
+export interface SubscriptionTombstone extends SubscriptionIdentity {
+	readonly revoked: true;
+}
+
+export interface SubscriptionSnapshot extends SubscriptionIdentity {
+	readonly revoked: false;
 	readonly status: 'draft' | 'active' | 'paused' | 'cancelled';
 	readonly cadence: 'monthly' | 'yearly';
 	/** Original UTC billing day (YYYY-MM-DD) and zero-based billing period. */
@@ -16,7 +28,7 @@ export interface SubscriptionSnapshot extends CompanyScope {
 	readonly pauseAfter: number;
 }
 
-export interface Subscription extends Omit<SubscriptionSnapshot, keyof CompanyScope> {
+export interface Subscription extends Omit<SubscriptionSnapshot, keyof SubscriptionIdentity | 'revoked'> {
 	readonly periodStart: string;
 	readonly periodEnd: string;
 	readonly priceSince: string;
@@ -64,12 +76,16 @@ function period(anchor: string, cadence: Subscription['cadence'], index: number)
 /** Project just the display fields. Never forward session identity or extra row data. */
 export function validateSubscription(
 	scope: CompanyScope | null | undefined,
-	row: SubscriptionSnapshot | null | undefined
-): Subscription | null {
-	if (!scope || !row ||
+	row: SubscriptionSnapshot | SubscriptionTombstone | null | undefined
+): Subscription | 'revoked' | null {
+	if (!scope || scope.canPreview !== true || !row ||
 		typeof scope.tenantId !== 'string' || !scope.tenantId.trim() || scope.tenantId !== row.tenantId ||
-		typeof scope.companyId !== 'string' || !scope.companyId.trim() || scope.companyId !== row.companyId
+		typeof scope.companyId !== 'string' || !scope.companyId.trim() || scope.companyId !== row.companyId ||
+		typeof scope.identityId !== 'string' || !scope.identityId.trim() || scope.identityId !== row.identityId
 	) return null;
+	// A revocation can arrive while the previous billing snapshot is still in memory.
+	if (scope.revoked === true || row.revoked === true) return 'revoked';
+	if (scope.revoked !== false || row.revoked !== false) return null;
 
 	const { status, cadence, anchor, periodIndex, currency, priceMinor, failedPayments, pauseAfter } = row;
 	if (!['draft', 'active', 'paused', 'cancelled'].includes(status) ||

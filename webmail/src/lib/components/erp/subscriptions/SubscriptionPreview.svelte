@@ -6,15 +6,15 @@
 	import { copy } from './copy';
 	import {
 		dunningHold, previewPriceChange, transition, validateSubscription, validPrice,
-		type CompanyScope, type LifecycleAction, type PreviewEvent, type Proration,
-		type Subscription, type SubscriptionSnapshot
+		type CompanyScope, type LifecycleAction, type PreviewEvent,
+		type SubscriptionSnapshot, type SubscriptionTombstone
 	} from './subscription';
 
 	interface Props {
 		enabled?: boolean;
 		/** Active session scope and a server-scoped snapshot, never editable identity fields. */
 		scope?: CompanyScope | null;
-		subscription?: SubscriptionSnapshot | null;
+		subscription?: SubscriptionSnapshot | SubscriptionTombstone | null;
 		onPreview?: (event: PreviewEvent) => void;
 	}
 
@@ -25,41 +25,56 @@
 		amounts: new Intl.NumberFormat(localeCode())
 	});
 
-	const initial = $derived(enabled === true ? validateSubscription(scope, subscription) : null);
-	// Local overrides expire when the gate, session or source snapshot changes.
-	let scenario = $derived<{ next: Subscription; proration?: Proration } | null>(
-		initial ? { next: initial } : null
-	);
-	const current = $derived(scenario?.next);
+	const projection = $derived(enabled === true ? validateSubscription(scope, subscription) : null);
+	let scenario = $state.raw<PreviewEvent | null>(null);
+	let priceDraft = $state<string>();
+	let dateDraft = $state<string>();
+
+	$effect.pre(() => {
+		// Each admitted scope or snapshot produces a fresh projection, even for identical prices.
+		void projection;
+		setScenario(null);
+	});
+
+	const current = $derived(projection && projection !== 'revoked' ? scenario?.next ?? projection : null);
 	const held = $derived(current?.status === 'paused' && dunningHold(current));
-	let price = $derived(current?.priceMinor.toString() ?? '');
-	let effectiveOn = $derived(current?.priceSince ?? '');
+	const price = $derived(priceDraft ?? current?.priceMinor.toString() ?? '');
+	const effectiveOn = $derived(dateDraft ?? current?.priceSince ?? '');
 	const change = $derived(current && previewPriceChange(current, price, effectiveOn));
 	const priceError = $derived(!validPrice(price));
 	const dateError = $derived(!priceError && !change);
 	const changed = $derived(change && change.next.priceMinor !== current?.priceMinor);
 
+	function setScenario(event: PreviewEvent | null) {
+		scenario = event;
+		priceDraft = undefined;
+		dateDraft = undefined;
+	}
+
 	function simulate(action: LifecycleAction) {
 		if (!current) return;
 		const next = transition(current, action);
 		if (!next) return;
-		scenario = { next };
-		onPreview?.({ action, next });
+		const event = { action, next };
+		setScenario(event);
+		onPreview?.(event);
 	}
 
 	function applyPrice() {
 		const event = change;
 		if (!event || !changed) return;
-		scenario = event;
+		setScenario(event);
 		onPreview?.(event);
-	}
-
-	function reset() {
-		if (initial) scenario = { next: { ...initial } };
 	}
 </script>
 
-{#if current}
+{#if projection === 'revoked'}
+	<section lang={$locale} aria-label={labels.unavailable}>
+		<Card>
+			<p role="status">{labels.unavailable}</p>
+		</Card>
+	</section>
+{:else if current}
 	<section lang={$locale} aria-label={labels.title}>
 		<Card title={labels.title}>
 			<div class="preview">
@@ -96,7 +111,7 @@
 						{:else if change && changed}
 							<p>{labels.days} · {change.proration.remainingDays} / {change.proration.totalDays}</p>
 							<strong>{labels.adjustment} · {current.currency} {amounts.format(change.proration.adjustmentMinor)}</strong>
-						{:else if scenario?.proration}
+						{:else if scenario?.action === 'changePrice'}
 							<p>{labels.applied} · {current.currency} {amounts.format(scenario.proration.adjustmentMinor)}</p>
 						{/if}
 					{/if}
@@ -105,10 +120,10 @@
 				{#if current.status === 'active'}
 					<div class="line fields">
 						<Input label={labels.newPrice} inputmode="numeric" value={price}
-							oninput={(event) => { price = event.currentTarget.value; }}
+							oninput={(event) => { priceDraft = event.currentTarget.value; }}
 							error={priceError ? labels.invalidPrice : undefined} />
 						<Input type="date" label={labels.effective} min={current.priceSince} max={current.periodEnd}
-							value={effectiveOn} oninput={(event) => { effectiveOn = event.currentTarget.value; }}
+							value={effectiveOn} oninput={(event) => { dateDraft = event.currentTarget.value; }}
 							error={dateError ? labels.invalidDate : undefined} />
 						<Button variant="secondary" disabled={!changed} onclick={applyPrice}>{labels.change}</Button>
 					</div>
@@ -130,7 +145,7 @@
 						{/if}
 						<Button variant="ghost" onclick={() => simulate('cancel')}>{labels.cancel}</Button>
 					{/if}
-					<Button variant="ghost" onclick={reset}>{labels.reset}</Button>
+					<Button variant="ghost" onclick={() => setScenario(null)}>{labels.reset}</Button>
 				</div>
 			</div>
 		</Card>

@@ -4,31 +4,50 @@ import {
 	type LifecycleAction, type Subscription, type SubscriptionSnapshot
 } from './subscription';
 
-const scope = { tenantId: 'tenant-a', companyId: 'company-a' };
+const identity = { tenantId: 'tenant-a', companyId: 'company-a', identityId: 'user-a' };
+const scope = { ...identity, canPreview: true, revoked: false };
 const snapshot: SubscriptionSnapshot = {
-	...scope, status: 'active', cadence: 'monthly', anchor: '2028-01-31', periodIndex: 0,
+	...identity, revoked: false, status: 'active', cadence: 'monthly', anchor: '2028-01-31', periodIndex: 0,
 	currency: 'EUR', priceMinor: 1000n, failedPayments: 0, pauseAfter: 2
 };
 
 function valid(overrides: Partial<SubscriptionSnapshot> = {}): Subscription {
 	const result = validateSubscription(scope, { ...snapshot, ...overrides });
-	if (!result) throw new Error('Invalid subscription fixture');
+	if (!result || result === 'revoked') throw new Error('Invalid subscription fixture');
 	return result;
 }
 
 describe('subscription projection', () => {
-	it('requires both session scope keys and strips identity and extra fields', () => {
-		const row = { ...snapshot, notes: 'private' };
+	it('requires a matching identity and session capability and strips access fields', () => {
+		const row = { ...snapshot, canPreview: true, notes: 'private' };
 		expect(validateSubscription(null, row)).toBeNull();
 		expect(validateSubscription(scope, null)).toBeNull();
 		expect(validateSubscription({ ...scope, tenantId: 'tenant-b' }, row)).toBeNull();
 		expect(validateSubscription({ ...scope, companyId: 'company-b' }, row)).toBeNull();
 		expect(validateSubscription({ ...scope, companyId: ' ' }, { ...row, companyId: ' ' })).toBeNull();
+		expect(validateSubscription({ ...scope, identityId: 'user-b' }, row)).toBeNull();
+		expect(validateSubscription({ ...scope, identityId: ' ' }, { ...row, identityId: ' ' })).toBeNull();
+		expect(validateSubscription({ ...scope, canPreview: false }, row)).toBeNull();
 		const projection = validateSubscription(scope, row);
-		expect(projection).not.toBeNull();
+		expect(projection).toMatchObject({ priceMinor: 1000n });
 		expect(projection).not.toHaveProperty('tenantId');
 		expect(projection).not.toHaveProperty('companyId');
+		expect(projection).not.toHaveProperty('identityId');
+		expect(projection).not.toHaveProperty('canPreview');
+		expect(projection).not.toHaveProperty('revoked');
 		expect(projection).not.toHaveProperty('notes');
+	});
+
+	it('projects only the revocation marker without reading stale billing data', () => {
+		const stale = {
+			...snapshot,
+			get priceMinor(): bigint { throw new Error('Read revoked data'); }
+		};
+		expect(validateSubscription({ ...scope, revoked: true }, stale)).toBe('revoked');
+		const tombstone = { ...identity, revoked: true } as const;
+		expect(validateSubscription(scope, tombstone)).toBe('revoked');
+		expect(validateSubscription({ ...scope, identityId: 'user-b' }, tombstone)).toBeNull();
+		expect(validateSubscription({ ...scope, canPreview: false }, tombstone)).toBeNull();
 	});
 
 	it.each([

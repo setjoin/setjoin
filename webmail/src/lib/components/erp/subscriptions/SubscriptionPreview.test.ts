@@ -5,9 +5,10 @@ import { localeCode, setLocale } from '$lib/i18n';
 import SubscriptionPreview from './SubscriptionPreview.svelte';
 import type { PreviewEvent, SubscriptionSnapshot } from './subscription';
 
-const scope = { tenantId: 'tenant-a', companyId: 'company-a' };
+const identity = { tenantId: 'tenant-a', companyId: 'company-a', identityId: 'user-a' };
+const scope = { ...identity, canPreview: true, revoked: false };
 const subscription: SubscriptionSnapshot = {
-	...scope, status: 'active', cadence: 'monthly', anchor: '2028-04-01', periodIndex: 0,
+	...identity, revoked: false, status: 'active', cadence: 'monthly', anchor: '2028-04-01', periodIndex: 0,
 	currency: 'EUR', priceMinor: 1000n, failedPayments: 0, pauseAfter: 2
 };
 const request = vi.fn();
@@ -19,6 +20,22 @@ function setup(overrides: Partial<SubscriptionSnapshot> = {}) {
 		enabled: true, scope, subscription: { ...subscription, ...overrides }, onPreview
 	});
 	return { ...view, onPreview };
+}
+
+async function draftChange() {
+	await fireEvent.input(screen.getByLabelText('New price in minor units'), { target: { value: '499' } });
+	await fireEvent.input(screen.getByLabelText('Effective date (UTC)'), { target: { value: '2028-04-16' } });
+	expect(button('Change price')).toBeEnabled();
+}
+
+function expectOriginalPreview() {
+	const live = screen.getByRole('status');
+	expect(live).toHaveTextContent('Active');
+	expect(live).toHaveTextContent('0 / 2');
+	expect(live).not.toHaveTextContent(/adjustment/i);
+	expect(screen.getByLabelText('New price in minor units')).toHaveValue('1000');
+	expect(screen.getByLabelText('Effective date (UTC)')).toHaveValue('2028-04-01');
+	expect(button('Change price')).toBeDisabled();
 }
 
 beforeEach(() => {
@@ -42,6 +59,70 @@ describe('SubscriptionPreview', () => {
 		await rerender({ scope: { ...scope, companyId: 'company-b' } });
 		expect(container).toBeEmptyDOMElement();
 		await rerender({ scope: { ...scope, tenantId: 'tenant-b' } });
+		expect(container).toBeEmptyDOMElement();
+		await rerender({ scope: { ...scope, identityId: 'user-b' } });
+		expect(container).toBeEmptyDOMElement();
+		await rerender({ scope: { ...scope, identityId: '' }, subscription: { ...subscription, identityId: '' } });
+		expect(container).toBeEmptyDOMElement();
+	});
+
+	it.each([
+		{ identityId: 'user-b' }, { companyId: 'company-b' }, { tenantId: 'tenant-b' }
+	])('isolates drafts on a direct scope switch with identical billing data %o', async keys => {
+		const { rerender, onPreview } = setup();
+		await fireEvent.click(button('Simulate failed payment'));
+		await draftChange();
+		await rerender({ scope: { ...scope, ...keys }, subscription: { ...subscription, ...keys } });
+		expectOriginalPreview();
+		await draftChange();
+		await fireEvent.click(button('Change price'));
+		expect(screen.getByRole('status')).toHaveTextContent('Last adjustment');
+		await rerender({ scope, subscription });
+		expectOriginalPreview();
+		expect(onPreview.mock.calls.map(([event]) => event.action)).toEqual(['fail', 'changePrice']);
+	});
+
+	it('discards drafts when the identity stops matching or the capability is withdrawn', async () => {
+		const { container, rerender, onPreview } = setup();
+		for (const denied of [{ ...scope, identityId: 'user-b' }, { ...scope, canPreview: false }]) {
+			await draftChange();
+			await rerender({ scope: denied });
+			expect(container).toBeEmptyDOMElement();
+			await rerender({ scope });
+			expectOriginalPreview();
+		}
+		expect(onPreview).not.toHaveBeenCalled();
+	});
+
+	it('replaces a live preview with an opaque tombstone on session or record revocation', async () => {
+		const { container, rerender, onPreview } = setup();
+		for (const revoked of [
+			{ scope: { ...scope, revoked: true } },
+			{ subscription: { ...subscription, revoked: true as const } },
+			{ subscription: { ...identity, revoked: true as const } }
+		]) {
+			await draftChange();
+			await rerender(revoked);
+			const message = 'This item is unavailable.';
+			expect(screen.getByRole('region', { name: message })).toHaveAttribute('lang', 'en');
+			expect(screen.getByRole('status')).toHaveTextContent(message);
+			expect(container.textContent?.trim()).toBe(message);
+			expect(container.querySelector('input, button, time, dl')).toBeNull();
+			expect(container.innerHTML).not.toMatch(/tenant-a|company-a|user-a|EUR|2028|1000|499/);
+			await rerender({ scope, subscription });
+			expectOriginalPreview();
+		}
+		expect(onPreview).not.toHaveBeenCalled();
+	});
+
+	it('hides even the tombstone outside the enabled, entitled scope', async () => {
+		const { container, rerender } = render(SubscriptionPreview, {
+			scope, subscription: { ...identity, revoked: true }
+		});
+		expect(container).toBeEmptyDOMElement();
+		await rerender({ enabled: true, scope: { ...scope, canPreview: false } });
+		expect(container).toBeEmptyDOMElement();
+		await rerender({ scope: { ...scope, identityId: 'user-b' } });
 		expect(container).toBeEmptyDOMElement();
 	});
 
