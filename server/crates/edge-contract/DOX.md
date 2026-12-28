@@ -33,6 +33,17 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
 - Named unions of schema references, reference arrays and scalar primitives generate untagged Rust enums. Floating-point variants suppress transitive Eq derivation. Family 9 uses the recursive condition program union and rejects extra keys on leaf and group objects. Optional non-null fields in its write DTOs reject JSON null while preserving omission.
 - Family 9 dispatch uses the native rule registrations, including the personal rule preview and both admin policy replay operations. A unit test verifies all 24 method and path pairs against the generated catalog.
 
+## Stage B envelope
+
+[`envelope::validate`](src/envelope.rs) requires an independent live grant for
+the operation and exactly one JSON object of at most 64 KiB. Its only fields
+are integer `schemaVersion` (1), `tenantId`, `ownerId`, `resourceId`, `generation`
+and `payload`. The four scope values must match the grant as unescaped positive
+decimal strings in the signed 64-bit range. The payload is nonblank opaque text
+of at most 32 KiB after UTF-8 decoding. Reject duplicate or unknown fields and
+any disagreement between the grant, wire and supported version. Never retry a
+denial with an older decoder. This module registers no routes.
+
 ## Verification
 
 - `cargo test --locked -p setjoin-edge-contract`
