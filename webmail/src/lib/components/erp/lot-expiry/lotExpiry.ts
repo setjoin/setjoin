@@ -1,10 +1,40 @@
-/** One product's stock in the active company. A serial identifies one unit. */
-export interface TrackedStock {
+/** The company and signed-in identity for which the host obtained this stock. */
+export interface StockScope {
+	readonly companyId: string;
+	readonly identityId: string;
+}
+
+/** One product's readable stock. A serial identifies one unit. */
+export interface TrackedStock extends StockScope {
+	readonly revoked: false;
 	readonly tracking: 'lot' | 'serial';
 	readonly number: string;
 	readonly available: number;
 	/** Inclusive UTC calendar date, YYYY-MM-DD. */
 	readonly expiresOn: string;
+}
+
+// A revoked record may still carry cached fields. Only its scope and flag are safe to read.
+export type StockRecord = TrackedStock | (StockScope & { readonly revoked: true });
+
+export function stockScope(
+	enabled: boolean, companyId?: string | null, identityId?: string | null,
+): StockScope | null {
+	if (enabled !== true || typeof companyId !== 'string' || !companyId || companyId.trim() !== companyId ||
+		typeof identityId !== 'string' || !identityId || identityId.trim() !== identityId) return null;
+	return { companyId, identityId };
+}
+
+export function scopedLots(stock: readonly StockRecord[], scope: StockScope, todayUtc: string) {
+	if (!Array.isArray(stock)) return null;
+	const readable: TrackedStock[] = [];
+	let revokedCount = 0;
+	for (const item of stock) {
+		if (item?.companyId !== scope.companyId || item.identityId !== scope.identityId) continue;
+		if (item.revoked === false) readable.push(item);
+		else revokedCount++;
+	}
+	return { choices: validateLots(readable, todayUtc), revokedCount };
 }
 
 export interface LotChoice {
@@ -39,7 +69,7 @@ export function validateLots(stock: readonly TrackedStock[], todayUtc: string): 
 	const seen = new Set<string>();
 	const choices: LotChoice[] = [];
 	for (const item of stock) {
-		if (!item || (item.tracking !== 'lot' && item.tracking !== 'serial') ||
+		if (!item || item.revoked !== false || (item.tracking !== 'lot' && item.tracking !== 'serial') ||
 			typeof item.number !== 'string' || !item.number || item.number.trim() !== item.number) {
 			return null;
 		}

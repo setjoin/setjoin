@@ -1,9 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { validateLots, type TrackedStock } from './lotExpiry';
+import { scopedLots, validateLots, type TrackedStock } from './lotExpiry';
 
 const today = '2028-02-29';
-const lot: TrackedStock = { tracking: 'lot', number: 'B', available: 2.5, expiresOn: today };
-const serial: TrackedStock = { tracking: 'serial', number: 'S', available: 1, expiresOn: '2028-03-01' };
+const scope = { companyId: 'company-a', identityId: 'picker-a' };
+const lot: TrackedStock = {
+	...scope, revoked: false, tracking: 'lot', number: 'B', available: 2.5, expiresOn: today,
+};
+const serial: TrackedStock = { ...lot, tracking: 'serial', number: 'S', available: 1, expiresOn: '2028-03-01' };
+
+describe('scopedLots', () => {
+	it('excludes foreign and revoked records before duplicate detection and FEFO ranking', () => {
+		const revoked = { ...lot, revoked: true } as const;
+		expect(scopedLots([
+			{ ...lot, companyId: 'company-b' }, { ...lot, identityId: 'picker-b' },
+			{ ...revoked, companyId: 'company-b' }, revoked, { ...scope, revoked: true }, lot,
+		], scope, today)).toEqual({ choices: validateLots([lot], today), revokedCount: 2 });
+	});
+});
 
 describe('validateLots', () => {
 	it('ranks eligible stock by expiry, breaks ties by number and leaves the input untouched', () => {
