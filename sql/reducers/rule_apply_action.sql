@@ -179,9 +179,13 @@ BEGIN
 
     WHEN 'discard' THEN
       IF NOT (SELECT litigation_hold FROM mailboxes WHERE id = p_mailbox_id) THEN
-        -- Single owning reducer: remove location tags (mailbox-scoped, R3) +
-        -- delete the message + push the mailbox-wide state change exactly once.
-        PERFORM delete_draft_message(p_message_id, p_received_at, p_mailbox_id);
+        BEGIN
+          PERFORM delete_draft_message(p_message_id, p_received_at, p_mailbox_id);
+        EXCEPTION WHEN SQLSTATE 'BZ015' THEN
+          -- A hold can veto deletion after tag removal. Roll back only the
+          -- discard so an accepted forward survives, as for a mailbox hold.
+          RETURN FALSE;
+        END;
       ELSE
         RETURN FALSE;
       END IF;
