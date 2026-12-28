@@ -1,0 +1,85 @@
+import { describe, expect, it } from 'vitest';
+import { reviewableVouchers, validateVoucher, voucherFields, type VoucherField } from './voucher';
+import { voucher } from './voucher.fixture';
+
+const scope = voucher.scopeKey;
+
+function replaceField(key: VoucherField, changes: { value?: string; confidenceBps?: number }) {
+	return {
+		...voucher,
+		fields: { ...voucher.fields, [key]: { ...voucher.fields[key], ...changes } },
+	};
+}
+
+describe('DriveSet voucher review', () => {
+	it('requires confirmation even on the inclusive confidence boundary', () => {
+		expect(validateVoucher(voucher, scope)).toEqual({
+			status: 'unconfirmed', issues: {}, draft: null,
+		});
+		expect(validateVoucher(voucher, scope, 9000, true)).toEqual({
+			status: 'ready',
+			issues: {},
+			draft: {
+				extractionId: 'scan-17', sha256: voucher.sha256, supplier: 'Sample Supplies',
+				reference: 'V-17', date: '2024-02-29', currency: 'EUR', total: '147.50',
+			},
+		});
+		expect(validateVoucher(voucher, scope, 9001, true).draft).toBeNull();
+	});
+
+	it.each(voucherFields)('blocks a single low %s score even when confirmed', (key) => {
+		const low = replaceField(key, { confidenceBps: 8999 });
+		expect(validateVoucher(low, scope, 9000, true)).toEqual({
+			status: 'low', issues: { [key]: 'low' }, draft: null,
+		});
+	});
+
+	it.each([-1, 9000.5, 10001, NaN, Infinity])('rejects invalid confidence or policy %s', (value) => {
+		const broken = replaceField('reference', { confidenceBps: value });
+		expect(validateVoucher(broken, scope, 9000, true)).toMatchObject({
+			status: 'invalid', issues: { reference: 'invalid' }, draft: null,
+		});
+		expect(validateVoucher(voucher, scope, value, true)).toMatchObject({
+			status: 'invalid', draft: null,
+		});
+	});
+
+	it('distinguishes zero confidence from an invalid zero minimum', () => {
+		const zero = replaceField('total', { confidenceBps: 0 });
+		expect(validateVoucher(zero, scope, 1, true).status).toBe('low');
+		expect(validateVoucher(voucher, scope, 0, true).status).toBe('invalid');
+	});
+
+	const invalidValues: [VoucherField, string][] = [
+		['supplier', '  '], ['reference', ''], ['date', '2023-02-29'], ['date', '2026-13-01'],
+		['currency', 'EU'], ['currency', 'eur'], ['total', '0.00'], ['total', '-1'],
+		['total', '1e3'], ['total', '12,00'], ['total', 'NaN'],
+	];
+	it.each(invalidValues)('rejects malformed %s (%s)', (key, value) => {
+		expect(validateVoucher(replaceField(key, { value }), scope, 9000, true)).toEqual({
+			status: 'invalid', issues: { [key]: 'invalid' }, draft: null,
+		});
+	});
+
+	it('preserves decimal precision and does not mutate the original extraction', () => {
+		const total = '9007199254740993.0100';
+		const large = replaceField('total', { value: total });
+		const before = JSON.stringify(large);
+		expect(validateVoucher(large, scope, 9000, true).draft?.total).toBe(total);
+		expect(JSON.stringify(large)).toBe(before);
+	});
+
+	it('requires a SHA-256 Drive reference and unambiguous access within the active scope', () => {
+		const revoked = { ...voucher, access: 'revoked' } as const;
+		const other = { ...voucher, scopeKey: 'session-b' };
+		for (const item of [undefined, revoked, other, { ...voucher, extractionId: '' }]) {
+			expect(validateVoucher(item, scope, 9000, true)).toEqual({
+				status: 'unavailable', issues: {}, draft: null,
+			});
+		}
+		expect(validateVoucher({ ...voucher, sha256: 'x'.repeat(64) }, scope, 9000, true).draft).toBeNull();
+		expect(reviewableVouchers([voucher, other, revoked], scope)).toEqual([voucher]);
+		expect(reviewableVouchers([voucher, { ...voucher }], scope)).toEqual([]);
+		expect(reviewableVouchers([{ ...voucher, scopeKey: '' }], '')).toEqual([]);
+	});
+});
