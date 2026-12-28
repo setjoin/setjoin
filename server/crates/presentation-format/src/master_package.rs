@@ -350,8 +350,33 @@ fn parse_fill_color(
         source,
         transforms: Vec::new(),
     };
-    let mut rgb_ops = Vec::new();
-    let mut has_hsl = false;
+    let mut hsl = Vec::new();
+    let mut opacity = Vec::new();
+    // ColorRef cannot store non-identity HSL. Resolve only through the last
+    // such operation, using the normal byte evaluator for tint and shade.
+    // Keep adjacent HSL operations together to avoid rounding between them.
+    let mut flush_hsl = |color: &mut ColorRef, ops: &mut Vec<_>| -> Result<(), EditError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let theme = color_map
+            .theme
+            .ok_or_else(|| invalid_edit("color transform requires a theme"))?;
+        let rgb = theme
+            .model
+            .resolve_color(color)
+            .map_err(|err| invalid_edit(err.to_string()))?
+            .to_rgb();
+        color.source = ColorSource::Rgb(apply_transforms(rgb, ops).to_rgb());
+        ops.clear();
+        opacity.extend(
+            color
+                .transforms
+                .drain(..)
+                .filter(|op| matches!(op, ColorTransform::Alpha(_) | ColorTransform::AlphaMod(_))),
+        );
+        Ok(())
+    };
     // A phClr fill operates on the reference *after* its own transforms.
     for parent in std::iter::once(base).chain(placeholder.then_some(fill)) {
         for node in parent.children().filter(Node::is_element) {
@@ -373,40 +398,38 @@ fn parse_fill_color(
                     ))
                 })?;
             if matches!(name, "lumMod" | "lumOff" | "satMod") {
-                has_hsl = true;
-            } else {
-                if !(0..=100_000).contains(&val) {
-                    return Err(invalid_edit(format!(
-                        "a:{name} color transform val {val} outside 0..=100000"
-                    )));
+                // Theme slots must remain untransformed literals.
+                if color_map.theme.is_none() {
+                    return Err(invalid_edit("color transform requires a theme"));
                 }
-                color.transforms.push(match name {
-                    "tint" => ColorTransform::Tint(val as u32),
-                    "shade" => ColorTransform::Shade(val as u32),
-                    "alpha" => ColorTransform::Alpha(val as u32),
-                    _ => ColorTransform::AlphaMod(val as u32),
-                });
+                match (name, val) {
+                    ("lumMod" | "satMod", 100_000) | ("lumOff", 0) => {}
+                    ("lumMod", _) => hsl.push(DrawingTransform::LumMod(val)),
+                    ("lumOff", _) => hsl.push(DrawingTransform::LumOff(val)),
+                    _ => hsl.push(DrawingTransform::SatMod(val)),
+                }
+                continue;
             }
-            if let Some(op) = DrawingTransform::parse(name, val) {
-                rgb_ops.push(op);
+            if !(0..=100_000).contains(&val) {
+                return Err(invalid_edit(format!(
+                    "a:{name} color transform val {val} outside 0..=100000"
+                )));
             }
+            if matches!(name, "tint" | "shade") && val != 100_000 {
+                flush_hsl(&mut color, &mut hsl)?;
+            }
+            color.transforms.push(match name {
+                "tint" => ColorTransform::Tint(val as u32),
+                "shade" => ColorTransform::Shade(val as u32),
+                "alpha" => ColorTransform::Alpha(val as u32),
+                _ => ColorTransform::AlphaMod(val as u32),
+            });
         }
     }
-    if has_hsl {
-        // ColorRef has no HSL variants. Evaluate the ordered RGB sequence
-        // against this revision's theme, retaining the independent opacity
-        // operations for the engine. Theme slots themselves must be literals.
-        let theme = color_map
-            .theme
-            .ok_or_else(|| invalid_edit("color transform requires a theme"))?;
-        let rgb = match source {
-            ColorSource::Rgb(rgb) => rgb,
-            ColorSource::Scheme(slot) => theme.model.color_scheme.get(slot),
-        };
-        color.source = ColorSource::Rgb(apply_transforms(rgb, &rgb_ops).to_rgb());
-        color
-            .transforms
-            .retain(|op| matches!(op, ColorTransform::Alpha(_) | ColorTransform::AlphaMod(_)));
+    flush_hsl(&mut color, &mut hsl)?;
+    if !opacity.is_empty() {
+        opacity.append(&mut color.transforms);
+        color.transforms = opacity;
     }
     Ok(Some(color))
 }
@@ -1745,23 +1768,47 @@ pub(crate) fn set_theme_font_family(
     Ok(true)
 }
 
-fn placeholder_selector_matches(
-    placeholder_kind: PlaceholderKind,
-    placeholder_idx: Option<u32>,
+fn unique_placeholder<'a, 'input>(
+    root: Node<'a, 'input>,
+    part: &str,
     selector: PlaceholderRef,
-) -> bool {
+) -> Result<Node<'a, 'input>, EditError> {
     if selector.kind.is_none() && selector.idx.is_none() {
-        return false;
+        return Err(invalid_edit(format!("{part}: empty placeholder selector")));
     }
-    let effective_idx = placeholder_idx.unwrap_or(0);
-    selector.kind.is_none_or(|kind| kind == placeholder_kind)
-        && selector.idx.is_none_or(|idx| idx == effective_idx)
+    let mut matched = None;
+    for (shape, ph) in placeholder_nodes(root) {
+        let idx = parse_placeholder_idx(ph, part)?;
+        let Some(kind) = effective_placeholder_kind(ph) else {
+            continue;
+        };
+        if selector.kind.is_some_and(|k| k != kind) || selector.idx.is_some_and(|i| i != idx) {
+            continue;
+        }
+        if matched.replace(shape).is_some() {
+            return Err(invalid_edit(format!(
+                "{part}: ambiguous-placeholder: multiple placeholders match the selector"
+            )));
+        }
+    }
+    matched.ok_or_else(|| invalid_edit(format!("{part}: no placeholder matches the selector")))
 }
 
-fn xfrm_markup(geometry: Geometry) -> String {
-    format!(
-        "<a:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>",
-        geometry.x, geometry.y, geometry.width, geometry.height
+fn namespace_decl(parent: Node<'_, '_>, prefix: &str, uri: &str) -> String {
+    if parent.lookup_namespace_uri(Some(prefix)) == Some(uri) {
+        String::new()
+    } else {
+        format!(r#" xmlns:{prefix}="{uri}""#)
+    }
+}
+
+fn xfrm_children(ns: &str, geometry: Geometry) -> (String, String) {
+    (
+        format!(r#"<a:off{ns} x="{}" y="{}"/>"#, geometry.x, geometry.y),
+        format!(
+            r#"<a:ext{ns} cx="{}" cy="{}"/>"#,
+            geometry.width, geometry.height
+        ),
     )
 }
 
@@ -1785,76 +1832,26 @@ pub(crate) fn set_placeholder_geometry(
             "{part}: root is neither p:sldLayout nor p:sldMaster"
         )));
     }
-    let Some(sp_tree) = child(root, PM_NS, "cSld").and_then(|c| child(c, PM_NS, "spTree")) else {
-        return Err(invalid_edit(format!("{part}: missing p:spTree")));
-    };
-    let mut matched: Option<Node<'_, '_>> = None;
-    for candidate in element_children(sp_tree) {
-        if !is_el(candidate, PM_NS, "sp") {
-            continue;
-        }
-        let Some(ph) = child(candidate, PM_NS, "nvSpPr")
-            .and_then(|nv| child(nv, PM_NS, "nvPr"))
-            .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
-        else {
-            continue;
-        };
-        let idx = parse_placeholder_idx(ph, part)?;
-        let Some(kind) = effective_placeholder_kind(ph) else {
-            continue;
-        };
-        if placeholder_selector_matches(kind, Some(idx), selector) {
-            matched = Some(candidate);
-            break;
-        }
-    }
-    let shape = matched
-        .ok_or_else(|| invalid_edit(format!("{part}: no placeholder matches the selector")))?;
-    let xfrm = xfrm_markup(geometry);
-    let updated = if let Some(sp_pr) = child(shape, PM_NS, "spPr") {
-        if let Some(existing_xfrm) = child(sp_pr, A_NS, "xfrm") {
-            let inner = format!(
-                "<a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/>",
-                geometry.x, geometry.y, geometry.width, geometry.height
-            );
-            replace_element_inner(&xml, existing_xfrm.range(), &inner)
-                .ok_or_else(|| invalid_edit(format!("{part}: could not rewrite a:xfrm")))?
-        } else {
-            let range = sp_pr.range();
-            let raw = &xml[range.clone()];
-            let open_end = crate::ooxml::find_unquoted_gt(raw)
-                .ok_or_else(|| invalid_edit(format!("{part}: malformed p:spPr start tag")))?;
-            let replacement = if raw
-                .get(..open_end)
-                .is_some_and(|open| open.trim_end().ends_with('/'))
-            {
-                xfrm.clone()
-            } else {
-                let close = raw
-                    .rfind("</")
-                    .ok_or_else(|| invalid_edit(format!("{part}: malformed p:spPr element")))?;
-                let existing = raw
-                    .get(open_end + 1..close)
-                    .ok_or_else(|| invalid_edit(format!("{part}: malformed p:spPr range")))?;
-                format!("{xfrm}{existing}")
-            };
-            replace_element_inner(&xml, range, &replacement)
-                .ok_or_else(|| invalid_edit(format!("{part}: could not insert a:xfrm")))?
-        }
+    let shape = unique_placeholder(root, part, selector)?;
+    let updated = if let Some(xfrm) =
+        child(shape, PM_NS, "spPr").and_then(|props| child(props, A_NS, "xfrm"))
+    {
+        let (off, ext) = xfrm_children(&namespace_decl(xfrm, "a", A_NS), geometry);
+        replace_element_inner(&xml, xfrm.range(), &format!("{off}{ext}"))
+            .ok_or_else(|| invalid_edit(format!("{part}: could not rewrite a:xfrm")))?
     } else {
-        let insertion = child(shape, PM_NS, "txBody")
-            .map(|body| body.range().start)
-            .ok_or_else(|| invalid_edit(format!("{part}: placeholder shape has no p:txBody")))?;
-        splice(
-            &xml,
-            insertion,
-            insertion,
-            &format!("<p:spPr>{xfrm}</p:spPr>"),
-        )
-        .ok_or_else(|| invalid_edit(format!("{part}: could not insert p:spPr")))?
+        insert_shape_transform(part, &xml, shape, geometry)?
     };
     if updated == xml {
         return Ok(false);
+    }
+    // Verify using the same namespace-aware reader as inheritance extraction.
+    let candidate = parse_xml(part, &updated).map_err(integrity_reason)?;
+    let edited = unique_placeholder(candidate.root_element(), part, selector)?;
+    if parse_geometry_from_shape(edited)? != Some(geometry) {
+        return Err(invalid_edit(format!(
+            "{part}: placeholder geometry did not persist"
+        )));
     }
     entries.insert(part.to_owned(), updated.into_bytes());
     Ok(true)
@@ -1946,69 +1943,64 @@ fn ensure_slide_shape_geometry(
         .ok_or_else(|| invalid_edit(format!("{slide_part}: missing p:spTree")))?;
     let shape = find_slide_shape_node(sp_tree, shape_id)
         .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} not found")))?;
-    let xfrm = xfrm_markup(geometry);
-    if let Some(sp_pr) = child(shape, PM_NS, "spPr") {
-        if let Some(existing_xfrm) = child(sp_pr, A_NS, "xfrm") {
-            let off = child(existing_xfrm, A_NS, "off");
-            let ext = child(existing_xfrm, A_NS, "ext");
-            if off.is_some() && ext.is_some() {
-                return Ok(slide_xml.to_owned());
-            }
-            let xfrm_range = existing_xfrm.range();
-            let inner = complete_xfrm_inner(
-                slide_part,
-                slide_xml,
-                xfrm_range.clone(),
-                off.map(|node| node.range()),
-                ext.map(|node| node.range()),
-                geometry,
-            )?;
-            return replace_element_inner(slide_xml, xfrm_range, &inner)
-                .ok_or_else(|| invalid_edit(format!("{slide_part}: could not complete a:xfrm")));
-        }
-        let range = sp_pr.range();
-        let raw = slide_xml
-            .get(range.clone())
-            .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed p:spPr")))?;
-        let open_end = crate::ooxml::find_unquoted_gt(raw)
-            .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed p:spPr start tag")))?;
-        let replacement = if raw
-            .get(..open_end)
-            .is_some_and(|open| open.trim_end().ends_with('/'))
-        {
-            xfrm
+    let Some(xfrm) = child(shape, PM_NS, "spPr").and_then(|props| child(props, A_NS, "xfrm")) else {
+        return insert_shape_transform(slide_part, slide_xml, shape, geometry);
+    };
+    let off = child(xfrm, A_NS, "off");
+    let ext = child(xfrm, A_NS, "ext");
+    if off.is_some() && ext.is_some() {
+        return Ok(slide_xml.to_owned());
+    }
+    let inner = complete_xfrm_inner(
+        slide_part,
+        slide_xml,
+        xfrm,
+        off.map(|node| node.range()),
+        ext.map(|node| node.range()),
+        geometry,
+    )?;
+    replace_element_inner(slide_xml, xfrm.range(), &inner)
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: could not complete a:xfrm")))
+}
+
+fn insert_shape_transform(
+    part: &str,
+    xml: &str,
+    shape: Node<'_, '_>,
+    geometry: Geometry,
+) -> Result<String, EditError> {
+    let props = child(shape, PM_NS, "spPr");
+    let ns = namespace_decl(props.unwrap_or(shape), "a", A_NS);
+    let (off, ext) = xfrm_children("", geometry);
+    let xfrm = format!("<a:xfrm{ns}>{off}{ext}</a:xfrm>");
+    if let Some(sp_pr) = props {
+        // CT_ShapeProperties puts xfrm before any existing children.
+        return if let Some(first) = sp_pr.first_child() {
+            let at = first.range().start;
+            splice(xml, at, at, &xfrm)
         } else {
-            let close = raw
-                .rfind("</")
-                .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed p:spPr element")))?;
-            let existing = raw
-                .get(open_end + 1..close)
-                .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed p:spPr range")))?;
-            format!("{xfrm}{existing}")
-        };
-        return replace_element_inner(slide_xml, range, &replacement)
-            .ok_or_else(|| invalid_edit(format!("{slide_part}: could not insert a:xfrm")));
+            replace_element_inner(xml, sp_pr.range(), &xfrm)
+        }
+        .ok_or_else(|| invalid_edit(format!("{part}: could not insert a:xfrm")));
     }
     let insertion = child(shape, PM_NS, "txBody")
         .map(|body| body.range().start)
-        .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} has no p:txBody")))?;
-    splice(
-        slide_xml,
-        insertion,
-        insertion,
-        &format!("<p:spPr>{xfrm}</p:spPr>"),
-    )
-    .ok_or_else(|| invalid_edit(format!("{slide_part}: could not insert p:spPr")))
+        .ok_or_else(|| invalid_edit(format!("{part}: shape has no p:txBody")))?;
+    let ns = namespace_decl(shape, "p", PM_NS);
+    let markup = format!("<p:spPr{ns}>{xfrm}</p:spPr>");
+    splice(xml, insertion, insertion, &markup)
+        .ok_or_else(|| invalid_edit(format!("{part}: could not insert p:spPr")))
 }
 
 fn complete_xfrm_inner(
     slide_part: &str,
     slide_xml: &str,
-    xfrm_range: std::ops::Range<usize>,
+    xfrm: Node<'_, '_>,
     off_range: Option<std::ops::Range<usize>>,
     ext_range: Option<std::ops::Range<usize>>,
     geometry: Geometry,
 ) -> Result<String, EditError> {
+    let xfrm_range = xfrm.range();
     let raw = slide_xml
         .get(xfrm_range.clone())
         .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm")))?;
@@ -2026,11 +2018,7 @@ fn complete_xfrm_inner(
         raw.get(open_end + 1..close)
             .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm range")))?
     };
-    let off_markup = format!("<a:off x=\"{}\" y=\"{}\"/>", geometry.x, geometry.y);
-    let ext_markup = format!(
-        "<a:ext cx=\"{}\" cy=\"{}\"/>",
-        geometry.width, geometry.height
-    );
+    let (off_markup, ext_markup) = xfrm_children(&namespace_decl(xfrm, "a", A_NS), geometry);
     let inner_start = xfrm_range
         .start
         .checked_add(open_end)
@@ -2075,11 +2063,7 @@ fn materialize_defaults(
     let props = child(paragraph, A_NS, "pPr");
     let defaults = props.and_then(|node| child(node, A_NS, "defRPr"));
     let parent = defaults.or(props).unwrap_or(paragraph);
-    let ns = if parent.lookup_namespace_uri(Some("a")) == Some(A_NS) {
-        String::new()
-    } else {
-        format!(r#" xmlns:a="{A_NS}""#)
-    };
+    let ns = namespace_decl(parent, "a", A_NS);
     let mut attrs = String::new();
     for (key, value) in [
         ("sz", style.size_hundredths_pt),
@@ -2480,10 +2464,12 @@ pub(crate) fn reapply_layout(
                     .layout
                     .and_then(|p| p.geometry)
                     .or_else(|| styles.master.and_then(|p| p.geometry))
+                    // Extraction supplies slide bounds for a bound layout
+                    // with no geometry on its own or its matched master.
+                    .or_else(|| styles.layout.map(|_| slide_bounds))
                     .or_else(|| {
-                        // An orphan may have no previous layout binding. Keep
-                        // the geometry fallback within its original family.
-                        let kind = styles.layout.map(|p| p.kind).or(binding.kind)?;
+                        // Only orphans may borrow another family member's box.
+                        let kind = binding.kind?;
                         master
                             .shapes
                             .iter()
@@ -2637,6 +2623,17 @@ mod tests {
         deck.replace(part, "</p:spTree>", &format!("{shape}</p:spTree>"));
     }
 
+    fn deck_with_blank_layout() -> Fixture {
+        let mut deck = Fixture::standard();
+        deck.set(BLANK, deck.text(LAYOUT_PART));
+        deck.set(
+            "ppt/slideLayouts/_rels/slideLayout2.xml.rels",
+            deck.text("ppt/slideLayouts/_rels/slideLayout1.xml.rels"),
+        );
+        deck.replace(CONTENT_TYPES_PART, "</Types>", r#"<Override PartName="/ppt/slideLayouts/slideLayout2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/></Types>"#);
+        deck
+    }
+
     #[test]
     fn theme_color_round_trips_with_alternate_and_default_namespaces() {
         for (prefix, declaration) in [
@@ -2664,6 +2661,57 @@ mod tests {
                     .accent1,
                 color
             );
+        }
+    }
+
+    #[test]
+    fn geometry_requires_a_unique_placeholder_before_editing() {
+        for part in [LAYOUT_PART, MASTER_PART] {
+            let mut deck = Fixture::standard();
+            let first = slide_shape(2, BODY);
+            add_shape(&mut deck, part, &first);
+            let second = slide_shape(3, r#"<p:ph type="body" idx="8"/>"#);
+            add_shape(&mut deck, part, &second);
+            let before = deck.entries.clone();
+            let geometry = Geometry::new(1, 2, 300, 400);
+            let role = PlaceholderRef::by_kind(PlaceholderKind::Body);
+            assert!(matches!(
+                set_placeholder_geometry(&mut deck.entries, part, role, geometry),
+                Err(EditError::InvalidEdit(detail)) if detail.contains("ambiguous-placeholder")
+            ));
+            assert_eq!(deck.entries, before);
+            let exact = PlaceholderRef::exact(PlaceholderKind::Body, 8);
+            assert!(
+                set_placeholder_geometry(&mut deck.entries, part, exact, geometry)
+                    .expect("unique index")
+            );
+            assert!(deck.text(part).contains(&first));
+        }
+    }
+
+    #[test]
+    fn geometry_round_trips_when_the_drawing_prefix_is_rebound() {
+        for props in [
+            format!(
+                r#"<p:spPr><d:xfrm xmlns:d="{A_NS}" xmlns:a="urn:extension" rot="60"><d:off x="1" y="2"/><d:ext cx="3" cy="4"/></d:xfrm></p:spPr>"#
+            ),
+            format!(r#"<p:spPr xmlns="{A_NS}" xmlns:a="urn:extension"><xfrm/></p:spPr>"#),
+            r#"<p:spPr xmlns:a="urn:extension"/>"#.to_owned(),
+        ] {
+            let mut deck = Fixture::standard();
+            let shape = slide_shape(2, BODY).replace("<p:spPr/>", &props);
+            add_shape(&mut deck, LAYOUT_PART, &shape);
+            deck.set(SLIDE, one_shape(BODY, "<a:p/>"));
+            let mut doc = editable(deck.bytes());
+            let geometry = Geometry::new(11, 22, 333, 444);
+            doc.set_placeholder_geometry(LAYOUT_PART, PlaceholderRef::by_idx(7), geometry)
+                .expect("edit geometry");
+            let reopened = editable(doc.to_bytes().expect("save"));
+            let body = reopened
+                .resolve_slide_element(FIRST, ObjectId(2))
+                .expect("body");
+            assert_eq!(body.geometry, geometry);
+            assert_eq!(body.geometry_source, ResolutionSource::LayoutPlaceholder);
         }
     }
 
@@ -2727,14 +2775,45 @@ mod tests {
     }
 
     #[test]
-    fn unbinding_keeps_inherited_title_style_and_local_runs_on_reopen() {
-        let mut deck = Fixture::standard();
-        deck.set(BLANK, deck.text(LAYOUT_PART));
-        deck.set(
-            "ppt/slideLayouts/_rels/slideLayout2.xml.rels",
-            deck.text("ppt/slideLayouts/_rels/slideLayout1.xml.rels"),
+    fn unbinding_preserves_synthesized_bounds_and_only_falls_back_for_orphans() {
+        let object = r#"<p:ph type="obj" idx="7"/>"#;
+        let master = slide_shape(2, r#"<p:ph type="body" idx="1"/>"#).replace(
+            "<p:spPr/>",
+            r#"<p:spPr><a:xfrm><a:off x="11" y="22"/><a:ext cx="333" cy="444"/></a:xfrm></p:spPr>"#,
         );
-        deck.replace(CONTENT_TYPES_PART, "</Types>", r#"<Override PartName="/ppt/slideLayouts/slideLayout2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/></Types>"#);
+        for bound in [true, false] {
+            let mut deck = deck_with_blank_layout();
+            add_shape(&mut deck, MASTER_PART, &master);
+            if bound {
+                add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, object));
+            }
+            let slide = one_shape(object, "<a:p/>").replace(
+                "<p:spPr/>",
+                &format!(r#"<p:spPr><d:xfrm xmlns:d="{A_NS}" xmlns:a="urn:extension"/></p:spPr>"#),
+            );
+            deck.set(SLIDE, slide);
+            let mut doc = editable(deck.bytes());
+            let expected = if bound {
+                let before = doc.resolve_slide_element(FIRST, ObjectId(2)).expect("object");
+                assert_eq!(before.geometry, Geometry::new(0, 0, 12_192_000, 6_858_000));
+                before.geometry
+            } else {
+                Geometry::new(11, 22, 333, 444)
+            };
+            doc.reapply_layout(FIRST, BLANK).expect("unbind");
+            let reopened = editable(doc.to_bytes().expect("save"));
+            let after = reopened
+                .resolve_slide_element(FIRST, ObjectId(2))
+                .expect("shape");
+            assert_eq!(after.placeholder, None);
+            assert_eq!(after.geometry, expected);
+            assert_eq!(after.geometry_source, ResolutionSource::SlideElement);
+        }
+    }
+
+    #[test]
+    fn unbinding_keeps_inherited_title_style_and_local_runs_on_reopen() {
+        let mut deck = deck_with_blank_layout();
         let title = r#"<p:ph type="title"/>"#;
         let layout = slide_shape(2, title).replace("</p:sp>", r#"<p:txBody><a:bodyPr/><a:lstStyle>
           <a:lvl1pPr><a:defRPr sz="3600" b="1" i="1"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
@@ -2769,9 +2848,60 @@ mod tests {
     }
 
     #[test]
+    fn identity_hsl_keeps_scheme_tint_and_shade_live() {
+        for (op, red, blue) in [("tint", "FF8080", "8080FF"), ("shade", "800000", "000080")] {
+            let mut deck = Fixture::standard();
+            deck.replace(THEME_PART, r#"val="2563EB""#, r#"val="FF0000""#);
+            deck.replace(
+                MASTER_PART,
+                r#"<a:schemeClr val="bg1"/>"#,
+                &format!(
+                    r#"<a:schemeClr val="accent1"><a:lumOff val="0"/><a:{op} val="50000"/>
+                    <a:lumMod val="100000"/><a:satMod val="100000"/></a:schemeClr>"#
+                ),
+            );
+            let mut engine = extract_engine(&deck.entries).expect("background");
+            let background = |engine: &InheritanceEngine| {
+                engine
+                    .resolve_background(FIRST)
+                    .expect("color")
+                    .color
+                    .to_hex_rgb()
+            };
+            assert_eq!(background(&engine), red);
+            engine
+                .set_theme_color(ThemeId(1), ThemeColorSlot::Accent1, RgbColor::new(0, 0, 255))
+                .expect("switch accent");
+            assert_eq!(background(&engine), blue);
+        }
+    }
+
+    #[test]
+    fn hsl_groups_preserve_opacity_across_a_shade() {
+        let mut deck = Fixture::standard();
+        deck.replace(
+            MASTER_PART,
+            r#"<a:schemeClr val="bg1"/>"#,
+            r#"<a:schemeClr val="dk1"><a:alpha val="50000"/><a:lumOff val="50000"/>
+            <a:shade val="50000"/><a:alphaMod val="50000"/><a:lumMod val="50000"/></a:schemeClr>"#,
+        );
+        let engine = extract_engine(&deck.entries).expect("background");
+        let color = engine.resolve_background(FIRST).expect("color").color;
+        assert_eq!(color.to_hex_rgb(), "202020");
+        assert_eq!(color.alpha, 64);
+    }
+
+    #[test]
     fn ordered_hsl_operations_and_indexed_background_fills() {
         for (idx, color, ops, expected) in [
             (1001, "lt1", r#"<a:lumMod val="50000"/>"#, "808080"),
+            (
+                1001,
+                "dk1",
+                r#"<a:tint val="50000"/><a:lumMod val="50000"/>"#,
+                "404040",
+            ),
+            (1003, "lt1", r#"<a:lumMod val="50000"/>"#, "404040"),
             (
                 1001,
                 "dk1",
