@@ -114,29 +114,48 @@ struct Identity {
 
 impl Identity {
     fn direct(user: &UserPrincipal) -> Option<Self> {
-        if user.is_guest()
-            || user.impersonator().is_some()
-            || user.agent_grant_id().is_some()
-            || user.generation() == Generation(0)
+        let subject = (user.user(), user.generation());
+        let delegation = (user.impersonator(), user.agent_grant_id());
+        Self::validate_user(subject, user.domain_id(), user.is_guest(), delegation)
+    }
+
+    fn validate_user(
+        (actor, generation): (ActorId, Generation),
+        domain_id: Option<i64>,
+        is_guest: bool,
+        (impersonator, agent_grant_id): (Option<ActorId>, Option<&str>),
+    ) -> Option<Self> {
+        if is_guest
+            || impersonator.is_some()
+            || agent_grant_id.is_some()
+            || generation == Generation(0)
         {
             return None;
         }
         Some(Self {
-            tenant_id: user.domain_id().filter(|id| *id > 0)?,
-            actor: user.user(),
-            generation: user.generation(),
+            tenant_id: domain_id.filter(|id| *id > 0)?,
+            actor,
+            generation,
         })
     }
 
-    fn approver(user: &UserPrincipal, admin: &AdminPrincipal) -> Option<Self> {
-        let identity = Self::direct(user)?;
-        if admin.actor() != identity.actor || admin.generation() != identity.generation {
+    fn approver((user, admin): (&UserPrincipal, &AdminPrincipal)) -> Option<Self> {
+        let subject = (admin.actor(), admin.generation());
+        Self::validate_admin(Self::direct(user), subject, |required| {
+            admin.require_global_permission(required).is_ok()
+        })
+    }
+
+    fn validate_admin(
+        direct: Option<Self>,
+        (actor, generation): (ActorId, Generation),
+        has_global_permission: impl FnOnce(&[&str]) -> bool,
+    ) -> Option<Self> {
+        let identity = direct?;
+        if actor != identity.actor || generation != identity.generation {
             return None;
         }
-        admin
-            .require_global_permission(&["access.policy_write"])
-            .ok()?;
-        Some(identity)
+        has_global_permission(&["access.policy_write"]).then_some(identity)
     }
 }
 
@@ -159,7 +178,7 @@ impl Evidence {
             scope,
             observed_sha256,
             owner: owner.and_then(Identity::direct),
-            approver: approver.and_then(|(user, admin)| Identity::approver(user, admin)),
+            approver: approver.and_then(Identity::approver),
         }
     }
 }
@@ -196,6 +215,10 @@ impl Guard {
     /// Observe policy changes between attempts. A matching revocation takes precedence
     /// over missing evidence and bad clocks. Only classify checks the actual artifact.
     pub fn observe(&mut self, policy: Policy, now: i64) -> Result<(), Denial> {
+        self.observe_approval(policy, now).map(|_| ())
+    }
+
+    fn observe_approval(&mut self, policy: Policy, now: i64) -> Result<Approval, Denial> {
         if policy.scope() != self.scope {
             return Err(Denial::ScopeMismatch);
         }
@@ -218,7 +241,7 @@ impl Guard {
                 return if now < a.approved_at {
                     Err(Denial::NotYetValid)
                 } else {
-                    Ok(())
+                    Ok(a)
                 };
             }
         };
@@ -234,10 +257,7 @@ impl Guard {
         evidence: Evidence,
         now: i64,
     ) -> Result<Audit, Denial> {
-        self.observe(policy, now)?;
-        let State::Approved(approval) = self.state else {
-            return Err(Denial::Unapproved);
-        };
+        let approval = self.observe_approval(policy, now)?;
         if evidence.scope != self.scope {
             return Err(Denial::ScopeMismatch);
         }
@@ -468,6 +488,68 @@ mod tests {
                 guard.classify(approved(), evidence(), NOW),
                 Ok(Audit::ConnectorReview)
             );
+        }
+    }
+
+    #[test]
+    fn direct_user_requires_a_positive_domain_and_live_generation() {
+        let owner = (scope().owner_id, scope().owner_generation);
+        let direct =
+            |subject, domain| Identity::validate_user(subject, domain, false, (None, None));
+        assert!(direct(owner, Some(1)) == evidence().owner);
+        for domain in [None, Some(0), Some(-1), Some(i64::MIN)] {
+            assert!(direct(owner, domain).is_none(), "domain {domain:?}");
+        }
+        assert!(direct((owner.0, Generation(0)), Some(1)).is_none());
+    }
+
+    #[test]
+    fn direct_user_rejects_guests_impersonation_and_agent_grants_independently() {
+        let owner = (scope().owner_id, scope().owner_generation);
+        let domain = Some(scope().tenant_id);
+        assert!(Identity::validate_user(owner, domain, true, (None, None)).is_none());
+        assert!(Identity::validate_user(owner, domain, false, (Some(actor(9)), None)).is_none());
+        for grant in ["grant-1", ""] {
+            assert!(Identity::validate_user(owner, domain, false, (None, Some(grant))).is_none());
+        }
+    }
+
+    #[test]
+    fn admin_grants_cannot_replace_a_direct_user_or_cross_actor_or_generation() {
+        let admin = (approval().approver_id, approval().approver_generation);
+        let user = Identity::validate_user(admin, Some(scope().tenant_id), false, (None, None));
+        assert!(user == evidence().approver);
+        for (direct, subject) in [
+            (None, admin),
+            (user, (actor(9), admin.1)),
+            (user, (admin.0, Generation(9))),
+        ] {
+            let mut checked = false;
+            let identity = Identity::validate_admin(direct, subject, |_| {
+                checked = true;
+                true
+            });
+            assert!(identity.is_none());
+            assert!(!checked);
+        }
+    }
+
+    #[test]
+    fn matching_admin_requires_global_policy_write_on_every_attempt() {
+        let admin = (approval().approver_id, approval().approver_generation);
+        let mut guard = guard();
+        for granted in [true, false, true] {
+            let mut attempt = evidence();
+            attempt.approver = Identity::validate_admin(attempt.approver, admin, |required| {
+                assert_eq!(required, &["access.policy_write"]);
+                granted
+            });
+            let expected = if granted {
+                Ok(Audit::ConnectorReview)
+            } else {
+                Err(Denial::ApproverDenied)
+            };
+            assert_eq!(guard.classify(approved(), attempt, NOW), expected);
         }
     }
 
