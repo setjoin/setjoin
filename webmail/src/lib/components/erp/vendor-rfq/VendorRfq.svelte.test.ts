@@ -205,7 +205,12 @@ describe('VendorRfq', () => {
 		expect(live).toHaveTextContent('访问权限已撤销。');
 		setLocale('de');
 		await tick();
-		expect(live).toHaveTextContent('Der Zugriff wurde entzogen.');
+		const panel = region('Angebotsanfrage');
+		expect(live).toHaveTextContent(/^Der Zugriff wurde entzogen\.$/);
+		expect(panel).not.toHaveTextContent('Bitte prüfen Sie jedes Angebot');
+		await rerender(props());
+		expect(panel).toHaveTextContent('Bitte prüfen Sie jedes Angebot. Der Zuschlag erfolgt nicht automatisch.');
+		expect(panel).not.toHaveTextContent('Der Zugriff wurde entzogen.');
 	});
 
 	it('excludes revoked vendors from metadata, search and counts while retaining authorized bids', async () => {

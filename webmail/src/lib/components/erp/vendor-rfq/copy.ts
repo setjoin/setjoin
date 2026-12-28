@@ -62,7 +62,7 @@ export const copy = {
 	de: {
 		title: 'Angebotsanfrage',
 		unavailable: 'Die Anfrage ist nicht verfügbar. Bitte prüfen Sie das aktive Unternehmen und die Anfragedaten.',
-		revoked: 'Der Zugriff wurde entzogen.'
+		revoked: 'Der Zugriff wurde entzogen.',
 		guidance: 'Bitte prüfen Sie jedes Angebot. Der Zuschlag erfolgt nicht automatisch.',
 		asOf: 'Stichtag',
 		search: 'Lieferanten nach Name, ID oder Kontakt filtern',
