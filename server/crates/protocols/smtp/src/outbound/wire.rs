@@ -58,7 +58,14 @@ pub(super) struct Reply {
     pub code: i32,
     pub text: String,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Disposition {
+    Retry,
+    Interrupted,
+    Uncertain,
+}
 pub(super) struct Failure {
+    pub disposition: Disposition,
     pub tls: bool,
     pub code: i32,
     pub text: String,
@@ -67,6 +74,7 @@ pub(super) struct Failure {
 impl From<String> for Failure {
     fn from(error: String) -> Self {
         Self {
+            disposition: Disposition::Retry,
             tls: false,
             code: 0,
             text: String::new(),
@@ -83,6 +91,7 @@ fn code(text: &str) -> i32 {
 }
 fn refused(kind: &str, text: String, tls: bool) -> Failure {
     Failure {
+        disposition: Disposition::Retry,
         tls,
         code: code(&text),
         error: format!("{kind}: {text}"),
@@ -106,6 +115,11 @@ struct Transfer {
     binary: bool,
     eight_bit: bool,
     smtp_utf8: bool,
+}
+
+pub(super) enum Body<'a> {
+    Data(Vec<u8>),
+    Bdat(&'a [u8]),
 }
 
 impl Transfer {
@@ -437,6 +451,7 @@ impl Session {
         self.tls = true;
         self.ehlo(hostname).await.map_err(|e| {
             UpgradeError::PostTlsEhlo(Failure {
+                disposition: Disposition::Retry,
                 tls: true,
                 code: 0,
                 text: String::new(),
@@ -450,7 +465,20 @@ impl Session {
         })?;
         Ok(self)
     }
-    pub async fn send(&mut self, from: &str, to: &str, raw: &[u8]) -> Result<Reply, Failure> {
+    #[cfg(test)]
+    async fn send(&mut self, from: &str, to: &str, raw: &[u8]) -> Result<Reply, Failure> {
+        let body = self.envelope(from, to, raw).await?;
+        self.transfer(body).await
+    }
+
+    // No message body or BDAT command may leave this method. The caller
+    // must first commit an in-flight marker for this recipient position.
+    pub(super) async fn envelope<'a>(
+        &mut self,
+        from: &str,
+        to: &str,
+        raw: &'a [u8],
+    ) -> Result<Body<'a>, Failure> {
         for address in [from, to] {
             if let Some(byte) = address.bytes().find(|c| *c < 0x20 || *c == 0x7f) {
                 return Err(format!(
@@ -498,13 +526,8 @@ impl Session {
             return Err(refused("rcpt to rejected", line, self.tls));
         }
         self.deadline = tokio::time::Instant::now() + self.data_timeout;
-        let frame;
-        let body = if transfer.binary {
-            // RFC 3030: no 354 exchange, dot stuffing or trailing delimiter.
-            self.write_command(&format!("BDAT {} LAST", raw.len()))
-                .await
-                .map_err(|e| format!("bdat: {e}"))?;
-            raw
+        if transfer.binary {
+            Ok(Body::Bdat(raw))
         } else {
             self.write_command("DATA")
                 .await
@@ -516,8 +539,31 @@ impl Session {
             if code(&line) != 354 {
                 return Err(refused("data rejected", line, self.tls));
             }
-            frame = crate::mail_auth::outbound_data_frame(raw);
-            &frame
+            Ok(Body::Data(crate::mail_auth::outbound_data_frame(raw)))
+        }
+    }
+
+    pub(super) async fn transfer(&mut self, body: Body<'_>) -> Result<Reply, Failure> {
+        let result = self.write_body(body).await;
+        result.map_err(|mut e| {
+            // Only a complete negative final response proves nonacceptance.
+            if !(400..600).contains(&e.code) {
+                e.disposition = Disposition::Uncertain;
+            }
+            e
+        })
+    }
+
+    async fn write_body(&mut self, body: Body<'_>) -> Result<Reply, Failure> {
+        let body = match &body {
+            Body::Data(frame) => frame.as_slice(),
+            Body::Bdat(raw) => {
+                // RFC 3030: no 354 exchange, dot stuffing or trailing delimiter.
+                self.write_command(&format!("BDAT {} LAST", raw.len()))
+                    .await
+                    .map_err(|e| format!("bdat: {e}"))?;
+                *raw
+            }
         };
         tokio::time::timeout_at(self.deadline, self.io.write_all(body))
             .await
@@ -791,7 +837,10 @@ mod tests {
         .await;
         session.ehlo("mail.test").await.unwrap();
         let result = session.send("", "b@mx.test", b"\r\n\0").await;
-        assert!(matches!(result, Err(e) if e.code == 0 && e.error == "delivery response: EOF"));
+        assert!(
+            matches!(result, Err(e) if e.code == 0 && e.error == "delivery response: EOF"
+            && e.disposition == Disposition::Uncertain)
+        );
     }
 
     #[tokio::test]
@@ -886,8 +935,25 @@ mod tests {
             let (mut session, _peer) = scripted(replies.as_bytes()).await;
             let result = session.send("", "b@mx.test", b"\r\n").await;
             assert!(
-                matches!(result, Err(e) if e.code == 0 && e.error.starts_with("delivery response:"))
+                matches!(result, Err(e) if e.code == 0 && e.error.starts_with("delivery response:")
+                    && e.disposition == Disposition::Uncertain)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_complete_negative_finals_permit_another_exchange() {
+        for (last, retry) in [
+            ("451 retry later\r\n", true),
+            ("554 not accepted\r\n", true),
+            ("251 unexpected\r\n", false),
+            ("354 unexpected\r\n", false),
+            ("450-incomplete\r\n", false),
+        ] {
+            let replies = format!("250 ok\r\n250 ok\r\n354 go\r\n{last}");
+            let (mut session, _peer) = scripted(replies.as_bytes()).await;
+            let result = session.send("", "b@mx.test", b"\r\n").await;
+            assert!(matches!(result, Err(e) if (e.disposition == Disposition::Retry) == retry));
         }
     }
 

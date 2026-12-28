@@ -1,6 +1,9 @@
 //! Real queue ticks against a loopback SMTP peer and persisted attempts.
 use crate::{commit::CommitCut, support};
 use support::replay;
+#[path = "outbound_vacation.rs"]
+mod vacation;
+
 #[tokio::test]
 async fn a_second_tick_does_not_duplicate_delivery() {
     replay(
@@ -70,7 +73,7 @@ async fn envelope_controls_are_rejected_before_any_mail_command() {
 }
 
 #[tokio::test]
-async fn remote_command_and_data_timeouts_defer_the_queue() {
+async fn timeouts_defer_only_before_the_message_body() {
     let corpus = include_str!("../oracle/outbound-timeout-requests.json");
     for case in support::cases(corpus, 4) {
         tokio::time::timeout(
@@ -144,7 +147,7 @@ async fn concurrent_ticks_can_only_claim_the_same_queue_version_once() {
 }
 
 #[tokio::test]
-async fn refused_settlement_commit_defers_without_an_orphan_receipt_or_trace() {
+async fn refused_settlement_retains_checkpoints_without_an_orphan_receipt_or_trace() {
     let mut cases = support::cases(include_str!("../oracle/outbound-requests.json"), 1);
     let case = &mut cases[0];
     case["name"] = "receipt-commit-refused".into();
@@ -344,7 +347,13 @@ async fn partial_delivery(scenario: Settlement) {
             .batch_execute("BEGIN; SELECT FROM outbound_queue WHERE id=9350011 FOR UPDATE")
             .await
             .unwrap();
-        let tasks = [worker.clone(), worker.clone()]
+        let contender = Arc::new(OutboundWorker::new(
+            WorkerPool::from_dsn(db.worker_dsn(), 1).unwrap(),
+            Arc::new(NoRaw),
+            Arc::new(StaticNet(addr)),
+            "competitor.local".into(),
+        ));
+        let tasks = [worker.clone(), contender]
             .map(|worker| tokio::spawn(async move { worker.tick().await }));
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -407,41 +416,50 @@ async fn partial_delivery(scenario: Settlement) {
         .expect("the wire cut must intercept settlement COMMIT");
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
-    let row = owner
-        .query_one(
-            "SELECT status, rcpt_addrs, attempt_count, last_error FROM outbound_queue WHERE id=9350011",
-            &[],
-        )
-        .await
-        .unwrap();
     if !lookup_available {
         worker.tick().await.unwrap();
-        worker.close().await;
-        server.abort();
-        let (_, stop, task, _) = proxy.unwrap();
-        stop.send(true).unwrap();
-        task.await.unwrap();
+        let row = owner
+            .query_one(
+                "SELECT status, rcpt_addrs, attempt_count FROM outbound_queue WHERE id=9350011",
+                &[],
+            )
+            .await
+            .unwrap();
         assert_eq!(
             row.get::<_, String>(0),
             "sending",
             "stay unconfirmed until recovery"
         );
         assert_eq!(row.get::<_, i32>(2), 0);
+        assert_eq!(
+            row.get::<_, Vec<String>>(1),
+            ["one@dest.test", "two@dest.test"]
+        );
         assert_eq!(crate::smtp_receipts(&owner, "outbound").await, before);
         assert_eq!(seen_rcpts.lock().unwrap().len(), 2);
         owner
-            .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+            .batch_execute(
+                "UPDATE smtp_outbound_claims SET claimed_at=now()-interval '6 minutes',
+                lease_until=now()-interval '1 second' WHERE queue_id=9350011",
+            )
             .await
             .unwrap();
-        return;
+        worker.tick().await.unwrap();
+        assert_eq!(seen_rcpts.lock().unwrap().len(), 2, "recovery is local");
     }
+    let row = owner.query_one(
+        "SELECT status, rcpt_addrs, attempt_count, last_error FROM outbound_queue WHERE id=9350011",
+        &[],
+    ).await.unwrap();
     assert_eq!(row.get::<_, String>(0), "deferred");
     assert_eq!(row.get::<_, Vec<String>>(1), vec!["one@dest.test"]);
     assert_eq!(row.get::<_, i32>(2), 1);
-    assert!(row
-        .get::<_, Option<String>>(3)
-        .unwrap_or_default()
-        .starts_with("partial delivery (1/2 failed): "));
+    let reason = row.get::<_, String>(3);
+    if lookup_available {
+        assert!(reason.starts_with("partial delivery (1/2 failed): "));
+    } else {
+        assert_eq!(reason, "SMTP worker interrupted during delivery");
+    }
 
     assert_eq!(
         crate::smtp_receipts(&owner, "outbound").await - before,

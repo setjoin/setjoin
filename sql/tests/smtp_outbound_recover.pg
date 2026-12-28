@@ -1,0 +1,115 @@
+-- Durable ownership, crash recovery, and negative delivery evidence.
+BEGIN;
+SELECT plan(43);
+SELECT mk_account('smtp-recover') AS mailbox \gset
+SELECT mk_account('smtp-recover-other') AS other \gset
+INSERT INTO outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,mailbox_id,queued_at)
+VALUES ('<smtp-lease@test>','sender@local.test',ARRAY['a@dest.test','b@dest.test','b@dest.test'],
+        E'body\r\n',:mailbox,now()-interval '1 day')
+RETURNING id AS q \gset
+SELECT drain_outbound_hot() AS drained \gset
+SELECT xmin::text AS selected FROM outbound_queue WHERE id=:q AND mailbox_id=:mailbox \gset
+SELECT is((SELECT raw_ref FROM outbound_queue WHERE id=:q AND mailbox_id=:mailbox), E'body\r\n',
+          'positional hot drain preserves the raw reference');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is_empty(format('SELECT FROM smtp_outbound_claim(%s,%s,0,%L)', :q,:other,:'selected'),
+          'a foreign mailbox cannot claim a queue row');
+SELECT is_empty(format('SELECT FROM smtp_outbound_claim(%s,%s,0,%L)', :q,:mailbox,'wrong'),
+          'a stale selected version cannot start delivery');
+SELECT claim FROM smtp_outbound_claim(:q,:mailbox,0,:'selected') \gset
+SELECT is_empty(format('SELECT FROM smtp_outbound_claim(%s,%s,0,%L)', :q,:mailbox,:'selected'),
+          'a second worker cannot claim the sending row');
+SELECT ok((SELECT claimed_at <= clock_timestamp() AND lease_until > clock_timestamp()
+             AND accepted=ARRAY[false,false,false] AND in_flight IS NULL
+             AND token::text=:'claim' AND attempt=0 FROM smtp_outbound_claims
+           WHERE queue_id=:q AND mailbox_id=:mailbox), 'a claim uses the current time and a fresh token');
+SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL), 0, 'old queue age never expires a live lease');
+SELECT is((startup_recovery()->>'reset_outbound_queue')::integer, 0,
+          'startup preserves live ownership even on an old queued message');
+SELECT is(smtp_outbound_recover(:q,:other,0,:'claim'),0,'foreign release is rejected');
+SELECT is(smtp_outbound_recover(:q,:mailbox,1,:'claim'),0,'wrong-attempt release is rejected');
+SELECT is(smtp_outbound_recover(NULL,:mailbox,0,:'claim'),0,'a malformed release cannot trigger recovery');
+SELECT ok(NOT smtp_outbound_progress(:q,:other,0,:'claim','renew',NULL,NULL),
+          'foreign renewal cannot extend a claim');
+SELECT ok(NOT smtp_outbound_progress(:q,:mailbox,0,:'claim','begin',4,NULL),
+          'recipient position cannot exceed the stored envelope');
+SELECT ok(NOT smtp_outbound_progress(:q,:mailbox,0,:'claim','accepted',1,'mx.test'),
+          'an unstarted recipient cannot be marked accepted');
+UPDATE smtp_outbound_claims SET lease_until = clock_timestamp()+interval '30 seconds'
+ WHERE queue_id=:q AND mailbox_id=:mailbox;
+SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'claim','renew',NULL,NULL),
+          'heartbeat refreshes a live claim');
+SELECT ok((SELECT lease_until > clock_timestamp()+interval '4 minutes' AND token::text=:'claim'
+             FROM smtp_outbound_claims WHERE queue_id=:q AND mailbox_id=:mailbox),
+          'renewal does not change token identity');
+SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'claim','begin',1,NULL),
+          'commit the marker before any body write');
+SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'claim','unsent',1,NULL),
+          'shutdown before the first write can withdraw that marker');
+SELECT is(smtp_outbound_recover(:q,:mailbox,0,:'claim'),1,'owner releases a pre-transfer cancellation');
+SELECT ok((SELECT status='pending' AND attempt_count=0 AND next_attempt_at<=now()
+             FROM outbound_queue WHERE id=:q AND mailbox_id=:mailbox),
+          'releasing before transfer does not consume a retry');
+SELECT xmin::text AS selected FROM outbound_queue WHERE id=:q AND mailbox_id=:mailbox \gset
+SELECT claim AS next_claim FROM smtp_outbound_claim(:q,:mailbox,0,:'selected') \gset
+SELECT isnt(:'claim'::text,:'next_claim'::text,'same-attempt reacquisition rotates the claim token');
+SELECT is(smtp_outbound_recover(:q,:mailbox,0,:'claim'),0,'an old owner cannot release its successor');
+SELECT ok(NOT smtp_outbound_progress(:q,:mailbox,0,:'claim','begin',1,NULL),
+          'an old owner cannot open the body after release');
+SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'next_claim','begin',1,NULL),
+          'the current owner opens a body');
+SELECT ok(NOT smtp_outbound_progress(:q,:mailbox,0,:'next_claim','begin',2,NULL),
+          'one transfer at a time per lease');
+SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'next_claim','refused',1,NULL),
+          'a complete final refusal permits another MX');
+SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'next_claim','begin',2,NULL),
+          'start the next recipient');
+SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'next_claim','accepted',2,'mx.dest.test'),
+          'persist a final 250 by position before moving on');
+SELECT ok(NOT smtp_outbound_progress(:q,:mailbox,0,:'next_claim','begin',2,NULL),
+          'cannot start an accepted position again');
+SELECT throws_ok(format(
+          $$SELECT smtp_outbound_settle(%s,%s,0,%L,ARRAY[false,false,false],NULL,'defer')$$,
+          :q,:mailbox,:'next_claim'),'BZ301','Invalid SMTP settlement',
+          'a false decision cannot put a confirmed recipient back on the queue');
+SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'next_claim','begin',3,NULL),
+          'the duplicate address is a distinct position');
+UPDATE smtp_outbound_claims SET claimed_at=now()-interval '6 minutes',lease_until=now()-interval '1 second'
+ WHERE queue_id=:q AND mailbox_id=:mailbox;
+SELECT ok(NOT smtp_outbound_progress(:q,:mailbox,0,:'next_claim','renew',NULL,NULL),
+          'a worker cannot revive an expired lease');
+SELECT is(smtp_outbound_settle(:q,:mailbox,0,:'next_claim',ARRAY[false,true,false],
+          'mx.dest.test','retry'), NULL::uuid,'expired ownership cannot settle');
+SELECT count(*) AS receipts FROM rust_operation_receipts WHERE family='smtp' AND command='outbound' \gset
+SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL),1,'the periodic sweep consumes the expired claim');
+SELECT ok((SELECT status='uncertain' AND attempt_count=1 AND delivered_at IS NULL
+            AND rcpt_addrs=ARRAY['a@dest.test','b@dest.test']
+            AND last_error='SMTP delivery uncertain at remaining recipient 2. Manual reconciliation required.'
+            FROM outbound_queue WHERE id=:q AND mailbox_id=:mailbox),
+          'retain the unconfirmed copy and visibly hold the uncertain position');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
+          :receipts::bigint+1,'recovery records the accepted subset exactly once');
+SELECT is((SELECT array_agg(event||' '||rcpt_addr) FROM message_trace WHERE message_id='<smtp-lease@test>'),
+          ARRAY['delivered b@dest.test'],'no false bounce trace for the unknown copy');
+SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL),0,'repeat recovery has no work to replay');
+SELECT ok(NOT rust_mailsec_queue_retry(:q), 'administrator force-retry excludes uncertain delivery');
+SELECT throws_ok(format('UPDATE outbound_queue SET status=''pending'' WHERE id=%s',:q),
+          'BZ012',NULL,'a terminal unknown delivery cannot be requeued directly');
+RESET ROLE;
+SELECT is((SELECT status FROM queue_status_normalized WHERE queue='outbound' AND id=:'q' AND normalized='dead'),
+          'uncertain','the jobs attention view preserves the actual uncertain status');
+
+-- Even legacy rows queued seconds ago are found without another restart.
+INSERT INTO outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status)
+SELECT format('<legacy-%s@test>',s),'sender@local.test',ARRAY['to@dest.test'],'raw','sending'
+  FROM generate_series(1,35) s;
+SET LOCAL ROLE setjoin_worker;
+SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL),32,'a sweep locks and repairs only a bounded batch');
+SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL),3,'the next sweep drains the remainder');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id LIKE '<legacy-%@test>'
+           AND status='uncertain' AND attempt_count=0),35::bigint,
+          'all missing-claim senders are held without automatic replay');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

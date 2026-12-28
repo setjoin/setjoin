@@ -1,4 +1,4 @@
--- startup_recovery(): called by the Go gateway before it accepts connections.
+-- startup_recovery(): called with the worker credential before accepting connections.
 -- Detects and repairs any state left in inconsistent form by a crash or power loss.
 -- Returns a JSON summary of what was fixed so the gateway can alert admins.
 CREATE OR REPLACE FUNCTION startup_recovery() RETURNS JSONB AS $$
@@ -8,14 +8,9 @@ DECLARE
   v_row_count      INT;
   v_summary        JSONB;
 BEGIN
-  -- 1. Reset outbound queue items stuck in 'sending' for more than 5 minutes.
-  --    These were mid-delivery when the crash happened. Reset to 'pending' so
-  --    the delivery worker retries them.
-  UPDATE outbound_queue
-  SET status = 'pending', last_error = 'reset by startup_recovery after crash'
-  WHERE status = 'sending'
-    AND queued_at < now() - interval '5 minutes';
-  GET DIAGNOSTICS v_reset_queue = ROW_COUNT;
+  -- 1. The periodic worker runs the same bounded recovery. Queue age
+  --    says nothing about who owns a delivery or whether it reached the MX.
+  v_reset_queue := public.smtp_outbound_recover(NULL, NULL, NULL, NULL);
 
   -- 2. Sessions table is unlogged so it was already cleared on restart — nothing to do.
 

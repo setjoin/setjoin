@@ -60,8 +60,10 @@ CREATE TEMP TABLE _recovery AS SELECT startup_recovery() AS summary;
 
 SELECT ok(
   EXISTS (SELECT 1 FROM outbound_queue
-          WHERE status = 'pending' AND last_error LIKE '%startup_recovery%'),
-  'startup_recovery resets stuck queue items');
+          WHERE message_id = '<stuck@test>' AND status = 'uncertain'
+            AND last_error = 'SMTP delivery uncertain without a matching claim. Manual reconciliation required.'
+            AND delivered_at IS NULL AND attempt_count = 0),
+  'startup_recovery holds legacy sending rows without inventing a failure or replay');
 
 -- The Inbox *tag* counters were repaired from message_tags (step 3b).
 SELECT is(

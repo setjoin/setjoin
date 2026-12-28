@@ -222,19 +222,14 @@ impl Plan {
         let total = job.to.len();
         let failures = remaining.len();
         if let Some((address, host)) = first {
-            if name == "receipt-commit-refused" {
-                self.failed(
-                    job,
-                    &job.to,
-                    "failed to mark delivered: db error (SQLSTATE 23514)",
-                );
-                return;
-            }
             if matches!(
                 name,
-                "trace-connection-lost" | "delivered-update-connection-lost"
+                "trace-connection-lost"
+                    | "delivered-update-connection-lost"
+                    | "receipt-commit-refused"
             ) {
-                self.failed(job, &job.to, "failed to mark delivered: ");
+                self.queue.push(json!({"id":job.id,"status":"sending","rcpt_addrs":job.to,
+                    "attempt_count":job.attempts,"last_error":null,"delivered":false,"backoff_minutes":null}));
                 return;
             }
             self.traces.push(json!({"message_id":job.message_id,"from_addr":job.from,"event":"delivered","rcpt_addr":address,"remote_host":host,
@@ -248,6 +243,11 @@ impl Plan {
                     &format!("partial delivery ({failures}/{total} failed): {reason}"),
                 );
             }
+        } else if name == "timeout-final" {
+            self.queue.push(json!({"id":job.id,"status":"uncertain","rcpt_addrs":job.to,
+                "attempt_count":job.attempts+1,
+                "last_error":"SMTP delivery uncertain at remaining recipient 1. Manual reconciliation required.",
+                "delivered":false,"backoff_minutes":null}));
         } else {
             self.failed(job, &job.to, &format!("all recipients failed: {reason}"));
         }
@@ -458,8 +458,6 @@ impl Plan {
                     | "unwrap-unknown-inert"
                     | "unwrap-unknown-markup"
                     | "sending-connection-lost"
-                    | "trace-connection-lost"
-                    | "delivered-update-connection-lost"
             ) {
                 let error = row.as_object_mut().unwrap().remove("last_error").unwrap();
                 let prefix = expected

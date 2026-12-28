@@ -186,7 +186,7 @@ fn distinct_owner_is_refused_before_any_runtime_work() {
 }
 
 #[test]
-fn one_boot_repairs_crashed_outbound_rows() {
+fn one_boot_holds_legacy_sends_without_replaying_unknown_delivery() {
     let _serial = serial();
     let r = observe(serde_json::json!({"id":"recovery-rows",
         "before":"INSERT INTO outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,queued_at) VALUES ('boot-recovery','boot@example.test',ARRAY['to@example.test'],'fixture','sending',now()-interval '10 minutes')",
@@ -194,7 +194,7 @@ fn one_boot_repairs_crashed_outbound_rows() {
         "effects":"SELECT jsonb_build_object('status',status,'error',last_error) FROM outbound_queue WHERE message_id='boot-recovery'"}));
     assert_eq!(
         r["database"],
-        serde_json::json!({"status":"pending","error":"reset by startup_recovery after crash"})
+        serde_json::json!({"status":"uncertain","error":"SMTP delivery uncertain without a matching claim. Manual reconciliation required."})
     );
     assert!(
         r["events"]

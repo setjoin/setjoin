@@ -6,7 +6,7 @@
 --
 -- Status mapping (per spec F3):
 --   journal_queue:     pending|deferred -> active, failed -> failed, dead -> dead, delivered -> done
---   outbound_queue:    pending|sending|deferred -> active, bounced -> failed, delivered -> done
+--   outbound_queue:    pending|sending|deferred -> active, bounced -> failed, uncertain -> dead, delivered -> done
 --   scheduled_actions: pending|enqueued|processing -> active, failed -> failed, done -> done
 --   bulk_role_jobs:    queued|running -> active, done -> done, error -> failed
 
@@ -39,6 +39,7 @@ CREATE OR REPLACE VIEW queue_status_normalized AS
       WHEN 'sending'   THEN 'active'
       WHEN 'deferred'  THEN 'active'
       WHEN 'bounced'   THEN 'failed'
+      WHEN 'uncertain' THEN 'dead'
       WHEN 'delivered' THEN 'done'
       ELSE 'active'
     END,

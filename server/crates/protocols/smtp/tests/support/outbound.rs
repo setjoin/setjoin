@@ -333,6 +333,57 @@ async fn replay_fixture(
     if let Some(sql) = case["teardown_sql"].as_str().filter(|s| !s.is_empty()) {
         owner.batch_execute(sql).await.unwrap();
     }
+    if matches!(
+        name,
+        "trace-connection-lost" | "delivered-update-connection-lost" | "receipt-commit-refused"
+    ) {
+        // The transaction failed after complete 250 replies. The durable
+        // recipient decisions must survive, with no claim left after recovery.
+        let checkpoint = owner
+            .query_one(
+                "SELECT c.accepted, c.in_flight, c.first_host FROM smtp_outbound_claims c
+             JOIN outbound_queue q ON q.id=c.queue_id AND q.mailbox_id=c.mailbox_id
+             WHERE q.id=9350011 AND q.mailbox_id=9348021 AND q.status='sending'
+               AND c.attempt=q.attempt_count",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.get::<_, Vec<bool>>(0), [true, true]);
+        assert_eq!(checkpoint.get::<_, Option<i32>>(1), None);
+        assert_eq!(checkpoint.get::<_, String>(2), "mx.dest.test.");
+        owner
+            .batch_execute(
+                "UPDATE smtp_outbound_claims SET claimed_at=now()-interval '6 minutes',
+               lease_until=now()-interval '1 second' WHERE queue_id=9350011",
+            )
+            .await
+            .unwrap();
+        // Both peers have shut down. Only a local settlement can succeed.
+        worker.tick().await.unwrap();
+        worker.tick().await.unwrap();
+        let after = contract::observe(&owner, case).await;
+        assert_eq!(after["queue"][0]["status"], "delivered");
+        assert_eq!(after["queue"][0]["attempt_count"], 1);
+        assert_eq!(after["attempts"], observed["attempts"]);
+        assert_eq!(after["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(after["traces"][0]["event"], "delivered");
+        assert_eq!(
+            after["settlements"],
+            observed["settlements"].as_i64().unwrap() + 1
+        );
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM smtp_outbound_claims WHERE queue_id=9350011",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+    }
     owner
         .batch_execute(include_str!("../../oracle/outbound-cleanup.sql"))
         .await

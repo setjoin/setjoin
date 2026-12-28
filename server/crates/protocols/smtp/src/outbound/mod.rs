@@ -6,7 +6,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, sync::Mutex};
+use tokio::{
+    net::TcpStream,
+    sync::{watch, Mutex},
+};
 
 pub const NAME: &str = "outbound-mail";
 pub const INTERVAL: Duration = Duration::from_secs(10);
@@ -31,6 +34,7 @@ pub mod exchange_pipeline;
 pub mod mta_sts_policy;
 mod mtasts;
 pub use mtasts::PolicyFetch;
+mod lease;
 mod network;
 mod pqc_cache;
 pub mod tls_connector_profile;
@@ -38,8 +42,9 @@ pub(crate) mod tlsrpt;
 pub mod transport;
 pub use network::SystemNetwork;
 mod wire;
+use lease::Lease;
 pub use wire::Timeouts;
-use wire::{Failure, Reply, Session, UpgradeError};
+use wire::{Disposition, Failure, Reply, Session, UpgradeError};
 struct Statements {
     db: WorkerPool,
 }
@@ -275,14 +280,14 @@ impl OutboundWorker {
     }
     async fn deliver(
         &self,
+        lease: &mut Lease<'_>,
         host: &str,
-        from: &str,
         to: &str,
         raw: &[u8],
         tls_policy: DeliveryTlsPolicy,
     ) -> Result<Reply, Failure> {
         let policy = if let Some(security) = &self.transport {
-            security.dane_policy(host).await?
+            lease.io(security.dane_policy(host)).await??
         } else {
             None
         };
@@ -306,18 +311,37 @@ impl OutboundWorker {
                     && session.dane_still_matches(host, &self.trust, policy.as_deref()));
             if (session.tls || !require_tls)
                 && dane_ok
-                && session
-                    .command("RSET")
-                    .await
+                && lease
+                    .io(session.command("RSET"))
+                    .await?
                     .is_ok_and(|s| s.starts_with('2'))
             {
-                if let Ok(reply) = session.send(from, to, raw).await {
-                    self.put(host, session).await;
-                    return Ok(reply);
+                match lease.send(&mut session, host, to, raw).await {
+                    Ok(reply) => {
+                        self.put(host, session).await;
+                        return Ok(reply);
+                    }
+                    Err(e) if e.disposition != Disposition::Retry => return Err(e),
+                    Err(_) => {}
                 }
             }
             self.pool.lock().await.remove(host);
         }
+        let mut session = lease
+            .io(self.open_session(host, tls_policy, policy))
+            .await??;
+        let reply = lease.send(&mut session, host, to, raw).await?;
+        self.put(host, session).await;
+        Ok(reply)
+    }
+    async fn open_session(
+        &self,
+        host: &str,
+        tls_policy: DeliveryTlsPolicy,
+        policy: Option<Arc<dane::Policy>>,
+    ) -> Result<Session, Failure> {
+        let dane_required = policy.is_some();
+        let require_tls = tls_policy.require_tls || dane_required;
         let (mut session, has_tls) = self.connect_and_ehlo(host).await?;
         if has_tls && (!tls_policy.skip_tls || dane_required) {
             let use_pqc = self.pqc_enabled && tls_policy.pqc_enabled && !self.is_pqc_skipped(host);
@@ -377,12 +401,19 @@ impl OutboundWorker {
             )
             .into());
         }
-        let reply = session.send(from, to, raw).await.map_err(|mut e| {
-            e.tls = session.tls;
-            e
-        })?;
-        self.put(host, session).await;
-        Ok(reply)
+        Ok(session)
+    }
+    async fn recover(&self) -> Result<(), String> {
+        let rows = crate::worker_query(
+            &self.db,
+            "SELECT public.smtp_outbound_recover(NULL,NULL,NULL,NULL)",
+            &[],
+        )
+        .await?;
+        match rows.as_slice() {
+            [row] if row.try_get::<_, i32>(0).is_ok() => Ok(()),
+            _ => Err("invalid outbound recovery result".into()),
+        }
     }
     async fn pending(&self) -> Result<Vec<Item>, String> {
         self.refresh_transport_features().await;
@@ -419,12 +450,15 @@ impl OutboundWorker {
             .collect()
     }
     pub async fn tick(&self) -> Result<(), String> {
+        self.recover().await?;
         let items = self.pending().await?;
+        let (_stop, shutdown) = watch::channel(false);
         let mut deliveries = FuturesUnordered::new();
         for item in items {
+            let shutdown = shutdown.clone();
             deliveries.push(async move {
                 let _permit = self.permits.acquire().await.map_err(|e| e.to_string())?;
-                self.deliver_item(&Statements::new(self.db.clone()), item)
+                self.deliver_item(&Statements::new(self.db.clone()), item, shutdown)
                     .await;
                 Ok::<_, String>(())
             })
@@ -441,27 +475,60 @@ impl OutboundWorker {
     /// another batch is selected, preserving its twenty-delivery bound.
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) {
         let worker = Arc::new(self);
+        let (cancel, shutdown) = watch::channel(false);
         let mut tasks = tokio::task::JoinSet::new();
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(stop);
         'running: loop {
             tokio::select! {
-                _=&mut stop=>break,
-                _=ticker.tick()=>{
-                    let pending=tokio::select!{_=&mut stop=>break 'running,items=worker.pending()=>items};
-                    let items=match pending{Ok(items)=>items,Err(e)=>{eprintln!("outbound-mail: {e}");continue}};
-                    for item in items {
-                        let permit=tokio::select!{_=&mut stop=>break 'running,permit=worker.permits.clone().acquire_owned()=>permit};
-                        let Ok(permit)=permit else{break 'running};let worker=worker.clone();
-                        tasks.spawn(async move {let _permit=permit;worker.deliver_item(&Statements::new(worker.db.clone()),item).await});
+                biased;
+                _ = &mut stop => break,
+                result = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Err(e)) = result {
+                        eprintln!("outbound-mail: {e}");
                     }
-                },
-                result=tasks.join_next(),if !tasks.is_empty()=>{if let Some(Err(e))=result{eprintln!("outbound-mail: {e}")}}
+                }
+                _ = ticker.tick() => {
+                    if let Err(error) = worker.recover().await {
+                        eprintln!("outbound-mail: recovery failed: {error}");
+                        continue;
+                    }
+                    let pending = tokio::select! {
+                        biased;
+                        _ = &mut stop => break 'running,
+                        items = worker.pending() => items,
+                    };
+                    let items = match pending {
+                        Ok(items) => items,
+                        Err(e) => {
+                            eprintln!("outbound-mail: {e}");
+                            continue;
+                        }
+                    };
+                    for item in items {
+                        let permit = tokio::select! {
+                            biased;
+                            _ = &mut stop => break 'running,
+                            permit = worker.permits.clone().acquire_owned() => permit,
+                        };
+                        let Ok(permit) = permit else { break 'running };
+                        let worker = worker.clone();
+                        let shutdown = shutdown.clone();
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            worker.deliver_item(&Statements::new(worker.db.clone()), item, shutdown).await;
+                        });
+                    }
+                }
             }
         }
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
+        cancel.send_replace(true);
+        while let Some(result) = tasks.join_next().await {
+            if let Err(e) = result {
+                eprintln!("outbound-mail: {e}");
+            }
+        }
         worker.close().await;
     }
     async fn refresh_policy(&self) {
@@ -505,17 +572,14 @@ impl OutboundWorker {
             cached.0 = Instant::now() + Duration::from_secs(300);
         }
     }
-    async fn raw(
+    async fn claim(
         &self,
         connection: &Statements,
         item: &mut Item,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<String>, String> {
         let rows = connection
             .query(
-                "UPDATE outbound_queue SET status='sending' \
-                 WHERE id=$1 AND mailbox_id IS NOT DISTINCT FROM $2 AND attempt_count=$3 \
-                   AND xmin::text=$4 AND status IN ('pending','deferred') AND next_attempt_at<=now() \
-                 RETURNING raw_ref,xmin::text",
+                "SELECT raw_ref,claim FROM public.smtp_outbound_claim($1,$2,$3,$4)",
                 &[
                     (&item.id, Type::INT8),
                     (&item.mailbox, Type::INT8),
@@ -525,28 +589,39 @@ impl OutboundWorker {
             )
             .await
             .map_err(|e| format!("failed to read raw_ref: {e}"))?;
-        let Some(row) = rows.first() else {
-            // A concurrent tick or operator transition owns this row now.
-            return Ok(None);
+        let row = match rows.as_slice() {
+            [] => return Ok(None), // A concurrent tick or operator owns it.
+            [row] => row,
+            _ => return Err("invalid outbound claim result".into()),
         };
         item.version = row.try_get(1).map_err(|e| format!("invalid claim: {e}"))?;
         let raw: String = row
             .try_get(0)
             .map_err(|e| format!("invalid raw_ref: {e}"))?;
+        Ok(Some(raw))
+    }
+    async fn raw(&self, raw: String) -> Result<Vec<u8>, String> {
         if raw.is_empty() {
             return Err("failed to read raw_ref: empty raw_ref".into());
         }
         if raw.contains(['\r', '\n']) {
-            return Ok(Some(raw.into_bytes()));
+            return Ok(raw.into_bytes());
         }
         self.blobs
             .get(&raw)
             .await
-            .map(Some)
             .map_err(|e| format!("failed to read blob content: {e}"))
     }
-    async fn deliver_item(&self, connection: &Statements, mut item: Item) {
-        let raw = match self.raw(connection, &mut item).await {
+    async fn deliver_item(
+        &self,
+        connection: &Statements,
+        mut item: Item,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        if *shutdown.borrow() {
+            return;
+        }
+        let raw_ref = match self.claim(connection, &mut item).await {
             Ok(Some(raw)) => raw,
             Ok(None) => return,
             Err(error) => {
@@ -555,6 +630,15 @@ impl OutboundWorker {
             }
         };
         let item = &item;
+        let mut lease = Lease::new(item, connection, shutdown);
+        let raw = match lease.io(self.raw(raw_ref)).await {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(error)) => {
+                self.failed(connection, item, &error).await;
+                return;
+            }
+            Err(_) => return lease.release().await,
+        };
         let raw = if item.forward_unwrap {
             self.transform
                 .as_ref()
@@ -564,9 +648,20 @@ impl OutboundWorker {
             raw
         };
         let raw = crate::message::strip_bcc_headers(&raw);
-        let raw =
-            crate::mail_auth::sign_outbound(&self.db, &item.from, &raw, item.forward_unwrap).await;
-        let (results, last_error) = self.recipients(item, &raw).await;
+        let Ok(raw) = lease
+            .io(crate::mail_auth::sign_outbound(
+                &self.db,
+                &item.from,
+                &raw,
+                item.forward_unwrap,
+            ))
+            .await
+        else {
+            return lease.release().await;
+        };
+        let Ok((results, last_error)) = self.recipients(&mut lease, item, &raw).await else {
+            return lease.release().await;
+        };
         for r in &results {
             if let (Some(mailbox), Some(pk), Some(received)) = (
                 item.mailbox,
@@ -585,7 +680,34 @@ impl OutboundWorker {
                     Some(&r.text)
                 };
                 let attempt = i64::from(item.attempt) + 1;
-                let _=connection.execute("INSERT INTO delivery_attempts(message_pk,received_at,mailbox_id,recipient_email,mx_host,attempt_number,smtp_code,smtp_text,outcome,tls) VALUES($1,$2::timestamptz,$3,$4,$5,$6::integer,$7,$8,$9,$10)",&[(&pk,Type::INT8),(received,Type::TEXT),(&mailbox,Type::INT8),(&r.address,Type::TEXT),(&host,Type::TEXT),(&attempt,Type::INT8),(&smtp_code,Type::INT4),(&text,Type::TEXT),(&r.outcome,Type::TEXT),(&r.tls,Type::BOOL)]).await;
+                // This history is best effort. A slow inspector must not
+                // outlive its owning claim or delay shutdown indefinitely.
+                let logged = lease.io(connection.execute(
+                    "INSERT INTO delivery_attempts(message_pk,received_at,mailbox_id,recipient_email,\
+                         mx_host,attempt_number,smtp_code,smtp_text,outcome,tls) \
+                     SELECT q.message_pk,$2::timestamptz,q.mailbox_id,$4,$5,$6::integer,$7,$8,$9,$10 \
+                       FROM public.outbound_queue q JOIN public.smtp_outbound_claims c \
+                         ON c.queue_id=q.id AND c.mailbox_id=q.mailbox_id AND c.attempt=q.attempt_count \
+                      WHERE q.id=$11 AND q.mailbox_id=$3 AND q.message_pk=$1 AND q.status='sending' \
+                        AND q.attempt_count=$6-1 AND c.token::text=$12 AND c.lease_until>clock_timestamp()",
+                    &[
+                        (&pk, Type::INT8),
+                        (received, Type::TEXT),
+                        (&mailbox, Type::INT8),
+                        (&r.address, Type::TEXT),
+                        (&host, Type::TEXT),
+                        (&attempt, Type::INT8),
+                        (&smtp_code, Type::INT4),
+                        (&text, Type::TEXT),
+                        (&r.outcome, Type::TEXT),
+                        (&r.tls, Type::BOOL),
+                        (&item.id, Type::INT8),
+                        (&item.version, Type::TEXT),
+                    ],
+                )).await;
+                if logged.is_err() {
+                    break;
+                }
             }
         }
         let Some(first) = results.iter().find(|r| r.outcome == "accepted") else {
@@ -597,15 +719,17 @@ impl OutboundWorker {
             .await;
             return;
         };
-        let accepted = results
+        let mut accepted = results
             .iter()
             .map(|r| r.outcome == "accepted")
             .collect::<Vec<_>>();
+        // A pending final reply stops the envelope, including all later slots.
+        accepted.resize(item.recipients.len(), false);
         let failed = accepted.iter().filter(|ok| !**ok).count();
         let error = (failed > 0).then(|| {
             format!(
                 "partial delivery ({failed}/{} failed): {last_error}",
-                results.len()
+                accepted.len()
             )
         });
         // The terminal local write must retain every accepted position for a
@@ -630,20 +754,13 @@ impl OutboundWorker {
                         item.id
                     );
                 }
-                Err(SettlementFailure::RolledBack(reason)) if failed > 0 => {
+                Err(SettlementFailure::RolledBack(reason)) => {
                     eprintln!(
-                        "outbound-mail: partial settlement failed for queue id={}: {reason}",
+                        "outbound-mail: settlement failed for queue id={}: {reason}",
                         item.id
                     );
-                    return;
-                }
-                Err(SettlementFailure::RolledBack(reason)) => {
-                    self.failed(
-                        connection,
-                        item,
-                        &format!("failed to mark delivered: {reason}"),
-                    )
-                    .await;
+                    // Never turn remote acceptance into a blanket deferral.
+                    // Recovery will consume the durable decisions locally.
                     return;
                 }
             }
@@ -727,9 +844,32 @@ impl OutboundWorker {
         let resolution = async {
             let rows = tx
                 .query(
-                    "SELECT status='sending' AND attempt_count=$3 AND xmin::text=$4 \
-                 FROM outbound_queue WHERE id=$1 AND mailbox_id IS NOT DISTINCT FROM $2 FOR UPDATE",
+                    "SELECT id FROM public.outbound_queue \
+                     WHERE id=$1 AND mailbox_id IS NOT DISTINCT FROM $2 FOR UPDATE",
                     &[
+                        (&item.id, Type::INT8),
+                        (&item.mailbox, Type::INT8),
+                    ],
+                )
+                .await
+                .ok()?;
+            let [claim] = rows.as_slice() else {
+                return None;
+            };
+            if claim.try_get::<_, i64>(0).ok()? != item.id {
+                return None;
+            }
+            let rows = tx
+                .query(
+                    "SELECT EXISTS (SELECT FROM public.rust_operation_receipts \
+                    WHERE operation_id=$1::text::uuid AND family='smtp' AND command='outbound'), \
+                    EXISTS (SELECT FROM public.outbound_queue q JOIN public.smtp_outbound_claims c \
+                    ON c.queue_id=q.id AND c.mailbox_id IS NOT DISTINCT FROM q.mailbox_id \
+                    AND c.attempt=q.attempt_count WHERE q.id=$2 AND q.mailbox_id IS NOT DISTINCT FROM $3 \
+                    AND q.status='sending' AND q.attempt_count=$4 AND c.token::text=$5 \
+                    AND c.lease_until>clock_timestamp())",
+                    &[
+                        (&operation, Type::TEXT),
                         (&item.id, Type::INT8),
                         (&item.mailbox, Type::INT8),
                         (&item.attempt, Type::INT4),
@@ -738,22 +878,11 @@ impl OutboundWorker {
                 )
                 .await
                 .ok()?;
-            let [claim] = rows.as_slice() else {
-                return None;
-            };
-            let same_claim: bool = claim.try_get(0).ok()?;
-            let rows = tx
-                .query(
-                    "SELECT EXISTS (SELECT FROM public.rust_operation_receipts \
-                    WHERE operation_id=$1::text::uuid AND family='smtp' AND command='outbound')",
-                    &[(&operation, Type::TEXT)],
-                )
-                .await
-                .ok()?;
             let [receipt] = rows.as_slice() else {
                 return None;
             };
             let committed: bool = receipt.try_get(0).ok()?;
+            let same_claim: bool = receipt.try_get(1).ok()?;
             (committed != same_claim).then_some(committed)
         }
         .await;
@@ -761,17 +890,23 @@ impl OutboundWorker {
         resolution
     }
 
-    async fn recipients(&self, item: &Item, raw: &[u8]) -> (Vec<Recipient>, String) {
+    async fn recipients(
+        &self,
+        lease: &mut Lease<'_>,
+        item: &Item,
+        raw: &[u8],
+    ) -> Result<(Vec<Recipient>, String), Failure> {
         let mut results = vec![];
         let mut last_error = String::new();
-        for address in &item.recipients {
+        for (position, address) in (1_i32..).zip(&item.recipients) {
+            lease.position = position;
             let domain = address.rsplit_once('@').map_or("", |(_, d)| d);
             if domain.is_empty() {
                 last_error = format!("invalid recipient address: {address}");
                 results.push(recipient(address, "", Err(last_error.clone().into())));
                 continue;
             }
-            let hosts = self.network.mx(domain).await.unwrap_or_default();
+            let hosts = lease.io(self.network.mx(domain)).await?.unwrap_or_default();
             if hosts.is_empty() {
                 last_error = format!("MX lookup failed for {domain}");
                 results.push(recipient(address, "", Err(last_error.clone().into())));
@@ -785,12 +920,12 @@ impl OutboundWorker {
                 (req, skip, guard.1.pqc_enabled)
             };
             let mta_policy = if let Some(security) = &self.transport {
-                security.mta_policy(domain).await
+                lease.io(security.mta_policy(domain)).await?
             } else {
                 None
             };
             let report_uri = if let Some(security) = &self.transport {
-                security.report_uri(domain).await
+                lease.io(security.report_uri(domain)).await?
             } else {
                 String::new()
             };
@@ -808,9 +943,13 @@ impl OutboundWorker {
                     final_result = Err(last_error.clone().into());
                     continue;
                 }
-                final_result = self
-                    .deliver(&final_host, &item.from, address, raw, delivery_policy)
-                    .await;
+                final_result = match self
+                    .deliver(lease, &final_host, address, raw, delivery_policy)
+                    .await
+                {
+                    Err(e) if e.disposition == Disposition::Interrupted => return Err(e),
+                    result => result,
+                };
                 if let Some(security) = &self.transport {
                     // An SMTP 4xx/5xx refusal after a successful TLS handshake is a
                     // mail-layer rejection, not a TLS failure (#282 item 11).
@@ -819,22 +958,32 @@ impl OutboundWorker {
                         Err(e) if e.tls && e.code >= 400 => None,
                         Err(e) => Some(e.error.as_str()),
                     };
-                    security
-                        .record_session(domain, &final_host, &report_uri, tls_error)
-                        .await;
+                    lease
+                        .io(security.record_session(domain, &final_host, &report_uri, tls_error))
+                        .await?;
                 }
                 match &final_result {
                     Ok(_) => break,
-                    Err(e) => last_error = format!("delivery to {address} failed: {}", e.error),
+                    Err(e) => {
+                        last_error = format!("delivery to {address} failed: {}", e.error);
+                        if e.disposition == Disposition::Uncertain {
+                            break;
+                        }
+                    }
                 }
             }
+            let uncertain =
+                matches!(&final_result, Err(e) if e.disposition == Disposition::Uncertain);
             results.push(recipient(address, &final_host, final_result));
+            if uncertain {
+                break;
+            }
         }
-        (results, last_error)
+        Ok((results, last_error))
     }
     async fn failed(&self, connection: &Statements, item: &Item, error: &str) {
-        // An all-failed attempt can defer or bounce, but has no acceptance
-        // receipt. Match the exact queue version even after a failed claim.
+        // No confirmed recipient means no acceptance receipt. An unresolved
+        // transfer still holds the envelope instead of deferring or bouncing.
         let accepted = vec![false; item.recipients.len()];
         if connection
             .execute(
