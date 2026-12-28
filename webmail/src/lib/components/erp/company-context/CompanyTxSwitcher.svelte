@@ -1,0 +1,174 @@
+<svelte:options runes={true} />
+
+<script lang="ts">
+	import type { Snippet } from 'svelte';
+	import { Radio, Select } from '$lib/components/ui';
+	import { locale, localeCode } from '$lib/i18n';
+	import { companyMatrix, validateCompanyTx, type CompanyContext, type CompanyTx } from './companyTx';
+	import { messages } from './copy';
+
+	interface Props extends CompanyContext {
+		/** UTC epoch milliseconds of the supplied membership snapshot. */
+		checkedAtMs?: number;
+		/** Mounted only for a valid selection. Local state is isolated per transaction. */
+		children?: Snippet<[CompanyTx]>;
+	}
+
+	let { enabled = false, userId, memberships, checkedAtMs, children }: Props = $props();
+	const uid = $props.id();
+	const copy = $derived(messages[$locale]);
+	const context = $derived({ enabled, userId, memberships });
+	const companies = $derived(companyMatrix(context));
+
+	type Selection = { userId: string; activeCompanyId: string; targetCompanyId: string };
+	let selection = $state<Selection | 'denied' | null>(null);
+	const tx = $derived(
+		selection && selection !== 'denied' && selection.userId === userId
+			? validateCompanyTx({ ...context, ...selection, operation: 'read' }).tx
+			: null
+	);
+	const active = $derived(companies.find((row) => row.companyId === tx?.activeCompanyId));
+	const target = $derived(companies.find((row) => row.companyId === tx?.targetCompanyId));
+	const canConsolidate = $derived(active?.roles.includes('group_consolidation'));
+
+	// Discard invalid IDs so a refreshed grant cannot silently restore a previous selection.
+	$effect(() => {
+		if (enabled !== true) selection = null;
+		else if (selection && selection !== 'denied' && !tx) selection = 'denied';
+	});
+
+	function activate(companyId: string) {
+		selection = { userId, activeCompanyId: companyId, targetCompanyId: companyId };
+	}
+
+	function viewCompany(companyId: string) {
+		if (!active || !canConsolidate) return;
+		selection = { userId, activeCompanyId: active.companyId, targetCompanyId: companyId };
+	}
+
+	function roleNames(roles: CompanyTx['roles']) {
+		return new Intl.ListFormat(localeCode()).format(roles.map((role) => copy.role[role]));
+	}
+
+	const checked = $derived(
+		typeof checkedAtMs === 'number' && Math.abs(checkedAtMs) <= 8.64e15
+			? `${copy.checked} ${new Intl.DateTimeFormat(localeCode(), {
+					timeZone: 'UTC',
+					dateStyle: 'medium',
+					timeStyle: 'short',
+					hourCycle: 'h23',
+				}).format(checkedAtMs)} UTC`
+			: null
+	);
+</script>
+
+{#if enabled === true}
+	<section lang={$locale} aria-label={copy.company}>
+		{#if companies.length}
+			<table aria-label={copy.company}>
+				<thead>
+					<tr><th scope="col">{copy.company}</th><th scope="col">{copy.roles}</th></tr>
+				</thead>
+				<tbody>
+					{#each companies as company (company.companyId)}
+						<tr class:active={company === active}>
+							<th scope="row">
+								<Radio
+									name={uid}
+									label={company.companyName}
+									value={company.companyId}
+									checked={company === active}
+									onchange={activate}
+								/>
+							</th>
+							<td>{roleNames(company.roles)}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		{/if}
+
+		{#if active && companies.length > 1}
+			{#if canConsolidate}
+				<Select
+					label={copy.report}
+					options={companies.map((row) => ({ value: row.companyId, label: row.companyName }))}
+					value={target?.companyId}
+					onchange={(event) => viewCompany(event.currentTarget.value)}
+				/>
+			{:else}
+				<p class="hint">{copy.restricted}</p>
+			{/if}
+		{/if}
+
+		<p role="status" aria-live="polite" aria-atomic="true">
+			{#if tx && active && target}
+				{#if active === target}
+					{copy.current(active.companyName, roleNames(tx.roles))}
+				{:else}
+					{copy.consolidating(active.companyName, target.companyName)}
+				{/if}
+				{#if tx.readOnly}<strong>{copy.readOnly}</strong>{/if}
+			{:else if !companies.length}
+				{copy.unavailable}
+			{:else if selection}
+				{copy.denied}
+			{:else}
+				{copy.select}
+			{/if}
+		</p>
+		{#if checked}<p class="hint">{checked}</p>{/if}
+		{#if tx && children}
+			{#key tx}
+				{@render children(tx)}
+			{/key}
+		{/if}
+	</section>
+{/if}
+
+<style>
+	section {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: var(--space-3);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+		overflow-wrap: anywhere;
+	}
+
+	table {
+		table-layout: fixed;
+		inline-size: 100%;
+		border-collapse: collapse;
+	}
+
+	th,
+	td {
+		padding-inline: var(--space-2);
+		text-align: start;
+	}
+
+	thead th {
+		padding-block: var(--space-1);
+		color: var(--text-secondary);
+		font-weight: var(--weight-medium);
+	}
+
+	tbody :global(.radio) {
+		display: flex;
+		min-block-size: var(--touch-target-min);
+	}
+
+	.active {
+		background: var(--surface-selected);
+		color: var(--accent-fg-on-subtle);
+	}
+
+	p {
+		margin: 0;
+	}
+
+	.hint {
+		color: var(--text-caption);
+	}
+</style>
