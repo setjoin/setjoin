@@ -224,6 +224,8 @@ DECLARE
   v_calendar_id     BIGINT;
   v_event_id        BIGINT;
   v_uid             TEXT;
+  v_component       TEXT;
+  v_rdate           TIMESTAMPTZ[];
   v_created         JSONB := '{}'::JSONB;
   v_notCreated      JSONB := '{}'::JSONB;
   v_old_state       BIGINT;
@@ -399,6 +401,22 @@ BEGIN
         CONTINUE;
       END IF;
 
+      v_component := CASE WHEN v_obj ? 'componentType' THEN v_obj->>'componentType' ELSE 'VEVENT' END;
+      -- Match the availability limit, retaining one extra entry to reject overflow.
+      v_rdate := ARRAY(
+        SELECT d::TIMESTAMPTZ
+        FROM jsonb_array_elements_text(NULLIF(v_obj->'rdate', 'null'::JSONB)) d
+        LIMIT 4097
+      );
+      IF v_component IS NULL OR v_component NOT IN ('VEVENT', 'VTODO')
+         OR cardinality(v_rdate) > 4096
+         OR EXISTS (SELECT 1 FROM unnest(v_rdate) d WHERE isfinite(d) IS NOT TRUE)
+         OR jsonb_typeof(v_obj->'attendees') NOT IN ('array', 'null') THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar component, dates or attendees'));
+        CONTINUE;
+      END IF;
+
       -- Resolve the organizer independently for each invitation in a batch.
       v_invited := CASE WHEN jsonb_typeof(v_obj->'attendees') = 'array'
         THEN jsonb_array_length(v_obj->'attendees') > 0 ELSE false END;
@@ -466,21 +484,28 @@ BEGIN
       END IF;
 
       INSERT INTO public.calendar_events (
-        calendar_id, uid, title, description, location, color,
+        calendar_id, uid, component_type, title, description, location, color,
+        due_at, completed_at, percent_complete, priority,
         start_at, end_at, all_day, timezone, status, transp, classification,
-        valarm, rrule, is_meeting, organizer_email, organizer_name, sequence, etag, jmap_state
+        valarm, rrule, rdate, is_meeting, organizer_email, organizer_name, sequence, etag, jmap_state
       ) VALUES (
         v_calendar_id,
         v_uid,
+        v_component,
         COALESCE(v_obj->>'title', 'Untitled'),
         v_obj->>'description',
         v_obj->>'location',
         v_obj->>'color',
-        COALESCE((v_obj->>'start')::TIMESTAMPTZ, now()),
-        COALESCE((v_obj->>'end')::TIMESTAMPTZ, now() + interval '1 hour'),
+        CASE WHEN v_component = 'VTODO' THEN (v_obj->>'dueAt')::TIMESTAMPTZ END,
+        CASE WHEN v_component = 'VTODO' THEN (v_obj->>'completedAt')::TIMESTAMPTZ END,
+        CASE WHEN v_component = 'VTODO' THEN (v_obj->>'percentComplete')::INT END,
+        CASE WHEN v_component = 'VTODO' THEN (v_obj->>'priority')::INT END,
+        -- Tasks may have only a due date, or no dates at all.
+        COALESCE((v_obj->>'start')::TIMESTAMPTZ, CASE WHEN v_component = 'VEVENT' THEN now() END),
+        COALESCE((v_obj->>'end')::TIMESTAMPTZ, CASE WHEN v_component = 'VEVENT' THEN now() + interval '1 hour' END),
         COALESCE((v_obj->>'isAllDay')::BOOL, FALSE),
         COALESCE(NULLIF(v_obj->>'timeZone', ''), 'UTC'),
-        COALESCE(v_obj->>'status', 'confirmed'),
+        COALESCE(v_obj->>'status', CASE WHEN v_component = 'VTODO' THEN 'needs-action' ELSE 'confirmed' END),
         -- freeBusyStatus: 'free' → TRANSPARENT; anything else (incl. absent) → OPAQUE/busy.
         CASE WHEN v_obj->>'freeBusyStatus' = 'free' THEN 'TRANSPARENT' ELSE 'OPAQUE' END,
         -- privacy (RFC 8984) → iCal CLASS: private→PRIVATE, secret→CONFIDENTIAL, else PUBLIC.
@@ -490,6 +515,7 @@ BEGIN
         -- trigger has passed. Stored verbatim as jsonb (NULL when absent).
         v_obj->'valarm',
         v_obj->>'recurrenceRule',
+        NULLIF(v_rdate, '{}'::TIMESTAMPTZ[]),
         v_invited, v_organizer, v_organizer_name,
         COALESCE((v_obj->>'sequence')::INT, 0),
         public.generate_etag(),
@@ -991,6 +1017,9 @@ DECLARE
   v_event_cal_id BIGINT;
   v_calendar_ids BIGINT[];
   v_recurrence_override TIMESTAMPTZ;
+  v_component   TEXT;
+  v_rdate       TIMESTAMPTZ[];
+  v_clear_meeting BOOLEAN;
   v_rrule       TEXT;
   v_rrule_err   TEXT;
 BEGIN
@@ -1026,7 +1055,8 @@ BEGIN
         CONTINUE;
       END IF;
 
-      SELECT ce.calendar_id, ce.recurrence_override INTO v_event_cal_id, v_recurrence_override
+      SELECT ce.calendar_id, ce.recurrence_override, ce.component_type
+      INTO v_event_cal_id, v_recurrence_override, v_component
       FROM public.calendar_events ce
       JOIN public.calendars c ON c.id = ce.calendar_id
       WHERE ce.id = v_id AND c.mailbox_id = p_mailbox_id AND c.id = ANY(v_calendar_ids)
@@ -1038,25 +1068,59 @@ BEGIN
         CONTINUE;
       END IF;
 
-      IF v_recurrence_override IS NOT NULL AND v_rrule IS NOT NULL THEN
+      IF v_patch ? 'componentType' THEN
+        v_component := v_patch->>'componentType';
+        IF v_component IS NULL OR v_component NOT IN ('VEVENT', 'VTODO') THEN
+          v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+            jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar component'));
+          CONTINUE;
+        END IF;
+      END IF;
+      v_rdate := ARRAY(
+        SELECT d::TIMESTAMPTZ
+        FROM jsonb_array_elements_text(NULLIF(v_patch->'rdate', 'null'::JSONB)) d
+        LIMIT 4097
+      );
+      IF cardinality(v_rdate) > 4096
+         OR EXISTS (SELECT 1 FROM unnest(v_rdate) d WHERE isfinite(d) IS NOT TRUE)
+         OR jsonb_typeof(v_patch->'attendees') <> 'array' THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid recurrence dates or attendees'));
+        CONTINUE;
+      END IF;
+      IF v_recurrence_override IS NOT NULL AND (v_rrule IS NOT NULL OR cardinality(v_rdate) > 0) THEN
         v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
           jsonb_build_object('type', 'invalidArguments', 'description', 'Detached occurrences cannot have a recurrence rule'));
         CONTINUE;
       END IF;
 
+      v_clear_meeting := (v_patch->>'isMeeting')::BOOL IS FALSE;
       UPDATE public.calendar_events ce SET
+        component_type = v_component,
         title = COALESCE(v_patch->>'title', ce.title),
         description = COALESCE(v_patch->>'description', ce.description),
         location = COALESCE(v_patch->>'location', ce.location),
         color = COALESCE(v_patch->>'color', ce.color),
-        start_at = COALESCE((v_patch->>'start')::TIMESTAMPTZ, ce.start_at),
-        end_at = COALESCE((v_patch->>'end')::TIMESTAMPTZ, ce.end_at),
+        -- A DAV replacement sends explicit nulls. An omitted JMAP property stays unchanged.
+        start_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'start' THEN (v_patch->>'start')::TIMESTAMPTZ
+                        ELSE COALESCE((v_patch->>'start')::TIMESTAMPTZ, ce.start_at) END,
+        end_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'end' THEN (v_patch->>'end')::TIMESTAMPTZ
+                      ELSE COALESCE((v_patch->>'end')::TIMESTAMPTZ, ce.end_at) END,
+        due_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'dueAt' THEN (v_patch->>'dueAt')::TIMESTAMPTZ
+                      WHEN v_component = ce.component_type THEN ce.due_at END,
+        completed_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'completedAt' THEN (v_patch->>'completedAt')::TIMESTAMPTZ
+                            WHEN v_component = ce.component_type THEN ce.completed_at END,
+        percent_complete = CASE WHEN v_component = 'VTODO' AND v_patch ? 'percentComplete' THEN (v_patch->>'percentComplete')::INT
+                                WHEN v_component = ce.component_type THEN ce.percent_complete END,
+        priority = CASE WHEN v_component = 'VTODO' AND v_patch ? 'priority' THEN (v_patch->>'priority')::INT
+                        WHEN v_component = ce.component_type THEN ce.priority END,
         all_day = COALESCE((v_patch->>'isAllDay')::BOOL, ce.all_day),
         timezone = CASE WHEN v_patch->>'timeZone' = '' THEN 'UTC'
                         ELSE COALESCE(v_patch->>'timeZone', ce.timezone) END,
         status = COALESCE(v_patch->>'status', ce.status),
         -- Omission keeps the rule. Null and blank strings clear it.
         rrule = CASE WHEN v_patch ? 'recurrenceRule' THEN v_rrule ELSE ce.rrule END,
+        rdate = CASE WHEN v_patch ? 'rdate' THEN NULLIF(v_rdate, '{}'::TIMESTAMPTZ[]) ELSE ce.rdate END,
         -- freeBusyStatus patch-present guard: only touch transp when the key is
         -- present (an unrelated update keeps the existing value). 'tentative' is
         -- driven by status, not transp, so it maps to OPAQUE here.
@@ -1071,12 +1135,11 @@ BEGIN
         -- edit (a start-time change must move the reminder), so an event edit always resends
         -- valarm; an unrelated patch (no 'valarm' key) keeps the existing reminder.
         valarm = CASE WHEN v_patch ? 'valarm' THEN v_patch->'valarm' ELSE ce.valarm END,
-        -- Invitations and meeting_create can set the meeting flag.
-        -- A generic patch can only clear it and the associated URL.
-        is_meeting = CASE WHEN v_patch ? 'isMeeting' AND NOT (v_patch->>'isMeeting')::bool
-          THEN false ELSE ce.is_meeting END,
-        meeting_url = CASE WHEN v_patch ? 'isMeeting' AND NOT (v_patch->>'isMeeting')::bool
-          THEN NULL ELSE ce.meeting_url END,
+        -- Only a real roster or an attached meeting can set the flag.
+        is_meeting = CASE WHEN v_patch ? 'attendees' THEN
+            jsonb_array_length(v_patch->'attendees') > 0 OR (ce.meeting_url IS NOT NULL AND NOT v_clear_meeting)
+          WHEN v_clear_meeting THEN false ELSE ce.is_meeting END,
+        meeting_url = CASE WHEN v_clear_meeting THEN NULL ELSE ce.meeting_url END,
         organizer_email = CASE WHEN v_patch ? 'organizer'
           THEN NULLIF(v_patch->'organizer'->>'email', '') ELSE ce.organizer_email END,
         organizer_name = CASE WHEN v_patch ? 'organizer'
@@ -1089,14 +1152,36 @@ BEGIN
       WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id
         AND c.id = ce.calendar_id AND c.mailbox_id = p_mailbox_id;
 
-      IF FOUND THEN
-        PERFORM public.notify_calendar_state(p_mailbox_id, v_id, v_event_cal_id, 'event_updated');
+      IF NOT FOUND THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT, jsonb_build_object('type', 'notFound'));
+        CONTINUE;
       END IF;
 
+      -- Replace the whole roster in this item's savepoint, including an explicit [].
+      -- A constraint failure restores the old rows, event and ETag together.
+      IF v_patch ? 'attendees' THEN
+        DELETE FROM public.event_attendees a
+        USING public.calendar_events ce, public.calendars c
+        WHERE a.event_id = ce.id AND ce.id = v_id AND ce.calendar_id = v_event_cal_id
+          AND c.id = ce.calendar_id AND c.mailbox_id = p_mailbox_id;
+
+        INSERT INTO public.event_attendees (event_id, email, name, role, status, rsvp)
+        SELECT ce.id, a->>'email', a->>'name', COALESCE(a->>'role', 'required'),
+               COALESCE(a->>'participationStatus', 'needs-action'),
+               COALESCE((a->>'expectReply')::BOOL, TRUE)
+        FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id
+        CROSS JOIN jsonb_array_elements(v_patch->'attendees') a
+        WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id AND c.mailbox_id = p_mailbox_id;
+      END IF;
+
+      PERFORM public.notify_calendar_state(p_mailbox_id, v_id, v_event_cal_id, 'event_updated');
       v_updated := v_updated || to_jsonb(v_id);
-    EXCEPTION WHEN OTHERS THEN
-      v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
-        jsonb_build_object('type', 'invalidArguments', 'description', 'update failed'));
+    EXCEPTION
+      WHEN deadlock_detected OR query_canceled OR transaction_rollback THEN
+        RAISE;
+      WHEN OTHERS THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'update failed'));
     END;
   END LOOP;
 
