@@ -1193,21 +1193,25 @@ async fn recipient_exists(server: &Server, recipient: &mut String) -> Lookup {
         db,
         "SELECT EXISTS( \
         SELECT 1 FROM aliases a JOIN mailboxes m ON m.id=a.mailbox_id \
-        WHERE a.email=lower($1) AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' \
-        UNION SELECT 1 FROM mailboxes m WHERE m.email=lower($1) \
+        WHERE lower(a.email)=lower($1) AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' \
+        UNION SELECT 1 FROM mailboxes m WHERE lower(m.email)=lower($1) \
         AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' \
         UNION SELECT 1 FROM domains d JOIN mailboxes m ON m.id=d.catch_all_mailbox_id \
-        WHERE lower($1) LIKE '%@' || d.name AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting')",
+        WHERE lower(d.name)=lower(split_part($1,'@',2)) AND $1 NOT LIKE '%@%@%' \
+        AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting')",
         &[(&addr, setjoin_pg::Type::TEXT)],
     )
     .await
     else {
         return Lookup::Failed;
     };
-    if rows.first().is_some_and(|row| row.get::<_, bool>(0)) {
-        Lookup::Found
-    } else {
-        Lookup::Missing
+    let [row] = rows.as_slice() else {
+        return Lookup::Failed;
+    };
+    match row.try_get::<_, bool>(0) {
+        Ok(true) => Lookup::Found,
+        Ok(false) => Lookup::Missing,
+        Err(_) => Lookup::Failed,
     }
 }
 
@@ -1283,6 +1287,105 @@ mod proptest_test;
 mod tests {
     use super::*;
     use setjoin_pg::WorkerSkipGuc;
+
+    #[tokio::test]
+    async fn mixed_case_rcpt_matches_delivery_without_rewriting_or_relay() {
+        use futures_util::FutureExt;
+        use setjoin_conformance::{fixture, harness::Db};
+
+        let Some(db) = Db::for_case("mixed_case_rcpt") else {
+            return;
+        };
+        let owner = db.connect().await.unwrap();
+        let pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
+        let server = Server::new().with_database(pool.clone());
+        let account = fixture::account(&owner, "MiXeD").await.unwrap();
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let domain: String = owner
+                .query_one("SELECT name FROM domains WHERE id=$1", &[&account.domain])
+                .await
+                .unwrap()
+                .get(0);
+            owner
+                .execute(
+                    "INSERT INTO aliases(mailbox_id,domain_id,email) VALUES ($1,$2,$3)",
+                    &[
+                        &account.mailbox,
+                        &account.domain,
+                        &format!("AlIaS@{domain}"),
+                    ],
+                )
+                .await
+                .unwrap();
+            let direct = format!("mixed@{}", domain.to_ascii_uppercase());
+            let alias = format!("ALIAS@{domain}");
+            let other = format!("other@{domain}");
+            let check = async |address: &str, expected: bool| {
+                let mut rcpt = address.to_owned();
+                let result = admit_recipient(&server, &mut rcpt).await;
+                if expected {
+                    assert!(matches!(result, Ok(None)), "{address}");
+                } else {
+                    assert!(matches!(result, Err(Lookup::Missing)), "{address}");
+                }
+                assert_eq!(rcpt, address);
+                assert_eq!(
+                    delivery::resolve_recipient_mailbox(&pool, address).await,
+                    expected.then_some((account.mailbox, Some(account.user)))
+                );
+            };
+            // Exercise both explicit routes before a catch-all could mask a miss.
+            check(&direct, true).await;
+            check(&alias, true).await;
+            check(&other, false).await;
+            owner
+                .execute(
+                    "UPDATE domains SET name=upper(name),catch_all_mailbox_id=$1 WHERE id=$2",
+                    &[&account.mailbox, &account.domain],
+                )
+                .await
+                .unwrap();
+            check(&other, true).await;
+            check(&format!("other@remote.{domain}"), false).await;
+            let mut remote = format!("other@{domain}@remote.test");
+            assert!(matches!(
+                admit_recipient(&server, &mut remote).await,
+                Err(Lookup::Missing)
+            ));
+            let shared = Server::new()
+                .with_database(pool.clone())
+                .with_recipient_proxy_routing(|_| Some("/cn=missing".into()));
+            let mut reserved = format!("IMCEAEX-_cn=missing@{domain}");
+            assert!(matches!(
+                admit_recipient(&shared, &mut reserved).await,
+                Err(Lookup::Missing)
+            ));
+
+            owner
+                .execute(
+                    "UPDATE mailboxes SET receive_enabled=false WHERE id=$1 AND user_id=$2",
+                    &[&account.mailbox, &account.user],
+                )
+                .await
+                .unwrap();
+            owner
+                .execute(
+                    "UPDATE mailbox_lifecycle SET delivery_state='rejecting' WHERE mailbox_id=$1",
+                    &[&account.mailbox],
+                )
+                .await
+                .unwrap();
+            for address in [&direct, &alias, &other] {
+                check(address, false).await;
+            }
+        })
+        .catch_unwind()
+        .await;
+        fixture::remove(&owner, &account).await.unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
 
     #[tokio::test]
     async fn shared_listener_rejects_reserved_targets_without_legacy_fallback() {

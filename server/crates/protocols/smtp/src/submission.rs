@@ -910,7 +910,12 @@ impl Submission {
             c.write(error.as_bytes()).await?;
             return Ok(true);
         }
-        let result = self.submit(c, body.bytes).await?;
+        let result = self
+            .submit(c, body.bytes, |bytes| {
+                use ring::rand::SecureRandom;
+                ring::rand::SystemRandom::new().fill(bytes)
+            })
+            .await?;
         c.reset();
         if result {
             c.reply(250, "OK").await?;
@@ -922,6 +927,7 @@ impl Submission {
         &self,
         tx: &mut setjoin_pg::WorkerTx,
         attachments: Option<&str>,
+        suppress_vacation: bool,
     ) -> Result<(), Failure> {
         for (key, guc) in [
             ("feature.dlp", WorkerSkipGuc::Dlp),
@@ -935,6 +941,11 @@ impl Submission {
         tx.set_skip_guc(WorkerSkipGuc::Fts, false)
             .await
             .map_err(Failure::FenceDatabase)?;
+        if suppress_vacation {
+            tx.set_skip_guc(WorkerSkipGuc::Vacation, true)
+                .await
+                .map_err(Failure::FenceDatabase)?;
+        }
         if let Some(json) = attachments {
             tx.set_smtp_dlp_attachments(json)
                 .await
@@ -944,27 +955,32 @@ impl Submission {
     }
 
     /// True only when the send reducer committed. Every failure replies itself.
-    async fn submit(&self, c: &mut State, data: Vec<u8>) -> io::Result<bool> {
+    async fn submit(
+        &self,
+        c: &mut State,
+        data: Vec<u8>,
+        fill_message_id: fn(&mut [u8]) -> Result<(), ring::error::Unspecified>,
+    ) -> io::Result<bool> {
         let mut msg = data;
         let Some(headers) = message::Headers::parse(&msg) else {
             c.reply(554, "5.6.0 Invalid message headers").await?;
             return Ok(false);
         };
         let subject = headers.subject;
-        let mut message_id = headers.message_id;
         let mut from_addr = headers.from;
         let Some(sender) = message::submission_sender(&msg).filter(|_| !from_addr.is_empty())
         else {
             c.reply(554, "5.6.0 Invalid message headers").await?;
             return Ok(false);
         };
-        if message_id.is_empty() {
-            use ring::rand::SecureRandom;
-            let mut id = [0u8; 8];
-            let _ = ring::rand::SystemRandom::new().fill(&mut id);
-            let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-            message_id = format!("<{hex}@{}>", local_hostname());
-        }
+        let suppress_vacation = crate::delivery::suppress_vacation(&msg);
+        let message_id = match ensure_message_id(&mut msg, headers.message_id, fill_message_id) {
+            Ok(id) => id,
+            Err(reply) => {
+                c.write(reply.as_bytes()).await?;
+                return Ok(false);
+            }
+        };
         if mime::extract_header(&msg, "Date").is_empty() {
             let date = jiff::Timestamp::now()
                 .to_zoned(jiff::tz::TimeZone::system())
@@ -1099,7 +1115,7 @@ impl Submission {
                 return Ok(false);
             };
             let attempt = async {
-                self.submission_settings(&mut tx, attachments.as_deref())
+                self.submission_settings(&mut tx, attachments.as_deref(), suppress_vacation)
                     .await?;
                 // Recheck the live actor, selector, grants and all routing on
                 // each attempt before either send wrapper can lock its sender.
@@ -1390,13 +1406,65 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The MIME decoder returns the first unfolded value and treats a blank
+/// field like a missing one. Track its complete wire span so a replacement
+/// never leaves a second field or a continuation attached to another header.
+fn ensure_message_id(
+    raw: &mut Vec<u8>,
+    supplied: String,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), ring::error::Unspecified>,
+) -> Result<String, &'static str> {
+    const INVALID: &str = "554 5.6.0 Invalid message headers\r\n";
+    let mut field: Option<std::ops::Range<usize>> = None;
+    let mut start = 0;
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        if line == b"\n" || line == b"\r\n" {
+            break;
+        }
+        let end = start + line.len();
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
+            if start == 0 {
+                return Err(INVALID);
+            }
+            if let Some(span) = field.as_mut().filter(|span| span.end == start) {
+                span.end = end;
+            }
+        } else if line
+            .get(..b"Message-ID:".len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"Message-ID:"))
+        {
+            if field.is_some() {
+                return Err(INVALID);
+            }
+            field = Some(start..end);
+        }
+        start = end;
+    }
+    if !supplied.trim_ascii().is_empty() {
+        return field.map(|_| supplied).ok_or(INVALID);
+    }
+    let mut token = [0u8; 8];
+    fill(&mut token).map_err(|_| reducer_reply::TEMPORARY)?;
+    let id = format!("<{}@{}>", hex(&token), local_hostname());
+    let header = format!("Message-ID: {id}\r\n");
+    let span = field.unwrap_or(0..0);
+    raw.try_reserve_exact(header.len().saturating_sub(span.len()))
+        .map_err(|_| reducer_reply::TEMPORARY)?;
+    raw.splice(span, header.bytes());
+    Ok(id)
+}
+
 fn local_hostname() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
+        .filter(|h| !h.ends_with('.') && rustls_pki_types::DnsName::try_from(h.as_str()).is_ok())
         .unwrap_or_else(|| "localhost".into())
 }
+
+#[cfg(test)]
+#[path = "submission_wire_tests.rs"]
+mod submission_wire_tests;
 
 #[cfg(test)]
 mod tests {
