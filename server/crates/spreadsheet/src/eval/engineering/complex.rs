@@ -65,10 +65,15 @@ impl Complex {
         if !self.re.is_finite() || !self.im.is_finite() {
             return Err(ERR_NUM.into());
         }
-        let mut text = String::new();
-        if self.re != 0.0 || self.im == 0.0 {
-            text.push_str(&super::super::format_number(self.re));
-        }
+        // Other IM functions parse this text. Both components must survive
+        // the round trip without the usual 15-digit display rounding.
+        let mut text = if self.re != 0.0 {
+            self.re.to_string()
+        } else if self.im == 0.0 {
+            "0".to_owned()
+        } else {
+            String::new()
+        };
         if self.im != 0.0 {
             if self.im < 0.0 {
                 text.push('-');

@@ -237,6 +237,16 @@ fn complex_syntax_units_and_arithmetic() {
 }
 
 #[test]
+fn complex_text_round_trips_both_components_and_normalizes_signed_zero() {
+    assert_eq!(
+        eval("COMPLEX(PI()/2,-PI()/2,\"j\")"),
+        CellValue::Text("1.5707963267948966-1.5707963267948966j".into())
+    );
+    assert_eq!(numeric("IMREAL(IMDIV(1,3))"), 1.0 / 3.0);
+    assert_eq!(eval("IMCONJUGATE(\"-0-0j\")"), CellValue::Text("0".into()));
+}
+
+#[test]
 fn complex_transcendentals_and_identities() {
     for (name, re, im) in [
         ("IMSIN", 3.165778513216168, 1.9596010414216063),
