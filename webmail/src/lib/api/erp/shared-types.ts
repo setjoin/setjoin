@@ -1,21 +1,21 @@
 import type { EdgeProblemDetails } from '$lib/edge/client';
 
-// Decimal route values must already be canonical before conversion to a number.
-function positiveId(value: unknown, field: 'companyId' | 'tenantId'): number {
-	const id = typeof value === 'string' && /^[1-9][0-9]{0,15}$/.test(value)
-		? Number(value)
-		: value;
-	if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) {
-		throw new TypeError('Invalid ' + field);
+// Keep CompanyTx IDs above the safe integer limit as exact decimal strings.
+function positiveId(value: unknown, field: 'companyId' | 'tenantId'): number | string {
+	if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+	if (typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value)) {
+		const id = BigInt(value);
+		if (id <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(id);
+		if (id <= 9223372036854775807n) return value;
 	}
-	return id;
+	throw new TypeError('Invalid ' + field);
 }
 
-export function validateCompanyId(value: unknown): number {
+export function validateCompanyId(value: unknown): number | string {
 	return positiveId(value, 'companyId');
 }
 
-export function validateTenantId(value: unknown): number {
+export function validateTenantId(value: unknown): number | string {
 	return positiveId(value, 'tenantId');
 }
 

@@ -19,6 +19,15 @@ describe('ERP scope', () => {
 		}
 	});
 
+	it.each(['9007199254740992', '9007199254740993', '9223372036854775807'])(
+		'preserves large signed 64-bit ID %s exactly',
+		(id) => {
+			expect(validateCompanyId(id)).toBe(id);
+			expect(validateTenantId(id)).toBe(id);
+			expect(buildCompanyHeaders(id)).toStrictEqual({ 'X-Company-Id': id });
+		}
+	);
+
 	it('rejects non-positive, fractional, non-finite and imprecise numbers', () => {
 		for (const value of [0, -0, -1, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1]) {
 			expect(() => validateCompanyId(value)).toThrow('companyId');
@@ -29,7 +38,7 @@ describe('ERP scope', () => {
 
 	it.each([
 		'', '0', '00', '01', '-1', '+1', '1.0', '1e2', '0x10', ' 1', '1 ', '１',
-		'1\n', '1\r\nX-Other: 2', '9007199254740992', '9007199254740993', '1'.repeat(100)
+		'1\n', '1\r\nX-Other: 2', '9223372036854775808', '1'.repeat(100)
 	])('rejects noncanonical and out-of-range text %j before building a header', (input) => {
 		expect(() => validateCompanyId(input)).toThrow(TypeError);
 		expect(() => validateTenantId(input)).toThrow(TypeError);
