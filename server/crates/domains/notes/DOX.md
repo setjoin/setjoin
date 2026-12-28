@@ -281,6 +281,10 @@ requires both latest deliveries and can return an unresolved conflict.
 Inline unit tests cover synthetic deliveries only. Live sync, durable
 storage and conflict resolution remain outside Stage A. `feature.notes` stays OFF.
 
+## ERP refs
+
+Revoked links show tombstones.
+
 ## Out of scope (W2+)
 
 Tier-2 external search and release
