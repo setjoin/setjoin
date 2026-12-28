@@ -6,6 +6,7 @@
 use setjoin_pg::rls_preflight::{inspect_rls_posture_app_pool, DsnRoleSummary, PostureContext};
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
 use setjoin_pg::{boot::MonthlyPartitions, AppPool, WorkerPool};
+pub mod gated_services_boot;
 pub mod geoip;
 mod host_config;
 mod internal_path;
@@ -55,9 +56,11 @@ fn refuse_detail(exit_code: u8, message: &str, error: &str) -> Refusal {
     }
 }
 
-/// Stage B boot. Only a completely absent database configuration permits bare startup.
+/// Stage B boot. Bare startup requires absent database settings and no gated Exchange routes.
 pub async fn run() -> Result<BootPosture, Refusal> {
     setjoin_tls::install_default_provider();
+    gated_services_boot::check_exchange_env(Subsystems::ALL)
+        .map_err(|message| refuse(1, message))?;
     let Some(database) = startup_guard::from_env().map_err(|message| refuse(1, message))? else {
         return Ok(BootPosture::bare());
     };
@@ -74,6 +77,7 @@ pub async fn run() -> Result<BootPosture, Refusal> {
 
 /// Legacy setjoind pre-listener initialization pending Stage B migration.
 ///
+/// - Explicit Exchange settings exclude legacy owner credentials, even before bare startup.
 /// - `secrets::bootstrap` runs ONLY when `subsystems.auth` is enabled.
 /// - Only workers run startup recovery and optional explicit-owner partition DDL.
 /// - Object storage / WORM checks run when workers or HTTP are enabled.
@@ -87,6 +91,7 @@ pub async fn run_for_subsystems(
     if subsystems.is_empty() {
         return Err(refuse(1, "at least one subsystem must be enabled"));
     }
+    gated_services_boot::check_exchange_env(subsystems).map_err(|message| refuse(1, message))?;
     let configured = |key: &str| std::env::var(key).ok().filter(|s| !s.is_empty());
     let Some(app) = configured("DB_DSN") else {
         return Ok(BootPosture::bare());
