@@ -1298,7 +1298,7 @@ BEGIN
   END IF;
 
   -- Canonical lock order: all distinct mailboxes (sorted) -> both calendars (sorted) -> event.
-  PERFORM 1 FROM public.mailboxes
+  PERFORM 1 FROM mailboxes
   WHERE id IN (p_mailbox_id, v_cal.mailbox_id, v_event_mbox)
   ORDER BY id FOR KEY SHARE;
 

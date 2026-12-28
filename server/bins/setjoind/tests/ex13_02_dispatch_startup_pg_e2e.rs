@@ -407,9 +407,17 @@ async fn exercise(
         .send()
         .await?;
     assert_eq!(media.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    for (body, status) in [
-        (EWS.body.to_vec(), StatusCode::NOT_IMPLEMENTED),
-        (EWS.body.repeat(2), StatusCode::BAD_REQUEST),
+    for (body, status, code) in [
+        (
+            EWS.body.to_vec(),
+            StatusCode::NOT_IMPLEMENTED,
+            "ErrorUnsupported",
+        ),
+        (
+            EWS.body.repeat(2),
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidRequest",
+        ),
     ] {
         let reply = post().body(body).send().await?;
         assert_eq!(reply.status(), status);
@@ -417,7 +425,7 @@ async fn exercise(
         assert_eq!(reply.headers()["cache-control"], "no-store");
         let xml = reply.text().await?;
         assert!(xml.contains("<s:Fault>"));
-        assert!(xml.contains("<e:ResponseCode>ErrorUnsupported</e:ResponseCode>"));
+        assert!(xml.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
     }
     check_mapi(client, base, account, &email, &token).await?;
 

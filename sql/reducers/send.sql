@@ -1103,7 +1103,22 @@ BEGIN
     SELECT p_message_id,v_identity->>'envelope_from',ARRAY[value],v_snapshot->>'raw_ref','pending',true
       FROM jsonb_array_elements_text(v_snapshot->'forward');
   IF v_delegated AND (v_fire OR (v_approved AND p_context->>'submit_only'='true')) THEN
-    PERFORM public.delete_draft_message(v_source.id,v_source.received_at,p_mailbox_id,true);
+    IF v_mailbox.litigation_hold THEN
+      -- The shared Sent copy is committed with this handoff. Soft-delete the
+      -- source so recoverable_item_capture preserves it in Deletions.
+      UPDATE public.messages SET is_deleted=true,deleted_at=v_at,scheduled_at=NULL
+        WHERE mailbox_id=p_mailbox_id AND id=v_source.id AND received_at=v_source.received_at
+          AND NOT held AND NOT is_deleted;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Submission conflicts with hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      DELETE FROM public.message_tags mt USING public.tags t
+        WHERE mt.message_id=v_source.id AND mt.received_at=v_source.received_at
+          AND mt.tag_id=t.id AND t.mailbox_id=p_mailbox_id;
+      PERFORM public.notify_state_change(p_mailbox_id,NULL,v_source.id,'destroyed');
+    ELSE
+      PERFORM public.delete_draft_message(v_source.id,v_source.received_at,p_mailbox_id,true);
+    END IF;
   ELSIF NOT v_delegated AND v_source.reply_parent_id IS NOT NULL AND NULLIF(v_source.in_reply_to,'') IS NOT NULL THEN
     PERFORM public.rule_rescue(p_mailbox_id,parent.id,parent.received_at,'reply',p_user_id)
       FROM public.verified_reply_parent(p_mailbox_id,v_source.reply_parent_id,

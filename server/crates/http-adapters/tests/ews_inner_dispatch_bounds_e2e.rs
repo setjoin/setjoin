@@ -31,6 +31,9 @@ use setjoin_http_wire::{
 
 const ID: &str = "ews-inner";
 const ENABLED: EwsDispatchService = EwsDispatchService { enabled: true };
+const INVALID: (StatusCode, Option<&str>) = (StatusCode::BAD_REQUEST, Some("ErrorInvalidRequest"));
+const SCHEMA: (StatusCode, Option<&str>) = (StatusCode::BAD_REQUEST, Some("ErrorSchemaValidation"));
+const DENIED: (StatusCode, Option<&str>) = (StatusCode::FORBIDDEN, Some("ErrorAccessDenied"));
 const GET: &str = "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>\
     <m:ItemIds><t:ItemId Id='item-1'/></m:ItemIds></m:GetItem>";
 const SEND: &str = "<m:SendItem SaveItemToFolder='false'><m:ItemIds>\
@@ -222,7 +225,7 @@ async fn check(
     before: Binding,
     after: Binding,
     xml: &str,
-    status: StatusCode,
+    (status, fault): (StatusCode, Option<&str>),
     expected: &[Step],
 ) {
     let host = Host {
@@ -271,8 +274,8 @@ async fn check(
     }
     let bytes = reply.into_body().collect().await.unwrap().to_bytes();
     let body = std::str::from_utf8(&bytes).unwrap();
-    let code = match status {
-        StatusCode::OK => {
+    let code = match (status, fault) {
+        (StatusCode::OK, None) => {
             let response = match expected.last() {
                 Some(Read(Operation::GetItem)) => "<m:GetItemResponse>",
                 Some(Send) => "<m:SendItemResponse>",
@@ -283,13 +286,15 @@ async fn check(
             assert!(!body.contains("<s:Fault>"));
             return;
         }
-        StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED => "ErrorUnsupported",
-        StatusCode::FORBIDDEN => "ErrorAccessDenied",
-        StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => {
+        (StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED, None) => {
             assert!(body.is_empty());
             return;
         }
-        _ => panic!("unhandled response status {status}"),
+        (
+            StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED | StatusCode::FORBIDDEN,
+            Some(code),
+        ) => code,
+        _ => panic!("invalid status and fault pair {status} {fault:?}"),
     };
     assert!(body.contains("<s:Fault>"));
     assert!(body.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
@@ -308,7 +313,7 @@ async fn disabled_precedes_authentication_and_neither_refusal_polls_the_body() {
             Binding::default(),
             Binding::default(),
             &envelope("", GET),
-            status,
+            (status, None),
             &[],
         )
         .await;
@@ -325,7 +330,7 @@ async fn body_selects_one_read_or_decoded_send_despite_conflicting_action() {
             live,
             live,
             &get,
-            StatusCode::NOT_FOUND,
+            (StatusCode::NOT_FOUND, None),
             &[],
         )
         .await;
@@ -336,7 +341,7 @@ async fn body_selects_one_read_or_decoded_send_despite_conflicting_action() {
                 live,
                 live,
                 &xml,
-                StatusCode::OK,
+                (StatusCode::OK, None),
                 &[Authority, Scope, Upload, Authority, Scope, step],
             )
             .await;
@@ -352,7 +357,7 @@ async fn body_selects_one_read_or_decoded_send_despite_conflicting_action() {
             live,
             live,
             &invalid,
-            StatusCode::BAD_REQUEST,
+            SCHEMA,
             &[Authority, Scope, Upload, Authority, Scope],
         )
         .await;
@@ -364,27 +369,32 @@ async fn body_selects_one_read_or_decoded_send_despite_conflicting_action() {
 async fn invalid_documents_and_identity_overrides_stop_before_the_second_lookup() {
     with_owner("ewsxml", async |p, live| {
         let valid = envelope("", GET);
-        let bad = StatusCode::BAD_REQUEST;
-        let denied = StatusCode::FORBIDDEN;
-        for (xml, status) in [
-            (valid.replace("</m:GetItem>", "</m:FindItem>"), bad),
-            (format!("{valid}trailing"), bad),
-            (envelope("", &format!("{GET}{SEND}")), bad),
+        for (xml, response) in [
+            (valid.replace("</m:GetItem>", "</m:FindItem>"), INVALID),
+            (format!("{valid}trailing"), INVALID),
+            (envelope("", &format!("{GET}{SEND}")), SCHEMA),
             (
                 valid.replace("<m:GetItem>", "<m:GetItem xmlns:m='urn:foreign'>"),
-                bad,
+                SCHEMA,
             ),
-            (envelope("", ""), bad),
-            (envelope("<t:ExchangeImpersonation/>", GET), denied),
+            (envelope("", ""), SCHEMA),
+            (
+                envelope("<t:RequestServerVersion Version='Exchange9999'/>", GET),
+                (StatusCode::BAD_REQUEST, Some("ErrorInvalidServerVersion")),
+            ),
+            (envelope("<t:ExchangeImpersonation/>", GET), DENIED),
             (
                 valid.replace("<m:GetItem>", "<m:GetItem m:TenantId='7'>"),
-                denied,
+                DENIED,
             ),
             (
                 valid.replace("Id='item-1'", "Id='item-1' mailbox_id='8'"),
-                denied,
+                DENIED,
             ),
-            (envelope("", "<m:Unknown/>"), StatusCode::NOT_IMPLEMENTED),
+            (
+                envelope("", "<m:Unknown/>"),
+                (StatusCode::NOT_IMPLEMENTED, Some("ErrorUnsupported")),
+            ),
         ] {
             check(
                 ENABLED,
@@ -392,7 +402,7 @@ async fn invalid_documents_and_identity_overrides_stop_before_the_second_lookup(
                 live,
                 live,
                 &xml,
-                status,
+                response,
                 &[Authority, Scope, Upload],
             )
             .await;
@@ -408,9 +418,10 @@ async fn live_principal_and_directory_must_still_match_when_the_body_arrives() {
         let key = live.key.unwrap();
         let scope = live.scope.unwrap();
         let other = MailboxId::new(scope.mailbox.get() + 1).unwrap();
-        let refuse = async |before, after, status, steps: &[Step]| {
-            check(ENABLED, Some(p), before, after, &xml, status, steps).await;
+        let refuse = async |before, after, response, steps: &[Step]| {
+            check(ENABLED, Some(p), before, after, &xml, response, steps).await;
         };
+        let unauthorized = (StatusCode::UNAUTHORIZED, None);
         let initial = &[Authority, Scope];
         let rechecked = &[Authority, Scope, Upload, Authority, Scope];
         for invalid in [
@@ -431,13 +442,13 @@ async fn live_principal_and_directory_must_still_match_when_the_body_arrives() {
                 key: Some(invalid),
                 ..live
             };
-            refuse(stale, live, StatusCode::UNAUTHORIZED, initial).await;
-            refuse(live, stale, StatusCode::UNAUTHORIZED, rechecked).await;
+            refuse(stale, live, unauthorized, initial).await;
+            refuse(live, stale, unauthorized, rechecked).await;
         }
         refuse(
             live,
             Binding::default(),
-            StatusCode::UNAUTHORIZED,
+            unauthorized,
             &[Authority, Scope, Upload, Authority],
         )
         .await;
@@ -456,8 +467,8 @@ async fn live_principal_and_directory_must_still_match_when_the_body_arrives() {
                 scope: invalid,
                 ..live
             };
-            refuse(bad, live, StatusCode::FORBIDDEN, initial).await;
-            refuse(live, bad, StatusCode::FORBIDDEN, rechecked).await;
+            refuse(bad, live, DENIED, initial).await;
+            refuse(live, bad, DENIED, rechecked).await;
         }
         let moved = Binding {
             scope: Some(MailboxScope {
@@ -466,7 +477,7 @@ async fn live_principal_and_directory_must_still_match_when_the_body_arrives() {
             }),
             ..live
         };
-        refuse(live, moved, StatusCode::FORBIDDEN, rechecked).await;
+        refuse(live, moved, DENIED, rechecked).await;
     })
     .await;
 }

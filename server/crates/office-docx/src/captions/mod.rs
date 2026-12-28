@@ -8,13 +8,16 @@ use std::ops::Range;
 
 use crate::flow::{Block, FlowDocument, FlowError, FlowLayout, Fragment, Package, MAX_XML};
 use crate::model::opening_tag;
-use crate::package::WML_NS;
+use crate::numbering_list_plan::{Error as ListError, NumberingListPlan};
+use crate::package::{self, WML_NS};
 use crate::pagination::{FontMetricsTable, LayoutConfig, PageNumberStart, Section};
 use fields::Scan;
 use FlowError::{Invalid, Limit};
 
 type Result<T> = std::result::Result<T, FlowError>;
 type Pages = BTreeMap<Target, u32>;
+
+const NUMBERING_PART: &str = "word/numbering.xml";
 
 pub const MAX_CAPTIONS: usize = 2048;
 pub const MAX_BOOKMARKS: usize = MAX_CAPTIONS * 2;
@@ -78,6 +81,54 @@ pub struct CrossReference {
     pub kind: ReferenceKind,
 }
 
+struct CaptionPackage {
+    flow: Package,
+    numbering_xml: Option<String>,
+}
+
+fn read_numbering(bytes: &[u8], document_len: usize) -> Result<Option<String>> {
+    let limits = crate::Limits::default();
+    let mut archive = package::open_archive(bytes, &limits).map_err(FlowError::Open)?;
+    if archive
+        .index_for_name_raw(NUMBERING_PART.as_bytes())
+        .is_none()
+    {
+        return Ok(None);
+    }
+    // Flow validates the package but doesn't expose its remaining budget.
+    // Account for the same metadata by actual size, never ZIP declarations.
+    let mut budget = package::DecompressionBudget::new(
+        limits
+            .max_total_uncompressed_bytes
+            .saturating_sub(document_len),
+    );
+    for part in [
+        package::CONTENT_TYPES_PART,
+        package::PACKAGE_RELS_PART,
+        package::DOCUMENT_RELS_PART,
+        package::SETTINGS_PART,
+    ] {
+        budget
+            .read_part(&mut archive, part, usize::MAX)
+            .map_err(FlowError::Open)?;
+    }
+    let data = budget
+        .read_part(&mut archive, NUMBERING_PART, limits.max_document_xml_bytes)
+        .map_err(FlowError::Open)?
+        .ok_or(Invalid("missing numbering part"))?;
+    String::from_utf8(data)
+        .map(Some)
+        .map_err(|_| Invalid("numbering encoding"))
+}
+
+fn numbering_error(error: ListError) -> FlowError {
+    match error {
+        ListError::Limit(reason) => Limit(reason),
+        ListError::CounterOverflow => Limit("list counter"),
+        _ => Invalid("document numbering"),
+    }
+}
+
 struct View {
     xml: String,
     scan: Scan,
@@ -86,10 +137,19 @@ struct View {
 }
 
 impl View {
-    fn build(xml: &str, package: Option<&Package>, pages: Option<&Pages>) -> Result<Self> {
-        let mut scan = Scan::parse(xml, pages)?;
+    fn build(xml: &str, package: Option<&CaptionPackage>, pages: Option<&Pages>) -> Result<Self> {
+        // List counters belong to one pass, including when refreshing byte ranges.
+        let parse = |part: &str| {
+            let lists = package
+                .and_then(|p| p.numbering_xml.as_deref())
+                .map(NumberingListPlan::parse)
+                .transpose()
+                .map_err(numbering_error)?;
+            Scan::parse(part, pages, lists)
+        };
+        let mut scan = parse(xml)?;
         let (updated, plain) = scan.render(xml)?;
-        let flow = FlowDocument::from_part(plain, package)?;
+        let flow = FlowDocument::from_part(plain, package.map(|p| &p.flow))?;
         for caption in &scan.captions {
             match flow.blocks().get(caption.object_block) {
                 Some(Block::Table(_)) => {}
@@ -99,7 +159,7 @@ impl View {
         }
         // Cache changes can shift subsequent XML byte ranges.
         if updated != xml {
-            scan = Scan::parse(&updated, pages)?;
+            scan = parse(&updated)?;
         }
         Ok(Self {
             xml: updated,
@@ -110,7 +170,7 @@ impl View {
 }
 
 pub struct CaptionDocument {
-    package: Option<Package>,
+    package: Option<CaptionPackage>,
     view: View,
     modified: bool,
     next_id: u32,
@@ -118,15 +178,22 @@ pub struct CaptionDocument {
 
 impl CaptionDocument {
     pub fn open(bytes: &[u8]) -> Result<Self> {
-        let (package, xml) = Package::read(bytes)?;
-        Self::new(&xml, Some(package))
+        let (flow, xml) = Package::read(bytes)?;
+        let numbering_xml = read_numbering(bytes, xml.len())?;
+        Self::new(
+            &xml,
+            Some(CaptionPackage {
+                flow,
+                numbering_xml,
+            }),
+        )
     }
 
     pub fn from_xml(xml: &str) -> Result<Self> {
         Self::new(xml, None)
     }
 
-    fn new(xml: &str, package: Option<Package>) -> Result<Self> {
+    fn new(xml: &str, package: Option<CaptionPackage>) -> Result<Self> {
         let view = View::build(xml, package.as_ref(), None)?;
         let next_id = view.scan.next_id;
         Ok(Self {
@@ -145,6 +212,7 @@ impl CaptionDocument {
         self.package
             .as_ref()
             .ok_or(Invalid("standalone part has no package"))?
+            .flow
             .save(self.xml(), self.modified)
     }
 
@@ -187,6 +255,8 @@ impl CaptionDocument {
 
     /// Caption an existing table or single-picture paragraph. A heading
     /// level (1..=9) selects the preceding HeadingN and restarts SEQ there.
+    /// Directly numbered headings use the package's list counter. Without
+    /// a list binding or numbering part the prefix counts matching headings.
     pub fn insert_caption(
         &mut self,
         block: usize,
@@ -216,7 +286,7 @@ impl CaptionDocument {
         let part = format!(
             r#"<w:document xmlns:w="{WML_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>{object_xml}</w:body></w:document>"#
         );
-        if FlowDocument::from_part(part, self.package.as_ref())?
+        if FlowDocument::from_part(part, self.package.as_ref().map(|p| &p.flow))?
             .blocks()
             .len()
             != 1
@@ -400,5 +470,146 @@ impl CaptionDocument {
             )?);
         }
         Err(Limit("page reference reflow"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::{
+        CONTENT_TYPES_NS, CONTENT_TYPES_PART, DOCUMENT_PART, DOCUMENT_RELS_PART,
+        NORMAL_DOCUMENT_TYPE, OFFICE_DOCUMENT_REL, PACKAGE_RELS_NS, PACKAGE_RELS_PART,
+    };
+    use std::io::{Cursor, Write};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+    use ReferenceKind::Object;
+
+    const HEADING: &str = "<w:p><w:pPr><w:pStyle w:val='Heading9'/>
+        <w:numPr><w:ilvl w:val='8'/><w:numId w:val='7'/></w:numPr></w:pPr></w:p>";
+    const TABLE: &str = "<w:tbl><w:tblGrid><w:gridCol w:w='900'/></w:tblGrid>
+        <w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>";
+
+    fn document(body: &str) -> String {
+        format!("<w:document xmlns:w='{WML_NS}'><w:body>{body}</w:body></w:document>")
+    }
+
+    fn numbered_package(body: &str, start: &str) -> Vec<u8> {
+        let types = format!(
+            "<Types xmlns='{CONTENT_TYPES_NS}'>
+             <Default Extension='rels' ContentType='application/vnd.openxmlformats-package.relationships+xml'/>
+             <Override PartName='/{DOCUMENT_PART}' ContentType='{NORMAL_DOCUMENT_TYPE}'/>
+             <Override PartName='/{NUMBERING_PART}' ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml'/>
+             </Types>"
+        );
+        let root = format!(
+            "<Relationships xmlns='{PACKAGE_RELS_NS}'>
+             <Relationship Id='main' Type='{OFFICE_DOCUMENT_REL}' Target='{DOCUMENT_PART}'/>
+             </Relationships>"
+        );
+        let rels = format!(
+            "<Relationships xmlns='{PACKAGE_RELS_NS}'>
+             <Relationship Id='num' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering' Target='numbering.xml'/>
+             </Relationships>"
+        );
+        let lists = format!(
+            "<w:numbering xmlns:w='{WML_NS}'>
+             <w:abstractNum w:abstractNumId='0'>
+               <w:lvl w:ilvl='0'><w:start w:val='1'/></w:lvl>
+               <w:lvl w:ilvl='8'><w:start w:val='1'/><w:lvlText w:val='%1.%9'/></w:lvl>
+             </w:abstractNum>
+             <w:num w:numId='7'><w:abstractNumId w:val='0'/>
+               <w:lvlOverride w:ilvl='8'><w:startOverride w:val='{start}'/></w:lvlOverride>
+             </w:num></w:numbering>"
+        );
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, xml) in [
+            (CONTENT_TYPES_PART, types),
+            (PACKAGE_RELS_PART, root),
+            (DOCUMENT_RELS_PART, rels),
+            (DOCUMENT_PART, document(body)),
+            (NUMBERING_PART, lists),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn chapter_override_survives_field_refresh_pagination_and_reopen() -> Result<()> {
+        let body = format!("<w:p/>{HEADING}{TABLE}{HEADING}");
+        let mut doc = CaptionDocument::open(&numbered_package(&body, "5"))?;
+        let target = doc.insert_caption(2, "Figure", "Plot", Some(9))?;
+        let other = doc.insert_object(4, TABLE, "Figure", "Chart", Some(9))?;
+        doc.insert_reference(0, target, Object)?;
+        doc.paginate(
+            &Section::default(),
+            &FontMetricsTable::synthetic(),
+            &LayoutConfig::default(),
+        )?;
+        assert_eq!(doc.resolve(target, Object).as_deref(), Ok("Figure 5-1"));
+        assert_eq!(doc.resolve(other, Object).as_deref(), Ok("Figure 5-2"));
+        assert!(doc.xml().contains(">5</w:t>"));
+        assert!(doc.xml().contains(">Figure 5-1</w:t>"));
+        let copy = doc.save()?;
+        let mut reopened = CaptionDocument::open(&copy)?;
+        assert_eq!(reopened.save()?, copy);
+        assert_eq!(
+            reopened.resolve(target, Object).as_deref(),
+            Ok("Figure 5-1")
+        );
+        reopened.move_object(target, reopened.blocks().len())?;
+        assert_eq!(reopened.resolve(other, Object).as_deref(), Ok("Figure 5-1"));
+        assert_eq!(
+            reopened.resolve(target, Object).as_deref(),
+            Ok("Figure 6-1")
+        );
+        assert!(reopened.xml().contains(">Figure 6-1</w:t>"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_chapter_values_still_restart_the_sequence() -> Result<()> {
+        // A level-zero list item in the cell restarts the next level-eight heading.
+        let parent = "<w:p><w:pPr><w:numPr><w:numId w:val='7'/></w:numPr></w:pPr></w:p>";
+        let table = TABLE.replace("<w:p/>", parent);
+        let body = format!("{HEADING}{table}{HEADING}{TABLE}");
+        let mut doc = CaptionDocument::open(&numbered_package(&body, "0"))?;
+        let first = doc.insert_caption(1, "Table", "First", Some(9))?;
+        let second = doc.insert_caption(4, "Table", "Second", Some(9))?;
+        for target in [first, second] {
+            assert_eq!(doc.resolve(target, Object).as_deref(), Ok("Table 0-1"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn absent_or_disabled_numbering_uses_heading_order() -> Result<()> {
+        let body = format!("{HEADING}{HEADING}{TABLE}");
+        let mut standalone = CaptionDocument::from_xml(&document(&body))?;
+        let target = standalone.insert_caption(2, "Figure", "Plot", Some(9))?;
+        assert_eq!(
+            standalone.resolve(target, Object).as_deref(),
+            Ok("Figure 2-1")
+        );
+
+        let disabled = body.replace("w:numId w:val='7'", "w:numId w:val='0'");
+        let mut doc = CaptionDocument::open(&numbered_package(&disabled, "5"))?;
+        let target = doc.insert_caption(2, "Figure", "Plot", Some(9))?;
+        assert_eq!(doc.resolve(target, Object).as_deref(), Ok("Figure 2-1"));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_overrides_and_invalid_list_bindings_fail_closed() {
+        let body = format!("{HEADING}{TABLE}");
+        assert!(CaptionDocument::open(&numbered_package(&body, "bad")).is_err());
+        for invalid in [
+            body.replace("w:numId w:val='7'", "w:numId w:val='9'"),
+            body.replace("w:ilvl w:val='8'", "w:ilvl w:val='9'"),
+            body.replace("</w:numPr>", "<w:numId w:val='7'/></w:numPr>"),
+        ] {
+            assert!(CaptionDocument::open(&numbered_package(&invalid, "5")).is_err());
+        }
     }
 }

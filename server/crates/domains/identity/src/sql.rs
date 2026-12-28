@@ -1861,7 +1861,16 @@ pub const SELF_SERVICE_L465: SqlContract = SqlContract {
 pub const SELF_SERVICE_L47: SqlContract = SqlContract {
     id: "identity.self_service_l47",
     domain: "identity",
-    sql: "INSERT INTO user_smime_certs(user_id,label,cert_pem,private_key_enc,issued_at,expires_at,is_default) VALUES($1,$2,$3,pgp_sym_encrypt($4::text,current_setting('app.encryption_key')),to_timestamp($5::bigint),to_timestamp($6::bigint), NOT EXISTS(SELECT 1 FROM user_smime_certs WHERE user_id=$1)) ON CONFLICT(user_id,label) DO UPDATE SET cert_pem=EXCLUDED.cert_pem,private_key_enc=EXCLUDED.private_key_enc, issued_at=EXCLUDED.issued_at,expires_at=EXCLUDED.expires_at WHERE user_smime_certs.user_id=$1 AND user_smime_certs.label=$2",
+    // A retry refreshes the key envelope in place. Only the first insert sets the
+    // creation time and initial default status for this label.
+    sql: "INSERT INTO user_smime_certs(user_id,label,cert_pem,private_key_enc,issued_at,expires_at,is_default,created_at)
+          VALUES($1,$2,$3,pgp_sym_encrypt($4::text,current_setting('app.encryption_key')),
+                 to_timestamp($5::bigint),to_timestamp($6::bigint),
+                 NOT EXISTS(SELECT 1 FROM user_smime_certs WHERE user_id=$1),clock_timestamp())
+          ON CONFLICT(user_id,label) DO UPDATE SET
+              cert_pem=EXCLUDED.cert_pem,private_key_enc=EXCLUDED.private_key_enc,
+              issued_at=EXCLUDED.issued_at,expires_at=EXCLUDED.expires_at
+          WHERE user_smime_certs.user_id=$1 AND user_smime_certs.label=$2",
     params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8],
     columns: &[],
     scope: SqlScope::UserScoped,
