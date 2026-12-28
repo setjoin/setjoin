@@ -123,6 +123,16 @@ use its Admin budget. None belong to direct auth. Missing bindings return a
 plain 404 for every verb before CSRF, authentication, body reads, method
 discovery or SPA dispatch. Headers and query parameters cannot enable them.
 
+- `with_erp` requires an enabled [ErpHttpRouter](../../crates/http-adapters/DOX.md#erp-http)
+  and an [ErpHost](src/stage_b/erp.rs). Only the gateway root wildcard accepts
+  `POST /erp/{reducer}`. Only the `erp_` reducer namespace is reserved so
+  web pages such as `/erp/shell` retain their routes. The `/api` spelling stays
+  closed. The router selects the reducer and owns 405 responses, including
+  empty HEAD responses.
+  POST requires direct human admission. Requests with `X-Device-Body-SHA256`
+  are refused because proof verification can read the body before admission.
+  The host supplies fresh evidence for the admitted user and selected contract
+  using the request factory. The stock executable leaves all 44 reducers closed.
 - `with_pdfset` binds a [PdfHost](src/stage_b/pdfset.rs) to F14
   `POST /api/pdfset/{space}/{node}/{version}`. PolicyGate requires `pdf`.
   The current entitlement reducer rejects that app, so production rollout
@@ -152,7 +162,7 @@ See [session and protocol checks](HOST_DETAILS.md#library-preflight-helpers).
 
 Run the setjoind library tests for `stage_b` and the `suite_misc` tests for
 `route_ownership`, `unmatched_recorded` and `subtree_dispatch`. Include the
-adapter tests for `pdfset_sidecar`, `sidecar_admin` and `pst_import` with
+adapter tests for `erp_http_router`, `pdfset_sidecar`, `sidecar_admin` and `pst_import` with
 disposable PostgreSQL. See [full verification](HOST_DETAILS.md#verification).
 
 ## HTTP and worker contracts
