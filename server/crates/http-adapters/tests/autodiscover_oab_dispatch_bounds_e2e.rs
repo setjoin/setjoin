@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 
 const SERVICE: AutodiscoverOabService = AutodiscoverOabService { enabled: true };
 const REQUEST_ID: &str = "discovery-bounds";
-const PUBLIC: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const PUBLIC: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
 const CONTEXT: RequestContext = RequestContext {
     identity: ClientIdentity {
         client_ip: PUBLIC,
