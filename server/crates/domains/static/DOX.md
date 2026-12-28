@@ -89,8 +89,11 @@ static cache policy. `WEBSITE_DIR` must contain a build-matched
 `static-representations.v1.json` and `_app/version.json`. Every identity and
 sidecar is hash/size verified before serving; undeclared files/sidecars,
 symlinks, parent paths, duplicate identities, wrong build IDs and misbound or
-non-saving sidecars refuse startup. This directory contains
-operator release assets, never tenant uploads.
+non-saving sidecars refuse startup. Before reading the manifest, version,
+identities or sidecars, check the root and each path component with
+`symlink_metadata`. Require regular files. Keep the operator release tree
+read-only for the lifetime of the site. Component checks and opens are
+separate operations and assume no concurrent writers.
 
 The gateway's `catchall.rs` and `catchall/static_file.rs` preserve the root/API
 mux boundary, SPA fallback, asset misses, 307 clean/slash redirects and
@@ -99,9 +102,10 @@ read, selects identity/gzip/Brotli by encoding quality, forces identity for
 Range, and preserves representation-specific SHA-256 ETags, Last-Modified,
 HEAD, conditional requests, single and multipart ranges. Use the
 [shared range parser](../../http-wire/DOX.md#responses) after evaluating
-the selected representation's validators. Cache policy uses
-the original decoded request path before the resolved representation, including
-the long-lived SPA-shell cache quirk under `/chat/unfurl/image/`.
+the selected representation's validators. The mounted responder uses
+the original decoded request path for route-specific cache rules. SPA
+fallback to `/index.html` drops long-lived cache rules. The existing
+`/_app/immutable/` prefix policy remains in the mounted responder.
 
 The public first-boot predicate is the global `COUNT(*) FROM users`: only
 GET/HEAD `/` uses the aggregate to redirect to `/setup`; no identity row is
@@ -112,6 +116,29 @@ request writes application data, audit rows, state or notifications.
 The gateway uses the validated startup directory for root requests and
 `SurfaceRoute::fallback`. Its startup tests check listener settings and
 refuse an invalid build.
+
+## Stage B static asset guard
+
+[`asset_guard::open`](src/asset_guard.rs) takes a loaded website, the original
+URL path without a query, encoding preferences and range presence. It requires
+an exact manifest identity. Reject empty or dot-prefixed components, controls,
+backslashes, percent escapes, drive and device names, and ambiguous suffixes.
+Reject links at the root, in parents and at the leaf, including Windows reparse
+points and hidden entries. Apply the checks again to negotiated sidecars.
+
+Stream the returned file handle with its coding and digest. The identity
+extension determines `Content-Type` from a fixed list. Every success includes
+`X-Content-Type-Options: nosniff`. Unknown types, direct sidecars and missing
+files return `NotFound`. Unacceptable encodings return `NotAcceptable`.
+The mounted gateway shares the path and type checks, retains direct gzip
+support and supplies `nosniff` through HTTP wire. Stage B adds no route.
+
+The guard grants one year (31,536,000 seconds) of immutable caching only
+under `/_app/immutable/` for filenames with a final 8–64 digit hexadecimal
+fingerprint or a mixed-case eight-character Rollup ID in SvelteKit output.
+These names follow build conventions. The manifest separately verifies
+file contents. HTML, JSON, web manifests, the service worker and unversioned
+files under that prefix revalidate. Other assets cache for one hour.
 
 ## Device telemetry (#417)
 
@@ -146,6 +173,10 @@ dispatches webhooks separately. An OK-to-error transition raises
 contribute to the aggregate 503 without generating a history alert.
 
 ## Verification
+
+The `setjoin-static` library tests in [asset_guard.rs](src/asset_guard.rs)
+cover path rejection, header and fingerprint boundaries, manifest admission,
+negotiated files and Unix symlink replacement.
 
 Run the affected `setjoind` test groups against a disposable database.
 
