@@ -21,6 +21,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use setjoin_pg::{AppPool, MailboxTx, ReadWrite, Row, StatementFailure, Type, UserTx};
 
+pub mod cutover_write_fence;
 #[cfg(feature = "operator")]
 pub mod operator;
 pub mod outbox;
