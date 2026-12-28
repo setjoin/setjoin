@@ -162,6 +162,37 @@ The [static file responder](src/catchall/static_file.rs) selects the
 representation and evaluates its validators before using the
 [shared range parser](../http-wire/DOX.md#responses).
 
+## PdfSet Phase A (#1533)
+
+[`PdfSetAdapter`](src/pdfset_sidecar.rs) is unmounted and defaults to
+`Disabled` (503). Bind a verified member with the `pdf` entitlement and a
+fresh Drive read grant. The tenant, actor, generation, space, node, version
+and source SHA-256 must match. Cancel on revocation or disconnect.
+
+The contract accepts `POST /pdfset/{space}/{node}/{version}` with a single
+JSON object up to 4 KiB. The host supplies the PDFs (up to 64 MiB each).
+Apply [P01](../mime/DOX.md#pdfset-admission-p01) to both source and candidate.
+Rejected inputs cannot reach the engine. Signed PDFs, including plaintext
+opened by the [Drive envelope slot](../domains/drive/DOX.md#pdfset-envelopes-1532),
+stay read-only even when the byte scan finds no signature marker.
+
+- `op=render` requires a one-based `page` within the document and at most
+  10,000, `dpi` from 36 through 600 and `width` and `height` from 1 through
+  4,096. Return exactly that many RGBA8 pixels with private, no-store caching.
+- `op=save_redacted_copy` requires a copy grant, editable inputs and the
+  lowercase hex `copy_sha256` of the server-staged candidate. Require a
+  successful `audit` of those exact bytes with a matching digest, true burn,
+  zero faux redactions and zero recoverable text. The current
+  [CLI count alone](../domains/office/DOX.md#pdfset-sidecar-p01) cannot pass.
+  Recheck the grant, binding and protections at publication. The adapter
+  only releases a candidate for creation and never replaces or deletes a version.
+
+The host supplies the isolated runner with a pinned executable, cleared
+environment, private workspace and no network. Use the supplied argument
+vector directly. Bound output during capture, enforce the shared five-second
+deadline and kill and reap on future drop. Module tests use a fake runner.
+No live CLI, route or durable write is installed here.
+
 ## JMAP calendar delivery
 
 Before upload, [the adapter](src/jmap/imip.rs) requires the verified actor to
