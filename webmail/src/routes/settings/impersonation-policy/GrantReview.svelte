@@ -73,6 +73,7 @@
 	}
 	p { margin: 0; }
 	p:last-child { color: var(--text-secondary); max-width: 72ch; }
+
 	@media (forced-colors: active) {
 		.review { border-color: ButtonBorder; }
 	}
