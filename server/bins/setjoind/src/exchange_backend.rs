@@ -2011,7 +2011,11 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
                     || extra.next_sibling_element().is_some()
                     || !field.has_tag_name((T, "FieldURI"))
                     || field.attributes().len() != 1
-                    || field.attribute("FieldURI")? != "item:Subject"
+                    || field.attributes().any(|a| {
+                        a.namespace().is_some()
+                            || a.name() != "FieldURI"
+                            || a.value() != "item:Subject"
+                    })
                     || field.first_child().is_some()
                     || field.next_sibling_element().is_some()
                 {
