@@ -19,6 +19,7 @@ pub mod contacts;
 pub mod dav;
 pub mod delegate_acl;
 pub mod delegate_booking_audit;
+pub mod delegate_uid_guard;
 pub mod delegate_window_cap;
 pub mod delegated_series_edit_guard;
 pub mod dm_meeting_policy;
