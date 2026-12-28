@@ -4,6 +4,7 @@ use proptest::test_runner::RngSeed;
 use crate::authority::{AuthorityKey, ResourceScope};
 use crate::command::{CommandEnvelope, ContractBinding, OperationRecord, OperationResult};
 use crate::csv::{escape_formula, record, Reader, Record};
+use crate::erp_contracts::{CompanyTxScope, JurisdictionPackCode, SuiteApp, SuiteRef};
 use crate::error::ContractError;
 use crate::go_quote::quote;
 use crate::ids::{parse_uuid, ActorId, Digest, Generation, MailboxId, OperationId};
@@ -51,6 +52,27 @@ fn days_in_month(year: i16, month: i8) -> i8 {
 
 proptest! {
     #![proptest_config(cfg())]
+
+    #[test]
+    fn erp_keys_never_normalize_or_truncate(
+        raw in prop_oneof!["[a-zA-Z0-9_-]{1,132}", "\\PC{0,132}"],
+    ) {
+        if let Ok(app) = raw.parse::<SuiteApp>() {
+            prop_assert_eq!(app.as_str(), raw.as_str());
+        }
+        if let Ok(code) = raw.parse::<JurisdictionPackCode>() {
+            prop_assert_eq!(code.as_str(), raw.as_str());
+        }
+        let scope = CompanyTxScope::new(1, 2, 3).unwrap();
+        let link = SuiteRef::new(scope, "record", SuiteApp::NoteSet, &raw);
+        let valid = (1..=128).contains(&raw.len())
+            && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        prop_assert_eq!(link.is_ok(), valid);
+        if let Ok(link) = link {
+            prop_assert_eq!(link.item_id(), raw.as_str());
+            prop_assert_eq!(link.validate(&[link]), Ok(()));
+        }
+    }
 
     #[test]
     fn rfc3339_arbitrary_strings_never_panic_and_match_is_strict(raw in "\\PC{0,64}") {
