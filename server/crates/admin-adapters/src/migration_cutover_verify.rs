@@ -251,7 +251,10 @@ pub fn verify_property_manifest(
         .find(|m| m.0.mailbox_id == binding.mailbox_hash)
         .ok_or(VerificationError::Scope)?
         .0;
-    if mailbox.recipient_type_details == "SharedMailbox" {
+    if !matches!(
+        mailbox.recipient_type_details.as_str(),
+        "UserMailbox" | "LinkedMailbox"
+    ) {
         return Err(VerificationError::SharedMailboxUnsupported);
     }
     if !complete(facts.mailboxes().status)
@@ -640,6 +643,29 @@ mod tests {
             verified(shared, &trustees()),
             Err(VerificationError::SharedMailboxUnsupported)
         ));
+    }
+
+    #[test]
+    fn resource_mailboxes_never_use_owner_scoped_grants() {
+        for kind in ["RoomMailbox", "EquipmentMailbox", "LinkedRoomMailbox"] {
+            let mut doc = report();
+            let mailbox = &mut doc["mailboxes"]["items"][0];
+            mailbox["recipientTypeDetails"] = json!(kind);
+            mailbox["calendarProcessing"] = json!({
+                "status":"complete","count":1,"items":[{
+                    "automateProcessing":"AutoAccept","bookingWindowInDays":180,
+                    "maximumDurationInMinutes":120,"allowConflicts":false,
+                    "allBookInPolicy":true,"resourceDelegatesCount":0
+                }]
+            });
+            assert!(
+                matches!(
+                    verified(doc, &trustees()),
+                    Err(VerificationError::SharedMailboxUnsupported)
+                ),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

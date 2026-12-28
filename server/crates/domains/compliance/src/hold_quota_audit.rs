@@ -210,11 +210,11 @@ fn check_scope<'a>(
     if target.binding.tenant_id <= 0 || target.binding.generation == Generation(0) {
         return Err(Error::Forbidden);
     }
-    let before = before.ok_or(Error::Unavailable)?;
-    let current = current.ok_or(Error::Unavailable)?;
-    if before.target != target || current.target != target {
+    if before.is_some_and(|s| s.target != target) || current.is_some_and(|s| s.target != target) {
         return Err(Error::Forbidden);
     }
+    let before = before.ok_or(Error::Unavailable)?;
+    let current = current.ok_or(Error::Unavailable)?;
     if before.state != State::Active || current.state != State::Active {
         return Err(Error::Unavailable);
     }
@@ -543,6 +543,19 @@ mod tests {
                 );
                 assert_invalid(result, Error::Forbidden);
             }
+        }
+    }
+
+    #[test]
+    fn foreign_snapshot_takes_precedence_over_missing_snapshot() {
+        let authorized = Some(snapshot(0).target);
+        let mut foreign = snapshot(35);
+        foreign.target.binding.tenant_id = 102;
+        for (before, now) in [(Some(&foreign), None), (None, Some(&foreign))] {
+            assert_invalid(
+                evaluate(authorized, before, now, Operation::Purge),
+                Error::Forbidden,
+            );
         }
     }
 
