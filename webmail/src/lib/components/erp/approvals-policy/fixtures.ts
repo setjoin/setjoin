@@ -15,15 +15,15 @@ const approvers = [
 ];
 
 export const first: ApprovalTier = {
-	id: 'lead', label: 'Team lead', thresholdMinor: 0, access: 'active', approvers,
+	id: 'lead', label: 'Team lead', thresholdMinor: 0n, access: 'active', approvers,
 };
 
 export const second: ApprovalTier = {
-	id: 'finance', label: 'Finance', thresholdMinor: 50_000, access: 'active', approvers,
+	id: 'finance', label: 'Finance', thresholdMinor: 50_000n, access: 'active', approvers,
 };
 
 export const third: ApprovalTier = {
-	id: 'board', label: 'Board', thresholdMinor: 100_000, access: 'active', approvers,
+	id: 'board', label: 'Board', thresholdMinor: 100_000n, access: 'active', approvers,
 };
 
 export const policy: ActivePolicy = {
@@ -37,6 +37,6 @@ export const policy: ActivePolicy = {
 	requesterId: 'requester',
 	createdAtMs: Date.UTC(2026, 0, 1, 0, 5),
 	currency: 'EUR',
-	amountMinor: 50_000,
+	amountMinor: 50_000n,
 	tiers: [first, second, third],
 };

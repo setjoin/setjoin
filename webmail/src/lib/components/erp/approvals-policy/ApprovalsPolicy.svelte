@@ -59,6 +59,14 @@
 		return labels.message[checked && result.preview ? 'checked' : result.outcome];
 	});
 
+	function formatMinor(money: Intl.NumberFormat, minor: bigint): string {
+		// All supported currencies use two decimal places. Keep grouping and currency placement local.
+		const cents = (minor % 100n).toString().padStart(2, '0');
+		return money.formatToParts(minor / 100n)
+			.map((part) => part.type === 'fraction' ? cents : part.value)
+			.join('');
+	}
+
 	const formats = $derived.by(() => {
 		if (!policy) return null;
 		// localeCode reads the store outside Svelte's reactive dependency tracking.
@@ -85,7 +93,7 @@
 						<dl>
 							<div>
 								<dt>{labels.amount}</dt>
-								<dd>{money.format(policy.amountMinor / 100)}</dd>
+								<dd>{formatMinor(money, policy.amountMinor)}</dd>
 							</div>
 							<div>
 								<dt>{labels.created}</dt>
@@ -112,7 +120,7 @@
 							{#if column.key === 'tier'}
 								{row.tier.label}
 							{:else if column.key === 'floor'}
-								{money.format(row.tier.thresholdMinor / 100)}
+								{formatMinor(money, row.tier.thresholdMinor)}
 							{:else if column.key === 'status'}
 								<span class:conflict>{labels.row[row.status]}</span>
 							{:else if row.status === 'approved'}

@@ -3,9 +3,9 @@ import { context, first, policy, second, third } from './fixtures';
 import { validatePolicy, type ApprovalTier } from './policy';
 
 describe('approval policy', () => {
-	it.each([
-		[0, 1], [49_999, 1], [50_000, 2], [50_001, 2], [99_999, 2], [100_000, 3], [100_001, 3],
-	])('requires cumulative tiers for %i minor units', (amountMinor, count) => {
+	it.each<[bigint, number]>([
+		[0n, 1], [49_999n, 1], [50_000n, 2], [50_001n, 2], [99_999n, 2], [100_000n, 3], [100_001n, 3],
+	])('requires cumulative tiers for %s minor units', (amountMinor, count) => {
 		const ids = Object.freeze(['a', 'b', 'c']);
 		const result = validatePolicy(context, { ...policy, amountMinor }, ids);
 		expect(result).toMatchObject({
@@ -19,10 +19,12 @@ describe('approval policy', () => {
 		});
 	});
 
-	it.each([-1, 0.01, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])('rejects invalid money (%s)', (value) => {
-		expect(validatePolicy(context, { ...policy, amountMinor: value })).toEqual({ state: 'invalid' });
+	it.each([-1n, 1, 0.01, NaN, Infinity, '50000'])('rejects invalid money (%s)', (value) => {
+		// Simulate a malformed projection crossing the typed boundary.
+		const minor = value as bigint;
+		expect(validatePolicy(context, { ...policy, amountMinor: minor })).toEqual({ state: 'invalid' });
 		expect(validatePolicy(context, {
-			...policy, tiers: [first, { ...second, thresholdMinor: value }],
+			...policy, tiers: [first, { ...second, thresholdMinor: minor }],
 		})).toEqual({ state: 'invalid' });
 	});
 
@@ -33,7 +35,7 @@ describe('approval policy', () => {
 
 	it('rejects empty matrices, ambiguous floors, duplicate IDs and invalid dates', () => {
 		const malformed: ApprovalTier[][] = [
-			[], [first, third, second], [first, { ...second, thresholdMinor: 0 }],
+			[], [first, third, second], [first, { ...second, thresholdMinor: 0n }],
 			[first, { ...second, id: first.id }],
 			[{ ...first, approvers: [...first.approvers, ...first.approvers] }],
 			[{ ...first, approvers: [{ id: ' ', name: 'Alex' }] }],
@@ -66,6 +68,15 @@ describe('approval policy', () => {
 		const finance = { ...second, approvers: second.approvers.slice(0, 2) };
 		expect(validatePolicy(context, { ...policy, tiers: [lead, finance] }))
 			.toEqual({ state: 'invalid' });
+	});
+
+	it('requires a distinct match for every subset of pending tiers, even with enough people overall', () => {
+		const approvers = second.approvers.filter(({ id }) => id === 'a' || id === policy.requesterId);
+		const tiers = [first, { ...second, approvers }, { ...third, approvers }];
+		expect(validatePolicy(context, { ...policy, tiers, amountMinor: third.thresholdMinor }))
+			.toEqual({ state: 'invalid' });
+		expect(validatePolicy(context, { ...policy, tiers }, ['b', 'a']))
+			.toMatchObject({ state: 'visible', outcome: 'ready' });
 	});
 
 	it('keeps recorded approvals immutable and excludes them from proposed assignments', () => {

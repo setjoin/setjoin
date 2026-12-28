@@ -14,7 +14,7 @@ export interface ApprovalTier {
 	id: string;
 	label: string;
 	/** Inclusive, cumulative floor in the request currency's minor units. */
-	thresholdMinor: number;
+	thresholdMinor: bigint;
 	access: 'active' | 'revoked';
 	approvers: readonly { id: string; name: string }[];
 	approvedById?: string;
@@ -29,7 +29,7 @@ export interface ActivePolicy extends Scope {
 	requesterId: string;
 	createdAtMs: number;
 	currency: 'CNY' | 'EUR' | 'USD';
-	amountMinor: number;
+	amountMinor: bigint;
 	tiers: readonly ApprovalTier[];
 }
 
@@ -64,12 +64,11 @@ function validId(id: string): boolean {
 	return typeof id === 'string' && id.length > 0 && id.trim() === id;
 }
 
-function validAmount(value: number): boolean {
-	// Keep cent precision when formatting the major-unit value with Intl.
-	return Number.isSafeInteger(value) && value >= 0 && value < 2 ** 52;
+function validAmount(value: unknown): boolean {
+	return typeof value === 'bigint' && value >= 0n;
 }
 
-function validTier(tier: ApprovalTier, previous: number): boolean {
+function validTier(tier: ApprovalTier, previous: bigint): boolean {
 	const ids = new Set<string>();
 	return validId(tier.id) && !!tier.label.trim() &&
 		validAmount(tier.thresholdMinor) && tier.thresholdMinor > previous &&
@@ -78,6 +77,26 @@ function validTier(tier: ApprovalTier, previous: number): boolean {
 			ids.add(id);
 			return true;
 		});
+}
+
+/** Only the requester and recorded signers are fixed. A draft can still be edited. */
+function hasDistinctApprovers(tiers: readonly ApprovalTier[], locked: ReadonlySet<string>): boolean {
+	const matched = new Map<string, ApprovalTier>();
+
+	function assign(tier: ApprovalTier, visited: Set<string>): boolean {
+		for (const { id } of tier.approvers) {
+			if (locked.has(id) || visited.has(id)) continue;
+			visited.add(id);
+			// Free this approver if their current tier can use someone else.
+			const current = matched.get(id);
+			if (current && !assign(current, visited)) continue;
+			matched.set(id, tier);
+			return true;
+		}
+		return false;
+	}
+
+	return tiers.every((tier) => assign(tier, new Set<string>()));
 }
 
 /** Check the entire chain, including linked references above the current amount,
@@ -108,9 +127,9 @@ export function validatePolicy(
 	const assignments: RoutingPreview['assignments'] = [];
 	let conflict: Conflict | undefined;
 	let missing = false;
-	let pending = false;
+	const pendingTiers: ApprovalTier[] = [];
 	for (const [index, tier] of policy.tiers.entries()) {
-		if (tierIds.has(tier.id) || !validTier(tier, policy.tiers[index - 1]?.thresholdMinor ?? -1)) {
+		if (tierIds.has(tier.id) || !validTier(tier, policy.tiers[index - 1]?.thresholdMinor ?? -1n)) {
 			return invalid;
 		}
 		tierIds.add(tier.id);
@@ -124,15 +143,13 @@ export function validatePolicy(
 		if (tier.approvedById !== undefined) {
 			const id = tier.approvedById;
 			const person = tier.approvers.find((candidate) => candidate.id === id);
-			if (pending || !person || locked.has(id)) return invalid;
+			if (pendingTiers.length > 0 || !person || locked.has(id)) return invalid;
 			locked.add(id);
 			rows.push({ tier, index, status: 'approved', approvedName: person.name });
 			continue;
 		}
 
-		// A draft cannot resolve a tier with no candidates outside the fixed exclusions.
-		if (!tier.approvers.some(({ id }) => !locked.has(id))) return invalid;
-		pending = true;
+		pendingTiers.push(tier);
 		const id = selections[index];
 		if (!id) {
 			missing = true;
@@ -153,6 +170,8 @@ export function validatePolicy(
 		assignments.push({ tierId: tier.id, approverId: id });
 	}
 
+	if (!hasDistinctApprovers(pendingTiers, locked)) return invalid;
+	const pending = pendingTiers.length > 0;
 	const outcome = pending
 		? conflict ?? (missing ? 'missing' : 'ready')
 		: rows[0].status === 'below' ? 'below' : 'complete';

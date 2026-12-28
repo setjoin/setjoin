@@ -46,13 +46,13 @@ function expectBlankDraft() {
 
 describe('ApprovalsPolicy', () => {
 	it('renders nothing by default even with an active projection', () => {
-		const { container } = render(ApprovalsPolicy, { context, snapshot: policy });
+		const { container } = render(ApprovalsPolicy, { props: { context, snapshot: policy } });
 		expect(container).toBeEmptyDOMElement();
 	});
 
 	it('checks threshold and segregation rules live and emits only the proposed routing once', async () => {
 		const onPreview = vi.fn<(preview: RoutingPreview) => void>();
-		render(ApprovalsPolicy, { ...props, onPreview });
+		render(ApprovalsPolicy, { props: { ...props, onPreview } });
 		const live = status();
 		expect(live).toHaveAttribute('aria-live', 'polite');
 		expect(live).toHaveAttribute('aria-atomic', 'true');
@@ -90,10 +90,30 @@ describe('ApprovalsPolicy', () => {
 		}]]);
 	});
 
+	it('displays exact cents and applies the inclusive floor beyond safe integer precision', async () => {
+		const amountMinor = 900_719_925_474_099_301n;
+		const thresholdMinor = amountMinor + 1n;
+		const snapshot = { ...policy, amountMinor, tiers: [first, { ...second, thresholdMinor }] };
+		const { rerender } = render(ApprovalsPolicy, { props: { ...props, snapshot } });
+
+		expect(screen.getByText('EUR 9,007,199,254,740,993.01')).toBeVisible();
+		const row = screen.getByRole('row', { name: /Finance/ });
+		expect(row).toHaveTextContent('EUR 9,007,199,254,740,993.02');
+		expect(row).toHaveTextContent('Below threshold');
+		expect(screen.getAllByRole('combobox')).toHaveLength(1);
+
+		setLocale('de');
+		await tick();
+		expect(screen.getByText('9.007.199.254.740.993,01 EUR')).toBeVisible();
+		expect(row).toHaveTextContent('9.007.199.254.740.993,02 EUR');
+		await rerender({ snapshot: { ...snapshot, revision: 'r2', amountMinor: thresholdMinor } });
+		expect(finance()).toBeEnabled();
+	});
+
 	it('locks recorded approvals and removes actions when all required tiers are complete', async () => {
 		const recorded = { ...first, approvedById: 'a' };
 		const { rerender } = render(ApprovalsPolicy, {
-			...props, snapshot: { ...policy, tiers: [recorded, second, third] },
+			props: { ...props, snapshot: { ...policy, tiers: [recorded, second, third] } },
 		});
 		expect(screen.getByRole('row', { name: /Team lead/ })).toHaveTextContent('Alex');
 		expect(screen.getAllByRole('combobox')).toHaveLength(1);
@@ -109,15 +129,31 @@ describe('ApprovalsPolicy', () => {
 
 	it('halts instead of offering an impossible assignment', () => {
 		render(ApprovalsPolicy, {
-			...props, snapshot: { ...policy, tiers: [{ ...first, approvers: [] }] },
+			props: { ...props, snapshot: { ...policy, tiers: [{ ...first, approvers: [] }] } },
 		});
 		expect(status()).toHaveTextContent('Routing is on hold');
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(screen.queryByRole('combobox')).toBeNull();
 	});
 
+	it('holds routing when two required tiers share their only eligible approver', async () => {
+		const approvers = first.approvers.filter(({ id }) => id === 'a');
+		const restricted = { ...second, approvers };
+		const snapshot = { ...policy, tiers: [{ ...first, approvers }, restricted, third] };
+		const { rerender } = render(ApprovalsPolicy, { props: { ...props, snapshot } });
+		expect(status()).toHaveTextContent('Routing is on hold');
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+
+		await rerender({ snapshot: { ...policy, revision: 'r2', tiers: [first, restricted, third] } });
+		expectBlankDraft();
+		await choose(lead(), 'b');
+		await choose(finance(), 'a');
+		expect(check()).toBeEnabled();
+	});
+
 	it('shows the matrix without approval actions below the first threshold', () => {
-		render(ApprovalsPolicy, { ...props, snapshot: { ...policy, tiers: [third] } });
+		render(ApprovalsPolicy, { props: { ...props, snapshot: { ...policy, tiers: [third] } } });
 		expect(status()).toHaveTextContent('below the first threshold');
 		expect(screen.getByRole('table')).toHaveTextContent('Board');
 		expect(screen.queryByRole('button')).toBeNull();
@@ -126,7 +162,7 @@ describe('ApprovalsPolicy', () => {
 
 	it('replaces even a ready draft with an opaque tombstone and never restores stale choices', async () => {
 		const onPreview = vi.fn();
-		const { container, rerender } = render(ApprovalsPolicy, { ...props, onPreview });
+		const { container, rerender } = render(ApprovalsPolicy, { props: { ...props, onPreview } });
 		const live = status();
 		const revoked: PolicySnapshot[] = [
 			{ kind: 'revoked' },
@@ -147,7 +183,7 @@ describe('ApprovalsPolicy', () => {
 	});
 
 	it.each(['tenantId', 'companyId', 'identityId'] as const)('clears drafts across a %s change even with reused IDs', async (key) => {
-		const { rerender } = render(ApprovalsPolicy, { ...props });
+		const { rerender } = render(ApprovalsPolicy, { props: { ...props } });
 		await fillDraft();
 		await rerender({
 			context: { ...context, [key]: 'other' },
@@ -164,7 +200,7 @@ describe('ApprovalsPolicy', () => {
 	});
 
 	it('resets checked state and drafts on capability loss, feature shutdown or revision change', async () => {
-		const { rerender } = render(ApprovalsPolicy, { ...props });
+		const { rerender } = render(ApprovalsPolicy, { props: { ...props } });
 		await fillDraft();
 		await fireEvent.click(check());
 		await rerender({ context: { ...context, canPreview: false } });
@@ -183,7 +219,7 @@ describe('ApprovalsPolicy', () => {
 	});
 
 	it('switches the section language, UTC timestamp and live copy without discarding selections', async () => {
-		render(ApprovalsPolicy, props);
+		render(ApprovalsPolicy, { props: { ...props } });
 		await fillDraft();
 		await fireEvent.click(check());
 		const live = status();
