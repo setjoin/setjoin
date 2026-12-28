@@ -32,7 +32,11 @@ DECLARE
                  ELSE 'updated'
                END;
 BEGIN
-  IF p_mailbox_id IS NULL OR NOT EXISTS (SELECT 1 FROM public.mailboxes WHERE id = p_mailbox_id) THEN
+  -- Bind the #481 guard to public even when pg_temp is implicitly searched first.
+  IF p_mailbox_id IS NULL OR (
+    WITH mailboxes AS (SELECT id FROM public.mailboxes)
+    SELECT NOT EXISTS (SELECT 1 FROM mailboxes WHERE id = p_mailbox_id)
+  ) THEN
     RETURN;  -- parent-table join found nothing or mailbox deleted (cascade) — nothing to journal
   END IF;
   PERFORM public.append_change(p_mailbox_id, p_datatype,
