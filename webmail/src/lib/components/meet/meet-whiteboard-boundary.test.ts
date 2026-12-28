@@ -146,7 +146,7 @@ function meetingFixture(): Meeting {
 beforeEach(() => {
 	setLocale('en');
 	wbCrashState.shouldThrow = true;
-	user.set(null);
+	user.set({ email: 'alice@example.test', isAdmin: false, hasMailbox: true, userId: 1 });
 	jmapSession.set(null);
 	listMeetings.mockResolvedValue([]);
 	const videoTrack = { kind: 'video', enabled: true, stop: vi.fn() };
@@ -165,6 +165,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	user.set(null);
 	setLocale('en');
 	wbCrashState.shouldThrow = true;
 	vi.clearAllMocks();

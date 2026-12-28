@@ -421,7 +421,8 @@ describe('MeetActions — structural', () => {
 		const mod = (await import('./actions.svelte.ts?raw')) as unknown as { default: string };
 		const src = mod.default;
 		for (const fn of ['end', 'lock', 'kick', 'setRole']) {
-			const re = new RegExp(`async ${fn}\\([^)]*\\)\\s*:\\s*Promise<void>\\s*\\{[\\s\\S]*?catch \\(e\\) \\{\\s*showToast\\(errText\\(e\\)\\);`);
+			const guard = fn === 'lock' ? 'if \\(gen === this\\.#host\\.openGeneration\\)\\s*' : '';
+			const re = new RegExp(`async ${fn}\\([^)]*\\)\\s*:\\s*Promise<void>\\s*\\{[\\s\\S]*?catch \\(e\\) \\{\\s*${guard}showToast\\(errText\\(e\\)\\);`);
 			expect(src, `${fn} should showToast(errText(e)) on failure`).toMatch(re);
 		}
 	});

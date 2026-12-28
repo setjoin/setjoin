@@ -2,6 +2,7 @@
 import { mount, tick, unmount } from 'svelte';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import * as api from './api';
+import { user } from '$lib/stores/auth';
 import { MeetStore, type PreJoinChoice } from './store.svelte';
 
 // Exercise the real MeetRoom, including its fresh LiveKit Room on moveTo.
@@ -58,6 +59,7 @@ function prejoin() {
 
 describe('MeetStore admission and capture', () => {
 	afterEach(() => {
+		user.set(null);
 		vi.restoreAllMocks();
 		media.rooms.length = 0;
 		media.connect.mockReset();
@@ -65,6 +67,7 @@ describe('MeetStore admission and capture', () => {
 	});
 
 	it('ignores a duplicate submission and a late grant after component destruction', async () => {
+		user.set({ email: 'alice@example.test', isAdmin: false, hasMailbox: true, userId: 1 });
 		const { default: MeetApp } = await import('$lib/components/meet/MeetApp.svelte');
 		const pending = Promise.withResolvers<api.JoinResult>();
 		const join = vi.spyOn(api, 'join').mockReturnValue(pending.promise);
@@ -101,6 +104,34 @@ describe('MeetStore admission and capture', () => {
 		expect(knock).not.toHaveBeenCalled();
 		expect(store.view).toBe('prejoin');
 		expect(store.savedChoice).toBeNull();
+	});
+
+	it.each(['recording_ready', 'breakout_opened'])('discards the old %s read after reopening the same ID', async (event) => {
+		const store = prejoin();
+		const pending = Promise.withResolvers<api.Meeting>();
+		const getMeeting = vi.spyOn(api, 'getMeeting')
+			.mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce({ ...meeting(1), title: 'Current meeting' });
+		store.applyEvent({ event, meetingId: 1 });
+		await store.openMeeting(1);
+		pending.resolve({ ...meeting(1), title: 'Previous view', recordingActive: true });
+		await pending.promise;
+		expect(getMeeting).toHaveBeenCalledTimes(2);
+		expect(store.meeting?.title).toBe('Current meeting');
+		expect(store.meeting?.recordingActive).toBe(false);
+	});
+
+	it('does not restore an older projection after a delayed lock on the same meeting ID', async () => {
+		const store = prejoin();
+		const pending = Promise.withResolvers<void>();
+		vi.spyOn(api, 'lock').mockReturnValueOnce(pending.promise);
+		vi.spyOn(api, 'getMeeting').mockResolvedValue({ ...meeting(1), title: 'Current meeting' });
+		const lock = store.actions.lock(true);
+		await store.openMeeting(1);
+		pending.resolve();
+		await lock;
+		expect(store.meeting?.title).toBe('Current meeting');
+		expect(store.meeting?.locked).toBe(false);
 	});
 
 	it.each([true, false])('ignores a stale knock completion (success = %s)', async (success) => {
@@ -231,7 +262,7 @@ describe('MeetStore — structural pins', () => {
 	it('[UX #1] loadMeetings showToast(errText(e)) on failure, never the dead errorMessage assignment', async () => {
 		const mod = (await import('./store.svelte.ts?raw')) as unknown as { default: string };
 		const src = mod.default;
-		const re = /async loadMeetings\(\)\s*:\s*Promise<void>\s*\{[\s\S]*?catch \(e\) \{\s*showToast\(errText\(e\)\);/;
+		const re = /async loadMeetings\(\)\s*:\s*Promise<void>\s*\{[\s\S]*?catch \(e\) \{\s*if \(gen !== this.openGeneration\) return;\s*showToast\(errText\(e\)\);/;
 		expect(src, 'loadMeetings should showToast(errText(e)) on failure').toMatch(re);
 	});
 

@@ -14,6 +14,12 @@ import { MeetError, type Meeting } from '$lib/meet/api';
 import { toasts, clearToasts } from '$lib/components/ui';
 import { user } from '$lib/stores/auth';
 import { jmapSession } from '$lib/stores/session';
+import { beginMailTeardown } from '$lib/offline/personalSession';
+
+vi.mock('$app/state', async () => {
+	const { SvelteURL } = await import('svelte/reactivity');
+	return { page: { url: new SvelteURL('https://setjoin.test/meet') } };
+});
 
 const listMeetings = vi.fn();
 const getMeeting = vi.fn();
@@ -135,6 +141,7 @@ const { FakeRoomInner, roomState } = vi.hoisted(() => {
 		handlers = new Map<string, Handler[]>();
 		localParticipant = new FakeLocalParticipant();
 		remoteParticipants = new Map<string, unknown>();
+		switchActiveDevice = vi.fn(async () => true);
 		connect = vi.fn(async () => undefined);
 		disconnect = vi.fn(async () => undefined);
 		removeAllListeners = vi.fn(() => {
@@ -151,7 +158,7 @@ const { FakeRoomInner, roomState } = vi.hoisted(() => {
 			for (const h of this.handlers.get(event) ?? []) h(...args);
 		}
 	}
-	const roomState: { lastRoom?: InstanceType<typeof FakeRoomInner> } = {};
+	const roomState: { lastRoom?: FakeRoomInner; onCreate?: (room: FakeRoomInner) => void } = {};
 	return { FakeRoomInner, roomState };
 });
 
@@ -161,6 +168,7 @@ vi.mock('livekit-client', () => {
 		constructor(opts: unknown) {
 			super(opts);
 			roomState.lastRoom = this;
+			roomState.onCreate?.(this);
 		}
 	}
 	class FakeLocalVideoTrack {
@@ -278,9 +286,13 @@ async function clickPreJoinJoin(): Promise<void> {
 	await fireEvent.click(screen.getByText('Join'));
 }
 
+const member = { email: 'alice@example.test', isAdmin: false, hasMailbox: true, userId: 1 };
+
 beforeEach(() => {
+	page.url.searchParams.delete('slug');
+	localStorage.removeItem('meet.devicePrefs');
 	listMeetings.mockResolvedValue([]);
-	user.set(null);
+	user.set(member);
 	jmapSession.set(null);
 	roomState.lastRoom = undefined;
 	capturedGuestMeetHandler = null;
@@ -294,9 +306,170 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 	capturedHandler = null;
 	roomState.lastRoom = undefined;
+	roomState.onCreate = undefined;
+	localStorage.removeItem('meet.devicePrefs');
 	user.set(null);
 	jmapSession.set(null);
 	clearToasts();
+});
+
+describe('MeetApp signed-in join lifetime', () => {
+	const m = meeting({
+		myRole: 'member', breakoutsEnabled: true,
+		breakouts: [{ breakoutId: 10, idx: 1, title: 'Room A' }],
+	});
+	const grant = { token: 'main', wsPath: '/rtc', expiresAt: 'later', meeting: m, recordingActive: false };
+	const devices = { micOn: true, camOn: true, audioDeviceId: 'studio-mic', videoDeviceId: 'desk-camera' };
+
+	function openLink() {
+		page.url.searchParams.set('slug', m.slug);
+		resolveSlug.mockResolvedValue(m);
+		return render(MeetApp);
+	}
+
+	function assignBreakout() {
+		joinBreakout.mockResolvedValue({ token: 'child', wsPath: '/rtc', expiresAt: 'later' });
+		capturedHandler!({ event: {
+			event: 'breakout_assigned', meetingId: m.meetingId, payload: { identity: 'u:1', breakoutId: 10 },
+		} });
+	}
+
+	it('does not resolve a deep link or offer a join without a signed-in user', async () => {
+		user.set(null);
+		openLink();
+		await flushUI();
+		expect(resolveSlug).not.toHaveBeenCalled();
+		expect(listMeetings).not.toHaveBeenCalled();
+		expect(screen.getByText('Join by link')).toBeDisabled();
+		expect(screen.queryByText('New meeting')).toBeNull();
+		expect(capturedHandler).toBeNull();
+	});
+
+	it.each(['slug removal', 'account switch', 'sign out', 'unmount'])(
+		'discards a pending admission on %s', async (exit) => {
+			const pending = Promise.withResolvers<typeof grant>();
+			join.mockReturnValueOnce(pending.promise);
+			const mounted = openLink();
+			await clickPreJoinJoin();
+			expect(join).toHaveBeenCalledExactlyOnceWith(m.meetingId);
+			if (exit === 'slug removal') page.url.searchParams.delete('slug');
+			if (exit === 'account switch') user.set({ ...member, email: 'bob@example.test', userId: 2 });
+			if (exit === 'sign out') user.set(null);
+			if (exit === 'unmount') mounted.unmount();
+			await flushUI();
+			pending.resolve(grant);
+			await pending.promise;
+			await flushUI();
+			expect(roomState.lastRoom).toBeUndefined();
+			expect(screen.queryByTestId('prejoin-preview')).toBeNull();
+			expect(resolveSlug).toHaveBeenCalledOnce();
+			if (exit === 'slug removal' || exit === 'account switch') {
+				expect(screen.getByText('Join by link')).toBeEnabled();
+				expect(listMeetings).toHaveBeenCalledOnce();
+			} else {
+				expect(listMeetings).not.toHaveBeenCalled();
+			}
+		},
+	);
+
+	it('disconnects a live room when logout starts, before the logout response', async () => {
+		join.mockResolvedValueOnce(grant);
+		openLink();
+		await clickPreJoinJoin();
+		await screen.findByTestId('leave');
+		const live = roomState.lastRoom!;
+		const leaving = beginMailTeardown();
+		try {
+			expect(live.disconnect).toHaveBeenCalledOnce();
+			await flushUI();
+			expect(screen.queryByTestId('leave')).toBeNull();
+			expect(screen.getByText('Join by link')).toBeDisabled();
+			expect(listMeetings).not.toHaveBeenCalled();
+		} finally {
+			leaving.release();
+		}
+	});
+
+	it('does not restore the previous account’s meeting list after a same-tick sign out and sign in', async () => {
+		const first = Promise.withResolvers<Meeting[]>();
+		listMeetings.mockReturnValueOnce(first.promise).mockResolvedValueOnce([meeting({ title: 'New list' })]);
+		render(MeetApp);
+		await vi.waitFor(() => expect(listMeetings).toHaveBeenCalledOnce());
+		user.set(null);
+		user.set(member);
+		await screen.findByText('New list');
+		first.resolve([meeting({ title: 'Old list' })]);
+		await first.promise;
+		await flushUI();
+		expect(screen.queryByText('Old list')).toBeNull();
+		expect(screen.getByText('New list')).toBeTruthy();
+	});
+
+	it('retires a pending breakout handshake even when the same meeting is reopened', async () => {
+		localStorage.setItem('meet.devicePrefs', JSON.stringify(devices));
+		join.mockResolvedValue(grant);
+		openLink();
+		await clickPreJoinJoin();
+		await screen.findByTestId('leave');
+		const pending = Promise.withResolvers<undefined>();
+		roomState.onCreate = (room) => room.connect.mockReturnValueOnce(pending.promise);
+		assignBreakout();
+		await vi.waitFor(() => expect(roomState.lastRoom?.connect).toHaveBeenCalledWith(expect.any(String), 'child'));
+		const child = roomState.lastRoom!;
+		expect(child.switchActiveDevice.mock.calls).toEqual([
+			['audioinput', devices.audioDeviceId, true], ['videoinput', devices.videoDeviceId, true],
+		]);
+		page.url.searchParams.delete('slug');
+		await screen.findByText('Join by link');
+		expect(child.disconnect).toHaveBeenCalledOnce();
+		roomState.onCreate = undefined;
+		page.url.searchParams.set('slug', m.slug);
+		await clickPreJoinJoin();
+		await screen.findByTestId('leave');
+		const replacement = roomState.lastRoom!;
+		expect(replacement).not.toBe(child);
+		pending.resolve(undefined);
+		await vi.waitFor(() => expect(child.disconnect).toHaveBeenCalledTimes(2));
+		expect(child.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalledWith(true);
+		expect(child.localParticipant.setCameraEnabled).not.toHaveBeenCalledWith(true);
+		expect(child.localParticipant.publishData).not.toHaveBeenCalled();
+		expect(replacement.disconnect).not.toHaveBeenCalled();
+		expect(screen.queryByText('Breakout rooms are not recorded')).toBeNull();
+		expect(screen.getByTestId('leave')).toBeTruthy();
+		expect(joinBreakout).toHaveBeenCalledOnce();
+		expect(join).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(['microphone', 'camera', 'breakout camera'])(
+		'disconnects when the selected %s fails after successful device selection', async (device) => {
+			localStorage.setItem('meet.devicePrefs', JSON.stringify(devices));
+			join.mockResolvedValue(grant);
+			openLink();
+			if (device === 'breakout camera') {
+				await clickPreJoinJoin();
+				await screen.findByTestId('leave');
+			}
+			roomState.onCreate = (room) => {
+				const { setMicrophoneEnabled, setCameraEnabled } = room.localParticipant;
+				const capture = device === 'microphone' ? setMicrophoneEnabled : setCameraEnabled;
+				capture.mockRejectedValueOnce(new Error('private device failure'));
+			};
+			if (device === 'breakout camera') assignBreakout();
+			else await clickPreJoinJoin();
+			await screen.findByText("We couldn't access your camera or microphone");
+			const failed = roomState.lastRoom!;
+			expect(failed.switchActiveDevice.mock.calls).toEqual([
+				['audioinput', devices.audioDeviceId, true], ['videoinput', devices.videoDeviceId, true],
+			]);
+			expect(failed.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(true);
+			if (device === 'microphone') expect(failed.localParticipant.setCameraEnabled).not.toHaveBeenCalled();
+			else expect(failed.localParticipant.setCameraEnabled).toHaveBeenCalledWith(true);
+			expect(failed.disconnect).toHaveBeenCalledOnce();
+			expect(screen.queryByTestId('leave')).toBeNull();
+			expect(join).toHaveBeenCalledOnce();
+			expect(joinBreakout).toHaveBeenCalledTimes(device === 'breakout camera' ? 1 : 0);
+		},
+	);
 });
 
 describe('MeetApp', () => {
@@ -2012,7 +2185,7 @@ describe('Meet landing interactions (#897)', () => {
 			} finally {
 				if (exit !== 'unmount') mounted.unmount();
 				page.url.pathname = initialPath;
-				user.set(null);
+				user.set(member);
 			}
 		}
 	});

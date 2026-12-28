@@ -26,7 +26,7 @@
 
 import * as meetApi from '$lib/meet/api';
 import { MeetError, type Meeting } from '$lib/meet/api';
-import type { MeetRoom } from '$lib/meet/room.svelte';
+import { CaptureDeviceError, type MeetRoom } from '$lib/meet/room.svelte';
 import { t } from '$lib/i18n';
 import { showToast } from '$lib/components/ui';
 
@@ -52,9 +52,7 @@ export interface MeetActionHost {
 	readonly room: MeetRoom | null;
 	view: MeetView;
 	errorMessage: string;
-	/** B2 retro F8 — the meeting-switch generation counter; incremented only
-	 *  by MeetApp's own openMeeting/openBySlug/openEndedMeeting. Read-only
-	 *  here: every gen guard below just compares against the live value. */
+	/** Every teardown, including a same-ID reopen, retires previous work. */
 	readonly openGeneration: number;
 	/** B2 retro F2a — "push wins": read-only here, only ever set true by
 	 *  MeetApp's own recording_state WS handler. */
@@ -173,11 +171,13 @@ export class MeetActions {
 	async lock(locked: boolean): Promise<void> {
 		const meeting = this.#host.meeting;
 		if (!meeting) return;
+		const gen = this.#host.openGeneration;
 		try {
 			await meetApi.lock(meeting.meetingId, locked);
-			this.#host.meeting = { ...meeting, locked };
+			if (gen !== this.#host.openGeneration || this.#host.meeting?.meetingId !== meeting.meetingId) return;
+			this.#host.meeting = { ...this.#host.meeting, locked };
 		} catch (e) {
-			showToast(errText(e));
+			if (gen === this.#host.openGeneration) showToast(errText(e));
 		}
 	}
 
@@ -199,6 +199,14 @@ export class MeetActions {
 		} catch (e) {
 			showToast(errText(e));
 		}
+	}
+
+	#failMove(error: unknown): void {
+		const h = this.#host;
+		h.moveInterstitial = null;
+		h.room?.disconnect();
+		h.errorMessage = error instanceof CaptureDeviceError ? t('meet.prejoin.deniedTitle') : errText(error);
+		h.view = 'error';
 	}
 
 	/** B3 Task 7 (design D1, the flagship fix): the forced-move choreography
@@ -243,8 +251,14 @@ export class MeetActions {
 				h.currentBreakoutId = breakoutId;
 				h.moveInterstitial = null;
 				return;
-			} catch {
+			} catch (error) {
 				if (gen !== h.openGeneration) return;
+				// The replacement room may already have published one track.
+				// Stop it immediately and let the caller choose devices again.
+				if (error instanceof CaptureDeviceError) {
+					this.#failMove(error);
+					return;
+				}
 				// fall through — attempt 0 retries once; attempt 1 falls to the
 				// D1 exit below.
 			}
@@ -286,6 +300,7 @@ export class MeetActions {
 			const res = await meetApi.join(meeting.meetingId);
 			const r = h.room;
 			if (gen !== h.openGeneration || !r) return;
+			if (res.meeting.meetingId !== meeting.meetingId) throw new Error('Unexpected meeting');
 			if (!h.recordingSeededByPush) {
 				h.recordingActive = res.recordingActive;
 				h.recordingStopping = false;
@@ -334,10 +349,7 @@ export class MeetActions {
 				h.currentBreakoutId = null;
 				return;
 			}
-			h.moveInterstitial = null;
-			h.room?.disconnect();
-			h.errorMessage = errText(e);
-			h.view = 'error';
+			this.#failMove(e);
 		}
 	}
 }

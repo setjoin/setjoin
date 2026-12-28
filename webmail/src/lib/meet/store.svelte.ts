@@ -6,11 +6,8 @@
 // `MeetActionHost` directly (its fields ARE the interface, no accessor
 // indirection needed), so `new MeetActions(store)` needs zero changes to
 // actions.svelte.ts or its test — the interface shape was already exactly
-// this. Instantiated FRESH per MeetApp mount (`const store = new
-// MeetStore()`), not a module-level singleton like chatStore/driveLocks/
-// calendarEvents — the original component-local `$state` reset to defaults
-// on every mount (route away from /meet and back = a brand new component
-// instance = fresh state), and a shared singleton would silently change that.
+// this. MeetApp instantiates a fresh store per mount and replaces it when
+// the signed-in session ends, even if the route remains mounted.
 //
 // `applyEvent` (mirrors ChatStore.applyEvent) is the ~240-line WS
 // push-reconciliation handler MeetApp.svelte used to inline directly in its
@@ -30,10 +27,9 @@
 // joinLinkInput/createMeeting/joinByLink/extractSlug — thin UI glue with no
 // push/view-FSM role), and galleryView/currentTheme (display prefs, not
 // meeting state).
-import { onDestroy } from 'svelte';
 import * as meetApi from '$lib/meet/api';
 import { MeetError, type Meeting, type MeetToken } from '$lib/meet/api';
-import { MeetRoom } from '$lib/meet/room.svelte';
+import { CaptureDeviceError, MeetRoom } from '$lib/meet/room.svelte';
 import { MeetActions, type MeetActionHost, type MeetView, type MoveInterstitial } from '$lib/meet/actions.svelte';
 import { PresentationStore } from '$lib/meet/presentationStore.svelte';
 import type { MeetCodec } from '$lib/meet/codecProbe';
@@ -73,13 +69,16 @@ class MemberRoom extends MeetRoom {
 		this.#ensureOpen();
 		for (const [kind, id] of [['audioinput', audioDeviceId], ['videoinput', videoDeviceId]] as const) {
 			if (!id) continue;
-			if (!(await this.room.switchActiveDevice(kind, id, true))) {
-				throw new Error('Capture device selection failed');
-			}
+			const selected = await this.room.switchActiveDevice(kind, id, true).catch(() => false);
+			if (!selected) throw new CaptureDeviceError();
 			this.#ensureOpen();
 		}
 		try {
-			await super.connect(...args);
+			await super.connect(args[0], args[1], {
+				...args[2],
+				requireMicrophone: !!audioDeviceId,
+				requireCamera: !!videoDeviceId,
+			});
 			this.#ensureOpen();
 		} finally {
 			// The transport can finish opening after the first disconnect.
@@ -102,6 +101,7 @@ class MemberRoom extends MeetRoom {
 }
 
 function errText(e: unknown): string {
+	if (e instanceof CaptureDeviceError) return t('meet.prejoin.deniedTitle');
 	return e instanceof MeetError ? e.detail : t('common.error');
 }
 
@@ -176,11 +176,9 @@ export class MeetStore implements MeetActionHost {
 	// Full-stage move/return interstitial (design D6). null = not moving.
 	moveInterstitial = $state<MoveInterstitial>(null);
 
-	/** B2 retro F1/E-F3: the caller's own PreJoin choice, replayed for the
-	 *  pendingAdmittedToken consent-gate connect. Plain field (not $state,
-	 *  matches the original component-local closure variable) — never
-	 *  rendered, only read inside connect flows. */
-	savedChoice: PreJoinChoice | null = null;
+	/** Locks PreJoin during admission and carries its choices through the
+	 *  recording consent gate and any subsequent room moves. */
+	savedChoice = $state.raw<PreJoinChoice | null>(null);
 
 	controlsRecordingState = $derived<'idle' | 'starting' | 'recording' | 'stopping'>(
 		recordingControlState(this.recordingActive, this.recordingRequested, this.recordingStopping)
@@ -199,17 +197,6 @@ export class MeetStore implements MeetActionHost {
 	// sync $effect (effects live component-side — the MeetStore posture).
 	readonly presentation = new PresentationStore();
 
-	constructor() {
-		// MeetApp's disconnect hook can only see the published room. Own the
-		// lifetime of the admission request and the connecting room here.
-		try {
-			onDestroy(() => this.teardownLiveRoom());
-		} catch (error) {
-			// Standalone stores have no component owner and use explicit teardown.
-			if (!(error instanceof Error && error.message.includes('lifecycle_outside_component'))) throw error;
-		}
-	}
-
 	#current(gen: number, meetingId: number): boolean {
 		return gen === this.openGeneration && this.meeting?.meetingId === meetingId;
 	}
@@ -219,9 +206,12 @@ export class MeetStore implements MeetActionHost {
 	}
 
 	async loadMeetings(): Promise<void> {
+		const gen = this.openGeneration;
 		try {
-			this.meetings = await meetApi.listMeetings();
+			const meetings = await meetApi.listMeetings();
+			if (gen === this.openGeneration) this.meetings = meetings;
 		} catch (e) {
+			if (gen !== this.openGeneration) return;
 			showToast(errText(e));
 		}
 	}
@@ -233,6 +223,7 @@ export class MeetStore implements MeetActionHost {
 	teardownLiveRoom(): void {
 		this.openGeneration++;
 		this.meeting = null;
+		this.errorMessage = '';
 		this.savedChoice = null;
 		this.knockCreds = null;
 		this.#openingRoom?.disconnect();
@@ -642,14 +633,16 @@ export class MeetStore implements MeetActionHost {
 			}
 			return;
 		}
-		if (evt.event === 'recording_ready') {
-			// D-2 / the A4b stale-response drop: scope BEFORE the await, then
-			// compare the captured id AFTER it — a late response for a meeting
-			// the caller has since left is discarded, never applied.
+		if (evt.event === 'recording_ready' || evt.event === 'breakout_opened') {
+			// Both hints require a fresh projection. Reopening the same meeting
+			// retires the previous read just as switching meetings does.
 			if (this.meeting && evt.meetingId === this.meeting.meetingId) {
+				const gen = this.openGeneration;
 				const targetId = this.meeting.meetingId;
 				void meetApi.getMeeting(targetId).then((m) => {
-					if (this.meeting?.meetingId === targetId) this.meeting = m;
+					if (this.#current(gen, targetId) && m.meetingId === targetId) this.meeting = m;
+				}).catch((error) => {
+					if (this.#current(gen, targetId)) showToast(errText(error));
 				});
 			}
 			return;
@@ -663,34 +656,25 @@ export class MeetStore implements MeetActionHost {
 			// whether the panel is open, so a host already in-room sees a knock
 			// arrive live, in the panel OR via toast.
 			void meetApi.getMeeting(evt.meetingId).then((m) => {
-				if (gen !== this.openGeneration) return;
+				if (gen !== this.openGeneration || m.meetingId !== evt.meetingId) return;
 				if (sameRoom) this.meeting = m;
 				if (sameRoom && this.sidePanel === 'lobby') return; // panel is the surface while open — never both
 				const req = m.pendingJoinRequests[m.pendingJoinRequests.length - 1];
 				if (!req) return;
 				showToast(t('meet.knockToast.title', { name: req.displayName }), {
 					actionLabel: t('meet.knockToast.open'),
-					onAction: sameRoom
-						? () => {
-								if (gen === this.openGeneration) this.sidePanel = 'lobby';
-							}
-						: () => void goto(`/meet?slug=${m.slug}`),
+					onAction: () => {
+						if (gen !== this.openGeneration) return;
+						if (sameRoom) this.sidePanel = 'lobby';
+						else void goto(`/meet?slug=${m.slug}`);
+					},
 				});
+			}).catch((error) => {
+				if (gen === this.openGeneration) showToast(errText(error));
 			});
 			return;
 		}
 		// ── B3 Task 7: breakouts ─────────────────────────────────────────────
-		if (evt.event === 'breakout_opened') {
-			// A count-only payload — the panel needs the actual room rows, so
-			// refetch (mirrors recording_ready's own re-fetch shape).
-			if (this.meeting && evt.meetingId === this.meeting.meetingId) {
-				const targetId = this.meeting.meetingId;
-				void meetApi.getMeeting(targetId).then((m) => {
-					if (this.meeting?.meetingId === targetId) this.meeting = m;
-				});
-			}
-			return;
-		}
 		if (evt.event === 'breakout_assigned') {
 			if (!this.meeting || evt.meetingId !== this.meeting.meetingId) return;
 			const identity = evt.payload?.identity;
