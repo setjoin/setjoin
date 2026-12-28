@@ -179,6 +179,12 @@ read adapter. Omitted thread IDs select all non-deleted threads. Validate
 state tokens first. Expose only the permitted validation message on
 `BZ040`. Foreign threads and messages appear in `notFound`.
 
+### EAS FolderSync (#1560)
+
+The [cursor guard](src/eas_foldersync_cursor_guard.rs) diffs complete JMAP
+hierarchies and plans reverse mailbox changes. Stale, foreign or revoked
+checkpoints fail closed. The caller owns persistence.
+
 ## Discovery and HTTP peripherals (#316)
 
 Session discovery reads capabilities, configuration and the actor's

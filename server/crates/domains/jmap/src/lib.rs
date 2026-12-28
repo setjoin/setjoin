@@ -3,6 +3,7 @@ pub mod blob;
 pub mod blob_copy_quota_guard;
 pub mod blob_upload_rate_guard;
 pub mod connections;
+pub mod eas_foldersync_cursor_guard;
 pub mod email_batch;
 pub mod email_changes;
 pub mod email_get;
