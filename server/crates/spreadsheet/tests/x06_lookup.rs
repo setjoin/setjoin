@@ -164,7 +164,7 @@ fn lookup_modes_duplicates_blanks_and_errors() -> Result<()> {
         ("XLOOKUP(4,Data!C1:C5,Prices,,-1,-2)", num(70)),
         ("XLOOKUP(4,Data!A1:A5,Prices,\"missing\")", text("missing")),
         ("XLOOKUP(4,Data!A1:A5,Prices)", err("#N/A")),
-        ("XLOOKUP(4,Data!A1:A7,Data!B1:B7,42)", num(42)),
+        ("XLOOKUP(4,Data!A1:A7,Data!B1:B7,42)", err("#DIV/0!")),
         ("XLOOKUP(TRUE,Data!B7,Data!A7,42)", err("#DIV/0!")),
         ("XLOOKUP(3,Data!A1:A5,Data!D1:D4)", err("#VALUE!")),
         ("XLOOKUP(,Data!A1:A6,Data!B1:B6)", num(0)),
@@ -442,6 +442,44 @@ fn selected_arrays_spill_and_recalculate() -> Result<()> {
 }
 
 #[test]
+fn xlookup_broadcasts_fallbacks_at_missing_key_positions() -> Result<()> {
+    let mut b = source()?;
+    for (addr, formula) in [
+        (
+            "A1",
+            "XLOOKUP({4,3;1,6},Data!A1:A5,Prices,{11,#REF!;13,14})",
+        ),
+        ("D1", "XLOOKUP({4,6;8,2},Data!A1:A5,Prices,{21,22})"),
+        ("G1", "XLOOKUP({4,6;8,2},Data!A1:A5,Prices,Data!C1:C2)"),
+        ("A4", "XLOOKUP({4,6,8;1,3,7},Data!A1:A5,Prices,{31,32})"),
+    ] {
+        b.set_formula(0, a1(addr), formula)?;
+    }
+    b.recalculate()?;
+    for (addr, expected) in [
+        ("A1", num(11)),
+        ("B1", num(30)),
+        ("A2", num(10)),
+        ("B2", num(14)),
+        ("D1", num(21)),
+        ("E1", num(22)),
+        ("D2", num(21)),
+        ("E2", num(22)),
+        ("G1", num(9)),
+        ("H1", num(9)),
+        ("G2", num(7)),
+        ("H2", num(7)),
+        ("A4", num(31)),
+        ("B4", num(32)),
+        ("C4", err("#N/A")),
+        ("C5", num(70)),
+    ] {
+        assert_eq!(b.effective_value(0, a1(addr)), Some(&expected), "{addr}");
+    }
+    Ok(())
+}
+
+#[test]
 fn binary_probes_distinguish_empty_cells_and_trailing_blanks() -> Result<()> {
     matrix(&[
         ("XMATCH(0,Data!A6,0,2)", err("#N/A")),
@@ -459,10 +497,10 @@ fn binary_probes_distinguish_empty_cells_and_trailing_blanks() -> Result<()> {
 }
 
 #[test]
-fn skip_error_keys_but_propagate_error_inputs_and_results() -> Result<()> {
+fn lookup_error_propagation_depends_on_search_mode() -> Result<()> {
     matrix(&[
         ("VLOOKUP(3,Data!A1:B7,2,TRUE)", num(31)),
-        ("XLOOKUP(3,Data!A1:A7,Data!B1:B7,,0,-1)", num(31)),
+        ("XLOOKUP(3,Data!A1:A7,Data!B1:B7,,0,-1)", err("#DIV/0!")),
         ("LOOKUP(2,1/(Data!A1:A5=3),Data!B1:B5)", num(31)),
         ("HLOOKUP(3,{#N/A,3;1,7},2,FALSE)", num(7)),
         ("MATCH(3,{#REF!,3},0)", num(2)),

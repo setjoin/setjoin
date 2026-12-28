@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap as StdHashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub(crate) const CHUNK: usize = 4 * 1024 * 1024;
 
@@ -58,10 +58,9 @@ fn now_ms() -> i64 {
 
 impl OfflineCore {
     /// Run `f` against the open store for `app_key`, ensuring dc_chunks exists.
-    /// Holds the stores lock for the duration of `f` — callers keep `f` to ONE
-    /// chunk's work so the loopback thread and the JS bridge interleave fairly.
-    /// ponytail: per-chunk stores-lock; a dedicated read connection per serve
-    /// if lock contention shows up under load.
+    /// Holds the stores lock for the duration of `f`. Fetch and serve lock per
+    /// chunk. An import keeps the connection exclusive through verification so
+    /// no other operation can observe or adopt its uncommitted chunks.
     pub(crate) fn with_drive_conn<T>(
         &self,
         app_key: &str,
@@ -78,14 +77,12 @@ impl OfflineCore {
         f(conn)
     }
 
-    fn insert_chunk(&self, app_key: &str, sha256: &str, bytes: &[u8]) -> Result<(), OfflineError> {
-        self.with_drive_conn(app_key, |conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO dc_chunks (sha256, size, bytes, last_read) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![sha256, bytes.len() as i64, bytes, now_ms()],
-            )?;
-            Ok(())
-        })
+    fn insert_chunk(conn: &Connection, sha256: &str, bytes: &[u8]) -> Result<(), OfflineError> {
+        conn.execute(
+            "INSERT OR IGNORE INTO dc_chunks (sha256, size, bytes, last_read) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![sha256, bytes.len() as i64, bytes, now_ms()],
+        )?;
+        Ok(())
     }
 
     /// Read one chunk's bytes from the vault (open connection only — see the
@@ -185,8 +182,8 @@ fn map_ureq(e: ureq::Error) -> OfflineError {
 //     the imported bytes come from the same open file description, so a path
 //     swap after authorization cannot substitute different bytes, and an
 //     in-place rewrite between the hash and read passes is caught by the
-//     final imported-content verification (the just-imported chunks are
-//     removed again). Default (no roots, no matching row) = deny all imports.
+//     final imported-content verification before commit. Default (no roots,
+//     no matching row) = deny all imports.
 // Rejections carry a stable "drive: ... rejected" message prefix.
 
 /// Shell-installed confinement policy (Astra desktop-drive-bridge-unconfined
@@ -508,7 +505,7 @@ impl OfflineCore {
                 "sha256 mismatch for {url}"
             )));
         }
-        self.insert_chunk(&app_key, &sha256, &body)
+        self.with_drive_conn(&app_key, |conn| Self::insert_chunk(conn, &sha256, &body))
     }
 
     /// Native PUT of dc_chunks[sha256]. Returns the HTTP status (the caller/TS
@@ -625,8 +622,8 @@ impl OfflineCore {
     /// manifest. Authorization (`drive_import_file`'s hash + mirror-index
     /// membership) and reading are bound to the SAME file description: a path
     /// swap after authorization cannot substitute different bytes, and an
-    /// in-place rewrite between the hash and read passes is caught here — the
-    /// chunks this call inserted are removed again before failing.
+    /// in-place rewrite between passes aborts the transaction. SQLite rolls
+    /// back only this import's writes, including on read or insert errors.
     ///
     /// Deliberately NOT exported over the N-API bridge (a `File` parameter cannot cross
     /// the JS boundary): this is `pub` for the offline-core integration
@@ -640,10 +637,22 @@ impl OfflineCore {
         use std::io::Seek;
         file.rewind()
             .map_err(|e| OfflineError::Database(format!("rewind: {e}")))?;
+        self.with_drive_conn(app_key, |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let manifest = Self::import_chunks(&tx, file, authorized_sha256)?;
+            tx.commit()?;
+            Ok(manifest)
+        })
+    }
+
+    fn import_chunks(
+        tx: &rusqlite::Transaction<'_>,
+        file: &mut impl Read,
+        authorized_sha256: &str,
+    ) -> Result<String, OfflineError> {
         let mut whole = Sha256::new();
         let mut total: u64 = 0;
         let mut chunks_json = Vec::new();
-        let mut inserted: Vec<String> = Vec::new();
         let mut buf = vec![0u8; CHUNK];
         loop {
             // fill up to CHUNK (Read::read may return short counts on any source)
@@ -664,13 +673,7 @@ impl OfflineCore {
             whole.update(chunk);
             total += filled as u64;
             let sha = hex::encode(Sha256::digest(chunk));
-            // Track only chunks THIS import actually added, so a verification
-            // failure rolls the import back without evicting a pre-existing
-            // identical chunk another fetch/import legitimately stored.
-            if !self.drive_has_chunk(app_key.to_string(), sha.clone())? {
-                self.insert_chunk(app_key, &sha, chunk)?;
-                inserted.push(sha.clone());
-            }
+            Self::insert_chunk(tx, &sha, chunk)?;
             chunks_json.push(serde_json::json!({ "sha256": sha, "size": filled }));
             if filled < CHUNK {
                 break;
@@ -678,12 +681,6 @@ impl OfflineCore {
         }
         let imported_sha = hex::encode(whole.finalize());
         if imported_sha != authorized_sha256 {
-            for sha in &inserted {
-                self.with_drive_conn(app_key, |conn| {
-                    conn.execute("DELETE FROM dc_chunks WHERE sha256 = ?1", [sha])?;
-                    Ok(())
-                })?;
-            }
             return Err(OfflineError::Integrity(
                 "drive: import rejected: file changed during import (imported content does \
                  not match the authorized hash)"
@@ -708,10 +705,29 @@ impl OfflineCore {
 
 pub(crate) struct ServeHandle {
     port: u16,
-    tickets: Arc<Mutex<StdHashMap<String, Manifest>>>,
+    tickets: Tickets,
     stop: Arc<AtomicBool>,
     server: Arc<tiny_http::Server>,
-    join: Option<std::thread::JoinHandle<()>>,
+}
+
+type Tickets = Arc<Mutex<StdHashMap<String, Grant>>>;
+
+struct Grant {
+    manifest: Manifest,
+    // One response at a time. Revoke can release the decrypted chunk even
+    // while tiny_http is blocked writing to a stalled viewer.
+    cached: Option<(usize, Vec<u8>)>,
+}
+
+impl Drop for ServeHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.server.unblock();
+    }
 }
 
 /// Parse one satisfiable byte-range (`bytes=start-end` / `bytes=start-` /
@@ -749,36 +765,62 @@ fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
 /// from SQLCipher at a time (fixed 4 MiB ⇒ ordinal = pos / CHUNK, O(1) seek) and
 /// serves slices from a small cache — peak memory: one chunk.
 struct ManifestReader {
-    core: Arc<OfflineCore>,
+    core: Weak<OfflineCore>,
     app_key: String,
-    chunks: Vec<ChunkRef>,
+    tickets: Tickets,
+    ticket: String,
     pos: u64,
     remaining: u64,
-    cached: Option<(usize, Vec<u8>)>, // (ordinal, bytes)
+}
+
+impl Drop for ManifestReader {
+    fn drop(&mut self) {
+        if let Ok(mut tickets) = self.tickets.lock() {
+            if let Some(grant) = tickets.get_mut(&self.ticket) {
+                grant.cached = None;
+            }
+        }
+    }
 }
 
 impl Read for ManifestReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.remaining == 0 {
+        if self.remaining == 0 || out.is_empty() {
             return Ok(0);
         }
+        let revoked =
+            || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "ticket revoked");
         let ordinal = (self.pos / CHUNK as u64) as usize;
         let offset = (self.pos % CHUNK as u64) as usize;
-        if self.cached.as_ref().map(|(o, _)| *o) != Some(ordinal) {
-            let sha = &self
+        // Serialize the copy with revoke, including cache hits. Never hold
+        // the ticket lock over a store lookup or a socket write.
+        let mut tickets = self.tickets.lock().map_err(|_| revoked())?;
+        let grant = tickets.get_mut(&self.ticket).ok_or_else(revoked)?;
+        if grant.cached.as_ref().map(|(o, _)| *o) != Some(ordinal) {
+            grant.cached = None;
+            let sha = grant
+                .manifest
                 .chunks
                 .get(ordinal)
                 .ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "past manifest")
                 })?
-                .sha256;
+                .sha256
+                .clone();
+            drop(tickets);
             let bytes = self
                 .core
-                .read_chunk(&self.app_key, sha)
+                .upgrade()
+                .ok_or_else(revoked)?
+                .read_chunk(&self.app_key, &sha)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))?;
-            self.cached = Some((ordinal, bytes));
+            tickets = self.tickets.lock().map_err(|_| revoked())?;
+            tickets.get_mut(&self.ticket).ok_or_else(revoked)?.cached = Some((ordinal, bytes));
         }
-        let (_, chunk) = self.cached.as_ref().unwrap();
+        let (_, chunk) = tickets
+            .get(&self.ticket)
+            .and_then(|grant| grant.cached.as_ref())
+            .ok_or_else(revoked)?;
         let avail = chunk.len().saturating_sub(offset);
         let n = out.len().min(avail).min(self.remaining as usize);
         if n == 0 {
@@ -791,18 +833,16 @@ impl Read for ManifestReader {
     }
 }
 
-fn respond(
-    req: tiny_http::Request,
-    core: &Arc<OfflineCore>,
-    app_key: &str,
-    tickets: &Arc<Mutex<StdHashMap<String, Manifest>>>,
-) {
+fn respond(req: tiny_http::Request, core: &Weak<OfflineCore>, app_key: &str, tickets: &Tickets) {
     let url = req.url().to_string();
     let Some(ticket) = url.strip_prefix("/t/") else {
         let _ = req.respond(tiny_http::Response::empty(404));
         return;
     };
-    let Some(m) = tickets.lock().ok().and_then(|t| t.get(ticket).cloned()) else {
+    let Some((size, content_type)) = tickets.lock().ok().and_then(|t| {
+        let m = &t.get(ticket)?.manifest;
+        Some((m.size, m.content_type.clone()))
+    }) else {
         let _ = req.respond(tiny_http::Response::empty(404));
         return;
     };
@@ -812,40 +852,37 @@ fn respond(
         .find(|h| h.field.equiv("Range"))
         .map(|h| h.value.as_str().to_string());
     let hdr = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap();
-    let ct = m
-        .content_type
-        .clone()
-        .unwrap_or_else(|| "application/octet-stream".into());
+    let ct = content_type.unwrap_or_else(|| "application/octet-stream".into());
     let common = [
         hdr("Cache-Control", "no-store"),
         hdr("Accept-Ranges", "bytes"),
         hdr("Content-Type", &ct),
     ];
-    let (status, start, len, extra) = match range.as_deref().map(|r| parse_range(r, m.size)) {
+    let (status, start, len, extra) = match range.as_deref().map(|r| parse_range(r, size)) {
         Some(Some((s, e))) => (
             206,
             s,
             e - s + 1,
-            Some(hdr("Content-Range", &format!("bytes {s}-{e}/{}", m.size))),
+            Some(hdr("Content-Range", &format!("bytes {s}-{e}/{size}"))),
         ),
         Some(None) => {
             let mut resp = tiny_http::Response::empty(416)
-                .with_header(hdr("Content-Range", &format!("bytes */{}", m.size)));
+                .with_header(hdr("Content-Range", &format!("bytes */{size}")));
             for h in common {
                 resp.add_header(h);
             }
             let _ = req.respond(resp);
             return;
         }
-        None => (200, 0, m.size, None),
+        None => (200, 0, size, None),
     };
     let reader = ManifestReader {
         core: core.clone(),
         app_key: app_key.to_string(),
-        chunks: m.chunks.clone(),
+        tickets: tickets.clone(),
+        ticket: ticket.to_owned(),
         pos: start,
         remaining: len,
-        cached: None,
     };
     let mut resp = tiny_http::Response::new(
         tiny_http::StatusCode(status),
@@ -872,9 +909,7 @@ impl OfflineCore {
     /// check-then-act (drop the lock between `get` and `insert`) let two
     /// concurrent starts for the same app_key each bind a listener, and the
     /// second `insert` orphan the first — an unstoppable listener outside
-    /// stop/revoke/wipe. No lock-ordering hazard: every other path takes the
-    /// serves lock alone (grant/revoke/stop) or serves-then-stores without
-    /// nesting (`wipe`), and the serve thread takes only the stores lock.
+    /// stop/revoke/wipe. The serve thread never takes the serves lock.
     pub fn drive_serve_start(self: Arc<Self>, app_key: String) -> Result<String, OfflineError> {
         let mut serves = self
             .serves
@@ -894,25 +929,30 @@ impl OfflineCore {
             .to_ip()
             .ok_or_else(|| OfflineError::Database("loopback: non-IP addr".into()))?
             .port();
-        let tickets: Arc<Mutex<StdHashMap<String, Manifest>>> =
-            Arc::new(Mutex::new(StdHashMap::new()));
+        let tickets = Arc::new(Mutex::new(StdHashMap::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (core, key, srv, tks, stp) = (
-            self.clone(),
+            Arc::downgrade(&self),
             app_key.clone(),
-            server.clone(),
+            Arc::downgrade(&server),
             tickets.clone(),
             stop.clone(),
         );
-        let join = std::thread::Builder::new()
+        // tiny_http cannot interrupt a blocked response write. Hold the
+        // listener only during recv and the core only during chunk reads,
+        // so stop can close the listener without joining a stalled writer.
+        std::thread::Builder::new()
             .name(format!("drive-serve-{app_key}"))
-            .spawn(move || loop {
-                match srv.recv() {
-                    Ok(req) => respond(req, &core, &key, &tks),
-                    Err(_) => {
-                        if stp.load(Ordering::SeqCst) {
-                            break;
-                        }
+            .spawn(move || {
+                while !stp.load(Ordering::SeqCst) {
+                    let Some(listener) = srv.upgrade() else { break };
+                    let request = listener.recv();
+                    drop(listener);
+                    if stp.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(req) = request {
+                        respond(req, &core, &key, &tks);
                     }
                 }
             })
@@ -924,7 +964,6 @@ impl OfflineCore {
                 tickets,
                 stop,
                 server,
-                join: Some(join),
             },
         );
         Ok(serde_json::json!({ "port": port }).to_string())
@@ -960,7 +999,13 @@ impl OfflineCore {
         h.tickets
             .lock()
             .map_err(|_| OfflineError::Database("lock poisoned".into()))?
-            .insert(ticket.clone(), m);
+            .insert(
+                ticket.clone(),
+                Grant {
+                    manifest: m,
+                    cached: None,
+                },
+            );
         Ok(format!("/t/{ticket}"))
     }
 
@@ -981,21 +1026,143 @@ impl OfflineCore {
     /// Stop the listener + revoke all tickets. Idempotent. Also called by `wipe()`
     /// (BEFORE it takes the stores lock — see the ordering note there).
     pub fn drive_serve_stop(&self, app_key: String) -> Result<(), OfflineError> {
-        let handle = {
-            let mut serves = self
-                .serves
-                .lock()
-                .map_err(|_| OfflineError::Database("lock poisoned".into()))?;
-            serves.remove(&app_key)
-        };
-        if let Some(mut h) = handle {
-            h.stop.store(true, Ordering::SeqCst);
-            h.server.unblock();
-            if let Some(j) = h.join.take() {
-                let _ = j.join();
-            }
-        }
+        self.serves
+            .lock()
+            .map_err(|_| OfflineError::Database("lock poisoned".into()))?
+            .remove(&app_key);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::Duration;
+
+    fn open(dir: &tempfile::TempDir) -> Arc<OfflineCore> {
+        let guard = guard_core::GuardCore::new_with_key(":memory:".into(), [7; 32]).unwrap();
+        let core = OfflineCore::new(guard);
+        let path = dir.path().join("drive.db");
+        core.open_store(
+            "drive".into(),
+            path.to_str().unwrap().into(),
+            "standard".into(),
+        )
+        .unwrap();
+        core
+    }
+
+    #[test]
+    fn overlapping_failed_import_preserves_successful_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open(&dir);
+        let shared = vec![5; CHUNK];
+        let authorized = hex::encode(Sha256::digest(&shared));
+        let mut valid = tempfile::tempfile().unwrap();
+        valid.write_all(&shared).unwrap();
+        let mut changed = tempfile::tempfile().unwrap();
+        changed.write_all(&shared).unwrap();
+        changed.write_all(b"changed tail").unwrap();
+
+        let ready = std::sync::Barrier::new(2);
+        let manifest = std::thread::scope(|scope| {
+            let failed = scope.spawn(|| {
+                ready.wait();
+                core.drive_import_verified_from_handle("drive", &mut changed, &authorized)
+            });
+            ready.wait();
+            let result = core.drive_import_verified_from_handle("drive", &mut valid, &authorized);
+            assert!(matches!(
+                failed.join().unwrap(),
+                Err(OfflineError::Integrity(_))
+            ));
+            result.unwrap()
+        });
+        let manifest: Manifest = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(manifest.chunks.len(), 1);
+        assert_eq!(manifest.chunks[0].sha256, authorized);
+        assert_eq!(core.read_chunk("drive", &authorized).unwrap(), shared);
+        let tail = hex::encode(Sha256::digest(b"changed tail"));
+        assert!(!core.drive_has_chunk("drive".into(), tail).unwrap());
+    }
+
+    fn grant(core: &Arc<OfflineCore>, bytes: &[u8], repeats: usize) -> String {
+        let sha = hex::encode(Sha256::digest(bytes));
+        core.with_drive_conn("drive", |conn| OfflineCore::insert_chunk(conn, &sha, bytes))
+            .unwrap();
+        core.clone().drive_serve_start("drive".into()).unwrap();
+        let chunk = serde_json::json!({ "sha256": sha });
+        let manifest = serde_json::json!({
+            "size": bytes.len() * repeats,
+            "chunks": vec![chunk; repeats],
+        });
+        core.drive_serve_grant("drive".into(), manifest.to_string())
+            .unwrap()
+    }
+
+    #[test]
+    fn revoke_and_stop_deny_the_next_cached_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open(&dir);
+        for stop in [false, true] {
+            let path = grant(&core, b"document", 1);
+            let tickets = core.serves.lock().unwrap()["drive"].tickets.clone();
+            let mut reader = ManifestReader {
+                core: Arc::downgrade(&core),
+                app_key: "drive".into(),
+                tickets,
+                ticket: path.strip_prefix("/t/").unwrap().into(),
+                pos: 0,
+                remaining: 8,
+            };
+            let mut out = [0; 1];
+            reader.read_exact(&mut out).unwrap();
+            assert_eq!(&out, b"d");
+            if stop {
+                core.drive_serve_stop("drive".into()).unwrap();
+            } else {
+                core.drive_serve_revoke("drive".into(), path).unwrap();
+            }
+            assert_eq!(
+                reader.read(&mut out).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(&out, b"d");
+        }
+    }
+
+    #[test]
+    fn wipe_releases_listener_while_viewer_is_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open(&dir);
+        // Reuse a single vault row for a body much larger than the socket buffers.
+        let path = grant(&core, &vec![9; CHUNK], 32);
+        let (port, listener) = {
+            let serves = core.serves.lock().unwrap();
+            let handle = &serves["drive"];
+            (handle.port, Arc::downgrade(&handle.server))
+        };
+        let host = std::net::Ipv4Addr::LOCALHOST;
+        let mut body = ureq::get(&format!("http://{host}:{port}{path}"))
+            .timeout(Duration::from_secs(10))
+            .call()
+            .unwrap()
+            .into_reader();
+        let mut first = [0; 1];
+        body.read_exact(&mut first).unwrap();
+        assert_eq!(first, [9]);
+
+        let (done, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = done.send(core.wipe("drive".into()));
+        });
+        let result = wait.recv_timeout(Duration::from_secs(5));
+        let released = listener.upgrade().is_none();
+        drop(body);
+        worker.join().unwrap();
+        result.expect("wipe waited for the viewer").unwrap();
+        assert!(released, "stalled response kept the listener alive");
     }
 }
 
