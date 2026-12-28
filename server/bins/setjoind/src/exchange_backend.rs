@@ -1816,8 +1816,17 @@ impl AccountHost {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GetItemShape {
+    IdOnly,
+    IdAndSubject,
+}
+
 enum ItemRead {
-    Get(Vec<(i64, Option<String>)>),
+    Get {
+        items: Vec<(i64, Option<String>)>,
+        shape: GetItemShape,
+    },
     Page {
         folder: FolderId,
         offset: i32,
@@ -1853,8 +1862,8 @@ fn location(id: &str) -> Option<&'static str> {
     })
 }
 
-// Only the IdOnly projection is available here. Reject additional shapes,
-// restrictions and identity selectors instead of ignoring them.
+// Only singleton GetItem may add item:Subject to IdOnly. Never silently
+// downgrade a request for more fields or carry a projection into paging.
 fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
     use ews_soap::Operation::*;
     const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -1896,7 +1905,6 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
         || shape.attributes().next().is_some()
         || !base.has_tag_name((T, "BaseShape"))
         || base.attributes().next().is_some()
-        || base.next_sibling_element().is_some()
         || base.first_element_child().is_some()
         || base.text()? != "IdOnly"
     {
@@ -1904,6 +1912,24 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
     }
     let mut target = fields.next()?;
     if op == GetItem {
+        let shape = match base.next_sibling_element() {
+            None => GetItemShape::IdOnly,
+            Some(extra) => {
+                let field = extra.first_element_child()?;
+                if !extra.has_tag_name((T, "AdditionalProperties"))
+                    || extra.attributes().next().is_some()
+                    || extra.next_sibling_element().is_some()
+                    || !field.has_tag_name((T, "FieldURI"))
+                    || field.attributes().len() != 1
+                    || field.attribute("FieldURI")? != "item:Subject"
+                    || field.first_child().is_some()
+                    || field.next_sibling_element().is_some()
+                {
+                    return None;
+                }
+                GetItemShape::IdAndSubject
+            }
+        };
         if !target.has_tag_name((M, "ItemIds"))
             || fields.next().is_some()
             || target.attributes().next().is_some()
@@ -1925,9 +1951,15 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
                 item.attribute("ChangeKey").map(str::to_owned),
             ));
         }
-        return (1..=items::MAX_BATCH_ITEMS)
-            .contains(&ids.len())
-            .then_some(ItemRead::Get(ids));
+        if !(1..=items::MAX_BATCH_ITEMS).contains(&ids.len())
+            || (shape == GetItemShape::IdAndSubject && ids.len() != 1)
+        {
+            return None;
+        }
+        return Some(ItemRead::Get { items: ids, shape });
+    }
+    if base.next_sibling_element().is_some() {
+        return None;
     }
     let (mut offset, mut limit, mut state) = (0, 100, None);
     if op == FindItem && target.has_tag_name((M, "IndexedPageItemView")) {
@@ -1997,8 +2029,110 @@ fn email_revision(data: &Value) -> Option<i64> {
     data["state"].as_str()?.parse().ok().filter(|&n| n >= 0)
 }
 
-fn message_xml(id: i64, revision: i64) -> String {
-    format!(r#"<t:Message><t:ItemId Id="{id}" ChangeKey="{id}-{revision}"/></t:Message>"#)
+fn message_xml(id: i64, revision: i64, subject: Option<&str>) -> String {
+    let mut xml = format!(r#"<t:Message><t:ItemId Id="{id}" ChangeKey="{id}-{revision}"/>"#);
+    if let Some(value) = subject {
+        xml.push_str("<t:Subject>");
+        xml.push_str(&xml_escape(value));
+        xml.push_str("</t:Subject>");
+    }
+    xml.push_str("</t:Message>");
+    xml
+}
+
+impl GetItemShape {
+    fn properties(self) -> Vec<String> {
+        match self {
+            Self::IdOnly => vec!["id".to_owned()],
+            Self::IdAndSubject => vec!["id".to_owned(), "subject".to_owned()],
+        }
+    }
+
+    fn subject(self, row: &Value) -> Result<Option<&str>, StatusCode> {
+        if self == Self::IdOnly {
+            return Ok(None);
+        }
+        // Match the EWS Subject line limit. Null denotes an absent header.
+        // Missing, malformed or unexpectedly broad projections fail closed.
+        const MAX_SUBJECT_BYTES: usize = 998;
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        if row.as_object().ok_or(unavailable)?.len() != 2 {
+            return Err(unavailable);
+        }
+        match row.get("subject") {
+            Some(Value::Null) => Ok(None),
+            Some(Value::String(s))
+                if s.len() <= MAX_SUBJECT_BYTES
+                    && !s.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}')
+                    }) =>
+            {
+                Ok(Some(s))
+            }
+            _ => Err(unavailable),
+        }
+    }
+
+    fn response(
+        self,
+        mailbox: i64,
+        items: &[(i64, Option<String>)],
+        text: &str,
+    ) -> Result<String, StatusCode> {
+        use ews_soap::Operation::GetItem;
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let fault =
+            |code| ews_soap::response_envelope(GetItem, code, None).map_err(|_| unavailable);
+        // Either 100 decimal IDs or one JSON-escaped subject plus the envelope.
+        if text.len() > 8192 || (self == Self::IdAndSubject && items.len() != 1) {
+            return Err(unavailable);
+        }
+        let data: Value = serde_json::from_str(text).map_err(|_| unavailable)?;
+        if data["accountId"] != mailbox.to_string() {
+            return Err(unavailable);
+        }
+        let revision = email_revision(&data).ok_or(unavailable)?;
+        let mut found = BTreeMap::new();
+        for row in data["list"].as_array().ok_or(unavailable)? {
+            let id = row["id"]
+                .as_str()
+                .and_then(positive_id)
+                .ok_or(unavailable)?;
+            if !items.iter().any(|(requested, _)| *requested == id)
+                || found.insert(id, row).is_some()
+            {
+                return Err(unavailable);
+            }
+        }
+        let missing: Vec<_> = items
+            .iter()
+            .filter(|(id, _)| !found.contains_key(id))
+            .map(|(id, _)| Value::String(id.to_string()))
+            .collect();
+        match data.get("notFound") {
+            Some(Value::Null) if missing.is_empty() => {}
+            Some(Value::Array(ids)) if *ids == missing => {}
+            _ => return Err(unavailable),
+        }
+        let mut messages = String::new();
+        for (id, key) in items {
+            let Some(row) = found.get(id) else {
+                return fault("ErrorItemNotFound");
+            };
+            if key
+                .as_ref()
+                .is_some_and(|key| key != &format!("{id}-{revision}"))
+            {
+                return fault("ErrorInvalidChangeKey");
+            }
+            messages.push_str(&message_xml(*id, revision, self.subject(row)?));
+        }
+        Ok(item_response(
+            GetItem,
+            &format!("<m:Items>{messages}</m:Items>"),
+        ))
+    }
 }
 
 // Bind the full mailbox revision and folder to the key so the signed cursor
@@ -2040,9 +2174,14 @@ impl AccountHost {
             state,
         } = request
         else {
-            let ItemRead::Get(items) = request else {
+            let ItemRead::Get { items, shape } = request else {
                 return Err(unavailable);
             };
+            if shape == GetItemShape::IdAndSubject {
+                self.principal
+                    .require_owner()
+                    .map_err(|_| StatusCode::FORBIDDEN)?;
+            }
             let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
             let envelope = CommandEnvelope {
                 operation: OperationId(response::random_operation().ok_or(unavailable)?),
@@ -2065,39 +2204,13 @@ impl AccountHost {
                 &cap,
                 deadline,
                 Some(&ids),
-                Some(&["id".to_owned()]),
+                Some(&shape.properties()),
             )
             .await
             else {
                 return Err(unavailable);
             };
-            let data: Value = serde_json::from_str(&text).map_err(|_| unavailable)?;
-            if data["accountId"] != mailbox.to_string() {
-                return Err(unavailable);
-            }
-            let revision = email_revision(&data).ok_or(unavailable)?;
-            let mut found = std::collections::BTreeSet::new();
-            for row in data["list"].as_array().ok_or(unavailable)? {
-                if !found.insert(
-                    row["id"]
-                        .as_str()
-                        .and_then(positive_id)
-                        .ok_or(unavailable)?,
-                ) {
-                    return Err(unavailable);
-                }
-            }
-            let mut messages = String::new();
-            for (id, key) in items {
-                if !found.contains(&id) {
-                    return fault("ErrorItemNotFound");
-                }
-                if key.is_some_and(|key| key != format!("{id}-{revision}")) {
-                    return fault("ErrorInvalidChangeKey");
-                }
-                messages.push_str(&message_xml(id, revision));
-            }
-            return Ok(item_response(op, &format!("<m:Items>{messages}</m:Items>")));
+            return shape.response(mailbox, &items, &text);
         };
         let (id, name) = match &folder {
             FolderId::Distinguished(name) => (None, location(name)),
@@ -2165,7 +2278,7 @@ impl AccountHost {
         let mut messages = String::new();
         for value in ids {
             let id = value.as_str().and_then(positive_id).ok_or(unavailable)?;
-            let message = message_xml(id, revision);
+            let message = message_xml(id, revision, None);
             if op == SyncFolderItems {
                 messages.push_str(&format!("<t:Create>{message}</t:Create>"));
             } else {
@@ -2646,7 +2759,7 @@ mod tests {
             "<m:GetItem>{shape}<m:ItemIds><t:ItemId Id='13'/></m:ItemIds></m:GetItem>"
         ));
         assert!(
-            matches!(item_read(GetItem, get.as_bytes()), Some(ItemRead::Get(ids)) if ids == [(13, None)])
+            matches!(item_read(GetItem, get.as_bytes()), Some(ItemRead::Get { items, shape: GetItemShape::IdOnly }) if items == [(13, None)])
         );
         assert!(item_read(GetItem, get.replace("IdOnly", "AllProperties").as_bytes()).is_none());
         assert!(item_read(GetItem, get.replace("13", "-1").as_bytes()).is_none());
@@ -2664,10 +2777,109 @@ mod tests {
             Some(ItemRead::Page { limit: 30, .. })
         ));
         for op in [GetItem, FindItem, SyncFolderItems] {
-            let response = item_response(op, &message_xml(13, 7));
+            let response = item_response(op, &message_xml(13, 7, None));
             assert!(ews_soap::validate_response(response.as_bytes(), op).is_ok());
             assert!(response.contains("ChangeKey=\"13-7\""));
         }
+    }
+
+    #[test]
+    fn get_item_subject_is_the_only_singleton_expansion() {
+        use ews_soap::Operation::*;
+        let field = "<t:FieldURI FieldURI='item:Subject'/>";
+        let extra = format!("<t:AdditionalProperties>{field}</t:AdditionalProperties>");
+        let shape = format!("<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>{extra}</m:ItemShape>");
+        let item = "<t:ItemId Id='13' ChangeKey='13-7'/>";
+        let get = soap(&format!(
+            "<m:GetItem>{shape}<m:ItemIds>{item}</m:ItemIds></m:GetItem>"
+        ));
+        assert!(matches!(
+            item_read(GetItem, get.as_bytes()),
+            Some(ItemRead::Get { items, shape: GetItemShape::IdAndSubject })
+                if items == [(13, Some("13-7".to_owned()))]
+        ));
+        assert_eq!(GetItemShape::IdAndSubject.properties(), ["id", "subject"]);
+        assert_eq!(GetItemShape::IdOnly.properties(), ["id"]);
+        for invalid in [
+            get.replace("IdOnly", "Default"),
+            get.replace("item:Subject", "item:Body"),
+            get.replace("item:Subject", "item:subject"),
+            get.replace("t:AdditionalProperties", "m:AdditionalProperties"),
+            get.replace("t:FieldURI", "m:FieldURI"),
+            get.replace(" FieldURI=", " t:FieldURI="),
+            get.replace(" FieldURI=", " Other='1' FieldURI="),
+            get.replace(&extra, &extra.repeat(2)),
+            get.replace(field, ""),
+            get.replace(field, &field.repeat(2)),
+            get.replace(field, &format!("{field}<t:FieldURI FieldURI='item:Body'/>")),
+            get.replace(
+                field,
+                "<t:FieldURI FieldURI='item:Subject'>text</t:FieldURI>",
+            ),
+            get.replace(
+                field,
+                "<t:FieldURI FieldURI='item:Subject'><t:X/></t:FieldURI>",
+            ),
+            get.replace(item, ""),
+            get.replace(item, &item.repeat(2)),
+            get.replace(item, "<t:ItemId Id='013'/>"),
+        ] {
+            assert!(
+                item_read(GetItem, invalid.as_bytes()).is_none(),
+                "{invalid}"
+            );
+        }
+        let batch = get.replace(&extra, "").replace(item, &item.repeat(2));
+        assert!(matches!(item_read(GetItem, batch.as_bytes()),
+            Some(ItemRead::Get { items, shape: GetItemShape::IdOnly }) if items.len() == 2));
+        let find = soap(&format!("<m:FindItem>{shape}<m:ParentFolderIds><t:FolderId Id='1'/></m:ParentFolderIds></m:FindItem>"));
+        let sync = soap(&format!("<m:SyncFolderItems>{shape}<m:SyncFolderId><t:FolderId Id='1'/></m:SyncFolderId><m:MaxChangesReturned>5</m:MaxChangesReturned></m:SyncFolderItems>"));
+        assert!(item_read(FindItem, find.as_bytes()).is_none());
+        assert!(item_read(SyncFolderItems, sync.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn get_item_subject_rejects_inconsistent_or_unsafe_results() {
+        let shape = GetItemShape::IdAndSubject;
+        let render = |data: Value| shape.response(3, &[(13, None)], &data.to_string());
+        let data =
+            |list: Value| json!({"accountId":"3", "state":"7", "list":list, "notFound":null});
+        let row = json!({"id":"13", "subject":"a & <b>"});
+        let valid = data(json!([row]));
+        let xml = render(valid.clone()).unwrap();
+        assert!(xml.contains("<t:Subject>a &amp; &lt;b&gt;</t:Subject>"));
+        let without = render(data(json!([{"id":"13", "subject":null}]))).unwrap();
+        assert!(!without.contains("Subject"));
+        for (field, value) in [
+            ("accountId", json!("4")),
+            ("state", json!("-1")),
+            ("list", json!([])),
+            ("list", json!([row, row])),
+            ("list", json!([{"id":"12","subject":"other"}])),
+            ("list", json!([{"id":"13"}])),
+            ("list", json!([{"id":"13","subject":false}])),
+            (
+                "list",
+                json!([{"id":"13","subject":"ok","bodyText":"hidden"}]),
+            ),
+            ("notFound", json!(["13"])),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            assert_eq!(render(bad), Err(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        for bad in [
+            "a\r\nb", "\u{7f}", "\u{2028}", "\u{2029}", "\u{fffe}", "\u{ffff}",
+        ] {
+            let result = render(data(json!([{"id":"13","subject":bad}])));
+            assert_eq!(result, Err(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        let exact = "\u{00e9}".repeat(499);
+        assert!(render(data(json!([{"id":"13","subject":exact}]))).is_ok());
+        assert_eq!(
+            render(data(json!([{"id":"13","subject":format!("{exact}x") }]))),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 
     #[test]

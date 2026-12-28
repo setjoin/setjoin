@@ -20,7 +20,7 @@ use setjoin_conformance::{
     harness::Db,
 };
 use setjoin_http_adapters::{http_gate::PolicyGateHttpAdapter, TrustedProxies};
-use setjoin_http_wire::{autodiscover, mapi_http};
+use setjoin_http_wire::{autodiscover, ews_soap, mapi_http};
 use setjoind::{
     activation::{Activated, SdNotify},
     exchange_runtime_boot::ExchangeRuntimeBoot,
@@ -84,17 +84,16 @@ async fn denied_session(client: &Client, base: &str, token: &str) -> Result<(), 
 }
 
 // Hyper sends 100 Continue when the handler starts reading the entity. With
-// no device proof headers this is after the directory snapshot, so no sleeps
-// or scheduling assumptions are needed to revoke between lookup and reply.
-async fn revoke_during_discovery(
+// no device proof headers this is after mailbox admission, so no sleeps
+// or scheduling assumptions are needed to revoke between admission and reply.
+async fn revoke_during_request<T>(
     addr: SocketAddr,
     cert: &rustls::pki_types::CertificateDer<'static>,
     token: &str,
+    path: &str,
     xml: &str,
-    owner: &Pg,
-    user: i64,
-    family: &str,
-) -> Result<(), BoxError> {
+    revoke: impl std::future::Future<Output = Result<T, tokio_postgres::Error>>,
+) -> Result<T, BoxError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.clone())?;
     let mut config = rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
@@ -107,7 +106,7 @@ async fn revoke_during_discovery(
         .await?;
     let mut stream = BufReader::new(tls);
     let headers = format!(
-        "POST /autodiscover/autodiscover.svc HTTP/1.1\r\nHost: localhost\r\n\
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n\
          Authorization: Bearer {token}\r\nContent-Type: text/xml\r\n\
          Expect: 100-continue\r\nContent-Length: {}\r\n\r\n",
         xml.len()
@@ -121,22 +120,13 @@ async fn revoke_during_discovery(
         line.clear();
         assert_ne!(stream.read_line(&mut line).await?, 0);
     }
-    assert_eq!(
-        owner
-            .execute(
-                "UPDATE oauth_tokens SET revoked_at = now()
-                  WHERE user_id = $1 AND family_id = $2::text::uuid AND rotated_at IS NULL",
-                &[&user, &family],
-            )
-            .await?,
-        1
-    );
+    let revoked = revoke.await?;
     stream.get_mut().write_all(xml.as_bytes()).await?;
     stream.get_mut().flush().await?;
     line.clear();
     stream.read_line(&mut line).await?;
     assert!(line.starts_with("HTTP/1.1 401 "));
-    Ok(())
+    Ok(revoked)
 }
 
 async fn check_discovery(
@@ -275,6 +265,192 @@ async fn check_discovery(
     Ok(())
 }
 
+const EWS_PATH: &str = "/EWS/Exchange.asmx";
+const SUBJECT: &str =
+    "<t:AdditionalProperties><t:FieldURI FieldURI='item:Subject'/></t:AdditionalProperties>";
+
+fn ews_xml(operation: &str) -> String {
+    format!(
+        "<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/' \
+         xmlns:m='http://schemas.microsoft.com/exchange/services/2006/messages' \
+         xmlns:t='http://schemas.microsoft.com/exchange/services/2006/types'>\
+         <s:Body>{operation}</s:Body></s:Envelope>"
+    )
+}
+
+fn get_item(ids: &str, extra: &str) -> String {
+    ews_xml(&format!(
+        "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>{extra}</m:ItemShape>\
+         <m:ItemIds>{ids}</m:ItemIds></m:GetItem>"
+    ))
+}
+
+fn ews_post(client: &Client, base: &str, token: &str, xml: &str) -> RequestBuilder {
+    client
+        .post(format!("{base}{EWS_PATH}"))
+        .bearer_auth(token)
+        .header("content-type", "text/xml")
+        .body(xml.to_owned())
+}
+
+async fn ews_reply(request: RequestBuilder, status: StatusCode) -> Result<String, BoxError> {
+    let reply = request.send().await?;
+    assert_eq!(reply.status(), status);
+    assert_eq!(reply.headers()["content-type"], "text/xml; charset=utf-8");
+    assert_eq!(reply.headers()["cache-control"], "no-store");
+    let xml = reply.text().await?;
+    assert!(!xml.contains("private-body") && !xml.contains("oracle@example.test"));
+    if status == StatusCode::OK {
+        ews_soap::validate_response(xml.as_bytes(), ews_soap::Operation::GetItem).unwrap();
+    } else {
+        assert!(xml.contains("<s:Fault>"));
+        assert!(!xml.contains("NoError") && !xml.contains("<t:Subject>"));
+    }
+    Ok(xml)
+}
+
+async fn get_audits(owner: &Pg, account: &Account) -> Result<i64, BoxError> {
+    let row = owner.query_one(
+        "SELECT count(*), count(*) FILTER (WHERE actor_user_id = $2 AND message_id IS NULL AND details IS NULL)
+           FROM mailbox_audit_log WHERE mailbox_id = $1 AND action = 'email_get'",
+        &[&account.mailbox, &account.user],
+    ).await?;
+    let total: i64 = row.try_get(0)?;
+    assert_eq!(total, row.try_get::<_, i64>(1)?);
+    Ok(total)
+}
+
+async fn check_get_item(
+    client: &Client,
+    base: &str,
+    token: &str,
+    owner: &Pg,
+    own: &Account,
+    foreign: &Account,
+) -> Result<String, BoxError> {
+    let id = own.two_labels;
+    let special = " \u{00e9} <t:Body> & \"'";
+    let prefix = "x".repeat(998 - special.len());
+    for (target, value) in [
+        (id, format!("{prefix}{special}")),
+        (own.inbox_only, format!("{prefix}{special}x")),
+    ] {
+        assert_eq!(owner.execute(
+            "UPDATE messages SET subject = $3, body_text = 'private-body' WHERE mailbox_id = $1 AND id = $2",
+            &[&own.mailbox, &target, &value],
+        ).await?, 1);
+    }
+    let before = fixture::snapshot(owner, own.mailbox).await?;
+    let revision = before.email_state;
+    let own_id = format!("<t:ItemId Id='{id}'/>");
+    let foreign_id = format!("<t:ItemId Id='{}'/>", foreign.two_labels);
+    let pair = format!("{own_id}{foreign_id}");
+    let projected = get_item(&own_id, SUBJECT);
+    let post = |xml: &str| ews_post(client, base, token, xml);
+    let audits = get_audits(owner, own).await?;
+
+    // The host rejects unsupported shapes. The adapter rejects expanded
+    // batches before splitting the ID list into individual audited reads.
+    for (xml, status, code) in [
+        (
+            get_item("", SUBJECT),
+            StatusCode::BAD_REQUEST,
+            "ErrorSchemaValidation",
+        ),
+        (
+            get_item(&own_id.repeat(101), SUBJECT),
+            StatusCode::BAD_REQUEST,
+            "ErrorSchemaValidation",
+        ),
+        (
+            get_item(&pair, SUBJECT),
+            StatusCode::BAD_REQUEST,
+            "ErrorSchemaValidation",
+        ),
+        (
+            get_item("<t:ItemId Id='0'/>", SUBJECT),
+            StatusCode::NOT_IMPLEMENTED,
+            "ErrorUnsupported",
+        ),
+        (
+            projected.replace("item:Subject", "item:Body"),
+            StatusCode::NOT_IMPLEMENTED,
+            "ErrorUnsupported",
+        ),
+        (
+            get_item(&own_id, &SUBJECT.repeat(2)),
+            StatusCode::NOT_IMPLEMENTED,
+            "ErrorUnsupported",
+        ),
+        (
+            ews_xml(
+                "<m:ResolveNames><m:UnresolvedEntry>somebody</m:UnresolvedEntry></m:ResolveNames>",
+            ),
+            StatusCode::NOT_IMPLEMENTED,
+            "ErrorUnsupported",
+        ),
+        (
+            ews_xml(
+                "<m:GetFolder><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape>\
+            <m:FolderIds><t:DistinguishedFolderId Id='inbox'/></m:FolderIds></m:GetFolder>",
+            ),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ErrorInternalServerError",
+        ),
+    ] {
+        let fault = ews_reply(post(&xml), status).await?;
+        assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
+    }
+    assert_eq!(get_audits(owner, own).await?, audits);
+    let item = format!(r#"<t:ItemId Id="{id}" ChangeKey="{id}-{revision}"/>"#);
+    let subject =
+        format!("<t:Subject>{prefix} \u{00e9} &lt;t:Body&gt; &amp; &#34;&#39;</t:Subject>");
+    let keyed = format!("<t:ItemId Id='{id}' ChangeKey='{id}-{revision}'/>");
+    for xml in [&projected, &get_item(&keyed, SUBJECT)] {
+        let result = ews_reply(post(xml), StatusCode::OK).await?;
+        assert!(result.contains(&format!(
+            "<m:ResponseCode>NoError</m:ResponseCode><m:Items>\
+            <t:Message>{item}{subject}</t:Message></m:Items></m:GetItemResponseMessage>"
+        )));
+        assert_eq!(result.matches("<t:").count(), 3);
+    }
+    assert_eq!(get_audits(owner, own).await?, audits + 2);
+    let plain = ews_reply(post(&get_item(&own_id, "")), StatusCode::OK).await?;
+    assert!(plain.contains(&format!("<t:Message>{item}</t:Message>")));
+    assert!(!plain.contains("Subject"));
+    let stale = format!("<t:ItemId Id='{id}' ChangeKey='{id}-{}'/>", revision + 1);
+    for (ids, code) in [
+        (&stale[..], "ErrorInvalidChangeKey"),
+        (&foreign_id, "ErrorItemNotFound"),
+        ("<t:ItemId Id='9223372036854775807'/>", "ErrorItemNotFound"),
+    ] {
+        let result = ews_reply(post(&get_item(ids, SUBJECT)), StatusCode::OK).await?;
+        assert!(result.contains(&format!("<m:ResponseCode>{code}</m:ResponseCode>")));
+        assert!(!result.contains("<m:Items>") && !result.contains("Subject"));
+    }
+    let batch = get_item(&format!("{pair}{stale}"), "");
+    let xml = ews_reply(post(&batch), StatusCode::OK).await?;
+    let messages: Vec<_> = xml.split("<m:GetItemResponseMessage ").skip(1).collect();
+    assert_eq!(messages.len(), 3);
+    assert!(messages[0].contains(&item));
+    assert!(messages[1].contains("ErrorItemNotFound"));
+    assert!(messages[2].contains("ErrorInvalidChangeKey"));
+    assert!(!xml.contains("Subject"));
+    let large_id = format!("<t:ItemId Id='{}'/>", own.inbox_only);
+    let fault = ews_reply(
+        post(&get_item(&large_id, SUBJECT)),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await?;
+    assert!(fault.contains("ErrorInternalServerError") && !fault.contains(&prefix));
+    // Two projected, one IdOnly, three per-item errors, three batch reads
+    // and the audited read whose stored subject exceeded the line limit.
+    assert_eq!(get_audits(owner, own).await?, audits + 10);
+    assert_eq!(get_audits(owner, foreign).await?, 0);
+    assert_eq!(fixture::snapshot(owner, own.mailbox).await?, before);
+    Ok(projected)
+}
+
 async fn exercise(
     client: &Client,
     base: &str,
@@ -320,6 +496,19 @@ async fn exercise(
     let disabled = format!("https://localhost:{}", discovery_only.port());
     check_discovery(client, &disabled, &token, &address, &other, false).await?;
     check_discovery(client, base, &token, &address, &other, true).await?;
+    let projected = check_get_item(client, base, &token, owner, own, foreign).await?;
+    let read_subject = || ews_post(client, base, &token, &projected);
+    let audits = get_audits(owner, own).await?;
+    denied(
+        ews_post(client, &disabled, &token, &projected),
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    denied(
+        read_subject().header("x-anchormailbox", &other),
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
     assert_eq!(
         owner
             .execute(
@@ -406,6 +595,11 @@ async fn exercise(
             }),
         ),
     ] {
+        denied(
+            ews_post(client, base, &invalid, &projected),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await?;
         denied(
             discover(&address).bearer_auth(invalid),
             StatusCode::UNAUTHORIZED,
@@ -562,6 +756,7 @@ async fn exercise(
         )
         .await?;
     denied(authorized(), StatusCode::UNAUTHORIZED).await?;
+    denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
     owner
         .execute(
             "UPDATE user_app_entitlements SET enabled = true WHERE user_id = $1 AND app = 'mail'",
@@ -570,7 +765,8 @@ async fn exercise(
         .await?;
     assert_eq!(authorized().send().await?.status(), StatusCode::OK);
     for scope in ["jti", "family", "all"] {
-        let id: i64 = owner
+        let revoke = async {
+            owner
             .query_one(
                 "INSERT INTO session_revocations(user_id, scope, jti, family_id, reason, expires_at)
                  VALUES ($1, $2, CASE WHEN $2 = 'jti' THEN $3::text END,
@@ -578,9 +774,20 @@ async fn exercise(
                          'exchange integration', now() + interval '1 hour') RETURNING id",
                 &[&own.user, &scope, &jti, &family],
             )
-            .await?
-            .try_get(0)?;
+            .await
+        };
+        let row = if scope == "family" {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                revoke_during_request(addr, cert, &token, EWS_PATH, &projected, revoke),
+            )
+            .await??
+        } else {
+            revoke.await?
+        };
+        let id: i64 = row.try_get(0)?;
         denied(authorized(), StatusCode::UNAUTHORIZED).await?;
+        denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
         assert_eq!(
             owner
                 .execute(
@@ -609,12 +816,26 @@ async fn exercise(
         "</Users>",
         &format!("<User><Mailbox>{alias}</Mailbox></User></Users>"),
     );
-    tokio::time::timeout(
+    let revoked = tokio::time::timeout(
         Duration::from_secs(20),
-        revoke_during_discovery(addr, cert, &token, &batch, owner, own.user, &family),
+        revoke_during_request(
+            addr,
+            cert,
+            &token,
+            "/autodiscover/autodiscover.svc",
+            &batch,
+            owner.execute(
+                "UPDATE oauth_tokens SET revoked_at = now()
+                  WHERE user_id = $1 AND family_id = $2::text::uuid AND rotated_at IS NULL",
+                &[&own.user, &family],
+            ),
+        ),
     )
     .await??;
+    assert_eq!(revoked, 1);
     denied(authorized(), StatusCode::UNAUTHORIZED).await?;
+    denied(read_subject(), StatusCode::UNAUTHORIZED).await?;
+    assert_eq!(get_audits(owner, own).await?, audits);
     denied(connect(own), StatusCode::UNAUTHORIZED).await?;
     denied_session(client, base, &token).await?;
     Ok(())
@@ -639,6 +860,8 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
         .run_public_read_pipelined(
             "SELECT session_user::text, current_user::text, rolsuper OR rolbypassrls,
                     row_security_active('public.users') AND row_security_active('public.mailboxes')
+                    AND row_security_active('public.messages')
+                    AND row_security_active('public.mailbox_audit_log')
                     AND row_security_active('public.oauth_tokens')
                     AND row_security_active('public.session_revocations')
                FROM pg_catalog.pg_roles WHERE rolname = current_user",
