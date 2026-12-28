@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
-import { render } from '@testing-library/svelte/svelte5';
+import { render, within } from '@testing-library/svelte/svelte5';
 import { CAPABILITIES } from '$lib/admin/capabilityCatalog';
 import { setLocale, t } from '$lib/i18n';
 import { tick } from 'svelte';
@@ -101,15 +101,23 @@ describe('AccessPreview', () => {
 			sources: [{ roleGroupId: 3, roleName: 'Reviewer', permissions }]
 		}));
 		try {
-			const { container, findByText } = render(AccessPreview, { props: { userId: 7 } });
-			await findByText('View backup and recovery status');
+			const { container } = render(AccessPreview, { props: { userId: 7 } });
+			await within(container).findByText('View backup and recovery status');
 			for (const language of ['en', 'zh', 'de'] as const) {
 				setLocale(language);
 				await tick();
-				const granted = [...container.querySelectorAll('.sj-ap-mark.granted')].map((mark) => [
-					mark.closest('.sj-ap-group')?.querySelector('h4')?.textContent,
-					mark.parentElement?.querySelector('.sj-ap-perm')?.textContent,
-					mark.parentElement?.querySelector('.sj-ap-label')?.textContent
+				const rows = [...container.querySelectorAll('.sj-ap-row')];
+				expect(rows).toHaveLength(CAPABILITIES.length);
+				const granted = rows.filter((row) => {
+					const mark = row.querySelector('.sj-ap-mark');
+					const allowed = mark?.textContent?.trim() === '✓';
+					expect(mark?.getAttribute('aria-label')).toBe(t(allowed ? 'admin.access_preview.can' : 'admin.access_preview.cannot'));
+					if (!allowed) expect(mark?.textContent?.trim()).toBe('✗');
+					return allowed;
+				}).map((row) => [
+					row.closest('.sj-ap-group')?.querySelector('h4')?.textContent,
+					row.querySelector('.sj-ap-perm')?.textContent,
+					row.querySelector('.sj-ap-label')?.textContent
 				]);
 				expect(granted).toEqual([
 					[t('admin.console.mail'), 'mam.read', t('admin.access_preview.mam_read')],
