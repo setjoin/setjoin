@@ -25,6 +25,32 @@ async function choose(name: string, value: string) {
 	await fireEvent.change(screen.getByRole('combobox', { name }), { target: { value } });
 }
 
+async function stageDraft() {
+	await choose('Source location', 'Dock');
+	await choose('Destination location', 'Bay');
+	await fireEvent.click(screen.getByRole('button', { name: 'Add to preview' }));
+	expect(screen.getAllByRole('listitem')).toHaveLength(2);
+	await choose('Source location', 'Shelf');
+	await choose('Destination location', 'Bay');
+	expect(screen.getByRole('button', { name: 'Add to preview' })).toBeEnabled();
+}
+
+function expectEmptyDraft() {
+	expect(screen.getAllByRole('listitem')).toHaveLength(1);
+	expect(screen.queryByText('Preview')).toBeNull();
+	expect(screen.getByRole('combobox', { name: 'Source location' })).toHaveValue('');
+	expect(screen.getByRole('combobox', { name: 'Destination location' })).toHaveValue('');
+	expect(screen.getByRole('button', { name: 'Add to preview' })).toBeDisabled();
+	expect(screen.getByRole('button', { name: 'Clear preview' })).toBeDisabled();
+}
+
+function expectTombstone(container: HTMLElement) {
+	expect(screen.getByRole('status')).toHaveTextContent(/^This preview is unavailable\.$/);
+	expect(container.querySelector('dl, ul, select, option, button')).toBeNull();
+	expect(container.innerHTML).not.toMatch(/Central|North|West|Dock|Aisle A|Bin 4|Shelf|Bay|keeper-1|Snapshot|UTC/);
+	expect(container).not.toHaveTextContent(timestamp());
+}
+
 function timestamp() {
 	return new Intl.DateTimeFormat(localeCode(), {
 		timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
@@ -86,16 +112,75 @@ describe('WarehouseRouting', () => {
 		expect(snapshot.routes).toEqual([route('Bin 4', 'Dock')]);
 	});
 
+	it.each([
+		{ source: 'company access', change: { scope: { ...scope, revoked: true } } },
+		{ source: 'preview capability', change: { scope: { ...scope, canPreview: false } } },
+		{ source: 'snapshot', change: { snapshot: { ...snapshot, revoked: true } } },
+		{
+			source: 'warehouse',
+			change: { snapshot: {
+				...snapshot,
+				warehouses: snapshot.warehouses.map(row => ({ ...row, revoked: row.id === 'Central' }))
+			} }
+		},
+		{
+			source: 'location',
+			change: { snapshot: {
+				...snapshot,
+				locations: snapshot.locations.map(row => ({ ...row, revoked: row.id === 'Dock' }))
+			} }
+		},
+		{
+			source: 'route',
+			change: { snapshot: { ...snapshot, routes: [{ ...snapshot.routes[0], revoked: true }] } }
+		}
+	])('shows only an opaque tombstone on $source revocation and retires the draft', async ({ change }) => {
+		const { container, rerender } = render(WarehouseRouting, props);
+		await stageDraft();
+		await rerender(change);
+		expectTombstone(container);
+		await rerender(props);
+		expectEmptyDraft();
+	});
+
+	it('keeps the tombstone localized when the active scope is missing', async () => {
+		const { container } = render(WarehouseRouting, { enabled: true, snapshot });
+		expectTombstone(container);
+		setLocale('zh');
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('此预览不可用。');
+		setLocale('de');
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Diese Vorschau ist nicht verfügbar.');
+	});
+
+	it.each([{ actorId: 'keeper-2' }, { capabilityVersion: 2 }])(
+		'blocks the previous snapshot and resets drafts on same-company change %o',
+		async change => {
+			const { container, rerender } = render(WarehouseRouting, props);
+			await stageDraft();
+			await rerender({ scope: { ...scope, ...change } });
+			expectTombstone(container);
+			await rerender({ snapshot: { ...snapshot, ...change } });
+			expectEmptyDraft();
+
+			// A synchronized change can also go directly between two authorized previews.
+			await stageDraft();
+			await rerender(props);
+			expectEmptyDraft();
+		}
+	);
+
 	it('withholds invalid snapshots and clears selections on a company change', async () => {
 		const { container, rerender } = render(WarehouseRouting, props);
 		const status = screen.getByRole('status');
-		await choose('Source location', 'Dock');
+		await stageDraft();
 		await rerender({ scope: { ...scope, companyId: 'c2' } });
 		expect(status).toHaveTextContent('active company');
 		expect(container).not.toHaveTextContent(/Central|North|Dock/);
 		expect(screen.queryByRole('combobox')).toBeNull();
 		await rerender({ scope });
-		expect(screen.getByRole('combobox', { name: 'Source location' })).toHaveValue('');
+		expectEmptyDraft();
 
 		await rerender({ snapshot: { ...snapshot, routes: [...snapshot.routes, route('Dock', 'Bin 4')] } });
 		expect(status).toHaveTextContent('cycle');

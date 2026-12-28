@@ -26,47 +26,57 @@
 		: null);
 	const data = $derived(preview?.data);
 
-	// Replacing the scoped snapshot or closing the gate retires all local selections.
-	class Draft {
-		from = $state('');
-		to = $state('');
-		routes = $state.raw<readonly WarehouseRoute[]>([]);
-	}
-	const draft = $derived(data ? new Draft() : null);
-	const routes = $derived(data && draft ? [...data.snapshot.routes, ...draft.routes] : []);
-	const candidate = $derived(data && draft?.from && draft.to ? {
+	let from = $state('');
+	let to = $state('');
+	let draftRoutes = $state.raw<readonly WarehouseRoute[]>([]);
+
+	$effect.pre(() => {
+		// Track access directly even when the host keeps the same snapshot.
+		void scope?.tenantId;
+		void scope?.companyId;
+		void scope?.actorId;
+		void scope?.capabilityVersion;
+		void scope?.canPreview;
+		void scope?.revoked;
+		void data;
+		clearPreview();
+	});
+
+	const routes = $derived(data ? [...data.snapshot.routes, ...draftRoutes] : []);
+	const candidate = $derived(data && from && to ? {
 		tenantId: data.scope.tenantId,
 		companyId: data.scope.companyId,
-		fromLocationId: draft.from,
-		toLocationId: draft.to
+		revoked: false,
+		fromLocationId: from,
+		toLocationId: to
 	} : null);
 	const issue = $derived(data && candidate
 		? validateWarehouses(data.scope, { ...data.snapshot, routes }, candidate)
 		: null);
 
 	const message = $derived.by(() => {
-		if (!data || !draft) return text[preview?.issue ?? 'invalidData'];
+		if (!data) return text[preview?.issue ?? 'revoked'];
 		if (!data.warehouses.length) return text.empty;
 		if (data.options.length < 2) return text.tooFew;
 		if (issue) return text[issue];
 		if (candidate) return text.valid;
-		if (draft.from) return text.selectTo;
-		if (draft.to) return text.selectFrom;
-		return draft.routes.length ? text.added : text.start;
+		if (from) return text.selectTo;
+		if (to) return text.selectFrom;
+		return draftRoutes.length ? text.added : text.start;
 	});
 
 	function addRoute() {
-		if (!draft || !candidate || issue) return;
-		draft.routes = [...draft.routes, candidate];
-		draft.from = '';
-		draft.to = '';
+		const route = candidate;
+		if (!route || issue) return;
+		draftRoutes = [...draftRoutes, route];
+		from = '';
+		to = '';
 	}
 
 	function clearPreview() {
-		if (!draft) return;
-		draft.routes = [];
-		draft.from = '';
-		draft.to = '';
+		draftRoutes = [];
+		from = '';
+		to = '';
 	}
 </script>
 
@@ -95,7 +105,7 @@
 							</dl>
 						</div>
 					{/if}
-					{#if draft && data.options.length >= 2}
+					{#if data.options.length >= 2}
 						<div>
 							<h3>{text.routes}</h3>
 							{#if routes.length}
@@ -117,19 +127,19 @@
 						</div>
 						{@const options = [{ value: '', label: text.choose }, ...data.options]}
 						<div class="fields">
-							<Select label={text.from} {options} bind:value={draft.from} />
-							<Select label={text.to} {options} bind:value={draft.to} />
+							<Select label={text.from} {options} bind:value={from} />
+							<Select label={text.to} {options} bind:value={to} />
 						</div>
 					{/if}
 				{/if}
 				<p id="{uid}-status" role="status" aria-live="polite" aria-atomic="true"
 					class:blocked={!data || issue !== null}>{message}</p>
-				{#if data && draft && data.options.length >= 2}
+				{#if data && data.options.length >= 2}
 					<div class="actions">
 						<Button onclick={addRoute} disabled={!candidate || issue !== null}
 							aria-describedby="{uid}-status">{text.add}</Button>
 						<Button variant="secondary" onclick={clearPreview}
-							disabled={!draft.routes.length && !draft.from && !draft.to}>{text.clear}</Button>
+							disabled={!draftRoutes.length && !from && !to}>{text.clear}</Button>
 					</div>
 					<p class="meta">{text.local}</p>
 				{/if}

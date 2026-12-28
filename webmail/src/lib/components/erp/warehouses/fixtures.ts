@@ -1,20 +1,23 @@
 import type { CompanyScope, StorageLocation, Warehouse, WarehouseRoute, WarehouseSnapshot } from './warehouses';
 
-export const scope: CompanyScope = { tenantId: 't1', companyId: 'c1' };
+const company = { tenantId: 't1', companyId: 'c1', revoked: false };
+const context = { ...company, actorId: 'keeper-1', capabilityVersion: 1 };
+export const scope: CompanyScope = { ...context, canPreview: true };
 
 export function warehouse(id: string, parentId: string | null = null): Warehouse {
-	return { ...scope, id, name: id, parentId };
+	return { ...company, id, name: id, parentId };
 }
 
 export function location(id: string, warehouseId: string, parentId: string | null = null): StorageLocation {
-	return { ...scope, id, name: id, warehouseId, parentId };
+	return { ...company, id, name: id, warehouseId, parentId };
 }
 
 export function route(fromLocationId: string, toLocationId: string): WarehouseRoute {
-	return { ...scope, fromLocationId, toLocationId };
+	return { ...company, fromLocationId, toLocationId };
 }
 
 export const snapshot: WarehouseSnapshot = {
+	...context,
 	asOfMs: Date.UTC(2026, 11, 28, 0, 5),
 	warehouses: [warehouse('North', 'Central'), warehouse('Central'), warehouse('West')],
 	locations: [

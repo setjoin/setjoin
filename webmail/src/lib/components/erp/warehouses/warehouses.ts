@@ -1,7 +1,12 @@
-/** ERP-16 preview only. The host supplies the active CompanyTx scope independently of the rows. */
-export type CompanyScope = Readonly<{ tenantId: string; companyId: string }>;
+type CompanyRecord = Readonly<{ tenantId: string; companyId: string; revoked: boolean }>;
 
-type HierarchyNode = CompanyScope & Readonly<{
+/** The host binds snapshots to the actor and advances the version when grants change. */
+type WarehouseContext = CompanyRecord & Readonly<{ actorId: string; capabilityVersion: number }>;
+
+/** ERP-16 preview only. The host supplies active CompanyTx access independently of the snapshot. */
+export type CompanyScope = WarehouseContext & Readonly<{ canPreview: boolean }>;
+
+type HierarchyNode = CompanyRecord & Readonly<{
 	id: string;
 	name: string;
 	parentId: string | null;
@@ -9,12 +14,12 @@ type HierarchyNode = CompanyScope & Readonly<{
 
 export type Warehouse = HierarchyNode;
 export type StorageLocation = HierarchyNode & Readonly<{ warehouseId: string }>;
-export type WarehouseRoute = CompanyScope & Readonly<{
+export type WarehouseRoute = CompanyRecord & Readonly<{
 	fromLocationId: string;
 	toLocationId: string;
 }>;
 
-export type WarehouseSnapshot = Readonly<{
+export type WarehouseSnapshot = WarehouseContext & Readonly<{
 	asOfMs: number;
 	warehouses: readonly Warehouse[];
 	/** Location IDs are unique across the active company. */
@@ -23,6 +28,7 @@ export type WarehouseSnapshot = Readonly<{
 }>;
 
 export type WarehouseIssue =
+	| 'revoked'
 	| 'invalidData'
 	| 'outsideCompany'
 	| 'duplicateId'
@@ -39,8 +45,8 @@ function validText(value: string): boolean {
 	return typeof value === 'string' && value.length > 0 && value === value.trim();
 }
 
-function inScope(scope: CompanyScope, row: CompanyScope): boolean {
-	return row?.tenantId === scope.tenantId && row.companyId === scope.companyId;
+function inCompany(scope: CompanyScope, row: CompanyRecord): boolean {
+	return row.tenantId === scope.tenantId && row.companyId === scope.companyId;
 }
 
 type Graph = Map<string, Set<string>>;
@@ -83,15 +89,30 @@ export function validateWarehouses(
 	snapshot: WarehouseSnapshot,
 	proposed?: WarehouseRoute
 ): WarehouseIssue | null {
-	if (!validText(scope?.tenantId) || !validText(scope.companyId) ||
-		!Number.isSafeInteger(snapshot?.asOfMs) || Math.abs(snapshot.asOfMs) > 8.64e15) return 'invalidData';
+	if (scope?.revoked !== false || scope.canPreview !== true || snapshot?.revoked !== false ||
+		!validText(scope.actorId) || scope.actorId !== snapshot.actorId ||
+		!Number.isSafeInteger(scope.capabilityVersion) || scope.capabilityVersion < 0 ||
+		scope.capabilityVersion !== snapshot.capabilityVersion) return 'revoked';
+	if (!validText(scope.tenantId) || !validText(scope.companyId)) return 'invalidData';
+	if (!inCompany(scope, snapshot)) return 'outsideCompany';
 
 	const { warehouses, locations, routes } = snapshot;
 	if (![warehouses, locations, routes].every(Array.isArray)) return 'invalidData';
+	const allRoutes = proposed === undefined ? routes : [...routes, proposed];
+	// A single revoked link hides the whole graph, including diagnostics about its structure.
+	let outsideCompany = false;
+	for (const rows of [warehouses, locations, allRoutes]) {
+		for (const row of rows) {
+			if (row?.revoked !== false) return 'revoked';
+			if (!inCompany(scope, row)) outsideCompany = true;
+		}
+	}
+	if (outsideCompany) return 'outsideCompany';
+	if (!Number.isSafeInteger(snapshot.asOfMs) || Math.abs(snapshot.asOfMs) > 8.64e15) return 'invalidData';
+
 	const sites = new Set<string>();
 	const bins = new Map<string, StorageLocation>();
 	for (const row of warehouses) {
-		if (!inScope(scope, row)) return 'outsideCompany';
 		if (!validText(row.id) || !validText(row.name)) return 'invalidData';
 		if (sites.has(row.id)) return 'duplicateId';
 		sites.add(row.id);
@@ -105,7 +126,6 @@ export function validateWarehouses(
 	if (cyclic(warehouseParents)) return 'warehouseCycle';
 
 	for (const row of locations) {
-		if (!inScope(scope, row)) return 'outsideCompany';
 		if (!validText(row.id) || !validText(row.name)) return 'invalidData';
 		if (bins.has(row.id)) return 'duplicateId';
 		if (!sites.has(row.warehouseId)) return 'locationParent';
@@ -121,8 +141,7 @@ export function validateWarehouses(
 
 	const transfers: Graph = new Map();
 	const replenishment: Graph = new Map();
-	for (const route of proposed === undefined ? routes : [...routes, proposed]) {
-		if (!inScope(scope, route)) return 'outsideCompany';
+	for (const route of allRoutes) {
 		const from = bins.get(route.fromLocationId);
 		const to = bins.get(route.toLocationId);
 		if (!from || !to) return 'unknownEndpoint';

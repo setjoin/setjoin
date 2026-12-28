@@ -44,6 +44,35 @@ describe('warehouse hierarchy and storage locations', () => {
 		expect(validateWarehouses(scope, { ...snapshot, warehouses, locations: [], routes: [] })).toBeNull();
 	});
 
+	it('requires explicit, current access even for an empty snapshot', () => {
+		const empty = { ...snapshot, warehouses: [], locations: [], routes: [] };
+		const tombstone = { issue: 'revoked', data: null };
+		for (const change of [{ actorId: '' }, { capabilityVersion: -1 }, { capabilityVersion: 1.5 }]) {
+			expect(warehousePreview({ ...scope, ...change }, { ...empty, ...change })).toEqual(tombstone);
+		}
+		expect(warehousePreview({ ...scope, canPreview: false }, empty)).toEqual(tombstone);
+		expect(warehousePreview({ ...scope, revoked: true }, empty)).toEqual(tombstone);
+		expect(warehousePreview(scope, { ...empty, revoked: true })).toEqual(tombstone);
+		expect(warehousePreview(scope, { ...empty, companyId: 'c2' })).toEqual({ issue: 'outsideCompany', data: null });
+	});
+
+	it('withholds structural errors and labels when any link is revoked', () => {
+		const broken = { ...snapshot, warehouses: [warehouse('West', 'Missing')] };
+		const revoked = { ...route('Dock', 'Bay'), revoked: true };
+		expect(warehousePreview(scope, { ...broken, routes: [...snapshot.routes, revoked] }))
+			.toEqual({ issue: 'revoked', data: null });
+		expect(validateWarehouses(scope, snapshot, revoked)).toBe('revoked');
+	});
+
+	it('fails closed when revocation evidence is absent', () => {
+		const input = structuredClone(snapshot);
+		Reflect.deleteProperty(input.locations[0], 'revoked');
+		expect(warehousePreview(scope, input)).toEqual({ issue: 'revoked', data: null });
+		const active = { ...scope };
+		Reflect.deleteProperty(active, 'revoked');
+		expect(warehousePreview(active, snapshot)).toEqual({ issue: 'revoked', data: null });
+	});
+
 	it.each([{ companyId: 'c2' }, { tenantId: 't2' }])('fails closed on foreign scope %o', foreign => {
 		const { warehouses, locations, routes } = snapshot;
 		for (const input of [
