@@ -100,6 +100,8 @@ describe('PartyMaster', () => {
 		await fireEvent.input(screen.getByLabelText('Partner name'), { target: { value: 'Edited' } });
 		await fireEvent.click(screen.getByRole('checkbox', { name: 'Vendor' }));
 		await fireEvent.click(screen.getByRole('button'));
+		await rerender({ ...props, membership: { ...membership }, party: { ...party }, sequence: { ...sequence } });
+		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
 		await rerender({ ...props, sequence: { ...sequence, lastNumber: 62 } });
 		expect(screen.getByLabelText('Partner name')).toHaveValue('Edited');
 		expect(screen.getByRole('checkbox', { name: 'Vendor' })).toBeChecked();

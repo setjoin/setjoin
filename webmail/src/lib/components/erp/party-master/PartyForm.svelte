@@ -20,9 +20,12 @@
 
 	const statusId = $props.id();
 	const series = $derived(sequence.series);
-	// Only this partner and owner can resume a series they previously previewed.
+	// A refreshed snapshot can contain a new party object with the same fields.
+	const { name, taxId, customer, vendor, employee } = $derived(party);
 	const session = $derived({
-		companyId, identityId, partner: { ...party }, previews: new SvelteMap<string, PreviewStep>()
+		companyId, identityId,
+		partner: { companyId, name, taxId, customer, vendor, employee },
+		previews: new SvelteMap<string, PreviewStep>()
 	});
 	let draft = $state(untrack(() => ({ ...session.partner })));
 	const previous = $derived(session.previews.get(series) ?? null);

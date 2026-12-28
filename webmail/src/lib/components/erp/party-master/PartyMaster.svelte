@@ -32,11 +32,14 @@
 		identityId.length > 0 && identityId.trim() === identityId && membership.identityId === identityId
 	);
 
-	// Keep issued counters for this grant even while the editor has no matching records.
-	// A different owner or loss of access discards the whole history.
-	const scope = $derived(canAccess ? {
-		companyId, identityId, issued: new SvelteMap<string, number>()
+	// Only changes to the authorized IDs start a new scope, even if the host replaces all props.
+	const activeCompanyId = $derived(canAccess ? companyId : null);
+	const activeIdentityId = $derived(canAccess ? identityId : null);
+	const scope = $derived(activeCompanyId && activeIdentityId ? {
+		companyId: activeCompanyId, identityId: activeIdentityId
 	} : null);
+	const issued = new SvelteMap<string, number>();
+	let counterOwner: typeof scope = null;
 	const currentParty = $derived(
 		scope && party && inCompany(scope.companyId, party) && hasPartyFields(party) ? party : null
 	);
@@ -44,9 +47,14 @@
 		scope && sequence && inCompany(scope.companyId, sequence) ? sequence : null
 	);
 	$effect.pre(() => {
+		// Keep counters through missing records, but discard them on revocation or owner change.
+		if (counterOwner?.companyId !== scope?.companyId || counterOwner?.identityId !== scope?.identityId) {
+			issued.clear();
+			counterOwner = scope;
+		}
 		if (!scope || !currentSequence || !validSequence(currentSequence)) return;
 		const { series, lastNumber } = currentSequence;
-		if (lastNumber > (scope.issued.get(series) ?? 0)) scope.issued.set(series, lastNumber);
+		if (lastNumber > (issued.get(series) ?? 0)) issued.set(series, lastNumber);
 	});
 </script>
 
@@ -59,7 +67,7 @@
 					identityId={scope.identityId}
 					party={currentParty}
 					sequence={currentSequence}
-					highestIssued={scope.issued.get(currentSequence.series) ?? 0}
+					highestIssued={issued.get(currentSequence.series) ?? 0}
 				/>
 			{:else}
 				<p role="status" aria-live="polite">{copy[$locale].unavailable}</p>
