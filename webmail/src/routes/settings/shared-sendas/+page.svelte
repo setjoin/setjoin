@@ -21,9 +21,11 @@
 		granted: 'Granted', denied: 'Not granted',
 		hint: 'Full access lets you manage mail. Each sending permission must be granted separately.',
 		legacy: 'Review legacy bundled permissions with an administrator. No sending permission is added automatically.',
-		sent: 'Sent copies', saveSentForDelegate: 'Your mailbox', saveSentForShared: 'Shared mailbox',
+		sent: 'Sent copies in the shared mailbox',
+		messageCopyForSentAsEnabled: 'Copy for Send As',
+		messageCopyForSendOnBehalfEnabled: 'Copy for Send on Behalf',
 		on: 'On', off: 'Off', unknown: 'Unknown',
-		incomplete: 'The copy policy is incomplete. Don’t rely on a Sent copy where the status is unknown.'
+		incomplete: 'For sending modes marked “Unknown”, we can’t confirm whether the shared mailbox saves a copy.'
 	};
 	const messages = {
 		en,
@@ -32,22 +34,26 @@
 			granted: '已授予', denied: '未授予',
 			hint: '完全访问权限允许您管理邮件。每项发送权限都需要单独授予。',
 			legacy: '请与管理员核对旧版捆绑权限。系统不会自动授予发送权限。',
-			sent: '已发送邮件副本', saveSentForDelegate: '您的邮箱', saveSentForShared: '共享邮箱',
+			sent: '共享邮箱中的已发送邮件副本',
+			messageCopyForSentAsEnabled: '以共享邮箱身份发送时保存副本',
+			messageCopyForSendOnBehalfEnabled: '代表共享邮箱发送时保存副本',
 			on: '开启', off: '关闭', unknown: '未知',
-			incomplete: '副本策略不完整。无法确认状态未知的邮箱是否会保存副本。'
+			incomplete: '对于标为“未知”的发送方式，无法确认共享邮箱是否会保存副本。'
 		},
 		de: {
 			rights: 'Ihre Berechtigungen', fullAccess: 'Vollzugriff', sendAs: 'Senden als', sendOnBehalf: 'Senden im Auftrag von',
 			granted: 'Erteilt', denied: 'Nicht erteilt',
 			hint: 'Mit Vollzugriff können Sie E-Mails verwalten. Jedes Senderecht muss separat erteilt werden.',
 			legacy: 'Prüfen Sie frühere Berechtigungspakete mit der Administration. Senderechte werden nicht automatisch erteilt.',
-			sent: 'Kopien gesendeter Nachrichten', saveSentForDelegate: 'Ihr Postfach', saveSentForShared: 'Freigegebenes Postfach',
+			sent: 'Kopien gesendeter Nachrichten im freigegebenen Postfach',
+			messageCopyForSentAsEnabled: 'Kopie bei „Senden als“',
+			messageCopyForSendOnBehalfEnabled: 'Kopie bei „Senden im Auftrag von“',
 			on: 'Ein', off: 'Aus', unknown: 'Unbekannt',
-			incomplete: 'Die Kopierrichtlinie ist unvollständig. Bei unbekanntem Status ist die Ablage einer Kopie unbestätigt.'
+			incomplete: 'Bei Versandarten mit dem Status „Unbekannt“ ist unklar, ob das freigegebene Postfach eine Kopie speichert.'
 		}
 	} satisfies Record<Locale, typeof en>;
 	const rights = ['fullAccess', 'sendAs', 'sendOnBehalf'] as const;
-	const destinations = ['saveSentForDelegate', 'saveSentForShared'] as const;
+	const sentCopyFlags = ['messageCopyForSentAsEnabled', 'messageCopyForSendOnBehalfEnabled'] as const;
 </script>
 
 <script lang="ts">
@@ -142,7 +148,7 @@
 								</dl>
 								<h4>{copy.sent}</h4>
 								<dl>
-									{#each destinations as key (key)}
+									{#each sentCopyFlags as key (key)}
 										{@const value = mailbox[key]}
 										<div>
 											<dt>{copy[key]}</dt>
@@ -151,7 +157,7 @@
 										</div>
 									{/each}
 								</dl>
-								{#if destinations.some(key => mailbox[key] === null)}
+								{#if sentCopyFlags.some(key => mailbox[key] === null)}
 									<p class="warning">{copy.incomplete}</p>
 								{/if}
 							</section>

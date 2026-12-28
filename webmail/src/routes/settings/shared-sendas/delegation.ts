@@ -1,10 +1,12 @@
 import { isDisplayOnlySession, personalPrimary } from '$lib/offline/personalSession';
-import type { JmapSession } from '$lib/types/jmap';
+import type { JmapAccount, JmapSession } from '$lib/types/jmap';
 
 const MAIL = 'urn:ietf:params:jmap:mail';
 const VENDOR = 'urn:setjoin:params:jmap:mail';
 const SUBMISSION = 'urn:ietf:params:jmap:submission';
-const permissions = ['read', 'full_access', 'send_as', 'send_on_behalf'] as const;
+const permissions: readonly string[] = ['read', 'full_access', 'send_as', 'send_on_behalf'];
+
+type TenantScope = { tenantId?: unknown };
 
 function record(value: unknown): value is Record<string, unknown> {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -28,10 +30,13 @@ function mailbox(id: string, account: unknown, tenant: string | undefined) {
 	if (!record(vendor) || !Object.hasOwn(vendor, 'delegateGrants')
 		|| (vendor.tenantId !== undefined && vendor.tenantId !== tenant)
 		|| (vendor.revoked !== undefined && vendor.revoked !== false)) return null;
-	const grants = vendor.delegateGrants;
-	if (!Array.isArray(grants) || !grants.length || grants.length > permissions.length) return null;
-	for (let i = 0; i < grants.length; i++) {
-		if (!Object.hasOwn(grants, i) || !permissions.includes(grants[i]) || grants.indexOf(grants[i]) !== i) return null;
+	if (!Array.isArray(vendor.delegateGrants)) return null;
+	const grants: readonly unknown[] = vendor.delegateGrants;
+	if (!grants.length || grants.length > permissions.length) return null;
+	for (const i of grants.keys()) {
+		if (!Object.hasOwn(grants, i)) return null;
+		const valid = typeof grants[i] === 'string' && permissions.includes(grants[i]);
+		if (!valid || grants.indexOf(grants[i]) !== i) return null;
 	}
 
 	// Only explicit grants count. Older discovery could advertise submission
@@ -45,22 +50,22 @@ function mailbox(id: string, account: unknown, tenant: string | undefined) {
 		|| (fullAccess && !sendAs && (aliases || (!sendOnBehalf && submission)));
 	return {
 		id, name, fullAccess, sendAs, sendOnBehalf, legacy,
-		// Destination flags are optional. Neither a mode nor a grant proves placement.
-		saveSentForDelegate: flag(vendor, 'saveSentForDelegate'),
-		saveSentForShared: flag(vendor, 'saveSentForShared')
+		// Each V025 flag is independent. Missing discovery data stays unknown.
+		messageCopyForSentAsEnabled: flag(vendor, 'messageCopyForSentAsEnabled'),
+		messageCopyForSendOnBehalfEnabled: flag(vendor, 'messageCopyForSendOnBehalfEnabled')
 	};
 }
 
 /** Read only the current actor's discovery, never a mailbox selected by URL or cache. */
-export function delegatedMailboxes(session: JmapSession | null) {
+export function delegatedMailboxes(session: (JmapSession & TenantScope) | null) {
 	if (!session || isDisplayOnlySession(session) || !record(session.accounts)
 		|| !Object.hasOwn(session, 'username')) return [];
 	const primary = personalPrimary(session);
 	if (!primary || session.accounts[primary].name !== session.username) return [];
-	const tenant = 'tenantId' in session ? session.tenantId : undefined;
+	const tenant = Object.hasOwn(session, 'tenantId') ? session.tenantId : undefined;
 	if (tenant !== undefined && (typeof tenant !== 'string' || !tenant.trim())) return [];
-	const owner = session.accounts[primary];
-	if ('tenantId' in owner && owner.tenantId !== tenant) return [];
+	const owner: JmapAccount & TenantScope = session.accounts[primary];
+	if (Object.hasOwn(owner, 'tenantId') && owner.tenantId !== tenant) return [];
 	const rows = [];
 	for (const [id, account] of Object.entries(session.accounts)) {
 		if (id === primary) continue;

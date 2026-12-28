@@ -100,11 +100,12 @@ afterEach(() => {
 });
 
 describe(path, () => {
-	it('shows FullAccess alone without either sending permission or a default Sent destination', async () => {
+	it('shows FullAccess alone without sending permissions or default Sent copy settings', async () => {
 		await openPage(discovery(['full_access']));
+		expect(screen.getByRole('heading', { name: 'Sent copies in the shared mailbox' })).toBeVisible();
 		expect(badges()).toEqual({
 			'Full access': 'Granted', 'Send as': 'Not granted', 'Send on behalf': 'Not granted',
-			'Your mailbox': 'Unknown', 'Shared mailbox': 'Unknown'
+			'Copy for Send As': 'Unknown', 'Copy for Send on Behalf': 'Unknown'
 		});
 		expect(screen.queryByRole('note')).toBeNull();
 		expect(screen.getByText(/Each sending permission must be granted separately/)).toBeVisible();
@@ -135,24 +136,29 @@ describe(path, () => {
 	});
 
 	it.each([
-		[true, true, 'On', 'On'],
-		[false, true, 'Off', 'On'],
-		[true, false, 'On', 'Off'],
-		[false, false, 'Off', 'Off'],
-		[null, false, 'Unknown', 'Off'],
-		[true, null, 'On', 'Unknown'],
-		[null, null, 'Unknown', 'Unknown'],
-		['true', 1, 'Unknown', 'Unknown']
-	] as const)('renders independent Sent flags %s / %s without inheriting an old mode', async (
-		saveSentForDelegate, saveSentForShared, delegate, shared
-	) => {
-		await openPage(discovery(['send_as'], { saveSentForDelegate: true, saveSentForShared: true }));
-		await publish(['send_as'], { saveSentForDelegate, saveSentForShared, sentCopyMode: 'both' });
+		[{ messageCopyForSentAsEnabled: true, messageCopyForSendOnBehalfEnabled: false }, 'On', 'Off'],
+		[{ messageCopyForSentAsEnabled: false, messageCopyForSendOnBehalfEnabled: true }, 'Off', 'On'],
+		[{ messageCopyForSentAsEnabled: true, messageCopyForSendOnBehalfEnabled: true }, 'On', 'On'],
+		[{ messageCopyForSentAsEnabled: false, messageCopyForSendOnBehalfEnabled: false }, 'Off', 'Off'],
+		[{ messageCopyForSentAsEnabled: null, messageCopyForSendOnBehalfEnabled: false }, 'Unknown', 'Off'],
+		[{ messageCopyForSentAsEnabled: true, messageCopyForSendOnBehalfEnabled: null }, 'On', 'Unknown'],
+		[{ messageCopyForSentAsEnabled: null, messageCopyForSendOnBehalfEnabled: null }, 'Unknown', 'Unknown'],
+		[{ messageCopyForSentAsEnabled: 'true', messageCopyForSendOnBehalfEnabled: 1 }, 'Unknown', 'Unknown'],
+		[{ messageCopyForSentAsEnabled: false }, 'Off', 'Unknown'],
+		[{ messageCopyForSendOnBehalfEnabled: true }, 'Unknown', 'On'],
+		[{}, 'Unknown', 'Unknown']
+	] as const)('shows each Sent copy flag independently of grants and delegatedSentPolicy for %o', async (flags, sentAs, onBehalf) => {
+		await openPage(discovery(['send_as'], {
+			messageCopyForSentAsEnabled: true, messageCopyForSendOnBehalfEnabled: true
+		}));
+		await publish(['send_as'], { ...flags, delegatedSentPolicy: 'both' });
 		expect(badges()).toMatchObject({
-			'Your mailbox': delegate, 'Shared mailbox': shared,
+			'Copy for Send As': sentAs, 'Copy for Send on Behalf': onBehalf,
 			'Full access': 'Not granted', 'Send as': 'Granted', 'Send on behalf': 'Not granted'
 		});
-		expect(!!screen.queryByText(/copy policy is incomplete/)).toBe(delegate === 'Unknown' || shared === 'Unknown');
+		const warning = screen.queryByText(/whether the shared mailbox saves a copy/);
+		if (sentAs === 'Unknown' || onBehalf === 'Unknown') expect(warning).toBeVisible();
+		else expect(warning).toBeNull();
 	});
 
 	it.each([
@@ -166,7 +172,7 @@ describe(path, () => {
 	});
 
 	it('treats an old submission capability as a warning and keeps the same badges across languages', async () => {
-		const snapshot = discovery(['full_access'], { saveSentForDelegate: false });
+		const snapshot = discovery(['full_access'], { messageCopyForSentAsEnabled: false });
 		Object.assign(snapshot.accounts['2'].accountCapabilities, { [submission]: {} });
 		await openPage(snapshot);
 		expect(screen.getByRole('note')).toBeVisible();
@@ -175,25 +181,44 @@ describe(path, () => {
 		i18n.setLocale('zh');
 		await tick();
 		expect(screen.getByRole('region', { name: address })).toBe(region);
-		expect(badges()).toMatchObject({ '完全访问': '已授予', '以共享邮箱身份发送': '未授予', '您的邮箱': '关闭', '共享邮箱': '未知' });
+		expect(screen.getByRole('heading', { name: '共享邮箱中的已发送邮件副本' })).toBeVisible();
+		expect(badges()).toMatchObject({
+			'完全访问': '已授予', '以共享邮箱身份发送': '未授予',
+			'以共享邮箱身份发送时保存副本': '关闭', '代表共享邮箱发送时保存副本': '未知'
+		});
 		i18n.setLocale('de');
 		await tick();
-		expect(badges()).toMatchObject({ Vollzugriff: 'Erteilt', 'Senden als': 'Nicht erteilt', 'Ihr Postfach': 'Aus' });
+		expect(screen.getByRole('heading', { name: 'Kopien gesendeter Nachrichten im freigegebenen Postfach' })).toBeVisible();
+		expect(badges()).toMatchObject({
+			Vollzugriff: 'Erteilt', 'Senden als': 'Nicht erteilt',
+			'Kopie bei „Senden als“': 'Aus', 'Kopie bei „Senden im Auftrag von“': 'Unbekannt'
+		});
 	});
 
 	it('keeps permissions and policy scoped to each mailbox', async () => {
-		const first = discovery(['full_access'], { saveSentForShared: false });
-		const second = discovery(['send_on_behalf'], { saveSentForShared: true });
+		const first = discovery(['full_access'], {
+			messageCopyForSentAsEnabled: true, messageCopyForSendOnBehalfEnabled: false
+		});
+		const second = discovery(['send_on_behalf'], {
+			messageCopyForSentAsEnabled: false, messageCopyForSendOnBehalfEnabled: true
+		});
 		const other = 'other@example.test';
 		await openPage({
 			...first, accounts: { ...first.accounts, '3': { ...second.accounts['2'], name: other } }
 		});
-		expect(badges()).toMatchObject({ 'Full access': 'Granted', 'Send on behalf': 'Not granted', 'Shared mailbox': 'Off' });
-		expect(badges(other)).toMatchObject({ 'Full access': 'Not granted', 'Send on behalf': 'Granted', 'Shared mailbox': 'On' });
+		expect(badges()).toMatchObject({
+			'Full access': 'Granted', 'Send on behalf': 'Not granted',
+			'Copy for Send As': 'On', 'Copy for Send on Behalf': 'Off'
+		});
+		expect(badges(other)).toMatchObject({
+			'Full access': 'Not granted', 'Send on behalf': 'Granted',
+			'Copy for Send As': 'Off', 'Copy for Send on Behalf': 'On'
+		});
 	});
 
 	it.each([
 		{ delegateGrants: [] }, { delegateGrants: null }, { delegateGrants: 'send_as' },
+		{ delegateGrants: ['read', 1] }, { delegateGrants: ['send_as', null] },
 		{ delegateGrants: ['full_access', 'unknown'] }, { delegateGrants: ['send_as', 'send_as'] },
 		{ revoked: true }
 	])('withdraws the mailbox on missing, malformed or revoked delegation %o', async policy => {
@@ -202,6 +227,23 @@ describe(path, () => {
 		await publish(['send_as'], policy);
 		expect(screen.queryByText(address)).toBeNull();
 		expect(screen.queryByRole('term')).toBeNull();
+	});
+
+	it('uses only own tenant IDs on the session and primary account', async () => {
+		const snapshot = discovery(['send_as']);
+		Object.setPrototypeOf(snapshot.accounts['1'], { tenantId: 'inherited' });
+		await openPage(snapshot);
+		expect(screen.getByText(address)).toBeVisible();
+
+		jmapSession.update(session => {
+			if (!session) return null;
+			const next = { ...session, ...discovery(['send_as']) };
+			Object.assign(next.accounts['2'], { tenantId: 'foreign' });
+			Object.setPrototypeOf(next, { tenantId: 'foreign' });
+			return next;
+		});
+		await tick();
+		expect(screen.queryByText(address)).toBeNull();
 	});
 
 	it('withholds a foreign mailbox and a discovery with a mismatched primary owner', async () => {

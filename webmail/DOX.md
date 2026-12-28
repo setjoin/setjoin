@@ -2532,6 +2532,13 @@ Sharing and connected-agent scope controls show both localized capability descri
 
 #### Personal preferences, delegation and automatic replies (#904)
 
+[Shared mailbox delegation](src/routes/settings/shared-sendas/+page.svelte) shows
+the current member’s grants and shared mailbox Sent copy settings separately.
+For each delegated account, read `messageCopyForSentAsEnabled` for Send As and
+`messageCopyForSendOnBehalfEnabled` for Send on Behalf from the vendor mail
+capability. A missing or non-boolean flag stays Unknown even when the other
+flag or `delegatedSentPolicy` is present. The server decides final placement.
+
 The [W14 Stage-0 contract](src/lib/acceptance/webmail14PersonalPrefs.ts) and
 [synthetic tests](src/lib/acceptance/webmail14PersonalPrefs.test.ts) are pure
 TypeScript and default OFF. They compare device and account preferences, model
