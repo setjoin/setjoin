@@ -1,5 +1,6 @@
 //! One V034 request per call. The host selects the reducer, bounds the complete
 //! body and resolves fresh session evidence before dispatch. No routes are mounted.
+//! Only direct users may submit query-free POSTs. A 401 includes an auth challenge.
 //! Phase2 enters CompanyTx and rechecks membership in the reducer transaction.
 #![forbid(unsafe_code)]
 
@@ -89,6 +90,11 @@ fn render(result: Result<String, Error>, ctx: &RequestContext, id: &str) -> Resp
                 reply
                     .headers_mut()
                     .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+            } else if reply.status() == StatusCode::UNAUTHORIZED {
+                reply.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    header::HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
+                );
             }
             reply
         }
@@ -98,6 +104,9 @@ fn render(result: Result<String, Error>, ctx: &RequestContext, id: &str) -> Resp
 fn check_entity(request: &Request<Bytes>) -> Result<(), Error> {
     if request.method() != Method::POST {
         return Err(Error::Method);
+    }
+    if request.uri().query().is_some() {
+        return Err(Error::Invalid);
     }
     if request.body().len() > MAX_BODY_BYTES {
         return Err(Error::TooLarge);
@@ -175,6 +184,11 @@ requests! {
     CustomFieldDefine(CustomFieldDefineRequest),
 }
 
+// AuthorityKey does not retain the agent grant. Filter before projecting it.
+fn direct_user<T>(user: Option<&T>, agent_grant_id: impl FnOnce(&T) -> Option<&str>) -> Option<&T> {
+    user.filter(|u| agent_grant_id(u).is_none())
+}
+
 impl ErpV034Http {
     fn prepare(
         &self,
@@ -216,6 +230,7 @@ impl ErpV034Http {
         request_id: &str,
     ) -> Response<Body> {
         let result = async {
+            let user = direct_user(user, VerifiedUser::agent_grant_id);
             let (scope, operation) =
                 self.prepare(request, call, user.map(VerifiedUser::authority))?;
             let user = user.ok_or(Error::Denied(Denial::InvalidSession))?;
@@ -664,6 +679,36 @@ mod tests {
     }
 
     #[test]
+    fn agent_grants_deny_even_matching_authority_for_reads_and_writes() {
+        for (name, body) in [
+            (CREATE, BATCH),
+            (
+                "erp_group_consolidation_totals",
+                r#"{"tenantId":"11","companyId":"22","groupId":"8"}"#,
+            ),
+        ] {
+            let req = request(body);
+            let attempt = call(name);
+            let prepare = |grant: Option<&str>| {
+                let principal = (authority(), grant);
+                let user = direct_user(Some(&principal), |u| u.1);
+                ON.prepare(&req, &attempt, user.map(|u| u.0))
+            };
+            assert!(prepare(None).is_ok());
+            for grant in ["grant-1", ""] {
+                let error = prepare(Some(grant)).unwrap_err();
+                assert_eq!(error, Error::Denied(Denial::InvalidSession));
+                let reply = render(Err(error), &context(), REQUEST_ID);
+                assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    reply.headers()[header::WWW_AUTHENTICATE],
+                    "Negotiate, Bearer realm=\"mailserver\""
+                );
+            }
+        }
+    }
+
+    #[test]
     fn verified_user_must_match_actor_scope_and_live_generation() {
         let other = ActorId::new(34).unwrap();
         for current in [
@@ -753,6 +798,15 @@ mod tests {
         let reply = render(Err(Error::Method), &context(), REQUEST_ID);
         assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(reply.headers()[header::ALLOW], "POST");
+        for uri in ["/?", "/?companyId=22"] {
+            let mut req = request(BATCH);
+            *req.uri_mut() = uri.parse().unwrap();
+            let error = check_entity(&req).unwrap_err();
+            assert_eq!(error, Error::Invalid);
+            let reply = render(Err(error), &context(), REQUEST_ID);
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+            assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
+        }
         let mut req = request(vec![b' '; MAX_BODY_BYTES]);
         assert_eq!(check_entity(&req), Ok(()));
         *req.body_mut() = Bytes::from(vec![b' '; MAX_BODY_BYTES + 1]);
