@@ -18,6 +18,12 @@ function liveData() {
 	return { enabled: true, companyContext, liveClient: { jurisdictionPackActivate: vi.fn<Activate>() } };
 }
 
+function inheritGetter<T extends object>(target: T, key: keyof T, get: () => unknown) {
+	Reflect.deleteProperty(target, key);
+	Object.setPrototypeOf(target, Object.defineProperty({}, key, { get }));
+	return target;
+}
+
 async function submit() {
 	await fireEvent.input(version(), { target: { value: '1' } });
 	await fireEvent.click(activate());
@@ -48,6 +54,83 @@ describe('CN compliance live activation', () => {
 		expect(liveClient.jurisdictionPackActivate).not.toHaveBeenCalled();
 	});
 
+	it('ignores inherited opt-in and client values even with a valid company', () => {
+		const { liveClient } = liveData();
+		const data = { companyContext };
+		Object.setPrototypeOf(data, { enabled: true, liveClient });
+		const { container } = render(Page, { props: { data } });
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+		expect(liveClient.jurisdictionPackActivate).not.toHaveBeenCalled();
+	});
+
+	it.each(['inherited', 'own'])('never evaluates an %s opt-in getter', (location) => {
+		const data = liveData();
+		const read = vi.fn(() => { throw new Error('Unexpected opt-in read'); });
+		if (location === 'inherited') inheritGetter(data, 'enabled', read);
+		else Object.defineProperty(data, 'enabled', { get: read });
+		const { container } = render(Page, { props: { data } });
+		expect(read).not.toHaveBeenCalled();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+		expect(data.liveClient.jurisdictionPackActivate).not.toHaveBeenCalled();
+	});
+
+	it('never reads inherited company context, identity, or activation methods', async () => {
+		const data = liveData();
+		const send = data.liveClient.jurisdictionPackActivate;
+		const read = vi.fn(() => { throw new Error('Unexpected inherited read'); });
+		const { rerender } = render(Page, { props: { data: inheritGetter({ ...data }, 'companyContext', read) } });
+		expect(screen.queryByRole('button', { name: /Activate pack/ })).toBeNull();
+		await rerender({ data: { ...data, companyContext: inheritGetter({ ...companyContext }, 'identityId', read) } });
+		expect(screen.queryByRole('button', { name: /Activate pack/ })).toBeNull();
+		await rerender({ data: {
+			...data, liveClient: inheritGetter({ ...data.liveClient }, 'jurisdictionPackActivate', read)
+		} });
+		expect(screen.queryByRole('button', { name: /Activate pack/ })).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('keeps inherited snapshot scope and record getters out of both previews', () => {
+		const { context, snapshot } = fixture();
+		const read = vi.fn(() => { throw new Error('Unexpected snapshot read'); });
+		const invoice = {
+			kind: 'available', scope: context, originals: [],
+			bank: { status: 'disconnected', checkedAtMs: null }
+		} as const;
+		render(Page, { props: { data: {
+			enabled: true, companyContext: context, canPreviewInvoice: true,
+			invoiceSnapshot: inheritGetter(invoice, 'scope', read),
+			sealSnapshot: inheritGetter(snapshot, 'entries', read)
+		} } });
+		expect(read).not.toHaveBeenCalled();
+		expect(screen.getByText('This preview is unavailable.')).toBeVisible();
+		expect(screen.getByText('Record unavailable')).toBeVisible();
+	});
+
+	it('ignores inherited client and preview getters after explicit opt-in', async () => {
+		const { liveClient } = liveData();
+		const data = { enabled: true, companyContext };
+		const read = vi.fn(() => { throw new Error('Unexpected inherited read'); });
+		const prototype = {};
+		for (const key of ['liveClient', 'canPreviewInvoice', 'invoiceSnapshot', 'sealSnapshot']) {
+			Object.defineProperty(prototype, key, { get: read });
+		}
+		Object.setPrototypeOf(data, prototype);
+		const { rerender } = render(Page, { props: { data } });
+		expect(screen.getByRole('radio', { name: 'China (CN)' })).toBeChecked();
+		expect(screen.queryByRole('button', { name: /Activate pack/ })).toBeNull();
+		expect(screen.getByText('This preview is unavailable.')).toBeVisible();
+		expect(screen.getByText('Record unavailable')).toBeVisible();
+		const inherited = { enabled: true, companyContext };
+		Object.setPrototypeOf(inherited, { liveClient });
+		await rerender({ data: inherited });
+		expect(screen.queryByRole('button', { name: /Activate pack/ })).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(liveClient.jurisdictionPackActivate).not.toHaveBeenCalled();
+	});
+
 	it('activates only on demand and reports an unconfirmed result without exposing the error', async () => {
 		const data = liveData();
 		const send = data.liveClient.jurisdictionPackActivate;
@@ -75,7 +158,7 @@ describe('CN compliance live activation', () => {
 		expect(activate()).toHaveAccessibleName('Activate pack (CN)');
 	});
 
-	it('clears the draft on a company switch and ignores late success even after switching back', async () => {
+	it.each(['companyId', 'identityId', 'tenantId'])('clears state and ignores late success on %s change', async (field) => {
 		const data = liveData();
 		const previous = Promise.withResolvers<null>();
 		const send = data.liveClient.jurisdictionPackActivate;
@@ -89,12 +172,15 @@ describe('CN compliance live activation', () => {
 		await fireEvent.click(activate());
 		expect(send).toHaveBeenCalledTimes(1);
 
-		await rerender({ data: { ...data, companyContext: { ...companyContext, companyId: '22' } } });
+		await rerender({ data: { ...data, companyContext: { ...companyContext, [field]: '22' } } });
 		expect(options?.signal?.aborted).toBe(true);
 		expect(options?.stillCurrent?.()).toBe(false);
 		expect(version()).toHaveValue('');
-		expect(screen.getByText(/Selection changed/)).toBeVisible();
+		expect(screen.queryByText(/Selection changed/)).toBeNull();
 		expect(screen.queryByText('Activating pack…')).toBeNull();
+		expect(screen.queryByText('Pack activated.')).toBeNull();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(activate()).toBeDisabled();
 		await rerender({ data });
 		const current = Promise.withResolvers<null>();
 		send.mockReturnValueOnce(current.promise);
@@ -107,6 +193,28 @@ describe('CN compliance live activation', () => {
 		current.resolve(null);
 		await tick();
 		expect(screen.getByText('Pack activated.')).toBeVisible();
+	});
+
+	it('warns only when switching packs during activation in the same scope', async () => {
+		const data = liveData();
+		const previous = Promise.withResolvers<null>();
+		const send = data.liveClient.jurisdictionPackActivate.mockReturnValueOnce(previous.promise);
+		const { rerender } = render(Page, { props: { data } });
+		await submit();
+		expect(screen.getByText('Activating pack…')).toBeVisible();
+		await fireEvent.click(screen.getByRole('radio', { name: 'European Union (EU)' }));
+		expect(send.mock.calls[0][1]?.signal?.aborted).toBe(true);
+		expect(activate()).toHaveAccessibleName('Activate pack (EU)');
+		expect(version()).toHaveValue('');
+		expect(screen.getByText(/Selection changed/)).toBeVisible();
+		previous.reject(new Error('late failure'));
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByText(/Selection changed/)).toBeVisible();
+		await rerender({ data: { ...data, companyContext: { ...companyContext, identityId: '32' } } });
+		expect(screen.queryByText(/Selection changed/)).toBeNull();
+		expect(activate()).toHaveAccessibleName('Activate pack (CN)');
+		expect(send).toHaveBeenCalledTimes(1);
 	});
 
 	it('withdraws the action on revocation and discards a late rejection', async () => {

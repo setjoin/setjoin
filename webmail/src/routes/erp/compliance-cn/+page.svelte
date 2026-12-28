@@ -51,22 +51,52 @@
 		}
 	}[$locale]);
 
-	const client = $derived(data?.enabled === true ? data.liveClient : null);
+	function ownData<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
+		if (source == null) return undefined;
+		const desc = Object.getOwnPropertyDescriptor(source, key);
+		return desc && 'value' in desc ? desc.value : undefined;
+	}
+
+	// Preview components read nested scope and record fields directly. Only pass plain data.
+	function plainSnapshot<T>(snapshot: T): T | null {
+		const seen = new WeakSet<object>();
+		function isData(value: unknown): boolean {
+			if (value === null || typeof value !== 'object') return typeof value !== 'function';
+			if (seen.has(value)) return true;
+			seen.add(value);
+			const proto = Object.getPrototypeOf(value);
+			const plain = Array.isArray(value)
+				? proto === Array.prototype
+				: proto === Object.prototype || proto === null;
+			if (!plain) return false;
+			return Object.values(Object.getOwnPropertyDescriptors(value)).every(
+				(desc) => 'value' in desc && isData(desc.value)
+			);
+		}
+		return isData(snapshot) ? snapshot : null;
+	}
+
+	const enabled = $derived(ownData(data, 'enabled') === true);
+	const client = $derived(enabled ? ownData(data, 'liveClient') : null);
+	const activatePack = $derived(ownData(client, 'jurisdictionPackActivate'));
+	const context = $derived(enabled ? ownData(data, 'companyContext') : null);
 	// Keep the current draft when the host refreshes an equivalent projection.
-	const tenantId = $derived(data?.companyContext?.tenantId);
-	const companyId = $derived(data?.companyContext?.companyId);
-	const identityId = $derived(data?.companyContext?.identityId);
-	const capability = $derived(data?.companyContext?.capability);
+	const tenantId = $derived(ownData(context, 'tenantId'));
+	const companyId = $derived(ownData(context, 'companyId'));
+	const identityId = $derived(ownData(context, 'identityId'));
+	const capability = $derived(ownData(context, 'capability'));
+	const scope = $derived(tenantId && companyId && identityId ? { tenantId, companyId, identityId } : null);
+	const sealContext = $derived(scope && capability ? { ...scope, capability } : null);
 	const live = $derived.by(() => {
-		if (!client || capability !== 'preview' || !tenantId || !companyId ||
-			!identityId?.trim() || identityId !== identityId.trim()) return null;
+		if (!client || typeof activatePack !== 'function' || capability !== 'preview' || !scope ||
+			typeof scope.identityId !== 'string' || scope.identityId !== scope.identityId.trim()) return null;
 		try {
-			validateTenantId(tenantId);
-			validateCompanyId(companyId);
+			validateTenantId(scope.tenantId);
+			validateCompanyId(scope.companyId);
 		} catch {
 			return null;
 		}
-		return { client, tenantId, companyId, identityId };
+		return { client, activatePack, ...scope };
 	});
 
 	let packCode = $state<JurisdictionPack['code']>(defaultPack.code);
@@ -75,17 +105,21 @@
 	let pending: AbortController | undefined;
 	const canActivate = $derived(!!version.trim() && status !== 'pending' && status !== 'success');
 
-	function selectPack(code: JurisdictionPack['code']) {
+	function resetActivation(code: JurisdictionPack['code'], nextStatus: 'idle' | 'stale') {
 		pending?.abort();
-		status = pending ? 'stale' : 'idle';
 		pending = undefined;
+		status = nextStatus;
 		packCode = code;
 		version = '';
 	}
 
+	function selectPack(code: JurisdictionPack['code']) {
+		resetActivation(code, pending ? 'stale' : 'idle');
+	}
+
 	$effect.pre(() => {
 		void live;
-		selectPack(defaultPack.code);
+		resetActivation(defaultPack.code, 'idle');
 	});
 	onDestroy(() => pending?.abort());
 
@@ -100,7 +134,7 @@
 		pending = controller;
 		status = 'pending';
 		try {
-			await origin.client.jurisdictionPackActivate(request, {
+			await origin.activatePack.call(origin.client, request, {
 				enabled: true, signal: controller.signal, stillCurrent
 			});
 			if (stillCurrent()) status = 'success';
@@ -112,7 +146,7 @@
 	}
 </script>
 
-{#if data?.enabled === true}
+{#if enabled}
 	<div class="compliance">
 		{#key live}
 			<JurisdictionPackSelector enabled onchange={selectPack} />
@@ -138,12 +172,16 @@
 		<div>
 			<CnEinvoiceBank
 				enabled
-				canPreview={data.canPreviewInvoice}
-				scope={data.companyContext}
-				snapshot={data.invoiceSnapshot}
+				canPreview={ownData(data, 'canPreviewInvoice') === true}
+				{scope}
+				snapshot={plainSnapshot(ownData(data, 'invoiceSnapshot'))}
 			/>
 		</div>
-		<CnSealContracts enabled companyContext={data.companyContext} snapshot={data.sealSnapshot} />
+		<CnSealContracts
+			enabled
+			companyContext={sealContext}
+			snapshot={plainSnapshot(ownData(data, 'sealSnapshot'))}
+		/>
 	</div>
 {/if}
 
