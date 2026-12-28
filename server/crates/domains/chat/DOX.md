@@ -77,6 +77,26 @@ Retries recheck access and compare the body, mention IDs and attachment hashes
 within the original tenant, thread, sender and client UUID. Admission does
 not confirm a commit. This stage leaves HTTP and durable writes unchanged.
 
+## Collaboration isolation (G01 and G18 Stage B, #1005 and #1189)
+
+[`collaboration_guard`](src/collaboration_guard.rs) checks one channel in
+memory. Load its owner, generation and active, entitled roster from trusted
+state. Bind the verified actor to the actual resource and current membership
+generation. On rejoin use a fresh generation and an exclusive history floor
+at the join watermark. Return the same opaque denial for all failures.
+
+Keep channels internal unless federation and the channel share are approved.
+The allowlist names exact peer organizations within the owner's tenant.
+Sharing text requires an explicit audience. Local publishers need
+`PostAndShare`. A peer needs its own membership and can see only text shared
+with its organization. Check each recipient again at delivery. Domain policy,
+attachment checks and transactional reducer checks still apply independently.
+
+Serialize dispatch with revocations. Close idle transports when their
+`Session::eviction` receiver disconnects. Owner removal or dropping the guard
+evicts everyone. Drop it before reloading even if the new snapshot fails.
+This stage changes no routes, feature switches or persistent state.
+
 ## History and synchronization
 
 The coordinator opts into bounded message replay with `limit` (1–64) and `maxBytes` (3–2097152) on `GET /api/chat/channels/{id}/messages/since`. The body contains an ascending prefix of visible rows. `X-Setjoin-Chat-More: 1` limits the cursor to the last returned row or the input cursor for an oversized first row. The final page carries the same-snapshot high-water mark, including guest-hidden changes. Supplying both budgets on the latest `/messages` list requests a newest-first root snapshot. Older roots outside that window remain available through ordinary history pagination. Unpaged callers retain their existing array and high-water response.
