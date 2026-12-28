@@ -85,6 +85,7 @@ pub mod smtp_vrfy_expn_disable_guard;
 pub mod srs_envelope_rewrite;
 pub mod starttls_strip_detect_guard;
 pub mod submission;
+mod submission_fence;
 mod tls;
 pub mod tls_cipher_floor;
 pub mod tls_dane_policy_guard;
@@ -125,7 +126,10 @@ impl DataResult {
             subject_mailbox: row.try_get(2).ok()?,
             enrolled: row.try_get(3).ok()?,
         };
-        if (result.message.is_none() && result.subject_mailbox.is_some())
+        if result.message.is_some_and(|id| id <= 0)
+            || result.subject_user.is_some_and(|id| id <= 0)
+            || result.subject_mailbox.is_some_and(|id| id <= 0)
+            || (result.message.is_none() && result.subject_mailbox.is_some())
             || (result.subject_mailbox.is_none() && result.subject_user.is_some())
             || (result.subject_user.is_none() && result.enrolled)
         {
