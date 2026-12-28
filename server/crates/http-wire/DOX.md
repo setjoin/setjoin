@@ -167,6 +167,25 @@ in every DeviceInformation field.
 
 Gateway response builders apply the listener security headers, request ID and cache policy. On HTTP/1, GET responses up to 2048 bytes carry Content-Length and larger responses use chunked transfer. HEAD responses suppress the body. The separate replacement-body helper keeps fixed-length framing.
 
+For strict browser routes, call [`security_headers::guarded_headers`](src/security_headers.rs)
+under `wire` before dispatch. Supply the authenticated live scope, trusted listener
+scheme and independently configured HTTPS origin. The policy and optional cookie
+issuer must match the same positive tenant ID, owner ID and generation. Deny on
+any error. This opt-in guard leaves existing routes unchanged.
+
+Use the [DNS name profile](src/autodiscover.rs) and a canonical port (default 443).
+Host or URI authority must be present and all supplied authorities must match.
+Require a single Origin or Referer and check both when present. Only Referer
+allows paths and queries (8192 bytes total). If present, Sec-Fetch-Site must
+be `same-origin`.
+
+Start the response with the returned listener headers, including CSP
+`frame-ancestors 'none'` and `nosniff`. Never append unchecked cookies.
+The optional `__Host-` cookie has a nonempty name suffix and value drawn from
+ASCII letters, digits and `-._~`. Its 4096-byte limit includes the fixed
+`Path=/; Secure; HttpOnly; SameSite=Strict` attributes. Reject any Domain.
+See the [boundary tests](src/security_headers/tests.rs).
+
 The `wire` feature exports `range::{preconditions, parse_ranges}`. Callers check
 authority and set representation validators before evaluating a request.
 `parse_ranges` returns offset and length pairs. Malformed ranges yield
