@@ -32,6 +32,19 @@ requires at least `dm` scope.
 - `Receiver::apply_redacted_applied` sanitizes NUL bytes in `stanzaId`/`contentType` to U+FFFD before binding to PostgreSQL `TEXT`/`JSONB`, so NUL frames consume their sequence via the redacted stand-in and ack without closing the stream.
 - `stream::dial` shares a single `connect_timeout` deadline across TCP+TLS connect and the hello write/read exchange.
 
+## Cross-organization peer admission (Stage B, #1189)
+
+[`federation_allowlist_guard`](src/federation_allowlist_guard.rs) binds a local
+approval to the tenant, both organizations and their exact directional domain pair.
+Supply the verified peer binding and CertificateVerify scheme from the same full
+TLS 1.3 handshake. Pin the scheme per approval. Each side enforces its own list.
+The guard leaves the listener, feature switch and reducer scope checks unchanged.
+
+Serialize admission and dispatch with withdrawals. Recheck the live stream before
+dispatch. Revoke the old pair on a mapping change. Revocation closes its stream
+immediately and blocks reapproval through that generation. Drop the guard on
+disable or loss of authority and restore withdrawal floors before reconnecting.
+
 ## Shared-channel admission (Stage B, #1005 and #1189)
 
 [`shared_channel_guard`](src/shared_channel_guard.rs) checks message metadata in memory.
