@@ -212,27 +212,28 @@ fn malformed_claims_cannot_consume_an_attempt() -> Result<(), GuardError> {
     for lease in other_leases()
         .filter(|lease| lease.worker_id != 999)
         .chain([
-        Lease {
-            generation: i32::MAX,
-            ..CLAIM
-        },
-        Lease {
-            worker_id: 0,
-            ..CLAIM
-        },
-        Lease {
-            worker_id: -1,
-            ..CLAIM
-        },
-        Lease {
-            generation: 0,
-            ..CLAIM
-        },
-        Lease {
-            generation: -1,
-            ..CLAIM
-        },
-    ]) {
+            Lease {
+                generation: i32::MAX,
+                ..CLAIM
+            },
+            Lease {
+                worker_id: 0,
+                ..CLAIM
+            },
+            Lease {
+                worker_id: -1,
+                ..CLAIM
+            },
+            Lease {
+                generation: 0,
+                ..CLAIM
+            },
+            Lease {
+                generation: -1,
+                ..CLAIM
+            },
+        ])
+    {
         assert_eq!(row.claim(lease, 1, 1), Err(GuardError::InvalidLease));
     }
     for (now, ttl) in [
