@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, Collected, Full, Limited};
 use hyper::body::Body as _;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::NsReader;
 use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal};
@@ -155,6 +155,17 @@ fn bounded_count(raw: &[u8], limit: u32) -> Result<(), StatusCode> {
     (1..=limit).contains(&count).then_some(()).ok_or(BAD)
 }
 
+/// The mailbox classifier permits only numeric and predefined XML references.
+pub(super) fn decode_xml_reference(reference: &BytesRef<'_>) -> Result<char, StatusCode> {
+    if let Some(ch) = reference.resolve_char_ref().map_err(|_| BAD)? {
+        return Ok(ch);
+    }
+    let name = reference.decode().map_err(|_| BAD)?;
+    quick_xml::escape::resolve_xml_entity(&name)
+        .and_then(|value| value.chars().next())
+        .ok_or(BAD)
+}
+
 fn check_unresolved_entry(xml: &mut NsReader<&[u8]>) -> Result<(), StatusCode> {
     const MAX_NAME_BYTES: usize = 256;
     let mut remaining = MAX_NAME_BYTES;
@@ -163,20 +174,13 @@ fn check_unresolved_entry(xml: &mut NsReader<&[u8]>) -> Result<(), StatusCode> {
         match xml.read_event().map_err(|_| BAD)? {
             Event::Text(text) => {
                 remaining = remaining.checked_sub(text.len()).ok_or(BAD)?;
-                nonblank |= !text.trim_ascii().is_empty();
+                nonblank |= !text.decode().map_err(|_| BAD)?.trim().is_empty();
             }
             Event::GeneralRef(reference) => {
                 // Count '&' and ';' too. Each allowed reference decodes to a
                 // single character whose UTF-8 length fits its raw spelling.
                 remaining = remaining.checked_sub(reference.len() + 2).ok_or(BAD)?;
-                nonblank |= match reference.resolve_char_ref().map_err(|_| BAD)? {
-                    Some(ch) => !ch.is_ascii_whitespace(),
-                    None => {
-                        let name = reference.decode().map_err(|_| BAD)?;
-                        let value = quick_xml::escape::resolve_xml_entity(&name).ok_or(BAD)?;
-                        !value.trim_ascii().is_empty()
-                    }
-                };
+                nonblank |= !decode_xml_reference(&reference)?.is_whitespace();
             }
             Event::End(_) if nonblank => return Ok(()),
             _ => return Err(BAD),
@@ -262,7 +266,6 @@ fn check_id_list(xml: &mut NsReader<&[u8]>, operation: Operation) -> Result<usiz
 fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode> {
     const MAX_ELEMENTS: usize = 256;
     const MAX_CHANGES: u32 = 512;
-    const MAX_FIND_ENTRIES: u32 = 1_000;
 
     let mut xml = NsReader::from_reader(body);
     xml.config_mut().expand_empty_elements = true;
@@ -340,10 +343,9 @@ fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode
                 }
                 for attr in tag.attributes() {
                     let attr = attr.map_err(|_| BAD)?;
-                    if attr.key.as_ref() == b"MaxEntriesReturned" {
-                        if has_page {
-                            return Err(BAD);
-                        }
+                    if attr.key.as_namespace_binding().is_none()
+                        && attr.key.local_name().as_ref() == b"MaxEntriesReturned"
+                    {
                         let find_view = matches!(
                             (operation, name),
                             (
@@ -357,15 +359,15 @@ fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode
                                 b"IndexedPageFolderView" | b"FractionalPageFolderView"
                             )
                         );
-                        let limit = if find_view
-                            && depth == 4
-                            && ns == ResolveResult::Bound(Namespace(MESSAGES))
+                        if attr.key.as_ref() != b"MaxEntriesReturned"
+                            || has_page
+                            || !find_view
+                            || depth != 4
+                            || ns != ResolveResult::Bound(Namespace(MESSAGES))
                         {
-                            MAX_FIND_ENTRIES
-                        } else {
-                            ews_sync_hierarchy::MAX_PAGE_SIZE
-                        };
-                        bounded_count(&attr.value, limit)?;
+                            return Err(BAD);
+                        }
+                        bounded_count(&attr.value, ews_sync_hierarchy::MAX_PAGE_SIZE)?;
                         has_page = true;
                     }
                 }
@@ -988,7 +990,10 @@ pub(super) mod tests {
             "&quot;Alice&quot;&#64;example.org",
             "&#x40;",
             "&lt;&gt;",
+            "\u{a0}&#x3000;Alice&#160;",
+            "&#x2003;&amp;\u{3000}",
             &format!("{}&amp;y", "x".repeat(250)),
+            &format!("{}ab&#65;", "漢".repeat(83)),
         ] {
             let xml = resolve(name);
             assert_eq!(
@@ -999,8 +1004,12 @@ pub(super) mod tests {
         for name in [
             "",
             " &#32;&#x9; ",
+            "\u{a0}\u{2003}\u{3000}",
+            "&#160;&#x2003;&#12288;",
+            "\u{2003}&#x3000;\t&#160;",
             "a<t:Name/>b",
             &format!("{}&amp;y", "x".repeat(251)),
+            &format!("{}&#65;", "漢".repeat(84)),
             &"&#64;".repeat(52),
         ] {
             assert_fault(
@@ -1106,9 +1115,8 @@ pub(super) mod tests {
         for valid in [
             ids(100),
             sync("512"),
-            page("Item", "500"),
-            page("Item", "1000"),
-            page("Folder", "1000"),
+            page("Item", "100"),
+            page("Folder", "100"),
             sample("ResolveNames").replace("Alice", &"x".repeat(256)),
         ] {
             assert!(read_operation(&mut post(valid)).await.is_ok());
@@ -1126,12 +1134,19 @@ pub(super) mod tests {
             sync("0"),
             sync("513"),
             sync("1e2"),
+            page("Item", "101"),
+            page("Folder", "101"),
+            page("Item", "500"),
+            page("Item", "1000"),
+            page("Folder", "1000"),
             page("Item", "1001"),
             page("Folder", "1001"),
             page("Item", "0"),
             page("Item", "-1"),
-            page("Item", "500").replace("m:IndexedPageItemView", "t:IndexedPageItemView"),
-            page("Item", "500").replace(
+            page("Item", "100").replace("m:IndexedPageItemView", "t:IndexedPageItemView"),
+            page("Folder", "100").replace("MaxEntriesReturned", "t:MaxEntriesReturned"),
+            page("Folder", "100").replace("IndexedPageFolderView", "IndexedPageItemView"),
+            page("Item", "100").replace(
                 "<m:ParentFolderIds>",
                 "<m:IndexedPageItemView MaxEntriesReturned='1'/><m:ParentFolderIds>",
             ),

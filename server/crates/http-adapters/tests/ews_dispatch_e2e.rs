@@ -1,5 +1,6 @@
 //! [MS-OXWSCORE] SOAP dispatch with hand-authored envelopes, conformance
-//! accounts and live mailbox grants. The host fixture records draft writes.
+//! accounts and live mailbox grants. The host records drafts and push URLs
+//! without sending notifications.
 #![forbid(unsafe_code)]
 
 use std::panic::{resume_unwind, AssertUnwindSafe};
@@ -17,7 +18,7 @@ use setjoin_http_adapters::{
     ews_batch_item_ops_adapter as batch, ews_delegate_ops_adapter as delegate,
     ews_dispatch::{EwsDispatchService, EwsHost, MailboxScope},
     ews_folder_perms_adapter as folder,
-    ews_oof_adapter::{DispatchError, EwsRequest},
+    ews_oof_adapter::{Delivery, DispatchError, EwsRequest, SubscriptionRequest},
     ews_streaming_notify_adapter as streaming, Body, ClientIdentity, RequestContext,
 };
 use setjoin_http_wire::{
@@ -52,6 +53,7 @@ struct Host {
     inbox: FolderId,
     account: fixture::Account,
     reads: Mutex<Vec<(Operation, Vec<u8>)>>,
+    push_urls: Mutex<Vec<String>>,
     drafts: Mutex<Vec<(ActorId, MailboxId, String)>>,
 }
 
@@ -105,6 +107,7 @@ async fn with_fixture(label: &str, check: impl AsyncFnOnce(&mut Host, &tokio_pos
             inbox: FolderId::Folder(account.inbox.to_string()),
             account: account.clone(),
             reads: Mutex::default(),
+            push_urls: Mutex::default(),
             drafts: Mutex::default(),
         };
         check(&mut host, &owner).await;
@@ -158,7 +161,16 @@ impl Host {
         operation: &str,
         expected: StatusCode,
     ) -> String {
-        let xml = envelope(operation);
+        self.post_xml(principal, envelope(operation), expected)
+            .await
+    }
+
+    async fn post_xml(
+        &self,
+        principal: &MailboxPrincipal,
+        xml: String,
+        expected: StatusCode,
+    ) -> String {
         let request = Request::post("/EWS/Exchange.asmx")
             .header(header::CONTENT_TYPE, "text/xml; charset=utf-8")
             .header(header::CONTENT_LENGTH, xml.len())
@@ -187,6 +199,12 @@ impl Host {
         if expected == StatusCode::FORBIDDEN {
             assert!(xml.contains("<s:Fault>"));
             assert!(xml.contains("<e:ResponseCode>ErrorAccessDenied</e:ResponseCode>"));
+        } else if matches!(
+            expected,
+            StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED
+        ) {
+            assert!(xml.contains("<s:Fault>"));
+            assert!(!xml.contains("NoError"));
         } else if expected.is_client_error() {
             assert!(xml.is_empty());
         }
@@ -246,12 +264,40 @@ impl EwsHost for Host {
             child_folder_count: 0,
             unread_count: 0,
         });
-        let xml = call
-            .encode_response(wire::Response::FindFolder {
+        let id = item::ItemId {
+            id: "aXRlbTE=".into(),
+            change_key: Some("v1".into()),
+        };
+        let xml = match op {
+            Operation::FindFolder => call.encode_response(wire::Response::FindFolder {
                 folders: &folders,
                 total: 2,
-            })
-            .unwrap();
+            }),
+            Operation::FindItem => call.encode_response(wire::Response::FindItem {
+                items: std::slice::from_ref(&id),
+                total: 1,
+            }),
+            Operation::GetItem => {
+                call.encode_response(wire::Response::GetItem(&[wire::GetItemResult::Found(&id)]))
+            }
+            Operation::SyncFolderItems => call.encode_response(wire::Response::SyncFolderItems {
+                changes: &[wire::ItemChange::Create(&id)],
+                sync_state: "ZGVm",
+                includes_last: true,
+            }),
+            Operation::ResolveNames => call.encode_response(wire::Response::ResolveNames {
+                mailboxes: &[item::Mailbox {
+                    name: None,
+                    email_address: self.email.clone(),
+                }],
+                includes_last: true,
+            }),
+            Operation::SyncFolderHierarchy => {
+                return response::empty_response(StatusCode::NOT_IMPLEMENTED, "https", ID);
+            }
+            _ => panic!("unexpected read {op:?}"),
+        }
+        .unwrap();
         response::plain_response(xml, StatusCode::OK, "https", ID)
     }
 
@@ -261,6 +307,19 @@ impl EwsHost for Host {
         request: EwsRequest<'_>,
     ) -> Result<String, DispatchError> {
         assert_eq!(p, &self.principal);
+        if let EwsRequest::Subscription(SubscriptionRequest::Subscribe {
+            delivery: Delivery::Push { callback_url, .. },
+            ..
+        }) = &request
+        {
+            self.push_urls.lock().unwrap().push(callback_url.clone());
+            return Ok(envelope(
+                "<m:SubscribeResponse><m:ResponseMessages>\
+                 <m:SubscribeResponseMessage ResponseClass='Success'>\
+                 <m:ResponseCode>NoError</m:ResponseCode><m:SubscriptionId>sub</m:SubscriptionId>\
+                 </m:SubscribeResponseMessage></m:ResponseMessages></m:SubscribeResponse>",
+            ));
+        }
         if let EwsRequest::CreateItem(ref op) = request {
             let item::Request::CreateItem {
                 disposition: item::MessageDisposition::SaveOnly,
@@ -439,21 +498,28 @@ async fn mailbox_lifecycle_replays_each_read_once_and_attributes_the_draft() {
         for id in [host.account.inbox, host.account.label] {
             assert!(xml.contains(&format!(r#"<t:FolderId Id="{id}"/>"#)));
         }
-        // Both operations reach the host. The field codec currently supports
-        // neither and must not return a successful empty sync or item.
-        for operation in [SYNC, GET] {
-            let body = host
-                .post(&host.principal, operation, StatusCode::NOT_IMPLEMENTED)
-                .await;
-            assert!(body.contains("<s:Fault>"));
-            assert!(body.contains("<e:ResponseCode>ErrorUnsupported</e:ResponseCode>"));
-        }
+        let sync = host.post(&host.principal, SYNC, StatusCode::OK).await;
+        assert!(sync.contains("<m:SyncState>ZGVm</m:SyncState>"));
+        assert!(sync.contains(r#"<t:Create><t:Item><t:ItemId Id="aXRlbTE=" ChangeKey="v1"/>"#));
+        let get = host.post(&host.principal, GET, StatusCode::OK).await;
+        assert!(get.contains(r#"<m:Items><t:Item><t:ItemId Id="aXRlbTE=" ChangeKey="v1"/>"#));
+        // The fixture lacks hierarchy sync. A host refusal must still yield a SOAP fault.
+        let hierarchy = "<m:SyncFolderHierarchy><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape>\
+            </m:FolderShape></m:SyncFolderHierarchy>";
+        let fault = host
+            .post(&host.principal, hierarchy, StatusCode::NOT_IMPLEMENTED)
+            .await;
+        assert!(fault.contains("<e:ResponseCode>ErrorUnsupported</e:ResponseCode>"));
         assert_eq!(
             *host.reads.lock().unwrap(),
             [
                 (Operation::FindFolder, envelope(FIND).into_bytes()),
                 (Operation::SyncFolderItems, envelope(SYNC).into_bytes()),
                 (Operation::GetItem, envelope(GET).into_bytes()),
+                (
+                    Operation::SyncFolderHierarchy,
+                    envelope(hierarchy).into_bytes()
+                ),
             ]
         );
         let draft = create_draft(host.account.label, &host.email);
@@ -477,6 +543,134 @@ fn get_oof(email: &str) -> String {
         "<m:GetUserOofSettingsRequest><t:Mailbox><t:Address>{email}</t:Address>\
         </t:Mailbox></m:GetUserOofSettingsRequest>"
     )
+}
+
+#[tokio::test]
+async fn find_pages_and_resolve_entries_are_bounded_before_host_reads() {
+    with_host("ewsreadlimits", async |host| {
+        let page = |kind: &str, parent: &str, count: u32| {
+            format!(
+                "<m:Find{kind} Traversal='Shallow'><m:{kind}Shape><t:BaseShape>IdOnly</t:BaseShape>\
+                 </m:{kind}Shape><m:IndexedPage{kind}View MaxEntriesReturned='{count}' \
+                 BasePoint='Beginning' Offset='0'/><m:ParentFolderIds>\
+                 <t:DistinguishedFolderId Id='{parent}'/></m:ParentFolderIds></m:Find{kind}>"
+            )
+        };
+        let resolve = |raw: &str| {
+            format!("<m:ResolveNames><m:UnresolvedEntry>{raw}</m:UnresolvedEntry></m:ResolveNames>")
+        };
+        let full = format!("{}&#x41;!", "漢".repeat(83));
+        assert_eq!(full.len(), 256);
+        for invalid in [
+            page("Item", "inbox", 101),
+            page("Folder", "msgfolderroot", 101),
+            resolve(&format!("{full}x")),
+            resolve("\u{a0}\u{3000}"),
+            resolve("&#160;&#x3000;"),
+            resolve(" \u{2003}&#x3000;\t&#160;"),
+        ] {
+            let fault = host
+                .post(&host.principal, &invalid, StatusCode::BAD_REQUEST)
+                .await;
+            assert!(fault.contains("<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"));
+        }
+        assert!(host.reads.lock().unwrap().is_empty());
+        let item = page("Item", "inbox", 100);
+        let folder = page("Folder", "msgfolderroot", 100);
+        let name = resolve(&full);
+        let result = host.post(&host.principal, &item, StatusCode::OK).await;
+        assert!(result.contains(r#"<t:ItemId Id="aXRlbTE=" ChangeKey="v1"/>"#));
+        let result = host.post(&host.principal, &folder, StatusCode::OK).await;
+        assert!(result.contains(&format!(r#"<t:FolderId Id="{}"/>"#, host.account.inbox)));
+        let result = host.post(&host.principal, &name, StatusCode::OK).await;
+        assert!(result.contains(&format!("<t:EmailAddress>{}</t:EmailAddress>", host.email)));
+        assert_eq!(
+            *host.reads.lock().unwrap(),
+            [
+                (Operation::FindItem, envelope(&item).into_bytes()),
+                (Operation::FindFolder, envelope(&folder).into_bytes()),
+                (Operation::ResolveNames, envelope(&name).into_bytes()),
+            ]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_valid_decoded_push_urls_reach_the_host() {
+    with_host("ewspushurl", async |host| {
+        let push = |url: &str| {
+            format!(
+                "<m:Subscribe><m:PushSubscriptionRequest SubscribeToAllFolders='true'>\
+                 <t:EventTypes><t:EventType>NewMailEvent</t:EventType></t:EventTypes>\
+                 <t:StatusFrequency>5</t:StatusFrequency><t:URL>{url}</t:URL>\
+                 </m:PushSubscriptionRequest></m:Subscribe>"
+            )
+        };
+        let prefix = "https://notify.example.org/events?a=1&b=2&c=3&d=&amp;";
+        let tail = "x".repeat(2048 - prefix.len());
+        let full =
+            format!("https://notify.example.org/events?a=1&amp;b=2&#38;c=3&#x26;d=&amp;amp;{tail}");
+        for invalid in [
+            push(&format!("{full}&#120;")),
+            push("https://example.org/&#10;"),
+            push("https://user&#64;example.org/"),
+            push("https://example.org/?a=1&amp; &#98;=2"),
+            push(&full).replace("t:URL", "m:URL"),
+        ] {
+            let fault = host
+                .post(&host.principal, &invalid, StatusCode::BAD_REQUEST)
+                .await;
+            assert!(fault.contains("<e:ResponseCode>ErrorInvalidRequest</e:ResponseCode>"));
+        }
+        assert!(host.push_urls.lock().unwrap().is_empty());
+        let result = host
+            .post(&host.principal, &push(&full), StatusCode::OK)
+            .await;
+        assert!(result.contains("<m:SubscriptionId>sub</m:SubscriptionId>"));
+        assert_eq!(*host.push_urls.lock().unwrap(), [format!("{prefix}{tail}")]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn optional_oof_headers_do_not_change_the_operation_or_mailbox() {
+    with_host("ewsoofheader", async |host| {
+        let header = "<s:Header><t:RequestServerVersion Version='Exchange2016'/>\
+            <t:MailboxCulture>en-US</t:MailboxCulture></s:Header><s:Body>";
+        let request = |body: &str| envelope(body).replace("<s:Body>", header);
+        let get = get_oof(&host.email);
+        let result = host
+            .post_xml(&host.principal, request(&get), StatusCode::OK)
+            .await;
+        assert!(result.contains("<t:OofState>Disabled</t:OofState>"));
+        for (invalid, status, code) in [
+            (
+                request("<m:Unsupported/>"),
+                StatusCode::NOT_IMPLEMENTED,
+                "ErrorUnsupported",
+            ),
+            (
+                request(&get.replace("m:GetUserOofSettingsRequest", "t:GetUserOofSettingsRequest")),
+                StatusCode::BAD_REQUEST,
+                "ErrorSchemaValidation",
+            ),
+            (
+                request(&get.replace("t:Mailbox", "m:Mailbox")),
+                StatusCode::BAD_REQUEST,
+                "ErrorInvalidRequest",
+            ),
+            (
+                request(&get).replace("</s:Header>", "<t:ExchangeImpersonation/></s:Header>"),
+                StatusCode::FORBIDDEN,
+                "ErrorAccessDenied",
+            ),
+        ] {
+            let fault = host.post_xml(&host.principal, invalid, status).await;
+            assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
+        }
+    })
+    .await;
 }
 
 fn get_delegate(email: &str) -> String {
