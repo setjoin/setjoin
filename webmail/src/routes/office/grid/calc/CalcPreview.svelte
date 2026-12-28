@@ -8,6 +8,7 @@
 	} from './calc';
 	import { copy } from './copy';
 
+	const uid = $props.id();
 	const text = $derived(copy[$locale]);
 
 	function examples() {
@@ -40,9 +41,9 @@
 		<Button variant="secondary" onclick={() => { model = examples(); }}>{text.reset}</Button>
 	</div>
 
-	<section aria-labelledby="calc-title">
+	<section aria-labelledby={`${uid}-calc-title`}>
 		<div>
-			<h2 id="calc-title">{text.calculation}</h2>
+			<h2 id={`${uid}-calc-title`}>{text.calculation}</h2>
 			<p role="status" aria-atomic="true">{text[modeHint]}</p>
 		</div>
 		<div class="fields">
@@ -67,10 +68,10 @@
 		</div>
 	</section>
 
-	<section aria-labelledby="spill-title">
+	<section aria-labelledby={`${uid}-spill-title`}>
 		<div>
-			<h2 id="spill-title">{text.spill}</h2>
-			<p id="spill-help">{text.spillHint}</p>
+			<h2 id={`${uid}-spill-title`}>{text.spill}</h2>
+			<p id={`${uid}-spill-help`}>{text.spillHint}</p>
 		</div>
 		<div class="fields">
 			<div class="triple">
@@ -78,8 +79,8 @@
 				<Input label={text.rows} bind:value={model.spill.rows} inputmode="numeric" />
 				<Input label={text.columns} bind:value={model.spill.columns} inputmode="numeric" />
 			</div>
-			<Input label={text.occupied} bind:value={model.spill.occupied} aria-describedby="spill-help" mono />
-			<Input label={text.reserved} bind:value={model.spill.reserved} aria-describedby="spill-help" mono />
+			<Input label={text.occupied} bind:value={model.spill.occupied} aria-describedby={`${uid}-spill-help`} mono />
+			<Input label={text.reserved} bind:value={model.spill.reserved} aria-describedby={`${uid}-spill-help`} mono />
 			<p class="result" class:issue={spill.status !== 'clear'} role="status" aria-atomic="true">
 				{#if spill.status === 'clear' || spill.status === 'blocked'}
 					<strong>{spill.range}</strong>
@@ -90,9 +91,9 @@
 		</div>
 	</section>
 
-	<section aria-labelledby="table-title">
+	<section aria-labelledby={`${uid}-table-title`}>
 		<div>
-			<h2 id="table-title">{text.table}</h2>
+			<h2 id={`${uid}-table-title`}>{text.table}</h2>
 			<p>{text.tableHint}</p>
 		</div>
 		<div class="fields">
@@ -114,9 +115,9 @@
 		</div>
 	</section>
 
-	<section aria-labelledby="limits-title">
+	<section aria-labelledby={`${uid}-limits-title`}>
 		<div>
-			<h2 id="limits-title">{text.limits}</h2>
+			<h2 id={`${uid}-limits-title`}>{text.limits}</h2>
 			<p>{text.limitHint}</p>
 		</div>
 		<div class="budgets">
@@ -124,8 +125,8 @@
 				<div class="budget">
 					<Input label={text[item.metric]} bind:value={model.sheet[item.metric]} inputmode="numeric"
 						aria-invalid={item.status === 'invalidMetric' || item.status === 'overCap'}
-						aria-describedby={`limit-${item.metric}`} />
-					<p id={`limit-${item.metric}`} class:issue={item.status === 'invalidMetric' || item.status === 'overCap'}
+						aria-describedby={`${uid}-limit-${item.metric}`} />
+					<p id={`${uid}-limit-${item.metric}`} class:issue={item.status === 'invalidMetric' || item.status === 'overCap'}
 						class:warning={item.status === 'atCap'} role="status" aria-atomic="true">
 						<span>{text.cap} {formatNumber(item.cap)}</span>
 						<b>{text[item.status]}</b>
@@ -135,20 +136,20 @@
 		</div>
 	</section>
 
-	<section aria-labelledby="solver-title">
+	<section aria-labelledby={`${uid}-solver-title`}>
 		<div>
-			<h2 id="solver-title">{text.solver}</h2>
-			<p id="solver-help">{text.solverHint}</p>
+			<h2 id={`${uid}-solver-title`}>{text.solver}</h2>
+			<p id={`${uid}-solver-help`}>{text.solverHint}</p>
 		</div>
 		<div class="fields">
 			<p class="wide equation">{text.equation}</p>
 			<div class="triple">
 				{#each objective as field (field)}
-					<Input label={text[field]} bind:value={model.goal[field]} aria-describedby="solver-help" />
+					<Input label={text[field]} bind:value={model.goal[field]} aria-describedby={`${uid}-solver-help`} />
 				{/each}
 			</div>
 			{#each bounds as field (field)}
-				<Input label={text[field]} bind:value={model.goal[field]} aria-describedby="solver-help" />
+				<Input label={text[field]} bind:value={model.goal[field]} aria-describedby={`${uid}-solver-help`} />
 			{/each}
 			<p class="result" class:issue={solution.status !== 'feasible'} role="status" aria-atomic="true">
 				{text[solution.status]}

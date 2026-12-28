@@ -71,7 +71,7 @@
 <style>
 	.page {
 		width: 100%;
-		max-width: 68rem;
+		max-width: 110ch;
 		height: 100%;
 		min-width: 0;
 		margin-inline: auto;
