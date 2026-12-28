@@ -8,7 +8,9 @@
 #![forbid(unsafe_code)]
 
 use crate::import_export::Reach;
-use crate::pst_import_manifest::{Counts, ItemState, MailboxMessage, Manifest, ResumeAction};
+use crate::pst_import_manifest::{
+    Counts, ItemState, MailboxMessage, Manifest, ResumeAction, MAX_CHECKPOINT_BYTES,
+};
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
 use setjoin_authz::Authorized;
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
@@ -22,7 +24,6 @@ use std::{
 // Match the Stage B admin adapter without a reverse dependency.
 const MAX_BATCH_SIZE: usize = 50;
 const MAX_ITEM_BYTES: u64 = 50 * 1024 * 1024;
-const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Binding {
@@ -167,7 +168,7 @@ pub fn validate_batch(
     validate(head, source, archive, saved, batch)
 }
 
-fn digest(manifest: &Manifest) -> Result<[u8; 32], Error> {
+fn source_digest(manifest: &Manifest) -> Result<[u8; 32], Error> {
     let bytes = manifest
         .canonical_bytes()
         .map_err(|_| Error::InvalidCheckpoint)?;
@@ -199,7 +200,7 @@ fn validate(
                 || row.source.content_sha256 == [0; 32]
                 || !(1..=MAX_ITEM_BYTES).contains(&row.source.size_bytes)
         })
-        || digest(source)? != head.source_manifest_sha256
+        || source_digest(source)? != head.source_manifest_sha256
     {
         return Err(Error::SourceMismatch);
     }
@@ -231,6 +232,9 @@ fn validate(
     {
         return Err(Error::InvalidProgress);
     }
+    previous
+        .checkpoint_bytes(head.bad_item_limit)
+        .map_err(|_| Error::InvalidCheckpoint)?;
     let Some(batch) = batch else {
         return Ok(report(head, counts));
     };
@@ -246,8 +250,12 @@ fn validate(
         return Err(Error::InvalidProgress);
     }
     check_changes(&previous, &batch, counts.quarantined_corrupt)?;
+    let bytes = batch
+        .manifest
+        .checkpoint_bytes(head.bad_item_limit)
+        .map_err(|_| Error::InvalidCheckpoint)?;
     let head = Head {
-        checkpoint_sha256: digest(batch.manifest)?,
+        checkpoint_sha256: Sha256::digest(bytes).into(),
         settled: total
             .checked_sub(next.pending)
             .ok_or(Error::InvalidProgress)?,
@@ -756,6 +764,83 @@ mod tests {
                 .unwrap()
                 .status,
             Status::Complete
+        );
+    }
+
+    #[test]
+    fn insufficient_capacity_blocks_admission_but_settled_legacy_rows_keep_their_pin() {
+        // An all-corrupt job could not finish under this limit. A pre-existing
+        // checkpoint with one pending key still has room for any remaining outcome.
+        let original = inventory(HEADER, &[1; 8_000], 1);
+        let h = Head {
+            bad_item_limit: u32::MAX,
+            ..head(&original)
+        };
+        let saved = bytes(&original);
+        assert!(saved.len() < MAX_CHECKPOINT_BYTES);
+        assert_eq!(
+            validate(h, &original, ARCHIVE, &saved, None),
+            Err(Error::InvalidCheckpoint)
+        );
+        let mut legacy = Manifest::restore(&HEADER, &saved, h.checkpoint_sha256).unwrap();
+        let receipt = MailboxMessage {
+            dest_message_id: i64::MAX,
+            ..receipt(1)
+        };
+        legacy
+            .record_outcome(
+                "00",
+                ItemState::Imported {
+                    dest_message_id: i64::MAX,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            validate(
+                h,
+                &original,
+                ARCHIVE,
+                &saved,
+                Some(proposal(h, &legacy, &[receipt]))
+            ),
+            Err(Error::InvalidCheckpoint)
+        );
+        let duplicate = ItemState::SkippedDuplicate {
+            existing_dest_message_id: i64::MAX,
+        };
+        for i in 1..7_999 {
+            legacy
+                .record_outcome(&format!("{i:02}"), duplicate.clone())
+                .unwrap();
+        }
+        let saved = bytes(&legacy);
+        let resumed = Head {
+            checkpoint_sha256: legacy.digest().unwrap(),
+            settled: 7_999,
+            ..h
+        };
+        assert_eq!(
+            validate(resumed, &original, ARCHIVE, &saved, None)
+                .unwrap()
+                .status,
+            Status::Pending
+        );
+        legacy.record_outcome("7999", duplicate).unwrap();
+        let done = validate(
+            resumed,
+            &original,
+            ARCHIVE,
+            &saved,
+            Some(proposal(resumed, &legacy, &[receipt])),
+        )
+        .unwrap();
+        assert_eq!(done.status, Status::Complete);
+        assert_eq!(done.head.source_manifest_sha256, h.source_manifest_sha256);
+        assert_eq!(done.counts.imported, 1);
+        assert_eq!(done.counts.skipped_duplicate, 7_999);
+        assert_eq!(
+            validate(done.head, &original, ARCHIVE, &bytes(&legacy), None),
+            Ok(done)
         );
     }
 

@@ -169,9 +169,10 @@ epoch. Freezing the source increments the fence epoch.
 
 The owner grant path accepts only `UserMailbox` and `LinkedMailbox`. Other
 valid recipient types return `SharedMailboxUnsupported` before grant planning.
-V025 defaults both Sent-copy flags to true. Provision the target settings
-to match the reviewed manifest before freeze. `SentCopyMismatch` reports
-the required Send As and Send On Behalf values. The worker checks both
+V035 defaults both Sent-copy flags to false for new mailboxes and retains
+existing values. Provision the target settings to match the reviewed manifest
+before freeze. `SentCopyMismatch` reports the required Send As and Send On
+Behalf values. The worker checks both
 before and after grants, at resume and at both signing steps. It cannot
 change those policies through the owner grant reducer.
 

@@ -94,6 +94,11 @@ Authority revocation stops the stream.
 
 ## Per-message Sent copy (U03 Stage A, #987)
 
+For new mailboxes, [delegated Sent placement](src/sent_copy_policy.rs)
+matches V035. Send As and Send On Behalf each default to the sender's mailbox.
+Read both stored flags from the represented mailbox. Each enabled flag adds a
+shared copy for its own mode. Existing mailbox settings survive the upgrade.
+
 [`sent_copy_choice`](src/sent_copy_choice.rs) checks up to 4,096 folder tags
 in the sender's authorized mailbox. It pins a writable target per message
 without changing the default or [delegated copy policy](src/sent_copy_policy.rs).
@@ -103,6 +108,20 @@ delivery and failed filing, only copy recovery is available.
 
 The unit cases use synthetic snapshots. Durable receipts, live delivery counts
 and the isolated Outlook Classic comparison remain unverified.
+
+## PST checkpoints (EX13-21, #1569)
+
+The [manifest](src/pst_import_manifest.rs) preserves the exact folder path.
+On creation and restore, split at both slash and backslash. Reject control
+characters and any component that trims to empty, `.` or `..`.
+
+The [batch guard](src/pst_import_batch_guard.rs) and
+[admin batch entry point](../../admin-adapters/DOX.md#pst-import-batches-ex13-21-stage-b-1569)
+use `Manifest::checkpoint_bytes` at admission and before saving. The 16 MiB
+budget includes the widest receipt per pending key and the extra space for
+fully escaped quarantine evidence through the first excess bad item. On
+restart, verify the original source digest independently and reserve space
+only for remaining work. Keep existing canonical bytes and trusted heads.
 
 ## Recoverable Items and mailbox quotas (EX13-20, #1568)
 

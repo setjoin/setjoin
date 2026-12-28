@@ -266,7 +266,8 @@ mod tests {
     #[test]
     fn full_access_never_substitutes_for_a_live_send_grant() -> Result<(), SendError> {
         let address = Address::new(TEAM).unwrap();
-        let mailbox = mailbox(&address);
+        let mut mailbox = mailbox(&address);
+        mailbox.sent_copies = SentCopyPolicy::from_exchange_flags(true, true);
         for mode in [SendAs, SendOnBehalf] {
             let (request, mut live) = submission(&mailbox, mode);
             let plan = mailbox.evaluate_send(&request, Some(live))?;
@@ -298,6 +299,11 @@ mod tests {
         let address = Address::new(TEAM).unwrap();
         let mut mailbox = mailbox(&address);
         let (mut request, live) = submission(&mailbox, SendAs);
+        let plan = mailbox.evaluate_send(&request, Some(live))?;
+        assert_eq!(plan.copies.mailbox_ids, [11]);
+        assert_eq!(plan.shared_quota, Disposition::Allow);
+        assert_eq!(plan.sender_quota, Some(Disposition::Allow));
+        mailbox.sent_copies = SentCopyPolicy::from_exchange_flags(true, true);
         request.sender_used_bytes = 15;
         assert_eq!(
             mailbox.evaluate_send(&request, Some(live)).err(),
@@ -393,6 +399,7 @@ mod tests {
     fn delegated_group_message_replies_once_and_survives_a_held_purge() {
         let team = Address::new(TEAM).unwrap();
         let mut origin = mailbox(&team);
+        origin.sent_copies = SentCopyPolicy::from_exchange_flags(true, true);
         let (request, live) = submission(&origin, SendAs);
         let sent = origin.evaluate_send(&request, Some(live)).unwrap();
         assert_eq!(sent.copies.mailbox_ids, [11, 23]);

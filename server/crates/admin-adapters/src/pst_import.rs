@@ -21,7 +21,7 @@ use std::{collections::HashSet, future::Future};
 
 pub const MAX_BATCH_SIZE: usize = 50;
 pub const MAX_ITEM_BYTES: u64 = 50 * 1024 * 1024;
-pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
+pub use setjoin_mailboxes::pst_import_manifest::MAX_CHECKPOINT_BYTES;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -86,7 +86,10 @@ pub enum Error {
 
 impl From<ManifestError> for Error {
     fn from(error: ManifestError) -> Self {
-        Self::Manifest(error)
+        match error {
+            ManifestError::CheckpointTooLarge => Self::CheckpointTooLarge,
+            _ => Self::Manifest(error),
+        }
     }
 }
 
@@ -97,13 +100,7 @@ fn check_checkpoint_size(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn checkpoint_bytes(ledger: &Manifest) -> Result<Vec<u8>, Error> {
-    let bytes = ledger.canonical_bytes()?;
-    check_checkpoint_size(&bytes)?;
-    Ok(bytes)
-}
-
-fn source_bytes(source: &Manifest) -> Result<Vec<u8>, Error> {
+fn check_source(source: &Manifest) -> Result<(), Error> {
     for row in source.items().values() {
         if row.state != ItemState::Pending {
             return Err(Error::SourceMismatch);
@@ -112,14 +109,15 @@ fn source_bytes(source: &Manifest) -> Result<Vec<u8>, Error> {
             return Err(Error::InvalidItemSize);
         }
     }
-    checkpoint_bytes(source)
+    Ok(())
 }
 
 impl Checkpoint {
     /// Provision once from the approved all-pending inventory. A missing job
     /// on resume must fail closed, even if the caller has a fresh inventory.
     pub fn initial(source: &Manifest, bad_item_limit: BadItemLimit) -> Result<Self, Error> {
-        let bytes = source_bytes(source)?;
+        check_source(source)?;
+        let bytes = source.checkpoint_bytes(bad_item_limit.0)?;
         let pin = Sha256::digest(&bytes).into();
         Ok(Self {
             head: Head {
@@ -134,7 +132,10 @@ impl Checkpoint {
 
     fn restore(&self, source: &Manifest) -> Result<(Manifest, Counts), Error> {
         check_checkpoint_size(&self.bytes)?;
-        let pin: [u8; 32] = Sha256::digest(source_bytes(source)?).into();
+        check_source(source)?;
+        let bytes = source.canonical_bytes()?;
+        check_checkpoint_size(&bytes)?;
+        let pin: [u8; 32] = Sha256::digest(bytes).into();
         if pin != self.head.source_manifest_sha256 {
             return Err(Error::SourceMismatch);
         }
@@ -155,6 +156,9 @@ impl Checkpoint {
             return Err(Error::InvalidProgress);
         }
         check_limit(counts.quarantined_corrupt, self.head.bad_item_limit)?;
+        if counts.pending != 0 {
+            ledger.checkpoint_bytes(self.head.bad_item_limit.0)?;
+        }
         Ok((ledger, counts))
     }
 }
@@ -546,7 +550,7 @@ async fn process<P>(
         if settled <= head.settled {
             return Err(Error::InvalidProgress);
         }
-        let bytes = checkpoint_bytes(&ledger)?;
+        let bytes = ledger.checkpoint_bytes(head.bad_item_limit.0)?;
         report.head = Head {
             settled,
             checkpoint_sha256: Sha256::digest(&bytes).into(),
@@ -571,6 +575,7 @@ async fn process<P>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use setjoin_mailboxes::pst_import_manifest::{MAX_DETAIL_BYTES, MAX_REASON_BYTES};
 
     const SCOPE: Scope = Scope {
         tenant_id: 7,
@@ -629,25 +634,36 @@ mod tests {
         saved: Checkpoint,
         messages: Vec<MailboxMessage>,
         corrupt: Vec<&'static str>,
+        evidence: (String, String),
         decoded: Vec<String>,
         decoded_size: Option<usize>,
         loads: usize,
+        lookups: usize,
         saves: usize,
         fail_save: bool,
     }
 
     impl Memory {
         fn new(source: &Manifest) -> Result<Self, Error> {
-            Ok(Self {
-                saved: Checkpoint::initial(source, BadItemLimit::default())?,
+            Ok(Self::resume(Checkpoint::initial(
+                source,
+                BadItemLimit::default(),
+            )?))
+        }
+
+        fn resume(saved: Checkpoint) -> Self {
+            Self {
+                saved,
                 messages: Vec::new(),
                 corrupt: Vec::new(),
+                evidence: ("BAD_CRC".into(), "block".into()),
                 decoded: Vec::new(),
                 decoded_size: None,
                 loads: 0,
+                lookups: 0,
                 saves: 0,
                 fail_save: false,
-            })
+            }
         }
     }
 
@@ -669,6 +685,7 @@ mod tests {
             assert_eq!(scope, SCOPE);
             assert!(digests.len() <= MAX_BATCH_SIZE);
             assert_eq!(digests.iter().collect::<HashSet<_>>().len(), digests.len());
+            self.lookups += 1;
             Ok(self
                 .messages
                 .iter()
@@ -691,8 +708,8 @@ mod tests {
                 Ok(Decoded::Message(vec![0; size]))
             } else if self.corrupt.contains(&key) {
                 Ok(Decoded::Corrupt {
-                    reason_code: "BAD_CRC".into(),
-                    detail: "block".into(),
+                    reason_code: self.evidence.0.clone(),
+                    detail: self.evidence.1.clone(),
                 })
             } else {
                 Ok(Decoded::Message(key.as_bytes().to_vec()))
@@ -721,7 +738,7 @@ mod tests {
                 tenant_id: scope.tenant_id,
                 mailbox_id: scope.mailbox_id,
                 content_sha256: item.content_sha256,
-                dest_message_id: 100 + self.messages.len() as i64,
+                dest_message_id: i64::MAX - self.messages.len() as i64,
             };
             self.messages.push(message);
             Ok(message)
@@ -885,22 +902,143 @@ mod tests {
         assert_eq!(store.saves, 0);
         drop(store);
 
-        // A pending row fits exactly. Its quarantine evidence pushes it over.
+        // Pre-reservation jobs could occupy every byte with pending records.
+        // Even a clean delivery would leave no room for its receipt.
         let (key, mut row) = item("a", "a");
         let small = Manifest::new(HEADER, 1, [(key.clone(), row.clone())])?;
         let padding = MAX_CHECKPOINT_BYTES - small.canonical_bytes()?.len();
         row.folder_path.push_str(&"x".repeat(padding));
         let source = Manifest::new(HEADER, 1, [(key, row)])?;
-        let mut store = Memory::new(&source)?;
-        assert_eq!(store.saved.bytes.len(), MAX_CHECKPOINT_BYTES);
-        store.corrupt.push("a");
+        assert!(matches!(
+            Checkpoint::initial(&source, BadItemLimit(0)),
+            Err(Error::CheckpointTooLarge)
+        ));
+        let bytes = source.canonical_bytes()?;
+        assert_eq!(bytes.len(), MAX_CHECKPOINT_BYTES);
+        let pin = Sha256::digest(&bytes).into();
+        let head = Head {
+            source_manifest_sha256: pin,
+            bad_item_limit: BadItemLimit(0),
+            checkpoint_sha256: pin,
+            settled: 0,
+        };
+        let mut store = Memory::resume(Checkpoint { head, bytes });
+        let grant = async |_: &[&str]| Some((PROOF, None));
+        let check = async |_: &TestProof, _: Scope, _: i64| Ok(Reach::Allowed);
         assert_eq!(
-            process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
+            run_batch_with(
+                ADMIN,
+                grant,
+                check,
+                SCOPE.job_id,
+                &source,
+                APPLY,
+                &mut store
+            )
+            .await,
             Err(Error::CheckpointTooLarge)
         );
-        assert_eq!(store.decoded, ["a"]);
+        assert_eq!(store.lookups, 0);
+        assert!(store.decoded.is_empty());
+        assert!(store.messages.is_empty());
         assert_eq!(store.saves, 0);
-        assert_eq!(store.saved.head.settled, 0);
+        assert_eq!(store.saved.head, head);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_limit_fits_escaped_quarantine_and_widest_receipt() -> Result<(), Error> {
+        let reason_code = "\\".repeat(MAX_REASON_BYTES);
+        let detail = "\"".repeat(MAX_DETAIL_BYTES);
+        let inventory = |padding| {
+            let (key, mut row) = item("a", "a");
+            row.folder_path.push_str(&"x".repeat(padding));
+            Manifest::new(HEADER, 2, [(key, row), item("b", "b")])
+        };
+        // Measure the actual terminal wire format independently of admission.
+        let mut terminal = inventory(0)?;
+        terminal.record_outcome(
+            "a",
+            ItemState::SkippedDuplicate {
+                existing_dest_message_id: i64::MAX,
+            },
+        )?;
+        terminal.record_outcome(
+            "b",
+            ItemState::QuarantinedCorrupt {
+                reason_code: reason_code.clone(),
+                detail: detail.clone(),
+            },
+        )?;
+        let padding = MAX_CHECKPOINT_BYTES - terminal.canonical_bytes()?.len();
+        assert!(matches!(
+            Checkpoint::initial(&inventory(padding + 1)?, BadItemLimit(0)),
+            Err(Error::CheckpointTooLarge)
+        ));
+        let source = inventory(padding)?;
+        let mut store = Memory::new(&source)?;
+        store.messages.push(MailboxMessage {
+            tenant_id: SCOPE.tenant_id,
+            mailbox_id: SCOPE.mailbox_id,
+            content_sha256: item("a", "a").1.content_sha256,
+            dest_message_id: i64::MAX,
+        });
+        let first = process(&PROOF, SCOPE, &source, ONE, &mut store).await?;
+        assert_eq!(first.counts.skipped_duplicate, 1);
+        assert_eq!(first.counts.pending, 1);
+        assert!(store.decoded.is_empty());
+        assert_eq!(store.saves, 1);
+
+        // A separate legacy job allowed one bad item. Its original inventory
+        // cannot reserve two quarantines, but one key is already settled.
+        assert!(matches!(
+            Checkpoint::initial(&source, BadItemLimit(1)),
+            Err(Error::CheckpointTooLarge)
+        ));
+        let mut legacy = Memory::resume(Checkpoint {
+            head: Head {
+                bad_item_limit: BadItemLimit(1),
+                ..first.head
+            },
+            bytes: store.saved.bytes.clone(),
+        });
+        legacy.messages = store.messages.clone();
+        legacy.corrupt.push("b");
+        legacy.evidence = (reason_code.clone(), detail.clone());
+        let done = process(&PROOF, SCOPE, &source, APPLY, &mut legacy).await?;
+        assert_eq!(
+            done.counts,
+            Counts {
+                skipped_duplicate: 1,
+                quarantined_corrupt: 1,
+                ..Counts::default()
+            }
+        );
+        assert_eq!(legacy.saved.bytes.len(), MAX_CHECKPOINT_BYTES);
+        assert_eq!(
+            process(&PROOF, SCOPE, &source, APPLY, &mut legacy).await?,
+            done
+        );
+        assert_eq!(legacy.decoded, ["b"]);
+        assert_eq!(legacy.messages.len(), 1);
+        assert_eq!(legacy.saves, 1);
+        drop(legacy);
+
+        store.corrupt.push("b");
+        store.evidence = (reason_code, detail);
+        for _ in 0..2 {
+            assert_eq!(
+                process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
+                Err(Error::BadItemLimitExceeded {
+                    quarantined: 1,
+                    limit: BadItemLimit(0)
+                })
+            );
+        }
+        assert_eq!(store.saved.bytes.len(), MAX_CHECKPOINT_BYTES);
+        assert_eq!(store.decoded, ["b"]);
+        assert_eq!(store.messages.len(), 1);
+        assert_eq!(store.saves, 2);
         Ok(())
     }
 
@@ -952,6 +1090,7 @@ mod tests {
             }
         );
         assert_eq!(done.head.settled, 3);
+        assert_eq!(store.messages[0].dest_message_id, i64::MAX);
         assert_eq!(done.head.source_manifest_sha256, source.digest()?);
         assert_ne!(done.head.checkpoint_sha256, initial.checkpoint_sha256);
         assert_eq!(

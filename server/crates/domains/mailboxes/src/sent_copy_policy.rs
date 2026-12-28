@@ -10,8 +10,8 @@ pub enum SendMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SentCopyLocation {
-    #[default]
     BothCopies,
+    #[default]
     SenderOnly,
     SharedMailboxOnly,
 }
@@ -47,8 +47,8 @@ pub struct SentCopyPlan<'a> {
 
 impl SentCopyPolicy {
     /// Import `MessageCopyForSentAsEnabled` and `MessageCopyForSendOnBehalfEnabled`
-    /// independently. Each explicit `false` keeps only the sender's copy, even
-    /// though new mailboxes default to both copies for each mode.
+    /// independently. V035 defaults both flags to false for new mailboxes.
+    /// A true flag adds the shared copy for that mode only.
     pub fn from_exchange_flags(copy_for_sent_as: bool, copy_for_send_on_behalf: bool) -> Self {
         fn location(enabled: bool) -> SentCopyLocation {
             if enabled {
@@ -112,11 +112,17 @@ mod tests {
     const SHA256: [u8; 32] = [42; 32];
 
     #[test]
-    fn defaults_to_both_with_one_borrowed_digest() -> Result<(), SentCopyError> {
+    fn new_mailboxes_default_to_sender_only_for_both_modes() -> Result<(), SentCopyError> {
         let digest = SHA256;
+        let policy = SentCopyPolicy::default();
+        assert_eq!(policy, SentCopyPolicy::from_exchange_flags(false, false));
         for mode in [SendAs, SendOnBehalf] {
-            let plan =
-                SentCopyPolicy::default().evaluate(DelegatedSend { mode, ..SEND }, &digest)?;
+            let send = DelegatedSend { mode, ..SEND };
+            let plan = policy.evaluate(send, &digest)?;
+            assert_eq!(plan.mailbox_ids, [11]);
+            assert!(std::ptr::eq(plan.content_sha256, &digest));
+
+            let plan = SentCopyPolicy::from_exchange_flags(true, true).evaluate(send, &digest)?;
             assert_eq!(plan.mailbox_ids, [11, 22]);
             assert!(std::ptr::eq(plan.content_sha256, &digest));
         }
@@ -208,7 +214,7 @@ mod tests {
             shared_mailbox_id: SEND.sender_mailbox_id,
             ..SEND
         };
-        let plan = SentCopyPolicy::default().evaluate(send, &SHA256)?;
+        let plan = SentCopyPolicy::from_exchange_flags(true, true).evaluate(send, &SHA256)?;
         assert_eq!(plan.mailbox_ids, [11]);
         Ok(())
     }

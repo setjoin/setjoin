@@ -154,7 +154,7 @@ fn delegated_policy_limits_the_sender_override_at_handoff() -> Result<(), Error>
         send_on_behalf: SentCopyLocation::SenderOnly,
     };
     let mut choice = SentCopyChoice::new(live.submission)?;
-    let initial = SentCopyPolicy::default()
+    let initial = SentCopyPolicy::from_exchange_flags(true, true)
         .evaluate(send, &digest)
         .expect("dual copy");
     assert_eq!(initial.mailbox_ids, [SENDER, SHARED]);

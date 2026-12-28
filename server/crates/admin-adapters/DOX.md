@@ -46,8 +46,11 @@ independently measured archive identity on every call.
 
 Provision `Checkpoint::initial` once per tenant, mailbox and job. Protect the
 original SHA-256, BadItemLimit (default zero) and latest checkpoint head in
-trusted storage. Limit checkpoints to 16 MiB at provisioning, restore and
-save. Reject empty items and items over 50 MiB before decoding. Bound
+trusted storage. Apply the [16 MiB checkpoint budget](../domains/mailboxes/DOX.md#pst-checkpoints-ex13-21-1569)
+at provisioning, restore and save. Insufficient capacity stops the batch
+before receipt lookup, decoding or delivery. On restart, charge settled rows
+at their actual size and reserve outcomes only for pending keys.
+Reject empty items and items over 50 MiB before decoding. Bound
 decoder output by the declared size and verify its length and digest
 before delivery. Size errors stop the batch without consuming BadItemLimit.
 
