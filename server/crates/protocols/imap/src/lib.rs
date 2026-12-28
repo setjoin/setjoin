@@ -64,6 +64,7 @@ pub mod namespace_acl_guard;
 pub mod namespace_prefix_cap_guard;
 pub mod notify_event_guard;
 mod oauth;
+pub mod proxy_reply_dn_resolver;
 pub mod qresync_modseq_fence;
 pub mod qresync_param_cap_guard;
 pub mod qresync_plan;
