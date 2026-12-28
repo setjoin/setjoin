@@ -1,3 +1,5 @@
+<svelte:options runes={true} />
+
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Badge, Button, ListSkeleton } from '$lib/components/ui';
@@ -90,7 +92,7 @@
 			ready = access.ready;
 			denied = access.denied;
 			defaultsAllowed = access.adminDefaults;
-			if (ready && !denied) tracker.attach();
+			if (ready && !denied) tracker.attach(access.reviewOwner);
 		});
 		return () => { stop(); session++; tracker.detach(); clearInputs(); };
 	});
