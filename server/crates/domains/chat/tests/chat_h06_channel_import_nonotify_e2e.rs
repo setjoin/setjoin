@@ -111,6 +111,7 @@ fn overlapping_batches_keep_history_and_only_the_fresh_send_notifies() -> Result
     assert_eq!(gate.admit(first, now)?, None);
     assert_eq!((cache.watermark(), cache.read_through()), (43, 42));
     assert_eq!(cache.unread_count(), 1);
+    Ok(())
 }
 
 #[test]
