@@ -123,7 +123,7 @@
 	const canSave = $derived(review !== null && confirmed === review && !phase && !busy && savePhase !== 'saved');
 	let header: HTMLElement;
 	let heading: HTMLHeadingElement;
-	let controls: HTMLDivElement;
+	let controls = $state<HTMLDivElement>();
 
 	$effect.pre(() => {
 		// Approval belongs to one report, preflight and callback, even if counts match.
