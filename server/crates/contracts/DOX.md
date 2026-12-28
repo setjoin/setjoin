@@ -1,6 +1,28 @@
 # Shared contracts and formats
 
-The existing command/authority contracts remain documented in `src/lib.rs`.
+See [commands](src/command.rs) and [authority](src/authority.rs) for the
+operation lifecycle and current grant checks.
+
+## Stage B cross-crate envelopes
+
+[`envelope::Envelope::validate`](src/envelope.rs) accepts only schema v1.
+Correlation IDs and idempotency keys are case-sensitive, each 1–128 visible
+ASCII bytes. Payloads are limited to 65,536 bytes. Only errors may omit
+payload bytes. Debug output exposes only the version.
+
+The executor supplies the current owner-only grant independently of the
+envelope. Positive tenant, owner, actor, resource and generation must match
+on both incoming and stored envelopes. Responses must match the expected
+kind and correlation ID. A receipt also requires the expected non-nil
+operation ID. Only a confirmed transient rollback permits retry. Unknown
+outcomes require lookup under current authority.
+
+The executor owns atomic lookup and reservation under the current scope and
+key. Supply `Expected::Vacant` only after confirmed absence. Stop on lookup
+failure. For `Expected::Recorded`, compare the canonical request bytes
+(including operation name and arguments) under the same key. Identical bytes
+mean replay without re-execution, changed bytes mean conflict. A new attempt
+may change the correlation ID. The guard performs no I/O or persistence.
 
 ## CSV records
 
