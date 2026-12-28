@@ -1398,13 +1398,19 @@ The [#1521 viewport bridge](src/lib/pdfset/wasmViewportBridge.ts) defaults to
 `phaseA` (sidecar). Only explicit `wasmQualification` enables offline protocol
 checks. The host owns a network-free channel per authorized version, enforces
 memory and deadlines, and discards the channel on grant or policy changes.
-Only the current completed tile accepts interactions. P01 and the server
-audit of the exact burned copy remain authoritative.
+Replies and interactions require plain or null-prototype records with own
+data properties. A matching sequence consumes the pending request even if
+the result is malformed. Only the current completed tile accepts interactions.
+P01 and the server audit of the exact burned copy remain authoritative.
 
 Run the [dependency guard](../scripts/guards/check-pdfset-wasm-deps.py) with
 `--self-test`, then `--allowlist reviewed.json --graph resolved.json` for each
 candidate build. Supply separate JSON arrays of reviewed names and all resolved
 packages (`name`, `spdx`, `classes`), including transitive dependencies.
+Each input must be a regular UTF-8 file of at most 1 MiB. The guard rejects
+symlinks and duplicate JSON keys. It matches excluded names on whole
+hyphen-separated segments after normalizing case and underscores. The exact
+names `artcraft-accounting` and `craft-libs-extra` still require review.
 
 ### Drive (`src/routes/drive/+page.svelte`, P1)
 

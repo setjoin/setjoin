@@ -9,10 +9,14 @@ See server/crates/domains/office/src/pdf_wasm_viewport/dependencies.rs.
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+MAX_JSON_BYTES = 1024 * 1024
 EXCLUDED_AGPL_APPS = {"tokencraft"}
 EXCLUDED_NON_APP_REPOS = {
     "artcraft",
@@ -25,6 +29,8 @@ EXCLUDED_NON_APP_REPOS = {
     "craft-pr-review-tool",
     "craft-libs",
 }
+# Exact near-matches admitted by the viewport dependency policy tests.
+NON_APP_EXCEPTIONS = {"artcraft-accounting", "craft-libs-extra"}
 FORBIDDEN_DEP_CLASSES = {
     "egui",
     "eframe",
@@ -53,11 +59,15 @@ def normalized(label: str) -> str:
     if not re.fullmatch(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*", name):
         raise ValueError(f"invalid label {label!r}")
     name = name.lower()
-    if name in EXCLUDED_AGPL_APPS or name in EXCLUDED_NON_APP_REPOS:
-        raise ValueError(f"excluded repository {name}")
-    # Match whole segments or adjacent pairs, including within a longer name.
-    if any(f"-{family}-" in f"-{name}-" for family in FORBIDDEN_DEP_CLASSES):
+    # Match complete segments anywhere, including in prefixed sub-crate names.
+    padded = f"-{name}-"
+    if any(f"-{family}-" in padded for family in FORBIDDEN_DEP_CLASSES):
         raise ValueError(f"forbidden dependency or class {name}")
+    if any(f"-{app}-" in padded for app in EXCLUDED_AGPL_APPS) or (
+        name not in NON_APP_EXCEPTIONS
+        and any(f"-{repo}-" in padded for repo in EXCLUDED_NON_APP_REPOS)
+    ):
+        raise ValueError(f"excluded repository {name}")
     return name
 
 
@@ -95,26 +105,47 @@ def unique_fields(pairs: list) -> dict:
 
 
 def read_json(path: Path) -> list:
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("expected a regular file")
+    if info.st_size > MAX_JSON_BYTES:
+        raise ValueError("inventory exceeds 1 MiB")
+
+    def open_inventory(name, flags):
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        return os.open(name, flags)
+
+    with open(path, "rb", opener=open_inventory) as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+            raise ValueError("inventory changed while opening")
+        data = stream.read(MAX_JSON_BYTES + 1)
+    if len(data) > MAX_JSON_BYTES:
+        raise ValueError("inventory exceeds 1 MiB")
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
 
 
 def self_test() -> None:
     approved = [" PDF_CORE "]
     dep = {"name": "pdf-core", "classes": ["render"], "spdx": "MIT"}
 
-    def reject(names, graph, reason):
+    def expect_rejection(reason, operation, *args):
         try:
-            validate_dependencies(names, graph)
+            operation(*args)
         except ValueError as error:
             if str(error).startswith(reason):
                 return
             raise
         raise AssertionError(f"expected rejection for {reason}")
 
+    def reject(names, graph, reason):
+        expect_rejection(reason, validate_dependencies, names, graph)
+
     for spdx in ("MIT", " miT\tOr  Apache-2.0 ", "APACHE-2.0 or mit"):
         validate_dependencies(approved, [dict(dep, spdx=spdx)])
     for name in (
         "pdf2_cloudless",
+        "tokencraft2-core",
         "egui2-eframe2-winit2",
         "http-client-server",
         "suite-local-account",
@@ -130,6 +161,10 @@ def self_test() -> None:
 
     for label in EXCLUDED_AGPL_APPS | EXCLUDED_NON_APP_REPOS:
         reject_label(label.upper().replace("-", "_"), "excluded")
+        reject_label(f"{label}-core", "excluded")
+        reject_label(f" PDF_{label.upper().replace('-', '_')}_core ", "excluded")
+    for label in ("pdf-tokencraft", "craft-libs-account", "pdf-craft-libs-account"):
+        reject_label(label, "excluded")
     for label in FORBIDDEN_DEP_CLASSES:
         reject_label(label, "forbidden")
         reject_label(f" PDF_{label.upper().replace('-', '_')}-core ", "forbidden")
@@ -166,6 +201,21 @@ def self_test() -> None:
     for size in (0, 513):
         reject(approved * size, [dep], "allowlist")
         reject(approved, [dep] * size, "graph")
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "inventory.json"
+        expect_rejection("expected a regular file", read_json, path.parent)
+        path.write_bytes(b'[{"name":"tokencraft","name":"pdf-core"}]')
+        expect_rejection("duplicate field 'name'", read_json, path)
+        path.write_bytes(b"[]" + b" " * (MAX_JSON_BYTES - 2))
+        if read_json(path) != []:
+            raise AssertionError("expected valid JSON at the size limit")
+        if os.name == "posix":
+            link = path.with_name("link.json")
+            link.symlink_to(path)
+            expect_rejection("expected a regular file", read_json, link)
+        path.write_bytes(b"[]" + b" " * (MAX_JSON_BYTES - 1))
+        expect_rejection("inventory exceeds 1 MiB", read_json, path)
 
 
 def main() -> int:

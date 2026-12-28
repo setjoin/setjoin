@@ -43,13 +43,19 @@ const MAX_MEMORY_PAGES = 4096;
 const MAX_TIMEOUT_MS = 5000;
 
 function record(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value)
-		&& (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
+function dataProperty(value: object, key: string): boolean {
+	const descriptor = Object.getOwnPropertyDescriptor(value, key);
+	return !!descriptor && 'value' in descriptor;
 }
 
 function exact(value: unknown, ...keys: string[]): value is Record<string, unknown> {
 	return record(value) && Reflect.ownKeys(value).length === keys.length
-		&& keys.every(key => Object.hasOwn(value, key));
+		&& keys.every(key => dataProperty(value, key));
 }
 
 function between(value: unknown, min: number, max: number): value is number {
@@ -64,35 +70,44 @@ function digest(value: unknown): value is string {
 	return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 }
 
-function inside(point: unknown, extent: Point): point is Point {
-	return exact(point, 'x', 'y') && between(point.x, 0, extent.x) && between(point.y, 0, extent.y);
+function inside(point: unknown, extent: Point): Point | undefined {
+	if (!exact(point, 'x', 'y')) return undefined;
+	const { x, y } = point;
+	return between(x, 0, extent.x) && between(y, 0, extent.y) ? { x, y } : undefined;
 }
 
-function rectangle(rect: unknown, extent: Point): rect is Rect {
-	return exact(rect, 'start', 'end') && inside(rect.start, extent) && inside(rect.end, extent)
-		&& rect.start.x < rect.end.x && rect.start.y < rect.end.y;
+function rectangle(rect: unknown, extent: Point): boolean {
+	if (!exact(rect, 'start', 'end')) return false;
+	const start = inside(rect.start, extent);
+	const end = inside(rect.end, extent);
+	return !!start && !!end && start.x < end.x && start.y < end.y;
 }
 
 function editorBinding(value: unknown): value is EditorBinding {
 	if (!exact(value, 'scope', 'command', 'shortcut', 'announcement') || value.scope !== 'Editor') return false;
 	const { shortcut, command, announcement } = value;
-	if (!exact(shortcut, 'key', 'shift', 'ctrl', 'alt', 'meta')
-		|| shortcut.ctrl !== false || shortcut.alt !== false || shortcut.meta !== false
-		|| typeof shortcut.shift !== 'boolean') return false;
+	if (!exact(shortcut, 'key', 'shift', 'ctrl', 'alt', 'meta')) return false;
+	const { key, shift, ctrl, alt, meta } = shortcut;
+	if (ctrl !== false || alt !== false || meta !== false || typeof shift !== 'boolean') return false;
 	if (typeof announcement !== 'string' || announcement.length > 256
 		|| new TextEncoder().encode(announcement).length > 256
 		|| /[\p{Cc}\p{Cs}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(announcement)) return false;
 	// Joiners and variation selectors may accompany text, but cannot form a label alone.
 	if (!announcement.replace(/[\s\u00ad\u200b-\u200d\u2060]|[\ufe00-\ufe0f]/gu, '')) return false;
-	if (shortcut.key === 'Tab') return command === (shortcut.shift ? 'FocusPrevious' : 'FocusNext');
-	if (shortcut.shift) return false;
-	switch (shortcut.key) {
+	if (key === 'Tab') return command === (shift ? 'FocusPrevious' : 'FocusNext');
+	if (shift) return false;
+	switch (key) {
 		case 'Home': return command === 'FocusFirst';
 		case 'End': return command === 'FocusLast';
 		case 'ArrowLeft': case 'ArrowRight': case 'ArrowUp': case 'ArrowDown':
 			return command === 'FocusNext' || command === 'FocusPrevious';
 		default: return false;
 	}
+}
+
+export function nextViewportSequence(sequence: number): number {
+	if (!integer(sequence, 0, U32_MAX - 1)) throw new Error('SequenceExhausted');
+	return sequence + 1;
 }
 
 /**
@@ -122,13 +137,12 @@ export function openWasmViewport(
 		const { page, zoom, dpi } = render;
 		if (!integer(page, 1, pageCount)) throw new Error('InvalidPage');
 		if (!between(zoom, 0.1, 8) || !between(dpi, 36, 600)) throw new Error('InvalidScale');
-		if (!exact(extent, 'x', 'y') || !between(extent.x, 1, 14400) || !between(extent.y, 1, 14400)) {
-			throw new Error('InvalidGeometry');
-		}
+		if (!exact(extent, 'x', 'y')) throw new Error('InvalidGeometry');
+		const { x, y } = extent;
+		if (!between(x, 1, 14400) || !between(y, 1, 14400)) throw new Error('InvalidGeometry');
 		frame = undefined;
-		if (sequence === U32_MAX) throw new Error('SequenceExhausted');
-		sequence++;
-		frame = { extent: { x: extent.x, y: extent.y }, ready: false };
+		sequence = nextViewportSequence(sequence);
+		frame = { extent: { x, y }, ready: false };
 		return { kind: 'render', sequence, page, zoom, dpi } as const;
 	}
 
@@ -144,26 +158,35 @@ export function openWasmViewport(
 	}
 
 	function finish(reply: unknown, usage: HostUsage): Tile {
-		if (!record(reply)) throw new Error('InvalidReply');
-		const pending = current(reply.sequence);
+		if (!record(reply) || !dataProperty(reply, 'sequence')) throw new Error('InvalidReply');
+		const { sequence: token } = reply;
+		const pending = current(token);
 		if (pending.ready) throw new Error('Stale');
 		// Retire the request before inspecting the outcome, including malformed replies.
 		frame = undefined;
-		if (!integer(usage.elapsedMs, 0, timeoutMs - 1)) throw new Error('Timeout');
-		if (!integer(usage.peakPages, 0, memoryPages)) throw new Error('OutOfMemory');
-		if (reply.kind === 'failure' && exact(reply, 'kind', 'sequence', 'reason')
-			&& failures.some(reason => reason === reply.reason)) {
-			throw new Error(String(reply.reason));
+		if (!dataProperty(usage, 'elapsedMs')) throw new Error('Timeout');
+		if (!dataProperty(usage, 'peakPages')) throw new Error('OutOfMemory');
+		const { elapsedMs, peakPages } = usage;
+		if (!integer(elapsedMs, 0, timeoutMs - 1)) throw new Error('Timeout');
+		if (!integer(peakPages, 0, memoryPages)) throw new Error('OutOfMemory');
+		if (!dataProperty(reply, 'kind')) throw new Error('InvalidReply');
+		const { kind } = reply;
+		if (kind === 'failure') {
+			if (!exact(reply, 'kind', 'sequence', 'reason')) throw new Error('InvalidReply');
+			const { reason } = reply;
+			if (typeof reason !== 'string' || !failures.some(code => code === reason)) throw new Error('InvalidReply');
+			throw new Error(reason);
 		}
-		if (reply.kind !== 'tile' || !exact(reply, 'kind', 'sequence', 'tile')) throw new Error('InvalidReply');
+		if (kind !== 'tile' || !exact(reply, 'kind', 'sequence', 'tile')) throw new Error('InvalidReply');
 		const { tile } = reply;
-		if (!exact(tile, 'width', 'height', 'sha256') || !integer(tile.width, 1, 4096)
-			|| !integer(tile.height, 1, 4096) || !digest(tile.sha256)
-			|| tile.width * tile.height * 4 > usage.peakPages * 65536) {
+		if (!exact(tile, 'width', 'height', 'sha256')) throw new Error('InvalidTile');
+		const { width, height, sha256 } = tile;
+		if (!integer(width, 1, 4096) || !integer(height, 1, 4096) || !digest(sha256)
+			|| width * height * 4 > peakPages * 65536) {
 			throw new Error('InvalidTile');
 		}
 		frame = { extent: pending.extent, ready: true };
-		return { width: tile.width, height: tile.height, sha256: tile.sha256 };
+		return { width, height, sha256 };
 	}
 
 	function editable() {
@@ -173,10 +196,13 @@ export function openWasmViewport(
 
 	/** Only the host supplies the successful server audit, separately from the message. */
 	function validate(message: unknown, serverAudit?: CopyAudit): void {
-		if (!record(message)) throw new Error('InvalidMessage');
-		const { ready, extent } = current(message.sequence);
+		if (!record(message) || !dataProperty(message, 'sequence') || !dataProperty(message, 'kind')) {
+			throw new Error('InvalidMessage');
+		}
+		const { sequence: token, kind } = message;
+		const { ready, extent } = current(token);
 		if (!ready) throw new Error('NotReady');
-		switch (message.kind) {
+		switch (kind) {
 			case 'selectionHitTest':
 				if (!exact(message, 'kind', 'sequence', 'point') || !inside(message.point, extent)) {
 					throw new Error('InvalidGeometry');
@@ -189,18 +215,21 @@ export function openWasmViewport(
 					throw new Error('InvalidGeometry');
 				}
 				return;
-			case 'accessibilityMirror':
-				if (!exact(message, 'kind', 'sequence', 'focus', 'binding') || !editorBinding(message.binding)) {
-					throw new Error('InvalidMirror');
-				}
-				if (!rectangle(message.focus, extent)) throw new Error('InvalidGeometry');
+			case 'accessibilityMirror': {
+				if (!exact(message, 'kind', 'sequence', 'focus', 'binding')) throw new Error('InvalidMirror');
+				const { binding, focus } = message;
+				if (!editorBinding(binding)) throw new Error('InvalidMirror');
+				if (!rectangle(focus, extent)) throw new Error('InvalidGeometry');
 				return;
-			case 'saveRedactedCopy':
+			}
+			case 'saveRedactedCopy': {
 				editable();
-				if (!exact(message, 'kind', 'sequence', 'copySha256') || !digest(message.copySha256)
-					|| serverAudit?.copySha256 !== message.copySha256
+				if (!exact(message, 'kind', 'sequence', 'copySha256')) throw new Error('AuditRequired');
+				const { copySha256 } = message;
+				if (!digest(copySha256) || serverAudit?.copySha256 !== copySha256
 					|| redactionStatus(serverAudit) !== 'verified_zero_text') throw new Error('AuditRequired');
 				return;
+			}
 			case 'networkEgress': throw new Error('NetworkEgress');
 			case 'replaceOriginal':
 			case 'deleteVersion':
