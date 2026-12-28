@@ -105,6 +105,14 @@ session generation and current permissions. Dropping a review cancels it.
 
 This module adds no route, persistence, UI change or rollout.
 
+## Workload switches
+
+[Stage B](src/workload_switches.rs) starts every registered workload OFF
+in memory. Supply fresh global `system.config` authority, the same tenant,
+owner and generations, and the current positive revision. Changes require
+all hard dependencies. Emergency disable also cuts transitive dependents
+in one revision. Live defaults and routes stay unchanged.
+
 ## Slice map
 
 | Slice | Routes | State |

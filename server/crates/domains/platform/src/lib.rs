@@ -45,6 +45,7 @@ pub mod webhook;
 pub mod webhook_secret;
 pub mod webhooks;
 pub mod welcome;
+pub mod workload_switches;
 
 pub(crate) use setjoin_http_wire::json_string as s;
 pub use setjoin_http_wire::json_text_line as done;
