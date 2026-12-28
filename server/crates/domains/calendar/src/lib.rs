@@ -44,6 +44,7 @@ pub mod personal_sync;
 pub mod recurrence_depth_cap;
 pub mod recurrence_dst;
 pub mod recurrence_expansion_cap;
+pub mod recurrence_uid_guard;
 pub mod reminder_planner;
 pub mod reminder_snooze_cap_guard;
 pub mod resource_auto_accept;

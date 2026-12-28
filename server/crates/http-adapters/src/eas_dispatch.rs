@@ -405,6 +405,9 @@ pub struct Session<'a, 'p> {
     pub evidence: Evidence<'a>,
     pub minimum_version: VersionFloor,
     pub sender: &'a str,
+    /// Mint with SendGrant::authorize for this request's verified mailbox
+    /// and sender. A device binding alone never authorizes smart submission.
+    pub send_grant: Option<smart::SendGrant>,
     pub folder_key: SyncKey,
     pub folders: &'a [Folder<'a>],
     pub gal_scope: Option<GalScope>,
@@ -783,6 +786,12 @@ impl Session<'_, '_> {
                     .await
             }
             Route::Smart => {
+                // Only the live session may supply send authority. Let the
+                // adapter process policy and pending wipes even without it.
+                request.extensions_mut().remove::<smart::SendGrant>();
+                if let Some(grant) = self.send_grant {
+                    request.extensions_mut().insert(grant);
+                }
                 let session = smart::Session {
                     provisioner,
                     evidence,
@@ -987,6 +996,7 @@ mod tests {
                 evidence: EVIDENCE,
                 minimum_version: VersionFloor::Modern(ProtocolVersion::V14_0),
                 sender: "me@example.org",
+                send_grant: Some(smart::SendGrant::for_test(GRANT.owner, "me@example.org")),
                 folder_key: SyncKey(7),
                 folders: &[Folder {
                     server_id: "in",
@@ -2216,6 +2226,28 @@ mod tests {
             wbxml::decode(&check(reply, 200).await?).map_err(|e| format!("{e:?}"))?;
             store.check(&[name]);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn smart_dispatch_requires_a_live_send_grant() -> TestResult {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
+        for cmd in ["SmartReply", "SmartForward"] {
+            for grant in [
+                None,
+                Some(smart::SendGrant::for_test(GRANT.owner, "other@example.org")),
+            ] {
+                let mut session = store.session(&mut device);
+                session.send_grant = grant;
+                let mut req = post(cmd, "");
+                req.extensions_mut()
+                    .insert(smart::SendGrant::for_test(GRANT.owner, session.sender));
+                check(ON.handle(unread(req), verify, Some(session)).await, 403).await;
+            }
+        }
+        store.check(&[]);
         Ok(())
     }
 

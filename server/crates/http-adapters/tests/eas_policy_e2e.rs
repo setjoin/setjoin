@@ -145,6 +145,7 @@ impl Phone {
             evidence: self.evidence,
             minimum_version: self.floor,
             sender: "user@example.org",
+            send_grant: None,
             folder_key: SyncKey(0),
             folders: &[],
             gal_scope: None,

@@ -44,6 +44,7 @@ pub mod mcp;
 pub mod monthly_report_resume;
 pub mod oauth;
 pub mod recommendations;
+pub mod rules_mcp_bridge;
 pub mod sql;
 pub mod tool_arg_schema_guard;
 
