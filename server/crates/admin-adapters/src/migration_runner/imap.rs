@@ -550,9 +550,8 @@ fn token_i64(token: &Token) -> Option<i64> {
 pub struct ImapConnector {
     pub config: ImapConfig,
     dialer: Dialer,
-    /// Durable resume state: folder -> last imported UID and its UIDVALIDITY.
-    resume: BTreeMap<String, i64>,
-    validities: BTreeMap<String, u32>,
+    /// Last closed UID range and its namespace, kept together per folder.
+    resume: BTreeMap<String, FolderStatus>,
     session: Option<Session>,
 }
 
@@ -570,25 +569,101 @@ struct FolderStatus {
     high_water: u32,
 }
 
+fn resync_required(folder: &str, reason: &str) -> String {
+    format!(
+        "IMAP folder {}: {reason}, controlled resynchronization required",
+        go_quote(folder)
+    )
+}
+
+/// Only an untagged OK response code can supply mailbox metadata. Bracketed
+/// text elsewhere in a response is not evidence of a UID namespace.
+fn uid_code(responses: &[Vec<Seg>], key: &str) -> Result<Option<u32>, String> {
+    let mut found = None;
+    for response in responses {
+        let Some(Seg::Text(line)) = response.first() else {
+            continue;
+        };
+        let line = String::from_utf8_lossy(line);
+        let Some((status, text)) = line.trim_start().split_once(' ') else {
+            continue;
+        };
+        if !status.eq_ignore_ascii_case("OK") {
+            continue;
+        }
+        let Some(code) = text.trim_start().strip_prefix('[') else {
+            continue;
+        };
+        let name = code.split([' ', ']']).next().unwrap_or_default();
+        if !name.eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let value = code[name.len()..]
+            .split_once(']')
+            .map(|(value, _)| value.trim())
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| *n != 0)
+            .ok_or_else(|| format!("invalid {key}"))?;
+        if found.is_some_and(|previous| previous != value) {
+            return Err(format!("conflicting {key}"));
+        }
+        found = Some(value);
+    }
+    Ok(found)
+}
+
+impl FolderStatus {
+    fn check_namespace(
+        responses: &[Vec<Seg>],
+        saved: Option<&Self>,
+    ) -> Result<Option<u32>, String> {
+        // Object IDs include UIDVALIDITY. Restarting at UID 1 would create
+        // another projection even if the replacement folder is identical.
+        let reported = uid_code(responses, "UIDVALIDITY")?;
+        if let (Some(current), Some(previous)) = (reported, saved) {
+            if current != previous.uid_validity {
+                return Err("UIDVALIDITY changed".into());
+            }
+        }
+        Ok(reported)
+    }
+
+    fn examine(responses: &[Vec<Seg>], saved: Option<&Self>) -> Result<(Self, u32), String> {
+        let uid_validity = Self::check_namespace(responses, saved)?.ok_or("missing UIDVALIDITY")?;
+        let next = uid_code(responses, "UIDNEXT")?.ok_or("missing UIDNEXT")?;
+        let last = saved.map_or(0, |s| s.high_water);
+        if last >= next {
+            return Err("UIDNEXT regressed behind the checkpoint".into());
+        }
+        Ok((
+            Self {
+                uid_validity,
+                high_water: next - 1,
+            },
+            last + 1,
+        ))
+    }
+}
+
 impl ImapConnector {
     pub fn new(config: ImapConfig, dialer: Dialer) -> Self {
         ImapConnector {
             config,
             dialer,
             resume: BTreeMap::new(),
-            validities: BTreeMap::new(),
             session: None,
         }
     }
 
-    /// `RestoreSourceState`: legacy UIDs first, then the durable checkpoints.
+    /// Durable checkpoints take precedence. A bare legacy UID cannot identify
+    /// the namespace that owns the already imported messages.
     pub fn restore(
         &mut self,
         legacy: &BTreeMap<String, i64>,
         durable: &[(String, String, serde_json::Value)],
     ) -> Result<(), String> {
-        self.resume = legacy.clone();
-        self.validities.clear();
+        let mut resume = BTreeMap::new();
         for (scope, kind, value) in durable {
             if kind != "imap_uid" {
                 return Err(format!(
@@ -598,17 +673,33 @@ impl ImapConnector {
                     go_quote("imap_uid")
                 ));
             }
-            let uid = value.get("uid").or_else(|| value.get("lastUID"));
-            let validity = value.get("uidValidity").and_then(|v| v.as_u64());
-            let (Some(uid), Some(validity)) = (uid.and_then(|v| v.as_u64()), validity) else {
-                return Err(format!(
-                    "restore IMAP checkpoint {}: decode IMAP checkpoint: missing uid",
-                    go_quote(scope)
-                ));
+            let number = |key: &str| u32::try_from(value.get(key)?.as_u64()?).ok();
+            if let (Some(uid), Some(old)) = (value.get("uid"), value.get("lastUID")) {
+                if uid != old {
+                    return Err(resync_required(scope, "conflicting checkpoint UIDs"));
+                }
+            }
+            let high_water = number("uid")
+                .or_else(|| number("lastUID"))
+                .ok_or_else(|| resync_required(scope, "invalid checkpoint UID"))?;
+            let uid_validity = number("uidValidity")
+                .filter(|n| *n != 0)
+                .ok_or_else(|| resync_required(scope, "invalid checkpoint UIDVALIDITY"))?;
+            let saved = FolderStatus {
+                uid_validity,
+                high_water,
             };
-            self.resume.insert(scope.clone(), uid as i64);
-            self.validities.insert(scope.clone(), validity as u32);
+            if resume.insert(scope.clone(), saved).is_some() {
+                return Err(resync_required(scope, "duplicate checkpoint"));
+            }
         }
+        for (scope, uid) in legacy {
+            if *uid != 0 && !resume.contains_key(scope) {
+                return Err(resync_required(scope, "legacy UID lacks UIDVALIDITY"));
+            }
+        }
+        self.resume = resume;
+        self.session = None;
         Ok(())
     }
 
@@ -750,6 +841,17 @@ impl ImapConnector {
             let mut conn = self.dial().await?;
             self.login(&mut conn).await?;
             let folders = Self::list_folders(&mut conn).await?;
+            // A renamed or vanished folder leaves its old projections behind.
+            // Check all saved scopes before accepting any new folder identities.
+            if !self.resume.is_empty() {
+                let listed: std::collections::BTreeSet<_> =
+                    folders.iter().map(|folder| folder.name.as_str()).collect();
+                for name in self.resume.keys() {
+                    if !listed.contains(name.as_str()) {
+                        return Err(resync_required(name, "saved folder missing from LIST"));
+                    }
+                }
+            }
             self.session = Some(Session {
                 conn,
                 folders,
@@ -774,49 +876,14 @@ impl ImapConnector {
                 )
                 .await
                 .map_err(|e| format!("imap select {}: {e}", go_quote(&name)))?;
-                let (mut validity, mut next) = (0u32, 0u32);
-                for segs in &responses {
-                    let mut p = Parser {
-                        segs,
-                        seg: 0,
-                        pos: 0,
-                    };
-                    // `* OK [UIDVALIDITY n] ...` (the code is part of the text).
-                    if let Some(Seg::Text(t)) = segs.first() {
-                        let text = String::from_utf8_lossy(t).into_owned();
-                        for (key, slot) in [("UIDVALIDITY", &mut validity), ("UIDNEXT", &mut next)]
-                        {
-                            if let Some(at) = text.find(&format!("[{key} ")) {
-                                let rest = &text[at + key.len() + 2..];
-                                if let Some(end) = rest.find(']') {
-                                    *slot = rest[..end].trim().parse().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                    let _ = p.value();
-                }
-                let start = {
-                    let last = self.resume.get(&name).copied().filter(|n| *n > 0);
-                    match last {
-                        Some(last)
-                            if u64::try_from(last).is_ok_and(|n| n <= u32::MAX as u64)
-                                && self.validities.get(&name).copied().unwrap_or(0) == validity =>
-                        {
-                            last as u32 + 1
-                        }
-                        _ => 1,
-                    }
-                };
+                let (status, start) = FolderStatus::examine(&responses, self.resume.get(&name))
+                    .map_err(|reason| resync_required(&name, &reason))?;
                 let session = self.session.as_mut().expect("session");
-                if next <= start {
+                if start > status.high_water {
                     session.folder += 1;
                     continue;
                 }
-                session.status = Some(FolderStatus {
-                    uid_validity: validity,
-                    high_water: next - 1,
-                });
+                session.status = Some(status);
                 session.next_uid = start;
             }
             let session = self.session.as_mut().expect("session");
@@ -830,6 +897,11 @@ impl ImapConnector {
                 "UID FETCH {range_start}:{range_end} (RFC822 FLAGS)"
             )))
             .await?;
+            // An unsolicited namespace change invalidates the entire page.
+            if let Err(reason) = FolderStatus::check_namespace(&responses, Some(&status)) {
+                self.session = None;
+                return Err(resync_required(&name, &reason));
+            }
             let folder = &session.folders[session.folder];
             let mut items: Vec<SourceItem> = vec![];
             let mut oversize = None;
@@ -966,6 +1038,100 @@ pub(crate) fn go_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_requires_a_bound_uid_without_truncation() {
+        use serde_json::json;
+
+        let mut connector = ImapConnector::new(ImapConfig::default(), Dialer::system());
+        let legacy = BTreeMap::from([("INBOX".to_owned(), 3)]);
+        assert!(connector.restore(&legacy, &[]).is_err());
+        for value in [
+            json!({"uid": 3, "uidValidity": 0}),
+            json!({"uid": 3, "uidValidity": 4_294_967_297_u64}),
+            json!({"uid": 4_294_967_296_u64, "uidValidity": 1}),
+            json!({"uid": 3, "lastUID": 2, "uidValidity": 1}),
+        ] {
+            let saved = [("INBOX".into(), "imap_uid".into(), value)];
+            assert!(connector.restore(&legacy, &saved).is_err());
+        }
+    }
+
+    #[test]
+    fn examine_requires_unambiguous_uid_codes_and_monotonic_uidnext() {
+        let saved = FolderStatus {
+            uid_validity: 7,
+            high_water: 3,
+        };
+        let line = |text: &str| vec![Seg::Text(text.as_bytes().to_vec())];
+        for code in [
+            "OK status [UIDVALIDITY 7]",
+            "NO [UIDVALIDITY 7]",
+            "OK [UIDVALIDITY 0]",
+            "OK [UIDVALIDITY 4294967296]",
+            "OK [UIDVALIDITY 7",
+        ] {
+            let responses = [line(code), line("OK [UIDNEXT 4]")];
+            assert!(FolderStatus::examine(&responses, None).is_err(), "{code}");
+        }
+        let mut responses = [line("ok [UidValidity 7]"), line("OK [UIDNEXT 4]")];
+        let (status, start) = FolderStatus::examine(&responses, Some(&saved)).unwrap();
+        assert_eq!((status.high_water, start), (3, 4));
+        let exhausted = FolderStatus {
+            high_water: u32::MAX,
+            ..saved
+        };
+        assert!(FolderStatus::examine(&responses, Some(&exhausted)).is_err());
+        responses[1] = line("OK [UIDNEXT 3]");
+        assert!(FolderStatus::examine(&responses, Some(&saved)).is_err());
+        responses[1] = line("OK [UIDVALIDITY 8]");
+        assert!(FolderStatus::check_namespace(&responses, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn namespace_change_during_examine_or_fetch_never_yields_a_checkpoint() {
+        for (validity, next) in [(8, 1), (8, 4), (8, 9), (7, 9)] {
+            let mut connector = ImapConnector::new(ImapConfig::default(), Dialer::system());
+            let value = serde_json::json!({"lastUID": 3, "uidValidity": 7});
+            connector
+                .restore(
+                    &BTreeMap::new(),
+                    &[("INBOX".into(), "imap_uid".into(), value)],
+                )
+                .unwrap();
+            let (client, mut peer) = tokio::io::duplex(1024);
+            connector.session = Some(Session {
+                conn: Conn::new(Box::new(client)),
+                folders: vec![Folder {
+                    name: "INBOX".into(),
+                    path: vec![],
+                    tags: vec![],
+                }],
+                folder: 0,
+                status: None,
+                next_uid: 0,
+            });
+            let mut reply = format!(
+                "* OK [UIDVALIDITY {validity}]\r\n* OK [UIDNEXT {next}]\r\na1 OK examined\r\n"
+            );
+            let mut expected = String::from("a1 EXAMINE \"INBOX\"\r\n");
+            if validity == 7 {
+                expected.push_str("a2 UID FETCH 4:8 (RFC822 FLAGS)\r\n");
+                reply.push_str("* OK [UIDVALIDITY 8]\r\na2 OK fetched\r\n");
+            }
+            peer.write_all(reply.as_bytes()).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let Err(error) = connector.next_batch().await else {
+                panic!("accepted a changed UID namespace")
+            };
+            assert!(error.contains("UIDVALIDITY changed"));
+            assert!(error.contains("controlled resynchronization required"));
+            drop(connector);
+            let mut commands = String::new();
+            peer.read_to_string(&mut commands).await.unwrap();
+            assert_eq!(commands, expected);
+        }
+    }
 
     #[test]
     fn utf7_round_trips() {
