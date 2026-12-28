@@ -60,23 +60,45 @@ RUNTIME = re.compile(
     r"|<\s*(?:odoo|openerp)\b",
     re.I,
 )
-# Python strings and other sources such as shell commands can embed Python.
-EMBEDDED_RUNTIME = re.compile(
-    rf"\bfrom\s+{ODOO_MODULE}\b(?:\.\w+)*\s+import\b"
-    r"|(?:^|[;\n'\"])\s*import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*"
-    rf"{ODOO_MODULE}\b",
+# Consume "from ... import" first so imported names cannot become module roots.
+EMBEDDED_PY_IMPORT = re.compile(
+    r"\bfrom\s+(?P<from_mod>[\w.]+)\s+import\b"
+    r"|\bimport\s+(?P<imp_list>(?:\\\r?\n|[^;\n#'\"\)\]}])+)",
     re.I,
 )
-SOURCE_RUNTIME = re.compile(rf"{EMBEDDED_RUNTIME.pattern}|{RUNTIME.pattern}", re.I)
 MAX_SNIPPET_DEPTH = 8
+
+
+def is_odoo_module(name: str) -> bool:
+    return re.fullmatch(ODOO_MODULE, name.partition(".")[0], re.I) is not None
+
+
+def embedded_python_imports(
+    snippet: str, relative: str, line_offset: int = 0
+) -> list[str]:
+    """Check Python imports embedded in shell commands and other source text."""
+    findings = []
+    for match in EMBEDDED_PY_IMPORT.finditer(snippet):
+        from_mod = match.group("from_mod")
+        if from_mod is not None:
+            modules = [from_mod]
+        else:
+            imp_list = re.sub(r"\\\r?\n", "", match.group("imp_list"))
+            modules = [
+                item.split(maxsplit=1)[0]
+                for item in imp_list.split(",")
+                if item.strip()
+            ]
+        for module in modules:
+            if is_odoo_module(module):
+                line = line_offset + snippet.count("\n", 0, match.start()) + 1
+                column = match.start() - snippet.rfind("\n", 0, match.start())
+                findings.append(f"{relative}:{line}:{column}:odoo-dependency")
+    return findings
 
 
 def python_imports(text: str, relative: str) -> list[str]:
     """Check absolute module roots, attributing nested imports to the outer literal."""
-
-    def is_odoo_module(name: str) -> bool:
-        return re.fullmatch(ODOO_MODULE, name.partition(".")[0], re.I) is not None
-
     findings = []
     pending: list[tuple[ast.Module, ast.Constant | None, int]] = [
         (ast.parse(text), None, 0)
@@ -101,7 +123,10 @@ def python_imports(text: str, relative: str) -> list[str]:
                 try:
                     nested = ast.parse(snippet)
                 except SyntaxError:
-                    matched = SOURCE_RUNTIME.search(snippet) is not None
+                    matched = bool(
+                        embedded_python_imports(snippet, relative)
+                        or RUNTIME.search(snippet)
+                    )
                 else:
                     pending.append((nested, outer or node, depth + 1))
                     continue
@@ -134,11 +159,12 @@ def inspect_file(path: Path, relative: str) -> list[str]:
             versioned = ERP.search(relative) and re.search(r"\blgpl[- ]?v?\d", lower)
             rules["lgpl"] = LGPL if suffix not in SOURCE or versioned else LICENSE
         if "odoo" in lower or "openerp" in lower:
-            if suffix == ".py":
-                findings.extend(python_imports(text, relative))
+            if suffix in SOURCE:
+                if suffix == ".py":
+                    findings.extend(python_imports(text, relative))
+                else:
+                    findings.extend(embedded_python_imports(text, relative))
                 rules["odoo-dependency"] = RUNTIME
-            elif suffix in SOURCE:
-                rules["odoo-dependency"] = SOURCE_RUNTIME
             else:
                 rules["odoo-dependency"] = ODOO
     for rule, pattern in rules.items():
@@ -222,13 +248,18 @@ def self_test() -> tuple[int, list[str]]:
         ("erp/main.py", 'exec("import os as odoo")', ""),
         ("erp/main.py", 'exec("import odoo_oracle")', ""),
         ("erp/main.py", 'cmd = "python3 -c \'import odoo\'"', "odoo-dependency"),
+        ("erp/main.py", 's = "python3 -c \'if True: import odoo\'"', "odoo-dependency"),
         ("erp/main.py", 'cmd = "python3 -c \'from oracle import odoo\'"', ""),
         ("erp/bom_ok.py", "\ufeffimport odoo_oracle", ""),
         ("erp/bom_bad.py", "\ufeffimport odoo", "odoo-dependency"),
         ("erp/main.py", "import os, odoorpc", "odoo-dependency"),
         ("erp/run.sh", "python3 -c 'from odoo import api'", "odoo-dependency"),
         ("erp/run.sh", "python3 -c 'import os, odoo'", "odoo-dependency"),
+        ("erp/run.sh", "python3 -c 'if True: import odoo'", "odoo-dependency"),
+        ("erp/run.sh", "python3 -c 'try: import os, odoo'", "odoo-dependency"),
+        ("erp/run.sh", "python3 -c 'import os, \\\n    odoo'", "odoo-dependency"),
         ("erp/run.sh", "python3 -c 'from oracle import odoo'", ""),
+        ("erp/run.sh", "python3 -c 'import os as odoo, openerp_oracle as oracle'", ""),
         ("erp/run.sh", "python3 -c 'import os, odoo_oracle'", ""),
         ("erp/app.ts", "import { App } from '@odoo/owl'", "odoo-dependency"),
         ("erp/app.ts", "import oracle from 'odoo_oracle'", ""),
