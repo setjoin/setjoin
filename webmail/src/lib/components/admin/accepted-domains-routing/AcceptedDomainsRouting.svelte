@@ -193,7 +193,7 @@
 		margin-inline-end: var(--space-2);
 		vertical-align: middle;
 		border-radius: var(--radius-full);
-		background: currentColor;
+		background: currentcolor;
 	}
 	[role='status'].candidate {
 		background: var(--info-bg);
@@ -203,6 +203,7 @@
 		margin-inline-start: auto;
 		font-variant-numeric: tabular-nums;
 	}
+
 	@media (forced-colors: active) {
 		.matrix:focus-visible {
 			outline: var(--space-0-5) solid Highlight;
