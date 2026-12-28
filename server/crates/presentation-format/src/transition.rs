@@ -845,6 +845,10 @@ impl SlideTransition {
     }
 
     pub fn validate(&self) -> Result<(), TransitionError> {
+        self.validate_in_slide(None)
+    }
+
+    fn validate_in_slide(&self, root: Option<Node<'_, '_>>) -> Result<(), TransitionError> {
         if let Some(duration) = self.duration_ms {
             if duration == 0 || duration > MAX_TRANSITION_DURATION_MS {
                 return Err(TransitionError::InvalidDurationMs(duration));
@@ -863,7 +867,20 @@ impl SlideTransition {
             }
         }
         if let TransitionEffect::Unknown { raw_xml, .. } = &self.effect {
-            return validate_unknown_raw_xml(raw_xml, None);
+            // Opaque XML is written verbatim. Check what the reader will recover
+            // even on insertion or explicit replacement with different XML.
+            let parsed = parse_unknown_raw_xml(raw_xml, root)?;
+            if parsed.speed != self.speed
+                || parsed.duration_ms != self.duration_ms
+                || parsed.advance_on_click != self.advance_on_click
+                || parsed.advance_after_ms != self.advance_after_ms
+                || parsed.sound != self.sound
+            {
+                return Err(TransitionError::InvalidUnknownXml(
+                    "timing or sound fields do not match the unknown transition XML".to_owned(),
+                ));
+            }
+            return Ok(());
         }
         self.sound.validate()
     }
@@ -872,10 +889,10 @@ impl SlideTransition {
     ///
     /// For [`TransitionEffect::Unknown`], returns `raw_xml` **verbatim** so no
     /// attribute, namespace, child element or `<mc:AlternateContent>` block is
-    /// ever lost or rewritten to `fade`.
+    /// ever lost or rewritten to `fade`. Timing and sound must match the XML.
     pub fn to_xml(&self) -> Result<String, TransitionError> {
         self.validate()?;
-        self.to_xml_with_namespaces(false, false, false)
+        self.to_xml_with_namespaces(|_, _| false)
     }
 
     /// Serialize extension transitions wrapped in `mc:AlternateContent`
@@ -886,23 +903,17 @@ impl SlideTransition {
     /// Standard transitions and [`TransitionEffect::Unknown`] return the same
     /// output as [`Self::to_xml`].
     pub fn to_alternate_content_xml(&self) -> Result<String, TransitionError> {
-        self.validate()?;
         let Some((prefix, uri)) = self.effect.extension_ns() else {
-            return self.to_xml_with_namespaces(false, false, false);
+            return self.to_xml();
         };
-        let choice_xml = self.to_xml_with_namespaces(uri == P14_NS, uri == P15_NS, false)?;
+        self.validate()?;
+        // Both branches inherit p from the wrapper, regardless of the slide's prefix.
+        let choice_xml = self.to_xml_with_namespaces(|_, ns| ns == PM_NS || ns == uri)?;
         let fallback_xml = self
             .compatibility_fade()
-            .to_xml_with_namespaces(false, false, false)?;
-        // A slide can use a default or alternate PresentationML prefix.
-        // Make newly authored spatial wrappers independent of that binding.
-        let pm = if matches!(self.effect, TransitionEffect::Spatial(_)) {
-            format!(" xmlns:p=\"{PM_NS}\"")
-        } else {
-            String::new()
-        };
+            .to_xml_with_namespaces(|_, ns| ns == PM_NS)?;
         Ok(format!(
-            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"{pm}><mc:Choice xmlns:{prefix}=\"{uri}\" Requires=\"{prefix}\">{choice_xml}</mc:Choice><mc:Fallback>{fallback_xml}</mc:Fallback></mc:AlternateContent>"
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\" xmlns:p=\"{PM_NS}\"><mc:Choice xmlns:{prefix}=\"{uri}\" Requires=\"{prefix}\">{choice_xml}</mc:Choice><mc:Fallback>{fallback_xml}</mc:Fallback></mc:AlternateContent>"
         ))
     }
 
@@ -921,19 +932,19 @@ impl SlideTransition {
 
     fn to_xml_with_namespaces(
         &self,
-        slide_declares_p14: bool,
-        slide_declares_p15: bool,
-        slide_declares_r: bool,
+        declares: impl Fn(&str, &str) -> bool,
     ) -> Result<String, TransitionError> {
         let extension = self.effect.extension_ns().map(|(_, uri)| uri);
         let needs_p14 = self.duration_ms.is_some() || extension == Some(P14_NS);
-        let needs_r = matches!(self.sound, SoundAction::StartSound { .. });
 
         let mut attrs = String::new();
-        if needs_p14 && !slide_declares_p14 {
+        if !declares("p", PM_NS) {
+            attrs.push_str(&format!(" xmlns:p=\"{PM_NS}\""));
+        }
+        if needs_p14 && !declares("p14", P14_NS) {
             attrs.push_str(&format!(" xmlns:p14=\"{P14_NS}\""));
         }
-        if extension == Some(P15_NS) && !slide_declares_p15 {
+        if extension == Some(P15_NS) && !declares("p15", P15_NS) {
             attrs.push_str(&format!(" xmlns:p15=\"{P15_NS}\""));
         }
         if let Some(speed) = self.speed {
@@ -1037,7 +1048,7 @@ impl SlideTransition {
                 loop_sound,
             } => {
                 let loop_attr = if *loop_sound { " loop=\"1\"" } else { "" };
-                let r_ns_attr = if needs_r && !slide_declares_r {
+                let r_ns_attr = if !declares("r", R_NS) {
                     format!(" xmlns:r=\"{R_NS}\"")
                 } else {
                     String::new()
@@ -1663,28 +1674,7 @@ fn find_transition_node<'a, 'input>(root: Node<'a, 'input>) -> Option<Node<'a, '
         .find(|node| is_el(*node, PM_NS, "transition") || is_el(*node, MC_NS, "AlternateContent"))
 }
 
-fn root_declares_ns(root: Node<'_, '_>, prefix: &str, uri: &str) -> bool {
-    root.namespaces()
-        .any(|ns| ns.name() == Some(prefix) && ns.uri() == uri)
-}
-
-fn validate_transition_element_node(node: Node<'_, '_>) -> Result<(), TransitionError> {
-    check_transition_bounds(node, "transition")
-        .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
-    if is_el(node, PM_NS, "transition") {
-        return Ok(());
-    }
-    if is_el(node, MC_NS, "AlternateContent") {
-        validate_alternate_content_branches(node, "transition")
-            .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
-        return Ok(());
-    }
-    Err(TransitionError::InvalidUnknownXml(
-        "unknown transition root must be p:transition or mc:AlternateContent".to_owned(),
-    ))
-}
-
-fn validate_wrapped_unknown(raw_xml: &str, decls: &str) -> Result<(), TransitionError> {
+fn parse_wrapped_unknown(raw_xml: &str, decls: &str) -> Result<SlideTransition, TransitionError> {
     let wrapped = format!("<_sj_wrap {decls}>{raw_xml}</_sj_wrap>");
     let doc = parse_xml("transition", &wrapped)
         .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
@@ -1700,13 +1690,13 @@ fn validate_wrapped_unknown(raw_xml: &str, decls: &str) -> Result<(), Transition
             "unknown transition XML must contain exactly one root element".to_owned(),
         ));
     }
-    validate_transition_element_node(kids[0])
+    parse_transition_node(kids[0], &wrapped)
 }
 
-fn validate_unknown_raw_xml(
+fn parse_unknown_raw_xml(
     raw_xml: &str,
-    enclosing_ns_decls: Option<&str>,
-) -> Result<(), TransitionError> {
+    root: Option<Node<'_, '_>>,
+) -> Result<SlideTransition, TransitionError> {
     if raw_xml.len() > MAX_TRANSITION_BYTES {
         return Err(TransitionError::InvalidUnknownXml(
             "transition too large".into(),
@@ -1715,11 +1705,11 @@ fn validate_unknown_raw_xml(
     if raw_xml.trim().is_empty() {
         return Err(TransitionError::EmptyUnknownXml);
     }
-    if let Some(decls) = enclosing_ns_decls {
-        return validate_wrapped_unknown(raw_xml, decls);
+    if let Some(root) = root {
+        return parse_wrapped_unknown(raw_xml, &root_ns_decls(root));
     }
     match parse_xml("transition", raw_xml) {
-        Ok(doc) => validate_transition_element_node(doc.root_element()),
+        Ok(doc) => parse_transition_node(doc.root_element(), raw_xml),
         Err(reason) if reason.detail.contains("unknown namespace prefix") => {
             // Verbatim slices extracted from a slide may inherit xmlns:*
             // declarations from the enclosing `<p:sld>`. Re-validate with
@@ -1730,7 +1720,7 @@ fn validate_unknown_raw_xml(
                 crate::ooxml::P15_NS,
                 crate::ooxml::P159_NS
             );
-            validate_wrapped_unknown(raw_xml, &decls)
+            parse_wrapped_unknown(raw_xml, &decls)
         }
         Err(reason) => Err(TransitionError::InvalidUnknownXml(reason.detail)),
     }
@@ -1773,11 +1763,15 @@ fn can_rewrite_transition(node: Node<'_, '_>, xml: &str, parsed: &SlideTransitio
         .is_ok_and(|compat| compat == parsed.compatibility_fade())
 }
 
-fn existing_transition(node: Node<'_, '_>, xml: &str) -> Result<SlideTransition, TransitionError> {
+fn parse_transition_node(node: Node<'_, '_>, xml: &str) -> Result<SlideTransition, TransitionError> {
     if is_el(node, MC_NS, "AlternateContent") {
         parse_alternate_content_transition(node, xml, "slide")
-    } else {
+    } else if is_el(node, PM_NS, "transition") {
         parse_transition_element(node, xml, "slide")
+    } else {
+        return Err(TransitionError::InvalidUnknownXml(
+            "unknown transition root must be p:transition or mc:AlternateContent".to_owned(),
+        ));
     }
     .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))
 }
@@ -1797,12 +1791,7 @@ pub(crate) fn splice_slide_transition(
             "slide root is not p:sld".to_owned(),
         ));
     }
-    let ns_decls = root_ns_decls(root);
-    if let TransitionEffect::Unknown { raw_xml, .. } = &transition.effect {
-        validate_unknown_raw_xml(raw_xml, Some(&ns_decls))?;
-    } else {
-        transition.validate()?;
-    }
+    transition.validate_in_slide(Some(root))?;
 
     let existing = find_transition_node(root);
     let slide_markup = |wrapped| {
@@ -1817,11 +1806,9 @@ pub(crate) fn splice_slide_transition(
         {
             transition.to_alternate_content_xml()
         } else {
-            transition.to_xml_with_namespaces(
-                root_declares_ns(root, "p14", P14_NS),
-                root_declares_ns(root, "p15", P15_NS),
-                root_declares_ns(root, "r", R_NS),
-            )
+            transition.to_xml_with_namespaces(|prefix, uri| {
+                root.lookup_namespace_uri(Some(prefix)) == Some(uri)
+            })
         }
     };
     if let Some(node) = existing {
@@ -1830,23 +1817,11 @@ pub(crate) fn splice_slide_transition(
         })?;
         if let TransitionEffect::Unknown { raw_xml, .. } = &transition.effect {
             if existing_raw == raw_xml.as_str() {
-                let parsed = existing_transition(node, xml)?;
-                if parsed.speed != transition.speed
-                    || parsed.duration_ms != transition.duration_ms
-                    || parsed.advance_on_click != transition.advance_on_click
-                    || parsed.advance_after_ms != transition.advance_after_ms
-                    || parsed.sound != transition.sound
-                {
-                    return Err(TransitionError::InvalidUnknownXml(
-                        "cannot modify timing or sound fields on an unknown transition while leaving raw_xml unchanged"
-                            .to_owned(),
-                    ));
-                }
                 return Ok(xml.to_owned());
             }
         }
         if !allow_overwrite_unknown {
-            let parsed = existing_transition(node, xml)?;
+            let parsed = parse_transition_node(node, xml)?;
             if !can_rewrite_transition(node, xml, &parsed) {
                 if &parsed == transition {
                     return Ok(xml.to_owned());
@@ -1888,7 +1863,7 @@ pub(crate) fn remove_slide_transition(
         return Ok(xml.to_owned());
     };
     if !allow_remove_unknown {
-        let parsed = existing_transition(node, xml)?;
+        let parsed = parse_transition_node(node, xml)?;
         if !can_rewrite_transition(node, xml, &parsed) {
             return Err(TransitionError::UnknownOverwriteRefused);
         }
@@ -1915,7 +1890,85 @@ mod playback_tests {
     fn read(xml: &str) -> SlideTransition {
         let doc = parse_xml("slide", xml).expect("slide XML");
         let node = find_transition_node(doc.root_element()).expect("transition");
-        existing_transition(node, xml).expect("valid transition")
+        parse_transition_node(node, xml).expect("valid transition")
+    }
+
+    #[test]
+    fn morph_metadata_must_match_on_insert_and_explicit_replacement() {
+        use crate::morph::MorphMode;
+
+        let empty = slide("");
+        let original = MorphMode::Objects.transition();
+        let existing = splice_slide_transition(&empty, &original, false).expect("insert Morph");
+        let incoming = MorphMode::Words.transition();
+        for edited in [
+            incoming.clone().with_speed(TransitionSpeed::Slow),
+            incoming.clone().with_duration_ms(900),
+            incoming.clone().with_advance_on_click(false),
+            incoming.clone().with_advance_after_ms(0),
+            incoming.clone().with_sound(SoundAction::StopPreviousSound),
+        ] {
+            assert!(matches!(
+                edited.to_xml(),
+                Err(TransitionError::InvalidUnknownXml(_))
+            ));
+            for (xml, replace) in [(&empty, false), (&existing, true)] {
+                assert!(matches!(
+                    splice_slide_transition(xml, &edited, replace),
+                    Err(TransitionError::InvalidUnknownXml(_))
+                ));
+            }
+        }
+        let replaced = splice_slide_transition(&existing, &incoming, true).expect("replace Morph");
+        assert_eq!(replaced, slide(&incoming.to_xml().expect("verbatim Morph")));
+    }
+
+    #[test]
+    fn opaque_metadata_uses_the_destination_namespace_bindings() {
+        let xml = format!(
+            r#"<sld xmlns="{PM_NS}" xmlns:t="{P14_NS}" xmlns:m="{}" xmlns:rel="{R_NS}"></sld>"#,
+            crate::ooxml::P159_NS
+        );
+        let raw = r#"<transition t:dur="750" advClick="0"><m:morph option="byWord"/><sndAc><stSnd><snd rel:embed="rId2"/></stSnd></sndAc></transition>"#;
+        let expected = xml.replace("</sld>", &format!("{raw}</sld>"));
+        let incoming = read(&expected);
+        assert!(incoming.is_unknown());
+        assert_eq!(incoming.duration_ms, Some(750));
+        assert!(matches!(&incoming.sound, SoundAction::StartSound { .. }));
+        assert_eq!(
+            splice_slide_transition(&xml, &incoming, false).expect("inherited bindings"),
+            expected
+        );
+        for uri in [P14_NS, R_NS] {
+            let rebound = xml.replace(uri, "urn:other");
+            assert!(matches!(
+                splice_slide_transition(&rebound, &incoming, false),
+                Err(TransitionError::InvalidUnknownXml(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn authored_transitions_bind_p_locally_when_needed() {
+        for xml in [
+            format!(r#"<sld xmlns="{PM_NS}"><cSld/></sld>"#),
+            format!(r#"<s:sld xmlns:s="{PM_NS}"><s:cSld/></s:sld>"#),
+            format!(r#"<s:sld xmlns:s="{PM_NS}" xmlns:p="urn:other"><s:cSld/></s:sld>"#),
+            slide("<p:cSld/>"),
+        ] {
+            let fade = SlideTransition::new(TransitionEffect::Fade { thru_blk: false })
+                .with_sound(SoundAction::StopPreviousSound);
+            let updated = splice_slide_transition(&xml, &fade, false).expect("insert fade");
+            assert_eq!(read(&updated), fade);
+            assert_eq!(updated.matches(&format!(r#"xmlns:p="{PM_NS}""#)).count(), 1);
+
+            let wheel = SlideTransition::new(TransitionEffect::WheelReverse { spokes: 4 });
+            let wrapped = splice_slide_transition(&updated, &wheel, false).expect("wrap wheel");
+            assert_eq!(read(&wrapped), wheel);
+            let cleared = splice_slide_transition(&wrapped, &SlideTransition::none(), false)
+                .expect("write empty transition");
+            assert_eq!(read(&cleared), SlideTransition::none());
+        }
     }
 
     #[test]
