@@ -70,25 +70,9 @@ impl MapiHttpHandler {
         if !self.enabled {
             return refusal(StatusCode::NOT_FOUND);
         }
-        let mut headers = request.headers().clone();
-        headers.remove(header::COOKIE);
-        headers.remove(header::TRANSFER_ENCODING);
-        headers.remove(header::CONTENT_LENGTH);
-        authenticated_with(request, async move |operation, check| {
-            if !matches!(operation.frame.body, mapi_http::Request::Execute { .. }) {
-                return Err(mapi_http::Error::InvalidStatus);
-            }
-            let bytes = mapi_http::encode_request(&operation.frame)?;
-            let mut post = Request::post("/mapi/emsmdb/")
-                .body(
-                    Full::new(Bytes::from(bytes))
-                        .map_err(|never| match never {})
-                        .boxed(),
-                )
-                .map_err(|_| mapi_http::Error::InvalidHeader)?;
-            *post.headers_mut() = headers;
+        authenticated_with(request, async move |_, check| {
             binding
-                .dispatch_execute(post, mailbox, current, execute, check)
+                .dispatch_execute(mailbox, current, execute, check)
                 .await
         })
         .await
@@ -150,7 +134,7 @@ async fn authenticated_with(
         return refusal(StatusCode::BAD_REQUEST);
     };
     let bytes = match read_body(&mut request, mapi_http::MAX_FRAME_BYTES).await {
-        Ok(bytes) => bytes,
+        Ok(bytes) => Bytes::from(bytes),
         Err(413) => return refusal(StatusCode::PAYLOAD_TOO_LARGE),
         Err(_) => return refusal(StatusCode::BAD_REQUEST),
     };
@@ -192,6 +176,8 @@ async fn authenticated_with(
         rops: chain.as_ref().map(bounds::RopChain::input),
     };
     let check = ReplyCheck {
+        fields: &fields,
+        bytes: &bytes,
         kind,
         request_id,
         chain: chain.as_ref(),
@@ -205,6 +191,8 @@ async fn authenticated_with(
 
 /// Consumed once by either the byte-only callback or the locked transport.
 pub(crate) struct ReplyCheck<'a> {
+    fields: &'a HeaderMap,
+    bytes: &'a Bytes,
     kind: mapi_http::RequestType,
     request_id: HeaderValue,
     chain: Option<&'a bounds::RopChain<'a>>,
@@ -213,6 +201,27 @@ pub(crate) struct ReplyCheck<'a> {
 }
 
 impl ReplyCheck<'_> {
+    /// Forward exactly the bounded bytes that yielded this check. The
+    /// gateway already dechunked the body and verified the credential.
+    pub(crate) fn execute_request(&self) -> Result<Request<Body>, mapi_http::Error> {
+        if self.kind != mapi_http::RequestType::Execute {
+            return Err(mapi_http::Error::InvalidStatus);
+        }
+        let mut post = Request::post("/mapi/emsmdb/")
+            .body(
+                Full::new(Bytes::clone(self.bytes))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .map_err(|_| mapi_http::Error::InvalidHeader)?;
+        let headers = post.headers_mut();
+        headers.clone_from(self.fields);
+        headers.remove(header::COOKIE);
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.remove(header::CONTENT_LENGTH);
+        Ok(post)
+    }
+
     pub(crate) fn validate(
         self,
         reply: &[u8],
@@ -224,6 +233,7 @@ impl ReplyCheck<'_> {
             chain,
             mailbox_batch,
             max_out,
+            ..
         } = self;
         let parsed = mapi_http::parse_response(kind, reply)?;
         let mut publish = false;
@@ -1024,6 +1034,75 @@ mod tests {
         }
         let input = rgb(&[FOLDER, &[1, 4, 0]].concat(), &[42, e]);
         refused(exchange(&input, &rgb(OPENED, &[e, e]), 512).await, 500).await;
+    }
+
+    #[tokio::test]
+    async fn retained_execute_forwards_exact_bounded_frame_and_rejects_a_substituted_result() {
+        let input = rgb(&[1, 4, 0], &[42, 43, 50]);
+        let bytes = mapi_http::encode_request(&Frame {
+            body: mapi_http::Request::Execute {
+                flags: 0,
+                rop_buffer: &input,
+                max_rop_out: 512,
+            },
+            auxiliary: vec![mapi_http::AuxBlock {
+                version: 1,
+                kind: 2,
+                data: &[3, 4],
+            }],
+        })
+        .unwrap();
+        let mut request = request("Execute", bytes.clone());
+        request
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_static("unused=1"));
+        request.headers_mut().insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("20"));
+        let response = authenticated_with(request, async |_, check| {
+            let post = check.execute_request()?;
+            assert_eq!(post.uri().path(), "/mapi/emsmdb/");
+            for name in [
+                header::COOKIE,
+                header::TRANSFER_ENCODING,
+                header::CONTENT_LENGTH,
+            ] {
+                assert!(!post.headers().contains_key(name));
+            }
+            assert_eq!(post.into_body().collect().await.unwrap().to_bytes(), bytes);
+            let before = [
+                bounds::RetainedHandle {
+                    handle: 42,
+                    logon: 4,
+                    root: true,
+                },
+                bounds::RetainedHandle {
+                    handle: 43,
+                    logon: 4,
+                    root: false,
+                },
+                bounds::RetainedHandle {
+                    handle: 50,
+                    logon: 5,
+                    root: true,
+                },
+            ];
+            let output = rgb(&[], &[mapi_rop::EMPTY_HANDLE; 3]);
+            let reply = encode(Reply::Execute {
+                error_code: 0,
+                flags: 0,
+                rop_buffer: &output,
+            })?;
+            check
+                .validate(&reply, Some((&before, &before[2..])))
+                .map(|(response, _)| response)
+        })
+        .await;
+        refused(response, 500).await;
     }
 
     #[tokio::test]

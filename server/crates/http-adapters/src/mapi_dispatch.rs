@@ -66,7 +66,6 @@ impl MapiBinding<'_> {
     /// old leases alive. Revocation always wins, even on a failed dispatch.
     pub(crate) async fn dispatch_execute(
         self,
-        request: Request<Body>,
         principal: &MailboxPrincipal,
         current: AuthorityKey,
         execute: impl AsyncFnOnce(
@@ -76,6 +75,7 @@ impl MapiBinding<'_> {
         ) -> Result<Reply<'static>, DispatchError>,
         check: ReplyCheck<'_>,
     ) -> Result<Response<Body>, mapi::Error> {
+        let request = check.execute_request()?;
         let mut session = self.session.lock().await;
         let mut staged = session.stage_execute();
         let admission = Admission {
@@ -111,8 +111,12 @@ impl MapiBinding<'_> {
             .ok_or(mapi::Error::InvalidStatus)?;
         let before = live.retained_handles();
         let after = candidate.retained_handles();
-        let (response, publish) =
-            check.validate(payload, before.as_deref().zip(after.as_deref()))?;
+        let retained = match (before.as_deref(), after.as_deref()) {
+            (Some(before), Some(after)) => Some((before, after)),
+            (None, None) => None,
+            _ => return Err(mapi::Error::InvalidStatus),
+        };
+        let (response, publish) = check.validate(payload, retained)?;
         if publish {
             live.publish_execute(candidate);
         }
