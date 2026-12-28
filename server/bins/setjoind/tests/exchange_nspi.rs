@@ -57,7 +57,7 @@ pub fn handshake(request: impl Fn() -> RequestBuilder) -> [(RequestBuilder, &'st
     const ROW: &[u8] = &[
         0, 0, 0, 0, 0, 0, 0, 0, 0, // success, no STAT
         0xff, 1, 0, 0, 0, 0x1f, 0, 1, 0x30, // row set, display name
-        1, 0, 0, 0, 0, b'A', 0, 0, 0, // one standard row, UTF-16LE
+        1, 0, 0, 0, 0, 1, b'A', 0, 0, 0, // one standard row, HasValue=1, UTF-16LE
         0, 0, 0, 0,
     ];
     const BOUND: &[u8] = &[

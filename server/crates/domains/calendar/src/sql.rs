@@ -485,10 +485,34 @@ pub const DAV_OVERRIDES: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// A bounded REPORT matches effective occurrences, but the resource and ETag
+// belong to the master. Expand the owned calendar once, even for many series.
 pub const DAV_EVENTS: SqlContract = SqlContract {
     id: "calendar.dav.events",
     domain: "calendar",
-    sql: "SELECT to_jsonb(ce)::text FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id JOIN mailboxes mb ON mb.id=c.mailbox_id WHERE ce.calendar_id=$1 AND mb.user_id=$2 AND ce.recurrence_override IS NULL AND (NULLIF($3,'') IS NULL OR ce.end_at>NULLIF($3,'')::timestamptz) AND (NULLIF($4,'') IS NULL OR ce.start_at<NULLIF($4,'')::timestamptz) ORDER BY ce.start_at LIMIT $5",
+    sql: "WITH owned AS ( \
+              SELECT c.id, NULLIF($3,'')::timestamptz AS range_start, \
+                     NULLIF($4,'')::timestamptz AS range_end \
+                FROM calendars c JOIN mailboxes mb ON mb.id = c.mailbox_id \
+               WHERE c.id = $1 AND mb.user_id = $2 \
+          ) \
+          SELECT to_jsonb(ce)::text \
+            FROM owned c JOIN calendar_events ce ON ce.calendar_id = c.id \
+           WHERE ce.recurrence_override IS NULL \
+             AND CASE WHEN c.range_start IS NOT NULL AND c.range_end IS NOT NULL \
+                       AND ce.component_type = 'VEVENT' \
+                       AND (ce.rrule IS NOT NULL OR ce.rdate IS NOT NULL OR ce.exdate IS NOT NULL) \
+                 THEN ce.uid IN ( \
+                     SELECT COALESCE(e.parent_event_uid, e.uid) \
+                       FROM owned cal \
+                       CROSS JOIN LATERAL public.calendar_event_occurrences( \
+                           cal.id, cal.range_start, cal.range_end) o \
+                       JOIN calendar_events e ON e.calendar_id = cal.id AND e.id = o.event_id \
+                 ) \
+                 ELSE (c.range_start IS NULL OR ce.end_at > c.range_start) \
+                  AND (c.range_end IS NULL OR ce.start_at < c.range_end) \
+                 END \
+           ORDER BY ce.start_at LIMIT $5",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -885,3 +909,75 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     DAV_PRIMARY_MAILBOX,
     CALDAV_CREATE_CALENDAR,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::DAV_EVENTS;
+
+    #[tokio::test]
+    async fn dav_range_matches_effective_occurrences() -> Result<(), tokio_postgres::Error> {
+        let Some(dsn) = std::env::var("TEST_DB_DSN").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                !std::env::var("REQUIRE_DB")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                "REQUIRE_DB needs TEST_DB_DSN"
+            );
+            eprintln!("SETJOIN-CALENDAR-DB-SKIP (reason=no-dsn case=dav_range)");
+            return Ok(());
+        };
+        let (mut client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        let tx = client.transaction().await?;
+        tx.batch_execute("SELECT set_config('app.audit_hmac_key', gen_random_uuid()::text, true)")
+            .await?;
+        let account = tx
+            .query_one(
+                "SELECT (a->>'user_id')::bigint, (a->>'mailbox_id')::bigint \
+                 FROM provision_account('owner@dav-' || gen_random_uuid()::text || '.test') a",
+                &[],
+            )
+            .await?;
+        let user: i64 = account.get(0);
+        let mailbox: i64 = account.get(1);
+        let calendar: i64 = tx
+            .query_one(
+                "INSERT INTO calendars (mailbox_id, name) VALUES ($1, 'Range') RETURNING id",
+                &[&mailbox],
+            )
+            .await?
+            .get(0);
+        tx.execute(
+            "INSERT INTO calendar_events \
+                (calendar_id, uid, title, start_at, end_at, rrule, exdate, recurrence_override) \
+             VALUES ($1, 'weekly', 'Master', '2026-12-07 09:00Z', '2026-12-07 10:00Z', \
+                     'FREQ=WEEKLY;COUNT=4', ARRAY['2026-12-28 09:00Z'::timestamptz], NULL), \
+                    ($1, 'weekly', 'Moved', '2026-12-23 09:00Z', '2026-12-23 10:00Z', \
+                     NULL, NULL, '2026-12-14 09:00Z')",
+            &[&calendar],
+        )
+        .await?;
+        let query = tx.prepare_typed(DAV_EVENTS.sql, DAV_EVENTS.params).await?;
+        for (actor, start, end, expected) in [
+            (user, "2026-12-21T00:00Z", "2026-12-22T00:00Z", 1),
+            (user, "2026-12-23T00:00Z", "2026-12-24T00:00Z", 1),
+            (user, "2026-12-21T10:00Z", "2026-12-23T09:00Z", 0),
+            (user, "2026-12-14T00:00Z", "2026-12-15T00:00Z", 0),
+            (user, "2026-12-28T00:00Z", "2026-12-29T00:00Z", 0),
+            (user, "2027-01-04T00:00Z", "2027-01-05T00:00Z", 0),
+            (user, "2026-12-07T00:00Z", "2027-01-01T00:00Z", 1),
+            (user + 1, "2026-12-21T00:00Z", "2026-12-22T00:00Z", 0),
+            (user, "", "", 1),
+        ] {
+            let rows = tx
+                .query(&query, &[&calendar, &actor, &start, &end, &None::<i64>])
+                .await?;
+            assert_eq!(rows.len(), expected, "{start}..{end}");
+            for row in rows {
+                let event: serde_json::Value = serde_json::from_str(row.get(0)).unwrap();
+                assert_eq!(event["title"], "Master");
+                assert!(event["recurrence_override"].is_null());
+            }
+        }
+        tx.rollback().await
+    }
+}

@@ -429,13 +429,20 @@ mod ics {
             last,
         };
         let ids = [range(1)];
-        SyncState::new(
+        let snapshot = SyncState::new(
             scope,
             &[range(cn)],
             if deleted { &[] } else { &ids },
             if deleted { &ids } else { &[] },
         )
-        .expect("valid scoped snapshot")
+        .expect("valid scoped snapshot");
+        if deleted {
+            snapshot
+                .with_confirmed_deletions(&ids)
+                .expect("confirmed deletion of retired item")
+        } else {
+            snapshot
+        }
     }
 
     struct Host {

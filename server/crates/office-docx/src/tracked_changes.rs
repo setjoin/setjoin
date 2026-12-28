@@ -406,7 +406,9 @@ mod tests {
         assert!(xml
             .document_xml
             .contains("<w:delText xml:space=\"preserve\">🦀&amp;"));
-        assert!(xml.document_xml.contains("&lt;w:ins/&gt;\t]]&gt; "));
+        assert!(xml
+            .document_xml
+            .contains(r#"&lt;w:ins/&gt;</w:t><w:tab/><w:t xml:space="preserve">]]&gt; "#));
         assert!(xml.document_xml.contains("A &amp; B &lt;&apos;&quot;&gt;"));
         assert!(xml.comments_extended_xml.contains("w15:done=\"1\""));
         let mut loaded = TrackedChanges::from_ooxml_fragments(&xml)?;

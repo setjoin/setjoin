@@ -199,8 +199,12 @@ async fn denied(request: RequestBuilder, expected: StatusCode) -> Result<(), Box
     assert_eq!(reply.headers()["x-request-id"], "ex13-01");
     if expected == StatusCode::UNAUTHORIZED {
         assert_eq!(
+            reply.headers().get_all("www-authenticate").iter().count(),
+            1
+        );
+        assert_eq!(
             reply.headers()["www-authenticate"],
-            r#"Negotiate, Bearer realm="mailserver""#
+            r#"Bearer realm="mailserver""#
         );
     } else {
         assert!(!reply.headers().contains_key("www-authenticate"));

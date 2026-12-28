@@ -7,7 +7,10 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, StatusCode};
 use setjoin_authz::principals::MailboxPrincipal;
-use setjoin_http_wire::{input::read_body, mapi_http, mapi_rop};
+use setjoin_http_wire::{
+    input::read_body, mapi_freebusy as fb, mapi_http, mapi_rop, mapi_rop_codec as rop,
+    mapi_submit_message::ROP_SUBMIT_MESSAGE,
+};
 
 #[derive(Default)]
 pub struct MapiHttpHandler {
@@ -15,10 +18,11 @@ pub struct MapiHttpHandler {
 }
 
 /// The DN, correlation fields and object handles are untrusted protocol data.
-/// Only Execute carries a decoded RgbIn.
 pub struct ValidatedRequest<'a> {
     pub headers: mapi_http::Headers<'a>,
     pub frame: mapi_http::Frame<'a, mapi_http::Request<'a>>,
+    /// Decoded core ROPs. Property batches and isolated message writes are
+    /// validated separately and dispatched via the original Execute frame.
     pub rops: Option<mapi_rop::RopBuffer<mapi_rop::RopRequest<'a>>>,
 }
 
@@ -95,18 +99,27 @@ async fn authenticated(
         Err(mapi_http::Error::LimitExceeded) => return refusal(StatusCode::PAYLOAD_TOO_LARGE),
         Err(_) => return refusal(StatusCode::BAD_REQUEST),
     };
-    let (rops, max_out) = match &frame.body {
+    let (rops, mailbox_batch, max_out) = match frame.body {
         mapi_http::Request::Execute {
+            flags,
             rop_buffer,
             max_rop_out,
-            ..
         } => {
-            let Ok(rops) = mapi_rop::decode_rgb_in(rop_buffer) else {
-                return refusal(StatusCode::BAD_REQUEST);
-            };
-            (Some(rops), *max_rop_out as usize)
+            let max_out = max_rop_out as usize;
+            match mapi_rop::decode_rgb_in(rop_buffer) {
+                Ok(rops) => (Some(rops), None, max_out),
+                Err(mapi_rop::RopError::UnknownOpcode(
+                    rop::ROP_GET_PROPERTIES_SPECIFIC | CREATE_MESSAGE | ROP_SUBMIT_MESSAGE,
+                )) => {
+                    let Some(batch) = MailboxBatch::decode(rop_buffer, flags) else {
+                        return refusal(StatusCode::BAD_REQUEST);
+                    };
+                    (None, Some(batch), max_out)
+                }
+                Err(_) => return refusal(StatusCode::BAD_REQUEST),
+            }
         }
-        _ => (None, 0),
+        _ => (None, None, 0),
     };
     let Ok(reply) = dispatch(ValidatedRequest {
         headers,
@@ -126,11 +139,17 @@ async fn authenticated(
         ..
     } = parsed.body
     {
-        if rop_buffer.len() > max_out
-            || ((error_code == 0 || !rop_buffer.is_empty())
-                && mapi_rop::decode_rgb_out(rop_buffer).is_err())
-        {
+        if rop_buffer.len() > max_out {
             return refusal(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        if error_code == 0 || !rop_buffer.is_empty() {
+            let valid = match mailbox_batch {
+                Some(batch) => batch.check_reply(rop_buffer).is_some(),
+                None => mapi_rop::decode_rgb_out(rop_buffer).is_ok(),
+            };
+            if !valid {
+                return refusal(StatusCode::INTERNAL_SERVER_ERROR);
+            }
         }
     }
     // A completed operation has no intermediate PROCESSING records.
@@ -138,6 +157,239 @@ async fn authenticated(
         StatusCode::OK,
         [b"DONE\r\n\r\n".as_slice(), &reply].concat(),
     )
+}
+
+const CREATE_MESSAGE: u8 = 0x06;
+
+// These operations are outside mapi_rop::RopCode. Keep the request schema
+// through dispatch because property rows omit their types and message writes
+// have different handle effects. EMSMDB still resolves and authorizes handles.
+struct MailboxBatch<'a> {
+    handles: Vec<u32>,
+    operation: MailboxOperation<'a>,
+}
+
+enum MailboxOperation<'a> {
+    Properties(Vec<rop::Request<'a>>),
+    Write { opcode: u8, index: u8 },
+}
+
+// parse_request/parse_response already checked RPC sizes and LAST placement.
+// Like the core decoder, accept only a single plain final block.
+fn mailbox_buffer(rgb: &[u8]) -> Option<(&[u8], Vec<u32>)> {
+    let (header, payload) = rgb.split_first_chunk::<8>()?;
+    if !header.starts_with(&[0, 0, 4, 0]) || payload.len() > mapi_rop::MAX_BUFFER_SIZE {
+        return None;
+    }
+    let (size, rest) = payload.split_first_chunk::<2>()?;
+    let list_len = usize::from(u16::from_le_bytes(*size)).checked_sub(2)?;
+    let (list, table) = rest.split_at_checked(list_len)?;
+    let (entries, trailing) = table.as_chunks::<4>();
+    if !trailing.is_empty() || entries.len() > mapi_rop::MAX_HANDLES {
+        return None;
+    }
+    Some((
+        list,
+        entries.iter().copied().map(u32::from_le_bytes).collect(),
+    ))
+}
+
+impl<'a> MailboxBatch<'a> {
+    fn decode(rgb: &'a [u8], flags: u32) -> Option<Self> {
+        let (list, handles) = mailbox_buffer(rgb)?;
+        let assigned = |index: u8| {
+            handles
+                .get(usize::from(index))
+                .is_some_and(|&h| h != mapi_rop::EMPTY_HANDLE)
+        };
+        // StoreCall accepts exactly one write, with no associated-message
+        // or submission flags. Never admit a valid prefix of a longer list.
+        let operation = match list {
+            [CREATE_MESSAGE, _, input, output, _, _, folder @ .., 0]
+                if flags == 0
+                    && assigned(*input)
+                    && handles.get(usize::from(*output)) == Some(&mapi_rop::EMPTY_HANDLE)
+                    && u64::from_le_bytes(folder.try_into().ok()?) != 0 =>
+            {
+                MailboxOperation::Write {
+                    opcode: CREATE_MESSAGE,
+                    index: *output,
+                }
+            }
+            [ROP_SUBMIT_MESSAGE, _, input, 0] if flags == 0 && assigned(*input) => {
+                MailboxOperation::Write {
+                    opcode: ROP_SUBMIT_MESSAGE,
+                    index: *input,
+                }
+            }
+            _ => {
+                let requests = rop::decode_requests(list).ok()?;
+                let mut available: Vec<_> = handles
+                    .iter()
+                    .map(|&h| h != mapi_rop::EMPTY_HANDLE)
+                    .collect();
+                for request in &requests {
+                    let (input, output) = property_slots(request);
+                    if let Some(index) = input {
+                        if !*available.get(index)? {
+                            return None;
+                        }
+                    }
+                    if let Some(index) = output {
+                        if std::mem::replace(available.get_mut(index)?, true) {
+                            return None;
+                        }
+                    }
+                }
+                MailboxOperation::Properties(requests)
+            }
+        };
+        Some(Self { handles, operation })
+    }
+
+    fn check_reply(self, rgb: &[u8]) -> Option<()> {
+        let (list, handles) = mailbox_buffer(rgb)?;
+        let mut expected = self.handles;
+        if handles.len() != expected.len() {
+            return None;
+        }
+        match self.operation {
+            MailboxOperation::Properties(requests) => {
+                let replies = match rop::decode_responses(list, &requests) {
+                    Ok(replies) => replies,
+                    Err(rop::Error::UnsupportedPropertyType(_)) if expected == handles => {
+                        return check_free_busy(&requests, list);
+                    }
+                    Err(_) => return None,
+                };
+                for (request, reply) in requests.iter().zip(replies) {
+                    if matches!(
+                        reply,
+                        rop::Response::Failure(_) | rop::Response::WrongServer { .. }
+                    ) {
+                        continue;
+                    }
+                    // A failed producer cannot supply a later successful read.
+                    let (input, output) = property_slots(request);
+                    if let Some(index) = input {
+                        if *expected.get(index)? == mapi_rop::EMPTY_HANDLE {
+                            return None;
+                        }
+                    }
+                    if let Some(index) = output {
+                        assign_handle(&mut expected, &handles, index)?;
+                    }
+                }
+            }
+            MailboxOperation::Write { opcode, index } => {
+                let rest = list.strip_prefix(&[opcode, index])?;
+                let (result, data) = rest.split_first_chunk::<4>()?;
+                if u32::from_le_bytes(*result) != 0 {
+                    return (data.is_empty() && handles == expected).then_some(());
+                }
+                if opcode == CREATE_MESSAGE {
+                    let mid = data.strip_prefix(&[1])?;
+                    if u64::from_le_bytes(mid.try_into().ok()?) == 0 {
+                        return None;
+                    }
+                    assign_handle(&mut expected, &handles, usize::from(index))?;
+                } else {
+                    // Submission retires the selected draft and any aliases.
+                    if !data.is_empty()
+                        || *handles.get(usize::from(index))? != mapi_rop::EMPTY_HANDLE
+                    {
+                        return None;
+                    }
+                    return handles
+                        .iter()
+                        .zip(expected)
+                        .all(|(&new, old)| new == old || new == mapi_rop::EMPTY_HANDLE)
+                        .then_some(());
+                }
+            }
+        }
+        (handles == expected).then_some(())
+    }
+}
+
+fn property_slots(request: &rop::Request<'_>) -> (Option<usize>, Option<usize>) {
+    match *request {
+        rop::Request::Logon {
+            output_handle_index,
+            ..
+        } => (None, Some(output_handle_index.into())),
+        rop::Request::OpenFolder {
+            input_handle_index,
+            output_handle_index,
+            ..
+        } => (
+            Some(input_handle_index.into()),
+            Some(output_handle_index.into()),
+        ),
+        rop::Request::GetPropertiesSpecific {
+            input_handle_index, ..
+        } => (Some(input_handle_index.into()), None),
+    }
+}
+
+fn assign_handle(expected: &mut [u32], handles: &[u32], index: usize) -> Option<()> {
+    let handle = *handles.get(index)?;
+    if handle == 0 || handle == mapi_rop::EMPTY_HANDLE || expected.contains(&handle) {
+        return None;
+    }
+    *expected.get_mut(index)? = handle;
+    Some(())
+}
+
+// The mailbox adapter encodes paired schedule properties as a standard
+// multivalue row, outside the scalar types in mapi_rop_codec.
+fn check_free_busy(requests: &[rop::Request<'_>], list: &[u8]) -> Option<()> {
+    let [rop::Request::GetPropertiesSpecific {
+        input_handle_index,
+        property_tags,
+        ..
+    }] = requests
+    else {
+        return None;
+    };
+    let [months, events] = property_tags.as_slice() else {
+        return None;
+    };
+    let tag = |t: &rop::PropertyTag| (u32::from(t.property_id) << 16) | u32::from(t.property_type);
+    let row = list.strip_prefix(&[
+        rop::ROP_GET_PROPERTIES_SPECIFIC,
+        *input_handle_index,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ])?;
+    let (count, rest) = row.split_first_chunk::<4>()?;
+    let n = usize::try_from(u32::from_le_bytes(*count)).ok()?;
+    if n > fb::MAX_BLOCKS {
+        return None;
+    }
+    let (values, rest) = rest.split_at_checked(4 * n)?;
+    let mut rest = rest.strip_prefix(count)?;
+    let mut blocks = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (size, data) = rest.split_first_chunk::<2>()?;
+        let (block, tail) = data.split_at_checked(usize::from(u16::from_le_bytes(*size)))?;
+        blocks.push(block.to_vec());
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    fb::decode(&fb::EncodedFreeBusy {
+        months_tag: tag(months),
+        months: values.to_vec(),
+        events_tag: tag(events),
+        events: blocks,
+    })
+    .ok()?;
+    Some(())
 }
 
 pub(crate) fn refusal(status: StatusCode) -> Response<Body> {
@@ -315,6 +567,133 @@ mod tests {
             body,
             auxiliary: vec![],
         })
+    }
+
+    fn rgb(list: &[u8], handles: &[u32]) -> Vec<u8> {
+        let rop_size = u16::try_from(2 + list.len()).unwrap();
+        let size = rop_size + u16::try_from(4 * handles.len()).unwrap();
+        let mut rgb = vec![0, 0, 4, 0];
+        for word in [size, size, rop_size] {
+            rgb.extend(word.to_le_bytes());
+        }
+        rgb.extend_from_slice(list);
+        rgb.extend(handles.iter().copied().flat_map(u32::to_le_bytes));
+        rgb
+    }
+
+    fn mailbox_request(input: &[u8], max_rop_out: u32) -> Request<Body> {
+        let bytes = mapi_http::encode_request(&Frame {
+            body: mapi_http::Request::Execute {
+                flags: 0,
+                rop_buffer: input,
+                max_rop_out,
+            },
+            auxiliary: vec![],
+        })
+        .unwrap();
+        request("Execute", bytes)
+    }
+
+    async fn exchange(input: &[u8], output: &[u8], max_out: u32) -> Response<Body> {
+        authenticated(mailbox_request(input, max_out), async |op| {
+            assert!(matches!(
+                op.frame.body,
+                mapi_http::Request::Execute { rop_buffer, .. } if rop_buffer == input
+            ));
+            encode(Reply::Execute {
+                error_code: 0,
+                flags: 0,
+                rop_buffer: output,
+            })
+        })
+        .await
+    }
+
+    const GET: &[u8] = &[7, 4, 0, 0, 0, 1, 0, 1, 0, 3, 0, 1, 0x36];
+    const ROW: &[u8] = &[7, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0];
+    const CREATE: &[u8] = &[6, 4, 0, 1, 0xe4, 4, 9, 0, 0, 0, 0, 0, 0, 0, 0];
+    const CREATED: &[u8] = &[6, 1, 0, 0, 0, 0, 1, 11, 0, 0, 0, 0, 0, 0, 0];
+    const SUBMIT: &[u8] = &[0x32, 4, 0, 0];
+    const SUBMITTED: &[u8] = &[0x32, 0, 0, 0, 0, 0];
+
+    #[tokio::test]
+    async fn execute_forwards_mailbox_rops_and_checks_the_reply_budget() {
+        let empty = mapi_rop::EMPTY_HANDLE;
+        for (input, output) in [
+            (rgb(GET, &[42]), rgb(ROW, &[42])),
+            (rgb(CREATE, &[42, empty]), rgb(CREATED, &[42, 43])),
+            (rgb(SUBMIT, &[43]), rgb(SUBMITTED, &[empty])),
+        ] {
+            let limit = output.len() as u32;
+            let body = completed(exchange(&input, &output, limit).await).await;
+            let frame = mapi_http::parse_response(mapi_http::RequestType::Execute, &body).unwrap();
+            assert!(
+                matches!(frame.body, Reply::Execute { rop_buffer, .. } if rop_buffer == output)
+            );
+            refused(exchange(&input, &output, limit - 1).await, 500).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn property_reads_can_depend_on_a_successful_logon() {
+        let mut logon = vec![0xfe, 4, 0];
+        logon.extend([0; 11]); // public logon, no ESSDN
+        logon.extend_from_slice(GET);
+        let input = rgb(&logon, &[mapi_rop::EMPTY_HANDLE]);
+        let mut reply = vec![0xfe, 0, 0, 0, 0, 0];
+        reply.extend([0; 1 + 13 * 8 + 2 + 16 + 16]);
+        reply.extend_from_slice(ROW);
+        completed(exchange(&input, &rgb(&reply, &[42]), 512).await).await;
+
+        let failed = [&[0xfe, 0, 1, 0, 0, 0][..], ROW].concat();
+        refused(exchange(&input, &rgb(&failed, &[42]), 512).await, 500).await;
+    }
+
+    #[tokio::test]
+    async fn free_busy_property_rows_require_paired_months_and_events() {
+        let get = [
+            7, 4, 0, 0, 0, 1, 0, 2, 0, 3, 0x10, 0x53, 0x68, 2, 0x11, 0x54, 0x68,
+        ];
+        let input = rgb(&get, &[42]);
+        let mut row = vec![7, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        row.extend(fb::pack_year_month(2026, 12).unwrap().to_le_bytes());
+        row.extend([1, 0, 0, 0, 4, 0, 15, 0, 60, 0]);
+        completed(exchange(&input, &rgb(&row, &[42]), 512).await).await;
+        row[15] = 2;
+        refused(exchange(&input, &rgb(&row, &[42]), 512).await, 500).await;
+    }
+
+    #[tokio::test]
+    async fn malformed_mailbox_rops_stop_before_dispatch() {
+        let empty = mapi_rop::EMPTY_HANDLE;
+        for input in [
+            rgb(&GET[..GET.len() - 1], &[42]),
+            rgb(GET, &[empty]),
+            rgb(CREATE, &[42]),
+            rgb(CREATE, &[42, 43]),
+            rgb(&[CREATE, SUBMIT].concat(), &[42, empty]),
+            rgb(SUBMIT, &[empty]),
+            rgb(&[0x32, 4, 0, 1], &[43]),
+            rgb(&[0x33, 4, 0, 0], &[43]),
+        ] {
+            reject(mailbox_request(&input, 512), 400).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mailbox_replies_must_match_the_request_and_handle_table() {
+        let empty = mapi_rop::EMPTY_HANDLE;
+        for (input, output) in [
+            (rgb(GET, &[42]), rgb(&ROW[..ROW.len() - 1], &[42])),
+            (rgb(GET, &[42]), rgb(ROW, &[43])),
+            (rgb(GET, &[42]), rgb(SUBMITTED, &[empty])),
+            (rgb(CREATE, &[42, empty]), rgb(CREATED, &[42, empty])),
+            (rgb(CREATE, &[42, empty]), rgb(&CREATED[..7], &[42, 43])),
+            (rgb(SUBMIT, &[43]), rgb(SUBMITTED, &[43])),
+            (rgb(SUBMIT, &[43]), rgb(&[0x32, 1, 0, 0, 0, 0], &[empty])),
+        ] {
+            refused(exchange(&input, &output, 512).await, 500).await;
+        }
     }
 
     #[tokio::test]
