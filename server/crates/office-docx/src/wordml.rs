@@ -448,12 +448,8 @@ fn parse_run(
             }
         } else if is_wml(child, "t") {
             parse_text_node(xml, child, &location, &mut items, reasons);
-        } else if is_wml(child, "tab") {
-            reject_attributes(xml, child, &location, reasons);
-            items.push(RunItem::Tab);
-        } else if is_wml(child, "br") || is_wml(child, "cr") {
-            reject_attributes(xml, child, &location, reasons);
-            items.push(RunItem::Break);
+        } else if is_wml(child, "tab") || is_wml(child, "br") || is_wml(child, "cr") {
+            parse_whitespace_node(xml, child, &location, &mut items, reasons);
         } else {
             push_child_reason(reasons, &location, xml, child);
         }
@@ -564,10 +560,11 @@ fn effective_xml_space<'a, 'input>(node: Node<'a, 'input>) -> Option<&'a str> {
     None
 }
 
-fn reject_attributes(
+fn parse_whitespace_node(
     xml: &str,
     node: Node<'_, '_>,
     location: &str,
+    items: &mut Vec<RunItem>,
     reasons: &mut Vec<ReadOnlyReason>,
 ) {
     if node.attributes().next().is_some() {
@@ -578,15 +575,34 @@ fn reject_attributes(
                 raw_qname(xml, node)
             )),
         );
+        return;
     }
+    if node.has_children() {
+        push_reason(
+            reasons,
+            ReadOnlyReason::UnsupportedStructure(format!(
+                "{location}/{}: whitespace nodes must be empty",
+                raw_qname(xml, node)
+            )),
+        );
+        return;
+    }
+    items.push(if is_wml(node, "tab") {
+        RunItem::Tab
+    } else {
+        RunItem::Break
+    });
 }
 
+/// Formatting only. Readers that emit or measure content need the visibility
+/// flag from `parse_run_properties` as well.
 pub(crate) fn parse_run_style(rpr: Node<'_, '_>) -> RunStyle {
     parse_run_properties(rpr).0
 }
 
-/// Explicit formatting and direct w:vanish, which RunStyle cannot represent.
-fn parse_run_properties(rpr: Node<'_, '_>) -> (RunStyle, bool) {
+/// Parse a direct `w:rPr` into (style, hidden). A hidden run still requires
+/// validation and XML preservation, but contributes no text, tabs or breaks.
+pub(crate) fn parse_run_properties(rpr: Node<'_, '_>) -> (RunStyle, bool) {
     let mut style = RunStyle::default();
     let mut hidden = false;
     for child in rpr.children().filter(Node::is_element) {
@@ -832,6 +848,59 @@ mod tests {
             r#"<w:document xmlns:w="{WML_NS}"><w:body><w:p>{runs}</w:p></w:body></w:document>"#
         );
         parse_document_xml(&xml).expect("valid document XML")
+    }
+
+    #[test]
+    fn whitespace_nodes_with_any_child_are_read_only() {
+        for name in ["tab", "br", "cr"] {
+            for child in ["<w:t>note</w:t>", "text", " ", "<!--note-->", "<?note?>"] {
+                let run = format!("<w:r><w:{name}>{child}</w:{name}></w:r>");
+                let parsed = parse_runs(&run);
+                assert!(parsed.editable.is_none(), "{run}");
+                assert!(
+                    matches!(
+                        parsed.reasons.as_slice(),
+                        [ReadOnlyReason::UnsupportedStructure(detail)]
+                            if detail.contains(&format!("/w:{name}:"))
+                    ),
+                    "{run}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_whitespace_nodes_keep_their_text_and_reject_attributes() {
+        let parsed = parse_runs(
+            "<w:r><w:tab/><w:br/><w:cr/><w:tab></w:tab><w:br></w:br><w:cr></w:cr></w:r>",
+        );
+        let doc = parsed.editable.expect("empty whitespace nodes");
+        assert_eq!(doc.paragraphs[0].text(), "\t\n\n\t\n\n");
+
+        for name in ["tab", "br", "cr"] {
+            let parsed = parse_runs(&format!("<w:r><w:{name} w:type='page'/></w:r>"));
+            assert!(parsed.editable.is_none());
+            assert!(matches!(
+                parsed.reasons.as_slice(),
+                [ReadOnlyReason::UnsupportedProperty(_)]
+            ));
+        }
+    }
+
+    #[test]
+    fn shared_run_properties_report_direct_visibility_alongside_style() {
+        for (properties, hidden) in [
+            ("<w:vanish/>", true),
+            ("<w:vanish w:val='off'/>", false),
+            ("<w:vanish/><w:vanish w:val='0'/>", true),
+            ("<x:vanish xmlns:x='urn:other'/>", false),
+        ] {
+            let xml = format!("<w:rPr xmlns:w='{WML_NS}'><w:b/>{properties}</w:rPr>");
+            let doc = parse_xml(DOCUMENT_PART, &xml).expect("run properties");
+            let (style, actual_hidden) = parse_run_properties(doc.root_element());
+            assert!(style.bold);
+            assert_eq!(actual_hidden, hidden, "{properties}");
+        }
     }
 
     #[test]
