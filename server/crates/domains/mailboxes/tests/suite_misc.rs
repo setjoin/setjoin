@@ -35,3 +35,6 @@ mod exchange_t08_mailbox_reconcile_e2e;
 
 #[path = "exchange_t09_post_cutover_recovery_e2e.rs"]
 mod exchange_t09_post_cutover_recovery_e2e;
+
+#[path = "ext_a12_legacy_profile_cache_e2e.rs"]
+mod ext_a12_legacy_profile_cache_e2e;
