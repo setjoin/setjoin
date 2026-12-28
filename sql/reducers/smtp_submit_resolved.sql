@@ -4,16 +4,19 @@ CREATE OR REPLACE FUNCTION public.smtp_submit_resolved(
   p_body_text text, p_body_html text, p_size bigint, p_has_attachments boolean,
   p_envelope jsonb, p_mode text, p_header_from text, p_actor_email text, p_mail_grant text
 ) RETURNS TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean) LANGUAGE plpgsql SECURITY INVOKER
-SET search_path = pg_catalog, public AS $$
+SET search_path = pg_catalog, public, pg_temp SET app.smtp_submission_phase = 'dispatch' AS $$
 DECLARE
+  v_plan jsonb;
   v_identity jsonb;
   v_sent bigint;
   v_to jsonb;
   v_cc jsonb;
   v_bcc jsonb;
 BEGIN
+  v_plan := public.smtp_submission_reserve(
+    p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope,p_raw_ref);
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_selector,p_mode,true);
-  IF p_mode NOT IN ('send_as','send_on_behalf')
+  IF p_mode IS NULL OR p_mode NOT IN ('send_as','send_on_behalf')
       OR lower(v_identity->>'wire_from') IS DISTINCT FROM lower(p_header_from)
       OR (p_mode='send_as' AND v_identity->>'grant_instance' IS DISTINCT FROM p_mail_grant)
       OR (p_mode='send_on_behalf' AND v_identity->>'sender_addr' IS DISTINCT FROM p_actor_email) THEN
@@ -41,6 +44,11 @@ BEGIN
     v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references,p_body_text,p_body_html,
     p_size,p_has_attachments,NULL,false,false,NULL,NULL,p_mode,jsonb_build_object('authority',v_identity,
       'prepared_wire',encode(sha256(convert_to(p_raw_ref,'UTF8')),'hex')));
+  IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope)
+     IS DISTINCT FROM v_plan THEN
+    RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
+  END IF;
+  PERFORM set_config('app.smtp_submission_reservation','',true);
   IF v_sent IS NULL THEN
     RETURN QUERY SELECT NULL::bigint,NULL::bigint,NULL::bigint,false;
   ELSE

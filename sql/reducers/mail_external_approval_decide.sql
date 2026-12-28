@@ -27,6 +27,10 @@ DECLARE
   v_ordinal bigint;
   v_origin text;
   v_previous_request text;
+  v_plan jsonb;
+  v_envelope jsonb;
+  v_mode text;
+  v_mailbox_id bigint;
 BEGIN
   -- Preserve consumer mismatch semantics without letting an app session
   -- apply a real mail decision outside the worker transaction.
@@ -59,6 +63,24 @@ BEGIN
         || COALESCE(v_p->'p_cc_addrs','[]'::jsonb)
         || COALESCE(v_p->'p_bcc_addrs','[]'::jsonb));
     v_origin := v_p->>'p_webhook_origin';
+    IF v_origin='smtp_submission' THEN
+      -- The approved payload supplies the actual destinations. Publication
+      -- ordinals can differ, and an encrypted replay uses the saved verdict.
+      v_mode := COALESCE(v_p#>>'{authority,mode}','owner');
+      v_mailbox_id := (v_p->>'p_mailbox_id')::bigint;
+      SELECT jsonb_agg(addr->>'email' ORDER BY n) INTO v_envelope
+        FROM jsonb_array_elements(CASE WHEN (v_p->>'p_is_encrypted')::boolean
+                 AND v_p#>'{evidence,effective}' IS NOT NULL THEN
+               (v_p#>'{evidence,effective,to_addrs}') || (v_p#>'{evidence,effective,cc_addrs}') ||
+               (v_p#>'{evidence,effective,bcc_addrs}')
+             ELSE (v_p->'p_to_addrs') || (v_p->'p_cc_addrs') || (v_p->'p_bcc_addrs') END)
+             WITH ORDINALITY AS recipients(addr,n);
+      -- approval_decide already owns the request. Contention and fence
+      -- errors escape the authority handler and undo the decision itself.
+      PERFORM set_config('app.smtp_submission_phase','replay',true);
+      v_plan := public.smtp_submission_reserve(v_submitter,v_mailbox_id,v_p->>'p_from_addr',
+        v_mode,v_envelope,v_p->>'p_raw_ref');
+    END IF;
     PERFORM set_config('app.webhook_origin',COALESCE(v_origin,''),true);
     PERFORM set_config('app.webhook_envelope_rcpts',v_rcpts::text,true);
     -- Pass only the row handle. send() checks the approved row and original
@@ -118,6 +140,14 @@ BEGIN
       (v_p->>'p_source_message_id')::bigint,
       (v_p->>'p_source_received_at')::timestamptz
     );
+    END IF;
+    IF v_origin='smtp_submission' THEN
+      IF public.smtp_submission_plan(v_submitter,v_mailbox_id,v_p->>'p_from_addr',v_mode,v_envelope)
+         IS DISTINCT FROM v_plan THEN
+        RAISE serialization_failure USING MESSAGE='SMTP approval routing changed';
+      END IF;
+      PERFORM set_config('app.smtp_submission_reservation','',true);
+      PERFORM set_config('app.smtp_submission_phase','',true);
     END IF;
     PERFORM set_config('app.mail_approval_request_id',COALESCE(v_previous_request,''),true);
 

@@ -25,8 +25,9 @@ CREATE OR REPLACE FUNCTION smtp_submission_send(
   subject_mailbox_id bigint,
   publication_enrolled boolean
 ) LANGUAGE plpgsql VOLATILE SECURITY INVOKER
-SET search_path = pg_catalog, public AS $$
+SET search_path = pg_catalog, public, pg_temp SET app.smtp_submission_phase = 'dispatch' AS $$
 DECLARE
+  v_plan jsonb;
   v_message_id bigint;
   v_to jsonb;
   v_cc jsonb;
@@ -38,17 +39,9 @@ DECLARE
   v_subject_mailbox_id bigint;
   v_enrolled boolean := false;
 BEGIN
-  IF jsonb_typeof(p_envelope_rcpts) IS DISTINCT FROM 'array' OR p_envelope_rcpts='[]'::jsonb THEN
-    RAISE EXCEPTION 'SMTP submission requires envelope recipients'
-      USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
-  END IF;
-  IF EXISTS (
-    SELECT 1 FROM jsonb_array_elements(p_envelope_rcpts) AS r(addr)
-    WHERE jsonb_typeof(addr)<>'string' OR btrim(addr #>> '{}') !~ '^[^@[:space:]]+@[^@[:space:]]+$'
-  ) THEN
-    RAISE EXCEPTION 'Invalid recipients'
-      USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
-  END IF;
+  -- NULL retains the short overload's existing owner/delegation selection.
+  v_plan := public.smtp_submission_reserve(
+    p_user_id,p_mailbox_id,p_from_addr,NULL,p_envelope_rcpts,p_raw_ref);
 
   -- Only RCPT TO authorizes delivery. Keep the first envelope spelling and
   -- use headers for display names and visibility, preferring To over Cc.
@@ -81,6 +74,11 @@ BEGIN
     v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references_hdr,
     p_body_text,p_body_html,p_size_bytes,p_has_attachments,p_send_at);
 
+  IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_from_addr,NULL,p_envelope_rcpts)
+     IS DISTINCT FROM v_plan THEN
+    RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
+  END IF;
+  PERFORM set_config('app.smtp_submission_reservation','',true);
   IF v_message_id IS NULL THEN
     RETURN QUERY SELECT NULL::bigint,NULL::bigint,NULL::bigint,false;
     RETURN;

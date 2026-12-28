@@ -71,6 +71,7 @@ DECLARE
   v_member_copy     jsonb;
   v_leaves          jsonb[] := '{}';
   v_discard_rule_id bigint;
+  v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
 BEGIN
   IF current_user <> 'setjoin_worker' AND NOT public.rls_caller_is_privileged() THEN
     RAISE insufficient_privilege USING MESSAGE='Delivery worker required';
@@ -104,6 +105,21 @@ BEGIN
   IF v_mailbox.id IS NULL THEN
     RAISE EXCEPTION 'no mailbox for %', p_rcpt_addr
       USING ERRCODE = 'BZ007', HINT = jsonb_build_object('type', 'no_mailbox', 'rcpt', p_rcpt_addr)::TEXT;
+  END IF;
+
+  -- Check group roots as well as leaves, before recursion or a row lock.
+  -- A changed binding is a transaction retry, never a skippable BZ007.
+  IF v_smtp THEN
+    PERFORM public.smtp_submission_assert_target(v_mailbox.domain_id,v_mailbox.id);
+    IF NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements(
+        current_setting('app.smtp_submission_reservation')::jsonb->'routes') r
+       WHERE (r->>'mailbox_id')::bigint=v_mailbox.id
+         AND lower(r->>'addr')=lower(p_rcpt_addr) AND r->>'sender'=lower(p_from_addr)
+         AND (r->>'member')::bigint IS NOT DISTINCT FROM p_expected_member
+    ) THEN
+      RAISE serialization_failure USING MESSAGE='SMTP delivery route changed';
+    END IF;
   END IF;
 
   -- Cycle guard: abort if recursion depth exceeds 10 (max nested groups).
@@ -467,6 +483,12 @@ BEGIN
           v_reply_html := COALESCE(v_vacation.body_external_html, v_vacation.body_external);
         END IF;
 
+        -- Claim before recursion so two local auto-responders cannot keep
+        -- sending to one another. A failed send rolls back the claim too.
+        INSERT INTO vacation_replies (sender_email, mailbox_id, vacation_start, replied_at)
+        VALUES (lower(p_from_addr), v_mailbox.id, COALESCE(v_vacation.start_date, CURRENT_DATE), now())
+        ON CONFLICT (sender_email, mailbox_id, vacation_start) DO UPDATE SET replied_at = now();
+
         PERFORM send(
           NULL, v_mailbox.id, 'internal://vacation-reply',
           '<vacation-' || v_mailbox.id || '-' || extract(epoch from now())::bigint || '@mailserver>',
@@ -479,10 +501,6 @@ BEGIN
           v_reply_html,
           0, FALSE, NULL
         );
-
-        INSERT INTO vacation_replies (sender_email, mailbox_id, vacation_start, replied_at)
-        VALUES (lower(p_from_addr), v_mailbox.id, COALESCE(v_vacation.start_date, CURRENT_DATE), now())
-        ON CONFLICT (sender_email, mailbox_id, vacation_start) DO UPDATE SET replied_at = now();
       END IF;
     END IF;
   END IF;
@@ -503,6 +521,11 @@ BEGIN
     RAISE serialization_failure USING MESSAGE='Delivery result and message presence disagree';
   END IF;
   IF v_discard_rule_id IS NULL THEN
+    IF v_smtp THEN
+      PERFORM set_config('app.smtp_submission_writes',
+        (current_setting('app.smtp_submission_writes')::jsonb || jsonb_build_object(
+          'mailbox_id',v_mailbox.id,'message_id',v_message_id,'received_at',v_received_at))::text,true);
+    END IF;
     PERFORM notify_state_change(v_mailbox.id, v_folder_id, v_message_id, 'created');
 
     -- 14. Push intent (QoL #9): enqueue for the mail-push worker when the feature is

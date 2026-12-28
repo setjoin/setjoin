@@ -44,6 +44,9 @@ DECLARE
   v_sent_folder   BIGINT;
   v_sent_bytes    BIGINT;
   v_sent_exists   BOOLEAN := TRUE;
+  v_smtp          boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_sent_at       timestamptz;
+  v_discard_rule_id bigint;
   v_message_id    BIGINT;
   v_rcpts         TEXT[];
   v_rcpt          TEXT;
@@ -60,14 +63,25 @@ DECLARE
   v_dlp_violation RECORD;
   v_prev_timeout  TEXT := current_setting('statement_timeout', true);
 BEGIN
-  IF p_user_id IS NOT NULL THEN
-    PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
-    IF NOT FOUND THEN
-      RAISE EXCEPTION 'User unavailable' USING ERRCODE='BZ002';
+  IF v_smtp THEN
+    IF p_user_id IS NOT NULL THEN
+      PERFORM public.mail_submit_identity(p_user_id,p_mailbox_id,p_from_addr,NULL,true);
+    ELSE
+      -- A nested vacation send has no actor and must reuse the reservation.
+      PERFORM public.smtp_submission_assert_target(
+        (SELECT domain_id FROM public.mailboxes WHERE id=p_mailbox_id AND email=p_from_addr),
+        p_mailbox_id);
     END IF;
+  ELSE
+    IF p_user_id IS NOT NULL THEN
+      PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'User unavailable' USING ERRCODE='BZ002';
+      END IF;
+    END IF;
+    PERFORM 1 FROM mailboxes mb WHERE mb.id=p_mailbox_id
+       OR (mb.user_id=p_user_id AND mb.is_primary) ORDER BY mb.id FOR UPDATE;
   END IF;
-  PERFORM 1 FROM mailboxes mb WHERE mb.id=p_mailbox_id
-     OR (mb.user_id=p_user_id AND mb.is_primary) ORDER BY mb.id FOR UPDATE;
   SELECT mb.* INTO v_mailbox FROM mailboxes mb
   WHERE mb.id = p_mailbox_id AND mb.enabled = TRUE AND public.mailbox_lifecycle_access_allowed(mb.id)
   FOR UPDATE;
@@ -152,6 +166,15 @@ BEGIN
     ELSIF p_source_message_id IS NULL AND current_setting('app.webhook_origin', true) = 'smtp_submission' THEN
       SELECT id, received_at, thread_id INTO v_parent_id, v_parent_at, v_parent_thread
         FROM public.resolve_reply_parent(p_mailbox_id, jsonb_build_array(p_in_reply_to));
+    END IF;
+  END IF;
+
+  IF v_smtp AND v_parent_id IS NOT NULL THEN
+    PERFORM 1 FROM public.messages m WHERE m.mailbox_id=p_mailbox_id
+      AND m.id=v_parent_id AND m.received_at=v_parent_at AND NOT m.is_deleted
+      ORDER BY m.mailbox_id,m.id,m.received_at FOR UPDATE NOWAIT;
+    IF NOT FOUND THEN
+      RAISE serialization_failure USING MESSAGE='SMTP reply parent changed';
     END IF;
   END IF;
 
@@ -387,7 +410,7 @@ BEGIN
     -- sender's own copy (encrypt-to-self). Same flag that nulled the body above.
     CASE WHEN p_is_encrypted THEN 'smime-encrypted' ELSE NULL END,
     v_mailbox.litigation_hold, now()
-  RETURNING id, size_bytes INTO v_message_id, v_sent_bytes;
+  RETURNING id, size_bytes, received_at INTO v_message_id, v_sent_bytes, v_sent_at;
 
   -- 4a. Add Sent tag (trigger handles location exclusivity and counters)
   PERFORM tag_message(v_message_id, now()::TIMESTAMPTZ, 'Sent', p_mailbox_id, 'send', TRUE);
@@ -397,7 +420,8 @@ BEGIN
   -- EXCEPTION rolls back the entire submission (Sent insert + quota bump +
   -- queue insert) — the user never sees a sent copy that never actually went out.
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
-    PERFORM apply_rules(v_message_id, now()::TIMESTAMPTZ, p_mailbox_id, 'outbound');
+    v_discard_rule_id := public.apply_rules_result(
+      v_message_id, v_sent_at, p_mailbox_id, 'outbound', FALSE, NULL, NULL, NULL);
     PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
 
     -- 5.2 Re-read rule-mutated recipient/body columns. apply_action has no
@@ -418,6 +442,17 @@ BEGIN
       -- A discard action removed the copy before it consumed storage.
       v_sent_exists := FALSE;
       v_sent_bytes := 0;
+    END IF;
+  END IF;
+
+  IF v_smtp THEN
+    IF v_sent_exists IS DISTINCT FROM (v_discard_rule_id IS NULL) THEN
+      RAISE serialization_failure USING MESSAGE='SMTP Sent result and message presence disagree';
+    END IF;
+    IF v_sent_exists THEN
+      PERFORM set_config('app.smtp_submission_writes',
+        (current_setting('app.smtp_submission_writes')::jsonb || jsonb_build_object(
+          'mailbox_id',p_mailbox_id,'message_id',v_message_id,'received_at',v_sent_at))::text,true);
     END IF;
   END IF;
 
@@ -722,6 +757,7 @@ DECLARE
   v_original_raw text := p_raw_ref;
   v_stage jsonb;
   v_unprocessed jsonb;
+  v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
   v_prev_timeout text := current_setting('statement_timeout',true);
 BEGIN
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_from_addr,p_mode,true);
@@ -884,6 +920,9 @@ BEGIN
     RAISE EXCEPTION 'Invalid recipients' USING ERRCODE='BZ301';
   END IF;
   IF v_policy IS DISTINCT FROM public.mail_policy_fingerprint(p_mailbox_id) THEN
+    IF v_smtp THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission policy changed';
+    END IF;
     RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
   IF NOT v_approved
@@ -1043,6 +1082,18 @@ BEGIN
     v_result := public.mail_sent_finalize(p_user_id,p_mailbox_id,v_snapshot,v_at);
     v_dest := (v_result->>'canonical_mailbox_id')::bigint;
     v_id := (v_result->>'canonical_message_id')::bigint;
+    IF v_smtp THEN
+      -- Both copies use the handoff timestamp. Neither canonical choice
+      -- alone proves which independent Sent messages were created.
+      PERFORM set_config('app.smtp_submission_writes',
+        (current_setting('app.smtp_submission_writes')::jsonb ||
+          (SELECT jsonb_agg(jsonb_build_object('mailbox_id',c.mailbox_id,
+             'message_id',c.message_id,'received_at',v_at) ORDER BY c.mailbox_id)
+           FROM (VALUES (p_mailbox_id,(v_result->>'shared_message_id')::bigint),
+                        ((v_identity->>'personal_mailbox_id')::bigint,
+                         (v_result->>'delegate_message_id')::bigint)) c(mailbox_id,message_id)
+           WHERE c.message_id IS NOT NULL))::text,true);
+    END IF;
   END IF;
   IF v_delegated THEN
     INSERT INTO public.mailbox_audit_log(mailbox_id,actor_user_id,action,message_id,details,occurred_at)
@@ -1125,6 +1176,9 @@ BEGIN
         v_source.reply_parent_received_at,v_source.in_reply_to) parent;
   END IF;
   IF v_policy IS DISTINCT FROM public.mail_policy_fingerprint(p_mailbox_id) THEN
+    IF v_smtp THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission policy changed';
+    END IF;
     RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
   RETURN v_id;
