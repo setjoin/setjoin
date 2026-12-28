@@ -491,8 +491,8 @@ pub(crate) fn open_registered(conn: &Connection, profile: &str) -> Result<(), Of
         }
     }
     migrate(&tx, "mail", MAIL_SCHEMA_VERSION)?;
-    // Cold-start crash recovery runs strictly once before publishing the
-    // connection to `OfflineCore.stores`, so it cannot race live submissions.
+    // Other connections may be live. Probe operation locks while this
+    // immediate transaction excludes new claims and concurrent recovery.
     crate::a02::recover_interrupted_submissions(&tx)?;
     if fresh {
         crate::schema::apply_generic(&tx)?;

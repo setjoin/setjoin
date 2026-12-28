@@ -11,8 +11,9 @@
 //!   already-queued immutable snapshot.
 //! - Outbox transitions are fail-closed and strictly gated by `A02Session`
 //!   lock state, `a01::evaluate_access`, and revocation-wins `a02_send_rights`.
-//! - A lost response or cold-start interrupted `submitting` row lands in
-//!   `unconfirmed` and never auto-resends. Reconciling verifies send auth
+//! - A lost response or abandoned `submitting` row lands in `unconfirmed`
+//!   and never auto-resends. Reopening the store preserves live claims in
+//!   other cores and processes. Reconciling verifies send auth
 //!   before receipt lookup and preserves `unconfirmed` on auth loss, absent
 //!   receipt, unavailability, or digest mismatch.
 //! - Returning an `unconfirmed` item to a draft requires explicit duplicate
@@ -32,6 +33,8 @@ use crate::OfflineCore;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -129,17 +132,103 @@ pub(crate) fn apply_schema(conn: &Connection) -> Result<(), OfflineError> {
     Ok(())
 }
 
-/// Cold-start crash recovery: transition any in-flight `submitting` row to
-/// `unconfirmed` before the managed `mail` connection is published to callers.
-/// Never auto-resends and cannot race with live calls on an open `OfflineCore`.
-pub(crate) fn recover_interrupted_submissions(conn: &Connection) -> Result<usize, OfflineError> {
-    let changed = conn.execute(
+/// A nonblocking liveness probe unique to this store and operation. The OS
+/// releases it on process exit even if the empty file remains. No clock or
+/// transport deadline can cause a live submission to be recovered early.
+struct SubmissionClaim {
+    _lock: File,
+    path: PathBuf,
+}
+
+impl SubmissionClaim {
+    // Both the queued -> submitting transition and recovery run under BEGIN
+    // IMMEDIATE. An opener cannot observe a committed claim before its lock.
+    fn try_acquire(tx: &Transaction<'_>, operation: &str) -> Result<Option<Self>, OfflineError> {
+        let failure =
+            |err: std::io::Error| OfflineError::Database(format!("A02 submission lock: {err}"));
+        // operation_id is unique within this database. Never use a caller's
+        // queue ID, an owner name or raw database content as a path component.
+        let database = tx.path().filter(|path| !path.is_empty()).ok_or_else(|| {
+            OfflineError::Database("A02 submission requires a file-backed store".into())
+        })?;
+        let mut path = fs::canonicalize(database)
+            .map_err(failure)?
+            .into_os_string();
+        path.push(format!("-a02-{}.lock", sha256_hex(operation.as_bytes())));
+        let path = PathBuf::from(path);
+        let file = match File::create_new(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&path).map_err(failure)?;
+                if !meta.is_file() || meta.len() != 0 {
+                    return Err(OfflineError::Integrity(
+                        "invalid A02 submission lock".into(),
+                    ));
+                }
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(failure)?
+            }
+            Err(err) => return Err(failure(err)),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _lock: file, path })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(err) => Err(OfflineError::Database(format!(
+                "A02 submission lock: {err}"
+            ))),
+        }
+    }
+}
+
+impl Drop for SubmissionClaim {
+    fn drop(&mut self) {
+        // Only remove an empty marker while holding its lock. A failed
+        // unlink cannot confer liveness on the next open.
+        if fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Recover each abandoned submission independently, including pre-lock stores.
+/// A concurrent sender may be waiting on a response in another process.
+pub(crate) fn recover_interrupted_submissions(tx: &Transaction<'_>) -> Result<(), OfflineError> {
+    // Seek by the immutable, unique operation ID. Finish the SELECT before
+    // each mutation and retain only one candidate, never its mail payload.
+    let mut candidates = tx.prepare(
+        "SELECT o.owner_id, o.account_id, o.queue_id, o.operation_id
+           FROM a02_outbox_items o
+           JOIN mail_owners m ON m.owner_id = o.owner_id AND m.account_id = o.account_id
+          WHERE o.state = 'submitting' AND o.operation_id > ?1
+          ORDER BY o.operation_id LIMIT 1",
+    )?;
+    let mut recover = tx.prepare(
         "UPDATE a02_outbox_items
             SET state = 'unconfirmed', last_error = 'interrupted_submission'
-          WHERE state = 'submitting'",
-        [],
+          WHERE owner_id = ?1 AND account_id = ?2 AND queue_id = ?3
+            AND operation_id = ?4 AND state = 'submitting'",
     )?;
-    Ok(changed)
+    let mut cursor = String::new();
+    while let Some((owner, account, queue, operation)) = candidates
+        .query_row([&cursor], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .optional()?
+    {
+        if let Some(_claim) = SubmissionClaim::try_acquire(tx, &operation)? {
+            recover.execute(params![owner, account, queue, operation])?;
+        }
+        cursor = operation;
+    }
+    Ok(())
 }
 
 // ── Errors ───────────────────────────────────────────────────────────────────
@@ -1506,7 +1595,7 @@ impl A02Session {
         }
 
         // Step 3: Under DB lock (IMMEDIATE), re-check gates & digest and mark submitting.
-        let req = self.with_conn(|conn| {
+        let (req, claim) = self.with_conn(|conn| {
             let tx = self.operation_tx(conn, queue_id, &operation_id)?;
             check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
             let item = read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
@@ -1528,12 +1617,20 @@ impl A02Session {
                 "UPDATE a02_outbox_items
                     SET state = 'submitting', updated_at = ?1
                   WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
-                    AND state = 'queued'",
-                params![now_ms, self.owner_id, self.account_id, queue_id],
+                    AND operation_id = ?5 AND state = 'queued'",
+                params![
+                    now_ms,
+                    self.owner_id,
+                    self.account_id,
+                    queue_id,
+                    operation_id
+                ],
             )?;
             assert_single_change(changed, "attempt_send_queued mark submitting")?;
+            let claim = SubmissionClaim::try_acquire(&tx, &operation_id)?
+                .ok_or_else(|| A02Error::Integrity("submission already claimed".into()))?;
             tx.commit()?;
-            Ok(A02SubmitRequest {
+            let request = A02SubmitRequest {
                 owner_id: item.owner_id,
                 account_id: item.account_id,
                 queue_id: item.queue_id,
@@ -1544,16 +1641,22 @@ impl A02Session {
                 body_text: item.body_text,
                 attachment_digest: item.attachment_digest,
                 attachments: item.attachments,
-            })
+            };
+            Ok((request, claim))
         })?;
 
-        // Step 4: No DB lock held — submit once.
+        // Step 4: Only the operation marker survives through submission.
+        // Other cores can open, read, write and send independently.
         let outcome = transport.submit(&req);
 
         // Step 5: Persist settlement strictly from `submitting`, commit, then
         // re-check access BEFORE reading/returning protected item data.
         self.with_store(|conn| {
             let tx = self.operation_tx(conn, queue_id, &operation_id)?;
+            // BEGIN IMMEDIATE now excludes recovery. Remove the marker before
+            // committing a terminal state. If settlement fails, the next open
+            // will correctly treat the interrupted submission as uncertain.
+            drop(claim);
             match outcome {
                 SubmitOutcome::Confirmed {
                     receipt_id,

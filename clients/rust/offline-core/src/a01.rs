@@ -844,13 +844,13 @@ impl OfflineCore {
 
     pub fn a01_upsert_message(&self, msg: &A01MessageRecord) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, &msg.owner_id, &msg.account_id)?;
             if msg.id.is_empty() {
                 return Err(OfflineError::Database(
                     "message id must not be empty".into(),
                 ));
             }
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, &msg.owner_id, &msg.account_id)?;
             // A delayed page must not evict a newer body or replace its tags.
             let stale: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM a01_messages
@@ -869,9 +869,13 @@ impl OfflineCore {
                 return Ok(());
             }
             if msg.cache_state == A01CacheState::BodyCached {
+                // Metadata can preserve a cached body, never promote a cleared
+                // watermark row. Empty content is valid for a real download.
                 let has_body: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM a01_bodies
-                       WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3)",
+                    "SELECT EXISTS(SELECT 1 FROM a01_messages m
+                       JOIN a01_bodies b USING (owner_id, account_id, id)
+                      WHERE m.owner_id = ?1 AND m.account_id = ?2 AND m.id = ?3
+                        AND m.cache_state = 'body_cached')",
                     params![msg.owner_id, msg.account_id, msg.id],
                     |r| r.get(0),
                 )?;
@@ -881,8 +885,10 @@ impl OfflineCore {
                     ));
                 }
             } else {
+                // Evict all payload fields in this transaction. Keep only the
+                // existing per-message download watermark until owner wipe.
                 tx.execute(
-                    "DELETE FROM a01_bodies
+                    "UPDATE a01_bodies SET html_body = '', text_body = '', inline_refs = '[]'
                        WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3",
                     params![msg.owner_id, msg.account_id, msg.id],
                 )?;
@@ -951,13 +957,13 @@ impl OfflineCore {
 
     pub fn a01_store_body(&self, body: &A01BodyRecord) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, &body.owner_id, &body.account_id)?;
             let text_body = if body.text_body.trim().is_empty() {
                 html_to_text(&body.html_body)
             } else {
                 body.text_body.clone()
             };
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, &body.owner_id, &body.account_id)?;
             let synced_at: Option<i64> = tx
                 .query_row(
                     "SELECT synced_at FROM a01_messages
@@ -971,11 +977,12 @@ impl OfflineCore {
                     "cannot cache body for unknown message".into(),
                 ));
             };
-            // Eviction removes the body row. Its metadata sync still fences replays.
+            // A download must be newer than both the sync and the previous
+            // download, even if the cached payload was cleared.
             if body.downloaded_at <= synced_at {
                 return Ok(());
             }
-            tx.execute(
+            let changed = tx.execute(
                 "INSERT INTO a01_bodies
                    (owner_id, account_id, id, html_body, text_body, inline_refs, downloaded_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7)
@@ -995,6 +1002,9 @@ impl OfflineCore {
                     body.downloaded_at
                 ],
             )?;
+            if changed == 0 {
+                return Ok(());
+            }
             tx.execute(
                 "UPDATE a01_messages SET cache_state = 'body_cached'
                    WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3",
@@ -2248,6 +2258,7 @@ mod tests {
         let mut body = A01BodyRecord::new(&owner, "7", "m", "");
         body.downloaded_at = 1;
         body.html_body = "<div>预<b>算</b><br/>Q&#49; &#x672C;月</div>".into();
+        body.inline_refs = r#"["cid:old"]"#.into();
         writer.a01_store_body(&body).unwrap();
         let mut session = A01Session::open(reader.clone(), &owner, "7");
         assert_eq!(session.unlock(2).unwrap(), A01AccessState::Allowed);
@@ -2289,6 +2300,19 @@ mod tests {
             (0, 0, 1)
         );
         assert_eq!(next.state, A01SearchState::NoLocalMatchWithUncached);
+        reader
+            .a01_with_conn(|conn| {
+                let cleared: bool = conn.query_row(
+                    "SELECT html_body = '' AND text_body = '' AND inline_refs = '[]'
+                            AND downloaded_at = 1
+                       FROM a01_bodies WHERE owner_id = ?1 AND account_id = '7' AND id = 'm'",
+                    [&owner],
+                    |row| row.get(0),
+                )?;
+                assert!(cleared);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

@@ -23,11 +23,19 @@ const DAY_MS: i64 = 86_400_000;
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 fn open_core(dir: &tempfile::TempDir, pass: &str) -> Arc<OfflineCore> {
-    let vault = dir.path().join("guard.db").to_string_lossy().into_owned();
+    open_core_at(dir.path(), pass)
+}
+
+fn unopened_core(dir: &std::path::Path, pass: &str) -> Arc<OfflineCore> {
+    let vault = dir.join("guard.db").to_string_lossy().into_owned();
     let key: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
     let guard = GuardCore::new_with_key(vault, key).expect("vault open");
-    let core = OfflineCore::for_shell(guard);
-    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    OfflineCore::for_shell(guard)
+}
+
+fn open_core_at(dir: &std::path::Path, pass: &str) -> Arc<OfflineCore> {
+    let core = unopened_core(dir, pass);
+    let path = dir.join("mail.db").to_string_lossy().into_owned();
     core.open_store("mail".into(), path, "standard".into())
         .expect("open mail store");
     core
@@ -1719,6 +1727,246 @@ fn stage_sample(core: Arc<OfflineCore>) -> (String, A02Session) {
     );
     session.save_draft(&sample, NOW_MS).unwrap();
     (owner, session)
+}
+
+struct DuringSubmit<'a>(&'a dyn Fn(&A02SubmitRequest) -> SubmitOutcome);
+
+impl A02Transport for DuringSubmit<'_> {
+    fn verify_send_auth(&self, _: &str, _: &str, _: &str) -> Result<bool, TransportError> {
+        Ok(true)
+    }
+
+    fn lookup_receipt(&self, _: &str, _: &str, _: &str, _: &str) -> ReceiptLookup {
+        ReceiptLookup::Absent
+    }
+
+    fn submit(&self, request: &A02SubmitRequest) -> SubmitOutcome {
+        (self.0)(request)
+    }
+}
+
+#[test]
+fn a02_reopen_recovers_only_the_crashed_process_while_another_send_is_live() {
+    const CHILD_DIR: &str = "SETJOIN_A02_TEST_CLAIM_DIR";
+    const CRASH: i32 = 73;
+    const PASS: &str = "a02-cross-process";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let core = open_core_at(std::path::Path::new(&dir), PASS);
+        let owner = register_owner(&core, "101", "sender@example.test", NOW_MS);
+        let child = open_unlocked_session(core, &owner, "101", NOW_MS);
+        assert_eq!(
+            child.get_outbox("live", NOW_MS).unwrap().unwrap().state,
+            A02OutboxState::Submitting
+        );
+        let draft = draft_input(
+            "child",
+            "mbox-1",
+            &["recipient@example.test"],
+            "A02",
+            "body",
+            vec![],
+        );
+        child.save_draft(&draft, NOW_MS).unwrap();
+        child.queue_send("child", "crashed", NOW_MS).unwrap();
+        let crash = DuringSubmit(&|req| {
+            assert_eq!(req.queue_id, "crashed");
+            // Exit without running destructors after committing the claim.
+            std::process::exit(CRASH)
+        });
+        let unexpected = child.attempt_send_queued("crashed", &crash, NOW_MS);
+        panic!("child did not reach submit: {unexpected:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, sender) = stage_sample(open_core(&dir, PASS));
+    let original = sender.queue_send("sample", "live", NOW_MS).unwrap();
+    let submit = |req: &A02SubmitRequest| {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a02_reopen_recovers_only_the_crashed_process_while_another_send_is_live",
+            ])
+            .env(CHILD_DIR, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(CRASH), "{child:?}");
+
+        // Race two fresh WAL connections. Both must see the same recovery
+        // and neither can cancel or redispatch the still-live operation.
+        let first = unopened_core(dir.path(), PASS);
+        let second = unopened_core(dir.path(), PASS);
+        let start = std::sync::Barrier::new(2);
+        let observe = |core: Arc<OfflineCore>| {
+            let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+            start.wait();
+            core.open_store("mail".into(), path, "standard".into())
+                .unwrap();
+            let peer = open_unlocked_session(core, &owner, "101", NOW_MS);
+            let live = peer.get_outbox("live", NOW_MS).unwrap().unwrap();
+            assert_eq!(live.state, A02OutboxState::Submitting);
+            assert_eq!(live.operation_id, req.operation_id);
+            assert_eq!(
+                peer.cancel_queued("live", NOW_MS),
+                Err(A02Error::InvalidState {
+                    current: A02OutboxState::Submitting
+                })
+            );
+            let crashed = peer.get_outbox("crashed", NOW_MS).unwrap().unwrap();
+            assert_eq!(crashed.state, A02OutboxState::Unconfirmed);
+            assert_eq!(
+                crashed.last_error.as_deref(),
+                Some("interrupted_submission")
+            );
+            let no_send = MockTransport::new(None);
+            for item in [live, crashed] {
+                assert_eq!(
+                    peer.attempt_send_queued(&item.queue_id, &no_send, NOW_MS),
+                    Err(A02Error::InvalidState {
+                        current: item.state
+                    })
+                );
+            }
+            assert!(no_send.calls().is_empty());
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| observe(first));
+            observe(second);
+        });
+        SubmitOutcome::Confirmed {
+            receipt_id: "live-receipt".into(),
+            attachment_digest: req.attachment_digest.clone(),
+        }
+    };
+    let settled = sender
+        .attempt_send_queued("live", &DuringSubmit(&submit), NOW_MS)
+        .unwrap();
+    assert_eq!(settled.state, A02OutboxState::Confirmed);
+    assert_eq!(settled.operation_id, original.operation_id);
+    assert_eq!(settled.receipt_id.as_deref(), Some("live-receipt"));
+    drop(sender);
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("mail.db-a02-")
+    }));
+    let reopened = open_unlocked_session(open_core(&dir, PASS), &owner, "101", NOW_MS);
+    assert_eq!(
+        reopened.get_outbox("live", NOW_MS).unwrap().unwrap(),
+        settled
+    );
+    assert_eq!(
+        reopened
+            .get_outbox("crashed", NOW_MS)
+            .unwrap()
+            .unwrap()
+            .state,
+        A02OutboxState::Unconfirmed
+    );
+}
+
+#[test]
+fn a02_recovery_rolls_back_all_claims_when_a_later_probe_fails() {
+    const PASS: &str = "a02-recovery-rollback";
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, sender) = stage_sample(open_core(&dir, PASS));
+    let first = sender.queue_send("sample", "q1", NOW_MS).unwrap();
+    let other = draft_input("other", "mbox-1", &["b@example.test"], "S", "B", vec![]);
+    sender.save_draft(&other, NOW_MS).unwrap();
+    let second = sender.queue_send("other", "q2", NOW_MS).unwrap();
+    // A previous build left two interrupted operations without markers.
+    let raw = open_raw_sqlcipher(&dir, PASS);
+    assert_eq!(
+        raw.execute(
+            "UPDATE a02_outbox_items SET state = 'submitting'
+              WHERE owner_id = ?1 AND account_id = '101' AND state = 'queued'
+                AND queue_id IN ('q1','q2')",
+            [&owner],
+        )
+        .unwrap(),
+        2
+    );
+    drop(raw);
+    let later = first.operation_id.max(second.operation_id);
+    let name = hex::encode(Sha256::digest(later.as_bytes()));
+    let invalid = dir.path().join(format!("mail.db-a02-{name}.lock"));
+    std::fs::write(&invalid, b"unrelated").unwrap();
+
+    let core = unopened_core(dir.path(), PASS);
+    let open = || {
+        let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+        core.open_store("mail".into(), path, "standard".into())
+    };
+    assert!(matches!(
+        open(),
+        Err(offline_core::OfflineError::Integrity(_))
+    ));
+    assert!(!core.is_open("mail".into()));
+    let pending = sender.list_outbox(NOW_MS).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending
+        .iter()
+        .all(|item| item.state == A02OutboxState::Submitting && item.last_error.is_none()));
+    assert_eq!(std::fs::read(&invalid).unwrap(), b"unrelated");
+    std::fs::remove_file(invalid).unwrap();
+    open().unwrap();
+    let recovered = sender.list_outbox(NOW_MS).unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert!(recovered
+        .iter()
+        .all(|item| item.state == A02OutboxState::Unconfirmed
+            && item.last_error.as_deref() == Some("interrupted_submission")));
+}
+
+#[test]
+fn a02_invalid_lock_file_keeps_submission_queued_and_cannot_be_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, sender) = stage_sample(open_core(&dir, "a02-invalid-lock"));
+    let original = sender.queue_send("sample", "q", NOW_MS).unwrap();
+    let name = hex::encode(Sha256::digest(original.operation_id.as_bytes()));
+    let lock = dir.path().join(format!("mail.db-a02-{name}.lock"));
+    std::fs::write(&lock, b"unrelated").unwrap();
+    let inbox = SyntheticInbox::default();
+    assert!(matches!(
+        sender.attempt_send_queued("q", &inbox, NOW_MS),
+        Err(A02Error::Integrity(_))
+    ));
+    assert!(inbox.deliveries.lock().unwrap().is_empty());
+    assert_eq!(sender.get_outbox("q", NOW_MS).unwrap().unwrap(), original);
+    assert_eq!(std::fs::read(&lock).unwrap(), b"unrelated");
+    std::fs::remove_file(lock).unwrap();
+    let sent = sender.attempt_send_queued("q", &inbox, NOW_MS).unwrap();
+    assert_eq!(sent.state, A02OutboxState::Unconfirmed);
+    assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a02_late_submit_receipt_cannot_settle_a_reused_queue_after_another_core_wipes_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, sender) = stage_sample(open_core(&dir, "a02-late-submit"));
+    let original = sender.queue_send("sample", "q", NOW_MS).unwrap();
+    let replace = |req: &A02SubmitRequest| {
+        let peer = open_core(&dir, "a02-late-submit");
+        peer.a01_wipe_owner(&owner).unwrap();
+        let (_, editor) = stage_sample(peer);
+        let next = editor.queue_send("sample", "q", NOW_MS).unwrap();
+        assert_ne!(next.operation_id, req.operation_id);
+        assert_eq!(next.attachment_digest, req.attachment_digest);
+        SubmitOutcome::Confirmed {
+            receipt_id: "stale-receipt".into(),
+            attachment_digest: req.attachment_digest.clone(),
+        }
+    };
+    assert_eq!(
+        sender.attempt_send_queued("q", &DuringSubmit(&replace), NOW_MS),
+        Err(A02Error::NotFound)
+    );
+    let peer = open_unlocked_session(open_core(&dir, "a02-late-submit"), &owner, "101", NOW_MS);
+    let next = peer.get_outbox("q", NOW_MS).unwrap().unwrap();
+    assert_ne!(next.operation_id, original.operation_id);
+    assert_eq!(next.state, A02OutboxState::Queued);
+    assert!(next.receipt_id.is_none());
 }
 
 #[test]

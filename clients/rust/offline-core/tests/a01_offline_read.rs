@@ -762,7 +762,7 @@ fn reconnect_cannot_restore_evicted_bodies_or_replace_newer_search_hits() {
     drop(core);
 
     let core = open_core(&dir, "reconnect");
-    // The eviction timestamp must survive reopening even without a body row.
+    // The eviction timestamp must survive reopening without a cached payload.
     late.downloaded_at = page.synced_at;
     core.a01_store_body(&late).unwrap();
     let mut session = A01Session::open(core, &owner, "7");
@@ -782,6 +782,116 @@ fn reconnect_cannot_restore_evicted_bodies_or_replace_newer_search_hits() {
     let miss = session.search("obsolete", 10, 0, now).unwrap();
     assert_eq!(miss.state, A01SearchState::NoLocalMatchWithUncached);
     assert!(miss.uncached_notice.is_some());
+}
+
+#[test]
+fn eviction_preserves_the_download_watermark_across_reopen_and_cached_metadata() {
+    for (eviction, expected) in [
+        (A01CacheState::MetadataOnly, A01BodyState::MetadataOnly),
+        (A01CacheState::NotDownloaded, A01BodyState::NotDownloaded),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(&dir, "a01-eviction");
+        let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", SYNC_AT);
+        let mut page = A01MessageRecord::new(&owner, "7", "m", "subject", eviction, 1);
+        page.tag_ids.push(inbox);
+        page.synced_at = 10;
+        core.a01_upsert_message(&page).unwrap();
+        let mut body = A01BodyRecord::new(&owner, "7", "m", "original");
+        body.downloaded_at = 100;
+        core.a01_store_body(&body).unwrap();
+
+        // A metadata refresh can retain a real body before eviction.
+        page.cache_state = A01CacheState::BodyCached;
+        page.synced_at = 15;
+        core.a01_upsert_message(&page).unwrap();
+        page.cache_state = eviction;
+        page.synced_at = 20;
+        core.a01_upsert_message(&page).unwrap();
+        drop(core);
+
+        let core = open_core(&dir, "a01-eviction");
+        let mut session = A01Session::open(core.clone(), &owner, "7");
+        assert_eq!(session.unlock(SYNC_AT).unwrap(), A01AccessState::Allowed);
+        body.text_body = "replayed".into();
+        for at in [20, 99, 100] {
+            body.downloaded_at = at;
+            core.a01_store_body(&body).unwrap();
+            let result = session.get_body("m", SYNC_AT).unwrap();
+            assert_eq!(result.state, expected, "download at {at}");
+            assert!(result.body.is_none());
+            assert_eq!(
+                session.list(1, 0, SYNC_AT).unwrap().rows[0].cache_state,
+                eviction
+            );
+        }
+        page.cache_state = A01CacheState::BodyCached;
+        core.a01_upsert_message(&page).unwrap(); // Same metadata generation is a no-op.
+        page.synced_at = 21;
+        assert!(matches!(
+            core.a01_upsert_message(&page),
+            Err(offline_core::OfflineError::Integrity(_))
+        ));
+        let miss = session.search("subject", 5, 0, SYNC_AT).unwrap();
+        assert_eq!(miss.state, A01SearchState::NoLocalMatchWithUncached);
+        assert_eq!((miss.coverage.messages, miss.coverage.body_cached), (1, 0));
+        assert_eq!(session.get_body("m", SYNC_AT).unwrap().state, expected);
+
+        body.downloaded_at = 101;
+        body.text_body = "fresh".into();
+        core.a01_store_body(&body).unwrap();
+        core.a01_upsert_message(&page).unwrap();
+        let fresh = session.get_body("m", SYNC_AT).unwrap().body.unwrap();
+        assert_eq!(fresh.downloaded_at, 101);
+        assert_eq!(fresh.text_body, "fresh");
+        assert_eq!(session.search("fresh", 5, 0, SYNC_AT).unwrap().total, 1);
+    }
+}
+
+#[test]
+fn wiping_one_owner_resets_only_its_evicted_download_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a01-wipe-watermark");
+    let mut pages = Vec::new();
+    for (account, email) in [("7", "a@example.test"), ("8", "b@example.test")] {
+        let (owner, inbox) = unsynced_inbox(&core, account, email, SYNC_AT);
+        let mut page = A01MessageRecord::new(
+            &owner,
+            account,
+            "same",
+            "same",
+            A01CacheState::MetadataOnly,
+            1,
+        );
+        page.tag_ids.push(inbox);
+        page.synced_at = 10;
+        core.a01_upsert_message(&page).unwrap();
+        let mut body = A01BodyRecord::new(&owner, account, "same", "old");
+        body.downloaded_at = 100;
+        core.a01_store_body(&body).unwrap();
+        page.synced_at = 20;
+        core.a01_upsert_message(&page).unwrap();
+        pages.push((page, body));
+    }
+    core.a01_wipe_owner(&pages[0].0.owner_id).unwrap();
+    assert!(core.a01_store_body(&pages[0].1).is_err());
+    let (restored, _) = unsynced_inbox(&core, "7", "a@example.test", SYNC_AT);
+    assert_eq!(restored, pages[0].0.owner_id);
+    core.a01_upsert_message(&pages[0].0).unwrap();
+    for (page, mut body) in pages {
+        body.downloaded_at = 21;
+        body.text_body.clear(); // A genuinely empty body is still a download.
+        core.a01_store_body(&body).unwrap();
+        let mut session = A01Session::open(core.clone(), &page.owner_id, &page.account_id);
+        assert_eq!(session.unlock(SYNC_AT).unwrap(), A01AccessState::Allowed);
+        let result = session.get_body("same", SYNC_AT).unwrap();
+        if page.owner_id == restored {
+            assert_eq!(result.body.unwrap().downloaded_at, 21);
+        } else {
+            assert_eq!(result.state, A01BodyState::MetadataOnly);
+            assert!(result.body.is_none());
+        }
+    }
 }
 
 #[test]
