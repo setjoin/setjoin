@@ -170,7 +170,7 @@ async fn mark_read_sibling(client: &mut peer::Peer) {
 }
 
 async fn assert_deleted_uids(client: &mut peer::Peer, uids: &str) {
-    client.send("f UID SEARCH DELETED\r\n").await;
+    client.send("f UID SEARCH RETURN (ALL) DELETED\r\n").await;
     client
         .expect(
             "selection",

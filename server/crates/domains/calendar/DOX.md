@@ -90,8 +90,11 @@ target and [pgTAP](../../../../sql/tests/calendar_subscription_refresh.pg).
 - `src/ical_wire.rs` renders organizer and attendee lines for booking and
   iMIP. It strips ASCII controls from parameters and quotes empty values
   and delimiters. A delegated organizer's `SENT-BY` always quotes the
-  `mailto:` address. CalDAV and iMIP share the check for a single RRULE
-  content line starting with `FREQ`. Booking and CalDAV escape carriage
+  `mailto:` address. CalDAV and iMIP validate the single-line ASCII RRULE,
+  emit its sole supported `FREQ` first and preserve the remaining parts in
+  order. Invalid rules are omitted. Booking invitations render both timed
+  endpoints in the page's named zone, falling back to UTC for unknown or
+  empty zones. All-day dates keep their civil dates. Booking and CalDAV escape carriage
   returns and fold after 75 content bytes. iMIP drops carriage returns and
   counts the continuation space toward each line's 75-byte limit.
 - `POST /calendar/subscriptions` (#298) is ON: the detached first fetch is the

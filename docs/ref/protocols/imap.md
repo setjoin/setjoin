@@ -1,10 +1,10 @@
-## IMAP4rev2 Protocol Requirements
+## IMAP4rev1 and IMAP4rev2 protocol requirements
 > **RFC 9051** (IMAP4rev2), **RFC 7162** (CONDSTORE)
 
 ### MANDATORY — Capability
-- MUST advertise `IMAP4rev2`, NOT `IMAP4rev1` (§7.1.1)
+- Advertise `IMAP4rev1`, `IMAP4rev2` and `ESEARCH` for client compatibility (#224).
 - MUST NOT advertise capabilities the server cannot fulfill (e.g., LITERAL+, IDLE if broken)
-- Current valid capabilities after TLS: `IMAP4rev2 LOGIN-REFERRALS ID ENABLE`
+- Use the [listener capability contract](../../../server/crates/protocols/imap/DOX.md) for TLS and authenticated extensions.
 - Before TLS, a configured listener also advertises `STARTTLS LOGINDISABLED`; `LOGIN` and `AUTHENTICATE` return `PRIVACYREQUIRED` until the upgrade succeeds
 - A non-loopback `IMAP_ADDR` is invalid unless both `TLS_CERT` and `TLS_KEY` are configured; loopback-only plaintext is reserved for explicit local development
 
@@ -28,8 +28,8 @@
 - ENABLE (§6.3.1)
 
 ### MANDATORY — Existing Command Fixes (all done)
-- ✅ SEARCH MUST use `ESEARCH` response format, not deprecated SEARCH (§6.4.4)
-- ✅ SEARCH MUST return message sequence numbers, not UIDs (UID SEARCH returns UIDs via ESEARCH tag)
+- Use plain SEARCH responses until authenticated `ENABLE IMAP4rev2`. An explicit `RETURN (...)` requests ESEARCH for one command only.
+- SEARCH returns sequence numbers. UID SEARCH returns UIDs. An extended UID response includes the UID marker.
 - ✅ FETCH MUST honor sequence set argument (currently fetches ALL messages)
 - ✅ FETCH envelope structure MUST match RFC 9051 §7.4.2 format
 - ✅ STORE MUST support range (e.g., `1:5`), not just single seq numbers (§6.4.6)
@@ -37,7 +37,7 @@
 - ✅ IDLE MUST send actual unsolicited responses (§7.5.1)
 
 ### DO NOT
-- Do NOT advertise `IMAP4rev1` — use `IMAP4rev2`
+- Never carry negotiated extensions across connections.
 - Do NOT advertise `LITERAL+` unless non-synchronizing literals are fully supported
 - Do NOT advertise `IDLE` unless server sends unsolicited responses
 - Do NOT use mailbox internal ID for UIDVALIDITY
