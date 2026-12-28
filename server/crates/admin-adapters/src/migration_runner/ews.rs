@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::Arc,
     time::Duration,
 };
@@ -437,8 +438,10 @@ impl EwsConnector {
                 .map(|c| c.0.as_str())
                 .collect();
             let mut fetched = Vec::with_capacity(fetch.len());
+            let connector = &*self;
             for ids in fetch.chunks(50) {
-                fetched.extend(fetch_items(ids, async |body| self.soap_body(&body).await).await?);
+                let request = |body: String| async move { connector.soap_body(&body).await };
+                fetched.extend(fetch_items(ids, request).await?);
             }
             let mut fetched = fetched.into_iter();
             let mut items = Vec::with_capacity(changes.len());
@@ -476,10 +479,11 @@ impl EwsConnector {
     }
 }
 
-async fn fetch_items(
-    ids: &[&str],
-    mut request: impl AsyncFnMut(String) -> Result<SoapBody, String>,
-) -> Result<Vec<SourceItem>, String> {
+async fn fetch_items<F, Fut>(ids: &[&str], mut request: F) -> Result<Vec<SourceItem>, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<SoapBody, String>> + Send,
+{
     let mut slots = vec![None; ids.len()];
     let mut batches = vec![(0..ids.len(), 0)];
     while let Some((range, attempt)) = batches.pop() {
@@ -914,6 +918,7 @@ fn challenge_target(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
 
     fn soap_messages(op: &str, messages: &str) -> String {
         format!(
@@ -1021,19 +1026,22 @@ mod tests {
         let names: Vec<_> = (0..50).map(|n| format!("id-{n}")).collect();
         let ids: Vec<_> = names.iter().map(String::as_str).collect();
         let mut expected = [ids.as_slice(), &ids[..25], &ids[25..]].into_iter();
-        let items = fetch_items(&ids, async |body| {
-            let requested = expected.next().ok_or("unexpected GetItem retry")?;
-            assert_eq!(body, get_items(requested));
-            if requested.len() == 50 {
-                // Base64 alone costs 400 KiB per 300 KiB message.
-                let response = hyper::Response::new(vec![0u8; 50 * 400 * 1024]);
-                return soap_response(response.into()).await;
+        let items = fetch_items(&ids, |body| {
+            let requested = expected.next();
+            async move {
+                let requested = requested.ok_or("unexpected GetItem retry")?;
+                assert_eq!(body, get_items(requested));
+                if requested.len() == 50 {
+                    // Base64 alone costs 400 KiB per 300 KiB message.
+                    let response = hyper::Response::new(vec![0u8; 50 * 400 * 1024]);
+                    return soap_response(response.into()).await;
+                }
+                let replies: Vec<_> = requested
+                    .iter()
+                    .map(|id| mail(RAW).replace("m&amp;1", id))
+                    .collect();
+                Ok(SoapBody::Xml(combine_items(&replies)))
             }
-            let replies: Vec<_> = requested
-                .iter()
-                .map(|id| mail(RAW).replace("m&amp;1", id))
-                .collect();
-            Ok(SoapBody::Xml(combine_items(&replies)))
         })
         .await?;
         assert!(expected.next().is_none());
@@ -1063,9 +1071,9 @@ mod tests {
         ]
         .into_iter();
         let mut sent = Vec::new();
-        let items = fetch_items(&ids, async |body| {
+        let items = fetch_items(&ids, |body| {
             sent.push(body);
-            replies.next().ok_or_else(|| "unexpected retry".into())
+            ready(replies.next().ok_or_else(|| "unexpected retry".into()))
         })
         .await?;
         assert_eq!(
@@ -1083,15 +1091,15 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_single_item_and_transport_errors_are_terminal() {
-        let err = fetch_items(&["one"], async |_| Ok(SoapBody::TooLarge))
+        let err = fetch_items(&["one"], |_| ready(Ok(SoapBody::TooLarge)))
             .await
             .unwrap_err();
         assert_eq!(err, format!("GetItem delta: {SOAP_TOO_LARGE}"));
         let mut calls = 0;
-        let result = fetch_items(&["one", "two"], async |_| {
+        let result = fetch_items(&["one", "two"], |_| {
             calls += 1;
             // An oversized authentication challenge is a transport failure.
-            Err(SOAP_TOO_LARGE.into())
+            ready(Err(SOAP_TOO_LARGE.into()))
         })
         .await;
         assert!(result.is_err());
