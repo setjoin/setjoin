@@ -60,6 +60,7 @@ pub mod eas_command_adapter;
 pub mod eas_handler;
 pub mod eas_oof_settings_adapter;
 pub mod eas_smart_reply_adapter;
+pub mod erp_exchange_http_gate;
 pub mod ews_batch_item_ops_adapter;
 pub mod ews_delegate_ops_adapter;
 pub mod ews_folder_perms_adapter;
