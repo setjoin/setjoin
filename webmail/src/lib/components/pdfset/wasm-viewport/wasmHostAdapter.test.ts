@@ -1,0 +1,255 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CopyAudit, WorkerReply } from '$lib/pdfset/wasmViewportBridge';
+import {
+	createWasmHostAdapter, viewportKeyCommand, type WasmHostOptions, type WasmRenderContext
+} from './wasmHostAdapter';
+
+const options = {
+	enabled: true,
+	wasmPath: '/assets/pdf/renderer.wasm',
+	integrity: 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=',
+	tile: { width: 128, height: 128 },
+	rendererCsp: "default-src 'none'; connect-src 'none'",
+	budget: { memoryPages: 2, timeoutMs: 50 },
+	document: {
+		authorized: true, admission: 'SafeEditable', signed: false, pageCount: 2,
+		deleteProtected: false, legalHold: false, worm: false
+	}
+} satisfies WasmHostOptions;
+const input = { page: 1, zoom: 1, dpi: 96 };
+const extent = { x: 612, y: 792 };
+const rect = { start: { x: 0, y: 0 }, end: extent };
+const tile = { ...options.tile, sha256: 'a'.repeat(64) };
+const audit: CopyAudit = {
+	method: 'true_burn', copySha256: 'b'.repeat(64),
+	audit: { passed: true, fauxRedactionCount: 0, recoverableTextCount: 0 }
+};
+
+async function success({ request }: WasmRenderContext): Promise<WorkerReply> {
+	return { kind: 'tile', sequence: request.sequence, tile };
+}
+
+describe('PdfSet WASM host startup', () => {
+	it('stays off by default without inspecting assets, policy or authority', () => {
+		expect(() => createWasmHostAdapter()).toThrow('Disabled');
+		for (const enabled of [undefined, false, null, 1, 'true']) {
+			const config = {
+				enabled, get rendererCsp(): never { throw new Error('UnexpectedRead'); }
+			} as WasmHostOptions;
+			expect(() => createWasmHostAdapter(config)).toThrow('Disabled');
+		}
+		expect(() => createWasmHostAdapter(Object.create(options))).toThrow('Disabled');
+	});
+
+	it.each([
+		undefined, '', "default-src 'none'", "connect-src 'none'", "default-src 'self'; connect-src 'none'",
+		"default-src 'none'; connect-src 'self'", "default-src 'none'; x-connect-src 'none'",
+		options.rendererCsp + ' *', options.rendererCsp + "; img-src 'self'",
+		options.rendererCsp + "; CONNECT-SRC 'none'", "connect-src *; " + options.rendererCsp,
+		options.rendererCsp + ", connect-src 'none'", options.rendererCsp + "; report-uri 'none'",
+		options.rendererCsp + '\n'
+	])('fails closed on missing, ambiguous or permissive renderer policy %j', (rendererCsp) => {
+		expect(() => createWasmHostAdapter({ ...options, rendererCsp })).toThrow('InvalidCsp');
+	});
+
+	it('accepts reordered deny directives and the maximum bridge limits', () => {
+		const host = createWasmHostAdapter({
+			...options, rendererCsp: " CONNECT-SRC\t'none'; object-src 'none'; default-src 'none'; ",
+			budget: { memoryPages: 4096, timeoutMs: 5000 }
+		});
+		expect(host.admission).toBe('SafeEditable');
+		host.close();
+	});
+
+	it.each([
+		{ wasmPath: '//other.test/view.wasm' }, { integrity: 'sha256-invalid' },
+		{ tile: { width: 4097, height: 1 } },
+		{ textLayer: [{ x: 128, y: 0, width: 1, height: 1, text: '字' }] }
+	])('applies viewport admission before allocating memory for %j', (change) => {
+		expect(() => createWasmHostAdapter({ ...options, ...change })).toThrow('InvalidViewport');
+	});
+
+	it('rejects missing, unauthorized, rejected and malformed server facts', () => {
+		for (const document of [
+			undefined, { ...options.document, authorized: false }, { ...options.document, admission: 'Rejected' },
+			Object.create(options.document), Object.defineProperty({ ...options.document }, 'admission', {
+				get() { throw new Error('UnexpectedRead'); }
+			})
+		]) {
+			expect(() => createWasmHostAdapter({ ...options, document })).toThrow('Rejected');
+		}
+	});
+
+	it('rejects missing, non-integral and out-of-range limits before dispatch', () => {
+		expect(() => createWasmHostAdapter({ ...options, budget: undefined })).toThrow('InvalidBudget');
+		for (const field of ['memoryPages', 'timeoutMs']) {
+			for (const value of [0, -1, NaN, Infinity, 1.5, '1', field === 'memoryPages' ? 4097 : 5001]) {
+				const budget = { ...options.budget, [field]: value };
+				expect(() => createWasmHostAdapter({ ...options, budget })).toThrow('InvalidBudget');
+			}
+		}
+		expect(() => createWasmHostAdapter({ ...options, tile: { width: 257, height: 128 } }))
+			.toThrow('OutOfMemory');
+	});
+});
+
+describe('PdfSet render lifecycle and P01 enforcement', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.stubGlobal('fetch', vi.fn());
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+		const network = globalThis.fetch;
+		vi.unstubAllGlobals();
+		expect(network).not.toHaveBeenCalled();
+	});
+
+	it('binds the validated asset pins and shared memory with a hard page maximum', async () => {
+		const budget = { ...options.budget };
+		const host = createWasmHostAdapter({ ...options, budget });
+		budget.memoryPages = 3;
+		const dispatch = vi.fn(success);
+		await expect(host.render(input, extent, dispatch)).resolves.toEqual({ sequence: 1, tile });
+		const [job] = dispatch.mock.calls[0];
+		expect(job).toMatchObject({
+			wasmPath: options.wasmPath, integrity: options.integrity, tile: options.tile,
+			request: { kind: 'render', sequence: 1, ...input }, admission: 'SafeEditable'
+		});
+		expect(job.memory.buffer).toBeInstanceOf(SharedArrayBuffer);
+		expect(job.memory.buffer.byteLength).toBe(65_536);
+		expect(job.memory.grow(1)).toBe(1);
+		expect(() => job.memory.grow(1)).toThrow(RangeError);
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(100);
+		expect(job.signal.aborted).toBe(false);
+	});
+
+	it('aborts at the original deadline and discards a non-cooperative late reply', async () => {
+		const budget = { ...options.budget };
+		const host = createWasmHostAdapter({ ...options, budget });
+		budget.timeoutMs = 5000;
+		let complete!: (reply: WorkerReply) => void;
+		const pending = new Promise<WorkerReply>(resolve => { complete = resolve; });
+		const dispatch = vi.fn((_job: WasmRenderContext) => pending);
+		const result = host.render(input, extent, dispatch);
+		const [job] = dispatch.mock.calls[0];
+		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Busy');
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(49);
+		expect(job.signal.aborted).toBe(false);
+		vi.advanceTimersByTime(1);
+		expect(job.signal.aborted).toBe(true);
+		await expect(result).rejects.toThrow('Timeout');
+		complete(await success(job));
+		await Promise.resolve();
+		expect(() => host.validate({ kind: 'selectionHitTest', sequence: 1, point: extent })).toThrow('Closed');
+		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Closed');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('checks elapsed time when the timer has not yet had a turn', async () => {
+		const host = createWasmHostAdapter(options);
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+		const dispatch = vi.fn((job: WasmRenderContext) => {
+			clock.mockReturnValue(150);
+			return success(job);
+		});
+		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Timeout');
+		expect(dispatch.mock.calls[0][0].signal.aborted).toBe(true);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('closes immediately on revocation even with a reply already queued', async () => {
+		const host = createWasmHostAdapter(options);
+		const dispatch = vi.fn(success);
+		const result = host.render(input, extent, dispatch);
+		host.close();
+		host.close();
+		await expect(result).rejects.toThrow('Cancelled');
+		expect(dispatch.mock.calls[0][0].signal.aborted).toBe(true);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('rejects invalid requests, dispatcher failures and forged replies', async () => {
+		const host = createWasmHostAdapter(options);
+		const dispatch = vi.fn(success);
+		await expect(host.render({ ...input, page: 0 }, extent, dispatch)).rejects.toThrow('InvalidPage');
+		expect(dispatch).not.toHaveBeenCalled();
+		await expect(host.render(input, extent, () => { throw new Error('Trap'); })).rejects.toThrow('Trap');
+		await expect(host.render(input, extent, async () => { throw new Error('Failed'); })).rejects.toThrow('Failed');
+		await expect(host.render(input, extent, async () => ({ kind: 'tile', sequence: 1, tile })))
+			.rejects.toThrow('Stale');
+		await expect(host.render(input, extent, async job => ({ ...await success(job), admission: 'SafeEditable' })))
+			.rejects.toThrow('InvalidReply');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('retires an otherwise valid tile with dimensions different from the admitted viewport', async () => {
+		const host = createWasmHostAdapter(options);
+		await expect(host.render(input, extent, async job => ({
+			...await success(job), tile: { ...tile, width: 127 }
+		}))).rejects.toThrow('InvalidTile');
+		expect(() => host.validate({ kind: 'imeCaret', sequence: 1, rect })).toThrow('Stale');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it.each([
+		{ admission: 'ReadOnly', signed: false, error: 'ReadOnly' },
+		{ admission: 'SafeEditable', signed: true, error: 'SignedBytes' }
+	] as const)('keeps $error viewable without allowing a local upgrade', async ({ admission, signed, error }) => {
+		const document = { ...options.document, admission, signed };
+		const host = createWasmHostAdapter({ ...options, document });
+		document.admission = 'SafeEditable';
+		document.signed = false;
+		const dispatch = vi.fn(success);
+		const { sequence } = await host.render(input, extent, dispatch);
+		expect(host.admission).toBe('ReadOnly');
+		expect(dispatch.mock.calls[0][0].admission).toBe('ReadOnly');
+		host.validate({ kind: 'selectionHitTest', sequence, point: extent });
+		expect(() => host.validate({ kind: 'overrideAdmission', sequence })).toThrow('ServerOnly');
+		for (const kind of ['annotationOverlay', 'imeCaret']) {
+			expect(() => host.validate({ kind, sequence, rect })).toThrow(error);
+		}
+		const save = { kind: 'saveRedactedCopy', sequence, copySha256: audit.copySha256 };
+		expect(() => host.validate(save, audit)).toThrow(error);
+	});
+
+	it('keeps interactions on the current tile and requires an exact-copy audit even for editing', async () => {
+		const host = createWasmHostAdapter(options);
+		const { sequence } = await host.render(input, extent, success);
+		const edit = { kind: 'annotationOverlay', sequence, rect };
+		host.validate(edit);
+		const save = { kind: 'saveRedactedCopy', sequence, copySha256: audit.copySha256 };
+		expect(() => host.validate(save)).toThrow('AuditRequired');
+		host.validate(save, audit);
+		expect(() => host.validate({ kind: 'networkEgress', sequence })).toThrow('NetworkEgress');
+		await host.render(input, extent, success);
+		expect(() => host.validate(edit)).toThrow('Stale');
+		host.close();
+		expect(() => host.validate({ ...edit, sequence: 2 })).toThrow('Closed');
+	});
+});
+
+describe('PdfSet viewport keyboard commands', () => {
+	it.each([
+		['Enter', 'Activate'], ['Escape', 'Cancel'], ['ArrowUp', 'FocusPrevious'],
+		['ArrowLeft', 'FocusPrevious'], ['ArrowDown', 'FocusNext'], ['ArrowRight', 'FocusNext'],
+		['Home', 'FocusFirst'], ['End', 'FocusLast']
+	])('leaves %s to the IME until composition ends', (key, command) => {
+		expect(viewportKeyCommand({ key, isComposing: true })).toBeNull();
+		expect(viewportKeyCommand({ key, isComposing: false, keyCode: 229 })).toBeNull();
+		expect(viewportKeyCommand({ key, isComposing: false })).toBe(command);
+	});
+
+	it('leaves native traversal, text, modified shortcuts and handled keys alone', () => {
+		for (const key of ['Tab', 'Process', '字', 'Delete', ' ']) {
+			expect(viewportKeyCommand({ key, isComposing: false })).toBeNull();
+		}
+		for (const flag of ['repeat', 'defaultPrevented', 'shiftKey', 'altKey', 'ctrlKey', 'metaKey']) {
+			expect(viewportKeyCommand({ key: 'Enter', isComposing: false, [flag]: true })).toBeNull();
+		}
+	});
+});
