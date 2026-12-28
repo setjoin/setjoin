@@ -13,7 +13,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{
-    HeaderValue, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, WWW_AUTHENTICATE,
+    HeaderValue, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING,
+    CONTENT_LENGTH, IF_RANGE, RANGE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_contracts::ids::Generation;
@@ -27,11 +28,11 @@ use setjoin_http_wire::{
     eas_provision::{self as provision, PartnershipState, PolicyKey, Provisioner},
     eas_search::GalScope,
     eas_smart_reply_mime::{AuthenticatedMailbox, ComposedMail, Owner, SourceMessage},
-    eas_sync::{DeviceState, Provision, ProvisionResponse, SyncKey},
+    eas_sync::{DeviceState, Provision, ProvisionResponse, SyncKey, MAX_ITEM_OPERATIONS},
     eas_wbxml_vectors::{request_version, ProtocolVersion},
     query,
     response::Body,
-    wbxml::{self, Node},
+    wbxml::{self, Document, Element, Node},
 };
 use zeroize::Zeroizing;
 
@@ -368,6 +369,8 @@ pub type Reader<'a> = Box<dyn FnOnce(&FetchPlan) -> Option<Bytes> + Send + 'a>;
 /// and their one-shot readers against the same immutable blob.
 pub trait Mailbox: Sync {
     fn command(&self, command: command::Command<'_>) -> Option<command::Reply<'_>>;
+    /// For mixed ItemOperations batches this receives the message fetches
+    /// only. Return Status and Response with one Fetch per message in order.
     fn read(&self, command: MailboxCommand<'_>) -> Option<Vec<Node<'_>>>;
     fn snapshot(&self, options: air::SyncOptions) -> Option<filter::Snapshot<'_>>;
     fn publish(&self, next: SyncKey, cursor: Option<air::Cursor<'_>>) -> bool;
@@ -414,14 +417,15 @@ pub struct Session<'a, 'p> {
     pub collections: &'a [&'a str],
     pub sync_collection: &'a str,
     pub sync_key: SyncKey,
+    /// Cumulative attachment bytes for the request, including repeated reads.
     pub max_transfer_bytes: u64,
     pub mailbox: &'a dyn Mailbox,
 }
 
-fn authenticate<'a, B>(
+fn authenticate<B, T>(
     request: &Request<B>,
-    verify: impl FnOnce(Credentials<'_>) -> Option<Binding<'a>>,
-) -> Option<Binding<'a>> {
+    verify: impl FnOnce(Credentials<'_>) -> Option<T>,
+) -> Option<T> {
     let value = single(request, AUTHORIZATION.as_str())?;
     let (scheme, token) = value.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("Basic") {
@@ -528,9 +532,100 @@ fn options(minimum: VersionFloor) -> Result<Response<Body>, StatusCode> {
     Ok(response)
 }
 
+// MS-ASHTTP compact POST. Normalize once so the individual adapters see the
+// same unambiguous fields, policy checks and version floor as a named request.
+fn expand_compact<B>(request: &mut Request<B>) -> Result<(), StatusCode> {
+    let Some(raw) = request.uri().query() else {
+        return Ok(());
+    };
+    if request.method() != Method::POST
+        || raw.contains('&')
+        || raw.trim_end_matches('=').contains('=')
+    {
+        return Ok(());
+    }
+    if request.headers().contains_key("ms-asprotocolversion")
+        || request.headers().contains_key(POLICY_KEY)
+    {
+        return Err(BAD);
+    }
+    // '+' is a Base64 digit here, not a form-encoded space.
+    let bytes = STANDARD
+        .decode(query::unescape_percent(raw))
+        .map_err(|_| BAD)?;
+    let [version, command, _locale_lo, _locale_hi, id_len, fields @ ..] = bytes.as_slice() else {
+        return Err(BAD);
+    };
+    let version = match version {
+        140 => "14.0",
+        141 => "14.1",
+        160 => "16.0",
+        161 => "16.1",
+        _ => return Err(BAD),
+    };
+    let cmd = match command {
+        0 => "Sync",
+        1 => "SendMail",
+        2 => "SmartForward",
+        3 => "SmartReply",
+        9 => "FolderSync",
+        10 => "FolderCreate",
+        11 => "FolderDelete",
+        12 => "FolderUpdate",
+        15 => "MeetingResponse",
+        16 => "Search",
+        17 => "Settings",
+        18 => "Ping",
+        19 => "ItemOperations",
+        20 => "Provision",
+        _ => return Err(BAD),
+    };
+    if !(1..=16).contains(id_len) {
+        return Err(BAD);
+    }
+    let (id, fields) = fields.split_at_checked(usize::from(*id_len)).ok_or(BAD)?;
+    let mut device_id = String::with_capacity(id.len() * 2);
+    for byte in id {
+        use std::fmt::Write;
+        write!(device_id, "{byte:02X}").map_err(|_| UNAVAILABLE)?;
+    }
+    let (key, fields) = match fields {
+        [0, rest @ ..] => (None, rest),
+        [4, a, b, c, d, rest @ ..] => (Some(u32::from_le_bytes([*a, *b, *c, *d])), rest),
+        _ => return Err(BAD),
+    };
+    let (&len, device_type) = fields.split_first().ok_or(BAD)?;
+    // No command-specific URI parameters are supported by this profile.
+    // Require the entire tail to be exactly the declared DeviceType.
+    if !(1..=16).contains(&len)
+        || device_type.len() != usize::from(len)
+        || !device_type.iter().all(u8::is_ascii_alphanumeric)
+    {
+        return Err(BAD);
+    }
+    let device_type = std::str::from_utf8(device_type).map_err(|_| BAD)?;
+    let path = request.uri().path();
+    let mut parts = request.uri().clone().into_parts();
+    parts.path_and_query = Some(
+        format!("{path}?Cmd={cmd}&DeviceId={device_id}&DeviceType={device_type}")
+            .parse()
+            .map_err(|_| BAD)?,
+    );
+    *request.uri_mut() = hyper::Uri::from_parts(parts).map_err(|_| BAD)?;
+    request
+        .headers_mut()
+        .insert("ms-asprotocolversion", HeaderValue::from_static(version));
+    if let Some(key) = key {
+        request
+            .headers_mut()
+            .insert(POLICY_KEY, HeaderValue::from(key));
+    }
+    handler::bounds(request)
+}
+
 fn route<B>(
     request: &Request<B>,
-    device_id: &str,
+    device_id: Option<&str>,
 ) -> Result<Option<(Route, CommandTag)>, StatusCode> {
     let raw = request.uri().query();
     let (pairs, malformed) = query::parse_query(raw);
@@ -550,7 +645,7 @@ fn route<B>(
         }
     }
     if let Some(id) = fields.get("DeviceId") {
-        if *id != device_id {
+        if Some(*id) != device_id {
             return Err(DENIED);
         }
     } else if request.method() == Method::POST {
@@ -574,30 +669,67 @@ fn route<B>(
 }
 
 impl EasDispatchService {
-    /// Invoke the verifier only for one well-formed credential. The live
-    /// session must come from the host, never from User or DeviceId.
-    pub async fn handle<'a>(
+    fn admit<B, T>(
         &self,
-        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
-        verify: impl FnOnce(Credentials<'_>) -> Option<Binding<'a>>,
-        session: Option<Session<'_, '_>>,
-    ) -> Response<Body> {
+        request: &Request<B>,
+        verify: impl FnOnce(Credentials<'_>) -> Option<T>,
+    ) -> Result<T, StatusCode> {
         if !self.enabled
             || !request
                 .uri()
                 .path()
                 .eq_ignore_ascii_case("/Microsoft-Server-ActiveSync")
         {
-            return empty(StatusCode::NOT_FOUND);
+            return Err(StatusCode::NOT_FOUND);
         }
         if !matches!(*request.method(), Method::OPTIONS | Method::POST) {
-            return empty(StatusCode::METHOD_NOT_ALLOWED);
+            return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
-        if let Err(status) = handler::bounds(&request) {
-            return empty(status);
+        handler::bounds(request)?;
+        authenticate(request, verify).ok_or(StatusCode::UNAUTHORIZED)
+    }
+
+    /// First-device OPTIONS only. Verify current direct mailbox ownership,
+    /// protocol entitlement and tenant version floor without minting a device
+    /// grant. For an existing partnership use handle, including during a wipe.
+    pub fn discover<B>(
+        &self,
+        request: &Request<B>,
+        verify: impl FnOnce(Credentials<'_>) -> Option<(Owner, VersionFloor)>,
+    ) -> Response<Body> {
+        let result = self.admit(request, verify).and_then(|(owner, floor)| {
+            if request.method() != Method::OPTIONS
+                || owner.tenant_id <= 0
+                || owner.user_id <= 0
+                || owner.mailbox_id <= 0
+            {
+                return Err(DENIED);
+            }
+            route(request, None)?;
+            options(floor)
+        });
+        result.unwrap_or_else(empty)
+    }
+
+    /// Invoke the verifier only for one well-formed credential. The live
+    /// session must come from the host, never from User or DeviceId.
+    /// Supply a fresh smart::PingSubscription extension for Direct Push.
+    pub async fn handle<'a>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        verify: impl FnOnce(Credentials<'_>) -> Option<Binding<'a>>,
+        session: Option<Session<'_, '_>>,
+    ) -> Response<Body> {
+        if session.is_none() && request.method() == Method::OPTIONS {
+            return self.discover(&request, |credentials| {
+                verify(credentials)
+                    .filter(|grant| grant.valid())
+                    .map(|grant| (grant.owner, VersionFloor::Modern(ProtocolVersion::V14_0)))
+            });
         }
-        let Some(grant) = authenticate(&request, verify) else {
-            return empty(StatusCode::UNAUTHORIZED);
+        let grant = match self.admit(&request, verify) {
+            Ok(grant) => grant,
+            Err(status) => return empty(status),
         };
         let Some(mut session) = session else {
             return empty(DENIED);
@@ -636,7 +768,8 @@ impl Session<'_, '_> {
         &mut self,
         mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     ) -> Result<Response<Body>, StatusCode> {
-        let target = route(&request, self.device.binding.device_id)?;
+        expand_compact(&mut request)?;
+        let target = route(&request, Some(self.device.binding.device_id))?;
         let evidence = self.evidence;
         // Zero is never a valid key. Evaluate trusted wipe telemetry even
         // when the client omits the key, sends a duplicate, or uses OPTIONS.
@@ -719,8 +852,30 @@ impl Session<'_, '_> {
             return Ok(handler::response(handler::policy_status(tag, status)));
         }
         // Translate only after the exact final wire key has passed verification.
+        let push = match (
+            route,
+            request
+                .extensions_mut()
+                .get_mut::<smart::PingSubscription>(),
+        ) {
+            (Route::Ping, Some(subscription)) => {
+                // A watch cannot expand this session's live folder grants.
+                subscription
+                    .folders
+                    .retain(|id, _| self.collections.contains(&id.as_str()));
+                true
+            }
+            _ => false,
+        };
         let downstream = if matches!(route, Route::Ping | Route::Items | Route::Legacy) {
-            self.device.read_key.ok_or(DENIED)?
+            let read_key = self.device.read_key.ok_or(DENIED)?;
+            // The async Ping adapter verifies the provisioner, while the
+            // host-managed read path verifies the private read key.
+            if push {
+                key
+            } else {
+                read_key
+            }
         } else {
             key
         };
@@ -785,12 +940,13 @@ impl Session<'_, '_> {
                     )
                     .await
             }
-            Route::Smart => {
+            Route::Ping if !push => self.read(request).await,
+            Route::Smart | Route::Ping => {
                 // Only the live session may supply send authority. Let the
                 // adapter process policy and pending wipes even without it.
                 request.extensions_mut().remove::<smart::SendGrant>();
-                if let Some(grant) = self.send_grant.clone() {
-                    request.extensions_mut().insert(grant);
+                if let (Route::Smart, Some(grant)) = (route, &self.send_grant) {
+                    request.extensions_mut().insert(grant.clone());
                 }
                 let session = smart::Session {
                     provisioner,
@@ -810,8 +966,10 @@ impl Session<'_, '_> {
                     )
                     .await
             }
-            Route::Ping => self.read(request).await,
-            Route::Legacy => self.fetch(request).await,
+            Route::Legacy => {
+                let mut remaining = self.max_transfer_bytes;
+                self.fetch(request, &mut remaining).await
+            }
             Route::Items => self.items(request).await?,
         };
         if self.device.provisioner.state() != provision::State::Active {
@@ -848,11 +1006,12 @@ impl Session<'_, '_> {
     async fn fetch(
         &self,
         request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        remaining: &mut u64,
     ) -> Response<Body> {
         let session = attachment::Session {
             device: &self.device.reads,
             mailbox_id: self.device.binding.owner.mailbox_id,
-            max_transfer_bytes: self.max_transfer_bytes,
+            max_transfer_bytes: *remaining,
         };
         attachment::EasAttachmentFetchAdapter { enabled: true }
             .handle(request, Some(session), |id, reference| {
@@ -864,6 +1023,7 @@ impl Session<'_, '_> {
                     if !self.device.current() {
                         return None;
                     }
+                    *remaining = remaining.checked_sub(plan.length)?;
                     read(plan)
                 });
                 Some((attachment, reader))
@@ -880,22 +1040,175 @@ impl Session<'_, '_> {
     ) -> Result<Response<Body>, StatusCode> {
         let body = handler::read_body(&mut request, fetch::MAX_REQUEST_BYTES).await?;
         let doc = wbxml::decode(&body).map_err(|_| BAD)?;
-        let attachment = doc.root.children.iter().any(|node| {
-            let Node::Element(fetch) = node else {
-                return false;
-            };
-            fetch
-                .children
-                .iter()
-                .any(|field| matches!(field, Node::Element(e) if (e.page, e.tag) == (17, 0x11)))
-        });
-        let request = request.map(|_| Full::new(Bytes::from(body)));
-        Ok(if attachment {
-            self.fetch(request).await
+        if (doc.root.page, doc.root.tag) != (20, 5)
+            || !(1..=MAX_ITEM_OPERATIONS).contains(&doc.root.children.len())
+        {
+            return Err(BAD);
+        }
+        if !doc.root.children.iter().any(is_attachment) {
+            return Ok(self
+                .read(request.map(|_| Full::new(Bytes::from(body))))
+                .await);
+        }
+        let mut remaining = self.max_transfer_bytes.min(fetch::MAX_TRANSFER_BYTES);
+        if remaining == 0 {
+            return Err(DENIED);
+        }
+        if doc.root.children.len() == 1 {
+            return Ok(self
+                .fetch(
+                    request.map(|_| Full::new(Bytes::from(body))),
+                    &mut remaining,
+                )
+                .await);
+        }
+        if request.headers().contains_key(RANGE) || request.headers().contains_key(IF_RANGE) {
+            return Err(BAD);
+        }
+        // Validate every attachment (including Options/Range) before any
+        // mailbox access. Preserve the string table for STR_T references.
+        let mut files = Vec::new();
+        let mut messages = Vec::new();
+        for node in &doc.root.children {
+            if is_attachment(node) {
+                let bytes = item_document(doc.string_table, vec![node.clone()]).map_err(|_| BAD)?;
+                fetch::decode_item_operations(&bytes).map_err(|error| match error {
+                    fetch::Error::TransferTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                    fetch::Error::InvalidRange => StatusCode::RANGE_NOT_SATISFIABLE,
+                    _ => BAD,
+                })?;
+                files.push(bytes);
+            } else {
+                messages.push(node.clone());
+            }
+        }
+        // Each adapter receives a complete, independently bounded document.
+        // Reuse the authenticated URI and headers, excluding the outer length.
+        let (parts, _) = request.into_parts();
+        let subrequest = |bytes: Vec<u8>| {
+            let mut req = Request::new(Full::new(Bytes::from(bytes)));
+            *req.method_mut() = Method::POST;
+            *req.uri_mut() = parts.uri.clone();
+            *req.headers_mut() = parts.headers.clone();
+            req.headers_mut().remove(CONTENT_LENGTH);
+            req
+        };
+        let mut budget = wbxml::MAX_BODY_BYTES;
+        let message_reply = if messages.is_empty() {
+            None
         } else {
-            self.read(request).await
-        })
+            let bytes = item_document(doc.string_table, messages).map_err(|_| BAD)?;
+            let reply = self.read(subrequest(bytes)).await;
+            Some(item_bytes(reply, &mut budget).await?)
+        };
+        let messages = match message_reply.as_deref() {
+            Some(bytes) => item_results(bytes)?,
+            None => Vec::new(),
+        };
+        if messages.len() != doc.root.children.len() - files.len() {
+            return Err(UNAVAILABLE);
+        }
+        let mut replies = Vec::with_capacity(files.len());
+        for bytes in files {
+            if remaining == 0 {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let reply = self.fetch(subrequest(bytes), &mut remaining).await;
+            replies.push(item_bytes(reply, &mut budget).await?);
+        }
+        let mut messages = messages.into_iter();
+        let mut files = replies.iter();
+        let mut results = Vec::with_capacity(doc.root.children.len());
+        for node in &doc.root.children {
+            let result = if is_attachment(node) {
+                let mut fetches = item_results(files.next().ok_or(UNAVAILABLE)?)?;
+                if fetches.len() != 1 {
+                    return Err(UNAVAILABLE);
+                }
+                fetches.pop().ok_or(UNAVAILABLE)?
+            } else {
+                messages.next().ok_or(UNAVAILABLE)?
+            };
+            results.push(result);
+        }
+        let bytes = item_document(
+            "",
+            vec![item_node(13, vec![Node::Text("1")]), item_node(14, results)],
+        )
+        .map_err(|_| UNAVAILABLE)?;
+        let mut response = handler::response(Ok(bytes));
+        response
+            .headers_mut()
+            .insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+        response
+            .headers_mut()
+            .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        Ok(response)
     }
+}
+
+fn is_attachment(node: &Node<'_>) -> bool {
+    matches!(node, Node::Element(e) if e.children.iter().any(|field|
+        matches!(field, Node::Element(f) if (f.page, f.tag) == (17, 0x11))))
+}
+
+fn item_node(tag: u8, children: Vec<Node<'_>>) -> Node<'_> {
+    Node::Element(Element {
+        page: 20,
+        tag,
+        children,
+    })
+}
+
+fn item_document<'a>(
+    string_table: &'a str,
+    children: Vec<Node<'a>>,
+) -> Result<Vec<u8>, wbxml::Error> {
+    wbxml::encode(&Document {
+        string_table,
+        root: Element {
+            page: 20,
+            tag: 5,
+            children,
+        },
+    })
+}
+
+async fn item_bytes(reply: Response<Body>, budget: &mut usize) -> Result<Bytes, StatusCode> {
+    if reply.status() != StatusCode::OK {
+        return Err(reply.status());
+    }
+    let bytes = reply
+        .into_body()
+        .collect()
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .to_bytes();
+    *budget = budget
+        .checked_sub(bytes.len())
+        .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+    Ok(bytes)
+}
+
+// Only merge complete successes from the two adapters. Their response
+// encoders always use inline strings and one Response container.
+fn item_results(bytes: &[u8]) -> Result<Vec<Node<'_>>, StatusCode> {
+    let mut doc = wbxml::decode(bytes).map_err(|_| UNAVAILABLE)?;
+    let [status, Node::Element(response)] = doc.root.children.as_mut_slice() else {
+        return Err(UNAVAILABLE);
+    };
+    if !doc.string_table.is_empty()
+        || (doc.root.page, doc.root.tag) != (20, 5)
+        || *status != item_node(13, vec![Node::Text("1")])
+        || (response.page, response.tag) != (20, 14)
+        || !response
+            .children
+            .iter()
+            .all(|node| matches!(node, Node::Element(e) if (e.page, e.tag) == (20, 6)))
+    {
+        return Err(UNAVAILABLE);
+    }
+    Ok(std::mem::take(&mut response.children))
 }
 
 #[cfg(test)]
@@ -1085,7 +1398,24 @@ mod tests {
                         }]
                     );
                     self.record("ItemOperations");
-                    (20, 13)
+                    let status = item_node(13, vec![Node::Text("1")]);
+                    let result = item_node(
+                        6,
+                        vec![
+                            status.clone(),
+                            Node::Element(Element {
+                                page: 0,
+                                tag: 0x12,
+                                children: vec![Node::Text("in")],
+                            }),
+                            Node::Element(Element {
+                                page: 0,
+                                tag: 0x0d,
+                                children: vec![Node::Text("2")],
+                            }),
+                        ],
+                    );
+                    return Some(vec![status, item_node(14, vec![result])]);
                 }
                 _ => return None,
             };
@@ -1118,11 +1448,16 @@ mod tests {
             mailbox_id: i64,
             reference: &str,
         ) -> Option<(Attachment<'_>, Reader<'_>)> {
-            assert_eq!((mailbox_id, reference), (3, "part"));
+            assert_eq!(mailbox_id, 3);
+            let file_reference = match reference {
+                "part" => "part",
+                "next" => "next",
+                _ => return None,
+            };
             self.record("attachment");
             let part = Attachment {
                 mailbox_id,
-                file_reference: "part",
+                file_reference,
                 size_bytes: 5,
                 prefix: b"hello",
                 mime_type: "text/plain",
@@ -1719,6 +2054,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_discovery_uses_account_authority_without_creating_a_partnership() -> TestResult {
+        let req = unread(request(Method::OPTIONS, PATH, "")?);
+        let floor = VersionFloor::Modern(ProtocolVersion::V16_0);
+        let reply = ON.discover(&req, |credentials| {
+            matches!(credentials, Credentials::Bearer("test-grant")).then_some((GRANT.owner, floor))
+        });
+        assert_eq!(reply.headers()["ms-asprotocolversions"], "16.0,16.1");
+        assert!(check(reply, 200).await?.is_empty());
+        check(ON.discover(&req, |_| None), 401).await?;
+        check(ON.handle(req, verify, None).await, 200).await?;
+        for (query, status) in [
+            ("DeviceId=Phone7", 403),
+            ("Cmd=Provision", 400),
+            ("User=%zz", 400),
+        ] {
+            let req = unread(request(Method::OPTIONS, &format!("{PATH}?{query}"), "")?);
+            check(ON.handle(req, verify, None).await, status).await?;
+        }
+        let req = unread(post("Provision", "")?);
+        check(ON.discover(&req, |_| Some((GRANT.owner, floor))), 403).await?;
+        check(ON.handle(req, verify, None).await, 403).await?;
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await
+    }
+
+    #[tokio::test]
     async fn discovery_requires_verified_credentials_and_advertises_the_version_floor() -> TestResult
     {
         let store = Store::default();
@@ -2229,6 +2591,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_folder_sync_uses_the_bound_device_version_and_wire_key() -> TestResult {
+        const BOUND: Binding<'static> = Binding {
+            device_id: "FE01AB02",
+            ..GRANT
+        };
+        // MS-ASHTTP 16.1, FolderSync, en-US, binary id, little-endian policy, type.
+        const QUERY: &[u8] = b"\xa1\x09\x09\x04\x04\xfe\x01\xab\x02\x04\x02\0\0\0\x05Phone";
+        const FOLDERS: &[u8] = b"\x03\x01\x6a\0\0\x07\x56\x52\x030\0\x01\x01";
+        let compact = |bytes: &[u8]| -> TestResult<Req> {
+            let uri = format!("{PATH}?{}", STANDARD.encode(bytes));
+            let mut req = request(Method::POST, &uri, FOLDERS)?;
+            req.headers_mut().remove(POLICY_KEY);
+            req.headers_mut().remove("ms-asprotocolversion");
+            Ok(req)
+        };
+        let store = Store::default();
+        let mut device = Device::new(BOUND, POLICY).map_err(|e| format!("{e:?}"))?;
+        for action in [
+            provision::Request::RequestPolicy,
+            provision::Request::AckPolicy(PolicyKey(1), provision::PolicyStatus::Applied),
+        ] {
+            let bytes = action.encode().map_err(|e| format!("{e:?}"))?;
+            device
+                .negotiate(&bytes, &EVIDENCE)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut expected = None;
+        for req in [
+            request(
+                Method::POST,
+                &format!("{PATH}?Cmd=FolderSync&DeviceId=FE01AB02&DeviceType=Phone"),
+                FOLDERS,
+            )?,
+            compact(QUERY)?,
+        ] {
+            let mut session = store.session(&mut device);
+            session.live_binding = Some(BOUND);
+            session.folder_key = SyncKey(0);
+            let bytes = check(ON.handle(req, |_| Some(BOUND), Some(session)).await, 200).await?;
+            if let Some(plain) = expected {
+                assert_eq!(bytes, plain);
+            }
+            expected = Some(bytes);
+            store.check(&["FolderSync"]);
+        }
+        for (index, value, status) in [
+            (0, 139, 400),
+            (1, 255, 400),
+            (4, 17, 400),
+            (5, 0, 403),
+            (9, 3, 400),
+            (14, 4, 400),
+        ] {
+            let mut bytes = QUERY.to_vec();
+            bytes[index] = value;
+            let mut session = store.session(&mut device);
+            session.live_binding = Some(BOUND);
+            check(
+                ON.handle(unread(compact(&bytes)?), |_| Some(BOUND), Some(session))
+                    .await,
+                status,
+            )
+            .await?;
+        }
+        for name in ["ms-asprotocolversion", POLICY_KEY] {
+            let mut req = compact(QUERY)?;
+            req.headers_mut()
+                .insert(name, HeaderValue::from_static("2"));
+            let mut session = store.session(&mut device);
+            session.live_binding = Some(BOUND);
+            check(
+                ON.handle(unread(req), |_| Some(BOUND), Some(session)).await,
+                400,
+            )
+            .await?;
+        }
+        let mut older = QUERY.to_vec();
+        older[0] = 141;
+        let mut session = store.session(&mut device);
+        session.live_binding = Some(BOUND);
+        session.minimum_version = VersionFloor::Modern(ProtocolVersion::V16_0);
+        check(
+            ON.handle(unread(compact(&older)?), |_| Some(BOUND), Some(session))
+                .await,
+            400,
+        )
+        .await?;
+        let mut stale = QUERY.to_vec();
+        stale[10] = 1;
+        let mut session = store.session(&mut device);
+        session.live_binding = Some(BOUND);
+        let reply = ON
+            .handle(unread(compact(&stale)?), |_| Some(BOUND), Some(session))
+            .await;
+        assert_status(reply, (7, 0x16), "144").await?;
+        store.check(&[]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribed_ping_waits_for_change_expiry_or_revocation() -> TestResult {
+        use tokio::sync::watch;
+        const WATCH: &[u8] = b"\x03\x01\x6a\0\0\x0d\x45\x48\x0360\0\x01\x49\x4a\x4b\x03in\0\x01\x4c\x03Email\0\x01\x01\x01\x01";
+        let store = Store::default();
+        let ledger = Arc::new(Ledger::new(PartnershipState::Active, 4));
+        let mut device = ledger.reload()?;
+        for event in ["change", "expiry", "revoke", "foreign"] {
+            let (change, changes) = watch::channel(());
+            let (revoke, revoked) = watch::channel(false);
+            let mut req = post("Ping", WATCH)?;
+            req.headers_mut()
+                .insert(POLICY_KEY, HeaderValue::from_static("4"));
+            req.extensions_mut().insert(smart::PingSubscription {
+                owner: GRANT.owner,
+                revoked,
+                folders: [("in".to_owned(), changes)].into(),
+            });
+            let mut session = store.session(&mut device);
+            if event == "foreign" {
+                session.collections = &["other"];
+                check(ON.handle(req, verify, Some(session)).await, 403).await?;
+                continue;
+            }
+            let mut waiting = Box::pin(ON.handle(req, verify, Some(session)));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            match event {
+                "change" => {
+                    change.send(()).map_err(|e| e.to_string())?;
+                    let bytes = check(waiting.await, 200).await?;
+                    assert_eq!(
+                        bytes.as_ref(),
+                        b"\x03\x01\x6a\0\0\x0d\x45\x47\x032\0\x01\x49\x4a\x03in\0\x01\x01\x01"
+                    );
+                }
+                "expiry" => {
+                    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                    assert_status(waiting.await, (13, 5), "1").await?;
+                }
+                _ => {
+                    revoke.send(true).map_err(|e| e.to_string())?;
+                    check(waiting.await, 403).await?;
+                }
+            }
+            store.check(&[]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn smart_dispatch_requires_a_live_send_grant() -> TestResult {
         let store = Store::default();
         let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
@@ -2386,7 +2897,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncated_mismatched_trailing_and_mixed_documents_never_reach_the_mailbox(
+    async fn attachment_batches_preserve_order_and_bound_the_total_transfer() -> TestResult {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
+        let next: &[u8] =
+            b"\x03\x01\x6a\0\0\x14\x45\x46\x47\x03Mailbox\0\x01\0\x11\x51\x03next\0\x01\x01\x01";
+        let batch = |a: &[u8], b: &[u8]| [&a[..a.len() - 1], &[0, 20], &b[7..]].concat();
+        for (first, second, expected, calls) in [
+            (
+                FILE,
+                next,
+                ["part", "next"],
+                &["attachment", "read", "attachment", "read"][..],
+            ),
+            (
+                ITEM,
+                FILE,
+                ["2", "part"],
+                &["ItemOperations", "attachment", "read"],
+            ),
+            (
+                FILE,
+                ITEM,
+                ["part", "2"],
+                &["ItemOperations", "attachment", "read"],
+            ),
+        ] {
+            let bytes = batch(first, second);
+            let mut req = post("ItemOperations", bytes.clone())?;
+            req.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            let mut session = store.session(&mut device);
+            session.max_transfer_bytes = 10;
+            let reply = ON.handle(req, verify, Some(session)).await;
+            assert_eq!(reply.headers()[CONTENT_TYPE], WBXML);
+            assert_eq!(reply.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+            let bytes = check(reply, 200).await?;
+            let results = item_results(&bytes).map_err(|e| e.to_string())?;
+            assert_eq!(results.len(), 2);
+            for (result, id) in results.iter().zip(expected) {
+                let Node::Element(fetch) = result else {
+                    return Err("missing Fetch".into());
+                };
+                assert_eq!(fetch.children[0], item_node(13, vec![Node::Text("1")]));
+                let tag = if id == "2" { (0, 13) } else { (17, 17) };
+                assert!(fetch.children.iter().any(|field| matches!(field,
+                    Node::Element(e) if (e.page, e.tag) == tag && e.children == [Node::Text(id)])));
+                if id != "2" {
+                    let Node::Element(properties) = &fetch.children[2] else {
+                        return Err("missing attachment properties".into());
+                    };
+                    assert!(properties
+                        .children
+                        .contains(&item_node(12, vec![Node::Text("aGVsbG8=")])));
+                }
+            }
+            store.check(calls);
+        }
+        let req = post("ItemOperations", batch(FILE, next))?;
+        check(
+            ON.handle(req, verify, Some(store.session(&mut device)))
+                .await,
+            413,
+        )
+        .await?;
+        store.check(&["attachment", "read"]);
+        let mut missing = next.to_vec();
+        let index = missing.len() - 8;
+        missing[index] = b'x';
+        let req = post("ItemOperations", batch(FILE, &missing))?;
+        let mut session = store.session(&mut device);
+        session.max_transfer_bytes = 10;
+        check(ON.handle(req, verify, Some(session)).await, 404).await?;
+        store.check(&["attachment", "read"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_mismatched_trailing_and_invalid_batches_never_reach_the_mailbox(
     ) -> TestResult {
         let store = Store::default();
         let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
@@ -2412,7 +3001,10 @@ mod tests {
                 check(reply, 400).await?;
             }
         }
-        let mixed = [&ITEM[..ITEM.len() - 1], &[0, 20], &FILE[7..]].concat();
+        // A malformed second reference must fail before the first fetch.
+        let mut mixed = [&ITEM[..ITEM.len() - 1], &[0, 20], &FILE[7..]].concat();
+        let index = mixed.len() - 8;
+        mixed[index] = b'/';
         wbxml::decode(&mixed).map_err(|e| format!("{e:?}"))?;
         let req = post("ItemOperations", mixed)?;
         check(
