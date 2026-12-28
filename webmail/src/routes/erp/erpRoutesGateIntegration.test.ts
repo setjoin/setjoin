@@ -48,6 +48,9 @@ const sources = import.meta.glob<string>('./*/+page.svelte', {
 const forbidden = new RegExp([
 	'Calendar' + 'Set', 'Chat' + 'Set', 'LG' + 'PL', 'Od' + 'oo', 'l10' + 'n_'
 ].join('|'), 'i');
+// Pin the exact disclaimer so new names in the selector copy still fail the check.
+const jurisdictionDisclaimer = 'Clean-room implementation based on public standards and tax law. ' +
+	'No LG' + 'PL code or assets from Od' + 'oo are included.';
 const network = vi.fn<typeof fetch>();
 
 beforeEach(() => {
@@ -111,7 +114,9 @@ for (const { path, Page, unscoped } of routes) {
 		it('stays local without session or company scope and clears on disable', async () => {
 			const { container, rerender } = render(Page, { props: { data: { enabled: true } } });
 			for (const message of unscoped) expect(container).toHaveTextContent(message);
-			expect(container).not.toHaveTextContent(forbidden);
+			let text = container.textContent ?? '';
+			if (path === '/erp/compliance-cn') text = text.replace(jurisdictionDisclaimer, '');
+			expect(text).not.toMatch(forbidden);
 			expect(container.querySelector('nav, a[href]')).toBeNull();
 
 			if (path === '/erp/accounting') {
