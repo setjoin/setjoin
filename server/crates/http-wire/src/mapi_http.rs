@@ -4,6 +4,8 @@
 //! Auxiliary blocks use a single uncompressed, unobfuscated RPC_HEADER_EXT.
 #![forbid(unsafe_code)]
 
+use crate::mapi_notification as notify;
+
 pub const CONTENT_TYPE: &str = "application/mapi-http";
 pub const MAX_HEADERS: usize = 128;
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
@@ -28,6 +30,7 @@ pub enum Error {
     InvalidRpcBuffer,
     InvalidAuxiliary,
     UnsupportedAuxiliaryFlags,
+    InvalidFlags,
     InvalidStatus,
 }
 
@@ -38,9 +41,16 @@ pub enum RequestType {
     Disconnect,
 }
 
+/// NotificationWait has a separate codec and must never be dispatched as a ROP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxRequestType {
+    Session(RequestType),
+    NotificationWait,
+}
+
 #[derive(Debug, PartialEq, Eq)]
-pub struct Headers<'a> {
-    pub request_type: RequestType,
+pub struct Headers<'a, T = RequestType> {
+    pub request_type: T,
     pub client_info: &'a str,
     pub request_id: &'a str,
     pub client_application: &'a str,
@@ -77,9 +87,36 @@ fn application(value: &str) -> bool {
         && version.split('.').all(decimal)
 }
 
-/// Supply individual HTTP fields before combining repeated values. Only the
-/// five required MAPI fields are returned. Errors never echo client input.
+fn session_request_type(value: &str) -> Result<RequestType, Error> {
+    match value {
+        "Connect" => Ok(RequestType::Connect),
+        "Execute" => Ok(RequestType::Execute),
+        "Disconnect" => Ok(RequestType::Disconnect),
+        _ => Err(Error::UnsupportedRequestType),
+    }
+}
+
+/// Validate individual HTTP fields for Connect, Execute and Disconnect.
+/// Callers handling NotificationWait use [`validate_mailbox_headers`] instead.
 pub fn validate_headers<'a>(fields: &[(&str, &'a str)]) -> Result<Headers<'a>, Error> {
+    validate_typed_headers(fields, session_request_type)
+}
+
+/// Supply individual HTTP fields before combining repeated values. Pass the
+/// validated request type to [`parse_mailbox_request`] after bounding the body.
+pub fn validate_mailbox_headers<'a>(
+    fields: &[(&str, &'a str)],
+) -> Result<Headers<'a, MailboxRequestType>, Error> {
+    validate_typed_headers(fields, |value| match value {
+        "NotificationWait" => Ok(MailboxRequestType::NotificationWait),
+        _ => session_request_type(value).map(MailboxRequestType::Session),
+    })
+}
+
+fn validate_typed_headers<'a, T>(
+    fields: &[(&str, &'a str)],
+    parse_type: impl FnOnce(&str) -> Result<T, Error>,
+) -> Result<Headers<'a, T>, Error> {
     if fields.len() > MAX_HEADERS {
         return Err(Error::LimitExceeded);
     }
@@ -109,12 +146,7 @@ pub fn validate_headers<'a>(fields: &[(&str, &'a str)]) -> Result<Headers<'a>, E
         }
         Ok(value.trim_matches([' ', '\t']))
     };
-    let request_type = match required("X-RequestType")? {
-        "Connect" => RequestType::Connect,
-        "Execute" => RequestType::Execute,
-        "Disconnect" => RequestType::Disconnect,
-        _ => return Err(Error::UnsupportedRequestType),
-    };
+    let request_type = parse_type(required("X-RequestType")?)?;
     let client_info = required("X-ClientInfo")?;
     let request_id = required("X-RequestId")?;
     let client_application = required("X-ClientApplication")?;
@@ -393,6 +425,62 @@ fn read_execute<'a>(reader: &mut Reader<'a>) -> Result<(u32, &'a [u8]), Error> {
     Ok((flags, rop_buffer))
 }
 
+/// Keep each decoded frame intact for its corresponding encoder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MailboxFrame<'a, S, N> {
+    Session(Frame<'a, S>),
+    NotificationWait(Frame<'a, N>),
+}
+
+pub type MailboxRequest<'a> = MailboxFrame<'a, Request<'a>, notify::NotificationWait>;
+pub type MailboxResponse<'a> = MailboxFrame<'a, Response<'a>, notify::NotificationWaitResponse>;
+
+fn wait_frame<'a, T>(
+    bytes: &'a [u8],
+    decode: impl FnOnce(&'a [u8]) -> Result<Frame<'a, T>, notify::Error>,
+) -> Result<Frame<'a, T>, Error> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(Error::LimitExceeded);
+    }
+    decode(bytes).map_err(|error| match error {
+        notify::Error::Truncated => Error::Truncated,
+        notify::Error::TrailingBytes => Error::TrailingBytes,
+        notify::Error::LimitExceeded => Error::LimitExceeded,
+        notify::Error::Auxiliary(error) => error,
+        _ => Error::InvalidFlags,
+    })
+}
+
+/// Decoding a wait does not establish session ownership or consume notifications.
+pub fn parse_mailbox_request(
+    kind: MailboxRequestType,
+    bytes: &[u8],
+) -> Result<MailboxRequest<'_>, Error> {
+    match kind {
+        MailboxRequestType::Session(kind) => {
+            parse_request(kind, bytes).map(MailboxRequest::Session)
+        }
+        MailboxRequestType::NotificationWait => wait_frame(bytes, notify::decode_notification_wait)
+            .map(MailboxRequest::NotificationWait),
+    }
+}
+
+/// Validate a reply against the original request type after removing HTTP metadata.
+pub fn parse_mailbox_response(
+    kind: MailboxRequestType,
+    bytes: &[u8],
+) -> Result<MailboxResponse<'_>, Error> {
+    match kind {
+        MailboxRequestType::Session(kind) => {
+            parse_response(kind, bytes).map(MailboxResponse::Session)
+        }
+        MailboxRequestType::NotificationWait => {
+            wait_frame(bytes, notify::decode_notification_wait_response)
+                .map(MailboxResponse::NotificationWait)
+        }
+    }
+}
+
 pub fn parse_request(kind: RequestType, bytes: &[u8]) -> Result<Frame<'_, Request<'_>>, Error> {
     read_frame(bytes, |r| {
         Ok(match kind {
@@ -578,6 +666,10 @@ mod tests {
             let parsed = validate_headers(&headers).unwrap();
             assert_eq!(parsed.request_type, kind);
             assert_eq!(parsed.request_id, HEADERS[2].1);
+            assert_eq!(
+                validate_mailbox_headers(&headers).unwrap().request_type,
+                MailboxRequestType::Session(kind)
+            );
         }
         for (i, (key, value)) in HEADERS.iter().enumerate() {
             let mut headers = HEADERS.to_vec();
@@ -607,6 +699,87 @@ mod tests {
         assert_eq!(
             validate_headers(&[("X", ""); MAX_HEADERS + 1]),
             Err(Error::LimitExceeded)
+        );
+    }
+
+    #[test]
+    fn notification_wait_routes_to_the_notification_codec() {
+        let mut fields = HEADERS;
+        fields[0] = ("x-requesttype", " NotificationWait\t");
+        let headers = validate_mailbox_headers(&fields).unwrap();
+        assert_eq!(headers.request_id, HEADERS[2].1);
+        let kind = headers.request_type;
+        assert_eq!(kind, MailboxRequestType::NotificationWait);
+        assert_eq!(
+            parse_mailbox_request(kind, &[0; 8]),
+            Ok(MailboxRequest::NotificationWait(Frame {
+                body: notify::NotificationWait,
+                auxiliary: vec![],
+            }))
+        );
+        assert_eq!(
+            validate_headers(&fields),
+            Err(Error::UnsupportedRequestType)
+        );
+
+        for (bytes, error) in [
+            (&[0; 7][..], Error::Truncated),
+            (&[0; 9], Error::TrailingBytes),
+            (&[1, 0, 0, 0, 0, 0, 0, 0], Error::InvalidFlags),
+            (&[0, 0, 0, 0, 255, 255, 255, 255], Error::LimitExceeded),
+        ] {
+            assert_eq!(parse_mailbox_request(kind, bytes), Err(error));
+        }
+    }
+
+    #[test]
+    fn notification_wait_validates_pending_and_failure_replies() {
+        let kind = MailboxRequestType::NotificationWait;
+        let mut bytes = [0; 16];
+        for pending in [false, true] {
+            bytes[8] = u8::from(pending);
+            assert_eq!(
+                parse_mailbox_response(kind, &bytes),
+                Ok(MailboxResponse::NotificationWait(Frame {
+                    body: notify::NotificationWaitResponse::Result {
+                        error_code: 0,
+                        pending,
+                    },
+                    auxiliary: vec![],
+                }))
+            );
+        }
+        bytes[8] = 2;
+        assert_eq!(
+            parse_mailbox_response(kind, &bytes),
+            Err(Error::InvalidFlags)
+        );
+        assert_eq!(
+            parse_mailbox_response(kind, &[5, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(MailboxResponse::NotificationWait(Frame {
+                body: notify::NotificationWaitResponse::Failure { status_code: 5 },
+                auxiliary: vec![],
+            }))
+        );
+    }
+
+    #[test]
+    fn notification_wait_requires_unambiguous_headers() {
+        let mut fields = HEADERS.to_vec();
+        fields[0].1 = "NotificationWait";
+        fields.push(("x-requesttype", "Execute"));
+        assert_eq!(
+            validate_mailbox_headers(&fields),
+            Err(Error::DuplicateHeader("X-RequestType"))
+        );
+        fields.pop();
+        fields[2].1 = "invalid";
+        assert_eq!(validate_mailbox_headers(&fields), Err(Error::InvalidHeader));
+        fields[2] = HEADERS[2];
+        fields[0].1 = "NotificationWaitExtra";
+        assert_eq!(
+            validate_mailbox_headers(&fields),
+            Err(Error::UnsupportedRequestType)
         );
     }
 
@@ -708,6 +881,14 @@ mod tests {
             }
         );
         for (kind, req, res) in fixtures() {
+            assert_eq!(
+                parse_mailbox_request(MailboxRequestType::Session(kind), &req).unwrap(),
+                MailboxRequest::Session(parse_request(kind, &req).unwrap())
+            );
+            assert_eq!(
+                parse_mailbox_response(MailboxRequestType::Session(kind), &res).unwrap(),
+                MailboxResponse::Session(parse_response(kind, &res).unwrap())
+            );
             assert_eq!(
                 encode_request(&parse_request(kind, &req).unwrap()).unwrap(),
                 req
