@@ -8,7 +8,9 @@ use roxmltree::{Document, Node, ParsingOptions};
 use zip::ZipArchive;
 
 use super::{text, ExchangeError, Finding, Format, Inspection, Limits, MAX_DEPTH};
-use crate::package::{declared_entry_count, validate_entry_name, DOCUMENT_PART};
+use crate::package::{
+    declared_entry_count, is_false_value, validate_entry_name, DOCUMENT_PART, SETTINGS_PART, WML_NS,
+};
 
 const ODT: &[u8] = b"application/vnd.oasis.opendocument.text";
 const MANIFEST: &str = "meta-inf/manifest.xml";
@@ -114,7 +116,7 @@ pub(super) fn inspect(
     // Encrypted ODT payloads are opaque even when ZIP encryption is off.
     if let Some(index) = parts.remove(MANIFEST).filter(|_| odt) {
         let data = read(&mut archive, index, limits.max_document_xml_bytes)?;
-        inspect_xml(&data, info)?;
+        inspect_xml(&data, info, false)?;
         if info.findings.contains(&Finding::Encrypted) {
             return Ok(Format::Odt);
         }
@@ -127,11 +129,11 @@ pub(super) fn inspect(
             && !name.ends_with("signatures.xml")
         {
             let data = read(&mut archive, index, limits.max_document_xml_bytes)?;
-            inspect_xml(&data, info)?;
+            inspect_xml(&data, info, !odt && name == SETTINGS_PART)?;
         }
     }
     let data = read(&mut archive, main, limits.max_document_xml_bytes)?;
-    let document = inspect_xml(&data, info)?;
+    let document = inspect_xml(&data, info, false)?;
     if odt {
         if info.findings.is_empty() {
             text::odt(&document, info)?;
@@ -146,7 +148,11 @@ pub(super) fn inspect(
     }
 }
 
-fn inspect_xml<'a>(data: &'a [u8], info: &mut Inspection) -> Result<Document<'a>, ExchangeError> {
+fn inspect_xml<'a>(
+    data: &'a [u8],
+    info: &mut Inspection,
+    word_settings: bool,
+) -> Result<Document<'a>, ExchangeError> {
     let xml = std::str::from_utf8(data).map_err(|_| ExchangeError::InvalidXml)?;
     // Bound namespace expansion and per-element attribute comparisons before
     // constructing the tree. The XML reader itself is iterative.
@@ -159,6 +165,8 @@ fn inspect_xml<'a>(data: &'a [u8], info: &mut Inspection) -> Result<Document<'a>
         ..Default::default()
     };
     let doc = Document::parse_with_options(xml, options).map_err(|_| ExchangeError::InvalidXml)?;
+    let root = doc.root_element();
+    let word_settings = word_settings && root.has_tag_name((WML_NS, "settings"));
     let mut instructions = String::new();
     for node in doc.descendants().filter(Node::is_element) {
         if node.ancestors().nth(MAX_DEPTH + 1).is_some() {
@@ -184,7 +192,16 @@ fn inspect_xml<'a>(data: &'a [u8], info: &mut Inspection) -> Result<Document<'a>
                 info.findings.insert(Finding::ExternalTemplate);
             }
             "documentprotection" | "writeprotection" | "readonlyrecommended" => {
-                info.findings.insert(Finding::EditingRestriction);
+                // Only honor an explicit opt-out where the editor reads this setting.
+                let disabled = word_settings
+                    && node.parent() == Some(root)
+                    && node.has_tag_name((WML_NS, "documentProtection"))
+                    && node
+                        .attribute((WML_NS, "enforcement"))
+                        .is_some_and(is_false_value);
+                if !disabled {
+                    info.findings.insert(Finding::EditingRestriction);
+                }
             }
             "signature" | "document-signatures" => {
                 info.findings.insert(Finding::Signature);
@@ -228,4 +245,59 @@ fn inspect_xml<'a>(data: &'a [u8], info: &mut Inspection) -> Result<Document<'a>
         info.findings.insert(Finding::UnsupportedStructure);
     }
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    use super::*;
+    use crate::exchange::{plan, Disposition, Output, Policy};
+
+    #[test]
+    fn disabled_document_protection_allows_exact_exchange() {
+        let base = text::to_docx(&["Draft".into()]).unwrap().save().unwrap();
+        for value in ["0", "false", "off"] {
+            let mut zip = ZipWriter::new_append(Cursor::new(base.clone())).unwrap();
+            zip.start_file(SETTINGS_PART, SimpleFileOptions::default())
+                .unwrap();
+            write!(
+                zip,
+                r#"<w:settings xmlns:w="{WML_NS}"><w:documentProtection w:edit="readOnly" w:enforcement="{value}"/></w:settings>"#
+            )
+            .unwrap();
+            let bytes = zip.finish().unwrap().into_inner();
+            let action = plan(&bytes).unwrap();
+            assert_eq!(
+                action.preview().policy(Disposition::Import),
+                Policy::ExactDocx
+            );
+            let (receipt, output) = action.execute(Disposition::ConvertToCopy).unwrap();
+            assert_eq!(receipt.applied, Policy::ExactDocx);
+            assert!(matches!(output, Output::Converted(copy) if copy == bytes));
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_independent_restrictions_still_block_exchange() {
+        for marker in [
+            "<w:documentProtection/>",
+            "<w:documentProtection w:enforcement='1'/>",
+            "<w:documentProtection w:enforcement='unknown'/>",
+            "<w:documentProtection enforcement='0'/>",
+            "<documentProtection w:enforcement='0'/>",
+            "<other><w:documentProtection w:enforcement='0'/></other>",
+            "<w:documentProtection w:enforcement='0'/><w:writeProtection/>",
+        ] {
+            let xml = format!(r#"<w:settings xmlns:w="{WML_NS}">{marker}</w:settings>"#);
+            let mut info = Inspection::default();
+            inspect_xml(xml.as_bytes(), &mut info, true).unwrap();
+            assert!(
+                info.findings.contains(&Finding::EditingRestriction),
+                "{marker}"
+            );
+        }
+    }
 }

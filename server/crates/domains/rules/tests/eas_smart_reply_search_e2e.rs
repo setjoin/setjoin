@@ -141,7 +141,13 @@ fn wire_and_mailbox_admission_agree_on_literal_and_inclusive_range_bounds() {
     // 31 short terms and one multibyte term reach both limits together.
     let full = format!("{}{}", "a ".repeat(31), "é".repeat(481));
     assert_eq!(full.len(), 1024);
-    for (range, start) in [("0-99", 0), ("99-99", 99)] {
+    for (range, start, end) in [
+        ("0-99", 0, 99),
+        ("99-99", 99, 99),
+        ("99-100", 99, 100),
+        ("100-100", 100, 100),
+        ("100-199", 100, 199),
+    ] {
         let bytes = request(&full, range);
         let decoded = wire::decode_scoped(&bytes, scope, None).unwrap();
         let wire::Query::Mailbox {
@@ -154,7 +160,7 @@ fn wire_and_mailbox_admission_agree_on_literal_and_inclusive_range_bounds() {
         assert_eq!(*actual, scope);
         assert_eq!(*text, full.as_str());
         let page = decoded.range();
-        assert_eq!(page, wire::SearchRange { start, end: 99 });
+        assert_eq!(page, wire::SearchRange { start, end });
         assert_eq!(check(preflight(text, page.start, page.end)), Ok(()));
     }
     for (text, reason) in [
@@ -169,7 +175,7 @@ fn wire_and_mailbox_admission_agree_on_literal_and_inclusive_range_bounds() {
         );
         assert_eq!(check(preflight(&text, 0, 0)), Err(Denial::InvalidSearch));
     }
-    for (start, end) in [(99, 98), (0, 100), (100, 100), (0, u32::MAX)] {
+    for (start, end) in [(99, 98), (0, 100), (100, 200), (0, u32::MAX)] {
         let bytes = request("report", &format!("{start}-{end}"));
         assert_eq!(
             wire::decode_scoped(&bytes, scope, None),

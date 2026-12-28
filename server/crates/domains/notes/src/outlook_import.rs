@@ -5,7 +5,8 @@ use super::{
     deadline, decode_required, envelope, failed, parse_optional_uuid, parse_uuid, rejected,
     request_digest, sql, uuid_text, NotesError,
 };
-use serde_json::Value;
+use crate::canonical;
+use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure, ToSql};
 use sha2::{Digest as _, Sha256};
@@ -27,7 +28,28 @@ pub enum Action {
     ItemResolve,
 }
 
+#[derive(Clone, Copy)]
+enum Part {
+    Envelope,
+    Items,
+    Record { staging: bool },
+    Content { staging: bool },
+    Text { staging: bool },
+    Other,
+}
+
 pub(super) fn check_json(value: &Value, depth: usize) -> Result<(), NotesError> {
+    // The offline planner also checks standalone replacements at record depth.
+    let part = if depth == 3 {
+        Part::Record { staging: false }
+    } else {
+        Part::Envelope
+    };
+    check_value(value, depth, part)
+}
+
+fn check_value(value: &Value, depth: usize, part: Part) -> Result<(), NotesError> {
+    use Part::*;
     if depth > 16 {
         return Err(NotesError::InvalidDocument);
     }
@@ -38,16 +60,35 @@ pub(super) fn check_json(value: &Value, depth: usize) -> Result<(), NotesError> 
                 if key.chars().any(char::is_control) {
                     return Err(NotesError::InvalidDocument);
                 }
-                check_json(val, next)?;
+                let child = match (part, key.as_str()) {
+                    (Envelope, "items") => Items,
+                    (Envelope, "record") => Record { staging: false },
+                    (Record { staging } | Content { staging }, "content") => Content { staging },
+                    (Content { staging }, "text") if value["type"] == "text" => Text { staging },
+                    _ => Other,
+                };
+                check_value(val, next, child)?;
             }
         }
         Value::Array(items) => {
+            let child = match part {
+                Items => Record { staging: true },
+                Content { .. } => part,
+                _ => Other,
+            };
             for item in items {
-                check_json(item, next)?;
+                check_value(item, next, child)?;
             }
         }
-        Value::String(s) if s.chars().any(char::is_control) => {
-            return Err(NotesError::InvalidDocument)
+        Value::String(s) => {
+            if s.chars().any(|c| match part {
+                // Unsupported body controls are quarantined by prepare_record.
+                Text { staging: true } => c == '\0',
+                Text { staging: false } => c.is_control() && !matches!(c, '\r' | '\n' | '\t'),
+                _ => c.is_control(),
+            }) {
+                return Err(NotesError::InvalidDocument);
+            }
         }
         _ => {}
     }
@@ -58,15 +99,137 @@ fn check_records(items: &[Value]) -> Result<(), NotesError> {
     if !(1..=MAX_ITEMS).contains(&items.len()) {
         return Err(NotesError::InvalidRequest);
     }
-    let mut total = 0usize;
+    let mut remaining = IMPORT_BODY_LIMIT;
     for item in items {
-        let size = item.to_string().len();
-        total = total
-            .checked_add(size)
-            .ok_or(NotesError::DocumentTooLarge)?;
-        if size > MAX_RECORD_BYTES || total > IMPORT_BODY_LIMIT {
-            return Err(NotesError::DocumentTooLarge);
+        charge_record(item, &mut remaining)?;
+    }
+    Ok(())
+}
+
+fn charge_record(item: &Value, remaining: &mut usize) -> Result<(), NotesError> {
+    let size = item.to_string().len();
+    if size > MAX_RECORD_BYTES {
+        return Err(NotesError::DocumentTooLarge);
+    }
+    *remaining = remaining
+        .checked_sub(size)
+        .ok_or(NotesError::DocumentTooLarge)?;
+    Ok(())
+}
+
+// V021 rejects controls even in text leaves. Use the editor's paragraph
+// representation, retaining marks on each run and empty lines between runs.
+fn split_paragraph(
+    leaves: &[Value],
+    blocks: &mut Vec<Value>,
+    budget: &mut usize,
+) -> Result<(), NotesError> {
+    let mut line = Vec::new();
+    for (i, leaf) in leaves.iter().enumerate() {
+        let text = leaf["text"].as_str().ok_or(NotesError::InvalidDocument)?;
+        if !text.chars().any(char::is_control) {
+            line.push(leaf.clone());
+            continue;
         }
+        // plainDocument already split on LF and left the CR on the last run.
+        let text = if i + 1 == leaves.len() {
+            text.strip_suffix('\r').unwrap_or(text)
+        } else {
+            text
+        };
+        // Splitting must never hide tag-like markup from the reducer.
+        if text.split('<').skip(1).any(|part| {
+            matches!(
+                part.as_bytes().first(),
+                Some(b'!' | b'?' | b'/' | b'A'..=b'Z' | b'a'..=b'z')
+            ) && part.contains('>')
+        }) {
+            return Err(NotesError::InvalidDocument);
+        }
+        let mut run = leaf.clone();
+        run["text"] = Value::String(String::new());
+        // Bound repeated marks before cloning, even for a very long link.
+        let overhead = run.to_string().len();
+        for (index, segment) in text.replace("\r\n", "\n").split(['\r', '\n']).enumerate() {
+            if index != 0 {
+                *budget = budget
+                    .checked_sub(r#"{"type":"paragraph","content":[]}"#.len())
+                    .ok_or(NotesError::DocumentTooLarge)?;
+                blocks.push(json!({"type":"paragraph","content":std::mem::take(&mut line)}));
+            }
+            if !segment.is_empty() {
+                *budget = budget
+                    .checked_sub(overhead)
+                    .ok_or(NotesError::DocumentTooLarge)?;
+                let mut part = run.clone();
+                part["text"] = Value::String(segment.replace('\t', "    "));
+                line.push(part);
+            }
+        }
+    }
+    blocks.push(json!({"type":"paragraph","content":line}));
+    Ok(())
+}
+
+fn format_blocks(node: &mut Value, budget: &mut usize) -> Result<(), NotesError> {
+    let Some(children) = node.get_mut("content").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for mut child in std::mem::take(children) {
+        if child["type"] == "paragraph" {
+            let Some(leaves) = child["content"].as_array() else {
+                children.push(child);
+                continue;
+            };
+            split_paragraph(leaves, children, budget)?;
+        } else if child["type"] == "text"
+            && child["text"]
+                .as_str()
+                .is_some_and(|s| s.chars().any(char::is_control))
+        {
+            // List items may also contain text directly.
+            split_paragraph(std::slice::from_ref(&child), children, budget)?;
+        } else {
+            format_blocks(&mut child, budget)?;
+            children.push(child);
+        }
+    }
+    Ok(())
+}
+
+fn escaped_document(content: &Value) -> String {
+    use std::fmt::Write as _;
+    // JSON already escapes C0, but DEL and C1 also fail the SQL text guard.
+    let mut escaped = String::new();
+    for c in content.to_string().chars() {
+        if c.is_control() {
+            let _ = write!(escaped, "\\u{:04x}", u32::from(c));
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+pub(super) fn prepare_record(record: &mut Value, staging: bool) -> Result<(), NotesError> {
+    if check_value(record, 3, Part::Other).is_ok() {
+        return Ok(());
+    }
+    let content = record
+        .get_mut("content")
+        .ok_or(NotesError::InvalidDocument)?;
+    let mut formatted = content.clone();
+    let mut budget = MAX_RECORD_BYTES;
+    let result = canonical::validate_content(content)
+        .and_then(|()| format_blocks(&mut formatted, &mut budget))
+        .and_then(|()| canonical::validate_content(&formatted))
+        .and_then(|()| check_value(&formatted, 4, Part::Other));
+    match result {
+        Ok(()) => *content = formatted,
+        // Keep an invalid document recoverable as escaped source JSON. A
+        // string cannot pass the reducer's canonical document validation.
+        Err(_) if staging => *content = Value::String(escaped_document(content)),
+        Err(error) => return Err(error),
     }
     Ok(())
 }
@@ -92,16 +255,21 @@ fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
     if raw.len() > IMPORT_BODY_LIMIT {
         return Err(NotesError::DocumentTooLarge);
     }
-    let body: Value =
+    let mut body: Value =
         setjoin_contracts::json::parse_json(raw).map_err(|_| NotesError::InvalidRequest)?;
     check_json(&body, 1)?;
     let keys: &[&str] = match action {
         BatchCreate => {
             let items = body
-                .get("items")
-                .and_then(Value::as_array)
+                .get_mut("items")
+                .and_then(Value::as_array_mut)
                 .ok_or(NotesError::InvalidRequest)?;
             check_records(items)?;
+            let mut remaining = IMPORT_BODY_LIMIT;
+            for item in items {
+                prepare_record(item, true)?;
+                charge_record(item, &mut remaining)?;
+            }
             let standard = match body.get("targetMode").and_then(Value::as_str) {
                 Some("quick_notes") => false,
                 Some("section") => true,
@@ -134,10 +302,12 @@ fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
         BatchCancel => &["expectedRevision"],
         ItemCorrect => {
             let record = body
-                .get("record")
+                .get_mut("record")
                 .filter(|r| r.is_object())
                 .ok_or(NotesError::InvalidRequest)?;
             check_json(record, 3)?;
+            check_records(std::slice::from_ref(record))?;
+            prepare_record(record, false)?;
             check_correction(record)?;
             &["expectedRevision", "record"]
         }
@@ -254,9 +424,9 @@ pub async fn write(
         .and_then(|n| i32::try_from(n).ok())
         .unwrap_or(MAX_RUN_CHUNK);
     let record = body.get("record").map(Value::to_string);
-    let Ok(package) = std::str::from_utf8(cmd.raw) else {
-        return rejected(NotesError::InvalidRequest);
-    };
+    // Stage the validated representation. The package and replay digests
+    // above still identify the exact bytes submitted by the caller.
+    let package = (cmd.action == BatchCreate).then(|| body.to_string());
     let (contract, mut params): (_, Vec<&(dyn ToSql + Sync)>) = match cmd.action {
         BatchCreate => (
             &sql::IMPORT_BATCH_CREATE,
@@ -313,7 +483,136 @@ pub async fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::notes_workspace_facade::NotesWorkspace;
+
+    fn note(text: &str) -> Value {
+        json!({
+            "sourceAccountKey":"account", "sourceItemId":"item",
+            "content":{"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":text,"marks":[{"type":"bold"}]}
+            ]}]}
+        })
+    }
+
+    #[test]
+    fn windows_text_survives_staging_and_correction() {
+        let record = note("First line\r\n\tSecond line\n\nLast\r\n");
+        let raw = json!({"targetMode":"quick_notes","items":[record,{}]}).to_string();
+        let batch = NotesWorkspace::preflight_outlook(raw.as_bytes()).unwrap();
+        assert_eq!(
+            batch.package_sha256,
+            <[u8; 32]>::from(<Sha256 as sha2::Digest>::digest(raw.as_bytes()))
+        );
+        let staged = validate(Action::BatchCreate, raw.as_bytes()).unwrap();
+        check_value(&staged, 1, Part::Other).unwrap();
+        assert_eq!(staged["items"][1], json!({}));
+        let doc = &staged["items"][0]["content"];
+        canonical::validate_content(doc).unwrap();
+        let lines = doc["content"].as_array().unwrap();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0]["content"][0]["text"], "First line");
+        assert_eq!(lines[1]["content"][0]["text"], "    Second line");
+        assert_eq!(lines[1]["content"][0]["marks"], json!([{"type":"bold"}]));
+        assert_eq!(lines[2]["content"], json!([]));
+        assert_eq!(lines[3]["content"][0]["text"], "Last");
+        assert_eq!(lines[4]["content"], json!([]));
+
+        let patch = json!({"expectedRevision":2,"record":record});
+        let corrected = validate(Action::ItemCorrect, patch.to_string().as_bytes()).unwrap();
+        assert_eq!(corrected["record"], staged["items"][0]);
+    }
+
+    #[test]
+    fn already_split_crlf_does_not_add_blank_paragraphs() {
+        let mut record = note("First\r");
+        record["content"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"paragraph","content":[{"type":"text","text":"Second"}]}));
+        let raw = json!({"targetMode":"quick_notes","items":[record]}).to_string();
+        let staged = validate(Action::BatchCreate, raw.as_bytes()).unwrap();
+        let lines = staged["items"][0]["content"]["content"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["content"][0]["text"], "First");
+        assert_eq!(lines[1]["content"][0]["text"], "Second");
+    }
+
+    #[test]
+    fn unimportable_text_is_recoverable_by_ordinal() {
+        let good = note("unchanged");
+        for text in ["bad\u{1}text", "bad\u{85}text", "<tag\r\nattr>"] {
+            let mut bad = note(text);
+            bad["sourceItemId"] = json!("other");
+            let raw = json!({"targetMode":"quick_notes","items":[bad,good]}).to_string();
+            let staged = validate(Action::BatchCreate, raw.as_bytes()).unwrap();
+            check_value(&staged, 1, Part::Other).unwrap();
+            assert_eq!(staged["items"][1], good);
+            let quarantined = &staged["items"][0]["content"];
+            assert!(canonical::validate_content(quarantined).is_err());
+            let original: Value =
+                setjoin_contracts::json::parse_json(quarantined.as_str().unwrap().as_bytes())
+                    .unwrap();
+            assert_eq!(original, bad["content"]);
+            let patch = json!({"expectedRevision":2,"record":bad});
+            assert!(validate(Action::ItemCorrect, patch.to_string().as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn quarantine_escaping_counts_toward_record_and_batch_limits() {
+        // Each C1 control becomes six bytes in the escaped document and
+        // seven when its backslash is escaped in the staged JSON string.
+        for (controls, count) in [(40_000, 1), (18_000, 17)] {
+            let items = vec![note(&"\u{85}".repeat(controls)); count];
+            check_records(&items).unwrap();
+            let raw = json!({"targetMode":"quick_notes","items":items}).to_string();
+            assert!(raw.len() <= IMPORT_BODY_LIMIT);
+            assert_eq!(
+                validate(Action::BatchCreate, raw.as_bytes()),
+                Err(NotesError::DocumentTooLarge)
+            );
+        }
+    }
+
+    #[test]
+    fn excessive_line_expansion_is_isolated_and_corrections_stay_bounded() {
+        let excessive = note(&"\n".repeat(canonical::CONTENT_NODES_MAX));
+        let good = note("valid");
+        let raw = json!({"targetMode":"quick_notes","items":[excessive,good]}).to_string();
+        let staged = validate(Action::BatchCreate, raw.as_bytes()).unwrap();
+        assert!(staged["items"][0]["content"].is_string());
+        assert_eq!(staged["items"][1], good);
+        let patch = json!({"expectedRevision":2,"record":excessive});
+        assert_eq!(
+            validate(Action::ItemCorrect, patch.to_string().as_bytes()),
+            Err(NotesError::DocumentTooLarge)
+        );
+    }
+
+    #[test]
+    fn formatting_is_limited_to_note_text() {
+        let mut bad_link = note("ok");
+        bad_link["content"]["content"][0]["content"][0]["marks"] =
+            json!([{"type":"link","attrs":{"href":"https://example.org/\t"}}]);
+        for item in [
+            note("nul\0"),
+            bad_link,
+            json!({"sourceItemId":"id\n"}),
+            json!({"title":"bad\r\n"}),
+            json!({"text":"bad\t","type":"text"}),
+            json!({"content":{"type":"text","te\txt":"bad"}}),
+        ] {
+            let raw = json!({"targetMode":"quick_notes","items":[item]}).to_string();
+            assert_eq!(
+                validate(Action::BatchCreate, raw.as_bytes()),
+                Err(NotesError::InvalidDocument)
+            );
+            assert_eq!(
+                NotesWorkspace::preflight_outlook(raw.as_bytes()),
+                Err(NotesError::InvalidDocument)
+            );
+        }
+    }
 
     #[test]
     fn page_revision_is_required_only_for_apply_update() {

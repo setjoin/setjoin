@@ -3,7 +3,7 @@
 
 use super::{
     apply_elementwise_unary, read_cell_value, value_work_units, CellAddr, CellLocation,
-    EvalContext, Value, ERR_DIV0, ERR_NA, ERR_NAME, ERR_NUM, ERR_REF, ERR_VALUE,
+    EvalContext, Value, ERR_DIV0, ERR_NA, ERR_NAME, ERR_NUM, ERR_REF, ERR_SPILL, ERR_VALUE,
 };
 use crate::formula::render_column;
 
@@ -73,6 +73,7 @@ fn scalar(name: &str, value: Value) -> Value {
             Some(ERR_NUM) => 6.0,
             Some(ERR_NA) => 7.0,
             Some("#GETTING_DATA") => 8.0,
+            Some(ERR_SPILL) => 9.0,
             _ => return Value::error(ERR_NA),
         }),
         "ISERR" => Value::Bool(value.error_literal().is_some_and(|error| error != ERR_NA)),
@@ -282,5 +283,36 @@ fn info(key: Value, ctx: &EvalContext<'_>) -> Value {
             Value::Text(if manual { "Manual" } else { "Automatic" }.to_owned())
         }
         _ => Value::error(ERR_VALUE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CellAddr, CellValue, Result, Workbook};
+
+    #[test]
+    fn error_type_tracks_blocked_spill_and_recovery() -> Result<()> {
+        let mut book = Workbook::new();
+        let a1 = CellAddr::new(1, 1)?;
+        let a2 = CellAddr::new(2, 1)?;
+        let b1 = CellAddr::new(1, 2)?;
+        book.set_cell_value(0, a2, CellValue::Number(99.0))?;
+        book.set_formula(0, a1, "SEQUENCE(2)")?;
+        book.set_formula(0, b1, "ERROR.TYPE(A1)")?;
+        book.recalculate()?;
+        assert_eq!(
+            book.effective_value(0, a1),
+            Some(&CellValue::Error("#SPILL!".into()))
+        );
+        assert_eq!(book.effective_value(0, b1), Some(&CellValue::Number(9.0)));
+
+        book.clear_cell(0, a2)?;
+        book.recalculate_incremental()?;
+        assert_eq!(book.effective_value(0, a2), Some(&CellValue::Number(2.0)));
+        assert_eq!(
+            book.effective_value(0, b1),
+            Some(&CellValue::Error("#N/A".into()))
+        );
+        Ok(())
     }
 }

@@ -41,25 +41,25 @@ impl ColorTransform {
     }
 }
 
-/// Follow aliases to a `clrScheme` slot. An identity entry for a real slot
-/// (e.g. `accent1="accent1"`) is terminal. Unknown names and cycles fail.
+/// Follow aliases until a concrete scheme slot is reached, then apply its
+/// mapping once. The target is a theme color even if it is also a map key.
 pub fn resolve_slot(name: &str, map: &ColorMap<'_>) -> Option<ThemeColorSlot> {
     let mut current = name;
     // A chain longer than the number of explicit mappings revisits a key.
     for _ in 0..=map.len() {
-        match map.get(current).copied() {
-            Some(next) if next == current => return ThemeColorSlot::parse(current),
-            Some(next) => current = next,
-            None => {
-                return match current {
-                    "bg1" => Some(ThemeColorSlot::Lt1),
-                    "tx1" => Some(ThemeColorSlot::Dk1),
-                    "bg2" => Some(ThemeColorSlot::Lt2),
-                    "tx2" => Some(ThemeColorSlot::Dk2),
-                    _ => ThemeColorSlot::parse(current),
-                };
-            }
+        let Some(&target) = map.get(current) else {
+            return match current {
+                "bg1" => Some(ThemeColorSlot::Lt1),
+                "tx1" => Some(ThemeColorSlot::Dk1),
+                "bg2" => Some(ThemeColorSlot::Lt2),
+                "tx2" => Some(ThemeColorSlot::Dk2),
+                _ => ThemeColorSlot::parse(current),
+            };
+        };
+        if ThemeColorSlot::parse(current).is_some() {
+            return ThemeColorSlot::parse(target);
         }
+        current = target;
     }
     None
 }
@@ -248,6 +248,7 @@ mod tests {
             ("accent1", "accent6"),
             ("accent6", "accent6"),
         ]);
+        assert_eq!(resolve_slot("accent6", &map), Some(ThemeColorSlot::Accent6));
         assert_eq!(
             resolve_theme_color(&scheme, &map, "tx1", &[LumMod(50_000), Alpha(50_000)]),
             Some(ResolvedColor::new(128, 0, 0, 128))
@@ -257,15 +258,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cycles_and_missing_targets_without_falling_back() {
+    fn accent_swap_resolves_both_theme_colors() {
+        let mut scheme = ColorScheme::from_array([RgbColor::BLACK; 12]);
+        scheme.accent1 = RED;
+        scheme.accent2 = RgbColor::WHITE;
+        let map = ColorMap::from([("accent1", "accent2"), ("accent2", "accent1")]);
+        assert_eq!(
+            resolve_theme_color(&scheme, &map, "accent1", &[]),
+            Some(ResolvedColor::opaque(RgbColor::WHITE))
+        );
+        assert_eq!(
+            resolve_theme_color(&scheme, &map, "accent2", &[]),
+            Some(ResolvedColor::opaque(RED))
+        );
+    }
+
+    #[test]
+    fn rejects_alias_cycles_and_missing_targets_without_falling_back() {
         let map = ColorMap::from([
-            ("tx1", "accent1"),
-            ("accent1", "accent2"),
-            ("accent2", "accent1"),
+            ("tx1", "tx2"),
+            ("tx2", "tx1"),
             ("bg1", "bg1"),
             ("hlink", "unknown"),
         ]);
-        for name in ["tx1", "accent2", "bg1", "hlink", "unknown"] {
+        for name in ["tx1", "tx2", "bg1", "hlink", "unknown"] {
             assert_eq!(resolve_slot(name, &map), None);
         }
         assert_eq!(resolve_slot("dk1", &map), Some(ThemeColorSlot::Dk1));

@@ -19,6 +19,13 @@ pub struct Cue {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptionImport {
+    pub cues: Vec<Cue>,
+    /// One-based cue numbers whose WebVTT positioning cannot be rendered or re-exported.
+    pub unsupported_positioning: Vec<usize>,
+}
+
 /// Cue numbers in diagnostics are one-based.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptionError {
@@ -132,6 +139,60 @@ fn unescape_webvtt(line: &str) -> Option<String> {
     Some(out)
 }
 
+fn valid_webvtt_settings(settings: &str) -> bool {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    fn percentage(value: &str) -> bool {
+        let Some(number) = value.strip_suffix('%') else {
+            return false;
+        };
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
+        digits(whole)
+            && digits(fraction)
+            && match whole.parse::<u8>() {
+                Ok(0..=99) => true,
+                Ok(100) => fraction.bytes().all(|b| b == b'0'),
+                _ => false,
+            }
+    }
+
+    let mut seen = Vec::new();
+    for field in settings.split([' ', '\t']).filter(|s| !s.is_empty()) {
+        let Some((name, value)) = field.split_once(':') else {
+            return false;
+        };
+        let (offset, alignment) = match value.split_once(',') {
+            Some((offset, alignment)) => (offset, Some(alignment)),
+            None => (value, None),
+        };
+        let valid = match name {
+            "line" => {
+                matches!(alignment, None | Some("start" | "center" | "end"))
+                    && (offset == "auto"
+                        || digits(offset.strip_prefix('-').unwrap_or(offset))
+                        || percentage(offset))
+            }
+            "position" => {
+                matches!(
+                    alignment,
+                    None | Some("line-left" | "center" | "line-right" | "auto")
+                ) && percentage(offset)
+            }
+            "size" => percentage(value),
+            "align" => matches!(value, "start" | "center" | "end" | "left" | "right"),
+            "vertical" => matches!(value, "rl" | "lr"),
+            _ => false,
+        };
+        if !valid || seen.contains(&name) {
+            return false;
+        }
+        seen.push(name);
+    }
+    !seen.is_empty()
+}
+
 fn validate(cues: &[Cue], duration_ms: u32) -> Result<usize, CaptionError> {
     if cues.is_empty() {
         return Err(CaptionError::Missing);
@@ -213,7 +274,14 @@ impl CaptionFormat {
 
     /// Accept UTF-8 with optional BOM, LF or CRLF and optional WebVTT cue IDs.
     /// IDs are not retained. SRT sequence numbers must start at one.
+    /// WebVTT positioning is unsupported and discarded. Use
+    /// [Self::parse_with_report] to identify affected cues.
     pub fn parse(self, input: &str) -> Result<Vec<Cue>, CaptionError> {
+        Ok(self.parse_with_report(input)?.cues)
+    }
+
+    /// Import plain text and timing, reporting unsupported WebVTT positioning once per cue.
+    pub fn parse_with_report(self, input: &str) -> Result<CaptionImport, CaptionError> {
         if input.len() > MAX_TRACK_BYTES {
             return Err(CaptionError::TooLarge);
         }
@@ -222,6 +290,7 @@ impl CaptionFormat {
             return Err(CaptionError::InvalidHeader);
         }
         let mut cues = Vec::new();
+        let mut unsupported_positioning = Vec::new();
         while let Some(first) = lines.next() {
             if first.is_empty() {
                 continue;
@@ -252,9 +321,19 @@ impl CaptionFormat {
             let start_ms = self
                 .time(start.trim_end_matches([' ', '\t']))
                 .ok_or(syntax)?;
-            let end_ms = self
-                .time(end.trim_start_matches([' ', '\t']))
-                .ok_or(syntax)?;
+            let end = end.trim_start_matches([' ', '\t']);
+            let end_ms = match (self, end.split_once([' ', '\t'])) {
+                (Self::WebVtt, Some((timestamp, settings))) => {
+                    let end_ms = self.time(timestamp).ok_or(syntax)?;
+                    // Only discard settings on a well-formed WebVTT interval.
+                    if start_ms >= end_ms || !valid_webvtt_settings(settings) {
+                        return Err(syntax);
+                    }
+                    unsupported_positioning.push(n);
+                    end_ms
+                }
+                _ => self.time(end).ok_or(syntax)?,
+            };
             let mut text = String::new();
             for line in lines.by_ref() {
                 if line.is_empty() {
@@ -277,7 +356,10 @@ impl CaptionFormat {
             });
         }
         validate(&cues, MAX_SLIDE_MS)?;
-        Ok(cues)
+        Ok(CaptionImport {
+            cues,
+            unsupported_positioning,
+        })
     }
 
     /// Canonical UTF-8, LF, millisecond precision. Rate is checked at export.
@@ -307,5 +389,58 @@ impl CaptionFormat {
             }
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaptionError, CaptionFormat::*, Cue};
+
+    #[test]
+    fn webvtt_reports_positioning_and_keeps_adjacent_cues() {
+        let input = concat!(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000 line:10%\nA &amp; B\n\n",
+            "00:03.000 --> 00:04.000\nNext\n\n",
+            "last\n00:04.000 --> 00:05.500\tposition:25.5%,line-left  align:start line:-1,end\nEnd",
+        );
+        let report = WebVtt.parse_with_report(input).unwrap();
+        assert_eq!(report.unsupported_positioning, [1, 3]);
+        assert_eq!(
+            report.cues[0],
+            Cue {
+                start_ms: 1000,
+                end_ms: 3000,
+                text: "A & B".into(),
+            }
+        );
+        let plain = concat!(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nA &amp; B\n\n",
+            "00:00:03.000 --> 00:00:04.000\nNext\n\n",
+            "00:00:04.000 --> 00:00:05.500\nEnd\n\n",
+        );
+        assert_eq!(WebVtt.parse(input).unwrap(), report.cues);
+        assert_eq!(WebVtt.format(&report.cues).unwrap(), plain);
+    }
+
+    #[test]
+    fn positioning_does_not_hide_malformed_timing_or_overlap() {
+        for end in [
+            "00:02.00 line:10%",
+            "00:02.000line:10%",
+            "00:02.000 line:100.01%",
+            "00:02.000 line:10% line:20%",
+            "00:02.000 line:10% junk",
+            "00:02.000 line:10%\0",
+            "00:02.000 --> 00:03.000",
+        ] {
+            let input = format!("WEBVTT\n\n00:01.000 --> {end}\nText");
+            assert_eq!(WebVtt.parse(&input), Err(CaptionError::Syntax(1)), "{end}");
+        }
+        let overlap = "WEBVTT\n\n00:00.000 --> 00:02.000\nA\n\n00:01.000 --> 00:03.000 line:10%\nB";
+        assert_eq!(WebVtt.parse(overlap), Err(CaptionError::Overlap(2)));
+        assert_eq!(
+            Srt.parse("1\n00:00:01,000 --> 00:00:03,000 line:10%\nText"),
+            Err(CaptionError::Syntax(1))
+        );
     }
 }

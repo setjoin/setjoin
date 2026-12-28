@@ -331,18 +331,23 @@ fn changing_a_meeting_answer_requires_a_new_pending_request() {
         current.validate_for(MAILBOX.owner, &invitation),
         Ok(UserResponse::Decline)
     );
-    for (start, end) in [(Some(0), None), (None, Some(1)), (Some(0), Some(1))] {
-        let proposal = MeetingResponse {
-            user_response: 2,
-            proposed_start_ms: start,
-            proposed_end_ms: end,
+    let proposal = |user_response, proposed_start_ms, proposed_end_ms| {
+        MeetingResponse {
+            user_response,
+            proposed_start_ms,
+            proposed_end_ms,
             ..current
-        };
-        assert_eq!(
-            proposal.validate_for(MAILBOX.owner, &invitation),
-            Err(meeting::Error::InvalidProposedTime)
-        );
-    }
+        }
+        .validate_for(MAILBOX.owner, &invitation)
+    };
+    let invalid = Err(meeting::Error::InvalidProposedTime);
+    assert_eq!(proposal(2, Some(0), Some(1)), Ok(UserResponse::Tentative));
+    assert_eq!(proposal(1, Some(0), Some(1)), invalid);
+    assert_eq!(proposal(3, Some(0), Some(1)), invalid);
+    assert_eq!(proposal(2, Some(0), None), invalid);
+    assert_eq!(proposal(2, None, Some(1)), invalid);
+    assert_eq!(proposal(2, Some(1), Some(1)), invalid);
+    assert_eq!(proposal(2, Some(1), Some(0)), invalid);
 }
 
 const ORIGINAL: SourceMessage<'static> = SourceMessage {
