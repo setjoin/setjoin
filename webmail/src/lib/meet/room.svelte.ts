@@ -262,6 +262,8 @@ const codecPublishDefaults: Record<MeetCodec, { videoCodec: VideoCodec; scalabil
 
 export type MeetConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
+export class CaptureDeviceError extends Error {}
+
 export class MeetRoom {
 	room: Room;
 	/** The codec this session's constructor was built with (Task 15's probe
@@ -567,7 +569,11 @@ export class MeetRoom {
 		}
 	}
 
-	async connect(token: string, wsPath = '/rtc', opts?: { blurEnabled?: boolean }): Promise<void> {
+	async connect(token: string, wsPath = '/rtc', opts?: {
+		blurEnabled?: boolean;
+		requireMicrophone?: boolean;
+		requireCamera?: boolean;
+	}): Promise<void> {
 		this.connectionState = 'connecting';
 		// Scheme follows the page: a hard-coded wss:// on an http-served page
 		// (dev stack, non-TLS install) hits ERR_SSL_PROTOCOL_ERROR and the
@@ -579,8 +585,14 @@ export class MeetRoom {
 		// Local media defaults MUTED (design #11) — publish nothing until the
 		// user explicitly unmutes via toggleMic()/toggleCamera() (or PreJoin
 		// already unmuted before connect, in which case these are no-ops).
-		await this.room.localParticipant.setMicrophoneEnabled(!this.localMuted).catch(() => undefined);
-		await this.room.localParticipant.setCameraEnabled(!this.localCameraOff).catch(() => undefined);
+		// A successful device selection only configures LiveKit's defaults.
+		// Opening the selected hardware can still fail after the handshake.
+		await this.room.localParticipant.setMicrophoneEnabled(!this.localMuted).catch(() => {
+			if (opts?.requireMicrophone && !this.localMuted) throw new CaptureDeviceError();
+		});
+		await this.room.localParticipant.setCameraEnabled(!this.localCameraOff).catch(() => {
+			if (opts?.requireCamera && !this.localCameraOff) throw new CaptureDeviceError();
+		});
 		// Carry PreJoin's blur preference into the real published track (a
 		// fresh MediaStreamTrack — the preview's processor, if any, doesn't
 		// travel with it).
