@@ -182,6 +182,7 @@
 	small { color: var(--text-secondary); }
 	aside :global(.sj-btn) { white-space: normal; height: auto; min-height: var(--control-height); }
 	aside :global([aria-current]) { outline: 1px solid var(--accent); }
+
 	@media (max-width: 767px) {
 		.workspace { display: block; }
 		aside { max-height: 40vh; }

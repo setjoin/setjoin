@@ -244,7 +244,7 @@ impl JmapCommands {
             let has = |grant: &str| d.grants.iter().any(|g| g == grant);
             let mut caps =
                 json!({(MAIL):{},(VENDOR):{"delegateGrants":d.grants,"sendAsAliases":d.aliases}});
-            if has("send_as") || has("send_on_behalf") || has("full_access") {
+            if has("send_as") || has("send_on_behalf") {
                 caps["urn:ietf:params:jmap:submission"] = submission.clone();
                 caps[VENDOR]["inlineDelegatedSubmission"] = json!(true);
                 body["capabilities"][VENDOR]["inlineDelegatedSubmission"] = json!(true);

@@ -1,13 +1,19 @@
 //! OAB v4 GET responses for a single immutable address list. No route is mounted here.
 #![forbid(unsafe_code)]
 
-use crate::Body;
+use crate::{oab_manifest_adapter::Publication, Body};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, X_CONTENT_TYPE_OPTIONS};
 use hyper::{Response, StatusCode};
+use setjoin_http_wire::{
+    mapi_nspi::DirectoryPrincipal,
+    oab_binpatch::{Digest as WireDigest, Scope},
+    oab_manifest_verifier::{verify_manifest, MAX_MANIFEST_BYTES},
+};
 use setjoin_mailboxes::oab_v4::{self, AddressList, Download};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 
 const MANIFEST: &str = "oab.xml";
 
@@ -18,35 +24,190 @@ pub struct OabHandler<'a> {
 }
 
 struct Book<'a> {
-    list: &'a AddressList<'a>,
+    scope: Option<Scope>,
+    full: Download<'a>,
+    diffs: &'a [Download<'a>],
     manifest: Bytes,
+    hashes: Vec<[u8; 32]>,
+    expiry: Option<(SystemTime, Bytes)>,
 }
 
-fn downloads<'a>(list: &'a AddressList<'a>) -> impl Iterator<Item = &'a Download<'a>> {
-    std::iter::once(&list.full).chain(list.diffs)
+pub(crate) fn basename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.&'".contains(&b))
+}
+
+// Only process the local publisher's escaped output. Its uppercase hex needs
+// canonicalizing for the strict wire profile before the scoped XML is pinned.
+// Never rewrite an incoming or already authenticated manifest.
+fn prepare(mut xml: String, scope: Option<Scope>) -> Option<(Bytes, Vec<[u8; 32]>)> {
+    if xml.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let mut hashes = Vec::new();
+    let mut tail = xml.as_mut_str();
+    const FIELD: &str = " SHA=\"";
+    while let Some(offset) = tail.find(FIELD) {
+        let (_, value) = tail.split_at_mut_checked(offset + FIELD.len())?;
+        let (hex, rest) = value.split_at_mut_checked(64)?;
+        let WireDigest::Sha256(digest) = WireDigest::from_hex(hex).ok()? else {
+            return None;
+        };
+        hashes.push(digest);
+        if scope.is_some() {
+            hex.make_ascii_lowercase();
+        }
+        tail = rest;
+    }
+    if let Some(scope) = scope {
+        verify_manifest(xml.as_bytes(), scope, DirectoryPrincipal::Active(scope)).ok()?;
+    }
+    Some((Bytes::from(xml), hashes))
+}
+
+impl<'a> Book<'a> {
+    fn publish(
+        list: &'a AddressList<'a>,
+        scope: Option<Scope>,
+        expires: Option<SystemTime>,
+    ) -> Option<Self> {
+        if list.diffs.len() > oab_v4::MAX_DIFFS
+            || std::iter::once(&list.full).chain(list.diffs).any(|file| {
+                file.abp_id != list.abp_id
+                    || file.bytes.len() > oab_v4::MAX_FILE_BYTES as usize
+                    || !basename(file.filename)
+                    || file.filename.eq_ignore_ascii_case(MANIFEST)
+            })
+        {
+            return None;
+        }
+        let full_only = || {
+            let full = AddressList {
+                diffs: &[],
+                ..*list
+            };
+            prepare(oab_v4::build_manifest(list.abp_id, &full).ok()?, scope)
+        };
+        // A Diff can pass the domain envelope checks but exceed the wire
+        // expansion limit. Retry without deltas only if Full validates alone.
+        let prepared = match oab_v4::build_manifest(list.abp_id, list) {
+            Ok(xml) => prepare(xml, scope),
+            Err(
+                oab_v4::Error::WrongPolicy
+                | oab_v4::Error::InvalidFileName
+                | oab_v4::Error::InvalidText
+                | oab_v4::Error::LimitExceeded,
+            ) => return None,
+            Err(_) => None,
+        };
+        let (manifest, hashes, diffs) = match prepared {
+            Some((manifest, hashes)) => (manifest, hashes, list.diffs),
+            None if !list.diffs.is_empty() => {
+                let (manifest, hashes) = full_only()?;
+                (manifest, hashes, &[][..])
+            }
+            None => return None,
+        };
+        if hashes.len() != diffs.len() + 1 {
+            return None;
+        }
+        let expiry = match expires {
+            Some(deadline) if !diffs.is_empty() => Some((deadline, full_only()?.0)),
+            _ => None,
+        };
+        Some(Self {
+            scope,
+            full: list.full,
+            diffs,
+            manifest,
+            hashes,
+            expiry,
+        })
+    }
+
+    fn expired(&self) -> bool {
+        self.expiry
+            .as_ref()
+            .is_some_and(|(deadline, _)| SystemTime::now() >= *deadline)
+    }
+
+    fn manifest(&self, expired: bool) -> &Bytes {
+        match &self.expiry {
+            Some((_, xml)) if expired => xml,
+            _ => &self.manifest,
+        }
+    }
+
+    fn serve(&self, filename: &str, expired: bool) -> Response<Body> {
+        let (bytes, content_type, hash) = if filename == MANIFEST {
+            let xml = self.manifest(expired);
+            (
+                xml.clone(),
+                "application/xml; charset=utf-8",
+                Sha256::digest(xml),
+            )
+        } else {
+            let Some((file, digest)) = std::iter::once(&self.full)
+                .chain(self.diffs)
+                .zip(&self.hashes)
+                .find(|(file, _)| file.filename == filename)
+            else {
+                return not_found();
+            };
+            if expired && filename != self.full.filename {
+                return not_found();
+            }
+            // Validate the exact payload against the published SHA before
+            // allocating a response. Never put full bytes under a Diff URL.
+            let actual = Sha256::digest(file.bytes);
+            if actual[..] != digest[..] {
+                return not_found();
+            }
+            (
+                Bytes::copy_from_slice(file.bytes),
+                "application/octet-stream",
+                actual,
+            )
+        };
+        let Ok(etag) = HeaderValue::from_str(&format!("\"{hash:x}\"")) else {
+            return not_found();
+        };
+        let mut reply = response(StatusCode::OK, bytes);
+        let headers = reply.headers_mut();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert(ETAG, etag);
+        reply
+    }
 }
 
 impl<'a> OabHandler<'a> {
-    /// Validate the trusted publication once, so fetching a diff does not rehash
-    /// the full book. The publication's policy never grants access to a caller.
+    /// Legacy single-tenant router. The host selects the tenant's publication
+    /// and supplies a fresh policy on every call.
     pub fn new(enabled: bool, list: &'a AddressList<'a>) -> Self {
         if !enabled {
             return Self::default();
         }
-        // This checks every file's policy, envelope, sequence and ASCII basename.
-        let Ok(xml) = oab_v4::build_manifest(list.abp_id, list) else {
-            return Self::default();
-        };
-        if downloads(list).any(|file| {
-            file.filename.contains("..") || file.filename.eq_ignore_ascii_case(MANIFEST)
-        }) {
+        Self {
+            book: Book::publish(list, None, None),
+        }
+    }
+
+    pub(crate) fn scoped(
+        scope: Scope,
+        list: &'a AddressList<'a>,
+        expires: Option<SystemTime>,
+    ) -> Self {
+        if scope.tenant_id <= 0 || scope.abp_id != list.abp_id {
             return Self::default();
         }
         Self {
-            book: Some(Book {
-                list,
-                manifest: Bytes::from(xml),
-            }),
+            book: Book::publish(list, Some(scope), expires),
         }
     }
 
@@ -55,11 +216,52 @@ impl<'a> OabHandler<'a> {
             && self
                 .book
                 .as_ref()
-                .is_some_and(|book| book.list.abp_id == policy)
+                .is_some_and(|book| book.scope.is_none() && book.full.abp_id == policy)
     }
 
-    /// Pass the current policy from the authenticated session (None if absent)
-    /// and one raw filename segment. Never derive the policy from the URL.
+    fn authorized_view(
+        &self,
+        principal: DirectoryPrincipal,
+        pin: Option<&Publication>,
+    ) -> Option<(&Book<'a>, bool)> {
+        let scope = principal.scope()?;
+        let book = self
+            .book
+            .as_ref()
+            .filter(|book| book.scope == Some(scope))?;
+        let expired = book.expired();
+        if let Some(pin) = pin {
+            pin.authenticate(book.manifest(expired), principal).ok()?;
+        }
+        Some((book, expired))
+    }
+
+    pub(crate) fn admits_scope(
+        &self,
+        principal: DirectoryPrincipal,
+        pin: Option<&Publication>,
+    ) -> bool {
+        self.authorized_view(principal, pin).is_some()
+    }
+
+    pub(crate) fn get_live(
+        &self,
+        live: impl Fn() -> DirectoryPrincipal,
+        pin: Option<&Publication>,
+        filename: &str,
+    ) -> Response<Body> {
+        let principal = live();
+        let Some((book, expired)) = self.authorized_view(principal, pin) else {
+            return not_found();
+        };
+        let reply = book.serve(filename, expired);
+        if live() != principal || book.expired() != expired {
+            return not_found();
+        }
+        reply
+    }
+
+    /// Exact membership only. Never decode, normalize or open a filesystem path.
     pub fn get(&self, authorized_abp: Option<i64>, filename: &str) -> Response<Body> {
         let Some(book) = &self.book else {
             return not_found();
@@ -67,30 +269,11 @@ impl<'a> OabHandler<'a> {
         if !authorized_abp.is_some_and(|id| self.admits(id)) {
             return not_found();
         }
-        // Exact membership in the validated manifest is the filename allowlist.
-        // Never decode, normalize, strip directories or open a filesystem path.
-        let (bytes, content_type) = if filename == MANIFEST {
-            (book.manifest.clone(), "application/xml; charset=utf-8")
-        } else if let Some(file) = downloads(book.list).find(|file| file.filename == filename) {
-            (
-                Bytes::copy_from_slice(file.bytes),
-                "application/octet-stream",
-            )
-        } else {
-            return not_found();
-        };
-        let Ok(etag) = HeaderValue::from_str(&format!("\"{:x}\"", Sha256::digest(&bytes))) else {
-            return not_found();
-        };
-        let mut response = response(StatusCode::OK, bytes);
-        let headers = response.headers_mut();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-        headers.insert(ETAG, etag);
-        response
+        book.serve(filename, false)
     }
 }
 
-fn not_found() -> Response<Body> {
+pub(crate) fn not_found() -> Response<Body> {
     response(StatusCode::NOT_FOUND, Bytes::new())
 }
 
@@ -107,6 +290,7 @@ fn response(status: StatusCode, bytes: Bytes) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BoxError;
 
     fn words(values: &[u32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -149,18 +333,16 @@ mod tests {
             .into_body()
             .collect()
             .await
-            .unwrap()
-            .to_bytes()
-            .is_empty());
+            .is_ok_and(|body| body.to_bytes().is_empty()));
     }
 
     #[tokio::test]
-    async fn serves_manifest_full_and_diff_with_strong_wire_etags() {
+    async fn serves_manifest_full_and_diff_with_strong_wire_etags() -> Result<(), BoxError> {
         let bytes = full();
         let patch = words(&[3, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42]);
         let diffs = [download("3.binpatch", &patch)];
         let list = list(&bytes, &diffs);
-        let xml = oab_v4::build_manifest(7, &list).unwrap();
+        let xml = oab_v4::build_manifest(7, &list).map_err(|_| "invalid fixture")?;
         let handler = OabHandler::new(true, &list);
         for (name, expected, mime) in [
             ("oab.xml", xml.as_bytes(), "application/xml; charset=utf-8"),
@@ -173,11 +355,130 @@ mod tests {
             assert_eq!(response.headers()[CONTENT_TYPE], mime);
             let tag = format!("\"{:x}\"", Sha256::digest(expected));
             assert_eq!(response.headers()[ETAG], tag);
-            assert_eq!(
-                response.into_body().collect().await.unwrap().to_bytes(),
-                expected
-            );
+            assert_eq!(response.into_body().collect().await?.to_bytes(), expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_book_rejects_policy_only_and_corrupt_bytes() -> Result<(), &'static str> {
+        let bytes = full();
+        let changed = words(&[3, 1, 32, 16, 0, 16, 16, 0, 32, 8, 1, 4]);
+        let list = list(&bytes, &[]);
+        let scope = Scope {
+            tenant_id: 2,
+            abp_id: 7,
+        };
+        let mut handler = OabHandler::scoped(scope, &list, None);
+        assert_hidden(handler.get(Some(7), "full.lzx")).await;
+        handler.book.as_mut().ok_or("missing book")?.full.bytes = &changed;
+        assert_hidden(handler.get_live(|| DirectoryPrincipal::Active(scope), None, "full.lzx"))
+            .await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_publications_stay_hidden() {
+        let bytes = full();
+        let diffs = [download("3.binpatch", &[]); oab_v4::MAX_DIFFS + 1];
+        // A valid 3.1 envelope with an excessive expansion ratio.
+        let expanded = words(&[3, 1, 8192, 8192, 1, 16, 8192, 0, 32, 7, 1, 4]);
+        let scope = Scope {
+            tenant_id: 2,
+            abp_id: 7,
+        };
+        for list in [list(&bytes, &diffs), list(&expanded, &[])] {
+            let handler = OabHandler::scoped(scope, &list, None);
+            assert_hidden(handler.get_live(|| DirectoryPrincipal::Active(scope), None, MANIFEST))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn overexpanding_diff_retires_the_chain_but_keeps_full() -> Result<(), BoxError> {
+        let bytes = full();
+        // The first 48-byte patch expands to 8192 bytes. The second returns
+        // to the Full size with a matching source size and CRC.
+        let first = words(&[3, 2, 8192, 12, 8192, 11, 22, 4, 8192, 12, 0, 42]);
+        let last = words(&[3, 2, 8192, 8192, 16, 22, 33, 4, 16, 8192, 0, 43]);
+        let diffs = [
+            Download {
+                seq: 2,
+                ..download("2.binpatch", &first)
+            },
+            download("3.binpatch", &last),
+        ];
+        let book = list(&bytes, &diffs);
+        let scope = Scope {
+            tenant_id: 2,
+            abp_id: 7,
+        };
+        let xml = oab_v4::build_manifest(7, &book).map_err(|_| "invalid fixture")?;
+        assert!(prepare(xml, Some(scope)).is_none());
+
+        let handler = OabHandler::scoped(scope, &book, None);
+        let active = || DirectoryPrincipal::Active(scope);
+        let reply = handler.get_live(active, None, MANIFEST);
+        assert_eq!(reply.status(), StatusCode::OK);
+        let xml = reply.into_body().collect().await?.to_bytes();
+        assert!(verify_manifest(&xml, scope, active()).is_ok());
+        assert!(!std::str::from_utf8(&xml)?.contains("<Diff"));
+        let reply = handler.get_live(active, None, "full.lzx");
+        assert_eq!(reply.status(), StatusCode::OK);
+        let served = reply.into_body().collect().await?.to_bytes();
+        assert_eq!(served, bytes.as_slice());
+        for diff in diffs {
+            assert_hidden(handler.get_live(active, None, diff.filename)).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broken_or_expired_chains_publish_only_full() -> Result<(), BoxError> {
+        let bytes = full();
+        let patch = words(&[3, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42]);
+        let diff = download("3.binpatch", &patch);
+        let valid = [diff];
+        let gap = [Download { seq: 2, ..diff }];
+        let broken = [Download { bytes: &[], ..diff }];
+        let wrong_parent = [
+            Download {
+                seq: 2,
+                filename: "2.binpatch",
+                ..diff
+            },
+            diff,
+        ];
+        let scope = Scope {
+            tenant_id: 2,
+            abp_id: 7,
+        };
+        let active = || DirectoryPrincipal::Active(scope);
+        for (diffs, expiry) in [
+            (&valid[..], Some(SystemTime::UNIX_EPOCH)),
+            (&gap[..], None),
+            (&broken[..], None),
+            (&wrong_parent[..], None),
+            (&[][..], None),
+        ] {
+            let list = list(&bytes, diffs);
+            let handler = OabHandler::scoped(scope, &list, expiry);
+            let reply = handler.get_live(active, None, MANIFEST);
+            assert_eq!(reply.status(), StatusCode::OK);
+            let xml = reply.into_body().collect().await?.to_bytes();
+            let text = std::str::from_utf8(&xml)?;
+            assert!(text.contains(">full.lzx</Full>"));
+            assert!(!text.contains("<Diff"));
+            assert!(verify_manifest(&xml, scope, active()).is_ok());
+            let full = handler.get_live(active, None, "full.lzx");
+            assert_eq!(full.status(), StatusCode::OK);
+            assert_eq!(
+                full.into_body().collect().await?.to_bytes(),
+                bytes.as_slice()
+            );
+            assert_hidden(handler.get_live(active, None, "3.binpatch")).await;
+        }
+        Ok(())
     }
 
     #[tokio::test]

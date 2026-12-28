@@ -1982,7 +1982,7 @@ pub const SELF_SERVICE_L67: SqlContract = SqlContract {
 pub const SELF_SERVICE_L678: SqlContract = SqlContract {
     id: "identity.self_service_l678",
     domain: "identity",
-    sql: "SELECT EXISTS(SELECT 1 FROM mailbox_delegates md JOIN mailboxes mb ON mb.id=md.mailbox_id WHERE md.user_id=$1 AND mb.email=$2 AND md.permission IN ('send_as','full_access'))",
+    sql: "SELECT EXISTS(SELECT 1 FROM mailbox_delegates md JOIN mailboxes mb ON mb.id=md.mailbox_id WHERE md.user_id=$1 AND mb.email=$2 AND md.permission = 'send_as')",
     params: &[Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::WorkerBypass,
@@ -2067,7 +2067,7 @@ pub const SESSION_L181: SqlContract = SqlContract {
 pub const SESSION_L183: SqlContract = SqlContract {
     id: "identity.session_l183",
     domain: "identity",
-    sql: "SELECT mb.id,mb.email,md.permission FROM mailbox_delegates md JOIN mailboxes mb ON mb.id=md.mailbox_id WHERE md.user_id=$1 AND md.permission IN ('send_as','full_access') AND mb.enabled=true ORDER BY lower(mb.email),mb.id",
+    sql: "SELECT mb.id,mb.email,md.permission FROM mailbox_delegates md JOIN mailboxes mb ON mb.id=md.mailbox_id WHERE md.user_id=$1 AND md.permission = 'send_as' AND mb.enabled=true ORDER BY lower(mb.email),mb.id",
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::INT8), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::WorkerBypass,

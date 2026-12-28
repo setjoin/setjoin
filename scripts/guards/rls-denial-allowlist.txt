@@ -422,3 +422,4 @@ notes_page_import_sources	COVERED	rls_notes.pg	notes RLS denial: foreign user se
 notes_page_email_refs	COVERED	notes_e01.pg	notes RLS denial: foreign user sees zero mail refs	FORCE RLS notes_page_email_refs owner-only denial proof under setjoin_app (V015).
 notes_notebook_members	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero notebook memberships	An entitled nonmember cannot read an owner-visible membership under setjoin_app (V018).
 notes_page_attachments	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero page attachments	An entitled nonmember cannot read an owner-visible attachment under setjoin_app (V018).
+mailbox_proxy_addresses	COVERED	ex13_06_proxy_addresses.pg	foreign tenant cannot see proxy addresses	V026 checks selected mailbox ownership and tenant isolation under setjoin_app.

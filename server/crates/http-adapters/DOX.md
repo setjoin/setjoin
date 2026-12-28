@@ -69,13 +69,39 @@ Both EWS entry points use the [wire operation table](../http-wire/DOX.md#ews-soa
 The [dispatcher](src/ews_dispatch.rs) checks the live actor, mailbox and
 generation and the host's trusted tenant and mailbox binding before and after
 reading the entity. Supply `EwsHost::mailbox_scope` independently of SOAP.
-Recheck targets and grants in the owning transaction. Only the notification
-adapter can return a live stream. Other HTTP 200 replies require a bounded
-SOAP response for the requested operation with an EWS response code.
+Both gateways require mutation authority for item batches and saved drafts.
+`SendItem` and both sending modes of `CreateItem` require owner or explicit
+`send_as` authority under V025. The dispatcher passes the decoded item or
+availability request to `EwsHost::oof`. Both gateways require mailbox ownership
+for all delegate operations, `UpdateFolder`, `SetUserOofSettings`, `Subscribe`,
+`Unsubscribe` and `GetStreamingEvents`. `GetEvents` requires read access and
+the host must verify the subscription belongs to the principal. The folder
+adapter also checks target permissions.
+
+Host reads allow 256 XML elements, 100 IDs, pages of up to 100 entries and
+up to 512 changes per item sync. `ResolveNames` accepts one nonblank
+`UnresolvedEntry` of up to 256 UTF-8 bytes including the full spelling of
+predefined and numeric XML references. Check for nonblank text after resolving
+references. Apply the tenant's live address book
+visibility rules in `EwsHost::read`. Validate read fields and signed cursors
+against the bound account. Recheck targets and grants in the owning transaction.
+Only the notification adapter can return a live stream. Other HTTP 200 replies
+require a bounded SOAP response for the requested operation with an EWS response code.
 Unsupported or malformed operations, access denials and missing or invalid
 results produce SOAP faults. Missing or revoked credentials retain the HTTP
 401 challenge. Verify the operation manifest and refusals in `ews_dispatch`
 and `ews_handler` and the host boundary in `ews_dispatch_e2e`.
+
+The [EX13-20 mailbox adapter](src/exchange_deletion.rs) (#1568) takes the
+authorized `MailboxScope` separately from live mailbox and message rows.
+Any legal, litigation, In-Place or version protection blocks a purge,
+including a move into Purges. Incomplete protection evidence also blocks it.
+`QuotaSnapshot` checks projected bytes against inclusive IssueWarningQuota,
+ProhibitSendQuota and ProhibitSendReceiveQuota limits. An admitted submission
+tracks one attempt per envelope ordinal. Recheck authority and live state in
+the owning transaction. These in-memory checks run independently of the
+[assessment artifact worker](../domains/mailboxes/RUNNER_EXCHANGE.md#exchange-replacement-294).
+Verify with `exchange_deletion::mailbox_tests`.
 
 [setjoind](../../bins/setjoind/DOX.md#exchange-http) selects exact raw paths
 for the optional Exchange and Drive Git router. The request host supplies a
@@ -124,6 +150,42 @@ calendar reducers, and simulates a client restart. The LDAP disable reducer
 revokes the session before replay on six gateway routes. Real Windows and
 mobile client runs, AD integration and migration evidence remain separate.
 
+### Autodiscover and OAB v4 (#1558)
+
+[AutodiscoverOabService](src/autodiscover_oab_dispatch.rs) checks mailbox
+read access and a nonzero generation before resolving settings for discovery,
+SCP, SRV, mobile profiles, manifest verification and downloads. Any supplied
+`AuthorityKey` must match the actor, mailbox and generation. Resolve the
+tenant and address book policy (ABP) from the mailbox on every request.
+Attach `LiveDirectory` when the grant can change during a request. Its callback
+can only narrow access. The service rechecks the grant after preparing a GET
+or reading the XML body of `POST /OAB/manifest/verify`.
+
+The service accepts the legacy `/OAB/{filename}` and the NSPI path
+`/OAB/{tenant}/{abp}/{filename}`. Scoped GETs require canonical positive
+decimal IDs matching the grant, an exact published basename and no query.
+**Router follow-up** — [`ExchangeProtocolRouter::recognize`](src/exchange_protocol_router.rs)
+currently rejects an empty tail or any further slash after `/OAB/`. Routing
+scoped downloads and manifest verification through that router still requires
+explicit recognition and dispatch for those paths.
+
+[`PublishedBook::with_diff_expiry`](src/autodiscover_oab_dispatch.rs) retires
+all patches at one deadline. The [handler](src/oab_handler.rs) then serves a
+Full-only manifest and the same Full file. A broken chain or a Diff that
+exceeds the wire expansion limit also falls back to a separately validated
+Full. Patch URLs return 404 in either case. A supplied publication pin must
+match the exact XML being served, including the Full-only XML after expiry.
+
+[`Publication::verify_or_full`](src/oab_manifest_adapter.rs) authenticates
+the scoped XML against its pinned SHA-256. Supply a `DeltaChain` with the
+previously verified cache, staged patches and their shared deadline.
+The method rechecks the live grant before returning any `VerifiedUpdate`.
+`Current` keeps the cache without requiring Full bytes, even after patch
+expiry. `Incremental` returns the revision and decoded bytes only after every
+patch verifies. `Full` returns the verified 3.1 wire envelope when the planner
+chooses Full or the chain is unavailable, expired or corrupt. Scope changes
+and sequence rollbacks fail without fallback.
+
 ### Exchange GA-2 Stage A
 
 For #1530, [`exchange_ga2::verify`](src/exchange_ga2.rs) grades sanitized
@@ -161,6 +223,45 @@ broken Drive chunk returns 500 and an oversized chunk returns 413.
 The [static file responder](src/catchall/static_file.rs) selects the
 representation and evaluates its validators before using the
 [shared range parser](../http-wire/DOX.md#responses).
+
+## PdfSet Phase A (#1533)
+
+[`PdfSetAdapter`](src/pdfset_sidecar.rs) is unmounted and defaults to
+`Disabled` (503). Require a verified member with the `pdf` entitlement and a
+fresh Drive read grant. Reject guests, agent grants and impersonated sessions.
+The tenant, actor, generation, space, node, version and source SHA-256 must
+match. Cancel on revocation or disconnect.
+
+Before mounting, add `pdf` to the allowed apps in
+`user_app_entitlements_app_check` and implement the HTTP operations for page
+rotation, reordering and combining PDFs.
+
+The contract accepts `POST /pdfset/{space}/{node}/{version}` with a single
+JSON object up to 4 KiB. After authorization and path checks, other methods
+return 405 Method Not Allowed with `Allow: POST`. Use `Error::into_response`
+to preserve this header. The host supplies the PDFs (up to 64 MiB each).
+Apply [P01](../mime/DOX.md#pdfset-admission-p01) to both source and candidate.
+Rejected inputs cannot reach the engine. Signed PDFs, including plaintext
+opened by the [Drive envelope slot](../domains/drive/DOX.md#pdfset-envelopes-1532),
+stay read-only even when the byte scan finds no signature marker.
+
+- `op=render` requires a one-based `page` within the document and at most
+  10,000, `dpi` from 36 through 600 and `width` and `height` from 1 through
+  4,096. Return exactly that many RGBA8 pixels as `application/octet-stream`
+  with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
+- `op=save_redacted_copy` requires a copy grant, editable inputs and the
+  lowercase hex `copy_sha256` of the server-staged candidate. Require a
+  successful `audit` of those exact bytes with a matching digest, true burn,
+  zero faux redactions and zero recoverable text. The current
+  [CLI count alone](../domains/office/DOX.md#pdfset-sidecar-p01) cannot pass.
+  Recheck the grant, binding and protections at publication. The adapter
+  only releases a candidate for creation and never replaces or deletes a version.
+
+The host supplies the isolated runner with a pinned executable, cleared
+environment, private workspace and no network. Use the supplied argument
+vector directly. Bound output during capture, enforce the shared five-second
+deadline and kill and reap on future drop. Module tests use a fake runner.
+No live CLI, route or durable write is installed here.
 
 ## JMAP calendar delivery
 

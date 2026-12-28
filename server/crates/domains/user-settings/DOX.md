@@ -70,6 +70,41 @@ including a missing target reported by a reducer.
   default and updates the selected alias and roles together. DELETE includes
   ownership in the predicate and returns 204 or 404.
 
+## Quick commands
+
+[U13 Stage A (#991)](../mail/src/quick_commands.rs) runs in memory as
+[`setjoin_user_settings::quick_commands`](src/lib.rs).
+Supply the saved tenant, user and primary mailbox separately from current
+personal member access. The [Webmail catalog](../../../../webmail/src/lib/stores/quickCommands.svelte.ts)
+allows ten distinct pins. Missing preferences and reset use Compose then
+Calendar. An empty order stays empty.
+
+Moves swap visible neighbors and preserve hidden slots. The editor covers
+overflow and returns a focus target. Refresh stale editors before editing.
+Recheck current pins and grants on every activation, including overflow.
+Compose requires Mail and a writable personal mailbox.
+
+The module has no route, persistence or dispatch. Browser keyboard, narrow
+screen and zoom behavior, sign-in persistence and Outlook Classic comparison
+remain unverified.
+
+## Webmail 15 Stage A (#905)
+
+[webmail15](../mail/src/lib.rs) is a source module of [setjoin-user-settings](src/lib.rs).
+It consumes decoded fixtures with positive tenant, user, mailbox and unique
+editor session IDs. Supply current grants independently of the rows.
+[Editor](../mail/src/editor.rs) retains cached rows and drafts across failed reads
+and matches receipts by scope, sequence, operation, kind and target. Lists
+hold up to 256 rows or 100 signatures. Name and alias upserts require a new
+synthetic ID for a new key.
+
+[Item checks](../mail/src/items.rs) separate flat rule editing from verified recovery,
+preserve opaque programs, filter organizing previews and check signature HTML
+against edited text. [Welcome mail](../mail/src/welcome.rs) checks locale and revision,
+UTF-16 selections, inert previews, simulated receipts and measured control edges.
+Only a matching save can clear edits. [Unit tests](../mail/src/tests.rs) use synthetic
+data. No routes, database calls, browser measurements, rule execution or delivery.
+
 ## User preferences and sync
 
 - Notification preferences require a named `preferences` object. An absent, null
