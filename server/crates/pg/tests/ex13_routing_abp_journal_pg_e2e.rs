@@ -880,23 +880,39 @@ async fn dead_letter_retry_requires_a_due_tenant_bound_receipt() {
                 .await
                 .unwrap());
             assert_eq!(history.get::<_, Vec<String>>(0), ["deferred", status]);
-            // Check a stale generation for deferred work and the current one for terminal work.
-            let generation = if status == "deferred" { 1 } else { 2 };
-            rejected(
-                retry(
-                    &mut tx,
-                    fx.tenant,
-                    &id,
-                    generation,
-                    "delivered",
-                    journal,
-                    DUE_REPORT,
-                )
-                .await,
-                "42501",
-            );
+            if status != "deferred" {
+                rejected(
+                    retry(&mut tx, fx.tenant, &id, 2, "delivered", journal, DUE_REPORT).await,
+                    "42501",
+                );
+            }
             tx.rollback().await.unwrap();
         }
+
+        // Seed an already-due successor so backoff cannot mask a stale generation.
+        let mut tx = fx.worker.begin_read_write().await.unwrap();
+        let initial = fx.capture(&mut tx, 1, true, "transient").await.unwrap();
+        let id = due(&mut tx, fx, initial.get(0), false).await;
+        tx.execute(
+            "INSERT INTO public.journaling_dead_letter(tenant_id,incident_id,generation,
+                 attempt_count,status,outcome,recorded_at,next_attempt_at,retention_until)
+             SELECT tenant_id,incident_id,2,2,'deferred','transient',next_attempt_at,
+                    next_attempt_at+interval '2 minutes',retention_until
+             FROM public.journaling_dead_letter
+             WHERE tenant_id=$1 AND incident_id=$2::uuid AND generation=1",
+            &[(&fx.tenant, Type::INT8), (&id, Type::TEXT)],
+        )
+        .await
+        .unwrap();
+        let claim = retry(&mut tx, fx.tenant, &id, 2, "claim", journal, DUE_REPORT)
+            .await
+            .unwrap();
+        assert_eq!(claim.get::<_, i32>(0), 2);
+        rejected(
+            retry(&mut tx, fx.tenant, &id, 1, "delivered", journal, DUE_REPORT).await,
+            "42501",
+        );
+        tx.rollback().await.unwrap();
     })
     .await;
 }
