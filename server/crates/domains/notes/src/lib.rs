@@ -38,6 +38,7 @@ pub mod notes_workspace_facade;
 pub mod ocr_meta_guard;
 pub mod ocr_text_budget_guard;
 pub mod onenote_import;
+pub mod onenote_preflight;
 pub mod onenote_roundtrip;
 pub mod outlook_import;
 pub mod outlook_import_recovery;
