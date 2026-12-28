@@ -281,6 +281,7 @@
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
+
 	@media (pointer: coarse), (max-width: 767px) {
 		section :global(.sj-btn), section :global(.sj-dialog__close) {
 			min-height: var(--touch-target-min);
