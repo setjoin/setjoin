@@ -5,6 +5,39 @@ migration history, domain contracts and verification procedures. The section
 links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 [reducer index](reducers/README.md) for function contracts.
 
+## Meet reconciliation
+
+[Meet](../server/crates/domains/meet/DOX.md#supervised-reconciliation-and-rtc-683)
+selects candidates before polling a sidecar. The [worker-only
+reducers](reducers/README.md#meet-reconciliation) compare each observation
+again inside the write transaction. Preserve the EXECUTE exclusions for
+the application role and PUBLIC when provisioning roles.
+
+[Activity locks](reducers/meeting_activity_lock.sql) serialize ordinary
+member and guest joins, lobby decisions, participant webhooks, controls,
+presentation and capture sessions, caption switches and cleanup. Take
+applicable custodian, channel and guest lifecycle locks before meeting
+activity, then read the meeting again and take any row locks. Guest
+disable visits the guest's meeting IDs in ascending order. Lobby expiry
+visits at most 256 meetings per tick to bound retained locks. A contended
+lease or lobby sweep can retry on a later tick. A normal join needs only
+the org-open meeting read under FORCE RLS.
+
+Require the original live room, ten quiet minutes since creation and
+participant activity, no open participant and no unexpired live lease.
+Lock live leases before checking deadlines. The [terminal transition](reducers/meeting_control.sql)
+is shared by the host, verified room-finished events and stale cleanup.
+Only the worker can submit a timestamped event without an actor. End
+recordings, breakouts, presentations, semantic capture and local leases,
+notify live members and expire pending knocks before stamping departures.
+
+Caption cleanup checks the room, ON flag and exact nullable `captionsSince`
+string. A non-null generation must be finite and older than 60 seconds.
+The flag and OFF notification commit together. Mismatches produce no
+write or push. Verify [pgTAP](tests/meet_reconciliation.pg), the [guest
+join](tests/guest_meet_blanket.pg), [recording](tests/meet_recording.pg)
+and [concurrent command connections](../server/bins/setjoind/tests/meet_worker/races.rs).
+
 ## ERP CompanyTx V030
 
 [CompanyTx V030 and accounting V031](erp.DOX.md) cover opt-in, roles and ledger integrity.

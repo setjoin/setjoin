@@ -21,6 +21,7 @@ DECLARE
     v_ttl      int;
     v_redirect_room uuid;
     v_external boolean := is_guest_account(p_user_id);
+    v_peek_channel bigint;
     v_channel_change_seq bigint;
     v_guest_can_post boolean;
     v_guest_history_from_join boolean;
@@ -43,6 +44,15 @@ BEGIN
         END IF;
     END IF;
 
+    -- Match the custodian/channel order in meeting_admit. Only the
+    -- provisioned channel key is needed before the activity lock.
+    SELECT chat_channel_id INTO v_peek_channel FROM meetings
+     WHERE id = p_meeting_id AND chat_channel_provisioned;
+    IF v_peek_channel IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_user_id::text));
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_peek_channel::text));
+    END IF;
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     SELECT id, room_name, state, locked, scheduled_end, chat_channel_id, owner_user_id,
            chat_channel_provisioned
       INTO v_meeting
@@ -78,10 +88,9 @@ BEGIN
             USING ERRCODE='BZ187', HINT='{"type":"forbidden","detail":"meeting is locked; knock instead"}';
     END IF;
 
-    -- Match meeting_admit before either writer can lock the participant.
-    IF v_meeting.chat_channel_id IS NOT NULL AND v_meeting.chat_channel_provisioned THEN
-        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_user_id::text));
-        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_meeting.chat_channel_id::text));
+    IF v_peek_channel IS DISTINCT FROM
+       (CASE WHEN v_meeting.chat_channel_provisioned THEN v_meeting.chat_channel_id END) THEN
+        RAISE EXCEPTION 'meeting channel changed during join' USING ERRCODE='40001';
     END IF;
 
     -- Org-open upsert: role assigned once on first join (owner -> host, else

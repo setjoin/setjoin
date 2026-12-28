@@ -5,8 +5,8 @@
 //! and `S3Store`.
 use crate::{blob_store::S3Store, meet_livekit::LiveKit};
 use setjoin_meet::worker::{
-    BoxFuture, BreakoutAssignment, CaptionsMeeting, IngestCandidate, MeetObjectStore,
-    MeetReconcileRunner, MeetWorkerStore, OpenBreakout, OrphanedCaptionsSession,
+    BoxFuture, BreakoutAssignment, CaptionsMeeting, IngestCandidate, MainRoomParticipant,
+    MeetObjectStore, MeetReconcileRunner, MeetWorkerStore, OpenBreakout, OrphanedCaptionsSession,
     ReconcileRecording, SemanticExportCandidate, SemanticExportClaim, SemanticPending,
     StaleLiveMeeting,
 };
@@ -67,6 +67,28 @@ fn format_pg_error(err: setjoin_pg::StatementFailure) -> String {
 }
 
 impl GatewayMeetWorkerStore {
+    async fn transition(&self, sql: &str, params: &[Param<'_>]) -> Result<bool, String> {
+        let mut tx = self.0.begin_read_write().await.map_err(format_pg_error)?;
+        let result = tx
+            .query(sql, params)
+            .await
+            .map_err(format_pg_error)
+            .and_then(|rows| match rows.as_slice() {
+                [row] => row.try_get::<_, bool>(0).map_err(|e| e.to_string()),
+                _ => Err("expected one meeting transition result".into()),
+            });
+        match result {
+            Ok(changed) => {
+                tx.commit().await.map_err(format_pg_error)?;
+                Ok(changed)
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
+    }
+
     async fn query_ro(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
         let mut tx = self
             .0
@@ -691,47 +713,69 @@ impl MeetWorkerStore for GatewayMeetWorkerStore {
         Box::pin(async move {
             let rows = self
                 .query_ro(
-                    "SELECT meeting_id, identity, breakout_id FROM meeting_participants \
+                    "SELECT meeting_id, identity, breakout_id, xmin::text FROM meeting_participants \
                      WHERE role = 'member' AND left_at IS NULL AND banned_at IS NULL \
                        AND meeting_id IN (SELECT DISTINCT meeting_id FROM meeting_breakouts WHERE state = 'open')",
                     &[],
                 )
                 .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| BreakoutAssignment {
-                    meeting_id: r.get(0),
-                    identity: r.get(1),
-                    breakout_id: r.get(2),
+            rows.into_iter()
+                .map(|r| {
+                    Ok(BreakoutAssignment {
+                        meeting_id: r.try_get(0).map_err(|e| e.to_string())?,
+                        identity: r.try_get(1).map_err(|e| e.to_string())?,
+                        breakout_id: r.try_get(2).map_err(|e| e.to_string())?,
+                        version: r.try_get(3).map_err(|e| e.to_string())?,
+                    })
                 })
-                .collect())
+                .collect()
         })
     }
 
     fn mark_participant_left<'a>(
         &'a self,
-        meeting_id: i64,
-        identity: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+        observed: &'a BreakoutAssignment,
+    ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            self.query_rw(
-                "UPDATE meeting_participants SET left_at = now() WHERE meeting_id = $1 AND identity = $2 AND left_at IS NULL",
-                &[(&meeting_id, Type::INT8), (&identity, Type::TEXT)],
+            self.transition(
+                "SELECT public.meeting_mark_participant_left_if_unchanged($1, $2, $3)",
+                &[
+                    (&observed.meeting_id, Type::INT8),
+                    (&observed.identity, Type::TEXT),
+                    (&observed.version, Type::TEXT),
+                ],
             )
             .await
-            .map(|_| ())
         })
     }
 
-    fn meeting_room_name(&self, meeting_id: i64) -> BoxFuture<'_, Result<Option<String>, String>> {
+    fn main_room_participant<'a>(
+        &'a self,
+        observed: &'a BreakoutAssignment,
+    ) -> BoxFuture<'a, Result<Option<MainRoomParticipant>, String>> {
         Box::pin(async move {
             let rows = self
                 .query_ro(
-                    "SELECT room_name::text FROM meetings WHERE id = $1",
-                    &[(&meeting_id, Type::INT8)],
+                    "SELECT m.room_name::text, p.xmin::text FROM meetings m \
+                     JOIN meeting_participants p ON p.meeting_id = m.id \
+                     WHERE m.id = $1 AND p.identity = $2 AND m.state = 'live' \
+                       AND p.role = 'member' AND p.left_at IS NULL AND p.banned_at IS NULL \
+                       AND p.breakout_id IS NULL AND NOT EXISTS (SELECT FROM meeting_breakouts b \
+                         WHERE b.meeting_id = m.id AND b.state = 'open')",
+                    &[
+                        (&observed.meeting_id, Type::INT8),
+                        (&observed.identity, Type::TEXT),
+                    ],
                 )
                 .await?;
-            Ok(rows.first().map(|r| r.get(0)))
+            match rows.as_slice() {
+                [] => Ok(None),
+                [row] => Ok(Some(MainRoomParticipant {
+                    room_name: row.try_get(0).map_err(|e| e.to_string())?,
+                    version: row.try_get(1).map_err(|e| e.to_string())?,
+                })),
+                _ => Err("ambiguous main room participant".into()),
+            }
         })
     }
 
@@ -743,6 +787,8 @@ impl MeetWorkerStore for GatewayMeetWorkerStore {
             let rows = self
                 .query_ro(
                     "SELECT m.id, m.room_name::text FROM meetings m WHERE m.state = 'live' \
+                     AND NOT EXISTS (SELECT 1 FROM meeting_local_capture_leases l WHERE l.meeting_id = m.id \
+                         AND l.lease_state = 'live' AND l.expires_at > now()) \
                      AND NOT EXISTS (SELECT 1 FROM meeting_participants p WHERE p.meeting_id = m.id AND p.left_at IS NULL) \
                      AND GREATEST(m.created_at, \
                           COALESCE((SELECT max(joined_at) FROM meeting_participants WHERE meeting_id = m.id), '-infinity'), \
@@ -751,24 +797,32 @@ impl MeetWorkerStore for GatewayMeetWorkerStore {
                     &[(&stale_window_secs, Type::INT4)],
                 )
                 .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| StaleLiveMeeting {
-                    id: r.get(0),
-                    room_name: r.get(1),
+            rows.into_iter()
+                .map(|r| {
+                    Ok(StaleLiveMeeting {
+                        id: r.try_get(0).map_err(|e| e.to_string())?,
+                        room_name: r.try_get(1).map_err(|e| e.to_string())?,
+                    })
                 })
-                .collect())
+                .collect()
         })
     }
 
-    fn emit_room_finished<'a>(&'a self, room: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn finish_meeting_if_stale<'a>(
+        &'a self,
+        observed: &'a StaleLiveMeeting,
+        stale_window_secs: i32,
+    ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            self.query_rw(
-                "SELECT meeting_participant_event($1::text::uuid, 'room_finished')",
-                &[(&room, Type::TEXT)],
+            self.transition(
+                "SELECT public.finish_meeting_if_stale($1, $2::text::uuid, $3)",
+                &[
+                    (&observed.id, Type::INT8),
+                    (&observed.room_name, Type::TEXT),
+                    (&stale_window_secs, Type::INT4),
+                ],
             )
             .await
-            .map(|_| ())
         })
     }
 
@@ -778,46 +832,40 @@ impl MeetWorkerStore for GatewayMeetWorkerStore {
         Box::pin(async move {
             let rows = self
                 .query_ro(
-                    "SELECT id, room_name::text, extract(epoch FROM (settings->>'captionsSince')::timestamptz)::float8 \
-                     FROM meetings WHERE COALESCE((settings->>'captionsOn')::boolean, false) = true",
+                    "SELECT id, room_name::text, settings->>'captionsSince', \
+                         CASE WHEN pg_input_is_valid(settings->>'captionsSince', 'timestamptz') \
+                              THEN extract(epoch FROM (settings->>'captionsSince')::timestamptz)::float8 END \
+                     FROM meetings WHERE settings->'captionsOn' = 'true'::jsonb",
                     &[],
                 )
                 .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| CaptionsMeeting {
-                    id: r.get(0),
-                    room_name: r.get(1),
-                    since: r.get(2),
+            rows.into_iter()
+                .map(|r| {
+                    Ok(CaptionsMeeting {
+                        id: r.try_get(0).map_err(|e| e.to_string())?,
+                        room_name: r.try_get(1).map_err(|e| e.to_string())?,
+                        observed_since: r.try_get(2).map_err(|e| e.to_string())?,
+                        since: r.try_get(3).map_err(|e| e.to_string())?,
+                    })
                 })
-                .collect())
+                .collect()
         })
     }
 
-    fn clear_captions_flag(&self, meeting_id: i64) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async move {
-            self.query_rw(
-                "UPDATE meetings SET settings = jsonb_set(settings, '{captionsOn}', 'false') \
-                 WHERE id = $1 AND COALESCE((settings->>'captionsOn')::boolean, false) = true",
-                &[(&meeting_id, Type::INT8)],
-            )
-            .await
-            .map(|_| ())
-        })
-    }
-
-    fn notify_captions_off<'a>(
+    fn clear_captions_if_unchanged<'a>(
         &'a self,
-        meeting_id: i64,
-        bot_identity: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+        observed: &'a CaptionsMeeting,
+    ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            self.query_rw(
-                "SELECT notify_meet_state($1, 'captions_state', jsonb_build_object('on', false, 'botIdentity', $2::text))",
-                &[(&meeting_id, Type::INT8), (&bot_identity, Type::TEXT)],
+            self.transition(
+                "SELECT public.clear_captions_if_unchanged($1, $2::text::uuid, $3)",
+                &[
+                    (&observed.id, Type::INT8),
+                    (&observed.room_name, Type::TEXT),
+                    (&observed.observed_since, Type::TEXT),
+                ],
             )
             .await
-            .map(|_| ())
         })
     }
 

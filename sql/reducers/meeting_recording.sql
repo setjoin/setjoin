@@ -46,6 +46,7 @@ DECLARE
     v_state  text;
     v_rec_id bigint;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     SELECT state INTO v_state FROM meetings WHERE id = p_meeting_id FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'meeting % not found', p_meeting_id
@@ -108,6 +109,11 @@ BEGIN
         RAISE EXCEPTION 'recording % not found', p_recording_id
             USING ERRCODE='BZ200', HINT='{"type":"conflict","detail":"recording not found"}';
     END IF;
+    IF p_ok AND (p_egress_id IS NULL OR p_egress_id = ''
+                 OR p_egress_id ~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]') THEN
+        RAISE EXCEPTION 'a successful recording bind requires an egress identifier'
+            USING ERRCODE='BZ200', HINT='{"type":"conflict","detail":"invalid egress id"}';
+    END IF;
     IF v_rec.state = 'active' AND v_rec.egress_id = p_egress_id THEN
         RETURN;  -- idempotent re-bind
     END IF;
@@ -119,14 +125,14 @@ BEGIN
     IF COALESCE(p_ok, false) THEN
         UPDATE meeting_recordings
            SET state = 'active', egress_id = p_egress_id, staging_key = p_staging_key
-         WHERE id = p_recording_id;
+         WHERE id = p_recording_id AND meeting_id = v_rec.meeting_id AND state = 'requested';
         PERFORM notify_meet_state(v_rec.meeting_id, 'recording_state',
             jsonb_build_object('recordingId', p_recording_id, 'state', 'active'));
     ELSE
         UPDATE meeting_recordings
            SET state = 'failed', stopped_at = now(),
                error = COALESCE(p_error, 'egress start failed')
-         WHERE id = p_recording_id;
+         WHERE id = p_recording_id AND meeting_id = v_rec.meeting_id AND state = 'requested';
         PERFORM notify_meet_state(v_rec.meeting_id, 'recording_state',
             jsonb_build_object('recordingId', p_recording_id, 'state', 'failed',
                                'error', COALESCE(p_error, 'egress start failed')));
@@ -143,6 +149,7 @@ CREATE OR REPLACE FUNCTION meeting_recording_stop(
 DECLARE
     v_rec RECORD;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     PERFORM meeting_require_authority(p_meeting_id, p_user_id);
     SELECT id, egress_id INTO v_rec
       FROM meeting_recordings

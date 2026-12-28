@@ -143,8 +143,11 @@ answers 204 instead, after clearing the flag).
 Each write is one reducer call. Egress and ASR start or stop only
 after the corresponding commit.
 Recording start is reducer, room lookup, Egress `StartRoomCompositeEgress`, then
-`meeting_recording_bind_egress` (a failed or busy start binds `p_ok=false`, so the banner
-rolls back); captions start rolls the flag back the same way. The staging key
+`meeting_recording_bind_egress`. A successful start needs a complete HTTP 200
+response with a single nonempty, trimmed `egressId` and a usable start state.
+A missing ID, partial response or malformed reply returns 502. The failed
+bind commits the failure and clears the banner. A busy service still returns
+503. Caption start compensates a failed call by clearing the flag. The staging key
 `meet-egress/<id>-<room>.mp4` and the S3 sink (`S3_*`, preserving any existing `http://` or
 `https://` scheme on `S3_ENDPOINT` without double-prepending, #178) are server-composed.
 `pagePresentation` validates `pageIndex` against `0..500` up front so huge values answer
@@ -230,6 +233,21 @@ verified worker credential and shutdown signal. `MeetWorkerStore` exposes
 typed queries and transitions. `MeetObjectStore` exposes only recording
 operations. Neither interface grants a general database handle.
 
+The [LiveKit adapter](src/livekit.rs) caps decoded Twirp and ASR status
+responses at 4 MiB. HTTP 206, Content-Range, truncated JSON, duplicate keys,
+ambiguous identifiers, bad entries and incomplete lists invalidate the
+snapshot. A LiveKit ProtoJSON `{}` represents an empty repeated field.
+ASR must send an explicit `rooms` array. Missing ASR configuration or a
+failed status lookup leaves captions and sidecar sessions alone.
+
+Observe stale meetings before ListRooms and caption generations before
+ASR Status. A complete empty snapshot permits a [conditional worker
+transaction](../../../../sql/DOX.md#meet-reconciliation). A newer
+admission, live local capture lease or restarted caption session survives.
+Breakout absence needs two complete observations of the same participant
+version. A lookup failure preserves the first observation for retry.
+Discard process-local observations on restart.
+
 Recording, staging and semantic cleanup continue when meeting creation is
 disabled. Lookup failure leaves a vanished egress pending. Only confirmed
 absence permits a missing-object failure. Ingest verifies exact ranges up
@@ -247,3 +265,8 @@ disposable PG17 databases. The [reconciliation tests](../../../bins/setjoind/tes
 use the worker login and local LiveKit, ASR and S3 peers. They check signed
 room grants, per-user notifications, precise state transitions, actual object
 bytes and the resulting Drive version and chunk manifest.
+The [race cases](../../../bins/setjoind/tests/meet_worker/races.rs) check
+actual lock waits, a rolled-back join, competing lobby decisions, lease
+renewal, a caption restart and a delayed room-start event. The mounted
+`meet_b_recorded::rec_start` cases check the failed bind, HTTP response,
+peer call and notifications together.

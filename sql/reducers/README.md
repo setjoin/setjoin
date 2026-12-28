@@ -4,6 +4,20 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## Meet reconciliation
+
+Follow the [meeting lock order and transition rules](../DOX.md#meet-reconciliation).
+The three worker-only functions return a boolean. False leaves business
+rows and notifications unchanged.
+
+| Reducer | Caller | Inputs | Result and effects |
+| --- | --- | --- | --- |
+| [meeting_activity_lock](meeting_activity_lock.sql) | App or worker | Meeting ID, optional skip-locked flag | Takes the transaction advisory lock, returning false on a skipped meeting |
+| [meeting_end_transition](meeting_control.sql) | Host or worker | Meeting ID, authenticated host ID or worker event time | Room name on a terminal transition, NULL on a replay. Ends dependent sessions, pushes state and expires knocks |
+| [finish_meeting_if_stale](finish_meeting_if_stale.sql) | Worker | Meeting ID, observed room UUID, inactivity seconds | Ends only an unchanged idle live room without a valid lease |
+| [clear_captions_if_unchanged](clear_captions_if_unchanged.sql) | Worker | Meeting ID, observed room UUID, nullable caption timestamp text | Clears only the observed overdue session and pushes OFF |
+| [meeting_mark_participant_left_if_unchanged](meeting_mark_participant_left_if_unchanged.sql) | Worker | Meeting ID, member identity, short-lived participant tuple version | Stamps a confirmed absence on the unchanged live participant |
+
 ## ERP migration and consolidation V034
 
 Enter [CompanyTx](#erp-companytx-v030) first. Pass tenant and company IDs

@@ -17,6 +17,7 @@ CREATE OR REPLACE FUNCTION meeting_lock(
     p_user_id bigint, p_meeting_id bigint, p_locked boolean
 ) RETURNS void AS $$
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     PERFORM meeting_require_authority(p_meeting_id, p_user_id);
     UPDATE meetings SET locked = p_locked WHERE id = p_meeting_id;
     PERFORM notify_meet_state(p_meeting_id, 'meeting_state', jsonb_build_object('locked', p_locked));
@@ -30,6 +31,7 @@ CREATE OR REPLACE FUNCTION meeting_set_guest_allowed(
     p_user_id bigint, p_meeting_id bigint, p_guest_allowed boolean
 ) RETURNS void AS $$
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     PERFORM meeting_require_authority(p_meeting_id, p_user_id);
     UPDATE meetings
        SET settings = jsonb_set(settings, '{guestAllowed}', to_jsonb(COALESCE(p_guest_allowed, false)))
@@ -46,7 +48,7 @@ $$ LANGUAGE plpgsql;
 -- no-op — no error, no push, RETURNS NULL, so a flip-flop double-click never
 -- double-pushes or re-stamps captionsSince.
 --
--- OFF->ON: jsonb_set BOTH captionsOn=true AND captionsSince=now() in the
+-- OFF->ON: jsonb_set BOTH captionsOn=true AND captionsSince in the
 -- SAME statement (F5 — the durable grace stamp Task 14's bidirectional
 -- reconcile arm reads so a worker restart can never forget a Start still in
 -- flight), push captions_state{on:true,botIdentity}, and RETURN the bot's
@@ -91,6 +93,7 @@ DECLARE
     v_settings  jsonb;
     v_was_on    boolean;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     PERFORM meeting_require_authority(p_meeting_id, p_user_id);
 
     SELECT room_name, state, settings INTO v_room_name, v_state, v_settings
@@ -109,7 +112,7 @@ BEGIN
         UPDATE meetings
            SET settings = jsonb_set(
                  jsonb_set(settings, '{captionsOn}', 'true'),
-                 '{captionsSince}', to_jsonb(now()))
+                 '{captionsSince}', to_jsonb(clock_timestamp()))
          WHERE id = p_meeting_id;
         PERFORM notify_meet_state(p_meeting_id, 'captions_state',
             jsonb_build_object('on', true, 'botIdentity', 'cc:' || p_meeting_id));
@@ -195,6 +198,17 @@ BEGIN
         END IF;
     END IF;
 
+    -- Guest lifecycle locks precede meeting activity. Recheck both host
+    -- authority and meeting state after a wait behind an end or demotion.
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    IF meeting_require_authority(p_meeting_id, p_user_id) <> 'host' THEN
+        RAISE EXCEPTION 'host authority required to set participant role in meeting %', p_meeting_id
+            USING ERRCODE='BZ186', HINT='{"type":"forbidden"}';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM meetings WHERE id = p_meeting_id AND state <> 'ended') THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
     UPDATE meeting_participants
        SET role = p_role, banned_at = NULL
      WHERE meeting_id = p_meeting_id AND identity = p_identity;
@@ -222,11 +236,6 @@ $$ LANGUAGE plpgsql;
 -- an open child breakout, the meeting_breakout_assign COALESCE shape) — so
 -- Go can evict from where the target ACTUALLY is (F1: a kick against a
 -- mid-breakout target must NOT only evict them from the parent room).
--- CREATE OR REPLACE cannot change a return type — DROP FUNCTION first (the
--- chat_message.sql:86 precedent). Callers (Go's kick route + every pgTAP
--- `SELECT meeting_kick(...)` call site) keep working unchanged; only the Go
--- route starts Scanning the result.
-DROP FUNCTION IF EXISTS meeting_kick(bigint, bigint, text);
 CREATE OR REPLACE FUNCTION meeting_kick(
     p_user_id bigint, p_meeting_id bigint, p_identity text
 ) RETURNS text AS $$
@@ -235,6 +244,7 @@ DECLARE
     v_removed_channel bigint; v_removed_user bigint; v_removed_role text;
     v_kicked_user bigint; v_bound_space bigint;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     PERFORM meeting_require_authority(p_meeting_id, p_user_id);
 
     SELECT room_name INTO v_parent FROM meetings WHERE id = p_meeting_id;
@@ -344,29 +354,37 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- meeting_end: host only. Terminal transition — expires pending join
--- requests and stamps every still-open participant. Returns room_name (Go
--- needs it to DeleteRoom, the eviction choke point).
-CREATE OR REPLACE FUNCTION meeting_end(
-    p_user_id bigint, p_meeting_id bigint
-) RETURNS text AS $$
+-- One terminal projection for the host, verified room_finished events
+-- and stale-room cleanup. Invoker rights preserve the caller's RLS. Only
+-- the worker role may project an actor-less, time-stamped terminal fact.
+CREATE OR REPLACE FUNCTION public.meeting_end_transition(
+    p_meeting_id bigint, p_user_id bigint, p_event_at timestamptz
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
     v_room_name  uuid;
     v_rec_flip   RECORD;
-    v_role       text;
+    v_at         timestamptz := now();
 BEGIN
-    -- floor (host or cohost) via the shared authorize-preamble, then the
-    -- STRICTER host-only requirement this action needs (only the host may
-    -- end the meeting, unlike lock/guest-access/captions/kick above).
-    v_role := meeting_require_authority(p_meeting_id, p_user_id);
-    IF v_role <> 'host' THEN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    IF current_user = 'setjoin_app' AND p_user_id IS DISTINCT FROM
+       NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+        RAISE EXCEPTION 'host authority required to end meeting %', p_meeting_id
+            USING ERRCODE='BZ186', HINT='{"type":"forbidden"}';
+    END IF;
+    IF current_user = 'setjoin_worker' AND p_user_id IS NULL AND p_event_at IS NOT NULL THEN
+        v_at := p_event_at;
+    ELSIF meeting_require_authority(p_meeting_id, p_user_id) <> 'host' THEN
         RAISE EXCEPTION 'host authority required to end meeting %', p_meeting_id
             USING ERRCODE='BZ186', HINT='{"type":"forbidden"}';
     END IF;
 
-    UPDATE meetings SET state = 'ended', ended_at = now()
-     WHERE id = p_meeting_id
+    UPDATE meetings SET state = 'ended', ended_at = v_at
+     WHERE id = p_meeting_id AND state <> 'ended'
     RETURNING room_name INTO v_room_name;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
 
     -- B2 law 1: any in-flight recording flips in the SAME txn — but ONLY a
     -- row with an egress binding may enter 'stopping' (every convergence leg
@@ -381,7 +399,7 @@ BEGIN
                SET state = CASE WHEN state = 'active' OR egress_id IS NOT NULL
                                 THEN 'stopping' ELSE 'failed' END,
                    stopped_at = CASE WHEN state = 'requested' AND egress_id IS NULL
-                                     THEN now() ELSE stopped_at END,
+                                     THEN v_at ELSE stopped_at END,
                    error = CASE WHEN state = 'requested' AND egress_id IS NULL
                                 THEN 'meeting ended before egress bind' ELSE error END
              WHERE meeting_id = p_meeting_id AND state IN ('requested', 'active')
@@ -396,7 +414,7 @@ BEGIN
     -- B3: close any open breakouts in the SAME txn (law 1: end drops
     -- everyone — Go's end handler DeleteRooms every child after this commits;
     -- the worker's child-GC arm is the belt).
-    UPDATE meeting_breakouts SET state = 'closed', closed_at = now()
+    UPDATE meeting_breakouts SET state = 'closed', closed_at = v_at
      WHERE meeting_id = p_meeting_id AND state = 'open';
     IF FOUND THEN
         UPDATE meeting_participants SET breakout_id = NULL
@@ -412,7 +430,7 @@ BEGIN
     -- fans out to left_at IS NULL rows — the third end-path ordering bug
     -- class this file already documents twice).
     UPDATE meeting_presentations
-       SET status = 'CANCELLED', ended_at = now(), updated_at = now()
+       SET status = 'CANCELLED', ended_at = v_at, updated_at = v_at
      WHERE meeting_id = p_meeting_id
        AND status IN ('PREPARING','READY','ACTIVE','DEGRADED');
     IF FOUND THEN
@@ -426,12 +444,11 @@ BEGIN
     -- plane marks them interrupted against the now-terminal recording. The
     -- push rides before the left_at mass-stamp (the ordering rule above).
     FOR v_rec_flip IN
-        SELECT id FROM meeting_semantic_recordings
-         WHERE meeting_id = p_meeting_id AND rec_state = 'active'
-    LOOP
         UPDATE meeting_semantic_recordings
-           SET rec_state = 'stopped', stopped_at = now(), updated_at = now()
-         WHERE id = v_rec_flip.id;
+           SET rec_state = 'stopped', stopped_at = v_at, updated_at = v_at
+         WHERE meeting_id = p_meeting_id AND rec_state = 'active'
+         RETURNING id
+    LOOP
         PERFORM notify_meet_state(p_meeting_id, 'recording_state',
             jsonb_build_object('recordingId', v_rec_flip.id, 'state', 'stopped',
                                'mode', 'semantic'));
@@ -444,7 +461,7 @@ BEGIN
     -- heartbeat meets the stop fact, never a refreshed deadline.
     UPDATE meeting_local_capture_leases
        SET lease_state = 'stopped', stop_reason = 'meeting_ended',
-           stopped_at = now(), updated_at = now()
+           stopped_at = v_at, updated_at = v_at
      WHERE meeting_id = p_meeting_id AND lease_state = 'live';
 
     -- Emit BEFORE stamping left_at below: notify_meet_state's fan-out
@@ -464,9 +481,20 @@ BEGIN
     -- found live by the 2026-07-16 fresh-VM gate's guest leg.
     UPDATE meeting_join_requests SET state = 'expired'
      WHERE meeting_id = p_meeting_id AND state = 'pending';
-    UPDATE meeting_participants SET left_at = now()
+    UPDATE meeting_participants SET left_at = v_at
      WHERE meeting_id = p_meeting_id AND left_at IS NULL;
 
     RETURN v_room_name::text;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.meeting_end_transition(bigint,bigint,timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.meeting_end_transition(bigint,bigint,timestamptz) TO setjoin_app, setjoin_worker;
+
+-- Meeting controls always require the authenticated host.
+CREATE OR REPLACE FUNCTION meeting_end(
+    p_user_id bigint, p_meeting_id bigint
+) RETURNS text AS $$
+BEGIN
+    RETURN public.meeting_end_transition(p_meeting_id, p_user_id, NULL);
 END;
 $$ LANGUAGE plpgsql;

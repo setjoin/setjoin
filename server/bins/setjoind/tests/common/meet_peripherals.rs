@@ -108,13 +108,20 @@ impl Fake {
     /// Makes the next calls of `method` answer a twirp `not_found` error.
     pub fn fail(&self, method: Option<&str>) {
         *self.fail.lock().unwrap() = method.map(str::to_owned);
-        *self.code.lock().unwrap() = (404, "not_found".into());
+        *self.code.lock().unwrap() = (
+            404,
+            json!({"code":"not_found","msg":"injected"}).to_string(),
+        );
     }
 
     /// Makes the next calls of `method` answer the given twirp error.
     pub fn fail_with(&self, method: &str, status: u16, code: &str) {
+        self.reply_with(method, status, json!({"code":code,"msg":"injected"}));
+    }
+
+    pub fn reply_with(&self, method: &str, status: u16, body: Value) {
         *self.fail.lock().unwrap() = Some(method.to_owned());
-        *self.code.lock().unwrap() = (status, code.to_owned());
+        *self.code.lock().unwrap() = (status, body.to_string());
     }
 
     /// Everything recorded since the last drain, in arrival order.
@@ -184,15 +191,11 @@ impl Fake {
                 let failing = recorded && fail.lock().unwrap().as_deref() == Some(method.as_str());
                 let mut builder = Response::builder();
                 if failing {
-                    let (status, twirp) = code.lock().unwrap().clone();
+                    let (status, body) = code.lock().unwrap().clone();
                     builder = builder
                         .status(status)
                         .header("content-type", "application/json");
-                    return builder
-                        .body(common::full(
-                            json!({"code":twirp,"msg":"injected"}).to_string(),
-                        ))
-                        .unwrap();
+                    return builder.body(common::full(body)).unwrap();
                 }
                 if removal {
                     // The success message has no fields. An empty protobuf

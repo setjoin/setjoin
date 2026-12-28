@@ -37,6 +37,9 @@ cases! {
     rec_start_repeat = "rec_start", "repeat";
     rec_start_busy = "rec_start", "busy";
     rec_start_egress_fail = "rec_start", "egress_fail";
+    rec_start_missing_egress_id = "rec_start", "missing_egress_id";
+    rec_start_blank_egress_id = "rec_start", "blank_egress_id";
+    rec_start_partial_egress_reply = "rec_start", "partial_egress";
     rec_start_guest = "rec_start", "guest";
     rec_start_commit_before = "rec_start", "commit_before";
     rec_start_commit_after = "rec_start", "commit_after";
@@ -325,7 +328,11 @@ fn expected_status(route: &str, case: &str) -> u16 {
         ("cap_stop", "no_asr") => 204,
         ("rec_start", "not_live" | "repeat") | ("rec_stop", "none" | "repeat") => 409,
         ("rec_start", "busy") => 503,
-        ("rec_start", "egress_fail") | ("rec_stop", "egress_fail") => 502,
+        (
+            "rec_start",
+            "egress_fail" | "missing_egress_id" | "blank_egress_id" | "partial_egress",
+        )
+        | ("rec_stop", "egress_fail") => 502,
         ("rec_start", "guest") => 403,
         ("cap_start", "busy") => 503,
         ("cap_start", "asr_fail") | ("cap_stop", "asr_fail") => 502,
@@ -963,6 +970,9 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         match (route, case) {
             ("rec_start", "busy") => fake.fail_with("StartRoomCompositeEgress", 429, "resource_exhausted"),
             ("rec_start", "egress_fail") => fake.fail_with("StartRoomCompositeEgress", 500, "internal"),
+            ("rec_start", "missing_egress_id") => fake.reply_with("StartRoomCompositeEgress", 200, json!({})),
+            ("rec_start", "blank_egress_id") => fake.reply_with("StartRoomCompositeEgress", 200, json!({"egressId":" \t"})),
+            ("rec_start", "partial_egress") => fake.reply_with("StartRoomCompositeEgress", 206, json!({"egressId":FAKE_EGRESS})),
             ("rec_stop", "egress_fail") => fake.fail_with("StopEgress", 500, "internal"),
             _ => {}
         }
@@ -1151,7 +1161,7 @@ impl Action<'_> {
             (_, "no_asr") => return unavailable(path, "captions is not configured (ASR runtime missing)"),
             ("rec_start", "busy") => return problem("recording capacity is in use; try again shortly", "egress-busy", "egressBusy"),
             ("cap_start", "busy") => return problem("caption capacity is in use; try again shortly", "captions-busy", "captionsBusy"),
-            ("rec_start", "egress_fail") => return plain("could not start the recording"),
+            ("rec_start", "egress_fail" | "missing_egress_id" | "blank_egress_id" | "partial_egress") => return plain("could not start the recording"),
             ("rec_stop", "egress_fail") => return plain("stopping, but the egress stop call failed; will be retried"),
             ("cap_start", "asr_fail") => return plain("could not start captions"),
             ("cap_stop", "asr_fail") => return plain("stopping, but the captions stop call failed; will be retried"),

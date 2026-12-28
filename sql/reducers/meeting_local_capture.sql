@@ -98,6 +98,7 @@ CREATE OR REPLACE FUNCTION _meeting_local_lease_lock(
 DECLARE
     v_lease meeting_local_capture_leases;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     SELECT * INTO v_lease
       FROM meeting_local_capture_leases
      WHERE meeting_id = p_meeting_id AND recording_id = p_recording_id
@@ -158,7 +159,7 @@ $$ LANGUAGE plpgsql;
 -- recording starts FIRST (meeting_semantic_recording_start reuses every
 -- fence: BZ185/BZ186/BZ190/BZ200, the BZ199 guest arm, the BZ278
 -- single-primary-mode invariant, the recording_state banner push), then
--- the lease mints under it. An existing LIVE lease for (meeting, device)
+-- the lease mints under it. An existing LIVE lease for (meeting, owner, device)
 -- whose recording is still active reattaches idempotently (crash
 -- recovery — the same capture authority returns, never a twin); one whose
 -- recording died flips 'recording_ended' and a fresh generation mints.
@@ -198,17 +199,18 @@ BEGIN
             USING ERRCODE='BZ283', HINT='{"type":"unprocessable","detail":"heartbeatSeconds"}';
     END IF;
 
-    -- Idempotent reattach: the SAME (meeting, device) live lease whose
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    -- Idempotent reattach: the SAME (meeting, owner, device) live lease whose
     -- recording still runs is THE capture authority (crash recovery).
     SELECT * INTO v_existing
       FROM meeting_local_capture_leases
      WHERE meeting_id = p_meeting_id AND device_id = p_device_id
-       AND lease_state = 'live'
+       AND started_by = p_user_id AND lease_state = 'live'
      ORDER BY generation DESC LIMIT 1
        FOR UPDATE;
     IF FOUND THEN
         SELECT * INTO v_recording FROM meeting_semantic_recordings
-         WHERE id = v_existing.recording_id FOR UPDATE;
+         WHERE id = v_existing.recording_id AND meeting_id = p_meeting_id FOR UPDATE;
         IF FOUND AND v_recording.rec_state = 'active'
            AND v_recording.capture_mode = 'local_registered' THEN
             RETURN jsonb_build_object(
@@ -273,6 +275,7 @@ CREATE OR REPLACE FUNCTION meeting_local_capture_lease_heartbeat(
 DECLARE
     v_lease meeting_local_capture_leases;
     v_ttl   interval;
+    v_seen  timestamptz;
 BEGIN
     IF p_capture_state NOT IN ('capturing','stopping','stopped') THEN
         RAISE EXCEPTION 'unknown capture state %', p_capture_state
@@ -284,7 +287,7 @@ BEGIN
     END IF;
 
     v_lease := _meeting_local_lease_lock(p_meeting_id, p_recording_id);
-    IF v_lease.started_by <> p_user_id THEN
+    IF v_lease.started_by IS DISTINCT FROM p_user_id THEN
         -- A lease is device-private: a stranger gets the indistinguishable
         -- not-found (the semantic read posture), never lease facts.
         RAISE EXCEPTION 'no capture lease for recording % on meeting %', p_recording_id, p_meeting_id
@@ -315,13 +318,13 @@ BEGIN
     END IF;
 
     -- Expiry: a live lease past its TTL is dead. Flip + stop + report.
-    IF v_lease.expires_at <= now() THEN
+    IF v_lease.expires_at <= clock_timestamp() THEN
         UPDATE meeting_local_capture_leases
            SET lease_state = 'expired', stopped_at = now(), updated_at = now()
-         WHERE id = v_lease.id;
+         WHERE id = v_lease.id AND meeting_id = p_meeting_id AND started_by = p_user_id;
         UPDATE meeting_semantic_recordings
            SET rec_state = 'stopped', stopped_at = now(), updated_at = now()
-         WHERE id = v_lease.recording_id AND rec_state = 'active';
+         WHERE id = v_lease.recording_id AND meeting_id = p_meeting_id AND rec_state = 'active';
         PERFORM notify_meet_state(p_meeting_id, 'recording_state',
             jsonb_build_object('recordingId', p_recording_id,
                                'state', 'stopped', 'mode', 'semantic',
@@ -342,11 +345,14 @@ BEGIN
     END IF;
 
     v_ttl := make_interval(secs => v_lease.heartbeat_seconds * 3);
+    -- Device stop and the final frame share the terminal transaction stamp.
+    v_seen := CASE WHEN p_capture_state = 'stopped' THEN now() ELSE clock_timestamp() END;
     UPDATE meeting_local_capture_leases
-       SET last_seq = p_seq, last_seen_at = now(),
+       SET last_seq = p_seq, last_seen_at = v_seen,
            last_disk_free_bytes = p_disk_free_bytes,
-           expires_at = now() + v_ttl, updated_at = now()
-     WHERE id = v_lease.id;
+           expires_at = v_seen + v_ttl, updated_at = v_seen
+     WHERE id = v_lease.id AND meeting_id = p_meeting_id
+       AND started_by = p_user_id AND lease_state = 'live';
 
     -- The final stopped frame: the capture ended cleanly on the device.
     IF p_capture_state = 'stopped' THEN
@@ -360,7 +366,7 @@ BEGIN
                               'leaseGeneration', v_lease.generation,
                               'seq', p_seq,
                               'expiresAtUnixMs',
-                              (EXTRACT(EPOCH FROM (now() + v_ttl)) * 1000)::bigint);
+                              (EXTRACT(EPOCH FROM (v_seen + v_ttl)) * 1000)::bigint);
 END;
 $$ LANGUAGE plpgsql;
 
@@ -426,16 +432,25 @@ BEGIN
         SELECT l.id, l.meeting_id, l.recording_id, l.generation
           FROM meeting_local_capture_leases l
          WHERE l.lease_state = 'live' AND l.expires_at <= now()
-         ORDER BY l.expires_at
+         ORDER BY l.expires_at, l.id
          LIMIT GREATEST(COALESCE(p_limit, 50), 1)
-           FOR UPDATE OF l SKIP LOCKED
     LOOP
+        IF NOT public.meeting_activity_lock(v_row.meeting_id, true) THEN
+            CONTINUE;
+        END IF;
+        PERFORM 1 FROM meeting_local_capture_leases
+         WHERE id = v_row.id AND meeting_id = v_row.meeting_id
+           AND lease_state = 'live' AND expires_at <= now()
+           FOR UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN
+            CONTINUE;
+        END IF;
         UPDATE meeting_local_capture_leases
            SET lease_state = 'expired', stopped_at = now(), updated_at = now()
-         WHERE id = v_row.id;
+         WHERE id = v_row.id AND meeting_id = v_row.meeting_id AND lease_state = 'live';
         UPDATE meeting_semantic_recordings
            SET rec_state = 'stopped', stopped_at = now(), updated_at = now()
-         WHERE id = v_row.recording_id AND rec_state = 'active';
+         WHERE id = v_row.recording_id AND meeting_id = v_row.meeting_id AND rec_state = 'active';
         PERFORM notify_meet_state(v_row.meeting_id, 'recording_state',
             jsonb_build_object('recordingId', v_row.recording_id,
                                'state', 'stopped', 'mode', 'semantic',

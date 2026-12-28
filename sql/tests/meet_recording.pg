@@ -4,7 +4,7 @@
 -- unbound→failed, the wedge-4 assert), and the settings.recording retirement.
 -- Spec: retired-docs:superpowers/plans/archive/2026-07-15-meet-B2-recording.md Task 2.
 BEGIN;
-SELECT plan(51);
+SELECT plan(55);
 SELECT set_config('app.capture_notify', 'on', true);
 
 SELECT mk_auth_user('host@meet-recording.test') AS host_id \gset
@@ -74,6 +74,14 @@ SELECT throws_ok(
 
 -- ── bind: ok → active + egress_id/staging_key; idempotent re-bind; wrong
 -- state → BZ200 ───────────────────────────────────────────────────────
+SELECT throws_ok(format($$ SELECT meeting_recording_bind_egress(%s, NULL, 'bad', true, NULL) $$, :r1),
+  'BZ200', NULL, 'an absent ID cannot activate a recording');
+SELECT throws_ok(format($$ SELECT meeting_recording_bind_egress(%s, '  ', 'bad', true, NULL) $$, :r1),
+  'BZ200', NULL, 'a blank ID cannot activate a recording');
+SELECT throws_ok(format($$ SELECT meeting_recording_bind_egress(%s, 'EG_r1 ', 'bad', true, NULL) $$, :r1),
+  'BZ200', NULL, 'a padded ID cannot activate a recording');
+SELECT ok((SELECT state = 'requested' AND egress_id IS NULL AND staging_key IS NULL
+             FROM meeting_recordings WHERE id = :r1), 'a rejected bind leaves its request intact');
 SELECT meeting_recording_bind_egress(:r1, 'EG_r1', 'meet/r1.mp4', true, NULL);
 SELECT is((SELECT state FROM meeting_recordings WHERE id = :r1), 'active', 'bind ok flips requested→active');
 SELECT is((SELECT egress_id FROM meeting_recordings WHERE id = :r1), 'EG_r1', 'egress_id persisted at bind');

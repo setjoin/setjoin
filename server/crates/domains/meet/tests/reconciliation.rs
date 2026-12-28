@@ -112,9 +112,12 @@ struct MockDb {
     breakouts: Result<Vec<OpenBreakout>, String>,
     assignments: Result<Vec<BreakoutAssignment>, String>,
     main_room: Result<Option<String>, String>,
+    main_version: String,
     mark_left: Result<(), String>,
     stale: Option<Result<Vec<StaleLiveMeeting>, String>>,
     failed_finish: Option<&'static str>,
+    captions: Mutex<Vec<CaptionsMeeting>>,
+    fail_clear: AtomicBool,
 }
 
 impl MockDb {
@@ -130,9 +133,12 @@ impl MockDb {
             breakouts: Ok(Vec::new()),
             assignments: Ok(Vec::new()),
             main_room: Ok(None),
+            main_version: "1".into(),
             mark_left: Ok(()),
             stale: None,
             failed_finish: None,
+            captions: Mutex::new(Vec::new()),
+            fail_clear: AtomicBool::new(false),
         }
     }
 }
@@ -342,24 +348,32 @@ impl MeetWorkerStore for MockDb {
     }
     fn mark_participant_left<'a>(
         &'a self,
-        meeting: i64,
-        identity: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+        observed: &'a BreakoutAssignment,
+    ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("left:{meeting}:{identity}"));
-            self.mark_left.clone()
+            self.events.lock().unwrap().push(format!(
+                "left:{}:{}",
+                observed.meeting_id, observed.identity
+            ));
+            self.mark_left.clone().map(|()| true)
         })
     }
-    fn meeting_room_name(&self, meeting: i64) -> BoxFuture<'_, Result<Option<String>, String>> {
+    fn main_room_participant<'a>(
+        &'a self,
+        observed: &'a BreakoutAssignment,
+    ) -> BoxFuture<'a, Result<Option<MainRoomParticipant>, String>> {
         Box::pin(async move {
             self.events
                 .lock()
                 .unwrap()
-                .push(format!("lookup:{meeting}"));
-            self.main_room.clone()
+                .push(format!("lookup:{}", observed.meeting_id));
+            Ok(self
+                .main_room
+                .clone()?
+                .map(|room_name| MainRoomParticipant {
+                    room_name,
+                    version: self.main_version.clone(),
+                }))
         })
     }
     fn list_stale_live_meetings(
@@ -374,25 +388,39 @@ impl MeetWorkerStore for MockDb {
             rows.clone()
         })
     }
-    fn emit_room_finished<'a>(&'a self, room: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn finish_meeting_if_stale<'a>(
+        &'a self,
+        observed: &'a StaleLiveMeeting,
+        age: i32,
+    ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
+            assert_eq!(age, 600);
+            let room = observed.room_name.as_str();
             self.events.lock().unwrap().push(format!("finished:{room}"));
             if self.failed_finish == Some(room) {
                 return Err("finish unavailable".into());
             }
-            Ok(())
+            Ok(true)
         })
     }
     fn list_meetings_with_captions_on(
         &self,
     ) -> BoxFuture<'_, Result<Vec<CaptionsMeeting>, String>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async { Ok(self.captions.lock().unwrap().clone()) })
     }
-    fn clear_captions_flag(&self, _: i64) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn notify_captions_off<'a>(&'a self, _: i64, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    fn clear_captions_if_unchanged<'a>(
+        &'a self,
+        observed: &'a CaptionsMeeting,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            if self.fail_clear.swap(false, Ordering::Relaxed) {
+                return Err("caption transition unavailable".into());
+            }
+            let mut captions = self.captions.lock().unwrap();
+            let before = captions.len();
+            captions.retain(|row| row != observed);
+            Ok(captions.len() != before)
+        })
     }
     fn list_orphaned_captions_sessions<'a>(
         &'a self,
@@ -446,6 +474,7 @@ async fn bad_range_length_keeps_the_recording_pending_and_staged() {
 
 async fn livekit_peer(
     egress: bool,
+    asr: bool,
     handle: impl Fn(&str, serde_json::Value) -> (u16, &'static str) + Send + Sync + 'static,
 ) -> (LiveKit, tokio::task::JoinHandle<()>) {
     use http_body_util::{BodyExt, Full};
@@ -453,8 +482,11 @@ async fn livekit_peer(
     use hyper_util::rt::TokioIo;
     use std::{convert::Infallible, sync::Arc};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("ws://{address}");
     let peer = tokio::spawn(async move {
         let handle = Arc::new(handle);
         loop {
@@ -465,8 +497,12 @@ async fn livekit_peer(
                 async move {
                     let (parts, body) = req.into_parts();
                     let body = body.collect().await.unwrap().to_bytes();
-                    let (status, json) =
-                        handle(parts.uri.path(), serde_json::from_slice(&body).unwrap());
+                    let json = if body.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::from_slice(&body).unwrap()
+                    };
+                    let (status, json) = handle(parts.uri.path(), json);
                     Ok::<_, Infallible>(
                         hyper::Response::builder()
                             .status(status)
@@ -477,20 +513,24 @@ async fn livekit_peer(
                 }
             });
             hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
                 .serve_connection(TokioIo::new(socket), service)
                 .await
                 .unwrap();
         }
     });
-    (
-        LiveKit::new("test-key", "test-secret", &url, egress, false),
-        peer,
-    )
+    let livekit = LiveKit::new("test-key", "test-secret", &url, egress, false);
+    let livekit = if asr {
+        livekit.with_asr(&format!("http://{address}"), "asr")
+    } else {
+        livekit
+    };
+    (livekit, peer)
 }
 
 #[tokio::test]
 async fn vanished_egress_needs_confirmed_absence_before_recording_failure() {
-    let (livekit, peer) = livekit_peer(true, |path, _| {
+    let (livekit, peer) = livekit_peer(true, false, |path, _| {
         assert_eq!(path, "/twirp/livekit.Egress/ListEgress");
         (200, r#"{"items":[]}"#)
     })
@@ -520,7 +560,7 @@ async fn failed_eviction_retries_live_ended_rooms_only() {
     let live = Arc::new(Mutex::new(vec!["ended", "ongoing"]));
     let rooms = live.clone();
     let offline = AtomicBool::new(true);
-    let (livekit, peer) = livekit_peer(false, move |path, body| match path {
+    let (livekit, peer) = livekit_peer(false, false, move |path, body| match path {
         "/twirp/livekit.RoomService/ListRooms" => {
             (200, r#"{"rooms":[{"name":"ended"},{"name":"ongoing"}]}"#)
         }
@@ -571,7 +611,7 @@ impl RoomSweep {
     async fn new() -> Self {
         let wire = std::sync::Arc::new(Mutex::new(RoomWire::default()));
         let observed = wire.clone();
-        let (livekit, peer) = livekit_peer(false, move |path, body| {
+        let (livekit, peer) = livekit_peer(false, false, move |path, body| {
             let mut log = observed.lock().unwrap();
             log.requests.push((path.to_owned(), body));
             log.replies.pop_front().unwrap_or(OFFLINE)
@@ -596,6 +636,7 @@ impl RoomSweep {
             meeting_id: 42,
             identity: "alex".into(),
             breakout_id: Some(9),
+            version: "1".into(),
         }]);
         db.main_room = Ok(Some("main".into()));
         sweep
@@ -675,6 +716,20 @@ async fn a_closed_breakout_retries_the_main_room_check_until_absence_is_recorded
 }
 
 #[tokio::test]
+async fn closing_a_breakout_restarts_the_grace_period_for_a_rewritten_assignment() {
+    let mut sweep = RoomSweep::breakout().await;
+    assert!(sweep.tick(OPEN, BOTH_EMPTY).await.is_empty());
+    sweep.runner.db.breakouts = Ok(Vec::new());
+    sweep.runner.db.main_version = "2".into();
+    assert_eq!(sweep.tick(CLOSED, &[("main", EMPTY)]).await, ["lookup:42"]);
+    assert_eq!(
+        sweep.tick(CLOSED, &[("main", EMPTY)]).await,
+        ["lookup:42", "left:42:alex"]
+    );
+    assert!(sweep.tick(CLOSED, &[]).await.is_empty());
+}
+
+#[tokio::test]
 async fn closed_breakout_forgets_a_returned_participant_or_a_missing_meeting() {
     for exists in [true, false] {
         let mut sweep = RoomSweep::breakout().await;
@@ -700,11 +755,13 @@ async fn failed_room_and_assignment_reads_do_not_consume_an_absence() {
             meeting_id: 42,
             identity: "alex".into(),
             breakout_id: None,
+            version: "1".into(),
         },
         BreakoutAssignment {
             meeting_id: 42,
             identity: "blair".into(),
             breakout_id: Some(99),
+            version: "1".into(),
         },
     ]);
     assert!(sweep.tick(OPEN, BOTH_EMPTY).await.is_empty());
@@ -729,7 +786,7 @@ async fn missed_webhook_requires_a_room_list_and_one_failed_finish_does_not_bloc
         room_name: room.into(),
     };
     sweep.runner.db.stale = Some(Err("stale query offline".into()));
-    assert!(sweep.tick(OFFLINE, &[]).await.is_empty());
+    assert_eq!(sweep.tick(OFFLINE, &[]).await, ["stale:600"]);
     assert_eq!(sweep.tick(CLOSED, &[]).await, ["stale:600"]);
 
     sweep.runner.db.stale = Some(Ok(vec![
@@ -738,6 +795,15 @@ async fn missed_webhook_requires_a_room_list_and_one_failed_finish_does_not_bloc
         meeting(43, "second"),
     ]));
     sweep.runner.db.failed_finish = Some("first");
+    for invalid in [
+        OFFLINE,
+        (206, "{}"),
+        (200, r#"{"rooms":["#),
+        (200, r#"{"rooms":[{"name":"other"},{}]}"#),
+        (200, r#"{"rooms":[],"error":"partial"}"#),
+    ] {
+        assert_eq!(sweep.tick(invalid, &[]).await, ["stale:600"]);
+    }
     assert_eq!(
         sweep.tick(CLOSED, &[]).await,
         ["stale:600", "finished:first", "finished:second"]
@@ -749,4 +815,104 @@ async fn missed_webhook_requires_a_room_list_and_one_failed_finish_does_not_bloc
         sweep.tick(CLOSED, &[]).await,
         ["stale:600", "finished:first"]
     );
+    assert_eq!(
+        sweep.tick((200, "{}"), &[]).await,
+        ["stale:600", "finished:first", "finished:main"]
+    );
+}
+
+#[tokio::test]
+async fn partial_participant_lists_cannot_stamp_a_rejoined_member() {
+    let mut sweep = RoomSweep::breakout().await;
+    assert!(sweep.tick(OPEN, BOTH_EMPTY).await.is_empty());
+    for invalid in [
+        (206, "{}"),
+        (200, r#"{"participants":[{"identity":"other"},null]}"#),
+        (200, r#"{"participants":[],"participants":[]}"#),
+    ] {
+        assert!(sweep
+            .tick(OPEN, &[("main", EMPTY), ("child", invalid)])
+            .await
+            .is_empty());
+    }
+    // The rejoin replaced the row even though the participant identity is unchanged.
+    sweep.runner.db.assignments.as_mut().unwrap()[0].version = "2".into();
+    let absent = [("main", (200, "{}")), ("child", (200, "{}"))];
+    assert!(sweep.tick(OPEN, &absent).await.is_empty());
+    assert_eq!(sweep.tick(OPEN, &absent).await, ["left:42:alex"]);
+}
+
+#[tokio::test]
+async fn captions_survive_unconfigured_asr_failures_and_restarts_until_confirmed_absent() {
+    let db = MockDb::new(true);
+    let caption = CaptionsMeeting {
+        id: 42,
+        room_name: "main".into(),
+        observed_since: Some("1970-01-01T00:00:01.000001Z".into()),
+        since: Some(1.000001),
+    };
+    db.captions.lock().unwrap().push(caption.clone());
+    let (livekit, offline) = livekit_peer(false, false, |_, _| CLOSED).await;
+    let runner = MeetReconcileRunner::<_, MockStore>::new(db, livekit, None);
+    runner.tick().await;
+    assert_eq!(*runner.db.captions.lock().unwrap(), [caption.clone()]);
+    offline.abort();
+
+    let replies = [
+        OFFLINE,
+        (206, r#"{"rooms":[]}"#),
+        (200, "{}"),
+        (200, r#"{"rooms":["other",null]}"#),
+        (200, r#"{"rooms":["other"]"#),
+        (200, r#"{"rooms":["main"]}"#),
+        (200, r#"{"rooms":[]}"#),
+        (200, r#"{"rooms":[]}"#),
+    ];
+    let pending = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
+    let wire = pending.clone();
+    let (livekit, peer) = livekit_peer(false, true, move |path, _| match path {
+        "/twirp/livekit.RoomService/ListRooms" => CLOSED,
+        "/status" => wire.lock().unwrap().pop_front().unwrap(),
+        _ => panic!("unexpected service call: {path}"),
+    })
+    .await;
+    let runner = MeetReconcileRunner::<_, MockStore>::new(runner.db, livekit, None);
+    for _ in 0..6 {
+        runner.tick().await;
+        assert_eq!(*runner.db.captions.lock().unwrap(), [caption.clone()]);
+    }
+    runner.db.fail_clear.store(true, Ordering::Relaxed);
+    runner.tick().await;
+    assert_eq!(*runner.db.captions.lock().unwrap(), [caption]);
+    runner.tick().await;
+    assert!(runner.db.captions.lock().unwrap().is_empty());
+    assert!(pending.lock().unwrap().is_empty());
+    peer.abort();
+}
+
+#[tokio::test]
+async fn partial_egress_responses_never_publish_a_missing_recording() {
+    for invalid in [
+        (206, "{}"),
+        (200, r#"{"items":[{"egressId":"other"},{}]}"#),
+        (200, r#"{"items":null}"#),
+        OFFLINE,
+    ] {
+        let first = AtomicBool::new(true);
+        let (livekit, peer) = livekit_peer(true, false, move |path, _| {
+            assert_eq!(path, "/twirp/livekit.Egress/ListEgress");
+            if first.swap(false, Ordering::Relaxed) {
+                invalid
+            } else {
+                (200, "{}")
+            }
+        })
+        .await;
+        let runner = MeetReconcileRunner::new(MockDb::new(false), livekit, Some(MockStore::new()));
+        runner.tick().await;
+        assert!(runner.db.events.lock().unwrap().is_empty());
+        runner.tick().await;
+        assert_eq!(runner.db.events.lock().unwrap().len(), 1);
+        peer.abort();
+    }
 }

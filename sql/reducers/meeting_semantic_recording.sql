@@ -183,6 +183,7 @@ BEGIN
     v_class := COALESCE(p_profile->>'class', 'evidence_pending');
     v_local := p_capture_mode = 'local_registered';
 
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     SELECT state INTO v_state FROM meetings WHERE id = p_meeting_id FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'meeting % not found', p_meeting_id
@@ -258,6 +259,7 @@ CREATE OR REPLACE FUNCTION meeting_semantic_recording_stop(
 DECLARE
     v_rec meeting_semantic_recordings;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     PERFORM meeting_require_authority(p_meeting_id, p_user_id);
     SELECT * INTO v_rec
       FROM meeting_semantic_recordings

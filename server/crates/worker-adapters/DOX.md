@@ -6,6 +6,17 @@ Use only the verified worker pool for cross-tenant work. The schedule runner ren
 
 Complete a legacy trigger only after a committed read confirms the job is absent or terminal. A failed commit or an unreadable status leaves the trigger retryable.
 
+## Meet reconciliation
+
+The [gateway store](src/meet_worker.rs) passes the observed room name,
+exact nullable caption stamp or participant version from the [Meet
+worker](../domains/meet/DOX.md#supervised-reconciliation-and-rtc-683)
+to a [conditional reducer](../../../sql/DOX.md#meet-reconciliation).
+Use the worker role and one read-write transaction per candidate. Decode
+one boolean before commit. False means the observation no longer applies.
+Retry database failures on a later sweep. A missing room is never a
+webhook, and a caption push commits with the flag change.
+
 ## Deleted items sweep
 
 The [catalog](src/cron_catalog.rs) runs `purge-deleted-messages` daily at

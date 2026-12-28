@@ -274,6 +274,7 @@ DECLARE
     v_expires        timestamptz;
     v_new_status     text;
     v_channel_id     bigint;
+    v_meeting_id     bigint;
     v_bound_space    bigint;
     v_prior_channels bigint[] := ARRAY[]::bigint[];
     v_prior_spaces   bigint[] := ARRAY[]::bigint[];
@@ -331,6 +332,17 @@ BEGIN
 
     CASE p_action
     WHEN 'disable' THEN
+        -- Guest and user rows are locked first. Admissions take a shared
+        -- guest lock before the meeting lock. Cover pending knocks too.
+        FOR v_meeting_id IN
+            SELECT meeting_id FROM meeting_participants WHERE user_id = p_guest_user_id
+            UNION
+            SELECT meeting_id FROM meeting_join_requests
+             WHERE user_id = p_guest_user_id AND state IN ('pending', 'admitted')
+            ORDER BY meeting_id
+        LOOP
+            PERFORM public.meeting_activity_lock(v_meeting_id);
+        END LOOP;
         v_new_status := 'disabled';
         -- A disabled invited principal must not retain a usable credential.
         -- Stamp already-elapsed links truthfully at their effective expiry,
