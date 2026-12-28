@@ -992,10 +992,22 @@ fn preview_and_actual_playback_share_exact_state_machine_and_ordering() {
         }
     ));
 
-    // Manual click on last visible slide with advClick=true stays safely on slide 2.
+    // A click after the cut completes blanks the audience until the next advance.
     let last_click = controller.manual_click().expect("last click");
-    assert_eq!(last_click.current_slide, Some(2));
-    assert!(last_click.audience_frames.is_empty());
+    assert_eq!(last_click.phase, crate::SlideshowPhase::EndOfShow);
+    assert_eq!(last_click.current_slide, None);
+    assert!(controller.is_presenting());
+    assert_eq!(last_click.audience_frames.len(), 1);
+    assert_eq!(
+        last_click.audience_frames[0].destination().id(),
+        DisplayId(2)
+    );
+    assert_eq!(
+        last_click.audience_frames[0].content(),
+        &AudienceContent::Blank(crate::ShieldReason::EndOfShow)
+    );
+    assert!(last_click.presenter_frames.is_empty());
+    assert!(last_click.focus_restored.is_none());
 
     // Zero speaker-notes canary leak across ALL emitted audience frames.
     for frame in auto_step
@@ -1003,6 +1015,7 @@ fn preview_and_actual_playback_share_exact_state_machine_and_ordering() {
         .iter()
         .chain(overflow.audience_frames.iter())
         .chain(finished.audience_frames.iter())
+        .chain(last_click.audience_frames.iter())
     {
         assert!(!format!("{frame:?}").contains(CANARY));
     }
