@@ -1,0 +1,76 @@
+import type { Locale } from '$lib/i18n';
+
+// Keep preview strings local until the feature is admitted to the shared catalogs.
+const en = {
+	title: 'Project timesheet',
+	notice: 'Preview only. Your entry will not be saved.',
+	noProject: 'No project is available.',
+	noTasks: 'No NoteSet tasks are available for this project.',
+	taskLabel: 'NoteSet task',
+	choose: 'Choose a task',
+	dateLabel: 'Work date (UTC)',
+	hoursLabel: 'Hours worked',
+	billableLabel: 'Billable hours',
+	cap: 'Project limit',
+	task: 'Please choose an available NoteSet task.',
+	date: 'Please enter a valid work date.',
+	hours: 'Please enter more than 0 and up to 24 hours, with at most two decimal places.',
+	billable: 'Please enter zero or more billable hours, with at most two decimal places.',
+	overHours: 'Billable hours cannot exceed hours worked.',
+	overCap: 'Billable hours exceed the project limit.',
+	invalidCap: 'The project limit is invalid. Please contact your project manager.',
+	ready: 'Ready to preview',
+	action: 'Preview entry',
+	preview: 'Entry preview',
+	billableUnit: 'h billable'
+};
+
+export const copy: Record<Locale, typeof en> = {
+	en,
+	zh: {
+		title: '项目工时表',
+		notice: '此处仅供预览，不会保存您的工时记录。',
+		noProject: '暂无可用项目。',
+		noTasks: '此项目暂无可用的 NoteSet 任务。',
+		taskLabel: 'NoteSet 任务',
+		choose: '选择任务',
+		dateLabel: '工作日期（UTC）',
+		hoursLabel: '实际工时',
+		billableLabel: '计费工时',
+		cap: '项目计费上限',
+		task: '请选择可用的 NoteSet 任务。',
+		date: '请输入有效的工作日期。',
+		hours: '请输入大于 0 且不超过 24 的工时，最多保留两位小数。',
+		billable: '请输入大于或等于 0 的计费工时，最多保留两位小数。',
+		overHours: '计费工时不能超过实际工时。',
+		overCap: '计费工时超过了项目计费上限。',
+		invalidCap: '项目计费上限无效。请您联系项目负责人。',
+		ready: '可以预览',
+		action: '预览工时记录',
+		preview: '工时记录预览',
+		billableUnit: '小时可计费'
+	},
+	de: {
+		title: 'Projektzeiterfassung',
+		notice: 'Nur Vorschau. Ihr Eintrag wird nicht gespeichert.',
+		noProject: 'Kein Projekt verfügbar.',
+		noTasks: 'Für dieses Projekt sind keine NoteSet-Aufgaben verfügbar.',
+		taskLabel: 'NoteSet-Aufgabe',
+		choose: 'Aufgabe auswählen',
+		dateLabel: 'Arbeitstag (UTC)',
+		hoursLabel: 'Geleistete Stunden',
+		billableLabel: 'Abrechenbare Stunden',
+		cap: 'Projektlimit',
+		task: 'Bitte wählen Sie eine verfügbare NoteSet-Aufgabe aus.',
+		date: 'Bitte geben Sie einen gültigen Arbeitstag ein.',
+		hours: 'Bitte geben Sie mehr als 0 und höchstens 24 Stunden mit bis zu zwei Nachkommastellen ein.',
+		billable: 'Bitte geben Sie mindestens 0 abrechenbare Stunden mit bis zu zwei Nachkommastellen ein.',
+		overHours: 'Die abrechenbaren Stunden dürfen die geleisteten Stunden nicht überschreiten.',
+		overCap: 'Die abrechenbaren Stunden überschreiten das Projektlimit.',
+		invalidCap: 'Das Projektlimit ist ungültig. Bitte wenden Sie sich an Ihre Projektleitung.',
+		ready: 'Bereit für die Vorschau',
+		action: 'Vorschau anzeigen',
+		preview: 'Vorschau des Eintrags',
+		billableUnit: 'h abrechenbar'
+	}
+};
