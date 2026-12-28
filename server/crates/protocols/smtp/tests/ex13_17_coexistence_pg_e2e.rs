@@ -21,7 +21,7 @@ use setjoin_smtp::{
     relay_hop_guard,
 };
 use sha2::{Digest, Sha256};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio_postgres::{NoTls, Row, Transaction};
 use DomainKind::{Authoritative, ExternalRelay, InternalRelay};
 
@@ -33,9 +33,9 @@ const MISS: &str = "unlisted@mk.test";
 const INBOUND: u64 = 17;
 const OUTBOUND: u64 = 23;
 const HOST: &str = "mx.partner.example";
-const PEER: &str = "192.0.2.9";
-const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-const REMOTE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+const LOCAL: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+// The connector rejects loopback targets, so give its synthetic MX a distinct address.
+const REMOTE: IpAddr = IpAddr::V6(Ipv6Addr::from_bits(OUTBOUND as u128));
 const MX: Mx<'static> = Mx {
     host: HOST,
     addresses: &[REMOTE],
@@ -249,6 +249,7 @@ async fn exercise(
             certificate_pin: Some(Sha256::digest(leaf_der).into()),
         },
     }];
+    let peer = Ipv4Addr::LOCALHOST.to_string();
     let mut revision = 0;
     for &kind in modes {
         let (rule, next) = switch(&tx, tenant_id, revision, kind).await;
@@ -306,9 +307,9 @@ async fn exercise(
             inbound: relay_hop_guard::Policy {
                 local_relay: "edge.example",
                 max_hops: 3,
-                trusted_relays: &[PEER],
+                trusted_relays: &[&peer],
             },
-            peer: PEER,
+            peer: &peer,
             headers: &[
                 ("Received", "by prior.example"),
                 ("X-Setjoin-Relay-Hop", "2"),
@@ -340,8 +341,16 @@ fn send<'a>(
     recipient: &str,
     trace: Trace<'_>,
 ) -> Result<Admission<'a>, Denial> {
+    guard.route(request(guard, recipient, trace))
+}
+
+fn request<'a>(
+    guard: &AcceptedDomainsCoexistenceGuard<'_>,
+    recipient: &'a str,
+    trace: Trace<'a>,
+) -> Request<'a> {
     let transport = guard.transport.scope;
-    guard.route(Request {
+    Request {
         live: Some(Grant {
             transport,
             mailbox: guard.mailbox,
@@ -363,7 +372,7 @@ fn send<'a>(
         accepted: 0,
         trace,
         receipt: None,
-    })
+    }
 }
 
 fn routing(error: Rejection) -> Denial {
@@ -423,6 +432,60 @@ async fn domain_cutover_preserves_x500_history_and_changes_the_original_rcpt_rou
                     }
                 }
             }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn revoked_or_mismatched_grants_deny_local_and_relay_retries() {
+    exercise(
+        "ex13-17-grants",
+        &[Authoritative, InternalRelay, ExternalRelay],
+        |kind, account, guard, hop| {
+            let (recipient, trace) = match kind {
+                Authoritative => (REPLY, Trace::Local(&[])),
+                InternalRelay => (MISS, Trace::Relay(&hop)),
+                ExternalRelay => (REPLY, Trace::Relay(&hop)),
+            };
+            let original = || request(guard, recipient, trace);
+            let grant = original().live.expect("live grant");
+            let baseline = guard.route(original()).expect("authorized delivery");
+            let retry = |live| guard.route(Request { live, ..original() });
+            assert_eq!(retry(None), Err(Denial::InvalidGrant));
+
+            let mut wrong_mailbox = grant;
+            wrong_mailbox.mailbox.mailbox_id = MailboxId::new(account.user).expect("distinct ID");
+            let mut wrong_company = grant;
+            wrong_company.mailbox.company_id += 1;
+            let mut stale = grant;
+            stale.transport.binding.generation.0 -= 1;
+            let rewritten = Grant {
+                recipient: &account.primary,
+                ..grant
+            };
+            for (field, mismatched) in [
+                ("mailbox", wrong_mailbox),
+                ("company", wrong_company),
+                ("generation", stale),
+                ("recipient", rewritten),
+            ] {
+                assert_eq!(
+                    retry(Some(mismatched)),
+                    Err(Denial::InvalidGrant),
+                    "{field}"
+                );
+            }
+            if let Trace::Relay(_) = trace {
+                for relay_connector in [None, Some(INBOUND)] {
+                    let denied = Grant {
+                        relay_connector,
+                        ..grant
+                    };
+                    assert_eq!(retry(Some(denied)), Err(Denial::RelayDenied));
+                }
+            }
+            assert_eq!(retry(Some(grant)), Ok(baseline));
         },
     )
     .await;
