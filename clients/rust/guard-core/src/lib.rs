@@ -8,6 +8,7 @@
 pub mod db;
 pub mod ecdh;
 pub mod error;
+pub mod offline_posture_guard;
 pub mod provider;
 pub mod securestore;
 pub mod totp;
