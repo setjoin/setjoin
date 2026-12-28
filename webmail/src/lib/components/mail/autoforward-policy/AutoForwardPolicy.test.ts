@@ -119,6 +119,7 @@ describe('AutoForwardPolicy', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(onSave).toHaveBeenCalledTimes(1);
 		pending.resolve(true);
+		await Promise.resolve();
 		await tick();
 		expect(screen.getByRole('status')).toHaveTextContent('Forwarding rule saved.');
 		expect(reviewButton()).toHaveAttribute('aria-disabled', 'true');
@@ -146,6 +147,7 @@ describe('AutoForwardPolicy', () => {
 		await rerender({ check: { ...check, external: false } });
 		const dialog = await openDialog();
 		pending.resolve(true);
+		await Promise.resolve();
 		await tick();
 		expect(dialog).toBeVisible();
 		expect(dialog).toHaveTextContent('another mailbox in your organization');
