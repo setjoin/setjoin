@@ -500,8 +500,9 @@ impl Batch<'_> {
         if raw.len() > MAX_RECORD_BYTES {
             return Err(Error::InvalidPackage);
         }
-        let value: Value = parse_json(raw).map_err(|_| Error::InvalidPackage)?;
+        let mut value: Value = parse_json(raw).map_err(|_| Error::InvalidPackage)?;
         check_json(&value, 3).map_err(|_| Error::InvalidPackage)?;
+        super::prepare_record(&mut value, false).map_err(|_| Error::InvalidPackage)?;
         let size = value.to_string().len();
         let bytes = self
             .bytes
@@ -526,6 +527,47 @@ impl Batch<'_> {
         self.bytes = bytes;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn multiline_correction_matches_staged_size_and_digest() -> Result<(), Error> {
+    use serde_json::json;
+
+    let access = Access {
+        scope: Scope {
+            tenant_id: 7,
+            owner_id: 11,
+        },
+        actor_id: 11,
+        owned_target: Some(Target::QuickNotes),
+        private_originals: &[("A", "1")],
+        shared_copies: &[],
+    };
+    let record = json!({
+        "sourceAccountKey":"A", "sourceItemId":"1",
+        "content":{"type":"doc","content":[{"type":"paragraph","content":[
+            {"type":"text","text":"First\r\n\tSecond"}
+        ]}]}
+    });
+    let raw = json!({"targetMode":"quick_notes","items":[{},record]}).to_string();
+    let mut ledger = Ledger::new(access.scope)?;
+    let mut batch = ledger.stage(&access, Origin::PrivateOriginal, raw.as_bytes())?;
+    batch.correct(&access, 1, record.to_string().as_bytes())?;
+    assert_eq!(batch.rows[0].bytes, batch.rows[1].bytes);
+    let decisions = batch.plan(&access)?;
+    let [Decision::Pending(note), Decision::WaitingFor(1)] = decisions.as_slice() else {
+        return Err(Error::NotPending);
+    };
+    let lines = &note.page.content["content"];
+    assert_eq!(lines[0]["content"][0]["text"], "First");
+    assert_eq!(lines[1]["content"][0]["text"], "    Second");
+    batch.record_committed(&access, 1)?;
+    assert_eq!(
+        batch.plan(&access)?,
+        [Decision::Imported, Decision::Duplicate]
+    );
+    Ok(())
 }
 
 #[cfg(test)]

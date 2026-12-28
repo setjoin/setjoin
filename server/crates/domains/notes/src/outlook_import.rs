@@ -211,7 +211,7 @@ fn escaped_document(content: &Value) -> String {
     escaped
 }
 
-fn prepare_record(record: &mut Value, staging: bool) -> Result<(), NotesError> {
+pub(super) fn prepare_record(record: &mut Value, staging: bool) -> Result<(), NotesError> {
     if check_value(record, 3, Part::Other).is_ok() {
         return Ok(());
     }
@@ -555,6 +555,22 @@ mod tests {
             assert_eq!(original, bad["content"]);
             let patch = json!({"expectedRevision":2,"record":bad});
             assert!(validate(Action::ItemCorrect, patch.to_string().as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn quarantine_escaping_counts_toward_record_and_batch_limits() {
+        // Each C1 control becomes six bytes in the escaped document and
+        // seven when its backslash is escaped in the staged JSON string.
+        for (controls, count) in [(40_000, 1), (18_000, 17)] {
+            let items = vec![note(&"\u{85}".repeat(controls)); count];
+            check_records(&items).unwrap();
+            let raw = json!({"targetMode":"quick_notes","items":items}).to_string();
+            assert!(raw.len() <= IMPORT_BODY_LIMIT);
+            assert_eq!(
+                validate(Action::BatchCreate, raw.as_bytes()),
+                Err(NotesError::DocumentTooLarge)
+            );
         }
     }
 
