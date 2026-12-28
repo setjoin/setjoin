@@ -585,6 +585,7 @@ pub enum ObjectError {
         group: ObjectId,
         child: ObjectId,
     },
+    /// The child union differs from the stored or requested group bounds.
     GroupBoundsMismatch {
         group: ObjectId,
     },
@@ -732,7 +733,7 @@ impl fmt::Display for ObjectError {
             ),
             Self::GroupBoundsMismatch { group } => write!(
                 formatter,
-                "group {group} bounds are not the exact union of its children"
+                "group {group} children do not span the expected bounds"
             ),
             Self::ObjectHasNoGeometry(object) => write!(
                 formatter,
@@ -1135,7 +1136,8 @@ impl ObjectRegistry {
 
     /// Move an object so its stored bounds origin becomes `(x, y)`. Moving a
     /// group translates all descendants; moving a child recomputes ancestor
-    /// group bounds. Checked arithmetic and atomic rollback on failure.
+    /// group bounds. External anchors that prevent an exact translation
+    /// cause the entire move to fail without changing any objects.
     pub fn move_object(&mut self, id: ObjectId, x: i64, y: i64) -> Result<(), ObjectError> {
         self.validate()?;
         let bounds = self
@@ -1165,23 +1167,38 @@ impl ObjectRegistry {
     }
 
     fn translate_checked(&mut self, id: ObjectId, dx: i64, dy: i64) -> Result<(), ObjectError> {
-        if !self.objects.contains_key(&id) {
-            return Err(ObjectError::UnknownObject {
-                slide: self.slide,
-                object: id,
-            });
-        }
-        if self
+        let expected = self
             .objects
             .get(&id)
-            .and_then(SlideObject::bounds)
-            .is_none()
-        {
-            return Err(ObjectError::ObjectHasNoGeometry(id));
-        }
+            .ok_or(ObjectError::UnknownObject {
+                slide: self.slide,
+                object: id,
+            })?
+            .bounds()
+            .ok_or(ObjectError::ObjectHasNoGeometry(id))?
+            .translate(dx, dy)
+            .map_err(|error| ObjectError::Geometry {
+                object: Some(id),
+                error,
+            })?;
         let mut work = self.clone();
         translate_subtree(&mut work, id, dx, dy)?;
+        self.commit_translations(work, &[(id, expected)])
+    }
+
+    fn commit_translations(
+        &mut self,
+        mut work: Self,
+        requested: &[(ObjectId, Bounds)],
+    ) -> Result<(), ObjectError> {
+        // An external target can move in the same alignment. Check each
+        // selected group's entire box only after all targets have settled.
         refresh_group_bounds(&mut work)?;
+        for &(id, expected) in requested {
+            if matches!(work.get(id), Some(SlideObject::Group(group)) if group.bounds != expected) {
+                return Err(ObjectError::GroupBoundsMismatch { group: id });
+            }
+        }
         validate_slide_objects(&work)?;
         *self = work;
         Ok(())
@@ -1263,7 +1280,7 @@ impl ObjectRegistry {
             }
         };
         let mut work = self.clone();
-        for (id, bounds) in bounds_list.iter() {
+        for (id, bounds) in &mut bounds_list {
             let object_error = |error: GeometryError| ObjectError::Geometry {
                 object: Some(*id),
                 error,
@@ -1352,12 +1369,10 @@ impl ObjectRegistry {
                     )
                 }
             };
+            *bounds = bounds.translate(dx, dy).map_err(object_error)?;
             translate_subtree(&mut work, *id, dx, dy)?;
         }
-        refresh_group_bounds(&mut work)?;
-        validate_slide_objects(&work)?;
-        *self = work;
-        Ok(())
+        self.commit_translations(work, &bounds_list)
     }
 
     /// Group root-level objects into a fresh group. Relative z-order and
@@ -2096,6 +2111,9 @@ fn promote_child(
         // Move its center and compose once. Descendants remain in the nested
         // group's unrotated coordinate system until it too is ungrouped.
         group.transform = transform;
+        // A copy can cross several omitted ancestors before the final union
+        // refresh. The next placement must use the newly translated center.
+        group.bounds = placed;
         let dx = placed
             .x
             .checked_sub(bounds.x)

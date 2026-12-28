@@ -551,8 +551,10 @@ impl EditableTable {
     }
 
     /// Split the merged cell containing `(row, col)` back into `1 × 1` cells.
-    /// The origin keeps its text; newly uncovered cells are empty.
+    /// Validate ownership first. The origin keeps its text and every covered
+    /// cell must already be empty before it can become an independent cell.
     pub fn split_cell(&mut self, row: usize, col: usize) -> Result<(), TableError> {
+        self.validate()?;
         let (origin_row, origin_col) = self.owner_of(row, col)?;
         let origin_index = self.index_of(origin_row, origin_col)?;
         let origin = self
@@ -592,9 +594,6 @@ impl EditableTable {
                 cell.row_span = 1;
                 cell.col_span = 1;
                 cell.covered = false;
-                if target_row != origin_row || target_col != origin_col {
-                    cell.text.clear();
-                }
             }
         }
         candidate.validate()?;
