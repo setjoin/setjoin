@@ -282,40 +282,60 @@ impl PgStore {
                 },
             },
         };
-        // Inline the closure so rustc infers its concrete lifetime from submit_store.
         let confirmed = self
-            .submission
+            .call_submit(
+                tx, principal, target, snapshot, mailbox, mid, raw, authority, source,
+            )
+            .await?;
+        Ok(StoreData::Submitted(confirmed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_submit<'a>(
+        &self,
+        tx: Transaction<'_>,
+        principal: &MailboxPrincipal,
+        target: submit::SubmitTarget,
+        snapshot: submit::StoreMessage<'a>,
+        mailbox: i64,
+        mid: i64,
+        raw: &str,
+        authority: Value,
+        source: &str,
+    ) -> Result<submit::Confirmed, StatusCode> {
+        self.submission
             .submit_store(
                 principal,
                 target,
                 snapshot,
-                move |caps, resolved, plan| {
-                assert_eq!(plan.mode, wire::SendMode::Owner);
-                assert_eq!(plan.sent_mailbox_ids, [mailbox]);
-                assert_eq!(plan.recipient_count, 1);
-                assert_eq!(plan.deferred_send_time_utc, None);
-                assert!(caps.send_as.is_none());
-                let file = resolved.message.attachments[0];
-                // The fixture contains one ASCII text file. Supply the assembled
-                // wire in the reducer's processed-raw map, keyed by creation ID.
-                let (headers, body) = raw.split_once("Content-Type: ").expect("draft MIME");
-                let content = STANDARD.encode(file.content);
-                let wire = format!(
-                    "{headers}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=store\r\n\r\n\
-                     --store\r\nContent-Type: {body}\r\n--store\r\nContent-Type: text/plain\r\n\
-                     Content-Transfer-Encoding: base64\r\n\
-                     Content-Disposition: attachment; filename=\"{}\"\r\n\r\n{content}\r\n--store--\r\n",
-                    file.filename
-                );
-                let processed = json!({"send": {
-                    "authority": authority, "source": source, "raw_ref": wire, "size": wire.len()
-                }})
-                .to_string();
-                Self::commit_submission(tx, caps, mid, processed)
+                move |caps: submit::SendCapabilities,
+                      resolved: submit::ResolvedMessage<'a>,
+                      plan: wire::SubmitPlan| {
+                    assert_eq!(plan.mode, wire::SendMode::Owner);
+                    assert_eq!(plan.sent_mailbox_ids, [mailbox]);
+                    assert_eq!(plan.recipient_count, 1);
+                    assert_eq!(plan.deferred_send_time_utc, None);
+                    assert!(caps.send_as.is_none());
+                    let file = resolved.message.attachments[0];
+                    // The fixture contains one ASCII text file. Supply the assembled
+                    // wire in the reducer's processed-raw map, keyed by creation ID.
+                    let (headers, body) = raw.split_once("Content-Type: ").expect("draft MIME");
+                    let content = STANDARD.encode(file.content);
+                    let wire = format!(
+                        "{headers}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=store\r\n\r\n\
+                         --store\r\nContent-Type: {body}\r\n--store\r\nContent-Type: text/plain\r\n\
+                         Content-Transfer-Encoding: base64\r\n\
+                         Content-Disposition: attachment; filename=\"{}\"\r\n\r\n{content}\r\n--store--\r\n",
+                        file.filename
+                    );
+                    let processed = json!({"send": {
+                        "authority": authority, "source": source, "raw_ref": wire, "size": wire.len()
+                    }})
+                    .to_string();
+                    Self::commit_submission(tx, caps, mid, processed)
                 },
             )
-            .await?;
-        Ok(StoreData::Submitted(confirmed))
+            .await
     }
 
     async fn commit_submission(
