@@ -312,8 +312,7 @@
 	li {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
-		align-items: center;
-		justify-items: start;
+		place-items: center start;
 		gap: var(--space-2);
 		padding-block: var(--space-3);
 		border-top: 1px solid var(--border-default);
