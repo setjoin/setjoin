@@ -150,7 +150,7 @@ fn advance(counters: &mut [u32; 9], level: u8) -> Result<String, Error> {
         .join("."))
 }
 
-fn reserve_field_target(code: &mut String, names: &mut BTreeSet<String>) {
+fn reserve_field_target(code: &str, names: &mut BTreeSet<String>) {
     let mut words = code
         .split_whitespace()
         .map(|word| word.trim_matches('"'))
@@ -173,7 +173,6 @@ fn reserve_field_target(code: &mut String, names: &mut BTreeSet<String>) {
         let name = target.strip_prefix('#').unwrap_or(target);
         names.insert(name.to_ascii_lowercase());
     }
-    code.clear();
 }
 
 /// Extract nonempty Heading1 through Heading9 paragraphs (spaces and ASCII
@@ -205,8 +204,18 @@ pub fn build_outline(document_xml: &str, options: TocOptions) -> Result<Vec<TocE
                 n.attribute((W, "name"))
             }
             "hyperlink" => n.attribute((W, "anchor")),
+            "fldSimple" => {
+                if let Some(code) = n.attribute((W, "instr")) {
+                    if code.len() > MAX_INSTRUCTION_BYTES {
+                        return Err(Error::Limit("instruction"));
+                    }
+                    reserve_field_target(code, &mut names);
+                }
+                None
+            }
             "fldChar" => {
-                reserve_field_target(&mut instruction, &mut names);
+                reserve_field_target(&instruction, &mut names);
+                instruction.clear();
                 in_field = n.attribute((W, "fldCharType")) == Some("begin");
                 None
             }
@@ -223,7 +232,8 @@ pub fn build_outline(document_xml: &str, options: TocOptions) -> Result<Vec<TocE
                     instruction.push_str(part);
                 }
                 if !in_field {
-                    reserve_field_target(&mut instruction, &mut names);
+                    reserve_field_target(&instruction, &mut names);
+                    instruction.clear();
                 }
                 None
             }
@@ -233,7 +243,7 @@ pub fn build_outline(document_xml: &str, options: TocOptions) -> Result<Vec<TocE
             names.insert(name.trim().to_ascii_lowercase());
         }
     }
-    reserve_field_target(&mut instruction, &mut names);
+    reserve_field_target(&instruction, &mut names);
 
     let mut entries = Vec::new();
     let mut counters = [0; 9];
@@ -546,6 +556,43 @@ mod tests {
         ));
         let entries = build_outline(&xml, TocOptions::default())?;
         assert_eq!(entries.first().map(|e| e.anchor.as_str()), Some("_Toc7"));
+        Ok(())
+    }
+
+    #[test]
+    fn outline_reserves_dangling_simple_field_targets() -> Result<(), Error> {
+        for code in [
+            " PAGEREF _Toc1 ",
+            r#"pageref &quot;_TOC1&quot; \h"#,
+            r#"HYPERLINK \l _Toc1"#,
+        ] {
+            let xml = document(&format!(
+                r#"{}<w:p><w:fldSimple w:instr="{code}"/></w:p>"#,
+                heading("Heading1", "Title")
+            ));
+            let entries = build_outline(&xml, TocOptions::default())?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].bookmark_id, 2);
+            assert_eq!(entries[0].anchor, "_Toc2");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simple_field_instruction_limit_counts_bytes() -> Result<(), Error> {
+        let field = |width: usize| {
+            document(&format!(
+                r#"<w:p><w:fldSimple w:instr="{:<width$}"/></w:p>{}"#,
+                "PAGEREF _Toc1",
+                heading("Heading1", "Title")
+            ))
+        };
+        let entries = build_outline(&field(MAX_INSTRUCTION_BYTES), TocOptions::default())?;
+        assert_eq!(entries[0].anchor, "_Toc2");
+        assert_eq!(
+            build_outline(&field(MAX_INSTRUCTION_BYTES + 1), TocOptions::default()),
+            Err(Error::Limit("instruction"))
+        );
         Ok(())
     }
 
