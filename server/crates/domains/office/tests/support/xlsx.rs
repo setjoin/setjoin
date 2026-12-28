@@ -64,7 +64,7 @@ fixtures! {
     DROP_PROVIDER(TEXT) -> [] "DELETE FROM office_provider_policies WHERE provider_id=$1";
     DROP_BRANCHES(INT8) -> [] "DELETE FROM drive_file_branches WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)";
     CLEAR_HEAD(INT8) -> [] "UPDATE drive_files SET head_version_id=NULL WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)";
-    CLEAR_VERSION_LINKS(INT8) -> [] "UPDATE drive_file_versions SET parent_version_id=NULL, conflict_of=NULL WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)";
+    CLEAR_VERSION_LINKS(INT8) -> [] "UPDATE drive_file_versions SET parent_version_id=NULL, conflict_of=NULL, merged_from_version_id=NULL, branch_id=NULL WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)";
     DROP_VERSIONS(INT8) -> [] "DELETE FROM drive_file_versions WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)";
     DROP_NODES(INT8) -> [] "DELETE FROM drive_nodes WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)";
     AUDIT_CLEANUP(TEXT) -> [TEXT] "SELECT set_config('session_replication_role',$1,true)";
@@ -118,8 +118,8 @@ pub async fn cleanup(
         DROP_SESSIONS,
         CLEAR_HEAD,
         CLEAR_VERSION_LINKS,
-        DROP_VERSIONS,
         DROP_BRANCHES,
+        DROP_VERSIONS,
         DROP_NODES,
     ] {
         run(&tx, &contract, &[&owner]).await?;
