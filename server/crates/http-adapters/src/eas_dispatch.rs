@@ -580,15 +580,14 @@ fn expand_compact<B>(request: &mut Request<B>) -> Result<(), StatusCode> {
         20 => "Provision",
         _ => return Err(BAD),
     };
-    if !(1..=16).contains(id_len) {
+    if !(1..=32).contains(id_len) {
         return Err(BAD);
     }
     let (id, fields) = fields.split_at_checked(usize::from(*id_len)).ok_or(BAD)?;
-    let mut device_id = String::with_capacity(id.len() * 2);
-    for byte in id {
-        use std::fmt::Write;
-        write!(device_id, "{byte:02X}").map_err(|_| UNAVAILABLE)?;
+    if !id.iter().all(u8::is_ascii_alphanumeric) {
+        return Err(BAD);
     }
+    let device_id = std::str::from_utf8(id).map_err(|_| BAD)?;
     let (key, fields) = match fields {
         [0, rest @ ..] => (None, rest),
         [4, a, b, c, d, rest @ ..] => (Some(u32::from_le_bytes([*a, *b, *c, *d])), rest),
@@ -597,9 +596,11 @@ fn expand_compact<B>(request: &mut Request<B>) -> Result<(), StatusCode> {
     let (&len, device_type) = fields.split_first().ok_or(BAD)?;
     // No command-specific URI parameters are supported by this profile.
     // Require the entire tail to be exactly the declared DeviceType.
-    if !(1..=16).contains(&len)
+    if !(1..=32).contains(&len)
         || device_type.len() != usize::from(len)
-        || !device_type.iter().all(u8::is_ascii_alphanumeric)
+        || !device_type
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
         return Err(BAD);
     }
@@ -720,13 +721,6 @@ impl EasDispatchService {
         verify: impl FnOnce(Credentials<'_>) -> Option<Binding<'a>>,
         session: Option<Session<'_, '_>>,
     ) -> Response<Body> {
-        if session.is_none() && request.method() == Method::OPTIONS {
-            return self.discover(&request, |credentials| {
-                verify(credentials)
-                    .filter(|grant| grant.valid())
-                    .map(|grant| (grant.owner, VersionFloor::Modern(ProtocolVersion::V14_0)))
-            });
-        }
         let grant = match self.admit(&request, verify) {
             Ok(grant) => grant,
             Err(status) => return empty(status),
@@ -2063,14 +2057,15 @@ mod tests {
         assert_eq!(reply.headers()["ms-asprotocolversions"], "16.0,16.1");
         assert!(check(reply, 200).await?.is_empty());
         check(ON.discover(&req, |_| None), 401).await?;
-        check(ON.handle(req, verify, None).await, 200).await?;
+        check(ON.handle(req, verify, None).await, 403).await?;
         for (query, status) in [
             ("DeviceId=Phone7", 403),
             ("Cmd=Provision", 400),
             ("User=%zz", 400),
         ] {
             let req = unread(request(Method::OPTIONS, &format!("{PATH}?{query}"), "")?);
-            check(ON.handle(req, verify, None).await, status).await?;
+            check(ON.discover(&req, |_| Some((GRANT.owner, floor))), status).await?;
+            check(ON.handle(req, verify, None).await, 403).await?;
         }
         let req = unread(post("Provision", "")?);
         check(ON.discover(&req, |_| Some((GRANT.owner, floor))), 403).await?;
@@ -2593,11 +2588,14 @@ mod tests {
     #[tokio::test]
     async fn compact_folder_sync_uses_the_bound_device_version_and_wire_key() -> TestResult {
         const BOUND: Binding<'static> = Binding {
-            device_id: "FE01AB02",
+            device_id: "Phone7Ab0123456789ABCDEF01234567",
             ..GRANT
         };
-        // MS-ASHTTP 16.1, FolderSync, en-US, binary id, little-endian policy, type.
-        const QUERY: &[u8] = b"\xa1\x09\x09\x04\x04\xfe\x01\xab\x02\x04\x02\0\0\0\x05Phone";
+        // MS-ASHTTP 16.1, FolderSync, en-US, ASCII id, little-endian policy, type.
+        const QUERY: &[u8] = b"\xa1\x09\x09\x04\x20Phone7Ab0123456789ABCDEF01234567\
+                              \x04\x02\0\0\0\x20Phone-Model_12345678901234567890";
+        const KEY_LEN_OFFSET: usize = 5 + BOUND.device_id.len();
+        const TYPE_LEN_OFFSET: usize = KEY_LEN_OFFSET + 5;
         const FOLDERS: &[u8] = b"\x03\x01\x6a\0\0\x07\x56\x52\x030\0\x01\x01";
         let compact = |bytes: &[u8]| -> TestResult<Req> {
             let uri = format!("{PATH}?{}", STANDARD.encode(bytes));
@@ -2621,7 +2619,10 @@ mod tests {
         for req in [
             request(
                 Method::POST,
-                &format!("{PATH}?Cmd=FolderSync&DeviceId=FE01AB02&DeviceType=Phone"),
+                &format!(
+                    "{PATH}?Cmd=FolderSync&DeviceId={}&DeviceType=Phone-Model_12345678901234567890",
+                    BOUND.device_id
+                ),
                 FOLDERS,
             )?,
             compact(QUERY)?,
@@ -2639,10 +2640,16 @@ mod tests {
         for (index, value, status) in [
             (0, 139, 400),
             (1, 255, 400),
-            (4, 17, 400),
-            (5, 0, 403),
-            (9, 3, 400),
-            (14, 4, 400),
+            (4, 0, 400),
+            (4, 33, 400),
+            (5, 0xfe, 400),
+            (5, b'&', 400),
+            (5, b'p', 403),
+            (KEY_LEN_OFFSET, 3, 400),
+            (TYPE_LEN_OFFSET, 0, 400),
+            (TYPE_LEN_OFFSET, 31, 400),
+            (TYPE_LEN_OFFSET, 33, 400),
+            (TYPE_LEN_OFFSET + 1, b'&', 400),
         ] {
             let mut bytes = QUERY.to_vec();
             bytes[index] = value;
@@ -2679,7 +2686,7 @@ mod tests {
         )
         .await?;
         let mut stale = QUERY.to_vec();
-        stale[10] = 1;
+        stale[KEY_LEN_OFFSET + 1] = 1;
         let mut session = store.session(&mut device);
         session.live_binding = Some(BOUND);
         let reply = ON
