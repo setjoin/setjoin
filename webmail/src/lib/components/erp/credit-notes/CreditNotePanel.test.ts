@@ -61,11 +61,13 @@ function expectFreshDraft() {
 describe('CreditNotePanel', () => {
 	it('renders nothing by default and discards the preview when access is removed', async () => {
 		const view = render(CreditNotePanel, { session, invoice, creditNote });
-		expect(view.container).toBeEmptyDOMElement();
+		expect(view.container.childElementCount).toBe(0);
+		expect(view.container.textContent).toBe('');
 		await view.rerender(props);
 		await startDraft();
 		await view.rerender({ ...props, enabled: false });
-		expect(view.container).toBeEmptyDOMElement();
+		expect(view.container.childElementCount).toBe(0);
+		expect(view.container.textContent).toBe('');
 		await view.rerender(props);
 		expectFreshDraft();
 	});
