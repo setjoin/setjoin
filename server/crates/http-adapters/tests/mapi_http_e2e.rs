@@ -147,6 +147,7 @@ impl Transport {
         &mut self,
         request: Request<Body>,
         status: StatusCode,
+        response_code: &str,
         backend: impl FnOnce(Operation<'_>) -> Reply<'static>,
     ) -> Bytes {
         let principal = &self.principal;
@@ -180,11 +181,11 @@ impl Transport {
         let headers = response.headers();
         assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers["x-responsecode"], response_code);
         if status == StatusCode::OK {
-            assert_eq!(headers["x-responsecode"], "0");
             assert_eq!(headers[header::CONTENT_TYPE], mapi::CONTENT_TYPE);
+            assert!(!headers.contains_key(header::WWW_AUTHENTICATE));
         } else {
-            assert_eq!(headers["x-responsecode"], "1");
             assert!(!headers.contains_key(header::CONTENT_TYPE));
         }
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -198,16 +199,20 @@ impl Transport {
     }
 
     async fn reject(&mut self, request: Request<Body>, status: StatusCode) {
-        self.dispatch(request, status, |_| {
+        self.dispatch(request, status, "1", |_| {
             panic!("refused request reached backend")
         })
         .await;
     }
 
     async fn open(&mut self) {
+        self.open_with(connect(DN)).await;
+    }
+
+    async fn open_with(&mut self, request: Request<Body>) {
         let display_name = self.email.clone();
         let bytes = self
-            .dispatch(connect(DN), StatusCode::OK, |op| {
+            .dispatch(request, StatusCode::OK, "0", |op| {
                 assert!(matches!(
                     op,
                     Operation::Connect(mapi::Request::Connect { user_dn: DN, .. })
@@ -233,14 +238,25 @@ impl Transport {
 async fn connect_execute_private_logon_and_disconnect() {
     with_transport("mapistore", async |transport| {
         let requests = [logon(0, DN)];
-        transport
-            .reject(execute(&requests), StatusCode::FORBIDDEN)
+        // [MS-OXCMAPIHTTP] 3.2.5.4: ContextNotFound before Connect.
+        let bytes = transport
+            .dispatch(execute(&requests), StatusCode::OK, "10", |_| {
+                panic!("Execute before Connect reached backend")
+            })
             .await;
+        assert_eq!(
+            mapi::parse_response(mapi::RequestType::Execute, &bytes)
+                .unwrap()
+                .body,
+            mapi::Response::Failure {
+                status_code: 0x8004_0200, // MAPI_E_END_OF_SESSION
+            }
+        );
         transport.open().await;
         let inbox = transport.inbox;
         let guid = i128::from(transport.principal.mailbox().get()).to_le_bytes();
         let bytes = transport
-            .dispatch(execute(&requests), StatusCode::OK, |op| {
+            .dispatch(execute(&requests), StatusCode::OK, "0", |op| {
                 let Operation::Execute {
                     requests: decoded,
                     handles,
@@ -292,6 +308,7 @@ async fn connect_execute_private_logon_and_disconnect() {
             .dispatch(
                 post(STORE, "Disconnect", vec![0; 4]),
                 StatusCode::OK,
+                "0",
                 |op| {
                     assert!(matches!(op, Operation::Disconnect));
                     Reply::Mailbox(mapi::Response::Disconnect { error_code: 0 })
@@ -304,6 +321,7 @@ async fn connect_execute_private_logon_and_disconnect() {
                 .body,
             mapi::Response::Disconnect { error_code: 0 }
         );
+        // Public dispatch rejects a retired mailbox before EMSMDB sees Phase::Closed.
         transport
             .reject(execute(&requests), StatusCode::FORBIDDEN)
             .await;
@@ -339,6 +357,7 @@ async fn nspi_bind_is_independent_of_mailbox_connect() {
             .dispatch(
                 post(DIRECTORY, "Bind", bind.clone()),
                 StatusCode::OK,
+                "0",
                 |op| {
                     assert!(matches!(
                         op,
@@ -370,16 +389,27 @@ async fn nspi_bind_is_independent_of_mailbox_connect() {
 }
 
 #[tokio::test]
-async fn transfer_encoding_is_refused_on_both_endpoints() {
+async fn chunked_connect_is_bounded_and_gzip_is_refused_on_both_endpoints() {
     with_transport("mapiframing", async |transport| {
-        for mut request in [connect(DN), post(DIRECTORY, "Bind", vec![0; 9])] {
+        let encoded = |mut request: Request<Body>, encoding: &'static str| {
+            // Hyper supplies the decoded body to the adapter.
+            *request.version_mut() = hyper::Version::HTTP_11;
             request.headers_mut().insert(
                 header::TRANSFER_ENCODING,
-                header::HeaderValue::from_static("chunked"),
+                header::HeaderValue::from_static(encoding),
             );
-            transport.reject(request, StatusCode::BAD_REQUEST).await;
+            request
+        };
+        for request in [connect(DN), post(DIRECTORY, "Bind", vec![0; 9])] {
+            transport
+                .reject(encoded(request, "gzip"), StatusCode::BAD_REQUEST)
+                .await;
         }
-        transport.open().await;
+        let oversized = post(STORE, "Connect", vec![0; mapi::MAX_FRAME_BYTES + 1]);
+        transport
+            .reject(encoded(oversized, "chunked"), StatusCode::PAYLOAD_TOO_LARGE)
+            .await;
+        transport.open_with(encoded(connect(DN), "chunked")).await;
     })
     .await;
 }
@@ -390,6 +420,9 @@ async fn foreign_dn_blocks_connect_and_the_entire_logon_batch() {
         transport
             .reject(connect(OTHER), StatusCode::FORBIDDEN)
             .await;
+        // A forbidden Connect revokes this session. Exercise the batch on a fresh one.
+        transport.reject(connect(DN), StatusCode::FORBIDDEN).await;
+        transport.session = Session::new(&transport.principal, transport.scope).unwrap();
         transport.open().await;
         transport
             .reject(

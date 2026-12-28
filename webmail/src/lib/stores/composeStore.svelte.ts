@@ -207,6 +207,7 @@ export class ComposeStore {
 		this.#mailbox.abort();
 		this.#mailbox = new AbortController();
 		this.sharedAccountId = account;
+		this.inReplyTo = '';
 		// A restriction follows the retained text until explicit reselection.
 		if (!this.sensitivityRefusal) this.sensitivity = 'normal';
 		this.mailboxes = [];
@@ -223,6 +224,8 @@ export class ComposeStore {
 	cc = $state('');
 	bcc = $state('');
 	replyTo = $state('');
+	// Mailbox-scoped source message ID, independent of the Reply-To address.
+	inReplyTo = $state('');
 	subject = $state('');
 	bodyHtml = $state('');
 	bodyText = $state('');
@@ -426,6 +429,7 @@ export class ComposeStore {
 		if (this.cc) msg.cc = this.parseAddrList(this.cc);
 		if (this.bcc) msg.bcc = this.parseAddrList(this.bcc);
 		if (this.replyTo) msg.replyTo = [{ email: this.replyTo }];
+		if (this.inReplyTo) msg.inReplyTo = this.inReplyTo;
 		if (bodyHTMLVal && !this.plainTextOnly) {
 			// Defense-in-depth: sanitize the outbound HTML independently of the
 			// editor's runtime schema before it is persisted/sent to recipients.
@@ -599,10 +603,10 @@ export class ComposeStore {
 			let emailId = '';
 			if (inline) {
 				// V017 accepts a narrow message shape. Never discard requested
-				// protection, delivery options or a pre-existing draft.
+				// protection, reply references, delivery options or a pre-existing draft.
 				if (draft || shared || copy || this.priority !== 'normal' || this.sensitivity !== 'normal' ||
-					this.readReceipt || this.replyTo || msg.voteOptions || msg.voteResponse || this.sendTags.length ||
-					this.smimeSign || this.encryptionMode !== 'standard') throw new MailWriteIssue('rejected');
+					this.readReceipt || this.replyTo || this.inReplyTo || msg.voteOptions || msg.voteResponse ||
+					this.sendTags.length || this.smimeSign || this.encryptionMode !== 'standard') throw new MailWriteIssue('rejected');
 			} else if (account && shared) {
 				const next = await mailDraftReplace({ accountId: account, session: shared, draft: msg });
 				setDraft(next.messageId, next);
@@ -1054,7 +1058,7 @@ export class ComposeStore {
 
 	// Keyboard navigation for the GAL combobox (ArrowDown/Up/Enter/Escape).
 	onGalKeydown(target: RecipientField, e: KeyboardEvent) {
-		if (!this.galShow) return;
+		if (!this.galShow || e.isComposing || e.key === 'Process' || e.keyCode === 229) return;
 		if (e.key === 'Escape') {
 			e.preventDefault();
 			this.#dismissGalDropdown();
@@ -1376,6 +1380,7 @@ export class ComposeStore {
 		this.cc = '';
 		this.bcc = '';
 		this.replyTo = '';
+		this.inReplyTo = '';
 		this.subject = '';
 		this.bodyHtml = '';
 		this.bodyText = '';
@@ -1474,6 +1479,7 @@ export class ComposeStore {
 			this.cc,
 			this.bcc,
 			this.replyTo,
+			this.inReplyTo,
 			this.subject,
 			this.bodyHtml,
 			this.bodyText,

@@ -68,6 +68,7 @@ export const DC_SCHEMA: string[] = [
 	   id INTEGER PRIMARY KEY AUTOINCREMENT, space_id INTEGER NOT NULL,
 	   kind TEXT NOT NULL, payload TEXT NOT NULL,
 	   attempts INTEGER NOT NULL DEFAULT 0, next_attempt_ms INTEGER NOT NULL DEFAULT 0)`,
+	`CREATE INDEX IF NOT EXISTS dc_outbound_space ON dc_outbound (space_id, id)`,
 	// Sync-issue ledger (surfaced in the status UI; spec §4.1).
 	`CREATE TABLE IF NOT EXISTS dc_issues (
 	   id INTEGER PRIMARY KEY AUTOINCREMENT, space_id INTEGER, rel_path TEXT,
@@ -131,6 +132,9 @@ interface OutboundSqlRow {
 	attempts: number;
 	next_attempt_ms: number;
 }
+// Legacy callers omit the scope. An explicitly supplied invalid space must
+// never fall back to the device-wide queue.
+type OutboundScope = [] | [spaceId: number];
 interface IssueSqlRow {
 	space_id: number | null;
 	rel_path: string | null;
@@ -545,16 +549,26 @@ export class SqlMirrorIndex {
 		);
 	}
 
-	async due(nowMs: number, limit: number): Promise<OutboundRow[]> {
-		const rows = await this.db.query<OutboundSqlRow>(
-			`SELECT * FROM dc_outbound WHERE next_attempt_ms <= ? ORDER BY id LIMIT ?`,
-			[nowMs, limit]
-		);
+	/** Pass the engine's space before batching so other roots cannot consume its limit. */
+	async due(nowMs: number, limit: number, ...scope: OutboundScope): Promise<OutboundRow[]> {
+		const rows = scope.length === 0
+			? await this.db.query<OutboundSqlRow>(
+				`SELECT * FROM dc_outbound WHERE next_attempt_ms <= ? ORDER BY id LIMIT ?`,
+				[nowMs, limit],
+			)
+			: await this.db.query<OutboundSqlRow>(
+				`SELECT * FROM dc_outbound WHERE space_id = ? AND next_attempt_ms <= ? ORDER BY id LIMIT ?`,
+				[scope[0], nowMs, limit],
+			);
 		return rows.map(outboundFromRow);
 	}
 
-	async ack(id: number): Promise<void> {
-		await this.db.exec(`DELETE FROM dc_outbound WHERE id = ?`, [id]);
+	async ack(id: number, ...scope: OutboundScope): Promise<void> {
+		if (scope.length === 0) {
+			await this.db.exec(`DELETE FROM dc_outbound WHERE id = ?`, [id]);
+			return;
+		}
+		await this.db.exec(`DELETE FROM dc_outbound WHERE id = ? AND space_id = ?`, [id, scope[0]]);
 	}
 
 	/** Is there a queued (not yet acked) 'upsert' for this node? Used by the
@@ -573,18 +587,24 @@ export class SqlMirrorIndex {
 		return rows.length > 0 && Number(rows[0].n) > 0;
 	}
 
-	async quarantineOutbound(nodeId: number, relPath: string, reason: string, atMs: number): Promise<number> {
-		const rows = await this.db.query<{ id: number; space_id: number; kind: string; payload: string }>(
-			`SELECT id, space_id, kind, payload FROM dc_outbound
-			  WHERE json_extract(payload, '$.nodeId') = ? ORDER BY id`, [nodeId],
-		);
+	async quarantineOutbound(nodeId: number, relPath: string, reason: string, atMs: number, ...scope: OutboundScope): Promise<number> {
+		type Pending = Pick<OutboundSqlRow, 'id' | 'space_id' | 'kind' | 'payload'>;
+		const rows = scope.length === 0
+			? await this.db.query<Pending>(
+				`SELECT id, space_id, kind, payload FROM dc_outbound
+				  WHERE json_extract(payload, '$.nodeId') = ? ORDER BY id`, [nodeId],
+			)
+			: await this.db.query<Pending>(
+				`SELECT id, space_id, kind, payload FROM dc_outbound
+				  WHERE space_id = ? AND json_extract(payload, '$.nodeId') = ? ORDER BY id`, [scope[0], nodeId],
+			);
 		for (const row of rows) {
 			await this.db.exec(
 				`INSERT INTO dc_quarantine (space_id,node_id,rel_path,kind,payload,reason,at_ms)
 				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				[row.space_id,nodeId,relPath,row.kind,row.payload,reason,atMs],
 			);
-			await this.db.exec(`DELETE FROM dc_outbound WHERE id = ?`, [row.id]);
+			await this.ack(row.id, row.space_id);
 		}
 		return rows.length;
 	}
@@ -598,15 +618,21 @@ export class SqlMirrorIndex {
 	}
 
 	/** attempts++, next_attempt_ms = now + min(2^attempts, 300) seconds — capped exponential backoff. */
-	async bump(id: number, nowMs: number): Promise<void> {
-		const rows = await this.db.query<{ attempts: number }>(`SELECT attempts FROM dc_outbound WHERE id = ?`, [id]);
+	async bump(id: number, nowMs: number, ...scope: OutboundScope): Promise<void> {
+		type Retry = Pick<OutboundSqlRow, 'space_id' | 'attempts'>;
+		const rows = scope.length === 0
+			? await this.db.query<Retry>(`SELECT space_id, attempts FROM dc_outbound WHERE id = ?`, [id])
+			: await this.db.query<Retry>(
+				`SELECT space_id, attempts FROM dc_outbound WHERE id = ? AND space_id = ?`, [id, scope[0]],
+			);
 		if (rows.length === 0) return;
 		const attempts = rows[0].attempts + 1;
 		const delaySec = Math.min(2 ** attempts, 300);
-		await this.db.exec(`UPDATE dc_outbound SET attempts = ?, next_attempt_ms = ? WHERE id = ?`, [
+		await this.db.exec(`UPDATE dc_outbound SET attempts = ?, next_attempt_ms = ? WHERE id = ? AND space_id = ?`, [
 			attempts,
 			nowMs + delaySec * 1000,
 			id,
+			rows[0].space_id,
 		]);
 	}
 

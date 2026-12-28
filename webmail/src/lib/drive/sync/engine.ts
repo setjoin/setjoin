@@ -923,7 +923,7 @@ export class SyncEngine {
 		});
 
 		if (result.conflict) {
-			await this.materializeConflict(nodeId, result.versionId, result.headVersionId, result.branchId);
+			await this.materializeConflict(nodeId, result.versionId, result.headVersionId, result.branchId, manifest);
 			return true;
 		}
 		await this.d.index.upsertMirror({
@@ -994,7 +994,8 @@ export class SyncEngine {
 		nodeId: number,
 		ourVersionId: number,
 		headVersionId: number | null,
-		branchId: number | null
+		branchId: number | null,
+		uploaded: Manifest
 	): Promise<void> {
 		const mirror = await this.d.index.getMirror(nodeId);
 		const relPath = mirror?.relPath ?? '';
@@ -1005,11 +1006,13 @@ export class SyncEngine {
 		const siblingPath = siblingPathFor(relPath, sibling);
 
 		await this.d.store.renameToSibling(nodeId, sibling);
+		// The sibling's sync baseline is the uploaded version. The main mirror
+		// still describes the older version from before this local edit.
 		await this.d.index.addMaterializedVersion({
 			versionId: ourVersionId,
 			nodeId,
 			relPath: siblingPath,
-			sha256: mirror?.diskSha256 ?? null,
+			sha256: uploaded.contentSha256,
 			atMs: this.d.now(),
 		});
 		if (branchId != null) {
@@ -1017,8 +1020,8 @@ export class SyncEngine {
 				nodeId,
 				branchId,
 				relPath: siblingPath,
-				diskSha256: mirror?.diskSha256 ?? null,
-				diskSize: mirror?.diskSize ?? null,
+				diskSha256: uploaded.contentSha256,
+				diskSize: uploaded.size,
 				diskMtimeMs: null,
 				baseVersionId: ourVersionId,
 			});
@@ -1293,6 +1296,9 @@ export class SyncEngine {
 		for (const v of versions) {
 			if (v.conflictOf !== meta.headVersionId) continue;
 			if (await this.d.index.isVersionMaterialized(v.id)) continue;
+			// A prior branch download may already own the upload path. Leave
+			// that mapping and its base to reconcileBranches for a guarded refresh.
+			if (v.branchId != null && await this.d.index.getBranchMirror(meta.nodeId, v.branchId)) continue;
 			const dateYmd = v.createdAt.slice(0, 10);
 			const sibling = dedupeName(conflictSiblingName(name, sanitizeLabel(v.deviceLabel), dateYmd), (n) =>
 				this.d.store.existsCI(siblingPathFor(relPath, n))
@@ -1335,8 +1341,8 @@ export class SyncEngine {
 	 *  locally-materialized siblings) — the common case for the vast
 	 *  majority of files, which never have branches.
 	 *
-	 *  Deletion is remote-triggered (any co-tenant can merge/discard), so it
-	 *  carries a dirty/hash guard: a sibling is only removed when its freshly
+	 *  Remote updates and deletions both require a dirty/hash guard:
+	 *  an existing sibling is only replaced or removed when its freshly
 	 *  hashed disk content still matches the dc_branch_mirror row's
 	 *  last-synced sha. Anything else — undrained local edits, or a row with
 	 *  no recorded sha to prove cleanliness — is kept and marked with an
@@ -1396,6 +1402,14 @@ export class SyncEngine {
 		for (const b of branches) {
 			const row = await this.d.index.getBranchMirror(meta.nodeId, b.id);
 			if (row && row.baseVersionId === b.headVersionId) continue; // already materialized at the current head
+			// A retry reads the sibling at drain time and needs its original base.
+			if (row && await this.d.index.hasPendingUpsert(row.nodeId, row.branchId)) {
+				await this.recordIssue(
+					'unsynced-local-edit', row.relPath,
+					'branch advanced server-side while a local upload was pending',
+				);
+				continue;
+			}
 
 			const content = await this.branchHeadContent(meta.nodeId, b.headVersionId);
 			if (!content) continue; // transient (version not resolvable yet) -- next pass retries
@@ -1410,6 +1424,18 @@ export class SyncEngine {
 					);
 
 			try {
+				// The watcher may not have queued the edit yet. Rehash after the
+				// network lookup so an unreadable or changed sibling stays intact.
+				if (row) {
+					const current = await this.d.store.readManifestAtPath(row.relPath);
+					if (current && (row.diskSha256 == null || current.contentSha256 !== row.diskSha256)) {
+						await this.recordIssue(
+							'unsynced-local-edit', row.relPath,
+							'branch advanced server-side while the sibling had local changes',
+						);
+						continue;
+					}
+				}
 				await this.d.store.materializeVersion(b.headVersionId, siblingRelPath, content.sha256, content.size);
 			} catch (err) {
 				await this.recordIssue(
