@@ -97,9 +97,9 @@ fn start_condition(time: Node<'_, '_>, object: ObjectId) -> Result<(Start, u32)>
 
 pub(super) fn parse(node: Option<Node<'_, '_>>, object: ObjectId) -> Result<Timing> {
     let timing = decode(node, object)?;
-    // MediaClip currently carries only the trigger. Dropping a positive
-    // delay here would start the clip immediately on slide entry.
-    if timing.delay_ms != 0 {
+    // MediaClip cannot represent delayed starts or distinguish narration
+    // from ordinary audio.
+    if timing.delay_ms != 0 || timing.is_narration {
         return Err(MediaError::InvalidTiming);
     }
     Ok(timing)
@@ -211,14 +211,23 @@ mod tests {
         for (attrs, expected) in [
             ("", Ok(false)),
             (r#"isNarration="0""#, Ok(false)),
+            (r#"isNarration="false""#, Ok(false)),
+            (r#"isNarration="off""#, Ok(false)),
             (r#"isNarration="1""#, Ok(true)),
             (r#"isNarration="true""#, Ok(true)),
+            (r#"isNarration="on""#, Ok(true)),
             (r#"isNarration="maybe""#, Err(MediaError::InvalidTiming)),
         ] {
             let xml = audio(attrs, r#"<p:cond delay="0"/>"#);
             let doc = parse_xml("audio", &xml).unwrap();
             let node = child(doc.root_element(), PM_NS, "cMediaNode").unwrap();
-            let timing = parse(Some(node), ObjectId(2));
+            let expected_start = match expected {
+                Ok(false) => Ok(Start::OnEnter),
+                _ => Err(MediaError::InvalidTiming),
+            };
+            let start = parse(Some(node), ObjectId(2)).map(|t| t.start);
+            assert_eq!(start, expected_start);
+            let timing = decode(Some(node), ObjectId(2));
             assert_eq!(
                 timing.map(|t| (t.is_narration, t.muted, t.start)),
                 expected.map(|flag| (flag, false, Start::OnEnter))
