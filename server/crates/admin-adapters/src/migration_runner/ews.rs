@@ -9,9 +9,18 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::Arc,
     time::Duration,
 };
+
+const SOAP_LIMIT: usize = 16 << 20;
+const SOAP_TOO_LARGE: &str = "EWS response exceeds 16 MiB limit";
+
+enum SoapBody {
+    Xml(String),
+    TooLarge,
+}
 
 #[derive(Clone, Default)]
 pub struct EwsConfig {
@@ -181,6 +190,12 @@ impl EwsConnector {
             .map_err(|e| format!("ews request: {e}"))
     }
     async fn soap(&self, body: &str) -> Result<String, String> {
+        match self.soap_body(body).await? {
+            SoapBody::Xml(xml) => Ok(xml),
+            SoapBody::TooLarge => Err(SOAP_TOO_LARGE.into()),
+        }
+    }
+    async fn soap_body(&self, body: &str) -> Result<SoapBody, String> {
         let mut response = self.send(body, "").await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             let has_scheme = |resp: &reqwest::Response, scheme: &str| {
@@ -209,15 +224,14 @@ impl EwsConnector {
             // #317 item 5: Basic authentication fallback over HTTPS when offered by
             // WWW-Authenticate (either directly or after Negotiate/NTLM fails or returns 401).
             response = if let Some(scheme) = scheme {
-                let _ = bounded(response, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
+                let _ = bounded(response, SOAP_LIMIT, SOAP_TOO_LARGE).await?;
                 match self.ntlm_handshake(body, scheme).await {
                     Ok(resp) => {
                         if resp.status() == reqwest::StatusCode::UNAUTHORIZED
                             && (offers_basic || has_scheme(&resp, "Basic"))
                             && !self.cfg.username.is_empty()
                         {
-                            let _ = bounded(resp, 16 << 20, "EWS response exceeds 16 MiB limit")
-                                .await?;
+                            let _ = bounded(resp, SOAP_LIMIT, SOAP_TOO_LARGE).await?;
                             self.send(body, &basic_header()).await?
                         } else {
                             resp
@@ -229,18 +243,13 @@ impl EwsConnector {
                     Err(e) => return Err(e),
                 }
             } else if offers_basic && !self.cfg.username.is_empty() {
-                let _ = bounded(response, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
+                let _ = bounded(response, SOAP_LIMIT, SOAP_TOO_LARGE).await?;
                 self.send(body, &basic_header()).await?
             } else {
                 response
             };
         }
-        let status = response.status().as_u16();
-        let bytes = bounded(response, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
-        if !(200..300).contains(&status) {
-            return Err(format!("EWS HTTP {status}"));
-        }
-        String::from_utf8(bytes).map_err(|_| "invalid EWS response encoding".into())
+        soap_response(response).await
     }
     async fn ntlm_handshake(&self, body: &str, scheme: &str) -> Result<reqwest::Response, String> {
         use negotiate_auth::{Entropy, Handshake, Identity, Scheme};
@@ -274,7 +283,7 @@ impl EwsConnector {
             })
             .ok_or("NTLM challenge missing")?
             .to_owned();
-        let _ = bounded(challenge, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
+        let _ = bounded(challenge, SOAP_LIMIT, SOAP_TOO_LARGE).await?;
         let bytes = STANDARD.decode(&header).map_err(|e| e.to_string())?;
         // Go infers the challenge target for an unqualified account name.
         if !self.cfg.username.contains(['\\', '@']) {
@@ -429,8 +438,10 @@ impl EwsConnector {
                 .map(|c| c.0.as_str())
                 .collect();
             let mut fetched = Vec::with_capacity(fetch.len());
+            let connector = &*self;
             for ids in fetch.chunks(50) {
-                fetched.extend(self.fetch_items(ids, folder.kind).await?);
+                let request = |body: String| async move { connector.soap_body(&body).await };
+                fetched.extend(fetch_items(ids, request).await?);
             }
             let mut fetched = fetched.into_iter();
             let mut items = Vec::with_capacity(changes.len());
@@ -466,30 +477,50 @@ impl EwsConnector {
             }))
         }
     }
+}
 
-    async fn fetch_items(&self, ids: &[&str], kind: ItemKind) -> Result<Vec<SourceItem>, String> {
-        let mut slots: Vec<Option<SourceItem>> = ids.iter().map(|_| None).collect();
-        for attempt in 0..3 {
-            let pending: Vec<_> = ids
-                .iter()
-                .zip(&slots)
-                .filter_map(|(&id, item)| item.is_none().then_some(id))
-                .collect();
-            let response = self
-                .soap(&get_items(&pending, kind))
-                .await
-                .map_err(|e| format!("GetItem delta: {e}"))?;
-            let hint = merge_items(ids, &mut slots, &response, kind)?;
-            if slots.iter().all(Option::is_some) {
-                return Ok(slots.into_iter().flatten().collect());
-            }
-            if attempt < 2 {
-                let delay = Duration::from_secs(1 << attempt).max(hint);
-                tokio::time::sleep(delay).await;
-            }
+async fn fetch_items<F, Fut>(ids: &[&str], mut request: F) -> Result<Vec<SourceItem>, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<SoapBody, String>> + Send,
+{
+    let mut slots = vec![None; ids.len()];
+    let mut batches = vec![(0..ids.len(), 0)];
+    while let Some((range, attempt)) = batches.pop() {
+        let pending: Vec<_> = range.clone().filter(|&i| slots[i].is_none()).collect();
+        if pending.is_empty() {
+            continue;
         }
-        Err("EWS GetItem retry budget exhausted".into())
+        let requested: Vec<_> = pending.iter().map(|&i| ids[i]).collect();
+        let response = request(get_items(&requested))
+            .await
+            .map_err(|e| format!("GetItem delta: {e}"))?;
+        let SoapBody::Xml(xml) = response else {
+            if pending.len() == 1 {
+                return Err(format!("GetItem delta: {SOAP_TOO_LARGE}"));
+            }
+            // Splitting a response spends no item retries. Keep completed slots
+            // and process the left half first, even when IDs repeat.
+            let mid = pending[pending.len() / 2];
+            batches.push((mid..range.end, attempt));
+            batches.push((range.start..mid, attempt));
+            continue;
+        };
+        let results = &mut slots[range.clone()];
+        let hint = merge_items(&ids[range.clone()], results, &xml)?;
+        drop(xml);
+        if results.iter().any(Option::is_none) {
+            if attempt == 2 {
+                return Err("EWS GetItem retry budget exhausted".into());
+            }
+            tokio::time::sleep(Duration::from_secs(1 << attempt).max(hint)).await;
+            batches.push((range, attempt + 1));
+        }
     }
+    slots
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| "missing EWS GetItem result".into())
 }
 
 fn check_page_state(
@@ -525,13 +556,38 @@ fn valid_state(state: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
 }
+
+async fn soap_response(response: reqwest::Response) -> Result<SoapBody, String> {
+    let status = response.status();
+    if !status.is_success() {
+        let _ = bounded(response, SOAP_LIMIT, SOAP_TOO_LARGE).await?;
+        return Err(format!("EWS HTTP {}", status.as_u16()));
+    }
+    match read_bounded(response, SOAP_LIMIT).await? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map(SoapBody::Xml)
+            .map_err(|_| "invalid EWS response encoding".into()),
+        None => Ok(SoapBody::TooLarge),
+    }
+}
+
 pub(super) async fn bounded(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max: usize,
     message: &str,
 ) -> Result<Vec<u8>, String> {
+    read_bounded(response, max)
+        .await?
+        .ok_or_else(|| message.into())
+}
+
+/// None means the advertised or streamed body exceeded the limit. Never return a prefix.
+async fn read_bounded(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<Option<Vec<u8>>, String> {
     if response.content_length().is_some_and(|n| n > max as u64) {
-        return Err(message.into());
+        return Ok(None);
     }
     let mut out = Vec::new();
     while let Some(chunk) = response
@@ -540,11 +596,11 @@ pub(super) async fn bounded(
         .map_err(|e| format!("ews read body: {e}"))?
     {
         if chunk.len() > max.saturating_sub(out.len()) {
-            return Err(message.into());
+            return Ok(None);
         }
         out.extend_from_slice(&chunk);
     }
-    Ok(out)
+    Ok(Some(out))
 }
 use setjoin_http_wire::xml_escape as escape;
 pub(super) fn empty(kind: ItemKind) -> SourceItem {
@@ -676,24 +732,20 @@ fn sync_changes(message: &Element) -> Result<Vec<(String, String, bool)>, String
     Ok(result)
 }
 
-fn get_items(ids: &[&str], kind: ItemKind) -> String {
+fn get_items(ids: &[&str]) -> String {
     let xml = ids
         .iter()
         .map(|id| format!("<t:ItemId Id=\"{}\"/>", escape(id)))
         .collect::<String>();
-    let mail = if kind == ItemKind::Mail {
-        "<t:FieldURI FieldURI=\"message:IsRead\"/><t:FieldURI FieldURI=\"item:Flag\"/>\
-         <t:FieldURI FieldURI=\"item:Categories\"/><t:FieldURI FieldURI=\"item:DateTimeReceived\"/>\
-         <t:FieldURI FieldURI=\"item:DateTimeSent\"/>"
-    } else if kind == ItemKind::Calendar {
-        r#"<t:FieldURI FieldURI="calendar:UID"/>"#
-    } else {
-        ""
-    };
+    // SyncFolderItems can return a generic t:Item even in a mixed folder.
+    // Request the fields needed to validate each concrete GetItem result.
     format!(
         "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>\
          <t:IncludeMimeContent>true</t:IncludeMimeContent><t:AdditionalProperties>\
-         <t:FieldURI FieldURI=\"item:MimeContent\"/>{mail}</t:AdditionalProperties></m:ItemShape>\
+         <t:FieldURI FieldURI=\"item:MimeContent\"/><t:FieldURI FieldURI=\"calendar:UID\"/>\
+         <t:FieldURI FieldURI=\"message:IsRead\"/><t:FieldURI FieldURI=\"item:Flag\"/>\
+         <t:FieldURI FieldURI=\"item:Categories\"/><t:FieldURI FieldURI=\"item:DateTimeReceived\"/>\
+         <t:FieldURI FieldURI=\"item:DateTimeSent\"/></t:AdditionalProperties></m:ItemShape>\
          <m:ItemIds>{xml}</m:ItemIds></m:GetItem>"
     )
 }
@@ -735,7 +787,6 @@ fn merge_items(
     ids: &[&str],
     slots: &mut [Option<SourceItem>],
     response: &str,
-    kind: ItemKind,
 ) -> Result<Duration, String> {
     let mut backoff = Duration::ZERO;
     let replies = messages(response, "GetItem")?;
@@ -777,7 +828,7 @@ fn merge_items(
                 _ => return Err("EWS GetItem failed".into()),
             }
         }
-        let item = parse_item(message, kind)?;
+        let item = parse_item(message)?;
         if item.object_id != *id {
             return Err("EWS GetItem id mismatch".into());
         }
@@ -787,19 +838,19 @@ fn merge_items(
 }
 
 #[cfg(test)]
-fn parse_items(response: &str, kind: ItemKind) -> Result<Vec<SourceItem>, String> {
+fn parse_items(response: &str) -> Result<Vec<SourceItem>, String> {
     messages(response, "GetItem")?
         .into_iter()
-        .map(|m| parse_item(m, kind))
+        .map(parse_item)
         .collect()
 }
 
-fn parse_item(message: Element, kind: ItemKind) -> Result<SourceItem, String> {
+fn parse_item(message: Element) -> Result<SourceItem, String> {
     message.success()?;
     let [node] = message.child("m:Items")?.children.as_slice() else {
         return Err("invalid EWS item count".into());
     };
-    let actual = match node.name.as_str() {
+    let kind = match node.name.as_str() {
         "t:Message"
         | "t:MeetingMessage"
         | "t:MeetingRequest"
@@ -810,9 +861,6 @@ fn parse_item(message: Element, kind: ItemKind) -> Result<SourceItem, String> {
         "t:Contact" => ItemKind::Contact,
         _ => return Err("invalid EWS item type".into()),
     };
-    if actual != kind {
-        return Err("EWS item type disagrees with folder".into());
-    }
     let mut item = empty(kind);
     let field = node.child("t:ItemId")?;
     let id = field.attr("Id")?;
@@ -870,16 +918,25 @@ fn challenge_target(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
 
-    fn soap(op: &str, content: &str) -> String {
+    fn soap_messages(op: &str, messages: &str) -> String {
         format!(
             r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
             xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
             xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
-            <s:Body><m:{op}Response><m:ResponseMessages>
-            <m:{op}ResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
-            {content}</m:{op}ResponseMessage></m:ResponseMessages></m:{op}Response>
+            <s:Body><m:{op}Response><m:ResponseMessages>{messages}</m:ResponseMessages></m:{op}Response>
             </s:Body></s:Envelope>"#
+        )
+    }
+
+    fn soap(op: &str, content: &str) -> String {
+        soap_messages(
+            op,
+            &format!(
+                r#"<m:{op}ResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+            {content}</m:{op}ResponseMessage>"#
+            ),
         )
     }
 
@@ -939,6 +996,116 @@ mod tests {
 
     const RAW: &[u8] = b"Subject: example\r\n\r\nbody";
 
+    fn combine_items(replies: &[String]) -> String {
+        let mut combined = String::new();
+        for reply in replies {
+            let (_, body) = reply.split_once("<m:ResponseMessages>").unwrap();
+            combined.push_str(body.split_once("</m:ResponseMessages>").unwrap().0);
+        }
+        soap_messages("GetItem", &combined)
+    }
+
+    #[tokio::test]
+    async fn streamed_body_limit_counts_across_chunks() -> Result<(), String> {
+        let response = || {
+            let chunks = ["abc", "def"].map(|part| {
+                let data = bytes::Bytes::copy_from_slice(part.as_bytes());
+                Ok::<_, std::io::Error>(hyper::body::Frame::data(data))
+            });
+            let stream = http_body_util::StreamBody::new(futures_util::stream::iter(chunks));
+            reqwest::Response::from(hyper::Response::new(reqwest::Body::wrap(stream)))
+        };
+        assert_eq!(response().content_length(), None);
+        assert_eq!(read_bounded(response(), 5).await?, None);
+        assert_eq!(read_bounded(response(), 6).await?, Some(b"abcdef".to_vec()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_get_item_splits_and_preserves_wire_order() -> Result<(), String> {
+        let names: Vec<_> = (0..50).map(|n| format!("id-{n}")).collect();
+        let ids: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut expected = [ids.as_slice(), &ids[..25], &ids[25..]].into_iter();
+        let items = fetch_items(&ids, |body| {
+            let requested = expected.next();
+            async move {
+                let requested = requested.ok_or("unexpected GetItem retry")?;
+                assert_eq!(body, get_items(requested));
+                if requested.len() == 50 {
+                    // Base64 alone costs 400 KiB per 300 KiB message.
+                    let response = hyper::Response::new(vec![0u8; 50 * 400 * 1024]);
+                    return soap_response(response.into()).await;
+                }
+                let replies: Vec<_> = requested
+                    .iter()
+                    .map(|id| mail(RAW).replace("m&amp;1", id))
+                    .collect();
+                Ok(SoapBody::Xml(combine_items(&replies)))
+            }
+        })
+        .await?;
+        assert!(expected.next().is_none());
+        assert!(items
+            .iter()
+            .map(|item| item.object_id.as_str())
+            .eq(ids.iter().copied()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn split_after_transients_only_retries_pending_items() -> Result<(), String> {
+        let ids = ["m&1", "a", "b"];
+        let partial = mail(RAW).replace(
+            "</m:ResponseMessages>",
+            r#"<m:GetItemResponseMessage ResponseClass="Error">
+               <m:ResponseCode>ErrorTimeoutExpired</m:ResponseCode></m:GetItemResponseMessage>
+               <m:GetItemResponseMessage ResponseClass="Error">
+               <m:ResponseCode>ErrorTimeoutExpired</m:ResponseCode></m:GetItemResponseMessage>
+               </m:ResponseMessages>"#,
+        );
+        let mut replies = [
+            SoapBody::Xml(partial),
+            SoapBody::TooLarge,
+            SoapBody::Xml(mail(RAW).replace("m&amp;1", "a")),
+            SoapBody::Xml(mail(RAW).replace("m&amp;1", "b")),
+        ]
+        .into_iter();
+        let mut sent = Vec::new();
+        let items = fetch_items(&ids, |body| {
+            sent.push(body);
+            ready(replies.next().ok_or_else(|| "unexpected retry".into()))
+        })
+        .await?;
+        assert_eq!(
+            sent,
+            [
+                get_items(&ids),
+                get_items(&ids[1..]),
+                get_items(&["a"]),
+                get_items(&["b"])
+            ]
+        );
+        assert!(items.iter().map(|item| item.object_id.as_str()).eq(ids));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_single_item_and_transport_errors_are_terminal() {
+        let err = fetch_items(&["one"], |_| ready(Ok(SoapBody::TooLarge)))
+            .await
+            .unwrap_err();
+        assert_eq!(err, format!("GetItem delta: {SOAP_TOO_LARGE}"));
+        let mut calls = 0;
+        let result = fetch_items(&["one", "two"], |_| {
+            calls += 1;
+            // An oversized authentication challenge is a transport failure.
+            ready(Err(SOAP_TOO_LARGE.into()))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     fn partial_get_item_retry_keeps_first_success_and_rejects_replacement() -> Result<(), String> {
         let ids = ["m&1", "second"];
@@ -953,16 +1120,16 @@ mod tests {
         let busy = partial.replace("ErrorTimeoutExpired</m:ResponseCode>",
             r#"ErrorServerBusy</m:ResponseCode><m:MessageXml><t:Value Name="BackOffMilliseconds">4700</t:Value></m:MessageXml>"#);
         assert_eq!(
-            merge_items(&ids, &mut slots, &busy, ItemKind::Mail)?,
+            merge_items(&ids, &mut slots, &busy)?,
             Duration::from_millis(4700)
         );
         assert!(matches!(&slots, [Some(_), None]));
-        assert!(merge_items(&ids, &mut slots, &mail(RAW), ItemKind::Mail).is_err());
+        assert!(merge_items(&ids, &mut slots, &mail(RAW)).is_err());
         let other = b"Subject: other\r\n\r\nother";
         let retry = mail(other).replace("m&amp;1", "second");
-        merge_items(&ids, &mut slots, &retry, ItemKind::Mail)?;
+        merge_items(&ids, &mut slots, &retry)?;
         assert!(matches!(&slots, [Some(a), Some(b)] if a.raw == RAW && b.raw == other.as_slice()));
-        assert!(merge_items(&ids, &mut slots, &retry, ItemKind::Mail).is_err());
+        assert!(merge_items(&ids, &mut slots, &retry).is_err());
         Ok(())
     }
 
@@ -979,10 +1146,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn calendar_item_checks_ews_uid_against_icalendar() {
+    fn calendar() -> String {
         let raw="BEGIN:VEVENT\r\nUID:source@example\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nEND:VEVENT\r\n";
-        let response = soap(
+        soap(
             "GetItem",
             &format!(
                 r#"<m:Items><t:CalendarItem>
@@ -990,24 +1156,60 @@ mod tests {
             <t:MimeContent>{}</t:MimeContent></t:CalendarItem></m:Items>"#,
                 STANDARD.encode(raw)
             ),
+        )
+    }
+
+    #[test]
+    fn mixed_folder_uses_each_returned_class_and_validates_its_fields() -> Result<(), String> {
+        let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Test\r\nEND:VCARD\r\n";
+        let contact = soap(
+            "GetItem",
+            &format!(
+                r#"<m:Items><t:Contact><t:ItemId Id="person" ChangeKey="v1"/>
+            <t:MimeContent>{}</t:MimeContent></t:Contact></m:Items>"#,
+                STANDARD.encode(vcf)
+            ),
         );
-        assert!(get_items(&["opaque"], ItemKind::Calendar).contains("calendar:UID"));
-        assert!(parse_items(&response, ItemKind::Calendar).is_ok());
-        assert!(parse_items(
-            &response.replace("<t:UID>source@example</t:UID>", ""),
-            ItemKind::Calendar
-        )
-        .is_err());
-        assert!(parse_items(
-            &response.replace("source@example", "different"),
-            ItemKind::Calendar
-        )
-        .is_err());
+        let ids = ["m&1", "opaque", "person"];
+        let request = get_items(&ids);
+        assert!(request.contains("calendar:UID") && request.contains("message:IsRead"));
+        let reply = combine_items(&[mail(RAW), calendar(), contact]);
+        let mut slots = [None, None, None];
+        merge_items(&ids, &mut slots, &reply)?;
+        let folder = Folder {
+            id: "deleted".into(),
+            kind: ItemKind::Mail,
+            path: vec!["Trash".into()],
+        };
+        let mut items = slots.map(Option::unwrap);
+        for item in &mut items {
+            folder.assign(item)?;
+            assert_eq!(item.folder_id, folder.id);
+        }
+        assert_eq!(items[0].kind, ItemKind::Mail);
+        assert_eq!(items[0].tags[0], "Trash");
+        assert_eq!(items[1].kind, ItemKind::Calendar);
+        assert!(items[1].tags.is_empty() && items[1].ics.contains("UID:source@example"));
+        assert_eq!(items[2].kind, ItemKind::Contact);
+        assert!(items[2].tags.is_empty());
+        assert_eq!(items[2].vcf, vcf);
+        assert!(parse_items(&reply.replace("<t:UID>source@example</t:UID>", "")).is_err());
+        assert!(parse_items(&reply.replace("t:Contact", "t:Task")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn calendar_item_checks_ews_uid_against_icalendar() {
+        let response = calendar();
+        assert!(get_items(&["opaque"]).contains("calendar:UID"));
+        assert!(parse_items(&response).is_ok());
+        assert!(parse_items(&response.replace("<t:UID>source@example</t:UID>", "")).is_err());
+        assert!(parse_items(&response.replace("source@example", "different")).is_err());
     }
 
     #[test]
     fn get_item_preserves_read_flag_labels_and_both_dates() {
-        let request = get_items(&["m&1"], ItemKind::Mail);
+        let request = get_items(&["m&1"]);
         for field in [
             "message:IsRead",
             "item:Flag",
@@ -1018,7 +1220,7 @@ mod tests {
         ] {
             assert!(request.contains(field));
         }
-        let mut items = parse_items(&mail(RAW), ItemKind::Mail).unwrap();
+        let mut items = parse_items(&mail(RAW)).unwrap();
         assert_eq!(items.len(), 1);
         let item = &mut items[0];
         Folder {
@@ -1044,7 +1246,7 @@ mod tests {
         let read = mail(RAW)
             .replace("false", "true")
             .replace("Flagged", "Complete");
-        let items = parse_items(&read, ItemKind::Mail).unwrap();
+        let items = parse_items(&read).unwrap();
         assert!(items[0].flags.is_read && !items[0].flags.is_flagged);
     }
 
@@ -1052,7 +1254,7 @@ mod tests {
     fn mime_larger_than_the_xml_structure_budget_round_trips() {
         let mut raw = RAW.to_vec();
         raw.resize(1 << 20, b'a');
-        let items = parse_items(&mail(&raw), ItemKind::Mail).unwrap();
+        let items = parse_items(&mail(&raw)).unwrap();
         assert_eq!(items[0].raw, raw);
     }
 
@@ -1075,7 +1277,7 @@ mod tests {
             source.replace("services/2006/types", "other"),
             format!("{source}{source}"),
         ] {
-            assert!(parse_items(&bad, ItemKind::Mail).is_err());
+            assert!(parse_items(&bad).is_err());
         }
     }
 

@@ -5,14 +5,17 @@
 //! matching rule with `stop_if_true = true` halts evaluation of lower-priority
 //! rules while recording `stopped_at_rule` for inspection.
 //!
-//! [`Evaluator`] combines stored cell and formula rules with in-memory
+//! [`Evaluator`] combines stored cell, formula and visual rules with in-memory
 //! [`RangeRule`]s. Reuse it across a sheet to share the recalculated snapshot
 //! and range statistics. Extra rules are never written to the XLSX package.
+//! SpreadsheetML visuals support two- and three-stop ARGB scales, ARGB bars
+//! and built-in icon sets with numeric, percent, percentile or min/max stops.
+//! Formula stops and extension markup are outside this profile.
 
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use roxmltree::Node;
 
@@ -33,7 +36,7 @@ use crate::xml::{attr_value, escape_attr, escape_text, leaf_text, MAIN_NS};
 /// Maximum conditional formatting rules per worksheet.
 pub const MAX_CF_RULES_PER_SHEET: usize = 2_048;
 
-/// Total cells in distinct rectangles supplied to an evaluator, including blanks.
+/// Total rectangle area in distinct range populations, including blanks.
 pub const MAX_RANGE_CELLS: usize = 1_000_000;
 
 /// Comparison operator for `cellIs` conditional formatting rules.
@@ -160,12 +163,16 @@ pub struct ConditionalFormatRule {
     pub priority: u32,
     /// When true and this rule matches, lower-priority rules are skipped.
     pub stop_if_true: bool,
-    /// Predicate definition.
+    /// Predicate definition. Imported visual rules apply to numeric cells
+    /// (`ISNUMBER` relative to the first range). See [`Self::visual_type`].
     pub kind: CfRuleKind,
     /// Differential style facets applied when matched.
     pub style: CfStyle,
     /// Optional `<dxfs>` index if imported from OOXML.
     pub(crate) dxf_id: Option<u32>,
+    // Visuals are independent of differential styles. Only the bounded
+    // SpreadsheetML parser constructs them, never from arbitrary XML strings.
+    visual: Option<VisualFormat>,
 }
 
 impl ConditionalFormatRule {
@@ -185,6 +192,18 @@ impl ConditionalFormatRule {
             kind,
             style,
             dxf_id: None,
+            visual: None,
+        }
+    }
+
+    /// SpreadsheetML visual type, if this rule draws a scale, bar or icon.
+    pub fn visual_type(&self) -> Option<&'static str> {
+        self.visual.as_ref().map(VisualFormat::xml_name)
+    }
+
+    fn numeric_predicate(anchor: CellAddr) -> CfRuleKind {
+        CfRuleKind::Expression {
+            formula: format!("ISNUMBER({anchor})"),
         }
     }
 
@@ -216,6 +235,9 @@ impl ConditionalFormatRule {
                     "conditionalFormatting sqref range is reversed".to_owned(),
                 ));
             }
+        }
+        if self.visual.is_some() && self.kind != Self::numeric_predicate(self.sqref[0].0) {
+            return Err(Error::Invalid("inconsistent visual rule predicate".into()));
         }
         match &self.kind {
             CfRuleKind::CellIs { operator, formulas } => {
@@ -420,6 +442,8 @@ fn gradient(low: Rgb, middle: Option<Rgb>, high: Rgb, ratio: f64) -> Rgb {
     Rgb::new(channel(r, red), channel(g, green), channel(b, blue))
 }
 
+type Rectangle = (CellAddr, CellAddr);
+
 struct RangeStats {
     sorted: Vec<f64>,
     bounds: (f64, f64),
@@ -427,19 +451,39 @@ struct RangeStats {
 }
 
 impl RangeStats {
-    // Only called for a finite candidate inside this rectangle, so the
+    fn cached<'a>(
+        ranges: &'a mut BTreeMap<&[Rectangle], Option<Self>>,
+        population: &[Rectangle],
+        wb: &Workbook,
+        sheet: usize,
+    ) -> Result<&'a Self> {
+        let slot = ranges
+            .get_mut(population)
+            .ok_or_else(|| Error::Invalid("unbudgeted conditional format range".into()))?;
+        Ok(match slot {
+            Some(cached) => cached,
+            None => slot.insert(Self::read(wb, sheet, population)?),
+        })
+    }
+
+    // Only called for a finite candidate inside these ranges, so the
     // population always contains at least the candidate.
-    fn read(wb: &Workbook, sheet: usize, (start, end): (CellAddr, CellAddr)) -> Result<Self> {
+    fn read(wb: &Workbook, sheet: usize, ranges: &[Rectangle]) -> Result<Self> {
         let mut sorted = Vec::new();
         let mut sum = CompensatedSum::default();
-        for row in start.row()..=end.row() {
-            for col in start.column()..=end.column() {
-                if let Some(n) = wb
-                    .effective_value(sheet, CellAddr::new(row, col)?)
-                    .and_then(numeric)
-                {
-                    sorted.push(n);
-                    sum.add(n);
+        // A multi-area sqref is one population, including each cell once.
+        let mut seen = BTreeSet::new();
+        for &(start, end) in ranges {
+            for row in start.row()..=end.row() {
+                for col in start.column()..=end.column() {
+                    let addr = CellAddr::new(row, col)?;
+                    if ranges.len() > 1 && !seen.insert(addr) {
+                        continue;
+                    }
+                    if let Some(n) = wb.effective_value(sheet, addr).and_then(numeric) {
+                        sorted.push(n);
+                        sum.add(n);
+                    }
                 }
             }
         }
@@ -525,27 +569,37 @@ fn cell_matches_rule(
                     return Ok(false)
                 }
                 None => {
-                    // Fallback to case-insensitive text equality for Equal/NotEqual,
-                    // evaluating formula operands (shifted to candidate cell) first.
-                    let first = match formulas.first() {
-                        Some(raw) => {
-                            let trimmed = raw.trim();
-                            if trimmed.starts_with('=') {
-                                let shifted = shift_for_rule_anchor(trimmed, &rule.sqref, addr);
-                                match eval::evaluate_formula_text(
-                                    workbook,
-                                    sheet_index,
-                                    Some(addr),
-                                    &shifted,
-                                )? {
-                                    CellValue::Error(_) => return Ok(false),
-                                    other => value_as_text(&other).to_lowercase(),
-                                }
-                            } else {
-                                trimmed.trim_matches('"').to_lowercase()
+                    if !matches!(operator, CfOperator::Equal | CfOperator::NotEqual) {
+                        return Ok(false);
+                    }
+                    let Some(raw) = formulas.first() else {
+                        return Ok(false);
+                    };
+                    // OOXML omits '='. Recognize references before shifting so
+                    // a shifted #REF! never becomes a literal for notEqual.
+                    let trimmed = raw.trim();
+                    let first = match eval::parse_formula(trimmed) {
+                        Ok(eval::Expr::Text(literal)) => literal.to_lowercase(),
+                        // Keep bare labels accepted by the in-memory API.
+                        Ok(eval::Expr::Name(_)) if !trimmed.starts_with('=') => {
+                            trimmed.to_lowercase()
+                        }
+                        Err(_) if trimmed.chars().all(|c| c.is_alphanumeric() || c == ' ') => {
+                            trimmed.to_lowercase()
+                        }
+                        Err(_) | Ok(eval::Expr::Error(_)) => return Ok(false),
+                        _ => {
+                            let shifted = shift_for_rule_anchor(trimmed, &rule.sqref, addr);
+                            match eval::evaluate_formula_text(
+                                workbook,
+                                sheet_index,
+                                Some(addr),
+                                &shifted,
+                            )? {
+                                CellValue::Error(_) => return Ok(false),
+                                other => value_as_text(&other).to_lowercase(),
                             }
                         }
-                        None => String::new(),
                     };
                     let text = value_as_text(value).to_lowercase();
                     return Ok(match operator {
@@ -643,7 +697,7 @@ pub struct Evaluator<'a> {
     workbook: Cow<'a, Workbook>,
     sheet: usize,
     rules: Vec<(u32, u32, RuleRef<'a>)>,
-    ranges: BTreeMap<(CellAddr, CellAddr), Option<RangeStats>>,
+    ranges: BTreeMap<&'a [Rectangle], Option<RangeStats>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -665,12 +719,25 @@ impl<'a> Evaluator<'a> {
             id = id.max(rule.id);
             rules.push((rule.priority, rule.id, RuleRef::Stored(rule)));
         }
-        let mut ranges = BTreeMap::new();
-        let mut remaining = MAX_RANGE_CELLS;
         for rule in extra {
             rule.validate()?;
-            if let std::collections::btree_map::Entry::Vacant(entry) = ranges.entry(rule.range) {
-                let (start, end) = rule.range;
+            id = id
+                .checked_add(1)
+                .ok_or_else(|| Error::LimitExceeded("conditional format rule id".into()))?;
+            rules.push((rule.priority, id, RuleRef::Range(rule)));
+        }
+        let mut ranges = BTreeMap::new();
+        let mut remaining = MAX_RANGE_CELLS;
+        let populations = stored
+            .iter()
+            .filter(|r| r.visual.is_some())
+            .map(|r| r.sqref.as_slice())
+            .chain(extra.iter().map(|r| std::slice::from_ref(&r.range)));
+        for population in populations {
+            if ranges.insert(population, None).is_some() {
+                continue;
+            }
+            for &(start, end) in population {
                 let span = |first: u32, last: u32| {
                     last.checked_sub(first)
                         .and_then(|n| n.checked_add(1))
@@ -683,12 +750,7 @@ impl<'a> Evaluator<'a> {
                     .checked_mul(cols)
                     .and_then(|cells| remaining.checked_sub(cells))
                     .ok_or_else(|| Error::LimitExceeded("conditional format range cells".into()))?;
-                entry.insert(None);
             }
-            id = id
-                .checked_add(1)
-                .ok_or_else(|| Error::LimitExceeded("conditional format rule id".into()))?;
-            rules.push((rule.priority, id, RuleRef::Range(rule)));
         }
         rules.sort_unstable_by_key(|(priority, id, _)| (*priority, *id));
         Ok(Self {
@@ -713,11 +775,23 @@ impl<'a> Evaluator<'a> {
         for &(priority, rule_id, ref source) in &self.rules {
             let (style, stop_if_true) = match source {
                 RuleRef::Stored(rule) => {
-                    if !rule.covers(addr) || !cell_matches_rule(wb, self.sheet, addr, value, rule)?
-                    {
+                    if !rule.covers(addr) {
                         continue;
                     }
-                    (rule.style.clone(), rule.stop_if_true)
+                    if let Some(visual) = &rule.visual {
+                        // The snapshot already contains the numeric predicate's input.
+                        let Some(n) = numeric(value) else { continue };
+                        let stats =
+                            RangeStats::cached(&mut self.ranges, &rule.sqref, wb, self.sheet)?;
+                        let mut style = rule.style.clone();
+                        visual.apply(n, stats, &mut style, &mut effective);
+                        (style, rule.stop_if_true)
+                    } else {
+                        if !cell_matches_rule(wb, self.sheet, addr, value, rule)? {
+                            continue;
+                        }
+                        (rule.style.clone(), rule.stop_if_true)
+                    }
                 }
                 RuleRef::Range(rule) => {
                     let (start, end) = rule.range;
@@ -727,14 +801,12 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     let Some(n) = numeric(value) else { continue };
+                    let population = std::slice::from_ref(&rule.range);
+                    let ranges = &mut self.ranges;
                     let sheet = self.sheet;
-                    let slot = self.ranges.entry(rule.range).or_default();
-                    let stats = move || -> Result<&RangeStats> {
-                        let cache = slot;
-                        Ok(match cache {
-                            Some(cached) => cached,
-                            None => cache.insert(RangeStats::read(wb, sheet, rule.range)?),
-                        })
+                    let stats = move || {
+                        let cache = ranges;
+                        RangeStats::cached(cache, population, wb, sheet)
                     };
                     let Some(style) = rule.apply(n, stats, &mut effective)? else {
                         continue;
@@ -830,6 +902,387 @@ pub(crate) fn evaluate_conditional_formatting(
     Evaluator::new(workbook, sheet_index, &[])?.evaluate(addr)
 }
 
+// SpreadsheetML visual rules use numeric stops, not differential fills.
+// Formula stops require dependency tracking and security checks in every
+// formula consumer, so only finite, non-formula thresholds are admitted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopValue {
+    Min,
+    Max,
+    Number(f64),
+    Percent(f64),
+    Percentile(f64),
+}
+
+// The only constructor for numeric stops rejects non-finite values.
+impl Eq for StopValue {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VisualStop {
+    value: StopValue,
+    inclusive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VisualKind {
+    ColorScale,
+    DataBar {
+        min_length: u8,
+        max_length: u8,
+        show_value: bool,
+    },
+    IconSet {
+        name: &'static str,
+        reverse: bool,
+        percent: bool,
+        show_value: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VisualFormat {
+    kind: VisualKind,
+    stops: Vec<VisualStop>,
+    // Keep the original alpha byte, even though the evaluator uses RGB.
+    colors: Vec<u32>,
+}
+
+fn invalid_visual() -> Error {
+    Error::Invalid("invalid conditional formatting visual".into())
+}
+
+fn check_visual_node(node: Node<'_, '_>, allowed: &[&str]) -> Result<()> {
+    if node.tag_name().namespace() != Some(MAIN_NS)
+        || node
+            .attributes()
+            .any(|a| a.namespace().is_some() || !allowed.contains(&a.name()))
+        || node
+            .children()
+            .any(|n| n.is_pi() || (n.is_text() && !n.text().unwrap_or_default().trim().is_empty()))
+    {
+        return Err(Error::Unsupported(
+            "unsupported conditional formatting markup".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn visual_bool(node: Node<'_, '_>, name: &str, default: bool) -> Result<bool> {
+    attr_value(node, name).map_or(Ok(default), |v| {
+        parse_xml_bool(v, "conditional formatting", name)
+    })
+}
+
+impl VisualStop {
+    fn parse(node: Node<'_, '_>) -> Result<Self> {
+        check_visual_node(node, &["type", "val", "gte"])?;
+        let kind = attr_value(node, "type").ok_or_else(invalid_visual)?;
+        let raw = attr_value(node, "val");
+        let value = match kind {
+            "min" | "max" if matches!(raw, None | Some("0")) => {
+                if kind == "min" {
+                    StopValue::Min
+                } else {
+                    StopValue::Max
+                }
+            }
+            "num" | "percent" | "percentile" => {
+                let n = raw
+                    .filter(|s| s.len() <= 64)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(invalid_visual)?;
+                if kind != "num" && !(0.0..=100.0).contains(&n) {
+                    return Err(invalid_visual());
+                }
+                match kind {
+                    "num" => StopValue::Number(n),
+                    "percent" => StopValue::Percent(n),
+                    _ => StopValue::Percentile(n),
+                }
+            }
+            _ => {
+                return Err(Error::Unsupported(
+                    "unsupported conditional formatting threshold".into(),
+                ))
+            }
+        };
+        Ok(Self {
+            value,
+            inclusive: visual_bool(node, "gte", true)?,
+        })
+    }
+
+    fn resolve(self, stats: &RangeStats) -> f64 {
+        let (lo, hi) = stats.bounds;
+        let interpolate = |a: f64, b: f64, t: f64| {
+            if (b - a).is_finite() {
+                a + (b - a) * t
+            } else {
+                a * (1.0 - t) + b * t
+            }
+        };
+        match self.value {
+            StopValue::Min => lo,
+            StopValue::Max => hi,
+            StopValue::Number(n) => n,
+            StopValue::Percent(p) => interpolate(lo, hi, p / 100.0),
+            StopValue::Percentile(p) => {
+                let pos = (stats.sorted.len() - 1) as f64 * (p / 100.0);
+                interpolate(
+                    stats.sorted[pos.floor() as usize],
+                    stats.sorted[pos.ceil() as usize],
+                    pos.fract(),
+                )
+            }
+        }
+    }
+
+    fn write(self, out: &mut String) {
+        let (kind, value) = match self.value {
+            StopValue::Min => ("min", None),
+            StopValue::Max => ("max", None),
+            StopValue::Number(n) => ("num", Some(n)),
+            StopValue::Percent(p) => ("percent", Some(p)),
+            StopValue::Percentile(p) => ("percentile", Some(p)),
+        };
+        out.push_str(&format!(r#"<cfvo type="{kind}""#));
+        if let Some(n) = value {
+            // Keep very small or large values within the import length bound.
+            let decimal = n.to_string();
+            if decimal.len() > 64 {
+                out.push_str(&format!(r#" val="{n:e}""#));
+            } else {
+                out.push_str(&format!(r#" val="{decimal}""#));
+            }
+        }
+        if !self.inclusive {
+            out.push_str(r#" gte="0""#);
+        }
+        out.push_str("/>");
+    }
+}
+
+impl VisualFormat {
+    fn xml_name(&self) -> &'static str {
+        match self.kind {
+            VisualKind::ColorScale => "colorScale",
+            VisualKind::DataBar { .. } => "dataBar",
+            VisualKind::IconSet { .. } => "iconSet",
+        }
+    }
+
+    fn parse(rule: Node<'_, '_>, name: &str) -> Result<Self> {
+        check_visual_node(rule, &["type", "priority", "stopIfTrue", "dxfId"])?;
+        let mut children = rule.children().filter(Node::is_element);
+        let node = children.next().ok_or_else(|| {
+            Error::Unsupported(format!(
+                "unsupported cfRule type {name:?} without visual content"
+            ))
+        })?;
+        if !node.has_tag_name((MAIN_NS, name)) || children.next().is_some() {
+            return Err(invalid_visual());
+        }
+        let kind = Self::parse_kind(node)?;
+        let mut stops = Vec::new();
+        let mut colors = Vec::new();
+        for item in node.children().filter(Node::is_element) {
+            if item.children().any(|n| n.is_element()) {
+                return Err(invalid_visual());
+            }
+            match item.tag_name().name() {
+                "cfvo" if colors.is_empty() && stops.len() < 5 => {
+                    stops.push(VisualStop::parse(item)?)
+                }
+                "color" if colors.len() < 3 => {
+                    check_visual_node(item, &["rgb"])?;
+                    let hex = attr_value(item, "rgb")
+                        .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or_else(invalid_visual)?;
+                    colors.push(u32::from_str_radix(hex, 16).map_err(|_| invalid_visual())?);
+                }
+                _ => return Err(invalid_visual()),
+            }
+        }
+        let valid = match &kind {
+            VisualKind::ColorScale => (2..=3).contains(&stops.len()) && colors.len() == stops.len(),
+            VisualKind::DataBar { .. } => stops.len() == 2 && colors.len() == 1,
+            VisualKind::IconSet { name, .. } => {
+                colors.is_empty() && stops.len() == usize::from(name.as_bytes()[0] - b'0')
+            }
+        };
+        if !valid
+            || stops
+                .windows(2)
+                .any(|pair| match (pair[0].value, pair[1].value) {
+                    (StopValue::Max, _) | (_, StopValue::Min) => true,
+                    (StopValue::Number(a), StopValue::Number(b))
+                    | (StopValue::Percent(a), StopValue::Percent(b))
+                    | (StopValue::Percentile(a), StopValue::Percentile(b)) => a >= b,
+                    _ => false,
+                })
+        {
+            return Err(invalid_visual());
+        }
+        Ok(Self {
+            kind,
+            stops,
+            colors,
+        })
+    }
+
+    fn parse_kind(node: Node<'_, '_>) -> Result<VisualKind> {
+        Ok(match node.tag_name().name() {
+            "colorScale" => {
+                check_visual_node(node, &[])?;
+                VisualKind::ColorScale
+            }
+            "dataBar" => {
+                check_visual_node(node, &["minLength", "maxLength", "showValue"])?;
+                let length = |attr, default| {
+                    attr_value(node, attr).map_or(Ok(default), |s| {
+                        s.parse::<u8>()
+                            .ok()
+                            .filter(|&n| n <= 100)
+                            .ok_or_else(invalid_visual)
+                    })
+                };
+                let min_length = length("minLength", 10)?;
+                let max_length = length("maxLength", 90)?;
+                if min_length > max_length {
+                    return Err(invalid_visual());
+                }
+                VisualKind::DataBar {
+                    min_length,
+                    max_length,
+                    show_value: visual_bool(node, "showValue", true)?,
+                }
+            }
+            "iconSet" => {
+                check_visual_node(node, &["iconSet", "showValue", "percent", "reverse"])?;
+                let name = attr_value(node, "iconSet").unwrap_or("3TrafficLights1");
+                const ICON_SETS: &[&str] = &[
+                    "3Arrows",
+                    "3ArrowsGray",
+                    "3Flags",
+                    "3TrafficLights1",
+                    "3TrafficLights2",
+                    "3Signs",
+                    "3Symbols",
+                    "3Symbols2",
+                    "4Arrows",
+                    "4ArrowsGray",
+                    "4RedToBlack",
+                    "4Rating",
+                    "4TrafficLights",
+                    "5Arrows",
+                    "5ArrowsGray",
+                    "5Rating",
+                    "5Quarters",
+                ];
+                let name = ICON_SETS
+                    .iter()
+                    .copied()
+                    .find(|&s| s == name)
+                    .ok_or_else(|| {
+                        Error::Unsupported("unsupported conditional formatting icon set".into())
+                    })?;
+                VisualKind::IconSet {
+                    name,
+                    reverse: visual_bool(node, "reverse", false)?,
+                    percent: visual_bool(node, "percent", true)?,
+                    show_value: visual_bool(node, "showValue", true)?,
+                }
+            }
+            _ => return Err(invalid_visual()),
+        })
+    }
+
+    fn write(&self, out: &mut String) {
+        let tag = self.xml_name();
+        out.push_str(&format!("<{tag}"));
+        match &self.kind {
+            VisualKind::ColorScale => {}
+            VisualKind::DataBar {
+                min_length,
+                max_length,
+                show_value,
+            } => out.push_str(&format!(
+                r#" minLength="{min_length}" maxLength="{max_length}" showValue="{}""#,
+                u8::from(*show_value)
+            )),
+            VisualKind::IconSet {
+                name,
+                reverse,
+                percent,
+                show_value,
+            } => out.push_str(&format!(
+                r#" iconSet="{name}" reverse="{}" percent="{}" showValue="{}""#,
+                u8::from(*reverse),
+                u8::from(*percent),
+                u8::from(*show_value)
+            )),
+        }
+        out.push('>');
+        for stop in &self.stops {
+            stop.write(out);
+        }
+        for color in &self.colors {
+            out.push_str(&format!(r#"<color rgb="{color:08X}"/>"#));
+        }
+        out.push_str(&format!("</{tag}>"));
+    }
+
+    fn apply(
+        &self,
+        n: f64,
+        stats: &RangeStats,
+        style: &mut CfStyle,
+        effective: &mut EffectiveFormat,
+    ) {
+        let color = |i: usize| {
+            let [_, r, g, b] = self.colors[i].to_be_bytes();
+            Rgb::new(r, g, b)
+        };
+        let stop = |i: usize| self.stops[i].resolve(stats);
+        match self.kind {
+            VisualKind::ColorScale => {
+                let i = usize::from(self.stops.len() == 3 && n > stop(1));
+                let ratio = normalized_ratio(n, (stop(i), stop(i + 1)));
+                style.fill_color = Some(gradient(color(i), None, color(i + 1), ratio));
+            }
+            VisualKind::DataBar {
+                min_length,
+                max_length,
+                ..
+            } => {
+                let fraction = normalized_ratio(n, (stop(0), stop(1)));
+                let ratio =
+                    (f64::from(min_length) + fraction * f64::from(max_length - min_length)) / 100.0;
+                effective.data_bar.get_or_insert(DataBar {
+                    color: color(0),
+                    ratio,
+                });
+            }
+            VisualKind::IconSet { reverse, .. } => {
+                let cutoffs = &self.stops[1..];
+                let index = cutoffs
+                    .iter()
+                    .take_while(|s| {
+                        let cutoff = s.resolve(stats);
+                        n > cutoff || (s.inclusive && n == cutoff)
+                    })
+                    .count();
+                effective.icon_index.get_or_insert(if reverse {
+                    cutoffs.len() - index
+                } else {
+                    index
+                });
+            }
+        }
+    }
+}
+
 /// Parse one `<conditionalFormatting sqref="...">` element, enforcing cumulative
 /// per-sheet rule and `sqref` rectangle bounds.
 pub(crate) fn parse_conditional_formatting(
@@ -880,23 +1333,29 @@ pub(crate) fn parse_conditional_formatting(
             ),
             None => None,
         };
+        let visual = match kind_attr {
+            "colorScale" | "dataBar" | "iconSet" => Some(VisualFormat::parse(child, kind_attr)?),
+            _ => None,
+        };
         let mut formulas = Vec::new();
-        for fnode in child.children().filter(Node::is_element) {
-            if fnode.tag_name().name() == "formula" {
+        if visual.is_none() {
+            for fnode in child.children().filter(Node::is_element) {
+                if !fnode.has_tag_name((MAIN_NS, "formula")) {
+                    return Err(Error::Unsupported(format!(
+                        "{part}: unsupported cfRule child <{}>",
+                        fnode.tag_name().name()
+                    )));
+                }
                 if formulas.len() >= 2 {
                     return Err(Error::Invalid(format!(
                         "{part}: cfRule contains more than 2 <formula> elements"
                     )));
                 }
                 formulas.push(leaf_text(fnode, part)?);
-            } else {
-                return Err(Error::Unsupported(format!(
-                    "{part}: unsupported cfRule child <{}>",
-                    fnode.tag_name().name()
-                )));
             }
         }
         let kind = match kind_attr {
+            _ if visual.is_some() => ConditionalFormatRule::numeric_predicate(sqref[0].0),
             "cellIs" => {
                 let operator = match attr_value(child, "operator") {
                     Some(v) => CfOperator::from_xml(v)?,
@@ -986,6 +1445,7 @@ pub(crate) fn parse_conditional_formatting(
             kind,
             style: CfStyle::default(),
             dxf_id,
+            visual,
         };
         rule.validate()?;
         rules.push(rule);
@@ -1013,9 +1473,10 @@ pub(crate) fn serialize_conditional_formatting(rules: &[ConditionalFormatRule]) 
                 None,
                 formulas.iter().map(String::as_str).collect(),
             ),
-            CfRuleKind::Expression { formula } => {
-                ("expression", None, None, vec![formula.as_str()])
-            }
+            CfRuleKind::Expression { formula } => match rule.visual_type() {
+                Some(name) => (name, None, None, vec![]),
+                None => ("expression", None, None, vec![formula.as_str()]),
+            },
             CfRuleKind::ContainsText { text } => {
                 ("containsText", None, Some(text.as_str()), vec![])
             }
@@ -1041,7 +1502,11 @@ pub(crate) fn serialize_conditional_formatting(rules: &[ConditionalFormatRule]) 
         if let Some(t) = text {
             out.push_str(&format!(" text=\"{}\"", escape_attr(t)));
         }
-        if formulas.is_empty() {
+        if let Some(visual) = &rule.visual {
+            out.push('>');
+            visual.write(&mut out);
+            out.push_str("</cfRule>");
+        } else if formulas.is_empty() {
             out.push_str("/>");
         } else {
             out.push('>');
@@ -1074,6 +1539,9 @@ pub(crate) fn apply_grid_edit_to_cf(
         }
         if !rule.sqref.is_empty() {
             match &mut rule.kind {
+                kind if rule.visual.is_some() => {
+                    *kind = ConditionalFormatRule::numeric_predicate(rule.sqref[0].0);
+                }
                 CfRuleKind::Expression { formula } => {
                     *formula = translate_rule_formula_for_grid_edit(
                         formula,
@@ -1130,6 +1598,147 @@ mod tests {
             wb.set_cell_value(0, CellAddr::new(row, 1)?, CellValue::Number(value))?;
         }
         Ok(wb)
+    }
+
+    fn imported(sqref: &str, body: &str) -> Result<Vec<ConditionalFormatRule>> {
+        let xml = format!(
+            r#"<conditionalFormatting xmlns="{MAIN_NS}" sqref="{sqref}">{body}</conditionalFormatting>"#
+        );
+        let doc = parse_xml(&xml, "test")?;
+        parse_conditional_formatting(doc.root_element(), "test", &mut 1, 0, &mut 0)
+    }
+
+    #[test]
+    fn imported_text_operands_shift_references_but_keep_quoted_literals() -> Result<()> {
+        let mut wb = Workbook::new();
+        for (cell, text) in [
+            ("A1", "Approved"),
+            ("B1", "approved"),
+            ("A2", "Approved"),
+            ("B2", "Pending"),
+            ("A3", "$B$1"),
+        ] {
+            wb.set_cell_value(0, a1(cell), CellValue::Text(text.into()))?;
+        }
+        wb.set_formula(0, a1("C1"), "=1/0")?;
+        for (formula, operator, matched) in [
+            ("$B$1", "equal", [true, true, false]),
+            ("B1", "equal", [true, false, false]),
+            ("$B1", "notEqual", [false, true, true]),
+            ("=B1", "equal", [true, false, false]),
+            (r#""$B$1""#, "equal", [false, false, true]),
+            ("$C$1", "notEqual", [false; 3]),
+        ] {
+            wb.clear_conditional_formats(0)?;
+            let body = format!(
+                r#"<cfRule type="cellIs" priority="1" operator="{operator}"><formula>{formula}</formula></cfRule>"#
+            );
+            for mut rule in imported("A1:A3", &body)? {
+                rule.style.bold = Some(true);
+                wb.add_conditional_format(0, rule)?;
+            }
+            let reopened = Workbook::from_bytes(&wb.to_bytes()?)?;
+            for (cell, expected) in ["A1", "A2", "A3"].into_iter().zip(matched) {
+                let result = reopened.evaluate_conditional_formatting(0, a1(cell))?;
+                assert_eq!(
+                    result.resolved_style.bold,
+                    expected.then_some(true),
+                    "{formula} at {cell}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    const SCALE: &str = r#"<cfRule type="colorScale" priority="1"><colorScale>
+        <cfvo type="min" val="0"/><cfvo type="max"/>
+        <color rgb="FFFF0000"/><color rgb="000000FF"/>
+    </colorScale></cfRule>"#;
+
+    #[test]
+    fn visual_rules_survive_xlsx_and_share_a_numeric_population() -> Result<()> {
+        let mut wb = numbers(&[0.0, 5.0, 10.0])?;
+        let body = format!(
+            r#"{SCALE}
+            <cfRule type="dataBar" priority="2"><dataBar showValue="0" minLength="0" maxLength="80">
+                <cfvo type="num" val="0"/><cfvo type="max"/><color rgb="FF00FF00"/>
+            </dataBar></cfRule>
+            <cfRule type="iconSet" priority="3"><iconSet iconSet="3Arrows" reverse="1">
+                <cfvo type="percent" val="0"/><cfvo type="percent" val="50" gte="0"/>
+                <cfvo type="percent" val="75"/>
+            </iconSet></cfRule>"#
+        );
+        for rule in imported("A1:A10", &body)? {
+            wb.add_conditional_format(0, rule)?;
+        }
+        wb.insert_rows(0, 1, 1)?;
+        let reopened = Workbook::from_bytes(&wb.to_bytes()?)?;
+        let rules = reopened.conditional_formats(0);
+        assert_eq!(rules, wb.conditional_formats(0));
+        assert_eq!(rules[0].sqref, [(a1("A2"), a1("A11"))]);
+        let xml = serialize_conditional_formatting(rules);
+        assert!(xml.contains(r#"<color rgb="000000FF"/>"#));
+        assert!(xml.contains(r#"iconSet="3Arrows""#));
+        assert!(!xml.contains("<formula>"));
+        let mut evaluator = Evaluator::new(&reopened, 0, &[])?;
+        assert_eq!(evaluator.ranges.len(), 1);
+        let mid = evaluator.evaluate(a1("A3"))?;
+        assert_eq!(mid.resolved_style.fill_color, Some(Rgb::new(128, 0, 128)));
+        assert_eq!(
+            mid.data_bar,
+            Some(DataBar {
+                color: Rgb::new(0, 255, 0),
+                ratio: 0.4
+            })
+        );
+        assert_eq!(mid.icon_index, Some(2));
+        assert_eq!(evaluator.evaluate(a1("A4"))?.icon_index, Some(0));
+        assert!(evaluator.evaluate(a1("A5"))?.matched_rules.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_areas_count_once_for_percentiles_and_charge_the_scan_budget() -> Result<()> {
+        let mut wb = numbers(&[0.0, 1.0, 10.0])?;
+        let scale = SCALE
+            .replace(
+                r#"<cfvo type="max"/>"#,
+                r#"<cfvo type="percentile" val="50"/><cfvo type="max"/>"#,
+            )
+            .replace(
+                r#"<color rgb="000000FF"/>"#,
+                r#"<color rgb="FF00FF00"/><color rgb="000000FF"/>"#,
+            );
+        for rule in imported("A1:A3 A3", &scale)? {
+            wb.add_conditional_format(0, rule)?;
+        }
+        let middle = wb.evaluate_conditional_formatting(0, a1("A2"))?;
+        assert_eq!(middle.resolved_style.fill_color, Some(Rgb::new(0, 255, 0)));
+        let mut extra = range_rule(RangeRuleKind::AboveAverage);
+        extra.range = (a1("B1"), a1("B1000000"));
+        assert!(matches!(
+            Evaluator::new(&wb, 0, &[extra]),
+            Err(Error::LimitExceeded(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_or_unsupported_visual_rules_are_never_dropped() {
+        for body in [
+            r#"<cfRule type="colorScale" priority="1"/>"#.to_owned(),
+            SCALE.replace("<colorScale>", r#"<colorScale xmlns="other">"#),
+            SCALE.replace("type=\"colorScale\"", "type=\"dataBar\""),
+            SCALE.replace("FFFF0000", "XXFF0000"),
+            SCALE.replace("<cfvo type=\"max\"/>", ""),
+            SCALE.replace("type=\"min\"", "type=\"formula\""),
+            SCALE.replace("type=\"min\" val=\"0\"", "type=\"num\" val=\"NaN\""),
+            SCALE.replace("</cfRule>", "<formula>1</formula></cfRule>"),
+            SCALE.replace("</colorScale>", "<extLst/></colorScale>"),
+            r#"<cfRule type="iconSet" priority="1"><iconSet><cfvo type="num" val="1"/></iconSet></cfRule>"#.to_owned(),
+        ] {
+            assert!(imported("A1:A10", &body).is_err(), "{body}");
+        }
     }
 
     #[test]
@@ -1416,6 +2025,7 @@ mod tests {
             },
             style: CfStyle::default(),
             dxf_id: Some(0),
+            visual: None,
         };
         let xml = serialize_conditional_formatting(std::slice::from_ref(&rule));
         let wrapped = format!("<root xmlns=\"{MAIN_NS}\">{xml}</root>");

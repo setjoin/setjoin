@@ -3,9 +3,11 @@
 //! This projection neither admits edits nor writes a merged presentation.
 //!
 //! Slides and masters use presentation IDs, top-level objects use slide-local
-//! IDs, and media use OPC part names. Groups, notes pages, transitions and
-//! master definitions are each atomic. Layout/theme definitions, sections,
-//! document metadata and rendering are outside this comparison.
+//! IDs, and media use OPC part names. Internal slide links follow presentation
+//! IDs. Chart XML and embedded workbooks contribute to the referring object's
+//! fingerprint. Groups, notes pages, transitions and master definitions are
+//! each atomic. Layout/theme definitions, sections, document metadata and
+//! rendering are outside this comparison.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +17,9 @@ use sha2::{Digest, Sha256};
 
 use crate::archive::{read_archive, Entries};
 use crate::model::{ro, RT_SLIDE, RT_SLIDE_LAYOUT, RT_SLIDE_MASTER, RT_THEME};
-use crate::ooxml::{child, is_el, parse_xml, part_text, MC_NS, PKG_REL_NS, PM_NS, R_NS};
+use crate::ooxml::{
+    child, is_el, parse_xml, part_bytes, part_text, MC_NS, PKG_REL_NS, PM_NS, R_NS,
+};
 use crate::{ObjectId, ReadOnlyCode, ReadOnlyReason, SlideId};
 
 pub const MAX_SLIDES: usize = 1_000;
@@ -302,6 +306,10 @@ pub fn detect_conflicts(base: &Deck, ours: &Deck, theirs: &Deck) -> Vec<Conflict
 }
 
 const PRESENTATION: &str = "ppt/presentation.xml";
+const CHART_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+const RT_CHART: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+const RT_PACKAGE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package";
 const NOTES: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
 
@@ -416,29 +424,74 @@ fn binding<'a>(rels: &'a Relations, kind: &str) -> Result<Option<&'a str>> {
     Ok(part)
 }
 
-struct DeckBudget {
+struct DeckReader<'a> {
+    entries: &'a Entries,
+    slide_ids: BTreeMap<String, SlideId>,
+    charts: BTreeMap<String, Fingerprint>,
+    workbooks: BTreeMap<String, Fingerprint>,
     drawings_left: usize,
     hash_bytes_left: usize,
 }
 
-impl DeckBudget {
+impl<'a> DeckReader<'a> {
+    fn new(entries: &'a Entries) -> Self {
+        Self {
+            entries,
+            slide_ids: BTreeMap::new(),
+            charts: BTreeMap::new(),
+            workbooks: BTreeMap::new(),
+            drawings_left: MAX_ELEMENTS,
+            hash_bytes_left: MAX_HASHED_BYTES,
+        }
+    }
+
     // Each part has an independent digest but spends the same deck allowance.
-    fn start_hash(&mut self) -> PartHash<'_> {
+    fn start_hash(&mut self) -> PartHash<'_, 'a> {
         PartHash {
             digest: Sha256::new(),
-            remaining: &mut self.hash_bytes_left,
+            reader: self,
         }
+    }
+
+    fn chart(&mut self, part: &str) -> Result<Fingerprint> {
+        if let Some(&digest) = self.charts.get(part) {
+            return Ok(digest);
+        }
+        let doc = xml(self.entries, part, CHART_NS, "chartSpace")?;
+        let links = relations(self.entries, part)?;
+        // A chart may reference an embedded package, never another chart.
+        // Reject cycles before descending into the chart's XML.
+        if links.values().any(|rel| rel.kind == RT_CHART) {
+            return Err(invalid());
+        }
+        let digest = fingerprint(doc.root_element(), &links, self)?;
+        self.charts.insert(part.to_owned(), digest);
+        Ok(digest)
+    }
+
+    fn workbook(&mut self, part: &str) -> Result<Fingerprint> {
+        if let Some(&digest) = self.workbooks.get(part) {
+            return Ok(digest);
+        }
+        // Only the outer OPC part is read. Never unpack a nested archive.
+        let bytes = part_bytes(self.entries, part)?;
+        let mut hash = self.start_hash();
+        hash.update(bytes)?;
+        let digest = hash.finish();
+        self.workbooks.insert(part.to_owned(), digest);
+        Ok(digest)
     }
 }
 
-struct PartHash<'a> {
+struct PartHash<'a, 'input> {
     digest: Sha256,
-    remaining: &'a mut usize,
+    reader: &'a mut DeckReader<'input>,
 }
 
-impl PartHash<'_> {
+impl PartHash<'_, '_> {
     fn update(&mut self, bytes: &[u8]) -> Result<()> {
-        *self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(limit)?;
+        let remaining = &mut self.reader.hash_bytes_left;
+        *remaining = remaining.checked_sub(bytes.len()).ok_or_else(limit)?;
         self.digest.update(bytes);
         Ok(())
     }
@@ -450,13 +503,27 @@ impl PartHash<'_> {
         self.update(value.as_bytes())
     }
 
+    fn relationship(&mut self, rel: &Relationship) -> Result<()> {
+        self.token(&rel.kind)?;
+        if rel.kind == RT_SLIDE {
+            let id = self.reader.slide_ids.get(&rel.part).ok_or_else(invalid)?;
+            return self.update(&id.get().to_be_bytes());
+        }
+        self.token(&rel.part)?;
+        if rel.kind == RT_CHART {
+            let digest = self.reader.chart(&rel.part)?;
+            self.update(&digest)?;
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Fingerprint {
         self.digest.finalize().into()
     }
 }
 
 fn hash_xml(
-    hash: &mut PartHash<'_>,
+    hash: &mut PartHash<'_, '_>,
     node: Node<'_, '_>,
     rels: &Relations,
     skip: &BTreeSet<u32>,
@@ -483,12 +550,19 @@ fn hash_xml(
         hash.token(attr.namespace().unwrap_or_default())?;
         hash.token(attr.name())?;
         if attr.namespace() == Some(R_NS) && !attr.value().is_empty() {
-            let rel = rels.get(attr.value()).ok_or_else(invalid)?;
-            hash.token(&rel.kind)?;
-            hash.token(&rel.part)?;
+            hash.relationship(rels.get(attr.value()).ok_or_else(invalid)?)?;
         } else {
             hash.token(attr.value())?;
         }
+    }
+    if is_el(node, CHART_NS, "externalData") {
+        let workbook = node
+            .attribute((R_NS, "id"))
+            .and_then(|rid| rels.get(rid))
+            .filter(|rel| rel.kind == RT_PACKAGE)
+            .ok_or_else(invalid)?;
+        let digest = hash.reader.workbook(&workbook.part)?;
+        hash.update(&digest)?;
     }
     for item in node.children() {
         if item.is_element() {
@@ -506,9 +580,9 @@ fn hash_xml(
 fn fingerprint(
     node: Node<'_, '_>,
     rels: &Relations,
-    budget: &mut DeckBudget,
+    reader: &mut DeckReader<'_>,
 ) -> Result<Fingerprint> {
-    let mut hash = budget.start_hash();
+    let mut hash = reader.start_hash();
     hash_xml(&mut hash, node, rels, &BTreeSet::new())?;
     Ok(hash.finish())
 }
@@ -537,15 +611,15 @@ fn unique_child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<Node<'
 }
 
 fn read_slide(
-    entries: &Entries,
+    reader: &mut DeckReader<'_>,
     part: &str,
     id: SlideId,
-    budget: &mut DeckBudget,
     used: &mut BTreeSet<String>,
 ) -> Result<Slide> {
+    let entries = reader.entries;
     let doc = xml(entries, part, PM_NS, "sld")?;
     let root = doc.root_element();
-    if count_drawings(root, &mut budget.drawings_left)? > MAX_ELEMENTS_PER_SLIDE {
+    if count_drawings(root, &mut reader.drawings_left)? > MAX_ELEMENTS_PER_SLIDE {
         return Err(limit());
     }
     let rels = relations(entries, part)?;
@@ -561,7 +635,7 @@ fn read_slide(
         let key = Target::Element(id, object_id);
         if slide
             .parts
-            .insert(key, fingerprint(object, &rels, budget)?)
+            .insert(key, fingerprint(object, &rels, reader)?)
             .is_some()
         {
             return Err(invalid());
@@ -576,7 +650,7 @@ fn read_slide(
         {
             if slide
                 .parts
-                .insert(Target::Transition(id), fingerprint(n, &rels, budget)?)
+                .insert(Target::Transition(id), fingerprint(n, &rels, reader)?)
                 .is_some()
             {
                 return Err(invalid());
@@ -589,11 +663,11 @@ fn read_slide(
             return Err(invalid());
         }
         let page = xml(entries, notes, PM_NS, "notes")?;
-        count_drawings(page.root_element(), &mut budget.drawings_left)?;
-        let digest = fingerprint(page.root_element(), &relations(entries, notes)?, budget)?;
+        count_drawings(page.root_element(), &mut reader.drawings_left)?;
+        let digest = fingerprint(page.root_element(), &relations(entries, notes)?, reader)?;
         slide.parts.insert(Target::SpeakerNotes(id), digest);
     }
-    let mut hash = budget.start_hash();
+    let mut hash = reader.start_hash();
     hash_xml(&mut hash, root, &rels, &skip)?;
     hash.token(binding(&rels, RT_SLIDE_LAYOUT)?.unwrap_or_default())?;
     slide.parts.insert(Target::Slide(id), hash.finish());
@@ -611,10 +685,10 @@ impl Deck {
         let rels = relations(&entries, PRESENTATION)?;
         let mut deck = Self::default();
         let mut used = BTreeSet::new();
-        let mut budget = DeckBudget {
-            drawings_left: MAX_ELEMENTS,
-            hash_bytes_left: MAX_HASHED_BYTES,
-        };
+        let mut reader = DeckReader::new(&entries);
+        // Index all destinations first, including forward links from masters
+        // or earlier slides. A link never needs to traverse the target slide.
+        let mut listed = Vec::new();
         for (list, item, kind) in [
             ("sldMasterIdLst", "sldMasterId", RT_SLIDE_MASTER),
             ("sldIdLst", "sldId", RT_SLIDE),
@@ -648,33 +722,39 @@ impl Deck {
                     return Err(invalid());
                 }
                 if kind == RT_SLIDE {
-                    let id = SlideId(id);
-                    let slide = read_slide(&entries, &rel.part, id, &mut budget, &mut used)?;
-                    if deck.slides.insert(id, slide).is_some() {
-                        return Err(invalid());
-                    }
-                    deck.order.push(id);
-                } else {
-                    let master = xml(&entries, &rel.part, PM_NS, "sldMaster")?;
-                    count_drawings(master.root_element(), &mut budget.drawings_left)?;
-                    let links = relations(&entries, &rel.part)?;
-                    let mut hash = budget.start_hash();
-                    hash_xml(&mut hash, master.root_element(), &links, &BTreeSet::new())?;
-                    hash.token(binding(&links, RT_THEME)?.unwrap_or_default())?;
-                    if deck
-                        .shared
-                        .insert(Target::Master(id), hash.finish())
-                        .is_some()
-                    {
-                        return Err(invalid());
-                    }
-                    deck.master_order.push(id);
+                    reader.slide_ids.insert(rel.part.clone(), SlideId(id));
                 }
+                listed.push((id, rel));
+            }
+        }
+        for (id, rel) in listed {
+            if rel.kind == RT_SLIDE {
+                let id = SlideId(id);
+                let slide = read_slide(&mut reader, &rel.part, id, &mut used)?;
+                if deck.slides.insert(id, slide).is_some() {
+                    return Err(invalid());
+                }
+                deck.order.push(id);
+            } else {
+                let master = xml(&entries, &rel.part, PM_NS, "sldMaster")?;
+                count_drawings(master.root_element(), &mut reader.drawings_left)?;
+                let links = relations(&entries, &rel.part)?;
+                let mut hash = reader.start_hash();
+                hash_xml(&mut hash, master.root_element(), &links, &BTreeSet::new())?;
+                hash.token(binding(&links, RT_THEME)?.unwrap_or_default())?;
+                if deck
+                    .shared
+                    .insert(Target::Master(id), hash.finish())
+                    .is_some()
+                {
+                    return Err(invalid());
+                }
+                deck.master_order.push(id);
             }
         }
         for (part, data) in &entries {
             if part.starts_with("ppt/media/") && !part.ends_with(".rels") {
-                let mut hash = budget.start_hash();
+                let mut hash = reader.start_hash();
                 hash.update(data)?;
                 deck.shared
                     .insert(Target::Media(part.clone()), hash.finish());
@@ -698,6 +778,10 @@ mod tests {
     const SLIDE: &str = "ppt/slides/slide1.xml";
     const RELS: &str = "ppt/slides/_rels/slide1.xml.rels";
     const MEDIA: &str = "ppt/media/image1.png";
+    const CHART: &str = "ppt/charts/chart1.xml";
+    const CHART_RELS: &str = "ppt/charts/_rels/chart1.xml.rels";
+    const WORKBOOK: &str = "ppt/embeddings/data.xlsx";
+    const FRAME: Target = Target::Element(FIRST, ObjectId(5));
     const PAGE: &str = "ppt/notesSlides/notesSlide7.xml";
     const TITLE: Target = Target::Element(FIRST, ObjectId(2));
     const MASTER: Target = Target::Master(2147483648);
@@ -749,6 +833,156 @@ mod tests {
             &format!("\n<q:cNvPr xmlns:q=\"{PM_NS}\" name=\"Title 1\" id=\"2\"></q:cNvPr>"),
         );
         assert_eq!(diff_decks(&base, &deck(&f)), DeckDiff::default());
+    }
+
+    #[test]
+    fn slide_jump_follows_the_listed_id_across_part_swaps() {
+        let mut f = ordered(&[256, 257, 258]);
+        f.replace(
+            SLIDE,
+            r#"<p:cNvPr id="2" name="Title 1"/>"#,
+            r#"<p:cNvPr id="2" name="Title 1"><a:hlinkClick r:id="jump" action="ppaction://hlinksldjump"/></p:cNvPr>"#,
+        );
+        f.replace(
+            RELS,
+            "</Relationships>",
+            &format!(
+                r#"<Relationship Id="jump" Type="{RT_SLIDE}" Target="slide2.xml"/></Relationships>"#
+            ),
+        );
+        let base = deck(&f);
+        let second = "ppt/slides/slide2.xml";
+        let third = "ppt/slides/slide3.xml";
+        let old_second = f.text(second);
+        f.set(second, f.text(third));
+        f.set(third, old_second);
+        f.replace(PRESENTATION_RELS_PART, "slide2.xml", "swap.xml");
+        f.replace(PRESENTATION_RELS_PART, "slide3.xml", "slide2.xml");
+        f.replace(PRESENTATION_RELS_PART, "swap.xml", "slide3.xml");
+        assert_eq!(
+            diff_decks(&base, &deck(&f)),
+            DeckDiff {
+                changes: BTreeMap::from([(TITLE, Change::Modified)]),
+                reordered: BTreeMap::new(),
+            }
+        );
+
+        f.replace(RELS, "slide2.xml", "slide3.xml");
+        assert_eq!(deck(&f), base);
+        // The fourth part exists in the archive but has no listed slide ID.
+        f.replace(RELS, "slide3.xml", "slide4.xml");
+        assert_eq!(Deck::from_pptx(&f.bytes()).unwrap_err(), invalid());
+    }
+
+    fn chart_fixture(value: u32) -> Fixture {
+        let mut f = ordered(&[256]);
+        f.replace(
+            SLIDE,
+            "</p:spTree>",
+            &format!(
+                r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="5" name="Chart"/></p:nvGraphicFramePr>
+                <a:graphic><a:graphicData uri="{CHART_NS}"><c:chart xmlns:c="{CHART_NS}" r:id="plot"/>
+                </a:graphicData></a:graphic></p:graphicFrame></p:spTree>"#
+            ),
+        );
+        f.replace(
+            RELS,
+            "</Relationships>",
+            &format!(
+                r#"<Relationship Id="plot" Type="{RT_CHART}" Target="../charts/chart1.xml"/></Relationships>"#
+            ),
+        );
+        f.set(
+            CHART,
+            format!(
+                r#"<c:chartSpace xmlns:c="{CHART_NS}" xmlns:r="{R_NS}">
+                <c:chart><c:plotArea><c:barChart><c:ser><c:val><c:numRef>
+                <c:numCache><c:pt idx="0"><c:v>{value}</c:v></c:pt></c:numCache>
+                </c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart>
+                <c:externalData r:id="book"/></c:chartSpace>"#
+            ),
+        );
+        f.set(
+            CHART_RELS,
+            format!(
+                r#"<Relationships xmlns="{PKG_REL_NS}">
+                <Relationship Id="book" Type="{RT_PACKAGE}" Target="../embeddings/data.xlsx"/>
+                </Relationships>"#
+            ),
+        );
+        f.set(WORKBOOK, b"original".as_slice());
+        f
+    }
+
+    #[test]
+    fn chart_cache_and_workbook_edits_belong_to_the_frame() {
+        let mut f = chart_fixture(10);
+        let base = deck(&f);
+        let ours = deck(&chart_fixture(20));
+        let theirs = deck(&chart_fixture(30));
+        let expected = DeckDiff {
+            changes: BTreeMap::from([(FRAME, Change::Modified)]),
+            reordered: BTreeMap::new(),
+        };
+        assert_eq!(diff_decks(&base, &ours), expected);
+        assert_eq!(
+            detect_conflicts(&base, &ours, &theirs),
+            [Conflict {
+                target: FRAME,
+                kind: ConflictKind::ModifyModify,
+            }]
+        );
+        assert!(detect_conflicts(&base, &ours, &ours).is_empty());
+
+        f.replace(CHART, r#"r:id="book""#, r#"r:id="renumbered""#);
+        f.replace(CHART_RELS, r#"Id="book""#, r#"Id="renumbered""#);
+        f.replace(CHART, "<c:pt ", "\n    <c:pt ");
+        assert_eq!(deck(&f), base);
+        f.set(WORKBOOK, b"edited".as_slice());
+        assert_eq!(diff_decks(&base, &deck(&f)), expected);
+    }
+
+    #[test]
+    fn shared_chart_payloads_spend_the_deck_budget_once() {
+        let f = chart_fixture(10);
+        let mut reader = DeckReader::new(&f.entries);
+        let digest = reader.chart(CHART).unwrap();
+        let cost = MAX_HASHED_BYTES - reader.hash_bytes_left;
+        assert!(cost > f.entries[WORKBOOK].len());
+
+        let mut short = DeckReader::new(&f.entries);
+        short.hash_bytes_left = cost - 1;
+        assert_eq!(short.chart(CHART).unwrap_err(), limit());
+
+        reader.hash_bytes_left = 0;
+        assert_eq!(reader.chart(CHART).unwrap(), digest);
+        assert_eq!(
+            reader.workbook(WORKBOOK).unwrap(),
+            Fingerprint::from(Sha256::digest(b"original"))
+        );
+    }
+
+    #[test]
+    fn chart_relationships_fail_closed() {
+        let mut f = chart_fixture(10);
+        f.entries.remove(WORKBOOK);
+        assert_eq!(
+            Deck::from_pptx(&f.bytes()).unwrap_err().code,
+            ReadOnlyCode::BrokenRelationship
+        );
+        f.replace(
+            CHART_RELS,
+            r#"Id="book""#,
+            r#"Id="book" TargetMode="External""#,
+        );
+        assert_eq!(
+            Deck::from_pptx(&f.bytes()).unwrap_err().code,
+            ReadOnlyCode::ExternalRelationship
+        );
+        let mut cycle = chart_fixture(10);
+        cycle.replace(CHART_RELS, RT_PACKAGE, RT_CHART);
+        cycle.replace(CHART_RELS, "../embeddings/data.xlsx", "chart1.xml");
+        assert_eq!(Deck::from_pptx(&cycle.bytes()).unwrap_err(), invalid());
     }
 
     #[test]
@@ -996,15 +1230,14 @@ mod tests {
         let expanded = R_NS.len() + rel.kind.len() + rel.part.len();
         let exact = 4 + 10 * 8 + "a".len() + "id".len() + "embed".len() + 2 * expanded;
         let rels = Relations::from([("x".into(), rel)]);
-        let mut budget = DeckBudget {
-            drawings_left: 0,
-            hash_bytes_left: exact,
-        };
-        fingerprint(doc.root_element(), &rels, &mut budget).unwrap();
-        assert_eq!(budget.hash_bytes_left, 0);
-        budget.hash_bytes_left = exact - 1;
+        let entries = Entries::new();
+        let mut reader = DeckReader::new(&entries);
+        reader.hash_bytes_left = exact;
+        fingerprint(doc.root_element(), &rels, &mut reader).unwrap();
+        assert_eq!(reader.hash_bytes_left, 0);
+        reader.hash_bytes_left = exact - 1;
         assert_eq!(
-            fingerprint(doc.root_element(), &rels, &mut budget)
+            fingerprint(doc.root_element(), &rels, &mut reader)
                 .unwrap_err()
                 .code,
             ReadOnlyCode::LimitExceeded
@@ -1032,12 +1265,10 @@ mod tests {
         let mut f = ordered(&[256]);
         f.set(SLIDE, objects(MAX_ELEMENTS_PER_SLIDE));
         assert_eq!(deck(&f).slides[&FIRST].order.len(), MAX_ELEMENTS_PER_SLIDE);
-        let mut budget = DeckBudget {
-            drawings_left: MAX_ELEMENTS_PER_SLIDE - 1,
-            hash_bytes_left: MAX_HASHED_BYTES,
-        };
+        let mut reader = DeckReader::new(&f.entries);
+        reader.drawings_left = MAX_ELEMENTS_PER_SLIDE - 1;
         assert_eq!(
-            read_slide(&f.entries, SLIDE, FIRST, &mut budget, &mut BTreeSet::new())
+            read_slide(&mut reader, SLIDE, FIRST, &mut BTreeSet::new())
                 .unwrap_err()
                 .code,
             ReadOnlyCode::LimitExceeded

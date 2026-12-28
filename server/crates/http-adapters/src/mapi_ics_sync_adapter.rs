@@ -15,12 +15,13 @@ use setjoin_contracts::{
 use setjoin_http_wire::{
     input::read_body,
     mapi_ics_sync_state::{
-        CounterRange, Delta, Error, OstChange, OstOperation, SyncScope, SyncState, WatermarkError,
+        ConflictKind, CounterRange, Delta, Error, MessageId, OstChange, OstOperation, SyncScope,
+        SyncState, WatermarkError,
     },
-    mapi_notification::{Event, Properties},
+    mapi_notification::{Event, Location, Properties},
     mapi_rop::{MAX_BUFFER_SIZE, MAX_ROPS},
 };
-use std::future::Future;
+use std::{future::Future, num::NonZeroU64};
 
 const MEDIA_TYPE: &str = "application/octet-stream";
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -84,7 +85,9 @@ pub struct OstUpload<'a> {
 impl OstUpload<'_> {
     fn has_mutations(&self) -> bool {
         // A matching offline delete of an already removed target is a no-op.
-        self.changes.iter().any(|change| change.current_key.is_some())
+        self.changes
+            .iter()
+            .any(|change| change.current_key.is_some())
     }
 }
 
@@ -101,7 +104,16 @@ pub struct Page {
     pub more: bool,
 }
 
-/// Local continuation only. A successful replay has no delivery or push.
+/// Both endpoints come from the same durable upload transaction. The
+/// request checkpoint is never a source of history for reconstructing a delta.
+pub struct UndeliveredUpload {
+    pub previous: SyncState,
+    pub committed: SyncState,
+    pub more: bool,
+}
+
+/// Local continuation only. A current download cursor is idle. Retrying an
+/// undelivered upload repeats delivery without another commit or push.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncReceipt {
     pub checkpoint: Vec<u8>,
@@ -120,6 +132,7 @@ pub struct SyncCommit<'a> {
     pub floor: &'a SyncState,
     pub snapshot: &'a SyncState,
     pub upload: Option<OstUpload<'a>>,
+    pub more: bool,
     limit: usize,
 }
 
@@ -128,7 +141,9 @@ impl SyncCommit<'_> {
     /// mutation must extend the remote page, including any sparse CN holes.
     pub fn prepare(&self, successor: SyncState) -> Result<PendingSync, HostError> {
         if self.upload.as_ref().is_some_and(OstUpload::has_mutations) {
-            self.snapshot.delta_to(&successor).map_err(HostError::Sync)?;
+            self.snapshot
+                .delta_to(&successor)
+                .map_err(HostError::Sync)?;
         } else if &successor != self.snapshot {
             return Err(HostError::Sync(Error::InvalidWatermark(
                 WatermarkError::FloorMismatch,
@@ -167,6 +182,19 @@ pub trait IcsHost: Send {
         stream: SyncStream<'_>,
     ) -> impl Future<Output = Result<Watermark, HostError>> + Send;
 
+    /// Look up an unacknowledged commit only for this live binding and the
+    /// exact retained upload (ordered items, operations, base keys and original
+    /// payloads). Refreshed current keys are not an upload identity. Return
+    /// None if identity cannot be established. Keep the record on delivery
+    /// failure and acknowledge it only on successful delivery.
+    fn pending_upload(
+        &mut self,
+        _stream: SyncStream<'_>,
+        _upload: &OstUpload<'_>,
+    ) -> impl Future<Output = Result<Option<UndeliveredUpload>, HostError>> + Send {
+        std::future::ready(Ok(None))
+    }
+
     /// Reserve room in the page limit for the upload. Include the latest
     /// pre-write versions of all OST targets, even on a partial page.
     fn next_page(
@@ -183,16 +211,48 @@ pub trait IcsHost: Send {
         pending: &PendingSync,
     ) -> impl Future<Output = Result<(), HostError>> + Send;
 
+    /// Record the first conflicting item's keys using the stream ID and
+    /// watermark generation observed at load (distinct from the grant
+    /// generation). Recheck live mutation authority and the saved floor.
+    /// Never apply the batch or advance the checkpoint. Hosts without a
+    /// ledger can only reject the conflict.
+    fn record_conflict(
+        &mut self,
+        _stream: SyncStream<'_>,
+        _floor: &SyncState,
+        _capability: &MutateCapability,
+        change: &OstChange<'_>,
+        kind: ConflictKind,
+    ) -> impl Future<Output = Result<(), HostError>> + Send {
+        std::future::ready(Err(HostError::Sync(Error::ConflictDetected {
+            item: change.item,
+            kind,
+        })))
+    }
+
     /// In one transaction recheck live authority, the complete saved floor
     /// and every current item key, apply retained OST payloads, then call
     /// SyncCommit::prepare on the resulting state before saving it. Roll back
     /// on any error. Return the prepared result only after commit, Sync on a
-    /// race and Unavailable on unknown commit. Retain undelivered uploads.
+    /// race and Unavailable on unknown commit. Atomically retain the previous
+    /// floor, committed state, more flag and upload identity for pending_upload.
     fn compare_and_swap(
         &mut self,
         stream: SyncStream<'_>,
         commit: SyncCommit<'_>,
     ) -> impl Future<Output = Result<PendingSync, HostError>> + Send;
+
+    /// Resolve the full ICS identity to the registered MAPI MID using the
+    /// authorized store's mapping retained through commit, including deletes.
+    /// A replica-local counter alone can identify a different message.
+    /// Hosts with only folder notifications may omit this mapping.
+    fn notification_message_id(
+        &self,
+        _stream: SyncStream<'_>,
+        _item: MessageId,
+    ) -> Option<NonZeroU64> {
+        None
+    }
 
     /// Wake only live registrations for the committed mailbox and folder.
     fn push(&mut self, stream: SyncStream<'_>, event: Event);
@@ -387,6 +447,103 @@ fn check_limit(delta: &Delta, limit: usize) -> Result<(), Error> {
     Ok(())
 }
 
+async fn validate_upload(
+    floor: &SyncState,
+    snapshot: &SyncState,
+    changes: &[OstChange<'_>],
+    record: impl AsyncFnOnce(&OstChange<'_>, ConflictKind) -> Result<(), HostError>,
+) -> Result<(), Refusal> {
+    let Err(error) = floor.validate_ost(snapshot, changes) else {
+        return Ok(());
+    };
+    if let Error::ConflictDetected {
+        item,
+        kind: kind @ (ConflictKind::ConcurrentEdit | ConflictKind::EditVsDelete),
+    } = error
+    {
+        // Validation stops at the first failure, including duplicate IDs.
+        // Only a genuine version conflict has authoritative keys to record.
+        let change = changes.iter().find(|c| c.item == item).ok_or(error)?;
+        record(change, kind).await?;
+    }
+    Err(Refusal::Sync(error))
+}
+
+async fn deliver_upload(
+    host: &mut impl IcsHost,
+    stream: SyncStream<'_>,
+    pending: PendingSync,
+    more: bool,
+) -> Result<SyncReceipt, Refusal> {
+    let checkpoint = pending.state.checkpoint()?;
+    host.deliver(stream, &pending).await?;
+    Ok(SyncReceipt { checkpoint, more })
+}
+
+impl UndeliveredUpload {
+    async fn redeliver(
+        self,
+        host: &mut impl IcsHost,
+        stream: SyncStream<'_>,
+        checkpoint: &[u8],
+        floor: &SyncState,
+        limit: usize,
+    ) -> Result<SyncReceipt, Refusal> {
+        if &self.committed != floor {
+            return Err(Refusal::Sync(Error::InvalidWatermark(
+                WatermarkError::FloorMismatch,
+            )));
+        }
+        let previous = SyncState::restore(stream.scope, checkpoint, &self.previous)?;
+        let delta = previous.delta_to(&self.committed)?;
+        check_limit(&delta, limit)?;
+        let pending = PendingSync {
+            state: self.committed,
+            delta,
+        };
+        deliver_upload(host, stream, pending, self.more).await
+    }
+}
+
+fn push_mutations(host: &mut impl IcsHost, stream: SyncStream<'_>, changes: &[OstChange<'_>]) {
+    let folder_id = stream.scope.folder_id;
+    let mut refresh_folder = false;
+    for change in changes {
+        if change.current_key.is_none() {
+            continue; // Matching deletes did not mutate the store.
+        }
+        let Some(id) = host.notification_message_id(stream, change.item) else {
+            refresh_folder = true;
+            continue;
+        };
+        let message_id = id.get();
+        let event = match change.operation {
+            OstOperation::Edit => Event::ObjectModified {
+                folder_id,
+                message_id: Some(message_id),
+                properties: Properties::TooMany,
+            },
+            OstOperation::Delete => Event::ObjectDeleted {
+                object: Location::Message {
+                    folder_id,
+                    message_id,
+                },
+            },
+        };
+        host.push(stream, event);
+    }
+    if refresh_folder {
+        host.push(
+            stream,
+            Event::ObjectModified {
+                folder_id,
+                message_id: None,
+                properties: Properties::TooMany,
+            },
+        );
+    }
+}
+
 pub(crate) async fn synchronize(
     request: Request<Body>,
     stream: SyncStream<'_>,
@@ -413,34 +570,37 @@ pub(crate) async fn synchronize(
         .authority
         .check_current(current)
         .map_err(|_| Refusal::Revoked)?;
-    let state = SyncState::restore(stream.scope, &checkpoint, &floor)?;
+    let state = match SyncState::restore(stream.scope, &checkpoint, &floor) {
+        Ok(state) => state,
+        Err(error @ Error::InvalidWatermark(WatermarkError::FloorMismatch)) => {
+            let batch = upload.as_ref().ok_or(error)?;
+            let saved = host.pending_upload(stream, batch).await?.ok_or(error)?;
+            return saved
+                .redeliver(host, stream, &checkpoint, &floor, limit)
+                .await;
+        }
+        Err(error) => return Err(error.into()),
+    };
     let Page { next, more } = host.next_page(stream, &floor, limit, changes).await?;
     let commit = SyncCommit {
         floor: &floor,
         snapshot: &next,
         upload,
+        more,
         limit,
     };
     if let Some(upload) = &commit.upload {
         if state != next {
             check_limit(&state.delta_to(&next)?, limit)?;
         }
-        state.validate_ost(&next, upload.changes)?;
-        let mutated = upload.has_mutations();
+        validate_upload(&state, &next, changes, async |change, kind| {
+            host.record_conflict(stream, &floor, &upload.capability, change, kind)
+                .await
+        })
+        .await?;
         let pending = host.compare_and_swap(stream, commit).await?;
-        if mutated {
-            host.push(
-                stream,
-                Event::ObjectModified {
-                    folder_id: stream.scope.folder_id,
-                    message_id: None,
-                    properties: Properties::TooMany,
-                },
-            );
-        }
-        let checkpoint = pending.state.checkpoint()?;
-        host.deliver(stream, &pending).await?;
-        return Ok(SyncReceipt { checkpoint, more });
+        push_mutations(host, stream, changes);
+        return deliver_upload(host, stream, pending, more).await;
     }
     // Equality of high counters alone misses sparse holes and retired IDs.
     if state == next && !more {
@@ -507,7 +667,7 @@ mod tests {
     use hyper::body::Frame;
     use setjoin_authz::principals::{DelegatePermission, MailboxAuthority};
     use setjoin_contracts::{authority::ResourceScope, ids::MailboxId};
-    use setjoin_http_wire::mapi_ics_sync_state::{ConflictKind, MessageId, MAX_GLOBCNT};
+    use setjoin_http_wire::{mapi_ics_sync_state::MAX_GLOBCNT, mapi_notification as notify};
 
     const SCOPE: SyncScope = SyncScope {
         tenant_id: 1,
@@ -545,6 +705,7 @@ mod tests {
         delivery_error: Option<HostError>,
         commit_error: Option<HostError>,
         calls: Vec<&'static str>,
+        events: Vec<Event>,
     }
 
     impl Store {
@@ -558,6 +719,7 @@ mod tests {
                 delivery_error: None,
                 commit_error: None,
                 calls: Vec::new(),
+                events: Vec::new(),
             })
         }
     }
@@ -616,19 +778,126 @@ mod tests {
             Ok(pending)
         }
 
+        fn notification_message_id(
+            &self,
+            binding: SyncStream<'_>,
+            item: MessageId,
+        ) -> Option<NonZeroU64> {
+            assert_eq!(binding.scope, SCOPE);
+            assert_eq!(item.counter, 1);
+            match item.replica {
+                guid if guid == [1; 16] => NonZeroU64::new(71),
+                guid if guid == [2; 16] => NonZeroU64::new(82),
+                _ => None,
+            }
+        }
+
         fn push(&mut self, binding: SyncStream<'_>, event: Event) {
             assert_eq!(binding.scope, SCOPE);
             assert_eq!(self.saved.floor, self.page.next);
-            assert_eq!(
-                event,
-                Event::ObjectModified {
-                    folder_id: SCOPE.folder_id,
-                    message_id: None,
-                    properties: Properties::TooMany,
-                }
-            );
+            self.events.push(event);
             self.calls.push("push");
         }
+    }
+
+    #[tokio::test]
+    async fn redelivery_requires_both_exact_endpoints_and_preserves_more() -> Result<(), Refusal> {
+        let previous = SyncState::new(SCOPE, &[range(1, 1)], &[range(1, 1)], &[])?;
+        let committed = SyncState::new(SCOPE, &[range(1, 3)], &[], &[range(1, 1)])?;
+        let checkpoint = previous.checkpoint()?;
+        let successor = committed.checkpoint()?;
+        let saved = || UndeliveredUpload {
+            previous: previous.clone(),
+            committed: committed.clone(),
+            more: true,
+        };
+        let mut store = Store::new(committed.clone(), committed.clone())?;
+        let mismatch = Err(Refusal::Sync(Error::InvalidWatermark(
+            WatermarkError::FloorMismatch,
+        )));
+        assert_eq!(
+            saved()
+                .redeliver(&mut store, stream()?, &checkpoint, &previous, 2)
+                .await,
+            mismatch
+        );
+        assert_eq!(
+            saved()
+                .redeliver(&mut store, stream()?, &successor, &committed, 2)
+                .await,
+            mismatch
+        );
+        assert_eq!(
+            saved()
+                .redeliver(&mut store, stream()?, &checkpoint, &committed, 1)
+                .await,
+            Err(Refusal::Sync(Error::TooManyIds))
+        );
+        assert!(store.calls.is_empty());
+        store.delivery_error = Some(HostError::Unavailable);
+        assert_eq!(
+            saved()
+                .redeliver(&mut store, stream()?, &checkpoint, &committed, 2)
+                .await,
+            Err(Refusal::Http(StatusCode::SERVICE_UNAVAILABLE))
+        );
+        let receipt = saved()
+            .redeliver(&mut store, stream()?, &checkpoint, &committed, 2)
+            .await?;
+        assert!(receipt.more);
+        assert_eq!(receipt.checkpoint, successor);
+        assert_eq!(store.calls, ["deliver", "deliver"]);
+        Ok(())
+    }
+
+    #[test]
+    fn committed_changes_match_message_targets_and_masks() -> Result<(), Refusal> {
+        let floor = SyncState::new(SCOPE, &[], &[], &[])?;
+        let mut store = Store::new(floor.clone(), floor)?;
+        let change = |replica, operation, current_key: Option<&'static [u8]>| OstChange {
+            item: MessageId {
+                replica: [replica; 16],
+                counter: 1,
+            },
+            operation,
+            base_key: &[1; 22],
+            floor_key: &[1; 22],
+            current_key,
+        };
+        let batch = [
+            change(1, OstOperation::Edit, Some(&[1; 22])),
+            change(2, OstOperation::Delete, Some(&[1; 22])),
+            change(3, OstOperation::Delete, None),
+        ];
+        push_mutations(&mut store, stream()?, &batch);
+        assert_eq!(store.calls, ["push", "push"]);
+        let session = notify::Session {
+            mailbox_id: SCOPE.mailbox_id,
+            session_id: 1,
+        };
+        let mut queue = notify::PendingNotifications::new(session);
+        for (handle, message_id, event_mask, expected) in [
+            (1, 71, notify::OBJECT_MODIFIED, [true, false]),
+            (2, 82, notify::OBJECT_DELETED, [false, true]),
+            (3, 71, notify::OBJECT_DELETED, [false, false]),
+            (4, 82, notify::OBJECT_MODIFIED, [false, false]),
+        ] {
+            let registration = notify::RopRegisterNotification {
+                logon_id: 1,
+                input_handle_index: 0,
+                output_handle_index: 1,
+                event_mask,
+                target: notify::Target::Message {
+                    folder_id: SCOPE.folder_id,
+                    message_id,
+                },
+            };
+            assert_eq!(queue.register(session, handle, registration), Ok(()));
+            for (event, matches) in store.events.iter().zip(expected) {
+                assert_eq!(queue.enqueue(session, handle, event.clone()), Ok(matches));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -748,8 +1017,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ost_conflicts_abort_the_batch_in_input_order() -> Result<(), Error> {
+    #[tokio::test]
+    async fn ost_conflicts_abort_the_batch_in_input_order() -> Result<(), Error> {
         let floor = SyncState::new(SCOPE, &[range(1, 1)], &[range(1, 2)], &[])?;
         let next = SyncState::new(SCOPE, &[range(1, 2)], &[range(1, 2)], &[])?;
         let change = |counter, operation, current_key: Option<&'static [u8]>| OstChange {
@@ -775,12 +1044,36 @@ mod tests {
                 prepare(floor.clone(), next.clone(), &batch, 2),
                 Err(Error::TooManyIds)
             ));
+            let conflict = Error::ConflictDetected {
+                item: batch[1].item,
+                kind,
+            };
             assert_eq!(
                 prepare(floor.clone(), next.clone(), &batch, 3).err(),
-                Some(Error::ConflictDetected {
-                    item: batch[1].item,
-                    kind
-                })
+                Some(conflict)
+            );
+            let mut recorded = false;
+            let result = validate_upload(&floor, &next, &batch, async |rejected, reason| {
+                assert_eq!(rejected.item, batch[1].item);
+                assert_eq!(rejected.operation, operation);
+                assert_eq!(rejected.current_key, batch[1].current_key);
+                assert_eq!(reason, kind);
+                recorded = true;
+                Ok(())
+            })
+            .await;
+            assert!(recorded);
+            assert_eq!(result, Err(Refusal::Sync(conflict)));
+            assert_eq!(
+                validate_upload(&floor, &next, &batch, async |_, _| Err(HostError::Revoked)).await,
+                Err(Refusal::Revoked)
+            );
+            assert_eq!(
+                validate_upload(&floor, &next, &batch, async |_, _| Err(
+                    HostError::Unavailable
+                ))
+                .await,
+                Err(Refusal::Http(StatusCode::SERVICE_UNAVAILABLE))
             );
         }
         Ok(())

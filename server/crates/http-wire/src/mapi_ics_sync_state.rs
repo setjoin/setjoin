@@ -1,4 +1,4 @@
-//! MS-OXCFXICS CnsetSeen and IdsetGiven for one authorized sync scope.
+//! MS-OXCFXICS content, membership and read progress for one authorized scope.
 //! The host selects the tenant, mailbox, folder and configuration, and owns
 //! checkpoint persistence and delivery. ROP framing lives in
 //! `mapi_rop`. Counters are ordered within a replica, never across replicas.
@@ -7,11 +7,11 @@
 //! Authenticate client input separately and retain an independent rollback floor.
 #![forbid(unsafe_code)]
 
-use crate::mapi_rop::MAX_BUFFER_SIZE;
+use crate::mapi_rop::{MAX_BUFFER_SIZE, MAX_ROPS};
 use std::collections::HashSet;
 
-/// CnsetSeen and the combined live and retired ID ranges each get this
-/// budget. Even singleton GUID groups (30 bytes each) fit in one checkpoint.
+/// Per-set budget, shared by live and retired IDs. Extended checkpoints
+/// must also fit the overall byte limit.
 pub const MAX_RANGES: usize = 512;
 /// Stage A limit on distinct message IDs, including removals. CN intervals
 /// stay compressed and may span the full 48-bit change number space.
@@ -36,6 +36,8 @@ pub enum WatermarkError {
     Replay,
     CnRegression,
     IdRegression,
+    ReadRegression,
+    ReadProgressRequiresDownload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,12 +85,12 @@ pub struct OstChange<'a> {
     pub base_key: &'a [u8],
     /// Independently retained key for this item at the last delivery.
     pub floor_key: &'a [u8],
-    /// Absent only for a confirmed removal in the authoritative successor.
+    /// Absence alone says nothing about deletion outside the folder.
     pub current_key: Option<&'a [u8]>,
 }
 
 impl OstChange<'_> {
-    fn check(&self, floor: &RangeSet, next: &RangeSet) -> Result<(), Error> {
+    fn check(&self, floor: &RangeSet, next: &SyncState) -> Result<(), Error> {
         let item = self.item;
         let conflict = |kind| Error::ConflictDetected { item, kind };
         if !floor.contains(item.replica, item.counter)
@@ -98,8 +100,15 @@ impl OstChange<'_> {
             return Err(conflict(ConflictKind::StaleChangeKey));
         }
 
-        match (next.contains(item.replica, item.counter), self.current_key) {
-            (false, None) if self.operation == OstOperation::Delete => Ok(()),
+        let live = next.idset_given.contains(item.replica, item.counter);
+        match (live, self.current_key) {
+            (false, None) if self.operation == OstOperation::Delete => {
+                if next.deleted_ids.contains(item.replica, item.counter) {
+                    Ok(())
+                } else {
+                    Err(conflict(ConflictKind::StaleChangeKey))
+                }
+            }
             (false, None) => Err(conflict(ConflictKind::EditVsDelete)),
             (true, Some(key)) if key == self.base_key => Ok(()),
             (true, Some(key)) if valid_key(key) => Err(conflict(match self.operation {
@@ -234,6 +243,10 @@ pub struct SyncState {
     // Keep IDs that left the scope so even deleting the highest ID cannot
     // lower the replica's watermark. A move back transfers it to IdsetGiven.
     retired_ids: RangeSet,
+    // Only authoritative tombstones distinguish deletions from scope exits.
+    deleted_ids: RangeSet,
+    read_state_watermark: i64,
+    read_ids: RangeSet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,11 +255,16 @@ pub struct Delta {
     pub added_ids: RangeSet,
     /// IDs that left the sync scope, including deletions and moves.
     pub removed_ids: RangeSet,
+    /// Subset of removed_ids with a confirmed deletion.
+    pub deleted_ids: RangeSet,
+    /// Live IDs whose flags must be delivered with this page.
+    pub read_ids: RangeSet,
+    pub unread_ids: RangeSet,
 }
 
 impl SyncState {
     /// Supply complete sorted sets from the authorized store. For initial
-    /// sync all three sets are empty. Only confirmed removals enter retired_ids.
+    /// sync all three sets are empty. Retirement alone never proves deletion.
     pub fn new(
         scope: SyncScope,
         cnset_seen: &[CounterRange],
@@ -294,7 +312,40 @@ impl SyncState {
             cnset_seen,
             idset_given,
             retired_ids,
+            deleted_ids: RangeSet::default(),
+            read_state_watermark: 0,
+            read_ids: RangeSet::default(),
         })
+    }
+
+    /// Supply the complete read subset of IdsetGiven from the same authorized
+    /// page. Revision zero is the legacy baseline with no recorded read flags.
+    /// For a new read-aware stream start tracking on the first content page.
+    pub fn with_read_state(mut self, watermark: i64, ids: &[CounterRange]) -> Result<Self, Error> {
+        self.read_state_watermark = watermark;
+        self.read_ids = RangeSet::from_ranges(ids)?;
+        self.validate_extensions()?;
+        Ok(self)
+    }
+
+    /// Supply only independently confirmed deletions among retired IDs.
+    /// A folder move, filter exclusion or missing key is insufficient.
+    pub fn with_confirmed_deletions(mut self, ids: &[CounterRange]) -> Result<Self, Error> {
+        self.deleted_ids = RangeSet::from_ranges(ids)?;
+        self.validate_extensions()?;
+        Ok(self)
+    }
+
+    pub fn read_state_watermark(&self) -> i64 {
+        self.read_state_watermark
+    }
+
+    pub fn read_ids(&self) -> &RangeSet {
+        &self.read_ids
+    }
+
+    pub fn deleted_ids(&self) -> &RangeSet {
+        &self.deleted_ids
     }
 
     pub fn cnset_seen(&self) -> &RangeSet {
@@ -316,16 +367,66 @@ impl SyncState {
             .max(self.retired_ids.watermark(replica))
     }
 
-    /// CN coverage must strictly grow, including when a hole is filled.
-    /// Every formerly known ID stays accounted for on the same replica.
+    /// Content-only progress, also used to prove that an OST mutation
+    /// produced a new CN. A read revision can never satisfy that check.
     pub fn delta_to(&self, next: &Self) -> Result<Delta, Error> {
+        let delta = self.compute_delta(next)?;
+        if self.read_state_watermark != next.read_state_watermark {
+            return Err(Error::InvalidWatermark(
+                WatermarkError::ReadProgressRequiresDownload,
+            ));
+        }
+        Ok(delta)
+    }
+
+    /// Download a bounded page, including read-only or mixed progress.
+    /// Charge expanded CNs and object IDs separately without enumerating them.
+    pub fn download_delta_to(&self, next: &Self, limit: usize) -> Result<Delta, Error> {
+        if limit == 0 || limit > MAX_ROPS {
+            return Err(Error::TooManyIds);
+        }
+        let delta = self.compute_delta(next)?;
+        let debit = |remaining: usize, range: &CounterRange| {
+            let count = range.last.checked_sub(range.first)?.checked_add(1)?;
+            let count = usize::try_from(count).ok()?;
+            remaining.checked_sub(count)
+        };
+        delta
+            .unseen_changes
+            .ranges()
+            .iter()
+            .try_fold(limit, debit)
+            .ok_or(Error::TooManyIds)?;
+        delta
+            .added_ids
+            .ranges()
+            .iter()
+            .chain(delta.removed_ids.ranges())
+            .chain(delta.read_ids.ranges())
+            .chain(delta.unread_ids.ranges())
+            .try_fold(limit, debit)
+            .ok_or(Error::TooManyIds)?;
+        Ok(delta)
+    }
+
+    fn compute_delta(&self, next: &Self) -> Result<Delta, Error> {
         if self.scope != next.scope {
             return Err(Error::InvalidWatermark(WatermarkError::WrongScope));
         }
         if !next.cnset_seen.covers(&self.cnset_seen) {
             return Err(Error::InvalidWatermark(WatermarkError::CnRegression));
         }
-        if self.cnset_seen == next.cnset_seen {
+        if next.read_state_watermark < self.read_state_watermark {
+            return Err(Error::InvalidWatermark(WatermarkError::ReadRegression));
+        }
+        let read_progress = next.read_state_watermark > self.read_state_watermark;
+        // Only content progress can change membership or removal evidence.
+        if self.cnset_seen == next.cnset_seen
+            && (!read_progress
+                || self.idset_given != next.idset_given
+                || self.retired_ids != next.retired_ids
+                || self.deleted_ids != next.deleted_ids)
+        {
             return Err(Error::InvalidWatermark(WatermarkError::Replay));
         }
         let removed_ids = self.idset_given.difference(&next.idset_given)?;
@@ -337,10 +438,38 @@ impl SyncState {
         {
             return Err(Error::InvalidWatermark(WatermarkError::IdRegression));
         }
+        let deleted_ids = next.deleted_ids.difference(&self.deleted_ids)?;
+        if !removed_ids.covers(&deleted_ids)
+            || !added_ids.covers(&self.deleted_ids.difference(&next.deleted_ids)?)
+        {
+            return Err(Error::InvalidWatermark(WatermarkError::IdRegression));
+        }
+        // Added messages carry their initial flags with the content. A
+        // removal must never be reported as a transition to unread.
+        let read_ids = next
+            .read_ids
+            .difference(&self.read_ids)?
+            .difference(&added_ids)?;
+        // A legacy floor has no known flags. Refresh both values for retained
+        // messages on first use, subject to the same download limit.
+        let previously_read = if read_progress && self.read_state_watermark == 0 {
+            &self.idset_given
+        } else {
+            &self.read_ids
+        };
+        let unread_ids = previously_read
+            .difference(&next.read_ids)?
+            .difference(&removed_ids)?;
+        if !read_progress && (!read_ids.ranges().is_empty() || !unread_ids.ranges().is_empty()) {
+            return Err(Error::InvalidWatermark(WatermarkError::ReadRegression));
+        }
         Ok(Delta {
             unseen_changes: next.cnset_seen.difference(&self.cnset_seen)?,
             added_ids,
             removed_ids,
+            deleted_ids,
+            read_ids,
+            unread_ids,
         })
     }
 
@@ -358,7 +487,7 @@ impl SyncState {
                     kind: ConflictKind::DuplicateMessageId,
                 });
             }
-            change.check(&self.idset_given, &snapshot.idset_given)?;
+            change.check(&self.idset_given, snapshot)?;
         }
         Ok(())
     }
@@ -366,21 +495,66 @@ impl SyncState {
     /// Allow one operation per message in a batch. Report the first conflict
     /// in OST order and replace the snapshot only after all checks succeed.
     pub fn advance(&mut self, next: Self, changes: &[OstChange<'_>]) -> Result<Delta, Error> {
-        let delta = self.delta_to(&next)?;
+        let read_changed = self.read_state_watermark != next.read_state_watermark;
+        let delta = if changes.is_empty() && read_changed {
+            self.download_delta_to(&next, MAX_ROPS)?
+        } else {
+            self.delta_to(&next)?
+        };
         self.validate_ost(&next, changes)?;
         *self = next;
         Ok(delta)
     }
 
-    /// ICS2 stores the full scope, CnsetSeen, IdsetGiven, retired IDs and
-    /// CRC-32. Each set has a u16 byte length. Envelope integers are
-    /// little-endian. GUID-based IDSETs use GLOBSET Range and End commands.
+    fn extended(&self) -> bool {
+        self.read_state_watermark != 0 || !self.deleted_ids.ranges().is_empty()
+    }
+
+    fn checkpoint_sets(&self) -> impl Iterator<Item = &RangeSet> {
+        [
+            &self.cnset_seen,
+            &self.idset_given,
+            &self.retired_ids,
+            &self.read_ids,
+            &self.deleted_ids,
+        ]
+        .into_iter()
+        .take(if self.extended() { 5 } else { 3 })
+    }
+
+    fn validate_extensions(&self) -> Result<(), Error> {
+        if self.read_state_watermark < 0
+            || (self.read_state_watermark == 0 && !self.read_ids.ranges().is_empty())
+            || !self.idset_given.covers(&self.read_ids)
+            || !self.retired_ids.covers(&self.deleted_ids)
+        {
+            return Err(Error::InvalidRange);
+        }
+        // Reject unpersistable snapshots before delivery or advance. Each
+        // bounded set costs two length bytes, 17 per GUID and 13 per range.
+        let sets: usize = self
+            .checkpoint_sets()
+            .map(|set| {
+                let groups = set.ranges().chunk_by(|a, b| a.replica == b.replica).count();
+                2 + 17 * groups + 13 * set.ranges().len()
+            })
+            .sum();
+        if 4 + 24 + 8 + sets + 4 > MAX_BUFFER_SIZE {
+            return Err(Error::TooManyRanges);
+        }
+        Ok(())
+    }
+
+    /// ICS2 stores the scope and three sets (seen, given, retired). ICS3
+    /// appends read and deleted sets followed by the i64 read revision.
+    /// Each set has a u16 byte length. Envelope integers and the final CRC-32
+    /// are little-endian. IDSETs use GUIDs and GLOBSET Range and End commands.
     pub fn checkpoint(&self) -> Result<Vec<u8>, Error> {
-        let mut bytes = MAGIC.to_vec();
+        let mut bytes = if self.extended() { b"ICS3" } else { b"ICS2" }.to_vec();
         bytes.extend(self.scope.tenant_id.to_le_bytes());
         bytes.extend(self.scope.mailbox_id.to_le_bytes());
         bytes.extend(self.scope.folder_id.to_le_bytes());
-        for set in [&self.cnset_seen, &self.idset_given, &self.retired_ids] {
+        for set in self.checkpoint_sets() {
             let mut body = Vec::new();
             for group in set.ranges().chunk_by(|a, b| a.replica == b.replica) {
                 let head = group.first().ok_or(Error::ResetRequired)?;
@@ -398,8 +572,27 @@ impl SyncState {
             bytes.extend(len.to_le_bytes());
             bytes.extend(body);
         }
+        if self.extended() {
+            bytes.extend(self.read_state_watermark.to_le_bytes());
+        }
         bytes.extend(crc32(&bytes).to_le_bytes());
         Ok(bytes)
+    }
+
+    /// Reload the independent floor after restart. Only pass bytes from the
+    /// trusted store for the authorized actor, configuration and scope. The
+    /// checksum cannot authenticate a client echo. Use `restore` for that echo.
+    pub fn load_trusted_checkpoint(scope: SyncScope, bytes: &[u8]) -> Result<Self, Error> {
+        Self::decode_scoped(scope, bytes)
+    }
+
+    fn decode_scoped(scope: SyncScope, bytes: &[u8]) -> Result<Self, Error> {
+        scope.validate()?;
+        let state = Self::decode(bytes).map_err(|_| Error::ResetRequired)?;
+        if state.scope != scope {
+            return Err(Error::InvalidWatermark(WatermarkError::WrongScope));
+        }
+        Ok(state)
     }
 
     /// The request must echo the independently retained checkpoint floor.
@@ -409,10 +602,7 @@ impl SyncState {
         if floor.scope != scope {
             return Err(Error::InvalidWatermark(WatermarkError::WrongScope));
         }
-        let state = Self::decode(bytes).map_err(|_| Error::ResetRequired)?;
-        if state.scope != scope {
-            return Err(Error::InvalidWatermark(WatermarkError::WrongScope));
-        }
+        let state = Self::decode_scoped(scope, bytes)?;
         if &state != floor {
             return Err(Error::InvalidWatermark(WatermarkError::FloorMismatch));
         }
@@ -427,7 +617,12 @@ impl SyncState {
         if crc32(body) != u32::from_le_bytes(*checksum) {
             return Err(Error::ResetRequired);
         }
-        let mut reader = Reader(body.strip_prefix(MAGIC).ok_or(Error::ResetRequired)?);
+        let mut reader = Reader(body);
+        let extended = match &reader.take::<4>()? {
+            b"ICS2" => false,
+            b"ICS3" => true,
+            _ => return Err(Error::ResetRequired),
+        };
         let scope = SyncScope {
             tenant_id: i64::from_le_bytes(reader.take()?),
             mailbox_id: i64::from_le_bytes(reader.take()?),
@@ -437,10 +632,20 @@ impl SyncState {
         let cnset_seen = reader.set()?;
         let idset_given = reader.set()?;
         let retired_ids = reader.set()?;
+        let mut state = Self::from_sets(scope, cnset_seen, idset_given, retired_ids)?;
+        if extended {
+            state.read_ids = reader.set()?;
+            state.deleted_ids = reader.set()?;
+            state.read_state_watermark = i64::from_le_bytes(reader.take()?);
+            if !state.extended() {
+                return Err(Error::ResetRequired);
+            }
+            state.validate_extensions()?;
+        }
         if !reader.0.is_empty() {
             return Err(Error::ResetRequired);
         }
-        Self::from_sets(scope, cnset_seen, idset_given, retired_ids)
+        Ok(state)
     }
 }
 
@@ -449,7 +654,6 @@ fn valid_key(key: &[u8]) -> bool {
     (17..=24).contains(&key.len()) && !key.starts_with(&[0; 16])
 }
 
-const MAGIC: &[u8; 4] = b"ICS2";
 const RANGE: u8 = 0x52;
 const END: u8 = 0;
 
@@ -591,6 +795,164 @@ mod tests {
             SyncState::new(SCOPE, &[], &adjacent, &[]),
             Err(Error::TooManyRanges)
         );
+    }
+
+    #[test]
+    fn trusted_restart_preserves_sparse_floor_before_checking_echoes() -> Result<(), Error> {
+        let saved = SyncState::new(
+            SCOPE,
+            &[range(1, 2), range(5, 5), other(2, 3)],
+            &[range(1, 2), other(1, 1)],
+            &[range(3, 4)],
+        )?;
+        let legacy = saved.checkpoint()?;
+        assert_eq!(SyncState::load_trusted_checkpoint(SCOPE, &legacy)?, saved);
+        let bytes = saved
+            .with_read_state(9, &[other(1, 1)])?
+            .with_confirmed_deletions(&[range(4, 4)])?
+            .checkpoint()?;
+        let floor = SyncState::load_trusted_checkpoint(SCOPE, &bytes)?;
+        assert!(!floor.cnset_seen().contains(A, 3));
+        assert_eq!(floor.id_watermark(A), Some(4));
+        assert_eq!(floor.retired_ids().ranges(), &[range(3, 4)]);
+        assert_eq!(floor.deleted_ids().ranges(), &[range(4, 4)]);
+        assert_eq!(floor.read_state_watermark(), 9);
+        assert_eq!(floor.read_ids().ranges(), &[other(1, 1)]);
+        assert_eq!(SyncState::restore(SCOPE, &bytes, &floor)?, floor);
+        let ahead = floor.clone().with_read_state(10, &[])?.checkpoint()?;
+        for echo in [legacy, ahead] {
+            assert_eq!(
+                SyncState::restore(SCOPE, &echo, &floor),
+                Err(Error::InvalidWatermark(WatermarkError::FloorMismatch))
+            );
+        }
+        let foreign = SyncScope {
+            folder_id: 9,
+            ..SCOPE
+        };
+        assert_eq!(
+            SyncState::load_trusted_checkpoint(foreign, &bytes),
+            Err(Error::InvalidWatermark(WatermarkError::WrongScope))
+        );
+        let mut damaged = bytes;
+        damaged[4] ^= 1;
+        for bad in [&[][..], &damaged, &damaged[..30]] {
+            assert_eq!(
+                SyncState::load_trusted_checkpoint(SCOPE, bad),
+                Err(Error::ResetRequired)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_progress_delivers_both_directions_without_content_changes() -> Result<(), Error> {
+        let mut live = SyncState::new(SCOPE, &[range(1, 3)], &[range(1, 4), other(1, 1)], &[])?
+            .with_read_state(7, &[range(1, 2), other(1, 1)])?;
+        let before = live.checkpoint()?;
+        let next = live.clone().with_read_state(8, &[range(2, 4)])?;
+        assert_eq!(live.download_delta_to(&next, 3), Err(Error::TooManyIds));
+        let delta = live.download_delta_to(&next, 4)?;
+        assert!(delta.unseen_changes.ranges().is_empty());
+        assert!(delta.added_ids.ranges().is_empty());
+        assert!(delta.removed_ids.ranges().is_empty());
+        assert_eq!(delta.read_ids.ranges(), &[range(3, 4)]);
+        assert_eq!(delta.unread_ids.ranges(), &[range(1, 1), other(1, 1)]);
+        // Read progress cannot serve as the adapter's mutation proof.
+        assert_eq!(
+            live.delta_to(&next),
+            Err(Error::InvalidWatermark(
+                WatermarkError::ReadProgressRequiresDownload
+            ))
+        );
+        assert_eq!(live.advance(next.clone(), &[])?, delta);
+        assert_eq!(live, next);
+        assert_eq!(
+            SyncState::restore(SCOPE, &before, &live),
+            Err(Error::InvalidWatermark(WatermarkError::FloorMismatch))
+        );
+        assert_eq!(
+            live.advance(next, &[]),
+            Err(Error::InvalidWatermark(WatermarkError::Replay))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn first_read_revision_refreshes_unknown_flags_on_a_legacy_floor() -> Result<(), Error> {
+        let floor = SyncState::new(SCOPE, &[range(1, 2)], &[range(1, 2)], &[])?;
+        let next = floor.clone().with_read_state(1, &[range(1, 1)])?;
+        assert_eq!(floor.download_delta_to(&next, 1), Err(Error::TooManyIds));
+        let delta = floor.download_delta_to(&next, 2)?;
+        assert_eq!(delta.read_ids.ranges(), &[range(1, 1)]);
+        assert_eq!(delta.unread_ids.ranges(), &[range(2, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_pages_separate_flag_changes_from_membership_and_deletions() -> Result<(), Error> {
+        let floor = SyncState::new(SCOPE, &[range(1, 3)], &[range(1, 5)], &[])?
+            .with_read_state(4, &[range(1, 3)])?;
+        let next = SyncState::new(SCOPE, &[range(1, 4)], &[range(3, 6)], &[range(1, 2)])?
+            .with_confirmed_deletions(&[range(2, 2)])?
+            .with_read_state(5, &[range(4, 4), range(6, 6)])?;
+        assert_eq!(floor.download_delta_to(&next, 4), Err(Error::TooManyIds));
+        let delta = floor.download_delta_to(&next, 5)?;
+        assert_eq!(delta.added_ids.ranges(), &[range(6, 6)]);
+        assert_eq!(delta.removed_ids.ranges(), &[range(1, 2)]);
+        assert_eq!(delta.deleted_ids.ranges(), &[range(2, 2)]);
+        assert_eq!(delta.read_ids.ranges(), &[range(4, 4)]);
+        assert_eq!(delta.unread_ids.ranges(), &[range(3, 3)]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_progress_cannot_mask_regressions_or_unordered_removals() -> Result<(), Error> {
+        let floor = SyncState::new(SCOPE, &[range(1, 2)], &[range(1, MAX_IDS)], &[])?
+            .with_read_state(3, &[range(1, 1)])?;
+        let mut live = floor.clone();
+        for rev in [2, 3] {
+            let next = SyncState::new(SCOPE, &[range(1, 3)], &[range(1, MAX_IDS)], &[])?
+                .with_read_state(rev, &[])?;
+            assert_eq!(
+                live.advance(next, &[]),
+                Err(Error::InvalidWatermark(WatermarkError::ReadRegression))
+            );
+        }
+        let moved = SyncState::new(SCOPE, &[range(1, 2)], &[range(2, MAX_IDS)], &[range(1, 1)])?
+            .with_read_state(4, &[])?;
+        assert_eq!(
+            live.advance(moved, &[]),
+            Err(Error::InvalidWatermark(WatermarkError::Replay))
+        );
+        let huge = floor.clone().with_read_state(4, &[range(1, MAX_IDS)])?;
+        assert_eq!(live.advance(huge, &[]), Err(Error::TooManyIds));
+        assert_eq!(live, floor);
+        Ok(())
+    }
+
+    #[test]
+    fn extensions_require_canonical_in_scope_evidence_even_with_valid_crc() -> Result<(), Error> {
+        let state = SyncState::new(SCOPE, &[], &[range(1, 1)], &[range(2, 2)])?;
+        for (rev, id) in [(-1, 1), (0, 1), (1, 2)] {
+            assert_eq!(
+                state.clone().with_read_state(rev, &[range(id, id)]),
+                Err(Error::InvalidRange)
+            );
+        }
+        assert_eq!(
+            state.clone().with_confirmed_deletions(&[range(1, 1)]),
+            Err(Error::InvalidRange)
+        );
+        let mut bytes = state.with_read_state(1, &[range(1, 1)])?.checkpoint()?;
+        bytes.truncate(bytes.len() - 12);
+        bytes.extend(0i64.to_le_bytes());
+        bytes.extend(crc32(&bytes).to_le_bytes());
+        assert_eq!(
+            SyncState::load_trusted_checkpoint(SCOPE, &bytes),
+            Err(Error::ResetRequired)
+        );
+        Ok(())
     }
 
     #[test]
@@ -922,14 +1284,30 @@ mod tests {
                 assert_eq!(live, floor);
             }
         }
-        let mut live = floor;
-        let both_deleted = OstChange {
+        let mut live = floor.clone();
+        let both_deleted = || OstChange {
             item,
             operation: OstOperation::Delete,
             current_key: None,
             ..clean()
         };
-        live.advance(deleted.clone(), &[clean(), both_deleted])?;
+        // The same folder snapshot can result from a move or exclusion.
+        let conflict = Error::ConflictDetected {
+            item,
+            kind: ConflictKind::StaleChangeKey,
+        };
+        assert_eq!(
+            floor.validate_ost(&deleted, &[both_deleted()]),
+            Err(conflict)
+        );
+        assert_eq!(
+            live.advance(deleted.clone(), &[clean(), both_deleted()]),
+            Err(conflict)
+        );
+        assert_eq!(live, floor);
+        let deleted = deleted.with_confirmed_deletions(&[range(2, 2)])?;
+        let delta = live.advance(deleted.clone(), &[clean(), both_deleted()])?;
+        assert_eq!(delta.deleted_ids.ranges(), &[range(2, 2)]);
         assert_eq!(live, deleted);
         Ok(())
     }
@@ -956,6 +1334,10 @@ mod tests {
         let empty = SyncState::new(SCOPE, &[], &[], &[])?;
         let largest = SyncState::new(SCOPE, &groups, &groups, &[])?;
         assert_eq!(largest.checkpoint()?.len(), 38 + 2 * MAX_RANGES * 30);
+        assert_eq!(
+            largest.clone().with_read_state(1, &groups),
+            Err(Error::TooManyRanges)
+        );
         for state in [empty, largest] {
             let bytes = state.checkpoint()?;
             assert!(bytes.len() <= MAX_BUFFER_SIZE);
