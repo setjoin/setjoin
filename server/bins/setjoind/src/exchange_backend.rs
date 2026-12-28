@@ -6,7 +6,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hyper::{header, Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::{header, Method, Request, Response, StatusCode};
+use ring::{
+    digest,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde_json::{json, Value};
 use setjoin_authz::{
     auth_authority::AuthFuture,
     policy_gate::{AuthKind, GateAdmission, ProtocolSurface},
@@ -14,7 +20,8 @@ use setjoin_authz::{
 };
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
-    ids::{parse_nonzero_uuid, ActorId, Generation, MailboxId},
+    command::CommandEnvelope,
+    ids::{parse_nonzero_uuid, ActorId, Digest, Generation, MailboxId, OperationId},
 };
 use setjoin_drive::{git_pack_index::ObjectId, git_smart_http::ObjectFormat};
 use setjoin_http_adapters::{
@@ -24,19 +31,23 @@ use setjoin_http_adapters::{
     ews_batch_item_ops_adapter as batch, ews_delegate_ops_adapter as delegate,
     ews_dispatch::{EwsHost, MailboxScope},
     ews_folder_perms_adapter as folder,
-    ews_oof_adapter::{DispatchError, EwsRequest},
+    ews_oof_adapter::{Delivery, DispatchError, EwsRequest, Folders, SubscriptionRequest},
     ews_streaming_notify_adapter as streaming,
     exchange_protocol_router::{Endpoint, ProtocolHost},
     http_gate::HttpPolicyGate,
     mapi_dispatch as mapi, Body, RequestContext,
 };
 use setjoin_http_wire::{
-    autodiscover::{Endpoints, Settings},
-    ews_batch_item_ops as items,
+    autodiscover::{self, Endpoints, Settings},
+    autodiscover_conformance as v2, ews_availability as availability, ews_batch_item_ops as items,
     ews_conversation::FolderId,
-    ews_delegate_ops as delegates, ews_soap, input, mapi_http, mapi_nspi, query, response,
+    ews_create_item as create, ews_delegate_ops as delegates, ews_oof_settings as oof, ews_soap,
+    ews_streaming_notify as notify,
+    ews_subscription::Event,
+    ews_sync_hierarchy as hierarchy, input, mapi_http, mapi_nspi, query, response, xml_escape,
 };
-use setjoin_pg::Type;
+use setjoin_identity::saml_acs::xml as bounded_xml;
+use setjoin_pg::{CommandOutcome, Param, Row, StatementFailure, Type};
 use tokio::sync::Mutex;
 
 use crate::exchange_service_host::{bearer, ExchangeBackend, ServiceGrant, ServiceHost};
@@ -45,6 +56,8 @@ use crate::ExchangeDenial;
 pub(crate) struct ProductionExchangeBackend {
     factory: TxFactory,
     discovery: Option<Arc<Discovery>>,
+    hierarchy_key: [u8; 32],
+    subscriptions: Subscriptions,
 }
 
 struct Discovery {
@@ -96,9 +109,16 @@ impl ProductionExchangeBackend {
     // constructor is synchronous and cannot inspect a pooled connection.
     // Session::current checks the role again in the account read itself.
     pub(crate) fn new(factory: &TxFactory, hostname: Option<String>) -> Result<Self, String> {
+        // Cursors survive individual HTTP requests. A restart requires a fresh sync.
+        let mut hierarchy_key = [0; 32];
+        SystemRandom::new()
+            .fill(&mut hierarchy_key)
+            .map_err(|_| "EWS cursor key unavailable")?;
         // Strip the optional admin worker capability while sharing the request
         // pool and its runtime membership listener.
         Ok(Self {
+            hierarchy_key,
+            subscriptions: Subscriptions::default(),
             factory: TxFactory::with_group_resolver(
                 factory.app_pool().clone(),
                 factory.group_resolver().clone(),
@@ -111,6 +131,33 @@ impl ProductionExchangeBackend {
     }
 
     pub(crate) async fn dispatch(
+        &self,
+        gate: &dyn HttpPolicyGate,
+        endpoint: Endpoint<'_>,
+        request: Request<Body>,
+        ctx: &RequestContext,
+        id: String,
+    ) -> Result<Response<Body>, ExchangeDenial> {
+        match self
+            .dispatch_authenticated(gate, endpoint, request, ctx, id.clone())
+            .await
+        {
+            Err(ExchangeDenial::Unauthorized) => {
+                // A generic gateway challenge may include mechanisms this
+                // JWT-only provider cannot verify.
+                let mut reply =
+                    response::empty_response(StatusCode::UNAUTHORIZED, ctx.identity.proto, &id);
+                reply.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    header::HeaderValue::from_static("Bearer realm=\"mailserver\""),
+                );
+                Ok(reply)
+            }
+            result => result,
+        }
+    }
+
+    async fn dispatch_authenticated(
         &self,
         gate: &dyn HttpPolicyGate,
         endpoint: Endpoint<'_>,
@@ -136,7 +183,14 @@ impl ProductionExchangeBackend {
         .await
         .map_err(|_| Unauthorized)?
         .ok_or(Unauthorized)?;
-        if !matches_account(&request, endpoint, &grant.host.account.email) {
+        let guid = (endpoint == Endpoint::Mapi)
+            .then(|| mailbox_guid(grant.host.account.tenant, grant.host.principal.mailbox()));
+        if !matches_account(
+            &request,
+            endpoint,
+            &grant.host.account.email,
+            guid.as_deref(),
+        ) {
             return Err(Forbidden);
         }
         // Qualification grants no device enrollment or address book publication.
@@ -147,34 +201,112 @@ impl ProductionExchangeBackend {
                 &id,
             ));
         }
-        let reply = grant.dispatch(endpoint, request, ctx, id).await?;
+        let alias = if endpoint == Endpoint::Autodiscover {
+            match grant.host.prepare_discovery(&mut request).await {
+                Ok(alias) => alias,
+                Err(status) => {
+                    return Ok(response::empty_response(status, ctx.identity.proto, &id))
+                }
+            }
+        } else {
+            None
+        };
+        let mut reply = grant.dispatch(endpoint, request, ctx, id).await?;
+        if endpoint == Endpoint::Autodiscover
+            && reply.status() == StatusCode::OK
+            && reply
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|v| v == "text/xml; charset=utf-8")
+        {
+            // Only bounded, locally generated XML ever enters this projection.
+            let body = std::mem::take(reply.body_mut())
+                .collect()
+                .await
+                .map_err(|_| Forbidden)?
+                .to_bytes();
+            let xml = published_settings(&body).ok_or(Forbidden)?;
+            reply.headers_mut().remove(header::CONTENT_LENGTH);
+            *reply.body_mut() = Full::new(bytes::Bytes::from(xml))
+                .map_err(|never| match never {})
+                .boxed();
+        }
         // Discovery can buffer an upload after taking its directory snapshot.
         // EWS and MAPI check live authority inside their operation callbacks.
         // MAPI maps a failed callback and a foreign DN to the same status.
-        let recheck = endpoint == Endpoint::Autodiscover
+        let recheck = matches!(endpoint, Endpoint::Autodiscover | Endpoint::Ews)
             || (endpoint == Endpoint::Mapi && reply.status() == StatusCode::FORBIDDEN);
         if reply.status() == StatusCode::UNAUTHORIZED
             || (recheck && grant.host.live_key(&grant.host.principal).await.is_none())
         {
             return Err(Unauthorized);
         }
+        if let Some(alias) = alias {
+            if !grant.host.owns_alias(&alias).await.unwrap_or(false) {
+                return Err(Forbidden);
+            }
+        }
+        if reply.status() == StatusCode::OK {
+            if let Service::Ews(ews) = &grant.host.service {
+                if let Some(lease) = ews.opened.get().cloned() {
+                    return Ok(reply.map(|body| grant.host.watch(body, lease)));
+                }
+            }
+        }
         Ok(reply)
     }
 }
 
-// Hints can only narrow the independently resolved account. Only the DNS
-// portion is case-insensitive, including when both selectors are supplied.
-fn matches_account<B>(request: &Request<B>, endpoint: Endpoint<'_>, email: &str) -> bool {
+// Native mailboxes use a namespaced UUIDv8 over the same stable identifiers
+// as the private legacy DN. An AD user object GUID is a different identity.
+fn mailbox_guid(tenant: i64, mailbox: MailboxId) -> String {
+    let mut hash = digest::Context::new(&digest::SHA256);
+    hash.update(b"Setjoin.Exchange.Mailbox.v1\0");
+    hash.update(&tenant.to_be_bytes());
+    hash.update(&mailbox.get().to_be_bytes());
+    let hash = hash.finish();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash.as_ref()[..16]);
+    bytes[6] = bytes[6] & 0x0f | 0x80;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn same_smtp(email: &str, hint: &str) -> bool {
+    email.split_once('@').zip(hint.split_once('@')).is_some_and(
+        |((local, domain), (user, host))| {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && local == user
+                && domain.eq_ignore_ascii_case(host)
+        },
+    )
+}
+
+// Hints can only narrow the independently resolved account. The GUID form
+// is specific to the MAPI query selector. Anchors remain SMTP addresses.
+fn matches_account<B>(
+    request: &Request<B>,
+    endpoint: Endpoint<'_>,
+    email: &str,
+    guid: Option<&str>,
+) -> bool {
     let Some((local, domain)) = email.split_once('@') else {
         return false;
     };
     if local.is_empty() || domain.is_empty() || domain.contains('@') {
         return false;
     }
-    let matches = |hint: &str| {
-        hint.split_once('@')
-            .is_some_and(|(user, host)| user == local && host.eq_ignore_ascii_case(domain))
-    };
+    let matches = |hint: &str| same_smtp(email, hint);
     let mut anchors = request.headers().get_all("x-anchormailbox").iter();
     if let Some(value) = anchors.next() {
         if anchors.next().is_some() || !value.to_str().is_ok_and(matches) {
@@ -190,7 +322,16 @@ fn matches_account<B>(request: &Request<B>, endpoint: Endpoint<'_>, email: &str)
     let mut ids = pairs
         .iter()
         .filter(|(key, _)| key.eq_ignore_ascii_case(selector));
-    !malformed && ids.next().is_none_or(|(_, id)| matches(id)) && ids.next().is_none()
+    !malformed
+        && ids.next().is_none_or(|(_, id)| {
+            matches(id)
+                || (endpoint == Endpoint::Mapi
+                    && id.split_once('@').is_some_and(|(user, host)| {
+                        host.eq_ignore_ascii_case(domain)
+                            && guid.is_some_and(|g| user.eq_ignore_ascii_case(g))
+                    }))
+        })
+        && ids.next().is_none()
 }
 
 struct Session {
@@ -228,6 +369,53 @@ fn valid_session(family: &str, jti: &str, issued: i64, expires: Option<i64>) -> 
         && jti.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+// Use identical live-session evidence for the initial read and the
+// mutating statement. Check uniqueness before comparing the access JTI.
+macro_rules! live_account_sql {
+    () => {
+        "SELECT m.user_id, m.id, m.domain_id, m.email, m.display_name,
+                left(encode(sha256(t.token_hash), 'hex'), 32) AS access_jti
+           FROM users u
+           JOIN domains d ON d.id = u.domain_id
+           JOIN mailboxes m ON m.user_id = u.id AND m.domain_id = d.id
+           JOIN oauth_tokens t ON t.user_id = u.id
+          WHERE u.id = $1 AND u.enabled AND u.email = $2
+            AND u.domain_id = $7 AND m.id = $8
+            AND current_user = 'setjoin_app' AND session_user = current_user
+            AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles
+                         WHERE rolname = current_user AND NOT rolsuper AND NOT rolbypassrls)
+            AND lower(d.name) = lower(split_part(u.email, '@', 2))
+            AND m.email = u.email AND m.is_primary AND m.enabled
+            AND mailbox_lifecycle_access_allowed(m.id)
+            AND check_user_app_entitlement(u.id, 'mail')
+            AND NOT is_guest_account(u.id)
+            AND t.family_id = $3::text::uuid AND t.token_type = 'refresh'
+            AND t.rotated_at IS NULL AND t.revoked_at IS NULL AND t.expires_at > now()
+            AND to_timestamp($4::bigint) <= now() AND to_timestamp($6::bigint) > now()
+            AND NOT EXISTS (
+                SELECT 1 FROM session_revocations r
+                 WHERE r.user_id = u.id AND r.expires_at > now()
+                   AND ((r.scope = 'all' AND r.not_before >= to_timestamp($4::bigint))
+                     OR (r.scope = 'jti' AND r.jti = $5)
+                     OR (r.scope = 'family' AND r.family_id = $3)))
+          LIMIT 2"
+    };
+}
+
+macro_rules! owner_write {
+    ($tail:literal) => {
+        concat!("WITH candidates AS MATERIALIZED (", live_account_sql!(),
+            "), owner AS MATERIALIZED (
+                SELECT m.id, m.user_id, m.jmap_email_state, m.litigation_hold
+                  FROM public.mailboxes m JOIN candidates c ON c.id = m.id AND c.user_id = m.user_id
+                 WHERE m.id = $8 AND m.user_id = $1 AND m.domain_id = $7 AND m.email = $2
+                   AND m.enabled AND m.is_primary AND c.access_jti = $5
+                   AND (SELECT count(*) FROM candidates) = 1
+                 FOR UPDATE OF m
+             ) ", $tail)
+    };
+}
+
 impl Session {
     fn binding(&self, principal: &MailboxPrincipal) -> Option<AuthorityKey> {
         let actor = self.evidence.actor();
@@ -263,32 +451,7 @@ impl Session {
             setjoin_authz::precheck_timeout(),
             self.factory.run_user_read_pipelined(
                 &self.user,
-                "SELECT m.user_id, m.id, m.domain_id, m.email, m.display_name,
-                        left(encode(sha256(t.token_hash), 'hex'), 32)
-                   FROM users u
-                   JOIN domains d ON d.id = u.domain_id
-                   JOIN mailboxes m ON m.user_id = u.id AND m.domain_id = d.id
-                   JOIN oauth_tokens t ON t.user_id = u.id
-                  WHERE u.id = $1 AND u.enabled AND u.email = $2
-                    AND u.domain_id = $7 AND m.id = $8
-                    AND current_user = 'setjoin_app' AND session_user = current_user
-                    AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles
-                                 WHERE rolname = current_user AND NOT rolsuper AND NOT rolbypassrls)
-                    AND lower(d.name) = lower(split_part(u.email, '@', 2))
-                    AND m.email = u.email AND m.is_primary AND m.enabled
-                    AND mailbox_lifecycle_access_allowed(m.id)
-                    AND check_user_app_entitlement(u.id, 'mail')
-                    AND NOT is_guest_account(u.id)
-                    AND t.family_id = $3::text::uuid AND t.token_type = 'refresh'
-                    AND t.rotated_at IS NULL AND t.revoked_at IS NULL AND t.expires_at > now()
-                    AND to_timestamp($4::bigint) <= now() AND to_timestamp($6::bigint) > now()
-                    AND NOT EXISTS (
-                        SELECT 1 FROM session_revocations r
-                         WHERE r.user_id = u.id AND r.expires_at > now()
-                           AND ((r.scope = 'all' AND r.not_before >= to_timestamp($4::bigint))
-                             OR (r.scope = 'jti' AND r.jti = $5)
-                             OR (r.scope = 'family' AND r.family_id = $3)))
-                  LIMIT 2",
+                live_account_sql!(),
                 &[
                     (&self.user.user().get(), Type::INT8),
                     (&auth.email(), Type::TEXT),
@@ -377,7 +540,11 @@ impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
                         .ok()?;
                     Service::Discovery(discovery)
                 }
-                Endpoint::Ews => Service::Ews,
+                Endpoint::Ews => Service::Ews(Ews {
+                    hierarchy_key: self.hierarchy_key,
+                    subscriptions: self.subscriptions.clone(),
+                    opened: std::sync::OnceLock::new(),
+                }),
                 Endpoint::Eas | Endpoint::Oab(_) => Service::Qualification,
                 Endpoint::Mapi => {
                     Service::Mapi(Box::new(Transport::new(&principal, account.tenant)?))
@@ -400,7 +567,7 @@ impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
 
 enum Service {
     Discovery(Arc<Discovery>),
-    Ews,
+    Ews(Ews),
     Qualification,
     Mapi(Box<Transport>),
 }
@@ -421,18 +588,16 @@ impl AccountHost {
         (current == self.account).then_some(current.key)
     }
 
-    // Unsupported operations must never accept a capability for another
-    // account, even when the caller bypasses the HTTP adapter.
-    fn batch_denial(&self, capability: &MutateCapability) -> DispatchError {
+    fn check_batch(&self, capability: &MutateCapability) -> Result<(), DispatchError> {
         if self
             .ews_backend()
             .and_then(|host| host.principal.require_mutate().ok())
             .as_ref()
             == Some(capability)
         {
-            DispatchError::Unavailable
+            Ok(())
         } else {
-            DispatchError::Forbidden
+            Err(DispatchError::Forbidden)
         }
     }
 
@@ -442,6 +607,191 @@ impl AccountHost {
         } else {
             DispatchError::Forbidden
         }
+    }
+}
+
+const DISCOVERY_NS: &str = "http://schemas.microsoft.com/exchange/2010/Autodiscover";
+
+// Only change one leaf text node. The existing adapter still validates the
+// entire protocol grammar, headers and requested settings after normalization.
+fn discovery_address(body: &[u8]) -> Option<(String, std::ops::Range<usize>)> {
+    let text = std::str::from_utf8(body).ok()?;
+    if text.contains("<!") {
+        return None;
+    }
+    let document = bounded_xml::parse(text).ok()?;
+    bounded_xml::refuse_comments(&document).ok()?;
+    let pox = autodiscover::parse_pox_request(body).ok();
+    let mut targets = document.descendants().filter(|node| {
+        if pox.is_some() {
+            node.is_element() && node.tag_name().name() == "EMailAddress"
+        } else {
+            node.has_tag_name((DISCOVERY_NS, "Mailbox"))
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.has_tag_name((DISCOVERY_NS, "User")))
+        }
+    });
+    let target = targets.next()?;
+    let field = target.first_child()?;
+    if targets.next().is_some() || !field.is_text() || field.next_sibling().is_some() {
+        return None;
+    }
+    let address = field.text()?.trim_ascii();
+    if address.len() > 254 || pox.as_ref().is_some_and(|p| p.email != address) {
+        return None;
+    }
+    Some((address.to_owned(), field.range()))
+}
+
+// The wire settings type requires all URLs. Withhold the two services
+// known to be unavailable in this provider, without editing user text.
+fn published_settings(body: &[u8]) -> Option<String> {
+    const POX: &str =
+        "http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a";
+    if body.len() > autodiscover::MAX_BODY_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let document = bounded_xml::parse(text).ok()?;
+    let mut result = String::with_capacity(text.len());
+    let mut offset = 0;
+    for node in document.descendants().filter(|node| node.is_element()) {
+        if node.has_tag_name((POX, "OABUrl"))
+            || (node.has_tag_name((POX, "Protocol")) && node.attribute("Type") == Some("mapiHttp"))
+            || (node.has_tag_name((DISCOVERY_NS, "UserSetting"))
+                && node.children().any(|child| {
+                    child.has_tag_name((DISCOVERY_NS, "Name"))
+                        && matches!(child.text(), Some("InternalOABUrl" | "ExternalOABUrl"))
+                }))
+        {
+            let range = node.range();
+            result.push_str(text.get(offset..range.start)?);
+            offset = range.end;
+        }
+    }
+    result.push_str(text.get(offset..)?);
+    Some(result)
+}
+
+// Let the wire parser validate the complete query, including duplicate
+// selectors. A literal plus sign in a mailbox is data in both v2 forms.
+fn discovery_target(uri: &hyper::Uri) -> Option<(String, v2::Protocol)> {
+    let query = uri.query()?;
+    if uri.path().len().saturating_add(query.len()) >= v2::MAX_URL_BYTES {
+        return None;
+    }
+    let raw = query
+        .split('&')
+        .filter_map(|field| field.split_once('='))
+        .find(|(key, _)| key.eq_ignore_ascii_case("email"))
+        .map(|(_, value)| value)
+        .or_else(|| uri.path().rsplit_once('/').map(|(_, value)| value))?;
+    let address = query::decode_query_component(&raw.replace('+', "%2B"))?;
+    let protocol = v2::parse_v2_request(uri.path(), query, &address).ok()?;
+    Some((address, protocol))
+}
+
+impl AccountHost {
+    async fn mailbox_rows(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, DispatchError> {
+        let read = self
+            .mailbox()
+            .ok_or(DispatchError::Forbidden)?
+            .require_read()
+            .map_err(|_| DispatchError::Forbidden)?;
+        tokio::time::timeout(
+            setjoin_authz::precheck_timeout(),
+            self.session
+                .factory
+                .run_mailbox_read_pipelined(&read, sql, params),
+        )
+        .await
+        .map_err(|_| DispatchError::Unavailable)?
+        .map_err(|_| DispatchError::Unavailable)
+    }
+
+    async fn owns_alias(&self, address: &str) -> Result<bool, StatusCode> {
+        let Some((local, domain)) = address.split_once('@') else {
+            return Ok(false);
+        };
+        let rows = self
+            .mailbox_rows(
+                "SELECT a.email FROM public.aliases a
+              WHERE a.mailbox_id = $1 AND a.domain_id = $2
+                AND split_part(a.email, '@', 1) = $3
+                AND lower(split_part(a.email, '@', 2)) = lower($4)
+              LIMIT 2",
+                &[
+                    (&self.principal.mailbox().get(), Type::INT8),
+                    (&self.account.tenant, Type::INT8),
+                    (&local, Type::TEXT),
+                    (&domain, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        match rows.as_slice() {
+            [row] => row
+                .try_get::<_, &str>(0)
+                .map(|stored| same_smtp(stored, address))
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
+            _ => Ok(false),
+        }
+    }
+
+    // Normalize only fully parsed, independently authorized aliases before
+    // ordinary service dispatch. Retain the alias for the publication check.
+    async fn prepare_discovery(
+        &self,
+        request: &mut Request<Body>,
+    ) -> Result<Option<String>, StatusCode> {
+        let primary = &self.account.email;
+        if v2::is_v2_path(request.uri().path()) {
+            if request.method() != Method::GET {
+                return Ok(None);
+            }
+            let Some((address, protocol)) = discovery_target(request.uri()) else {
+                return Ok(None);
+            };
+            let name = match protocol {
+                // This backend has no published OAB or usable MAPI context.
+                v2::Protocol::Oab | v2::Protocol::MapiHttp => return Err(StatusCode::NOT_FOUND),
+                v2::Protocol::Ews => "EWS",
+                v2::Protocol::AutodiscoverV1 => "Autodiscoverv1",
+                v2::Protocol::ActiveSync => return Ok(None),
+            };
+            if same_smtp(primary, &address) || !self.owns_alias(&address).await? {
+                return Ok(None);
+            }
+            let encoded: String = primary.bytes().map(|byte| format!("%{byte:02X}")).collect();
+            *request.uri_mut() =
+                format!("/autodiscover/autodiscover.json?Email={encoded}&Protocol={name}")
+                    .parse()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            return Ok(Some(address));
+        }
+        if request.method() != Method::POST {
+            return Ok(None);
+        }
+        let mut body = input::read_body(request, autodiscover::MAX_BODY_BYTES)
+            .await
+            .map_err(|code| StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST))?;
+        let mut alias = None;
+        if let Some((address, range)) = discovery_address(&body) {
+            if !same_smtp(primary, &address) && self.owns_alias(&address).await? {
+                body.splice(range, xml_escape(primary).bytes());
+                request.headers_mut().remove(header::CONTENT_LENGTH);
+                alias = Some(address);
+            }
+        }
+        *request.body_mut() = Full::new(bytes::Bytes::from(body))
+            .map_err(|never| match never {})
+            .boxed();
+        Ok(alias)
     }
 }
 
@@ -506,7 +856,7 @@ impl ServiceHost for AccountHost {
 
     fn ews_backend(&self) -> Option<&Self> {
         self.mailbox()?;
-        matches!(self.service, Service::Ews).then_some(self)
+        matches!(self.service, Service::Ews(_)).then_some(self)
     }
 
     fn transport(&self) -> Option<mapi::MapiBinding<'_>> {
@@ -577,9 +927,1306 @@ impl Repository for NoRepository {
     }
 }
 
+// The mailbox counter has no folder deletion journal. Page one stable
+// hierarchy in ID order and require a resync when its revision changes.
+fn hierarchy_cursor(revision: i64, offset: u32) -> Option<u64> {
+    u64::try_from(revision)
+        .ok()?
+        .checked_mul(1 << 16)?
+        .checked_add(u64::from(u16::try_from(offset).ok()?))
+}
+
+fn root_folder(id: hierarchy::FolderId<'_>) -> bool {
+    matches!(
+        id,
+        hierarchy::FolderId::Distinguished("msgfolderroot" | "root")
+    )
+}
+
+impl AccountHost {
+    async fn hierarchy(
+        &self,
+        operation: ews_soap::Operation,
+        body: &[u8],
+    ) -> Result<String, StatusCode> {
+        use hierarchy::{Request as Op, Traversal};
+        use StatusCode as Status;
+        let Service::Ews(ews) = &self.service else {
+            return Err(Status::FORBIDDEN);
+        };
+        let mailbox = self.principal.mailbox().get();
+        let codec = hierarchy::HierarchyCodec::new(mailbox, &ews.hierarchy_key)
+            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        let invalid_state = || {
+            ews_soap::response_envelope(operation, "ErrorInvalidSyncStateData", None)
+                .map_err(|_| Status::INTERNAL_SERVER_ERROR)
+        };
+        let request = match codec.parse_request(body) {
+            Ok(request) => request,
+            Err(hierarchy::Error::InvalidSyncState) => return invalid_state(),
+            Err(_) => return Err(Status::NOT_IMPLEMENTED),
+        };
+        let (shallow, offset, limit) = match request {
+            Op::FindFolder(find)
+                if operation == ews_soap::Operation::FindFolder
+                    && root_folder(find.parent)
+                    && find.traversal != Traversal::SoftDeleted =>
+            {
+                (
+                    find.traversal == Traversal::Shallow,
+                    find.offset,
+                    find.max_entries,
+                )
+            }
+            Op::SyncFolderHierarchy {
+                sync_folder_id,
+                sync_state,
+                ..
+            } if operation == ews_soap::Operation::SyncFolderHierarchy
+                && sync_folder_id.is_none_or(root_folder) =>
+            {
+                (
+                    false,
+                    u32::from(sync_state.unwrap_or_default() as u16),
+                    hierarchy::MAX_PAGE_SIZE,
+                )
+            }
+            _ => return Err(Status::NOT_IMPLEMENTED),
+        };
+        let unavailable = Status::SERVICE_UNAVAILABLE;
+        let rows = self.mailbox_rows(
+            "SELECT m.jmap_mailbox_state,
+                    (SELECT count(*) FROM public.tags t WHERE t.mailbox_id = m.id
+                       AND (NOT $3 OR t.parent_id IS NULL)),
+                    f.id::text, f.parent_id::text, f.name, f.total_count, f.unread_count,
+                    (SELECT count(*) FROM public.tags c WHERE c.mailbox_id = m.id AND c.parent_id = f.id)
+               FROM public.mailboxes m
+               LEFT JOIN LATERAL (
+                 SELECT t.id, t.parent_id, t.name, t.total_count, t.unread_count
+                   FROM public.tags t WHERE t.mailbox_id = m.id AND (NOT $3 OR t.parent_id IS NULL)
+                  ORDER BY t.id LIMIT $4 OFFSET $5
+               ) f ON true
+              WHERE m.id = $1 AND m.user_id = $2 AND m.enabled AND m.is_primary
+                AND public.mailbox_lifecycle_access_allowed(m.id)
+              ORDER BY f.id",
+            &[(&mailbox, Type::INT8), (&self.principal.actor().get(), Type::INT8),
+              (&shallow, Type::BOOL), (&i64::from(limit), Type::INT8), (&i64::from(offset), Type::INT8)],
+        ).await.map_err(|_| unavailable)?;
+        let first = rows.first().ok_or(unavailable)?;
+        let revision: i64 = first.try_get(0).map_err(|_| unavailable)?;
+        let total = u32::try_from(first.try_get::<_, i64>(1).map_err(|_| unavailable)?)
+            .map_err(|_| unavailable)?;
+        if let Op::SyncFolderHierarchy {
+            sync_state: Some(cursor),
+            ..
+        } = request
+        {
+            if hierarchy_cursor(revision, offset) != Some(cursor) || offset > total {
+                return invalid_state();
+            }
+        }
+        let mut folders = Vec::new();
+        for row in &rows {
+            let Some(id) = row.try_get::<_, Option<&str>>(2).map_err(|_| unavailable)? else {
+                if rows.len() != 1 || offset < total {
+                    return Err(unavailable);
+                }
+                continue;
+            };
+            let count = |index: usize| {
+                row.try_get::<_, i32>(index)
+                    .ok()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or(unavailable)
+            };
+            folders.push(hierarchy::Folder {
+                id,
+                change_key: None,
+                parent_id: row
+                    .try_get::<_, Option<&str>>(3)
+                    .map_err(|_| unavailable)?
+                    .or(Some("msgfolderroot")),
+                folder_class: "IPF.Note",
+                display_name: row.try_get(4).map_err(|_| unavailable)?,
+                total_count: count(5)?,
+                unread_count: count(6)?,
+                child_folder_count: u32::try_from(
+                    row.try_get::<_, i64>(7).map_err(|_| unavailable)?,
+                )
+                .map_err(|_| unavailable)?,
+            });
+        }
+        match request {
+            Op::FindFolder(find) => find
+                .response(&folders, total)
+                .map_err(|_| Status::BAD_REQUEST),
+            Op::SyncFolderHierarchy { shape, .. } => {
+                let next = offset
+                    .checked_add(folders.len() as u32)
+                    .ok_or(unavailable)?;
+                if next > total
+                    || (folders.is_empty() && next != total)
+                    || total > u32::from(u16::MAX)
+                {
+                    return Err(unavailable);
+                }
+                let changes: Vec<_> = folders.into_iter().map(hierarchy::Change::Create).collect();
+                codec
+                    .sync_folder_hierarchy_response(
+                        shape,
+                        &changes,
+                        hierarchy_cursor(revision, next).ok_or(unavailable)?,
+                        next == total,
+                    )
+                    .map_err(|_| unavailable)
+            }
+        }
+    }
+}
+
+impl AccountHost {
+    // Each write uses one audited reducer statement under the mailbox
+    // capability. No result, a failed projection or an unknown COMMIT is
+    // unavailable. Never retry a draft creation on an ambiguous outcome.
+    async fn write(&self, sql: &'static str, payload: Value) -> Result<Value, DispatchError> {
+        let unavailable = DispatchError::Unavailable;
+        let cap = self
+            .ews_backend()
+            .ok_or(DispatchError::Forbidden)?
+            .principal
+            .require_mutate()
+            .map_err(|_| DispatchError::Forbidden)?;
+        let auth = &self.session.evidence;
+        let payload = payload.to_string();
+        let mut hash = digest::Context::new(&digest::SHA256);
+        hash.update(sql.as_bytes());
+        hash.update(payload.as_bytes());
+        let operation = OperationId(response::random_operation().ok_or(unavailable)?);
+        let envelope = CommandEnvelope {
+            operation,
+            authority: self.account.key,
+            binding: setjoin_pg::accepted_contract(),
+            payload_digest: Digest(hash.finish().as_ref().try_into().map_err(|_| unavailable)?),
+            command: (),
+        };
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(30))
+            .ok_or(unavailable)?;
+        let outcome = self
+            .session
+            .factory
+            .run_mailbox_write_pipelined(
+                &cap,
+                &envelope,
+                deadline,
+                sql,
+                &[
+                    (&cap.actor().get(), Type::INT8),
+                    (&auth.email(), Type::TEXT),
+                    (&auth.token_family(), Type::TEXT),
+                    (&auth.issued_at(), Type::INT8),
+                    (&auth.token_id(), Type::TEXT),
+                    (&auth.expires_at().ok_or(unavailable)?, Type::INT8),
+                    (&self.account.tenant, Type::INT8),
+                    (&cap.mailbox().get(), Type::INT8),
+                    (&payload, Type::TEXT),
+                    (&setjoin_pg::operation_hex(operation), Type::TEXT),
+                ],
+                |rows| {
+                    let invalid = || StatementFailure {
+                        sqlstate: None,
+                        hint: None,
+                        message: "invalid EWS reducer result".into(),
+                    };
+                    let [row] = rows.as_slice() else {
+                        return Err(invalid());
+                    };
+                    let text: &str = row.try_get(0).map_err(|_| invalid())?;
+                    serde_json::from_str::<Value>(text).map_err(|_| invalid())
+                },
+            )
+            .await;
+        match outcome {
+            CommandOutcome::Committed(result) => Ok(result),
+            _ => Err(unavailable),
+        }
+    }
+
+    async fn automatic_replies(&self, request: oof::Request<'_>) -> Result<String, DispatchError> {
+        use oof::{ExternalAudience, OofState, Request::*};
+        let mailbox = match request {
+            GetUserOofSettings { mailbox } | SetUserOofSettings { mailbox, .. } => mailbox,
+        };
+        if !same_smtp(&self.account.email, mailbox) {
+            return Err(DispatchError::Forbidden);
+        }
+        let unavailable = DispatchError::Unavailable;
+        if let SetUserOofSettings { settings, .. } = request {
+            let payload = vacation_payload(settings)?;
+            let result = self.write(owner_write!(
+                ", audit AS (
+                   INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, details)
+                   SELECT id, user_id, 'ews_oof_set', jsonb_build_object('operation', $10::text)
+                     FROM owner RETURNING mailbox_id
+                 )
+                 SELECT to_jsonb(true)::text FROM (
+                    SELECT public.set_vacation(a.mailbox_id, (p->>'enabled')::boolean,
+                           coalesce(v.subject, 'Out of office'), coalesce(p->>'internal', v.body_text),
+                           CASE WHEN p->>'internal' IS NULL THEN v.body_html END,
+                           coalesce(p->>'external', v.body_external),
+                           CASE WHEN p->>'external' IS NULL THEN v.body_external_html END,
+                           (p->>'start')::date, (p->>'end')::date, p->>'audience')
+                      FROM audit a CROSS JOIN (SELECT $9::text::jsonb AS p) input
+                      LEFT JOIN public.vacation_settings v ON v.mailbox_id = a.mailbox_id
+                 ) saved"
+            ), payload).await?;
+            return if result == true {
+                Ok(oof::encode_set_response())
+            } else {
+                Err(unavailable)
+            };
+        }
+        let rows = self
+            .mailbox_rows(
+                "SELECT coalesce(v.enabled, false), coalesce(v.external_audience, 'all'),
+                    to_char(v.start_date, 'YYYY-MM-DD'), to_char(v.end_date + 1, 'YYYY-MM-DD'),
+                    v.body_text, v.body_external
+               FROM public.mailboxes m LEFT JOIN public.vacation_settings v ON v.mailbox_id = m.id
+              WHERE m.id = $1 AND m.user_id = $2 AND m.enabled AND m.is_primary",
+                &[
+                    (&self.principal.mailbox().get(), Type::INT8),
+                    (&self.principal.actor().get(), Type::INT8),
+                ],
+            )
+            .await?;
+        let [row] = rows.as_slice() else {
+            return Err(unavailable);
+        };
+        let enabled: bool = row.try_get(0).map_err(|_| unavailable)?;
+        let external_audience = match row.try_get::<_, &str>(1).map_err(|_| unavailable)? {
+            "none" => ExternalAudience::None,
+            "contacts" => ExternalAudience::Known,
+            "all" => ExternalAudience::All,
+            _ => return Err(unavailable),
+        };
+        let text = |i: usize| row.try_get::<_, Option<&str>>(i).map_err(|_| unavailable);
+        let start = text(2)?.map(|d| format!("{d}T00:00:00Z"));
+        let end = text(3)?.map(|d| format!("{d}T00:00:00Z"));
+        let duration = match (start.as_deref(), end.as_deref()) {
+            (Some(start), Some(end)) => Some(oof::Duration { start, end }),
+            (None, None) => None,
+            _ => return Err(unavailable),
+        };
+        let state = if !enabled {
+            OofState::Disabled
+        } else if duration.is_some() {
+            OofState::Scheduled
+        } else {
+            OofState::Enabled
+        };
+        let reply = |message| oof::Reply {
+            language: None,
+            message,
+        };
+        oof::encode_get_response(
+            &oof::OofSettings {
+                state,
+                duration,
+                external_audience,
+                internal_reply: text(4)?.map(reply),
+                external_reply: text(5)?.map(reply),
+            },
+            ExternalAudience::All,
+        )
+        .map_err(|_| unavailable)
+    }
+}
+
+// Vacation dates are inclusive. Never round a partial day outwards and
+// inadvertently enable replies beyond the interval the owner authorized.
+fn vacation_payload(settings: oof::OofSettings<'_>) -> Result<Value, DispatchError> {
+    use oof::{ExternalAudience, OofState};
+    let unavailable = DispatchError::Unavailable;
+    let (start, end) = match (settings.state, settings.duration) {
+        (OofState::Scheduled, Some(duration)) => {
+            let first = duration
+                .start
+                .strip_suffix("T00:00:00Z")
+                .ok_or(unavailable)?;
+            let last = duration
+                .end
+                .strip_suffix("T00:00:00Z")
+                .ok_or(unavailable)?
+                .parse::<jiff::civil::Date>()
+                .map_err(|_| unavailable)?
+                .yesterday()
+                .map_err(|_| unavailable)?;
+            (Some(first), Some(last.to_string()))
+        }
+        (OofState::Enabled | OofState::Disabled, None) => (None, None),
+        _ => return Err(unavailable),
+    };
+    let audience = match settings.external_audience {
+        ExternalAudience::None => "none",
+        ExternalAudience::Known => "contacts",
+        ExternalAudience::All => "all",
+    };
+    let internal = settings.internal_reply.map(|r| r.message);
+    let external = settings.external_reply.map(|r| r.message);
+    if settings.state != OofState::Disabled
+        && (internal.is_none_or(|text| text.trim().is_empty())
+            || (settings.external_audience != ExternalAudience::None
+                && external.is_none_or(|text| text.trim().is_empty())))
+    {
+        return Err(unavailable);
+    }
+    Ok(
+        json!({"enabled": settings.state != OofState::Disabled, "audience": audience,
+        "start": start, "end": end, "internal": internal, "external": external}),
+    )
+}
+
+fn draft_payload(message: &create::Message, owner: &str) -> Result<Value, DispatchError> {
+    if message
+        .from
+        .as_ref()
+        .is_some_and(|from| !same_smtp(owner, &from.email_address))
+    {
+        return Err(DispatchError::Forbidden);
+    }
+    if !message.attachments.is_empty() || !message.headers.is_empty() {
+        return Err(DispatchError::Unavailable);
+    }
+    let addresses = |list: &[create::Mailbox]| {
+        list.iter()
+            .map(|entry| json!({"email": entry.email_address, "name": entry.name}))
+            .collect::<Vec<_>>()
+    };
+    let body = match &message.body {
+        None => json!({}),
+        Some(create::Body::Text(text)) => json!({"text": {"value": text}}),
+        Some(create::Body::Html(html)) => json!({"html": {"value": html}}),
+    };
+    Ok(json!({
+        "from": [{"email": owner, "name": message.from.as_ref().and_then(|from| from.name.as_deref())}],
+        "to": addresses(&message.to), "cc": addresses(&message.cc), "bcc": addresses(&message.bcc),
+        "subject": message.subject.as_deref().unwrap_or(""), "bodyValues": body
+    }))
+}
+
+impl AccountHost {
+    async fn save_draft(&self, request: &create::Request) -> Result<String, DispatchError> {
+        let unavailable = DispatchError::Unavailable;
+        let create::Request::CreateItem {
+            disposition: create::MessageDisposition::SaveOnly,
+            saved_item_folder_id,
+            messages,
+        } = request
+        else {
+            return Err(unavailable);
+        };
+        if saved_item_folder_id.is_some()
+            && !matches!(saved_item_folder_id, Some(create::FolderId::Distinguished(name)) if name == "drafts")
+        {
+            return Err(DispatchError::Forbidden);
+        }
+        let [message] = messages.as_slice() else {
+            return Err(unavailable);
+        };
+        let payload = draft_payload(message, &self.account.email)?;
+        let result = self.write(owner_write!(
+            ", draft AS MATERIALIZED (
+                SELECT t.id, o.id AS mailbox_id, o.user_id FROM owner o
+                  JOIN public.tags t ON t.mailbox_id = o.id
+                 WHERE t.tag_type = 'system' AND t.name = 'Drafts' AND t.exclusive_group = 'location'
+                 FOR SHARE OF t
+             ), audit AS (
+                INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, details)
+                SELECT mailbox_id, user_id, 'email_set', jsonb_build_object('operation', $10::text)
+                  FROM draft WHERE (SELECT count(*) FROM draft) = 1 RETURNING mailbox_id
+             )
+             SELECT public.jmap_email_set_create(a.mailbox_id,
+                jsonb_build_object('ews', $9::text::jsonb ||
+                    jsonb_build_object('mailboxIds', jsonb_build_object(d.id::text, true))))::text
+               FROM audit a JOIN draft d USING (mailbox_id)"
+        ), payload).await?;
+        let id = result["created"]["ews"]["id"].as_str().ok_or(unavailable)?;
+        let revision = result["newState"].as_str().ok_or(unavailable)?;
+        let item = create::ItemId {
+            id: id.to_owned(),
+            change_key: Some(format!("{id}-{revision}")),
+        };
+        create::encode_response(request, &[create::ItemResult::Saved(&item)])
+            .map_err(|_| unavailable)
+    }
+
+    // Use the mailbox email revision as a conservative version fence. Even
+    // an unrelated intervening mail change requires a fresh ChangeKey.
+    async fn update_items(
+        &self,
+        actions: &[items::Mutation<'_>],
+    ) -> Result<batch::Outcomes, DispatchError> {
+        let mut changes = serde_json::Map::new();
+        for action in actions {
+            if action.mailbox_id != self.principal.mailbox().get() {
+                return Err(DispatchError::Forbidden);
+            }
+            let patch = match (action.operation, action.updates) {
+                (
+                    items::Operation::UpdateItem,
+                    Some(items::Updates {
+                        subject: None,
+                        is_read: Some(seen),
+                    }),
+                ) => json!({"key": action.expected_change_key, "keywords": {"$seen": seen}}),
+                (items::Operation::MoveItem(folder), None) => {
+                    let (id, name) = move_target(folder).ok_or(DispatchError::Forbidden)?;
+                    json!({"key": action.expected_change_key, "destination": id, "name": name})
+                }
+                (items::Operation::DeleteItem(items::DeleteType::MoveToDeletedItems), None) => {
+                    json!({"key": action.expected_change_key, "name": "Trash"})
+                }
+                _ => continue,
+            };
+            if positive_id(action.id).is_none()
+                || changes.insert(action.id.to_owned(), patch).is_some()
+            {
+                return Err(DispatchError::Forbidden);
+            }
+        }
+        if changes.is_empty() {
+            return Ok(vec![Err(items::ItemError::InvalidUpdate); actions.len()]);
+        }
+        let result = self
+            .write(
+                owner_write!(
+                    ", locked AS MATERIALIZED (
+                SELECT m.id, CASE WHEN change.value ? 'keywords' THEN change.value - 'key'
+                       ELSE jsonb_build_object('mailboxIds/' || dest.id::text, true) END AS patch
+                  FROM owner o JOIN public.messages m ON m.mailbox_id = o.id
+                  JOIN jsonb_each($9::text::jsonb) change ON m.id = change.key::bigint
+                  LEFT JOIN LATERAL (
+                    SELECT t.id FROM public.tags t WHERE t.mailbox_id = o.id
+                      AND t.tag_type = 'system' AND t.exclusive_group = 'location'
+                      AND t.name IN ('Inbox','Sent','Trash','Spam')
+                      AND (t.id = (change.value->>'destination')::bigint OR t.name = change.value->>'name')
+                      FOR SHARE OF t
+                  ) dest ON true
+                 WHERE m.mailbox_id = $8 AND NOT m.is_deleted
+                   AND NOT EXISTS (SELECT 1 FROM public.messages other
+                        WHERE other.mailbox_id = $8 AND other.id = m.id AND other.received_at <> m.received_at)
+                   AND (change.value ? 'keywords' OR (dest.id IS NOT NULL AND NOT m.is_draft
+                     AND NOT o.litigation_hold AND NOT m.held AND EXISTS (
+                      SELECT 1 FROM public.message_tags mt JOIN public.tags src ON src.id = mt.tag_id
+                       WHERE src.mailbox_id = o.id AND mt.message_id = m.id AND mt.received_at = m.received_at
+                         AND mt.is_primary AND src.exclusive_group = 'location'
+                         AND src.name IN ('Inbox','Sent','Trash','Spam'))))
+                   AND change.value->>'key' = m.id::text || '-' || o.jmap_email_state::text
+                 ORDER BY m.id FOR UPDATE OF m
+             ), patches AS (
+                SELECT jsonb_object_agg(id::text, patch) AS body FROM locked
+                 HAVING count(*) = count(DISTINCT id)
+             ), audit AS (
+                INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, details)
+                SELECT id, user_id, 'email_set', jsonb_build_object('operation', $10::text)
+                  FROM owner WHERE EXISTS (SELECT 1 FROM patches WHERE body IS NOT NULL)
+                RETURNING mailbox_id
+             )
+             SELECT CASE WHEN p.body IS NULL THEN '{}'::jsonb
+                         ELSE public.jmap_email_set_update(a.mailbox_id, p.body) END::text
+               FROM patches p CROSS JOIN owner o LEFT JOIN audit a ON a.mailbox_id = o.id"
+                ),
+                Value::Object(changes.clone()),
+            )
+            .await?;
+        Ok(actions
+            .iter()
+            .map(|action| {
+                if !changes.contains_key(action.id) {
+                    Err(items::ItemError::InvalidUpdate)
+                } else if result["updated"].get(action.id).is_some() {
+                    Ok(())
+                } else if result["notUpdated"].get(action.id).is_some() {
+                    Err(items::ItemError::Internal)
+                } else {
+                    Err(items::ItemError::InvalidChangeKey)
+                }
+            })
+            .collect())
+    }
+}
+
+fn instant(text: &str, offset_minutes: i16) -> Result<jiff::Timestamp, DispatchError> {
+    let offset = offset_minutes.unsigned_abs();
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let local;
+    let timestamp = if setjoin_contracts::rfc3339::parse_strict(text).is_some() {
+        text
+    } else {
+        local = format!("{text}{sign}{:02}:{:02}", offset / 60, offset % 60);
+        setjoin_contracts::rfc3339::parse_strict(&local).ok_or(DispatchError::Unavailable)?;
+        &local
+    };
+    timestamp.parse().map_err(|_| DispatchError::Unavailable)
+}
+
+// Unknown availability is never free. In particular the mail grant alone
+// cannot authorize directory expansion, private details or a peer's calendar.
+fn busy_view(
+    request: &availability::AvailabilityRequest,
+    start: jiff::Timestamp,
+    end: jiff::Timestamp,
+    intervals: Option<&[Value]>,
+) -> Result<availability::FreeBusyView, DispatchError> {
+    use availability::{BusyStatus, CalendarEvent, FreeBusyView, TimeWindow, ViewType};
+    let unavailable = DispatchError::Unavailable;
+    let step = i128::from(request.interval_minutes) * 60_000_000_000;
+    let span = end.as_nanosecond() - start.as_nanosecond();
+    if span <= 0
+        || span > i128::from(availability::MAX_WINDOW_DAYS) * 86_400_000_000_000
+        || step == 0
+    {
+        return Err(unavailable);
+    }
+    let mut view = FreeBusyView::default();
+    if matches!(
+        request.view,
+        ViewType::MergedOnly | ViewType::FreeBusyMerged | ViewType::DetailedMerged
+    ) {
+        let count = usize::try_from((span + step - 1) / step).map_err(|_| unavailable)?;
+        view.merged.resize(
+            count,
+            if intervals.is_some() {
+                BusyStatus::Free
+            } else {
+                BusyStatus::NoData
+            },
+        );
+    }
+    let Some(intervals) = intervals else {
+        if request.view != ViewType::MergedOnly {
+            view.events.push(CalendarEvent {
+                window: request.window.clone(),
+                status: BusyStatus::NoData,
+                subject: None,
+                location: None,
+            });
+        }
+        return Ok(view);
+    };
+    if intervals.len() > availability::MAX_EVENTS_PER_ATTENDEE {
+        return Err(unavailable);
+    }
+    for interval in intervals {
+        let from = instant(interval["start"].as_str().ok_or(unavailable)?, 0)?.max(start);
+        let until = instant(interval["end"].as_str().ok_or(unavailable)?, 0)?.min(end);
+        if from >= until {
+            return Err(unavailable);
+        }
+        let status = match interval["status"].as_str() {
+            Some("tentative") => BusyStatus::Tentative,
+            Some("busy") => BusyStatus::Busy,
+            _ => return Err(unavailable),
+        };
+        if !view.merged.is_empty() {
+            let first = (from.as_nanosecond() - start.as_nanosecond()) / step;
+            let last = (until.as_nanosecond() - start.as_nanosecond() + step - 1) / step;
+            for slot in &mut view.merged[first as usize..last as usize] {
+                if *slot != BusyStatus::Busy {
+                    *slot = status;
+                }
+            }
+        }
+        if request.view != ViewType::MergedOnly {
+            view.events.push(CalendarEvent {
+                window: TimeWindow {
+                    start: from.to_string(),
+                    end: until.to_string(),
+                },
+                status,
+                subject: None,
+                location: None,
+            });
+        }
+    }
+    Ok(view)
+}
+
+impl AccountHost {
+    async fn availability(
+        &self,
+        request: &availability::AvailabilityRequest,
+    ) -> Result<String, DispatchError> {
+        let unavailable = DispatchError::Unavailable;
+        let start = instant(&request.window.start, request.offset_minutes)?;
+        let end = instant(&request.window.end, request.offset_minutes)?;
+        let mailbox = self.principal.mailbox().get();
+        let rows = self
+            .mailbox_rows(
+                "SELECT CASE WHEN octet_length(result::text) <= 1048576 THEN result::text END
+               FROM public.calendar_free_busy($1, ARRAY[$1]::bigint[],
+                    $2::text::timestamptz, $3::text::timestamptz) AS result",
+                &[
+                    (&mailbox, Type::INT8),
+                    (&start.to_string(), Type::TEXT),
+                    (&end.to_string(), Type::TEXT),
+                ],
+            )
+            .await?;
+        let [row] = rows.as_slice() else {
+            return Err(unavailable);
+        };
+        let data: Value = serde_json::from_str(row.try_get::<_, &str>(0).map_err(|_| unavailable)?)
+            .map_err(|_| unavailable)?;
+        let [owner] = data.as_array().ok_or(unavailable)?.as_slice() else {
+            return Err(unavailable);
+        };
+        let intervals = match owner["state"].as_str() {
+            Some("known") if owner["userId"] == mailbox.to_string() => {
+                Some(owner["intervals"].as_array().ok_or(unavailable)?.as_slice())
+            }
+            Some("unknown") => None,
+            _ => return Err(unavailable),
+        };
+        let mut views = Vec::with_capacity(request.attendees.len());
+        let mut event_count = 0;
+        for attendee in &request.attendees {
+            let visible = if same_smtp(&self.account.email, &attendee.address) {
+                intervals
+            } else {
+                None
+            };
+            let view = busy_view(request, start, end, visible)?;
+            event_count += view.events.len();
+            if event_count > ews_soap::MAX_BODY_BYTES / 100 {
+                return Err(unavailable);
+            }
+            views.push(view);
+        }
+        availability::encode_response(request, &views).map_err(|_| unavailable)
+    }
+}
+
+type Subscriptions = Arc<Mutex<BTreeMap<String, Arc<InboxLease>>>>;
+
+struct Ews {
+    hierarchy_key: [u8; 32],
+    subscriptions: Subscriptions,
+    // Only this request's successful GetStreamingEvents lookup sets this.
+    opened: std::sync::OnceLock<Arc<InboxLease>>,
+}
+
+struct InboxLease {
+    owner: AuthorityKey,
+    tenant: i64,
+    family: String,
+    inbox: i64,
+    expires: tokio::time::Instant,
+    handle: Arc<streaming::Subscription>,
+    cursor: Mutex<InboxCursor>,
+    revoked: std::sync::atomic::AtomicBool,
+}
+
+struct InboxCursor {
+    revision: i64,
+    watermark: u64,
+}
+
+impl InboxLease {
+    fn active(&self) -> bool {
+        !self.revoked.load(std::sync::atomic::Ordering::Acquire)
+            && tokio::time::Instant::now() < self.expires
+    }
+
+    fn matches(&self, host: &AccountHost) -> bool {
+        self.active()
+            && self.tenant == host.account.tenant
+            && self.owner == host.account.key
+            && self.family == host.session.evidence.token_family()
+    }
+
+    async fn revoke(&self) {
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.handle.revoke().await;
+    }
+}
+
+fn subscription_response(id: Option<&str>) -> String {
+    let (name, field) = match id {
+        Some(id) => (
+            "Subscribe",
+            format!("<m:SubscriptionId>{}</m:SubscriptionId>", xml_escape(id)),
+        ),
+        None => ("Unsubscribe", String::new()),
+    };
+    format!(
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"><s:Body><m:{name}Response><m:ResponseMessages><m:{name}ResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>{field}</m:{name}ResponseMessage></m:ResponseMessages></m:{name}Response></s:Body></s:Envelope>"#
+    )
+}
+
+impl AccountHost {
+    async fn manage_subscription(
+        &self,
+        request: SubscriptionRequest,
+    ) -> Result<String, DispatchError> {
+        let Service::Ews(ews) = &self.service else {
+            return Err(DispatchError::Forbidden);
+        };
+        let unavailable = DispatchError::Unavailable;
+        match request {
+            SubscriptionRequest::Unsubscribe { subscription_id } => {
+                let mut registry = ews.subscriptions.lock().await;
+                if !registry
+                    .get(&subscription_id)
+                    .is_some_and(|lease| lease.matches(self))
+                {
+                    return Err(DispatchError::Forbidden);
+                }
+                let lease = registry.remove(&subscription_id).ok_or(unavailable)?;
+                drop(registry);
+                lease.revoke().await;
+                return Ok(subscription_response(None));
+            }
+            SubscriptionRequest::Subscribe {
+                delivery: Delivery::Streaming,
+                folders: Folders::Selected(folders),
+                events,
+                watermark: None,
+            } if matches!(folders.as_slice(), [FolderId::Distinguished(name)] if name == "inbox")
+                && matches!(events.as_slice(), [event] if event == "NewMailEvent") => {}
+            _ => return Err(unavailable),
+        }
+        let rows = self
+            .mailbox_rows(
+                "SELECT t.id, m.jmap_email_state FROM public.mailboxes m
+               JOIN public.tags t ON t.mailbox_id = m.id
+              WHERE m.id = $1 AND m.user_id = $2 AND m.enabled AND m.is_primary
+                AND t.tag_type = 'system' AND t.name = 'Inbox' LIMIT 2",
+                &[
+                    (&self.principal.mailbox().get(), Type::INT8),
+                    (&self.principal.actor().get(), Type::INT8),
+                ],
+            )
+            .await?;
+        let [row] = rows.as_slice() else {
+            return Err(unavailable);
+        };
+        let inbox = row.try_get(0).map_err(|_| unavailable)?;
+        let revision = row.try_get(1).map_err(|_| unavailable)?;
+        let id = setjoin_pg::operation_hex(OperationId(
+            response::random_operation().ok_or(unavailable)?,
+        ));
+        let auth = &self.session.evidence;
+        let lifetime = auth
+            .expires_at()
+            .ok_or(unavailable)?
+            .saturating_sub(jiff::Timestamp::now().as_second())
+            .clamp(0, 1800) as u64;
+        let expires = tokio::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(lifetime))
+            .ok_or(unavailable)?;
+        let handle = streaming::Subscription::new(&self.principal, &id, 0, lifetime, 128)
+            .map_err(|_| unavailable)?;
+        let mut registry = ews.subscriptions.lock().await;
+        registry.retain(|_, lease| lease.active());
+        if registry.len() >= 512
+            || registry.contains_key(&id)
+            || registry
+                .values()
+                .filter(|lease| lease.owner.actor == self.account.key.actor)
+                .count()
+                >= 4
+        {
+            return Err(unavailable);
+        }
+        registry.insert(
+            id.clone(),
+            Arc::new(InboxLease {
+                owner: self.account.key,
+                tenant: self.account.tenant,
+                family: auth.token_family().to_owned(),
+                inbox,
+                expires,
+                handle: Arc::new(handle),
+                revoked: false.into(),
+                cursor: Mutex::new(InboxCursor {
+                    revision,
+                    watermark: 0,
+                }),
+            }),
+        );
+        Ok(subscription_response(Some(&id)))
+    }
+
+    // Read a complete bounded journal interval. Revoke on retention gaps,
+    // resync markers or overflow instead of silently advancing the cursor.
+    async fn refresh_inbox(&self, lease: &InboxLease) -> Option<()> {
+        let mut cursor = lease.cursor.lock().await;
+        let rows = self.mailbox_rows(
+            "SELECT m.jmap_email_state, j.state_seq, j.op, j.entity_id::text, j.collection_id,
+                    to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+               FROM public.mailboxes m JOIN public.tags t ON t.mailbox_id = m.id AND t.id = $3
+               LEFT JOIN public.jmap_changes_journal j ON j.mailbox_id = m.id AND j.datatype = 'email'
+                 AND j.state_seq > $4 AND j.state_seq <= m.jmap_email_state
+              WHERE m.id = $1 AND m.user_id = $2 AND m.enabled AND m.is_primary
+                AND t.name = 'Inbox' AND t.tag_type = 'system'
+              ORDER BY j.state_seq, j.entity_id LIMIT 129",
+            &[(&self.principal.mailbox().get(), Type::INT8), (&self.principal.actor().get(), Type::INT8),
+                (&lease.inbox, Type::INT8), (&cursor.revision, Type::INT8)],
+        ).await.ok()?;
+        let revision: i64 = rows.first()?.try_get(0).ok()?;
+        if rows.len() > 128 || revision < cursor.revision {
+            return None;
+        }
+        let mut seen = cursor.revision;
+        let mut events = Vec::new();
+        for row in &rows {
+            let Some(seq) = row.try_get::<_, Option<i64>>(1).ok()? else {
+                continue;
+            };
+            if seq != seen && seq != seen.checked_add(1)? {
+                return None;
+            }
+            seen = seq;
+            match row.try_get::<_, &str>(2).ok()? {
+                "created" => {
+                    if row.try_get::<_, i64>(4).ok()? == lease.inbox {
+                        events.push((
+                            row.try_get::<_, &str>(3).ok()?,
+                            row.try_get::<_, &str>(5).ok()?,
+                        ));
+                    }
+                }
+                "updated" | "destroyed" => {}
+                _ => return None,
+            }
+        }
+        if seen != revision {
+            return None;
+        }
+        let folder = lease.inbox.to_string();
+        for (id, timestamp) in events {
+            let watermark = cursor.watermark.checked_add(1)?;
+            lease
+                .handle
+                .enqueue(
+                    &self.principal,
+                    Event {
+                        watermark,
+                        payload: notify::Change {
+                            item: notify::Item {
+                                id,
+                                parent_folder_id: &folder,
+                            },
+                            kind: notify::ChangeKind::NewMail,
+                            timestamp,
+                        },
+                    },
+                )
+                .await
+                .ok()?;
+            cursor.watermark = watermark;
+        }
+        cursor.revision = revision;
+        Some(())
+    }
+
+    // Drive journal reads only while the client is polling the response.
+    // Dropping the body also drops the adapter's exclusive connection.
+    fn watch(self, body: Body, lease: Arc<InboxLease>) -> Body {
+        use futures_util::{stream, Stream};
+        let frames = stream::unfold((self, body, lease), |(host, mut body, lease)| async move {
+            loop {
+                let next =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await;
+                if host.live_key(&host.principal).await.is_none() || !lease.matches(&host) {
+                    lease.revoke().await;
+                    return None;
+                }
+                match next {
+                    Ok(frame) => return Some((frame?, (host, body, lease))),
+                    Err(_) if host.refresh_inbox(&lease).await.is_none() => {
+                        lease.revoke().await;
+                        return None;
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+        // Body requires Sync. The DB future is Send and is polled exclusively
+        // through the stream's mutable reference, without a lock across await.
+        let mut frames = Mutex::new(Box::pin(frames));
+        http_body_util::StreamBody::new(stream::poll_fn(move |cx| {
+            frames.get_mut().as_mut().poll_next(cx)
+        }))
+        .boxed()
+    }
+}
+
+enum ItemRead {
+    Get(Vec<(i64, Option<String>)>),
+    Page {
+        folder: FolderId,
+        offset: i32,
+        limit: i32,
+        state: Option<String>,
+    },
+}
+
+fn positive_id(text: &str) -> Option<i64> {
+    text.parse::<i64>()
+        .ok()
+        .filter(|&id| id > 0 && id.to_string() == text)
+}
+
+fn move_target(folder: &items::FolderId) -> Option<(Option<i64>, Option<&'static str>)> {
+    match folder {
+        items::FolderId::Distinguished(name) => Some((None, Some(location(name)?))),
+        items::FolderId::Folder(item) if item.change_key.is_none() => {
+            Some((Some(positive_id(&item.id)?), None))
+        }
+        _ => None,
+    }
+}
+
+fn location(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "inbox" => "Inbox",
+        "drafts" => "Drafts",
+        "sentitems" => "Sent",
+        "deleteditems" => "Trash",
+        "junkemail" => "Spam",
+        _ => return None,
+    })
+}
+
+// Only the IdOnly projection is available here. Reject additional shapes,
+// restrictions and identity selectors instead of ignoring them.
+fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
+    use ews_soap::Operation::*;
+    const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
+    const M: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
+    const T: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
+    if setjoin_http_wire::ews_dispatch::classify(bytes).ok()? != op {
+        return None;
+    }
+    let doc = bounded_xml::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+    let body = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name((SOAP, "Body")))?;
+    let operation = body.first_element_child()?;
+    if !operation.has_tag_name((M, op.name()))
+        || operation.attributes().any(|a| {
+            op != FindItem
+                || a.namespace().is_some()
+                || a.name() != "Traversal"
+                || a.value() != "Shallow"
+        })
+        || operation
+            .descendants()
+            .filter(|n| n.is_text() && !n.text().unwrap_or("").trim().is_empty())
+            .any(|n| {
+                !n.parent().is_some_and(|p| {
+                    p.has_tag_name((T, "BaseShape"))
+                        || p.has_tag_name((M, "SyncState"))
+                        || p.has_tag_name((M, "MaxChangesReturned"))
+                })
+            })
+    {
+        return None;
+    }
+    let mut fields = operation.children().filter(|n| n.is_element());
+    let shape = fields.next()?;
+    let base = shape.first_element_child()?;
+    if !shape.has_tag_name((M, "ItemShape"))
+        || shape.attributes().next().is_some()
+        || !base.has_tag_name((T, "BaseShape"))
+        || base.attributes().next().is_some()
+        || base.next_sibling_element().is_some()
+        || base.first_element_child().is_some()
+        || base.text()? != "IdOnly"
+    {
+        return None;
+    }
+    let mut target = fields.next()?;
+    if op == GetItem {
+        if !target.has_tag_name((M, "ItemIds"))
+            || fields.next().is_some()
+            || target.attributes().next().is_some()
+        {
+            return None;
+        }
+        let mut ids = Vec::new();
+        for item in target.children().filter(|n| n.is_element()) {
+            if !item.has_tag_name((T, "ItemId"))
+                || item.first_element_child().is_some()
+                || item
+                    .attributes()
+                    .any(|a| a.namespace().is_some() || !matches!(a.name(), "Id" | "ChangeKey"))
+            {
+                return None;
+            }
+            ids.push((
+                positive_id(item.attribute("Id")?)?,
+                item.attribute("ChangeKey").map(str::to_owned),
+            ));
+        }
+        return (1..=items::MAX_BATCH_ITEMS)
+            .contains(&ids.len())
+            .then_some(ItemRead::Get(ids));
+    }
+    let (mut offset, mut limit, mut state) = (0, 100, None);
+    if op == FindItem && target.has_tag_name((M, "IndexedPageItemView")) {
+        if target.attribute("BasePoint")? != "Beginning"
+            || target.attributes().len() != 3
+            || target.first_element_child().is_some()
+        {
+            return None;
+        }
+        offset = target.attribute("Offset")?.parse().ok()?;
+        limit = target.attribute("MaxEntriesReturned")?.parse().ok()?;
+        target = fields.next()?;
+    }
+    let parent = if op == SyncFolderItems {
+        "SyncFolderId"
+    } else {
+        "ParentFolderIds"
+    };
+    if !target.has_tag_name((M, parent)) || target.attributes().next().is_some() {
+        return None;
+    }
+    let id = target.first_element_child()?;
+    if id.next_sibling_element().is_some()
+        || id.first_element_child().is_some()
+        || id.attributes().len() != 1
+    {
+        return None;
+    }
+    let value = id.attribute("Id")?;
+    let folder = if id.has_tag_name((T, "DistinguishedFolderId")) {
+        location(value)?;
+        FolderId::Distinguished(value.to_owned())
+    } else if id.has_tag_name((T, "FolderId")) {
+        positive_id(value)?;
+        FolderId::Folder(value.to_owned())
+    } else {
+        return None;
+    };
+    if op == SyncFolderItems {
+        let mut count = fields.next()?;
+        if count.has_tag_name((M, "SyncState")) {
+            if count.attributes().next().is_some() || count.first_element_child().is_some() {
+                return None;
+            }
+            state = Some(count.text()?.to_owned());
+            count = fields.next()?;
+        }
+        if !count.has_tag_name((M, "MaxChangesReturned"))
+            || count.attributes().next().is_some()
+            || count.first_element_child().is_some()
+        {
+            return None;
+        }
+        limit = count.text()?.parse::<i32>().ok()?.min(100);
+    }
+    (fields.next().is_none() && offset >= 0 && (1..=100).contains(&limit)).then_some(
+        ItemRead::Page {
+            folder,
+            offset,
+            limit,
+            state,
+        },
+    )
+}
+
+fn message_xml(id: i64, revision: i64) -> String {
+    format!(r#"<t:Message><t:ItemId Id="{id}" ChangeKey="{id}-{revision}"/></t:Message>"#)
+}
+
+fn item_response(op: ews_soap::Operation, fields: &str) -> String {
+    let name = op.name();
+    format!(
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:{name}Response><m:ResponseMessages><m:{name}ResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>{fields}</m:{name}ResponseMessage></m:ResponseMessages></m:{name}Response></s:Body></s:Envelope>"#
+    )
+}
+
+impl AccountHost {
+    async fn read_items(&self, op: ews_soap::Operation, body: &[u8]) -> Result<String, StatusCode> {
+        use ews_soap::Operation::*;
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let Service::Ews(ews) = &self.service else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        let cap = self
+            .principal
+            .require_read()
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        let mailbox = cap.mailbox().get();
+        let fault = |code| ews_soap::response_envelope(op, code, None).map_err(|_| unavailable);
+        let request = item_read(op, body).ok_or(StatusCode::NOT_IMPLEMENTED)?;
+        let ItemRead::Page {
+            folder,
+            mut offset,
+            limit,
+            state,
+        } = request
+        else {
+            let ItemRead::Get(items) = request else {
+                return Err(unavailable);
+            };
+            let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
+            let envelope = CommandEnvelope {
+                operation: OperationId(response::random_operation().ok_or(unavailable)?),
+                authority: self.account.key,
+                binding: setjoin_pg::accepted_contract(),
+                payload_digest: Digest(
+                    digest::digest(&digest::SHA256, body)
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| unavailable)?,
+                ),
+                command: setjoin_jmap::EmailGet,
+            };
+            let deadline = std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(30))
+                .ok_or(unavailable)?;
+            let setjoin_jmap::GetOutcome::Served(text) = setjoin_jmap::email_get(
+                &self.session.factory,
+                &envelope,
+                &cap,
+                deadline,
+                Some(&ids),
+                Some(&["id".to_owned()]),
+            )
+            .await
+            else {
+                return Err(unavailable);
+            };
+            let data: Value = serde_json::from_str(&text).map_err(|_| unavailable)?;
+            if data["accountId"] != mailbox.to_string() {
+                return Err(unavailable);
+            }
+            let revision = data["state"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or(unavailable)?;
+            let mut found = std::collections::BTreeSet::new();
+            for row in data["list"].as_array().ok_or(unavailable)? {
+                if !found.insert(
+                    row["id"]
+                        .as_str()
+                        .and_then(positive_id)
+                        .ok_or(unavailable)?,
+                ) {
+                    return Err(unavailable);
+                }
+            }
+            let mut messages = String::new();
+            for (id, key) in items {
+                if !found.contains(&id) {
+                    return fault("ErrorItemNotFound");
+                }
+                if key.is_some_and(|key| key != format!("{id}-{revision}")) {
+                    return fault("ErrorInvalidChangeKey");
+                }
+                messages.push_str(&message_xml(id, revision));
+            }
+            return Ok(item_response(op, &format!("<m:Items>{messages}</m:Items>")));
+        };
+        let (id, name) = match &folder {
+            FolderId::Distinguished(name) => (None, location(name)),
+            FolderId::Folder(id) => (positive_id(id), None),
+        };
+        let rows = self
+            .mailbox_rows(
+                "SELECT id FROM public.tags WHERE mailbox_id = $1 AND (id = $2 OR
+                (tag_type = 'system' AND exclusive_group = 'location' AND name = $3)) LIMIT 2",
+                &[
+                    (&mailbox, Type::INT8),
+                    (&id, Type::INT8),
+                    (&name, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|_| unavailable)?;
+        let [row] = rows.as_slice() else {
+            return fault("ErrorFolderNotFound");
+        };
+        let tag: i64 = row.try_get(0).map_err(|_| unavailable)?;
+        // Domain separation prevents replay as a hierarchy or sibling-folder cursor.
+        let mut key = digest::Context::new(&digest::SHA256);
+        key.update(b"EWS.SyncFolderItems.v1");
+        key.update(&ews.hierarchy_key);
+        key.update(&tag.to_be_bytes());
+        let key: [u8; 32] = key.finish().as_ref().try_into().map_err(|_| unavailable)?;
+        let codec = hierarchy::HierarchyCodec::new(mailbox, &key).map_err(|_| unavailable)?;
+        let previous = if let Some(state) = state {
+            let Ok(cursor) = codec.verify_sync_state(&state) else {
+                return fault("ErrorInvalidSyncStateData");
+            };
+            offset = i32::try_from(cursor & 0xffff_ffff).map_err(|_| unavailable)?;
+            Some(cursor >> 32)
+        } else {
+            None
+        };
+        let filter = json!({"inMailbox":tag.to_string()}).to_string();
+        let page = setjoin_jmap::query_email(
+            &self.session.factory,
+            &cap,
+            Some(&filter),
+            None,
+            offset,
+            limit,
+        )
+        .await
+        .map_err(|_| unavailable)?;
+        let page: Value = serde_json::from_str(&page).map_err(|_| unavailable)?;
+        if page["accountId"] != mailbox.to_string() || page["position"] != offset {
+            return Err(unavailable);
+        }
+        let revision = page["state"]
+            .as_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or(unavailable)?;
+        if previous.is_some_and(|v| v != u64::from(revision)) {
+            return fault("ErrorInvalidSyncStateData");
+        }
+        let total = page["total"].as_i64().ok_or(unavailable)?;
+        let ids = page["ids"].as_array().ok_or(unavailable)?;
+        let next = i64::from(offset) + ids.len() as i64;
+        if ids.len() > limit as usize || next > total || (ids.is_empty() && next != total) {
+            return Err(unavailable);
+        }
+        let mut messages = String::new();
+        for value in ids {
+            let id = value.as_str().and_then(positive_id).ok_or(unavailable)?;
+            let message = message_xml(id, i64::from(revision));
+            if op == SyncFolderItems {
+                messages.push_str(&format!("<t:Create>{message}</t:Create>"));
+            } else {
+                messages.push_str(&message);
+            }
+        }
+        let last = next == total;
+        let fields = if op == SyncFolderItems {
+            let cursor = (u64::from(revision) << 32)
+                | u64::from(i32::try_from(next).map_err(|_| unavailable)? as u32);
+            let token = codec.encode_sync_state(cursor).map_err(|_| unavailable)?;
+            format!("<m:SyncState>{token}</m:SyncState><m:IncludesLastItemInRange>{last}</m:IncludesLastItemInRange><m:Changes>{messages}</m:Changes>")
+        } else {
+            format!(
+                r#"<m:RootFolder TotalItemsInView="{total}" IndexedPagingOffset="{next}" IncludesLastItemInRange="{last}"><t:Items>{messages}</t:Items></m:RootFolder>"#
+            )
+        };
+        Ok(item_response(op, &fields))
+    }
+}
+
 impl EwsHost for AccountHost {
     fn mailbox_scope(&self, principal: &MailboxPrincipal) -> Option<MailboxScope> {
-        if !matches!(self.service, Service::Ews) || self.mailbox()? != principal {
+        if !matches!(self.service, Service::Ews(_)) || self.mailbox()? != principal {
             return None;
         }
         Some(MailboxScope {
@@ -597,17 +2244,22 @@ impl EwsHost for AccountHost {
         &self,
         principal: &MailboxPrincipal,
         operation: ews_soap::Operation,
-        _: Vec<u8>,
+        body: Vec<u8>,
     ) -> Response<Body> {
         if self.mailbox_scope(principal).is_none() {
             return response::empty_response(StatusCode::UNAUTHORIZED, "https", "");
         }
-        let Ok(xml) =
-            ews_soap::response_envelope(operation, "ErrorInvalidRequest", Some("NotImplemented"))
-        else {
-            return response::empty_response(StatusCode::INTERNAL_SERVER_ERROR, "https", "");
+        use ews_soap::Operation::*;
+        let result = match operation {
+            FindFolder | SyncFolderHierarchy => self.hierarchy(operation, &body).await,
+            FindItem | SyncFolderItems | GetItem => self.read_items(operation, &body).await,
+            _ => Err(StatusCode::NOT_IMPLEMENTED),
         };
-        let mut reply = response::plain_response(xml, StatusCode::NOT_IMPLEMENTED, "https", "");
+        let xml = match result {
+            Ok(xml) => xml,
+            Err(status) => return response::empty_response(status, "https", ""),
+        };
+        let mut reply = response::plain_response(xml, StatusCode::OK, "https", "");
         reply.headers_mut().insert(
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("text/xml; charset=utf-8"),
@@ -618,29 +2270,142 @@ impl EwsHost for AccountHost {
     async fn lookup_batch(
         &self,
         capability: &MutateCapability,
-        _: &items::Request,
+        request: &items::Request,
     ) -> Result<batch::Snapshot, DispatchError> {
-        Err(self.batch_denial(capability))
+        self.check_batch(capability)?;
+        let mailbox_id = capability.mailbox().get();
+        if request.mailbox_id() != mailbox_id {
+            return Err(DispatchError::Forbidden);
+        }
+        let destination =
+            match request.operation() {
+                items::Operation::UpdateItem
+                | items::Operation::DeleteItem(items::DeleteType::MoveToDeletedItems) => None,
+                items::Operation::MoveItem(folder) => {
+                    let (id, name) = move_target(folder).ok_or(DispatchError::Forbidden)?;
+                    let rows = self.mailbox_rows(
+                    "SELECT id FROM public.tags WHERE mailbox_id = $1 AND tag_type = 'system'
+                       AND exclusive_group = 'location' AND name IN ('Inbox','Sent','Trash','Spam')
+                       AND (id = $2 OR name = $3) LIMIT 2",
+                    &[(&mailbox_id, Type::INT8), (&id, Type::INT8), (&name, Type::TEXT)]
+                ).await?;
+                    match rows.as_slice() {
+                        [row] if row.try_get::<_, i64>(0).is_ok() => Some(batch::Destination {
+                            mailbox_id,
+                            folder: folder.clone(),
+                        }),
+                        [] => None,
+                        _ => return Err(DispatchError::Unavailable),
+                    }
+                }
+                _ => return Err(DispatchError::Unavailable),
+            };
+        let ids: Vec<i64> = request.item_ids().filter_map(positive_id).collect();
+        let rows = self
+            .mailbox_rows(
+                "SELECT b.jmap_email_state, b.litigation_hold, m.id, m.held, m.is_deleted
+               FROM public.mailboxes b LEFT JOIN public.messages m
+                 ON m.mailbox_id = b.id AND m.id = ANY($3)
+              WHERE b.id = $1 AND b.user_id = $2 AND b.enabled AND b.is_primary LIMIT 101",
+                &[
+                    (&mailbox_id, Type::INT8),
+                    (&capability.actor().get(), Type::INT8),
+                    (&ids, Type::INT8_ARRAY),
+                ],
+            )
+            .await?;
+        let unavailable = DispatchError::Unavailable;
+        let first = rows.first().ok_or(unavailable)?;
+        let revision: i64 = first.try_get(0).map_err(|_| unavailable)?;
+        let legal_hold = first.try_get(1).map_err(|_| unavailable)?;
+        let mut items = BTreeMap::new();
+        for row in rows {
+            let Some(id) = row.try_get::<_, Option<i64>>(2).map_err(|_| unavailable)? else {
+                continue;
+            };
+            let deleted: bool = row.try_get(4).map_err(|_| unavailable)?;
+            let held = row.try_get(3).map_err(|_| unavailable)?;
+            if items
+                .insert(
+                    id,
+                    (!deleted).then(|| batch::Item {
+                        mailbox_id,
+                        id: id.to_string(),
+                        change_key: format!("{id}-{revision}"),
+                        legal_hold: held,
+                    }),
+                )
+                .is_some()
+            {
+                return Err(unavailable);
+            }
+        }
+        Ok(batch::Snapshot {
+            mailbox_id,
+            legal_hold,
+            items: items.into_values().flatten().collect(),
+            destination,
+        })
     }
     async fn execute_batch(
         &self,
         capability: &MutateCapability,
-        _: &[items::Mutation<'_>],
+        actions: &[items::Mutation<'_>],
     ) -> Result<batch::Outcomes, DispatchError> {
-        Err(self.batch_denial(capability))
+        self.check_batch(capability)?;
+        self.update_items(actions).await
     }
     fn delegate_scope(
         &self,
-        _: &MailboxPrincipal,
+        principal: &MailboxPrincipal,
     ) -> Option<(delegates::Principal, delegates::Mailbox<'_>)> {
-        None
+        let scope = self.mailbox_scope(principal)?;
+        principal.require_owner().ok()?;
+        let owner = delegates::Principal {
+            tenant_id: scope.tenant_id,
+            user_id: principal.actor().get(),
+        };
+        Some((
+            owner,
+            delegates::Mailbox {
+                owner,
+                mailbox_id: scope.mailbox.get(),
+                primary_smtp: &self.account.email,
+                admin_only: false,
+                sid: "",
+            },
+        ))
     }
     async fn delegate(
         &self,
         principal: &MailboxPrincipal,
-        _: &delegates::AuthorizedRequest<'_>,
+        request: &delegates::AuthorizedRequest<'_>,
     ) -> Result<delegate::Outcome, DispatchError> {
-        Err(self.ews_denial(principal))
+        let (_, mailbox) = self
+            .delegate_scope(principal)
+            .ok_or(DispatchError::Forbidden)?;
+        if request.mailbox_id() != mailbox.mailbox_id {
+            return Err(DispatchError::Forbidden);
+        }
+        let delegates::Request::GetDelegate { user_ids, .. } = request.request() else {
+            return Err(DispatchError::Unavailable);
+        };
+        // The current grants are mailbox-wide. Do not invent per-folder
+        // permission levels or meeting delivery preferences for those rows.
+        let rows = self.mailbox_rows(
+            "SELECT NOT EXISTS (SELECT 1 FROM public.mailbox_delegates d WHERE d.mailbox_id = m.id)
+               FROM public.mailboxes m WHERE m.id = $1 AND m.user_id = $2 AND m.is_primary AND m.enabled",
+            &[(&mailbox.mailbox_id, Type::INT8), (&mailbox.owner.user_id, Type::INT8)],
+        ).await?;
+        if !user_ids.is_empty()
+            || !matches!(rows.as_slice(), [row] if row.try_get::<_, bool>(0).ok() == Some(true))
+        {
+            return Err(DispatchError::Unavailable);
+        }
+        Ok(delegate::Outcome::Get {
+            delegates: Vec::new(),
+            delivery: delegates::DeliverMeetingRequests::NoForward,
+        })
     }
     async fn resolve_folder<'a>(
         &'a self,
@@ -660,19 +2425,42 @@ impl EwsHost for AccountHost {
     async fn oof(
         &self,
         principal: &MailboxPrincipal,
-        _: EwsRequest<'_>,
+        request: EwsRequest<'_>,
     ) -> Result<String, DispatchError> {
-        Err(self.ews_denial(principal))
+        if self.mailbox_scope(principal).is_none() {
+            return Err(DispatchError::Forbidden);
+        }
+        match request {
+            EwsRequest::Oof(op) => self.automatic_replies(op).await,
+            EwsRequest::CreateItem(op) => self.save_draft(&op).await,
+            EwsRequest::Availability(op) => self.availability(&op).await,
+            EwsRequest::Subscription(op) => self.manage_subscription(op).await,
+            _ => Err(DispatchError::Unavailable),
+        }
     }
     async fn subscription(
         &self,
         principal: &MailboxPrincipal,
-        _: &str,
+        id: &str,
     ) -> Result<Arc<streaming::Subscription>, streaming::LookupError> {
-        if self.mailbox_scope(principal).is_none() {
+        let Service::Ews(ews) = &self.service else {
+            return Err(streaming::LookupError::NotFound);
+        };
+        if self.mailbox_scope(principal).is_none() || self.live_key(principal).await.is_none() {
             return Err(streaming::LookupError::NotFound);
         }
-        Err(streaming::LookupError::Unavailable)
+        let lease = ews
+            .subscriptions
+            .lock()
+            .await
+            .get(id)
+            .filter(|lease| lease.matches(self))
+            .cloned()
+            .ok_or(streaming::LookupError::NotFound)?;
+        ews.opened
+            .set(lease.clone())
+            .map_err(|_| streaming::LookupError::Unavailable)?;
+        Ok(lease.handle.clone())
     }
 }
 
@@ -685,6 +2473,268 @@ mod tests {
         exchange_protocol_router::{ExchangeProtocolRouter, ProtocolSurfaceFlags},
         ClientIdentity,
     };
+
+    #[test]
+    fn guid_selector_is_native_to_one_mailbox_and_never_replaces_an_anchor() {
+        let guid = mailbox_guid(5, MailboxId::new(29).unwrap());
+        assert_eq!(parse_nonzero_uuid(&guid).as_deref(), Some(guid.as_str()));
+        assert_ne!(guid, mailbox_guid(6, MailboxId::new(29).unwrap()));
+        assert_ne!(guid, mailbox_guid(5, MailboxId::new(30).unwrap()));
+        let primary = "Alice@example.org";
+        for path in ["/mapi/emsmdb/", "/mapi/nspi/"] {
+            let allowed = |anchor: &str, query: &str| {
+                let request = Request::post(format!("{path}?MailboxId={query}"))
+                    .header("X-AnchorMailbox", anchor)
+                    .body(())
+                    .unwrap();
+                matches_account(&request, Endpoint::Mapi, primary, Some(&guid))
+            };
+            let own = format!("{}%40EXAMPLE.ORG", guid.to_ascii_uppercase());
+            assert!(allowed(primary, &own));
+            assert!(!allowed("Bob@example.org", &own));
+            assert!(!allowed(primary, &format!("{guid}@other.org")));
+            assert!(!allowed(primary, &format!("{own}&%6dailboxid={own}")));
+            assert!(!allowed(
+                primary,
+                "00000000-0000-0000-0000-000000000000@example.org"
+            ));
+            assert!(!allowed(
+                primary,
+                &format!("{}@example.org", guid.replace('-', ""))
+            ));
+        }
+    }
+
+    #[test]
+    fn discovery_uses_an_unambiguous_mailbox_and_preserves_plus() {
+        for target in [
+            "/autodiscover/autodiscover.json?Email=sales+uk%40example.org&Protocol=EWS",
+            "/autodiscover/autodiscover.json/v1.0/sales%2Buk%40example.org?Protocol=EWS",
+        ] {
+            assert_eq!(
+                discovery_target(&target.parse().unwrap()),
+                Some(("sales+uk@example.org".to_owned(), v2::Protocol::Ews))
+            );
+        }
+        let duplicate =
+            "/autodiscover/autodiscover.json?Email=a@example.org&Email=b@example.org&Protocol=EWS";
+        assert!(discovery_target(&duplicate.parse().unwrap()).is_none());
+        let soap = autodiscover::build_get_user_settings_request(
+            "sales@example.org",
+            "https://mail.example.org/autodiscover/autodiscover.svc",
+        )
+        .unwrap();
+        let pox = "<Autodiscover><Request><EMailAddress>sales@example.org</EMailAddress>\
+            <AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema>\
+            </Request></Autodiscover>";
+        for xml in [soap.as_str(), pox] {
+            let (address, range) = discovery_address(xml.as_bytes()).unwrap();
+            assert_eq!(address, "sales@example.org");
+            assert_eq!(&xml[range], address);
+        }
+        let multi = soap.replace(
+            "</Users>",
+            "<User><Mailbox>other@example.org</Mailbox></User></Users>",
+        );
+        assert!(discovery_address(multi.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn discovery_withholds_unpublished_services_without_changing_display_text() {
+        let discovery = Discovery::configured("mail.example.org".into()).unwrap();
+        let settings = discovery.settings("alice@example.org", "Alice <OABUrl>");
+        for xml in [
+            autodiscover::build_pox_response(&settings).unwrap(),
+            autodiscover::build_get_user_settings_response(&settings).unwrap(),
+        ] {
+            let result = published_settings(xml.as_bytes()).unwrap();
+            assert!(bounded_xml::parse(&result).is_ok());
+            assert!(!result.contains("/OAB/") && !result.contains("/mapi/"));
+            assert!(result.contains("/EWS/Exchange.asmx"));
+            assert!(result.contains("Alice &lt;OABUrl&gt;"));
+        }
+    }
+
+    #[test]
+    fn hierarchy_tokens_bind_revision_offset_key_and_mailbox() {
+        let cursor = hierarchy_cursor(9, 100).unwrap();
+        assert_ne!(Some(cursor), hierarchy_cursor(10, 100));
+        assert_eq!(cursor & 0xffff, 100);
+        assert!(hierarchy_cursor(-1, 0).is_none());
+        assert!(hierarchy_cursor(1, 65536).is_none());
+        let codec = hierarchy::HierarchyCodec::new(17, &[1; 32]).unwrap();
+        let token = codec.encode_sync_state(cursor).unwrap();
+        assert_eq!(codec.verify_sync_state(&token).unwrap(), cursor);
+        assert!(hierarchy::HierarchyCodec::new(18, &[1; 32])
+            .unwrap()
+            .verify_sync_state(&token)
+            .is_err());
+        assert!(hierarchy::HierarchyCodec::new(17, &[2; 32])
+            .unwrap()
+            .verify_sync_state(&token)
+            .is_err());
+    }
+
+    fn soap(op: &str) -> String {
+        format!(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body>{op}</s:Body></s:Envelope>"#
+        )
+    }
+
+    #[test]
+    fn item_reads_validate_projection_targets_and_paging() {
+        use ews_soap::Operation::*;
+        let shape = "<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>";
+        let get = soap(&format!(
+            "<m:GetItem>{shape}<m:ItemIds><t:ItemId Id='13'/></m:ItemIds></m:GetItem>"
+        ));
+        assert!(
+            matches!(item_read(GetItem, get.as_bytes()), Some(ItemRead::Get(ids)) if ids == [(13, None)])
+        );
+        assert!(item_read(GetItem, get.replace("IdOnly", "AllProperties").as_bytes()).is_none());
+        assert!(item_read(GetItem, get.replace("13", "-1").as_bytes()).is_none());
+        let inbox = "<t:DistinguishedFolderId Id='inbox'/>";
+        let find = soap(&format!("<m:FindItem Traversal='Shallow'>{shape}<m:ParentFolderIds>{inbox}</m:ParentFolderIds></m:FindItem>"));
+        assert!(matches!(
+            item_read(FindItem, find.as_bytes()),
+            Some(ItemRead::Page { offset: 0, .. })
+        ));
+        let delegated = find.replace("/>", "><t:Mailbox/></t:DistinguishedFolderId>");
+        assert!(item_read(FindItem, delegated.as_bytes()).is_none());
+        let sync = soap(&format!("<m:SyncFolderItems>{shape}<m:SyncFolderId>{inbox}</m:SyncFolderId><m:MaxChangesReturned>30</m:MaxChangesReturned></m:SyncFolderItems>"));
+        assert!(matches!(
+            item_read(SyncFolderItems, sync.as_bytes()),
+            Some(ItemRead::Page { limit: 30, .. })
+        ));
+        for op in [GetItem, FindItem, SyncFolderItems] {
+            let response = item_response(op, &message_xml(13, 7));
+            assert!(ews_soap::validate_response(response.as_bytes(), op).is_ok());
+            assert!(response.contains("ChangeKey=\"13-7\""));
+        }
+    }
+
+    #[test]
+    fn vacation_only_accepts_exactly_representable_windows_and_external_text() {
+        let mut settings = oof::OofSettings {
+            state: oof::OofState::Scheduled,
+            external_audience: oof::ExternalAudience::Known,
+            duration: Some(oof::Duration {
+                start: "2024-02-28T00:00:00Z",
+                end: "2024-03-01T00:00:00Z",
+            }),
+            internal_reply: Some(oof::Reply {
+                language: None,
+                message: "Back on Friday",
+            }),
+            external_reply: None,
+        };
+        assert!(vacation_payload(settings).is_err());
+        settings.external_reply = Some(oof::Reply {
+            language: None,
+            message: "Away",
+        });
+        let payload = vacation_payload(settings).unwrap();
+        assert_eq!(payload["end"], "2024-02-29");
+        assert_eq!(payload["audience"], "contacts");
+        settings.duration.as_mut().unwrap().start = "2024-02-28T12:00:00Z";
+        assert!(vacation_payload(settings).is_err());
+    }
+
+    #[test]
+    fn free_busy_clips_intervals_and_never_treats_unknown_as_free() {
+        use availability::{AvailabilityRequest, BusyStatus, TimeWindow, ViewType};
+        let request = AvailabilityRequest {
+            attendees: vec![availability::Attendee {
+                address: "alice@example.org".into(),
+                attendee_type: "Required".into(),
+                exclude_conflicts: false,
+            }],
+            window: TimeWindow {
+                start: "2026-01-01T09:00:00".into(),
+                end: "2026-01-01T10:01:00".into(),
+            },
+            offset_minutes: 60,
+            interval_minutes: 30,
+            view: ViewType::FreeBusyMerged,
+        };
+        let start = instant(&request.window.start, 60).unwrap();
+        let end = instant(&request.window.end, 60).unwrap();
+        let unknown = busy_view(&request, start, end, None).unwrap();
+        assert_eq!(unknown.merged, vec![BusyStatus::NoData; 3]);
+        let intervals = [
+            json!({"start":"2026-01-01T07:15:00Z","end":"2026-01-01T08:30:00Z","status":"busy"}),
+            json!({"start":"2026-01-01T08:15:00Z","end":"2026-01-01T09:00:00Z","status":"tentative"}),
+        ];
+        let view = busy_view(&request, start, end, Some(&intervals)).unwrap();
+        let xml = availability::encode_response(&request, &[view]).unwrap();
+        assert!(xml.contains("<t:MergedFreeBusy>210</t:MergedFreeBusy>"));
+        assert!(!xml.contains("07:15:00"));
+    }
+
+    #[test]
+    fn subscription_acknowledgements_are_operation_specific() {
+        for (id, op) in [
+            (Some("inbox-id"), ews_soap::Operation::Subscribe),
+            (None, ews_soap::Operation::Unsubscribe),
+        ] {
+            let xml = subscription_response(id);
+            assert!(ews_soap::validate_response(xml.as_bytes(), op).is_ok());
+            assert_eq!(
+                xml.contains("<m:SubscriptionId>inbox-id</m:SubscriptionId>"),
+                id.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn draft_payload_keeps_recipients_separate_and_refuses_foreign_sender() {
+        let owner = "alice@example.org";
+        let mut message = create::Message {
+            subject: Some("Draft".into()),
+            body: Some(create::Body::Text("Hello".into())),
+            from: None,
+            to: vec![],
+            cc: vec![],
+            bcc: vec![create::Mailbox {
+                name: None,
+                email_address: "bob@example.org".into(),
+            }],
+            headers: vec![],
+            attachments: vec![],
+        };
+        let payload = draft_payload(&message, owner).unwrap();
+        assert_eq!(payload["from"][0]["email"], owner);
+        assert_eq!(payload["bodyValues"]["text"]["value"], "Hello");
+        assert_eq!(payload["bcc"][0]["email"], "bob@example.org");
+        assert_eq!(payload["to"], json!([]));
+        assert!(payload.get("mailboxIds").is_none());
+        message.from = message.bcc.pop();
+        assert_eq!(
+            draft_payload(&message, owner),
+            Err(DispatchError::Forbidden)
+        );
+        message.from = None;
+        message.headers.push(("X-Example".into(), "value".into()));
+        assert_eq!(
+            draft_payload(&message, owner),
+            Err(DispatchError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn move_targets_are_explicit_and_versioned_folder_hints_are_not_ignored() {
+        let target = items::FolderId::Distinguished("deleteditems".into());
+        assert_eq!(move_target(&target), Some((None, Some("Trash"))));
+        let target = items::FolderId::Folder(items::ItemId {
+            id: "17".into(),
+            change_key: Some("stale".into()),
+        });
+        assert!(move_target(&target).is_none());
+        assert!(move_target(&items::FolderId::Distinguished("unknown".into())).is_none());
+        for invalid in ["0", "-1", " 12", "0012", "1.0", "1/2"] {
+            assert!(positive_id(invalid).is_none());
+        }
+    }
 
     fn factory() -> TxFactory {
         let app = setjoin_pg::AppPool::from_dsn("user=setjoin_app", 1).unwrap();
@@ -822,7 +2872,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn absent_gate_missing_admission_and_policy_errors_share_one_empty_challenge() {
+    async fn missing_gate_is_unavailable_and_admission_failures_challenge_only_bearer() {
         let provider = BoundProvider::Mailbox(Arc::new(
             ProductionExchangeBackend::new(&factory(), None).unwrap(),
         ));
@@ -849,11 +2899,16 @@ mod tests {
                 .unwrap();
             let gate = gate.as_ref().map(|g| g as &dyn HttpPolicyGate);
             let reply = dispatch(&router, &provider, gate, request, &ctx).await;
-            assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(
-                reply.headers()[header::WWW_AUTHENTICATE],
-                "Negotiate, Bearer realm=\"mailserver\""
-            );
+            if gate.is_none() {
+                assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
+            } else {
+                assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    reply.headers()[header::WWW_AUTHENTICATE],
+                    "Bearer realm=\"mailserver\""
+                );
+            }
             let body = reply.into_body().collect().await.unwrap().to_bytes();
             assert!(body.is_empty());
         }
@@ -865,7 +2920,7 @@ mod tests {
             let request = Request::post(format!("/Microsoft-Server-ActiveSync?{query}"))
                 .body(())
                 .unwrap();
-            matches_account(&request, Endpoint::Eas, "Alice@example.org")
+            matches_account(&request, Endpoint::Eas, "Alice@example.org", None)
         };
         assert!(allowed("Cmd=Provision&DeviceId=Phone7"));
         assert!(allowed("User=Alice%40EXAMPLE.ORG"));
@@ -887,6 +2942,7 @@ mod tests {
                 &request.body(()).unwrap(),
                 Endpoint::Mapi,
                 "Alice@example.org",
+                None,
             )
         };
         let own = "Alice@EXAMPLE.org";
