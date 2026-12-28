@@ -61,6 +61,7 @@ pub(crate) struct Session {
     pub(crate) tag_id: i64,
     pub(crate) read_only: bool,
     pub(crate) use_membership_uid: bool,
+    pub(crate) rev2_enabled: bool,
     pub(crate) condstore_enabled: bool,
     pub(crate) qresync_enabled: bool,
     pub(crate) selected_highest_modseq: Option<i64>,
@@ -110,6 +111,7 @@ fn new_session(server: Arc<Server>, io: Io, peer: Option<SocketAddr>) -> Session
         tag_id: 0,
         read_only: false,
         use_membership_uid: false,
+        rev2_enabled: false,
         condstore_enabled: false,
         qresync_enabled: false,
         selected_highest_modseq: None,
@@ -207,7 +209,7 @@ impl Session {
     }
 
     pub(crate) fn capabilities(&self) -> String {
-        let mut caps = String::from("IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE");
+        let mut caps = String::from("IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE ESEARCH");
         if self.authed {
             caps.push_str(" CONDSTORE QRESYNC");
         } else if self.secure && self.server.auth_hooks.is_some() {
@@ -234,8 +236,8 @@ impl Session {
     }
 
     /// Every identity transition runs this before the new identity is installed.
-    /// Note: RFC 7162 `condstore_enabled` / `qresync_enabled` persist across
-    /// mailbox selections within the same authenticated session.
+    /// IMAP4rev2, CONDSTORE and QRESYNC persist across mailbox selections
+    /// within the same authenticated session.
     pub(crate) fn reset_selected(&mut self) {
         self.selected.clear();
         self.mailbox_id = 0;
@@ -285,11 +287,26 @@ impl Session {
     }
 
     fn enable(&mut self, tag: &str, args: &str) {
+        if !self.authed {
+            self.reply(tag, "NO Authentication required");
+            return;
+        }
+        // Validate the whole list before changing any connection state.
+        if args.is_empty()
+            || !args
+                .bytes()
+                .all(|b| b == b' ' || (b.is_ascii_graphic() && !b"(){%*\"\\]".contains(&b)))
+        {
+            self.reply(tag, "BAD Invalid ENABLE capabilities");
+            return;
+        }
         let mut enabled = Vec::<&'static str>::new();
+        let mut saw_rev2 = false;
         let mut saw_condstore = false;
         let mut saw_qresync = false;
-        for token in args.split_whitespace() {
-            match token.to_uppercase().as_str() {
+        for token in args.split_ascii_whitespace() {
+            match token.to_ascii_uppercase().as_str() {
+                "IMAP4REV2" => saw_rev2 = true,
                 "QRESYNC" => {
                     saw_qresync = true;
                     saw_condstore = true;
@@ -299,6 +316,10 @@ impl Session {
                 }
                 _ => {}
             }
+        }
+        if saw_rev2 {
+            self.rev2_enabled = true;
+            enabled.push("IMAP4rev2");
         }
         if saw_qresync {
             self.qresync_enabled = true;

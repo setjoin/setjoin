@@ -145,6 +145,8 @@ async fn test_imap_container_session_commands() {
     assert_eq!(got["close"], serde_json::json!(["OK"]));
     // Wave 5A (#231): LIST now handles NULL parent_id and completes with OK.
     assert_eq!(got["list"], serde_json::json!(["OK"]));
+    assert_eq!(got["examine_dup"], "OK");
+    assert_eq!(got["uid_search_append"], serde_json::json!(["OK", "2"]));
     assert_eq!(got["logout"], "BYE");
     assert!(tags.is_empty(), "the selected folder was deleted: {tags:?}");
     assert_eq!(remaining.len(), 2, "only the two Project copies survive");

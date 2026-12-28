@@ -223,13 +223,20 @@ impl Mailbox {
                 matches.push(if uid { row.uid } else { row.seq }.to_string());
             }
         }
-        let mut answer = format!(r#"* ESEARCH (TAG "{tag}")"#);
-        if uid {
-            answer.push_str(" UID");
-        }
-        if !matches.is_empty() {
-            answer.push_str(&format!(" ALL {}", matches.join(",")));
-        }
+        let answer = if query == "return (all) seen" {
+            let mut line = format!(r#"* ESEARCH (TAG "{tag}")"#);
+            if uid {
+                line.push_str(" UID");
+            }
+            if !matches.is_empty() {
+                line.push_str(&format!(" ALL {}", matches.join(",")));
+            }
+            line
+        } else if matches.is_empty() {
+            "* SEARCH".to_owned()
+        } else {
+            format!("* SEARCH {}", matches.join(" "))
+        };
         Ok(vec![answer, success(tag, "SEARCH")])
     }
 

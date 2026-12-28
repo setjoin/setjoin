@@ -337,12 +337,7 @@ async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
         // Subsequent mailbox-scoped command (SEARCH ALL) runs under the rebound
         // secondary MailboxPrincipal without RLS failure and sees the appended message.
         let search = say(&mut socket, "a5 SEARCH ALL\r\n", "a5 ").await;
-        assert!(
-            search.contains("a5 OK")
-                && (search.contains("* ESEARCH (TAG \"a5\") ALL 1")
-                    || search.contains("* SEARCH 1")),
-            "SEARCH after SELECT on secondary owned mailbox failed: {search}"
-        );
+        assert_eq!(search, "* SEARCH 1\r\na5 OK SEARCH completed\r\n");
 
         let _ = say(&mut socket, "a6 LOGOUT\r\n", "a6 ").await;
     });
@@ -482,6 +477,101 @@ async fn wave5_imap_listener_fixes_audit_caps_auth_spaces_and_empty_select() {
     );
 }
 
+#[tokio::test]
+async fn search_response_mode_is_connection_scoped() {
+    let db = setjoin_conformance::harness::Db::for_case("imap-search-mode")
+        .expect("disposable PostgreSQL");
+    serial().await;
+    let owner = db.connect().await.unwrap();
+    let cleanup = include_str!("../oracle/messages-cleanup.sql");
+    for sql in [cleanup, include_str!("../oracle/messages-seed.sql")] {
+        owner.batch_execute(sql).await.unwrap();
+    }
+    let running = start(server(&db, "plain")).await;
+    let addr = running.addr;
+    let client = tokio::spawn(async move {
+        const LOGIN_ALICE: &str = "l LOGIN alice@imap2.test imap2-app-token-alice\r\n";
+        let mut first = peer::Peer::connect(addr, "plain").await;
+        first.send("p ENABLE IMAP4rev2 QRESYNC\r\n").await;
+        first
+            .expect("preauth", "p NO Authentication required")
+            .await;
+        first.send(LOGIN_ALICE).await;
+        first.expect("login", &peer::login("l")).await;
+        first.send("u ENABLE UNKNOWN ESEARCH\r\n").await;
+        first.expect("unsupported", "u OK ENABLE completed").await;
+        first.send("b ENABLE IMAP4rev2 (bad)\r\n").await;
+        first
+            .expect("invalid", "b BAD Invalid ENABLE capabilities")
+            .await;
+        first.send("s SELECT Inbox\r\n").await;
+        first
+            .expect_all("select", peer::selected("s", false, 6, 1111, 21))
+            .await;
+        // Explicit RETURN applies to this command only, even in a pipeline.
+        first
+            .send("a UID SEARCH RETURN () UNSEEN\r\nb UID SEARCH UNSEEN\r\n")
+            .await;
+        first
+            .expect("explicit", "* ESEARCH (TAG \"a\") UID ALL 5,12,14,20")
+            .await;
+        first.expect("explicit", "a OK SEARCH completed").await;
+        first.expect("rev1", "* SEARCH 5 12 14 20").await;
+        first.expect("rev1", "b OK SEARCH completed").await;
+        first.send("c UNSELECT\r\n").await;
+        first.expect("unselect", peer::CLOSED).await;
+        first.expect("unselect", "c OK UNSELECT completed").await;
+
+        for caps in ["unknown imap4REV2 IMAP4rev2", "IMAP4rev2"] {
+            first.send(format!("e ENABLE {caps}\r\n")).await;
+            first.expect("negotiated once", "* ENABLED IMAP4rev2").await;
+            first.expect("enable", "e OK ENABLE completed").await;
+        }
+        first.send("s SELECT Inbox\r\n").await;
+        first
+            .expect_all("select", peer::selected("s", false, 6, 1111, 21))
+            .await;
+        first.send("d UID SEARCH UNSEEN\r\n").await;
+        first
+            .expect("rev2", "* ESEARCH (TAG \"d\") UID ALL 5,12,14,20")
+            .await;
+        first.expect("rev2", "d OK SEARCH completed").await;
+        first.send("r EXAMINE Project\r\n").await;
+        first.expect("reselect", peer::CLOSED).await;
+        first
+            .expect_all("reselect", peer::selected("r", true, 2, 4444, 3))
+            .await;
+        first
+            .send("f SEARCH UNSEEN\r\ng UID SEARCH SUBJECT Hello\r\n")
+            .await;
+        first
+            .expect("new folder", "* ESEARCH (TAG \"f\") ALL 1")
+            .await;
+        first.expect("new folder", "f OK SEARCH completed").await;
+        first.expect("empty", "* ESEARCH (TAG \"g\") UID").await;
+        first.expect("empty", "g OK SEARCH completed").await;
+        first.send("z LOGOUT\r\n").await;
+        first.expect("logout", "* BYE Logging out").await;
+        first.expect("logout", "z OK LOGOUT completed").await;
+        first.eof("logout").await;
+
+        let mut second = peer::Peer::connect(addr, "plain").await;
+        second.send(LOGIN_ALICE).await;
+        second.expect("login", &peer::login("l")).await;
+        second.send("s SELECT Inbox\r\n").await;
+        second
+            .expect_all("select", peer::selected("s", false, 6, 1111, 21))
+            .await;
+        second.send("a SEARCH UNSEEN\r\n").await;
+        second.expect("new session", "* SEARCH 2 4 5 6").await;
+        second.expect("new session", "a OK SEARCH completed").await;
+    });
+    let outcome = client.await;
+    running.finish().await;
+    owner.batch_execute(cleanup).await.unwrap();
+    outcome.expect("search negotiation");
+}
+
 /// Wave 5A (#227): verifies FETCH item filtering + BODY.PEEK[] / BODY[TEXT] /
 /// RFC822 / non-PEEK \Seen marking + zero trailing space, real mailbox sequence
 /// numbers in non-UID SEARCH (including SEARCH DELETED), boolean/date/size/UID/
@@ -594,10 +684,7 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
         // 5. Non-UID SEARCH returns real mailbox sequence numbers (1,2,4 are Seen now; 5 is Deleted),
         //    and RETURN (COUNT) / RETURN (MIN MAX) honor RFC 4731 options.
         let srch_seen = say(&mut s, "q1 SEARCH SEEN\r\n", "q1 ").await;
-        assert_eq!(
-            srch_seen,
-            "* ESEARCH (TAG \"q1\") ALL 1,2,4\r\nq1 OK SEARCH completed\r\n"
-        );
+        assert_eq!(srch_seen, "* SEARCH 1 2 4\r\nq1 OK SEARCH completed\r\n");
         let srch_cnt = say(&mut s, "q1b SEARCH RETURN (COUNT) SEEN\r\n", "q1b ").await;
         assert_eq!(
             srch_cnt,
@@ -619,42 +706,24 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
             "* ESEARCH (TAG \"q1d\") COUNT 0\r\nq1d OK SEARCH completed\r\n"
         );
         let srch_del = say(&mut s, "q2 SEARCH DELETED\r\n", "q2 ").await;
-        assert_eq!(
-            srch_del,
-            "* ESEARCH (TAG \"q2\") ALL 5\r\nq2 OK SEARCH completed\r\n"
-        );
+        assert_eq!(srch_del, "* SEARCH 5\r\nq2 OK SEARCH completed\r\n");
 
         // 6. NOT, OR, LARGER, SINCE, CHARSET, parens, and escaped ILIKE wildcards work.
         let srch_not = say(&mut s, "q3 SEARCH NOT SEEN\r\n", "q3 ").await;
-        assert_eq!(
-            srch_not,
-            "* ESEARCH (TAG \"q3\") ALL 3,5,6,7,8\r\nq3 OK SEARCH completed\r\n"
-        );
+        assert_eq!(srch_not, "* SEARCH 3 5 6 7 8\r\nq3 OK SEARCH completed\r\n");
         let srch_or = say(
             &mut s,
             "q4 SEARCH OR (LARGER 3000) (SINCE 11-Mar-2025)\r\n",
             "q4 ",
         )
         .await;
-        assert_eq!(
-            srch_or,
-            "* ESEARCH (TAG \"q4\") ALL 6,7\r\nq4 OK SEARCH completed\r\n"
-        );
+        assert_eq!(srch_or, "* SEARCH 6 7\r\nq4 OK SEARCH completed\r\n");
         let srch_esc1 = say(&mut s, "q5 SEARCH FROM e%\r\n", "q5 ").await;
-        assert_eq!(
-            srch_esc1,
-            "* ESEARCH (TAG \"q5\")\r\nq5 OK SEARCH completed\r\n"
-        );
+        assert_eq!(srch_esc1, "* SEARCH\r\nq5 OK SEARCH completed\r\n");
         let srch_esc2 = say(&mut s, "q6 SEARCH FROM _ob\r\n", "q6 ").await;
-        assert_eq!(
-            srch_esc2,
-            "* ESEARCH (TAG \"q6\")\r\nq6 OK SEARCH completed\r\n"
-        );
+        assert_eq!(srch_esc2, "* SEARCH\r\nq6 OK SEARCH completed\r\n");
         let srch_lit_pct = say(&mut s, "q7 SEARCH BODY 50%\r\n", "q7 ").await;
-        assert_eq!(
-            srch_lit_pct,
-            "* ESEARCH (TAG \"q7\") ALL 6\r\nq7 OK SEARCH completed\r\n"
-        );
+        assert_eq!(srch_lit_pct, "* SEARCH 6\r\nq7 OK SEARCH completed\r\n");
 
         // 7. Unknown SEARCH key and unknown STORE operator return BAD.
         let bad_srch = say(&mut s, "q8 SEARCH UNKNOWNKEY\r\n", "q8 ").await;

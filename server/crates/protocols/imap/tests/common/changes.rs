@@ -238,7 +238,13 @@ impl Mailbox {
             id,
             mailbox_id: account,
             message_id: format!("<append-{next}@setjoin.local>"),
-            subject: Some("(appended)".into()),
+            subject: Some(
+                match body {
+                    "Subject: one\r\n\r\nhello" => "one",
+                    _ => "(appended)",
+                }
+                .into(),
+            ),
             from_addr: String::new(),
             to_addrs: vec![],
             cc_addrs: vec![],

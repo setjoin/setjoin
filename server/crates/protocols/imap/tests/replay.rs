@@ -213,7 +213,8 @@ fn command(name: &str, line: &str, state: &mut State, fx: &mut Effects) -> Vec<S
                 success(tag, &verb),
             ]
         }
-        "NOOP" | "ENABLE" | "ID" | "LSUB" | "SUBSCRIBE" | "UNSUBSCRIBE" => success(tag, &verb),
+        "ENABLE" if !state.authenticated => format!("{tag} {NO_AUTH}"),
+        "NOOP" | "ID" | "LSUB" | "SUBSCRIBE" | "UNSUBSCRIBE" => success(tag, &verb),
         "BOGUS" => format!("{tag} BAD Command not implemented"),
         "STARTTLS" if state.secure => format!("{tag} BAD TLS is already active"),
         "STARTTLS" if state.authenticated => {

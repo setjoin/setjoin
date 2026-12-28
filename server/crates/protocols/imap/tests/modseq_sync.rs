@@ -425,9 +425,27 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     );
 
     let srch = send_cmd(&mut conn, &format!("a7 UID SEARCH MODSEQ {ms1}\r\n"), "a7").await;
-    assert!(
-        srch.contains(&format!("ALL {u1} MODSEQ {ms1}")),
-        "UID SEARCH MODSEQ mismatch: {srch}"
+    assert_eq!(
+        srch,
+        format!("* SEARCH {u1} (MODSEQ {ms1})\r\na7 OK SEARCH completed\r\n")
+    );
+    assert_eq!(
+        send_cmd(
+            &mut conn,
+            &format!("a7b UID SEARCH RETURN () MODSEQ {ms1}\r\n"),
+            "a7b"
+        )
+        .await,
+        format!("* ESEARCH (TAG \"a7b\") UID ALL {u1} MODSEQ {ms1}\r\na7b OK SEARCH completed\r\n")
+    );
+    assert_eq!(
+        send_cmd(
+            &mut conn,
+            &format!("a7c SEARCH MODSEQ {}\r\n", ms1 + 1),
+            "a7c"
+        )
+        .await,
+        "* SEARCH\r\na7c OK SEARCH completed\r\n"
     );
 
     // 5. Conditional UID STORE ... (UNCHANGEDSINCE ms0) MUST fail with [MODIFIED u1]
@@ -636,6 +654,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         "UID FETCH CHANGEDSINCE VANISHED must report {u2} and {u4}: {f_van}"
     );
 
+    // Only FETCH items that need a header should touch the subject column.
     // A NULL subject is valid, an incompatible database column type is not.
     owner
         .batch_execute(
@@ -644,9 +663,15 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         )
         .await
         .expect("install incompatible fetch column");
+    let flags_only = send_cmd(
+        &mut conn,
+        &format!("f0a UID FETCH 1:* (FLAGS MODSEQ) (CHANGEDSINCE {ms1} VANISHED)\r\n"),
+        "f0a",
+    )
+    .await;
     let bad_row = send_cmd(
         &mut conn,
-        &format!("f0 UID FETCH 1:* (FLAGS MODSEQ) (CHANGEDSINCE {ms1} VANISHED)\r\n"),
+        &format!("f0 UID FETCH 1:* (FLAGS MODSEQ ENVELOPE) (CHANGEDSINCE {ms1} VANISHED)\r\n"),
         "f0",
     )
     .await;
@@ -657,6 +682,16 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         )
         .await
         .expect("restore fetch column");
+    assert_eq!(
+        flags_only,
+        format!(
+            "* VANISHED (EARLIER) {u2},{u4}\r\n\
+             * 1 FETCH (UID {u1} FLAGS (\\Seen \\Flagged) MODSEQ ({ms2}))\r\n\
+             * 2 FETCH (UID {u3} FLAGS (\\Seen) MODSEQ ({}))\r\n\
+             f0a OK FETCH completed\r\n",
+            modseq_of(state3)
+        )
+    );
     assert_eq!(bad_row, "f0 NO Server error\r\n");
 
     // The reader must discard the entire snapshot when a later vanished UID is invalid.

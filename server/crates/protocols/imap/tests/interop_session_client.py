@@ -51,5 +51,8 @@ c.send(b"DONE\r\n")
 out["idle_done"] = c.readline().decode().strip()
 out["close"] = [c.close()[0]]
 out["list"] = [c.list()[0]]
+out["examine_dup"] = c.select("Dup", readonly=True)[0]
+typ, data = c.uid("SEARCH", "SUBJECT", '"interop"')
+out["uid_search_append"] = [typ] + text(data)
 out["logout"] = c.logout()[0]
 print(json.dumps(out))

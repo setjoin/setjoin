@@ -141,13 +141,8 @@ async fn failed_close(owner: &Client, client: &mut peer::Peer, purged: bool) {
         .await;
     assert_close_effects(owner, purged, 0).await;
     client.send("f UID SEARCH DELETED\r\n").await;
-    let expected = if purged { "" } else { " ALL 12" };
-    client
-        .expect(
-            "still selected",
-            &format!("* ESEARCH (TAG \"f\") UID{expected}"),
-        )
-        .await;
+    let expected = if purged { "* SEARCH" } else { "* SEARCH 12" };
+    client.expect("still selected", expected).await;
     client
         .expect("still selected", "f OK SEARCH completed")
         .await;
@@ -248,6 +243,58 @@ async fn close_read_only_and_held_messages_survive_without_announcements() {
         client.expect("held", peer::CLOSED).await;
         client.expect("held", "h OK CLOSE completed").await;
         assert_close_effects(owner, false, 1).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn append_indexes_subject_and_preserves_the_original_literal() {
+    exercise("imap-append-subject", None, async |_, client| {
+        let literal = concat!(
+            "From: sender@example.org\r\n",
+            "Subject: SJ78-4F28\r\n\t=?UTF-8?Q?caf=C3=A9?=\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Subject: decoy\r\n"
+        );
+        client.send("s SELECT Dup\r\n").await;
+        client
+            .expect_all("empty", peer::selected("s", false, 0, 7777, 1))
+            .await;
+        client
+            .send(format!("b APPEND Dup {{{}}}\r\n", literal.len()))
+            .await;
+        client
+            .expect("continuation", "+ Ready for literal data")
+            .await;
+        client.send(format!("{literal}\r\n")).await;
+        client.expect("added", "* 1 EXISTS").await;
+        client
+            .expect("membership UID", "b OK [APPENDUID 7777 2] APPEND completed")
+            .await;
+
+        for (query, expected) in [
+            (r#"UID SEARCH SUBJECT "SJ78-4F28""#, "* SEARCH 2"),
+            (
+                r#"SEARCH CHARSET UTF-8 HEADER Subject "SJ78-4F28 café""#,
+                "* SEARCH 1",
+            ),
+            ("UID SEARCH SUBJECT decoy", "* SEARCH"),
+        ] {
+            client.send(format!("q {query}\r\n")).await;
+            client.expect(query, expected).await;
+            client.expect(query, "q OK SEARCH completed").await;
+        }
+        client.send("f UID FETCH 2 (BODY.PEEK[])\r\n").await;
+        client
+            .expect(
+                "exact MIME",
+                &format!(
+                    "* 1 FETCH (UID 2 BODY[] {{{}}}\r\n{literal})",
+                    literal.len()
+                ),
+            )
+            .await;
+        client.expect("exact MIME", "f OK FETCH completed").await;
     })
     .await;
 }

@@ -736,7 +736,8 @@ struct ParsedSearch {
     clause: String,
     params: Vec<String>,
     has_modseq: bool,
-    return_opts: SearchReturnOpts,
+    // An explicit RETURN () requests ESEARCH ALL even on a rev1 connection.
+    return_opts: Option<SearchReturnOpts>,
 }
 
 struct SearchParser {
@@ -1029,7 +1030,7 @@ fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static
         has_modseq: false,
         depth: 0,
     };
-    let mut return_opts = SearchReturnOpts::default();
+    let mut return_opts = None;
     // Optional RFC 4731 / RFC 9051 `RETURN (...)` clause.
     if matches!(
         parser.tokens.get(parser.pos),
@@ -1053,7 +1054,7 @@ fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static
                 closed = true;
                 break;
             }
-            let Some(opt) = tok.as_str() else {
+            let SearchTok::Atom(opt) = tok else {
                 return Err("BAD Invalid RETURN option in SEARCH");
             };
             match opt.to_ascii_uppercase().as_str() {
@@ -1071,7 +1072,7 @@ fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static
         if !opts.all && !opts.min && !opts.max && !opts.count {
             opts.all = true;
         }
-        return_opts = opts;
+        return_opts = Some(opts);
     }
     // Optional `CHARSET <charset>` prefix.
     if matches!(
@@ -1093,14 +1094,25 @@ fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static
     })
 }
 
-fn format_esearch_response(
+fn format_search_response(
     tag: &str,
     is_uid: bool,
-    opts: SearchReturnOpts,
+    opts: Option<SearchReturnOpts>,
     nums: &[i64],
-    has_modseq: bool,
     max_modseq: Option<i64>,
 ) -> String {
+    let max_modseq = max_modseq.filter(|_| !nums.is_empty());
+    let Some(opts) = opts else {
+        let mut response = String::from("SEARCH");
+        for n in nums {
+            response.push(' ');
+            response.push_str(&n.to_string());
+        }
+        if let Some(m) = max_modseq {
+            response.push_str(&format!(" (MODSEQ {m})"));
+        }
+        return response;
+    };
     let mut response = format!("ESEARCH (TAG {})", quote(tag));
     if is_uid {
         response.push_str(" UID");
@@ -1127,10 +1139,8 @@ fn format_esearch_response(
     if opts.count {
         response.push_str(&format!(" COUNT {}", nums.len()));
     }
-    if has_modseq && !nums.is_empty() {
-        if let Some(m) = max_modseq {
-            response.push_str(&format!(" MODSEQ {m}"));
-        }
+    if let Some(m) = max_modseq {
+        response.push_str(&format!(" MODSEQ {m}"));
     }
     response
 }
@@ -1515,13 +1525,14 @@ impl Session {
                 }
             })
             .collect();
-        let response = format_esearch_response(
+        let response = format_search_response(
             tag,
             is_uid,
-            parsed.return_opts,
+            parsed
+                .return_opts
+                .or_else(|| self.rev2_enabled.then(SearchReturnOpts::default)),
             &nums,
-            parsed.has_modseq,
-            max_modseq,
+            max_modseq.filter(|_| parsed.has_modseq),
         );
         self.reply("*", &response);
         self.reply(tag, "OK SEARCH completed");
@@ -2350,10 +2361,7 @@ impl FetchRow {
                 return Err(failure("inline MIME too large"));
             }
             raw_ref.to_owned()
-        } else if raw_ref.starts_with("append-")
-            && self.from.is_empty()
-            && self.subject == "(appended)"
-        {
+        } else if raw_ref.starts_with("append-") && self.from.is_empty() {
             let raw = text.ok_or_else(|| failure("missing APPEND literal"))?;
             if raw.len() > limit {
                 return Err(failure("APPEND MIME too large"));
@@ -2476,7 +2484,7 @@ fn synthesize_rfc822(
     Ok(wire)
 }
 
-fn header_end(wire: &[u8]) -> Result<usize, StatementFailure> {
+pub(crate) fn header_end(wire: &[u8]) -> Result<usize, StatementFailure> {
     let mut end = 0;
     for line in wire[..wire.len().min(MAX_HEADER)].split_inclusive(|&b| b == b'\n') {
         end += line.len();
@@ -3829,11 +3837,13 @@ mod tests {
         assert!(structure.contains(r#""MIXED" ("BOUNDARY" "outer")"#));
         let partial = parse_fetch_items("BODY.PEEK[2]<1.2>").unwrap().remove(0);
         assert_eq!(fetch_item(&row, partial), "BODY[2]<1> {2}\r\nWJ");
-        row.subject = "(appended)".into();
-        row.prepare_wire(Some(raw), None, "append-1-2-3", false, 0, MAX_WIRE)
-            .unwrap();
-        assert_eq!(row.wire, raw.as_bytes());
-        assert_eq!(fetch_item(&row, FetchItem::BodyStructure), structure);
+        for subject in ["(appended)", "imported continued: here"] {
+            row.subject = subject.into();
+            row.prepare_wire(Some(raw), None, "append-1-2-3", false, 0, MAX_WIRE)
+                .unwrap();
+            assert_eq!(row.wire, raw.as_bytes());
+            assert_eq!(fetch_item(&row, FetchItem::BodyStructure), structure);
+        }
     }
 
     #[test]
@@ -4123,41 +4133,58 @@ mod tests {
             "BAD SEARCH expression too deeply nested"
         );
 
+        let plain = parse_search_query("ALL", 3).unwrap();
+        assert_eq!(plain.return_opts, None);
+        assert_eq!(
+            format_search_response("t", false, plain.return_opts, &[1, 3], None),
+            "SEARCH 1 3"
+        );
+        assert_eq!(
+            format_search_response("t", true, None, &[10, 14], Some(7)),
+            "SEARCH 10 14 (MODSEQ 7)"
+        );
+        assert_eq!(
+            format_search_response("t", true, None, &[], Some(7)),
+            "SEARCH"
+        );
+
         // RFC 4731 RETURN (...) options parsing & ESEARCH formatting (Blocker #4).
         let p_cnt = parse_search_query("RETURN (COUNT) ALL", 3).unwrap();
         assert_eq!(
             p_cnt.return_opts,
-            SearchReturnOpts {
+            Some(SearchReturnOpts {
                 all: false,
                 min: false,
                 max: false,
                 count: true,
-            }
+            })
         );
         assert_eq!(
-            format_esearch_response("t1", false, p_cnt.return_opts, &[2, 5, 9], false, None),
+            format_search_response("t1", false, p_cnt.return_opts, &[2, 5, 9], None),
             "ESEARCH (TAG \"t1\") COUNT 3"
         );
         assert_eq!(
-            format_esearch_response("t2", false, p_cnt.return_opts, &[], false, None),
+            format_search_response("t2", false, p_cnt.return_opts, &[], None),
             "ESEARCH (TAG \"t2\") COUNT 0"
         );
         let p_mm = parse_search_query("RETURN (MIN MAX) SEEN", 3).unwrap();
         assert_eq!(
-            format_esearch_response("t3", true, p_mm.return_opts, &[10, 20, 30], true, Some(7)),
+            format_search_response("t3", true, p_mm.return_opts, &[10, 20, 30], Some(7)),
             "ESEARCH (TAG \"t3\") UID MIN 10 MAX 30 MODSEQ 7"
         );
         assert_eq!(
-            format_esearch_response("t4", true, p_mm.return_opts, &[], true, Some(7)),
+            format_search_response("t4", true, p_mm.return_opts, &[], Some(7)),
             "ESEARCH (TAG \"t4\") UID"
         );
         let p_empty = parse_search_query("RETURN () ALL", 3).unwrap();
-        assert_eq!(p_empty.return_opts, SearchReturnOpts::default());
+        assert_eq!(p_empty.return_opts, Some(SearchReturnOpts::default()));
         assert_eq!(
-            format_esearch_response("t5", false, p_empty.return_opts, &[1, 3], false, None),
+            format_search_response("t5", false, p_empty.return_opts, &[1, 3], None),
             "ESEARCH (TAG \"t5\") ALL 1,3"
         );
         assert!(parse_search_query("RETURN (COUNT ALL", 3).is_err());
+        assert!(parse_search_query(r#"RETURN ("COUNT") ALL"#, 3).is_err());
+        assert!(parse_search_query("RETURN ()", 3).is_err());
     }
 
     #[test]

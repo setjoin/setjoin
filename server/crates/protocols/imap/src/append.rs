@@ -1,5 +1,6 @@
 //! APPEND over the selected IMAP session (#345).
 use crate::session::{canonical_mailbox, Session};
+use setjoin_mime::header_folding_abuse_guard::validate_unfolded_value;
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, StatementFailure, Type};
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,40 @@ fn append_options(mut options: &str) -> Result<[bool; 4], &'static str> {
         crate::multiappend_batch_plan::validate_internal_date(date).map_err(|_| BAD_ARGS)?;
     }
     Ok(flags)
+}
+
+/// Index the top-level Subject without rewriting the literal in body_text.
+/// Use the same bounded header boundary as FETCH, including for bare text.
+fn append_subject(body: &str) -> Option<String> {
+    let wire = body.as_bytes();
+    let end = crate::messages::header_end(wire).ok()?;
+    let raw = String::from_utf8(setjoin_mime::header_value(&wire[..end], "Subject")).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    validate_unfolded_value(&raw).ok()?;
+    if !raw.contains("=?") {
+        return Some(raw);
+    }
+
+    // RFC 2047 discards whitespace only between adjacent encoded words.
+    // Leave unsupported words intact and reject decoded controls in metadata.
+    let mut subject = String::with_capacity(raw.len());
+    let mut rest = raw.as_str();
+    let mut previous_encoded = false;
+    while !rest.is_empty() {
+        let token = rest.trim_start_matches([' ', '\t']);
+        let (word, tail) = token.split_at(token.find([' ', '\t']).unwrap_or(token.len()));
+        let decoded = setjoin_mime::decode_word(word.as_bytes()).ok();
+        if !previous_encoded || decoded.is_none() {
+            subject.push_str(&rest[..rest.len() - token.len()]);
+        }
+        previous_encoded = decoded.is_some();
+        subject.push_str(std::str::from_utf8(decoded.as_deref().unwrap_or(word.as_bytes())).ok()?);
+        rest = tail;
+    }
+    validate_unfolded_value(&subject).ok()?;
+    Some(subject)
 }
 
 fn dest_row(row: &setjoin_pg::Row) -> Option<Dest> {
@@ -258,6 +293,8 @@ impl Session {
         args: &str,
         body: Option<String>,
     ) -> Result<(i64, i64), Abort> {
+        let subject = body.as_deref().and_then(append_subject);
+        let subject = subject.as_deref().unwrap_or("(appended)");
         let tx_factory = self.tx_factory().ok_or(Abort::Failed)?;
         let (mutate_cap, envelope) = self
             .mutate_cap_for(dest.mailbox, args.as_bytes())
@@ -314,7 +351,7 @@ impl Session {
                                 (&dest.tag_id, Type::INT8),
                                 (&next, Type::INT8),
                                 (&message_id, Type::TEXT),
-                                (&"(appended)", Type::TEXT),
+                                (&subject, Type::TEXT),
                                 (&"", Type::TEXT),
                                 (&thread, Type::TEXT),
                                 (&thread, Type::TEXT),
@@ -388,7 +425,39 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_mailbox, append_options};
+    use super::{append_mailbox, append_options, append_subject};
+
+    #[test]
+    fn append_indexes_only_safe_top_level_subjects() {
+        for (literal, expected) in [
+            ("sUbJeCt: SJ78-4F28\r\n\r\nbody", "SJ78-4F28"),
+            ("Subject: café\r\n\t组\r\n\r\nbody", "café 组"),
+            (
+                "Subject: Re:  =?UTF-8?Q?caf=C3=A9?=\r\n =?UTF-8?B?5Lit?= test\r\n\r\n",
+                "Re:  café中 test",
+            ),
+            (
+                "Subject: =?x-unknown?Q?literal?=\r\n\r\n",
+                "=?x-unknown?Q?literal?=",
+            ),
+        ] {
+            assert_eq!(append_subject(literal).as_deref(), Some(expected));
+        }
+        for literal in [
+            "just text",
+            "Subject: unterminated",
+            "Subject: \r\n\r\nbody",
+            "From: a@example.org\r\n\r\nSubject: body only",
+            "Subject: =?UTF-8?Q?bad=0D=0Ainjection?=\r\n\r\n",
+            "Subject: =?UTF-8?Q?bad=00value?=\r\n\r\n",
+        ] {
+            assert_eq!(append_subject(literal), None);
+        }
+        assert_eq!(
+            append_subject(&format!("Subject: {}\r\n\r\n", "x".repeat(65536))),
+            None
+        );
+    }
 
     #[test]
     fn append_mailbox_preserves_quoted_edges_and_consumes_exactly_one_name() {
