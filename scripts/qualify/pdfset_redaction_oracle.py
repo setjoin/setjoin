@@ -46,8 +46,30 @@ STRING_START_COMMENT = re.compile(STRING_START_RAW.pattern + b"|" + COMMENT_OR_I
 FLAT_START_RAW = re.compile(HEX_STRING + rb"|\((?=(?:\\.|[^()\\])*+\))", re.S)
 FLAT_START_COMMENT = re.compile(FLAT_START_RAW.pattern + b"|" + COMMENT_OR_IMAGE, re.S)
 INLINE_DICT_TOKEN = re.compile(
-    rb"<<|<[^>]*+>|\(|" + COMMENT_OR_NAME + rb"|" + TOKEN_START + rb"ID" + WHITESPACE
+    rb"<<|>>|<[^>]*+>|\(|\[|\]|"
+    + COMMENT_OR_NAME
+    + rb"|(?P<id>ID"
+    + WHITESPACE
+    + rb")|"
+    + REGULAR
+    + rb"++"
 )
+INLINE_KEYS = {
+    b"/Width": b"/W",
+    b"/Height": b"/H",
+    b"/BitsPerComponent": b"/BPC",
+    b"/ColorSpace": b"/CS",
+    b"/ImageMask": b"/IM",
+    b"/Filter": b"/F",
+}
+INLINE_COMPONENTS = {
+    b"/G": 1,
+    b"/DeviceGray": 1,
+    b"/RGB": 3,
+    b"/DeviceRGB": 3,
+    b"/CMYK": 4,
+    b"/DeviceCMYK": 4,
+}
 INLINE_END = re.compile(rb"(?<=" + WHITESPACE + rb")EI" + TOKEN_END)
 LITERAL_MARK = re.compile(rb"\\([0-7]{1,3}|\r\n?|.)|[()]", re.S)
 Observation = tuple[list[list[int]], str, bytes]
@@ -139,17 +161,64 @@ def append_literal(data: bytes, pos: int, strings: bytearray | None) -> int | No
 
 def skip_inline_image(data: bytes, pos: int) -> int | None:
     """Scan the dictionary after BI, then treat everything from ID to EI as raw."""
+    fields: dict[bytes, bytes] = {}
+    key = None
+    depth = 0
     while match := INLINE_DICT_TOKEN.search(data, pos):
         pos = match.end()
-        if data[match.start()] == ord("("):
+        token = match[0]
+        if token.startswith(b"%"):
+            continue
+        if token == b"(":
             end = append_literal(data, pos, None)
             if end is None:
                 return None
             pos = end
-        elif data[match.start()] == ord("I"):
-            marker = INLINE_END.search(data, pos)
-            return marker.end() if marker else None
-    return None
+        # An array or nested dictionary is one value, never a source of keys.
+        if token in (b"]", b">>"):
+            if not depth:
+                return None
+            depth -= 1
+            continue
+        if not depth:
+            if match["id"]:
+                break
+            if key is None:
+                key = INLINE_KEYS.get(token, token)
+            else:
+                if key in INLINE_KEYS.values():
+                    fields[key] = token
+                key = None
+        if token in (b"[", b"<<"):
+            depth += 1
+    else:
+        return None
+
+    def positive(name: bytes) -> int:
+        value = fields.get(name, b"").removeprefix(b"+")
+        if not value.isdigit():
+            return 0
+        # Bound int conversion. Any 20-digit dimension already exceeds the input.
+        return int(value.lstrip(b"0")[:20] or b"0")
+
+    id_end = pos
+    color_space = fields.get(b"/CS", b"")
+    if b"/F" not in fields and key != b"/F" and color_space != b"[":
+        w, h = positive(b"/W"), positive(b"/H")
+        if fields.get(b"/IM") == b"true":
+            components = bpc = 1
+        else:
+            components = INLINE_COMPONENTS.get(color_space, 0)
+            bpc = positive(b"/BPC")
+        if w and h and components and bpc in (1, 2, 4, 8, 16):
+            # ISO 32000-1 §8.9.5. Each unfiltered row ends on a byte boundary.
+            row_bytes = (w * components * bpc + 7) // 8
+            min_payload = row_bytes * h
+            if id_end + min_payload > len(data):
+                return None
+            pos = id_end + min_payload
+    marker = INLINE_END.search(data, pos)
+    return marker.end() if marker else None
 
 
 def leaks_in_strings(
@@ -493,6 +562,11 @@ def self_test() -> int:
         probe(
             objects,
             b"BI%comment\n/W 1 /H 1 /CS /G /BPC 8 ID % EI " + split,
+            CRITICAL,
+        )
+        probe(
+            objects,
+            b"BI%comment\n/W 6 /H 1 /CS /G /BPC 8 ID ( EI%) EI " + split,
             CRITICAL,
         )
         probe(objects, rb"BI /W 1 ID (target) Tj", CRITICAL)
