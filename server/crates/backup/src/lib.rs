@@ -1,6 +1,9 @@
 //! Backup transport and frozen signed formats shared by operator and server.
+#![forbid(unsafe_code)]
+
 pub mod recovery;
 pub mod restore;
+pub mod restore_drill_guard;
 pub mod store;
 pub mod worker;
 use sha2::{Digest, Sha256};
@@ -163,10 +166,22 @@ pub fn verify_dump(path: &Path, key: &str, secret: &[u8], sidecar: &[u8]) -> Res
         .step_by(2)
         .map(|i| u8::from_str_radix(&signature[i..i + 2], 16).unwrap())
         .collect::<Vec<_>>();
-    ring::hmac::verify(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256,secret),json(&e).as_bytes(),&signature).map_err(|_|"dump authentication HMAC mismatch: the sidecar was not sealed under the configured key (wrong key or tampered binding)")?;
+    ring::hmac::verify(
+        &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret),
+        json(&e).as_bytes(),
+        &signature,
+    )
+    .map_err(|_| {
+        "dump authentication HMAC mismatch: the sidecar was not sealed under the configured key \
+         (wrong key or tampered binding)"
+    })?;
     let (hash, size) = file_digest(path)?;
     if size as i64 != e.size_bytes || hash != e.sha256 {
-        return Err("dump bytes do not match the authenticated publication binding (size/digest mismatch) — the dump was substituted or corrupted after publication".into());
+        return Err(
+            "dump bytes do not match the authenticated publication binding (size/digest mismatch) \
+             — the dump was substituted or corrupted after publication"
+                .into(),
+        );
     }
     Ok(())
 }

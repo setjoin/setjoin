@@ -37,12 +37,34 @@ fn exact_window() {
     }
 }
 
-#[tokio::test]
-async fn registered_objects_and_context() {
+fn keys() -> Keys<'static> {
+    Keys {
+        hmac: &[2; 32],
+        protected_key: &[1; 32],
+        protected_id: "db",
+    }
+}
+
+pub(crate) fn expected(e: &Envelope) -> ExpectedSet<'_> {
+    ExpectedSet {
+        recovery_set_id: ID,
+        installation_id: OTHER,
+        timeline_id: ID,
+        source_release_id: "2026.1.0",
+        schema_version: 1,
+        manifest_digest: Some(&e.manifest_sha256),
+    }
+}
+
+pub(crate) async fn verified_fixture() -> (impl Drop, Store, VerifiedSet) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
     let path = std::env::temp_dir().join(format!(
-        "setjoin-recovery-{}-{}",
+        "setjoin-recovery-{}-{}-{}",
         std::process::id(),
-        Timestamp::now().as_nanosecond()
+        Timestamp::now().as_nanosecond(),
+        NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir(&path).unwrap();
     struct Cleanup(std::path::PathBuf);
@@ -51,7 +73,7 @@ async fn registered_objects_and_context() {
             std::fs::remove_dir_all(&self.0).unwrap()
         }
     }
-    let _cleanup = Cleanup(path.clone());
+    let cleanup = Cleanup(path.clone());
     let store = Store::driver("posix", "", "", path.to_str().unwrap(), "", "").unwrap();
     let hash = digest(b"abc");
     let blob = format!("blobs/{hash}");
@@ -60,7 +82,13 @@ async fn registered_objects_and_context() {
         store.put(key, data.to_vec()).await.unwrap();
         artifact(store, key).await.unwrap()
     }
-    let inventory = serde_json::json!({"type":"incr","timestamp":"20260101T000000Z","hashes":[hash],"count":1,"total_size":3});
+    let inventory = serde_json::json!({
+        "type": "incr",
+        "timestamp": "20260101T000000Z",
+        "hashes": [hash],
+        "count": 1,
+        "total_size": 3,
+    });
     let m = Manifest {
         version: MANIFEST_VERSION,
         recovery_set_id: ID.into(),
@@ -108,23 +136,19 @@ async fn registered_objects_and_context() {
         representative_ids: Some(vec![format!("blob:{hash}")]),
     };
     let e = commit(&store, m, &[2; 32]).await.unwrap();
-    let expected = ExpectedSet {
-        recovery_set_id: ID,
-        installation_id: OTHER,
-        timeline_id: ID,
-        source_release_id: "2026.1.0",
-        schema_version: 1,
-        manifest_digest: Some(&e.manifest_sha256),
-    };
-    let keys = || Keys {
-        hmac: &[2; 32],
-        protected_key: &[1; 32],
-        protected_id: "db",
-    };
-    let now = instant(START).unwrap();
-    assert!(verify_for_context(&store, keys(), expected, now)
+    let verified = verify_for_context(&store, keys(), expected(&e), instant(START).unwrap())
         .await
-        .is_ok());
+        .unwrap();
+    (cleanup, store, verified)
+}
+
+#[tokio::test]
+async fn registered_objects_and_context() {
+    let (_cleanup, store, verified) = verified_fixture().await;
+    let e = verified.envelope();
+    let blob = format!("blobs/{}", digest(b"abc"));
+    let expected = expected(e);
+    let now = instant(START).unwrap();
     for bad in [
         ExpectedSet {
             installation_id: ID,
