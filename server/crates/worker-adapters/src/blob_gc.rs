@@ -604,7 +604,11 @@ impl BlobGcStore for GatewayBlobGcStore {
                         AND NOT EXISTS (SELECT 1 FROM public.outbound_queue WHERE raw_ref = $1) \
                         AND NOT EXISTS (SELECT 1 FROM public.outbound_queue_hot WHERE raw_ref = $1) \
                         AND NOT EXISTS (SELECT 1 FROM public.journal_queue WHERE raw_ref = $1) \
-                        AND NOT EXISTS (SELECT 1 FROM public.held_inbound_messages WHERE raw_ref = $1)",
+                        AND NOT EXISTS (SELECT 1 FROM public.held_inbound_messages WHERE raw_ref = $1) \
+                        AND NOT EXISTS (SELECT 1 FROM public.approval_requests ar \
+                            WHERE ar.consumer_type = 'mail.external_send' \
+                              AND ar.status IN ('pending','approved') \
+                              AND ar.payload->>'p_raw_ref' = $1)",
                     &[(&raw_ref, Type::TEXT)],
                 ).await
             }.map_err(sf_msg)?;

@@ -1,0 +1,89 @@
+-- External-send approvals can be the only remaining reference to prepared MIME.
+BEGIN;
+SELECT plan(40);
+
+SELECT mk_account('approval-mime-gc') AS mailbox \gset
+SELECT user_id AS requester FROM public.mailboxes WHERE id = :mailbox \gset
+
+-- Give each combination its own digest so a delegated hold cannot mask an owner hold.
+CREATE TEMP TABLE mime_cases ON COMMIT DROP AS
+SELECT status, live, delegated,
+       encode(sha256(uuid_send(gen_random_uuid())), 'hex') AS digest,
+       status || CASE WHEN delegated THEN ' delegated' ELSE ' owner' END AS label
+  FROM (VALUES ('pending', true), ('approved', true),
+               ('applied', false), ('denied', false), ('expired', false),
+               ('apply_failed', false), ('cancelled', false), ('skipped', false)
+       ) AS states(status, live)
+ CROSS JOIN (VALUES (false), (true)) AS submission(delegated);
+
+INSERT INTO public.blobs (sha256, minio_ref, size_bytes, created_at)
+SELECT digest, 'mailblobs/' || digest, 12, now() - interval '72 hours' FROM mime_cases;
+
+INSERT INTO public.approval_requests
+       (consumer_type, requester_user_id, subject, payload, status, approver_kind, approver_ref, expires_at)
+SELECT 'mail.external_send', :requester, label,
+       jsonb_build_object('p_raw_ref', digest) ||
+           CASE WHEN delegated THEN '{"evidence":{}}'::jsonb ELSE '{}'::jsonb END,
+       status, 'user', :requester, now() + interval '1 day'
+  FROM mime_cases;
+
+-- An unrelated pending consumer and noncanonical values must not pin the denied digest.
+SELECT digest AS denied FROM mime_cases WHERE label = 'denied owner' \gset
+INSERT INTO public.approval_requests
+       (consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
+SELECT consumer, :requester, 'other', jsonb_build_object('p_raw_ref', raw_ref),
+       'user', :requester, now() + interval '1 day'
+  FROM (VALUES ('mail.group_moderation', :'denied'),
+               ('mail.external_send', 'blobs/' || :'denied'),
+               ('mail.external_send', E'Subject: inline\r\n\r\n' || :'denied')
+       ) AS unrelated(consumer, raw_ref);
+
+SELECT is(public.blob_has_live_reference(digest), live, label || ' reachability')
+  FROM mime_cases ORDER BY label;
+SELECT is(public.blob_gc_live_sources(digest),
+          CASE WHEN live THEN ARRAY['approval_requests.payload'] ELSE ARRAY[]::text[] END,
+          label || ' source')
+  FROM mime_cases ORDER BY label;
+SELECT is(ARRAY(SELECT c.sha256 FROM public.blob_live_catalog() c
+                 JOIN mime_cases m ON m.digest = c.sha256 ORDER BY c.sha256),
+          ARRAY(SELECT digest FROM mime_cases WHERE live ORDER BY digest),
+          'only pending and approved MIME appears in the catalog');
+
+SELECT digest AS shared FROM mime_cases WHERE label = 'pending owner' \gset
+INSERT INTO public.blob_gc_state (blob_sha256, gc_state, reclaim_eligible_at, last_touched_at)
+VALUES (:'shared', 'reclaim_eligible', now() - interval '25 hours', now() - interval '72 hours');
+SELECT is(public.blob_gc_claim_purging(:'shared'), 'reactivated',
+          'a pending owner hold rescues an otherwise due blob under the GC lock');
+
+INSERT INTO public.approval_requests
+       (consumer_type, requester_user_id, subject, payload, status, approver_kind, approver_ref, expires_at)
+VALUES ('mail.external_send', :requester, 'shared MIME', jsonb_build_object('p_raw_ref', :'shared'),
+        'approved', 'user', :requester, now() + interval '1 day')
+RETURNING id AS duplicate_id \gset
+SELECT is(public.blob_gc_live_sources(:'shared'), ARRAY['approval_requests.payload'],
+          'duplicate holds report one source');
+SELECT is((SELECT count(*) FROM public.blob_live_catalog() WHERE sha256 = :'shared'),
+          1::bigint, 'duplicate holds produce one catalog entry');
+
+UPDATE public.approval_requests SET status = 'denied'
+ WHERE requester_user_id = :requester AND consumer_type = 'mail.external_send'
+   AND payload->>'p_raw_ref' = :'shared' AND status = 'pending';
+SELECT is(public.blob_has_live_reference(:'shared'), true, 'the second hold still protects MIME');
+UPDATE public.approval_requests SET status = 'applied'
+ WHERE id = :duplicate_id AND requester_user_id = :requester;
+SELECT is(public.blob_has_live_reference(:'shared'), false, 'the last terminal hold releases MIME');
+
+INSERT INTO public.outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref)
+VALUES ('<approval-gc@mk.test>', 'a@mk.test', ARRAY['b@mk.test'], :'shared');
+SELECT is(public.blob_gc_live_sources(:'shared'), ARRAY['outbound_queue.raw_ref'],
+          'delivery independently retains MIME after approval');
+
+INSERT INTO public.blob_gc_state (blob_sha256, gc_state, reclaim_eligible_at, purging_at)
+SELECT digest, 'purging', now() - interval '1 day', now()
+  FROM mime_cases WHERE label = 'approved owner';
+SELECT is((SELECT count(*) FROM public.blob_live_catalog() c
+            JOIN mime_cases m ON m.digest = c.sha256 WHERE m.label = 'approved owner'),
+          0::bigint, 'the catalog still excludes purging MIME');
+
+SELECT * FROM finish();
+ROLLBACK;
