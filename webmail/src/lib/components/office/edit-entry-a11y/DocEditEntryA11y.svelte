@@ -117,6 +117,7 @@
 			min-height: var(--touch-target-min);
 		}
 	}
+
 	@media (forced-colors: active) {
 		section { border-color: ButtonBorder; }
 		section :global(.sj-btn[aria-disabled="true"]) { color: GrayText; border-color: GrayText; }
