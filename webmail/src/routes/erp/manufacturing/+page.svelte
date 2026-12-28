@@ -28,7 +28,8 @@
 	}
 
 	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		return dataProperty(source, key)?.value;
+		// Validate before reading so $state tracks in-place changes without invoking getters.
+		return source && dataProperty(source, key) ? source[key] : undefined;
 	}
 
 	// The preview components read these fields directly. Reject accessor-backed
@@ -106,7 +107,6 @@
 	// A new grant gets a new lifetime even when switching back to the same company.
 	const live = $derived(client && typeof bomEdgeAdd === 'function' && bomScope && consumptionScope
 		? { client, bomEdgeAdd, controller: new AbortController() } : null);
-	const stale = $derived(client && !live);
 	let phase = $state<'idle' | 'pending' | 'saved' | 'failed' | 'invalid'>('idle');
 	let parent = $state('');
 	let component = $state('');
@@ -196,13 +196,13 @@
 		{/if}
 		<MrpBom
 			enabled
-			access={stale || !bomScope ? 'revoked' : access}
+			access={bomScope ? access : 'revoked'}
 			{workOrder}
 		/>
 		<MrpConsumption
 			enabled
 			{identityKey}
-			hasPreviewCapability={!stale && !!consumptionScope}
+			hasPreviewCapability={!!consumptionScope}
 			activeCompany={validCompany ? activeCompany : null}
 			order={consumptionScope && consumption.scope === consumptionScope ? consumption.order : null}
 		/>

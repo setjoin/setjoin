@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { SvelteSet } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BomEdgeAddRequest, createV033OpsCnClient } from '$lib/api/erp/v033OpsCn';
 import { setLocale } from '$lib/i18n';
@@ -110,7 +111,8 @@ describe('manufacturing live client', () => {
 		const grant = withInheritedGetter({ ...access }, 'scopeKey', throwing);
 		await rerender({ data: { ...data, access: grant, snapshot } });
 		expect(screen.getByText(/Check the active company and your access/)).toBeVisible();
-		expect(container).not.toHaveTextContent(/WO-17|MO-17/);
+		expect(container).not.toHaveTextContent('WO-17');
+		expect(screen.getByText('MO-17')).toBeVisible();
 		expect(throwing).not.toHaveBeenCalled();
 		expect(bomEdgeAdd).not.toHaveBeenCalled();
 	});
@@ -157,11 +159,11 @@ describe('manufacturing live client', () => {
 	});
 
 	it.each([
-		{ activeCompany: { ...activeCompany, companyId: 3 } },
-		{ access: 'revoked' as const },
-		{ identityKey: null },
-		{ hasPreviewCapability: false }
-	])('withdraws stale data and ignores late success after restoring access %o', async change => {
+		{ change: { activeCompany: { ...activeCompany, companyId: 3 } }, hidden: /WO-17|MO-17/, visible: null },
+		{ change: { identityKey: null }, hidden: /WO-17|MO-17/, visible: null },
+		{ change: { access: 'revoked' as const }, hidden: /WO-17/, visible: 'MO-17' },
+		{ change: { hasPreviewCapability: false }, hidden: /MO-17/, visible: 'WO-17' }
+	])('aborts writes on $change and ignores late success after restoration', async ({ change, hidden, visible }) => {
 		const pending = Promise.withResolvers<null>();
 		bomEdgeAdd.mockReturnValue(pending.promise);
 		const { container, rerender } = render(Page, { props: { data: { ...data, snapshot } } });
@@ -172,7 +174,9 @@ describe('manufacturing live client', () => {
 		await rerender({ data: { ...data, snapshot, ...change } });
 		expect(options?.signal?.aborted).toBe(true);
 		expect(options?.stillCurrent?.()).toBe(false);
-		expect(container).not.toHaveTextContent(/WO-17|MO-17|Saving component/);
+		expect(container).not.toHaveTextContent('Saving component');
+		expect(container).not.toHaveTextContent(hidden);
+		if (visible) expect(screen.getByText(visible)).toBeVisible();
 		expect(screen.queryByRole('button', { name: 'Save component' })).toBeNull();
 		expect(screen.getByText(/Check the active company and your access/)).toBeVisible();
 		await rerender({ data });
@@ -180,6 +184,32 @@ describe('manufacturing live client', () => {
 		expect(options?.stillCurrent?.()).toBe(false);
 		expect(container).not.toHaveTextContent(/Component saved|Save unconfirmed/);
 		expect(screen.getByLabelText('Component product ID')).toHaveValue('');
+	});
+
+	it('tracks grant changes on the same live host without a prop replacement', async () => {
+		// Only property reads subscribe to revocation. Descriptor checks see the original fields.
+		const revoked = new SvelteSet<PropertyKey>();
+		const host = new Proxy({ ...data, snapshot }, {
+			get(target, key, receiver) {
+				if ((key === 'access' || key === 'hasPreviewCapability') && revoked.has(key)) return undefined;
+				return Reflect.get(target, key, receiver);
+			}
+		});
+		const { container } = render(Page, { props: { data: host } });
+		expect(save()).toBeEnabled();
+		expect(screen.getByText('WO-17')).toBeVisible();
+		expect(screen.getByText('MO-17')).toBeVisible();
+		await act(() => { revoked.add('hasPreviewCapability'); });
+		expect(screen.queryByRole('button', { name: 'Save component' })).toBeNull();
+		expect(container).not.toHaveTextContent('MO-17');
+		expect(screen.getByText('WO-17')).toBeVisible();
+		await act(() => { revoked.clear(); });
+		expect(save()).toBeEnabled();
+		await act(() => { revoked.add('access'); });
+		expect(screen.queryByRole('button', { name: 'Save component' })).toBeNull();
+		expect(container).not.toHaveTextContent('WO-17');
+		expect(screen.getByText('MO-17')).toBeVisible();
+		expect(bomEdgeAdd).not.toHaveBeenCalled();
 	});
 
 	it('aborts on disable and ignores a late rejection after re-enabling', async () => {
@@ -234,8 +264,8 @@ describe('manufacturing live client', () => {
 		expect(bomEdgeAdd).not.toHaveBeenCalled();
 	});
 
-	it('preserves the authorized preview and its edits when the other grant changes', async () => {
-		const both = { ...context, snapshot: { ...snapshot, scope: { ...access, tenantId: 1 } } };
+	it.each([false, true])('preserves the other preview and its edits on revocation (live client: %s)', async live => {
+		const both = { ...(live ? data : context), snapshot: { ...snapshot, scope: { ...access, tenantId: 1 } } };
 		const consumptionOnly = { ...both, access: undefined };
 		const { container, rerender } = render(Page, { props: { data: consumptionOnly } });
 		expect(screen.getByText('MO-17')).toBeVisible();
@@ -252,9 +282,11 @@ describe('manufacturing live client', () => {
 		expect(screen.getByLabelText('Component ID')).toHaveValue('Wheel');
 		await rerender({ data: both });
 		expect(screen.getByLabelText('Component ID')).toHaveValue('Wheel');
+		await fireEvent.input(screen.getByLabelText('Consumed'), { target: { value: '6' } });
 		await rerender({ data: consumptionOnly });
 		expect(container).not.toHaveTextContent('WO-17');
 		expect(screen.getByText('MO-17')).toBeVisible();
+		expect(screen.getByLabelText('Consumed')).toHaveValue('6');
 		expect(bomEdgeAdd).not.toHaveBeenCalled();
 	});
 
