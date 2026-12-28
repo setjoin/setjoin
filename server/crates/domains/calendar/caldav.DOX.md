@@ -46,8 +46,12 @@ parameter. A date-only VTODO uses the all-day projection.
 
 PUT and DELETE use the canonical `jmap_calendar_event_set_*` reducers.
 The publication statement checks collection ownership. The transaction uses
-user scope. With no mailbox GUC, `journal_op` skips the
-mailbox journal. Calendar state and notifications still advance. A committed
+user scope. Without a mailbox GUC, `journal_op` skips the invoker's master
+write. The worker-owned occurrence reducer runs as `SECURITY DEFINER`.
+A changed occurrence journals the master update, any detached row change
+and the calendar state bump under the owning mailbox. A no-op occurrence
+adds no journal rows. Calendar state and notifications still advance for
+the master write. A committed
 command must explicitly acknowledge the requested master ID or creation key,
 with no per-item failure. Rejection or missing accounting returns a 500
 Problem. PUT locks the owned version and reads the current master and detached

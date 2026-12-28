@@ -4,7 +4,7 @@ use super::{clock, BoxError, Delta, Driver, RequestData, Watch, Window, CAL};
 use crate::calendar_mail_checks::increment;
 use crate::dav_checks::empty;
 use crate::dav_live::REQUEST_ID;
-use serde_json::json;
+use serde_json::{json, Value};
 use setjoin_conformance::check;
 
 const SLOT: &str = "2026-12-02T09:00:00+00:00";
@@ -107,6 +107,59 @@ enum Put {
     CancelMove,
 }
 
+// The master PUT runs as the user. A changing occurrence runs as the
+// worker-owned SECURITY DEFINER, so the calendar and event journal triggers
+// can advance their separate mailbox counters even without a mailbox GUC.
+fn cancellation_journal(
+    expected: &mut Value,
+    mailbox: i64,
+    remove_move: bool,
+) -> Result<(), BoxError> {
+    let master = &expected["events"][0];
+    let id = master["id"].as_i64().ok_or("missing master")?;
+    // Journal defaults and the validated master timestamp share SQL now().
+    let stamp = master["updated_at"].clone();
+    let mut changes = vec![("CalendarEvent", id, "updated")];
+    if remove_move {
+        let detached = expected["events"][1]["id"]
+            .as_i64()
+            .ok_or("missing moved event")?;
+        changes.push(("CalendarEvent", detached, "destroyed"));
+    }
+    changes.push(("Calendar", CAL, "updated"));
+    for (datatype, entity, op) in changes {
+        let counter = expected["states"]
+            .as_array_mut()
+            .ok_or("missing counters")?
+            .iter_mut()
+            .find(|row| row["mailbox_id"] == mailbox && row["datatype"] == datatype)
+            .ok_or_else(|| format!("missing seeded {datatype} counter"))?;
+        let seq = increment(&mut counter["seq"])?;
+        let event = datatype == "CalendarEvent";
+        expected["journal"]
+            .as_array_mut()
+            .ok_or("missing journal")?
+            .push(json!({
+                "mailbox_id":mailbox, "datatype":datatype, "state_seq":seq,
+                "entity_id":entity, "op":op, "created_at":stamp,
+                "collection_id":event.then_some(CAL), "resource_uid":event.then_some("roundtrip"),
+                "imap_uid":null
+            }));
+    }
+    expected["journal"]
+        .as_array_mut()
+        .ok_or("missing journal")?
+        .sort_by_key(|row| {
+            (
+                row["mailbox_id"].as_i64(),
+                row["datatype"].to_string(),
+                row["state_seq"].as_i64(),
+                row["entity_id"].as_i64(),
+            )
+        });
+    Ok(())
+}
+
 impl Driver<'_> {
     async fn get_master(&self) -> Result<(String, String), BoxError> {
         let path = format!("/caldav/{CAL}/roundtrip.ics");
@@ -176,6 +229,9 @@ impl Driver<'_> {
             increment(&mut master["jmap_state"])?;
             if outcome == Put::AddExdate {
                 master["exdate"] = json!([SLOT, "2026-12-03T09:00:00+00:00"]);
+            }
+            if matches!(outcome, Put::AddExdate | Put::CancelMove) {
+                cancellation_journal(&mut expected, self.a.mailbox, outcome == Put::CancelMove)?;
             }
             if outcome == Put::CancelMove {
                 expected["events"]
