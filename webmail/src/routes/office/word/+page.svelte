@@ -9,17 +9,20 @@
 	import DocxReferencesDrawer from '$lib/components/office/DocxReferencesDrawer.svelte';
 	import DocxPrintPdfDialog, { type DocxOutputOptions } from '$lib/components/office/DocxPrintPdfDialog.svelte';
 	import DocxMailMergeWizard from '$lib/components/office/DocxMailMergeWizard.svelte';
-	import { Button } from '$lib/components/ui';
-	import { getNodesMeta } from '$lib/drive/api';
-	import { t } from '$lib/i18n';
+	import { Badge, Button } from '$lib/components/ui';
+	import { getNodesMeta, listVersions } from '$lib/drive/api';
+	import { locale, t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import type { DocxBlock } from '$lib/office/docxEditorStore.svelte';
 	import {
 		exportOfficePdf, OfficeApiError, openOfficeDocument, saveOfficeVersion, type OfficeVersion
 	} from '$lib/office/nativeOfficeApi';
-	import { user } from '$lib/stores/auth';
-	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
+	import { authGeneration, user } from '$lib/stores/auth';
+	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
+	import {
+		inspectedParts, supportsWordPackage, versionProtection, word, wordLabels, type WordParts
+	} from './wordCompatibility';
 
 	const fileId = $derived.by(() => {
 		const ids = page.url.searchParams.getAll('fileId');
@@ -27,10 +30,10 @@
 		const id = Number(ids[0]);
 		return Number.isSafeInteger(id) ? id : null;
 	});
-	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
+	const allowed = $derived($sessionResolved && $user?.accountType === 'member'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
+	const labels = $derived(wordLabels[$locale]);
 	const maxPackage = 32 * 1024 * 1024;
-	const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 
 	function unavailable(): never {
 		throw new OfficeApiError('invalid-input');
@@ -43,8 +46,8 @@
 		return bytes;
 	}
 
-	// The native API supplies a ZIP, not an editable model. Read only the bounded
-	// XML parts needed for a text preview. Never serialize this lossy view back.
+	// Read only bounded XML for the text preview and compatibility warnings.
+	// Never serialize the lossy preview back into a document.
 	async function readParts(content: string, signal: AbortSignal) {
 		if (content.length > 4 * Math.ceil(maxPackage / 3)) unavailable();
 		const bytes = decodeBytes(content);
@@ -54,10 +57,12 @@
 		const end = bytes.length - 22;
 		if (bytes.length > maxPackage || end < 0 || u32(end) !== 0x06054b50 || u16(end + 10) > 512) unavailable();
 		const decoder = new TextDecoder('utf-8', { fatal: true });
-		const parts: Record<string, XMLDocument | undefined> = {};
+		const parts: WordParts = {};
+		const names: string[] = [];
 		const directory = u32(end + 16);
 		if (directory + u32(end + 12) !== end) unavailable();
 		let offset = directory;
+		let expanded = 0;
 		for (let i = 0; i < u16(end + 10); i++) {
 			signal.throwIfAborted();
 			const entry = offset;
@@ -65,14 +70,16 @@
 			const name = decoder.decode(bytes.subarray(entry + 46, entry + 46 + u16(entry + 28)));
 			offset += 46 + u16(entry + 28) + u16(entry + 30) + u16(entry + 32);
 			if (offset > end) unavailable();
-			if (!['word/document.xml', 'word/comments.xml', 'word/footnotes.xml', 'word/endnotes.xml',
-				'docProps/app.xml'].includes(name)) continue;
+			if (!name || names.includes(name)) unavailable();
+			names.push(name);
+			if (!inspectedParts.includes(name)) continue;
 			const local = u32(entry + 42);
 			const method = u16(entry + 10);
 			const length = u32(entry + 24);
+			expanded += length;
 			const start = local + 30 + u16(local + 26) + u16(local + 28);
 			const stop = start + u32(entry + 20);
-			if (parts[name] || u32(local) !== 0x04034b50 || (u16(entry + 8) & 1)
+			if (expanded > maxPackage || u32(local) !== 0x04034b50 || (u16(entry + 8) & 1)
 				|| stop > directory || length > 8 * 1024 * 1024 || (method !== 0 && method !== 8)
 				|| u16(local + 8) !== method || u16(local + 6) !== u16(entry + 8)
 				|| decoder.decode(bytes.subarray(local + 30, local + 30 + u16(local + 26))) !== name) unavailable();
@@ -101,10 +108,10 @@
 			parts[name] = part;
 		}
 		if (offset !== end) unavailable();
-		return parts;
+		return { parts, supported: supportsWordPackage(parts, names) };
 	}
 
-	function preview(parts: Awaited<ReturnType<typeof readParts>>) {
+	function preview(parts: WordParts) {
 		const root = parts['word/document.xml']?.documentElement;
 		const body = root?.getElementsByTagNameNS(word, 'body')[0];
 		if (!body || body.parentElement !== root || root?.namespaceURI !== word || root.localName !== 'document') unavailable();
@@ -133,7 +140,6 @@
 			pageNumber += elements(paragraph, 'lastRenderedPageBreak').length
 				|| elements(paragraph, 'br').filter(br => br.getAttributeNS(word, 'type') === 'page').length;
 		}
-		if (!blocks.length) unavailable();
 		const items: DocxReviewItem[] = [];
 		const comments = parts['word/comments.xml'];
 		const revisions = elements(body, '*').filter(node => node.localName === 'ins' || node.localName === 'del');
@@ -159,11 +165,20 @@
 
 	interface Workspace {
 		name: string;
+		spaceId: number;
 		version: OfficeVersion;
-		canUpload: boolean;
+		canModify: boolean;
+		supported: boolean;
+		protection: ReturnType<typeof versionProtection>;
 		signal: AbortSignal;
 		report: ReturnType<typeof preview>;
 	}
+
+	function canUpload(current: Workspace) {
+		return current.canModify && current.supported && current.protection === 'clear'
+			&& !current.signal.aborted && allowed && current.version.nodeId === fileId;
+	}
+
 	let workspace = $state.raw<Workspace>();
 	let failure = $state<'load' | 'revoked' | 'conflict'>();
 	let retry = $state(0);
@@ -180,23 +195,32 @@
 			? error.code : 'load';
 	}
 
+	async function driveHead(nodeId: number, signal: AbortSignal) {
+		const rows = await getNodesMeta([nodeId]);
+		signal.throwIfAborted();
+		const meta = rows[0];
+		if (rows.length !== 1 || meta.nodeId !== nodeId || meta.kind !== 'file' || meta.deletedAt !== null
+			|| !Number.isSafeInteger(meta.spaceId) || meta.spaceId < 1
+			|| meta.traverseOnly !== false || !Array.isArray(meta.capabilities) || !meta.capabilities.includes('download')
+			|| typeof meta.name !== 'string' || !/\.docx$/i.test(meta.name)
+			|| !meta.headVersionId || !Number.isSafeInteger(meta.headVersionId)
+			|| meta.headVersionId < 1) unavailable();
+		return { name: meta.name, spaceId: meta.spaceId, versionId: meta.headVersionId,
+			canModify: meta.capabilities.includes('modify_content') };
+	}
+
 	async function load(nodeId: number, signal: AbortSignal) {
 		try {
-			const rows = await getNodesMeta([nodeId]);
+			const { name, spaceId, versionId, canModify } = await driveHead(nodeId, signal);
 			signal.throwIfAborted();
-			const meta = rows[0];
-			if (rows.length !== 1 || meta.nodeId !== nodeId || meta.kind !== 'file' || meta.deletedAt !== null
-				|| meta.traverseOnly !== false || !Array.isArray(meta.capabilities) || !meta.capabilities.includes('download')
-				|| !/\.docx$/i.test(meta.name) || !meta.headVersionId || !Number.isSafeInteger(meta.headVersionId)
-				|| meta.headVersionId < 1) unavailable();
-			const target = { family: 'docx' as const, nodeId, versionId: meta.headVersionId };
-			const opened = await openOfficeDocument(target, signal);
+			const target = { family: 'docx' as const, nodeId, versionId };
+			const [opened, versions] = await Promise.all([openOfficeDocument(target, signal), listVersions(nodeId)]);
 			signal.throwIfAborted();
-			const parts = await readParts(opened.contentBase64, signal);
+			const { parts, supported } = await readParts(opened.contentBase64, signal);
 			signal.throwIfAborted();
 			workspace = {
-				name: meta.name, version: { ...target, versionToken: opened.versionToken },
-				canUpload: meta.capabilities.includes('modify_content'), signal, report: preview(parts)
+				name, spaceId, version: { ...target, versionToken: opened.versionToken },
+				canModify, supported, protection: versionProtection(versions, versionId), signal, report: preview(parts)
 			};
 		} catch (error) {
 			if (!signal.aborted) refuse(error);
@@ -207,11 +231,15 @@
 		// A receipt belongs only to this file and login, even on same-route navigation.
 		void fileId;
 		void allowed;
+		void $authGeneration;
+		void $discoveryRevision;
 		savedVersion = undefined;
 	});
 
 	$effect(() => {
 		void retry;
+		void $authGeneration;
+		void $discoveryRevision;
 		workspace = undefined;
 		failure = undefined;
 		dialog = undefined;
@@ -238,7 +266,8 @@
 
 	async function save(current: Workspace, file: File) {
 		try {
-			if (!current.canUpload || !/\.docx$/i.test(file.name) || !file.size || file.size > maxPackage) unavailable();
+			if (workspace !== current || !canUpload(current) || !/\.docx$/i.test(file.name)
+				|| !file.size || file.size > maxPackage) unavailable();
 			const contentBase64 = await new Promise<string>((resolve, reject) => {
 				const reader = new FileReader();
 				reader.onload = () => resolve(String(reader.result).split(',')[1]);
@@ -247,12 +276,28 @@
 			});
 			current.signal.throwIfAborted();
 			const { nodeId, family, versionId, versionToken } = current.version;
+			// Protection can change without advancing the head or rotating the version token.
+			const [head, versions] = await Promise.all([driveHead(nodeId, current.signal), listVersions(nodeId)])
+				.catch((error: unknown) => {
+					if (!current.signal.aborted && workspace === current) refuse(error);
+					throw error;
+				});
+			current.signal.throwIfAborted();
+			if (workspace !== current || !canUpload(current) || replacement !== file) unavailable();
+			if (head.spaceId !== current.spaceId || !head.canModify) throw new OfficeApiError('revoked');
+			if (head.versionId !== versionId) throw new OfficeApiError('conflict');
+			const protection = versionProtection(versions, versionId);
+			if (protection !== 'clear') {
+				replacement = undefined;
+				workspace = { ...current, protection };
+				unavailable();
+			}
 			const receipt = await saveOfficeVersion({ nodeId, family, baseVersionId: versionId, versionToken, contentBase64 }, current.signal);
 			current.signal.throwIfAborted();
 			savedVersion = receipt.versionId;
 			retry++;
 		} catch (error) {
-			if (!current.signal.aborted && error instanceof OfficeApiError
+			if (!current.signal.aborted && workspace === current && error instanceof OfficeApiError
 				&& (error.code === 'revoked' || error.code === 'conflict')) refuse(error);
 			throw error;
 		}
@@ -369,14 +414,25 @@
 	{@const current = workspace}
 	{@const report = current.report}
 	{@const file = replacement}
+	{@const upload = canUpload(current)}
 	{#snippet content()}
+		<div class="compatibility" lang={$locale}>
+			<strong>{labels.mode}</strong>
+			<Badge dot variant="info" label={labels.macros} />
+		</div>
+		{#if !current.supported || current.protection !== 'clear'}
+			<div class="warning" role="alert" lang={$locale}>
+				{#if !current.supported}<p>{labels.unsupported}</p>{/if}
+				{#if current.protection !== 'clear'}<p>{labels[current.protection]}</p>{/if}
+			</div>
+		{/if}
 		<div class="tools">
 			<Button variant="secondary" aria-haspopup="dialog" onclick={() => dialog = 'references'}>
 				{t('contacts.notes')} · {t('settings.migration_receipt.sources_label')}
 			</Button>
 			<Button variant="secondary" aria-haspopup="dialog" onclick={() => dialog = 'print'}>{t('triage.print')}</Button>
 			<Button variant="secondary" aria-haspopup="dialog" onclick={() => dialog = 'merge'}>{t('compose.confirm_recipients')}</Button>
-			{#if current.canUpload}
+			{#if upload}
 				<label>
 					{t('drive.office.upload')}
 					<input type="file" accept=".docx" onchange={event => {
@@ -393,22 +449,29 @@
 			<DocxOutlineTocPanel headings={report.headings} readOnly
 				onJump={index => editor?.querySelectorAll<HTMLButtonElement>('[data-block]')[index]?.click()} />
 			<div bind:this={editor}>
-				<DocxEditorWorkspace
-					document={{ nodeId: fileId, versionId: current.version.versionId, name: current.name, sections: report.sections }}
-					admission={{ mode: 'read-only', reasons: [t('drive.access.capability.preview')] }}
-					onSave={unavailable} />
+				{#if report.sections[0].blocks.length}
+					<DocxEditorWorkspace
+						document={{ nodeId: fileId, versionId: current.version.versionId, name: current.name, sections: report.sections }}
+						admission={{ mode: 'read-only', reasons: [t('drive.access.capability.preview')] }}
+						onSave={unavailable} />
+				{:else}
+					<p>{t('drive.viewer.previewUnsupported')}</p>
+				{/if}
 			</div>
 			<DocxReviewPane items={report.items} canReview={false} />
 		</div>
 	{/snippet}
-	<OfficeWorkspaceShell family="word" title={current.name} baseVersionId={current.version.versionId}
-		revoked={false} readOnly={!current.canUpload} preview={content} children={content}
-		onSave={current.canUpload && file ? () => save(current, file) : undefined}
-		onExport={async () => {
-			const blob = await pdf(current, current.signal);
-			current.signal.throwIfAborted();
-			downloadBlob(blob, current.name.replace(/\.docx$/i, '.pdf'));
-		}} />
+	<!-- A newly protected pin has no pending save or uncertain submission to report. -->
+	{#key current.protection}
+		<OfficeWorkspaceShell family="word" title={current.name} baseVersionId={current.version.versionId}
+			revoked={false} readOnly={!upload} preview={content} children={content}
+			onSave={upload && file ? () => save(current, file) : undefined}
+			onExport={async () => {
+				const blob = await pdf(current, current.signal);
+				current.signal.throwIfAborted();
+				downloadBlob(blob, current.name.replace(/\.docx$/i, '.pdf'));
+			}} />
+	{/key}
 	{#if dialog === 'references'}
 		<DocxReferencesDrawer notes={report.notes} readOnly onClose={closeDialog} />
 	{:else if dialog === 'print'}
@@ -422,7 +485,7 @@
 {/if}
 
 <style>
-	.message, .tools {
+	.message, .tools, .compatibility {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
@@ -431,6 +494,25 @@
 		background: var(--surface-card);
 		color: var(--text-primary);
 		font-size: var(--text-sm);
+	}
+	.compatibility, .warning {
+		overflow-wrap: anywhere;
+		border-bottom: 1px solid var(--border-default);
+	}
+	.compatibility :global(.badge) {
+		height: auto;
+		max-inline-size: 100%;
+		white-space: normal;
+		font-size: var(--text-sm);
+	}
+	.warning {
+		padding: var(--space-2) var(--space-4);
+		color: var(--warning-fg);
+		background: var(--warning-bg);
+	}
+	.warning p { margin: 0; }
+	@media (forced-colors: active) {
+		.compatibility, .warning { border-bottom-color: CanvasText; }
 	}
 	.tools input {
 		display: block;
