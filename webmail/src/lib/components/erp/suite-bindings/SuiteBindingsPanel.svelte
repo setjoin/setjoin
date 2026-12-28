@@ -44,10 +44,10 @@
 		apps: {
 			MailSet: t('app.mail'),
 			DriveSet: t('app.drive'),
-			CalendarSet: t('app.calendar'),
+			Calendar: t('app.calendar'),
 			PdfSet: t('suite.app.pdf.short'),
 			Approvals: t('app.approvals'),
-			ChatSet: t('app.chat'),
+			Chat: t('app.chat'),
 		} satisfies Record<SuiteApp, string>,
 		number: new Intl.NumberFormat(localeCode()),
 		date: new Intl.DateTimeFormat(localeCode(), {

@@ -21,10 +21,10 @@ const drive = {
 const appNames = {
 	MailSet: { en: 'Mail', zh: '邮件', de: 'E-Mail' },
 	DriveSet: { en: 'Drive', zh: '云盘', de: 'Drive' },
-	CalendarSet: { en: 'Calendar', zh: '日历', de: 'Kalender' },
+	Calendar: { en: 'Calendar', zh: '日历', de: 'Kalender' },
 	PdfSet: { en: 'PDF', zh: 'PDF', de: 'PDF' },
 	Approvals: { en: 'Approvals', zh: '流程', de: 'Genehmigungen' },
-	ChatSet: { en: 'Chat', zh: '聊天', de: 'Chat' },
+	Chat: { en: 'Chat', zh: '聊天', de: 'Chat' },
 } satisfies Record<SuiteApp, Record<Locale, string>>;
 
 const request = vi.fn<typeof fetch>();
