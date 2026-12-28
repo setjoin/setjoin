@@ -2,10 +2,12 @@
 
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { authIdentity, impersonating, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authIdentity, impersonating, user } from '$lib/stores/auth';
+	import { discoveryRevision, jmapSession } from '$lib/stores/session';
+	import { personalPrimary } from '$lib/offline/personalSession';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { EdgeProblemError } from '$lib/edge/client';
 	import {
@@ -22,6 +24,10 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import RulePreview from './RulePreview.svelte';
 	import { exceptionOf, fitsConditions, isException, withException } from './program';
+	import { reviewDecision, ruleReview, type RuleReviewSource, type Selection } from './hygiene';
+	import { reviewCopy } from './hygieneCopy';
+
+	let { data }: { data?: { ruleReview?: RuleReviewSource } } = $props();
 
 	// ── Rule-engine vocab (mirrors eval_condition + apply_action in rule_engine.sql) ──
 	const FIELDS = ['from_addr', 'subject', 'body', 'spam_score', 'size_bytes', 'has_attachments', 'sender_domain', 'list_id', 'to_or_cc'] as const;
@@ -100,6 +106,8 @@
 	let saving = $state(false);
 	let previewReady = $state(false);
 	let applyDraft = $state<RuleConditionProgram | null>(null);
+	let applyRuleId = $state<number | null>(null);
+	let applyBusy = $state(false);
 	let deletePrompt = $state<{ rule: UserRule; trigger: HTMLElement | null } | null>(null);
 	let deleteError = $state('');
 
@@ -109,6 +117,69 @@
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
 	const account = $derived(($user ? authIdentity($user) : '') + '/' + $impersonating);
+	const copy = $derived(reviewCopy[$locale]);
+	const suggestionSections = ['triage', 'cleanup'] as const;
+	let retiredRevision = $state<string | undefined>();
+	const review = $derived.by(() => {
+		const source = data?.ruleReview;
+		if (!source || source.snapshot?.revision === retiredRevision ||
+			!$authenticated || $impersonating || !$user?.hasMailbox || !$user.userId ||
+			$user.accountType === 'guest' || !$jmapSession || $jmapSession.isGuest ||
+			$jmapSession.username !== $user.email || $jmapSession.effectiveCapabilities?.apps?.mail !== true) return null;
+		const mailboxId = personalPrimary($jmapSession);
+		if (!mailboxId || $jmapSession.accounts[mailboxId].isReadOnly) return null;
+		return ruleReview(source, {
+			userId: $user.userId, mailboxId, authGeneration: $authGeneration, discoveryRevision: $discoveryRevision
+		}, rules);
+	});
+	let pendingReview = $state.raw<Selection | null>(null);
+	let suggestedDraft = $state.raw<Selection | null>(null);
+	let dismissed = $state<string[]>([]);
+	const reviewOwner = $derived(review ? JSON.stringify(review.snapshot.scope) : null);
+	const reviewAvailable = $derived(!loading && !loadFailed && !saving && !uncertain &&
+		!form && !deletePrompt && applyRuleId === null && !applyBusy);
+
+	$effect(() => {
+		void reviewOwner;
+		dismissed = [];
+	});
+
+	$effect(() => {
+		if (pendingReview && (pendingReview.review !== review || !reviewAvailable)) pendingReview = null;
+		if (suggestedDraft && suggestedDraft.review !== review && !saving) closeDraft();
+	});
+
+	function confirmReview() {
+		const selection = pendingReview;
+		pendingReview = null;
+		if (!selection || !reviewAvailable || !review || active.signal.aborted) return;
+		const decision = reviewDecision(review, selection, true);
+		if (!decision) return;
+		error = '';
+		if (decision.kind === 'draft') {
+			startNew();
+			if (!form) return;
+			suggestedDraft = selection;
+			form.conditions = [decision.condition];
+			form.actions = [decision.action];
+			form.name = t(`rules.action.${decision.action.type}`) + ' · ' + decision.condition.value;
+			void tick().then(() => document.querySelector<HTMLInputElement>('.sj-rules-form input')?.focus());
+			return;
+		}
+		if (decision.kind === 'handoff') {
+			try {
+				if (review.openCleanup?.(decision.plan) !== true) error = copy.unavailable;
+			} catch {
+				error = copy.unavailable;
+			}
+			if (error) void focusPageError();
+			else dismissed.push(selection.item.id);
+			return;
+		}
+		dismissed.push(decision.id);
+		void tick().then(() => document.querySelector<HTMLElement>('[data-testid="rules-new-btn"]')?.focus());
+	}
+
 	let active: AbortController;
 	let undo: ReturnType<typeof showToast> | undefined;
 	let initial = true;
@@ -120,6 +191,8 @@
 		initial = false;
 		untrack(() => {
 			cancel();
+			pendingReview = null;
+			retiredRevision = undefined;
 			deletePrompt = null;
 			deleteError = '';
 			rules = [];
@@ -165,8 +238,8 @@
 		loadFailed = false;
 		error = '';
 		try {
-			const data = await listRules(signal);
-			if (!signal.aborted) rules = data;
+			const stored = await listRules(signal);
+			if (!signal.aborted) rules = stored;
 		} catch {
 			if (!signal.aborted) {
 				rules = [];
@@ -284,6 +357,7 @@
 	}
 
 	function cancel() {
+		suggestedDraft = null;
 		form = null;
 		formSnapshot = null;
 		error = '';
@@ -352,6 +426,7 @@
 		try {
 			await write();
 			if (signal.aborted) return false;
+			retiredRevision = review?.snapshot.revision;
 			cancel();
 			applyRuleId = null;
 			applyDraft = null;
@@ -380,6 +455,7 @@
 
 	async function save() {
 		if (!form || saving || uncertain || !previewReady) return;
+		if (suggestedDraft && !reviewDecision(review, suggestedDraft, true)) return;
 		if (!form.name.trim()) { error = t('rules.needName'); return; }
 		if (form.actions.length === 0) { error = t('rules.needAction'); return; }
 		if (form.conditions.some(c => !validConditionRow(c))) { error = t('policyReplay.invalid'); return; }
@@ -493,9 +569,7 @@
 
 	// ── Apply-to-existing-mail (retro sweep) ──
 	const RETRO_WINDOWS: RetroWindow[] = ['90d', '1y', 'all'];
-	let applyRuleId = $state<number | null>(null); // rule whose apply panel is open
 	let applyWindow = $state<RetroWindow>('90d');
-	let applyBusy = $state(false);
 	let applyMsg = $state('');
 	let applyRequest: AbortController | undefined;
 
@@ -626,6 +700,59 @@
 		<p class="sj-rules-error" role="alert" tabindex="-1">{error}</p>
 	{/if}
 
+	{#if review && reviewAvailable}
+		{@const current = review}
+		{#each suggestionSections as section (section)}
+			{@const items = current[section].filter(item => !dismissed.includes(item.id))}
+			{#if items.length}
+				<section class="sj-rule-review" aria-labelledby={`review-${section}`}>
+					<h2 id={`review-${section}`}>{copy[section]}</h2>
+					<ul>
+						{#each items as item (item.id)}
+							{@const action = item.action}
+							<li>
+								<strong>{t(`rules.field.${item.subject.field}`)} · <bdi>{item.subject.value}</bdi></strong>
+								{#if item.kind === 'triage'}
+									<p>{t(`rules.action.${action.type}`)} <bdi>{action.param}</bdi> · {copy.triageReason(item.messageCount)}</p>
+								{:else}
+									<p>{copy.cleanupReason(item.messageCount)}</p>
+								{/if}
+								<div class="sj-review-actions" role="group" aria-label={item.subject.value}>
+									{#each item.choices as choice (choice)}
+										<Button size="sm" variant={choice === 'dismiss' ? 'ghost' : 'secondary'}
+											disabled={(choice === 'bundle' || choice === 'unsubscribe') && !current.openCleanup}
+											onclick={() => pendingReview = { review: current, item, choice }}>
+											{copy[choice]}
+										</Button>
+									{/each}
+								</div>
+							</li>
+						{/each}
+					</ul>
+				</section>
+			{/if}
+		{/each}
+		{#if current.health.length}
+			<section class="sj-rule-review" aria-labelledby="review-health">
+				<h2 id="review-health">{copy.health}</h2>
+				<ul>
+					{#each current.health as row (row.rule.id + '/' + row.kind)}
+						<li>
+							<strong><bdi>{ruleDisplayName(row.rule)}</bdi></strong>
+							{#if row.kind === 'high-regret' && row.attribution}
+								<p>{copy['high-regret'](row.attribution.rescues, row.attribution.matches)}</p>
+							{:else if row.kind === 'dead' && row.history}
+								<p>{copy.dead(row.history.enabledDays)}</p>
+							{:else if row.kind === 'shadowed'}
+								<p>{copy.shadowed} <bdi>{row.blockers.map(ruleDisplayName).join(', ')}</bdi></p>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+			</section>
+		{/if}
+	{/if}
+
 	{#if form}
 		<Card title={form.id === null ? t('rules.new') : t('rules.edit')}>
 			<fieldset class="sj-rules-form" disabled={saving} aria-label={t('rules.edit')}>
@@ -679,7 +806,8 @@
 				<Switch label={t('rules.enabled')} checked={form.enabled} onchange={(e) => (form!.enabled = e.currentTarget.checked)} />
 				<Checkbox label={t('rules.stopProcessing')} checked={form.stopProcessing} onchange={(e) => (form!.stopProcessing = e.currentTarget.checked)} />
 
-				<RulePreview bind:ready={previewReady} locked={saving || uncertain} candidate={previewInput(form)} excluded={!!form.exception}
+				{#if suggestedDraft}<p class="sj-rules-delete-impact">{copy.requireClear}</p>{/if}
+				<RulePreview bind:ready={previewReady} requireClear={!!suggestedDraft} locked={saving || uncertain} candidate={previewInput(form)} excluded={!!form.exception}
 					onexclude={(group) => { if (form && (!group || isException(group))) form.exception = group; }} />
 
 				<div class="sj-rules-form-footer">
@@ -776,6 +904,27 @@
 
 <div class="sj-rules-dialogs">
 <UnsavedGuardDialog guard={unsavedGuard} />
+
+{#if pendingReview && pendingReview.review === review && reviewAvailable}
+	{@const choice = pendingReview.choice}
+	{@const subject = pendingReview.item.subject}
+	{@const action = pendingReview.item.action}
+	<Dialog open title={copy[choice]} onClose={() => pendingReview = null}>
+		{#snippet children()}
+			<p class="sj-rules-delete-summary">{t(`rules.field.${subject.field}`)} · <bdi>{subject.value}</bdi></p>
+			{#if choice === 'create-rule' || choice === 'auto-archive-rule'}
+				<p class="sj-rules-delete-summary">{t(`rules.action.${action.type}`)} <bdi>{action.param}</bdi></p>
+				<p class="sj-rules-delete-impact">{copy.draft}</p>
+			{:else}
+				<p class="sj-rules-delete-impact">{choice === 'dismiss' ? copy.hide : choice === 'bundle' ? copy.group : copy.stop}</p>
+			{/if}
+		{/snippet}
+		{#snippet footer()}
+			<Button size="sm" variant="ghost" onclick={() => pendingReview = null}>{t('rules.cancel')}</Button>
+			<Button size="sm" onclick={confirmReview}>{t('common.confirm')}</Button>
+		{/snippet}
+	</Dialog>
+{/if}
 
 <Dialog
 	open={deletePrompt !== null}
@@ -901,6 +1050,43 @@
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
+	}
+
+	.sj-rule-review {
+		margin-block: var(--space-5);
+		font-size: var(--text-sm);
+		line-height: var(--leading-normal);
+		color: var(--text-primary);
+		overflow-wrap: anywhere;
+	}
+
+	.sj-rule-review h2 {
+		margin: 0 0 var(--space-1);
+		font-size: var(--text-md);
+		font-weight: var(--weight-semibold);
+	}
+
+	.sj-rule-review ul {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+	}
+
+	.sj-rule-review li {
+		padding-block: var(--space-3);
+		border-top: 1px solid var(--border-subtle);
+	}
+
+	.sj-rule-review p {
+		margin: var(--space-1) 0 0;
+		color: var(--text-secondary);
+	}
+
+	.sj-review-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		margin-top: var(--space-2);
 	}
 
 	.sj-rules-item {

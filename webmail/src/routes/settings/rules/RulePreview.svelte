@@ -8,8 +8,9 @@
 	import { fitsConditions, validPreview, withException } from './program';
 	import Icon from '$lib/components/Icon.svelte';
 
-	let { candidate, excluded, onexclude, locked, ready = $bindable(false) }: {
+	let { candidate, excluded, onexclude, locked, requireClear = false, ready = $bindable(false) }: {
 		candidate: RuleReplayInput | null;
+		requireClear?: boolean;
 		ready: boolean;
 		excluded: boolean;
 		locked: boolean;
@@ -23,6 +24,7 @@
 
 	$effect(() => {
 		const input = $state.snapshot(candidate);
+		const strict = requireClear;
 		void $authGeneration;
 		void retry;
 		result = null;
@@ -34,14 +36,15 @@
 			void replayRule(input, request.signal).then(
 				(data) => {
 					if (request.signal.aborted) return;
-					if (validPreview(data)) result = data;
+					const valid = validPreview(data);
+					if (valid) result = data;
 					else failed = true;
-					ready = true;
+					ready = !strict || (valid && data.matchCount > 0 && data.hurtCount === 0);
 				},
 				() => {
 					if (request.signal.aborted) return;
 					failed = true;
-					ready = true;
+					ready = !strict;
 				}
 			);
 		}, 250);
