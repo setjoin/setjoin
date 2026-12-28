@@ -2,6 +2,9 @@
 
 use ring::digest::{digest, SHA256};
 use setjoin_contracts::ids::{ActorId, MailboxId};
+use setjoin_http_wire::{
+    mapi_nspi::DirectoryPrincipal, oab_binpatch::Scope, oab_manifest_verifier::CachedBook,
+};
 use setjoin_mailboxes::{
     delegate_inbox_guard as inbox, delegate_send_policy as send, folder_acl_inherit_guard as acl,
     folder_permission_cap_guard as cap,
@@ -14,14 +17,33 @@ fn wire(words: &[u32]) -> Vec<u8> {
 
 // Two stored blocks split the decoded header. Serial 91 is independent of revision 8.
 fn full() -> Vec<u8> {
-    wire(&[3, 1, 12, 20, 0, 8, 8, 0, 32, 91, 0, 12, 12, 0, 2, 4, 4])
+    let mut bytes = wire(&[3, 1, 12, 20]);
+    bytes.extend(wire(&[0, 8, 8, 0x7fa7_ca63, 32, 91]));
+    bytes.extend(wire(&[0, 12, 12, 0x6339_3ea2, 2, 4, 4]));
+    bytes
 }
 
-// Patch contents are opaque to the envelope parser.
-fn patch(source: u32, target: u32, from_crc: u32, to_crc: u32) -> Vec<u8> {
-    wire(&[
-        3, 2, 32, source, target, from_crc, to_crc, 4, target, source, 0, 42,
-    ])
+const PREVIOUS: &[u32] = &[32, 90, 1, 4];
+const CURRENT: &[u32] = &[32, 91, 2, 4, 4];
+
+fn patch(seq: u32, source: &[u32], target: &[u32]) -> Vec<u8> {
+    let scope = Scope {
+        tenant_id: 5,
+        abp_id: 17,
+    };
+    let active = DirectoryPrincipal::Active(scope);
+    let bytes = wire(source);
+    let parent = oab::generate_revision(active, "team", seq - 1, &bytes, None).unwrap();
+    let base = CachedBook {
+        scope,
+        oal_id: "team",
+        revision: parent.revision,
+        bytes: &bytes,
+    };
+    oab::generate_revision(active, "team", seq, &wire(target), Some(base))
+        .unwrap()
+        .diff
+        .unwrap()
 }
 
 fn download<'a>(seq: u32, filename: &'a str, bytes: &'a [u8]) -> Download<'a> {
@@ -55,8 +77,8 @@ fn sha(bytes: &[u8]) -> String {
 #[test]
 fn manifest_binds_each_revision_to_its_wire_bytes_and_expanded_size() {
     let full = full();
-    let first = patch(12, 16, 21, 22);
-    let last = patch(16, 20, 22, 23);
+    let first = patch(7, &[32, 89, 0], PREVIOUS);
+    let last = patch(8, PREVIOUS, CURRENT);
     let diffs = [
         download(7, "a&b.binpatch", &first),
         download(8, "c.binpatch", &last),
@@ -79,8 +101,8 @@ fn manifest_binds_each_revision_to_its_wire_bytes_and_expanded_size() {
 <OAB>
   <OAL id="team" dn="/o=R&amp;D" name="Team &lt;West&gt;">
     <Full seq="8" ver="32" size="68" uncompressedsize="20" SHA="{}">team.lzx</Full>
-    <Diff seq="7" ver="32" size="48" uncompressedsize="16" SHA="{}">a&amp;b.binpatch</Diff>
-    <Diff seq="8" ver="32" size="48" uncompressedsize="20" SHA="{}">c.binpatch</Diff>
+    <Diff seq="7" ver="32" size="78" uncompressedsize="16" SHA="{}">a&amp;b.binpatch</Diff>
+    <Diff seq="8" ver="32" size="82" uncompressedsize="20" SHA="{}">c.binpatch</Diff>
   </OAL>
 </OAB>
 "#,
@@ -94,7 +116,7 @@ fn manifest_binds_each_revision_to_its_wire_bytes_and_expanded_size() {
 #[test]
 fn manifest_rejects_discontinuous_or_malformed_binpatches() {
     let full = full();
-    let first = patch(12, 16, 21, 22);
+    let first = patch(7, &[32, 89, 0], PREVIOUS);
     let build = |seq, bytes: &[u8]| {
         let diffs = [
             download(7, "one.binpatch", &first),
@@ -102,30 +124,35 @@ fn manifest_rejects_discontinuous_or_malformed_binpatches() {
         ];
         build_manifest(17, &list(&full, &diffs))
     };
-    let mut last = patch(16, 20, 22, 23);
+    let mut last = patch(8, PREVIOUS, CURRENT);
     assert!(build(8, &last).is_ok());
     assert_eq!(build(9, &last), Err(Error::InvalidSequence));
+    let mut wrong_size = last.clone();
+    wrong_size[12] += 1;
     for broken in [
-        patch(15, 20, 22, 23),
-        patch(16, 20, 99, 23),
-        patch(16, 19, 22, 23),
+        wrong_size,
+        patch(8, &[32, 89, 1, 4], CURRENT),
+        patch(8, PREVIOUS, &[32, 91, 1, 4]),
     ] {
         assert!(oab::parse_diff_header(&broken).is_ok());
         assert_eq!(build(8, &broken), Err(Error::BrokenChain));
     }
     assert_eq!(build(8, &last[..last.len() - 1]), Err(Error::Truncated));
+    // Two complete literal blocks together consume 17 of 16 source bytes.
+    let mut overrun = last.clone();
+    overrun[16..20].copy_from_slice(&40_u32.to_le_bytes());
+    overrun[36..40].copy_from_slice(&1_u32.to_le_bytes());
+    overrun.extend_from_slice(&last[28..]);
+    assert_eq!(build(8, &overrun), Err(Error::InvalidSize));
     last.push(0);
     assert_eq!(build(8, &last), Err(Error::InvalidSize));
-    // Both blocks fit individually but together consume 17 source bytes.
-    let overrun = wire(&[3, 2, 12, 16, 20, 22, 23, 4, 10, 8, 0, 1, 4, 10, 9, 0, 2]);
-    assert_eq!(build(8, &overrun), Err(Error::InvalidSize));
 }
 
 #[test]
 fn policy_must_match_the_list_full_and_every_patch_before_parsing() {
     let full = full();
-    let first = patch(12, 16, 21, 22);
-    let last = patch(16, 20, 22, 23);
+    let first = patch(7, &[32, 89, 0], PREVIOUS);
+    let last = patch(8, PREVIOUS, CURRENT);
     let diffs = [
         download(7, "one.binpatch", &first),
         download(8, "two.binpatch", &last),

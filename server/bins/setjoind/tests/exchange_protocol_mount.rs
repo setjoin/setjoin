@@ -28,9 +28,11 @@ use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext};
 use setjoin_http_wire::autodiscover::{build_get_user_settings_request, Endpoints, Settings};
 use setjoin_http_wire::eas_sync::DeviceState;
 use setjoin_http_wire::mapi_http::RequestType::{Connect, Disconnect, Execute};
+use setjoin_http_wire::oab_binpatch::Scope;
+use setjoin_http_wire::oab_manifest_verifier::CachedBook;
 use setjoin_http_wire::{ews_soap, mapi_http, mapi_nspi, mapi_rop, response, wbxml};
 use setjoin_identity::exchange_auth_profile::ExchangeProtocol;
-use setjoin_mailboxes::oab_v4::{AddressList, Download};
+use setjoin_mailboxes::oab_v4::{generate_revision, AddressList, Download, GeneratedRevision};
 use setjoind::{
     parse_exchange_protocols, Config, ExchangeDenial, ExchangeHostProvider, ExchangeSession,
     Gateway, RouteTable,
@@ -465,7 +467,6 @@ async fn exchange_service_wiring_gates_store_sync_and_offline_directory_plans() 
     use setjoin_http_adapters::oab_manifest_adapter::Publication;
     use setjoin_http_wire::mapi_ics_sync_state::{SyncScope, SyncState};
     use setjoin_http_wire::mapi_nspi::DirectoryPrincipal;
-    use setjoin_http_wire::oab_binpatch::Scope;
     use setjoind::exchange_service_wiring::{ExchangeServiceWiring, HostBindings};
     use sha2::{Digest, Sha256};
 
@@ -687,25 +688,29 @@ impl ExchangeHostProvider for Provider {
 }
 
 fn book() -> &'static AddressList<'static> {
-    static BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
-        [3_u32, 1, 32, 16, 0, 16, 16, 0, 32, 7, 1, 4]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect()
-    });
-    // [MS-OXOAB] v3.2 differential envelope targeting the 16-byte full book.
-    static PATCH_BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
-        [3_u32, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect()
+    static REVISION: std::sync::LazyLock<GeneratedRevision> = std::sync::LazyLock::new(|| {
+        let scope = Scope {
+            tenant_id: 2,
+            abp_id: 7,
+        };
+        let active = mapi_nspi::DirectoryPrincipal::Active(scope);
+        let source = [32_u32, 6, 0].map(u32::to_le_bytes);
+        let target = [32_u32, 7, 1, 4].map(u32::to_le_bytes);
+        let parent = generate_revision(active, "team", 2, source.as_flattened(), None).unwrap();
+        let base = CachedBook {
+            scope,
+            oal_id: "team",
+            revision: parent.revision,
+            bytes: source.as_flattened(),
+        };
+        generate_revision(active, "team", 3, target.as_flattened(), Some(base)).unwrap()
     });
     static DIFFS: std::sync::LazyLock<[Download<'static>; 1]> = std::sync::LazyLock::new(|| {
         [Download {
             abp_id: 7,
             seq: 3,
             filename: "Team-3.binpatch",
-            bytes: &PATCH_BYTES,
+            bytes: REVISION.diff.as_deref().unwrap(),
         }]
     });
     static LIST: std::sync::LazyLock<AddressList<'static>> =
@@ -718,7 +723,7 @@ fn book() -> &'static AddressList<'static> {
                 abp_id: 7,
                 seq: 3,
                 filename: "Full.lzx",
-                bytes: &BYTES,
+                bytes: &REVISION.full,
             },
             diffs: DIFFS.as_slice(),
         });
@@ -1210,7 +1215,7 @@ async fn authenticated_tcp_round_trips_and_live_revocation() {
     let body = round_trip(OAB, request(OAB), "application/xml").await;
     let manifest = std::str::from_utf8(&body).unwrap();
     assert!(manifest.contains(">Full.lzx</Full>"));
-    assert!(manifest.contains(r#"<Diff seq="3" ver="32" size="48" uncompressedsize="16""#));
+    assert!(manifest.contains(r#"<Diff seq="3" ver="32" size="78" uncompressedsize="16""#));
     assert!(manifest.contains(">Team-3.binpatch</Diff>"));
     let patch = round_trip(PATCH, request(PATCH), "application/octet-stream").await;
     assert_eq!(patch.as_ref(), book().diffs[0].bytes);
