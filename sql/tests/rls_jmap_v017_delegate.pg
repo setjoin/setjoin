@@ -1,10 +1,13 @@
 BEGIN;
-SELECT plan(30);
+SELECT plan(37);
 -- Force a different local day regardless of the UTC time of this run.
 SELECT set_config('TimeZone', CASE WHEN extract(hour FROM now() AT TIME ZONE 'UTC') >= 10
   THEN 'Pacific/Kiritimati' ELSE 'Pacific/Pago_Pago' END, true);
 SELECT mk_account('v024outside') AS outsider_mb \gset
 SELECT user_id AS outsider FROM mailboxes WHERE id=:outsider_mb \gset
+SELECT mk_account('jmapas') AS as_mb, mk_account('jmapbehalf') AS behalf_mb \gset
+SELECT user_id AS as_actor FROM mailboxes WHERE id=:as_mb \gset
+SELECT user_id AS behalf_actor FROM mailboxes WHERE id=:behalf_mb \gset
 \ir _a03_shared.sql
 
 SELECT E'\r\nDate: ' || to_char(now() AT TIME ZONE 'UTC','Dy, DD Mon YYYY HH24:MI:SS +0000')
@@ -25,6 +28,7 @@ SELECT ok((SELECT sending_sent_today=0 AND sending_quota_reset_at=(now() AT TIME
 
 INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
 VALUES (:s,:actor,'full_access',:reviewer),(:s,:reviewer,'manage_calendar',:reviewer),
+       (:s,:as_actor,'send_as',:reviewer),(:s,:behalf_actor,'send_on_behalf',:reviewer),
        (:r,:actor,'full_access',:reviewer),(:r,:reviewer,'read',:reviewer);
 INSERT INTO user_smime_certs(user_id,label,cert_pem)
 VALUES (:actor,'V024','actor cert'),(:reviewer,'V024','owner cert');
@@ -86,6 +90,22 @@ SELECT throws_ok(format($$SELECT mail_inline_prepare(%s,%s,'{}')$$,:s,:actor),
 SELECT set_config('app.current_user_id',:reviewer::text,true);
 SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
   'BZ006',NULL,'calendar-only access cannot read mail');
+SELECT set_config('app.current_user_id',:as_actor::text,true);
+SELECT ok(jmap_mailbox_get(:s,ARRAY[get_tag_id('Inbox',:s)])#>'{list,0,myRights}'
+  @> '{"mayReadItems":false,"maySubmit":true}', 'send_as retains submission rights');
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
+  'BZ006',NULL,'send_as alone cannot fetch shared mail');
+SELECT throws_ok(format('SELECT jmap_email_query(%s)',:s),
+  'BZ006',NULL,'send_as alone cannot enumerate shared mail');
+SELECT set_config('app.current_user_id',:behalf_actor::text,true);
+SELECT ok(jmap_mailbox_get(:s,ARRAY[get_tag_id('Inbox',:s)])#>'{list,0,myRights}'
+  @> '{"mayReadItems":false,"maySubmit":true}', 'send_on_behalf retains submission rights');
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:plain),
+  'BZ006',NULL,'send_on_behalf alone cannot fetch shared mail');
+SELECT throws_ok(format('SELECT jmap_email_query_deleted(%s)',:s),
+  'BZ006',NULL,'send_on_behalf alone cannot read deleted mail');
+SELECT throws_ok(format($$SELECT jmap_email_changes(%s,'0')$$,:s),
+  'BZ006',NULL,'send_on_behalf alone cannot read the change journal');
 SELECT set_config('app.current_user_id',:outsider::text,true);
 SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
   'BZ006',NULL,'a user without grants cannot read mail');

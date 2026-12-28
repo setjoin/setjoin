@@ -66,6 +66,7 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde_json::value::RawValue;
+use setjoin_authz::principals::{DelegatePermission, MailboxAuthority, ReadCapability};
 use setjoin_contracts::command::{CommandEnvelope, OperationResult, SetMessageSeen};
 use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId, MessageId, OperationId};
 use sha2::{Digest as _, Sha256};
@@ -437,7 +438,41 @@ fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
     }
 }
 
+// V035 exposes rights through Mailbox/get even to send-only delegates, with
+// counts suppressed. All content reads require an independent mail grant.
+fn mail_read_allowed(authority: &MailboxAuthority, method: &str) -> bool {
+    authority.has(DelegatePermission::Read)
+        || authority.has(DelegatePermission::FullAccess)
+        || (method == "Mailbox/get" && authority.can_submit())
+}
+
 impl JmapCommands {
+    async fn resolve_mail_read(
+        &self,
+        authorized: &setjoin_authz::Authorized,
+        client_ip: &str,
+        method: &str,
+        account_id: &str,
+    ) -> Result<(account::ResolvedPrincipal, ReadCapability), account::AccountError> {
+        let resolved = account::resolve_principal(
+            &self.tx_factory,
+            authorized,
+            account_id,
+            family::Gate::Read,
+            client_ip,
+        )
+        .await?;
+        let forbidden = account::AccountError {
+            kind: "forbidden",
+            detail: "insufficient delegate permission for this method",
+        };
+        if !mail_read_allowed(resolved.principal.authority(), method) {
+            return Err(forbidden);
+        }
+        let cap = resolved.principal.require_read().map_err(|_| forbidden)?;
+        Ok((resolved, cap))
+    }
+
     async fn serve(
         &self,
         req: Request<Body>,
@@ -715,6 +750,26 @@ impl JmapCommands {
                 return ("Core/echo".into(), compact);
             }
             Claimed::Family(request) => {
+                // Family handlers resolve their own accounts. Their shared Read
+                // gate also admits send grants, so check delegated mail here.
+                if request.method.gate == family::Gate::Read {
+                    let args = match family::args::decode(
+                        &request.args,
+                        &[("accountId", family::args::Kind::Str)],
+                    ) {
+                        Ok(args) => args,
+                        Err(e) => return ("error".into(), e.json()),
+                    };
+                    let account_id = args.str("accountId");
+                    if account_id.parse::<i64>() != Ok(primary_mailbox) {
+                        if let Err(e) = self
+                            .resolve_mail_read(authorized, client_ip, method_name, account_id)
+                            .await
+                        {
+                            return ("error".into(), e.json());
+                        }
+                    }
+                }
                 let cx = family::Cx::new(
                     self.tx_factory.clone(),
                     self.services.as_deref(),
@@ -817,20 +872,12 @@ impl JmapCommands {
                         too_many,
                     } => (read, bad, too_many),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &request.raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (_, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &request.raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 if too_many {
                     return (
@@ -886,6 +933,8 @@ impl JmapCommands {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
                 };
+                // Submission metadata uses the scoped read transaction only
+                // after Gate::Submit. It does not authorize Email reads.
                 let (Ok(submit_cap), Ok(read_cap)) = (
                     resolved.principal.require_submit(),
                     resolved.principal.require_read(),
@@ -924,20 +973,12 @@ impl JmapCommands {
                         max_changes,
                     } => (raw_account_id, since_state, max_changes),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (_, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 if !changes::since_state_is_well_formed(&since_state) {
                     return (
@@ -1233,20 +1274,12 @@ impl JmapCommands {
                     }
                     batch::PagedArgs::Valid { limit, position } => (limit, position),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &request.raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (_, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &request.raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 return match read_paged(tx, &read_cap, request.which, limit, position).await {
                     Ok(raw) => {
@@ -1277,20 +1310,12 @@ impl JmapCommands {
                         limit,
                     } => (raw_account_id, filter, sort, position, limit),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (resolved, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 let Ok(position) = position else {
                     return (
@@ -1357,20 +1382,12 @@ impl JmapCommands {
                         too_many,
                     } => (raw_account_id, ids, bad, properties, too_many),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (resolved, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 if too_many {
                     return (
@@ -1425,20 +1442,12 @@ impl JmapCommands {
             }
             Claimed::List(list) => {
                 let raw_acct = list.account_id.to_string();
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &raw_acct,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (resolved, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &raw_acct)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 let Ok(page) = query_email_list(tx, &read_cap, &list.query).await else {
                     return ("error".into(), ws_request::server_fail());
@@ -1672,6 +1681,38 @@ pub(super) async fn push_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_only_delegates_can_submit_and_discover_rights_but_cannot_read_mail() {
+        use DelegatePermission::{FullAccess, Read, SendAs, SendOnBehalf};
+
+        for grant in [SendAs, SendOnBehalf] {
+            let sender = MailboxAuthority::Delegated([grant].into());
+            assert!(sender.can_submit());
+            assert!(mail_read_allowed(&sender, "Mailbox/get"));
+            for method in [
+                "Email/get",
+                "Email/query",
+                "Email/changes",
+                "Email/deletedQuery",
+                "Thread/get",
+                "SearchSnippet/get",
+                "MailDraft/get",
+            ] {
+                assert!(!mail_read_allowed(&sender, method), "{grant:?} {method}");
+                for read in [Read, FullAccess] {
+                    let both = MailboxAuthority::Delegated([grant, read].into());
+                    assert!(mail_read_allowed(&both, method));
+                }
+            }
+        }
+        assert!(mail_read_allowed(&MailboxAuthority::Owner, "Email/get"));
+        for grant in [Read, FullAccess] {
+            let reader = MailboxAuthority::Delegated([grant].into());
+            assert!(mail_read_allowed(&reader, "Email/get"));
+            assert!(!reader.can_submit());
+        }
+    }
 
     #[test]
     fn only_one_uncertain_submission_sets_the_http_header() -> Result<(), serde_json::Error> {
