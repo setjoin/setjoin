@@ -14,6 +14,7 @@ use hyper::header::{
 };
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_authz::principals::{MailboxPrincipal, SendAsCapability, SubmitCapability};
+use setjoin_contracts::ids::Generation;
 use setjoin_http_wire::{
     eas_meeting_response::{
         ClientId, MailCommand, MailEnvelope, Source, MAX_HEADER_BYTES, MAX_ID_BYTES, MAX_MIME_BYTES,
@@ -72,9 +73,12 @@ impl SendGrant {
         mailbox: AuthenticatedMailbox<'_>,
         principal: &MailboxPrincipal,
     ) -> Option<Self> {
+        let owner = mailbox.owner;
+        if principal.generation() == Generation(0) || owner.tenant_id <= 0 {
+            return None;
+        }
         let submit: SubmitCapability = principal.require_submit().ok()?;
         let send_as: SendAsCapability = principal.require_send_as().ok()?;
-        let owner = mailbox.owner;
         if !submit.can_send_as()
             || submit.actor().get() != owner.user_id
             || submit.mailbox().get() != owner.mailbox_id
@@ -87,6 +91,14 @@ impl SendGrant {
             owner,
             sender: mailbox.sender.to_owned(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(owner: Owner, sender: &str) -> Self {
+        Self {
+            owner,
+            sender: sender.to_owned(),
+        }
     }
 }
 
@@ -244,15 +256,25 @@ async fn process<'a>(
                 .extensions_mut()
                 .remove::<PingSubscription>()
                 .ok_or(DENIED)?;
-            if subscription.owner != owner || *subscription.revoked.borrow() {
+            if subscription.owner != owner || *subscription.revoked.borrow_and_update() {
                 return Err(DENIED);
             }
-            let bytes = tokio::select! {
+            let folders = subscription.folders;
+            let reply = tokio::select! {
                 biased;
-                _ = subscription.revoked.changed() => return Err(DENIED),
-                body = read(&mut request, MAX_PING_BYTES) => body?,
+                _ = wait_revoked(&mut subscription.revoked) => return Err(DENIED),
+                result = async {
+                    let bytes = read(&mut request, MAX_PING_BYTES).await?;
+                    ping(&bytes, folders).await
+                } => result,
             };
-            return ping(&bytes, subscription).await;
+            // Fence revocation or closure during encoding, including retry replies.
+            if *subscription.revoked.borrow_and_update()
+                || subscription.revoked.has_changed().is_err()
+            {
+                return Err(DENIED);
+            }
+            return reply;
         }
         Command::Search => {
             let store = request
@@ -347,7 +369,11 @@ fn valid_id(id: &str) -> bool {
         && !id.contains(|c: char| c.is_control() || c.is_whitespace())
 }
 
-async fn ping(bytes: &[u8], mut subscription: PingSubscription) -> Result<Vec<u8>> {
+async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
+    while rx.changed().await.is_ok() && !*rx.borrow_and_update() {}
+}
+
+async fn ping(bytes: &[u8], mut watches: HashMap<String, watch::Receiver<()>>) -> Result<Vec<u8>> {
     let doc = wbxml::decode(bytes).map_err(|_| BAD)?;
     if (doc.root.page, doc.root.tag) != (PING, 5) {
         return Err(BAD);
@@ -388,16 +414,15 @@ async fn ping(bytes: &[u8], mut subscription: PingSubscription) -> Result<Vec<u8
             return Err(BAD);
         }
         if !watched.iter().any(|(other, _)| *other == id) {
-            let changes = subscription.folders.remove(id).ok_or(DENIED)?;
+            let changes = watches.remove(id).ok_or(DENIED)?;
             let mut waiter = changes.clone();
             waits.push(async move { waiter.changed().await });
             watched.push((id, changes));
         }
     }
-    drop(subscription.folders);
+    drop(watches);
     tokio::select! {
         biased;
-        _ = subscription.revoked.changed() => return Err(DENIED),
         changed = waits.next() => changed.ok_or(UNAVAILABLE)?.map_err(|_| DENIED)?,
         _ = tokio::time::sleep(Duration::from_secs(u64::from(seconds))) => (),
     }
@@ -409,7 +434,7 @@ async fn ping(bytes: &[u8], mut subscription: PingSubscription) -> Result<Vec<u8
             children.push(ping_field(FOLDER, id));
         }
     }
-    let reply = if children.is_empty() {
+    if children.is_empty() {
         ping_response("1", None)
     } else {
         ping_response(
@@ -420,12 +445,7 @@ async fn ping(bytes: &[u8], mut subscription: PingSubscription) -> Result<Vec<u8
                 children,
             })),
         )
-    };
-    // Also fence a revocation that raced encoding or closed the signal.
-    if !matches!(subscription.revoked.has_changed(), Ok(false)) {
-        return Err(DENIED);
     }
-    reply
 }
 
 // Every alternative must narrow the search by literal text. In particular
@@ -519,9 +539,46 @@ fn address(value: &str) -> bool {
         })
 }
 
-// MailEnvelope has already validated the header block, singletons and CRLF
-// framing. Preserve transfer-encoded parts byte for byte. The submission
-// callback takes UTF-8 MIME, so raw binary must use a transfer encoding.
+// Match the smart composer's restrictions on client headers.
+fn forbidden_header_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{fffe}'
+            | '\u{ffff}'
+    )
+}
+
+// Both SendMail adapters call this after MailEnvelope validates framing and
+// singletons. The opaque command adapter permits a non-UTF-8 body.
+pub(super) fn send_mail_parts(mime: &[u8]) -> Result<(&str, &[u8])> {
+    let end = mime
+        .get(..MAX_HEADER_BYTES)
+        .unwrap_or(mime)
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or(BAD)?;
+    let headers = std::str::from_utf8(&mime[..end]).map_err(|_| BAD)?;
+    if headers.contains('\t') || headers.contains(forbidden_header_char) || headers.contains("=?") {
+        return Err(BAD);
+    }
+    for line in headers.split("\r\n") {
+        let (name, value) = line.split_once(':').ok_or(BAD)?;
+        if name.eq_ignore_ascii_case("content-type")
+            && setjoin_mime::parse_media_type(value.as_bytes()).is_err()
+        {
+            return Err(BAD);
+        }
+    }
+    Ok((headers, &mime[end + 4..]))
+}
+
+// Preserve transfer-encoded parts byte for byte. The submission callback
+// takes UTF-8 MIME, so raw binary must use a transfer encoding.
 fn send_mail<'a>(
     sender: &'a str,
     client_id: ClientId<'a>,
@@ -530,10 +587,8 @@ fn send_mail<'a>(
     if !address(sender) {
         return Err(DENIED);
     }
-    let (headers, body) = std::str::from_utf8(envelope.mime)
-        .map_err(|_| BAD)?
-        .split_once("\r\n\r\n")
-        .ok_or(BAD)?;
+    let (headers, body) = send_mail_parts(envelope.mime)?;
+    let body = std::str::from_utf8(body).map_err(|_| BAD)?;
     let mut mime = format!("From: {sender}\r\n");
     let mut recipients = Vec::new();
     for line in headers.split("\r\n") {
@@ -553,12 +608,8 @@ fn send_mail<'a>(
                     continue;
                 }
             }
-            "subject" => {}
+            "subject" | "content-type" => {}
             "mime-version" if value == "1.0" => {}
-            "content-type"
-                if value
-                    .split_once('/')
-                    .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty()) => {}
             "content-transfer-encoding"
                 if value.eq_ignore_ascii_case("8bit")
                     || (body.is_ascii()
@@ -771,10 +822,8 @@ mod tests {
         headers.insert("ms-asprotocolversion", HeaderValue::from_static("16.1"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
         headers.insert("x-ms-policykey", HeaderValue::from_static("2"));
-        req.extensions_mut().insert(SendGrant {
-            owner: OWNER,
-            sender: "me@example.org".into(),
-        });
+        req.extensions_mut()
+            .insert(SendGrant::for_test(OWNER, "me@example.org"));
         req
     }
 
@@ -920,6 +969,52 @@ mod tests {
             reply,
             &b"\x03\x01\x6a\0\0\x0d\x45\x47\x032\0\x01\x49\x4a\x03inbox\0\x01\x01\x01"[..]
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ping_ignores_false_updates_before_and_during_the_wait() -> Result<()> {
+        let mut device = active()?;
+        let (req, revoke, change) = ping_request("60", 1, "inbox");
+        revoke.send(false).map_err(|_| BAD)?;
+        let mut waiting = Box::pin(ON.handle(req, Some(session(&mut device)), no_load, no_submit));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        revoke.send(false).map_err(|_| BAD)?;
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        change.send(()).map_err(|_| BAD)?;
+        revoke.send(false).map_err(|_| BAD)?;
+        assert_eq!(
+            document(waiting.await).await?,
+            &b"\x03\x01\x6a\0\0\x0d\x45\x47\x032\0\x01\x49\x4a\x03inbox\0\x01\x01\x01"[..]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ping_rechecks_revocation_on_an_immediate_retry_reply() -> Result<()> {
+        let mut device = active()?;
+        for revoked in [false, true] {
+            let (req, revoke, _change) = ping_request("59", 1, "inbox");
+            let (parts, body) = req.into_parts();
+            let bytes = body.collect().await.map_err(|_| BAD)?.to_bytes();
+            // Update after the revocation wait polls, in the same poll as status 5.
+            let frames = futures_util::stream::iter([bytes]).map(|bytes| {
+                revoke.send(revoked).map_err(|_| BAD)?;
+                Ok::<_, StatusCode>(Frame::data(bytes))
+            });
+            let req = Request::from_parts(parts, StreamBody::new(frames));
+            let reply = ON
+                .handle(req, Some(session(&mut device)), no_load, no_submit)
+                .await;
+            if revoked {
+                empty(reply, 403).await;
+            } else {
+                assert_eq!(
+                    document(reply).await?,
+                    &b"\x03\x01\x6a\0\0\x0d\x45\x47\x035\0\x01\x48\x0360\0\x01\x01"[..]
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1158,6 +1253,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_mail_checks_header_values_and_media_tokens_before_submission() -> Result<()> {
+        let mut device = active()?;
+        let request = |header: &str| {
+            let mime = format!("To: a@b\r\n{header}\r\n\r\nbody\t=?");
+            let mut req = post(message(0x45, &[], mime.as_bytes()));
+            *req.uri_mut() = hyper::Uri::from_static("/?Cmd=SendMail");
+            req
+        };
+        for header in [
+            "Subject: hello\tworld",
+            "Subject: \u{061c}hello",
+            "Subject: hello\u{200e}",
+            "Subject: hello\u{200f}",
+            "Subject: \u{202a}hello\u{202e}",
+            "Subject: \u{2066}hello\u{2069}",
+            "Subject: hello\u{fffe}",
+            "Subject: hello\u{ffff}",
+            "Subject: =?utf-8?Q?hello?=",
+            "Content-Type: text/plain;\tcharset=utf-8",
+            "Content-Type: text/plain; name=\"=?utf-8?Q?hello?=\"",
+            "Content-Type: /plain",
+            "Content-Type: text/; charset=utf-8",
+            "Content-Type: text /plain",
+            "Content-Type: text/p lain",
+            "Content-Type: text/plain/extra",
+            "Content-Type: te(xt)/plain",
+            "Content-Type: text/pláin",
+            "Content-Type: text/plain?",
+        ] {
+            let req = request(header);
+            let reply = ON
+                .handle(req, Some(session(&mut device)), no_load, no_submit)
+                .await;
+            assert_eq!(reply.status(), BAD, "{header:?}");
+        }
+        for header in [
+            "Subject: Résumé",
+            "Content-Type: text/plain; charset=\"utf-8\"",
+            "Content-Type: application/vnd.example+json",
+        ] {
+            let req = request(header);
+            let reply = ON
+                .handle(req, Some(session(&mut device)), no_load, |_, mail| {
+                    mail.mime.contains(header) && mail.mime.ends_with("body\t=?")
+                })
+                .await;
+            empty(reply, 200).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn send_mail_binds_sender_strips_bcc_and_never_loads_a_source() -> Result<()> {
         let mut device = active()?;
         let send = |mime: &[u8], flags: &[u8]| {
@@ -1237,10 +1384,8 @@ mod tests {
             (OWNER, "other@example.org"),
         ] {
             let mut req = send(FULL, &[]);
-            req.extensions_mut().insert(SendGrant {
-                owner,
-                sender: sender.into(),
-            });
+            req.extensions_mut()
+                .insert(SendGrant::for_test(owner, sender));
             empty(
                 ON.handle(req, Some(session(&mut device)), no_load, no_submit)
                     .await,
