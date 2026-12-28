@@ -218,6 +218,14 @@ fn sorted_section_plays_and_exports_the_reviewed_slide_in_its_new_position() {
     assert_eq!(private[3].comments, [QUESTION, REPLY]);
     assert!(private[2].comments.is_empty());
     let public = project_audience(ProjectionRole::Audience, &deck, view.threads, 4096).unwrap();
+    let audience_text: String = public
+        .iter()
+        .flat_map(|slide| &slide.lines)
+        .map(String::as_str)
+        .collect();
+    assert!(!audience_text.contains(QUESTION));
+    assert!(!audience_text.contains(REPLY));
+
     let mut show = start(deck);
     let mut nav = ZoomNavigator::default();
     // Selecting the old tile must resolve the current first member again.
@@ -267,7 +275,7 @@ fn sorted_section_plays_and_exports_the_reviewed_slide_in_its_new_position() {
     .into_iter()
     .chain(&bundle.pdf.pages)
     {
-        for excluded in ["Agenda", NOTES, QUESTION, REPLY] {
+        for excluded in ["Agenda", NOTES] {
             assert!(!text.contains(excluded));
         }
     }
