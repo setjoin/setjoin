@@ -288,6 +288,47 @@ fn edit_body(parts: &mut Parts, edits: Vec<Patch>) -> Result<()> {
     Ok(())
 }
 
+// Match by decimal ID across wrappers, including alternate prefixes and
+// leading zeroes. A paragraph inside an unrelated span can still be deleted.
+fn check_bookmark_deletion(
+    body: roxmltree::Node<'_, '_>,
+    paragraph: roxmltree::Node<'_, '_>,
+) -> Result<()> {
+    let marker = |n: &roxmltree::Node<'_, '_>| {
+        n.has_tag_name((W, "bookmarkStart")) || n.has_tag_name((W, "bookmarkEnd"))
+    };
+    let id = |n: roxmltree::Node<'_, '_>| {
+        n.attribute((W, "id"))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+    };
+    let mut starts = BTreeSet::new();
+    let mut open = BTreeSet::new();
+    for n in paragraph.descendants().filter(marker) {
+        let key = id(n).ok_or(ReferenceError::Invalid("bookmark id"))?;
+        if n.has_tag_name((W, "bookmarkStart")) {
+            if !starts.insert(key) {
+                return Err(ReferenceError::Invalid("duplicate bookmark start"));
+            }
+            open.insert(key);
+        } else if !open.remove(&key) {
+            return Err(ReferenceError::Unsupported("deleting a partial bookmark"));
+        }
+    }
+    if !open.is_empty() {
+        return Err(ReferenceError::Unsupported("deleting a partial bookmark"));
+    }
+    // A contained pair with a reused ID elsewhere is ambiguous.
+    let range = paragraph.range();
+    if !starts.is_empty()
+        && body.descendants().filter(marker).any(|n| {
+            !range.contains(&n.range().start) && id(n).is_some_and(|key| starts.contains(&key))
+        })
+    {
+        return Err(ReferenceError::Invalid("duplicate bookmark id"));
+    }
+    Ok(())
+}
+
 /// In-memory, independent-copy DOCX editor. No edits are committed on error.
 pub struct ReferenceDocument {
     original: Vec<u8>,
@@ -358,6 +399,7 @@ impl ReferenceDocument {
         })
     }
 
+    /// Replace the complete text of a note with one direct paragraph.
     pub fn set_note_text(&mut self, index: usize, text: &str) -> Result<()> {
         let note = self
             .notes()
@@ -395,7 +437,8 @@ impl ReferenceDocument {
         })
     }
 
-    /// Delete a body paragraph unless it contains a section boundary.
+    /// Delete a body paragraph unless it contains a section boundary or
+    /// would leave one end of a bookmark behind.
     pub fn delete_paragraph(&mut self, paragraph: usize) -> Result<()> {
         self.apply(true, |parts| {
             let doc = parse(get(parts, DOCUMENT_PART)?, W, "document")?;
@@ -412,6 +455,7 @@ impl ReferenceDocument {
             if p.descendants().any(|n| n.has_tag_name((W, "sectPr"))) {
                 return Err(ReferenceError::Unsupported("deleting a section boundary"));
             }
+            check_bookmark_deletion(body, p)?;
             edit_body(parts, vec![(p.range(), String::new())])
         })
     }

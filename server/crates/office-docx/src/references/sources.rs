@@ -47,15 +47,24 @@ impl CitationStyle {
             year,
             ..
         } = source;
-        let label = if author.is_empty() { title } else { author };
         let date = if year.is_empty() { "n.d." } else { year };
+        if author.is_empty() {
+            return match self {
+                Self::Apa => (format!("({title}, {date})"), format!("{title}. ({date}).")),
+                Self::Mla => (format!("({title})"), format!("“{title}.” {date}.")),
+                Self::Ieee => (
+                    format!("[{number}]"),
+                    format!("[{number}] “{title},” {date}."),
+                ),
+            };
+        }
         match self {
             Self::Apa => (
-                format!("({label}, {date})"),
+                format!("({author}, {date})"),
                 format!("{author}. ({date}). {title}."),
             ),
             Self::Mla => (
-                format!("({label})"),
+                format!("({author})"),
                 format!("{author}. “{title}.” {date}."),
             ),
             Self::Ieee => (
@@ -110,15 +119,19 @@ impl Source {
 
     fn read(n: Node<'_, '_>) -> Result<Self> {
         let mut names = Vec::new();
-        if let Some(authors) = child(n, "Author")? {
-            let authors = child(authors, "Author")?.unwrap_or(authors);
-            for node in authors.descendants().filter(Node::is_element) {
+        if let Some(contributors) = child(n, "Author")? {
+            // Word nests Author beside Editor, Translator and other roles.
+            // Older stores also put Corporate or NameList directly here.
+            let authors = child(contributors, "Author")?.unwrap_or(contributors);
+            for node in authors.children() {
                 if node.has_tag_name((B, "Corporate")) {
                     names.push(node.text().unwrap_or_default().to_owned());
-                } else if node.has_tag_name((B, "Person")) {
-                    let last = value(node, "Last")?;
-                    let first = value(node, "First")?;
-                    names.push(format!("{first} {last}").trim().to_owned());
+                } else if node.has_tag_name((B, "NameList")) {
+                    for person in node.children().filter(|c| c.has_tag_name((B, "Person"))) {
+                        let last = value(person, "Last")?;
+                        let first = value(person, "First")?;
+                        names.push(format!("{first} {last}").trim().to_owned());
+                    }
                 }
             }
         }

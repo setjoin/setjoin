@@ -114,6 +114,71 @@ fn cross_page_and_section_move_reorders_both_kinds_and_deletion_cascades() {
 }
 
 #[test]
+fn paragraph_deletion_keeps_whole_bookmarks_and_rejects_either_endpoint(
+) -> Result<(), ReferenceError> {
+    let start = format!(
+        r#"<w:p xmlns:x="{WML}"><x:bookmarkStart x:id="007" x:name="outer"/>
+        <w:hyperlink><x:bookmarkStart x:id="8" x:name="first"/></w:hyperlink></w:p>"#
+    );
+    let middle =
+        r#"<w:p><w:bookmarkEnd w:id="08"/><w:bookmarkStart w:id="9" w:name="next"/></w:p>"#;
+    let contained = format!(
+        r#"<w:p xmlns:x="{WML}"><w:bookmarkStart w:id="0010" w:name="local"/>
+        <x:bookmarkStart x:id="11" x:name="inner"/><w:r><w:t>local</w:t></w:r>
+        <w:bookmarkEnd w:id="011"/><x:bookmarkEnd x:id="10"/></w:p>"#
+    );
+    let interior = "<w:p><w:r><w:t>interior</w:t></w:r></w:p>";
+    let end = r#"<w:p><w:bookmarkEnd w:id="9"/><w:bookmarkEnd w:id="7"/></w:p>"#;
+    let mut doc = Doc::open(&package_with_body(&format!(
+        "{start}{middle}{contained}{interior}{end}"
+    )))?;
+    doc.insert_note(0, Footnote, "retained")?;
+    doc.insert_citation(4, "missing")?;
+    let before = doc.save()?;
+    let mut edited = Doc::open(&before)?;
+    for index in [0, 1, 4, 0] {
+        assert!(matches!(
+            edited.delete_paragraph(index),
+            Err(ReferenceError::Unsupported(_))
+        ));
+        assert_eq!(edited.notes(), doc.notes());
+        assert_eq!(edited.citations(), doc.citations());
+        assert_eq!(edited.diagnostics(), doc.diagnostics());
+        assert_eq!(edited.save()?, before);
+    }
+    edited.delete_paragraph(3)?;
+    edited.delete_paragraph(2)?;
+    let saved = edited.save()?;
+    assert_eq!(
+        part(&saved, "word/document.xml"),
+        part(&before, "word/document.xml").replace(&format!("{contained}{interior}"), "")
+    );
+    let mut reopened = Doc::open(&saved)?;
+    assert_eq!(reopened.notes(), edited.notes());
+    assert_eq!(reopened.citations()[0].paragraph, 2);
+    assert!(reopened.delete_paragraph(2).is_err());
+    assert_eq!(reopened.save()?, saved);
+    Ok(())
+}
+
+#[test]
+fn ambiguous_bookmark_endpoints_cannot_be_deleted() -> Result<(), ReferenceError> {
+    for markers in [
+        r#"<w:bookmarkStart w:name="no_id"/>"#,
+        r#"<w:bookmarkStart w:id="1" w:name="a"/><w:bookmarkStart w:id="01" w:name="b"/>"#,
+        r#"<w:bookmarkStart w:id="1" w:name="a"/><w:bookmarkEnd w:id="1"/>"#,
+    ] {
+        let input = package_with_body(&format!(
+            r#"<w:p>{markers}</w:p><w:p><w:bookmarkEnd w:id="001"/></w:p>"#
+        ));
+        let mut doc = Doc::open(&input)?;
+        assert!(doc.delete_paragraph(0).is_err());
+        assert_eq!(doc.save()?, input);
+    }
+    Ok(())
+}
+
+#[test]
 fn imports_sparse_permuted_notes_and_keeps_custom_separator_and_rich_xml() {
     let body = r#"<w:p><w:r><w:t>stay</w:t><w:footnoteReference w:id="42"/></w:r></w:p><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#;
     let separator = r#"<x:footnote x:type="separator" x:id="-1"><x:p><x:r><x:separator/></x:r></x:p></x:footnote>"#;
@@ -139,6 +204,72 @@ fn imports_sparse_permuted_notes_and_keeps_custom_separator_and_rich_xml() {
     assert!(part(&saved, "word/document.xml").contains("<w:t>stay</w:t>"));
     assert_eq!(ids(&saved, FOOT, "footnote"), [-1, 0]);
     assert!(Doc::open(&saved).unwrap().notes().is_empty());
+}
+
+#[test]
+fn note_replacement_rejects_uncovered_text_without_renumbering() -> Result<(), ReferenceError> {
+    let direct = "<x:p><x:r><x:t>first</x:t></x:r></x:p>";
+    let table = "<x:tbl><x:tr><x:tc><x:p><x:r><x:t>cell</x:t></x:r></x:p></x:tc></x:tr></x:tbl>";
+    for (name, path) in [("footnote", FOOT), ("endnote", END)] {
+        let body = format!(r#"<w:p><w:r><w:{name}Reference w:id="42"/></w:r></w:p>"#);
+        for (content, expected) in [
+            (format!("{direct}{table}"), "first\ncell"),
+            (format!("{table}{direct}"), "cell\nfirst"),
+            (table.to_owned(), "cell"),
+            (format!("{direct}{direct}"), "first\nfirst"),
+            (
+                format!("<x:sdt><x:sdtContent>{direct}</x:sdtContent></x:sdt>"),
+                "first",
+            ),
+            (
+                format!("{direct}<x:r><x:t>outside</x:t></x:r>"),
+                "firstoutside",
+            ),
+        ] {
+            let xml = format!(
+                r#"<x:{name}s xmlns:x="{WML}"><x:{name} x:id="42">{content}</x:{name}></x:{name}s>"#
+            );
+            let input = package_with_parts(&body, &[(path, xml.as_bytes())]);
+            let mut doc = Doc::open(&input)?;
+            let notes = doc.notes().to_vec();
+            assert_eq!(notes[0].text, expected);
+            for replacement in ["new", ""] {
+                assert!(matches!(
+                    doc.set_note_text(0, replacement),
+                    Err(ReferenceError::Unsupported(_))
+                ));
+                assert_eq!(doc.notes(), notes);
+                assert_eq!(doc.save()?, input);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn styled_note_replacement_covers_all_runs_in_one_paragraph() -> Result<(), ReferenceError> {
+    let style = r#"<x:pPr><x:pStyle x:val="Note"/></x:pPr><x:r><x:endnoteRef/></x:r><x:r><x:rPr><x:b/></x:rPr>"#;
+    let xml = format!(
+        r#"<x:endnotes xmlns:x="{WML}"><x:endnote x:id="3"><x:p>{style}<x:t>one</x:t><x:tab/></x:r>
+        <x:r><x:rPr><x:i/></x:rPr><x:t>two</x:t></x:r></x:p></x:endnote></x:endnotes>"#
+    );
+    let input = package_with_parts(
+        r#"<w:p><w:r><w:endnoteReference w:id="3"/></w:r></w:p>"#,
+        &[(END, xml.as_bytes())],
+    );
+    let mut doc = Doc::open(&input)?;
+    assert_eq!(doc.notes()[0].text, "one\ttwo");
+    for text in ["A\tB\nC", "Last & final"] {
+        doc.set_note_text(0, text)?;
+        let saved = doc.save()?;
+        let xml = part(&saved, END);
+        assert!(xml.contains(style) && xml.contains("<x:rPr><x:i/></x:rPr>"));
+        assert!(!xml.contains(">one<") && !xml.contains(">two<"));
+        doc = Doc::open(&saved)?;
+        assert_eq!(doc.notes()[0].text, text);
+        assert_eq!(doc.save()?, saved);
+    }
+    Ok(())
 }
 
 #[test]
@@ -280,6 +411,66 @@ fn imported_source_metadata_survives_style_and_title_changes() {
         assert!(xml.contains(raw));
     }
     assert_eq!(Doc::open(&bytes).unwrap().style(), Apa);
+}
+
+#[test]
+fn contributor_roles_survive_source_and_citation_edits() -> Result<(), ReferenceError> {
+    let editor = "<b:Editor><b:NameList><b:Person><b:Last>Editor</b:Last></b:Person></b:NameList></b:Editor>";
+    let translator = "<b:Translator><b:Corporate>Translator</b:Corporate></b:Translator>";
+    let people = "<b:NameList><b:Person><b:Last>Li</b:Last><b:First>Mei</b:First></b:Person><b:Person><b:Last>Ali</b:Last></b:Person></b:NameList>";
+    let company = "<b:Corporate>Press</b:Corporate>";
+    let nested = format!("<b:Author>{people}</b:Author>");
+    for (role, contributor, author) in [
+        (editor, "", ""),
+        (translator, "", ""),
+        (editor, company, "Press"),
+        (translator, people, "Mei Li, Ali"),
+        (editor, nested.as_str(), "Mei Li, Ali"),
+    ] {
+        let roles = format!("<b:Author>{role}{contributor}</b:Author>");
+        let store = format!(
+            r#"<b:Sources xmlns:b="{B}"><b:Source><b:Tag>abc</b:Tag>{roles}
+            <b:Title>Atlas</b:Title><b:Year>2024</b:Year></b:Source></b:Sources>"#
+        );
+        let input = package_with_parts(
+            r#"<w:p><w:fldSimple w:instr="CITATION abc"/></w:p><w:p><w:fldSimple w:instr="BIBLIOGRAPHY"/></w:p>"#,
+            &[(STORE, store.as_bytes())],
+        );
+        let mut doc = Doc::open(&input)?;
+        assert_eq!(doc.sources()["abc"].author, author);
+        assert_eq!(doc.save()?, input);
+        doc.upsert_source(&source("abc", author, "Revised"))?;
+        let saved = doc.save()?;
+        assert!(part(&saved, STORE).contains(&roles));
+        let label = if author.is_empty() { "Revised" } else { author };
+        assert_eq!(doc.citations()[0].display, format!("({label}, 2024)"));
+        let body = part(&saved, "word/document.xml");
+        assert!(body.contains(&doc.citations()[0].display));
+        assert!(!body.contains("Editor") && !body.contains("Translator"));
+        let mut reopened = Doc::open(&saved)?;
+        if author.is_empty() {
+            for (style, citation, entry) in [
+                (Apa, "(Revised, 2024)", "Revised. (2024)."),
+                (Mla, "(Revised)", "“Revised.” 2024."),
+                (Ieee, "[1]", "[1] “Revised,” 2024."),
+            ] {
+                reopened.set_style(style)?;
+                assert_eq!(reopened.citations()[0].display, citation);
+                assert_eq!(reopened.bibliography()[0].display, entry);
+                assert!(part(&reopened.save()?, "word/document.xml").contains(entry));
+            }
+            reopened.set_style(Apa)?;
+        }
+        let updated = source("abc", "New & Co", "Revised");
+        reopened.upsert_source(&updated)?;
+        let saved = reopened.save()?;
+        assert!(part(&saved, STORE).contains(role));
+        let edited = Doc::open(&saved)?;
+        assert_eq!(edited.sources()["abc"], updated);
+        assert_eq!(edited.citations()[0].display, "(New & Co, 2024)");
+        assert_eq!(edited.save()?, saved);
+    }
+    Ok(())
 }
 
 #[test]
