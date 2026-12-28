@@ -294,7 +294,7 @@ fn valid_sender(value: &str) -> bool {
             !atom.is_empty()
                 && atom
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_~`{|}".contains(&b))
         })
         && domain.split('.').all(|label| {
             (1..=63).contains(&label.len())
@@ -321,14 +321,14 @@ fn check_rows(
             Some(folder.requested)
         }
     };
-    if rows.len() > MAX_RESULTS {
-        return Err(Denial::TooManyResults);
-    }
-    for row in rows {
+    for row in rows.iter().take(MAX_RESULTS + 1) {
         let source = row.resolve(binding)?;
         if !source.valid() || collection.is_some_and(|id| id != source.folder_id) {
             return Err(Denial::Forbidden);
         }
+    }
+    if rows.len() > MAX_RESULTS {
+        return Err(Denial::TooManyResults);
     }
     Ok(())
 }
@@ -655,6 +655,7 @@ mod tests {
 
     #[test]
     fn even_matching_sender_evidence_requires_a_single_bare_address() {
+        assert!(valid_sender("a~b@example.org"));
         for address in [
             "",
             "missing-domain",
@@ -707,6 +708,35 @@ mod tests {
         ] {
             assert_eq!(check(search(&[row, Grant { resource, ..row }])), FORBIDDEN);
         }
+    }
+
+    #[test]
+    fn search_validates_the_overflow_row_before_reporting_too_many_results() {
+        let row = target(SOURCE).grant;
+        let mut rows = [row; MAX_RESULTS + 1];
+        rows[MAX_RESULTS].resource = None;
+        assert_eq!(check(search(&rows)), FORBIDDEN);
+
+        rows[MAX_RESULTS].resource = Some(Source {
+            item_id: "0",
+            ..SOURCE
+        });
+        assert_eq!(check(search(&rows)), FORBIDDEN);
+
+        for binding in mismatches() {
+            rows[MAX_RESULTS] = Grant { binding, ..row };
+            assert_eq!(check(search(&rows)), FORBIDDEN);
+        }
+    }
+
+    #[test]
+    fn search_rejects_other_collections_even_when_results_overflow() {
+        let mut rows = [target(SOURCE).grant; MAX_RESULTS + 1];
+        rows[1].resource = Some(Source {
+            folder_id: "sent",
+            ..SOURCE
+        });
+        assert_eq!(check(search(&rows)), FORBIDDEN);
     }
 
     #[test]
