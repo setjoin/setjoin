@@ -44,6 +44,7 @@ pub mod mail;
 pub mod mcp;
 pub mod monthly_report_resume;
 pub mod oauth;
+pub mod recap_ocr_fence;
 pub mod recommendations;
 pub mod rules_mcp_bridge;
 pub mod sql;
