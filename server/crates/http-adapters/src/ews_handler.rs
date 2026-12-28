@@ -406,12 +406,25 @@ fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode
     Ok(())
 }
 
+// A SOAP version error must remain distinct from a host's HTTP status.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Refusal {
+    Status(StatusCode),
+    InvalidServerVersion,
+}
+
+impl From<StatusCode> for Refusal {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
 /// Both HTTP entry points validate the same framing before routing.
 pub(super) async fn read_operation(
     request: &mut Request<Body>,
-) -> Result<(Operation, Vec<u8>), StatusCode> {
+) -> Result<(Operation, Vec<u8>), Refusal> {
     if request.method() != Method::POST {
-        return Err(StatusCode::METHOD_NOT_ALLOWED);
+        return Err(StatusCode::METHOD_NOT_ALLOWED.into());
     }
     let headers = request.headers();
     let unsupported = StatusCode::UNSUPPORTED_MEDIA_TYPE;
@@ -430,7 +443,7 @@ pub(super) async fn read_operation(
             !v.eq_ignore_ascii_case("charset=utf-8") && !v.eq_ignore_ascii_case("charset=\"utf-8\"")
         })
     {
-        return Err(unsupported);
+        return Err(unsupported.into());
     }
     let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
     let length = if let Some(raw) = lengths.next() {
@@ -440,7 +453,7 @@ pub(super) async fn read_operation(
             || text.is_empty()
             || !text.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(BAD);
+            return Err(BAD.into());
         }
         Some(
             text.parse::<usize>()
@@ -461,15 +474,18 @@ pub(super) async fn read_operation(
             }
         })?;
     if length.is_some_and(|n| n != body.len()) {
-        return Err(BAD);
+        return Err(BAD.into());
     }
     let operation = ews_dispatch::classify(&body).map_err(|error| match error {
-        ews_dispatch::Error::MailboxScope => StatusCode::FORBIDDEN,
-        ews_dispatch::Error::Soap(SoapError::UnsupportedOperation) => StatusCode::NOT_IMPLEMENTED,
-        ews_dispatch::Error::Soap(SoapError::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
-        ews_dispatch::Error::Soap(SoapError::InvalidEnvelope) => SCHEMA,
-        ews_dispatch::Error::Soap(_) => BAD,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+        ews_dispatch::Error::MailboxScope => StatusCode::FORBIDDEN.into(),
+        ews_dispatch::Error::Soap(SoapError::UnsupportedOperation) => {
+            StatusCode::NOT_IMPLEMENTED.into()
+        }
+        ews_dispatch::Error::Soap(SoapError::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE.into(),
+        ews_dispatch::Error::Soap(SoapError::InvalidEnvelope) => SCHEMA.into(),
+        ews_dispatch::Error::Soap(SoapError::InvalidServerVersion) => Refusal::InvalidServerVersion,
+        ews_dispatch::Error::Soap(_) => BAD.into(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into(),
     })?;
     if operation.route() == Route::Read {
         check_read_limits(operation, &body).map_err(|_| SCHEMA)?;
@@ -478,10 +494,16 @@ pub(super) async fn read_operation(
 }
 
 pub(super) fn refusal(
-    status: StatusCode,
+    reason: impl Into<Refusal>,
     ctx: &RequestContext,
     request_id: &str,
 ) -> Response<Body> {
+    let status = match reason.into() {
+        Refusal::Status(status) => status,
+        Refusal::InvalidServerVersion => {
+            return soap_fault(BAD, "Client", "ErrorInvalidServerVersion", ctx, request_id);
+        }
+    };
     let (class, code) = match status {
         BAD => ("Client", "ErrorInvalidRequest"),
         SCHEMA => return soap_fault(BAD, "Client", "ErrorSchemaValidation", ctx, request_id),
@@ -653,7 +675,7 @@ where
 {
     let (operation, body) = match read_operation(&mut request).await {
         Ok(input) => input,
-        Err(status) => return refusal(status, ctx, request_id),
+        Err(reason) => return refusal(reason, ctx, request_id),
     };
     if let Err(status) = authorize_operation(authority, operation, &body) {
         return refusal(status, ctx, request_id);
@@ -1174,6 +1196,13 @@ pub(super) mod tests {
         ] {
             assert_fault(refused(post(bad), BAD).await, "ErrorSchemaValidation").await?;
         }
+        let version = xml.replace(
+            "<s:Body>",
+            "<s:Header xmlns:t='http://schemas.microsoft.com/exchange/services/2006/types'>\
+             <t:RequestServerVersion Version='Exchange9999'/></s:Header><s:Body>",
+        );
+        let reply = refused(post(version), BAD).await;
+        assert_fault(reply, "ErrorInvalidServerVersion").await?;
         let reply = refused(
             post(envelope("HiddenOperation")),
             StatusCode::NOT_IMPLEMENTED,

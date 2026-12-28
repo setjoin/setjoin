@@ -428,22 +428,22 @@ async fn exercise(client: &Client, url: &str, provider: &Provider, events: &mpsc
         (
             envelope("<t:FindFolder/>"),
             StatusCode::BAD_REQUEST,
-            "ErrorUnsupported",
+            "ErrorSchemaValidation",
         ),
         (
             envelope(&format!("{FIND}{SYNC}")),
             StatusCode::BAD_REQUEST,
-            "ErrorUnsupported",
+            "ErrorSchemaValidation",
         ),
         (
             format!("{}trailing", envelope(FIND)),
             StatusCode::BAD_REQUEST,
-            "ErrorUnsupported",
+            "ErrorInvalidRequest",
         ),
         (
             envelope("<m:GetItem/>"),
             StatusCode::BAD_REQUEST,
-            "ErrorUnsupported",
+            "ErrorSchemaValidation",
         ),
         (
             envelope("<m:Unknown/>"),
