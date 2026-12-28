@@ -4,11 +4,13 @@ import { join } from 'node:path';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import { tick } from 'svelte';
+import { page } from '$app/state';
 import CommandPalette from './CommandPalette.svelte';
 import * as tour from '$lib/onboarding/tour.svelte';
 import { authenticated, authInitializing, user } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { composeStore } from '$lib/stores/compose';
+import type { JmapSession } from '$lib/types/jmap';
 import { loadLocale, setLocale } from '$lib/i18n';
 
 const gotoMock = vi.fn();
@@ -16,7 +18,7 @@ vi.mock('$app/navigation', () => ({
 	goto: (...args: unknown[]) => gotoMock(...args),
 }));
 
-const MEMBER_CAPS_SESSION = {
+const MEMBER_CAPS_SESSION: JmapSession = {
 	apiUrl: '/jmap',
 	downloadUrl: '/blobs/{blobId}',
 	uploadUrl: '/upload',
@@ -39,7 +41,25 @@ const MEMBER_CAPS_SESSION = {
 		},
 		features: {},
 	},
-} as never;
+};
+
+function sharedSession(grant: string): JmapSession {
+	return {
+		...MEMBER_CAPS_SESSION,
+		primaryAccounts: { 'urn:ietf:params:jmap:mail': '42' },
+		accounts: {
+			'42': { name: MEMBER_CAPS_SESSION.username, isPersonal: true, accountCapabilities: {} },
+			'43': {
+				name: 'team@example.test',
+				isPersonal: false,
+				isReadOnly: grant !== 'full_access',
+				accountCapabilities: {
+					'urn:setjoin:params:jmap:mail': { delegateGrants: [grant] },
+				},
+			},
+		},
+	};
+}
 
 describe('CommandPalette', () => {
 	beforeEach(async () => {
@@ -52,6 +72,7 @@ describe('CommandPalette', () => {
 	});
 
 	afterEach(() => {
+		page.url.searchParams.delete('mbx');
 		setLocale('en');
 		user.set(null);
 		jmapSession.set(null);
@@ -274,6 +295,42 @@ describe('CommandPalette', () => {
 		expect(input.getAttribute('aria-activedescendant')).toBe(options[0].id);
 	});
 
+	it('leaves IME candidate arrows and canceled navigation to the input', async () => {
+		render(CommandPalette, { open: true });
+		const input = screen.getByRole('combobox');
+		const [, second] = screen.getAllByRole('option');
+		await fireEvent.keyDown(input, { key: 'ArrowDown' });
+		expect(input).toHaveAttribute('aria-activedescendant', second.id);
+
+		expect(await fireEvent.keyDown(input, { key: 'ArrowDown', isComposing: true })).toBe(true);
+		expect(input).toHaveAttribute('aria-activedescendant', second.id);
+		expect(await fireEvent.keyDown(input, { key: 'ArrowUp', keyCode: 229 })).toBe(true);
+		expect(input).toHaveAttribute('aria-activedescendant', second.id);
+		const canceled = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+		canceled.preventDefault();
+		await fireEvent(input, canceled);
+		expect(second).toHaveAttribute('aria-selected', 'true');
+	});
+
+	it('keeps IME and canceled palette shortcuts out of the document toggle handler', async () => {
+		const onClose = vi.fn();
+		const toggle = vi.fn();
+		render(CommandPalette, { open: true, onclose: onClose });
+		const input = screen.getByRole('combobox');
+		document.addEventListener('keydown', toggle);
+		try {
+			expect(await fireEvent.keyDown(input, { key: 'k', ctrlKey: true, isComposing: true })).toBe(true);
+			expect(await fireEvent.keyDown(input, { key: 'k', metaKey: true, keyCode: 229 })).toBe(true);
+			const canceled = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+			canceled.preventDefault();
+			await fireEvent(input, canceled);
+			expect(onClose).not.toHaveBeenCalled();
+			expect(toggle).not.toHaveBeenCalled();
+		} finally {
+			document.removeEventListener('keydown', toggle);
+		}
+	});
+
 	it('ignores IME and canceled Enter events, then runs the selected command once on plain Enter', async () => {
 		const onClose = vi.fn();
 		render(CommandPalette, { open: true, onclose: onClose });
@@ -355,6 +412,53 @@ describe('CommandPalette', () => {
 		expect(win.getByText('Ctrl+K')).toBeInTheDocument();
 	});
 
+	it.each(['send_as', 'send_on_behalf', 'full_access'])('composes in the selected shared mailbox with %s', async (grant) => {
+		page.url.searchParams.set('mbx', '43');
+		jmapSession.set(sharedSession(grant));
+		render(CommandPalette, { open: true });
+
+		await fireEvent.click(await screen.findByText('Compose'));
+		expect(get(composeStore).sessions.map((session) => session.opts)).toEqual([
+			{ accountId: '43', from: 'team@example.test' },
+		]);
+	});
+
+	it.each(['43', 'missing', '42', ''])('never falls back to personal compose for an unavailable workspace "%s"', async (id) => {
+		page.url.searchParams.set('mbx', id);
+		jmapSession.set(sharedSession(id === '43' ? 'read' : 'send_as'));
+		render(CommandPalette, { open: true });
+
+		expect(screen.getByText('Inbox')).toBeInTheDocument();
+		const input = screen.getByRole('combobox');
+		await fireEvent.input(input, { target: { value: 'compose' } });
+		expect(screen.queryByText('Compose')).toBeNull();
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(get(composeStore).sessions).toHaveLength(0);
+	});
+
+	it('rejects a personal Compose click after switching to a shared workspace', () => {
+		jmapSession.set(sharedSession('send_as'));
+		render(CommandPalette, { open: true });
+		const compose = screen.getByText('Compose');
+
+		page.url.searchParams.set('mbx', '43');
+		compose.click();
+		expect(get(composeStore).sessions).toHaveLength(0);
+	});
+
+	it('rejects a stale Compose click when the shared grant is withdrawn', async () => {
+		page.url.searchParams.set('mbx', '43');
+		jmapSession.set(sharedSession('send_as'));
+		render(CommandPalette, { open: true });
+		const compose = await screen.findByText('Compose');
+
+		jmapSession.set(sharedSession('read'));
+		compose.click();
+		expect(get(composeStore).sessions).toHaveLength(0);
+		await tick();
+		expect(screen.queryByText('Compose')).toBeNull();
+	});
+
 	it('opens compose via composeStore and focuses real search input without dead shortcut events', async () => {
 		const shortcutSpy = vi.fn();
 		document.addEventListener('shortcut:reply', shortcutSpy);
@@ -372,6 +476,7 @@ describe('CommandPalette', () => {
 
 		await fireEvent.click(screen.getByText('Compose'));
 		expect(get(composeStore).sessions).toHaveLength(1);
+		expect(get(composeStore).sessions[0].opts).toEqual({});
 		expect(gotoMock).not.toHaveBeenCalledWith('/inbox?compose=1');
 		expect(onClose).toHaveBeenCalledTimes(1);
 
