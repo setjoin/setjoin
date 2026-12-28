@@ -1,4 +1,4 @@
-//! Static ERP schema contract for V030–V033 (#1935, #1991).
+//! Static ERP schema contract for V030–V034 (#1935, #1991, #1992).
 //!
 //! Compare observations from trusted schema metadata. This does not enter
 //! CompanyTx, establish membership or authorize a request.
@@ -43,7 +43,7 @@ const fn company(version: i32, table: &'static str) -> TableSecurity<'static> {
 }
 
 /// Expected observations in migration and CREATE TABLE order.
-pub const TABLES: [TableSecurity<'static>; 25] = [
+pub const TABLES: [TableSecurity<'static>; 33] = [
     TableSecurity {
         scope: Some(ReadScope::EnabledTenant),
         ..company(30, "erp_tenant_settings")
@@ -84,6 +84,17 @@ pub const TABLES: [TableSecurity<'static>; 25] = [
         append_only: true,
         ..company(33, "erp_cn_seal_logs")
     },
+    company(34, "erp_migration_batches"),
+    company(34, "erp_migration_mappings"),
+    company(34, "erp_consolidation_groups"),
+    TableSecurity {
+        append_only: true,
+        ..company(34, "erp_intercompany_eliminations")
+    },
+    company(34, "erp_fixed_assets"),
+    company(34, "erp_payroll_runs"),
+    company(34, "erp_helpdesk_tickets"),
+    company(34, "erp_custom_fields"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,7 +130,7 @@ mod tests {
         tokenizer::{Token, Tokenizer},
     };
 
-    const SOURCES: [(i32, &str); 4] = [
+    const SOURCES: [(i32, &str); 5] = [
         (
             30,
             include_str!("../../../../sql/dbschema/V030__erp_m0_company_tx_rls.sql"),
@@ -135,6 +146,10 @@ mod tests {
         (
             33,
             include_str!("../../../../sql/dbschema/V033__erp_m4_w4_ops_cn_governance.sql"),
+        ),
+        (
+            34,
+            include_str!("../../../../sql/dbschema/V034__erp_phase2_migration_consolidation.sql"),
         ),
     ];
 
@@ -224,7 +239,7 @@ mod tests {
     fn exact_catalog_and_forced_rls_parity() {
         let mut embedded = crate::MIGRATIONS
             .iter()
-            .filter(|m| (30..=33).contains(&m.0));
+            .filter(|m| (30..=34).contains(&m.0));
         let mut tables = TABLES.iter();
         for (version, sql) in SOURCES {
             let &(number, name, bytes) = embedded.next().unwrap();
@@ -329,10 +344,15 @@ mod tests {
     }
 
     #[test]
-    fn only_stock_moves_and_seal_logs_reject_every_update_and_delete() {
+    fn append_only_tables_match_unconditional_update_and_delete_guards() {
         let guards = [
             (32, "erp_stock_moves", "erp_stock_move_guard"),
             (33, "erp_cn_seal_logs", "erp_cn_seal_guard"),
+            (
+                34,
+                "erp_intercompany_eliminations",
+                "erp_intercompany_elimination_guard",
+            ),
         ];
         assert!(TABLES
             .iter()
@@ -358,7 +378,21 @@ mod tests {
                     }
                 }
                 _ => {
-                    assert_eq!(triggers.len(), 1);
+                    if version == 34 {
+                        assert_eq!(triggers.len(), 3);
+                        ddl.require(
+                            "CREATE TRIGGER erp_migration_batch_guard BEFORE UPDATE OF state
+                             ON public.erp_migration_batches FOR EACH ROW
+                             EXECUTE FUNCTION public.erp_migration_batch_guard()",
+                        );
+                        ddl.require(
+                            "CREATE TRIGGER erp_migration_mapping_guard BEFORE INSERT
+                             ON public.erp_migration_mappings FOR EACH ROW
+                             EXECUTE FUNCTION public.erp_migration_mapping_guard()",
+                        );
+                    } else {
+                        assert_eq!(triggers.len(), 1);
+                    }
                     let &(_, table, guard) = guards.iter().find(|g| g.0 == version).unwrap();
                     ddl.require(&format!(
                         "CREATE TRIGGER {guard} BEFORE UPDATE OR DELETE
@@ -387,7 +421,9 @@ mod tests {
         extra.push(TABLES[0]);
         assert_eq!(
             validate_schema(&extra),
-            Err(InvariantError::TableCount { actual: 26 })
+            Err(InvariantError::TableCount {
+                actual: TABLES.len() + 1
+            })
         );
         let mut reordered = TABLES;
         reordered.swap(3, 4);
