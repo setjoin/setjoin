@@ -46,6 +46,8 @@ DECLARE
  v_mailbox bigint;
  v_master bigint;
  v_incoming_seq integer;
+ v_start timestamptz;
+ v_end timestamptz;
  v_sender text := p_context->>'authenticatedSender';
  v_cal_id bigint;
  v_event_id bigint;
@@ -100,13 +102,14 @@ BEGIN
     || jsonb_build_object('description',coalesce(p_event->>'description',''),'location',coalesce(p_event->>'location','')),
     p_explicit_sequence => v_incoming_seq, p_suppress_invite => true);
  END IF;
- IF EXISTS(SELECT 1 FROM public.calendar_events ce JOIN public.calendars c ON c.id=ce.calendar_id
-  WHERE ce.uid=p_event->>'uid' AND c.mailbox_id=v_mailbox) THEN RETURN NULL; END IF;
-
- -- Canonical lock order: mailbox (SHARE above) -> default calendar (NO KEY UPDATE).
- SELECT id INTO v_cal_id FROM public.calendars
-  WHERE mailbox_id=v_mailbox AND is_default=TRUE
-  ORDER BY id LIMIT 1 FOR NO KEY UPDATE;
+ -- Lock the master's calendar even if the recipient moved the invitation.
+ -- On first delivery serialize creation on the default calendar instead.
+ SELECT c.id, ce.id INTO v_cal_id, v_event_id
+ FROM public.calendars c LEFT JOIN public.calendar_events ce
+   ON ce.calendar_id=c.id AND ce.uid=p_event->>'uid' AND ce.recurrence_override IS NULL
+ WHERE c.mailbox_id=v_mailbox AND (ce.id IS NOT NULL OR c.is_default)
+ ORDER BY (ce.id IS NOT NULL) DESC, c.is_default DESC, c.id
+ LIMIT 1 FOR NO KEY UPDATE OF c;
  v_old_state := entity_state(v_mailbox, 'CalendarEvent');
  IF v_cal_id IS NULL THEN
   RETURN jsonb_build_object(
@@ -118,11 +121,24 @@ BEGIN
   );
  END IF;
 
- -- Recheck after acquiring the creation lock. A first, authenticated
- -- RECURRENCE-ID invitation with no series is one standalone meeting.
- IF EXISTS (SELECT 1 FROM public.calendar_events e JOIN public.calendars c ON c.id=e.calendar_id
-             WHERE c.mailbox_id=v_mailbox AND e.uid=p_event->>'uid') THEN RETURN NULL; END IF;
- IF p_recurrence IS NOT NULL THEN
+ -- Recheck after locking: a concurrent initial delivery may have just committed.
+ -- A known UID must never fall through to creation, even on organizer mismatch.
+ IF v_event_id IS NOT NULL OR EXISTS (
+   SELECT 1 FROM public.calendar_events e JOIN public.calendars c ON c.id=e.calendar_id
+    WHERE c.mailbox_id=v_mailbox AND e.uid=p_event->>'uid'
+ ) THEN
+   IF p_recurrence IS NOT NULL OR v_incoming_seq = 0 THEN RETURN NULL; END IF;
+   SELECT ce.id INTO v_master FROM public.calendar_events ce
+    JOIN public.calendars c ON c.id=ce.calendar_id
+    WHERE c.mailbox_id=v_mailbox AND c.id=v_cal_id AND ce.uid=p_event->>'uid'
+      AND (v_event_id IS NULL OR ce.id=v_event_id)
+      AND ce.recurrence_override IS NULL AND ce.component_type='VEVENT'
+      AND lower(ce.organizer_email)=lower(p_event->>'organizerEmail')
+      AND ce.status <> 'cancelled' AND ce.sequence < v_incoming_seq
+    FOR UPDATE OF ce;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+ ELSIF p_recurrence IS NOT NULL THEN
+   -- A first authenticated RECURRENCE-ID is one standalone meeting.
    p_event := p_event - 'recurrenceRule' - 'exdates';
  END IF;
  v_rrule_err := validate_rrule(p_event->>'recurrenceRule');
@@ -143,6 +159,46 @@ BEGIN
   SELECT array_agg(elem::timestamptz) INTO v_exdates
    FROM jsonb_array_elements_text(p_event->'exdates') AS elem;
  END IF;
+ IF v_master IS NOT NULL THEN
+  -- The SMTP timestamp encoder uses year one for a missing instant.
+  v_start := (p_event->>'start')::timestamptz;
+  v_end := (p_event->>'end')::timestamptz;
+  IF (v_start > timestamptz '0001-01-01 00:00:00+00' AND v_end > v_start) IS NOT TRUE THEN
+    RETURN NULL;
+  END IF;
+  -- SMTP supplies a tentative status for new invitations. Keep the recipient's
+  -- response, attendee rows and exclusions backing cancellations or overrides.
+  UPDATE public.calendar_events ce SET
+    title = coalesce(p_event->>'title', ce.title),
+    description = p_event->>'description',
+    location = p_event->>'location',
+    start_at = v_start,
+    end_at = v_end,
+    all_day = coalesce((p_event->>'isAllDay')::boolean, ce.all_day),
+    timezone = coalesce(nullif(p_event->>'timeZone',''), 'UTC'),
+    rrule = coalesce(p_event->>'recurrenceRule', ce.rrule),
+    exdate = CASE WHEN v_exdates IS NULL THEN ce.exdate ELSE
+      (SELECT array_agg(DISTINCT d ORDER BY d) FROM unnest(ce.exdate || v_exdates) AS d) END,
+    organizer_name = coalesce(v_org_name, ce.organizer_name),
+    sequence = v_incoming_seq, etag = generate_etag(),
+    jmap_state = ce.jmap_state + 1, updated_at = now()
+  FROM public.calendars c
+  WHERE ce.id=v_master AND ce.calendar_id=v_cal_id AND c.id=ce.calendar_id AND c.mailbox_id=v_mailbox
+    AND ce.uid=p_event->>'uid' AND ce.recurrence_override IS NULL
+    AND lower(ce.organizer_email)=lower(p_event->>'organizerEmail')
+    AND ce.status <> 'cancelled' AND ce.sequence < v_incoming_seq;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+
+  INSERT INTO public.mailbox_audit_log(mailbox_id, actor_user_id, action, details)
+  VALUES (v_mailbox, NULL, 'calendar_master_updated', jsonb_build_object(
+    'calendarId', v_cal_id, 'masterId', v_master, 'sequence', v_incoming_seq));
+  PERFORM notify_calendar_state(v_mailbox, v_master, v_cal_id, 'event_updated');
+  v_new_state := entity_state(v_mailbox, 'CalendarEvent');
+  RETURN jsonb_build_object('accountId', v_mailbox::text, 'oldState', v_old_state::text,
+    'newState', v_new_state::text, 'updated', jsonb_build_array(v_master),
+    'notUpdated', '{}'::jsonb, 'invitePayload', NULL);
+ END IF;
+
  v_is_meeting := (v_org_email IS NOT NULL)
   OR (jsonb_typeof(p_event->'attendees') = 'array' AND jsonb_array_length(p_event->'attendees') > 0);
 

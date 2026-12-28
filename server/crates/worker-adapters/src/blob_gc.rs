@@ -597,8 +597,10 @@ impl BlobGcStore for GatewayBlobGcStore {
                     &[(&raw_ref, Type::TEXT), (&worm_days, Type::INT4)],
                 ).await
             } else {
+                // Captured versions retain the exact MIME key even after hold release.
                 tx.query(
                     "SELECT NOT EXISTS (SELECT 1 FROM public.messages WHERE raw_ref = $1) \
+                        AND NOT EXISTS (SELECT 1 FROM public.recoverable_item_versions WHERE raw_ref = $1) \
                         AND NOT EXISTS (SELECT 1 FROM public.outbound_queue WHERE raw_ref = $1) \
                         AND NOT EXISTS (SELECT 1 FROM public.outbound_queue_hot WHERE raw_ref = $1) \
                         AND NOT EXISTS (SELECT 1 FROM public.journal_queue WHERE raw_ref = $1) \

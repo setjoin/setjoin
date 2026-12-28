@@ -26,7 +26,7 @@ use setjoin_http_wire::{
     oab_binpatch::{Error as BookError, Revision, Scope},
     oab_manifest_verifier::{BinPatch, CachedBook},
 };
-use setjoin_mailboxes::oab_v4::{AddressList, Download};
+use setjoin_mailboxes::oab_v4::{apply_diff, generate_revision, AddressList, Download};
 use setjoind::exchange_service_wiring::{ExchangeServiceWiring, HostBindings};
 use sha2::{Digest, Sha256};
 use std::{
@@ -416,10 +416,33 @@ fn words(input: &[u32]) -> Vec<u8> {
     input.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-fn envelopes() -> (Vec<u8>, Vec<u8>) {
-    // One stored 3.1 block. The 48-byte 3.2 patch must be cheaper than Full.
-    let full = words(&[3, 1, 32, 20, 0, 20, 20, 22, 32, 3, 1, 8, 42]);
-    let diff = words(&[3, 2, 32, 12, 20, 11, 22, 4, 20, 12, 22, 42]);
+fn decoded_target() -> Vec<u8> {
+    words(&[32, 3, 1, 8, 42])
+}
+
+fn envelopes(scope: Scope) -> (Vec<u8>, Vec<u8>) {
+    let base = words(&[32, 2, 0]);
+    let target = decoded_target();
+    let next = generate_revision(
+        DirectoryPrincipal::Active(scope),
+        "team",
+        3,
+        &target,
+        Some(cached(scope, &base)),
+    )
+    .unwrap();
+    assert_eq!(next.revision, LATEST);
+    let diff = next.diff.unwrap();
+    // Three stored blocks keep the literal patch strictly cheaper than Full.
+    let mut full = words(&[3, 1, 8, LATEST.size]);
+    for block in target.chunks(8) {
+        let size = block.len() as u32;
+        let mut crc = flate2::Crc::new();
+        crc.update(block);
+        full.extend(words(&[0, size, size, !crc.sum()]));
+        full.extend_from_slice(block);
+    }
+    assert!(diff.len() < full.len());
     (full, diff)
 }
 
@@ -431,7 +454,7 @@ fn cached(scope: Scope, bytes: &[u8]) -> CachedBook<'_> {
         revision: Revision {
             seq: 2,
             size: 12,
-            crc: 11,
+            crc: 0xde3e_e515,
         },
     }
 }
@@ -439,7 +462,7 @@ fn cached(scope: Scope, bytes: &[u8]) -> CachedBook<'_> {
 const LATEST: Revision = Revision {
     seq: 3,
     size: 20,
-    crc: 22,
+    crc: 0x44d1_980b,
 };
 
 // Pin the scoped XML independently of the HTTP response.
@@ -448,13 +471,13 @@ fn manifest(scope: Scope, full: &[u8], diff: Option<&[u8]>) -> (Publication, Vec
         r#"<?xml version="1.0" encoding="utf-8"?>
 <OAB>
   <OAL id="team" dn="/o=Team" name="Team">
-    <Full seq="3" ver="32" size="52" uncompressedsize="20" SHA="{:x}">full.lzx</Full>
+    <Full seq="3" ver="32" size="84" uncompressedsize="20" SHA="{:x}">full.lzx</Full>
 "#,
         Sha256::digest(full),
     );
     if let Some(diff) = diff {
         xml.push_str(&format!(
-            r#"    <Diff seq="3" ver="32" size="48" uncompressedsize="20" SHA="{:x}">3.binpatch</Diff>
+            r#"    <Diff seq="3" ver="32" size="82" uncompressedsize="20" SHA="{:x}">3.binpatch</Diff>
 "#,
             Sha256::digest(diff),
         ));
@@ -478,14 +501,14 @@ fn verify_downloads(
     let base = words(&[32, 2, 0]);
     let active = DirectoryPrincipal::Active(publication.scope);
     let cache = cached(publication.scope, &base);
-    let target = &downloaded[32..];
+    let target = decoded_target();
     let patches = [BinPatch {
         base_seq: 2,
         target_seq: 3,
         url: diff_url,
         bytes: patch,
         parent_sha256: Sha256::digest(&base).into(),
-        patched_sha256: Sha256::digest(target).into(),
+        patched_sha256: Sha256::digest(&target).into(),
     }];
     let chain = |expires_at| DeltaChain {
         cache,
@@ -496,16 +519,15 @@ fn verify_downloads(
     let decode = |parent: &[u8], bytes: &[u8], output: &mut [u8]| {
         assert_eq!(parent, base.as_slice());
         assert_eq!(bytes, patch);
-        output.copy_from_slice(target);
-        Some((output.len(), 22))
+        apply_diff(parent, bytes, output)
     };
     assert_eq!(
         publication.verify_or_full(xml, || active, chain(deadline), &[], decode),
-        Ok(VerifiedUpdate::Incremental(LATEST, target.to_vec()))
+        Ok(VerifiedUpdate::Incremental(LATEST, target.clone()))
     );
     let current = CachedBook {
         revision: LATEST,
-        bytes: target,
+        bytes: &target,
         ..cache
     };
     assert_eq!(
@@ -546,7 +568,7 @@ fn verify_downloads(
         );
     }
     let mut invalid = downloaded.to_vec();
-    invalid[51] ^= 1;
+    *invalid.last_mut().unwrap() ^= 1;
     assert_eq!(
         publication.verify_or_full(xml, || active, chain(UNIX_EPOCH), &invalid, decode),
         Err(BookError::DigestMismatch.into())
@@ -575,7 +597,7 @@ async fn scoped_publication_verifies_full_incremental_and_expired_downloads() {
         let Scope { tenant_id, abp_id } = scope;
         let active = DirectoryPrincipal::Active(scope);
         let deadline = SystemTime::now() + Duration::from_secs(3600);
-        let (full, diff) = envelopes();
+        let (full, diff) = envelopes(scope);
         let diffs = [Download {
             abp_id,
             seq: 3,
@@ -669,13 +691,14 @@ async fn nspi_fallback_honors_the_exclusive_deadline_and_live_policy_revocation(
     with_directory("ex13-fallback", async |tx, directory| {
         let scope = directory.scope;
         let active = DirectoryPrincipal::Active(scope);
-        let (full, diff) = envelopes();
+        let (full, diff) = envelopes(scope);
         let (publication, xml) = manifest(scope, &full, Some(&diff));
         let base = words(&[32, 2, 0]);
         let cache = cached(scope, &base);
+        let target = decoded_target();
         let current = CachedBook {
             revision: LATEST,
-            bytes: &full[32..],
+            bytes: &target,
             ..cache
         };
         let deadline = UNIX_EPOCH + Duration::from_secs(3600);

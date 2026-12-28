@@ -33,9 +33,9 @@ use setjoin_http_wire::{
     autodiscover_srv_lookup::SrvRecord,
     mapi_nspi::DirectoryPrincipal,
     oab_binpatch::Scope,
-    oab_manifest_verifier::MAX_MANIFEST_BYTES,
+    oab_manifest_verifier::{CachedBook, MAX_MANIFEST_BYTES},
 };
-use setjoin_mailboxes::oab_v4::{AddressList, Download};
+use setjoin_mailboxes::oab_v4::{generate_revision, AddressList, Download};
 use sha2::{Digest, Sha256};
 
 const SERVICE: AutodiscoverOabService = AutodiscoverOabService { enabled: true };
@@ -374,12 +374,12 @@ fn manifest(include_diff: bool) -> String {
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<OAB>\n",
         "  <OAL id=\"team\" dn=\"/o=Team\" name=\"Team\">\n",
         "    <Full seq=\"3\" ver=\"32\" size=\"48\" uncompressedsize=\"16\" ",
-        "SHA=\"8c3c74c335be3f1dc4638bf9234f6ff58e96bbcd98d3157854a5df42bbc981e3\">full.lzx</Full>\n",
+        "SHA=\"21964b634359ad4d058d0bd4323f1f132d3d0a08a1e0913013562ea0b031cf59\">full.lzx</Full>\n",
     ));
     if include_diff {
         xml.push_str(concat!(
-            "    <Diff seq=\"3\" ver=\"32\" size=\"48\" uncompressedsize=\"16\" ",
-            "SHA=\"a54cbcfe9efb7832aa9bf78378951e1d6feae890ba1f14cf7502bcfd691b1545\">3.binpatch</Diff>\n",
+            "    <Diff seq=\"3\" ver=\"32\" size=\"78\" uncompressedsize=\"16\" ",
+            "SHA=\"2e0a1ba211c6e646a74747c75dff0fcf2c589f4d0328e9eaea008dd528364179\">3.binpatch</Diff>\n",
         ));
     }
     xml.push_str("  </OAL>\n</OAB>\n");
@@ -577,13 +577,22 @@ async fn check_live_downloads(user: &Mailbox, list: &AddressList<'_>) {
 async fn expired_or_broken_chains_require_a_new_pin_and_never_serve_full_as_diff() {
     with_mailbox("oabfallback", async |user| {
         // Stored 3.1 Full and one 3.2 differential block targeting revision 3.
-        let full = [3_u32, 1, 32, 16, 0, 16, 16, 0, 32, 7, 1, 4].map(u32::to_le_bytes);
-        let patch = [3_u32, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42].map(u32::to_le_bytes);
+        let active = DirectoryPrincipal::Active(user.scope);
+        let source = [32_u32, 6, 0].map(u32::to_le_bytes);
+        let target = [32_u32, 7, 1, 4].map(u32::to_le_bytes);
+        let parent = generate_revision(active, "team", 2, source.as_flattened(), None).unwrap();
+        let base = CachedBook {
+            scope: user.scope,
+            oal_id: "team",
+            revision: parent.revision,
+            bytes: source.as_flattened(),
+        };
+        let next = generate_revision(active, "team", 3, target.as_flattened(), Some(base)).unwrap();
         let diff = Download {
             abp_id: ABP,
             seq: 3,
             filename: "3.binpatch",
-            bytes: patch.as_flattened(),
+            bytes: next.diff.as_deref().unwrap(),
         };
         let list = AddressList {
             abp_id: ABP,
@@ -594,7 +603,7 @@ async fn expired_or_broken_chains_require_a_new_pin_and_never_serve_full_as_diff
                 abp_id: ABP,
                 seq: 3,
                 filename: "full.lzx",
-                bytes: full.as_flattened(),
+                bytes: &next.full,
             },
             diffs: &[diff],
         };

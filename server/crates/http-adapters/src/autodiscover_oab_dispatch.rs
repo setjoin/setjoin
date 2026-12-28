@@ -423,11 +423,9 @@ mod tests {
 
     #[tokio::test]
     async fn manifest_full_and_diff_require_both_tenant_and_policy() -> Result<(), BoxError> {
-        fn words(values: &[u32]) -> Vec<u8> {
-            values.iter().flat_map(|v| v.to_le_bytes()).collect()
-        }
-        let bytes = words(&[3, 1, 32, 16, 0, 16, 16, 0, 32, 7, 1, 4]);
-        let patch = words(&[3, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42]);
+        let (bytes, patch) = oab_handler::fixture::files();
+        let scope = oab_handler::fixture::SCOPE;
+        let active = DirectoryPrincipal::Active(scope);
         let diffs = [Download {
             abp_id: 7,
             seq: 3,
@@ -448,11 +446,6 @@ mod tests {
             diffs: &diffs,
         };
         let book = PublishedBook::new(2, &list);
-        let scope = Scope {
-            tenant_id: 2,
-            abp_id: 7,
-        };
-        let active = DirectoryPrincipal::Active(scope);
         let request = Request::new(());
         let manifest = Artifact::parse("2/7/oab.xml").ok_or("manifest route")?;
         let reply = book.download(&request, scope, None, manifest);

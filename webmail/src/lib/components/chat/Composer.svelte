@@ -574,6 +574,9 @@
 	}
 
 	function handleKeydown(e: KeyboardEvent): void {
+		// Some browsers report 229 on IME confirmation after isComposing clears.
+		if (e.isComposing || e.key === 'Process' || e.keyCode === 229) return;
+
 		// Focus trap (Design contract): suggestion navigation never leaves the
 		// textarea — arrow/Enter/Escape are intercepted here, not on the list.
 		if (mentionOpen && mentionCandidates.length > 0) {
