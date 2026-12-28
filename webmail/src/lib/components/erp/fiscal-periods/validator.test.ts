@@ -1,38 +1,83 @@
 import { describe, expect, it } from 'vitest';
-import { canPost, transitionPeriod, validateFxRates, validPeriod } from './validator';
+import { canPost, transitionPeriod, validateFxRates, validateTransition, validPeriod } from './validator';
 import type { FiscalPeriod, FxRate, FxSnapshot, Transition } from './validator';
 
+const companyId = 'company-a';
+const actorId = 'reviewer';
+const membership = { companyId, actorId, revoked: false };
+const scope = { activeCompanyId: companyId, actorId, membership };
 const period: FiscalPeriod = Object.freeze({
-	id: 'FY24-02', start: '2024-02-01', end: '2024-02-29', state: 'open'
+	companyId, id: 'FY24-02', start: '2024-02-01', end: '2024-02-29', state: 'open'
 });
 const asOf = '2024-03-01T00:00:00.000Z';
 const euro: FxRate = { currency: 'EUR', rate: '1.0840', quotedAt: '2024-02-29T23:00:00Z' };
 const yen: FxRate = { currency: 'JPY', rate: 0.0067, quotedAt: asOf };
 const fx: FxSnapshot = {
-	baseCurrency: 'USD', requiredCurrencies: ['USD', 'EUR', 'JPY'],
+	companyId, baseCurrency: 'USD', requiredCurrencies: ['USD', 'EUR', 'JPY'],
 	rates: [euro, yen], asOf, maxAgeMs: 3_600_000
 };
 const change: Transition = {
-	enabled: true, period, to: 'closing', actorId: 'reviewer', at: asOf, fx
+	...scope, enabled: true, period, to: 'closing', at: asOf, fx
 };
 const reopen: Transition = {
 	...change, period: { ...period, state: 'closed' }, to: 'open',
 	canReopen: true, reason: '  Correct accrual  '
 };
 
+describe('company access', () => {
+	it('does not treat enablement as membership', () => {
+		expect(canPost(period, euro.quotedAt, true)).toBe(false);
+		expect(transitionPeriod({ enabled: true, period, to: 'closing', actorId, at: asOf }))
+			.toEqual({ ok: false, issue: { code: 'unavailable' } });
+	});
+
+	it.each([
+		{ activeCompanyId: undefined },
+		{ activeCompanyId: ' ' },
+		{ activeCompanyId: 'company-b' },
+		{ membership: undefined },
+		{ membership: { ...membership, companyId: 'company-b' } },
+		{ membership: { ...membership, actorId: 'other' } },
+		{ membership: { ...membership, revoked: true } },
+		{ actorId: '' }
+	])('denies posting and every transition with scope patch %o', (patch) => {
+		const access = { ...scope, ...patch };
+		expect(canPost(period, euro.quotedAt, true, access)).toBe(false);
+		for (const request of [
+			change, { ...change, period: { ...period, state: 'closing' }, to: 'closed' }, reopen
+		] as const) {
+			const denied = { ...request, ...access };
+			expect(validateTransition(denied)).toEqual({ code: 'unavailable' });
+			expect(transitionPeriod(denied)).toEqual({ ok: false, issue: { code: 'unavailable' } });
+		}
+	});
+
+	it.each(['', ' ', 'company-b'])('rejects a period or snapshot scoped to "%s"', (other) => {
+		const foreign = { ...period, companyId: other };
+		expect(canPost(foreign, euro.quotedAt, true, scope)).toBe(false);
+		expect(transitionPeriod({ ...change, period: foreign })).toEqual({
+			ok: false, issue: { code: 'unavailable' }
+		});
+		expect(transitionPeriod({
+			...change, period: { ...period, state: 'closing' }, to: 'closed',
+			fx: { ...fx, companyId: other, maxAgeMs: 0 }
+		})).toEqual({ ok: false, issue: { code: 'unavailable' } });
+	});
+});
+
 describe('UTC posting boundaries', () => {
 	it('includes the entire last UTC day and excludes adjacent instants', () => {
-		expect(canPost(period, '2024-01-31T23:59:59.999Z', true)).toBe(false);
-		expect(canPost(period, '2024-02-01T00:00:00Z', true)).toBe(true);
-		expect(canPost(period, '2024-02-29T23:59:59.999Z', true)).toBe(true);
-		expect(canPost(period, asOf, true)).toBe(false);
-		expect(canPost({ ...period, start: period.end }, euro.quotedAt, true)).toBe(true);
+		expect(canPost(period, '2024-01-31T23:59:59.999Z', true, scope)).toBe(false);
+		expect(canPost(period, '2024-02-01T00:00:00Z', true, scope)).toBe(true);
+		expect(canPost(period, '2024-02-29T23:59:59.999Z', true, scope)).toBe(true);
+		expect(canPost(period, asOf, true, scope)).toBe(false);
+		expect(canPost({ ...period, start: period.end }, euro.quotedAt, true, scope)).toBe(true);
 	});
 
 	it('requires explicit enablement and an open period', () => {
-		expect(canPost(period, euro.quotedAt)).toBe(false);
-		expect(canPost({ ...period, state: 'closing' }, euro.quotedAt, true)).toBe(false);
-		expect(canPost(reopen.period, euro.quotedAt, true)).toBe(false);
+		expect(canPost(period, euro.quotedAt, undefined, scope)).toBe(false);
+		expect(canPost({ ...period, state: 'closing' }, euro.quotedAt, true, scope)).toBe(false);
+		expect(canPost(reopen.period, euro.quotedAt, true, scope)).toBe(false);
 	});
 
 	it.each(['2024-02-30', '2023-02-29', '2024-2-1', '2024-02-01T00:00:00Z', '0000-01-01'])(
@@ -43,7 +88,7 @@ describe('UTC posting boundaries', () => {
 
 	it.each(['2024-02-12', '2024-02-12T10:00:00', '2024-02-12T24:00:00Z', '2024-02-12T10:00:00+01:00'])(
 		'rejects noncanonical posting instant %s', (value) => {
-			expect(canPost(period, value, true)).toBe(false);
+			expect(canPost(period, value, true, scope)).toBe(false);
 		}
 	);
 });
@@ -94,7 +139,7 @@ describe('period transitions and audit', () => {
 		{ patch: { canReopen: false }, code: 'reopenDenied' },
 		{ patch: { reason: undefined }, code: 'reasonRequired' },
 		{ patch: { reason: '   ' }, code: 'reasonRequired' },
-		{ patch: { actorId: ' ' }, code: 'missingActor' },
+		{ patch: { actorId: ' ' }, code: 'unavailable' },
 		{ patch: { at: '2024-02-30T12:00:00Z' }, code: 'invalidAuditTime' }
 	])('leaves the closed period untouched on $code', ({ patch, code }) => {
 		expect(transitionPeriod({ ...reopen, ...patch })).toEqual({ ok: false, issue: { code } });
@@ -106,7 +151,7 @@ describe('period transitions and audit', () => {
 		expect(result).toEqual({
 			ok: true, period,
 			audit: {
-				periodId: period.id, from: 'closed', to: 'open', actorId: 'reviewer',
+				companyId, periodId: period.id, from: 'closed', to: 'open', actorId: 'reviewer',
 				at: asOf, reason: 'Correct accrual'
 			}
 		});

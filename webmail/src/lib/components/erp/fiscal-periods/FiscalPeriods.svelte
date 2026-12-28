@@ -6,19 +6,21 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
 	import {
-		hasRateLists, nextState, transitionPeriod, utcInstant, validateFxRates, validateTransition, validPeriod
+		canAccessPeriod, hasRateLists, nextState, transitionPeriod, utcInstant,
+		validateFxRates, validateTransition, validPeriod
 	} from './validator';
-	import type { AuditEntry, FiscalPeriod, FxSnapshot } from './validator';
+	import type { AuditEntry, CompanyScope, FiscalPeriod, FxSnapshot } from './validator';
 
-	interface Props {
+	interface Props extends CompanyScope {
 		enabled?: boolean;
 		period?: FiscalPeriod;
-		actorId?: string;
 		canReopen?: boolean;
 		fx?: FxSnapshot;
 	}
 
-	let { enabled = false, period, actorId = '', canReopen = false, fx }: Props = $props();
+	let {
+		enabled = false, activeCompanyId, actorId = '', membership, period, canReopen = false, fx
+	}: Props = $props();
 
 	const labels = $derived(copy[$locale]);
 	const formats = $derived.by(() => {
@@ -31,17 +33,26 @@
 		};
 	});
 
-	// A different period, actor or feature gate starts a fresh local preview.
-	// Quote refreshes and language switches preserve the current workflow.
+	const scope = $derived({ activeCompanyId, actorId, membership });
+	const authorized = $derived(enabled === true && canAccessPeriod(scope, period, fx));
+
+	// Only a change in access or period should discard local transitions.
+	// A same-company quote refresh leaves the authorization result unchanged.
 	let preview = $derived.by(() => {
-		if (enabled !== true || !validPeriod(period)) return null;
+		if (!authorized || !validPeriod(period)) return null;
 		const history: readonly AuditEntry[] = [];
-		return { period: { ...period }, actorId, history };
+		return { period: { ...period }, scope, history };
 	});
-	let reason = $derived(preview?.period.state === 'closed' && canReopen === true ? '' : undefined);
+	let reason = $state('');
+	$effect.pre(() => {
+		// Reset before rendering a new company, actor, period state or permission.
+		void preview;
+		void canReopen;
+		reason = '';
+	});
 	const change = $derived(preview && {
-		enabled, period: preview.period, to: nextState[preview.period.state],
-		actorId: preview.actorId, canReopen, reason, fx
+		...preview.scope, enabled, period: preview.period, to: nextState[preview.period.state],
+		canReopen, reason, fx
 	});
 	const blocker = $derived(change && validateTransition(change));
 	const fxIssue = $derived(preview && validateFxRates(fx));
@@ -52,7 +63,7 @@
 		if (!result.ok) return;
 		preview = {
 			period: result.period,
-			actorId: preview.actorId,
+			scope: preview.scope,
 			history: [...preview.history, result.audit]
 		};
 	}
@@ -95,7 +106,7 @@
 						<span>{labels.validRates}</span>
 					{/if}
 				{:else}
-					{enabled === true ? labels.invalidPeriod : labels.disabled}
+					{enabled !== true ? labels.disabled : authorized ? labels.invalidPeriod : labels.unavailable}
 				{/if}
 			</div>
 
@@ -126,7 +137,7 @@
 					</div>
 				{/if}
 
-				{#if reason !== undefined}
+				{#if preview.period.state === 'closed' && canReopen === true}
 					<Input label={labels.reason} required bind:value={reason} />
 				{/if}
 				<div class="row">

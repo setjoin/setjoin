@@ -5,20 +5,45 @@ import { localeCode, setLocale } from '$lib/i18n';
 import FiscalPeriods from './FiscalPeriods.svelte';
 import type { FiscalPeriod, FxSnapshot } from './validator';
 
+const companyId = 'company-a';
+const membership = { companyId, actorId: 'reviewer', revoked: false };
 const period: FiscalPeriod = {
-	id: 'FY24-Q1', start: '2024-01-01', end: '2024-03-31', state: 'open'
+	companyId, id: 'FY24-Q1', start: '2024-01-01', end: '2024-03-31', state: 'open'
 };
 const fx: FxSnapshot = {
-	baseCurrency: 'USD', requiredCurrencies: ['EUR', 'CNY'],
+	companyId, baseCurrency: 'USD', requiredCurrencies: ['EUR', 'CNY'],
 	asOf: '2024-03-31T23:59:59Z', maxAgeMs: 3_600_000,
 	rates: [
 		{ currency: 'EUR', rate: '1.0800', quotedAt: '2024-03-31T23:00:00Z' },
 		{ currency: 'CNY', rate: '0.14', quotedAt: '2024-03-31T23:50:00Z' }
 	]
 };
-const props = { enabled: true, actorId: 'reviewer', period, fx };
+const props = { enabled: true, activeCompanyId: companyId, actorId: membership.actorId, membership, period, fx };
 const closed = { ...period, state: 'closed' } as const;
 const fetchSpy = vi.fn();
+
+function expectUnavailable() {
+	const region = screen.getByRole('region');
+	expect(screen.getByRole('status')).toHaveTextContent(/^Fiscal period unavailable\.$/);
+	expect(region.innerHTML).not.toMatch(/company-|FY24|2024-|reviewer|EUR|USD|CNY|1\.0800|Audit history|accrual|Draft/);
+	expect(region.querySelector('time, input, button, ul, ol')).toBeNull();
+}
+
+async function createHistoryAndDraft() {
+	await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Correct accrual' } });
+	await fireEvent.click(screen.getByRole('button', { name: 'Reopen period' }));
+	await fireEvent.click(screen.getByRole('button', { name: 'Start closing' }));
+	await fireEvent.click(screen.getByRole('button', { name: 'Close period' }));
+	expect(screen.getByRole('list', { name: 'Audit history' })).toHaveTextContent('Correct accrual');
+	await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Draft' } });
+	expect(screen.getByRole('button')).toBeEnabled();
+}
+
+function expectFreshClosedPeriod() {
+	expect(screen.getByRole('textbox')).toHaveValue('');
+	expect(screen.getByRole('button', { name: 'Reopen period' })).toBeDisabled();
+	expect(screen.queryByRole('list', { name: 'Audit history' })).toBeNull();
+}
 
 beforeEach(() => {
 	vi.stubGlobal('fetch', fetchSpy);
@@ -35,11 +60,76 @@ afterEach(() => {
 
 describe('FiscalPeriods', () => {
 	it('defaults off and hides period, actor, quotes and actions', () => {
-		const { container } = render(FiscalPeriods, { period, fx, actorId: 'reviewer', canReopen: true });
+		const { container } = render(FiscalPeriods, { ...props, enabled: undefined, canReopen: true });
 		expect(screen.getByRole('status')).toHaveTextContent('Fiscal periods are disabled.');
 		expect(container).not.toHaveTextContent(/FY24|reviewer|EUR|CNY/);
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(screen.queryByRole('textbox')).toBeNull();
+	});
+
+	it('shows only an opaque status when enabled without company context', () => {
+		render(FiscalPeriods, { enabled: true, actorId: 'reviewer', period: closed, canReopen: true, fx });
+		expectUnavailable();
+	});
+
+	it.each([
+		{ cause: 'missing company', patch: { activeCompanyId: undefined } },
+		{ cause: 'blank company', patch: { activeCompanyId: ' ' } },
+		{ cause: 'missing membership', patch: { membership: undefined } },
+		{ cause: 'foreign membership', patch: { membership: { ...membership, companyId: 'company-b' } } },
+		{ cause: 'stale actor membership', patch: { actorId: 'other' } },
+		{ cause: 'blank actor', patch: { actorId: '' } },
+		{ cause: 'revocation', patch: { membership: { ...membership, revoked: true } } },
+		{ cause: 'unscoped period', patch: { period: { ...closed, companyId: '' } } },
+		{ cause: 'foreign quotes', patch: { fx: { ...fx, companyId: 'company-b', maxAgeMs: 0 } } }
+	])('hides details and discards history and drafts on $cause', async ({ patch }) => {
+		const initial = { ...props, period: closed, canReopen: true };
+		const view = render(FiscalPeriods, initial);
+		await createHistoryAndDraft();
+		await view.rerender(patch);
+		expectUnavailable();
+		await view.rerender(initial);
+		expectFreshClosedPeriod();
+	});
+
+	it('keeps revocation opaque even when period and quote data are invalid', async () => {
+		const view = render(FiscalPeriods, { ...props, membership: { ...membership, revoked: true } });
+		expectUnavailable();
+		const status = screen.getByRole('region').textContent;
+		await view.rerender({ period: { ...period, end: 'invalid' }, fx: { ...fx, maxAgeMs: 0 } });
+		expectUnavailable();
+		expect(screen.getByRole('region').textContent).toBe(status);
+	});
+
+	it('withholds data during a company switch until both period and quotes match', async () => {
+		const view = render(FiscalPeriods, props);
+		await fireEvent.click(screen.getByRole('button'));
+		await view.rerender({
+			activeCompanyId: 'company-b', membership: { ...membership, companyId: 'company-b' }
+		});
+		expectUnavailable();
+		await view.rerender({ period: { ...period, companyId: 'company-b' } });
+		expectUnavailable();
+		await view.rerender({ fx: { ...fx, companyId: 'company-b', baseCurrency: 'GBP' } });
+		expect(screen.getByText('1 EUR = 1.0800 GBP')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Start closing' })).toBeEnabled();
+		expect(screen.queryByRole('list', { name: 'Audit history' })).toBeNull();
+	});
+
+	it('clears a draft and history across authorized companies sharing a period ID and actor', async () => {
+		const initial = { ...props, period: closed, canReopen: true };
+		const view = render(FiscalPeriods, initial);
+		await createHistoryAndDraft();
+		await view.rerender({
+			activeCompanyId: 'company-b', membership: { ...membership, companyId: 'company-b' },
+			period: { ...closed, companyId: 'company-b' },
+			fx: { ...fx, companyId: 'company-b', baseCurrency: 'GBP' }
+		});
+		expectFreshClosedPeriod();
+		expect(screen.getByText('1 EUR = 1.0800 GBP')).toBeInTheDocument();
+		expect(screen.getByRole('region')).not.toHaveTextContent(/USD|accrual|reviewer/);
+		await view.rerender(initial);
+		expectFreshClosedPeriod();
 	});
 
 	it('keeps malformed dates out of the formatter and disables the workflow', () => {
@@ -147,18 +237,16 @@ describe('FiscalPeriods', () => {
 		expect(screen.getByRole('list', { name: 'Prüfprotokoll' })).toHaveTextContent('Audit adjustment');
 	});
 
-	it('resets the preview on actor changes and feature revocation', async () => {
-		const view = render(FiscalPeriods, props);
-		await fireEvent.click(screen.getByRole('button'));
-		await view.rerender({ actorId: 'other' });
-		expect(screen.getByRole('status')).toHaveTextContent('Open');
-		expect(screen.queryByRole('list', { name: 'Audit history' })).toBeNull();
-		await fireEvent.click(screen.getByRole('button'));
+	it('resets the preview on authorized actor changes and feature revocation', async () => {
+		const view = render(FiscalPeriods, { ...props, period: closed, canReopen: true });
+		await createHistoryAndDraft();
+		await view.rerender({ actorId: 'other', membership: { ...membership, actorId: 'other' } });
+		expectFreshClosedPeriod();
+		await createHistoryAndDraft();
 		await view.rerender({ enabled: false });
 		expect(screen.getByRole('status')).toHaveTextContent('disabled');
 		expect(screen.queryByText(period.id)).toBeNull();
 		await view.rerender({ enabled: true });
-		expect(screen.getByRole('status')).toHaveTextContent('Open');
-		expect(screen.queryByRole('list', { name: 'Audit history' })).toBeNull();
+		expectFreshClosedPeriod();
 	});
 });

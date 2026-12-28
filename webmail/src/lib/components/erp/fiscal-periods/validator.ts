@@ -1,7 +1,19 @@
 // ERP-04 preview only. A server must independently authorize and record real changes.
 export type PeriodState = 'open' | 'closing' | 'closed';
 
+/** The caller supplies the current session's membership for the selected company. */
+export interface CompanyScope {
+	readonly activeCompanyId?: string;
+	readonly actorId?: string;
+	readonly membership?: {
+		readonly companyId: string;
+		readonly actorId: string;
+		readonly revoked: boolean;
+	};
+}
+
 export interface FiscalPeriod {
+	readonly companyId: string;
 	readonly id: string;
 	/** Inclusive UTC calendar dates, YYYY-MM-DD. */
 	readonly start: string;
@@ -17,6 +29,7 @@ export interface FxRate {
 }
 
 export interface FxSnapshot {
+	readonly companyId: string;
 	readonly baseCurrency: string;
 	readonly requiredCurrencies: readonly string[];
 	readonly rates: readonly FxRate[];
@@ -26,6 +39,7 @@ export interface FxSnapshot {
 }
 
 export interface AuditEntry {
+	readonly companyId: string;
 	readonly periodId: string;
 	readonly from: PeriodState;
 	readonly to: PeriodState;
@@ -39,7 +53,7 @@ type FxError =
 	| 'invalidRate' | 'invalidQuoteTime' | 'futureRate' | 'staleRate';
 
 export type Issue = {
-	code: FxError | 'disabled' | 'invalidPeriod' | 'invalidTransition' | 'missingActor'
+	code: FxError | 'disabled' | 'unavailable' | 'invalidPeriod' | 'invalidTransition'
 		| 'invalidAuditTime' | 'reopenDenied' | 'reasonRequired';
 	currency?: string;
 };
@@ -65,13 +79,28 @@ export function utcInstant(value: string): number {
 	return Date.parse(value);
 }
 
+function validId(value?: string): value is string {
+	return typeof value === 'string' && value.length > 0 && value.trim() === value;
+}
+
+/** Check scope before exposing any period or rate diagnostics. */
+export function canAccessPeriod(scope?: CompanyScope, period?: FiscalPeriod, fx?: FxSnapshot): boolean {
+	const { activeCompanyId, actorId, membership } = scope ?? {};
+	return validId(activeCompanyId) && validId(actorId) &&
+		membership?.revoked === false && membership.actorId === actorId &&
+		membership.companyId === activeCompanyId && period?.companyId === activeCompanyId &&
+		(fx === undefined || fx?.companyId === activeCompanyId);
+}
+
 export function validPeriod(period?: FiscalPeriod): period is FiscalPeriod {
-	return !!period && typeof period.id === 'string' && !!period.id.trim() &&
+	return !!period && validId(period.companyId) && typeof period.id === 'string' && !!period.id.trim() &&
 		['open', 'closing', 'closed'].includes(period.state) && utcDay(period.start) <= utcDay(period.end);
 }
 
-export function canPost(period: FiscalPeriod, postedAt: string, enabled = false): boolean {
-	if (enabled !== true || !validPeriod(period) || period.state !== 'open') return false;
+export function canPost(period: FiscalPeriod, postedAt: string, enabled = false, scope?: CompanyScope): boolean {
+	if (enabled !== true || !canAccessPeriod(scope, period) || !validPeriod(period) || period.state !== 'open') {
+		return false;
+	}
 	const ms = utcInstant(postedAt);
 	return ms >= utcDay(period.start) && ms < utcDay(period.end) + dayMs;
 }
@@ -94,7 +123,7 @@ export function hasRateLists(snapshot?: FxSnapshot): snapshot is FxSnapshot {
 
 /** Check every supplied quote, then check coverage. Base currency needs no quote. */
 export function validateFxRates(snapshot?: FxSnapshot): Issue | null {
-	if (!hasRateLists(snapshot) ||
+	if (!hasRateLists(snapshot) || !validId(snapshot.companyId) ||
 		!Number.isSafeInteger(snapshot.maxAgeMs) || snapshot.maxAgeMs < 0) {
 		return { code: 'invalidSnapshot' };
 	}
@@ -125,7 +154,7 @@ export function validateFxRates(snapshot?: FxSnapshot): Issue | null {
 	return null;
 }
 
-export interface Transition {
+export interface Transition extends CompanyScope {
 	enabled?: boolean;
 	period: FiscalPeriod;
 	to: PeriodState;
@@ -143,11 +172,11 @@ type Result =
 export const nextState = Object.freeze({ open: 'closing', closing: 'closed', closed: 'open' } as const);
 
 export function validateTransition(change: Omit<Transition, 'at'>): Issue | null {
-	const { period, to, actorId } = change;
+	const { period, to } = change;
 	if (change.enabled !== true) return { code: 'disabled' };
+	if (!canAccessPeriod(change, period, change.fx)) return { code: 'unavailable' };
 	if (!validPeriod(period)) return { code: 'invalidPeriod' };
 	if (nextState[period.state] !== to) return { code: 'invalidTransition' };
-	if (typeof actorId !== 'string' || !actorId.trim()) return { code: 'missingActor' };
 	if (to === 'open') {
 		if (change.canReopen !== true) return { code: 'reopenDenied' };
 		if (typeof change.reason !== 'string' || !change.reason.trim()) return { code: 'reasonRequired' };
@@ -166,6 +195,8 @@ export function transitionPeriod(change: Transition): Result {
 	return {
 		ok: true,
 		period: { ...period, state: to },
-		audit: Object.freeze({ periodId: period.id, from: period.state, to, actorId: actorId.trim(), at, reason })
+		audit: Object.freeze({
+			companyId: period.companyId, periodId: period.id, from: period.state, to, actorId, at, reason
+		})
 	};
 }
