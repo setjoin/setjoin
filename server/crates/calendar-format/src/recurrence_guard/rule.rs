@@ -5,7 +5,7 @@ use jiff::{
     civil::{Date, Weekday},
     SignedDuration, Span, Timestamp, ToSpan,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use Denial::*;
 
 const MAX_RULE_BYTES: usize = 4096;
@@ -237,7 +237,7 @@ impl Rule {
     pub(super) fn check(
         &self,
         start: &Start,
-        pending: &mut BTreeSet<Identity>,
+        mut visit: impl FnMut(Identity) -> Result<(), Denial>,
     ) -> Result<usize, Denial> {
         let anchor = start.wall.date();
         let (mut base, step) = self.first_period(anchor)?;
@@ -289,10 +289,10 @@ impl Rule {
                     if seen > MAX_OCCURRENCES {
                         return Err(LimitExceeded);
                     }
-                    pending.remove(&Identity {
+                    visit(Identity {
                         all_day: start.id.all_day,
                         at,
-                    });
+                    })?;
                     if self.count == Some(seen) {
                         return Ok(seen);
                     }

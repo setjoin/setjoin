@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 use jiff::{civil::Date, tz::Offset, Timestamp};
 
+pub mod ews_recurrence_canon;
 pub mod recurrence_guard;
 
 const ZERO_UNIX: i64 = -62_135_596_800;

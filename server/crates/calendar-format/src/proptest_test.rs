@@ -1,6 +1,7 @@
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
+use crate::ews_recurrence_canon::{from_ews, from_ical};
 use crate::recurrence_guard::{validate_recurrence, SeriesScope};
 use crate::{
     events_to_json, load_location, parse_component, parse_itip, parse_objects, split_and_parse,
@@ -41,10 +42,29 @@ proptest! {
             uid: "series",
         };
         let _ = validate_recurrence(Some(scope), scope, &raw);
+        let _ = from_ical(&raw, 32);
         let series = format!(
             "BEGIN:VEVENT\nUID:series\nDTSTART:20260302T090000Z\nRRULE:{text}\nEND:VEVENT\n"
         );
         let _ = validate_recurrence(Some(scope), scope, series.as_bytes());
+        let _ = from_ical(series.as_bytes(), 32);
+    }
+
+    #[test]
+    fn finite_series_round_trip_with_the_first_slot_excluded(
+        freq in prop_oneof![Just("DAILY"), Just("WEEKLY"), Just("MONTHLY"), Just("YEARLY")],
+        count in 2usize..=32,
+        interval in 1u8..=2,
+    ) {
+        let input = format!(
+            "BEGIN:VEVENT\nUID:series\nDTSTART:20260302T090000Z\n\
+             RRULE:FREQ={freq};COUNT={count};INTERVAL={interval}\n\
+             EXDATE:20260302T090000Z\nEND:VEVENT\n"
+        );
+        let series = from_ical(input.as_bytes(), count).expect("valid finite series");
+        prop_assert_eq!(series.occurrences.len(), count - 1);
+        prop_assert_eq!(from_ews(&series.ews, count), Ok(series.clone()));
+        prop_assert_eq!(from_ical(series.ical.as_bytes(), count), Ok(series));
     }
 
     #[test]
