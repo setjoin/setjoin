@@ -1,6 +1,8 @@
 //! Opt-in ActiveSync POST helper. The host authenticates the device and
 //! mailbox, serializes requests and commits staged state with mailbox effects.
 //! Never derive the device or the collection grant list from query parameters.
+//! The legacy host supplies an exclusive device snapshot and must omit DeviceId.
+//! Use EasDispatchService for live binding, durable keys and wipe receipts.
 //! A reset response advertises key zero. Recovery requires the host to call
 //! [`DeviceState::reset_sync_key`] explicitly for the affected scope.
 #![forbid(unsafe_code)]
@@ -11,6 +13,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
+use setjoin_http_wire::eas_provision as wire;
 use setjoin_http_wire::eas_sync::{
     DeviceState, Error, ItemOperation, PolicyKey, Provision, ProvisionResponse, RemoteWipe,
     SyncKey, SyncWindow, MAX_ITEM_OPERATIONS, MAX_WINDOW_SIZE, MIN_HEARTBEAT_SECONDS,
@@ -18,9 +21,12 @@ use setjoin_http_wire::eas_sync::{
 use setjoin_http_wire::wbxml::{self, Document, Element, Node};
 use setjoin_http_wire::{input, query, response::Body};
 
-const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
+pub(crate) const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
 const POLICY_TYPE: &str = "MS-EAS-Provisioning-WBXML";
 const MAX_PING_FOLDERS: usize = 100;
+pub(crate) const MAX_COMMAND_BYTES: usize = 8192;
+const MAX_HEADERS: usize = 64;
+const MAX_HEADER_BYTES: usize = 32 * 1024;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 type Result<T> = std::result::Result<T, StatusCode>;
@@ -98,78 +104,82 @@ impl EasHandler<'_> {
         device: &mut DeviceState,
         execute: impl FnOnce(MailboxCommand<'_>) -> Option<Vec<Node<'a>>>,
     ) -> Response<Body> {
-        let result = self.process(request, device, execute).await;
-        let (status, bytes) = match result {
-            Ok(bytes) => (StatusCode::OK, bytes),
-            Err(status) => (status, Vec::new()),
-        };
-        let mut response = Response::new(
-            Full::new(Bytes::from(bytes))
-                .map_err(|never| match never {})
-                .boxed(),
-        );
-        *response.status_mut() = status;
-        let headers = response.headers_mut();
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if status == StatusCode::OK {
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
-        } else if status == StatusCode::METHOD_NOT_ALLOWED {
-            headers.insert(ALLOW, HeaderValue::from_static("POST"));
-        }
-        response
+        self.handle_for_device(request, device, None, execute).await
+    }
+
+    pub(crate) async fn handle_for_device<'a>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        device: &mut DeviceState,
+        device_id: Option<&str>,
+        execute: impl FnOnce(MailboxCommand<'_>) -> Option<Vec<Node<'a>>>,
+    ) -> Response<Body> {
+        let result = self.process(request, device, device_id, execute).await;
+        response(result)
     }
 
     async fn process<'a>(
         &self,
         mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
         device: &mut DeviceState,
+        device_id: Option<&str>,
         execute: impl FnOnce(MailboxCommand<'_>) -> Option<Vec<Node<'a>>>,
     ) -> Result<Vec<u8>> {
         if !self.enabled {
             return Err(StatusCode::NOT_FOUND);
         }
-        let command = command(&request)?;
-        let wipe = device.remote_wipe();
-        let policy = match wipe {
+        let command = command(&request, device_id)?;
+        let execute = |op: MailboxCommand<'_>| execute(op).ok_or(StatusCode::SERVICE_UNAVAILABLE);
+        match device.remote_wipe() {
             RemoteWipe::Acked | RemoteWipe::Wiped => return Err(DENIED),
-            RemoteWipe::Pending => None,
-            RemoteWipe::None if command == PROVISION => None,
-            RemoteWipe::None => {
-                let key = PolicyKey(number(header(&request, "x-ms-policykey").ok_or(DENIED)?)?);
-                // Ping is a read-only policy check with a known valid interval.
-                // Reject stale keys before buffering up to 16 MiB of WBXML.
-                device.ping(key, MIN_HEARTBEAT_SECONDS).map_err(refusal)?;
-                Some(key)
-            }
-        };
-        let bytes = input::read_body(&mut request, wbxml::MAX_BODY_BYTES)
-            .await
-            .map_err(|status| {
-                if status == 413 {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                } else {
-                    BAD
+            RemoteWipe::Pending if command != PROVISION => return Err(DENIED),
+            _ => {}
+        }
+        if command == PROVISION {
+            let supplied = policy_header(&request)?;
+            let bytes = read_body(&mut request, wire::MAX_PROVISION_BYTES).await?;
+            let action = match wire::Request::decode(&bytes) {
+                Ok(action) => action,
+                Err(wire::Error::InvalidPolicyKey) => {
+                    return policy_status(PROVISION, PolicyStatus::InvalidKey)
                 }
-            })?;
+                Err(_) => return Err(BAD),
+            };
+            // DeviceState has no delivery receipt. Only the bound dispatcher
+            // can consume a wipe ACK, even if a client sends it as its first POST.
+            let action = match (device.remote_wipe(), action) {
+                (RemoteWipe::Pending, _) => Provision::RequestPolicy,
+                (_, wire::Request::RequestPolicy) => {
+                    if supplied.is_some_and(|key| device.ping(key, MIN_HEARTBEAT_SECONDS).is_err())
+                    {
+                        return policy_status(PROVISION, PolicyStatus::InvalidKey);
+                    }
+                    Provision::RequestPolicy
+                }
+                (_, wire::Request::AckPolicy(key, wire::PolicyStatus::Applied)) => {
+                    if supplied.is_some_and(|header| header != key) {
+                        return policy_status(PROVISION, PolicyStatus::InvalidKey);
+                    }
+                    Provision::AckPolicy(key)
+                }
+                _ => return Err(BAD),
+            };
+            return provision(device, action, execute);
+        }
+        let Some(policy) = policy_header(&request)? else {
+            return policy_status(command, PolicyStatus::NotProvisioned);
+        };
+        if let Err(error) = device.ping(policy, MIN_HEARTBEAT_SECONDS) {
+            if error == Error::InvalidPolicyKey {
+                return policy_status(command, PolicyStatus::InvalidKey);
+            }
+            return Err(refusal(error));
+        }
+        let bytes = read_body(&mut request, MAX_COMMAND_BYTES).await?;
         let doc = wbxml::decode(&bytes).map_err(|_| BAD)?;
         if tag(&doc.root) != command {
             return Err(BAD);
         }
-        let execute = |op: MailboxCommand<'_>| execute(op).ok_or(StatusCode::SERVICE_UNAVAILABLE);
-        let Some(policy) = policy else {
-            // Only an explicit, successful Provision acknowledgement can
-            // consume a pending wipe. Preempt even an outstanding offer.
-            let action = if wipe != RemoteWipe::Pending {
-                provision_request(&doc)?
-            } else if command == PROVISION
-                && provision_request(&doc) == Ok(Provision::AckRemoteWipe)
-            {
-                Provision::AckRemoteWipe
-            } else {
-                Provision::RequestPolicy
-            };
-            return provision(device, action, execute);
-        };
         match command {
             FOLDER_SYNC | SYNC => self.sync(device, policy, &doc, execute),
             PING => self.ping(device, policy, &doc, execute),
@@ -330,15 +340,123 @@ impl EasHandler<'_> {
     }
 }
 
-fn header<'a, B>(request: &'a Request<B>, name: &str) -> Option<&'a str> {
+pub(crate) fn response(result: Result<Vec<u8>>) -> Response<Body> {
+    let (status, bytes) = match result {
+        Ok(bytes) => (StatusCode::OK, bytes),
+        Err(status) => (status, Vec::new()),
+    };
+    let mut response = Response::new(
+        Full::new(Bytes::from(bytes))
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if status == StatusCode::OK {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
+    } else if status == StatusCode::METHOD_NOT_ALLOWED {
+        headers.insert(ALLOW, HeaderValue::from_static("POST"));
+    }
+    response
+}
+
+pub(crate) fn bounds<B>(request: &Request<B>) -> Result<()> {
+    if request.uri().query().is_some_and(|q| q.len() > 4096) {
+        return Err(StatusCode::URI_TOO_LONG);
+    }
+    let headers = request.headers();
+    let mut remaining = MAX_HEADER_BYTES;
+    if headers.len() > MAX_HEADERS {
+        return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
+    for (name, value) in headers {
+        if value.len() > 8192 {
+            return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+        }
+        remaining = remaining
+            .checked_sub(name.as_str().len() + value.len())
+            .ok_or(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn read_body(
+    request: &mut Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let declared = if request.headers().contains_key("content-length") {
+        let len = number::<u64>(header(request, "content-length").ok_or(BAD)?)?;
+        if len > limit as u64 {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Some(len)
+    } else {
+        None
+    };
+    let bytes = input::read_body(request, limit)
+        .await
+        .map_err(|code| match code {
+            413 => StatusCode::PAYLOAD_TOO_LARGE,
+            _ => BAD,
+        })?;
+    if declared.is_some_and(|len| len != bytes.len() as u64) {
+        return Err(BAD);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn header<'a, B>(request: &'a Request<B>, name: &str) -> Option<&'a str> {
     let mut values = request.headers().get_all(name).iter();
     let value = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(value)
 }
 
-fn command<B>(request: &Request<B>) -> Result<Tag> {
+pub(crate) fn policy_header<B>(request: &Request<B>) -> Result<Option<PolicyKey>> {
+    if !request.headers().contains_key("x-ms-policykey") {
+        return Ok(None);
+    }
+    match header(request, "x-ms-policykey").ok_or(DENIED)? {
+        "0" => Ok(None),
+        key => wire::parse_policy_key(key).map(Some).map_err(|_| BAD),
+    }
+}
+
+// MS-ASCMD common statuses use the requested command's page and Status token.
+#[derive(Clone, Copy)]
+pub(crate) enum PolicyStatus {
+    NotProvisioned,
+    Refresh,
+    InvalidKey,
+}
+
+pub(crate) fn policy_status(root: Tag, status: PolicyStatus) -> Result<Vec<u8>> {
+    let code = match status {
+        PolicyStatus::NotProvisioned => "142",
+        PolicyStatus::Refresh => "143",
+        PolicyStatus::InvalidKey => "144",
+    };
+    let token = match root.0 {
+        0 => SYNC_STATUS.1,
+        7 => FOLDER_STATUS.1,
+        8 | 14 => 0x0b,
+        13 => PING_STATUS.1,
+        15 => 0x0c,
+        18 => 0x06,
+        20 => 0x0d,
+        21 => 0x12,
+        _ => return Err(DENIED),
+    };
+    encode(root, vec![value((root.0, token), code)])
+}
+
+fn command<B>(request: &Request<B>, device_id: Option<&str>) -> Result<Tag> {
     if request.method() != Method::POST {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    bounds(request)?;
+    if request.headers().contains_key("content-encoding") {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     if !matches!(
         header(request, "ms-asprotocolversion"),
@@ -350,13 +468,26 @@ fn command<B>(request: &Request<B>) -> Result<Tag> {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     let (pairs, malformed) = query::parse_query(request.uri().query());
-    let mut commands = pairs
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("Cmd"));
-    let (name, cmd) = commands.next().ok_or(BAD)?;
-    if malformed || name != "Cmd" || commands.next().is_some() {
+    let mut seen = HashSet::new();
+    for (name, value) in &pairs {
+        if !matches!(name.as_str(), "User" | "DeviceId" | "DeviceType" | "Cmd")
+            || value.is_empty()
+            || value.chars().any(char::is_control)
+            || !seen.insert(name.as_str())
+        {
+            return Err(BAD);
+        }
+        if name == "DeviceId" && Some(value.as_str()) != device_id {
+            return Err(DENIED);
+        }
+    }
+    if device_id.is_some() && !seen.contains("DeviceId") {
+        return Err(DENIED);
+    }
+    if malformed {
         return Err(BAD);
     }
+    let (_, cmd) = pairs.iter().find(|(name, _)| name == "Cmd").ok_or(BAD)?;
     match cmd.as_str() {
         "FolderSync" => Ok(FOLDER_SYNC),
         "Sync" => Ok(SYNC),
@@ -375,41 +506,16 @@ fn refusal(error: Error) -> StatusCode {
     }
 }
 
-fn provision_request(doc: &Document<'_>) -> Result<Provision> {
-    let [policies, wipe] = fields(&doc.root, [POLICIES, REMOTE_WIPE])?;
-    match (policies, wipe) {
-        (None, Some(wipe)) => {
-            let [status] = fields(wipe, [PROVISION_STATUS])?;
-            if text(doc, status)? != "1" {
-                return Err(BAD);
-            }
-            Ok(Provision::AckRemoteWipe)
-        }
-        (Some(policies), None) => {
-            let policy = only(policies, POLICY)?;
-            let [kind, key, status] = fields(policy, [TYPE, POLICY_KEY, PROVISION_STATUS])?;
-            if text(doc, kind)? != POLICY_TYPE {
-                return Err(BAD);
-            }
-            match (key, status) {
-                (None, None) => Ok(Provision::RequestPolicy),
-                (Some(_), Some(_)) if text(doc, status)? == "1" => {
-                    Ok(Provision::AckPolicy(PolicyKey(number(text(doc, key)?)?)))
-                }
-                _ => Err(BAD),
-            }
-        }
-        _ => Err(BAD),
-    }
-}
-
 fn provision<'a>(
     device: &mut DeviceState,
     action: Provision,
     execute: impl FnOnce(MailboxCommand<'_>) -> Result<Vec<Node<'a>>>,
 ) -> Result<Vec<u8>> {
     let mut staged = device.clone();
-    let response = staged.provision(action).map_err(refusal)?;
+    let response = match staged.provision(action) {
+        Err(Error::InvalidPolicyKey) => return policy_status(PROVISION, PolicyStatus::InvalidKey),
+        result => result.map_err(refusal)?,
+    };
     let mut reply = vec![value(PROVISION_STATUS, "1")];
     let key;
     match response {
@@ -432,6 +538,9 @@ fn provision<'a>(
         }
     }
     let bytes = encode(PROVISION, reply)?;
+    if bytes.len() > wire::MAX_PROVISION_BYTES {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     *device = staged;
     Ok(bytes)
 }
@@ -520,8 +629,36 @@ fn encode((page, tag): Tag, children: Vec<Node<'_>>) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+pub(crate) fn unread(
+    request: Request<Full<Bytes>>,
+) -> Request<impl hyper::body::Body<Data = Bytes> + Unpin> {
+    struct Probe {
+        polled: bool,
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            assert!(!self.polled, "body polled before admission");
+        }
+    }
+    impl hyper::body::Body for Probe {
+        type Data = Bytes;
+        type Error = ();
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, ()>>> {
+            self.polled = true;
+            std::task::Poll::Ready(None)
+        }
+    }
+    request.map(|_| Probe { polled: false })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    type TestResult<T = ()> = std::result::Result<T, String>;
 
     const ON: EasHandler<'static> = EasHandler {
         enabled: true,
@@ -530,47 +667,56 @@ mod tests {
 
     type RequestBody = Request<Full<Bytes>>;
 
-    fn request(cmd: &str, bytes: impl Into<Bytes>) -> RequestBody {
+    fn request(cmd: &str, bytes: impl Into<Bytes>) -> TestResult<RequestBody> {
         Request::post(format!("/Microsoft-Server-ActiveSync?Cmd={cmd}"))
             .header("MS-ASProtocolVersion", "16.1")
             .header(CONTENT_TYPE, MEDIA_TYPE)
             .header("X-MS-PolicyKey", "2")
             .body(Full::new(bytes.into()))
-            .unwrap()
+            .map_err(|e| e.to_string())
     }
 
     fn active() -> DeviceState {
         let mut device = DeviceState::default();
-        device.provision(Provision::RequestPolicy).unwrap();
-        device
-            .provision(Provision::AckPolicy(PolicyKey(1)))
-            .unwrap();
+        assert_eq!(
+            device.provision(Provision::RequestPolicy),
+            Ok(ProvisionResponse::PolicyOffer(PolicyKey(1)))
+        );
+        assert_eq!(
+            device.provision(Provision::AckPolicy(PolicyKey(1))),
+            Ok(ProvisionResponse::Provisioned(PolicyKey(2)))
+        );
         device
     }
 
-    fn unexpected(op: MailboxCommand<'_>) -> Option<Vec<Node<'static>>> {
-        panic!("unexpected mailbox operation {op:?}");
+    fn unexpected(_op: MailboxCommand<'_>) -> Option<Vec<Node<'static>>> {
+        None
     }
 
-    async fn check(response: Response<Body>, status: u16) -> Bytes {
+    async fn check(response: Response<Body>, status: u16) -> TestResult<Bytes> {
         assert_eq!(response.status(), status);
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         if status == 200 {
             assert_eq!(response.headers()[CONTENT_TYPE], MEDIA_TYPE);
         }
-        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .to_bytes();
         if status == 200 {
-            wbxml::decode(&body).unwrap();
+            assert!(wbxml::decode(&body).is_ok());
         } else {
             assert!(body.is_empty());
         }
-        body
+        Ok(body)
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn off_precedes_all_validation_and_wipe() {
+    async fn off_precedes_all_validation_and_wipe() -> TestResult {
         let mut device = active();
-        device.request_wipe().unwrap();
+        assert_eq!(device.request_wipe(), Ok(()));
         let bad = Request::new(Full::new(Bytes::new()));
         check(
             EasHandler::default()
@@ -578,7 +724,7 @@ mod tests {
                 .await,
             404,
         )
-        .await;
+        .await?;
         let response = ON
             .handle(
                 Request::new(Full::new(Bytes::new())),
@@ -587,11 +733,12 @@ mod tests {
             )
             .await;
         assert_eq!(response.headers()[ALLOW], "POST");
-        check(response, 405).await;
+        check(response, 405).await?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn rejects_ambiguous_headers_commands_and_bad_documents() {
+    async fn rejects_ambiguous_headers_commands_and_bad_documents() -> TestResult {
         let mut device = active();
         let ping = || request("Ping", &b"\x03\x01\x6a\0\0\x0d\x45\x48\x0360\0\x01\x01"[..]);
         for (name, bad, status) in [
@@ -600,21 +747,27 @@ mod tests {
             ("x-ms-policykey", "1", 403),
         ] {
             for mode in 0..3 {
-                let mut req = ping();
+                let mut req = ping()?;
                 let headers = req.headers_mut();
-                let original = headers.remove(name).unwrap();
+                let original = headers.remove(name).ok_or("missing fixture header")?;
                 if mode == 1 {
                     headers.insert(name, HeaderValue::from_static(bad));
                 } else if mode == 2 {
                     headers.append(name, original.clone());
                     headers.append(name, original);
                 }
-                check(ON.handle(req, &mut device, unexpected).await, status).await;
+                let status = if name == "x-ms-policykey" && mode != 2 {
+                    200
+                } else {
+                    status
+                };
+                check(ON.handle(req, &mut device, unexpected).await, status).await?;
             }
         }
         for cmd in ["", "SendMail", "Ping&%43md=Ping", "Ping&bad=%zz", "Sync"] {
-            let req = request(cmd, Bytes::new()).map(|_| ping().into_body());
-            check(ON.handle(req, &mut device, unexpected).await, 400).await;
+            let body = ping()?.into_body();
+            let req = request(cmd, Bytes::new())?.map(|_| body);
+            check(ON.handle(req, &mut device, unexpected).await, 400).await?;
         }
         for bytes in [
             vec![],
@@ -622,108 +775,93 @@ mod tests {
             vec![3, 1, 106, 0, 0, 13, 5, 5],
         ] {
             check(
-                ON.handle(request("Ping", bytes), &mut device, unexpected)
+                ON.handle(request("Ping", bytes)?, &mut device, unexpected)
                     .await,
                 400,
             )
-            .await;
+            .await?;
         }
-        let oversized = request("Ping", vec![0; wbxml::MAX_BODY_BYTES + 1]);
-        check(ON.handle(oversized, &mut device, unexpected).await, 413).await;
+        let oversized = request("Ping", vec![0; MAX_COMMAND_BYTES + 1])?;
+        check(ON.handle(oversized, &mut device, unexpected).await, 413).await?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn blocked_devices_and_invalid_policy_headers_never_poll_the_body() {
-        let unread = |cmd: &str| {
-            request(cmd, "unread")
-                .map(|body| body.inspect_frame(|_| panic!("rejected request polled its body")))
-        };
+    async fn blocked_devices_and_invalid_policy_headers_never_poll_the_body() -> TestResult {
+        let unread = |cmd: &str| request(cmd, "unread").map(super::unread);
         let mut device = active();
         for (keys, status) in [
-            (vec![], 403),
+            (vec![], 200),
             (vec!["2", "2"], 403),
-            (vec!["1"], 403),
+            (vec!["1"], 200),
             (vec!["+2"], 400),
             (vec!["4294967296"], 400),
         ] {
-            let mut req = unread("Sync");
+            let mut req = unread("Sync")?;
             req.headers_mut().remove("x-ms-policykey");
             for key in keys {
                 req.headers_mut()
                     .append("x-ms-policykey", HeaderValue::from_static(key));
             }
-            check(ON.handle(req, &mut device, unexpected).await, status).await;
+            check(ON.handle(req, &mut device, unexpected).await, status).await?;
         }
 
-        device.request_wipe().unwrap();
-        device.provision(Provision::AckRemoteWipe).unwrap();
+        assert_eq!(device.request_wipe(), Ok(()));
+        assert_eq!(
+            device.provision(Provision::AckRemoteWipe),
+            Ok(ProvisionResponse::WipeAcked)
+        );
         check(
-            ON.handle(unread("Provision"), &mut device, unexpected)
+            ON.handle(unread("Provision")?, &mut device, unexpected)
                 .await,
             403,
         )
-        .await;
-        device.complete_wipe().unwrap();
+        .await?;
+        assert_eq!(device.complete_wipe(), Ok(()));
         check(
-            ON.handle(unread("Provision"), &mut device, unexpected)
+            ON.handle(unread("Provision")?, &mut device, unexpected)
                 .await,
             403,
         )
-        .await;
+        .await?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn wipe_preempts_all_commands_until_exact_ack_then_blocks() {
+    async fn legacy_helper_cannot_consume_an_untracked_wipe_receipt() -> TestResult {
         let mut device = active();
-        device.request_wipe().unwrap();
-        for (cmd, page, token) in [
-            ("Sync", 0, 5),
-            ("FolderSync", 7, 0x16),
-            ("Ping", 13, 5),
-            ("Provision", 14, 5),
-            ("ItemOperations", 20, 5),
-        ] {
-            let mut req = request(cmd, vec![3, 1, 106, 0, 0, page, token]);
-            req.headers_mut().remove("x-ms-policykey");
-            let reply = check(ON.handle(req, &mut device, unexpected).await, 200).await;
+        assert_eq!(device.request_wipe(), Ok(()));
+        for cmd in ["Sync", "FolderSync", "Ping", "ItemOperations"] {
+            let req = super::unread(request(cmd, "")?);
+            check(ON.handle(req, &mut device, unexpected).await, 403).await?;
+        }
+        for success in [true, false, true] {
+            let bytes = wire::Request::AckRemoteWipe { success }
+                .encode()
+                .map_err(|e| format!("{e:?}"))?;
+            let reply = ON
+                .handle(request("Provision", bytes)?, &mut device, unexpected)
+                .await;
             assert_eq!(
-                &reply[..],
-                &[3, 1, 106, 0, 0, 14, 0x45, 0x4b, 3, b'1', 0, 1, 12, 1]
+                wire::Response::decode(&check(reply, 200).await?),
+                Ok(wire::Response::RemoteWipe)
             );
             assert_eq!(device.remote_wipe(), RemoteWipe::Pending);
         }
-        for (status, state) in [("2", RemoteWipe::Pending), ("1", RemoteWipe::Acked)] {
-            let ack = encode(
-                PROVISION,
-                vec![node(REMOTE_WIPE, vec![value(PROVISION_STATUS, status)])],
-            )
-            .unwrap();
-            let reply = check(
-                ON.handle(request("Provision", ack), &mut device, unexpected)
-                    .await,
-                200,
-            )
-            .await;
-            assert_eq!(device.remote_wipe(), state);
-            assert_eq!(reply.contains(&12), state == RemoteWipe::Pending);
-        }
-        let req = || request("Provision", vec![3, 1, 106, 0, 0, 14, 5]);
-        check(ON.handle(req(), &mut device, unexpected).await, 403).await;
-        device.complete_wipe().unwrap();
-        check(ON.handle(req(), &mut device, unexpected).await, 403).await;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn policy_offer_and_ack_issue_distinct_keys() {
+    async fn policy_offer_and_ack_issue_distinct_keys() -> TestResult {
         let mut device = DeviceState::default();
         for (ack, expected) in [(false, "1"), (true, "2")] {
             let mut fields = vec![value(TYPE, POLICY_TYPE)];
             if ack {
                 fields.extend([value(POLICY_KEY, "1"), value(PROVISION_STATUS, "1")]);
             }
-            let bytes =
-                encode(PROVISION, vec![node(POLICIES, vec![node(POLICY, fields)])]).unwrap();
-            let mut req = request("Provision", bytes);
+            let bytes = encode(PROVISION, vec![node(POLICIES, vec![node(POLICY, fields)])])
+                .map_err(|e| format!("{e:?}"))?;
+            let mut req = request("Provision", bytes)?;
             req.headers_mut().remove("x-ms-policykey");
             let response = ON
                 .handle(req, &mut device, |op| {
@@ -731,19 +869,23 @@ mod tests {
                     Some(vec![])
                 })
                 .await;
-            let body = check(response, 200).await;
-            let doc = wbxml::decode(&body).unwrap();
-            let [_, policies] = super::fields(&doc.root, [PROVISION_STATUS, POLICIES]).unwrap();
-            let policy = only(policies.unwrap(), POLICY).unwrap();
+            let body = check(response, 200).await?;
+            let doc = wbxml::decode(&body).map_err(|e| format!("{e:?}"))?;
+            let [_, policies] = super::fields(&doc.root, [PROVISION_STATUS, POLICIES])
+                .map_err(|e| format!("{e:?}"))?;
+            let policy =
+                only(policies.ok_or("missing policies")?, POLICY).map_err(|e| format!("{e:?}"))?;
             let [_, _, key, data] =
-                super::fields(policy, [TYPE, PROVISION_STATUS, POLICY_KEY, DATA]).unwrap();
+                super::fields(policy, [TYPE, PROVISION_STATUS, POLICY_KEY, DATA])
+                    .map_err(|e| format!("{e:?}"))?;
             assert_eq!(text(&doc, key), Ok(expected));
             assert_eq!(data.is_some(), !ack);
         }
         assert_eq!(device.ping(PolicyKey(2), 60), Ok(60));
+        Ok(())
     }
 
-    fn sync(id: &str, key: &str) -> RequestBody {
+    fn sync(id: &str, key: &str) -> TestResult<RequestBody> {
         let collection = node(
             COLLECTION,
             vec![
@@ -754,12 +896,13 @@ mod tests {
         );
         request(
             "Sync",
-            encode(SYNC, vec![node(COLLECTIONS, vec![collection])]).unwrap(),
+            encode(SYNC, vec![node(COLLECTIONS, vec![collection])])
+                .map_err(|e| format!("{e:?}"))?,
         )
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn rejects_ambiguous_sync_fields_and_unhandled_writes_before_advancing() {
+    async fn rejects_ambiguous_sync_fields_and_unhandled_writes_before_advancing() -> TestResult {
         let mut device = active();
         for extra in [
             value(SYNC_KEY, "0"),
@@ -770,57 +913,64 @@ mod tests {
                 COLLECTION,
                 vec![value(SYNC_KEY, "0"), value(COLLECTION_ID, "inbox"), extra],
             );
-            let bytes = encode(SYNC, vec![node(COLLECTIONS, vec![collection])]).unwrap();
+            let bytes = encode(SYNC, vec![node(COLLECTIONS, vec![collection])])
+                .map_err(|e| format!("{e:?}"))?;
             check(
-                ON.handle(request("Sync", bytes), &mut device, unexpected)
+                ON.handle(request("Sync", bytes)?, &mut device, unexpected)
                     .await,
                 400,
             )
-            .await;
+            .await?;
         }
         assert!(device.sync(PolicyKey(2), "inbox", SyncKey(0), 1).is_ok());
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sync_stages_advances_and_refuses_unauthorized_or_stale_keys() {
+    async fn sync_stages_advances_and_refuses_unauthorized_or_stale_keys() -> TestResult {
         let mut device = active();
-        for (req, status) in [(sync("other", "0"), 403), (sync("inbox", "+1"), 400)] {
-            check(ON.handle(req, &mut device, unexpected).await, status).await;
+        for (req, status) in [(sync("other", "0")?, 403), (sync("inbox", "+1")?, 400)] {
+            check(ON.handle(req, &mut device, unexpected).await, status).await?;
         }
         let req = || sync("inbox", "0");
-        check(ON.handle(req(), &mut device, |_| None).await, 503).await;
+        check(ON.handle(req()?, &mut device, |_| None).await, 503).await?;
         check(
-            ON.handle(req(), &mut device, |_| Some(vec![node((0, 1), vec![])]))
+            ON.handle(req()?, &mut device, |_| Some(vec![node((0, 1), vec![])]))
                 .await,
             500,
         )
-        .await;
+        .await?;
         let success = ON
-            .handle(req(), &mut device, |op| {
+            .handle(req()?, &mut device, |op| {
                 let MailboxCommand::Sync { window, .. } = op else {
-                    panic!()
+                    return None;
                 };
                 assert_eq!(window.window_size, MAX_WINDOW_SIZE);
                 assert_eq!(window.sync_key, SyncKey(1));
                 Some(vec![])
             })
             .await;
-        let stale = ON.handle(req(), &mut device, unexpected).await;
+        let stale = ON.handle(req()?, &mut device, unexpected).await;
         for (response, expected_key, expected_status) in [(success, "1", "1"), (stale, "0", "3")] {
-            let bytes = check(response, 200).await;
-            let doc = wbxml::decode(&bytes).unwrap();
-            let collection = only(only(&doc.root, COLLECTIONS).unwrap(), COLLECTION).unwrap();
-            let [key, id, status] =
-                fields(collection, [SYNC_KEY, COLLECTION_ID, SYNC_STATUS]).unwrap();
+            let bytes = check(response, 200).await?;
+            let doc = wbxml::decode(&bytes).map_err(|e| format!("{e:?}"))?;
+            let collection = only(
+                only(&doc.root, COLLECTIONS).map_err(|e| format!("{e:?}"))?,
+                COLLECTION,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let [key, id, status] = fields(collection, [SYNC_KEY, COLLECTION_ID, SYNC_STATUS])
+                .map_err(|e| format!("{e:?}"))?;
             assert_eq!(text(&doc, key), Ok(expected_key));
             assert_eq!(text(&doc, id), Ok("inbox"));
             assert_eq!(text(&doc, status), Ok(expected_status));
         }
         assert!(device.sync(PolicyKey(2), "inbox", SyncKey(1), 1).is_ok());
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn folder_sync_uses_its_own_key_and_reset_status() {
+    async fn folder_sync_uses_its_own_key_and_reset_status() -> TestResult {
         let mut device = active();
         let req = || {
             request(
@@ -829,7 +979,7 @@ mod tests {
             )
         };
         let response = ON
-            .handle(req(), &mut device, |op| {
+            .handle(req()?, &mut device, |op| {
                 assert!(matches!(
                     op,
                     MailboxCommand::FolderSync {
@@ -840,17 +990,18 @@ mod tests {
                 Some(vec![node((7, 14), vec![value((7, 23), "0")])])
             })
             .await;
-        check(response, 200).await;
-        let bytes = check(ON.handle(req(), &mut device, unexpected).await, 200).await;
+        check(response, 200).await?;
+        let bytes = check(ON.handle(req()?, &mut device, unexpected).await, 200).await?;
         assert_eq!(
             &bytes[..],
             &[3, 1, 106, 0, 0, 7, 0x56, 0x4c, 3, b'9', 0, 1, 0x52, 3, b'0', 0, 1, 1]
         );
         assert_eq!(device.folder_sync(PolicyKey(2), SyncKey(1)), Ok(SyncKey(2)));
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn ping_bounds_raw_folders_and_dispatches_authorized_ids_once_in_order() {
+    async fn ping_bounds_raw_folders_and_dispatches_authorized_ids_once_in_order() -> TestResult {
         let mut device = active();
         let handler = EasHandler {
             enabled: true,
@@ -858,7 +1009,8 @@ mod tests {
         };
         let folder = |id| node(FOLDER, vec![value(ID, id), value(CLASS, "Email")]);
         let ping = |folders| {
-            let body = encode(PING, vec![value(HEARTBEAT, "60"), node(FOLDERS, folders)]).unwrap();
+            let body = encode(PING, vec![value(HEARTBEAT, "60"), node(FOLDERS, folders)])
+                .map_err(|e| format!("{e:?}"))?;
             request("Ping", body)
         };
         for (folders, status) in [
@@ -871,37 +1023,45 @@ mod tests {
             ),
         ] {
             check(
-                handler.handle(ping(folders), &mut device, unexpected).await,
+                handler
+                    .handle(ping(folders)?, &mut device, unexpected)
+                    .await,
                 status,
             )
-            .await;
+            .await?;
         }
 
         let mut folders = vec![folder("sent"), folder("inbox")];
         folders.resize(MAX_PING_FOLDERS, folder("sent"));
         let reply = handler
-            .handle(ping(folders), &mut device, |op| {
+            .handle(ping(folders)?, &mut device, |op| {
                 let MailboxCommand::Ping { folders, .. } = op else {
-                    panic!("expected Ping");
+                    return None;
                 };
                 assert_eq!(folders, ["sent", "inbox"]);
                 Some(vec![value(PING_STATUS, "1")])
             })
             .await;
-        check(reply, 200).await;
+        check(reply, 200).await?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn ping_returns_retry_interval_or_delegates_wait() {
+    async fn ping_returns_retry_interval_or_delegates_wait() -> TestResult {
         let mut device = active();
-        let req = |s| request("Ping", encode(PING, vec![value(HEARTBEAT, s)]).unwrap());
-        let bytes = check(ON.handle(req("1"), &mut device, unexpected).await, 200).await;
+        let req = |s| {
+            request(
+                "Ping",
+                encode(PING, vec![value(HEARTBEAT, s)]).map_err(|e| format!("{e:?}"))?,
+            )
+        };
+        let bytes = check(ON.handle(req("1")?, &mut device, unexpected).await, 200).await?;
         assert_eq!(
             &bytes[..],
             &[3, 1, 106, 0, 0, 13, 0x45, 0x47, 3, b'5', 0, 1, 0x48, 3, b'6', b'0', 0, 1, 1]
         );
         let response = ON
-            .handle(req("60"), &mut device, |op| {
+            .handle(req("60")?, &mut device, |op| {
                 assert!(matches!(
                     op,
                     MailboxCommand::Ping {
@@ -912,11 +1072,12 @@ mod tests {
                 Some(vec![value(PING_STATUS, "1")])
             })
             .await;
-        check(response, 200).await;
+        check(response, 200).await?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn validates_whole_item_batch_before_fetching() {
+    async fn validates_whole_item_batch_before_fetching() -> TestResult {
         let mut device = active();
         let item = node(
             FETCH,
@@ -930,18 +1091,23 @@ mod tests {
             FETCH,
             vec![value(STORE, "Mailbox"), value(FILE_REFERENCE, "part")],
         );
-        let req = |items| request("ItemOperations", encode(ITEM_OPERATIONS, items).unwrap());
+        let req = |items| {
+            request(
+                "ItemOperations",
+                encode(ITEM_OPERATIONS, items).map_err(|e| format!("{e:?}"))?,
+            )
+        };
         for invalid in [
             vec![],
             vec![item.clone(), node(FETCH, vec![])],
             vec![item.clone(); MAX_ITEM_OPERATIONS + 1],
         ] {
-            check(ON.handle(req(invalid), &mut device, unexpected).await, 400).await;
+            check(ON.handle(req(invalid)?, &mut device, unexpected).await, 400).await?;
         }
         let response = ON
-            .handle(req(vec![item, attachment]), &mut device, |op| {
+            .handle(req(vec![item, attachment])?, &mut device, |op| {
                 let MailboxCommand::ItemOperations(batch) = op else {
-                    panic!()
+                    return None;
                 };
                 assert_eq!(
                     batch,
@@ -958,6 +1124,7 @@ mod tests {
                 Some(vec![value((20, 13), "1")])
             })
             .await;
-        check(response, 200).await;
+        check(response, 200).await?;
+        Ok(())
     }
 }
