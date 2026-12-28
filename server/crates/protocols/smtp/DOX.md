@@ -76,6 +76,25 @@ storage. Opaque body bytes remain intact. Text that cannot be decoded supplies
 no index value. The raw reference hash and byte count derive from the actual
 stored message, including any authorized rewrites.
 
+## Exchange accepted domains (EX13-17 Stage B, #1565)
+
+[AcceptedDomainsRouter](src/accepted_domains_router.rs) checks one recipient
+against a complete [accepted-domain policy](src/accepted_domains.rs) snapshot.
+Pass the authenticated tenant and its directory result. Defer directory errors.
+Exact names beat wildcard suffixes. A wildcard requires at least one extra
+label. A disabled or ambiguous winning rule prevents fallback. Authoritative
+domains reject unknown recipients. Internal relay delivers locally on a hit
+and uses the bound smart host on a miss. External relay always uses the bound
+outbound connector and requires its target and socket IP in the resolved MX set.
+
+Before each relay send, including session reuse, supply the trusted inbound
+peer, complete unfolded headers before stripping, relay history, local addresses
+and actual TLS session. The router reserves a hop, rejects Received cycles and
+self-referential MX answers including backups, and verifies the connector's
+TLS floor, CA chain verdict, revocation status, SAN and leaf pin. Rejection
+allows no plaintext retry. The module performs no I/O. Callers retain sender
+authorization and header stripping. Listener relay policy is unchanged.
+
 ## Commit and side effects
 
 Write raw objects before the reducer transaction. Resolve user and mailbox
