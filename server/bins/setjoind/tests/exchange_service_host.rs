@@ -8,6 +8,8 @@ mod exchange_auth;
 mod exchange_nspi;
 #[path = "exchange_tls.rs"]
 mod exchange_tls;
+#[path = "mapi_gateway.rs"]
+mod mapi_gateway;
 
 use super::*;
 use crate::{Config, Gateway, RouteTable};
@@ -702,6 +704,13 @@ impl ServiceHost for Host {
             assert!(live_scope == scope());
             let reply = match op {
                 mapi::Operation::Directory(input) => return exchange_nspi::reply(input),
+                mapi::Operation::Connect(mapi_http::Request::Connect {
+                    default_code_page: 65001,
+                    ..
+                }) => return Ok(mapi_gateway::connect()),
+                mapi::Operation::Execute {
+                    requests, handles, ..
+                } => return mapi_gateway::logon(requests, handles),
                 mapi::Operation::Connect(_) => mapi_http::Response::Connect {
                     error_code: 0,
                     polls_max: 1,

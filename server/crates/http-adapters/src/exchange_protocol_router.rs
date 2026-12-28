@@ -209,6 +209,21 @@ pub trait ProtocolHost {
         Box::pin(ready(Err(mapi_http::Error::UnsupportedRequestType)))
     }
 
+    /// Retained Execute hosts supply a transport and typed backend operations.
+    /// Byte-only hosts have no authority to retire other incoming handles.
+    fn mapi_execute_binding(&self) -> Option<(AuthorityKey, mapi::MapiBinding<'_>)> {
+        None
+    }
+
+    fn execute_mapi<'a>(
+        &'a self,
+        _principal: &'a MailboxPrincipal,
+        _scope: mapi::Scope<'a>,
+        _operation: mapi::Operation<'a>,
+    ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
+        Box::pin(ready(Err(mapi::DispatchError::Forbidden)))
+    }
+
     /// NSPI uses the transport's directory binding and live address book policy.
     fn nspi(&self) -> Option<(AuthorityKey, mapi::MapiBinding<'_>)> {
         None
@@ -442,6 +457,30 @@ impl ExchangeProtocolRouter {
                             host.execute_nspi(p, scope, input).await
                         })
                         .await;
+                }
+                if protocol == ExchangeProtocol::MapiHttp
+                    && request
+                        .headers()
+                        .get("x-requesttype")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|kind| kind.trim_ascii() == "Execute")
+                {
+                    if let Some((current, binding)) = host.mapi_execute_binding() {
+                        if key.check_current(current).is_err()
+                            || binding.scope.context.tenant_id() != tenant
+                        {
+                            return deny(StatusCode::UNAUTHORIZED);
+                        }
+                        return MapiHttpHandler { enabled: true }
+                            .handle_execute(
+                                request,
+                                principal,
+                                current,
+                                binding,
+                                async |p, scope, op| host.execute_mapi(p, scope, op).await,
+                            )
+                            .await;
+                    }
                 }
                 mailbox = Some(principal);
             }

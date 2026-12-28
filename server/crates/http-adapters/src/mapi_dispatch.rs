@@ -3,7 +3,10 @@
 //! OAB and server-local checkpoints have separate admission and framing.
 #![forbid(unsafe_code)]
 
-use crate::{mapi_emsmdb_adapter as emsmdb, mapi_ics_sync_adapter as ics, Body};
+use crate::{
+    mapi_emsmdb_adapter as emsmdb, mapi_http_handler::ReplyCheck, mapi_ics_sync_adapter as ics,
+    Body,
+};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::{header, header::HeaderValue, Request, Response, StatusCode};
@@ -56,6 +59,64 @@ impl MapiBinding<'_> {
         MapiDispatchService { enabled: true }
             .dispatch(request, async move |_| Some(admission), execute)
             .await
+    }
+
+    /// Keep the owner locked while validating the actual adapter output.
+    /// Cancellation and malformed replies drop all staged additions and keep
+    /// old leases alive. Revocation always wins, even on a failed dispatch.
+    pub(crate) async fn dispatch_execute(
+        self,
+        request: Request<Body>,
+        principal: &MailboxPrincipal,
+        current: AuthorityKey,
+        execute: impl AsyncFnOnce(
+            &MailboxPrincipal,
+            Scope<'_>,
+            Operation<'_>,
+        ) -> Result<Reply<'static>, DispatchError>,
+        check: ReplyCheck<'_>,
+    ) -> Result<Response<Body>, mapi::Error> {
+        let mut session = self.session.lock().await;
+        let mut staged = session.stage_execute();
+        let admission = Admission {
+            principal,
+            current,
+            mailbox_dn: self.mailbox_dn,
+            scope: self.scope,
+            session: &mut staged,
+        };
+        let reply = MapiDispatchService { enabled: true }
+            .dispatch(request, async move |_| Some(admission), execute)
+            .await;
+        let Some(candidate) = staged.owner.handles.filter(|handles| !handles.revoked()) else {
+            session.revoke();
+            return Err(mapi::Error::InvalidStatus);
+        };
+        if !reply.status().is_success() {
+            return Err(mapi::Error::InvalidStatus);
+        }
+        let bytes = reply
+            .into_body()
+            .collect()
+            .await
+            .map_err(|_| mapi::Error::Truncated)?
+            .to_bytes();
+        let payload = bytes
+            .strip_prefix(b"DONE\r\n\r\n")
+            .ok_or(mapi::Error::Truncated)?;
+        let live = session
+            .owner
+            .handles
+            .as_mut()
+            .ok_or(mapi::Error::InvalidStatus)?;
+        let before = live.retained_handles();
+        let after = candidate.retained_handles();
+        let (response, publish) =
+            check.validate(payload, before.as_deref().zip(after.as_deref()))?;
+        if publish {
+            live.publish_execute(candidate);
+        }
+        Ok(response)
     }
 }
 
@@ -130,6 +191,23 @@ impl<'s> Session<'s> {
     /// Evict both endpoints when a live transport loses its grant.
     pub fn revoke(&mut self) {
         self.owner.handles = None;
+    }
+
+    fn stage_execute(&self) -> Self {
+        Self {
+            scope: self.scope,
+            impersonator: self.impersonator,
+            owner: HandleOwner {
+                authority: self.owner.authority,
+                grant: self.owner.grant.clone(),
+                handles: self
+                    .owner
+                    .handles
+                    .as_ref()
+                    .map(emsmdb::Session::stage_execute),
+                mailbox_closed: self.owner.mailbox_closed,
+            },
+        }
     }
 }
 

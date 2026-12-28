@@ -25,9 +25,9 @@ use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 use setjoin_http_wire::{
     input::read_body, mapi_emsmdb_rop_table as table, mapi_freebusy as fb, mapi_http as mapi,
-    mapi_notification as notify, mapi_nspi as nspi, mapi_rop, mapi_rop_codec as rop,
-    mapi_session_engine::SessionScope, mapi_submit_message::ROP_SUBMIT_MESSAGE,
-    oab_binpatch as oab,
+    mapi_notification as notify, mapi_nspi as nspi, mapi_rop, mapi_rop_bounds::RetainedHandle,
+    mapi_rop_codec as rop, mapi_session_engine::SessionScope,
+    mapi_submit_message::ROP_SUBMIT_MESSAGE, oab_binpatch as oab,
 };
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -76,7 +76,7 @@ impl<'a> Owner<'a> {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     New,
     Connected,
@@ -124,6 +124,43 @@ impl<'a> Session<'a> {
             authority: None,
             store: None,
         }
+    }
+
+    /// The gateway must validate the final encoded Execute before exposing
+    /// objects or expiring leases. NSPI is never part of an Execute.
+    pub(crate) fn stage_execute(&self) -> Self {
+        Self {
+            phase: self.phase,
+            objects: self.objects.clone(),
+            last_handle: self.last_handle,
+            store: self.store.clone(),
+            grant: self.grant.clone(),
+            authority: self.authority.clone(),
+            ..Self::from_owner(self.owner)
+        }
+    }
+
+    pub(crate) fn publish_execute(&mut self, staged: Self) {
+        self.objects = staged.objects;
+        self.last_handle = staged.last_handle;
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        self.phase == Phase::Revoked
+    }
+
+    pub(crate) fn retained_handles(&self) -> Option<Vec<RetainedHandle>> {
+        self.store.as_ref()?;
+        Some(
+            self.objects
+                .iter()
+                .map(|object| RetainedHandle {
+                    handle: object.handle,
+                    logon: object.logon,
+                    root: matches!(object.kind, ObjectKind::Store),
+                })
+                .collect(),
+        )
     }
 }
 

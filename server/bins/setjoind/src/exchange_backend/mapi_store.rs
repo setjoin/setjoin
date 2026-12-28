@@ -33,7 +33,29 @@ const UNAUTHORIZED: StatusCode = StatusCode::UNAUTHORIZED;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const LARGE: StatusCode = StatusCode::PAYLOAD_TOO_LARGE;
+const PRIVATE_REPLICA: u16 = 1;
 type Result<T> = std::result::Result<T, StatusCode>;
+
+// A private FID or MID contains a little-endian REPLID followed by an
+// opaque six-byte GLOBCNT in counter order. The ROP codec carries these
+// eight bytes in a little-endian u64, whose high bit can be set.
+fn wire_id(id: i64) -> Result<u64> {
+    if !(1..=0xffff_ffff_ffff).contains(&id) {
+        return Err(DENIED);
+    }
+    let [_, _, a, b, c, d, e, f] = id.to_be_bytes();
+    let [lo, hi] = PRIVATE_REPLICA.to_le_bytes();
+    Ok(u64::from_le_bytes([lo, hi, a, b, c, d, e, f]))
+}
+
+fn storage_id(id: u64) -> Result<i64> {
+    let [lo, hi, a, b, c, d, e, f] = id.to_le_bytes();
+    let counter = i64::from_be_bytes([0, 0, a, b, c, d, e, f]);
+    if u16::from_le_bytes([lo, hi]) != PRIVATE_REPLICA || counter == 0 {
+        return Err(DENIED);
+    }
+    Ok(counter)
+}
 
 /// The fixture provisions one replica per personal mailbox. Its UUID is
 /// independent of both the native mailbox GUID and each volatile connection.
@@ -319,7 +341,7 @@ impl RetainedMapiTransport<'_> {
         }
         // Only count handles actually published. ecBufferTooSmall can be
         // retried on the same transport with the entire original input.
-        if operation.is_some_and(|op| op != RopCode::Release) {
+        if let Some(op) = operation {
             let (parts, body) = reply.into_parts();
             let bytes = body.collect().await.map_err(|_| UNAVAILABLE)?.to_bytes();
             let payload = bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(UNAVAILABLE)?;
@@ -327,9 +349,15 @@ impl RetainedMapiTransport<'_> {
                 .map_err(|_| UNAVAILABLE)?
                 .body
             {
-                mapi_http::Response::Execute { error_code: 0, .. } => bound.issued += 1,
+                mapi_http::Response::Execute { error_code: 0, .. } => {
+                    if op != RopCode::Release {
+                        bound.issued += 1;
+                    }
+                }
                 mapi_http::Response::Execute {
-                    error_code: 0x47d, ..
+                    error_code: 0x47d,
+                    flags: 0,
+                    rop_buffer: [],
                 } => {}
                 _ => return Err(DENIED),
             }
@@ -576,7 +604,7 @@ impl Reader {
                 // The private store projects Inbox only. Unsupported folder
                 // slots remain absent, never aliases of the one valid FID.
                 let mut folder_ids = [0; 13];
-                folder_ids[4] = u64::try_from(snapshot.folder).map_err(|_| Forbidden)?;
+                folder_ids[4] = wire_id(snapshot.folder).map_err(|_| Forbidden)?;
                 let guid = mailbox_guid(snapshot.tenant, snapshot.mailbox);
                 let guid =
                     u128::from_str_radix(&guid.replace('-', ""), 16).map_err(|_| Unavailable)?;
@@ -588,7 +616,7 @@ impl Reader {
                         store: rop::LogonStore::Private {
                             response_flags: 0,
                             mailbox_guid: wire_guid(guid.to_be_bytes()),
-                            repl_id: 1,
+                            repl_id: PRIVATE_REPLICA,
                             repl_guid: self.replica,
                             logon_time: logon_time(),
                             gwart_time: 0,
@@ -616,14 +644,14 @@ impl MailboxStore for Reader {
         operation: StoreOperation<'a>,
     ) -> BoxFuture<'a, Result<StoreReply>> {
         Box::pin(async move {
-            let folder = i64::try_from(folder_id).map_err(|_| DENIED)?;
+            let folder = storage_id(folder_id)?;
             let mid = match operation {
                 StoreOperation::OpenFolder => None,
                 StoreOperation::OpenMessage {
                     writable: false,
                     message_id,
                     ..
-                } if message_id != 0 => Some(i64::try_from(message_id).map_err(|_| DENIED)?),
+                } => Some(storage_id(message_id)?),
                 _ => return Err(DENIED),
             };
             let snapshot = self.read(principal, scope, Some(folder), mid).await?;
@@ -631,7 +659,7 @@ impl MailboxStore for Reader {
             let data = match snapshot.message {
                 None => StoreData::Folder { has_rules: false },
                 Some(msg) => StoreData::Message {
-                    message_id: u64::try_from(msg.mid).map_err(|_| DENIED)?,
+                    message_id: wire_id(msg.mid)?,
                     has_named_properties: false,
                     subject: msg.subject,
                     recipient_count: msg.recipients,
@@ -640,7 +668,7 @@ impl MailboxStore for Reader {
             Ok(StoreReply {
                 tenant_id: snapshot.tenant,
                 mailbox: snapshot.mailbox,
-                folder_id: u64::try_from(snapshot.folder).map_err(|_| DENIED)?,
+                folder_id: wire_id(snapshot.folder)?,
                 data,
             })
         })
@@ -669,6 +697,32 @@ fn logon_time() -> [u8; 8] {
         lo,
         hi,
     ]
+}
+
+#[cfg(test)]
+#[test]
+fn private_inbox_replica_and_globcnt_have_independent_wire_vectors() {
+    for (id, bytes) in [
+        (1, [1, 0, 0, 0, 0, 0, 0, 1]),
+        (0x0123_4567_89ab, [1, 0, 1, 0x23, 0x45, 0x67, 0x89, 0xab]),
+        (0x8010_2030_4050, [1, 0, 0x80, 0x10, 0x20, 0x30, 0x40, 0x50]),
+        (0xffff_ffff_ffff, [1, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+    ] {
+        assert_eq!(wire_id(id).map(u64::to_le_bytes), Ok(bytes));
+        assert_eq!(storage_id(u64::from_le_bytes(bytes)), Ok(id));
+    }
+    for id in [i64::MIN, -1, 0, 0x1_0000_0000_0000, i64::MAX] {
+        assert_eq!(wire_id(id), Err(DENIED));
+    }
+    for bytes in [
+        [1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 3, 4, 5, 6],
+        [2, 0, 1, 2, 3, 4, 5, 6],
+        [0, 1, 1, 2, 3, 4, 5, 6],
+        [1, 1, 1, 2, 3, 4, 5, 6],
+    ] {
+        assert_eq!(storage_id(u64::from_le_bytes(bytes)), Err(DENIED));
+    }
 }
 
 #[cfg(test)]

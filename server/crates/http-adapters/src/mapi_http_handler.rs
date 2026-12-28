@@ -2,11 +2,12 @@
 //! caller and binds the mailbox and session before dispatch.
 #![forbid(unsafe_code)]
 
-use crate::Body;
+use crate::{mapi_dispatch as dispatch, Body};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, StatusCode};
 use setjoin_authz::principals::MailboxPrincipal;
+use setjoin_contracts::authority::AuthorityKey;
 use setjoin_http_wire::{
     input::read_body, mapi_emsmdb_rop_table as table, mapi_freebusy as fb, mapi_http,
     mapi_notification as notify, mapi_rop, mapi_rop_bounds as bounds, mapi_rop_codec as rop,
@@ -51,6 +52,47 @@ impl MapiHttpHandler {
         })
         .await
     }
+
+    /// The gateway supplies a live transport, never a list of handles to
+    /// retire. Only this path can validate a cascade from an earlier Execute.
+    pub(crate) async fn handle_execute(
+        &self,
+        request: Request<Body>,
+        mailbox: &MailboxPrincipal,
+        current: AuthorityKey,
+        binding: dispatch::MapiBinding<'_>,
+        execute: impl AsyncFnOnce(
+            &MailboxPrincipal,
+            dispatch::Scope<'_>,
+            dispatch::Operation<'_>,
+        ) -> Result<dispatch::Reply<'static>, dispatch::DispatchError>,
+    ) -> Response<Body> {
+        if !self.enabled {
+            return refusal(StatusCode::NOT_FOUND);
+        }
+        let mut headers = request.headers().clone();
+        headers.remove(header::COOKIE);
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.remove(header::CONTENT_LENGTH);
+        authenticated_with(request, async move |operation, check| {
+            if !matches!(operation.frame.body, mapi_http::Request::Execute { .. }) {
+                return Err(mapi_http::Error::InvalidStatus);
+            }
+            let bytes = mapi_http::encode_request(&operation.frame)?;
+            let mut post = Request::post("/mapi/emsmdb/")
+                .body(
+                    Full::new(Bytes::from(bytes))
+                        .map_err(|never| match never {})
+                        .boxed(),
+                )
+                .map_err(|_| mapi_http::Error::InvalidHeader)?;
+            *post.headers_mut() = headers;
+            binding
+                .dispatch_execute(post, mailbox, current, execute, check)
+                .await
+        })
+        .await
+    }
 }
 
 fn validate_headers(headers: &HeaderMap) -> Result<mapi_http::Headers<'_>, StatusCode> {
@@ -78,8 +120,22 @@ fn validate_headers(headers: &HeaderMap) -> Result<mapi_http::Headers<'_>, Statu
 }
 
 async fn authenticated(
-    mut request: Request<Body>,
+    request: Request<Body>,
     dispatch: impl AsyncFnOnce(ValidatedRequest<'_>) -> Result<Vec<u8>, mapi_http::Error>,
+) -> Response<Body> {
+    authenticated_with(request, async move |operation, check| {
+        let reply = dispatch(operation).await?;
+        check.validate(&reply, None).map(|(response, _)| response)
+    })
+    .await
+}
+
+async fn authenticated_with(
+    mut request: Request<Body>,
+    dispatch: impl AsyncFnOnce(
+        ValidatedRequest<'_>,
+        ReplyCheck<'_>,
+    ) -> Result<Response<Body>, mapi_http::Error>,
 ) -> Response<Body> {
     if request.method() != Method::POST {
         return refusal(StatusCode::METHOD_NOT_ALLOWED);
@@ -130,64 +186,99 @@ async fn authenticated(
         }
         _ => (None, None, 0),
     };
-    let Ok(reply) = dispatch(ValidatedRequest {
+    let operation = ValidatedRequest {
         headers,
         frame,
         rops: chain.as_ref().map(bounds::RopChain::input),
-    })
-    .await
-    else {
-        return refusal(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let Ok(parsed) = mapi_http::parse_response(kind, &reply) else {
-        return refusal(StatusCode::INTERNAL_SERVER_ERROR);
+    let check = ReplyCheck {
+        kind,
+        request_id,
+        chain: chain.as_ref(),
+        mailbox_batch,
+        max_out,
     };
-    if let mapi_http::Response::Execute {
-        error_code,
-        rop_buffer,
-        ..
-    } = parsed.body
-    {
-        if rop_buffer.len() > max_out {
-            return refusal(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        if error_code == 0 || !rop_buffer.is_empty() {
-            let valid = match (chain, mailbox_batch) {
-                (Some(chain), None) => chain.preflight_rgb_out(rop_buffer).is_ok(),
-                (None, Some(batch)) => batch.check_reply(rop_buffer).is_some(),
-                _ => false,
-            };
-            if !valid {
-                return refusal(StatusCode::INTERNAL_SERVER_ERROR);
+    dispatch(operation, check)
+        .await
+        .unwrap_or_else(|_| refusal(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+/// Consumed once by either the byte-only callback or the locked transport.
+pub(crate) struct ReplyCheck<'a> {
+    kind: mapi_http::RequestType,
+    request_id: HeaderValue,
+    chain: Option<&'a bounds::RopChain<'a>>,
+    mailbox_batch: Option<MailboxBatch<'a>>,
+    max_out: usize,
+}
+
+impl ReplyCheck<'_> {
+    pub(crate) fn validate(
+        self,
+        reply: &[u8],
+        retained: Option<(&[bounds::RetainedHandle], &[bounds::RetainedHandle])>,
+    ) -> Result<(Response<Body>, bool), mapi_http::Error> {
+        let Self {
+            kind,
+            request_id,
+            chain,
+            mailbox_batch,
+            max_out,
+        } = self;
+        let parsed = mapi_http::parse_response(kind, reply)?;
+        let mut publish = false;
+        if let mapi_http::Response::Execute {
+            error_code,
+            rop_buffer,
+            flags,
+        } = parsed.body
+        {
+            if rop_buffer.len() > max_out
+                || (error_code == 0x047d && (flags != 0 || !rop_buffer.is_empty()))
+            {
+                return Err(mapi_http::Error::InvalidStatus);
+            }
+            if error_code == 0 || !rop_buffer.is_empty() {
+                let valid = match (chain, mailbox_batch) {
+                    (Some(chain), None) => match retained {
+                        Some((before, after)) => chain
+                            .preflight_retained_rgb_out(rop_buffer, before, after)
+                            .is_ok(),
+                        None => chain.preflight_rgb_out(rop_buffer).is_ok(),
+                    },
+                    (None, Some(batch)) => batch.check_reply(rop_buffer).is_some(),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(mapi_http::Error::InvalidStatus);
+                }
+                publish = error_code == 0;
             }
         }
+        // The gateway callback carries only the binary frame. EMSMDB signals
+        // ContextNotFound with MAPI_E_END_OF_SESSION in the failure status.
+        let code = match (kind, parsed.body) {
+            (
+                mapi_http::RequestType::Execute | mapi_http::RequestType::Disconnect,
+                mapi_http::Response::Failure {
+                    status_code: 0x8004_0200,
+                },
+            ) => "10",
+            _ => "0",
+        };
+        let request_type = match kind {
+            mapi_http::RequestType::Connect => "Connect",
+            mapi_http::RequestType::Execute => "Execute",
+            mapi_http::RequestType::Disconnect => "Disconnect",
+        };
+        // A completed operation has no intermediate PROCESSING records.
+        let mut reply = response(StatusCode::OK, [b"DONE\r\n\r\n".as_slice(), reply].concat());
+        let headers = reply.headers_mut();
+        headers.insert("x-requestid", request_id);
+        headers.insert("x-requesttype", HeaderValue::from_static(request_type));
+        headers.insert("x-responsecode", HeaderValue::from_static(code));
+        Ok((reply, publish))
     }
-    // The gateway callback carries only the binary frame. EMSMDB signals
-    // ContextNotFound with MAPI_E_END_OF_SESSION in the failure status.
-    let code = match (kind, parsed.body) {
-        (
-            mapi_http::RequestType::Execute | mapi_http::RequestType::Disconnect,
-            mapi_http::Response::Failure {
-                status_code: 0x8004_0200,
-            },
-        ) => "10",
-        _ => "0",
-    };
-    let request_type = match kind {
-        mapi_http::RequestType::Connect => "Connect",
-        mapi_http::RequestType::Execute => "Execute",
-        mapi_http::RequestType::Disconnect => "Disconnect",
-    };
-    // A completed operation has no intermediate PROCESSING records.
-    let mut reply = response(
-        StatusCode::OK,
-        [b"DONE\r\n\r\n".as_slice(), &reply].concat(),
-    );
-    let headers = reply.headers_mut();
-    headers.insert("x-requestid", request_id);
-    headers.insert("x-requesttype", HeaderValue::from_static(request_type));
-    headers.insert("x-responsecode", HeaderValue::from_static(code));
-    reply
 }
 
 const CREATE_MESSAGE: u8 = 0x06;
@@ -878,6 +969,61 @@ mod tests {
         })
         .await;
         refused(reply, 500).await;
+    }
+
+    #[tokio::test]
+    async fn buffer_too_small_never_carries_flags_or_valid_rop_effects() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        for (input, valid) in [
+            (rgb(&[1, 4, 0], &[42]), rgb(&[], &[e])),
+            (rgb(FOLDER, &[42, e]), rgb(OPENED, &[42, 43])),
+            (rgb(CREATE, &[42, e]), rgb(CREATED, &[42, 43])),
+        ] {
+            completed(exchange(&input, &valid, 512).await).await;
+            for (flags, rop_buffer) in [(0, valid.as_slice()), (1, &[][..]), (1, valid.as_slice())]
+            {
+                let response = authenticated(mailbox_request(&input, 512), async |_| {
+                    encode(Reply::Execute {
+                        error_code: 0x047d,
+                        flags,
+                        rop_buffer,
+                    })
+                })
+                .await;
+                refused(response, 500).await;
+            }
+            let response = authenticated(mailbox_request(&input, 0), async |_| {
+                encode(Reply::Execute {
+                    error_code: 0x047d,
+                    flags: 0,
+                    rop_buffer: &[],
+                })
+            })
+            .await;
+            let payload = completed(response).await;
+            assert!(matches!(
+                mapi_http::parse_response(mapi_http::RequestType::Execute, &payload)
+                    .unwrap()
+                    .body,
+                Reply::Execute {
+                    error_code: 0x047d,
+                    flags: 0,
+                    rop_buffer: []
+                }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn byte_only_release_cannot_claim_incoming_descendants() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        let input = rgb(&[1, 4, 0], &[42, 43, 50]);
+        completed(exchange(&input, &rgb(&[], &[e, 43, 50]), 512).await).await;
+        for forged in [[e, e, 50], [e, 43, e], [e, e, e]] {
+            refused(exchange(&input, &rgb(&[], &forged), 512).await, 500).await;
+        }
+        let input = rgb(&[FOLDER, &[1, 4, 0]].concat(), &[42, e]);
+        refused(exchange(&input, &rgb(OPENED, &[e, e]), 512).await, 500).await;
     }
 
     #[tokio::test]

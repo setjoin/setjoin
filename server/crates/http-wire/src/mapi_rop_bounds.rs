@@ -39,7 +39,16 @@ pub struct RopChain<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Exact(u32),
-    Assigned { logon: u8, root: bool },
+    Assigned { logon: u8, root: bool, order: usize },
+}
+
+/// Session-owned metadata, never decoded from a peer's handle table. Entries
+/// retain issuance order across Release, including objects omitted from RgbIn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedHandle {
+    pub handle: u32,
+    pub logon: u8,
+    pub root: bool,
 }
 
 fn slot<T>(table: &mut [T], index: u8) -> Result<&mut T, Error> {
@@ -113,6 +122,36 @@ impl<'a> RopChain<'a> {
         &self,
         rgb_out: &'b [u8],
     ) -> Result<RopBuffer<RopResponse<'b>>, Error> {
+        self.check_output(rgb_out, None)
+    }
+
+    /// Compare the proposed full session table with the objects live under
+    /// the same transport lock at the start of this Execute. Wire-only hosts
+    /// must use preflight_rgb_out, which never infers incoming ownership.
+    pub fn preflight_retained_rgb_out<'b>(
+        &self,
+        rgb_out: &'b [u8],
+        before: &[RetainedHandle],
+        after: &[RetainedHandle],
+    ) -> Result<RopBuffer<RopResponse<'b>>, Error> {
+        if before.len() > MAX_HANDLES || after.len() > MAX_HANDLES {
+            return Err(Error::HandleMismatch);
+        }
+        for (i, &h) in self.input.handles.iter().enumerate() {
+            if h != EMPTY_HANDLE
+                && (self.input.handles[..i].contains(&h) || !before.iter().any(|o| o.handle == h))
+            {
+                return Err(Error::HandleMismatch);
+            }
+        }
+        self.check_output(rgb_out, Some((before, after)))
+    }
+
+    fn check_output<'b>(
+        &self,
+        rgb_out: &'b [u8],
+        retained: Option<(&[RetainedHandle], &[RetainedHandle])>,
+    ) -> Result<RopBuffer<RopResponse<'b>>, Error> {
         if rgb_out.len() > self.max_out {
             return Err(Error::OutputLimit);
         }
@@ -128,8 +167,9 @@ impl<'a> RopChain<'a> {
             .copied()
             .map(Slot::Exact)
             .collect();
+        let mut live = retained.map(|(before, _)| before.to_vec());
         let mut replies = output.rops.iter();
-        for request in &self.input.rops {
+        for (order, request) in self.input.rops.iter().enumerate() {
             let input = request
                 .input_handle_index
                 .map(|i| slot(&mut slots, i).copied())
@@ -137,12 +177,36 @@ impl<'a> RopChain<'a> {
             if matches!(input, Some(Slot::Assigned { logon, .. }) if logon != request.logon_id) {
                 return Err(Error::HandleMismatch);
             }
+            let mut root = matches!(input, Some(Slot::Assigned { root: true, .. }));
+            if let (Some(objects), Some(Slot::Exact(handle))) = (&live, input) {
+                if handle != EMPTY_HANDLE {
+                    root = objects
+                        .iter()
+                        .find(|o| o.handle == handle && o.logon == request.logon_id)
+                        .ok_or(Error::HandleMismatch)?
+                        .root;
+                } else if request.opcode == RopCode::Release {
+                    return Err(Error::HandleMismatch);
+                }
+            }
             if request.opcode == RopCode::Release {
                 let index = request.input_handle_index.ok_or(Error::HandleMismatch)?;
                 *slot(&mut slots, index)? = Slot::Exact(EMPTY_HANDLE);
-                // A logon issued in this chain owns its newly opened children.
-                // Ownership of incoming handles stays with the session.
-                if matches!(input, Some(Slot::Assigned { root: true, .. })) {
+                if let Some(objects) = &mut live {
+                    objects.retain(|o| {
+                        let removed = input == Some(Slot::Exact(o.handle))
+                            || (root && o.logon == request.logon_id);
+                        if removed {
+                            for child in &mut slots {
+                                if *child == Slot::Exact(o.handle) {
+                                    *child = Slot::Exact(EMPTY_HANDLE);
+                                }
+                            }
+                        }
+                        !removed
+                    });
+                }
+                if root {
                     for child in &mut slots {
                         if matches!(child, Slot::Assigned { logon, .. } if *logon == request.logon_id)
                         {
@@ -164,7 +228,9 @@ impl<'a> RopChain<'a> {
                     return Err(Error::HandleMismatch);
                 }
                 let target = slot(&mut slots, reply.handle_index)?;
-                if matches!(target, Slot::Exact(h) if *h != EMPTY_HANDLE) {
+                if matches!(target, Slot::Exact(h) if *h != EMPTY_HANDLE)
+                    || (retained.is_some() && *target != Slot::Exact(EMPTY_HANDLE))
+                {
                     return Err(Error::HandleMismatch);
                 }
                 if reply.opcode == RopCode::OpenFolder && reply.payload.get(1) != Some(&0) {
@@ -176,6 +242,7 @@ impl<'a> RopChain<'a> {
                     *target = Slot::Assigned {
                         logon: request.logon_id,
                         root: request.opcode == RopCode::Logon,
+                        order,
                     };
                 }
             }
@@ -183,10 +250,24 @@ impl<'a> RopChain<'a> {
         if replies.next().is_some() {
             return Err(Error::ResponseMismatch);
         }
+        let mut additions = Vec::new();
         for (expected, &actual) in slots.into_iter().zip(&output.handles) {
             let valid = match expected {
                 Slot::Exact(value) => actual == value,
-                Slot::Assigned { .. } => {
+                Slot::Assigned { logon, root, order } => {
+                    if let Some((before, _)) = retained {
+                        if before.iter().any(|o| o.handle == actual) {
+                            return Err(Error::HandleMismatch);
+                        }
+                        additions.push((
+                            order,
+                            RetainedHandle {
+                                handle: actual,
+                                logon,
+                                root,
+                            },
+                        ));
+                    }
                     actual != 0
                         && actual != EMPTY_HANDLE
                         && !self.input.handles.contains(&actual)
@@ -194,6 +275,13 @@ impl<'a> RopChain<'a> {
                 }
             };
             if !valid {
+                return Err(Error::HandleMismatch);
+            }
+        }
+        if let (Some(mut expected), Some((_, after))) = (live, retained) {
+            additions.sort_unstable_by_key(|(order, _)| *order);
+            expected.extend(additions.into_iter().map(|(_, handle)| handle));
+            if expected != after {
                 return Err(Error::HandleMismatch);
             }
         }
@@ -299,6 +387,89 @@ mod tests {
             preflight_rgb_in(INPUT, u32::MAX).unwrap_err(),
             Error::OutputLimit
         );
+    }
+
+    #[test]
+    fn retained_cascade_requires_the_exact_incoming_and_proposed_tables() {
+        let e = EMPTY_HANDLE;
+        let before = [
+            RetainedHandle {
+                handle: 42,
+                logon: 7,
+                root: true,
+            },
+            RetainedHandle {
+                handle: 43,
+                logon: 7,
+                root: false,
+            },
+            RetainedHandle {
+                handle: 44,
+                logon: 7,
+                root: false,
+            },
+            RetainedHandle {
+                handle: 50,
+                logon: 8,
+                root: true,
+            },
+            RetainedHandle {
+                handle: 51,
+                logon: 8,
+                root: false,
+            },
+        ];
+        // Open a child, release the first store, then reuse both freed
+        // output slots in reverse order under the other store.
+        let list = [5, 7, 1, 4, 0, 1, 7, 0, 5, 8, 3, 4, 0, 5, 8, 3, 1, 0];
+        let rgb = frame(&list, &[42, 43, 50, 51, e]);
+        let chain = preflight_rgb_in(&rgb, LIMIT).unwrap();
+        let records = [4, 4, 1]
+            .map(|slot| [5, slot, 0, 0, 0, 0, 1, 0, 0, 0])
+            .concat();
+        let output = frame(&records, &[e, 54, 50, 51, 53]);
+        let after = [
+            before[3],
+            before[4],
+            RetainedHandle {
+                handle: 53,
+                ..before[4]
+            },
+            RetainedHandle {
+                handle: 54,
+                ..before[4]
+            },
+        ];
+        assert!(chain
+            .preflight_retained_rgb_out(&output, &before, &after)
+            .is_ok());
+        assert_eq!(chain.preflight_rgb_out(&output), Err(Error::HandleMismatch));
+        for wrong in [
+            [e, 54, e, 51, 53],  // unrelated root
+            [e, 54, 50, e, 53],  // unrelated child
+            [e, 53, 50, 51, 54], // swapped outputs
+            [e, 44, 50, 51, 53], // omitted retired handle
+            [e, 54, 50, 51, e],  // later assignment
+        ] {
+            assert_eq!(
+                chain.preflight_retained_rgb_out(&frame(&records, &wrong), &before, &after),
+                Err(Error::HandleMismatch)
+            );
+        }
+        let mut stale = before;
+        stale[0].root = false;
+        let mut leaked = vec![before[2]];
+        leaked.extend(after);
+        for (old, next) in [
+            (&stale[..], &after[..]),
+            (&before[..], &leaked[..]),
+            (&before[..], &after[1..]),
+        ] {
+            assert_eq!(
+                chain.preflight_retained_rgb_out(&output, old, next),
+                Err(Error::HandleMismatch)
+            );
+        }
     }
 
     #[test]

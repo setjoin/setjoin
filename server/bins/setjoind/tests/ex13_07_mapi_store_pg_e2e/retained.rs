@@ -32,6 +32,20 @@ use tokio_postgres::Client;
 const RELEASE: &[u8] = &[RopCode::Release as u8, LOGON, 0];
 const MAX_OUT: u32 = 1024;
 
+// Independent client encoding. The non-retained PgStore oracle still uses
+// raw fixture keys, so keep its request constructors unchanged.
+fn private_id(key: i64) -> u64 {
+    assert!((1..=0xffff_ffff_ffff).contains(&key));
+    ((key as u64).swap_bytes() & !0xffff) | 1
+}
+
+fn private_message(folder: u64, mid: u64, writable: bool) -> Vec<u8> {
+    message_rop(
+        folder,
+        Some((i64::from_le_bytes(mid.to_le_bytes()), writable)),
+    )
+}
+
 struct Ticket {
     actor: i64,
     email: String,
@@ -327,7 +341,11 @@ impl Fixture<'_> {
     fn read(&self, folder: u32) -> Request<Body> {
         execute(
             self.ticket(),
-            &message_rop(self.own.inbox as u64, Some((self.own.inbox_only, false))),
+            &private_message(
+                private_id(self.own.inbox),
+                private_id(self.own.inbox_only),
+                false,
+            ),
             &[folder, EMPTY_HANDLE],
             MAX_OUT,
         )
@@ -401,7 +419,7 @@ impl Fixture<'_> {
             panic!("expected a private logon")
         };
         let mut slots = [0; 13];
-        slots[4] = self.own.inbox as u64;
+        slots[4] = private_id(self.own.inbox);
         assert_eq!(*folder_ids, slots);
         let mut guid = self.replica;
         guid[..4].reverse();
@@ -417,7 +435,7 @@ impl Fixture<'_> {
         let rgb = self
             .rop(
                 transport,
-                &open_folder(self.own.inbox as u64),
+                &open_folder(private_id(self.own.inbox)),
                 &[root, EMPTY_HANDLE],
                 MAX_OUT,
                 0,
@@ -489,7 +507,7 @@ async fn private_inbox_handles_are_transport_local_and_retryable() -> Result<(),
         assert_ne!(root, peer);
         let (folder, other_folder) = tokio::join!(fx.open(&mut a, root), fx.open(&mut b, peer));
         assert_ne!(folder, other_folder);
-        let list = message_rop(fx.own.inbox as u64, Some((fx.own.inbox_only, false)));
+        let list = private_message(private_id(fx.own.inbox), private_id(fx.own.inbox_only), false);
         let short = fx
             .rop(&mut a, &list, &[folder, EMPTY_HANDLE], 32, 0x47d)
             .await;
@@ -580,7 +598,16 @@ async fn private_inbox_rejects_foreign_identity_object_and_write_requests() -> R
             fx.connect(&mut transport).await;
             refused(fx.post(&mut transport, request).await, DENIED).await;
         }
-        for folder in [fx.other.inbox as u64, fx.own.label as u64, u64::MAX] {
+        let inbox = private_id(fx.own.inbox);
+        let mid = private_id(fx.own.inbox_only);
+        for folder in [
+            private_id(fx.other.inbox),
+            private_id(fx.own.label),
+            fx.own.inbox as u64,
+            inbox ^ 3,
+            1,
+            u64::MAX,
+        ] {
             let mut transport = store.transport();
             fx.connect(&mut transport).await;
             let (root, _) = fx.logon(&mut transport).await;
@@ -592,10 +619,12 @@ async fn private_inbox_rejects_foreign_identity_object_and_write_requests() -> R
             );
             refused(fx.post(&mut transport, req).await, DENIED).await;
         }
-        let inbox = fx.own.inbox as u64;
         for list in [
-            message_rop(inbox, Some((fx.other.inbox_only, false))),
-            message_rop(inbox, Some((fx.own.inbox_only, true))),
+            private_message(inbox, private_id(fx.other.inbox_only), false),
+            private_message(inbox, fx.own.inbox_only as u64, false),
+            private_message(inbox, mid ^ 3, false),
+            private_message(inbox, 1, false),
+            private_message(inbox, mid, true),
             message_rop(inbox, None),
             CONTENTS.to_vec(),
             rop::encode_requests(&[rop::Request::GetPropertiesSpecific {
@@ -730,13 +759,65 @@ async fn private_inbox_bounds_frames_and_single_operation_batches() -> Result<()
         let (_, folder) = fx.inbox(&mut t).await;
         let chain = RELEASE.repeat(mapi_rop::MAX_ROPS + 1);
         // Each distinct request is a valid OpenFolder input until the bound.
-        let roots = open_folder(fx.own.inbox as u64).repeat(mapi_rop::MAX_ROPS + 1);
+        let roots = open_folder(private_id(fx.own.inbox)).repeat(mapi_rop::MAX_ROPS + 1);
         let req = execute(fx.ticket(), &roots, &[folder, EMPTY_HANDLE], MAX_OUT);
         refused(fx.post(&mut t, req).await, StatusCode::PAYLOAD_TOO_LARGE).await;
         let mut t = store.transport();
         let (_, folder) = fx.inbox(&mut t).await;
         let replay = execute(fx.ticket(), &chain, &[folder], MAX_OUT);
         refused(fx.post(&mut t, replay).await, DENIED).await;
+
+        // A legal OpenFolder -> OpenMessage chain must fail solely because
+        // this retained reader admits exactly one operation per request.
+        let mut t = store.transport();
+        fx.connect(&mut t).await;
+        let (root, _) = fx.logon(&mut t).await;
+        let inbox = private_id(fx.own.inbox);
+        let mut open = private_message(inbox, private_id(fx.own.inbox_only), false);
+        open[2..4].copy_from_slice(&[1, 2]);
+        let linked = [open_folder(inbox), open].concat();
+        let slots = [root, EMPTY_HANDLE, EMPTY_HANDLE];
+        let req = execute(fx.ticket(), &linked, &slots, MAX_OUT);
+        refused(fx.post(&mut t, req).await, DENIED).await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn private_inbox_release_does_not_replenish_lifetime_issuance() -> Result<(), BoxError> {
+    run("ex13_07_retained_issuance", async |fx| {
+        let store = fx.store();
+        let mut transport = store.transport();
+        fx.connect(&mut transport).await;
+        let (root, _) = fx.logon(&mut transport).await;
+        let mut last = root;
+        for _ in 1..mapi_rop::MAX_HANDLES {
+            let folder = fx.open(&mut transport, root).await;
+            assert_eq!(folder, last + 1);
+            last = folder;
+        }
+        // At the lifetime ceiling a short Release is still retryable, and
+        // its successful retry creates space in the active table only.
+        assert!(fx
+            .rop(&mut transport, RELEASE, &[last, root], 17, 0x047d)
+            .await
+            .is_empty());
+        let released = fx.rop(&mut transport, RELEASE, &[last, root], 18, 0).await;
+        let output = mapi_rop::decode_rgb_out(&released).unwrap();
+        assert!(output.rops.is_empty());
+        assert_eq!(output.handles, [EMPTY_HANDLE, root]);
+        let req = execute(
+            fx.ticket(),
+            &open_folder(private_id(fx.own.inbox)),
+            &[root, EMPTY_HANDLE],
+            MAX_OUT,
+        );
+        refused(
+            fx.post(&mut transport, req).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        )
+        .await;
         Ok(())
     })
     .await

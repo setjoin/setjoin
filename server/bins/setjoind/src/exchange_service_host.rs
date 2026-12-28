@@ -612,13 +612,35 @@ impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
             .host
             .execute(principal, scope, mapi::Operation::Directory(request))
     }
+    fn mapi_execute_binding(&self) -> Option<(AuthorityKey, MapiBinding<'_>)> {
+        self.mailbox()?;
+        Some((self.grant.current, self.grant.host.transport()?))
+    }
+    fn execute_mapi<'a>(
+        &'a self,
+        principal: &'a MailboxPrincipal,
+        scope: mapi::Scope<'a>,
+        operation: mapi::Operation<'a>,
+    ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
+        if self.mailbox() != Some(principal)
+            || !matches!(
+                operation,
+                mapi::Operation::Execute { .. } | mapi::Operation::FreeBusy { .. }
+            )
+        {
+            return Box::pin(async { Err(mapi::DispatchError::Forbidden) });
+        }
+        self.grant.host.execute(principal, scope, operation)
+    }
     fn mapi<'a>(
         &'a self,
         principal: &'a MailboxPrincipal,
         request: ValidatedRequest<'a>,
     ) -> AuthFuture<'a, Result<Vec<u8>, mapi_http::Error>> {
         Box::pin(async move {
-            if self.mailbox() != Some(principal) {
+            if self.mailbox() != Some(principal)
+                || matches!(request.frame.body, mapi_http::Request::Execute { .. })
+            {
                 return Err(mapi_http::Error::InvalidStatus);
             }
             let post = self.post("/mapi/emsmdb/", mapi_http::encode_request(&request.frame)?);
