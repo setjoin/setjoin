@@ -52,14 +52,16 @@ export function validSequence({ series, lastNumber, asOfMs }: DocumentSequence):
 }
 
 /**
- * Model one conditional increment. A rejected preview has no number to consume.
+ * highestIssued tracks valid snapshots in this scope, including those never previewed.
+ * A rejected preview has no number to consume.
  * Only a server transaction can reserve a number across concurrent clients.
  */
 export function previewDocument(
 	companyId: string,
 	party: Party,
 	sequence: DocumentSequence,
-	previous: PreviewStep | null = null
+	previous: PreviewStep | null = null,
+	highestIssued = 0
 ): Preview {
 	if (!inCompany(companyId, sequence) || (previous && !inCompany(companyId, previous))) {
 		return { ok: false, error: 'unavailable' };
@@ -69,6 +71,7 @@ export function previewDocument(
 	if (!validSequence(sequence)) return { ok: false, error: 'invalidSequence' };
 
 	const { series, lastNumber } = sequence;
+	if (lastNumber < highestIssued) return { ok: false, error: 'stale' };
 	if (previous && (
 		previous.series !== series ||
 		!Number.isSafeInteger(previous.issuedThrough) ||

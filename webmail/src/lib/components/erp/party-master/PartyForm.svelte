@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Button, Card, Checkbox, Input } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
@@ -8,8 +9,9 @@
 		previewDocument, validSequence, type DocumentSequence, type Party, type PreviewStep
 	} from './partyMaster';
 
-	let { companyId, party, sequence }: {
+	let { companyId, identityId, party, sequence }: {
 		companyId: string;
+		identityId: string;
 		party: Party;
 		sequence: DocumentSequence;
 	} = $props();
@@ -24,7 +26,32 @@
 
 	const statusId = $props.id();
 	let previous = $state<PreviewStep | null>(null);
-	const next = $derived(previewDocument(companyId, draft, sequence, previous));
+	let highestIssued = $state(0);
+
+	// Access loss unmounts the form. A direct switch between authorized owners
+	// must also discard every override, even when the host retains the records.
+	$effect.pre(() => {
+		void companyId;
+		void identityId;
+		untrack(() => {
+			name = party.name;
+			taxId = party.taxId;
+			customer = party.customer;
+			vendor = party.vendor;
+			employee = party.employee;
+			previous = null;
+			highestIssued = validSequence(sequence) ? sequence.lastNumber : 0;
+		});
+	});
+
+	// Observe snapshots independently of clicks and draft validation.
+	$effect.pre(() => {
+		if (validSequence(sequence) && sequence.lastNumber > highestIssued) {
+			highestIssued = sequence.lastNumber;
+		}
+	});
+
+	const next = $derived(previewDocument(companyId, draft, sequence, previous, highestIssued));
 	const error = $derived(next.ok ? null : next.error);
 	const text = $derived(copy[$locale]);
 	const asOf = $derived.by(() => {
@@ -73,7 +100,7 @@
 		</fieldset>
 		<div class="sequence">
 			<h3>{text.sequence} <bdi>{sequence.series}</bdi></h3>
-			{#if asOf && error !== 'stale'}
+			{#if asOf && sequence.lastNumber >= highestIssued && error !== 'stale'}
 				<p>
 					{#if sequence.lastNumber > 0}
 						{text.snapshot} <bdi>{sequence.series}-{sequence.lastNumber}</bdi>
