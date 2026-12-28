@@ -23,6 +23,7 @@
 		type ScrollAlign,
 		type ThreadData,
 		type VirtualDensity,
+		type VirtualItem,
 	} from './virtualList';
 	import type { Email, Mailbox } from '$lib/types/jmap';
 	import type { MailWorkItem } from '$lib/mail/mailWork';
@@ -170,14 +171,12 @@
 	let scrollEl = $state<HTMLDivElement | null>(null);
 	let scrollTop = $state(0);
 	let viewportHeight = $state(0);
+	let viewportWidth = $state(0);
 	let activeIndex = $state(-1);
 	let measureVersion = $state(0);
 
-	const measuredHeights = new Map<string, number>();
-	let rowObserver: ResizeObserver | null = null;
 	let anchorKey: string | null = null;
 	let anchorDelta = 0;
-	let lastDensity: VirtualDensity | null = null;
 	let lastSyncedSelectedId: string | null = null;
 	let syncedScrollEl: HTMLDivElement | null = null;
 	let focusSeq = 0;
@@ -188,18 +187,28 @@
 	const virtualItems = $derived(flattened.items);
 	const totalRowCount = $derived(flattened.totalRowCount);
 
-	const itemIndexByKey = $derived.by(() => {
-		const map = new Map<string, number>();
-		for (let i = 0; i < virtualItems.length; i++) {
-			map.set(virtualItems[i].key, i);
-		}
-		return map;
+	const gridVisible = $derived(!loading && virtualItems.length > 0);
+
+	// Keep measured rows across pagination and sorting, even when the store
+	// rebuilds thread wrappers. A new message can reuse an old virtual key.
+	function measurementOwner(item: VirtualItem) {
+		if ('email' in item) return item.email;
+		return item.kind === 'thread-header' ? item.thread : item;
+	}
+
+	const heightCache = $derived.by(() => {
+		void gridVisible;
+		void activeDensity;
+		void viewportWidth;
+		return new WeakMap<object, { key: string; height: number }>();
 	});
+
+	const measurements = $derived(createMeasurements(virtualItems, heightCache, activeDensity));
 
 	const layout = $derived.by(() => {
 		// Subscribe to measured height updates via version counter.
 		void measureVersion;
-		return buildVirtualLayout(virtualItems, activeDensity, measuredHeights);
+		return buildVirtualLayout(virtualItems, activeDensity, measurements.heights);
 	});
 
 	const range = $derived(computeVirtualRange(layout, scrollTop, viewportHeight, overscan));
@@ -269,35 +278,82 @@
 		anchorDelta = nextScrollTop - layout.offsets[firstIdx];
 	}
 
-	function recordMeasuredHeight(key: string, rawHeight: number) {
-		if (!Number.isFinite(rawHeight) || rawHeight <= 0) return;
-		const rounded = Math.round(rawHeight);
-		const idx = itemIndexByKey.get(key);
-		if (idx === undefined) return;
-		const prev = itemHeight(virtualItems[idx], activeDensity, measuredHeights);
-		if (Math.abs(rounded - prev) < 1) return;
+	function createMeasurements(items: VirtualItem[], cache: typeof heightCache, density: VirtualDensity) {
+		const heights = new Map<string, number>();
+		for (const item of items) {
+			const cached = cache.get(measurementOwner(item));
+			if (cached?.key === item.key) heights.set(item.key, cached.height);
+		}
 
-		measuredHeights.set(key, rounded);
-		measureVersion += 1;
+		const pending = new Map<string, number>();
+		let queued = false;
+		let retired = false;
+		let observer: ResizeObserver | undefined;
+
+		// Publish a complete batch before paint. A changed window can mount
+		// additional rows, which get their own batch in the same frame.
+		function flush() {
+			queued = false;
+			if (retired || !pending.size || items !== virtualItems || cache !== heightCache) return;
+			let changed = false;
+			for (const item of visibleItems) {
+				const height = pending.get(item.key);
+				if (height === undefined) continue;
+				heights.set(item.key, height);
+				cache.set(measurementOwner(item), { key: item.key, height });
+				changed = true;
+			}
+			pending.clear();
+			if (changed) measureVersion += 1;
+		}
+
+		function record(node: HTMLElement, rawHeight: number) {
+			const height = Math.round(rawHeight);
+			if (retired || !Number.isFinite(height) || height <= 0 || node.parentElement !== scrollEl) return;
+			const item = items[Number(node.dataset.vindex)];
+			if (!item || item.key !== node.dataset.vkey) return;
+			if (height === itemHeight(item, density, heights)) {
+				pending.delete(item.key);
+				return;
+			}
+			pending.set(item.key, height);
+			if (!queued) {
+				queued = true;
+				queueMicrotask(flush);
+			}
+		}
+
+		function observe(node: HTMLElement, key: string) {
+			if (!observer && typeof ResizeObserver !== 'undefined') {
+				observer = new ResizeObserver((entries) => {
+					for (const entry of entries) {
+						record(entry.target as HTMLElement, entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
+					}
+				});
+			}
+			record(node, node.getBoundingClientRect().height);
+			observer?.observe(node);
+			return () => {
+				observer?.unobserve(node);
+				pending.delete(key);
+			};
+		}
+
+		function disconnect() {
+			retired = true;
+			observer?.disconnect();
+			pending.clear();
+		}
+
+		return { heights, observe, disconnect };
 	}
 
 	function measureRow(node: HTMLElement, key: string) {
-		let currentKey = key;
-		const initialHeight = node.getBoundingClientRect().height;
-		if (initialHeight > 0) recordMeasuredHeight(currentKey, initialHeight);
-		rowObserver?.observe(node);
-
-		return {
-			update(nextKey: string) {
-				currentKey = nextKey;
-				const h = node.getBoundingClientRect().height;
-				if (h > 0) recordMeasuredHeight(currentKey, h);
-			},
-			destroy() {
-				rowObserver?.unobserve(node);
-			},
-		};
+		// Keyed nodes survive sorting, density changes and same-ID replacements.
+		$effect(() => measurements.observe(node, key));
 	}
+
+	$effect(() => measurements.disconnect);
 
 	/** Scroll a virtual item index into view and synchronize window state immediately. */
 	export function scrollToIndex(index: number, align: ScrollAlign = 'nearest'): void {
@@ -308,18 +364,6 @@
 	}
 
 	onMount(() => {
-		if (typeof ResizeObserver !== 'undefined') {
-			rowObserver = new ResizeObserver((entries) => {
-				for (const entry of entries) {
-					const el = entry.target as HTMLElement;
-					const key = el.dataset.vkey;
-					if (!key) continue;
-					const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
-					recordMeasuredHeight(key, height);
-				}
-			});
-		}
-
 		let densityObserver: MutationObserver | null = null;
 		if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
 			densityObserver = new MutationObserver(() => {
@@ -331,17 +375,15 @@
 			});
 		}
 
-		return () => {
-			rowObserver?.disconnect();
-			rowObserver = null;
-			densityObserver?.disconnect();
-		};
+		return () => densityObserver?.disconnect();
 	});
 
-	// Reset scroll state when entering a loading phase so remounting the scroll container never desyncs.
+	// Both initial loads and empty results retire the grid. Pagination keeps it mounted.
 	$effect(() => {
-		if (loading) {
+		if (!gridVisible) {
 			scrollTop = 0;
+			viewportHeight = 0;
+			viewportWidth = 0;
 			anchorKey = null;
 			anchorDelta = 0;
 		}
@@ -350,34 +392,23 @@
 	// Observe scroll container viewport size changes and reconcile DOM scrollTop on mount.
 	$effect(() => {
 		const el = scrollEl;
-		if (!el) return;
+		if (!el || !gridVisible) return;
 		const expectedScroll = untrack(() => scrollTop);
 		if (Math.abs(el.scrollTop - expectedScroll) >= 1) el.scrollTop = expectedScroll;
-		if (el.clientHeight > 0) viewportHeight = el.clientHeight;
-		if (typeof ResizeObserver === 'undefined') return;
-		const ro = new ResizeObserver(() => {
+		let active = true;
+		function resize() {
+			if (!active || !el || el !== scrollEl) return;
 			if (el.clientHeight > 0) viewportHeight = el.clientHeight;
-		});
+			if (el.clientWidth > 0) viewportWidth = el.clientWidth;
+		}
+		resize();
+		if (typeof ResizeObserver === 'undefined') return;
+		const ro = new ResizeObserver(resize);
 		ro.observe(el);
-		return () => ro.disconnect();
-	});
-
-	// Clear cached measurements when density toggles so compact/comfortable estimates apply immediately.
-	$effect(() => {
-		if (lastDensity !== null && activeDensity !== lastDensity) {
-			measuredHeights.clear();
-			measureVersion += 1;
-		}
-		lastDensity = activeDensity;
-	});
-
-	// Bound cached height entries after repeated folder/filter transitions.
-	$effect(() => {
-		if (measuredHeights.size > virtualItems.length + 128) {
-			for (const key of measuredHeights.keys()) {
-				if (!itemIndexByKey.has(key)) measuredHeights.delete(key);
-			}
-		}
+		return () => {
+			active = false;
+			ro.disconnect();
+		};
 	});
 
 	// Preserve scroll anchor across thread expand/collapse, height measurements, density changes, or filter switches.

@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, fireEvent } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { flushSync, tick } from 'svelte';
 import axe from 'axe-core';
 import { setLocale } from '$lib/i18n';
 import MessageList from './MessageList.svelte';
+import * as virtualList from './virtualList';
 import { getOpenSwipeRowId, setOpenSwipeRowId } from './mailRowSwipe.svelte';
 import type { Email, Mailbox } from '$lib/types/jmap';
 
@@ -272,6 +273,7 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		delete document.documentElement.dataset.density;
 		setOpenSwipeRowId(null);
 		setLocale('en');
+		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 	});
 
@@ -372,23 +374,7 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 	});
 
 	it('adjusts scrollTop without jump when a measured row above viewport changes height via ResizeObserver', async () => {
-		const observed = new Map<Element, ResizeObserverCallback>();
-		class MockResizeObserver {
-			cb: ResizeObserverCallback;
-			constructor(cb: ResizeObserverCallback) {
-				this.cb = cb;
-			}
-			observe(el: Element) {
-				observed.set(el, this.cb);
-			}
-			unobserve(el: Element) {
-				observed.delete(el);
-			}
-			disconnect() {
-				observed.clear();
-			}
-		}
-		vi.stubGlobal('ResizeObserver', MockResizeObserver);
+		const observed = installResizeObserverStub();
 
 		const threads = makeLargeList(200);
 		const { container } = render(MessageList, {
@@ -413,16 +399,7 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		expect(rowCb).toBeDefined();
 
 		// Report row 96 as 104px tall (+20px over 84px estimate).
-		rowCb!(
-			[
-				{
-					target: aboveRow,
-					contentRect: { height: 104 } as DOMRectReadOnly,
-					borderBoxSize: [{ blockSize: 104, inlineSize: 300 }] as unknown as ResizeObserverSize[],
-				} as unknown as ResizeObserverEntry,
-			],
-			{} as ResizeObserver,
-		);
+		reportHeights(rowCb!, [aboveRow, 104, 104]);
 		await tick();
 
 		// Scroll offset compensated by +20px so visible row 100 stays locked in place.
@@ -816,14 +793,29 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 				observed.set(el, this.cb);
 			}
 			unobserve(el: Element) {
-				observed.delete(el);
+				if (observed.get(el) === this.cb) observed.delete(el);
 			}
 			disconnect() {
-				observed.clear();
+				for (const el of observed.keys()) this.unobserve(el);
 			}
 		}
 		vi.stubGlobal('ResizeObserver', MockResizeObserver);
 		return observed;
+	}
+
+	function reportHeights(callback: ResizeObserverCallback, ...rows: [Element, number, number?][]) {
+		const entries = rows.map(([target, height, borderHeight]) => ({
+			target,
+			contentRect: new DOMRect(0, 0, 320, height),
+			borderBoxSize: borderHeight === undefined ? [] : [{ blockSize: borderHeight, inlineSize: 320 }],
+		} as unknown as ResizeObserverEntry));
+		callback(entries, {} as ResizeObserver);
+	}
+
+	function rowAt(container: HTMLElement, index: number) {
+		const row = container.querySelector<HTMLElement>(`[data-vindex="${index}"]`);
+		if (!row) throw new Error(`Expected mounted row ${index}`);
+		return row;
 	}
 
 	async function setListViewport(
@@ -839,6 +831,182 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		await fireEvent.scroll(grid);
 		await tick();
 	}
+
+	it('builds one layout for newly mounted rows on a large jump without a ResizeObserver', async () => {
+		vi.stubGlobal('ResizeObserver', undefined);
+		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+			return new DOMRect(0, 0, 320, this.dataset.vkey ? 92 : 0);
+		});
+		const layouts = vi.spyOn(virtualList, 'buildVirtualLayout');
+		const { component, container } = render(MessageList, {
+			...baseProps, threads: makeLargeList(10_000), overscan: 0,
+		});
+		await tick();
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		layouts.mockClear();
+		component.scrollToIndex(500, 'start');
+		flushSync();
+		expect(layouts).not.toHaveBeenCalled();
+		await tick();
+		// The 600px fallback mounts eight 84px estimates, then seven measured rows.
+		expect(layouts).toHaveBeenCalledTimes(1);
+		expect(grid.scrollTop).toBe(500 * 84 + 8 * (92 - 84));
+		expect(grid.querySelectorAll('[role="row"]')).toHaveLength(7);
+		expect(rowAt(grid, 500).getAttribute('aria-rowindex')).toBe('501');
+		component.scrollToIndex(507, 'start');
+		expect(grid.scrollTop).toBe(500 * 84 + 8 * (92 - 84) + 7 * 92);
+	});
+
+	it('coalesces mixed heights, preserves the intra-row anchor and keeps keyboard focus on the selection', async () => {
+		const observed = installResizeObserverStub();
+		const layouts = vi.spyOn(virtualList, 'buildVirtualLayout');
+		const props = { ...baseProps, threads: makeLargeList(100), onOpen: vi.fn() };
+		const { container, component, rerender } = render(MessageList, props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		const top = 10 * 84 + 5;
+		await setListViewport(container, observed, 252, top);
+		const [a, b, c, d] = [8, 9, 10, 11].map((i) => rowAt(grid, i));
+		const callback = observed.get(a)!;
+		layouts.mockClear();
+		reportHeights(callback, [a, 170], [b, 66], [c, 112], [d, 52]);
+		reportHeights(callback, [a, 109, 111.6], [b, NaN], [c, 0], [d, Infinity]);
+		flushSync();
+		expect(grid.scrollTop).toBe(top);
+		expect(layouts).not.toHaveBeenCalled();
+		await tick();
+		expect(layouts).toHaveBeenCalledTimes(1);
+		expect(grid.scrollTop).toBe(top + 28 - 18);
+
+		// Repeated sizes and a change undone before the flush need no rebuild.
+		reportHeights(callback, [a, 111.9], [b, -1], [c, 90], [d, 0.1]);
+		reportHeights(callback, [c, 112]);
+		await tick();
+		expect(layouts).toHaveBeenCalledTimes(1);
+		const subject = d.querySelector<HTMLButtonElement>('.sj-mailrow__subject')!;
+		expect(subject.tabIndex).toBe(0);
+		subject.focus();
+		await fireEvent.keyDown(subject, { key: 'ArrowDown' });
+		expect(props.onOpen).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'e-12' }));
+		await rerender({ ...props, selectedId: 'e-12' });
+		const selected = rowAt(grid, 12);
+		expect(selected.getAttribute('aria-selected')).toBe('true');
+		expect(document.activeElement).toBe(selected.querySelector('.sj-mailrow__subject[tabindex="0"]'));
+		expect(grid.scrollTop).toBe(top + 10);
+		component.scrollToIndex(13, 'start');
+		expect(grid.scrollTop).toBe(8 * 84 + 112 + 66 + 112 + 52 + 84);
+	});
+
+	it('remeasures after width and density changes and ignores callbacks from the previous geometry', async () => {
+		const observed = installResizeObserverStub();
+		const props = { ...baseProps, threads: makeLargeList(80) };
+		const { container, rerender } = render(MessageList, props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await setListViewport(container, observed, 420, 0);
+		const first = rowAt(grid, 0);
+		reportHeights(observed.get(first)!, [first, 120]);
+		await tick();
+		await setListViewport(container, observed, 420, 15 * 84 + 36);
+		expect(first.isConnected).toBe(false);
+		const above = rowAt(grid, 14);
+		const stale = observed.get(above)!;
+		const rect = vi.spyOn(above, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 280, 105));
+		reportHeights(stale, [above, 200]);
+		Object.defineProperty(grid, 'clientWidth', { value: 280, configurable: true });
+		observed.get(grid)!([], {} as ResizeObserver);
+		await tick();
+		await tick();
+		// Width invalidates the offscreen first row and re-reads the mounted row.
+		expect(grid.scrollTop).toBe(15 * 84 + 21);
+		reportHeights(stale, [above, 260]);
+		await setListViewport(container, observed, 210, grid.scrollTop);
+		expect(grid.scrollTop).toBe(15 * 84 + 21);
+		expect(rowAt(grid, 17).querySelector('.sj-person-card__trigger')?.getAttribute('tabindex')).toBe('-1');
+
+		const wide = observed.get(above)!;
+		rect.mockReturnValue(new DOMRect(0, 0, 280, 72));
+		await rerender({ ...props, density: 'compact' });
+		reportHeights(wide, [above, 170]);
+		await tick();
+		expect(grid.scrollTop).toBe(15 * 64 + 8);
+		expect(rowAt(grid, 15).querySelector('.sj-mailrow__subject')?.getAttribute('tabindex')).toBe('0');
+	});
+
+	it('preserves measurements through pagination and sorting but drops them for replacements with reused IDs', async () => {
+		const observed = installResizeObserverStub();
+		const all = makeLargeList(60);
+		const props = { ...baseProps, threads: all.slice(0, 40), hasMore: true };
+		const { container, rerender } = render(MessageList, props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await setListViewport(container, observed, 252, 5 * 84);
+		const above = rowAt(grid, 1);
+		const initial = observed.get(above)!;
+		reportHeights(initial, [above, 120]);
+		await tick();
+		await rerender({ ...props, loadingMore: true });
+		expect(grid.scrollTop).toBe(5 * 84 + 36);
+
+		const sorted = [all[0], all[2], all[1], ...all.slice(3)];
+		await rerender({ ...baseProps, threads: sorted });
+		expect(rowAt(grid, 2)).toBe(above);
+		reportHeights(initial, [above, 250]);
+		await tick();
+		expect(grid.scrollTop).toBe(5 * 84 + 36);
+
+		const beforeFilter = observed.get(above)!;
+		const replacement = makeLargeList(40).slice(1);
+		replacement[0].emails[0].subject = 'Replacement';
+		await rerender({ ...baseProps, threads: replacement });
+		expect(rowAt(grid, 0)).toBe(above);
+		expect(above.textContent).toContain('Replacement');
+		reportHeights(beforeFilter, [above, 260]);
+		await tick();
+		expect(grid.scrollTop).toBe(4 * 84);
+		reportHeights(observed.get(above)!, [above, 102]);
+		await tick();
+		expect(grid.scrollTop).toBe(4 * 84 + 18);
+	});
+
+	it.each(['loading', 'empty'])('retires rows and the viewport across a %s account transition', async (phase) => {
+		const observed = installResizeObserverStub();
+		const props = { ...baseProps, threads: makeLargeList(80) };
+		const { component, container, rerender, unmount } = render(MessageList, props);
+		const oldGrid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await setListViewport(container, observed, 252, 5 * 84);
+		const oldGridCallback = observed.get(oldGrid)!;
+		const oldRow = rowAt(oldGrid, 2);
+		const oldRowCallback = observed.get(oldRow)!;
+		reportHeights(oldRowCallback, [oldRow, 120]);
+		await tick();
+		expect(oldGrid.scrollTop).toBe(5 * 84 + 36);
+		await rerender(phase === 'loading' ? { ...props, loading: true } : baseProps);
+		expect(container.querySelector('[role="grid"]')).toBeNull();
+		expect(observed.has(oldRow)).toBe(false);
+		expect(observed.has(oldGrid)).toBe(false);
+
+		// Even the very same mail objects must not carry heights to a new grid.
+		await rerender(props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		expect(grid.scrollTop).toBe(0);
+		await setListViewport(container, observed, 252, 0);
+		component.scrollToIndex(5, 'start');
+		await tick();
+		expect(grid.scrollTop).toBe(5 * 84);
+		const count = grid.querySelectorAll('[role="row"]').length;
+		Object.defineProperty(oldGrid, 'clientHeight', { value: 900 });
+		oldGridCallback([], {} as ResizeObserver);
+		reportHeights(oldRowCallback, [oldRow, 230]);
+		await tick();
+		expect(grid.querySelectorAll('[role="row"]')).toHaveLength(count);
+		expect(grid.scrollTop).toBe(5 * 84);
+		const live = rowAt(grid, 2);
+		const callback = observed.get(live)!;
+		reportHeights(callback, [live, 102]);
+		unmount();
+		reportHeights(callback, [live, 106]);
+		await tick();
+		expect(observed.size).toBe(0);
+		expect(grid.scrollTop).toBe(5 * 84);
+	});
 
 	it('keeps the only tab stop in the viewport instead of an overscan row after scrolling to the final rows', async () => {
 		const observed = installResizeObserverStub();
@@ -996,43 +1164,29 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		expect(container.querySelector('[role="grid"]')).toBeNull();
 	});
 
-	it('prunes stale measuredHeights entries after large disjoint list transitions', async () => {
-		let observerCb: ResizeObserverCallback | null = null;
-		class MockResizeObserver {
-			constructor(cb: ResizeObserverCallback) {
-				observerCb = cb;
-			}
-			observe() {}
-			unobserve() {}
-			disconnect() {}
-		}
-		vi.stubGlobal('ResizeObserver', MockResizeObserver);
+	it('prunes stale measured heights after large disjoint list transitions', async () => {
+		const observed = installResizeObserverStub();
+		const layouts = vi.spyOn(virtualList, 'buildVirtualLayout');
+		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 300, 92));
+		const { container, rerender } = render(MessageList, {
+			...baseProps, threads: makeLargeList(200), overscan: 150,
+		});
+		await tick();
+		const oldRow = rowAt(container, 0);
+		const callback = observed.get(oldRow);
+		expect(callback).toBeDefined();
+		expect(layouts.mock.calls.at(-1)?.[2].size).toBeGreaterThan(150);
 
-		// Populate 200 items with non-zero bounding rects via mocked getBoundingClientRect
-		const origRect = HTMLElement.prototype.getBoundingClientRect;
-		HTMLElement.prototype.getBoundingClientRect = () =>
-			({ height: 92, width: 300, top: 0, left: 0, bottom: 92, right: 300, x: 0, y: 0, toJSON: () => {} }) as DOMRect;
-		try {
-			const batchA = makeLargeList(200);
-			const { container, rerender } = render(MessageList, {
-				...baseProps,
-				threads: batchA,
-				overscan: 150,
-			});
-			await tick();
-			expect(observerCb).not.toBeNull();
-
-			// Switch to tiny disjoint batch B -> measuredHeights.size (>150) > virtualItems.length (2) + 128 triggers prune
-			const batchB = [
-				makeThread({ id: 'b-0', emails: [makeEmail({ id: 'be-0', threadId: 'b-0' })] }),
-				makeThread({ id: 'b-1', emails: [makeEmail({ id: 'be-1', threadId: 'b-1' })] }),
-			];
-			await rerender({ ...baseProps, threads: batchB, overscan: 6 });
-			await tick();
-
-			expect(container.querySelectorAll('.sj-mailrow').length).toBe(2);
-		} finally {
-			HTMLElement.prototype.getBoundingClientRect = origRect;
-		}
+		const batchB = [
+			makeThread({ id: 'b-0', emails: [makeEmail({ id: 'be-0', threadId: 'b-0' })] }),
+			makeThread({ id: 'b-1', emails: [makeEmail({ id: 'be-1', threadId: 'b-1' })] }),
+		];
+		await rerender({ ...baseProps, threads: batchB, overscan: 6 });
+		reportHeights(callback!, [oldRow, 130]);
+		await tick();
+		expect(container.querySelectorAll('.sj-mailrow')).toHaveLength(2);
+		expect(layouts.mock.calls.at(-1)?.[2]).toEqual(new Map([
+			['row:b-0:be-0', 92], ['row:b-1:be-1', 92],
+		]));
 	});
 });
