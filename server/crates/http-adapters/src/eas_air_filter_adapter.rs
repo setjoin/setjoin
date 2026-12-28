@@ -5,7 +5,7 @@
 //! failure. Only Provision can acknowledge a wipe.
 #![forbid(unsafe_code)]
 
-use crate::eas_command_adapter::{Exchange, SyncContext};
+use crate::eas_command_adapter::{Exchange, SyncContext, SyncStore};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{
@@ -25,7 +25,10 @@ use setjoin_http_wire::{
     response::Body,
     wbxml::{self, Document, Element, Node},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex, Weak},
+};
 
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
 const MAX_QUERY_BYTES: usize = 4096;
@@ -69,7 +72,9 @@ pub struct Snapshot<'a> {
 /// Include live targets and Add receipts in collection. Only authorized
 /// tombstones may reference absent IDs. For a continuation load only the
 /// pending changes in order, with the original now and options. These have
-/// already passed filtering and conflict resolution.
+/// already passed filtering and conflict resolution. Key zero always loads
+/// an empty delta, even when reinitializing a still-live checkpoint after
+/// Status 3. Keep Add receipts across that transition.
 pub struct ItemSnapshot<'a> {
     pub collection: sync::Collection<'a>,
     pub changes: Vec<ServerChange<'a>>,
@@ -619,6 +624,52 @@ fn command_target(command: SyncCommand<'_>) -> Option<(u8, &str)> {
     }
 }
 
+// Status 3 must leave the live cursor and its replay receipt intact. Keep a
+// bounded hint for that exact checkpoint. Eviction costs another Status 3.
+// A successful commit replaces the key, consuming the hint atomically.
+struct CollectionReset {
+    store: Weak<dyn SyncStore>,
+    binding: sync::DeviceBinding,
+    generation: u64,
+    policy: PolicyKey,
+    version: String,
+    id: String,
+    key: SyncKey,
+}
+
+static RESETS: Mutex<VecDeque<CollectionReset>> = Mutex::new(VecDeque::new());
+
+impl CollectionReset {
+    fn matches(&self, exchange: &Exchange<'_>, id: &str, key: SyncKey) -> bool {
+        self.key == key
+            && self.id == id
+            && self.binding == exchange.context.binding
+            && self.generation == exchange.context.grant_generation
+            && self.policy == exchange.policy
+            && self.version == exchange.version
+            && self.store.ptr_eq(&Arc::downgrade(&exchange.context.store))
+    }
+
+    fn record(exchange: &Exchange<'_>, id: &str, key: SyncKey) -> Result<()> {
+        const MAX_HINTS: usize = 4096;
+        let mut hints = RESETS.lock().map_err(|_| UNAVAILABLE)?;
+        hints.retain(|h| h.store.strong_count() != 0 && !h.matches(exchange, id, key));
+        if hints.len() >= MAX_HINTS {
+            hints.pop_front();
+        }
+        hints.push_back(Self {
+            store: Arc::downgrade(&exchange.context.store),
+            binding: exchange.context.binding,
+            generation: exchange.context.grant_generation,
+            policy: exchange.policy,
+            version: exchange.version.to_owned(),
+            id: id.to_owned(),
+            key,
+        });
+        Ok(())
+    }
+}
+
 fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Result<Vec<u8>> {
     let mut state = exchange.checkpoint()?;
     let Batch {
@@ -627,20 +678,36 @@ fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Resu
         options,
         ..
     } = batch;
-    let resync = || encode(id, SyncKey(0), "3", Vec::new());
     let class = state.class(id).ok_or(DENIED)?;
-    if state.item_key(id) != current || batch.class.is_some_and(|c| c != class) {
+    let live = state.item_key(id);
+    let resync = || {
+        let bytes = encode(id, SyncKey(0), "3", Vec::new())?;
+        if live != SyncKey(0) {
+            CollectionReset::record(&exchange, id, live)?;
+        }
+        Ok(bytes)
+    };
+    if live != current
+        || batch.class.is_some_and(|c| c != class)
+        || (previous == SyncKey(0) && !batch.commands.is_empty())
+    {
         return resync();
     }
-    let last = state.items.get(id);
     if previous != current {
-        return match last.and_then(|r| r.replay(&exchange)) {
-            Some(bytes) => Ok(bytes),
-            None => resync(),
-        };
-    }
-    if previous == SyncKey(0) && !batch.commands.is_empty() {
-        return resync();
+        let reset = previous == SyncKey(0)
+            && RESETS
+                .lock()
+                .map_err(|_| UNAVAILABLE)?
+                .iter()
+                .any(|h| h.matches(&exchange, id, current));
+        if !reset {
+            return match state.items.get(id).and_then(|r| r.replay(&exchange)) {
+                Some(bytes) => Ok(bytes),
+                None => resync(),
+            };
+        }
+        // Stage only this collection's reset. The store still owns Add receipts.
+        state.reset(Some(id));
     }
     use air::FilterType::*;
     if (class != CollectionClass::Mail && batch.mail_options)
@@ -652,7 +719,7 @@ fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Resu
     {
         return Err(BAD);
     }
-    let continuation = last.and_then(|r| r.continuation);
+    let continuation = state.items.get(id).and_then(|r| r.continuation);
     if continuation.is_some_and(|(saved, _)| saved != options) {
         return resync();
     }
@@ -810,7 +877,6 @@ fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
 
 fn server_mail(
     nodes: &[Node<'_>],
-    adding: bool,
     received: air::UtcDateTime,
     options: air::SyncOptions,
 ) -> Result<()> {
@@ -818,9 +884,8 @@ fn server_mail(
         nodes,
         [(2, 0x14), (2, 0x15), (2, 0x18), (2, 0x0f), (17, 0x0a)],
     )?;
-    if adding && subject.is_none() {
-        return Err(BAD);
-    }
+    // A nullable mail subject can be omitted, an empty tag or empty inline text.
+    let subject = subject.filter(|e| !matches!(e.children.as_slice(), [] | [Node::Text("")]));
     for field in [subject, from].into_iter().flatten() {
         inline(field)?;
     }
@@ -965,7 +1030,7 @@ impl<'a> ServerChange<'a> {
         let adding = matches!(self.command, ServerCommand::Add(_));
         match (class, self.filter_time) {
             (CollectionClass::Mail, Some(received)) => {
-                server_mail(nodes, adding, received, options).map_err(|_| UNAVAILABLE)?;
+                server_mail(nodes, received, options).map_err(|_| UNAVAILABLE)?;
                 Ok(received <= now && cutoff.is_none_or(|start| received >= start))
             }
             (CollectionClass::Calendar, Some(end)) => {
@@ -1028,6 +1093,54 @@ impl<'a> ItemSnapshot<'a> {
             }
         }
         Ok(server)
+    }
+}
+
+// Size the validated inline subset of wbxml::encode without copying body data.
+// The active code page survives END, including between adjacent commands.
+struct PageSize {
+    bytes: usize,
+    nodes: usize,
+    page: u8,
+}
+
+impl PageSize {
+    fn with_fields(fields: &[Node<'_>]) -> Result<Self> {
+        // Four header bytes (empty table), then the nonempty Sync, Collections,
+        // Collection and Commands wrappers. All start on AirSync page zero.
+        let mut size = Self {
+            bytes: 4 + 4 * 2,
+            nodes: 4,
+            page: 0,
+        };
+        for field in fields {
+            size.add(field)?;
+        }
+        Ok(size)
+    }
+
+    fn add(&mut self, node: &Node<'_>) -> Result<()> {
+        self.nodes += 1;
+        match node {
+            Node::Element(element) => {
+                if element.page != self.page {
+                    self.bytes += 2;
+                    self.page = element.page;
+                }
+                self.bytes += 1 + usize::from(!element.children.is_empty());
+                for child in &element.children {
+                    self.add(child)?;
+                }
+            }
+            Node::Text(text) => self.bytes += 2 + text.len(),
+            Node::Opaque(data) => {
+                // OPAQUE token followed by a base-128 length and the payload.
+                let length_bytes = 1 + data.len().max(1).ilog2() as usize / 7;
+                self.bytes += 1 + length_bytes + data.len();
+            }
+            Node::TableString(_) => return Err(UNAVAILABLE),
+        }
+        Ok(())
     }
 }
 
@@ -1110,30 +1223,49 @@ fn reconcile_page<'a>(
             ],
         ));
     }
+    let key = plan.window.sync_key.0.to_string();
+    let mut fields = response_fields(id, &key, "1");
+    let has_responses = !responses.is_empty();
+    if has_responses {
+        fields.push(node(0, RESPONSES, responses));
+    }
+    let mut size = PageSize::with_fields(&fields)?;
     let mut commands = Vec::new();
-    for (index, change) in snapshot.changes.iter().enumerate() {
-        if server.get(change.server_id) != Some(&true) {
-            continue;
-        }
-        // GetChanges=0 can still carry writes. Keep all unsent winners in
-        // the same atomic continuation as the new key and Add receipts.
-        if batch.get_changes && commands.len() < plan.window.window_size as usize {
-            commands.push(change.encode());
-        } else {
+    let mut eligible = snapshot
+        .changes
+        .iter()
+        .enumerate()
+        .filter(|(_, change)| server.get(change.server_id) == Some(&true))
+        .peekable();
+    while let Some((index, change)) = eligible.next() {
+        if !batch.get_changes || commands.len() >= plan.window.window_size as usize {
             commit.pending.push(index);
+            break;
         }
+        let command = change.encode();
+        size.add(&command)?;
+        // MoreAvailable precedes Commands and needs one byte and one node.
+        let marker = usize::from(eligible.peek().is_some());
+        if size.bytes + marker > wbxml::MAX_BODY_BYTES || size.nodes + marker > wbxml::MAX_NODES {
+            // A response-only page can make progress on client writes. Never
+            // publish an empty continuation for an unrepresentable first item.
+            if commands.is_empty() && !has_responses {
+                return Err(UNAVAILABLE);
+            }
+            commit.pending.push(index);
+            break;
+        }
+        commands.push(command);
     }
-    let mut extra = Vec::new();
-    if !responses.is_empty() {
-        extra.push(node(0, RESPONSES, responses));
-    }
+    // Never skip a large winner to send a smaller one out of order.
+    commit.pending.extend(eligible.map(|(index, _)| index));
     if batch.get_changes && !commit.pending.is_empty() {
-        extra.push(node(0, MORE_AVAILABLE, Vec::new()));
+        fields.push(node(0, MORE_AVAILABLE, Vec::new()));
     }
     if !commands.is_empty() {
-        extra.push(node(0, COMMANDS, commands));
+        fields.push(node(0, COMMANDS, commands));
     }
-    Ok((encode(id, plan.window.sync_key, "1", extra)?, commit))
+    Ok((encode_fields(fields)?, commit))
 }
 
 fn node(page: u8, tag: u8, children: Vec<Node<'_>>) -> Node<'_> {
@@ -1150,12 +1282,20 @@ fn value(tag: u8, text: &str) -> Node<'_> {
 
 fn encode(id: &str, key: SyncKey, status: &str, extra: Vec<Node<'_>>) -> Result<Vec<u8>> {
     let key = key.0.to_string();
-    let mut fields = vec![
-        value(SYNC_KEY, &key),
+    let mut fields = response_fields(id, &key, status);
+    fields.extend(extra);
+    encode_fields(fields)
+}
+
+fn response_fields<'a>(id: &'a str, key: &'a str, status: &'a str) -> Vec<Node<'a>> {
+    vec![
+        value(SYNC_KEY, key),
         value(COLLECTION_ID, id),
         value(STATUS, status),
-    ];
-    fields.extend(extra);
+    ]
+}
+
+fn encode_fields(fields: Vec<Node<'_>>) -> Result<Vec<u8>> {
     wbxml::encode(&Document {
         string_table: "",
         root: Element {
@@ -1221,12 +1361,9 @@ fn encode_page(id: &str, snapshot: &Snapshot<'_>, page: &air::Page<'_>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eas_command_adapter::{self as command, SyncState, SyncStore};
+    use crate::eas_command_adapter::{self as command, SyncState};
     use setjoin_http_wire::eas_folder_sync as folder;
-    use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     type TestResult<T = ()> = std::result::Result<T, String>;
     fn diagnostic(error: impl std::fmt::Debug) -> String {
         format!("{error:?}")
@@ -1337,7 +1474,12 @@ mod tests {
             let id = request.collection_id;
             self.loads.fetch_add(1, Ordering::SeqCst);
             let state = self.checkpoint()?;
-            assert_eq!(request.sync_key, state.item_key(id));
+            if request.sync_key == SyncKey(0) {
+                // A reset loads an empty baseline before replacing the live key.
+                assert!(request.commands.is_empty());
+            } else {
+                assert_eq!(request.sync_key, state.item_key(id));
+            }
             let (collection_id, class) = match id {
                 "in" => ("in", CollectionClass::Mail),
                 "archive" => ("archive", CollectionClass::Mail),
@@ -1350,7 +1492,7 @@ mod tests {
                 binding.mailbox_id += 1;
             }
             let mut changes = Vec::new();
-            if class == CollectionClass::Mail && state.item_key(id) != SyncKey(0) {
+            if class == CollectionClass::Mail && request.sync_key != SyncKey(0) {
                 let shared = ServerChange {
                     server_id: "shared",
                     command: ServerCommand::Change(&self.mail),
@@ -1966,6 +2108,61 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn status_three_allows_only_a_scoped_atomic_reinitialization() -> TestResult {
+        let (store, ctx) = fixture()?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let first = initialize(&ctx, "people").await?;
+        let contact = add(vec![property(1, 0x1f, "Ada")]);
+        let write = |key| {
+            let commands = node(0, COMMANDS, vec![contact.clone()]);
+            batch("people", key, vec![commands])
+        };
+        let original = run(&ctx, "people", write(first)?, 200).await?;
+        let current = checkpoint(&ctx)?.item_key("people");
+        let mail = initialize(&ctx, "in").await?;
+        let page = batch("in", mail, vec![value(WINDOW_SIZE, "1")])?;
+        run(&ctx, "in", page, 200).await?;
+        let before = checkpoint(&ctx)?;
+
+        let stale = batch("people", first, vec![])?;
+        let reset = encode("people", SyncKey(0), "3", vec![]).map_err(diagnostic)?;
+        assert_eq!(run(&ctx, "people", stale, 200).await?, reset);
+        assert_eq!(run(&ctx, "people", write(first)?, 200).await?, original);
+        let zero = batch("in", SyncKey(0), vec![])?;
+        assert_eq!(
+            run(&ctx, "in", zero, 200).await?,
+            encode("in", SyncKey(0), "3", vec![]).map_err(diagnostic)?
+        );
+
+        let init = batch("people", SyncKey(0), vec![])?;
+        store.foreign.store(true, Ordering::SeqCst);
+        run(&ctx, "people", init.clone(), 403).await?;
+        store.foreign.store(false, Ordering::SeqCst);
+        assert_eq!(run(&ctx, "people", write(SyncKey(0))?, 200).await?, reset);
+        store.fail.store(true, Ordering::SeqCst);
+        run(&ctx, "people", init, 503).await?;
+        assert_eq!(checkpoint(&ctx)?.item_key("people"), current);
+        assert_eq!(checkpoint(&ctx)?.high_water(), before.high_water());
+        store.fail.store(false, Ordering::SeqCst);
+        let fresh = initialize(&ctx, "people").await?;
+        assert_eq!(fresh.0, before.high_water().0 + 1);
+        assert_eq!(initialize(&ctx, "people").await?, fresh);
+        let after = checkpoint(&ctx)?;
+        assert_eq!(after.folder_key(), before.folder_key());
+        assert_eq!(after.item_key("in"), before.item_key("in"));
+        assert!(after.items.get("in").and_then(|r| r.continuation).is_some());
+        run(&ctx, "people", write(fresh)?, 200).await?;
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+
+        // The pending mail page can itself be reset with new options.
+        let new_mail = initialize(&ctx, "in").await?;
+        assert_eq!(new_mail.0, fresh.0 + 2);
+        let state = checkpoint(&ctx)?;
+        assert!(state.items.get("in").and_then(|r| r.continuation).is_none());
+        Ok(())
+    }
+
     fn mark_read(id: &str) -> Node<'_> {
         let read = node(2, 0x15, vec![Node::Text("1")]);
         node(
@@ -2356,6 +2553,157 @@ mod tests {
 
     fn property(page: u8, tag: u8, s: &str) -> Node<'_> {
         node(page, tag, vec![Node::Text(s)])
+    }
+
+    #[test]
+    fn only_server_mail_may_omit_or_empty_the_subject_on_add() -> TestResult {
+        let doc = wbxml::decode(SYNC_REQUEST).map_err(diagnostic)?;
+        let now = utc("20261228T000000Z").map_err(diagnostic)?;
+        let options = air::SyncOptions::default();
+        let read = property(2, 0x15, "0");
+        for fields in [
+            vec![read.clone()],
+            vec![read.clone(), node(2, 0x14, vec![])],
+            vec![read, property(2, 0x14, "")],
+        ] {
+            for command in [ServerCommand::Add(&fields), ServerCommand::Change(&fields)] {
+                let change = ServerChange {
+                    server_id: "mail",
+                    command,
+                    filter_time: Some(now),
+                };
+                assert_eq!(
+                    change.eligible(CollectionClass::Mail, now, None, options),
+                    Ok(true)
+                );
+            }
+            assert_eq!(application(&doc, &fields, true), Err(BAD));
+        }
+        let long = "s".repeat(2049);
+        for invalid in [
+            property(2, 0x14, &long),
+            property(2, 0x14, "bad\nsubject"),
+            node(2, 0x14, vec![Node::TableString(0)]),
+            property(2, 0x18, ""),
+        ] {
+            assert_eq!(server_mail(&[invalid], now, options), Err(BAD));
+        }
+        Ok(())
+    }
+
+    fn assert_server_page(
+        ctx: &SyncContext,
+        snapshot: &ItemSnapshot<'_>,
+        options: air::SyncOptions,
+        sent: usize,
+    ) -> TestResult {
+        let batch = Batch {
+            id: snapshot.collection.collection_id,
+            previous: SyncKey(1),
+            class: None,
+            commands: vec![],
+            options,
+            mail_options: false,
+            get_changes: true,
+        };
+        let plan = sync::SyncPlan {
+            window: sync::SyncWindow {
+                sync_key: SyncKey(2),
+                window_size: options.window_size,
+            },
+            actions: vec![],
+        };
+        let server = snapshot.server_changes(options, false).map_err(diagnostic)?;
+        let (bytes, commit) =
+            reconcile_page(ctx, snapshot, plan, &batch, server, vec![]).map_err(diagnostic)?;
+        let pending: Vec<_> = (sent..snapshot.changes.len()).collect();
+        assert_eq!(commit.pending, pending);
+        let mut doc = wbxml::decode(&bytes).map_err(diagnostic)?;
+        let collections = only(&mut doc.root, COLLECTIONS).map_err(diagnostic)?;
+        let collection = only(collections, COLLECTION).map_err(diagnostic)?;
+        let marker = node(0, MORE_AVAILABLE, vec![]);
+        assert_eq!(collection.children.contains(&marker), !pending.is_empty());
+        let Some(Node::Element(commands)) = collection.children.last() else {
+            return Err("missing commands".into());
+        };
+        assert_eq!((commands.tag, commands.children.len()), (COMMANDS, sent));
+        for (actual, change) in commands.children.iter().zip(&snapshot.changes) {
+            assert_eq!(actual, &change.encode());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mail_page_reserves_framing_and_keeps_the_unsent_suffix_in_order() -> TestResult {
+        let (store, ctx) = fixture()?;
+        let options = air::SyncOptions {
+            mime_support: air::MimeSupport::All,
+            ..Default::default()
+        };
+        // Two payloads alone exactly fill the transport, before any framing.
+        let payload = vec![0; wbxml::MAX_BODY_BYTES / 2];
+        let mail = [node(
+            17,
+            0x0a,
+            vec![
+                property(17, 0x06, "4"),
+                node(17, 0x0b, vec![Node::Opaque(&payload)]),
+            ],
+        )];
+        let mut snapshot = ItemSnapshot {
+            collection: sync::Collection {
+                binding: OWNER,
+                collection_id: "in",
+                class: CollectionClass::Mail,
+                server_ids: BTreeSet::from(["first", "second"]),
+                receipts: BTreeMap::new(),
+            },
+            changes: ["first", "second"]
+                .map(|server_id| ServerChange {
+                    server_id,
+                    command: ServerCommand::Add(&mail),
+                    filter_time: Some(store.now),
+                })
+                .to_vec(),
+            now: store.now,
+        };
+        snapshot.changes.push(ServerChange {
+            server_id: "gone",
+            command: ServerCommand::Delete,
+            filter_time: None,
+        });
+        assert_server_page(&ctx, &snapshot, options, 1)?;
+        snapshot.changes.remove(0);
+        assert_server_page(&ctx, &snapshot, options, 2)
+    }
+
+    #[test]
+    fn attendee_heavy_calendar_page_stops_at_the_document_node_limit() -> TestResult {
+        let (store, ctx) = fixture()?;
+        let attendee = node(4, 0x08, vec![property(4, 0x09, "a@example.org")]);
+        let fields = [node(4, 0x07, vec![attendee; 500])];
+        // 1,505 nodes per change. The 44th exceeds MAX_NODES, well below
+        // both the default window and the byte limit.
+        let ids: Vec<_> = (1..=44).map(|i| i.to_string()).collect();
+        let snapshot = ItemSnapshot {
+            collection: sync::Collection {
+                binding: OWNER,
+                collection_id: "cal",
+                class: CollectionClass::Calendar,
+                server_ids: ids.iter().map(String::as_str).collect(),
+                receipts: BTreeMap::new(),
+            },
+            changes: ids
+                .iter()
+                .map(|id| ServerChange {
+                    server_id: id,
+                    command: ServerCommand::Change(&fields),
+                    filter_time: Some(store.now),
+                })
+                .collect(),
+            now: store.now,
+        };
+        assert_server_page(&ctx, &snapshot, air::SyncOptions::default(), 43)
     }
 
     #[test]
