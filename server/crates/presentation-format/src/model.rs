@@ -25,6 +25,7 @@ const SLIDE_MASTER_CT: &str =
 const THEME_CT: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
 const PRES_PROPS_CT: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.presProps+xml";
+const PRES_PROPS_PART: &str = "ppt/presProps.xml";
 const VIEW_PROPS_CT: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml";
 const TABLE_STYLES_CT: &str =
@@ -401,12 +402,16 @@ pub struct ShapeSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlideSnapshot {
+    /// Effective show timeline. Use [`crate::PresentationDocument::slide_animations`]
+    /// for the authored steps when the show suppresses animations.
     pub animations: crate::AnimationTimeline,
     pub index: usize,
     pub id: SlideId,
     pub part: String,
     pub hidden: bool,
     pub shapes: Vec<ShapeSnapshot>,
+    /// Effective show transition. [`crate::PresentationDocument::slide_transition`]
+    /// retains the authored advance settings even in a manual show.
     pub transition: Option<SlideTransition>,
 }
 
@@ -418,9 +423,8 @@ pub struct SectionSnapshot {
     pub slide_ids: Vec<SlideId>,
 }
 
-/// Complete observable state of one revision. Two snapshots are equal only
-/// when slide order, identities, object IDs/names/text, hidden flags, section
-/// membership and theme digests all match.
+/// Observable state of one revision with saved show settings applied to
+/// playback. The document retains the original timings for editing and saving.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentationSnapshot {
     pub slides: Vec<SlideSnapshot>,
@@ -449,7 +453,7 @@ pub(crate) fn is_allowed_part(name: &str) -> bool {
         | "_rels/.rels"
         | "ppt/presentation.xml"
         | "ppt/_rels/presentation.xml.rels"
-        | "ppt/presProps.xml"
+        | PRES_PROPS_PART
         | "ppt/viewProps.xml"
         | "ppt/tableStyles.xml"
         | "docProps/core.xml"
@@ -479,7 +483,7 @@ fn expected_content_type(part: &str) -> Option<&'static str> {
     if part == "docProps/app.xml" {
         return Some(APP_CT);
     }
-    if part == "ppt/presProps.xml" {
+    if part == PRES_PROPS_PART {
         return Some(PRES_PROPS_CT);
     }
     if part == "ppt/viewProps.xml" {
@@ -551,7 +555,34 @@ pub(crate) struct SectionState {
     pub slide_ids: Vec<SlideId>,
 }
 
+pub(crate) struct ShowSettings {
+    pub use_timings: bool,
+    pub show_animation: bool,
+}
+
+impl Default for ShowSettings {
+    fn default() -> Self {
+        Self {
+            use_timings: true,
+            show_animation: true,
+        }
+    }
+}
+
+impl ShowSettings {
+    fn transition(&self, slide: &SlideState) -> Option<SlideTransition> {
+        let mut transition = slide.transition.clone()?;
+        if !self.use_timings && transition.advance_after_ms.is_some() {
+            // A timer-only slide needs a manual way forward once its timer is gone.
+            transition.advance_after_ms = None;
+            transition.advance_on_click = true;
+        }
+        Some(transition)
+    }
+}
+
 pub(crate) struct PresentationState {
+    show_settings: ShowSettings,
     pub slides: Vec<SlideState>,
     pub sections: Vec<SectionState>,
     pub theme_sha256: Vec<String>,
@@ -577,7 +608,11 @@ impl PresentationState {
                 .iter()
                 .enumerate()
                 .map(|(index, slide)| SlideSnapshot {
-                    animations: slide.animations.clone(),
+                    animations: if self.show_settings.show_animation {
+                        slide.animations.clone()
+                    } else {
+                        crate::AnimationTimeline::default()
+                    },
                     index,
                     id: slide.id,
                     part: slide.part.clone(),
@@ -601,7 +636,7 @@ impl PresentationState {
                                 .collect(),
                         })
                         .collect(),
-                    transition: slide.transition.clone(),
+                    transition: self.show_settings.transition(slide),
                 })
                 .collect(),
             sections: self
@@ -925,6 +960,61 @@ fn validate_part_root(
     Ok(())
 }
 
+fn presentation_show_settings(
+    entries: &Entries,
+    relationships: &[Relationship],
+) -> Result<ShowSettings, ReadOnlyReason> {
+    let mut links = relationships.iter().filter(|rel| rel.kind == RT_PRES_PROPS);
+    let link = links.next();
+    if links.next().is_some() || link.is_some_and(|rel| rel.resolved != PRES_PROPS_PART) {
+        return Err(ro(
+            ReadOnlyCode::UnsupportedRelationship,
+            "expected at most one presProps relationship targeting ppt/presProps.xml",
+        ));
+    }
+    if !entries.contains_key(PRES_PROPS_PART) {
+        return Ok(ShowSettings::default());
+    }
+    let doc = parse_xml(PRES_PROPS_PART, part_text(entries, PRES_PROPS_PART)?)?;
+    // Unlinked parts must still pass XML admission but cannot control playback.
+    if link.is_none() {
+        return Ok(ShowSettings::default());
+    }
+    parse_show_settings(doc.root_element())
+}
+
+/// Read only the direct PresentationML settings of a linked properties part.
+pub(crate) fn parse_show_settings(root: Node<'_, '_>) -> Result<ShowSettings, ReadOnlyReason> {
+    if !is_el(root, PM_NS, "presentationPr") {
+        return Err(ro(
+            ReadOnlyCode::UnsupportedPresentation,
+            "ppt/presProps.xml: expected p:presentationPr",
+        ));
+    }
+    let mut shows = root.children().filter(|node| is_el(*node, PM_NS, "showPr"));
+    let Some(show) = shows.next() else {
+        return Ok(ShowSettings::default());
+    };
+    if shows.next().is_some() {
+        return Err(ro(
+            ReadOnlyCode::UnsupportedPresentation,
+            "ppt/presProps.xml: duplicate p:showPr",
+        ));
+    }
+    let flag = |name: &str| {
+        crate::transition::parse_bool(show.attribute(name).unwrap_or("true")).ok_or_else(|| {
+            ro(
+                ReadOnlyCode::UnsupportedPresentation,
+                format!("ppt/presProps.xml: p:showPr/@{name} is not a boolean"),
+            )
+        })
+    };
+    Ok(ShowSettings {
+        use_timings: flag("useTimings")?,
+        show_animation: flag("showAnimation")?,
+    })
+}
+
 fn next_presentation_rid(relationships: &[Relationship]) -> Option<u32> {
     let used: BTreeSet<&str> = relationships.iter().map(|rel| rel.id.as_str()).collect();
     let mut next: u32 = 1;
@@ -1156,11 +1246,9 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
             }
         }
     }
-    // Properties parts are preserved verbatim but still must be well-formed
-    // XML without DTDs or comments; otherwise the package is refused read-only
-    // like any other unsupported input.
+    // Validate preserved XML here. Presentation properties are validated
+    // with their relationship below before applying any show settings.
     for part in [
-        "ppt/presProps.xml",
         "ppt/viewProps.xml",
         "ppt/tableStyles.xml",
         "docProps/core.xml",
@@ -1229,6 +1317,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
         }
     }
 
+    let show_settings = presentation_show_settings(entries, &presentation_rels)?;
     let mut master_id_list: Option<Node<'_, '_>> = None;
     let mut slide_id_list: Option<Node<'_, '_>> = None;
     let mut presentation_ext_list: Option<Node<'_, '_>> = None;
@@ -1836,6 +1925,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
         })?;
 
     Ok(PresentationState {
+        show_settings,
         slides,
         sections,
         theme_sha256,
@@ -1935,6 +2025,128 @@ pub(crate) fn section_id_list_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{editable, fixture::Fixture, unzip};
+    use crate::{
+        AnimationEffect, AnimationStartMode, AnimationStep, AnimationTimeline, FocusTarget,
+        SlideshowController,
+    };
+
+    const FIRST_SLIDE: &str = "ppt/slides/slide1.xml";
+
+    fn show_fixture(properties: &str) -> Fixture {
+        let mut fixture = Fixture::standard();
+        fixture.set(
+            PRES_PROPS_PART,
+            format!(r#"<p:presentationPr xmlns:p="{PM_NS}">{properties}</p:presentationPr>"#),
+        );
+        fixture
+    }
+
+    fn timed_fixture(properties: &str) -> (Fixture, AnimationTimeline) {
+        let mut fixture = show_fixture(properties);
+        let timeline = AnimationTimeline::new(vec![AnimationStep {
+            target: ObjectId(2),
+            effect: AnimationEffect::Fade,
+            start: AnimationStartMode::WithPrevious,
+            delay_ms: 0,
+            duration_ms: 100,
+            repeat_count: 1,
+        }])
+        .unwrap();
+        fixture.replace(
+            FIRST_SLIDE,
+            "</p:sld>",
+            &format!(
+                r#"<p:transition advClick="0" advTm="50"><p:fade/></p:transition>{}</p:sld>"#,
+                timeline.to_xml()
+            ),
+        );
+        (fixture, timeline)
+    }
+
+    #[test]
+    fn manual_show_suppresses_playback_but_preserves_authored_timing() {
+        let (fixture, timeline) = timed_fixture(r#"<p:showPr useTimings="0" showAnimation="0"/>"#);
+        let mut document = editable(fixture.bytes());
+        document.add_slide().unwrap();
+        let bytes = document.to_bytes().unwrap();
+        let saved = unzip(&bytes);
+        assert_eq!(saved[FIRST_SLIDE], fixture.entries[FIRST_SLIDE]);
+        assert_eq!(saved[PRES_PROPS_PART], fixture.entries[PRES_PROPS_PART]);
+
+        let reopened = editable(bytes);
+        let first = SlideId(256);
+        assert_eq!(reopened.slide_animations(first).unwrap(), timeline);
+        let authored = reopened.slide_transition(first).unwrap().unwrap();
+        assert_eq!(authored.advance_after_ms, Some(50));
+        assert!(!authored.advance_on_click);
+
+        let snapshot = reopened.snapshot();
+        let transition = snapshot.slides[0].transition.as_ref().unwrap();
+        assert_eq!(transition.effect, authored.effect);
+        assert_eq!(transition.advance_after_ms, None);
+        assert!(transition.advance_on_click);
+        assert!(snapshot.slides[0].animations.steps().is_empty());
+        let mut show = SlideshowController::from_snapshot(&snapshot, FocusTarget::new("test"));
+        show.enter_fullscreen().unwrap();
+        show.tick(std::time::Duration::from_secs(5));
+        assert_eq!(show.current_slide_id(), Some(first));
+        assert!(show.animations().starts().is_empty());
+        show.manual_click().unwrap();
+        assert_eq!(show.current_slide_id(), Some(SlideId(258)));
+    }
+
+    #[test]
+    fn show_flags_default_independently_and_ignore_extension_markup() {
+        for (properties, delay, steps) in [
+            ("", Some(50), 1),
+            ("<p:showPr/>", Some(50), 1),
+            (r#"<p:showPr useTimings="false"/>"#, None, 1),
+            (r#"<p:showPr showAnimation="false"/>"#, Some(50), 0),
+            (
+                r#"<p:extLst><p:showPr useTimings="0"/></p:extLst>"#,
+                Some(50),
+                1,
+            ),
+            (
+                r#"<x:showPr xmlns:x="urn:test" showAnimation="0"/>"#,
+                Some(50),
+                1,
+            ),
+        ] {
+            let (fixture, _) = timed_fixture(properties);
+            let snapshot = editable(fixture.bytes()).snapshot();
+            let slide = &snapshot.slides[0];
+            let transition = slide.transition.as_ref().unwrap();
+            assert_eq!(transition.advance_after_ms, delay, "{properties}");
+            assert_eq!(transition.advance_on_click, delay.is_none(), "{properties}");
+            assert_eq!(slide.animations.steps().len(), steps, "{properties}");
+        }
+    }
+
+    #[test]
+    fn suppressed_animations_still_require_valid_targets() {
+        let (mut fixture, _) = timed_fixture(r#"<p:showPr showAnimation="0"/>"#);
+        fixture.replace(FIRST_SLIDE, r#"spid="2""#, r#"spid="999""#);
+        let bytes = fixture.bytes();
+        let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+        assert!(refused.has_code(ReadOnlyCode::UnsupportedSlide));
+        assert_eq!(refused.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn invalid_show_settings_are_read_only_and_recoverable() {
+        for properties in [
+            r#"<p:showPr useTimings="maybe"/>"#,
+            r#"<p:showPr showAnimation="2"/>"#,
+            "<p:showPr/><p:showPr/>",
+        ] {
+            let bytes = show_fixture(properties).bytes();
+            let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+            assert!(refused.has_code(ReadOnlyCode::UnsupportedPresentation));
+            assert_eq!(refused.original_bytes(), bytes);
+        }
+    }
 
     #[test]
     fn relationship_source_names_reject_empty_or_missing_markers() {
