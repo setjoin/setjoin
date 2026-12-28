@@ -1,6 +1,7 @@
 //! Canonical SQL migration catalog and embedded role-provisioning script shared
 //! by mailctl and setjoind.
 #![forbid(unsafe_code)]
+pub mod erp_schema_invariants;
 pub mod feature_registry;
 mod ledger;
 pub mod migration_manifest;
