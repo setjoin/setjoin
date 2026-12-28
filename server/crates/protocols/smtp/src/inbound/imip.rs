@@ -141,8 +141,16 @@ pub(crate) async fn process(
     let sender = sent_by.unwrap_or(organizer);
     // SENT-BY names the sole transport role. Never fall back to the organizer
     // after a failed delegated check. SQL locks that sender's live grant.
-    let require_sender =
-        method == "CANCEL" || recurrence.is_some() || sent_by.is_some() || event.sequence > 0;
+    // Every detached occurrence requires authentication, even at sequence zero.
+    let has_detached = event
+        .detached
+        .as_ref()
+        .is_some_and(|items| !items.is_empty());
+    let require_sender = method == "CANCEL"
+        || recurrence.is_some()
+        || sent_by.is_some()
+        || event.sequence > 0
+        || has_detached;
     let dns = transport.dns(sender);
     let signed = smime
         .as_ref()
@@ -153,6 +161,12 @@ pub(crate) async fn process(
             || sent_by.is_some_and(|s| equal(s, organizer))
             || (!dns && signed.is_none()))
     {
+        return;
+    }
+    // The reducer applies one event or one occurrence per transaction.
+    // Refuse the entire bundle before charging the recipient or writing a
+    // master without its overrides. The delivered message remains available.
+    if has_detached {
         return;
     }
     let accepts = |domain: &str| dns || signed.is_some_and(|(_, scope)| scope.covers(domain));

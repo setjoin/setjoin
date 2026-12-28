@@ -3,7 +3,7 @@
 //! separately. Components with invalid layouts leave the affected field unset.
 #![forbid(unsafe_code)]
 use jiff::{civil::DateTime, tz::Offset, Timestamp};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub mod ews_recurrence_canon;
 pub mod recurrence_guard;
@@ -252,7 +252,7 @@ fn component_line(ev: &mut Event, line: &str) {
     } else if is("EXDATE") {
         ev.exdates.extend(recurrence_dates(line));
     } else if is("RECURRENCE-ID:") || is("RECURRENCE-ID;") {
-        ev.recurrence_id = recurrence_dates(line).into_iter().next();
+        ev.recurrence_id = recurrence_id(line);
     } else if is("RDATE") {
         let values = recurrence_dates(line);
         ev.migration.insert(
@@ -649,29 +649,28 @@ pub fn split_and_parse(data: &[u8]) -> (Vec<Event>, usize) {
     let mut errors = 0;
     for component in split_components(data) {
         let lines = unfold(&component);
+        // A dropped or duplicate identity would turn an exception into
+        // another master or remove it from the next subscription snapshot.
+        let slots = lines
+            .iter()
+            .filter(|line| {
+                line.trim()
+                    .split([';', ':'])
+                    .next()
+                    .is_some_and(|key| key.eq_ignore_ascii_case("RECURRENCE-ID"))
+            })
+            .count();
         match parse_object_lines(&lines) {
             Ok(objects) => {
                 let Ok([event]) = <[Event; 1]>::try_from(objects) else {
                     return (Vec::new(), errors + 1);
                 };
-                // A dropped or duplicate identity would turn an exception
-                // into another master and make a UID-only refresh destructive.
-                let slots = lines
-                    .iter()
-                    .filter(|line| {
-                        line.trim()
-                            .split([';', ':'])
-                            .next()
-                            .is_some_and(|key| key.eq_ignore_ascii_case("RECURRENCE-ID"))
-                    })
-                    .count();
-                if slots != usize::from(event.recurrence_id.is_some())
-                    || event.recurrence_id == Some(ZERO_UNIX)
-                {
+                if slots != usize::from(event.recurrence_id.is_some()) {
                     return (Vec::new(), errors + 1);
                 }
                 events.push(event);
             }
+            Err(_) if slots > 0 => return (Vec::new(), errors + 1),
             Err(_) => errors += 1,
         }
     }
@@ -698,8 +697,12 @@ fn group_series(events: Vec<Event>) -> Result<Vec<Event>, &'static str> {
             masters.push(event);
         }
     }
+    let mut recurring_uids = HashSet::new();
     for master in &mut masters {
         let recurring = master.component == "VEVENT" && !master.rrule.is_empty();
+        if recurring && !recurring_uids.insert(master.uid.as_str()) {
+            return Err("ambiguous series master");
+        }
         if let Some(instances) = detached.get_mut(&master.uid) {
             if instances.is_empty() || !recurring {
                 return Err("ambiguous series master");
@@ -788,15 +791,30 @@ pub fn events_to_json(events: &[Event]) -> String {
     format!("[{}]", items.join(","))
 }
 
+// An identity must consume one complete value. List parsing can discard
+// invalid entries, and the timestamp layouts also allow a fractional comma.
+fn recurrence_id(line: &str) -> Option<i64> {
+    let (name, value) = line.split_once(unquoted(':'))?;
+    if value.contains(',') {
+        return None;
+    }
+    recurrence_parser(name)(value.trim()).filter(|&t| t != ZERO_UNIX)
+}
+
 fn recurrence_dates(line: &str) -> Vec<i64> {
-    let Some((name, value)) = line.split_once(':') else {
+    let Some((name, value)) = line.split_once(unquoted(':')) else {
         return vec![];
     };
-    if name.to_ascii_uppercase().starts_with("RECURRENCE-ID") && value.contains(',') {
-        return vec![];
-    }
+    let parse = recurrence_parser(name);
+    value
+        .split(',')
+        .filter_map(|value| parse(&strip_fraction(value.trim())))
+        .collect()
+}
+
+fn recurrence_parser(name: &str) -> impl Fn(&str) -> Option<i64> {
     let (mut form, mut timezone) = (None, None);
-    for parameter in name.split(';').skip(1) {
+    for parameter in name.split(unquoted(';')).skip(1) {
         if let Some((key, value)) = parameter.split_once('=') {
             let value = unquote(value.trim());
             if form.is_none() && key.trim().eq_ignore_ascii_case("VALUE") {
@@ -809,19 +827,15 @@ fn recurrence_dates(line: &str) -> Vec<i64> {
     }
     let date_only = form.is_some_and(|value| value.eq_ignore_ascii_case("DATE"));
     let to_utc = wall_to_utc(timezone.unwrap_or(""));
-    value
-        .split(',')
-        .filter_map(|value| {
-            let value = strip_fraction(value.trim());
-            if date_only {
-                parse_date(&value).and_then(&to_utc)
-            } else if value.ends_with('Z') {
-                layout_z(&value)
-            } else {
-                layout_offset(&value).or_else(|| layout_bare(&value).and_then(&to_utc))
-            }
-        })
-        .collect()
+    move |value: &str| {
+        if date_only {
+            parse_date(value).and_then(&to_utc)
+        } else if value.ends_with('Z') {
+            layout_z(value)
+        } else {
+            layout_offset(value).or_else(|| layout_bare(value).and_then(&to_utc))
+        }
+    }
 }
 
 use setjoin_http_wire::json_string;
@@ -831,9 +845,27 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
     let mut method = String::new();
     let mut events = Vec::new();
     let mut current = None;
+    let mut in_timezone = false;
     let lines = unfold(data);
     for (index, raw) in lines.iter().enumerate() {
         let line = trim_space(raw);
+        if line.eq_ignore_ascii_case("BEGIN:VTIMEZONE") {
+            if in_timezone || current.is_some() {
+                return Err("invalid VTIMEZONE nesting");
+            }
+            in_timezone = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("END:VTIMEZONE") {
+            if !in_timezone {
+                return Err("unexpected END:VTIMEZONE");
+            }
+            in_timezone = false;
+            continue;
+        }
+        if in_timezone {
+            continue;
+        }
         if line.to_ascii_uppercase().starts_with("METHOD:") {
             if !method.is_empty() {
                 return Err("duplicate METHOD");
@@ -862,6 +894,9 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
             }
             _ => {}
         }
+    }
+    if in_timezone {
+        return Err("unterminated VTIMEZONE");
     }
     if method.is_empty() || current.is_some() || events.is_empty() {
         return Err("missing METHOD or VEVENT");
@@ -961,10 +996,7 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
             if event.recurrence_id.is_some() {
                 return Err("invalid RECURRENCE-ID");
             }
-            component_line(&mut event, line);
-            if event.recurrence_id.is_none_or(|t| t == ZERO_UNIX) {
-                return Err("invalid RECURRENCE-ID");
-            }
+            event.recurrence_id = Some(recurrence_id(line).ok_or("invalid RECURRENCE-ID")?);
             continue;
         }
         component_line(&mut event, line);
@@ -1096,6 +1128,46 @@ mod tests {
     }
 
     #[test]
+    fn recurrence_id_requires_one_complete_instant_in_requests_and_feeds() {
+        let master = "BEGIN:VEVENT\nUID:u\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT\n";
+        for id in [
+            "",
+            "00010101T000000Z",
+            "20260228T120000Z,20260301T120000Z",
+            "bad,20260228T120000Z",
+            "20260228T120000Z,bad",
+            "20260228T120000Z,",
+            "20260228T120000,5Z",
+            "20260228T120000.badZ",
+            "20260228T120000Z\nRECURRENCE-ID:20260301T120000Z",
+        ] {
+            let body = format!("{master}BEGIN:VEVENT\nUID:u\nRECURRENCE-ID:{id}\nEND:VEVENT\n");
+            assert_eq!(
+                parse_itip(&format!("METHOD:REQUEST\n{body}")).unwrap_err(),
+                "invalid RECURRENCE-ID",
+                "{id:?}"
+            );
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty(), "{id:?}");
+            assert_eq!(errors, 1, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn itip_ignores_timezone_contents_when_selecting_method_and_events() {
+        let zone = "BEGIN:VTIMEZONE\nBEGIN:STANDARD\nMETHOD:CANCEL\nEND:STANDARD\nEND:VTIMEZONE\n";
+        let event = "BEGIN:VEVENT\nUID:actual\nEND:VEVENT\n";
+        assert_eq!(
+            parse_itip(&format!("{zone}{event}")).unwrap_err(),
+            "missing METHOD or VEVENT"
+        );
+        let (method, parsed) = parse_itip(&format!("METHOD:REQUEST\n{zone}{event}")).unwrap();
+        assert_eq!(method, "REQUEST");
+        assert_eq!(parsed.uid, "actual");
+        assert!(parse_itip(&format!("METHOD:REQUEST\n{event}BEGIN:VTIMEZONE")).is_err());
+    }
+
+    #[test]
     fn subscription_projects_one_master_with_exclusions_and_original_slots() {
         for body in [format!("{MASTER}{MOVED}"), format!("{MOVED}{MASTER}")] {
             let (events, errors) = split_and_parse(body.as_bytes());
@@ -1121,6 +1193,8 @@ mod tests {
     fn subscription_refuses_ambiguous_or_orphaned_occurrences() {
         for body in [
             MOVED.to_owned(),
+            format!("{MASTER}{MASTER}"),
+            format!("{MASTER}{}", MOVED.replace("UID:weekly\n", "")),
             format!("{MASTER}{MOVED}{MOVED}"),
             format!("{MASTER}{MOVED}{MASTER}"),
             format!("{MASTER}{MOVED}").replace("20260309T090000", "invalid"),
