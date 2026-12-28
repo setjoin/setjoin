@@ -51,10 +51,14 @@
 	}[$locale]);
 
 	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		// Track field changes on Svelte state proxies without invoking an accessor.
-		if (!source || typeof source !== 'object' || !(key in source)) return undefined;
+		if (!source || typeof source !== 'object') return undefined;
+		if (!Object.hasOwn(source, key)) {
+			// Track additions on Svelte state proxies without reading an inherited getter.
+			Object.keys(source);
+			return undefined;
+		}
 		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && 'value' in desc ? source[key] : undefined;
+		return desc && Object.hasOwn(desc, 'value') ? source[key] : undefined;
 	}
 
 	function withOwnFields<T extends object>(value: T | null | undefined, ...fields: (keyof T)[]): T | null {
@@ -100,18 +104,18 @@
 		return owner === undefined || owner === directoryOwner ? snapshot : null;
 	});
 
-	const inScope = $derived.by(() => {
-		if (!payroll) return false;
-		if (!context || !canSubmit(context) || !scope) return false;
+	// Matching keys can rotate together, so the action itself must track each key.
+	const action = $derived.by(() => {
+		if (!client || !payroll || !canSubmit(context) || !scope) return null;
 		const { request, identityId, scopeKey, capabilityKey } = payroll;
-		return own(request, 'tenantId') === context.tenantId && own(request, 'companyId') === context.companyId &&
+		const inScope = own(request, 'tenantId') === context.tenantId && own(request, 'companyId') === context.companyId &&
 			scope.companyId === context.companyId && identityId === context.requesterId &&
 			identityId === scope.identityId && !!scopeKey?.trim() && scopeKey === scope.scopeKey &&
 			!!capabilityKey?.trim() && capabilityKey === scope.capabilityKey;
+		return inScope ? {
+			idempotencyKey: payroll.idempotencyKey, request: { ...request }, client, controller: new AbortController()
+		} : null;
 	});
-	const action = $derived(client && payroll && inScope ? {
-		idempotencyKey: payroll.idempotencyKey, request: { ...payroll.request }, client, controller: new AbortController()
-	} : null);
 
 	let status = $state<'idle' | 'pending' | 'failed' | 'prepared' | 'stale'>('idle');
 	let runId = $state('');

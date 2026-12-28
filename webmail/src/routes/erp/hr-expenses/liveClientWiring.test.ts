@@ -71,6 +71,25 @@ describe('HR expenses live client', () => {
 		expect(container.childElementCount).toBe(0);
 	});
 
+	it('tracks an absent flag becoming an own data property without reading the inherited getter', async () => {
+		const read = vi.fn(() => { throw new Error('unexpected flag read'); });
+		class HostData { get enabled(): boolean { return read(); } }
+		const version = new SvelteMap([['keys', 0]]);
+		const input = new Proxy(new HostData(), {
+			ownKeys(target) {
+				version.get('keys');
+				return Reflect.ownKeys(target);
+			}
+		});
+		const { container } = render(Page, { props: { data: input } });
+		expect(container.childElementCount).toBe(0);
+		Object.defineProperty(input, 'enabled', { value: true, enumerable: true });
+		version.set('keys', 1);
+		await tick();
+		expect(screen.getByRole('region', { name: 'Project timesheet' })).toBeVisible();
+		expect(read).not.toHaveBeenCalled();
+	});
+
 	it('never evaluates inherited flags or accessors to decide whether to opt in', async () => {
 		const flag = vi.fn(() => true);
 		const unexpected = vi.fn(() => { throw new Error('unexpected input read'); });
@@ -259,6 +278,52 @@ describe('HR expenses live client', () => {
 		expect(directory().queryByText(/Toni Lin/)).toBeNull();
 		expect(prepare).not.toHaveBeenCalled();
 	});
+
+	it.each(['identityId', 'scopeKey', 'capabilityKey'] as const)(
+		'aborts pending payroll and ignores a late receipt when matching %s values change in place',
+		async (key) => {
+			// Keep each host object stable and make only the rotating field reactive.
+			class HostFields {}
+			function tracked<T extends object>(fields: T, field: keyof T) {
+				const value = new SvelteMap([[field, fields[field]]]);
+				return new Proxy(Object.assign(new HostFields(), fields), {
+					get(target, prop, receiver) {
+						return prop === field ? value.get(field) : Reflect.get(target, prop, receiver);
+					},
+					set(target, prop, next) {
+						if (prop === field) value.set(field, next);
+						return Reflect.set(target, prop, next);
+					}
+				});
+			}
+			const payroll = tracked(data.payroll, key);
+			const scope = tracked(data.scope, key);
+			const context = tracked(data.context, 'requesterId');
+			const old = Promise.withResolvers<string>();
+			prepare.mockReturnValueOnce(old.promise).mockResolvedValueOnce('812');
+			render(Page, { props: { data: { ...data, payroll, scope, context } } });
+			await fireEvent.click(button());
+			const options = prepare.mock.calls[0][1];
+			expect(options?.stillCurrent?.()).toBe(true);
+			expect(button()).toBeDisabled();
+
+			scope[key] = 'changed';
+			payroll[key] = 'changed';
+			if (key === 'identityId') context.requesterId = 'changed';
+			await tick();
+			expect(options?.signal?.aborted).toBe(true);
+			expect(options?.stillCurrent?.()).toBe(false);
+			expect(button()).toBeEnabled();
+
+			await fireEvent.click(button());
+			expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 812');
+			old.resolve('711');
+			await old.promise;
+			await tick();
+			expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 812');
+			expect(panel().queryByText(/711/)).toBeNull();
+		}
+	);
 
 	it('drops late failures after a grant change and aborts pending work on disable', async () => {
 		const first = Promise.withResolvers<string>();
