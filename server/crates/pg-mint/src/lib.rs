@@ -3,6 +3,8 @@
 //! even when another workspace dependency enables the pg `mint` feature.
 #![forbid(unsafe_code)]
 
+pub mod fixture_isolation;
+
 pub struct MintAuthority(());
 
 pub const AUTHORITY: MintAuthority = MintAuthority(());
