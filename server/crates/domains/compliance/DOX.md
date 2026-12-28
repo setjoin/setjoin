@@ -44,6 +44,12 @@ attempts and a seven-day window from first failure. Terminal failures and
 exhausted retries trigger a critical alert and immediate quarantine. The
 deadline never authorizes deletion.
 
+## Journal envelope guard
+
+The [guard](src/journal_envelope_guard.rs) binds a rule-selected report to
+its tenant, company, source mailbox and live routes. A deferred failure
+requires a matching atomic commit receipt before primary acknowledgement.
+
 ## Authorization
 
 eDiscovery is organization-wide. A domain-scoped principal receives an audited
