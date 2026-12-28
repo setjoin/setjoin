@@ -87,8 +87,8 @@ describe('effective mailbox limits in MiB', () => {
 			.toEqual(['IssueWarning', 'ProhibitSend', 'ProhibitSendReceive']);
 	});
 
-	it.each(['', ' ', ' 1', '-1', '+1', '1.0', '1.0000000000000001', '1e2', '0x1', 'NaN', '∞', String(maxMiB + 1)])
-		('never coerces %j to usage, a threshold or inheritance', value => {
+	it.each(['', ' ', ' 1', '-1', '+1', '1.0', '1.0000000000000001', '1e2', '0x1', 'NaN', '∞', String(maxMiB + 1)])(
+		'never coerces %j to usage, a threshold or inheritance', value => {
 			expect(preview(value)).toEqual({ level: 'invalid', invalidUsage: true, invalid: [] });
 			expect(preview('30', { ProhibitSend: value })).toEqual({
 				level: 'invalid', invalidUsage: false, invalid: ['ProhibitSend']

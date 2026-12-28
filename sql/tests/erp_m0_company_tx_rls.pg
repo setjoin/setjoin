@@ -1,0 +1,175 @@
+-- ERP M0 (#1935). Run after provisioning replay and shared fixtures.
+BEGIN;
+SELECT plan(63);
+SELECT mk_account('erp30-owner') AS owner_box, mk_account('erp30-admin') AS admin_box,
+       mk_account('erp30-reader') AS reader_box \gset
+SELECT user_id AS actor,domain_id AS tenant FROM account_scope(:owner_box) \gset
+SELECT user_id AS admin FROM account_scope(:admin_box) \gset
+SELECT user_id AS reader FROM account_scope(:reader_box) \gset
+INSERT INTO domains (name) VALUES ('other30.test') RETURNING id AS other \gset
+INSERT INTO users (username,domain_id,email,display_name)
+  VALUES ('foreign30',:other,'foreign30@other30.test','Other') RETURNING id AS outsider \gset
+INSERT INTO admin_role_groups (name,permissions) VALUES ('ERP V030',ARRAY['domains.write'])
+  RETURNING id AS grp \gset
+INSERT INTO admin_role_assignments (role_group_id,user_id,granted_by) VALUES (:grp,:actor,:admin);
+INSERT INTO erp_tenant_settings (tenant_id) VALUES (:tenant);
+INSERT INTO erp_tenant_settings VALUES (:other,true);
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:other,'A','Foreign','CNY')
+  RETURNING company_id AS foreign_company \gset
+INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+  VALUES (:other,:foreign_company,:outsider,'viewer',:outsider);
+
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+  AND relname IN ('erp_tenant_settings','erp_companies','erp_company_memberships')
+  AND relrowsecurity AND relforcerowsecurity AND relowner='setjoin_owner'::regrole
+  AND has_table_privilege('setjoin_app',oid,'SELECT')
+  AND NOT has_table_privilege('setjoin_app',oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+  AND NOT has_table_privilege('public',oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')),
+  3::bigint,'all three tables force RLS and grant only scoped reads');
+SELECT ok(NOT has_function_privilege('setjoin_app','erp_change_membership(bigint,bigint,bigint,text,boolean)','EXECUTE')
+  AND NOT has_sequence_privilege('setjoin_app','erp_companies_company_id_seq','USAGE,SELECT,UPDATE'),
+  'internal writer and company sequence are private');
+SELECT is((SELECT erp_enabled FROM erp_tenant_settings WHERE tenant_id=:tenant),false,'default OFF');
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM erp_companies),0::bigint,'unset scope hides existing rows');
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:other,:foreign_company),
+  '42501','ERP access denied','no authenticated user');
+SELECT set_config('app.current_user_id',:actor::text,true),set_config('app.current_tenant_id',:tenant::text,true);
+SELECT throws_ok(format($$SELECT erp_company_create(%s,'A','Alpha','CNY',%s)$$,:tenant,:admin),
+  '42501','ERP access denied','even a tenant admin cannot create while off');
+RESET ROLE;
+UPDATE erp_tenant_settings SET erp_enabled=true WHERE tenant_id=:tenant;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT erp_company_create(%s,'A','Alpha','CNY',%s)$$,:tenant,:actor),
+  '42501','ERP access denied','tenant admin cannot appoint self');
+SELECT throws_ok(format($$SELECT erp_company_create(%s,'A','Alpha','CNY',%s)$$,:tenant,:outsider),
+  '42501','ERP access denied','tenant admin cannot appoint a foreign user');
+SELECT throws_ok(format($$SELECT erp_company_create(%s,'X','Foreign','CNY',%s)$$,:other,:outsider),
+  '42501','ERP access denied','tenant admin cannot create in another domain');
+SELECT erp_company_create(:tenant,'A','Alpha','CNY',:admin) AS ca \gset
+SELECT erp_company_create(:tenant,'B','Beta','USD',:admin,'US') AS cb \gset
+RESET ROLE;
+SELECT throws_ok(format($$INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+  VALUES (%s,%s,%s,'viewer',%s)$$,:tenant,:foreign_company,:admin,:actor),
+  '23503',NULL,'composite FK rejects foreign company even for privileged writer');
+SELECT throws_ok(format($$INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+  VALUES (%s,%s,%s,'viewer',%s)$$,:tenant,:ca,:outsider,:actor),
+  '23503',NULL,'composite FK rejects foreign user');
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:tenant,:ca),
+  '42501','ERP access denied','creating a company grants no membership');
+SELECT set_config('app.current_user_id',:admin::text,true);
+SELECT throws_ok(format($$SELECT erp_company_create(%s,'C','Extra','USD',%s)$$,:tenant,:reader),
+  '42501','ERP access denied','company admin lacks tenant authority');
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:other,:foreign_company),
+  '42501','ERP access denied','foreign tenant denied');
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:tenant,:foreign_company),
+  '42501','ERP access denied','foreign company denied');
+SELECT set_config('app.current_tenant_id','',true);
+SELECT is(erp_company_tx_enter(:tenant,:ca),ARRAY['company_admin'],'enter A from authenticated actor');
+SELECT is(current_setting('app.current_tenant_id'),:tenant::text,'entry binds tenant');
+SELECT is(current_setting('app.current_company_id'),:ca::text,'entry binds company');
+SELECT is((SELECT array_agg(company_id) FROM erp_companies),ARRAY[:ca::bigint],'dual admin sees only A');
+SELECT is((SELECT jurisdiction_code FROM erp_companies),'CN','default jurisdiction');
+SELECT is((SELECT count(*) FROM erp_company_memberships),1::bigint,'only own A role visible');
+SELECT is((SELECT count(*) FROM erp_tenant_settings),1::bigint,'only active tenant settings visible');
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:tenant,:cb),
+  '42501','ERP access denied','cannot switch to B inside CompanyTx');
+SELECT throws_ok(format($$SELECT erp_company_grant_membership(%s,%s,%s,'viewer')$$,:tenant,:cb,:reader),
+  '42501','ERP access denied','A cannot administer B despite dual membership');
+SELECT throws_ok(format($$SELECT erp_company_grant_membership(%s,%s,%s,'approver')$$,:tenant,:ca,:admin),
+  '42501','ERP access denied','no self elevation');
+SELECT throws_ok(format($$SELECT erp_company_grant_membership(%s,%s,%s,'viewer')$$,:tenant,:ca,:outsider),
+  '42501','ERP access denied','cannot add a foreign member');
+SELECT throws_ok('INSERT INTO erp_company_memberships DEFAULT VALUES','42501',NULL,'no direct grant');
+SELECT throws_ok('UPDATE erp_companies SET is_active=false','42501',NULL,'no direct company update');
+SELECT throws_ok('DELETE FROM erp_company_memberships','42501',NULL,'no direct delete');
+SELECT throws_ok('UPDATE erp_tenant_settings SET erp_enabled=true','42501',NULL,'no direct feature switch');
+SELECT throws_ok('TRUNCATE erp_company_memberships','42501',NULL,'no direct truncate');
+
+SAVEPOINT bound;
+SELECT set_config('app.current_company_id',:cb::text,true);
+SELECT is((SELECT count(*) FROM erp_companies),0::bigint,'changing company alone cannot switch scope');
+SELECT set_config('app.current_company_id','',true);
+SELECT is((SELECT count(*) FROM erp_company_memberships),0::bigint,'empty company denies');
+SELECT set_config('app.current_company_id',:ca::text,true),set_config('app.current_tenant_id','',true);
+SELECT is((SELECT count(*) FROM erp_companies),0::bigint,'empty tenant denies');
+SELECT set_config('app.current_tenant_id',:other::text,true);
+SELECT is((SELECT count(*) FROM erp_tenant_settings),0::bigint,'foreign tenant hides settings');
+SELECT is((SELECT count(*) FROM erp_companies),0::bigint,'foreign tenant hides companies');
+SELECT is((SELECT count(*) FROM erp_company_memberships),0::bigint,'foreign tenant hides memberships');
+SELECT set_config('app.current_tenant_id',:tenant::text,true),set_config('app.current_user_id','',true);
+SELECT is((SELECT count(*) FROM erp_companies),0::bigint,'empty actor denies');
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:tenant,:ca),
+  '42501','ERP access denied','empty actor cannot enter');
+ROLLBACK TO bound;
+RESET ROLE;
+UPDATE erp_tenant_settings SET erp_enabled=false WHERE tenant_id=:tenant;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM erp_companies),0::bigint,'turning off hides active scope');
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:tenant,:ca),
+  '42501','ERP access denied','feature OFF blocks a valid member');
+SELECT throws_ok(format($$SELECT erp_company_grant_membership(%s,%s,%s,'viewer')$$,:tenant,:ca,:reader),
+  '42501','ERP access denied','OFF blocks membership changes');
+ROLLBACK TO bound;
+RESET ROLE;
+UPDATE users SET enabled=false WHERE id=:admin AND domain_id=:tenant;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:tenant,:ca),
+  '42501','ERP access denied','disabled actor cannot enter');
+ROLLBACK TO bound;
+RESET ROLE;
+UPDATE erp_companies SET is_active=false WHERE tenant_id=:tenant AND company_id=:ca;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:tenant,:ca),
+  '42501','ERP access denied','inactive company denies');
+ROLLBACK TO bound;
+
+SELECT lives_ok(format($$SELECT erp_company_grant_membership(%s,%s,%s,'group_consolidation_readonly')$$,
+  :tenant,:ca,:reader),'admin grants A read role');
+SELECT is((SELECT count(*) FROM erp_company_memberships),1::bigint,'admin cannot enumerate other users');
+-- Simulate independent requests while retaining the rollback-only fixture.
+SELECT set_config('app.current_company_id','',true),set_config('app.erp_company_tx','',true),
+       set_config('app.current_user_id',:reader::text,true);
+SELECT throws_ok(format('SELECT erp_group_consolidation_assert_readonly(%s)',:tenant),
+  '42501','ERP access denied','one grant does not cover both companies');
+SELECT set_config('app.current_user_id',:admin::text,true);
+SELECT is(erp_company_tx_enter(:tenant,:cb),ARRAY['company_admin'],'enter B independently');
+SELECT lives_ok(format($$SELECT erp_company_grant_membership(%s,%s,%s,'group_consolidation_readonly')$$,
+  :tenant,:cb,:reader),'admin grants B read role');
+SELECT set_config('app.current_company_id','',true),set_config('app.erp_company_tx','',true),
+       set_config('app.current_user_id',:reader::text,true);
+SELECT is(erp_company_tx_enter(:tenant,:ca),ARRAY['group_consolidation_readonly'],'reader enters A');
+SELECT lives_ok(format('SELECT erp_group_consolidation_assert_readonly(%s)',:tenant),'all active companies covered');
+SELECT is((SELECT array_agg(company_id) FROM erp_companies),ARRAY[:ca::bigint],'assertion preserves A scope');
+SELECT throws_ok(format($$SELECT erp_company_grant_membership(%s,%s,%s,'sales')$$,:tenant,:ca,:actor),
+  '42501','ERP access denied','consolidation cannot grant');
+SELECT throws_ok(format($$SELECT erp_company_revoke_membership(%s,%s,%s,'company_admin')$$,:tenant,:ca,:admin),
+  '42501','ERP access denied','consolidation cannot revoke');
+SELECT set_config('app.current_company_id','',true),set_config('app.erp_company_tx','',true),
+       set_config('app.current_user_id',:admin::text,true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_company_revoke_membership(%s,%s,%s,'group_consolidation_readonly')$$,
+  :tenant,:cb,:reader),'42501','ERP access denied','A cannot revoke the same user in B');
+SELECT lives_ok(format($$SELECT erp_company_revoke_membership(%s,%s,%s,'group_consolidation_readonly')$$,
+  :tenant,:ca,:reader),'admin revokes A');
+SELECT set_config('app.current_company_id','',true),set_config('app.erp_company_tx','',true),
+       set_config('app.current_user_id',:reader::text,true);
+SELECT throws_ok(format('SELECT erp_company_tx_enter(%s,%s)',:tenant,:ca),
+  '42501','ERP access denied','revoked entry is opaque');
+SELECT throws_ok(format('SELECT erp_group_consolidation_assert_readonly(%s)',:tenant),
+  '42501','ERP access denied','revocation blocks consolidation immediately');
+SELECT is(erp_company_tx_enter(:tenant,:cb),ARRAY['group_consolidation_readonly'],'B remains accessible');
+RESET ROLE;
+UPDATE erp_company_memberships SET revoked_at=now() WHERE tenant_id=:tenant AND company_id=:cb AND user_id=:reader;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM erp_companies),0::bigint,'live revocation blocks already bound reads');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:actor AND action='erp.company.create'
+  AND target_id IN (:ca,:cb)),2::bigint,'both creations audited');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:admin AND action='erp.membership.grant'
+  AND target_id IN (:ca,:cb) AND after_state->>'user_id'=:reader::text),2::bigint,'both grants audited');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:admin AND action='erp.membership.revoke'
+  AND target_id=:ca AND after_state->>'user_id'=:reader::text),1::bigint,'revocation audited');
+SELECT * FROM finish();
+ROLLBACK;

@@ -440,3 +440,6 @@ mailbox_quota_overrides	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign ten
 message_tracking_events	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant cannot read tracking	V029 verifies cross-tenant isolation under FORCE RLS.
 pst_import_batches	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant cannot read PST manifest	V029 verifies cross-tenant isolation under FORCE RLS.
 pst_import_items	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant cannot read PST items	V029 verifies cross-tenant isolation under FORCE RLS.
+erp_tenant_settings	COVERED	erp_m0_company_tx_rls.pg	foreign tenant hides settings	V030 denies settings outside CompanyTx.
+erp_companies	COVERED	erp_m0_company_tx_rls.pg	foreign tenant hides companies	V030 denies company reads after a tenant mismatch.
+erp_company_memberships	COVERED	erp_m0_company_tx_rls.pg	foreign tenant hides memberships	V030 denies membership reads after a tenant mismatch.

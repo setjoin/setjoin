@@ -30,11 +30,29 @@ describe('safe browser titles and recovery labels', () => {
 			['/admin/directory/address-book-policies', 'shell.page.admin_directory_address_book_policies'],
 			['/admin/compliance/journaling', 'shell.page.admin_compliance_journaling'],
 			['/admin/compliance/recoverable-quotas', 'shell.page.admin_compliance_recoverable_quotas'],
-			['/admin/system/sidecars', 'shell.page.admin_system_sidecars']
+			['/admin/system/sidecars', 'shell.page.admin_system_sidecars'],
+			['/admin/migration/preflight', 'shell.page.admin_migration_preflight'],
+			['/admin/extensions/governance', 'shell.page.admin_extensions_governance'],
+			['/admin/system/recovery-status', 'shell.page.admin_system_recovery_status'],
+			['/admin/system/workloads', 'shell.page.admin_system_workloads'],
+			['/admin/security/auth-profiles', 'shell.page.admin_security_auth_profiles'],
+			['/admin/security/certificates', 'shell.page.admin_security_certificates'],
+			['/admin/compliance/dlp-policies', 'shell.page.admin_compliance_dlp_policies'],
+			['/admin/directory/guests', 'shell.page.admin_directory_guests'],
+			['/admin/chat/federation-allowlist', 'shell.page.admin_chat_federation_allowlist'],
+			['/admin/security/agent-grants', 'shell.page.admin_security_agent_grants'],
+			['/admin/system/release-lineage', 'shell.page.admin_system_release_lineage'],
+			['/admin/security/audit-log', 'shell.page.admin_security_audit_log']
 		] as const) {
 			expect(pageTitle(route)).toBe(t(key) + ' · ' + t('app.admin') + ' · Setjoin');
 		}
 		expect(pageTitle('/settings/quick-steps')).toBe(t('shell.page.settings_quick_steps') + ' · Setjoin');
+		expect(pageTitle('/notes/canvas')).toBe(t('shell.page.notes_canvas') + ' · Setjoin');
+		expect(pageTitle('/settings/sessions')).toBe(t('shell.page.settings_sessions') + ' · Setjoin');
+		expect(pageTitle('/office/grid/calc')).toBe(t('shell.page.office_grid_calc') + ' · Setjoin');
+		expect(pageTitle('/office/handoff')).toBe(t('shell.page.office_handoff') + ' · Setjoin');
+		expect(pageTitle('/office/slides/show')).toBe(t('shell.page.office_slides_show') + ' · Setjoin');
+		expect(pageTitle('/office/word/outline')).toBe(t('shell.page.office_word_outline') + ' · Setjoin');
 		expect(pageTitle('/drive/shared')).toBe(t('shell.page.drive_shared') + ' · Setjoin');
 		expect(pageTitle('/book/' + sample)).not.toBe(pageTitle('/book/confirm'));
 		expect(pageTitle('/settings')).not.toBe(pageTitle('/settings/security'));
