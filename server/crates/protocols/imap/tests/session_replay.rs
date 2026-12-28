@@ -4,7 +4,10 @@ use crate::common::{self, mailbox::*, peer::*};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::sync::watch;
 use tokio_postgres::Client;
 
@@ -15,21 +18,54 @@ async fn check(owner: &Client, model: &Mailbox) {
     let queries: BTreeMap<String, String> =
         serde_json::from_str(include_str!("../oracle/session-observe.json")).unwrap();
     assert_eq!(queries.len(), 7);
+    let mut observed = BTreeMap::new();
     for (key, query) in queries {
-        let mut actual: Vec<Value> = projection(owner, &query, &[]).await;
-        let mut expected=match key.as_str(){
-            "messages"=>model.letters.values().map(|m|json!(m)).collect(),
-            "tags"=>model.folders.values().map(|f|json!(f)).collect(),
-            "memberships"=>model.memberships.iter().map(|m|json!({
+        let rows: Vec<Value> = projection(owner, &query, &[]).await;
+        observed.insert(key, rows);
+    }
+    // A new database may start its sequence anywhere. Rank distinct generated
+    // IDs once, including purged creations, then use that same identity in all
+    // three projections. Reusing a source or swapping two copies must fail.
+    let generated: BTreeSet<i64> = observed["journal"]
+        .iter()
+        .filter(|row| row["op"] == "created")
+        .map(|row| row["entity"].as_i64().unwrap())
+        .filter(|id| !(9345100..=9345199).contains(id))
+        .collect();
+    let ids: BTreeMap<_, _> = generated
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            assert!(id > 0);
+            (id, -(i as i64 + 1))
+        })
+        .collect();
+    for (key, mut actual) in observed {
+        if matches!(key.as_str(), "messages" | "memberships" | "journal") {
+            for row in &mut actual {
+                if let Some(id) = ids.get(&row["entity"].as_i64().unwrap()) {
+                    row["entity"] = json!(id);
+                }
+            }
+        }
+        let mut expected = match key.as_str() {
+            "messages" => model.letters.values().map(|m| {
+                let mut row = json!(m);
+                row["entity"] = json!(m.id);
+                row
+            }).collect(),
+            "tags" => model.folders.values().map(|f| json!(f)).collect(),
+            "memberships" => model.memberships.iter().map(|m| json!({
+                "entity":m.message_id,
                 "message_id":model.letters[&m.message_id].message_id,
                 "tag":model.folders[&m.tag_id].name,"is_primary":m.is_primary,"imap_uid":m.imap_uid,
                 "added_by":m.added_by,
             })).collect(),
-            "mailboxes"=>model.accounts.values().map(|a|json!(a)).collect(),
-            "journal"=>model.journal.clone(),
-            "orphans"=>model.orphans.clone(),
-            "audit"=>model.audit.clone(),
-            _=>panic!("unknown observation {key}"),
+            "mailboxes" => model.accounts.values().map(|a| json!(a)).collect(),
+            "journal" => model.journal.clone(),
+            "orphans" => model.orphans.clone(),
+            "audit" => model.audit.clone(),
+            _ => panic!("unknown observation {key}"),
         };
         // Rows carry identifiers and state sequence numbers. Only the audit
         // requires implicit order. Avoid depending on the database collation.

@@ -93,7 +93,10 @@ async fn test_imap_container_session_commands() {
         rows("SELECT DISTINCT action FROM mailbox_audit_log WHERE mailbox_id = 9345021 ORDER BY 1")
             .await;
     let remaining = rows(
-        "SELECT message_id FROM messages WHERE mailbox_id = 9345021 AND message_id = '<mid-3@imap3.test>'",
+        "SELECT m.id, t.name, mt.imap_uid, mt.is_primary, m.is_deleted, m.raw_ref \
+         FROM messages m LEFT JOIN message_tags mt ON (mt.message_id, mt.received_at) = (m.id, m.received_at) \
+         LEFT JOIN tags t ON t.id = mt.tag_id AND t.mailbox_id = m.mailbox_id \
+         WHERE m.mailbox_id = 9345021 AND m.message_id = '<mid-3@imap3.test>' ORDER BY mt.imap_uid",
     )
     .await;
     owner
@@ -109,7 +112,6 @@ async fn test_imap_container_session_commands() {
     let got: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     // Untagged lines depend on imaplib's tags; the checked facts are the verbs'
     // statuses and the selected folder's data.
-    let text = |key: &str| got[key].to_string();
     assert_eq!(got["login"], "OK", "{got}");
     assert_eq!(
         got["status"],
@@ -121,15 +123,19 @@ async fn test_imap_container_session_commands() {
     assert_eq!(got["select_new"], "OK");
     assert_eq!(got["delete_selected"], serde_json::json!(["OK"]));
     assert_eq!(got["select_inbox"], "OK");
-    // Dup already contains UID 1. The next membership must get a distinct UID.
+    // APPEND reserves UID 1 for its reference and UID 2 for its membership.
     assert_eq!(
         got["append"],
         serde_json::json!(["OK", "[APPENDUID 7777 2] APPEND completed"]),
         "{got}"
     );
     assert_eq!(got["copy"], serde_json::json!(["OK", "COPY completed"]));
-    assert!(text("copy_again").starts_with("[\"NO\""), "{got}");
-    assert!(text("copy_again").contains("[CANNOT]"), "{got}");
+    assert_eq!(got["copy_uid"], serde_json::json!(["4444 3 3"]));
+    assert_eq!(
+        got["copy_again"],
+        serde_json::json!(["OK", "COPY completed"])
+    );
+    assert_eq!(got["copy_again_uid"], serde_json::json!(["4444 3 4"]));
     assert_eq!(got["move"], serde_json::json!(["OK", "MOVE completed"]));
     assert_eq!(got["move_expunge"], serde_json::json!(["2"]), "{got}");
     assert_eq!(got["uid_copy"], serde_json::json!(["OK"]));
@@ -141,11 +147,16 @@ async fn test_imap_container_session_commands() {
     assert_eq!(got["list"], serde_json::json!(["OK"]));
     assert_eq!(got["logout"], "BYE");
     assert!(tags.is_empty(), "the selected folder was deleted: {tags:?}");
-    assert_eq!(
-        remaining,
-        Vec::<serde_json::Value>::new(),
-        "STORE+EXPUNGE removed message 1"
-    );
+    assert_eq!(remaining.len(), 2, "only the two Project copies survive");
+    assert_ne!(remaining[0]["id"], remaining[1]["id"]);
+    for (idx, row) in remaining.iter().enumerate() {
+        assert_ne!(row["id"], 9345101);
+        assert_eq!(row["name"], "Project");
+        assert_eq!(row["imap_uid"], idx + 3);
+        assert_eq!(row["is_primary"], true);
+        assert_eq!(row["is_deleted"], false);
+        assert_eq!(row["raw_ref"], "imap3/1");
+    }
     let pairs: Vec<(String, String)> = memberships
         .iter()
         .map(|v| {
@@ -155,10 +166,13 @@ async fn test_imap_container_session_commands() {
             )
         })
         .collect();
-    // Message 1 was copied to Project, then expunged everywhere with its row.
-    assert!(
-        !pairs.iter().any(|(_, m)| m == "<mid-3@imap3.test>"),
-        "{pairs:?}"
+    assert_eq!(
+        pairs
+            .iter()
+            .filter(|(_, m)| m == "<mid-3@imap3.test>")
+            .map(|(tag, _)| tag.as_str())
+            .collect::<Vec<_>>(),
+        ["Project", "Project"]
     );
     assert!(
         pairs.contains(&("Empty".into(), "<mid-5@imap3.test>".into())),

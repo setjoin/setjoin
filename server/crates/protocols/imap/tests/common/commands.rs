@@ -284,6 +284,14 @@ impl Mailbox {
                 ));
             }
             if f.is_deleted != new.is_deleted {
+                let account = self.account();
+                let bytes = self.letters[&row.id].size_bytes;
+                let usage = &mut self.accounts.get_mut(&account).unwrap().used_bytes;
+                *usage = if new.is_deleted {
+                    (*usage - bytes).max(0)
+                } else {
+                    *usage + bytes
+                };
                 self.change(
                     &[row.id],
                     if new.is_deleted {

@@ -100,6 +100,9 @@ pub struct Account {
 #[derive(Debug)]
 pub struct Mailbox {
     pub first: i64,
+    // Match the creation order, independent of the database sequence's start
+    // or gaps. A purged synthetic identity must never be reused.
+    pub next_message_id: i64,
     pub letters: BTreeMap<i64, Letter>,
     pub folders: BTreeMap<i64, Folder>,
     pub memberships: Vec<Membership>,
@@ -160,6 +163,7 @@ impl Mailbox {
         );
         let model = Self {
             first,
+            next_message_id: -1,
             letters: letters.into_iter().map(|m| (m.id, m)).collect(),
             folders: folders.into_iter().map(|f| (f.id, f)).collect(),
             memberships,

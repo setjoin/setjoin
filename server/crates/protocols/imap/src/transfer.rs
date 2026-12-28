@@ -6,11 +6,12 @@ use crate::{
 };
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, StatementFailure, Type};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
 const TRANSFER_DEADLINE: Duration = Duration::from_secs(30);
+const MAX_COPY_MESSAGES: usize = 4096;
 
 enum Abort {
     Failed,
@@ -32,17 +33,6 @@ struct Moved {
     count: usize,
 }
 
-/// `copyConflictOrErr`: 23505 on the `message_tags` primary key is the duplicate
-/// signal; the allocator ledger's key (also 23505) is a plain failure.
-fn is_membership_conflict(f: &StatementFailure) -> bool {
-    f.sqlstate.as_deref() == Some("23505")
-        && f.message
-            .split("constraint \"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-            .is_some_and(|name| name.contains("message_tags"))
-}
-
 fn uid_set(uids: &[i64]) -> String {
     uids.iter()
         .map(i64::to_string)
@@ -56,7 +46,183 @@ struct Input {
     sources: Vec<i64>,
 }
 
-/// `destinationUIDs`: legacy mode keeps the source UID; membership mode pairs
+fn valid_uid(value: i64) -> bool {
+    (1..=i64::from(u32::MAX)).contains(&value)
+}
+
+/// Compute positions and both forms of '*' over the complete selected view.
+/// Filter deleted targets only afterwards. Collapse overlapping ranges as a
+/// multirange so a large folder or a reversed range never expands on the client.
+async fn copy_selection(
+    tx: &mut MailboxTx<ReadWrite>,
+    mailbox: i64,
+    tag_id: i64,
+    membership: bool,
+    ranges: &[crate::messages::Range],
+    is_uid: bool,
+) -> Result<Input, Abort> {
+    let (lower, upper): (Vec<_>, Vec<_>) = ranges.iter().map(|r| (r.lo, r.hi)).unzip();
+    let limit = MAX_COPY_MESSAGES as i64 + 1;
+    let rows = tx
+        .query(
+            "WITH folder AS ( \
+               SELECT m.id, m.received_at, m.is_deleted, \
+                      CASE WHEN $3 THEN mt.imap_uid ELSE m.imap_uid END AS uid \
+                 FROM messages m JOIN message_tags mt \
+                   ON (mt.message_id, mt.received_at) = (m.id, m.received_at) \
+                WHERE m.mailbox_id = $1 AND mt.tag_id = $2 AND mt.is_primary \
+             ), numbered AS MATERIALIZED ( \
+               SELECT *, row_number() OVER (ORDER BY uid NULLS LAST, id, received_at) AS seq \
+                 FROM folder \
+             ), bounds AS ( \
+               SELECT coalesce(nullif(r.lo, -1), f.star) AS lo, coalesce(nullif(r.hi, -1), f.star) AS hi \
+                 FROM unnest($5::bigint[], $6::bigint[]) r(lo, hi) \
+                 CROSS JOIN (SELECT max(CASE WHEN $4 THEN uid ELSE seq END) AS star FROM numbered) f \
+             ), requested AS ( \
+               SELECT range_agg(int8range(least(lo, hi), greatest(lo, hi), '[]')) AS spans FROM bounds \
+             ) \
+             SELECT n.id, n.received_at::text, n.uid FROM numbered n CROSS JOIN requested r \
+              WHERE NOT n.is_deleted AND (CASE WHEN $4 THEN n.uid ELSE n.seq END) <@ r.spans \
+              ORDER BY n.seq LIMIT $7",
+            &[
+                (&mailbox, Type::INT8),
+                (&tag_id, Type::INT8),
+                (&membership, Type::BOOL),
+                (&is_uid, Type::BOOL),
+                (&lower, Type::INT8_ARRAY),
+                (&upper, Type::INT8_ARRAY),
+                (&limit, Type::INT8),
+            ],
+        )
+        .await?;
+    if rows.len() > MAX_COPY_MESSAGES {
+        return Err(Abort::Failed);
+    }
+    let mut input = Input {
+        ids: Vec::with_capacity(rows.len()),
+        recvs: Vec::with_capacity(rows.len()),
+        sources: Vec::with_capacity(rows.len()),
+    };
+    for row in rows {
+        input.ids.push(row.try_get(0).map_err(|_| Abort::Failed)?);
+        input.recvs.push(row.try_get(1).map_err(|_| Abort::Failed)?);
+        input
+            .sources
+            .push(row.try_get(2).map_err(|_| Abort::Failed)?);
+    }
+    Ok(input)
+}
+
+async fn copy_in_tx(
+    tx: &mut MailboxTx<ReadWrite>,
+    mailbox: i64,
+    tag_id: i64,
+    dest_id: i64,
+    validity: i64,
+    target: &str,
+    input: Input,
+) -> Result<Moved, Abort> {
+    if !valid_uid(validity)
+        || !input.sources.iter().copied().all(valid_uid)
+        || input.sources.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(Abort::Failed);
+    }
+    let rows = tx
+        .query(
+            "SELECT ordinal, source_id, source_received_at::text, source_uid, \
+                    destination_id, destination_received_at::text, destination_uid, destination_uidvalidity \
+               FROM public.imap_batch_copy($1, $2, $3, $4::bigint[], $5::text[]::timestamptz[], $6::bigint[]) \
+              ORDER BY ordinal",
+            &[
+                (&mailbox, Type::INT8),
+                (&tag_id, Type::INT8),
+                (&dest_id, Type::INT8),
+                (&input.ids, Type::INT8_ARRAY),
+                (&input.recvs, Type::TEXT_ARRAY),
+                (&input.sources, Type::INT8_ARRAY),
+            ],
+        )
+        .await?;
+    if rows.len() != input.ids.len() {
+        return Err(Abort::Failed);
+    }
+
+    // A copied identity must be fresh across the whole batch, including other sources.
+    let mut ids: HashSet<_> = input.ids.iter().copied().collect();
+    let mut copies = Vec::with_capacity(rows.len());
+    let mut destinations = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let bad = |_| Abort::Failed;
+        let ordinal: i64 = row.try_get(0).map_err(bad)?;
+        let source_id: i64 = row.try_get(1).map_err(bad)?;
+        let source_date: &str = row.try_get(2).map_err(bad)?;
+        let source_uid: i64 = row.try_get(3).map_err(bad)?;
+        let copy_id: i64 = row.try_get(4).map_err(bad)?;
+        let copy_date: &str = row.try_get(5).map_err(bad)?;
+        let copy_uid: i64 = row.try_get(6).map_err(bad)?;
+        let copy_validity: i64 = row.try_get(7).map_err(bad)?;
+        if ordinal != idx as i64 + 1
+            || source_id != input.ids[idx]
+            || source_date != input.recvs[idx]
+            || source_uid != input.sources[idx]
+            || copy_id <= 0
+            || !ids.insert(copy_id)
+            || copy_date != source_date
+            || !valid_uid(copy_uid)
+            || destinations.last().is_some_and(|prev| *prev >= copy_uid)
+            || (tag_id == dest_id && input.sources.binary_search(&copy_uid).is_ok())
+            || copy_validity != validity
+        {
+            return Err(Abort::Failed);
+        }
+        copies.push(copy_id);
+        destinations.push(copy_uid);
+    }
+
+    // Recheck the name under the reducer's tag lock. A concurrent rename must
+    // not redirect this command. Verify the destination's own effective UIDs.
+    let visible = tx
+        .query(
+            "WITH dest AS MATERIALIZED (\
+               SELECT id, (public.imap_membership_uid_readiness(id)->>'ready')::boolean AS ready \
+                 FROM tags WHERE mailbox_id = $1 AND id = $2 AND imap_uid_validity = $3 \
+                    AND imap_expose AND (name = $6 OR NULLIF(imap_name, '') = $6)\
+             ) \
+             SELECT CASE WHEN d.ready THEN mt.imap_uid ELSE m.imap_uid END \
+               FROM unnest($4::bigint[], $5::text[]::timestamptz[]) WITH ORDINALITY AS i(mid, rat, ord) \
+               JOIN messages m ON m.id = i.mid AND m.received_at = i.rat AND m.mailbox_id = $1 \
+               JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
+               JOIN dest d ON d.id = mt.tag_id \
+              WHERE mt.is_primary AND NOT m.is_deleted ORDER BY i.ord",
+            &[
+                (&mailbox, Type::INT8),
+                (&dest_id, Type::INT8),
+                (&validity, Type::INT8),
+                (&copies, Type::INT8_ARRAY),
+                (&input.recvs, Type::TEXT_ARRAY),
+                (&target, Type::TEXT),
+            ],
+        )
+        .await?;
+    if visible.len() != destinations.len()
+        || visible
+            .iter()
+            .zip(&destinations)
+            .any(|(row, uid)| row.try_get::<_, i64>(0).ok() != Some(*uid))
+    {
+        return Err(Abort::Failed);
+    }
+    Ok(Moved {
+        validity,
+        sources: input.sources,
+        destinations,
+        count: rows.len(),
+        ..Moved::default()
+    })
+}
+
+/// MOVE in legacy mode keeps the source UID. Membership mode pairs
 /// each input ordinal with the inserted membership's UID or fails the command.
 fn destination_uids(
     input: &Input,
@@ -104,20 +270,24 @@ async fn transfer_in_tx(
     mov: bool,
     tag_id: i64,
     mailbox: i64,
-    uid_column: &str,
     membership: bool,
     ranges: &[crate::messages::Range],
     is_uid: bool,
     target: &str,
 ) -> Result<Moved, Abort> {
     let mut moved = Moved::default();
-    // Canonical #481 lock order: mailboxes -> messages -> message_tags/tags.
-    tx.execute(
-        "SELECT id FROM mailboxes WHERE id = $1 FOR UPDATE",
-        &[(&mailbox, Type::INT8)],
-    )
-    .await?;
-    let dest = tx
+    // MOVE takes the mailbox lock here. COPY leaves locking and revalidation
+    // to the reducer so no row lock precedes its transaction locks.
+    if mov {
+        tx.execute(
+            "SELECT id FROM mailboxes WHERE id = $1 FOR UPDATE",
+            &[(&mailbox, Type::INT8)],
+        )
+        .await?;
+    } else if target.is_empty() {
+        return Ok(moved);
+    }
+    let destinations = tx
         .query(
             "SELECT id, exclusive_group, imap_uid_validity FROM tags \
              WHERE mailbox_id = $1 AND (name = $2 OR imap_name = $2)",
@@ -125,9 +295,12 @@ async fn transfer_in_tx(
         )
         .await?;
     // An unknown target resolves nothing: the command completes with zero moved.
-    let Some(dest) = dest.first() else {
+    let Some(dest) = destinations.first() else {
         return Ok(moved);
     };
+    if !mov && destinations.len() != 1 {
+        return Err(Abort::Failed);
+    }
     let (Ok(dest_id), Ok(group), Ok(validity)) = (
         dest.try_get::<_, i64>(0),
         dest.try_get::<_, Option<String>>(1),
@@ -138,18 +311,29 @@ async fn transfer_in_tx(
     moved.validity = validity;
     moved.self_move = mov && dest_id == tag_id;
 
+    if !mov {
+        let input = copy_selection(tx, mailbox, tag_id, membership, ranges, is_uid).await?;
+        if input.ids.is_empty() {
+            return Ok(moved);
+        }
+        return copy_in_tx(tx, mailbox, tag_id, dest_id, validity, target, input).await;
+    }
+
     let rows = tx
         .query(
-            &format!(
-                "SELECT m.id, {uid_column}, m.received_at::text, m.is_deleted FROM messages m \
-                 JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-                 WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
-                 ORDER BY {uid_column} NULLS LAST, m.id"
-            ),
-            &[(&tag_id, Type::INT8), (&mailbox, Type::INT8)],
+            "SELECT m.id, CASE WHEN $3 THEN mt.imap_uid ELSE m.imap_uid END AS source_uid, \
+                    m.received_at::text, m.is_deleted FROM messages m \
+             JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
+             WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
+             ORDER BY source_uid NULLS LAST, m.id",
+            &[
+                (&tag_id, Type::INT8),
+                (&mailbox, Type::INT8),
+                (&membership, Type::BOOL),
+            ],
         )
         .await?;
-    // COPY/MOVE targets exclude deleted rows. RFC 9051
+    // MOVE targets exclude deleted rows. RFC 9051
     // `* <seq> EXPUNGE` sequence numbers are 1-based over ALL messages in the
     // selected folder (including unexpunged \Deleted rows, matching SELECT/FETCH).
     // A NULL imap_uid no longer fails the entire mailbox (#227); it decodes as 0.
@@ -157,21 +341,21 @@ async fn transfer_in_tx(
     let mut recvs = Vec::with_capacity(rows.len());
     let mut full_seqs = Vec::with_capacity(rows.len());
     for (full_idx, row) in rows.iter().enumerate() {
-        let (Ok(id), Ok(recv), Ok(deleted)) = (
+        let (Ok(id), Ok(uid), Ok(recv), Ok(deleted)) = (
             row.try_get::<_, i64>(0),
+            row.try_get::<_, Option<i64>>(1),
             row.try_get::<_, String>(2),
             row.try_get::<_, bool>(3),
         ) else {
             return Err(Abort::Failed);
         };
-        let uid = row.try_get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0);
         if deleted {
             continue;
         }
         let sel_seq = selectable.len() as i64 + 1;
         selectable.push(Msg {
             id,
-            uid,
+            uid: uid.unwrap_or(0),
             seq: sel_seq,
             ..Msg::default()
         });
@@ -182,11 +366,6 @@ async fn transfer_in_tx(
     if targets.is_empty() {
         return Ok(moved);
     }
-    let mut expunged_seqs = Vec::with_capacity(targets.len());
-    for (gone, m) in targets.iter().enumerate() {
-        let full_seq = full_seqs[m.seq as usize - 1];
-        expunged_seqs.push((full_seq - gone as i64).max(1));
-    }
     let input = Input {
         ids: targets.iter().map(|m| m.id).collect(),
         recvs: targets
@@ -195,6 +374,11 @@ async fn transfer_in_tx(
             .collect(),
         sources: targets.iter().map(|m| m.uid).collect(),
     };
+    let mut expunged_seqs = Vec::with_capacity(targets.len());
+    for (gone, m) in targets.iter().enumerate() {
+        let full_seq = full_seqs[m.seq as usize - 1];
+        expunged_seqs.push((full_seq - gone as i64).max(1));
+    }
     moved.sources = input.sources.clone();
     moved.expunged_seqs = expunged_seqs;
 
@@ -204,70 +388,68 @@ async fn transfer_in_tx(
     )
     .await?;
 
-    if mov {
-        // For a self-MOVE between identical locations the reducer itself
-        // replaces the old membership. Leave it visible until the swap so
-        // a UID change cannot look like a return to Inbox.
-        if !moved.self_move || group.as_deref() != Some("location") {
+    // For a self-MOVE between identical locations the reducer itself
+    // replaces the old membership. Leave it visible until the swap so
+    // a UID change cannot look like a return to Inbox.
+    if !moved.self_move || group.as_deref() != Some("location") {
+        tx.execute(
+            "DELETE FROM message_tags mt \
+             USING messages m, \
+                   unnest($1::bigint[], $2::text[]::timestamptz[]) WITH ORDINALITY AS u(mid, rat, ord) \
+             WHERE mt.message_id = m.id AND mt.received_at = m.received_at \
+               AND m.mailbox_id = $3 AND mt.tag_id = $4 AND mt.is_primary = TRUE \
+               AND mt.message_id = u.mid AND mt.received_at = u.rat",
+            &[
+                (&input.ids, Type::INT8_ARRAY),
+                (&input.recvs, Type::TEXT_ARRAY),
+                (&mailbox, Type::INT8),
+                (&tag_id, Type::INT8),
+            ],
+        )
+        .await?;
+    }
+    if group.as_deref() == Some("location") {
+        let base_state: i64 = tx
+            .query(
+                "SELECT COALESCE(jmap_email_state, 0)::bigint FROM mailboxes WHERE id = $1",
+                &[(&mailbox, Type::INT8)],
+            )
+            .await?
+            .first()
+            .and_then(|r| r.try_get::<_, i64>(0).ok())
+            .unwrap_or(0);
+        let inserted = memberships(
+            tx,
+            "SELECT out_message_id, out_received_at::text, out_imap_uid \
+             FROM imap_batch_move_location($1::bigint[], $2::text[]::timestamptz[], $3, $4, 'imap')",
+            &[
+                (&input.ids, Type::INT8_ARRAY),
+                (&input.recvs, Type::TEXT_ARRAY),
+                (&target, Type::TEXT),
+                (&mailbox, Type::INT8),
+            ],
+        )
+        .await?;
+        // Record explicit source-folder removal metadata (collection_id = source tag_id,
+        // imap_uid = source_uid) on the bumped journal rows so QRESYNC VANISHED
+        // deterministically attributes the move to the source folder (#554).
+        for (idx, (id, src_uid)) in input.ids.iter().zip(&input.sources).enumerate() {
+            let seq = base_state + idx as i64 + 1;
             tx.execute(
-                "DELETE FROM message_tags mt \
-                 USING messages m, \
-                       unnest($1::bigint[], $2::text[]::timestamptz[]) WITH ORDINALITY AS u(mid, rat, ord) \
-                 WHERE mt.message_id = m.id AND mt.received_at = m.received_at \
-                   AND m.mailbox_id = $3 AND mt.tag_id = $4 AND mt.is_primary = TRUE \
-                   AND mt.message_id = u.mid AND mt.received_at = u.rat",
+                "SELECT append_email_change($1, $2, $3, 'updated', $4, $5)",
                 &[
-                    (&input.ids, Type::INT8_ARRAY),
-                    (&input.recvs, Type::TEXT_ARRAY),
                     (&mailbox, Type::INT8),
+                    (&seq, Type::INT8),
+                    (id, Type::INT8),
                     (&tag_id, Type::INT8),
+                    (src_uid, Type::INT8),
                 ],
             )
             .await?;
         }
-        if group.as_deref() == Some("location") {
-            let base_state: i64 = tx
-                .query(
-                    "SELECT COALESCE(jmap_email_state, 0)::bigint FROM mailboxes WHERE id = $1",
-                    &[(&mailbox, Type::INT8)],
-                )
-                .await?
-                .first()
-                .and_then(|r| r.try_get::<_, i64>(0).ok())
-                .unwrap_or(0);
-            let inserted = memberships(
-                tx,
-                "SELECT out_message_id, out_received_at::text, out_imap_uid \
-                 FROM imap_batch_move_location($1::bigint[], $2::text[]::timestamptz[], $3, $4, 'imap')",
-                &[
-                    (&input.ids, Type::INT8_ARRAY),
-                    (&input.recvs, Type::TEXT_ARRAY),
-                    (&target, Type::TEXT),
-                    (&mailbox, Type::INT8),
-                ],
-            )
-            .await?;
-            // Record explicit source-folder removal metadata (collection_id = source tag_id,
-            // imap_uid = source_uid) on the bumped journal rows so QRESYNC VANISHED
-            // deterministically attributes the move to the source folder (#554).
-            for (idx, (id, src_uid)) in input.ids.iter().zip(&input.sources).enumerate() {
-                let seq = base_state + idx as i64 + 1;
-                tx.execute(
-                    "SELECT append_email_change($1, $2, $3, 'updated', $4, $5)",
-                    &[
-                        (&mailbox, Type::INT8),
-                        (&seq, Type::INT8),
-                        (id, Type::INT8),
-                        (&tag_id, Type::INT8),
-                        (src_uid, Type::INT8),
-                    ],
-                )
-                .await?;
-            }
-            moved.destinations = destination_uids(&input, membership, &inserted)?;
-            moved.count = input.ids.len();
-            return Ok(moved);
-        }
+        moved.destinations = destination_uids(&input, membership, &inserted)?;
+        moved.count = input.ids.len();
+        return Ok(moved);
     }
     let inserted = memberships(
         tx,
@@ -294,11 +476,9 @@ async fn transfer_in_tx(
     )
     .await?;
     moved.destinations = destination_uids(&input, membership, &inserted)?;
-    // The raw tag insert bypassed the state bump: one precise 'updated' delta per
-    // message in source order (COPY also bumps the destination tag's state).
-    // For MOVE, explicitly record (collection_id = source tag_id, imap_uid = source_uid)
-    // at the exact bumped state_seq so QRESYNC VANISHED is deterministic.
-    let tag_arg: Option<i64> = if mov { None } else { Some(dest_id) };
+    // A non-location MOVE needs a precise 'updated' delta and source removal
+    // metadata for QRESYNC at the same state sequence.
+    let tag_arg: Option<i64> = None;
     for (id, src_uid) in input.ids.iter().zip(&input.sources) {
         let st_rows = tx
             .query(
@@ -310,20 +490,18 @@ async fn transfer_in_tx(
                 ],
             )
             .await?;
-        if mov {
-            if let Some(state_seq) = st_rows.first().and_then(|r| r.try_get::<_, i64>(0).ok()) {
-                tx.execute(
-                    "SELECT append_email_change($1, $2, $3, 'updated', $4, $5)",
-                    &[
-                        (&mailbox, Type::INT8),
-                        (&state_seq, Type::INT8),
-                        (id, Type::INT8),
-                        (&tag_id, Type::INT8),
-                        (src_uid, Type::INT8),
-                    ],
-                )
-                .await?;
-            }
+        if let Some(state_seq) = st_rows.first().and_then(|r| r.try_get::<_, i64>(0).ok()) {
+            tx.execute(
+                "SELECT append_email_change($1, $2, $3, 'updated', $4, $5)",
+                &[
+                    (&mailbox, Type::INT8),
+                    (&state_seq, Type::INT8),
+                    (id, Type::INT8),
+                    (&tag_id, Type::INT8),
+                    (src_uid, Type::INT8),
+                ],
+            )
+            .await?;
         }
     }
     moved.count = input.ids.len();
@@ -348,7 +526,13 @@ impl Session {
         }
         let target = canonical_mailbox(parts[1..].join(" ").trim_matches('"'));
         let ranges = parse_seq_set(parts[0]);
-        if ranges.is_empty() {
+        if ranges.is_empty()
+            || (!mov
+                && (parts[0].split([',', ':']).any(|n| n.starts_with('0'))
+                    || ranges
+                        .iter()
+                        .any(|r| r.lo > i64::from(u32::MAX) || r.hi > i64::from(u32::MAX))))
+        {
             self.reply(tag, "BAD Invalid sequence number");
             return;
         }
@@ -358,10 +542,9 @@ impl Session {
             return;
         };
         let envelope = self.mailbox_envelope(&mutate_cap, args.as_bytes());
-        let (tag_id, mailbox, uid_column, membership) = (
+        let (tag_id, mailbox, membership) = (
             self.tag_id,
             mutate_cap.mailbox().get(),
-            self.uid_column(),
             self.use_membership_uid,
         );
         let outcome = tx_factory
@@ -371,29 +554,15 @@ impl Session {
                 Instant::now() + TRANSFER_DEADLINE,
                 async |tx: &mut MailboxTx<ReadWrite>| {
                     transfer_in_tx(
-                        tx, mov, tag_id, mailbox, uid_column, membership, &ranges, is_uid, &target,
+                        tx, mov, tag_id, mailbox, membership, &ranges, is_uid, &target,
                     )
                     .await
                 },
             )
             .await;
-        let moved = match outcome {
-            CommandOutcome::Committed(moved) => moved,
-            // A failed statement decides the rollback reason, so the duplicate
-            // membership (COPY's insert only) arrives as the statement failure.
-            CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(failure))
-                if !mov && is_membership_conflict(&failure) =>
-            {
-                self.reply(
-                    tag,
-                    "NO [CANNOT] Destination already contains one or more messages",
-                );
-                return;
-            }
-            _ => {
-                self.reply(tag, &format!("NO {verb} failed"));
-                return;
-            }
+        let CommandOutcome::Committed(moved) = outcome else {
+            self.reply(tag, &format!("NO {verb} failed"));
+            return;
         };
         if moved.count > 0 {
             self.out.extend_from_slice(
@@ -422,7 +591,8 @@ impl Session {
             }
         }
         self.reply(tag, &format!("OK {verb} completed"));
-        self.audit(if mov { "imap_move" } else { "imap_copy" })
-            .await;
+        if mov {
+            self.audit("imap_move").await;
+        }
     }
 }
