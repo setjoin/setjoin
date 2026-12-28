@@ -47,7 +47,8 @@ function expectBlankDraft() {
 describe('ApprovalsPolicy', () => {
 	it('renders nothing by default even with an active projection', () => {
 		const { container } = render(ApprovalsPolicy, { props: { context, snapshot: policy } });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 	});
 
 	it('checks threshold and segregation rules live and emits only the proposed routing once', async () => {
