@@ -59,8 +59,8 @@ fn rebuild_candidate() -> addons::Binding {
     assert_eq!(review.status, addons::Status::StaticMatch);
     assert_eq!(review.native_rebuild, addons::NativeRebuild::Candidate);
     assert_eq!(
-        review.plugin_compatibility,
-        addons::PluginCompatibility::Untested
+        review.original_retention,
+        addons::OriginalRetention::RecommendPreservingUnchanged
     );
 
     review.requirement.binding
