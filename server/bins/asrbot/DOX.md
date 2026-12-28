@@ -20,6 +20,10 @@
   SIGINT handlers before binding so an immediate stop on the listening socket drains normally.
 - `src/registry.rs` — `RoomRegistry` (admission, capacity, cancel, compare-release; a stopping
   identity keeps its slot until the runner returns). `src/session.rs` — the real `RoomRunner`.
+- [Stage B consent gate](src/consent_gate.rs) requires unanimous grants for one verified
+  roster, owner, tenant, meeting, room, generation and purpose. Check each capture and
+  delivery. Session revocation or consent loss cancels worker tokens immediately.
+  The library guard leaves the running bot and feature switches unchanged.
 - `src/livekit.rs` and `src/lk_proto.rs` — a minimal LiveKit participant over `webrtc` 0.21
   (pure Rust, sans-io webrtc-rs) and in-tree `prost`/serde protocol types (`lk_proto.rs`,
   replacing `livekit-protocol` in `#449`): signalling protocol 17, dual peer connections, lazy
