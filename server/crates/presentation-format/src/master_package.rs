@@ -2345,7 +2345,9 @@ pub(crate) fn reapply_layout(
     let slide_xml = part_text(entries, &slide.part)
         .map_err(integrity_reason)?
         .to_owned();
-    let parsed = slide::parse_slide(&slide.part, &slide_xml).map_err(integrity_reason)?;
+    let parsed =
+        slide::parse_slide_with_number(&slide.part, &slide_xml, Some(slide.display_number))
+            .map_err(integrity_reason)?;
     let rels_part = rels_part_for(&slide.part)?;
     let rels_xml = part_text(entries, &rels_part)
         .map_err(integrity_reason)?
@@ -2838,6 +2840,31 @@ mod tests {
             assert_eq!(body.fonts.east_asian, family);
             assert_eq!(body.fonts.latin, "Aptos");
         }
+    }
+
+    #[test]
+    fn reapply_after_move_preserves_the_slide_number_field() {
+        let mut deck = Fixture::standard();
+        add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, BODY));
+        add_shape(
+            &mut deck,
+            LAYOUT_PART,
+            &slide_shape(3, r#"<p:ph type="title"/>"#),
+        );
+        let field = r#"<a:p><a:fld type="slidenum"><a:t>1</a:t></a:fld></a:p>"#;
+        deck.set(SLIDE, one_shape(BODY, field));
+        let mut doc = editable(deck.bytes());
+        doc.move_slide(0, 2).expect("move past hidden slide");
+        doc.reapply_layout(FIRST, LAYOUT_PART).expect("add title");
+
+        let bytes = doc.to_bytes().expect("save");
+        let entries = crate::tests::unzip(&bytes);
+        assert!(part_text(&entries, SLIDE).expect("slide").contains(field));
+        let snapshot = editable(bytes).snapshot();
+        let moved = &snapshot.slides[2];
+        assert_eq!(moved.id, FIRST);
+        assert_eq!(moved.shapes.len(), 2);
+        assert_eq!(moved.shapes[0].paragraphs[0].text, "3");
     }
 
     #[test]
