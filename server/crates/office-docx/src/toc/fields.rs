@@ -49,9 +49,26 @@ fn preserve_outer(code: &str) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
 }
 
-fn entry(p: Node<'_, '_>, paragraph: usize, reference: &str) -> Result<Option<Entry>> {
-    let text = source::text(p);
-    let link = child(p, "hyperlink");
+pub(super) fn visible_link(node: Node<'_, '_>, hidden: &source::HiddenRuns) -> bool {
+    node.has_tag_name((WML_NS, "hyperlink"))
+        && node.children().any(|run| {
+            run.has_tag_name((WML_NS, "r"))
+                && !hidden.contains(&run.range().start)
+                && run.children().any(|n| {
+                    n.tag_name().namespace() == Some(WML_NS)
+                        && matches!(n.tag_name().name(), "t" | "tab" | "br" | "cr")
+                })
+        })
+}
+
+fn entry(
+    p: Node<'_, '_>,
+    paragraph: usize,
+    reference: &str,
+    hidden: &source::HiddenRuns,
+) -> Result<Option<Entry>> {
+    let text = source::text(p, hidden);
+    let link = p.children().find(|node| visible_link(*node, hidden));
     if text.is_empty() && link.is_none() && reference.is_empty() {
         return Ok(None);
     }
@@ -85,7 +102,7 @@ fn entry(p: Node<'_, '_>, paragraph: usize, reference: &str) -> Result<Option<En
 
 /// Only complete, dedicated TOC paragraph ranges may be replaced. A lock
 /// anywhere in the range (including a nested PAGEREF) protects the whole TOC.
-pub(super) fn scan(paragraphs: &[Node<'_, '_>]) -> Result<Vec<Field>> {
+pub(super) fn scan(paragraphs: &[Node<'_, '_>], hidden: &source::HiddenRuns) -> Result<Vec<Field>> {
     let mut fields = Vec::new();
     let mut pending = Pending::default();
     let mut count = 0;
@@ -183,7 +200,7 @@ pub(super) fn scan(paragraphs: &[Node<'_, '_>]) -> Result<Vec<Field>> {
             ));
         }
         if pending.separated {
-            if let Some(item) = entry(p, i, &pending.page_ref)? {
+            if let Some(item) = entry(p, i, &pending.page_ref, hidden)? {
                 count += 1;
                 if count > MAX_ENTRIES {
                     return Err(Error::Limit("entries"));
@@ -262,7 +279,7 @@ mod tests {
     fn input(body: &str) -> Input {
         Input {
             xml: format!("<w:document xmlns:w='{WML_NS}'><w:body>{body}</w:body></w:document>"),
-            styles: source::Styles::new(),
+            styles: source::Styles::default(),
         }
     }
 

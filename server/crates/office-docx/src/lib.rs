@@ -30,7 +30,7 @@
 //! * `w:pPr` and `w:rPr` are preserved as raw validated XML fragments, so
 //!   paragraph style ids, run style ids, bold/italic/underline/colour/size,
 //!   font slots and properties this crate does not interpret survive edits.
-//!   Direct `w:vanish` keeps edited text in the DOCX while excluding it from
+//!   Direct and inherited `w:vanish` keep edited text in the DOCX while excluding it from
 //!   run and paragraph text, pagination and PDF export.
 //! * Structure can be edited as well as text: [`Document::insert_paragraph`] /
 //!   [`Document::delete_paragraph`], [`Document::insert_run`] /
@@ -205,7 +205,6 @@ pub mod wordset_compat_gate;
 #[cfg(test)]
 mod proptest_test;
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
 pub use error::{EditError, OpenError, ReadOnlyReason, SaveCopyError, SaveError};
@@ -226,7 +225,7 @@ pub use mail_merge::{
 pub use model::{Paragraph, ParagraphFormat, Run, RunDraft, RunFonts, RunFormat, RunStyle};
 
 use model::{parse_edit_text, EditableDocument};
-use package::{DOCUMENT_PART, WML_NS};
+use package::DOCUMENT_PART;
 
 /// Resource bounds applied when opening and saving a package.
 ///
@@ -271,93 +270,6 @@ pub struct Document {
     editable: Option<EditableDocument>,
 }
 
-impl EditableDocument {
-    // RunStyle omits w:vanish, and empty visible runs also have no items.
-    // Resolve just the requested properties in their original namespace scopes
-    // before a Keep draft can replace or shift its source run.
-    fn hidden_runs(
-        &self,
-        paragraph: usize,
-        indices: impl IntoIterator<Item = usize>,
-    ) -> Result<BTreeSet<usize>, EditError> {
-        let target = self
-            .paragraphs
-            .get(paragraph)
-            .ok_or(EditError::ParagraphOutOfRange {
-                index: paragraph,
-                count: self.paragraphs.len(),
-            })?;
-        // The literal local name only narrows the search. The XML parser
-        // resolves aliases, scoped declarations and qualified on/off values.
-        let candidates: BTreeSet<_> = indices
-            .into_iter()
-            .filter(|&index| {
-                target
-                    .runs
-                    .get(index)
-                    .and_then(|run| run.rpr_raw.as_deref())
-                    .is_some_and(|raw| raw.contains("vanish"))
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Ok(candidates);
-        }
-        let mut xml = self.head.clone();
-        xml.push_str(&target.open_tag);
-        for &index in &candidates {
-            let run = &target.runs[index];
-            xml.push_str(&run.open_tag);
-            if let Some(properties) = &run.rpr_raw {
-                xml.push_str(properties);
-            }
-            xml.push_str(&format!("</{}>", run.qname));
-        }
-        xml.push_str(&format!("</{}>", target.qname));
-        xml.push_str(&self.tail);
-
-        let invalid = || EditError::InvalidRunStyle { field: "vanish" };
-        let parsed = package::parse_xml(DOCUMENT_PART, &xml).map_err(|_| invalid())?;
-        let paragraph = parsed
-            .root_element()
-            .children()
-            .find(|node| node.has_tag_name((WML_NS, "body")))
-            .and_then(|body| {
-                body.children()
-                    .find(|node| node.has_tag_name((WML_NS, "p")))
-            })
-            .ok_or_else(invalid)?;
-        let mut runs = paragraph
-            .children()
-            .filter(|n| n.has_tag_name((WML_NS, "r")));
-        let mut hidden = BTreeSet::new();
-        for index in candidates {
-            let properties = runs
-                .next()
-                .and_then(|run| run.children().find(|n| n.has_tag_name((WML_NS, "rPr"))))
-                .ok_or_else(invalid)?;
-            if properties.children().any(|node| {
-                node.has_tag_name((WML_NS, "vanish"))
-                    && node
-                        .attribute((WML_NS, "val"))
-                        .is_none_or(|value| !package::is_false_value(value))
-            }) {
-                hidden.insert(index);
-            }
-        }
-        Ok(hidden)
-    }
-}
-
-impl Run {
-    // Match the parser's representation of a hidden run. Materialize the
-    // replacement XML before dropping the items consumed by text and layout.
-    fn store_hidden_text(&mut self, w_prefix: &str) {
-        self.raw = self.render(w_prefix);
-        self.items = Vec::new();
-        self.dirty = false;
-    }
-}
-
 impl Document {
     /// Open bytes as a DOCX using [`Limits::default`].
     pub fn open(bytes: &[u8]) -> Result<Self, OpenError> {
@@ -380,7 +292,8 @@ impl Document {
             .ok_or_else(|| OpenError::MissingPart(DOCUMENT_PART.to_string()))?;
         let text = std::str::from_utf8(&document_xml).map_err(|_| OpenError::DocumentXmlNotUtf8)?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let parsed = wordml::parse_document_xml(text)?;
+        let visibility = style_cascade::Visibility::parse(inspection.styles_xml.as_deref());
+        let parsed = wordml::parse_document_xml(text, visibility)?;
         if !parsed.reasons.is_empty() {
             return Ok(Self {
                 original: bytes.to_vec(),
@@ -441,8 +354,15 @@ impl Document {
     ) -> Result<(), EditError> {
         let editable = self.editable_mut()?;
         let items = parse_edit_text(text)?;
-        let hidden = editable.hidden_runs(paragraph, [run])?;
-        let target = &mut editable.paragraphs[paragraph];
+        let count = editable.paragraphs.len();
+        let target =
+            editable
+                .paragraphs
+                .get_mut(paragraph)
+                .ok_or(EditError::ParagraphOutOfRange {
+                    index: paragraph,
+                    count,
+                })?;
         let run_count = target.runs.len();
         let target_run = target.runs.get_mut(run).ok_or(EditError::RunOutOfRange {
             paragraph,
@@ -451,9 +371,6 @@ impl Document {
         })?;
         target_run.items = items;
         target_run.dirty = true;
-        if hidden.contains(&run) {
-            target_run.store_hidden_text(&editable.w_prefix);
-        }
         target.dirty = true;
         editable.changed = true;
         Ok(())
@@ -474,35 +391,29 @@ impl Document {
     pub fn set_paragraph_text(&mut self, paragraph: usize, text: &str) -> Result<(), EditError> {
         let editable = self.editable_mut()?;
         let items = parse_edit_text(text)?;
-        let Some(target) = editable.paragraphs.get(paragraph) else {
+        let count = editable.paragraphs.len();
+        let Some(target) = editable.paragraphs.get_mut(paragraph) else {
             return Err(EditError::ParagraphOutOfRange {
                 index: paragraph,
-                count: editable.paragraphs.len(),
+                count,
             });
         };
         if target
             .runs
             .windows(2)
-            .any(|pair| pair[0].rpr_raw != pair[1].rpr_raw)
+            .any(|pair| pair[0].rpr_raw != pair[1].rpr_raw || pair[0].hidden != pair[1].hidden)
         {
             return Err(EditError::MixedRunStyles { paragraph });
         }
-        let hidden = editable.hidden_runs(paragraph, 0..target.runs.len())?;
-        if !hidden.is_empty() && hidden.len() != target.runs.len() {
-            return Err(EditError::MixedRunStyles { paragraph });
-        }
-        let target = &mut editable.paragraphs[paragraph];
         if let Some(first) = target.runs.first_mut() {
             first.items = items;
             first.dirty = true;
-            if !hidden.is_empty() {
-                first.store_hidden_text(&editable.w_prefix);
-            }
             target.runs.truncate(1);
         } else {
-            target
-                .runs
-                .push(Run::new_unstyled(&editable.w_prefix, items));
+            let mut run = Run::new_unstyled(&editable.w_prefix, items);
+            run.hidden =
+                model::inherited_hidden(editable.visibility.as_deref(), target.style_id(), None)?;
+            target.runs.push(run);
         }
         target.dirty = true;
         editable.changed = true;
@@ -555,16 +466,7 @@ impl Document {
         run_index: usize,
         draft: &RunDraft,
     ) -> Result<(), EditError> {
-        let editable = self.editable_mut()?;
-        let hidden = match draft.format {
-            RunFormat::Keep(index) => !editable.hidden_runs(paragraph, [index])?.is_empty(),
-            _ => false,
-        };
-        editable.insert_run(paragraph, run_index, draft)?;
-        if hidden {
-            editable.paragraphs[paragraph].runs[run_index].store_hidden_text(&editable.w_prefix);
-        }
-        Ok(())
+        self.editable_mut()?.insert_run(paragraph, run_index, draft)
     }
 
     /// Delete the run at `run_index` within `paragraph`.
@@ -598,22 +500,7 @@ impl Document {
         paragraph: usize,
         runs: &[RunDraft],
     ) -> Result<(), EditError> {
-        let editable = self.editable_mut()?;
-        let sources = runs.iter().filter_map(|draft| match draft.format {
-            RunFormat::Keep(index) => Some(index),
-            _ => None,
-        });
-        let hidden = editable.hidden_runs(paragraph, sources)?;
-        editable.set_paragraph_runs(paragraph, runs)?;
-        if hidden.is_empty() {
-            return Ok(());
-        }
-        for (run, draft) in editable.paragraphs[paragraph].runs.iter_mut().zip(runs) {
-            if matches!(draft.format, RunFormat::Keep(index) if hidden.contains(&index)) {
-                run.store_hidden_text(&editable.w_prefix);
-            }
-        }
-        Ok(())
+        self.editable_mut()?.set_paragraph_runs(paragraph, runs)
     }
 
     /// Produce an independent DOCX copy.
@@ -671,6 +558,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
+    use crate::package::WML_NS;
     use crate::pagination::LayoutDocument;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

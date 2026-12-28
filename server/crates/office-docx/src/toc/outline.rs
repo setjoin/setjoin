@@ -153,7 +153,7 @@ impl<'a> Candidate<'a> {
         if id.len() > 256 {
             return Err(invalid(p, "style ID"));
         }
-        let style = input.styles.get(id);
+        let style = input.styles.definitions.get(id);
         let name = style.map_or(id, |s| s.name.as_str());
         let style_level = style
             .and_then(|s| s.outline)
@@ -231,6 +231,7 @@ fn diagnose(
     paragraphs: &[Node<'_, '_>],
     targets: &BTreeMap<&str, (u8, &Heading)>,
     diagnostics: &mut Vec<Diagnostic>,
+    hidden: &source::HiddenRuns,
 ) {
     let marker = field.paragraphs.clone().find_map(|i| {
         paragraphs[i]
@@ -250,10 +251,8 @@ fn diagnose(
     }
     for item in &field.entries {
         let p = paragraphs[item.paragraph];
-        let conflicting_link = p
-            .children()
-            .filter(|n| n.has_tag_name((WML_NS, "hyperlink")))
-            .find(|&n| attr(n, "anchor") != item.hyperlink.as_deref());
+        let links = || p.children().filter(|n| fields::visible_link(*n, hidden));
+        let conflicting_link = links().find(|&n| attr(n, "anchor") != item.hyperlink.as_deref());
         let target = item.hyperlink.as_ref().or(item.page_ref.as_ref());
         let problem = if conflicting_link.is_some()
             || (item.hyperlink.is_some()
@@ -280,7 +279,7 @@ fn diagnose(
             field: index,
             paragraph: item.paragraph,
             byte: conflicting_link
-                .or_else(|| child(p, "hyperlink"))
+                .or_else(|| links().next())
                 .or_else(|| {
                     p.descendants()
                         .rfind(|n| n.has_tag_name((WML_NS, "instrText")))
@@ -443,6 +442,7 @@ pub(super) fn build(
     mut fields: Vec<Field>,
     body: Node<'_, '_>,
     write: bool,
+    hidden: &source::HiddenRuns,
 ) -> Result<(Report, String)> {
     let locks = content_locks(body)?;
     let content_lock = |i: usize| {
@@ -457,7 +457,7 @@ pub(super) fn build(
     let mut headings = Vec::new();
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
-    let (layout, placements) = source::layout(engine, body, paragraphs)?;
+    let (layout, placements) = source::layout(engine, body, paragraphs, hidden)?;
     for (paragraph, &p) in paragraphs.iter().enumerate() {
         if fields.iter().any(|f| f.paragraphs.contains(&paragraph)) {
             continue;
@@ -470,7 +470,9 @@ pub(super) fn build(
             .filter(|&n| n <= 9)
             .or_else(|| fields.iter().find_map(|f| candidate.mapped(&f.instruction)));
         let Some(level) = level else { continue };
-        let text = source::text(p).trim().replace(['\n', '\t', '\r'], " ");
+        let text = source::text(p, hidden)
+            .trim()
+            .replace(['\n', '\t', '\r'], " ");
         if text.is_empty() {
             continue;
         }
@@ -516,7 +518,15 @@ pub(super) fn build(
                 entries.push((level, heading));
             }
         }
-        diagnose(index, field, lock, paragraphs, &targets, &mut diagnostics);
+        diagnose(
+            index,
+            field,
+            lock,
+            paragraphs,
+            &targets,
+            &mut diagnostics,
+            hidden,
+        );
         if write && !field.locked {
             count += entries.len();
             if count > MAX_ENTRIES {
@@ -567,7 +577,7 @@ mod tests {
     fn input(body: &str) -> Input {
         Input {
             xml: format!("<w:document xmlns:w='{WML_NS}'><w:body>{body}</w:body></w:document>"),
-            styles: source::Styles::new(),
+            styles: source::Styles::default(),
         }
     }
 

@@ -3,14 +3,27 @@ use roxmltree::Node;
 use super::*;
 use crate::package::{DOCUMENT_PART, WML_NS as W};
 use crate::pagination::LayoutRun;
-use crate::wordml::parse_run_style;
+use crate::style_cascade::Kind;
+use crate::wordml::{paragraph_style_id, parse_run_properties};
 
 #[derive(Default)]
-struct Budget {
+struct Budget<'a> {
     rows: usize,
     cells: usize,
     text: usize,
     ids: BTreeSet<u32>,
+    visibility: Option<&'a Visibility>,
+}
+
+impl Budget<'_> {
+    fn charge_text(&mut self, bytes: usize) -> Result<()> {
+        self.text = self
+            .text
+            .checked_add(bytes)
+            .filter(|&total| total <= MAX_TEXT)
+            .ok_or(Limit("text bytes"))?;
+        Ok(())
+    }
 }
 
 pub(super) fn one<'a, 'i>(
@@ -59,7 +72,7 @@ fn children<'a, 'i>(
     Ok(node.children().filter(Node::is_element))
 }
 
-pub(super) fn body(xml: &str, media: Option<&BTreeSet<String>>) -> Result<Body> {
+pub(super) fn body(xml: &str, package: Option<&Package>) -> Result<Body> {
     if xml.len() > MAX_XML {
         return Err(Limit("XML bytes"));
     }
@@ -109,7 +122,11 @@ pub(super) fn body(xml: &str, media: Option<&BTreeSet<String>>) -> Result<Body> 
     if root.children().filter(Node::is_element).count() != 1 {
         return Err(Invalid("document children"));
     }
-    let mut budget = Budget::default();
+    let standalone = Visibility::default();
+    let mut budget = Budget {
+        visibility: package.map_or(Some(&standalone), |p| p.visibility.as_ref()),
+        ..Budget::default()
+    };
     let mut blocks = Vec::new();
     let mut end = None;
     for n in children(body, &["p", "tbl", "sectPr"])? {
@@ -126,9 +143,12 @@ pub(super) fn body(xml: &str, media: Option<&BTreeSet<String>>) -> Result<Body> 
         if n.has_tag_name((W, "tbl")) {
             blocks.push(Block::Table(table(n, &mut budget)?));
         } else {
-            let p = paragraph(n, &mut budget, true)?;
-            if let Some(ids) = media {
-                if p.images.iter().any(|i| !ids.contains(&i.relationship)) {
+            let p = paragraph(n, &mut budget, true, false)?;
+            if let Some(package) = package {
+                if p.images
+                    .iter()
+                    .any(|i| !package.images.contains(&i.relationship))
+                {
                     return Err(Invalid("unbound picture"));
                 }
             }
@@ -148,19 +168,40 @@ pub(super) fn body(xml: &str, media: Option<&BTreeSet<String>>) -> Result<Body> 
     Ok(Body { blocks, end })
 }
 
-fn paragraph(n: Node<'_, '_>, budget: &mut Budget, drawings: bool) -> Result<Paragraph> {
+fn paragraph(
+    n: Node<'_, '_>,
+    budget: &mut Budget<'_>,
+    drawings: bool,
+    table_toggle: bool,
+) -> Result<Paragraph> {
     let mut text = LayoutParagraph::default();
     let mut images = Vec::new();
     let mut text_nodes = Vec::new();
     let mut offset = 0;
+    let mut paragraph_style = None;
     if let Some(props) = one(n, W, "pPr")? {
         if one(props, W, "sectPr")?.is_some() {
             return Err(Invalid("multiple sections"));
         }
         crate::pagination::document::apply_properties(&mut text, props);
+        paragraph_style = paragraph_style_id(props).map_err(Invalid)?;
     }
     for run in children(n, &["pPr", "r"])?.filter(|r| r.has_tag_name((W, "r"))) {
-        let style = one(run, W, "rPr")?.map(parse_run_style).unwrap_or_default();
+        let (style, direct) = one(run, W, "rPr")?
+            .map(parse_run_properties)
+            .transpose()
+            .map_err(Invalid)?
+            .unwrap_or_default();
+        let hidden = budget
+            .visibility
+            .ok_or(Invalid("invalid visibility styles"))?
+            .hidden(
+                paragraph_style,
+                style.run_style.as_deref(),
+                direct,
+                table_toggle,
+            )
+            .map_err(Invalid)?;
         for name in [
             &style.fonts.ascii,
             &style.fonts.h_ansi,
@@ -178,7 +219,15 @@ fn paragraph(n: Node<'_, '_>, budget: &mut Budget, drawings: bool) -> Result<Par
             match item.tag_name().name() {
                 "rPr" => continue,
                 "t" => {
+                    if item.attributes().any(|a| {
+                        a.namespace() != Some("http://www.w3.org/XML/1998/namespace")
+                            || a.name() != "space"
+                            || !matches!(a.value(), "default" | "preserve")
+                    }) {
+                        return Err(Invalid("text attributes"));
+                    }
                     if drawings {
+                        // set_text uses physical XML order, including hidden nodes.
                         text_nodes.push(item.range());
                     }
                     for child in item.children() {
@@ -186,12 +235,18 @@ fn paragraph(n: Node<'_, '_>, budget: &mut Budget, drawings: bool) -> Result<Par
                             return Err(Invalid("text child"));
                         }
                         let s = child.text().unwrap_or_default();
-                        offset += s.len();
-                        content.push_str(s);
+                        budget.charge_text(s.len())?;
+                        if !hidden {
+                            offset += s.len();
+                            content.push_str(s);
+                        }
                     }
                     continue;
                 }
                 "drawing" if drawings => {
+                    if hidden {
+                        return Err(Invalid("hidden drawing"));
+                    }
                     let image = image::parse(item, offset)?;
                     if !budget.ids.insert(image.id) {
                         return Err(Invalid("duplicate docPr id"));
@@ -199,26 +254,27 @@ fn paragraph(n: Node<'_, '_>, budget: &mut Budget, drawings: bool) -> Result<Par
                     images.push(image);
                     continue;
                 }
-                "tab" => content.push('\t'),
-                "br" | "cr"
-                    if item
-                        .attribute((W, "type"))
-                        .is_none_or(|t| t == "textWrapping") =>
-                {
-                    content.push('\n')
+                "tab" | "br" | "cr" => {
+                    crate::wordml::validate_break(item, false).map_err(Invalid)?;
+                    budget.charge_text(1)?;
+                    if !hidden {
+                        content.push(if item.has_tag_name((W, "tab")) {
+                            '\t'
+                        } else {
+                            '\n'
+                        });
+                        offset += 1;
+                    }
                 }
                 _ => return Err(Invalid("unsupported break or cell drawing")),
             }
-            offset += 1;
         }
-        text.runs.push(LayoutRun {
-            text: content,
-            style,
-        });
-    }
-    budget.text += offset;
-    if budget.text > MAX_TEXT {
-        return Err(Limit("text bytes"));
+        if !hidden {
+            text.runs.push(LayoutRun {
+                text: content,
+                style,
+            });
+        }
     }
     Ok(Paragraph {
         text,
@@ -311,7 +367,23 @@ impl Table {
     }
 }
 
-fn table(n: Node<'_, '_>, budget: &mut Budget) -> Result<Table> {
+fn table(n: Node<'_, '_>, budget: &mut Budget<'_>) -> Result<Table> {
+    let table_style = one(n, W, "tblPr")?
+        .map(|props| one(props, W, "tblStyle"))
+        .transpose()?
+        .flatten()
+        .map(|style| {
+            style
+                .attribute((W, "val"))
+                .filter(|id| !id.trim().is_empty())
+                .ok_or(Invalid("table style"))
+        })
+        .transpose()?;
+    let table_toggle = budget
+        .visibility
+        .ok_or(Invalid("invalid visibility styles"))?
+        .toggle(Kind::Table, table_style)
+        .map_err(Invalid)?;
     let fixed = fixed_properties(n)?;
     let columns = required(n, W, "tblGrid")?;
     let mut grid = Grid {
@@ -335,7 +407,7 @@ fn table(n: Node<'_, '_>, budget: &mut Budget) -> Result<Table> {
         if budget.rows > MAX_ROWS {
             return Err(Limit("rows"));
         }
-        rows.push(row(tr, &mut grid, rows.last(), budget)?);
+        rows.push(row(tr, &mut grid, rows.last(), budget, table_toggle)?);
     }
     if rows.is_empty() || grid.widths.is_empty() {
         return Err(Invalid("empty table"));
@@ -357,11 +429,22 @@ fn table(n: Node<'_, '_>, budget: &mut Budget) -> Result<Table> {
     })
 }
 
+// Moving a raw paragraph out of a row or cell can silently rebind a
+// property prefix, including the one on vanish. Refuse those transfers.
+fn local_bindings(node: Node<'_, '_>) -> bool {
+    node.document()
+        .input_text()
+        .get(node.range())
+        .and_then(crate::model::tag_header)
+        .is_none_or(|header| header.contains("xmlns"))
+}
+
 fn row(
     tr: Node<'_, '_>,
     grid: &mut Grid,
     previous: Option<&Row>,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
+    table_toggle: bool,
 ) -> Result<Row> {
     let mut row = Row {
         header: false,
@@ -386,6 +469,7 @@ fn row(
             .transpose()?
             .unwrap_or(false);
     }
+    let row_bindings = local_bindings(tr);
     let mut column = 0;
     for tc in children(tr, &["trPr", "tc"])?.filter(|c| c.has_tag_name((W, "tc"))) {
         budget.cells += 1;
@@ -396,7 +480,8 @@ fn row(
         let mut preferred = None;
         let mut merge = None;
         let mut merge_tag = None;
-        let mut simple = tc.attributes().len() == 0;
+        let cell_bindings = local_bindings(tc);
+        let mut simple = tc.attributes().len() == 0 && !cell_bindings;
         if let Some(props) = one(tc, W, "tcPr")? {
             if grid.fixed {
                 preferred = twips(props, "tcW")?;
@@ -440,10 +525,12 @@ fn row(
         }
         let mut paragraphs = Vec::new();
         let mut contents = None;
+        let mut placeholder = true;
         for p in children(tc, &["tcPr", "p"])?.filter(|p| p.has_tag_name((W, "p"))) {
+            placeholder &= paragraphs.is_empty() && p.attributes().len() == 0 && !p.has_children();
             let range = contents.get_or_insert(p.range());
             range.end = p.range().end;
-            paragraphs.push(paragraph(p, budget, false)?.text);
+            paragraphs.push(paragraph(p, budget, false, table_toggle)?.text);
         }
         row.cells.push(Cell {
             column,
@@ -452,6 +539,8 @@ fn row(
             paragraphs,
             range: tc.range(),
             contents: contents.ok_or(Invalid("cell without paragraph"))?,
+            placeholder,
+            scoped: row_bindings || cell_bindings,
             merge_tag,
             simple,
         });

@@ -547,7 +547,9 @@ pub(crate) fn inspect(
             document_xml = None;
         }
     }
-    let styles_xml = if toc && reasons.is_empty() {
+    // Body, Flow and TOC all need the style sheet to distinguish hidden
+    // runs. Charge it to the same actual-byte budget as the document.
+    let styles_xml = if reasons.is_empty() {
         budget.read_part(
             &mut archive,
             "word/styles.xml",

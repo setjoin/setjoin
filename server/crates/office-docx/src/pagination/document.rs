@@ -230,6 +230,7 @@ impl LayoutParagraph {
         let runs = paragraph
             .runs()
             .iter()
+            .filter(|run| !run.hidden)
             .map(LayoutRun::from_docx_run)
             .collect();
         let mut layout = Self::new(runs);
@@ -720,7 +721,9 @@ impl LayoutDocument {
                     .ok_or_else(invalid_body)?;
                 apply_direct_properties(&mut formatted, ppr, &inherited);
             }
-            for run in paragraph.runs() {
+            // Resolve visibility at open/edit time. Hidden font properties
+            // must not affect line metrics or enter the PDF's glyph set.
+            for run in paragraph.runs().iter().filter(|run| !run.hidden) {
                 let character = LayoutStyle::resolve(
                     sheet.as_ref(),
                     &mut character_styles,

@@ -52,7 +52,7 @@ impl FlowDocument {
             return Err(Limit("XML bytes"));
         }
         xml.push_str(&self.xml[cursor..]);
-        self.body = parse::body(&xml, self.package.as_ref().map(|p| &p.images))?;
+        self.body = parse::body(&xml, self.package.as_ref())?;
         self.xml = xml;
         self.modified = true;
         Ok(())
@@ -151,16 +151,17 @@ impl FlowDocument {
                     .iter()
                     .find(|r| r.column == c.column && r.merge == Some(VerticalMerge::Restart))
                 {
+                    if source.scoped || c.scoped {
+                        return Err(Invalid("row promotion would change namespace scope"));
+                    }
                     patches.push((
                         c.merge_tag.clone().ok_or(Invalid("merge tag"))?,
                         r#"<w:vMerge w:val="restart"/>"#.into(),
                     ));
                     let mut content = self.xml[source.contents.clone()].to_owned();
-                    if c.paragraphs
-                        .iter()
-                        .flat_map(|p| &p.runs)
-                        .any(|run| !run.text.is_empty())
-                    {
+                    // A hidden label is still source content. Only discard
+                    // a continuation's mandatory empty paragraph.
+                    if !c.placeholder {
                         content.push_str(&self.xml[c.contents.clone()]);
                     }
                     patches.push((c.contents.clone(), content));
@@ -254,7 +255,11 @@ impl FlowDocument {
                 .iter()
                 .find(|c| c.column == column)
                 .ok_or(Invalid("column"))?;
-            if !cell.simple || cell.merge.is_some() || span.is_some_and(|s| s != cell.span) {
+            if !cell.simple
+                || cell.scoped
+                || cell.merge.is_some()
+                || span.is_some_and(|s| s != cell.span)
+            {
                 return Err(Invalid("unsafe vertical merge"));
             }
             span = Some(cell.span);

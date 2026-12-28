@@ -256,7 +256,8 @@ impl Engine {
         let doc = package::parse_xml(DOCUMENT_PART, &input.xml).map_err(Error::Open)?;
         let body = source::body(&doc)?;
         let paragraphs = source::paragraphs(body)?;
-        let fields = fields::scan(&paragraphs)?;
-        outline::build(self, input, &paragraphs, fields, body, write)
+        let hidden = source::hidden_runs(&paragraphs, &input.styles)?;
+        let fields = fields::scan(&paragraphs, &hidden)?;
+        outline::build(self, input, &paragraphs, fields, body, write, &hidden)
     }
 }

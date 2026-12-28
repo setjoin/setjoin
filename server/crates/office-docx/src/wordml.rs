@@ -7,6 +7,7 @@
 //! an open error.
 
 use roxmltree::Node;
+use std::sync::Arc;
 
 use crate::error::{push_reason, OpenError, ReadOnlyReason};
 use crate::model::{
@@ -14,6 +15,7 @@ use crate::model::{
 };
 use crate::package::parse_xml;
 use crate::package::{DOCUMENT_PART, WML_NS};
+use crate::style_cascade::Visibility;
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
@@ -60,7 +62,10 @@ pub(crate) struct ParsedDocument {
 }
 
 /// Parse `word/document.xml` (already decoded as UTF-8, without a BOM).
-pub(crate) fn parse_document_xml(xml: &str) -> Result<ParsedDocument, OpenError> {
+pub(crate) fn parse_document_xml(
+    xml: &str,
+    visibility: Result<Visibility, &'static str>,
+) -> Result<ParsedDocument, OpenError> {
     let document = parse_xml(DOCUMENT_PART, xml)?;
     let root = document.root_element();
     if root.tag_name().namespace() != Some(WML_NS) || root.tag_name().name() != "document" {
@@ -147,7 +152,7 @@ pub(crate) fn parse_document_xml(xml: &str) -> Result<ParsedDocument, OpenError>
             editable: None,
         });
     };
-    let editable = parse_body(xml, body, &w_prefix, &mut reasons)?;
+    let editable = parse_body(xml, body, &w_prefix, &mut reasons, visibility)?;
     if reasons.is_empty() {
         Ok(ParsedDocument {
             reasons,
@@ -166,6 +171,7 @@ fn parse_body(
     body: Node<'_, '_>,
     w_prefix: &str,
     reasons: &mut Vec<ReadOnlyReason>,
+    visibility: Result<Visibility, &'static str>,
 ) -> Result<EditableDocument, OpenError> {
     check_prefix_binding(body, w_prefix, "w:body", reasons);
     let body_raw = &xml[body.range()];
@@ -180,6 +186,7 @@ fn parse_body(
         let head = format!("{}{body_open}", &xml[..body.range().start]);
         let tail = format!("</{body_qname}>{}", &xml[body.range().end..]);
         return Ok(EditableDocument {
+            visibility: visibility.ok().map(Arc::new),
             w_prefix: w_prefix.to_string(),
             head,
             prefixes: Vec::new(),
@@ -245,6 +252,7 @@ fn parse_body(
                 w_prefix,
                 paragraph_index,
                 reasons,
+                visibility.as_ref().map_err(|&reason| reason),
             )?);
             last_paragraph_end = Some(child.range().end);
             paragraph_index += 1;
@@ -279,6 +287,7 @@ fn parse_body(
         return Err(invalid_document("paragraph prefix bookkeeping mismatch"));
     }
     Ok(EditableDocument {
+        visibility: visibility.ok().map(Arc::new),
         w_prefix: w_prefix.to_string(),
         head,
         prefixes,
@@ -294,6 +303,7 @@ fn parse_paragraph(
     w_prefix: &str,
     paragraph_index: usize,
     reasons: &mut Vec<ReadOnlyReason>,
+    visibility: Result<&Visibility, &'static str>,
 ) -> Result<Paragraph, OpenError> {
     let raw = xml[paragraph.range()].to_string();
     let (open_tag, qname) = opening_tag(&raw).ok_or_else(|| OpenError::InvalidXml {
@@ -348,12 +358,24 @@ fn parse_paragraph(
             }
             inspect_ppr(xml, child, &location, reasons);
             if ppr_raw.is_none() {
-                style_id = paragraph_style_id(child);
+                match paragraph_style_id(child) {
+                    Ok(id) => style_id = id.map(str::to_owned),
+                    Err(reason) => push_reason(
+                        reasons,
+                        ReadOnlyReason::UnsupportedProperty(format!("{location}: {reason}")),
+                    ),
+                }
                 ppr_raw = Some(xml[child.range()].to_string());
             }
         } else if is_wml(child, "r") {
             runs.push(parse_run(
-                xml, child, w_prefix, &location, run_index, reasons,
+                xml,
+                child,
+                w_prefix,
+                format!("{location}/w:r[{run_index}]"),
+                reasons,
+                visibility,
+                style_id.as_deref(),
             )?);
             run_index += 1;
         } else {
@@ -373,33 +395,39 @@ fn parse_paragraph(
     })
 }
 
-fn paragraph_style_id(ppr: Node<'_, '_>) -> Option<String> {
-    for child in ppr.children().filter(Node::is_element) {
-        if is_wml(child, "pStyle") {
-            return child.attribute((WML_NS, "val")).map(str::to_string);
-        }
+pub(crate) fn paragraph_style_id<'a>(ppr: Node<'a, '_>) -> Result<Option<&'a str>, &'static str> {
+    let mut styles = ppr.children().filter(|n| is_wml(*n, "pStyle"));
+    let Some(style) = styles.next() else {
+        return Ok(None);
+    };
+    if styles.next().is_some() || style.has_children() {
+        return Err("invalid paragraph style");
     }
-    None
+    Ok(Some(
+        wml_val(style)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("missing paragraph style")?,
+    ))
 }
 
 fn parse_run(
     xml: &str,
     run: Node<'_, '_>,
     w_prefix: &str,
-    paragraph_location: &str,
-    run_index: usize,
+    location: String,
     reasons: &mut Vec<ReadOnlyReason>,
+    visibility: Result<&Visibility, &'static str>,
+    paragraph_style: Option<&str>,
 ) -> Result<Run, OpenError> {
     let raw = xml[run.range()].to_string();
     let (open_tag, qname) = opening_tag(&raw).ok_or_else(|| OpenError::InvalidXml {
         part: DOCUMENT_PART.to_string(),
-        detail: format!("could not locate run {run_index} opening tag"),
+        detail: format!("could not locate {location} opening tag"),
     })?;
-    let location = format!("{paragraph_location}/w:r[{run_index}]");
     check_prefix_binding(run, w_prefix, &location, reasons);
     let mut rpr_raw = None;
     let mut style = RunStyle::default();
-    let mut hidden = false;
+    let mut direct = None;
     let mut items: Vec<RunItem> = Vec::new();
     let mut element_seen = false;
 
@@ -443,30 +471,40 @@ fn parse_run(
             }
             inspect_rpr(xml, child, &location, reasons);
             if rpr_raw.is_none() {
-                (style, hidden) = parse_run_properties(child);
+                match parse_run_properties(child) {
+                    Ok(properties) => (style, direct) = properties,
+                    Err(reason) => push_reason(
+                        reasons,
+                        ReadOnlyReason::UnsupportedProperty(format!("{location}: {reason}")),
+                    ),
+                }
                 rpr_raw = Some(xml[child.range()].to_string());
             }
         } else if is_wml(child, "t") {
             parse_text_node(xml, child, &location, &mut items, reasons);
-        } else if is_wml(child, "tab") {
-            reject_attributes(xml, child, &location, reasons);
-            items.push(RunItem::Tab);
-        } else if is_wml(child, "br") || is_wml(child, "cr") {
-            reject_attributes(xml, child, &location, reasons);
-            items.push(RunItem::Break);
+        } else if is_wml(child, "tab") || is_wml(child, "br") || is_wml(child, "cr") {
+            parse_whitespace_node(xml, child, &location, &mut items, reasons);
         } else {
             push_child_reason(reasons, &location, xml, child);
         }
         element_seen = true;
     }
 
+    let hidden = visibility
+        .and_then(|sheet| sheet.hidden(paragraph_style, style.run_style.as_deref(), direct, false))
+        .unwrap_or_else(|reason| {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedProperty(format!("{location}: {reason}")),
+            );
+            true
+        });
     Ok(Run {
         open_tag,
         qname,
         rpr_raw,
-        // Validate all content above and retain the raw run for round trips.
-        // Pagination consumes the same text, tabs and breaks as Run::text().
-        items: if hidden { Vec::new() } else { items },
+        hidden,
+        items,
         style,
         raw,
         dirty: false,
@@ -564,10 +602,11 @@ fn effective_xml_space<'a, 'input>(node: Node<'a, 'input>) -> Option<&'a str> {
     None
 }
 
-fn reject_attributes(
+fn parse_whitespace_node(
     xml: &str,
     node: Node<'_, '_>,
     location: &str,
+    items: &mut Vec<RunItem>,
     reasons: &mut Vec<ReadOnlyReason>,
 ) {
     if node.attributes().next().is_some() {
@@ -578,27 +617,92 @@ fn reject_attributes(
                 raw_qname(xml, node)
             )),
         );
+        return;
     }
+    if node.has_children() {
+        push_reason(
+            reasons,
+            ReadOnlyReason::UnsupportedStructure(format!(
+                "{location}/{}: whitespace nodes must be empty",
+                raw_qname(xml, node)
+            )),
+        );
+        return;
+    }
+    items.push(if is_wml(node, "tab") {
+        RunItem::Tab
+    } else {
+        RunItem::Break
+    });
 }
 
-pub(crate) fn parse_run_style(rpr: Node<'_, '_>) -> RunStyle {
-    parse_run_properties(rpr).0
+/// Flow and TOC support explicit text wrapping. Only TOC can also
+/// paginate manual breaks. The B01 editor accepts no attributes at all.
+pub(crate) fn validate_break(node: Node<'_, '_>, manual: bool) -> Result<(), &'static str> {
+    if node.has_children()
+        || node.attributes().any(|attr| {
+            !is_wml(node, "br")
+                || attr.namespace() != Some(WML_NS)
+                || attr.name() != "type"
+                || !(attr.value() == "textWrapping"
+                    || (manual && matches!(attr.value(), "page" | "column")))
+        })
+    {
+        return Err("invalid whitespace node");
+    }
+    Ok(())
 }
 
-/// Explicit formatting and direct w:vanish, which RunStyle cannot represent.
-fn parse_run_properties(rpr: Node<'_, '_>) -> (RunStyle, bool) {
+/// Direct formatting sets visibility absolutely. Absence inherits. Only
+/// current rPr children apply, never an rPrChange snapshot.
+pub(crate) fn parse_run_properties(
+    rpr: Node<'_, '_>,
+) -> Result<(RunStyle, Option<bool>), &'static str> {
     let mut style = RunStyle::default();
-    let mut hidden = false;
+    let mut hidden = None;
     for child in rpr.children().filter(Node::is_element) {
+        if !is_wml(child, "rPrChange") && child.descendants().skip(1).any(|n| is_wml(n, "vanish")) {
+            return Err("unsupported nested visibility");
+        }
         if child.tag_name().namespace() != Some(WML_NS) {
             continue;
         }
         match child.tag_name().name() {
-            "rStyle" => style.run_style = wml_val(child).map(str::to_string),
+            "rStyle" => {
+                if style.run_style.is_some() || child.has_children() {
+                    return Err("invalid character style");
+                }
+                style.run_style = Some(
+                    wml_val(child)
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or("missing character style")?
+                        .to_owned(),
+                );
+            }
             "b" => style.bold = on_off_property(child),
             "i" => style.italic = on_off_property(child),
             "strike" => style.strike = on_off_property(child),
-            "vanish" => hidden |= on_off_property(child),
+            "vanish" => {
+                if child.has_children()
+                    || child
+                        .attributes()
+                        .any(|a| a.namespace() != Some(WML_NS) || a.name() != "val")
+                {
+                    return Err("invalid vanish");
+                }
+                let on = match wml_val(child) {
+                    None | Some("1") => true,
+                    Some(value) if crate::package::is_false_value(value) => false,
+                    Some(value)
+                        if value.eq_ignore_ascii_case("true")
+                            || value.eq_ignore_ascii_case("on") =>
+                    {
+                        true
+                    }
+                    _ => return Err("invalid vanish value"),
+                };
+                hidden = Some(hidden.unwrap_or(false) || on);
+            }
             "u" => {
                 style.underline = !matches!(
                     wml_val(child),
@@ -620,7 +724,7 @@ fn parse_run_properties(rpr: Node<'_, '_>) -> (RunStyle, bool) {
             _ => {}
         }
     }
-    (style, hidden)
+    Ok((style, hidden))
 }
 
 fn wml_val<'a>(node: Node<'a, '_>) -> Option<&'a str> {
@@ -831,7 +935,28 @@ mod tests {
         let xml = format!(
             r#"<w:document xmlns:w="{WML_NS}"><w:body><w:p>{runs}</w:p></w:body></w:document>"#
         );
-        parse_document_xml(&xml).expect("valid document XML")
+        parse_document_xml(&xml, Ok(Visibility::default())).expect("valid document XML")
+    }
+
+    #[test]
+    fn direct_visibility_distinguishes_off_from_inheritance_and_ignores_history() {
+        for (properties, expected) in [
+            ("<w:vanish/>", Some(true)),
+            ("<w:vanish w:val='off'/>", Some(false)),
+            ("<w:vanish w:val='FALSE'/>", Some(false)),
+            ("<w:vanish/><w:vanish w:val='0'/>", Some(true)),
+            ("<x:vanish xmlns:x='urn:other'/>", None),
+            (
+                "<w:rPrChange><w:rPr><w:vanish/></w:rPr></w:rPrChange>",
+                None,
+            ),
+        ] {
+            let xml = format!("<w:rPr xmlns:w='{WML_NS}'><w:b/>{properties}</w:rPr>");
+            let doc = parse_xml(DOCUMENT_PART, &xml).expect("run properties");
+            let (style, direct) = parse_run_properties(doc.root_element()).expect("properties");
+            assert!(style.bold);
+            assert_eq!(direct, expected, "{properties}");
+        }
     }
 
     #[test]
@@ -880,7 +1005,7 @@ mod tests {
         doc.delete_run(0, 0).expect("remove visible sibling");
         let rendered = doc.render();
         assert!(rendered.contains(&hidden));
-        let reopened = parse_document_xml(&rendered).expect("reparse");
+        let reopened = parse_document_xml(&rendered, Ok(Visibility::default())).expect("reparse");
         assert_eq!(
             reopened.editable.expect("editable").paragraphs[0].text(),
             "BCD"

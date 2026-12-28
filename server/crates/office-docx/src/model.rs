@@ -4,7 +4,10 @@
 //! fragments so an edit never has to understand or reserialize formatting it
 //! does not own. Only text and its exposed whitespace nodes are rewritten.
 
+use std::sync::Arc;
+
 use crate::error::{EditError, OpenError};
+use crate::style_cascade::Visibility;
 
 /// Which run formatting properties this slice understands well enough to
 /// expose to callers. The raw `w:rPr` fragment is also preserved verbatim and
@@ -102,8 +105,8 @@ impl RunDraft {
 ///
 /// Only the paragraph style reference is exposed; spacing, indentation and
 /// other properties come from the referenced style, the document defaults or
-/// stay unset. A style id is written verbatim (XML-escaped) and is not
-/// resolved against `word/styles.xml` by this crate.
+/// stay unset. A style id is written verbatim (XML-escaped). Display and
+/// layout resolve supported properties against `word/styles.xml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParagraphFormat {
     /// `w:pStyle w:val` of the new paragraph; `None` leaves its default style.
@@ -146,6 +149,8 @@ pub struct Run {
     pub(crate) open_tag: String,
     pub(crate) qname: String,
     pub(crate) rpr_raw: Option<String>,
+    // Items remain intact for lossless editing even when display omits them.
+    pub(crate) hidden: bool,
     pub(crate) items: Vec<RunItem>,
     pub(crate) style: RunStyle,
     pub(crate) raw: String,
@@ -153,10 +158,13 @@ pub struct Run {
 }
 
 impl Run {
-    /// Text of the run. A `w:tab` is returned as `\t`; a plain `w:br`/`w:cr`
+    /// Visible text of the run. A `w:tab` is returned as `\t`; a plain `w:br`/`w:cr`
     /// is returned as `\n`.
     pub fn text(&self) -> String {
         let mut out = String::new();
+        if self.hidden {
+            return out;
+        }
         for item in &self.items {
             item.push_text(&mut out);
         }
@@ -175,6 +183,7 @@ impl Run {
             open_tag: format!("<{qname}>"),
             qname,
             rpr_raw: None,
+            hidden: false,
             items,
             style: RunStyle::default(),
             raw: String::new(),
@@ -192,12 +201,18 @@ impl Run {
         draft: &RunDraft,
         originals: &[Run],
         paragraph: Option<usize>,
+        visibility: Option<&Visibility>,
+        paragraph_style: Option<&str>,
     ) -> Result<Self, EditError> {
         let items = parse_edit_text(&draft.text)?;
         let qname = qualified(w_prefix, "r");
         let mut open_tag = format!("<{qname}");
-        let (rpr_raw, style) = match &draft.format {
-            RunFormat::Plain => (None, RunStyle::default()),
+        let (rpr_raw, style, hidden) = match &draft.format {
+            RunFormat::Plain => (
+                None,
+                RunStyle::default(),
+                inherited_hidden(visibility, paragraph_style, None)?,
+            ),
             RunFormat::Keep(index) => {
                 let Some(original) = originals.get(*index) else {
                     return Err(EditError::KeepRunOutOfRange {
@@ -209,15 +224,24 @@ impl Run {
                 if original.rpr_raw.is_some() {
                     original.push_namespace_declarations(&mut open_tag)?;
                 }
-                (original.rpr_raw.clone(), original.style.clone())
+                (
+                    original.rpr_raw.clone(),
+                    original.style.clone(),
+                    original.hidden,
+                )
             }
-            RunFormat::Styled(style) => (Some(render_run_style(w_prefix, style)?), style.clone()),
+            RunFormat::Styled(style) => (
+                Some(render_run_style(w_prefix, style)?),
+                style.clone(),
+                inherited_hidden(visibility, paragraph_style, style.run_style.as_deref())?,
+            ),
         };
         open_tag.push('>');
         Ok(Self {
             open_tag,
             qname,
             rpr_raw,
+            hidden,
             items,
             style,
             raw: String::new(),
@@ -289,6 +313,17 @@ impl Run {
     }
 }
 
+pub(crate) fn inherited_hidden(
+    visibility: Option<&Visibility>,
+    paragraph: Option<&str>,
+    character: Option<&str>,
+) -> Result<bool, EditError> {
+    visibility
+        .ok_or("invalid visibility styles")
+        .and_then(|sheet| sheet.hidden(paragraph, character, None, false))
+        .map_err(|_| EditError::InvalidRunStyle { field: "vanish" })
+}
+
 /// One body paragraph with its raw paragraph properties and its runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paragraph {
@@ -307,11 +342,11 @@ impl Paragraph {
         &self.runs
     }
 
-    /// Paragraph text: runs concatenated, with tabs as `\t` and plain soft
+    /// Visible runs concatenated, with tabs as `\t` and plain soft
     /// breaks as `\n`.
     pub fn text(&self) -> String {
         let mut out = String::new();
-        for run in &self.runs {
+        for run in self.runs.iter().filter(|run| !run.hidden) {
             for item in &run.items {
                 item.push_text(&mut out);
             }
@@ -331,6 +366,7 @@ impl Paragraph {
         w_prefix: &str,
         runs: &[RunDraft],
         format: &ParagraphFormat,
+        visibility: Option<&Visibility>,
     ) -> Result<Self, EditError> {
         let ppr_raw = match &format.style_id {
             None => None,
@@ -351,7 +387,14 @@ impl Paragraph {
         };
         let mut built = Vec::with_capacity(runs.len());
         for draft in runs {
-            built.push(Run::from_draft(w_prefix, draft, &[], None)?);
+            built.push(Run::from_draft(
+                w_prefix,
+                draft,
+                &[],
+                None,
+                visibility,
+                format.style_id.as_deref(),
+            )?);
         }
         let qname = qualified(w_prefix, "p");
         Ok(Self {
@@ -388,6 +431,10 @@ impl Paragraph {
 /// raw separators between paragraphs, and the parsed paragraphs themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EditableDocument {
+    // An opaque style part can survive an empty body. No run can be read
+    // or authored until its visibility is known.
+    // Cloned mail merge documents share this immutable index.
+    pub(crate) visibility: Option<Arc<Visibility>>,
     pub(crate) w_prefix: String,
     pub(crate) head: String,
     pub(crate) prefixes: Vec<String>,
@@ -409,7 +456,8 @@ impl EditableDocument {
         if index > count {
             return Err(EditError::ParagraphInsertOutOfRange { index, count });
         }
-        let paragraph = Paragraph::from_drafts(&self.w_prefix, runs, format)?;
+        let paragraph =
+            Paragraph::from_drafts(&self.w_prefix, runs, format, self.visibility.as_deref())?;
         let separator = insertion_separator(&self.prefixes, index);
         self.prefixes.insert(index, separator);
         self.paragraphs.insert(index, paragraph);
@@ -465,7 +513,14 @@ impl EditableDocument {
                 count,
             });
         }
-        let run = Run::from_draft(&w_prefix, draft, &target.runs, Some(paragraph))?;
+        let run = Run::from_draft(
+            &w_prefix,
+            draft,
+            &target.runs,
+            Some(paragraph),
+            self.visibility.as_deref(),
+            target.style_id(),
+        )?;
         target.runs.insert(run_index, run);
         target.dirty = true;
         self.changed = true;
@@ -525,6 +580,8 @@ impl EditableDocument {
                 draft,
                 &target.runs,
                 Some(paragraph),
+                self.visibility.as_deref(),
+                target.style_id(),
             )?);
         }
         target.runs = built;

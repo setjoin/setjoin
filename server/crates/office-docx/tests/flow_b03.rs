@@ -700,6 +700,34 @@ fn narrow_gap_uses_next_clear_line_and_huge_images_are_scaled_in_layout_only() {
 }
 
 #[test]
+fn hidden_runs_do_not_shift_picture_offsets_or_source_text_indices() {
+    let hidden = "<w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t><w:tab/><w:br/></w:r>";
+    let body = format!(
+        "<w:p><w:r><w:t>甲</w:t></w:r>{hidden}<w:r>{}<w:t>end</w:t></w:r></w:p>",
+        picture("")
+    );
+    let input = package(&body, REL);
+    let mut doc = FlowDocument::open(&input).expect("picture package");
+    let expected = layout(&fixture(&body.replace(hidden, "")), 5);
+    assert_eq!(layout(&doc, 5), expected);
+    assert_eq!(images(&expected)[0].1.offset, "甲".len());
+    doc.set_text(0, 1, "longer hidden text")
+        .expect("physical index");
+    assert_eq!(layout(&doc, 5), expected);
+    doc.set_text(0, 2, "tail").expect("following text");
+    let saved = doc.save().expect("save");
+    let reopened = FlowDocument::open(&saved).expect("reopen");
+    assert!(reopened.xml().contains("longer hidden text"));
+    assert!(reopened.xml().contains("tail"));
+    assert_eq!(layout(&doc, 5), layout(&reopened, 5));
+    let concealed = body.replace(
+        "<w:r><w:drawing>",
+        "<w:r><w:rPr><w:vanish/></w:rPr><w:drawing>",
+    );
+    assert!(FlowDocument::open(&package(&concealed, REL)).is_err());
+}
+
+#[test]
 fn flow_and_toc_keep_image_and_style_admission_separate() {
     use setjoin_office_docx::{captions::CaptionDocument, toc, Document};
 
