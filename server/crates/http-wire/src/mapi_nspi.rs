@@ -3,11 +3,14 @@
 //! authenticated session. Neither the server GUID nor any STAT or MID is authority.
 //! The directory must resolve all IDs and names within the current tenant and ABP.
 //! Bind numeric grants with SessionContext::with_principal on both halves of
-//! each exchange. Use SessionHandle::encode_lookup for these directory results.
+//! each exchange. Use SessionHandle::encode_query_page for sequential browsing
+//! and SessionHandle::encode_resolve_names for equally ranked matches.
 //!
 //! Each request starts one exchange. Only a complete, successful Bind response
 //! activates the handle. Discard it on transport loss or session revocation.
-//! The row profile supports unflagged Integer32 and Unicode columns.
+//! Standard and flagged rows support integers, booleans, errors, Unicode,
+//! binary and Unicode arrays. Only hosts enforcing the live ABP externally
+//! can publish raw navigation responses through encode_response.
 #![forbid(unsafe_code)]
 
 use crate::mapi_http::{self, Frame, MAX_AUXILIARY_BYTES};
@@ -18,6 +21,8 @@ pub const MAX_ROWS: usize = 256;
 pub const MAX_COLUMNS: usize = 64;
 pub const MAX_NAMES: usize = 128;
 pub const MAX_STRING_UNITS: usize = 2048;
+pub const MAX_BINARY_BYTES: usize = 64 * 1024;
+pub const MAX_MULTI_VALUES: usize = 256;
 pub const MAX_SEGMENT_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +46,11 @@ pub enum Error {
 pub enum RequestType {
     Bind,
     Unbind,
+    GetSpecialTable,
+    UpdateStat,
+    SeekEntries,
+    GetMatches,
+    GetProps,
     QueryRows,
     ResolveNames,
 }
@@ -52,6 +62,11 @@ impl TryFrom<&str> for RequestType {
         match value {
             "Bind" => Ok(Self::Bind),
             "Unbind" => Ok(Self::Unbind),
+            "GetSpecialTable" => Ok(Self::GetSpecialTable),
+            "UpdateStat" => Ok(Self::UpdateStat),
+            "SeekEntries" => Ok(Self::SeekEntries),
+            "GetMatches" => Ok(Self::GetMatches),
+            "GetProps" => Ok(Self::GetProps),
             "QueryRows" => Ok(Self::QueryRows),
             "ResolveNames" => Ok(Self::ResolveNames),
             _ => Err(Error::UnsupportedRequestType),
@@ -148,6 +163,37 @@ pub enum Request {
     Unbind {
         reserved: u32,
     },
+    GetSpecialTable {
+        flags: u32,
+        state: Option<Stat>,
+        version: Option<u32>,
+    },
+    UpdateStat {
+        reserved: u32,
+        state: Option<Stat>,
+        delta_requested: bool,
+    },
+    SeekEntries {
+        reserved: u32,
+        state: Option<Stat>,
+        target: Option<TaggedValue>,
+        explicit_table: Option<Vec<u32>>,
+        columns: Option<Vec<u32>>,
+    },
+    GetMatches {
+        reserved: u32,
+        state: Option<Stat>,
+        minimal_ids: Option<Vec<u32>>,
+        reserved2: u32,
+        restriction: Option<Restriction>,
+        row_count: u32,
+        columns: Option<Vec<u32>>,
+    },
+    GetProps {
+        flags: u32,
+        state: Option<Stat>,
+        columns: Option<Vec<u32>>,
+    },
     QueryRows {
         flags: u32,
         state: Option<Stat>,
@@ -166,7 +212,46 @@ pub enum Request {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Value {
     Integer32(i32),
+    Boolean(bool),
+    /// HasValue is zero, distinct from an empty payload or a flagged row's Unavailable.
+    Absent,
     Unicode(String),
+    Binary(Vec<u8>),
+    /// Each element has its own HasValue byte and retains its position when absent.
+    MultipleUnicode(Vec<Option<String>>),
+    Unavailable,
+    Error(u32),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TaggedValue {
+    pub tag: u32,
+    pub value: Value,
+}
+
+/// The bounded GetMatches profile supports a single property comparison
+/// (including ANR), content test, or existence test.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restriction {
+    Property {
+        relation: u8,
+        tag: u32,
+        operand: TaggedValue,
+    },
+    Content {
+        fuzzy_level: u32,
+        tag: u32,
+        operand: TaggedValue,
+    },
+    Exist(u32),
+}
+
+/// GetProps and GetSpecialTable carry individually tagged properties.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TaggedRow<'a> {
+    pub tenant_id: i64,
+    pub abp_segment: &'a str,
+    pub properties: Vec<TaggedValue>,
 }
 
 /// Scope is local metadata. Supply each directory row's original ownership
@@ -185,6 +270,24 @@ pub struct DirectoryEntry<'a> {
     pub row: Row<'a>,
 }
 
+impl DirectoryEntry<'_> {
+    fn visible(&self, scope: Scope, segment: &str) -> bool {
+        !self.hidden_from_gal
+            && self.abp_id == scope.abp_id
+            && self.row.tenant_id == scope.tenant_id
+            && self.row.abp_segment == segment
+    }
+}
+
+/// A sequential page and its next STAT, both computed by the directory over
+/// the same visible table. Retain the source scope even on an empty page.
+pub struct DirectoryPage<'a> {
+    pub scope: Scope,
+    pub abp_segment: &'a str,
+    pub state: Stat,
+    pub entries: Vec<DirectoryEntry<'a>>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct RowSet<'a> {
     pub columns: Vec<u32>,
@@ -201,6 +304,33 @@ pub enum Response<'a> {
     Unbind {
         error_code: u32,
     },
+    GetSpecialTable {
+        error_code: u32,
+        code_page: u32,
+        version: Option<u32>,
+        rows: Option<Vec<TaggedRow<'a>>>,
+    },
+    UpdateStat {
+        error_code: u32,
+        state: Option<Stat>,
+        delta: Option<i32>,
+    },
+    SeekEntries {
+        error_code: u32,
+        state: Option<Stat>,
+        rows: Option<RowSet<'a>>,
+    },
+    GetMatches {
+        error_code: u32,
+        state: Option<Stat>,
+        minimal_ids: Option<Vec<u32>>,
+        rows: Option<RowSet<'a>>,
+    },
+    GetProps {
+        error_code: u32,
+        code_page: u32,
+        properties: Option<TaggedRow<'a>>,
+    },
     QueryRows {
         error_code: u32,
         state: Option<Stat>,
@@ -215,6 +345,11 @@ pub enum Response<'a> {
     Failure {
         status_code: u32,
     },
+}
+
+// [MS-OXCMAPIHTTP] 2.2.1.2.1 AddressBookPropertyValue, after any row flag.
+fn has_value_flag(property_type: u32) -> bool {
+    matches!(property_type, 0x001f | 0x0102 | 0x101f)
 }
 
 fn bounded(value: u32, max: usize) -> Result<usize, Error> {
@@ -242,6 +377,10 @@ impl<'a> Reader<'a> {
 
     fn dword(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn optional_dword(&mut self) -> Result<Option<u32>, Error> {
+        self.present()?.then(|| self.dword()).transpose()
     }
 
     fn present(&mut self) -> Result<bool, Error> {
@@ -292,6 +431,83 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn value(&mut self, tag: u32, flagged: bool) -> Result<Value, Error> {
+        if flagged {
+            match self.array()? {
+                [0] => {}
+                [1] => return Ok(Value::Unavailable),
+                [0x0a] => return Ok(Value::Error(self.dword()?)),
+                _ => return Err(Error::InvalidRow),
+            }
+        }
+        let property_type = tag & 0xffff;
+        if has_value_flag(property_type) && !self.present()? {
+            return Ok(Value::Absent);
+        }
+        Ok(match property_type {
+            0x0003 => Value::Integer32(i32::from_le_bytes(self.array()?)),
+            0x000a => Value::Error(self.dword()?),
+            0x000b => Value::Boolean(self.present()?),
+            0x001f => Value::Unicode(self.unicode()?),
+            0x0102 => {
+                let len = bounded(self.dword()?, MAX_BINARY_BYTES)?;
+                let (bytes, rest) = self.0.split_at_checked(len).ok_or(Error::Truncated)?;
+                self.0 = rest;
+                Value::Binary(bytes.to_vec())
+            }
+            0x101f => {
+                let count = bounded(self.dword()?, MAX_MULTI_VALUES)?;
+                let values = (0..count)
+                    .map(|_| self.present()?.then(|| self.unicode()).transpose())
+                    .collect::<Result<_, _>>()?;
+                Value::MultipleUnicode(values)
+            }
+            _ => return Err(Error::UnsupportedProperty),
+        })
+    }
+
+    fn tagged(&mut self) -> Result<TaggedValue, Error> {
+        let tag = self.dword()?;
+        Ok(TaggedValue {
+            tag,
+            value: self.value(tag, false)?,
+        })
+    }
+
+    fn tagged_row<'s>(&mut self, owner: SessionContext<'s>) -> Result<TaggedRow<'s>, Error> {
+        let count = bounded(self.dword()?, MAX_COLUMNS)?;
+        Ok(TaggedRow {
+            tenant_id: owner.tenant_id,
+            abp_segment: owner.abp_segment,
+            properties: (0..count)
+                .map(|_| self.tagged())
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn restriction(&mut self) -> Result<Restriction, Error> {
+        Ok(match self.array()? {
+            [0x03] => Restriction::Content {
+                fuzzy_level: self.dword()?,
+                tag: self.dword()?,
+                operand: self.tagged()?,
+            },
+            [0x04] => {
+                let [relation] = self.array()?;
+                if relation > 5 {
+                    return Err(Error::UnsupportedProperty);
+                }
+                Restriction::Property {
+                    relation,
+                    tag: self.dword()?,
+                    operand: self.tagged()?,
+                }
+            }
+            [0x08] => Restriction::Exist(self.dword()?),
+            _ => return Err(Error::UnsupportedProperty),
+        })
+    }
+
     fn request(&mut self, kind: RequestType) -> Result<Request, Error> {
         Ok(match kind {
             RequestType::Bind => Request::Bind {
@@ -300,6 +516,50 @@ impl<'a> Reader<'a> {
             },
             RequestType::Unbind => Request::Unbind {
                 reserved: self.dword()?,
+            },
+            RequestType::GetSpecialTable => Request::GetSpecialTable {
+                flags: self.dword()?,
+                state: self.state()?,
+                version: self.optional_dword()?,
+            },
+            RequestType::UpdateStat => Request::UpdateStat {
+                reserved: self.dword()?,
+                state: self.state()?,
+                delta_requested: self.present()?,
+            },
+            RequestType::SeekEntries => Request::SeekEntries {
+                reserved: self.dword()?,
+                state: self.state()?,
+                target: self.present()?.then(|| self.tagged()).transpose()?,
+                explicit_table: self.optional_dwords(MAX_ROWS)?,
+                columns: self.optional_dwords(MAX_COLUMNS)?,
+            },
+            RequestType::GetMatches => {
+                let reserved = self.dword()?;
+                let state = self.state()?;
+                let minimal_ids = self.optional_dwords(MAX_ROWS)?;
+                let reserved2 = self.dword()?;
+                let restriction = self.present()?.then(|| self.restriction()).transpose()?;
+                if self.present()? {
+                    // Never drop an unsupported PropertyName and broaden the query.
+                    return Err(Error::UnsupportedProperty);
+                }
+                let row_count = self.dword()?;
+                bounded(row_count, MAX_ROWS)?;
+                Request::GetMatches {
+                    reserved,
+                    state,
+                    minimal_ids,
+                    reserved2,
+                    restriction,
+                    row_count,
+                    columns: self.optional_dwords(MAX_COLUMNS)?,
+                }
+            }
+            RequestType::GetProps => Request::GetProps {
+                flags: self.dword()?,
+                state: self.state()?,
+                columns: self.optional_dwords(MAX_COLUMNS)?,
             },
             RequestType::QueryRows => {
                 let flags = self.dword()?;
@@ -345,16 +605,14 @@ impl<'a> Reader<'a> {
         let count = bounded(self.dword()?, limit)?;
         let mut rows = Vec::with_capacity(count);
         for _ in 0..count {
-            if self.array::<1>()? != [0] {
-                return Err(Error::UnsupportedProperty);
-            }
+            let flagged = match self.array()? {
+                [0] => false,
+                [1] => true,
+                _ => return Err(Error::UnsupportedProperty),
+            };
             let mut values = Vec::with_capacity(columns.len());
             for tag in &columns {
-                values.push(match tag & 0xffff {
-                    0x0003 => Value::Integer32(i32::from_le_bytes(self.array()?)),
-                    0x001f => Value::Unicode(self.unicode()?),
-                    _ => return Err(Error::UnsupportedProperty),
-                });
+                values.push(self.value(*tag, flagged)?);
             }
             rows.push(Row {
                 tenant_id: owner.tenant_id,
@@ -381,6 +639,50 @@ impl<'a> Reader<'a> {
                 server_guid: self.array()?,
             },
             RequestType::Unbind => Response::Unbind { error_code },
+            RequestType::GetSpecialTable => {
+                let code_page = self.dword()?;
+                let version = self.optional_dword()?;
+                let rows = if self.present()? {
+                    let count = bounded(self.dword()?, pending.limit)?;
+                    Some(
+                        (0..count)
+                            .map(|_| self.tagged_row(owner))
+                            .collect::<Result<_, _>>()?,
+                    )
+                } else {
+                    None
+                };
+                Response::GetSpecialTable {
+                    error_code,
+                    code_page,
+                    version,
+                    rows,
+                }
+            }
+            RequestType::UpdateStat => Response::UpdateStat {
+                error_code,
+                state: self.state()?,
+                delta: self.optional_dword()?.map(u32::cast_signed),
+            },
+            RequestType::SeekEntries => Response::SeekEntries {
+                error_code,
+                state: self.state()?,
+                rows: self.rows(owner, pending.limit)?,
+            },
+            RequestType::GetMatches => Response::GetMatches {
+                error_code,
+                state: self.state()?,
+                minimal_ids: self.optional_dwords(pending.limit)?,
+                rows: self.rows(owner, pending.limit)?,
+            },
+            RequestType::GetProps => Response::GetProps {
+                error_code,
+                code_page: self.dword()?,
+                properties: self
+                    .present()?
+                    .then(|| self.tagged_row(owner))
+                    .transpose()?,
+            },
             RequestType::QueryRows => Response::QueryRows {
                 error_code,
                 state: self.state()?,
@@ -422,6 +724,14 @@ impl Writer {
 
     fn dword(&mut self, value: u32) -> Result<(), Error> {
         self.put(&value.to_le_bytes())
+    }
+
+    fn optional_dword(&mut self, value: Option<u32>) -> Result<(), Error> {
+        self.present(value.is_some())?;
+        if let Some(value) = value {
+            self.dword(value)?;
+        }
+        Ok(())
     }
 
     fn count(&mut self, count: usize, max: usize) -> Result<(), Error> {
@@ -484,6 +794,95 @@ impl Writer {
         self.put(&[0, 0])
     }
 
+    fn value(&mut self, tag: u32, value: &Value, flagged: bool) -> Result<(), Error> {
+        if flagged {
+            match value {
+                Value::Unavailable => return self.put(&[1]),
+                Value::Error(code) => {
+                    self.put(&[0x0a])?;
+                    return self.dword(*code);
+                }
+                _ => self.put(&[0])?,
+            }
+        }
+        let property_type = tag & 0xffff;
+        if has_value_flag(property_type) {
+            if matches!(value, Value::Absent) {
+                return self.put(&[0]);
+            }
+            self.put(&[1])?;
+        }
+        match (property_type, value) {
+            (0x0003, Value::Integer32(n)) => self.put(&n.to_le_bytes()),
+            (0x000a, Value::Error(code)) => self.dword(*code),
+            (0x000b, Value::Boolean(b)) => self.put(&[u8::from(*b)]),
+            (0x001f, Value::Unicode(s)) => self.unicode(s),
+            (0x0102, Value::Binary(bytes)) => {
+                self.count(bytes.len(), MAX_BINARY_BYTES)?;
+                self.put(bytes)
+            }
+            (0x101f, Value::MultipleUnicode(values)) => {
+                self.count(values.len(), MAX_MULTI_VALUES)?;
+                for s in values {
+                    self.put(&[u8::from(s.is_some())])?;
+                    if let Some(s) = s {
+                        self.unicode(s)?;
+                    }
+                }
+                Ok(())
+            }
+            (0x0003 | 0x000a | 0x000b | 0x001f | 0x0102 | 0x101f, _) => Err(Error::InvalidRow),
+            _ => Err(Error::UnsupportedProperty),
+        }
+    }
+
+    fn tagged(&mut self, property: &TaggedValue) -> Result<(), Error> {
+        self.dword(property.tag)?;
+        self.value(property.tag, &property.value, false)
+    }
+
+    fn tagged_row(&mut self, owner: SessionContext<'_>, row: &TaggedRow<'_>) -> Result<(), Error> {
+        if row.tenant_id != owner.tenant_id || row.abp_segment != owner.abp_segment {
+            return Err(Error::InvalidScope);
+        }
+        self.count(row.properties.len(), MAX_COLUMNS)?;
+        for property in &row.properties {
+            self.tagged(property)?;
+        }
+        Ok(())
+    }
+
+    fn restriction(&mut self, restriction: &Restriction) -> Result<(), Error> {
+        match restriction {
+            Restriction::Content {
+                fuzzy_level,
+                tag,
+                operand,
+            } => {
+                self.put(&[0x03])?;
+                self.dword(*fuzzy_level)?;
+                self.dword(*tag)?;
+                self.tagged(operand)
+            }
+            Restriction::Property {
+                relation,
+                tag,
+                operand,
+            } => {
+                if *relation > 5 {
+                    return Err(Error::UnsupportedProperty);
+                }
+                self.put(&[0x04, *relation])?;
+                self.dword(*tag)?;
+                self.tagged(operand)
+            }
+            Restriction::Exist(tag) => {
+                self.put(&[0x08])?;
+                self.dword(*tag)
+            }
+        }
+    }
+
     fn request(&mut self, request: &Request) -> Result<(), Error> {
         match request {
             Request::Bind { flags, state } => {
@@ -491,6 +890,70 @@ impl Writer {
                 self.state(*state)
             }
             Request::Unbind { reserved } => self.dword(*reserved),
+            Request::GetSpecialTable {
+                flags,
+                state,
+                version,
+            } => {
+                self.dword(*flags)?;
+                self.state(*state)?;
+                self.optional_dword(*version)
+            }
+            Request::UpdateStat {
+                reserved,
+                state,
+                delta_requested,
+            } => {
+                self.dword(*reserved)?;
+                self.state(*state)?;
+                self.present(*delta_requested)
+            }
+            Request::SeekEntries {
+                reserved,
+                state,
+                target,
+                explicit_table,
+                columns,
+            } => {
+                self.dword(*reserved)?;
+                self.state(*state)?;
+                self.present(target.is_some())?;
+                if let Some(target) = target {
+                    self.tagged(target)?;
+                }
+                self.optional_dwords(explicit_table.as_deref(), MAX_ROWS)?;
+                self.optional_dwords(columns.as_deref(), MAX_COLUMNS)
+            }
+            Request::GetMatches {
+                reserved,
+                state,
+                minimal_ids,
+                reserved2,
+                restriction,
+                row_count,
+                columns,
+            } => {
+                self.dword(*reserved)?;
+                self.state(*state)?;
+                self.optional_dwords(minimal_ids.as_deref(), MAX_ROWS)?;
+                self.dword(*reserved2)?;
+                self.present(restriction.is_some())?;
+                if let Some(restriction) = restriction {
+                    self.restriction(restriction)?;
+                }
+                self.present(false)?; // HasPropertyName
+                self.dword(*row_count)?;
+                self.optional_dwords(columns.as_deref(), MAX_COLUMNS)
+            }
+            Request::GetProps {
+                flags,
+                state,
+                columns,
+            } => {
+                self.dword(*flags)?;
+                self.state(*state)?;
+                self.optional_dwords(columns.as_deref(), MAX_COLUMNS)
+            }
             Request::QueryRows {
                 flags,
                 state,
@@ -539,14 +1002,13 @@ impl Writer {
             if row.values.len() != set.columns.len() {
                 return Err(Error::InvalidRow);
             }
-            self.put(&[0])?; // StandardPropertyRow
+            let flagged = row
+                .values
+                .iter()
+                .any(|v| matches!(v, Value::Unavailable | Value::Error(_)));
+            self.put(&[u8::from(flagged)])?;
             for (tag, value) in set.columns.iter().zip(&row.values) {
-                match (tag & 0xffff, value) {
-                    (0x0003, Value::Integer32(n)) => self.put(&n.to_le_bytes())?,
-                    (0x001f, Value::Unicode(s)) => self.unicode(s)?,
-                    (0x0003 | 0x001f, _) => return Err(Error::InvalidRow),
-                    _ => return Err(Error::UnsupportedProperty),
-                }
+                self.value(*tag, value, flagged)?;
             }
         }
         Ok(())
@@ -578,6 +1040,77 @@ impl Writer {
             }
             (RequestType::Unbind, Response::Unbind { error_code }) => self.dword(*error_code),
             (
+                RequestType::GetSpecialTable,
+                Response::GetSpecialTable {
+                    error_code,
+                    code_page,
+                    version,
+                    rows,
+                },
+            ) => {
+                self.dword(*error_code)?;
+                self.dword(*code_page)?;
+                self.optional_dword(*version)?;
+                self.present(rows.is_some())?;
+                if let Some(rows) = rows {
+                    self.count(rows.len(), pending.limit)?;
+                    for row in rows {
+                        self.tagged_row(owner, row)?;
+                    }
+                }
+                Ok(())
+            }
+            (
+                RequestType::UpdateStat,
+                Response::UpdateStat {
+                    error_code,
+                    state,
+                    delta,
+                },
+            ) => {
+                self.dword(*error_code)?;
+                self.state(*state)?;
+                self.optional_dword(delta.map(i32::cast_unsigned))
+            }
+            (
+                RequestType::GetMatches,
+                Response::GetMatches {
+                    error_code,
+                    state,
+                    minimal_ids,
+                    rows,
+                },
+            ) => {
+                self.dword(*error_code)?;
+                self.state(*state)?;
+                self.optional_dwords(minimal_ids.as_deref(), pending.limit)?;
+                self.rows(owner, rows.as_ref(), pending.limit)
+            }
+            (
+                RequestType::GetProps,
+                Response::GetProps {
+                    error_code,
+                    code_page,
+                    properties,
+                },
+            ) => {
+                self.dword(*error_code)?;
+                self.dword(*code_page)?;
+                self.present(properties.is_some())?;
+                if let Some(row) = properties {
+                    self.tagged_row(owner, row)?;
+                }
+                Ok(())
+            }
+            (
+                RequestType::SeekEntries,
+                Response::SeekEntries {
+                    error_code,
+                    state,
+                    rows,
+                },
+            )
+            | (
                 RequestType::QueryRows,
                 Response::QueryRows {
                     error_code,
@@ -626,6 +1159,29 @@ struct Pending {
     kind: RequestType,
     limit: usize,
     side: Side,
+    sequential: bool,
+}
+
+impl Pending {
+    fn check_resolution(self, body: &Response<'_>) -> Result<(), Error> {
+        if let Response::ResolveNames {
+            minimal_ids, rows, ..
+        } = body
+        {
+            // Only resolved MIDs consume a row, in input order. Unresolved
+            // and ambiguous names must not shift the remaining properties.
+            let ids = minimal_ids.as_deref().unwrap_or_default();
+            if ids.len() > self.limit {
+                return Err(Error::LimitExceeded);
+            }
+            if ids.iter().filter(|&&id| id > 1).count()
+                != rows.as_ref().map_or(0, |set| set.rows.len())
+            {
+                return Err(Error::InvalidRow);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Request {
@@ -633,6 +1189,16 @@ impl Request {
         let (kind, limit) = match self {
             Self::Bind { .. } => (RequestType::Bind, 0),
             Self::Unbind { .. } => (RequestType::Unbind, 0),
+            Self::GetSpecialTable { .. } => (RequestType::GetSpecialTable, MAX_ROWS),
+            Self::UpdateStat { .. } => (RequestType::UpdateStat, 0),
+            Self::SeekEntries { explicit_table, .. } => (
+                RequestType::SeekEntries,
+                explicit_table.as_ref().map_or(MAX_ROWS, Vec::len),
+            ),
+            Self::GetMatches { row_count, .. } => {
+                (RequestType::GetMatches, bounded(*row_count, MAX_ROWS)?)
+            }
+            Self::GetProps { .. } => (RequestType::GetProps, 1),
             Self::QueryRows {
                 row_count,
                 explicit_table,
@@ -651,7 +1217,19 @@ impl Request {
                 (RequestType::ResolveNames, names.len())
             }
         };
-        Ok(Pending { kind, limit, side })
+        let sequential = matches!(
+            self,
+            Self::QueryRows {
+                explicit_table: None,
+                ..
+            }
+        );
+        Ok(Pending {
+            kind,
+            limit,
+            side,
+            sequential,
+        })
     }
 }
 
@@ -662,7 +1240,7 @@ enum Phase {
     Closed,
 }
 
-/// Server use pairs parse_request with encode_response or encode_lookup.
+/// Server use pairs parse_request with encode_response or a scoped lookup encoder.
 /// Client use pairs encode_request with parse_response. Malformed frames
 /// never advance state. Revocation retires the matching handle immediately.
 pub struct SessionHandle<'s> {
@@ -702,11 +1280,7 @@ impl<'s> SessionHandle<'s> {
     fn check_sequence(&self, kind: RequestType) -> Result<(), Error> {
         match (&self.phase, kind, self.pending) {
             (Phase::New, RequestType::Bind, None) => Ok(()),
-            (
-                Phase::Bound,
-                RequestType::Unbind | RequestType::QueryRows | RequestType::ResolveNames,
-                None,
-            ) => Ok(()),
+            (Phase::Bound, kind, None) if kind != RequestType::Bind => Ok(()),
             _ => Err(Error::InvalidSequence),
         }
     }
@@ -767,6 +1341,7 @@ impl<'s> SessionHandle<'s> {
         let mut reader = Reader::new(bytes)?;
         let body = reader.response(self.owner, pending)?;
         let frame = reader.finish(body)?;
+        pending.check_resolution(&frame.body)?;
         self.complete(&frame.body);
         Ok(frame)
     }
@@ -780,34 +1355,18 @@ impl<'s> SessionHandle<'s> {
         // A plain Row has no numeric ABP or GAL visibility. Require the
         // directory projection below even for replies containing only MIDs.
         if current.principal.is_some()
-            && matches!(
+            && !matches!(
                 frame.body,
-                Response::QueryRows { .. } | Response::ResolveNames { .. }
+                Response::Bind { .. } | Response::Unbind { .. } | Response::Failure { .. }
             )
         {
             return Err(Error::InvalidScope);
         }
-        if let Response::ResolveNames {
-            minimal_ids, rows, ..
-        } = &frame.body
-        {
-            // Even a host enforcing policy outside the codec must supply a
-            // scope-checked row for each resolved MID. 0 and 1 have no row.
-            let ids = minimal_ids.as_deref().unwrap_or_default();
-            if ids.len() > pending.limit {
-                return Err(Error::LimitExceeded);
-            }
-            if ids.iter().filter(|&&id| id > 1).count()
-                != rows.as_ref().map_or(0, |set| set.rows.len())
-            {
-                return Err(Error::InvalidRow);
-            }
-        }
         self.write_response(pending, frame)
     }
 
-    /// QueryRows takes a bounded page. ResolveNames takes one candidate per
-    /// name, with None for a miss. Never emit pre-filter counts, STAT or IDs.
+    /// Compatibility path for cursorless queries and at most one match per
+    /// name. Never infer a cursor from a client STAT or unfiltered counts.
     pub fn encode_lookup(
         &mut self,
         current: SessionContext<'_>,
@@ -815,54 +1374,140 @@ impl<'s> SessionHandle<'s> {
         candidates: Vec<Option<DirectoryEntry<'_>>>,
         code_page: u32,
     ) -> Result<Vec<u8>, Error> {
+        let (pending, scope) = self.lookup_scope(current, columns.len(), candidates.len())?;
+        match pending.kind {
+            RequestType::ResolveNames => {
+                self.write_resolutions(pending, scope, columns, candidates, code_page)
+            }
+            RequestType::QueryRows => {
+                let rows = candidates
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| entry.visible(scope, current.abp_segment))
+                    .map(|entry| entry.row)
+                    .collect();
+                self.write_lookup(
+                    pending,
+                    Response::QueryRows {
+                        error_code: 0,
+                        state: None,
+                        rows: Some(RowSet { columns, rows }),
+                    },
+                )
+            }
+            _ => Err(Error::InvalidSequence),
+        }
+    }
+
+    /// Supply distinct, equally best-ranked directory objects per input name,
+    /// in request order. A hidden or foreign match cannot create ambiguity.
+    pub fn encode_resolve_names(
+        &mut self,
+        current: SessionContext<'_>,
+        columns: Vec<u32>,
+        groups: Vec<Vec<DirectoryEntry<'_>>>,
+        code_page: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let (pending, scope) = self.lookup_scope(current, columns.len(), groups.len())?;
+        if pending.kind != RequestType::ResolveNames {
+            return Err(Error::InvalidSequence);
+        }
+        let mut remaining = MAX_ROWS;
+        for group in &groups {
+            remaining = remaining
+                .checked_sub(group.len())
+                .ok_or(Error::LimitExceeded)?;
+        }
+        self.write_resolutions(pending, scope, columns, groups, code_page)
+    }
+
+    fn write_resolutions<'a>(
+        &mut self,
+        pending: Pending,
+        scope: Scope,
+        columns: Vec<u32>,
+        groups: Vec<impl IntoIterator<Item = DirectoryEntry<'a>>>,
+        code_page: u32,
+    ) -> Result<Vec<u8>, Error> {
+        if groups.len() != pending.limit {
+            return Err(Error::InvalidRow);
+        }
+        let mut rows = Vec::new();
+        let mut ids = Vec::with_capacity(groups.len());
+        for group in groups {
+            let mut visible = group
+                .into_iter()
+                .filter(|entry| entry.visible(scope, self.owner.abp_segment));
+            ids.push(match (visible.next(), visible.next()) {
+                (None, _) => 0,          // MID_UNRESOLVED
+                (Some(_), Some(_)) => 1, // MID_AMBIGUOUS
+                (Some(entry), None) => {
+                    rows.push(entry.row);
+                    2 // MID_RESOLVED
+                }
+            });
+        }
+        self.write_lookup(
+            pending,
+            Response::ResolveNames {
+                error_code: 0,
+                code_page,
+                minimal_ids: Some(ids),
+                rows: Some(RowSet { columns, rows }),
+            },
+        )
+    }
+
+    /// Publish the directory's next position only for sequential QueryRows.
+    /// Filtering a page here would risk leaking counts or skipping visible rows.
+    pub fn encode_query_page(
+        &mut self,
+        current: SessionContext<'_>,
+        columns: Vec<u32>,
+        page: DirectoryPage<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let (pending, scope) = self.lookup_scope(current, columns.len(), page.entries.len())?;
+        if !pending.sequential {
+            return Err(Error::InvalidSequence);
+        }
+        if page.scope != scope
+            || page.abp_segment != current.abp_segment
+            || page
+                .entries
+                .iter()
+                .any(|entry| !entry.visible(scope, current.abp_segment))
+        {
+            return Err(Error::InvalidScope);
+        }
+        let rows = page.entries.into_iter().map(|entry| entry.row).collect();
+        self.write_lookup(
+            pending,
+            Response::QueryRows {
+                error_code: 0,
+                state: Some(page.state),
+                rows: Some(RowSet { columns, rows }),
+            },
+        )
+    }
+
+    fn lookup_scope(
+        &mut self,
+        current: SessionContext<'_>,
+        columns: usize,
+        count: usize,
+    ) -> Result<(Pending, Scope), Error> {
         let pending = self.awaiting(current, Side::Server)?;
         let scope = current
             .principal
             .and_then(DirectoryPrincipal::scope)
             .ok_or(Error::InvalidSession)?;
-        if candidates.len() > pending.limit || columns.len() > MAX_COLUMNS {
+        if count > pending.limit || columns > MAX_COLUMNS {
             return Err(Error::LimitExceeded);
         }
-        let resolve = match pending.kind {
-            RequestType::ResolveNames if candidates.len() != pending.limit => {
-                return Err(Error::InvalidRow)
-            }
-            RequestType::ResolveNames => true,
-            RequestType::QueryRows => false,
-            _ => return Err(Error::InvalidSequence),
-        };
-        let mut rows = Vec::new();
-        let mut ids = Vec::new();
-        for candidate in candidates {
-            let visible = candidate.filter(|entry| {
-                !entry.hidden_from_gal
-                    && entry.abp_id == scope.abp_id
-                    && entry.row.tenant_id == scope.tenant_id
-                    && entry.row.abp_segment == current.abp_segment
-            });
-            if resolve {
-                // MS-OXNSPI MID_UNRESOLVED / MID_RESOLVED.
-                ids.push(if visible.is_some() { 2 } else { 0 });
-            }
-            if let Some(entry) = visible {
-                rows.push(entry.row);
-            }
-        }
-        let rows = Some(RowSet { columns, rows });
-        let body = if resolve {
-            Response::ResolveNames {
-                error_code: 0,
-                code_page,
-                minimal_ids: Some(ids),
-                rows,
-            }
-        } else {
-            Response::QueryRows {
-                error_code: 0,
-                state: None,
-                rows,
-            }
-        };
+        Ok((pending, scope))
+    }
+
+    fn write_lookup(&mut self, pending: Pending, body: Response<'_>) -> Result<Vec<u8>, Error> {
         self.write_response(
             pending,
             &Frame {
@@ -877,6 +1522,7 @@ impl<'s> SessionHandle<'s> {
         pending: Pending,
         frame: &Frame<'_, Response<'_>>,
     ) -> Result<Vec<u8>, Error> {
+        pending.check_resolution(&frame.body)?;
         let mut writer = Writer::default();
         writer.response(self.owner, pending, &frame.body)?;
         let bytes = writer.finish(&frame.auxiliary)?;
@@ -906,7 +1552,7 @@ mod tests {
     const QUERY_REPLY: &[u8] = &[
         0, 0, 0, 0, 0, 0, 0, 0, 0, // success, no STAT
         0xff, 1, 0, 0, 0, 0x1f, 0, 1, 0x30, // column
-        1, 0, 0, 0, 0, b'A', 0, 0, 0, // one standard row
+        1, 0, 0, 0, 0, 1, b'A', 0, 0, 0, // one standard row, present display name
         0, 0, 0, 0,
     ];
     const RESOLVE_REPLY: &[u8] = &[
@@ -1030,6 +1676,298 @@ mod tests {
     }
 
     #[test]
+    fn only_visible_equal_rank_matches_contribute_to_ambiguity() {
+        let ctx = scoped(7, 11);
+        let mut server = bind(ctx);
+        let mut client = bind(ctx);
+        let query = frame(resolve(vec![
+            "Alex Smith".into(),
+            "Missing".into(),
+            "A".into(),
+        ]));
+        let request = client.encode_request(ctx, &query).unwrap();
+        server.parse_request(ctx, ResolveNames, &request).unwrap();
+        let columns = vec![0x3001_001f];
+        let oversized = (0..MAX_ROWS).map(|_| entry(7, 11, true)).collect();
+        assert_eq!(
+            server.encode_resolve_names(
+                ctx,
+                columns.clone(),
+                vec![oversized, vec![], vec![entry(7, 11, false)]],
+                1252
+            ),
+            Err(Error::LimitExceeded)
+        );
+        assert_eq!(
+            server.encode_resolve_names(ctx, vec![], vec![vec![]], 1252),
+            Err(Error::InvalidRow)
+        );
+        let alex = || {
+            let mut person = entry(7, 11, false);
+            person.row.values = vec![Value::Unicode("Alex Smith".into())];
+            person
+        };
+        let groups = vec![
+            vec![alex(), alex()],
+            vec![entry(8, 11, false), entry(7, 12, false)],
+            vec![entry(7, 11, true), entry(7, 11, false)],
+        ];
+        let bytes = server
+            .encode_resolve_names(ctx, columns.clone(), groups, 1252)
+            .unwrap();
+        let mut extra_row = bytes.clone();
+        // Replace the resolved MID with MID_AMBIGUOUS, retaining its row.
+        extra_row[25] = 1;
+        assert_eq!(
+            client.parse_response(ctx, &extra_row),
+            Err(Error::InvalidRow)
+        );
+        assert_eq!(
+            client.parse_response(ctx, &bytes).unwrap().body,
+            Response::ResolveNames {
+                error_code: 0,
+                code_page: 1252,
+                minimal_ids: Some(vec![1, 0, 2]),
+                rows: Some(RowSet {
+                    columns,
+                    rows: vec![entry(7, 11, false).row]
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn sequential_cursor_is_published_only_with_its_visible_page() {
+        let ctx = scoped(7, 11);
+        let mut server = bind(ctx);
+        let mut client = bind(ctx);
+        let columns = vec![0x3001_001f];
+        let mut state = Stat {
+            code_page: 1252,
+            ..Stat::default()
+        };
+        let page = |state, entries| DirectoryPage {
+            scope: Scope {
+                tenant_id: 7,
+                abp_id: 11,
+            },
+            abp_segment: "Sales",
+            state,
+            entries,
+        };
+        for (num_pos, current_rec, name) in [(1, 42, "A"), (2, 2, "B")] {
+            let request = frame(Request::QueryRows {
+                flags: 0,
+                state: Some(state),
+                explicit_table: None,
+                row_count: 1,
+                columns: Some(columns.clone()),
+            });
+            let wire = client.encode_request(ctx, &request).unwrap();
+            assert_eq!(
+                server.parse_request(ctx, QueryRows, &wire).unwrap(),
+                request
+            );
+            let next = Stat {
+                num_pos,
+                current_rec,
+                total_recs: 2,
+                ..state
+            };
+            let mut foreign = page(next, vec![]);
+            foreign.scope.abp_id += 1;
+            assert_eq!(
+                server.encode_query_page(ctx, columns.clone(), foreign),
+                Err(Error::InvalidScope)
+            );
+            let hidden = page(next, vec![entry(7, 11, true)]);
+            assert_eq!(
+                server.encode_query_page(ctx, columns.clone(), hidden),
+                Err(Error::InvalidScope)
+            );
+            let mut recipient = entry(7, 11, false);
+            recipient.row.values = vec![Value::Unicode(name.into())];
+            let reply = server
+                .encode_query_page(ctx, columns.clone(), page(next, vec![recipient]))
+                .unwrap();
+            let Response::QueryRows {
+                state: Some(cursor),
+                rows: Some(set),
+                ..
+            } = client.parse_response(ctx, &reply).unwrap().body
+            else {
+                panic!("missing page")
+            };
+            assert_eq!(cursor, next);
+            assert_eq!(set.rows.len(), 1);
+            assert_eq!(set.rows[0].values, [Value::Unicode(name.into())]);
+            state = cursor;
+        }
+        server.parse_request(ctx, QueryRows, QUERY).unwrap();
+        assert_eq!(
+            server.encode_query_page(ctx, columns, page(state, vec![])),
+            Err(Error::InvalidSequence)
+        );
+    }
+
+    #[test]
+    fn flagged_recipient_properties_preserve_column_order_and_binary_nuls() {
+        let ctx = scoped(7, 11);
+        let columns = vec![
+            0x3001_001f,
+            0x0fff_0102,
+            0x800f_101f,
+            0x3002_001f,
+            0x3003_001f,
+        ];
+        let mut client = bind(ctx);
+        let mut server = bind(ctx);
+        let request = frame(Request::QueryRows {
+            flags: 0,
+            state: None,
+            explicit_table: Some(vec![42]),
+            row_count: 1,
+            columns: Some(columns.clone()),
+        });
+        let bytes = client.encode_request(ctx, &request).unwrap();
+        server.parse_request(ctx, QueryRows, &bytes).unwrap();
+        let recipient = || {
+            let mut person = entry(7, 11, false);
+            person.row.values.extend([
+                Value::Binary(vec![0, 255, 0]),
+                Value::MultipleUnicode(vec![Some("X".into()), None, Some("Y".into())]),
+                Value::Unavailable,
+                Value::Error(0x8004_010f),
+            ]);
+            person
+        };
+        let wire = server
+            .encode_lookup(ctx, columns.clone(), vec![Some(recipient())], 1252)
+            .unwrap();
+        assert_eq!(
+            &wire[38..],
+            &[
+                1, 0, 1, b'A', 0, 0, 0, // flagged row and present display name
+                0, 1, 3, 0, 0, 0, 0, 255, 0, // present binary
+                0, 1, 3, 0, 0, 0, // present array, three entries
+                1, b'X', 0, 0, 0, 0, 1, b'Y', 0, 0, 0, // X, absent, Y
+                1, 0x0a, 0x0f, 1, 4, 0x80, // unavailable and error
+                0, 0, 0, 0,
+            ]
+        );
+        for len in 38..wire.len() {
+            assert!(client.parse_response(ctx, &wire[..len]).is_err());
+        }
+        assert_eq!(
+            client.parse_response(ctx, &wire).unwrap().body,
+            Response::QueryRows {
+                error_code: 0,
+                state: None,
+                rows: Some(RowSet {
+                    columns,
+                    rows: vec![recipient().row]
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn property_has_value_distinguishes_absent_empty_and_present() {
+        for (tag, value, wire) in [
+            (0x3001_001f, Value::Absent, &[0][..]),
+            (0x0fff_0102, Value::Absent, &[0]),
+            (0x800f_101f, Value::Absent, &[0]),
+            (0x3001_001f, Value::Unicode(String::new()), &[1, 0, 0]),
+            (0x0fff_0102, Value::Binary(vec![]), &[1, 0, 0, 0, 0]),
+            (
+                0x800f_101f,
+                Value::MultipleUnicode(vec![]),
+                &[1, 0, 0, 0, 0],
+            ),
+            (0x3001_001f, Value::Unicode("A".into()), &[1, b'A', 0, 0, 0]),
+            (0x0fff_0102, Value::Binary(vec![42]), &[1, 1, 0, 0, 0, 42]),
+            (
+                0x800f_101f,
+                Value::MultipleUnicode(vec![None, Some(String::new()), Some("A".into())]),
+                &[1, 3, 0, 0, 0, 0, 1, 0, 0, 1, b'A', 0, 0, 0],
+            ),
+        ] {
+            let mut writer = Writer::default();
+            writer.value(tag, &value, false).unwrap();
+            assert_eq!(writer.0, wire);
+            let mut reader = Reader(wire);
+            assert_eq!(reader.value(tag, false).unwrap(), value);
+            assert!(reader.0.is_empty());
+            if wire[0] == 1 {
+                let mut alternate = wire.to_vec();
+                alternate[0] = 0xff;
+                assert_eq!(Reader(&alternate).value(tag, false).unwrap(), value);
+            }
+        }
+        assert_eq!(
+            Reader(&[1, 2, 0, 0, 0, 0xff, b'A', 0, 0, 0, 0]).value(0x101f, false),
+            Ok(Value::MultipleUnicode(vec![Some("A".into()), None]))
+        );
+    }
+
+    #[test]
+    fn property_has_value_is_separate_from_row_flags_and_rejects_invalid_bytes() {
+        for tag in [0x001f, 0x0102, 0x101f] {
+            let mut writer = Writer::default();
+            writer.value(tag, &Value::Absent, true).unwrap();
+            assert_eq!(writer.0, [0, 0]);
+            assert_eq!(Reader(&[0, 0]).value(tag, true), Ok(Value::Absent));
+            assert_eq!(Reader(&[1]).value(tag, true), Ok(Value::Unavailable));
+            assert_eq!(Reader(&[]).value(tag, false), Err(Error::Truncated));
+            assert_eq!(Reader(&[2]).value(tag, false), Err(Error::InvalidPresence));
+        }
+        assert_eq!(
+            Reader(&[1, 1, 0, 0, 0]).value(0x101f, false),
+            Err(Error::Truncated)
+        );
+        assert_eq!(
+            Reader(&[1, 1, 0, 0, 0, 2]).value(0x101f, false),
+            Err(Error::InvalidPresence)
+        );
+        assert_eq!(
+            Writer::default().value(0x0003, &Value::Absent, false),
+            Err(Error::InvalidRow)
+        );
+    }
+
+    #[test]
+    fn variable_property_bounds_apply_before_copying_or_reading_elements() {
+        for (tag, value) in [
+            (0x0fff_0102, Value::Binary(vec![0; MAX_BINARY_BYTES + 1])),
+            (
+                0x800f_101f,
+                Value::MultipleUnicode(vec![None; MAX_MULTI_VALUES + 1]),
+            ),
+        ] {
+            assert_eq!(
+                Reader(&[255; 5]).value(tag, false),
+                Err(Error::LimitExceeded)
+            );
+            assert_eq!(
+                Writer::default().value(tag, &value, false),
+                Err(Error::LimitExceeded)
+            );
+        }
+        assert_eq!(
+            Reader(&[1, 2, 0, 0, 0, 1]).value(0x0102, false),
+            Err(Error::Truncated)
+        );
+        assert_eq!(
+            Reader(&[1, 1, 0, 0, 0, 1, 0, 0xd8, 0, 0]).value(0x101f, false),
+            Err(Error::InvalidString)
+        );
+        assert_eq!(
+            Writer::default().value(0x101f, &Value::Binary(vec![]), false),
+            Err(Error::InvalidRow)
+        );
+    }
+
+    #[test]
     fn reject_raw_numeric_replies_and_oversized_pages_before_filtering() {
         let ctx = scoped(7, 11);
         let mut server = bind(ctx);
@@ -1096,6 +2034,57 @@ mod tests {
         let mut server = SessionHandle::new(ctx);
         for (name, request, response) in [
             ("Bind", BIND, [0; 28].as_slice()),
+            (
+                "GetSpecialTable",
+                &[0, 0, 0, 0x80, 0, 0xff, 3, 0, 0, 0, 0, 0, 0, 0],
+                &[
+                    0, 0, 0, 0, 0, 0, 0, 0, 0xe4, 4, 0, 0, 0xff, 4, 0, 0, 0, 0xff, 1, 0, 0,
+                    0, // version and one container
+                    3, 0, 0, 0, // three tagged properties
+                    0x1f, 0, 1, 0x30, 0, // absent display name
+                    2, 1, 0xff, 0x0f, 1, 2, 0, 0, 0, 0, 42, // present EntryID
+                    0x03, 0, 0xfd, 0xff, 42, 0, 0, 0, // container ID
+                    0, 0, 0, 0,
+                ],
+            ),
+            (
+                "UpdateStat",
+                &[0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0],
+                &[
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xfe, 0xff, 0xff, 0xff, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                "SeekEntries",
+                &[
+                    0, 0, 0, 0, 0, 0xff, 0x1f, 0, 1, 0x30, 1, b'A', 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+                QUERY_REPLY,
+            ),
+            (
+                "GetMatches",
+                &[
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 4, 4, 0x1f, 0, 0x0c,
+                    0x36, // property restriction, equal, ANR
+                    0x1f, 0, 0x0c, 0x36, 1, b'A', 0, 0, 0, 0, 1, 0, 0, 0,
+                    0, // no property name, one match, default columns
+                    0, 0, 0, 0,
+                ],
+                &[
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 1, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                "GetProps",
+                &[
+                    0, 0, 0, 0, 0, 0xff, 1, 0, 0, 0, 2, 1, 0xff, 0x0f, 0, 0, 0, 0,
+                ],
+                &[
+                    0, 0, 0, 0, 0, 0, 0, 0, 0xe4, 4, 0, 0, 0xff, 1, 0, 0, 0, // one property
+                    2, 1, 0xff, 0x0f, 1, 3, 0, 0, 0, 0, 1, 2, // present EntryID
+                    0, 0, 0, 0,
+                ],
+            ),
             ("QueryRows", QUERY, QUERY_REPLY),
             ("ResolveNames", RESOLVE, RESOLVE_REPLY),
             ("Unbind", UNBIND, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
@@ -1147,6 +2136,65 @@ mod tests {
         assert_eq!(
             RequestType::try_from("Execute"),
             Err(Error::UnsupportedRequestType)
+        );
+    }
+
+    #[test]
+    fn navigation_rejects_unbound_calls_unsupported_filters_and_unscoped_properties() {
+        let ctx = scoped(7, 11);
+        let mut server = SessionHandle::new(ctx);
+        for kind in [
+            GetSpecialTable,
+            UpdateStat,
+            SeekEntries,
+            GetMatches,
+            GetProps,
+        ] {
+            assert_eq!(
+                server.parse_request(ctx, kind, &[]),
+                Err(Error::InvalidSequence)
+            );
+        }
+        let mut server = bind(ctx);
+        for flags in [[0xff, 0x02], [0, 0xff]] {
+            // unsupported restriction or PropertyName
+            let wire = [&[0; 10][..], &flags].concat();
+            assert_eq!(
+                server.parse_request(ctx, GetMatches, &wire),
+                Err(Error::UnsupportedProperty)
+            );
+        }
+        let request = [0; 10];
+        server.parse_request(ctx, GetProps, &request).unwrap();
+        let raw = frame(Response::GetProps {
+            error_code: 0,
+            code_page: 1252,
+            properties: Some(TaggedRow {
+                tenant_id: 7,
+                abp_segment: "Sales",
+                properties: vec![],
+            }),
+        });
+        assert_eq!(server.encode_response(ctx, &raw), Err(Error::InvalidScope));
+        server
+            .encode_response(ctx, &frame(Response::Failure { status_code: 1 }))
+            .unwrap();
+
+        let mut external = bound();
+        external
+            .parse_request(context(), GetProps, &request)
+            .unwrap();
+        let mut foreign = raw;
+        if let Response::GetProps {
+            properties: Some(row),
+            ..
+        } = &mut foreign.body
+        {
+            row.tenant_id += 1;
+        }
+        assert_eq!(
+            external.encode_response(context(), &foreign),
+            Err(Error::InvalidScope)
         );
     }
 
@@ -1368,12 +2416,15 @@ mod tests {
     fn counts_checked_before_allocating_or_reading_elements() {
         let mut handle = bound();
         for (kind, prefix) in [
-            (QueryRows, [0, 0, 0, 0, 0, 0xff].as_slice()), // explicit table
-            (QueryRows, &[0, 0, 0, 0, 0, 0]),              // row count
+            (GetMatches, [0; 12].as_slice()),                   // requested rows
+            (SeekEntries, &[0, 0, 0, 0, 0, 0, 0xff]),           // explicit table
+            (GetProps, &[0, 0, 0, 0, 0, 0xff]),                 // columns
+            (QueryRows, [0, 0, 0, 0, 0, 0xff].as_slice()),      // explicit table
+            (QueryRows, &[0, 0, 0, 0, 0, 0]),                   // row count
             (QueryRows, &[0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0xff]), // columns
-            (ResolveNames, &[0, 0, 0, 0, 0, 0xff]),        // columns
-            (ResolveNames, &[0, 0, 0, 0, 0, 0]),           // names
-            (Unbind, &[0; 4]),                             // auxiliary size
+            (ResolveNames, &[0, 0, 0, 0, 0, 0xff]),             // columns
+            (ResolveNames, &[0, 0, 0, 0, 0, 0]),                // names
+            (Unbind, &[0; 4]),                                  // auxiliary size
         ] {
             let wire = [prefix, &[0xff; 4]].concat();
             assert_eq!(
@@ -1435,8 +2486,11 @@ mod tests {
         let head = QUERY_REPLY.get(..18).unwrap();
         for (tail, error) in [
             ([2, 0, 0, 0].as_slice(), Error::LimitExceeded),
-            (&[1, 0, 0, 0, 1], Error::UnsupportedProperty),
-            (&[1, 0, 0, 0, 0, 0, 0xd8, 0, 0], Error::InvalidString),
+            (&[1, 0, 0, 0, 2], Error::UnsupportedProperty),
+            (&[1, 0, 0, 0, 1, 2], Error::InvalidRow),
+            (&[1, 0, 0, 0, 1, 0x0a, 1], Error::Truncated),
+            (&[1, 0, 0, 0, 0, 2], Error::InvalidPresence),
+            (&[1, 0, 0, 0, 0, 1, 0, 0xd8, 0, 0], Error::InvalidString),
         ] {
             let input = [head, tail, &[0; 4]].concat();
             assert_eq!(client.parse_response(ctx, &input), Err(error));

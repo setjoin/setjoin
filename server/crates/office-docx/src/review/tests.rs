@@ -1482,6 +1482,29 @@ fn parse_with_extended(
 }
 
 #[test]
+fn run_controls_and_adjacent_text_roundtrip() -> Result<(), ReviewError> {
+    for (content, expected_text, canonical_content) in [
+        ("<w:tab/>", "\t", "<w:tab/>"),
+        ("<w:br/>", "\n", "<w:br/>"),
+        (
+            "<w:t>ok</w:t><w:t>second</w:t>",
+            "oksecond",
+            r#"<w:t xml:space="preserve">oksecond</w:t>"#,
+        ),
+    ] {
+        let document = parse(&format!("<w:p><w:r>{content}</w:r></w:p>"), "")?;
+        assert_eq!(document.raw_text(), expected_text);
+        let fragments = document.to_ooxml_fragments()?;
+        assert_eq!(
+            fragments.document_xml,
+            format!("{DOC_OPEN}<w:p><w:r>{canonical_content}</w:r></w:p></w:body>")
+        );
+        assert_eq!(ReviewDocument::from_ooxml_fragments(&fragments)?, document);
+    }
+    Ok(())
+}
+
+#[test]
 fn parser_rejects_malformed_xml_and_unsupported_elements() {
     assert!(matches!(
         ReviewDocument::from_ooxml("<w:body>", &format!("{COMMENTS_OPEN}</w:comments>")),
@@ -1502,11 +1525,11 @@ fn parser_rejects_malformed_xml_and_unsupported_elements() {
         Err(ReviewError::UnsupportedElement(_))
     ));
     assert!(matches!(
-        parse("<w:p><w:r><w:tab/></w:r></w:p>", ""),
+        parse("<w:p><w:r><w:t>ok</w:t><w:drawing/></w:r></w:p>", ""),
         Err(ReviewError::UnsupportedElement(_))
     ));
     assert!(matches!(
-        parse("<w:p><w:r><w:t>ok</w:t><w:t>second</w:t></w:r></w:p>", ""),
+        parse("<w:p><w:r><w:t>ok<w:tab/></w:t></w:r></w:p>", ""),
         Err(ReviewError::MalformedDocument(_))
     ));
     assert!(matches!(

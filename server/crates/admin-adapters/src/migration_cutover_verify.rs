@@ -207,7 +207,7 @@ pub enum VerificationError {
     Digest,
     Incomplete,
     Scope,
-    /// The owner-scoped grant reducer cannot administer ownerless mailboxes.
+    /// The source recipient type has no supported delegate mapping.
     SharedMailboxUnsupported,
     UnresolvedDelegate,
     Mail,
@@ -251,9 +251,11 @@ pub fn verify_property_manifest(
         .find(|m| m.0.mailbox_id == binding.mailbox_hash)
         .ok_or(VerificationError::Scope)?
         .0;
+    // A shared source can map to an independently resolved, owned target.
+    // The runner checks the live holder against that mailbox before granting.
     if !matches!(
         mailbox.recipient_type_details.as_str(),
-        "UserMailbox" | "LinkedMailbox"
+        "UserMailbox" | "LinkedMailbox" | "SharedMailbox"
     ) {
         return Err(VerificationError::SharedMailboxUnsupported);
     }
@@ -636,13 +638,55 @@ mod tests {
     }
 
     #[test]
-    fn shared_mailbox_never_uses_owner_scoped_grants() {
+    fn shared_mailbox_binds_exact_grants_and_copy_flags() -> Result<(), VerificationError> {
         let mut shared = report();
         shared["mailboxes"]["items"][0]["recipientTypeDetails"] = json!("SharedMailbox");
+        let mut map = trustees();
+        let plan = verified(shared.clone(), &map)?;
+        assert_eq!(plan.scope, SCOPE);
+        assert_eq!(
+            plan.grants,
+            BTreeMap::from([
+                (5, BTreeSet::from([MailboxGrant::Read])),
+                (6, BTreeSet::from([MailboxGrant::SendAs])),
+            ])
+        );
+        assert!(plan.sent_as_copy);
+        assert!(!plan.behalf_copy);
+        assert_ne!(plan.digest, verified(report(), &map)?.digest);
+
+        map.remove(&"c".repeat(64));
+        assert!(matches!(
+            verified(shared.clone(), &map),
+            Err(VerificationError::UnresolvedDelegate)
+        ));
+        shared["mailboxes"]["items"][0]["sendAs"]["status"] = json!("partial");
         assert!(matches!(
             verified(shared, &trustees()),
-            Err(VerificationError::SharedMailboxUnsupported)
+            Err(VerificationError::Incomplete)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_source_still_requires_a_resolved_target_and_holder() {
+        let mut shared = report();
+        shared["mailboxes"]["items"][0]["recipientTypeDetails"] = json!("SharedMailbox");
+        let raw = shared.to_string();
+        let mut binding = EstateBinding {
+            scope: SCOPE,
+            report_sha256: Sha256::digest(raw.as_bytes()).into(),
+            mailbox_hash: &"a".repeat(64),
+            trustees: &trustees(),
+        };
+        for (mailbox, holder) in [(0, SCOPE.holder_id), (SCOPE.mailbox_id, 0)] {
+            binding.scope.mailbox_id = mailbox;
+            binding.scope.holder_id = holder;
+            assert!(matches!(
+                verify_property_manifest(raw.as_bytes(), &binding),
+                Err(VerificationError::Scope)
+            ));
+        }
     }
 
     #[test]

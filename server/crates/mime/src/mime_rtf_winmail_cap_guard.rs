@@ -1,7 +1,7 @@
 //! Preflight a complete, transfer-decoded application/ms-tnef (winmail.dat).
 //! Check MS-OXTNEF frames, embedded messages and MS-OXRTFCP token lengths.
-//! No payload is extracted. Ordinary attachments and RTF content remain opaque
-//! and still require content scanning before use.
+//! Inspection returns counters only. Opt-in extraction borrows ordinary files
+//! from the input. Attachments and RTF still require content scanning before use.
 #![forbid(unsafe_code)]
 
 use crate::attachment_filename_guard::{validate_attachment_filename, MAX_FILENAME_BYTES};
@@ -73,6 +73,14 @@ pub struct Report {
     pub expanded_bytes: usize,
 }
 
+/// A top-level file with its original, unpadded bytes. The sender's media type
+/// is only a hint. Keep filenames and payloads out of diagnostics.
+pub struct ByValueAttachment<'a> {
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub data: &'a [u8],
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidPolicy,
@@ -103,6 +111,26 @@ impl std::error::Error for Error {}
 
 /// Check the supplied bytes regardless of the sender's filename or media type.
 pub fn inspect(raw: &[u8], policy: Policy) -> Result<Report, Error> {
+    preflight(raw, policy, None)
+}
+
+/// Return ordinary by-value files in wire order only after complete preflight.
+/// Embedded messages, nested TNEF, encoded files, OLE and metadata-only entries
+/// are excluded. Retain the original stream for those cases.
+pub fn extract_attachments(
+    raw: &[u8],
+    policy: Policy,
+) -> Result<Vec<ByValueAttachment<'_>>, Error> {
+    let mut files = Vec::new();
+    preflight(raw, policy, Some(&mut files))?;
+    Ok(files)
+}
+
+fn preflight<'a>(
+    raw: &'a [u8],
+    policy: Policy,
+    files: Option<&mut Vec<ByValueAttachment<'a>>>,
+) -> Result<Report, Error> {
     policy.validate()?;
     if raw.len() > policy.max_wire_bytes {
         return Err(Error::WireLimit);
@@ -111,7 +139,7 @@ pub fn inspect(raw: &[u8], policy: Policy) -> Result<Report, Error> {
         policy,
         report: Report::default(),
     };
-    guard.stream(raw, 1)?;
+    guard.stream(raw, 1, files)?;
     Ok(guard.report)
 }
 
@@ -156,26 +184,60 @@ fn unique(seen: &mut HashSet<u16>, id: u16) -> Result<(), Error> {
 }
 
 #[derive(Default)]
-struct Attachment {
-    seen: HashSet<u16>,
-    expects_tnef: bool,
-    data_is_tnef: Option<bool>,
+enum AttachmentData<'a> {
+    #[default]
+    Missing,
+    Nested,
+    Bytes(&'a [u8]),
 }
 
-impl Attachment {
-    fn finish(self) -> Result<(), Error> {
-        if self.expects_tnef && self.data_is_tnef != Some(true) {
-            return Err(Error::BadSignature);
+#[derive(Default)]
+struct Attachment<'a> {
+    seen: HashSet<u16>,
+    expects_tnef: bool,
+    plain_file: bool,
+    filename: Option<(u8, String)>,
+    mime_type: Option<String>,
+    data: AttachmentData<'a>,
+}
+
+impl<'a> Attachment<'a> {
+    fn finish(self, files: Option<&mut Vec<ByValueAttachment<'a>>>) -> Result<(), Error> {
+        let data = match self.data {
+            AttachmentData::Nested => return Ok(()),
+            _ if self.expects_tnef => return Err(Error::BadSignature),
+            AttachmentData::Bytes(data) if self.plain_file => data,
+            _ => return Ok(()),
+        };
+        if let Some(files) = files {
+            files.try_reserve(1).map_err(|_| Error::Allocation)?;
+            files.push(ByValueAttachment {
+                filename: self.filename.map(|(_, name)| name),
+                mime_type: self.mime_type,
+                data,
+            });
         }
         Ok(())
     }
 
-    fn filename(&mut self, name: &str) -> Result<(), Error> {
-        validate_attachment_filename(name).map_err(|_| Error::UnsafeFilename)?;
+    fn filename(&mut self, id: u16, name: String) -> Result<(), Error> {
+        validate_attachment_filename(&name).map_err(|_| Error::UnsafeFilename)?;
         if name.split('.').skip(1).any(active_extension) {
             return Err(Error::UnsafeFilename);
         }
         self.expects_tnef |= name.eq_ignore_ascii_case("winmail.dat");
+        // Match SMTP summary precedence, but validate even unused aliases.
+        let rank = match id {
+            0x3707 => 4, // Long filename
+            0x3704 => 3, // Short filename
+            0x8010 => 2, // Legacy title
+            0x9001 => 1, // Legacy transport name
+            0x3001 => 0, // Display name
+            _ => return Ok(()),
+        };
+        if self.filename.as_ref().is_none_or(|(old, _)| rank > *old) {
+            self.filename = Some((rank, name));
+        }
         Ok(())
     }
 }
@@ -206,7 +268,12 @@ impl Guard {
         Ok(())
     }
 
-    fn stream(&mut self, raw: &[u8], depth: usize) -> Result<(), Error> {
+    fn stream<'a>(
+        &mut self,
+        raw: &'a [u8],
+        depth: usize,
+        mut files: Option<&mut Vec<ByValueAttachment<'a>>>,
+    ) -> Result<(), Error> {
         if depth > self.policy.max_depth {
             return Err(Error::DepthLimit);
         }
@@ -220,7 +287,7 @@ impl Guard {
         }
         self.report.depth = self.report.depth.max(depth);
         let mut message = HashSet::new();
-        let mut current: Option<Attachment> = None;
+        let mut current = None;
         let mut codepage = 0;
         while !input.0.is_empty() {
             self.charge_attributes(1)?;
@@ -240,8 +307,13 @@ impl Guard {
             }
             if level == 2 && id == 0x9002 && kind == 6 && len == 14 {
                 // attAttachRendData begins a new attachment scope.
-                if let Some(previous) = current.replace(Attachment::default()) {
-                    previous.finish()?;
+                let attachment = Attachment {
+                    // File type 1 with no encoding flags (e.g. MacBinary).
+                    plain_file: matches!(data, [1, 0, .., 0, 0, 0, 0]),
+                    ..Attachment::default()
+                };
+                if let Some(previous) = current.replace(attachment) {
+                    previous.finish(files.as_deref_mut())?;
                 }
                 self.charge_bytes(len)?;
                 continue;
@@ -278,7 +350,7 @@ impl Guard {
                     current
                         .as_mut()
                         .ok_or(Error::InvalidAttribute)?
-                        .filename(&name)?;
+                        .filename(id, name)?;
                 }
                 // Never skip a known attribute disguised by another type or level.
                 (_, 0x800f | 0x8010 | 0x9001..=0x9007, _) => return Err(Error::InvalidAttribute),
@@ -287,35 +359,36 @@ impl Guard {
             }
         }
         if let Some(last) = current {
-            last.finish()?;
+            last.finish(files)?;
         }
         Ok(())
     }
 
-    fn attachment_data(
+    fn attachment_data<'a>(
         &mut self,
-        attachment: &mut Attachment,
-        data: &[u8],
+        attachment: &mut Attachment<'a>,
+        data: &'a [u8],
         depth: usize,
     ) -> Result<(), Error> {
         // Legacy attAttachData and PR_ATTACH_DATA share a single slot.
-        if attachment.data_is_tnef.is_some() {
+        if !matches!(attachment.data, AttachmentData::Missing) {
             return Err(Error::DuplicateAttribute);
         }
-        let nested = data.starts_with(&SIGNATURE.to_le_bytes());
-        attachment.data_is_tnef = Some(nested);
-        if nested {
-            self.stream(data, depth.checked_add(1).ok_or(Error::Overflow)?)
+        attachment.data = if data.starts_with(&SIGNATURE.to_le_bytes()) {
+            self.stream(data, depth.checked_add(1).ok_or(Error::Overflow)?, None)?;
+            AttachmentData::Nested
         } else {
-            self.charge_bytes(data.len())
-        }
+            self.charge_bytes(data.len())?;
+            AttachmentData::Bytes(data)
+        };
+        Ok(())
     }
 
-    fn mapi(
+    fn mapi<'a>(
         &mut self,
-        data: &[u8],
+        data: &'a [u8],
         recipients: bool,
-        mut attachment: Option<&mut Attachment>,
+        mut attachment: Option<&mut Attachment<'a>>,
         depth: usize,
         codepage: u32,
     ) -> Result<(), Error> {
@@ -505,7 +578,7 @@ fn check_tokens(mut input: Reader<'_>, expanded: usize) -> Result<(), Error> {
     }
 }
 
-impl Attachment {
+impl Attachment<'_> {
     fn property(&mut self, id: u16, kind: u16, data: &[u8], codepage: u32) -> Result<(), Error> {
         match id {
             // Display, extension, short, long, path and transport aliases.
@@ -520,16 +593,18 @@ impl Attachment {
                         return Err(Error::UnsafeFilename);
                     }
                 } else {
-                    self.filename(&name)?;
+                    self.filename(id, name)?;
                 }
             }
+            // PR_ATTACH_ENCODING may also signal an encoded payload.
+            0x3702 if kind != BINARY || !data.is_empty() => self.plain_file = false,
             0x3705 => match (kind, Reader(data).dword()?) {
                 (3, 1) => {} // By value.
                 (3, 5) => self.expects_tnef = true,
                 _ => return Err(Error::InvalidProperty),
             },
             0x370e => {
-                let mime = text(data, kind, codepage)?;
+                let mut mime = text(data, kind, codepage)?;
                 let (top, subtype) = mime.split_once('/').ok_or(Error::InvalidProperty)?;
                 if [top, subtype].iter().any(|s| {
                     s.is_empty()
@@ -541,6 +616,13 @@ impl Attachment {
                 }
                 self.expects_tnef |= mime.eq_ignore_ascii_case("application/ms-tnef")
                     || mime.eq_ignore_ascii_case("application/x-ms-tnef");
+                // Only expose RFC 6838 restricted names as media type hints.
+                if [top, subtype].iter().all(|s| {
+                    s.len() <= 127 && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                }) {
+                    mime.make_ascii_lowercase();
+                    self.mime_type = Some(mime);
+                }
             }
             _ => {}
         }
@@ -554,18 +636,31 @@ fn text(bytes: &[u8], kind: u16, codepage: u32) -> Result<String, Error> {
         return Err(Error::UnsafeFilename);
     }
     let mut result = String::new();
+    // Leave room for a full Windows-1252 scalar at the UTF-8 byte boundary.
     result
-        .try_reserve(MAX_FILENAME_BYTES)
+        .try_reserve(MAX_FILENAME_BYTES + 3)
         .map_err(|_| Error::Allocation)?;
     match kind {
         STRING8 => {
             let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
-            if bytes.len() > MAX_FILENAME_BYTES
-                || (!bytes.is_ascii() && !matches!(codepage, 0 | 65001))
-            {
+            if bytes.len() > MAX_FILENAME_BYTES {
                 return Err(Error::UnsafeFilename);
             }
-            result.push_str(std::str::from_utf8(bytes).map_err(|_| Error::UnsafeFilename)?);
+            if codepage == 1252 {
+                let mut decoder = encoding_rs::WINDOWS_1252.new_decoder_without_bom_handling();
+                let (status, read) =
+                    decoder.decode_to_string_without_replacement(bytes, &mut result, true);
+                if status != encoding_rs::DecoderResult::InputEmpty
+                    || read != bytes.len()
+                    || result.len() > MAX_FILENAME_BYTES
+                {
+                    return Err(Error::UnsafeFilename);
+                }
+            } else if matches!(codepage, 0 | 65001) || bytes.is_ascii() {
+                result.push_str(std::str::from_utf8(bytes).map_err(|_| Error::UnsafeFilename)?);
+            } else {
+                return Err(Error::UnsafeFilename);
+            }
         }
         UNICODE => {
             let (units, tail) = bytes.as_chunks::<2>();
@@ -812,6 +907,9 @@ mod tests {
         for (kind, value) in [(0x3701_000d, object.as_slice()), (0x3701_0102, VERSION)] {
             let raw = attachment(&[(kind, value), (0x3707_001f, &wide("WINMAIL.DAT"))]);
             assert_eq!(check(&raw).unwrap().depth, 2);
+            assert!(extract_attachments(&raw, Policy::default())
+                .unwrap()
+                .is_empty());
             assert_eq!(
                 inspect(
                     &raw,
@@ -887,6 +985,99 @@ mod tests {
             check(&attachment(&[(0x3703_001e, b".VbS\0")])),
             Err(Error::UnsafeFilename)
         );
+    }
+
+    #[test]
+    fn extracts_legacy_and_mapi_files_in_order_after_checking_all_aliases() {
+        let mut raw = VERSION.to_vec();
+        attr(&mut raw, 1, 0x0006_9007, &words(&[1252, 0]));
+        start(&mut raw);
+        attr(&mut raw, 2, 0x0006_800f, b"%PDF-\0");
+        attr(&mut raw, 2, 0x0001_8010, b"caf\xe9.pdf\0");
+        attr(&mut raw, 2, 0x0006_9005, &words(&[1, 0x3705_0003, 1]));
+        start(&mut raw);
+        let properties = props(&[
+            (0x3701_0102, &[0, 255, 0]),
+            (0x3707_001e, b"price-\x80.txt\0"),
+            (0x370e_001f, &wide("Text/Plain")),
+        ]);
+        attr(&mut raw, 2, 0x0006_9005, &properties);
+        attr(&mut raw, 2, 0x0001_8010, b"SHORT.TXT\0");
+
+        assert!(check(&raw).is_ok());
+        let files = extract_attachments(&raw, Policy::default()).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].filename.as_deref(), Some("café.pdf"));
+        assert_eq!(files[0].data, b"%PDF-\0");
+        assert_eq!(files[1].filename.as_deref(), Some("price-€.txt"));
+        assert_eq!(files[1].mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(files[1].data, &[0, 255, 0]);
+
+        attr(&mut raw, 2, 0x0006_9001, b"caf\xe9.exe\0");
+        assert!(matches!(
+            extract_attachments(&raw, Policy::default()),
+            Err(Error::UnsafeFilename)
+        ));
+        *raw.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            extract_attachments(&raw, Policy::default()),
+            Err(Error::BadChecksum)
+        ));
+    }
+
+    #[test]
+    fn string8_checks_decoded_bytes_and_never_guesses_a_legacy_codepage() {
+        let mut name = vec![0x80; MAX_FILENAME_BYTES / 3];
+        assert_eq!(
+            text(&name, STRING8, 1252).unwrap().len(),
+            MAX_FILENAME_BYTES
+        );
+        name.push(b'x');
+        assert_eq!(text(&name, STRING8, 1252), Err(Error::UnsafeFilename));
+        for codepage in [0, 65001, 932] {
+            assert_eq!(
+                text(b"caf\xe9.pdf\0", STRING8, codepage),
+                Err(Error::UnsafeFilename)
+            );
+        }
+        for name in [
+            b"bad\x81.txt\0".as_slice(),
+            b"..\\caf\xe9.pdf\0",
+            b"x\0y.pdf\0",
+        ] {
+            let mut raw = VERSION.to_vec();
+            attr(&mut raw, 1, 0x0006_9007, &words(&[1252, 0]));
+            start(&mut raw);
+            attr(&mut raw, 2, 0x0001_8010, name);
+            assert_eq!(check(&raw), Err(Error::UnsafeFilename));
+        }
+    }
+
+    #[test]
+    fn extraction_excludes_containers_and_encoded_files_but_charges_their_bytes() {
+        let mut raw = nested(&nested(b"inner"));
+        start(&mut raw);
+        attr(&mut raw, 2, 0x0001_8010, b"metadata-only.txt\0");
+        start(&mut raw);
+        attr(&mut raw, 2, 0x0006_800f, b"encoded");
+        attr(&mut raw, 2, 0x0006_9005, &props(&[(0x3702_0102, b"oid")]));
+        let mut ole = [0; 14];
+        ole[0] = 2;
+        attr(&mut raw, 2, 0x0006_9002, &ole);
+        attr(&mut raw, 2, 0x0006_800f, b"object");
+        start(&mut raw);
+        attr(&mut raw, 2, 0x0006_800f, b"");
+        let files = extract_attachments(&raw, Policy::default()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].data.is_empty());
+        let policy = Policy {
+            max_expanded_bytes: check(&raw).unwrap().expanded_bytes - 1,
+            ..Policy::default()
+        };
+        assert!(matches!(
+            extract_attachments(&raw, policy),
+            Err(Error::ExpandedLimit)
+        ));
     }
 
     #[test]
