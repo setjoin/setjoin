@@ -172,6 +172,10 @@ or change to `feature.notes`.
 
 ## OneNote preflight and import plan (E11, #1114)
 
+Stage B [onenote_preflight](src/onenote_preflight.rs) requires a live owner
+grant per batch. Keep all source items on failure, including quarantined
+ordinals. Protected recovery requires the original E10 unlock epoch.
+
 `src/notebook_import_preflight.rs` adds a read-only Stage A check before
 planning a live import. Pass the verified write scope, requested destination,
 decoded inventory, current source grants and an independent lowercase SHA-256

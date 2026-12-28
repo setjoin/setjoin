@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 pub mod feature_registry;
 mod ledger;
+pub mod migration_manifest;
 pub use ledger::{
     compare_ledger, verify_generation, LedgerError, SchemaState, SCHEMA_GENERATION,
     SCHEMA_LEDGER_SQL,

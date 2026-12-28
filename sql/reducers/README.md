@@ -4,6 +4,33 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## Exchange retention, quotas and PST import V029
+
+[Scope and thresholds](../DOX.md#exchange-retention-quotas-and-pst-import-v029)
+apply to the [V029 reducers](ex13_20_21_recoverable_quotas_pst.sql).
+
+| Function | Inputs | Result and effects |
+|---|---|---|
+| `mailbox_quota_apply` | Selected mailbox, tenant or mailbox scope, warning, send and receive bytes | Fenced admin write, audit and notification |
+| `mailbox_quota_status` | Selected mailbox | Source, thresholds, usage and highest reached limit |
+| `message_tracking_append` | Mailbox, transport UUID, recipient, one-based event number, outcome and detail | Worker appends one receipt per recipient step. Replay must match. Delivery and failure are terminal |
+| `pst_import_begin` | Mailbox, PST SHA-256, ordered array of 1 to 100000 record SHA-256 values | Worker opens or resumes an immutable batch by source |
+| `pst_import_item` | Mailbox, batch UUID, one-based ordinal, extracted bytes | Worker verifies the bytes and writes an Inbox message or quarantines the record with its reason. Changed replays and gaps fail |
+| `pst_import_checkpoint` | Mailbox and batch UUID | Owner or worker reads total, checkpoint, imported, quarantined and pending |
+
+The database hashes the binary source digest followed by each ordered
+record digest to fingerprint the manifest. Hash the exact UTF-8 JSON bytes
+for each extracted record. Supply string
+fields `message_id`, `from` and `raw` (inline MIME with a newline), optional
+`subject` and `body` strings and an optional `to` array. Preserve unreadable
+records as bytes. A failed destination write rolls back the ordinal.
+
+Private functions `ex13_bound_owner` and `ex13_evidence_owner` enforce live
+binding. `ex13_hold_authority` protects hold flags. `recoverable_item_capture`
+records protected preimages. `ex13_quota_limits` resolves inheritance and
+`ex13_quota_charge` checks storage growth, send increments and daily
+rollovers with a positive send count.
+
 ## Exchange policies V028
 
 [Authorization and retry rules](../DOX.md#exchange-routing-address-books-and-journaling-v028)

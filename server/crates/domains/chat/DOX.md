@@ -97,6 +97,20 @@ Serialize dispatch with revocations. Close idle transports when their
 evicts everyone. Drop it before reloading even if the new snapshot fails.
 This stage changes no routes, feature switches or persistent state.
 
+## Channel history and case holds (G06/G21 Stage B, #1175 and #1153)
+
+[`channel_history_guard`](src/channel_history_guard.rs) filters member rows by
+original creation sequence and live session access. Only first admission
+(generation one) can include an explicit grant for earlier history. On rejoin
+rotate the membership generation and exclude the new join watermark and all
+earlier rows. Filter references, summaries and replay sources before projection.
+
+Keep one `CaseFence` per channel incarnation. Supply a fresh, authorized case
+review for the verified operator in the owner's organization. Active or unknown
+case holds block the preview. Retention never grants read access. The applying
+transaction must recheck authority, versions and protections under lock.
+This stage changes no live routes or durable state.
+
 ## History and synchronization
 
 The coordinator opts into bounded message replay with `limit` (1–64) and `maxBytes` (3–2097152) on `GET /api/chat/channels/{id}/messages/since`. The body contains an ascending prefix of visible rows. `X-Setjoin-Chat-More: 1` limits the cursor to the last returned row or the input cursor for an oversized first row. The final page carries the same-snapshot high-water mark, including guest-hidden changes. Supplying both budgets on the latest `/messages` list requests a newest-first root snapshot. Older roots outside that window remain available through ordinary history pagination. Unpaged callers retain their existing array and high-water response.

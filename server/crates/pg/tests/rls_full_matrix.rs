@@ -766,6 +766,73 @@ const PROBES: &[TableProbe] = &[
         insert_a_sql: "INSERT INTO address_book_policy_assignments (tenant_id,mailbox_id,user_id,policy_id) VALUES (900001,920002,910002,28)",
     },
     TableProbe {
+        table: "mailbox_quota_overrides",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: r#"
+            SELECT set_config('app.current_user_id','910002',true),
+                   set_config('app.current_mailbox_id','920001',true),
+                   set_config('app.current_tenant_id','900001',true);
+            INSERT INTO admin_role_groups (name,permissions)
+              VALUES ('rls-546e-quota',ARRAY['domains.write','users.create']);
+            INSERT INTO admin_role_assignments (user_id,role_group_id,granted_by)
+              SELECT 910002,id,910001 FROM admin_role_groups WHERE name='rls-546e-quota';
+            SELECT mailbox_quota_apply(920001,'tenant',1000000,2000000,3000000);
+            SELECT mailbox_quota_apply(920001,'mailbox',1100000,2200000,3300000);
+            DELETE FROM admin_role_groups WHERE name='rls-546e-quota';
+            UPDATE messages SET held=true WHERE mailbox_id=920001 AND id=930003;
+            UPDATE messages SET subject='Edited under hold' WHERE mailbox_id=920001 AND id=930003;
+            UPDATE messages SET held=false WHERE mailbox_id=920001 AND id=930003;
+        "#,
+        where_a: "tenant_id=900001 AND mailbox_id=920001 AND user_id=910001",
+        update_set: "issue_warning=1",
+        insert_a_sql: "INSERT INTO mailbox_quota_overrides VALUES (900001,920002,910002,10,20,30)",
+    },
+    TableProbe {
+        table: "message_tracking_events",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: r#"
+            SELECT set_config('app.current_user_id','910001',true),
+                   set_config('app.current_mailbox_id','920001',true),
+                   set_config('app.current_tenant_id','900001',true);
+            SELECT message_tracking_append(920001,'91000100-0000-4000-8000-000000000029',
+                                            'to@example.test',1,'receive');
+        "#,
+        where_a: "tenant_id=900001 AND mailbox_id=920001 AND user_id=910001 AND outcome='receive'",
+        update_set: "outcome='fail'",
+        insert_a_sql: "INSERT INTO message_tracking_events VALUES (900001,920001,910001,'91000100-0000-4000-8000-000000000029','to@example.test',2,'deliver','')",
+    },
+    TableProbe {
+        table: "pst_import_batches",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: r#"
+            SELECT set_config('app.current_user_id','910001',true),
+                   set_config('app.current_mailbox_id','920001',true),
+                   set_config('app.current_tenant_id','900001',true);
+            SELECT pst_import_begin(920001,sha256('matrix.pst'),ARRAY[sha256('broken'),sha256('later')]);
+        "#,
+        where_a: "tenant_id=900001 AND mailbox_id=920001 AND user_id=910001 AND source_sha256=sha256('matrix.pst')",
+        update_set: "source_sha256=sha256('another.pst')",
+        insert_a_sql: "INSERT INTO pst_import_batches (tenant_id,mailbox_id,user_id,source_sha256,item_sha256) VALUES (900001,920001,910001,sha256('another.pst'),ARRAY[sha256('item')])",
+    },
+    TableProbe {
+        table: "pst_import_items",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: r#"
+            SELECT set_config('app.current_user_id','910001',true),
+                   set_config('app.current_mailbox_id','920001',true),
+                   set_config('app.current_tenant_id','900001',true);
+            SELECT pst_import_item(920001,batch_id,1,'broken') FROM pst_import_batches
+              WHERE tenant_id=900001 AND mailbox_id=920001 AND user_id=910001 AND source_sha256=sha256('matrix.pst');
+        "#,
+        where_a: "tenant_id=900001 AND mailbox_id=920001 AND user_id=910001 AND ordinal=1 AND quarantine_reason='invalid_item'",
+        update_set: "ordinal=2",
+        insert_a_sql: "INSERT INTO pst_import_items (tenant_id,mailbox_id,user_id,batch_id,ordinal,actual_sha256,quarantine_reason,quarantined_item) SELECT tenant_id,mailbox_id,user_id,batch_id,2,sha256('later'),'invalid_item','later' FROM pst_import_batches WHERE mailbox_id=920001 AND tenant_id=900001 AND user_id=910001",
+    },
+    TableProbe {
         table: "mapi_ics_watermarks",
         class: ManifestClass::MailboxScoped,
         guc_mode: GucMode::BothRequired,
@@ -2831,10 +2898,16 @@ async fn cleanup_fixtures(owner: &Client) {
                    WHERE d.tenant_id = 900001 AND e.tenant_id = d.tenant_id AND e.incident_id = d.incident_id \
                      AND e.transport_id = '91000100-0000-4000-8000-000000000028'; \
                  DELETE FROM public.journaling_envelopes WHERE tenant_id = 900001 AND transport_id = '91000100-0000-4000-8000-000000000028'; \
+                 DELETE FROM public.pst_import_items WHERE tenant_id=900001 AND mailbox_id=920001 AND user_id=910001; \
+                 DELETE FROM public.pst_import_batches WHERE tenant_id=900001 AND mailbox_id=920001 AND user_id=910001; \
+                 DELETE FROM public.message_tracking_events WHERE tenant_id=900001 AND mailbox_id=920001 AND user_id=910001; \
+                 DELETE FROM public.recoverable_item_versions WHERE tenant_id=900001 AND mailbox_id=920001 AND message_id=930003; \
                  SELECT pg_advisory_xact_lock('public.admin_audit_log'::regclass::int, 0); \
-                 DELETE FROM public.admin_audit_log WHERE user_id = 910002 AND target_id = 900001 AND action LIKE 'exchange.%' \
+                 DELETE FROM public.admin_audit_log WHERE (action LIKE 'exchange.%' AND ((user_id = 910002 AND target_id = 900001) \
+                       OR (user_id IS NULL AND target_type = 'mailbox' AND target_id = 920001))) \
                    AND id > COALESCE((SELECT max(id) FROM public.admin_audit_log \
-                     WHERE (user_id = 910002 AND target_id = 900001 AND action LIKE 'exchange.%') IS NOT TRUE), 0); \
+                     WHERE ((action LIKE 'exchange.%' AND ((user_id = 910002 AND target_id = 900001) \
+                       OR (user_id IS NULL AND target_type = 'mailbox' AND target_id = 920001)))) IS NOT TRUE), 0); \
                  DELETE FROM public.mailbox_audit_log WHERE mailbox_id IN (920001, 920002, 920003); \
                  DELETE FROM public.drive_audit_log WHERE space_id = 930100; \
                  DELETE FROM public.agent_audit_log WHERE user_id IN (910001, 910002); \
@@ -2871,6 +2944,7 @@ async fn cleanup_fixtures(owner: &Client) {
     }
     for stmt in [
         "DELETE FROM public.notify_intents WHERE channel = 'exchange:900001'",
+        "DELETE FROM public.tenant_quota_defaults WHERE tenant_id = 900001",
         "DELETE FROM public.journaling_rules WHERE tenant_id = 900001 AND rule_id = 28",
         "DELETE FROM public.address_book_policies WHERE tenant_id = 900001 AND policy_id = 28",
         "DELETE FROM public.address_book_lists WHERE tenant_id = 900001 AND list_id BETWEEN 1 AND 4",
@@ -2993,13 +3067,14 @@ async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
             _ => {}
         }
     }
-    assert_eq!((mailbox_count, user_count, PROBES.len()), (65, 140, 205));
     for (table, _) in PRIVATE_EXCHANGE_TABLES {
         let spec = tables_obj[table].as_obj().expect("Exchange table");
         assert_eq!(spec["rls_posture"].as_str(), Some("enforced"));
         assert_eq!(spec["tenant_column"].as_str(), Some("tenant_id"));
         let class = match table {
-            "journaling_envelopes" | "journaling_dead_letter" => "system_only",
+            "journaling_envelopes" | "journaling_dead_letter" | "recoverable_item_versions" => {
+                "system_only"
+            }
             _ => "org_global",
         };
         assert_eq!(spec["security_class"].as_str(), Some(class));
@@ -3012,7 +3087,7 @@ async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
         .iter()
         .filter(|p| p.class == ManifestClass::UserScoped)
         .count();
-    let expected_total = PROBES.len();
+    let expected_total = mailbox_count + user_count;
     assert!(
         expected_mailbox_count > 0 && expected_user_count > 0,
         "inventory must include both mailbox_scoped and user_scoped probes"
@@ -3059,7 +3134,7 @@ async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), expected_total);
+    assert_eq!(probe_set.len(), expected_total);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
@@ -3226,7 +3301,7 @@ async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
 
 // The manifest classifies tenant policy as org_global and confidential reports
 // as system_only. Neither class admits even the target mailbox owner directly.
-const PRIVATE_EXCHANGE_TABLES: [(&str, i64); 7] = [
+const PRIVATE_EXCHANGE_TABLES: [(&str, i64); 9] = [
     ("coexistence_connectors", 1),
     ("accepted_domains", 1),
     ("address_book_lists", 4),
@@ -3234,6 +3309,8 @@ const PRIVATE_EXCHANGE_TABLES: [(&str, i64); 7] = [
     ("journaling_rules", 1),
     ("journaling_envelopes", 1),
     ("journaling_dead_letter", 1),
+    ("tenant_quota_defaults", 1),
+    ("recoverable_item_versions", 1),
 ];
 
 async fn check_private_exchange_tables(owner: &Client, app: &Client) {
@@ -3624,6 +3701,30 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     "[{}] (USER_A, MAILBOX_A) must see Tenant A row",
                     probe.table
                 );
+                if probe.table == "mailbox_quota_overrides" {
+                    let limit: i64 = app
+                        .query_one(
+                            "SELECT prohibit_send FROM mailbox_quota_status(920001)",
+                            &[],
+                        )
+                        .await
+                        .expect("owner resolves the effective quota")
+                        .get(0);
+                    assert_eq!(limit, 2_200_000);
+                }
+                if probe.table == "pst_import_items" {
+                    let counts: Vec<i32> = app
+                        .query_one(
+                            "SELECT ARRAY[c.total,c.checkpoint,c.imported,c.quarantined,c.pending] \
+                             FROM pst_import_batches b CROSS JOIN LATERAL pst_import_checkpoint(920001,b.batch_id) c \
+                             WHERE b.mailbox_id=920001 AND b.user_id=910001 AND b.tenant_id=900001",
+                            &[],
+                        )
+                        .await
+                        .expect("owner reads the quarantined prefix and outstanding count")
+                        .get(0);
+                    assert_eq!(counts, [2, 1, 0, 1, 1]);
+                }
                 if probe.table == "address_book_policy_assignments" {
                     let id: i64 = app
                         .query_one(
@@ -3641,6 +3742,10 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                         | "mapi_ics_conflicts"
                         | "eas_device_partnerships"
                         | "address_book_policy_assignments"
+                        | "mailbox_quota_overrides"
+                        | "message_tracking_events"
+                        | "pst_import_batches"
+                        | "pst_import_items"
                 ) {
                     let ctx = "Exchange owner";
                     assert_update_denied(app, probe, ctx).await;
@@ -3655,7 +3760,7 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                         .expect("inspect Exchange grants")
                         .get(0);
                     assert!(!writable, "{} must be read-only", probe.table);
-                    for tenant in ["900002", ""] {
+                    for tenant in ["900002", "", "0", "-1"] {
                         app.execute(
                             "SELECT set_config('app.current_tenant_id', $1, true)",
                             &[&tenant],

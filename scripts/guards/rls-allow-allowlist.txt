@@ -257,3 +257,9 @@ address_book_policy_assignments	COVERED	ex13_17_18_19_routing_abp_journal.pg	adm
 journaling_rules	COVERED	ex13_17_18_19_routing_abp_journal.pg	admin installs fail closed journal rule	V028 verifies the authorized writer under FORCE RLS.
 journaling_envelopes	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker persists exact journal envelope	V028 verifies the authorized writer under FORCE RLS.
 journaling_dead_letter	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker appends first deferred attempt	V028 verifies the authorized writer under FORCE RLS.
+recoverable_item_versions	COVERED	ex13_20_21_recoverable_quotas_pst.pg	held original and modified versions survive deletion	V029 verifies authorized operations under FORCE RLS.
+tenant_quota_defaults	COVERED	ex13_20_21_recoverable_quotas_pst.pg	admin sets tenant quota defaults	V029 verifies authorized operations under FORCE RLS.
+mailbox_quota_overrides	COVERED	ex13_20_21_recoverable_quotas_pst.pg	admin sets mailbox quota overrides	V029 verifies authorized operations under FORCE RLS.
+message_tracking_events	COVERED	ex13_20_21_recoverable_quotas_pst.pg	owner sees each recipient history exactly once	V029 verifies authorized operations under FORCE RLS.
+pst_import_batches	COVERED	ex13_20_21_recoverable_quotas_pst.pg	resume immutable PST manifest	V029 verifies authorized operations under FORCE RLS.
+pst_import_items	COVERED	ex13_20_21_recoverable_quotas_pst.pg	owner reconciles imported and quarantined PST items	V029 verifies authorized operations under FORCE RLS.

@@ -92,7 +92,7 @@ export function visibleRows(rows: readonly FamilyRow[], names: FamilyNames, view
 
 	return matching.sort((a, b) => {
 		const byId = a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-		let order = 0;
+		let order: number;
 		if (sort === 'id') order = byId;
 		else if (sort === 'status') order = statuses.indexOf(a.status) - statuses.indexOf(b.status);
 		else {

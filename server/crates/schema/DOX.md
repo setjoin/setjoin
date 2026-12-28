@@ -20,6 +20,13 @@ ascending prefix of that catalog. The shared ledger query also reads the
 DDL-owner comment `setjoin.schema.v1.771` on `public.schema_migrations`.
 Database admission rejects a missing or incompatible comment.
 
+The [Stage B manifest guard](src/migration_manifest.rs) checks a proposed
+history against an independently pinned, nonempty prefix. Both must match the
+current tenant, owner, authorization generation and schema marker. Versions
+start at one with no gaps, and positive Unix microsecond timestamps strictly
+increase. Names must be nonblank. The guard checks SHA-256 spelling and
+preserves pinned entries exactly. The host still verifies the SQL bytes.
+
 The crate opens no database connections. The CLI applies pending migrations
 through `setjoin-pg` and the server checks the compiled version before binding.
 Installers and disposable database builders load all `sql/reducers/*.sql` with

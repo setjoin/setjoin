@@ -18,6 +18,7 @@ pub mod failure;
 pub mod http;
 pub mod http_blob;
 pub mod identity;
+pub mod jmap_batch_limits_guard;
 pub mod jmap_blob_copy_cap_guard;
 pub mod jmap_blob_copy_quota_guard;
 pub mod jmap_email_destroy_hold_guard;

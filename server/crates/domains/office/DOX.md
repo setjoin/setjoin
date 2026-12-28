@@ -151,6 +151,22 @@ durable enforcement. No route or storage write is enabled.
 
 ## [Mail merge generation plan (B10 #1131)](OFFICE.md#mail-merge-generation-plan-b10-1131)
 
+## Mail merge draft batches (B09–B12 Stage B, #1026, #1131, #1160, #1172)
+
+Keep one [`BatchGuard`](src/docx_mail_merge_batch.rs) per merge generation.
+Supply the trusted B09 grant, B10 generation seal and B11 context. The
+preview revision and batch version must advance together on every edit.
+The entire ordered batch must match the preview and fit the inclusive
+tenant cap of 1–1,000 recipients. B11 requires sender permission and owner
+confirmation, followed by the designated reviewer for dual review.
+
+Resolve live access on every operation. Only the owner can read drafts,
+pause, resume and acknowledge. Deduplicate each draft by its full cursor.
+Pause preserves an outstanding cursor. Only acknowledgement advances it.
+Revocation or a changed grant permanently halts the guard. Reconcile any
+outstanding work before restarting. State is in memory only. No mail is
+sent and no draft is persisted.
+
 ## [XLSX CUBE verification (X29 Stage A, #1103)](OFFICE.md#xlsx-cube-verification-x29-stage-a-1103)
 
 ## [XLSX database functions (X26 Stage A, #1100)](OFFICE.md#xlsx-database-functions-x26-stage-a-1100)

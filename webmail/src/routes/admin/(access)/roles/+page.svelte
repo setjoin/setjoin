@@ -388,7 +388,7 @@
 	.sj-role-info, .sj-cat-chips {
 		white-space: normal;
 		overflow-wrap: anywhere;
-		width: clamp(12rem, 20vw, 20rem);
+		width: clamp(calc(var(--space-16) * 3), 20vw, calc(var(--space-16) * 5));
 	}
 	.sj-admin-page {
 		min-width: 0;

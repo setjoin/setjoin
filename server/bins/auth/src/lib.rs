@@ -17,6 +17,7 @@ mod recovery;
 mod revocations;
 mod rp;
 mod saml;
+pub mod token_fence;
 mod totp;
 mod webauthn;
 #[cfg(feature = "in-process-authority")]

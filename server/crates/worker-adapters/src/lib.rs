@@ -31,6 +31,7 @@ pub mod switch_observer;
 pub mod tls_rpt;
 pub mod user_risk_worker;
 pub mod webhook;
+pub mod worker_idempotency;
 pub mod workers;
 
 /// Retry a complete maintenance transaction only after a definite serialization

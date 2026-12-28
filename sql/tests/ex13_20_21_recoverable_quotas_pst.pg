@@ -1,0 +1,234 @@
+-- EX13-20/21. Run after role replay and the shared test fixtures.
+BEGIN;
+SELECT plan(68);
+SELECT mk_account('ex29-owner') AS a, mk_account('ex29-admin') AS b \gset
+SELECT user_id AS ua,domain_id AS tenant FROM account_scope(:a) \gset
+SELECT user_id AS ub FROM account_scope(:b) \gset
+INSERT INTO domains(name) VALUES ('other29.test') RETURNING id AS other \gset
+INSERT INTO admin_role_groups(name,permissions) VALUES ('Quota V029',ARRAY['domains.write','users.create'])
+  RETURNING id AS grp \gset
+INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES ('Scoped V029',ARRAY['users.read'],:tenant)
+  RETURNING id AS restricted \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by)
+  VALUES (:ub,:grp,:ua),(:ub,:restricted,:ua);
+
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+  AND relname IN ('recoverable_item_versions','tenant_quota_defaults','mailbox_quota_overrides',
+                  'message_tracking_events','pst_import_batches','pst_import_items')
+  AND relrowsecurity AND relforcerowsecurity
+  AND NOT has_table_privilege('setjoin_app',oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+  AND NOT has_table_privilege('public',oid,'SELECT,INSERT,UPDATE,DELETE')
+  AND NOT pg_has_role('setjoin_app',relowner,'MEMBER')),6::bigint,'six FORCE tables after role replay');
+SELECT ok(NOT has_function_privilege('setjoin_app','pst_import_begin(bigint,bytea,bytea[])','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','pst_import_item(bigint,uuid,integer,bytea)','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','message_tracking_append(bigint,uuid,text,integer,text,text)','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','ex13_bound_owner(bigint,text)','EXECUTE'),
+  'only trusted workers can submit evidence');
+SELECT set_config('app.current_user_id',:ub::text,true),set_config('app.current_mailbox_id',:a::text,true),
+       set_config('app.current_tenant_id',:tenant::text,true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT mailbox_quota_apply(%s,'tenant',100,200,300)$$,:a),
+  '42501','Unrestricted Exchange authority required','mixed roles veto tenant defaults');
+SELECT throws_ok(format($$SELECT mailbox_quota_apply(%s,'mailbox',100,200,300)$$,:a),
+  '42501','Unrestricted Exchange authority required','mixed roles veto mailbox overrides');
+RESET ROLE;
+UPDATE admin_role_assignments SET expires_at=now()-interval '1 day' WHERE role_group_id=:restricted;
+SET LOCAL ROLE setjoin_app;
+SELECT lives_ok(format($$SELECT mailbox_quota_apply(%s,'tenant',100,200,300)$$,:a),
+  'admin sets tenant quota defaults');
+SELECT throws_ok(format($$SELECT mailbox_quota_apply(%s,'mailbox',100,NULL,300)$$,:a),
+  '23514',NULL,'partial overrides cannot silently inherit');
+SELECT throws_ok(format($$SELECT mailbox_quota_apply(%s,'mailbox',100,100,300)$$,:a),
+  '23514',NULL,'thresholds must increase strictly');
+SELECT lives_ok(format($$SELECT mailbox_quota_apply(%s,'mailbox',10,20,30)$$,:a),
+  'admin sets mailbox quota overrides');
+SELECT set_config('app.current_user_id',:ua::text,true);
+SELECT is((SELECT prohibit_send FROM mailbox_quota_status(:a)),20::bigint,'owner resolves override');
+SELECT throws_ok(format($$SELECT mailbox_quota_apply(%s,'mailbox',NULL,NULL,NULL)$$,:a),
+  '42501',NULL,'owner cannot reset quotas without an assignment');
+RESET ROLE;
+SELECT ok(position('admin_authority_fence()' IN pg_get_functiondef(
+  'mailbox_quota_apply(bigint,text,bigint,bigint,bigint)'::regprocedure)) > 0,'quota writer takes admin_authority_fence()');
+UPDATE mailboxes SET used_bytes=10 WHERE id=:a;
+SELECT is((SELECT status FROM mailbox_quota_status(:a)),'IssueWarning','warning starts at equality');
+UPDATE mailboxes SET sending_sent_today=2,sending_quota_reset_at=current_date - 1,used_bytes=19 WHERE id=:a;
+UPDATE mailboxes SET used_bytes=20 WHERE id=:a;
+SELECT is((SELECT status FROM mailbox_quota_status(:a)),'ProhibitSend','second threshold still permits receipt');
+SELECT throws_ok(format('UPDATE mailboxes SET sending_sent_today=sending_sent_today+1 WHERE id=%s',:a),
+  'BZ001','ProhibitSend','submit blocked at send boundary');
+SELECT throws_ok(format('UPDATE mailboxes SET sending_sent_today=1,sending_quota_reset_at=current_date WHERE id=%s',:a),
+  'BZ001','ProhibitSend','first send of the new day is blocked even when the count falls');
+SELECT throws_ok(format('UPDATE mailboxes SET sending_quota_reset_at=current_date WHERE id=%s',:a),
+  'BZ001','ProhibitSend','advancing only the date with a positive count is blocked');
+SELECT lives_ok(format('UPDATE mailboxes SET sending_sent_today=0,sending_quota_reset_at=current_date WHERE id=%s',:a),
+  'daily reset to zero remains possible at ProhibitSend');
+SELECT throws_ok(format('UPDATE mailboxes SET used_bytes=30 WHERE id=%s',:a),
+  'BZ001','ProhibitSendReceive','projected receive boundary blocked');
+SELECT set_config('app.current_user_id',:ub::text,true);
+SET LOCAL ROLE setjoin_app;
+SELECT mailbox_quota_apply(:a,'mailbox',1,2,3);
+SELECT set_config('app.current_user_id',:ua::text,true);
+SELECT is((SELECT status FROM mailbox_quota_status(:a)),'ProhibitSendReceive','administrator can lower below usage');
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT mailbox_quota_apply(:a,'mailbox',NULL,NULL,NULL);
+SELECT mailbox_quota_apply(:a,'tenant',10000,20000,30000);
+SELECT set_config('app.current_user_id',:ua::text,true);
+SELECT is((SELECT prohibit_send_receive FROM mailbox_quota_status(:a) WHERE source='tenant'),
+  30000::bigint,'reset follows subsequent tenant changes');
+RESET ROLE;
+UPDATE mailboxes SET used_bytes=0,litigation_hold=true WHERE id=:a;
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,subject,body_text,thread_id,raw_ref)
+  VALUES (:a,get_tag_id('Inbox',:a),'<held@example.test>','from@example.test','v1','original','ex29',repeat('f',64))
+  RETURNING id AS mid \gset
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('UPDATE mailboxes SET litigation_hold=false WHERE id=%s',:a),
+  '42501',NULL,'application cannot clear mailbox hold');
+UPDATE messages SET subject='v2',body_text='edited',raw_ref='inline' WHERE mailbox_id=:a AND id=:mid;
+UPDATE messages SET is_deleted=true,deleted_at=now() WHERE mailbox_id=:a AND id=:mid;
+SELECT throws_ok(format('DELETE FROM messages WHERE mailbox_id=%s AND id=%s',:a,:mid),
+  'BZ015',NULL,'mailbox hold prevents hard purge even without the item bit');
+RESET ROLE;
+SELECT is((SELECT array_agg(folder || ':' || (snapshot->>'body_text') ORDER BY version_id)
+  FROM recoverable_item_versions WHERE mailbox_id=:a AND tenant_id=:tenant AND user_id=:ua AND message_id=:mid),
+  ARRAY['Versions:original','Deletions:edited'],'held original and modified versions survive deletion');
+SELECT ok(blob_has_live_reference(repeat('f',64)) AND
+  'recoverable_item_versions.raw_ref'=ANY(blob_gc_live_sources(repeat('f',64))),'held MIME remains a GC root');
+SELECT encode(sha256('ex29-attachment'),'hex') AS attachment \gset
+INSERT INTO public.blobs (sha256,minio_ref,size_bytes,content_type)
+  VALUES (:'attachment',:'attachment',15,'text/plain');
+INSERT INTO public.message_attachments (message_id,received_at,blob_sha256,filename,content_type,size_bytes)
+  SELECT id,received_at,:'attachment','original.txt','text/plain',15 FROM public.messages
+  WHERE mailbox_id=:a AND id=:mid;
+DELETE FROM public.message_attachments WHERE message_id=:mid AND blob_sha256=:'attachment';
+SELECT ok(blob_has_live_reference(:'attachment') AND EXISTS (
+  SELECT 1 FROM public.blob_live_catalog() WHERE sha256=:'attachment'),
+  'removing a held attachment keeps its object live for both GC and backup');
+UPDATE messages SET is_deleted=false,deleted_at=NULL WHERE mailbox_id=:a AND id=:mid;
+UPDATE mailboxes SET litigation_hold=false WHERE id=:a;
+UPDATE messages SET held=true WHERE mailbox_id=:a AND id=:mid;
+UPDATE messages SET body_text='third' WHERE mailbox_id=:a AND id=:mid;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('UPDATE messages SET held=false WHERE id=%s AND mailbox_id=%s',:mid,:a),
+  '42501',NULL,'application cannot clear item hold');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM recoverable_item_versions WHERE mailbox_id=:a AND message_id=:mid),
+  5::bigint,'restore and item-only hold preserve both preimages');
+SELECT throws_ok(format('DELETE FROM recoverable_item_versions WHERE mailbox_id=%s',:a),
+  'BZ017',NULL,'history cannot be purged directly');
+
+SELECT gen_random_uuid() AS transport \gset
+SET LOCAL ROLE setjoin_worker;
+-- Leave only the worker-created retention tag protecting this message.
+UPDATE messages SET held=false WHERE mailbox_id=:a AND id=:mid RETURNING received_at AS held_at \gset
+INSERT INTO retention_policies(name,domain_id,action) VALUES ('V029 hold',:tenant,'hold')
+  RETURNING id AS policy \gset
+INSERT INTO message_retention_tags(message_id,received_at,policy_id,expires_at)
+  VALUES (:mid,:'held_at',:policy,now() - interval '1 day');
+
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'a@example.test',1,'receive')$$,:b,:'transport'),
+  '42501',NULL,'worker cannot substitute an unselected mailbox');
+SELECT message_tracking_append(:a,:'transport','a@example.test',1,'receive');
+SELECT message_tracking_append(:a,:'transport','a@example.test',2,'expand');
+SELECT message_tracking_append(:a,:'transport','a@example.test',3,'redirect','next@example.test');
+SELECT message_tracking_append(:a,:'transport','a@example.test',4,'retry','temporary');
+SELECT message_tracking_append(:a,:'transport','a@example.test',5,'deliver');
+SELECT message_tracking_append(:a,:'transport','b@example.test',1,'submit');
+SELECT message_tracking_append(:a,:'transport','b@example.test',2,'fail','permanent');
+SELECT message_tracking_append(:a,:'transport','b@example.test',2,'fail','permanent');
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'b@example.test',2,'deliver')$$,:a,:'transport'),
+  '23505',NULL,'conflicting retry rejected');
+SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'a@example.test',6,'retry')$$,:a,:'transport'),
+  '22023',NULL,'no retry follows terminal delivery');
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT ok(NOT has_table_privilege('setjoin_app','public.retention_policies','INSERT,UPDATE,DELETE,TRUNCATE')
+  AND NOT has_table_privilege('setjoin_app','public.message_retention_tags','INSERT,UPDATE,DELETE,TRUNCATE'),
+  'application has no retention write privileges after role replay');
+SELECT throws_ok(format($$INSERT INTO retention_policies(name,domain_id,action) VALUES ('V029 app',%s,'hold')$$,:tenant),
+  '42501',NULL,'application cannot insert retention policies');
+SELECT throws_ok(format($$UPDATE retention_policies SET action='delete' WHERE id=%s AND domain_id=%s$$,:policy,:tenant),
+  '42501',NULL,'application cannot weaken retention policies');
+SELECT throws_ok(format('DELETE FROM retention_policies WHERE id=%s AND domain_id=%s',:policy,:tenant),
+  '42501',NULL,'application cannot delete retention policies');
+SELECT throws_ok(format('INSERT INTO message_retention_tags(message_id,received_at,policy_id) VALUES (%s,%L,%s)',
+  :mid,:'held_at',:policy),'42501',NULL,'application cannot insert retention tags');
+SELECT throws_ok(format('UPDATE message_retention_tags SET expires_at=now() WHERE message_id=%s AND received_at=%L',
+  :mid,:'held_at'),'42501',NULL,'application cannot expire retention tags');
+SELECT throws_ok(format('DELETE FROM message_retention_tags WHERE message_id=%s AND received_at=%L',:mid,:'held_at'),
+  '42501',NULL,'application cannot delete retention tags');
+SELECT throws_ok(format('DELETE FROM messages WHERE mailbox_id=%s AND id=%s',:a,:mid),
+  'BZ015',NULL,'worker hold policy prevents hard purge even after tag expiry');
+SELECT is((SELECT array_agg(outcome ORDER BY recipient,event_no) FROM message_tracking_events
+  WHERE mailbox_id=:a AND transport_id=:'transport'),
+  ARRAY['receive','expand','redirect','retry','deliver','submit','fail'],'owner sees each recipient history exactly once');
+RESET ROLE;
+
+SELECT encode(convert_to(jsonb_build_object('message_id','<first@example.test>','from','from@example.test',
+  'subject','one','body','first','raw',E'From: from@example.test\r\n\r\nfirst')::text,'UTF8'),'hex') AS first_item,
+  encode(convert_to(jsonb_build_object('message_id','<last@example.test>','from','from@example.test',
+  'subject','two','body','last','raw',E'From: from@example.test\r\n\r\nlast')::text,'UTF8'),'hex') AS last_item \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($$SELECT pst_import_begin(%s,sha256('bad'),ARRAY['x'::bytea])$$,:a),
+  '22023',NULL,'short item digests rejected');
+SELECT pst_import_begin(:a,sha256('source'),ARRAY[sha256(decode(:'first_item','hex')),sha256('expected'),
+  sha256('broken'),sha256(decode(:'last_item','hex'))]) AS batch \gset
+SELECT is((SELECT manifest_sha256 FROM pst_import_batches WHERE mailbox_id=:a AND batch_id=:'batch'),
+  sha256(sha256('source') || sha256(decode(:'first_item','hex')) || sha256('expected') ||
+    sha256('broken') || sha256(decode(:'last_item','hex'))),'manifest fingerprint binds the source and records in order');
+SELECT throws_ok(format($$SELECT pst_import_begin(%s,'short',ARRAY[sha256('record')])$$,:a),
+  '23514',NULL,'source digest requires exactly 32 bytes');
+SELECT throws_ok(format($$SELECT pst_import_begin(%s,sha256('source'),ARRAY[sha256('other')])$$,:a),
+  '23505',NULL,'changed manifest cannot replace source');
+SELECT throws_ok(format($$SELECT pst_import_item(%s,%L,2,'bad')$$,:a,:'batch'),
+  '22023',NULL,'cannot skip an unprocessed ordinal');
+RESET ROLE;
+SELECT throws_ok(format('UPDATE pst_import_batches SET source_sha256=sha256(''rewrite'') WHERE mailbox_id=%s',:a),
+  'BZ017',NULL,'append-only trigger protects manifest from privileged changes');
+SET LOCAL ROLE setjoin_worker;
+SELECT (pst_import_item(:a,:'batch',1,decode(:'first_item','hex'))).message_id AS imported_id \gset
+SELECT is((pst_import_item(:a,:'batch',2,'bad')).quarantine_reason,'digest_mismatch','quarantine digest mismatch');
+SELECT is((pst_import_item(:a,:'batch',3,'broken')).quarantine_reason,'invalid_item','quarantine malformed record');
+SELECT is(pst_import_begin(:a,sha256('source'),ARRAY[sha256(decode(:'first_item','hex')),sha256('expected'),
+  sha256('broken'),sha256(decode(:'last_item','hex'))]),:'batch'::uuid,'resume immutable PST manifest');
+SELECT is((pst_import_item(:a,:'batch',1,decode(:'first_item','hex'))).message_id,:imported_id::bigint,
+  'replaying a committed ordinal returns the original destination');
+SELECT throws_ok(format($$SELECT pst_import_item(%s,%L,1,'changed')$$,:a,:'batch'),
+  '23505',NULL,'changed replay is not silently accepted');
+SAVEPOINT interrupted;
+SELECT pst_import_item(:a,:'batch',4,decode(:'last_item','hex'));
+ROLLBACK TO interrupted;
+SELECT is((SELECT ARRAY[checkpoint,imported,quarantined,pending] FROM pst_import_checkpoint(:a,:'batch')),
+  ARRAY[3,1,2,1],'interruption rolls back destination and checkpoint');
+SELECT pst_import_item(:a,:'batch',4,decode(:'last_item','hex'));
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT ARRAY[total,checkpoint,imported,quarantined,pending] FROM pst_import_checkpoint(:a,:'batch')),
+  ARRAY[4,4,2,2,0],'owner reconciles imported and quarantined PST items');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:a AND message_id IN
+  ('<first@example.test>','<last@example.test>')),2::bigint,'valid records imported exactly once across corruption');
+SELECT is((SELECT count(*) FROM pst_import_items WHERE batch_id=:'batch' AND quarantine_reason IS NOT NULL
+  AND actual_sha256=sha256(quarantined_item)),2::bigint,'both quarantine payloads retained with measured integrity');
+SELECT throws_ok(format('UPDATE pst_import_batches SET source_sha256=sha256(''rewrite'') WHERE mailbox_id=%s',:a),
+  '42501',NULL,'manifest immutable to application');
+SELECT set_config('app.current_mailbox_id',:b::text,true),set_config('app.current_user_id',:ub::text,true);
+SELECT is((SELECT count(*) FROM pst_import_items WHERE batch_id=:'batch'),0::bigint,'same tenant different account denied');
+SELECT set_config('app.current_mailbox_id',:a::text,true),set_config('app.current_user_id',:ua::text,true),
+       set_config('app.current_tenant_id',:other::text,true);
+SELECT throws_ok('SELECT * FROM recoverable_item_versions','42501',NULL,'foreign tenant cannot read recoverable versions');
+SELECT throws_ok('SELECT * FROM tenant_quota_defaults','42501',NULL,'foreign tenant cannot read tenant defaults');
+SELECT is((SELECT count(*) FROM mailbox_quota_overrides WHERE mailbox_id=:a),0::bigint,'foreign tenant cannot read quota overrides');
+SELECT is((SELECT count(*) FROM message_tracking_events WHERE mailbox_id=:a),0::bigint,'foreign tenant cannot read tracking');
+SELECT is((SELECT count(*) FROM pst_import_batches WHERE mailbox_id=:a),0::bigint,'foreign tenant cannot read PST manifest');
+SELECT is((SELECT count(*) FROM pst_import_items WHERE mailbox_id=:a),0::bigint,'foreign tenant cannot read PST items');
+SELECT throws_ok(format('SELECT * FROM pst_import_checkpoint(%s,%L)',:a,:'batch'),'42501',NULL,'checkpoint rejects wrong tenant');
+SELECT set_config('app.current_tenant_id',:tenant::text,true),set_config('app.current_user_id','0',true);
+SELECT throws_ok(format('SELECT * FROM mailbox_quota_status(%s)',:a),'42501',NULL,'zero principal rejected');
+SELECT set_config('app.current_user_id',:ua::text,true),set_config('app.current_mailbox_id','-1',true);
+SELECT throws_ok('SELECT * FROM mailbox_quota_status(-1)','42501',NULL,'negative mailbox rejected');
+SELECT set_config('app.current_mailbox_id',:a::text,true),set_config('app.current_tenant_id','',true);
+SELECT throws_ok(format('SELECT * FROM mailbox_quota_status(%s)',:a),'42501',NULL,'missing tenant rejected');
+RESET ROLE;
+SELECT ok(EXISTS (SELECT 1 FROM admin_audit_log WHERE target_id=:tenant AND user_id=:ub
+  AND action='exchange.mailbox_quota_overrides'),'quota change enters chained audit');
+SELECT * FROM finish();
+ROLLBACK;

@@ -3,6 +3,7 @@ pub mod db;
 pub mod device_code_poll_cap_guard;
 pub mod discover;
 pub mod error;
+pub mod federation_allowlist_guard;
 pub mod flags;
 pub mod log;
 pub mod oauth_client_assert_jti_guard;
