@@ -81,7 +81,7 @@ async function admitted(target = store) {
 const vendor = 'urn:setjoin:params:jmap:mail';
 const submission = 'urn:ietf:params:jmap:submission';
 
-function delegated(grants = ['full_access']): JmapAccount {
+function delegated(grants = ['full_access', 'send_as']): JmapAccount {
 	return {
 		name: 'shared', isPersonal: false, isReadOnly: !grants.includes('full_access'),
 		accountCapabilities: { [mail]: {}, [vendor]: { delegateGrants: grants }, [submission]: {} }
@@ -98,6 +98,22 @@ async function withDelegates(response: JmapSession, registration = discovery()) 
 }
 
 describe('delegated offline mail admission', () => {
+	it('allows full-access edits but requires a separate send grant at pairing and replay', async () => {
+		const paired = discovery();
+		const fresh = discovery();
+		paired.accounts['1'] = delegated(['full_access']);
+		paired.accounts['2'] = delegated(['full_access', 'send_on_behalf']);
+		fresh.accounts['1'] = delegated(['full_access', 'send_as']);
+		fresh.accounts['2'] = delegated(['full_access']);
+		const lease = await withDelegates(paired);
+		expect(allowsDelegatedMail(lease, '1', true)).toBe(false);
+		expect(allowsDelegatedMail(lease, '2', true)).toBe(true);
+		for (const id of ['1', '2']) {
+			expect(allowsDelegatedMail(lease, id, false, fresh)).toBe(true);
+			expect(allowsDelegatedMail(lease, id, true, fresh)).toBe(false);
+		}
+	});
+
 	it('uses only the paired response and snapshots grants before exposing it to callers', async () => {
 		const response = discovery();
 		const rights = ['send_as'];

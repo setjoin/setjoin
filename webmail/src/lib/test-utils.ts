@@ -189,7 +189,10 @@ export function mockEmailLoad(emails: any[] = mockEmails()) {
 			const [name, _args, callId] = mc;
 			switch (name) {
 				case 'Mailbox/get':
-					responses.push([name, { list: [{ id: 'mb1', name: 'Inbox' }], state: 's1' }, callId]);
+					responses.push([name, { accountId: _args.accountId, list: [{ id: 'mb1', name: 'Inbox' }], state: 's1' }, callId]);
+					break;
+				case 'Mailbox/query':
+					responses.push([name, { accountId: _args.accountId, ids: ['mb1'], position: 0, total: 1, state: 's1' }, callId]);
 					break;
 				case 'Email/query':
 					responses.push([name, { ids: emails.map((e: any) => e.id), total: emails.length }, callId]);

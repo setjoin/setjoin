@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
-import { jmapCall, loadSession } from '$lib/jmap/client';
+import { mailboxGet, loadSession } from '$lib/jmap/client';
 import { endMailLogin } from '$lib/offline/personalSession';
 import { ComposeStore } from '$lib/stores/composeStore.svelte';
 import type { JmapSession, Mailbox } from '$lib/types/jmap';
@@ -8,13 +8,16 @@ import { SentCopy, SentCopyUnavailable, writableFolders } from './sentCopy.svelt
 
 vi.mock('$lib/jmap/client', async original => ({
 	...await original<typeof import('$lib/jmap/client')>(),
-	loadSession: vi.fn(), jmapCall: vi.fn(),
+	loadSession: vi.fn(), mailboxGet: vi.fn(),
 }));
 vi.mock('$lib/jmap/offline-client', () => ({ emailSet: vi.fn(), emailSubmissionSet: vi.fn() }));
 
-const rights = { mayAddItems: true, mayCreateChild: true, mayRemoveItems: true };
-const sent = { id: '1', name: 'Sent', role: 'sent', myRights: rights };
-const project = { id: '2', name: 'Project', myRights: rights };
+const rights = {
+	mayReadItems: true, mayAddItems: true, mayRemoveItems: true, maySetSeen: true, maySetKeywords: true,
+	mayCreateChild: true, mayRename: false, mayDelete: false, maySubmit: true,
+};
+const sent = { accountId: 'owner', id: '1', name: 'Sent', role: 'sent', myRights: rights };
+const project = { accountId: 'owner', id: '2', name: 'Project', myRights: { ...rights, mayRename: true, mayDelete: true } };
 const drafts = { id: '3', name: 'Drafts', role: 'drafts', myRights: rights };
 const current = () => true;
 const options = { onlineOnly: true, current: expect.any(Function) };
@@ -27,13 +30,14 @@ const session = (grants = ['full_access']) => ({
 } as unknown as JmapSession);
 
 function directory(list: Mailbox[], accountId = 'owner') {
-	vi.mocked(jmapCall).mockResolvedValue({ methodResponses: [['Mailbox/get', { accountId, list }, '0']] });
+	vi.mocked(mailboxGet).mockResolvedValue(list.map(row => ({ ...row, accountId })));
 }
 
 async function message(account: string | null = null) {
 	const store = new ComposeStore();
+	store.primaryId = 'owner';
 	store.sharedAccountId = account;
-	store.mailboxes = [sent, drafts, project];
+	store.mailboxes = [sent, drafts, project].map(row => ({ ...row, accountId: account ?? 'owner' }));
 	store.to = 'recipient@example.test';
 	expect(await store.sentCopy.refresh()).toBe(true);
 	return store;
@@ -94,7 +98,7 @@ describe('per-message Sent copy', () => {
 		expect(store.sentCopy.choice).toBeNull();
 		expect(store.sentCopy.folders).toEqual([]);
 		expect(store.sensitivity).toBe('normal');
-		expect(jmapCall).toHaveBeenCalledOnce();
+		expect(mailboxGet).toHaveBeenCalledOnce();
 	});
 
 	it('keeps a restriction on retained text across From changes and clears both choices at logout', async () => {
@@ -107,7 +111,7 @@ describe('per-message Sent copy', () => {
 		expect(store.bodyText).toBe('Retained text');
 		expect(store.sensitivityRefusal).not.toBeNull();
 		directory([sent, project], 'team');
-		store.mailboxes = [drafts, sent, project];
+		store.mailboxes = [drafts, sent, project].map(row => ({ ...row, accountId: 'team' }));
 		expect(await store.sentCopy.refresh()).toBe(true);
 		store.sentCopy.select(project.id);
 		expect(store.sentCopy.custom).toBe(true);
@@ -127,9 +131,9 @@ describe('per-message Sent copy', () => {
 	it('rechecks the editor after a restriction arrives during destination verification', async () => {
 		const store = await message();
 		store.sentCopy.select(project.id);
-		vi.mocked(jmapCall).mockImplementationOnce(async () => {
+		vi.mocked(mailboxGet).mockImplementationOnce(async () => {
 			store.sensitivity = 'restricted';
-			return { methodResponses: [['Mailbox/get', { accountId: 'owner', list: [sent, project] }, '0']] };
+			return [sent, project];
 		});
 		await expect(submit(store)).rejects.toThrow();
 		expect(store.sensitivityRefusal).not.toBeNull();
@@ -142,13 +146,23 @@ describe('per-message Sent copy', () => {
 		expect(writableFolders([
 			project,
 			{ ...project, id: 'foreign', accountId: 'other' },
-			{ ...project, id: 'delegated', myRights: { ...rights, mayCreateChild: false } },
+			{ ...project, id: 'unconfirmed', accountId: undefined },
 			{ ...project, id: 'unknown', myRights: undefined },
-			{ ...project, id: 'readonly', myRights: { ...rights, mayAddItems: false } },
+			{ ...project, id: 'readonly', myRights: { ...project.myRights, mayAddItems: false } },
 			{ ...project, id: 'deleted', deletedAt: '2024-06-15' },
 			{ ...project, id: 'revoked', revoked: true },
 			{ ...project, id: 'trash', role: 'trash' },
 		], 'owner')).toEqual([project]);
+	});
+
+	it('keeps full_access-only Sent out of personal filing even when it sorts first', async () => {
+		const teamSent = { ...sent, id: 'team-sent', accountId: 'team', myRights: { ...rights, maySubmit: false } };
+		vi.mocked(mailboxGet).mockResolvedValue([teamSent, sent, project]);
+		const personal = new SentCopy(null);
+		expect(await personal.refresh()).toBe(true);
+		expect(personal.destination).toBe(sent.id);
+		expect(personal.folders).toEqual([sent, project]);
+		expect(writableFolders([sent, teamSent], 'team')).toEqual([teamSent]);
 	});
 
 	it.each(['send_as', 'send_on_behalf'])('rejects %s alone even with positive folder rights', async grant => {
@@ -156,7 +170,7 @@ describe('per-message Sent copy', () => {
 		const copy = new SentCopy('team');
 		expect(await copy.refresh()).toBe(false);
 		expect(copy.folders).toEqual([]);
-		expect(jmapCall).not.toHaveBeenCalled();
+		expect(mailboxGet).not.toHaveBeenCalled();
 	});
 
 	it('offers only filing roles and visible user tags, excluding unlabelled system tags', () => {
@@ -175,7 +189,7 @@ describe('per-message Sent copy', () => {
 	it('restores the chosen folder after a transient lookup failure only if it is writable again', async () => {
 		const { sentCopy: copy } = await message();
 		copy.select(project.id);
-		vi.mocked(jmapCall).mockRejectedValueOnce(new Error('Offline'));
+		vi.mocked(mailboxGet).mockRejectedValueOnce(new Error('Offline'));
 		expect(await copy.refresh()).toBe(false);
 		expect(copy.invalid).toBe(true);
 		expect(copy.destination).toBe('');
@@ -192,7 +206,9 @@ describe('per-message Sent copy', () => {
 		await message();
 		const signal = vi.mocked(loadSession).mock.calls[0][0]?.signal;
 		expect(signal?.aborted).toBe(false);
-		expect(vi.mocked(jmapCall).mock.calls[0][2]).toBe(signal);
+		expect(mailboxGet).toHaveBeenCalledWith(undefined, {
+			accountId: 'owner', errorPolicy: 'throw', stillCurrent: expect.any(Function),
+		}, signal);
 		endMailLogin();
 		expect(signal?.aborted).toBe(true);
 	});
@@ -201,8 +217,8 @@ describe('per-message Sent copy', () => {
 		[project],
 		[sent, project, { ...sent, id: 'other' }],
 		[sent],
-		[sent, { ...project, myRights: { ...rights, mayAddItems: false } }],
-		[sent, { ...project, myRights: { ...rights, mayCreateChild: false } }],
+		[sent, { ...project, myRights: { ...project.myRights, mayAddItems: false } }],
+		[sent, { ...project, myRights: { ...project.myRights, mayReadItems: false } }],
 	])('rejects missing or ambiguous source and lost target after staging, case %#', async (...rows) => {
 		const store = await message();
 		store.sentCopy.select(project.id);
@@ -276,6 +292,7 @@ describe('per-message Sent copy', () => {
 		store.sharedAccountId = 'team';
 		expect(store.sentCopy.choice).toBeNull();
 		directory([sent, project], 'team');
+		store.mailboxes = [drafts, sent, project].map(row => ({ ...row, accountId: 'team' }));
 		expect(await store.sentCopy.refresh()).toBe(true);
 		store.sentCopy.select(project.id);
 		vi.mocked(emailSet).mockResolvedValueOnce({
