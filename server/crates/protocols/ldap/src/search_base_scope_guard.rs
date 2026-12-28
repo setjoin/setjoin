@@ -120,6 +120,14 @@ impl<'a> SearchBaseScopeGuard<'a> {
         })
     }
 
+    /// References may be outside the requested window, but must remain under
+    /// the authorized root and identify actual leaves.
+    pub(super) fn contains_leaf(&self, tenant_id: i64, dn: &str) -> bool {
+        tenant_id == self.tenant_id
+            && matches!(Base::parse(self.domain, dn), Ok(leaf @ Base::Leaf { .. })
+                if self.root.distance_to(leaf).is_some())
+    }
+
     /// Use the current bound principal. Alias resolution could change the
     /// base or traverse another naming context after admission.
     pub fn admit<'r>(
@@ -210,9 +218,18 @@ pub struct SearchWindow<'a> {
 
 impl SearchWindow<'_> {
     pub fn contains(&self, tenant_id: i64, dn: &str) -> bool {
+        self.contains_candidate(tenant_id, dn, false)
+    }
+
+    pub(super) fn contains_leaf(&self, tenant_id: i64, dn: &str) -> bool {
+        self.contains_candidate(tenant_id, dn, true)
+    }
+
+    fn contains_candidate(&self, tenant_id: i64, dn: &str, leaf_only: bool) -> bool {
         tenant_id == self.tenant_id
             && Base::parse(self.domain, dn)
                 .ok()
+                .filter(|candidate| !leaf_only || matches!(candidate, Base::Leaf { .. }))
                 .and_then(|candidate| self.base.distance_to(candidate))
                 .is_some_and(|depth| (self.min_depth..=self.max_depth).contains(&depth))
     }

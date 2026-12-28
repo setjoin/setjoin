@@ -43,16 +43,30 @@ optional primary MailboxPrincipal via `authorize_basic_member` and TxFactory.
 
 ## Address book policies (EX13-18 Stage B, #1566)
 
-[`AbpFilter`](src/abp_filter.rs) is an in-memory LDAP adapter. The listener
-does not invoke it yet. For each operation the host must resolve the bound
-user's current [Stage A segment](../../domains/directory-sync/DOX.md#address-book-segmentation)
+[`LdapAbpGalGuard`](src/ldap_abp_gal_guard.rs) confines queued GAL searches
+and base-object probes using the in-memory [`AbpFilter`](src/abp_filter.rs).
+The listener does not invoke these adapters yet. For each operation the host
+must resolve the bound user's current
+[Stage A segment](../../domains/directory-sync/DOX.md#address-book-segmentation)
 and supply its three list references, authorized directory rows and read
 grants from one snapshot. Stop on missing assignment or resolution failure.
 Populate `Membership` only from successful `filter_gal`, `filter_room_list`
 and `can_view_oab` decisions. Preserve each row's own tenant and ABP.
 Supply a canonical CN or UID leaf DN under a public OU for every `Recipient`,
-including referenced groups. The scope guard also accepts domain and OU
-bases, so the caller must exclude those containers from recipient rows.
+including referenced groups. Domain and OU containers can serve as search
+bases only.
+
+Capture the trusted tenant, reader ID, unique bind ID, authentication and
+directory generations, ABP and GAL IDs at enqueue. At dispatch, supply the
+current direct member principal, independently resolved active binding and
+policy, configured domain and authorized root (domain or public OU). Hold the
+snapshot through dispatch. Rotate the directory generation when the root,
+policy, membership, visibility or grants change. Preserve the original binding
+on every authorized entry and group link. A changed binding denies the search.
+Stale or hidden rows and links cannot contribute to matching or projection.
+Group links must stay under the authorized root even outside the search window.
+Pass the decoded LDAP filter unchanged. The guard evaluates assertions as
+data within the authorized set and never builds a textual filter.
 
 Search and base-DN lookup share the public GAL scope guard and attribute ACL.
 Validate the filter, size and time limits and attribute bounds before checking

@@ -8,7 +8,6 @@ use crate::{
     address_list_eval::{RecipientType, Scope, MAX_PAGE_SIZE},
     attr_redaction_acl::{AclError, ReadGrants, RedactionAcl, MAX_GROUPS},
     gal_filter::GalObject,
-    modify_dn_scope_guard::check_read_base,
     search_base_scope_guard::{SearchBaseScopeGuard, SearchTarget},
     search_timeout_guard::SearchPrincipal,
 };
@@ -60,8 +59,7 @@ pub struct Recipient<'a> {
     pub tenant_id: i64,
     pub id: i64,
     pub abp_id: Option<i64>,
-    /// Callers must supply a canonical CN or UID leaf under a public OU,
-    /// including for referenced groups. Scope checks also admit containers.
+    /// Supply a canonical CN or UID leaf under a public OU, including for groups.
     pub dn: &'a str,
     pub hidden: bool,
     pub kind: RecipientType,
@@ -75,11 +73,19 @@ pub struct Entry<'a> {
     pub grants: ReadGrants,
 }
 
+/// Keep references lazy so generation checks can precede the visible group
+/// limit without allocating a second directory or truncating raw links.
+pub(super) struct SearchRow<'a, G> {
+    pub recipient: Recipient<'a>,
+    pub attributes: &'a [LdapPartialAttribute],
+    pub member_of: G,
+    pub grants: ReadGrants,
+}
+
 pub struct AbpFilter<'a> {
     principal: SearchPrincipal,
     policy: AddressBookPolicy,
     segment: String,
-    domain: &'a str,
     scope: SearchBaseScopeGuard<'a>,
 }
 
@@ -90,6 +96,16 @@ impl<'a> AbpFilter<'a> {
         assigned_policy_id: Option<i64>,
         policy: AddressBookPolicy,
         domain: &'a str,
+    ) -> Result<Self, AclError> {
+        Self::with_root(principal, assigned_policy_id, policy, domain, domain)
+    }
+
+    pub(super) fn with_root(
+        principal: Option<SearchPrincipal>,
+        assigned_policy_id: Option<i64>,
+        policy: AddressBookPolicy,
+        domain: &'a str,
+        root: &'a str,
     ) -> Result<Self, AclError> {
         let principal = principal.ok_or(AclError::InvalidScope)?;
         let gal = policy.global_address_list_id;
@@ -108,13 +124,12 @@ impl<'a> AbpFilter<'a> {
         {
             return Err(AclError::InvalidScope);
         }
-        let scope = SearchBaseScopeGuard::new(policy.tenant_id, domain, domain)
+        let scope = SearchBaseScopeGuard::new(policy.tenant_id, domain, root)
             .map_err(|_| AclError::InvalidScope)?;
         Ok(Self {
             principal,
             policy,
             segment: policy.id.to_string(),
-            domain,
             scope,
         })
     }
@@ -171,6 +186,22 @@ impl<'a> AbpFilter<'a> {
         entries: &[Entry<'_>],
         limit: usize,
     ) -> Result<Vec<LdapSearchResultEntry>, AclError> {
+        let rows = entries.iter().map(|entry| SearchRow {
+            recipient: entry.recipient,
+            attributes: entry.attributes,
+            member_of: entry.member_of.iter().copied(),
+            grants: entry.grants,
+        });
+        self.search_rows(view, request, rows, limit)
+    }
+
+    pub(super) fn search_rows<'r, G: Iterator<Item = Recipient<'r>>>(
+        &self,
+        view: View,
+        request: &LdapSearchRequest,
+        mut entries: impl Iterator<Item = SearchRow<'r, G>>,
+        limit: usize,
+    ) -> Result<Vec<LdapSearchResultEntry>, AclError> {
         // Request errors must be independent of whether the base DN is in scope.
         let viewer = Scope {
             tenant_id: self.principal.tenant_id,
@@ -189,24 +220,23 @@ impl<'a> AbpFilter<'a> {
             cap = cap.min(1);
         }
         let mut matches = Vec::new();
-        for entry in entries {
-            if matches.len() == cap {
+        while matches.len() < cap {
+            let Some(entry) = entries.next() else {
                 break;
-            }
+            };
             let Some(object) = self.object(view, entry.recipient) else {
                 continue;
             };
-            if !window.contains(object.tenant_id, object.row.dn) {
+            if !window.contains_leaf(object.tenant_id, object.row.dn) {
                 continue;
             }
             // Invisible links must not consume the ACL budget or cause an
             // error. Pass one excess visible link so the ACL rejects overflow.
             let groups: Vec<_> = entry
                 .member_of
-                .iter()
                 .filter(|group| group.kind == RecipientType::DistributionGroup)
-                .filter_map(|group| self.object(view, *group))
-                .filter(|group| check_read_base(self.domain, group.row.dn).is_ok())
+                .filter_map(|group| self.object(view, group))
+                .filter(|group| self.scope.contains_leaf(group.tenant_id, group.row.dn))
                 .take(if entry.grants.member_of {
                     MAX_GROUPS + 1
                 } else {
