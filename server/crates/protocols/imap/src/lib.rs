@@ -25,6 +25,7 @@ pub mod fetch_body_budget_guard;
 pub mod fetch_body_section_cap_guard;
 pub mod flag_mutation_acl_guard;
 mod folders;
+mod hierarchy;
 mod hooks;
 pub mod id_command_guard;
 mod idle;

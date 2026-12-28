@@ -2,6 +2,7 @@
 use crate::{
     auth,
     conn::{Conn, Io, LineError, READ_TIMEOUT},
+    hierarchy::{mailbox_name, Folder, Tree, COUNTS_SQL},
     messages::{operation_id, FetchRow, Range},
     registry::SessionRelease,
     tracker::UserSlot,
@@ -176,13 +177,16 @@ fn valid_tag(tag: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\+".contains(&b))
 }
 
-struct QResyncSelectSnapshot {
-    total: i64,
-    uid_validity: i64,
-    next_uid: i64,
+pub(crate) struct FolderSnapshot {
+    principal: MailboxPrincipal,
+    folder: Folder,
+    pub total: i64,
+    pub unread: i64,
+    pub uid_validity: i64,
+    pub next_uid: i64,
     mailbox_max_uid: i64,
     use_membership_uid: bool,
-    highest_modseq: i64,
+    pub highest_modseq: i64,
     delta: Option<QResyncDelta>,
 }
 
@@ -582,23 +586,27 @@ impl Session {
         mailbox_id: i64,
         payload: &[u8],
     ) -> Option<(MutateCapability, CommandEnvelope<()>)> {
-        if let Some(p) = self.principal.as_ref() {
-            if p.mailbox().get() == mailbox_id {
-                let cap = p.require_mutate().ok()?;
-                let env = self.mailbox_envelope_for_generation(&cap, p.generation(), payload);
-                return Some((cap, env));
-            }
+        let principal = self.principal_for(mailbox_id).await?;
+        let cap = principal.require_mutate().ok()?;
+        let env = self.mailbox_envelope_for_generation(&cap, principal.generation(), payload);
+        Some((cap, env))
+    }
+
+    async fn principal_for(&self, mailbox_id: i64) -> Option<MailboxPrincipal> {
+        if let Some(p) = self
+            .principal
+            .as_ref()
+            .filter(|p| p.mailbox().get() == mailbox_id)
+        {
+            return Some(p.clone());
         }
         let tx_factory = self.tx_factory()?;
         let actor = ActorId::new(self.user_id).ok()?;
         let mb = MailboxId::new(mailbox_id).ok()?;
-        let principal = tx_factory
+        tx_factory
             .mint_capability_mailbox(actor, mb, &self.user_email, &self.client_ip)
             .await
-            .ok()?;
-        let cap = principal.require_mutate().ok()?;
-        let env = self.mailbox_envelope_for_generation(&cap, principal.generation(), payload);
-        Some((cap, env))
+            .ok()
     }
 
     async fn select(&mut self, tag: &str, cmd: &str, args: &str) {
@@ -622,307 +630,22 @@ impl Session {
             self.reply(tag, "BAD QRESYNC requires ENABLE QRESYNC");
             return;
         }
-        let folder = req.folder;
-        if folder.is_empty() {
-            self.reply(tag, "NO No such mailbox");
-            return;
-        }
+        let snap = match self.folder_snapshot(&req.folder, Some(&req)).await {
+            Ok(snap) => snap,
+            Err(msg) => {
+                self.reply(tag, msg);
+                return;
+            }
+        };
+        // Install no part of the new selection until the read commits.
+        self.principal = Some(snap.principal);
+        self.selected = req.folder;
+        self.mailbox_id = snap.folder.mailbox;
+        self.tag_id = snap.folder.id;
         self.read_only = cmd == "EXAMINE";
-        if let Some(qr) = req.qresync {
-            self.select_with_qresync(tag, folder, qr).await;
-            return;
-        }
-        let (Some(tx_factory), Some(user_principal)) =
-            (self.tx_factory().cloned(), self.user_principal().cloned())
-        else {
-            self.selected.clear();
-            self.reply(tag, "NO No such mailbox");
-            return;
-        };
-        // Run SELECT/EXAMINE tag lookup under UserPrincipal (app.current_user_id only)
-        // so secondary owned mailboxes remain visible under V287 FORCE RLS on `tags`.
-        // NULLIF(t.imap_name, '') prevents SELECT "" from matching an empty alias (#224).
-        let rows = tx_factory
-            .run_user_read_pipelined(
-                &user_principal,
-                "SELECT t.id, t.mailbox_id, COALESCE(t.total_count, 0)::bigint, \
-                 COALESCE(t.unread_count, 0)::bigint, \
-                 COALESCE(t.imap_uid_validity, 0)::bigint, COALESCE(t.imap_uid_next, 1)::bigint, \
-                 COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE), \
-                 (COALESCE(m.jmap_email_state, 0) + 1)::bigint \
-                 FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
-                 WHERE m.user_id = $1 AND (t.name = $2 OR NULLIF(t.imap_name, '') = $2) \
-                   AND t.imap_expose = TRUE LIMIT 1",
-                &[(&self.user_id, Type::INT8), (&folder, Type::TEXT)],
-            )
-            .await;
-        let Some(row) = rows.ok().and_then(|rows| rows.into_iter().next()) else {
-            self.reply(tag, "NO No such mailbox");
-            return;
-        };
-        let (Ok(tag_id), Ok(mailbox_id), Ok(total), Ok(mut uid_validity), Ok(mut next_uid)) = (
-            row.try_get::<_, i64>(0),
-            row.try_get::<_, i64>(1),
-            row.try_get::<_, i64>(2),
-            row.try_get::<_, i64>(4),
-            row.try_get::<_, i64>(5),
-        ) else {
-            self.selected.clear();
-            self.reply(tag, "NO No such mailbox");
-            return;
-        };
-        let membership: bool = row.try_get(6).unwrap_or(false);
-        let highest_modseq: i64 = row.try_get::<_, i64>(7).unwrap_or(1).max(1);
-        // Bind/refresh the session's MailboxPrincipal to the selected mailbox so
-        // subsequent mailbox-scoped commands (FETCH/SEARCH/STORE/APPEND/EXPUNGE)
-        // enforce RLS against the selected (possibly secondary) owned mailbox.
-        let needs_rebind = self
-            .principal
-            .as_ref()
-            .is_none_or(|p| p.mailbox().get() != mailbox_id);
-        if needs_rebind {
-            let (Ok(actor), Ok(mb)) = (ActorId::new(self.user_id), MailboxId::new(mailbox_id))
-            else {
-                self.selected.clear();
-                self.reply(tag, "NO No such mailbox");
-                return;
-            };
-            let Ok(selected_principal) = tx_factory
-                .mint_capability_mailbox(actor, mb, &self.user_email, &self.client_ip)
-                .await
-            else {
-                self.selected.clear();
-                self.reply(tag, "NO No such mailbox");
-                return;
-            };
-            if selected_principal.require_read().is_err() {
-                self.selected.clear();
-                self.reply(tag, "NO No such mailbox");
-                return;
-            }
-            self.principal = Some(selected_principal);
-        }
-        self.selected = folder;
-        self.mailbox_id = mailbox_id;
-        self.tag_id = tag_id;
-        self.use_membership_uid = membership;
-        self.selected_highest_modseq = Some(highest_modseq);
-        if req.condstore {
-            self.condstore_enabled = true;
-        }
-        if uid_validity == 0 {
-            uid_validity = fallback_uid_validity();
-        }
-        if next_uid < 1 {
-            if let Some(max) = self.max_uid_fallback().await {
-                if max > 0 {
-                    next_uid = max;
-                }
-            }
-        }
-        self.emit_select_headers(total, uid_validity, next_uid, highest_modseq);
-        if self.read_only {
-            self.reply(tag, "OK [READ-ONLY] EXAMINE completed");
-        } else {
-            self.reply(tag, "OK [READ-WRITE] SELECT completed");
-        }
-    }
-
-    /// Execute `SELECT`/`EXAMINE (... QRESYNC ...)` inside ONE `REPEATABLE READ READ ONLY`
-    /// transaction so mailbox metadata (`UIDVALIDITY`, `UIDNEXT`, `HIGHESTMODSEQ`),
-    /// live messages, and `imap_vanished_uids_since` share a single MVCC snapshot.
-    async fn select_with_qresync(&mut self, tag: &str, folder: String, qr: QResyncParams) {
-        let (Some(tx_factory), Some(user_principal)) =
-            (self.tx_factory().cloned(), self.user_principal().cloned())
-        else {
-            self.selected.clear();
-            self.reply(tag, "NO No such mailbox");
-            return;
-        };
-        let id_rows = tx_factory
-            .run_user_read_pipelined(
-                &user_principal,
-                "SELECT t.id, t.mailbox_id \
-                 FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
-                 WHERE m.user_id = $1 AND (t.name = $2 OR NULLIF(t.imap_name, '') = $2) \
-                   AND t.imap_expose = TRUE LIMIT 1",
-                &[(&self.user_id, Type::INT8), (&folder, Type::TEXT)],
-            )
-            .await;
-        let Some(id_row) = id_rows.ok().and_then(|rows| rows.into_iter().next()) else {
-            self.reply(tag, "NO No such mailbox");
-            return;
-        };
-        let (Ok(tag_id), Ok(mailbox_id)) =
-            (id_row.try_get::<_, i64>(0), id_row.try_get::<_, i64>(1))
-        else {
-            self.reply(tag, "NO Server error");
-            return;
-        };
-        let (Ok(actor), Ok(mb)) = (ActorId::new(self.user_id), MailboxId::new(mailbox_id)) else {
-            self.reply(tag, "NO Server error");
-            return;
-        };
-        let selected_principal = if let Some(p) = self
-            .principal
-            .as_ref()
-            .filter(|p| p.mailbox().get() == mailbox_id)
-        {
-            p.clone()
-        } else {
-            let Ok(minted) = tx_factory
-                .mint_capability_mailbox(actor, mb, &self.user_email, &self.client_ip)
-                .await
-            else {
-                self.selected.clear();
-                self.reply(tag, "NO No such mailbox");
-                return;
-            };
-            minted
-        };
-        let Ok(read_cap) = selected_principal.require_read() else {
-            self.selected.clear();
-            self.reply(tag, "NO No such mailbox");
-            return;
-        };
-        let user_id = self.user_id;
-        let last_modseq = qr.last_modseq;
-        let req_validity = qr.uid_validity;
-        let known_ref = qr.known_uids.clone();
-
-        let Ok(mut tx) = tx_factory.begin_mailbox_read_repeatable(&read_cap).await else {
-            self.reply(tag, "NO Server error");
-            return;
-        };
-        let snap_res: Result<QResyncSelectSnapshot, StatementFailure> = async {
-            crate::messages::require_live_folder(&mut tx, tag_id).await?;
-            let meta_rows = tx
-                .query(
-                    "SELECT COALESCE(t.total_count, 0)::bigint, \
-                     COALESCE(t.imap_uid_validity, 0)::bigint, \
-                     COALESCE(t.imap_uid_next, 1)::bigint, \
-                     COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE), \
-                     (COALESCE(m.jmap_email_state, 0) + 1)::bigint, \
-                     GREATEST( \
-                       COALESCE((SELECT MAX(t2.imap_uid_next) FROM tags t2 WHERE t2.mailbox_id = m.id), 1) - 1, \
-                       COALESCE((SELECT MAX(m2.imap_uid) FROM messages m2 WHERE m2.mailbox_id = m.id), 0), \
-                       COALESCE((SELECT MAX(j.imap_uid) FROM jmap_changes_journal j WHERE j.mailbox_id = m.id AND j.datatype = 'email'), 0) \
-                     )::bigint \
-                     FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
-                     WHERE t.id = $1 AND m.id = $2 AND m.user_id = $3 \
-                       AND t.imap_expose = TRUE LIMIT 1",
-                    &[
-                        (&tag_id, Type::INT8),
-                        (&mailbox_id, Type::INT8),
-                        (&user_id, Type::INT8),
-                    ],
-                )
-                .await?;
-            let Some(meta) = meta_rows.first() else {
-                return Err(crate::messages::failure("mailbox disappeared"));
-            };
-            let bad = |_| crate::messages::failure("metadata scan failed");
-            let total = meta.try_get(0).map_err(bad)?;
-            let mut uid_validity: i64 = meta.try_get(1).map_err(bad)?;
-            let mut next_uid: i64 = meta.try_get(2).map_err(bad)?;
-            let use_membership_uid: bool = meta.try_get(3).map_err(bad)?;
-            let highest_modseq = meta.try_get::<_, i64>(4).map_err(bad)?.max(1);
-            let mailbox_max_uid = meta.try_get::<_, i64>(5).map_err(bad)?.max(0);
-            let uid_col = if use_membership_uid {
-                "mt.imap_uid"
-            } else {
-                "m.imap_uid"
-            };
-            if next_uid < 1 {
-                let fb_sql = format!(
-                    "SELECT COALESCE(MAX({uid_col}), 0) + 1 FROM messages m \
-                     JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-                     WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE"
-                );
-                let fb = tx
-                    .query(&fb_sql, &[(&tag_id, Type::INT8), (&mailbox_id, Type::INT8)])
-                    .await?;
-                let max = fb.first().and_then(|r| r.try_get::<_, i64>(0).ok())
-                    .ok_or_else(|| crate::messages::failure("invalid fallback UID"))?;
-                if max > 0 {
-                    next_uid = max;
-                }
-            }
-            if uid_validity == 0 {
-                uid_validity = fallback_uid_validity();
-            }
-
-            let delta = if req_validity == uid_validity {
-                let legacy_bound = if use_membership_uid { 0 } else { mailbox_max_uid };
-                let star_uid = next_uid.saturating_sub(1).max(legacy_bound);
-                let (vanished, resync_required) = query_vanished_uids_in_tx(
-                    &mut tx,
-                    mailbox_id,
-                    tag_id,
-                    last_modseq,
-                    use_membership_uid,
-                    known_ref.as_deref(),
-                    star_uid,
-                )
-                .await?;
-                let rows = crate::messages::read_fetch_rows_in_tx(
-                    &mut tx,
-                    tag_id,
-                    use_membership_uid,
-                    known_ref.as_deref(),
-                    true,
-                    (!resync_required).then_some(last_modseq),
-                )
-                .await?;
-                let aligned_floor = if let Some((seqs, uids)) = &qr.seq_match {
-                    // Sequence anchors need not belong to the known UIDs or
-                    // have changed since the cursor. Use original positions.
-                    let anchors = crate::messages::read_fetch_rows_in_tx(
-                        &mut tx,
-                        tag_id,
-                        use_membership_uid,
-                        Some(seqs),
-                        false,
-                        None,
-                    )
-                    .await?;
-                    crate::messages::compute_qresync_aligned_uid_floor(seqs, uids, &anchors)
-                } else {
-                    0
-                };
-                Some(QResyncDelta {
-                    rows,
-                    vanished,
-                    resync_required,
-                    aligned_floor,
-                })
-            } else {
-                None
-            };
-
-            Ok(QResyncSelectSnapshot {
-                total,
-                uid_validity,
-                next_uid,
-                mailbox_max_uid,
-                use_membership_uid,
-                highest_modseq,
-                delta,
-            })
-        }
-        .await;
-        let (Ok(snap), Ok(())) = (snap_res, tx.finish().await) else {
-            self.reply(tag, "NO Server error");
-            return;
-        };
-
-        self.principal = Some(selected_principal);
-        self.selected = folder;
-        self.mailbox_id = mailbox_id;
-        self.tag_id = tag_id;
         self.use_membership_uid = snap.use_membership_uid;
         self.selected_highest_modseq = Some(snap.highest_modseq);
-        self.condstore_enabled = true;
+        self.condstore_enabled |= req.condstore;
 
         self.emit_select_headers(
             snap.total,
@@ -931,7 +654,7 @@ impl Session {
             snap.highest_modseq,
         );
 
-        if let Some(delta) = snap.delta {
+        if let (Some(delta), Some(qr)) = (snap.delta, req.qresync) {
             let max_active_uid = delta.rows.iter().map(|r| r.msg.uid).max().unwrap_or(0);
             let legacy_bound = if snap.use_membership_uid {
                 0
@@ -998,6 +721,158 @@ impl Session {
         }
     }
 
+    /// Resolve in user scope, then verify the same address in the destination
+    /// mailbox. STATUS borrows the capability without disturbing the selection.
+    /// Counts, UID mode, cursor and any QRESYNC delta share one MVCC snapshot.
+    pub(crate) async fn folder_snapshot(
+        &self,
+        name: &str,
+        selection: Option<&SelectRequest>,
+    ) -> Result<FolderSnapshot, &'static str> {
+        const MISSING: &str = "NO No such mailbox";
+        const ERROR: &str = "NO Server error";
+        if name.is_empty() {
+            return Err(MISSING);
+        }
+        let folder = self
+            .owned_folders()
+            .await
+            .map_err(|_| ERROR)?
+            .resolve(name)
+            .ok()
+            .flatten()
+            .cloned()
+            .ok_or(MISSING)?;
+        let tag_id = folder.id;
+        let mailbox_id = folder.mailbox;
+        let principal = self.principal_for(mailbox_id).await.ok_or(MISSING)?;
+        let read_cap = principal.require_read().map_err(|_| MISSING)?;
+        let mut tx = self
+            .tx_factory()
+            .ok_or(ERROR)?
+            .begin_mailbox_read_repeatable(&read_cap)
+            .await
+            .map_err(|_| ERROR)?;
+        let qr = selection.and_then(|req| req.qresync.as_ref());
+        let snap_res: Result<FolderSnapshot, StatementFailure> = async {
+            Tree::read(&mut tx).await?.verify(name, &folder)?;
+            let counts = tx.query(COUNTS_SQL, &[(&tag_id, Type::INT8), (&mailbox_id, Type::INT8)]).await?;
+            let [counts] = counts.as_slice() else {
+                return Err(crate::messages::failure("missing folder counts"));
+            };
+            let meta_rows = tx.query(
+                "SELECT t.imap_uid_next, \
+                        CASE WHEN $4 THEN (imap_membership_uid_readiness(t.id)->>'ready')::boolean ELSE FALSE END, \
+                        (COALESCE(m.jmap_email_state, 0) + 1)::bigint, \
+                        CASE WHEN $5 THEN GREATEST( \
+                          COALESCE((SELECT MAX(t2.imap_uid_next) FROM tags t2 WHERE t2.mailbox_id = m.id), 1) - 1, \
+                          COALESCE((SELECT MAX(m2.imap_uid) FROM messages m2 WHERE m2.mailbox_id = m.id), 0), \
+                          COALESCE((SELECT MAX(j.imap_uid) FROM jmap_changes_journal j WHERE j.mailbox_id = m.id AND j.datatype = 'email'), 0) \
+                        )::bigint ELSE 0 END \
+                   FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
+                  WHERE t.id = $1 AND m.id = $2 AND m.user_id = $3 AND t.imap_expose",
+                &[
+                    (&tag_id, Type::INT8), (&mailbox_id, Type::INT8), (&self.user_id, Type::INT8),
+                    (&selection.is_some(), Type::BOOL), (&qr.is_some(), Type::BOOL),
+                ],
+            ).await?;
+            let [meta] = meta_rows.as_slice() else {
+                return Err(crate::messages::failure("mailbox disappeared"));
+            };
+            let bad = |_| crate::messages::failure("metadata scan failed");
+            let total = counts.try_get(0).map_err(bad)?;
+            let unread = counts.try_get(1).map_err(bad)?;
+            let mut uid_validity = folder.validity;
+            let mut next_uid: i64 = meta.try_get(0).map_err(bad)?;
+            let use_membership_uid: bool = meta.try_get(1).map_err(bad)?;
+            let highest_modseq = meta.try_get::<_, i64>(2).map_err(bad)?.max(1);
+            let mailbox_max_uid = meta.try_get::<_, i64>(3).map_err(bad)?.max(0);
+            if selection.is_none() {
+                uid_validity = uid_validity.max(1);
+                next_uid = next_uid.max(1);
+            }
+            if next_uid < 1 {
+                let fb = tx.query(
+                    "SELECT COALESCE(MAX(CASE WHEN $3 THEN mt.imap_uid ELSE m.imap_uid END), 0) + 1 \
+                       FROM messages m JOIN message_tags mt ON (mt.message_id, mt.received_at) = (m.id, m.received_at) \
+                      WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary",
+                    &[(&tag_id, Type::INT8), (&mailbox_id, Type::INT8), (&use_membership_uid, Type::BOOL)]
+                ).await?;
+                next_uid = fb.first().and_then(|r| r.try_get(0).ok())
+                    .ok_or_else(|| crate::messages::failure("invalid fallback UID"))?;
+            }
+            if uid_validity == 0 {
+                uid_validity = fallback_uid_validity();
+            }
+
+            let delta = if let Some(qr) = qr.filter(|qr| qr.uid_validity == uid_validity) {
+                let last_modseq = qr.last_modseq;
+                let known_ref = qr.known_uids.as_deref();
+                let legacy_bound = if use_membership_uid { 0 } else { mailbox_max_uid };
+                let star_uid = next_uid.saturating_sub(1).max(legacy_bound);
+                let (vanished, resync_required) = query_vanished_uids_in_tx(
+                    &mut tx,
+                    mailbox_id,
+                    tag_id,
+                    last_modseq,
+                    use_membership_uid,
+                    known_ref,
+                    star_uid,
+                )
+                .await?;
+                let rows = crate::messages::read_fetch_rows_in_tx(
+                    &mut tx,
+                    tag_id,
+                    use_membership_uid,
+                    known_ref,
+                    true,
+                    (!resync_required).then_some(last_modseq),
+                )
+                .await?;
+                let aligned_floor = if let Some((seqs, uids)) = &qr.seq_match {
+                    // Sequence anchors need not belong to the known UIDs or
+                    // have changed since the cursor. Use original positions.
+                    let anchors = crate::messages::read_fetch_rows_in_tx(
+                        &mut tx,
+                        tag_id,
+                        use_membership_uid,
+                        Some(seqs),
+                        false,
+                        None,
+                    )
+                    .await?;
+                    crate::messages::compute_qresync_aligned_uid_floor(seqs, uids, &anchors)
+                } else {
+                    0
+                };
+                Some(QResyncDelta {
+                    rows,
+                    vanished,
+                    resync_required,
+                    aligned_floor,
+                })
+            } else {
+                None
+            };
+
+            Ok(FolderSnapshot {
+                principal,
+                folder,
+                total,
+                unread,
+                uid_validity,
+                next_uid,
+                mailbox_max_uid,
+                use_membership_uid,
+                highest_modseq,
+                delta,
+            })
+        }
+        .await;
+        tx.finish().await.map_err(|_| ERROR)?;
+        snap_res.map_err(|_| ERROR)
+    }
+
     fn emit_select_headers(
         &mut self,
         total: i64,
@@ -1016,26 +891,6 @@ impl Session {
         if self.condstore_enabled {
             self.reply("*", &format!("OK [HIGHESTMODSEQ {highest_modseq}] Highest"));
         }
-    }
-
-    /// MAX(uid)+1 under the mailbox scope, only when the tag has no stored next UID.
-    async fn max_uid_fallback(&self) -> Option<i64> {
-        let tx_factory = self.tx_factory()?;
-        let read_cap = self.read_cap()?;
-        let sql = if self.use_membership_uid {
-            "SELECT COALESCE(MAX(mt.imap_uid), 0) + 1 FROM messages m \
-             JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-             WHERE mt.tag_id = $1 AND mt.is_primary = TRUE"
-        } else {
-            "SELECT COALESCE(MAX(m.imap_uid), 0) + 1 FROM messages m \
-             JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-             WHERE mt.tag_id = $1 AND mt.is_primary = TRUE"
-        };
-        let rows = tx_factory
-            .run_mailbox_read_pipelined(&read_cap, sql, &[(&self.tag_id, Type::INT8)])
-            .await
-            .ok()?;
-        rows.first()?.try_get::<_, i64>(0).ok()
     }
 }
 
@@ -1151,6 +1006,10 @@ fn find_select_params(args: &str) -> Option<usize> {
     let mut in_quotes = false;
     let mut i = 0;
     while i < bytes.len() {
+        if in_quotes && bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
         if bytes[i] == b'"' {
             in_quotes = !in_quotes;
         } else if !in_quotes && bytes[i] == b'(' && i > 0 && bytes[i - 1].is_ascii_whitespace() {
@@ -1169,22 +1028,15 @@ fn find_select_params(args: &str) -> Option<usize> {
 }
 
 pub(crate) fn parse_select_args(args: &str) -> Result<SelectRequest, &'static str> {
-    fn folder_name(arg: &str) -> String {
-        canonical_mailbox(
-            arg.strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(arg),
-        )
-    }
     let Some(param_start) = find_select_params(args) else {
         return Ok(SelectRequest {
-            folder: folder_name(args),
+            folder: mailbox_name(args).ok_or("NO No such mailbox")?,
             condstore: false,
             qresync: None,
         });
     };
     let folder_raw = args[..param_start].trim();
-    let folder = folder_name(folder_raw);
+    let folder = mailbox_name(folder_raw).ok_or("NO No such mailbox")?;
     let trimmed = args.trim_end();
     let inner = trimmed[param_start + 1..trimmed.len() - 1].trim();
     let mut condstore = false;

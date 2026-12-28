@@ -518,3 +518,273 @@ async fn append_quoted_destination_is_distinct_from_prefix_and_flags() {
         }
     }).await;
 }
+
+async fn label_projection(legacy: bool) {
+    let case = if legacy {
+        "imap-label-legacy"
+    } else {
+        "imap-label-membership"
+    };
+    exercise(case, None, async |owner, client| {
+        // Label starts with two secondary links (one unread) and UIDNEXT 3.
+        // Publish only it, its aliased parent, and Inbox. The real Orphan
+        // child is unsubscribed and must not affect LIST flags.
+        owner.batch_execute(r#"
+            UPDATE tags SET imap_name = 'A "desk" \ Root'
+             WHERE mailbox_id = 9345021 AND name = 'Reports';
+            UPDATE tags SET parent_id = get_tag_id('Reports', 9345021),
+                            imap_name = 'Team  (QRESYNC)'
+             WHERE mailbox_id = 9345021 AND name = 'Label';
+            INSERT INTO user_imap_settings(user_id, folder_separator, exposed_tag_ids)
+            VALUES (9345011, '.', ARRAY(SELECT id FROM tags WHERE mailbox_id = 9345021
+                                       AND name IN ('Inbox','Reports','Label')))"#).await.unwrap();
+        if legacy {
+            owner.execute(
+                "INSERT INTO imap_membership_uid_ledger(tag_id, imap_uid, message_id, received_at, active)
+                 SELECT id, 40, 9345199, now(), true FROM tags WHERE mailbox_id = 9345021 AND name = 'Label'",
+                &[],
+            ).await.unwrap();
+        }
+        const PATH: &str = r#""A \"desk\" \\ Root.Team  (QRESYNC)""#;
+        let (uid, allocated) = if legacy { (3, 41) } else { (4, 4) };
+        let next = allocated + 1;
+        client.send("l LIST \"\" \"*\"\r\n").await;
+        client.expect_list("subscribed hierarchy", vec![
+            r#"* LIST (\HasNoChildren \Inbox) "." "Inbox""#.into(),
+            r#"* LIST (\HasChildren) "." "A \"desk\" \\ Root""#.into(),
+            format!(r#"* LIST (\HasNoChildren) "." {PATH}"#),
+            "l OK LIST completed".into(),
+        ]).await;
+        client.send(format!("b STATUS {PATH} (UIDVALIDITY MESSAGES UNSEEN UIDNEXT)\r\n")).await;
+        client.expect("no accessible row", &format!(
+            "* STATUS {PATH} (UIDVALIDITY 5555 MESSAGES 0 UNSEEN 0 UIDNEXT 3)"
+        )).await;
+        client.expect("status", "b OK STATUS completed").await;
+        client.send("s SELECT Label\r\n").await;
+        client.expect_all("canonical leaf", peer::selected("s", false, 0, 5555, 3)).await;
+        client.send("h UID SEARCH ALL\r\n").await;
+        client.expect("no secondary hits", "* SEARCH").await;
+        client.expect("search", "h OK SEARCH completed").await;
+
+        client.send(format!("a APPEND {PATH} {{4}}\r\n")).await;
+        client.expect("literal", "+ Ready for literal data").await;
+        client.send("data\r\n").await;
+        client.expect("primary only", "* 1 EXISTS").await;
+        client.expect("effective UID", &format!("a OK [APPENDUID 5555 {uid}] APPEND completed")).await;
+        client.send(format!("m UID STORE {uid} +FLAGS.SILENT (\\Deleted)\r\n")).await;
+        client.expect("retained mark", "m OK STORE completed").await;
+        client.send("f FETCH 1:* (UID FLAGS)\r\n").await;
+        client.expect("one addressable row", &format!("* 1 FETCH (UID {uid} FLAGS (\\Deleted))")).await;
+        client.expect("fetch", "f OK FETCH completed").await;
+        client.send("d UID SEARCH DELETED\r\n").await;
+        client.expect("mark searchable", &format!("* SEARCH {uid}")).await;
+        client.expect("search", "d OK SEARCH completed").await;
+        client.send("u STATUS \"Team  (QRESYNC)\" (MESSAGES UNSEEN)\r\n").await;
+        client.expect("alias leaf", "* STATUS \"Team  (QRESYNC)\" (MESSAGES 1 UNSEEN 1)").await;
+        client.expect("status", "u OK STATUS completed").await;
+        client.send(format!("r EXAMINE {PATH}\r\n")).await;
+        client.expect("switch", peer::CLOSED).await;
+        client.expect_all("readonly", peer::selected("r", true, 1, 5555, next)).await;
+        client.send("e ENABLE QRESYNC\r\n").await;
+        client.expect("enable", "* ENABLED QRESYNC CONDSTORE").await;
+        client.expect("enable", "e OK ENABLE completed").await;
+        for (validity, delta) in [(5555, true), (5556, false)] {
+            client.send(format!("q SELECT {PATH} (QRESYNC ({validity} 1 {uid}))\r\n")).await;
+            client.expect("switch", peer::CLOSED).await;
+            let mut expected = peer::selected("q", false, 1, 5555, next);
+            let completion = expected.pop().unwrap();
+            expected.push("* OK [HIGHESTMODSEQ 3] Highest".into());
+            if delta {
+                expected.push(format!("* 1 FETCH (UID {uid} FLAGS (\\Deleted) MODSEQ (3))"));
+            }
+            expected.push(completion);
+            client.expect_all("resync uses negotiated UID mode", expected).await;
+        }
+        let state = owner.query_one(
+            "SELECT t.total_count, t.unread_count, t.imap_uid_next, m.imap_uid, mt.imap_uid,
+                    m.is_deleted AND m.deleted_at IS NULL,
+                    (SELECT count(*) FROM message_tags other WHERE other.tag_id = t.id AND NOT other.is_primary)
+             FROM tags t JOIN message_tags mt ON mt.tag_id=t.id AND mt.is_primary
+             JOIN messages m ON (m.id,m.received_at) = (mt.message_id,mt.received_at) AND m.mailbox_id=t.mailbox_id
+             WHERE t.mailbox_id=9345021 AND t.name='Label'", &[],
+        ).await.unwrap();
+        assert_eq!((state.get::<_, i32>(0), state.get::<_, i32>(1)), (3, 2));
+        assert_eq!(state.get::<_, i64>(2), next);
+        assert_eq!(state.get::<_, i64>(3), 3);
+        assert_eq!(state.get::<_, i64>(4), allocated);
+        assert!(state.get::<_, bool>(5));
+        assert_eq!(state.get::<_, i64>(6), 2);
+    }).await;
+}
+
+#[tokio::test]
+async fn hierarchy_counts_only_primary_memberships_in_membership_uid_mode() {
+    label_projection(false).await;
+}
+
+#[tokio::test]
+async fn hierarchy_counts_only_primary_memberships_in_message_uid_mode() {
+    label_projection(true).await;
+}
+
+#[tokio::test]
+async fn hierarchy_refuses_unpublished_ancestors_without_partial_results() {
+    exercise("imap-unpublished-chain", None, async |owner, client| {
+        select_inbox(client).await;
+        owner.batch_execute(
+            "UPDATE tags SET imap_expose = false WHERE mailbox_id = 9345021 AND tag_type = 'system' AND name <> 'Inbox';
+             UPDATE tags SET parent_id = get_tag_id('Dup',9345021) WHERE mailbox_id = 9345021 AND name = 'Empty';
+             UPDATE tags SET parent_id = get_tag_id('Empty',9345021) WHERE mailbox_id = 9345021 AND name = 'Dup';
+             UPDATE tags SET parent_id = get_tag_id('Inbox',9345022) WHERE mailbox_id = 9345021 AND name = 'Label';
+             UPDATE tags SET parent_id = get_tag_id('Reports',9345021) WHERE mailbox_id = 9345021 AND name = 'Orphan';
+             INSERT INTO tags(mailbox_id, name, imap_name) VALUES
+                (9345021,'OtherAlias','Work'), (9345021,'Control','bad' || chr(13) || chr(10) || 'frame');
+             INSERT INTO user_imap_settings(user_id, exposed_tag_ids)
+             VALUES (9345011, ARRAY(SELECT id FROM tags WHERE mailbox_id=9345021 AND name <> 'Project'))"
+        ).await.unwrap();
+        client.send("l LIST \"\" \"*\"\r\n").await;
+        client.expect("only reachable root", r#"* LIST (\HasNoChildren \Inbox) "/" "Inbox""#).await;
+        client.expect("no partial paths", "l OK LIST completed").await;
+        for name in ["Hidden", "Sub", "Project/Sub", "Dup", "Empty", "Label", "Work", "Orphan", "Work/Orphan", "Control"] {
+            client.send(format!("t STATUS {name} (MESSAGES UIDVALIDITY)\r\n")).await;
+            client.expect(name, "t NO No such mailbox").await;
+        }
+        for verb in ["UID COPY", "UID MOVE"] {
+            for name in ["Hidden", "Sub", "Project/Sub", "Work", "Label", "Empty", "Orphan"] {
+                client.send(format!("x {verb} 3 {name}\r\n")).await;
+                let reason = if verb == "UID COPY" { "x NO COPY failed" } else { "x NO MOVE failed" };
+                client.expect(name, reason).await;
+            }
+        }
+        for name in ["Project/Sub", "Work", "Hidden", "Empty", "Label"] {
+            client.send(format!("a APPEND {name} {{4}}\r\n")).await;
+            client.expect("well-formed command", "+ Ready for literal data").await;
+            client.send("body\r\n").await;
+            client.expect(name, "a NO No such mailbox").await;
+        }
+        client.send("u UID SEARCH ALL\r\n").await;
+        client.expect("source intact", "* SEARCH 3 5 11 12 14 20").await;
+        client.expect("search", "u OK SEARCH completed").await;
+        client.send("e ENABLE QRESYNC\r\n").await;
+        client.expect("enable", "* ENABLED QRESYNC CONDSTORE").await;
+        client.expect("enable", "e OK ENABLE completed").await;
+        client.send("q SELECT Project/Sub (QRESYNC (3333 1))\r\n").await;
+        client.expect("switch", peer::CLOSED).await;
+        client.expect("no partial snapshot", "q NO No such mailbox").await;
+        for name in ["Sub", "Label", "Empty", "Work/Orphan", "Work", "Control"] {
+            client.send(format!("s EXAMINE {name}\r\n")).await;
+            client.expect(name, "s NO No such mailbox").await;
+        }
+        client.send("f UID FETCH 1:* (UID)\r\n").await;
+        client.expect("failed selection clears state", "f NO No mailbox selected").await;
+        let intact: bool = owner.query_one(
+            "SELECT mb.used_bytes = 0 AND mb.jmap_email_state = 0 AND mb.jmap_tag_state = 0
+               AND (SELECT count(*) FROM messages WHERE mailbox_id=mb.id) = 8
+               AND NOT EXISTS (SELECT FROM mailbox_audit_log WHERE mailbox_id=mb.id)
+               AND NOT EXISTS (SELECT FROM jmap_changes_journal WHERE mailbox_id=mb.id AND datatype='email')
+               AND (SELECT count(*) FROM messages WHERE mailbox_id = 9345022) = 1
+             FROM mailboxes mb WHERE mb.id = 9345021", &[],
+        ).await.unwrap().get(0);
+        assert!(intact);
+    }).await;
+}
+
+#[tokio::test]
+async fn hierarchy_append_rejects_a_replaced_path_and_an_unterminated_literal() {
+    exercise("imap-append-path-wait", None, async |owner, client| {
+        client.send("s SELECT Project/Sub\r\n").await;
+        client.expect_all("original path", peer::selected("s", false, 0, 3333, 1)).await;
+        client.send("a APPEND Project/Sub {4}\r\n").await;
+        client.expect("literal", "+ Ready for literal data").await;
+        // Neither the old tag's new path nor the replacement which acquired
+        // the original address is the command's verified destination.
+        owner.batch_execute(
+            "UPDATE tags SET name='Changed' WHERE mailbox_id=9345021 AND name='Project';
+             UPDATE tags SET name='Project' WHERE mailbox_id=9345021 AND name='Dup';
+             UPDATE tags SET parent_id=get_tag_id('Project',9345021), imap_name='Sub'
+              WHERE mailbox_id=9345021 AND name='Empty'"
+        ).await.unwrap();
+        client.send("data\r\n").await;
+        client.expect("no redirection", "a NO APPEND failed").await;
+        client.send("b APPEND Changed/Sub {4}\r\n").await;
+        client.expect("retry prompt", "+ Ready for literal data").await;
+        client.send("data trailing\r\n").await;
+        client.expect("no trailing command", "b BAD Invalid APPEND arguments").await;
+        client.send("t STATUS Changed/Sub (UIDVALIDITY UIDNEXT MESSAGES)\r\n").await;
+        client.expect("unchanged", "* STATUS \"Changed/Sub\" (UIDVALIDITY 3333 UIDNEXT 1 MESSAGES 0)").await;
+        client.expect("status", "t OK STATUS completed").await;
+        client.send("r APPEND Changed/Sub {4}\r\n").await;
+        client.expect("retry prompt", "+ Ready for literal data").await;
+        client.send("live\r\n").await;
+        client.expect("selected ID survived rename", "* 1 EXISTS").await;
+        client.expect("first UID", "r OK [APPENDUID 3333 2] APPEND completed").await;
+        client.send("c APPEND Changed/Sub {4}\r\n").await;
+        client.expect("cancel prompt", "+ Ready for literal data").await;
+        client.send("lost").await;
+        client.shutdown().await;
+        client.expect("missing literal terminator", "c NO Failed to read message data").await;
+        client.eof("cancelled").await;
+        let row = owner.query_one(
+            "SELECT mb.used_bytes, mb.jmap_email_state, mb.jmap_tag_state,
+                    (SELECT count(*) FROM jmap_changes_journal j WHERE j.mailbox_id=mb.id AND j.datatype='email'),
+                    (SELECT count(*) FROM messages m WHERE m.mailbox_id=mb.id AND m.raw_ref LIKE 'append-%'),
+                    (SELECT count(*) FROM tags t WHERE t.mailbox_id=mb.id AND
+                      (t.name,t.total_count,t.imap_uid_next) IN (('Sub',1,3),('Empty',0,1)))
+             FROM mailboxes mb WHERE mb.id=9345021", &[],
+        ).await.unwrap();
+        let state: Vec<i64> = (0..6).map(|i| row.get(i)).collect();
+        assert_eq!(state,[4,1,1,1,1,2]);
+    }).await;
+}
+
+#[tokio::test]
+async fn hierarchy_hidden_selected_parent_denies_reads_and_mutations_until_restored() {
+    exercise("imap-stale-parent", None, async |owner, client| {
+        owner
+            .execute(
+                "UPDATE tags SET parent_id=get_tag_id('Reports',9345021)
+                       WHERE mailbox_id=9345021 AND name='Project'",
+                &[],
+            )
+            .await
+            .unwrap();
+        client.send("s SELECT Work/Project\r\n").await;
+        client
+            .expect_all("live", peer::selected("s", false, 2, 4444, 3))
+            .await;
+        let expose = "UPDATE tags SET imap_expose=$1 WHERE mailbox_id=9345021 AND name='Reports'";
+        assert_eq!(owner.execute(expose, &[&false]).await.unwrap(), 1);
+        for (command, error) in [
+            ("UID FETCH 1:* (FLAGS)", "NO Server error"),
+            ("UID SEARCH ALL", "NO Server error"),
+            ("STORE 1 +FLAGS.SILENT (\\Seen)", "NO Store failed"),
+            ("COPY 1 Inbox", "NO COPY failed"),
+            ("MOVE 1 Inbox", "NO MOVE failed"),
+            ("EXPUNGE", "NO Server error"),
+            ("CLOSE", "NO Server error"),
+        ] {
+            client.send(format!("x {command}\r\n")).await;
+            client.expect(command, &format!("x {error}")).await;
+        }
+        assert_eq!(owner.execute(expose, &[&true]).await.unwrap(), 1);
+        client.send("u UID SEARCH ALL\r\n").await;
+        client.expect("restored membership", "* SEARCH 1 2").await;
+        client
+            .expect("selection kept", "u OK SEARCH completed")
+            .await;
+        let intact: bool = owner
+            .query_one(
+                "SELECT mb.jmap_email_state=0 AND mb.used_bytes=0
+               AND (SELECT count(*) FROM messages WHERE mailbox_id=mb.id AND
+                    (id,is_read,is_deleted) IN ((9345109,false,false),(9345110,true,true))) = 2
+               AND NOT EXISTS (SELECT FROM mailbox_audit_log WHERE mailbox_id=mb.id)
+             FROM mailboxes mb WHERE mb.id=9345021",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(intact);
+    })
+    .await;
+}

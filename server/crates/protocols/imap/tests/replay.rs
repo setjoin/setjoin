@@ -45,19 +45,19 @@ impl State {
         if self.selected {
             lines.push(CLOSED.into());
         }
-        // Pinned tag metadata from seed.sql. There are no messages in Gap.
+        // seed.sql pins nonzero counters but creates no message memberships.
         let folder = mailbox
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(mailbox);
         let meta = match folder {
             "Inbox" if self.user == Some(9343019) => Some((0, 1000, 1)),
-            "Inbox" | "INBOX" | "inbox" => Some((3, 1111, 7)),
+            "Inbox" | "INBOX" | "inbox" => Some((0, 1111, 7)),
             "Sent" => Some((0, 2222, 1)),
             "[Gmail]/Trash" => Some((0, 3333, 9)),
-            "Project" => Some((5, 4444, 12)),
+            "Project" => Some((0, 4444, 12)),
             "Gap" => Some((0, 5555, 1)),
-            "GinaPrivate" if self.user == Some(9343016) => Some((1, 7777, 2)),
+            "GinaPrivate" if self.user == Some(9343016) => Some((0, 7777, 2)),
             _ => None,
         };
         self.selected = meta.is_some();

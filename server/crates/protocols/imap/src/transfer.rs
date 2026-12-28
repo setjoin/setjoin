@@ -1,8 +1,9 @@
 //! COPY, MOVE and their UID variants. Each transfer keeps source order
 //! and runs the complete change in one scoped transaction (#345).
 use crate::{
+    hierarchy::{mailbox_name, Folder, Tree},
     messages::{parse_seq_set, resolve_seq_set, Msg},
-    session::{canonical_mailbox, split_args, Session},
+    session::Session,
 };
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, StatementFailure, Type};
 use std::{
@@ -52,8 +53,12 @@ fn valid_uid(value: i64) -> bool {
 
 // Read exactly one destination. Joining words or trimming quotes can turn an
 // invalid command into a write to a different, perfectly valid mailbox.
-fn copy_arguments(args: &str) -> Result<(&str, String), &'static str> {
-    const INVALID: &str = "BAD Invalid COPY destination";
+fn transfer_arguments(args: &str, mov: bool) -> Result<(&str, String), &'static str> {
+    let invalid = if mov {
+        "BAD Invalid MOVE destination"
+    } else {
+        "BAD Invalid COPY destination"
+    };
     let (set, raw) = args.split_once(' ').ok_or("BAD Missing arguments")?;
     if set.trim() != set {
         return Err("BAD Invalid sequence number");
@@ -62,31 +67,17 @@ fn copy_arguments(args: &str) -> Result<(&str, String), &'static str> {
     if raw.is_empty() {
         return Err("BAD Missing arguments");
     }
-    let name = if let Some(quoted) = raw.strip_prefix('"') {
-        let mut chars = quoted.chars();
-        let mut name = String::with_capacity(quoted.len());
-        loop {
-            match chars.next() {
-                Some('"') if chars.as_str().is_empty() && !name.is_empty() => break,
-                Some('\\') => match chars.next() {
-                    Some(c @ ('"' | '\\')) => name.push(c),
-                    _ => return Err(INVALID),
-                },
-                Some(c) if c != '"' && !c.is_control() => name.push(c),
-                _ => return Err(INVALID),
-            }
-        }
-        name
-    } else {
-        if !raw
+    if !raw.starts_with('"')
+        && !raw
             .bytes()
             .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\".contains(&b))
-        {
-            return Err(INVALID);
-        }
-        raw.to_owned()
-    };
-    Ok((set, canonical_mailbox(&name)))
+    {
+        return Err(invalid);
+    }
+    let name = mailbox_name(raw)
+        .filter(|name| !name.is_empty())
+        .ok_or(invalid)?;
+    Ok((set, name))
 }
 
 /// Compute positions and both forms of '*' over the complete selected view.
@@ -154,13 +145,12 @@ async fn copy_selection(
 
 async fn copy_in_tx(
     tx: &mut MailboxTx<ReadWrite>,
-    mailbox: i64,
-    tag_id: i64,
-    dest_id: i64,
-    validity: i64,
+    source: &Folder,
+    dest: &Folder,
     target: &str,
     input: Input,
 ) -> Result<Moved, Abort> {
+    let (mailbox, tag_id, dest_id, validity) = (source.mailbox, source.id, dest.id, dest.validity);
     if !valid_uid(validity)
         || !input.sources.iter().copied().all(valid_uid)
         || input.sources.windows(2).any(|pair| pair[0] >= pair[1])
@@ -222,12 +212,13 @@ async fn copy_in_tx(
 
     // Recheck the name under the reducer's tag lock. A concurrent rename must
     // not redirect this command. Verify the destination's own effective UIDs.
+    dest.revalidate(tx, target, Some(source)).await?;
     let visible = tx
         .query(
             "WITH dest AS MATERIALIZED (\
                SELECT id, (public.imap_membership_uid_readiness(id)->>'ready')::boolean AS ready \
                  FROM tags WHERE mailbox_id = $1 AND id = $2 AND imap_uid_validity = $3 \
-                    AND imap_expose AND (name = $6 OR NULLIF(imap_name, '') = $6)\
+                    AND imap_expose\
              ) \
              SELECT CASE WHEN d.ready THEN mt.imap_uid ELSE m.imap_uid END \
                FROM unnest($4::bigint[], $5::text[]::timestamptz[]) WITH ORDINALITY AS i(mid, rat, ord) \
@@ -241,7 +232,6 @@ async fn copy_in_tx(
                 (&validity, Type::INT8),
                 (&copies, Type::INT8_ARRAY),
                 (&input.recvs, Type::TEXT_ARRAY),
-                (&target, Type::TEXT),
             ],
         )
         .await?;
@@ -316,47 +306,33 @@ async fn transfer_in_tx(
     target: &str,
 ) -> Result<Moved, Abort> {
     let mut moved = Moved::default();
-    // MOVE takes the mailbox lock here. COPY leaves locking and revalidation
-    // to the reducer so no row lock precedes its transaction locks.
-    if mov {
-        tx.execute(
-            "SELECT id FROM mailboxes WHERE id = $1 FOR UPDATE",
-            &[(&mailbox, Type::INT8)],
-        )
-        .await?;
-    }
-    let destinations = tx
-        .query(
-            "SELECT id, exclusive_group, imap_uid_validity FROM tags \
-             WHERE mailbox_id = $1 AND (name = $2 OR imap_name = $2)",
-            &[(&mailbox, Type::INT8), (&target, Type::TEXT)],
-        )
-        .await?;
-    // An unknown target resolves nothing: the command completes with zero moved.
-    let Some(dest) = destinations.first() else {
+    // Pin both identities before waiting. COPY leaves all locking to the
+    // reducer until its publication, mailbox and message locks are held.
+    let tree = Tree::write(tx).await?;
+    let source = tree.selected(tag_id)?;
+    let destination = tree.resolve(target);
+    if matches!(&destination, Ok(None)) {
         return Ok(moved);
-    };
-    if !mov && destinations.len() != 1 {
-        return Err(Abort::Failed);
     }
-    let (Ok(dest_id), Ok(group), Ok(validity)) = (
-        dest.try_get::<_, i64>(0),
-        dest.try_get::<_, Option<String>>(1),
-        dest.try_get::<_, i64>(2),
-    ) else {
-        return Err(Abort::Failed);
-    };
-    moved.validity = validity;
-    moved.self_move = mov && dest_id == tag_id;
-
     if !mov {
         let input = copy_selection(tx, mailbox, tag_id, membership, ranges, is_uid).await?;
         if input.ids.is_empty() {
             return Ok(moved);
         }
-        return copy_in_tx(tx, mailbox, tag_id, dest_id, validity, target, input).await;
+        let dest = destination?.ok_or(Abort::Failed)?;
+        return copy_in_tx(tx, source, dest, target, input).await;
     }
 
+    let actor = tx.actor().get();
+    let mailbox_rows = tx
+        .query(
+            "SELECT id FROM mailboxes WHERE id = $1 AND user_id = $2 AND enabled FOR UPDATE",
+            &[(&mailbox, Type::INT8), (&actor, Type::INT8)],
+        )
+        .await?;
+    if mailbox_rows.len() != 1 {
+        return Err(Abort::Failed);
+    }
     let rows = tx
         .query(
             "SELECT m.id, CASE WHEN $3 THEN mt.imap_uid ELSE m.imap_uid END AS source_uid, \
@@ -404,6 +380,11 @@ async fn transfer_in_tx(
     if targets.is_empty() {
         return Ok(moved);
     }
+    let dest = destination?.ok_or(Abort::Failed)?;
+    let dest_id = dest.id;
+    let group = &dest.group;
+    moved.validity = dest.validity;
+    moved.self_move = dest_id == tag_id;
     let input = Input {
         ids: targets.iter().map(|m| m.id).collect(),
         recvs: targets
@@ -420,11 +401,31 @@ async fn transfer_in_tx(
     moved.sources = input.sources.clone();
     moved.expunged_seqs = expunged_seqs;
 
-    tx.execute(
-        "SELECT 1 FROM mailboxes WHERE id = $1 FOR KEY SHARE",
-        &[(&mailbox, Type::INT8)],
-    )
-    .await?;
+    // Canonical order: mailbox, selected messages and memberships, then
+    // tags. Check all source identities again before any removal.
+    let locked = tx
+        .query(
+            "SELECT m.id FROM messages m \
+         JOIN message_tags mt ON (mt.message_id, mt.received_at) = (m.id, m.received_at) \
+         JOIN unnest($1::bigint[], $2::text[]::timestamptz[], $3::bigint[]) i(mid, rat, uid) \
+           ON (m.id, m.received_at) = (i.mid, i.rat) \
+         WHERE m.mailbox_id = $4 AND mt.tag_id = $5 AND mt.is_primary AND NOT m.is_deleted \
+           AND COALESCE(CASE WHEN $6 THEN mt.imap_uid ELSE m.imap_uid END, 0) = i.uid \
+         ORDER BY m.id, m.received_at FOR UPDATE OF m, mt",
+            &[
+                (&input.ids, Type::INT8_ARRAY),
+                (&input.recvs, Type::TEXT_ARRAY),
+                (&input.sources, Type::INT8_ARRAY),
+                (&mailbox, Type::INT8),
+                (&tag_id, Type::INT8),
+                (&membership, Type::BOOL),
+            ],
+        )
+        .await?;
+    if locked.len() != input.ids.len() {
+        return Err(Abort::Failed);
+    }
+    dest.revalidate(tx, target, Some(source)).await?;
 
     // For a self-MOVE between identical locations the reducer itself
     // replaces the old membership. Leave it visible until the swap so
@@ -463,7 +464,7 @@ async fn transfer_in_tx(
             &[
                 (&input.ids, Type::INT8_ARRAY),
                 (&input.recvs, Type::TEXT_ARRAY),
-                (&target, Type::TEXT),
+                (&dest.name, Type::TEXT),
                 (&mailbox, Type::INT8),
             ],
         )
@@ -557,23 +558,11 @@ impl Session {
             self.reply(tag, "NO [READ-ONLY] Mailbox selected as read-only");
             return;
         }
-        let (set, target) = if mov {
-            let parts = split_args(args);
-            if parts.len() < 2 {
-                self.reply(tag, "BAD Missing arguments");
+        let (set, target) = match transfer_arguments(args, mov) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                self.reply(tag, message);
                 return;
-            }
-            (
-                parts[0],
-                canonical_mailbox(parts[1..].join(" ").trim_matches('"')),
-            )
-        } else {
-            match copy_arguments(args) {
-                Ok(parsed) => parsed,
-                Err(message) => {
-                    self.reply(tag, message);
-                    return;
-                }
             }
         };
         let ranges = parse_seq_set(set);

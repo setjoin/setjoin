@@ -1477,6 +1477,7 @@ impl Session {
                         &[(&mailbox, Type::INT8)],
                     )
                     .await?;
+                    crate::hierarchy::Tree::write(tx).await?.selected(tag_id)?;
                     let locked = locked_flags(tx, mailbox, tag_id, &unread).await?;
                     if locked
                         .iter()
@@ -1745,6 +1746,7 @@ pub(crate) async fn require_live_folder(
     if rows.len() != 1 {
         return Err(failure("selected folder unavailable"));
     }
+    crate::hierarchy::Tree::read(tx).await?.selected(tag)?;
     Ok(())
 }
 
@@ -3485,6 +3487,7 @@ async fn store_in_tx(
         )
         .await?;
     let mb = mb_rows.first().ok_or_else(|| failure("missing mailbox"))?;
+    crate::hierarchy::Tree::write(tx).await?.selected(tag_id)?;
     let bad = |_| failure("invalid mailbox state");
     let before_modseq = mb.try_get::<_, i64>(0).map_err(bad)?.max(1);
     let mut used = mb.try_get::<_, i64>(1).map_err(bad)?;

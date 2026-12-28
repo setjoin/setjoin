@@ -442,15 +442,19 @@ async fn deleted_rows_keep_their_positions_and_star_before_copy_filtering() {
 // Observe a real wait on the competing transaction before releasing it.
 // There is no scheduling assumption or fixed delay between the writers.
 async fn wait_for_copy(owner: &Client, blocker: i32) {
+    wait_for_statement(owner, blocker, "%public.imap_batch_copy(%").await;
+}
+
+async fn wait_for_statement(owner: &Client, blocker: i32, query: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let waiting: bool = owner
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                        WHERE datname = current_database() AND usename = 'setjoin_app'
-                         AND state = 'active' AND query LIKE '%public.imap_batch_copy(%'
+                         AND state = 'active' AND query LIKE $2
                          AND $1 = ANY(pg_blocking_pids(pid)))",
-                    &[&blocker],
+                    &[&blocker, &query],
                 )
                 .await
                 .unwrap()
@@ -462,7 +466,7 @@ async fn wait_for_copy(owner: &Client, blocker: i32) {
         }
     })
     .await
-    .expect("COPY must block behind the competing transaction");
+    .expect("listener must block behind the competing transaction");
 }
 
 #[tokio::test]
@@ -643,4 +647,100 @@ async fn destination_renamed_while_copy_waits_rolls_back_after_uid_allocation() 
         copy(client, "UID COPY 3 Renamed", "6666 3 1").await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn hierarchy_copy_and_move_recheck_name_after_waiting_for_mailbox_lock() {
+    run_case("imap-transfer-stale-chain", async |owner, client, db| {
+        inbox(client).await;
+        let mut other = db.connect().await.unwrap();
+        for (verb, old, new, statement) in [
+            ("COPY", "Project", "Renamed", "%public.imap_batch_copy(%"),
+            ("MOVE", "Renamed", "Current", "%FROM mailboxes WHERE id = $1 AND user_id = $2%FOR UPDATE%"),
+        ] {
+            let txn = other.transaction().await.unwrap();
+            let blocker: i32 = txn.query_one(
+                "SELECT pg_backend_pid() FROM mailboxes WHERE id = 9345021 FOR UPDATE", &[],
+            ).await.unwrap().get(0);
+            client.send(format!("x UID {verb} 3,5 {old}/Sub\r\n")).await;
+            wait_for_statement(owner, blocker, statement).await;
+            assert_eq!(txn.execute(
+                "UPDATE tags SET name = $1 WHERE mailbox_id = 9345021 AND name = $2",
+                &[&new, &old],
+            ).await.unwrap(), 1);
+            txn.commit().await.unwrap();
+            client.expect("no COPYUID or removals", &format!("x NO {verb} failed")).await;
+            let intact: bool = owner.query_one(
+                "SELECT mb.used_bytes=0 AND mb.jmap_email_state=0 AND mb.jmap_tag_state=0
+                   AND t.imap_uid_next=1 AND t.total_count=0 AND t.unread_count=0
+                   AND (SELECT count(*) FROM messages WHERE mailbox_id=mb.id)=8
+                   AND NOT EXISTS (SELECT FROM imap_membership_uid_ledger WHERE tag_id=t.id)
+                   AND NOT EXISTS (SELECT FROM mailbox_audit_log WHERE mailbox_id=mb.id)
+                   AND NOT EXISTS (SELECT FROM jmap_changes_journal WHERE mailbox_id=mb.id AND datatype='email')
+                   FROM mailboxes mb JOIN tags t ON t.mailbox_id=mb.id
+                  WHERE mb.id=9345021 AND t.name='Sub'", &[],
+            ).await.unwrap().get(0);
+            assert!(intact, "{verb} must not commit a partial batch");
+            client.send("u UID SEARCH ALL\r\n").await;
+            client.expect("source view", "* SEARCH 3 5 11 12 14 20").await;
+            client.expect("selection kept", "u OK SEARCH completed").await;
+        }
+        copy(client, "UID COPY 3,5 Current/Sub", "3333 3,5 1,2").await;
+        client.send("r UID MOVE 5 Current/Sub\r\n").await;
+        client.expect("retry", "* OK [COPYUID 3333 5 3] MOVE completed").await;
+        client.expect("retry", "* 2 EXPUNGE").await;
+        client.expect("retry", "r OK MOVE completed").await;
+    }).await;
+}
+
+#[tokio::test]
+async fn hierarchy_transfers_through_quoted_aliases_and_tracks_parent_rename() {
+    run_case("imap-transfer-path", async |owner, client, _| {
+        inbox(client).await;
+        // The factory alias contains a literal slash, without a parent tag.
+        client.send("m UID MOVE 5 \"[Gmail]/Trash\"\r\n").await;
+        client.expect("factory alias", "* OK [COPYUID 1000 5 1] MOVE completed").await;
+        client.expect("removed", "* 2 EXPUNGE").await;
+        client.expect("moved", "m OK MOVE completed").await;
+        owner.execute(
+            r#"UPDATE tags SET parent_id=get_tag_id('Project',9345021), imap_name='Bin  "A" \x'
+                WHERE mailbox_id=9345021 AND name='Trash'"#, &[],
+        ).await.unwrap();
+        const PATH: &str = r#""Project/Bin  \"A\" \\x""#;
+        for malformed in [r#""Project/Bin\q""#, r#""Project/Bin" extra"#, r#""Trash"junk"#] {
+            client.send(format!("x UID MOVE 3 {malformed}\r\n")).await;
+            client.expect("malformed name", "x BAD Invalid MOVE destination").await;
+        }
+        copy(client, &format!("COPY 1 {PATH}"), "1000 3 2").await;
+        client.send(format!("n MOVE 1 {PATH}\r\n")).await;
+        client.expect("nested alias", "* OK [COPYUID 1000 3 3] MOVE completed").await;
+        client.expect("removed", "* 1 EXPUNGE").await;
+        client.expect("moved", "n OK MOVE completed").await;
+        client.send("z RENAME Project \"New Parent\"\r\n").await;
+        client.expect("renamed ancestor", "z OK RENAME completed").await;
+        client.send(format!("t STATUS {PATH} (MESSAGES)\r\n")).await;
+        client.expect("old path unavailable", "t NO No such mailbox").await;
+        for verb in ["MOVE", "COPY"] {
+            client.send(format!("x {verb} 1 {PATH}\r\n")).await;
+            client.expect("unknown path is a no-op", &format!("x OK {verb} completed")).await;
+        }
+        client.send("s SELECT \"New Parent/Bin  \\\"A\\\" \\\\x\"\r\n").await;
+        client.expect("switch", peer::CLOSED).await;
+        client.expect_all("same tag", peer::selected("s", false, 3, 1000, 4)).await;
+        client.send("h UID SEARCH ALL\r\n").await;
+        client.expect("no duplicate transfer", "* SEARCH 1 2 3").await;
+        client.expect("search", "h OK SEARCH completed").await;
+        let rows = owner.query(
+            "SELECT mt.imap_uid, m.id, m.message_id, t.name FROM messages m
+             JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at) AND mt.is_primary
+             JOIN tags t ON t.id=mt.tag_id AND t.mailbox_id=m.mailbox_id
+             WHERE m.mailbox_id=9345021 AND t.exclusive_group='location' AND t.name='Trash'
+             ORDER BY mt.imap_uid", &[],
+        ).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].get::<_, i64>(1), 9345102);
+        assert_ne!(rows[1].get::<_, i64>(1), 9345101);
+        assert_eq!(rows[1].get::<_, &str>(2), "<mid-3@imap3.test>");
+        assert_eq!(rows[2].get::<_, i64>(1), 9345101);
+    }).await;
 }

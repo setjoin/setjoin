@@ -1,22 +1,14 @@
 //! APPEND over the selected IMAP session (#345).
-use crate::session::{canonical_mailbox, Session};
+use crate::{
+    hierarchy::{quoted_name, Folder, Tree, COUNTS_SQL},
+    session::{canonical_mailbox, Session},
+};
 use setjoin_mime::header_folding_abuse_guard::validate_unfolded_value;
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, StatementFailure, Type};
 use std::time::{Duration, Instant};
 
 const APPEND_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_LITERAL: i64 = 50_000_000;
-
-const DEST_BY_MAILBOX_SQL: &str = "SELECT t.id, t.mailbox_id, t.name, t.imap_uid_validity, \
-     COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE) \
-     FROM tags t \
-     WHERE t.mailbox_id = $1 AND (t.name = $2 OR t.imap_name = $2)";
-
-const DEST_BY_USER_SQL: &str = "SELECT t.id, t.mailbox_id, t.name, t.imap_uid_validity, \
-     COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE) \
-     FROM tags t JOIN mailboxes mb ON mb.id = t.mailbox_id \
-     WHERE mb.user_id = $1 AND (t.name = $2 OR t.imap_name = $2) \
-     ORDER BY mb.is_primary DESC LIMIT 1";
 
 enum Abort {
     OverQuota,
@@ -29,18 +21,10 @@ impl From<StatementFailure> for Abort {
     }
 }
 
-struct Dest {
-    tag_id: i64,
-    mailbox: i64,
-    name: String,
-    validity: i64,
-    membership: bool,
-}
-
 /// Consume the mailbox and its separator before looking for flags. The prefix
 /// still includes the space before the literal (even when there are no flags).
 fn append_mailbox(prefix: &str) -> Option<(String, &str)> {
-    let Some(quoted) = prefix.strip_prefix('"') else {
+    if !prefix.starts_with('"') {
         let (name, rest) = prefix.split_once(' ')?;
         if name.is_empty()
             || name.contains(['(', ')', '{', '%', '*', '"', '\\'])
@@ -51,28 +35,12 @@ fn append_mailbox(prefix: &str) -> Option<(String, &str)> {
         return Some((canonical_mailbox(name), rest.trim_start_matches(' ')));
     };
 
-    let mut chars = quoted.chars();
-    let mut name = String::new();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                let rest = chars.as_str().strip_prefix(' ')?.trim_start_matches(' ');
-                // A stray quote in the name must not redirect the literal to
-                // a shorter mailbox. Only flags or a date can follow it.
-                if name.is_empty() || (!rest.is_empty() && !rest.starts_with(['(', '"'])) {
-                    return None;
-                }
-                return Some((canonical_mailbox(&name), rest));
-            }
-            '\\' => match chars.next()? {
-                escaped @ ('\\' | '"') => name.push(escaped),
-                _ => return None,
-            },
-            '\0' | '\r' | '\n' => return None,
-            _ => name.push(ch),
-        }
+    let (name, rest) = quoted_name(prefix)?;
+    let rest = rest.strip_prefix(' ')?.trim_start_matches(' ');
+    if name.is_empty() || (!rest.is_empty() && !rest.starts_with(['(', '"'])) {
+        return None;
     }
-    None
+    Some((name, rest))
 }
 
 /// Consume the entire suffix before inviting the client to send any bytes.
@@ -156,46 +124,28 @@ fn append_subject(body: &str) -> Option<String> {
     Some(subject)
 }
 
-fn dest_row(row: &setjoin_pg::Row) -> Option<Dest> {
-    Some(Dest {
-        tag_id: row.try_get(0).ok()?,
-        mailbox: row.try_get(1).ok()?,
-        name: row.try_get(2).ok()?,
-        validity: row.try_get(3).ok()?,
-        membership: row.try_get(4).ok()?,
-    })
-}
-
 impl Session {
-    async fn append_destination(&self, name: &str) -> Option<Dest> {
-        let tx_factory = self.tx_factory()?;
-        if let Some(read_cap) = self.read_cap() {
-            let first = tx_factory
-                .run_mailbox_read_pipelined(
-                    &read_cap,
-                    DEST_BY_MAILBOX_SQL,
-                    &[(&self.mailbox_id, Type::INT8), (&name, Type::TEXT)],
-                )
+    async fn append_destination(&self, name: &str) -> Option<Folder> {
+        // Prefer the currently selected mailbox. A collision or a hidden
+        // destination there must never redirect to another owned mailbox.
+        if self.selected_mailbox() {
+            let mut tx = self
+                .tx_factory()?
+                .begin_mailbox_read_repeatable(&self.read_cap()?)
                 .await
-                .ok()
-                .and_then(|rows| rows.first().and_then(dest_row));
-            if first.is_some() {
-                return first;
+                .ok()?;
+            let tree = Tree::read(&mut tx).await;
+            tx.finish().await.ok()?;
+            if let Some(folder) = tree.ok()?.resolve(name).ok()? {
+                return Some(folder.clone());
             }
         }
-        // An APPEND issued before SELECT bound a mailbox — or targeting another
-        // owned mailbox while a different folder is selected — resolves under
-        // UserPrincipal so secondary/primary owned tags remain visible under V287 FORCE RLS.
-        let user_principal = self.user_principal()?;
-        tx_factory
-            .run_user_read_pipelined(
-                user_principal,
-                DEST_BY_USER_SQL,
-                &[(&self.user_id, Type::INT8), (&name, Type::TEXT)],
-            )
+        self.owned_folders()
             .await
-            .ok()
-            .and_then(|rows| rows.first().and_then(dest_row))
+            .ok()?
+            .resolve(name)
+            .ok()?
+            .cloned()
     }
 
     /// Returns false when the connection must end before the literal is read.
@@ -246,32 +196,45 @@ impl Session {
             }
         };
 
+        // Pin the original address without holding a lease while waiting.
+        // Keep the existing literal exchange for well-formed unknown names.
+        let dest = self.append_destination(&mailbox_name).await;
         self.out.extend_from_slice(b"+ Ready for literal data\r\n");
         if !self.flush().await {
             return false;
         }
-        let literal = tokio::time::timeout(
-            crate::conn::READ_TIMEOUT,
-            self.conn.read_exact(size as usize),
-        )
-        .await;
-        let Ok(Ok(literal)) = literal else {
-            self.reply(tag, "NO Failed to read message data");
-            return true;
+        let mut closed = self.close_rx.clone();
+        let data = tokio::select! {
+            biased;
+            _ = closed.wait_for(|v| *v) => return false,
+            result = tokio::time::timeout(crate::conn::READ_TIMEOUT, async {
+                let body = self.conn.read_exact(size as usize).await?;
+                let end = self.conn.read_line().await?;
+                Ok::<_, crate::conn::LineError>((body, end))
+            }) => result,
         };
-        // The line ending after the literal; its errors are ignored.
-        let _ = tokio::time::timeout(crate::conn::READ_TIMEOUT, self.conn.read_line()).await;
-        let Some(dest) = self.append_destination(&mailbox_name).await else {
+        let Ok(Ok((literal, end))) = data else {
+            self.reply(tag, "NO Failed to read message data");
+            self.flush().await;
+            return false;
+        };
+        if end != b"\r\n" {
+            self.reply(tag, "BAD Invalid APPEND arguments");
+            return true;
+        }
+        let Some(dest) = dest else {
             self.reply(tag, "NO No such mailbox");
             return true;
         };
         let body = String::from_utf8(literal).ok();
-        let uid = self.append_in_tx(&dest, size, flags, args, body).await;
+        let uid = self
+            .append_in_tx(&dest, &mailbox_name, size, flags, args, body)
+            .await;
         match uid {
             Ok((uid, count)) => {
                 // EXISTS describes only the selected mailbox. The committed
                 // destination count includes the newly allocated membership.
-                if self.tag_id == dest.tag_id && self.mailbox_id == dest.mailbox {
+                if self.tag_id == dest.id && self.mailbox_id == dest.mailbox {
                     self.reply("*", &format!("{count} EXISTS"));
                 }
                 self.reply(
@@ -287,7 +250,8 @@ impl Session {
 
     async fn append_in_tx(
         &self,
-        dest: &Dest,
+        dest: &Folder,
+        target: &str,
         size: i64,
         flags: [bool; 4],
         args: &str,
@@ -312,6 +276,12 @@ impl Session {
                         &[(&dest.mailbox, Type::INT8)],
                     )
                     .await?;
+                    dest.revalidate(tx, target, None).await?;
+                    let membership_mode: bool = tx.query(
+                        "SELECT (imap_membership_uid_readiness(t.id)->>'ready')::boolean \
+                         FROM tags t WHERE t.id = $1 AND t.mailbox_id = $2 AND t.imap_expose",
+                        &[(&dest.id, Type::INT8), (&dest.mailbox, Type::INT8)],
+                    ).await?.first().and_then(|r| r.try_get(0).ok()).ok_or(Abort::Failed)?;
                     // Quota first: check available space.
                     let within = tx
                         .query(
@@ -327,7 +297,7 @@ impl Session {
                     let next: i64 = tx
                         .query(
                             "SELECT next_imap_uid_for_tag($1)",
-                            &[(&dest.tag_id, Type::INT8)],
+                            &[(&dest.id, Type::INT8)],
                         )
                         .await?
                         .first()
@@ -338,7 +308,7 @@ impl Session {
                     // Scope raw_ref and thread_id by (mailbox_id, tag_id, uid) so
                     // APPENDed rows never collide across mailboxes or folders and
                     // jmap_email_purge blob dedup stays isolated (#231).
-                    let thread = format!("append-{}-{}-{next}", dest.mailbox, dest.tag_id);
+                    let thread = format!("append-{}-{}-{next}", dest.mailbox, dest.id);
                     let inserted = tx
                         .query(
                             "INSERT INTO messages (mailbox_id, folder_id, imap_uid, message_id, subject, \
@@ -348,7 +318,7 @@ impl Session {
                              RETURNING id, received_at::text",
                             &[
                                 (&dest.mailbox, Type::INT8),
-                                (&dest.tag_id, Type::INT8),
+                                (&dest.id, Type::INT8),
                                 (&next, Type::INT8),
                                 (&message_id, Type::TEXT),
                                 (&subject, Type::TEXT),
@@ -378,23 +348,29 @@ impl Session {
                     )
                     .await?;
                     let membership = tx.query(
-                        "SELECT mt.imap_uid, t.total_count::bigint FROM message_tags mt \
+                        "SELECT mt.imap_uid FROM message_tags mt \
                          JOIN tags t ON t.id = mt.tag_id \
                          WHERE mt.message_id = $1 AND mt.received_at = $2::text::timestamptz \
-                           AND mt.tag_id = $3 AND t.mailbox_id = $4",
+                           AND mt.tag_id = $3 AND t.mailbox_id = $4 AND mt.is_primary",
                         &[
                             (&msg_id, Type::INT8),
                             (&recv, Type::TEXT),
-                            (&dest.tag_id, Type::INT8),
+                            (&dest.id, Type::INT8),
                             (&dest.mailbox, Type::INT8),
                         ],
                     )
                     .await?;
                     let membership=membership.first().ok_or(Abort::Failed)?;
-                    let uid=if dest.membership {
+                    let uid=if membership_mode {
                         membership.try_get::<_,i64>(0).map_err(|_|Abort::Failed)?
                     } else {next};
-                    let count=membership.try_get::<_,i64>(1).map_err(|_|Abort::Failed)?;
+                    let count = if self.tag_id == dest.id && self.mailbox_id == dest.mailbox {
+                        tx.query(COUNTS_SQL, &[(&dest.id, Type::INT8), (&dest.mailbox, Type::INT8)])
+                            .await?.first().and_then(|r| r.try_get::<_, i64>(0).ok())
+                            .ok_or(Abort::Failed)?
+                    } else {
+                        0
+                    };
                     tx.execute(
                         "UPDATE mailboxes SET used_bytes = used_bytes + $1 WHERE id = $2",
                         &[(&size, Type::INT8), (&dest.mailbox, Type::INT8)],
@@ -404,7 +380,7 @@ impl Session {
                         "SELECT notify_state_change($1, $2, $3, 'created')",
                         &[
                             (&dest.mailbox, Type::INT8),
-                            (&dest.tag_id, Type::INT8),
+                            (&dest.id, Type::INT8),
                             (&msg_id, Type::INT8),
                         ],
                     )

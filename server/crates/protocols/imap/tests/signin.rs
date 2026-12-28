@@ -119,7 +119,7 @@ impl Scenario {
         if refusal.is_some() {
             peer.expect("denied mailbox", &format!("b {NO_AUTH}")).await;
         } else {
-            peer.expect_all("admitted mailbox", selected("b", false, 3, 1111, 7))
+            peer.expect_all("admitted mailbox", selected("b", false, 0, 1111, 7))
                 .await;
         }
     }

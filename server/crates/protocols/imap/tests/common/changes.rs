@@ -83,10 +83,16 @@ impl Mailbox {
             selected.retain(|m| !self.letters[&m.id].flags.is_deleted);
             selected
         };
-        if let Some(dest) = self
-            .find(name.trim_matches('"'))
-            .filter(|_| !targets.is_empty())
-        {
+        let name = name.trim_matches('"');
+        let dest = self.find(name);
+        if !targets.is_empty() && dest.is_none() && self.known_leaf(name) {
+            return Err(if moving {
+                "NO MOVE failed"
+            } else {
+                "NO COPY failed"
+            });
+        }
+        if let Some(dest) = dest.filter(|_| !targets.is_empty()) {
             let location = self.folders[&dest].exclusive_group.as_deref() == Some("location");
             if moving
                 && source != dest
@@ -265,7 +271,7 @@ impl Mailbox {
         let folder = &self.folders[&tag_id];
         let mut replies = vec![];
         if self.folder == Some(tag_id) {
-            replies.push(format!("* {} EXISTS", folder.total_count));
+            replies.push(format!("* {} EXISTS", self.counts(tag_id).0));
         }
         replies.push(format!(
             "{tag} OK [APPENDUID {} {uid}] APPEND completed",

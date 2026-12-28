@@ -284,6 +284,14 @@ async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
         .await
         .unwrap();
 
+    owner
+        .execute(
+            "INSERT INTO tags(mailbox_id,parent_id,name,imap_uid_validity)
+         SELECT $1,id,'Review',8181 FROM tags WHERE mailbox_id=$1 AND name='SecondaryBox'",
+            &[&sec_mb],
+        )
+        .await
+        .unwrap();
     let running = start(server(&db, "plain")).await;
     let addr = running.addr;
     let client = tokio::spawn(async move {
@@ -294,13 +302,13 @@ async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
 
         let list = say(&mut socket, "a2 LIST \"\" \"*\"\r\n", "a2 ").await;
         assert!(
-            list.contains("SecondaryBox"),
+            list.contains("\"SecondaryBox/Review\""),
             "LIST must include exposed tag on secondary owned mailbox under V287 FORCE RLS: {list}"
         );
 
         let status = say(
             &mut socket,
-            "a3 STATUS SecondaryBox (MESSAGES UNSEEN)\r\n",
+            "a3 STATUS SecondaryBox/Review (MESSAGES UNSEEN)\r\n",
             "a3 ",
         )
         .await;
@@ -314,7 +322,7 @@ async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
         let literal = "From: alice@imap1.test\r\nSubject: Secondary\r\n\r\nhello secondary\r\n";
         let cont = say(
             &mut socket,
-            &format!("a3b APPEND SecondaryBox {{{}}}\r\n", literal.len()),
+            &format!("a3b APPEND SecondaryBox/Review {{{}}}\r\n", literal.len()),
             "+ ",
         )
         .await;
@@ -328,9 +336,11 @@ async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
             "APPEND to secondary owned mailbox before SELECT failed: {appended}"
         );
 
-        let select = say(&mut socket, "a4 SELECT SecondaryBox\r\n", "a4 ").await;
+        let select = say(&mut socket, "a4 SELECT SecondaryBox/Review\r\n", "a4 ").await;
         assert!(
-            select.contains("a4 OK"),
+            select.contains("a4 OK")
+                && select.contains("* 1 EXISTS\r\n")
+                && select.contains("[UIDVALIDITY 8181]"),
             "SELECT on secondary owned mailbox failed: {select}"
         );
 
@@ -339,6 +349,25 @@ async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
         let search = say(&mut socket, "a5 SEARCH ALL\r\n", "a5 ").await;
         assert_eq!(search, "* SEARCH 1\r\na5 OK SEARCH completed\r\n");
 
+        let status = say(
+            &mut socket,
+            "p STATUS Project (UIDVALIDITY MESSAGES)\r\n",
+            "p ",
+        )
+        .await;
+        assert_eq!(
+            status,
+            "* STATUS \"Project\" (UIDVALIDITY 4444 MESSAGES 0)\r\np OK STATUS completed\r\n"
+        );
+        let scoped = say(&mut socket, "c COPY 1 Project\r\n", "c ").await;
+        assert_eq!(scoped, "c OK COPY completed\r\n");
+        let search = say(&mut socket, "u UID SEARCH ALL\r\n", "u ").await;
+        assert_eq!(search, "* SEARCH 2\r\nu OK SEARCH completed\r\n");
+        let primary = say(&mut socket, "r SELECT Project\r\n", "r ").await;
+        assert!(
+            primary.contains("* 0 EXISTS\r\n") && primary.contains("[UIDVALIDITY 4444]"),
+            "{primary}"
+        );
         let _ = say(&mut socket, "a6 LOGOUT\r\n", "a6 ").await;
     });
     let outcome = client.await;
@@ -1112,7 +1141,7 @@ mod bearer_idle {
         peer.send(format!("{response}\r\n")).await;
         peer.expect("verified", "a OK AUTHENTICATE completed").await;
         peer.send("s SELECT Inbox\r\n").await;
-        peer.expect_all("authorized", peer::selected("s", false, 3, 1111, 7))
+        peer.expect_all("authorized", peer::selected("s", false, 0, 1111, 7))
             .await;
         let audit = events(&owner).await;
         assert_eq!(audit.len(), 5);
@@ -1155,7 +1184,7 @@ mod bearer_idle {
         assert_eq!(tx.receiver_count(), 0);
         peer.send("DONE\r\ns SELECT Inbox\r\n").await;
         peer.expect("complete", "u OK IDLE completed").await;
-        peer.expect_all("selected", peer::selected("s", false, 3, 1111, 7))
+        peer.expect_all("selected", peer::selected("s", false, 0, 1111, 7))
             .await;
         peer.send("i IDLE\r\n").await;
         peer.expect("subscribed", "+ idling").await;

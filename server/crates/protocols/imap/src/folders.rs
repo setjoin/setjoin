@@ -1,5 +1,6 @@
 //! Folder hierarchy and status, mutable folder operations and the
 //! selected mailbox's purge and close behavior (#345).
+use crate::hierarchy::{escape, mailbox_name, Tree};
 use crate::messages::failure;
 use crate::session::{split_args, Session};
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, Rejection, StatementFailure, Type};
@@ -51,126 +52,22 @@ impl Session {
             self.reply(tag, "NO Authentication required");
             return;
         }
-        let (Some(tx_factory), Some(user_principal)) = (self.tx_factory(), self.user_principal())
-        else {
+        let Ok(tree) = self.owned_folders().await else {
             self.reply(tag, "NO Server error");
             return;
         };
-        // Without a settings row, LIST includes all exposed folders.
-        // Run under UserPrincipal (app.current_user_id only) so secondary owned
-        // mailboxes' exposed tags remain visible under V287 FORCE RLS on `tags`.
-        let (mut expose_all, mut sub_only, mut exposed, mut separator) =
-            (false, false, Vec::<i64>::new(), String::new());
-        if let Ok(rows) = tx_factory
-            .run_user_read_pipelined(
-                user_principal,
-                "SELECT COALESCE(expose_all, FALSE), COALESCE(show_subscribed_only, TRUE), \
-                 COALESCE(exposed_tag_ids, '{}'), COALESCE(folder_separator, '/') \
-                 FROM user_imap_settings WHERE user_id = $1",
-                &[(&self.user_id, Type::INT8)],
-            )
-            .await
-        {
-            if let Some(row) = rows.first() {
-                expose_all = row.try_get(0).unwrap_or(false);
-                sub_only = row.try_get(1).unwrap_or(false);
-                exposed = row.try_get(2).unwrap_or_default();
-                separator = row.try_get(3).unwrap_or_default();
-            }
-        }
-        if separator.is_empty() {
-            separator = "/".into();
-        }
-        let Ok(rows) = tx_factory
-            .run_user_read_pipelined(
-                user_principal,
-                "SELECT t.id, COALESCE(NULLIF(t.imap_name, ''), t.name), t.parent_id, \
-                 COALESCE((SELECT COUNT(*) FROM tags child WHERE child.parent_id = t.id \
-                           AND child.imap_expose = TRUE), 0)::bigint, COALESCE(t.tag_type, '') \
-                 FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
-                 WHERE m.user_id = $1 AND t.imap_expose = TRUE \
-                 ORDER BY t.sort_order, t.name",
-                &[(&self.user_id, Type::INT8)],
-            )
-            .await
-        else {
-            self.reply(tag, "NO Server error");
-            return;
-        };
-        // First collect all exposed tags so parent paths resolve cleanly even
-        // for top-level tags with NULL parent_id (#231) or when a child sorts
-        // before its parent.
-        struct TagEntry {
-            id: i64,
-            name: String,
-            parent_id: Option<i64>,
-            children: i64,
-            tag_type: String,
-        }
-        let mut entries = Vec::with_capacity(rows.len());
-        let mut by_id: HashMap<i64, (String, Option<i64>)> = HashMap::with_capacity(rows.len());
-        for row in &rows {
-            let (Ok(id), Ok(name)) = (row.try_get::<_, i64>(0), row.try_get::<_, String>(1)) else {
-                self.reply(tag, "NO Server error");
-                return;
-            };
-            let parent_id: Option<i64> = row.try_get(2).ok().flatten();
-            let children: i64 = row.try_get(3).unwrap_or(0);
-            let tag_type: String = row.try_get(4).unwrap_or_default();
-            by_id.insert(id, (name.clone(), parent_id));
-            entries.push(TagEntry {
-                id,
-                name,
-                parent_id,
-                children,
-                tag_type,
-            });
-        }
-        let mut paths: HashMap<i64, String> = HashMap::with_capacity(entries.len());
-        for entry in &entries {
-            let visible = !(sub_only && !expose_all) || exposed.contains(&entry.id);
-            if !visible {
-                continue;
-            }
-            let path = if let Some(pid) = entry.parent_id.filter(|&p| p > 0) {
-                if let Some(prefix) = paths.get(&pid) {
-                    format!("{prefix}{separator}{}", entry.name)
-                } else {
-                    // Walk ancestors with visited-set cycle guard when parent sorted later
-                    // or wasn't emitted directly.
-                    let mut chain = vec![entry.name.as_str()];
-                    let mut visited = std::collections::HashSet::from([entry.id]);
-                    let mut cur = Some(pid);
-                    while let Some(id) = cur.filter(|&p| p > 0) {
-                        if visited.len() >= 33 || !visited.insert(id) {
-                            break;
-                        }
-                        if let Some((pname, grand)) = by_id.get(&id) {
-                            if !(sub_only && !expose_all) || exposed.contains(&id) {
-                                chain.push(pname.as_str());
-                                cur = *grand;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    chain.reverse();
-                    chain.join(&separator)
-                }
-            } else {
-                entry.name.clone()
-            };
-            paths.insert(entry.id, path.clone());
-            let mut flags = String::from(if entry.children > 0 {
+        let parents: HashSet<_> = tree.published().filter_map(|f| f.parent).collect();
+        for folder in tree.published() {
+            let mut flags = String::from(if parents.contains(&folder.id) {
                 "\\HasChildren"
             } else {
                 "\\HasNoChildren"
             });
-            if entry.tag_type == "system" {
-                flags.push_str(special_use(&entry.name));
+            if folder.system {
+                flags.push_str(special_use(folder.display()));
             }
+            let separator = escape(&folder.separator);
+            let path = escape(&folder.path);
             self.reply("*", &format!("LIST ({flags}) \"{separator}\" \"{path}\""));
         }
         self.reply(tag, "OK LIST completed");
@@ -186,11 +83,10 @@ impl Session {
             self.reply(tag, "BAD Missing STATUS items");
             return;
         };
-        let folder = crate::session::canonical_mailbox(mailbox.trim_end().trim_matches('"'));
-        if folder.is_empty() {
-            self.reply(tag, "NO No such mailbox");
+        let Some(folder) = mailbox_name(mailbox.trim_end()) else {
+            self.reply(tag, "BAD Invalid mailbox name");
             return;
-        }
+        };
         let items = items
             .split_ascii_whitespace()
             .map(str::to_ascii_uppercase)
@@ -199,51 +95,21 @@ impl Session {
             self.reply(tag, "BAD Missing STATUS items");
             return;
         }
-        let (Some(tx_factory), Some(user_principal)) = (self.tx_factory(), self.user_principal())
-        else {
-            self.reply(tag, "NO No such mailbox");
-            return;
+        let snap = match self.folder_snapshot(&folder, None).await {
+            Ok(snap) => snap,
+            Err(msg) => {
+                self.reply(tag, msg);
+                return;
+            }
         };
-        let rows = tx_factory
-            .run_user_read_pipelined(
-                user_principal,
-                "SELECT COALESCE(t.total_count, 0)::bigint, COALESCE(t.unread_count, 0)::bigint, \
-                 COALESCE(t.imap_uid_validity, 0)::bigint, COALESCE(t.imap_uid_next, 1)::bigint, \
-                 (COALESCE(m.jmap_email_state, 0) + 1)::bigint \
-                 FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
-                 WHERE m.user_id = $1 AND (t.name = $2 OR t.imap_name = $2) \
-                   AND t.imap_expose = TRUE LIMIT 1",
-                &[(&self.user_id, Type::INT8), (&folder, Type::TEXT)],
-            )
-            .await;
-        let Some(row) = rows.ok().and_then(|r| r.into_iter().next()) else {
-            self.reply(tag, "NO No such mailbox");
-            return;
-        };
-        let (Ok(total), Ok(unread), Ok(mut validity), Ok(mut next)) = (
-            row.try_get::<_, i64>(0),
-            row.try_get::<_, i64>(1),
-            row.try_get::<_, i64>(2),
-            row.try_get::<_, i64>(3),
-        ) else {
-            self.reply(tag, "NO Server error");
-            return;
-        };
-        let highest_modseq: i64 = row.try_get::<_, i64>(4).unwrap_or(1).max(1);
-        if validity == 0 {
-            validity = 1;
-        }
-        if next < 1 {
-            next = 1;
-        }
         let mut data = Vec::with_capacity(items.len());
         for item in &items {
             let value = match item.as_str() {
-                "MESSAGES" => total,
-                "UNSEEN" => unread,
-                "UIDVALIDITY" => validity,
-                "UIDNEXT" => next,
-                "HIGHESTMODSEQ" => highest_modseq,
+                "MESSAGES" => snap.total,
+                "UNSEEN" => snap.unread,
+                "UIDVALIDITY" => snap.uid_validity,
+                "UIDNEXT" => snap.next_uid,
+                "HIGHESTMODSEQ" => snap.highest_modseq,
                 _ => {
                     self.reply(tag, "BAD Unknown STATUS item");
                     return;
@@ -255,7 +121,7 @@ impl Session {
             // RFC 7162 §3.1 enables CONDSTORE only for a valid request.
             self.activate_condstore().await;
         }
-        let folder = folder.replace('\\', "\\\\").replace('"', "\\\"");
+        let folder = escape(&folder);
         self.reply("*", &format!("STATUS \"{folder}\" ({})", data.join(" ")));
         self.reply(tag, "OK STATUS completed");
     }
@@ -462,6 +328,7 @@ impl Session {
                     if selected.len() != 1 {
                         return Err(failure("selected purge folder unavailable"));
                     }
+                    Tree::write(tx).await?.selected(tag_id)?;
                     let order = if all_rows {
                         format!("ORDER BY {uid}")
                     } else {

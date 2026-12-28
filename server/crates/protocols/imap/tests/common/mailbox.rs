@@ -227,20 +227,17 @@ impl Mailbox {
         self.actor.unwrap() + 10
     }
 
-    pub fn find(&self, name: &str) -> Option<i64> {
-        let name = if name.eq_ignore_ascii_case("Inbox") {
-            "Inbox"
-        } else {
-            name
-        };
-        self.folders
-            .values()
-            .find(|f| {
-                f.mailbox_id == self.account()
-                    && (name == f.name
-                        || (!name.is_empty() && Some(name) == f.imap_name.as_deref()))
+    // Model the wire view independently of the persistent tag counters.
+    // A retained deleted message still occupies a sequence number.
+    pub fn counts(&self, tag_id: i64) -> (i64, i64) {
+        self.memberships
+            .iter()
+            .filter(|link| link.tag_id == tag_id && link.is_primary)
+            .map(|link| &self.letters[&link.message_id])
+            .filter(|letter| letter.mailbox_id == self.folders[&tag_id].mailbox_id)
+            .fold((0, 0), |(total, unread), letter| {
+                (total + 1, unread + i64::from(!letter.flags.is_read))
             })
-            .map(|f| f.id)
     }
 
     pub fn select(&mut self, tag: &str, verb: &str, name: &str) -> Vec<String> {
@@ -259,7 +256,7 @@ impl Mailbox {
             lines.extend(selected(
                 tag,
                 self.read_only,
-                folder.total_count,
+                self.counts(folder.id).0,
                 folder.validity,
                 folder.imap_uid_next,
             ));
