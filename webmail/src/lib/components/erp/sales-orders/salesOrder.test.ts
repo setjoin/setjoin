@@ -1,0 +1,125 @@
+import { describe, expect, it } from 'vitest';
+import { access, discounted, draft, fulfillment, order } from './fixtures';
+import { validateSalesOrder } from './salesOrder';
+
+describe('sales order confirmation', () => {
+	it('requires explicit enablement even when the entire order is present', () => {
+		for (const enabled of [undefined, false]) {
+			expect(validateSalesOrder({ ...draft, enabled })).toEqual({
+				state: 'off', review: null, request: null
+			});
+		}
+	});
+
+	it('accepts break-even lines, extends quantities and emits only linked references', () => {
+		const result = validateSalesOrder(draft);
+		expect(result.state).toBe('ready');
+		expect(result.review).toMatchObject({
+			revenueMinor: 4600n, costMinor: 3400n, marginMinor: 1200n, belowCostLines: []
+		});
+		expect(result.request).toEqual({ orderId: 'SO-42', deliveryId: 'DL-12', invoiceId: 'INV-5' });
+	});
+
+	it('keeps a two-cent loss exact when both totals exceed the safe integer range', () => {
+		const line = {
+			...order.lines[0], unitPriceMinor: Number.MAX_SAFE_INTEGER, unitCostMinor: Number.MAX_SAFE_INTEGER
+		};
+		const result = validateSalesOrder({ ...draft, order: { ...order, lines: [line, discounted.lines[1]] } });
+		expect(result).toMatchObject({
+			state: 'belowCost', request: null,
+			review: {
+				revenueMinor: 27_021_597_764_223_971n, costMinor: 27_021_597_764_223_973n,
+				marginMinor: -2n, belowCostLines: ['L-2']
+			}
+		});
+	});
+
+	it('allows delivery before invoicing without fabricating an invoice', () => {
+		const link = { ...fulfillment, invoiceId: undefined };
+		expect(validateSalesOrder({ ...draft, fulfillment: link }).request)
+			.toStrictEqual({ orderId: 'SO-42', deliveryId: 'DL-12' });
+	});
+
+	it('blocks even a one-unit shortfall on a profitable order and ignores draft permissions', () => {
+		const forged = { ...discounted, canConfirmBelowCost: true };
+		const result = validateSalesOrder({ ...draft, order: forged });
+		expect(result).toMatchObject({
+			state: 'belowCost', request: null,
+			review: { belowCostLines: ['L-2'], marginMinor: 1198n }
+		});
+	});
+
+	it('requires both confirmation and below-cost authority for a loss', () => {
+		const input = {
+			...draft,
+			order: { ...discounted, lines: [discounted.lines[1]] },
+			access: { ...access, canConfirmBelowCost: true }
+		};
+		expect(validateSalesOrder(input)).toMatchObject({
+			state: 'override', review: { marginMinor: -2n }, request: { deliveryId: 'DL-12' }
+		});
+		expect(validateSalesOrder({
+			...input, access: { ...input.access, canConfirm: false }
+		})).toEqual({ state: 'unavailable', review: null, request: null });
+	});
+
+	it.each([
+		{ access: undefined },
+		{ access: { ...access, identityKey: ' ' } },
+		{ access: { ...access, sessionGeneration: -1 } },
+		{ access: { ...access, sessionGeneration: NaN } },
+		{ access: { ...access, revoked: true } },
+		{ order: { ...order, revoked: true } },
+		{ fulfillment: { ...fulfillment, revoked: true } },
+		{ access: { ...access, companyId: '' } },
+		{ access: { ...access, tenantId: 'other' } },
+		{ order: { ...order, companyId: 'other' } },
+		{ order: { ...order, orderId: ' ' } },
+		{ order: undefined }
+	])('withholds references outside the active scope (%#)', change => {
+		expect(validateSalesOrder({ ...draft, ...change })).toEqual({
+			state: 'unavailable', review: null, request: null
+		});
+	});
+
+	it.each(['confirmed', 'cancelled'] as const)('blocks a %s order', status => {
+		expect(validateSalesOrder({ ...draft, order: { ...order, status } })).toEqual({
+			state: 'notDraft', review: null, request: null
+		});
+	});
+
+	it.each([
+		undefined,
+		{ ...fulfillment, tenantId: 'other' },
+		{ ...fulfillment, companyId: 'other' },
+		{ ...fulfillment, orderId: 'SO-43' },
+		{ ...fulfillment, deliveryId: ' ' },
+		{ ...fulfillment, invoiceId: '' },
+		{ ...fulfillment, deliveryDate: '2027-02-29' },
+		{ ...fulfillment, deliveryDate: '2028-02-29T00:00:00' }
+	])('rejects absent, mismatched or malformed fulfillment (%#)', link => {
+		expect(validateSalesOrder({ ...draft, fulfillment: link })).toEqual({
+			state: 'unlinked', review: null, request: null
+		});
+	});
+
+	it.each([
+		{ currency: 'US' },
+		{ lines: [] },
+		{ lines: [order.lines[0], order.lines[0]] },
+		...[
+			{ quantity: 0 }, { quantity: -1 }, { quantity: 1.5 },
+			{ lineId: '' }, { unitPriceMinor: -1 }, { unitCostMinor: -1 },
+			{ unitPriceMinor: 0.5 }, { unitCostMinor: NaN }, { unitPriceMinor: Infinity },
+			{ unitCostMinor: Number.MAX_SAFE_INTEGER + 1 },
+			{ unitPriceMinor: Number.MAX_SAFE_INTEGER + 1 },
+			{ quantity: Number.MAX_SAFE_INTEGER + 1 }
+		].map(change => ({ lines: [{ ...order.lines[0], ...change }] }))
+	])('never overrides malformed lines, currency or unsafe inputs (%#)', change => {
+		expect(validateSalesOrder({
+			...draft,
+			access: { ...access, canConfirmBelowCost: true },
+			order: { ...order, ...change }
+		})).toEqual({ state: 'invalid', review: null, request: null });
+	});
+});
