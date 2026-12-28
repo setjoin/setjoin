@@ -32,8 +32,9 @@ MIB = 1024 * 1024
 CRITICAL = "FailCriticalFauxRedaction"
 STATUS = ("Pass", "Pending", "Fail", CRITICAL)
 HEX_STRING = rb"<([0-9a-fA-F\s\x00]++)>"
-STRING_START = re.compile(HEX_STRING + rb"|\(")
-FLAT_START = re.compile(HEX_STRING + rb"|\((?=(?:\\.|[^()\\])*+\))", re.S)
+HEX_OR_COMMENT = HEX_STRING + rb"|(?P<comment>%[^\r\n]*)"
+STRING_START = re.compile(HEX_OR_COMMENT + rb"|\(")
+FLAT_START = re.compile(HEX_OR_COMMENT + rb"|\((?=(?:\\.|[^()\\])*+\))", re.S)
 LITERAL_MARK = re.compile(rb"\\([0-7]{1,3}|\r\n?|.)|[()]", re.S)
 Observation = tuple[list[list[int]], str, bytes]
 
@@ -129,6 +130,8 @@ def leaks(data: bytes, targets: tuple[bytes, ...]) -> bool:
         pos: int | None = 0
         while pos is not None and (match := pattern.search(data, pos)):
             pos = match.end()
+            if match.lastgroup == "comment":
+                continue
             if match[1] is None:
                 pos = append_literal(data, pos, strings)
                 continue
@@ -426,6 +429,9 @@ def self_test() -> int:
         (candidate / "redacted.pdf").write_bytes(burned)
         probe(objects, b"BT <7461 72676574> Tj ET", CRITICAL)
         probe(objects, rb"BT [(t\141r) -20 (get)] TJ ET", CRITICAL)
+        probe(objects, b"% (\nBT [(t\\141r) -20 (get)] TJ ET\n% )", CRITICAL)
+        probe(objects, b"% comment\nBT (target) Tj ET", CRITICAL)
+        probe(objects, b"\xff(\n% (t\\141r)(get)\nBT (public) Tj ET", "Pass")
         probe(objects, rb"BT [((a(b\)c))t\141r) -20 <676574>] TJ ET", CRITICAL)
         probe(objects, rb"BT ((t\141r)(get)) Tj ET", "Pass")
         probe(objects, b"\xff(\x00BT <746172676574> Tj ET", CRITICAL)
