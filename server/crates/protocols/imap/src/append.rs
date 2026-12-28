@@ -40,14 +40,14 @@ struct Dest {
 /// still includes the space before the literal (even when there are no flags).
 fn append_mailbox(prefix: &str) -> Option<(String, &str)> {
     let Some(quoted) = prefix.strip_prefix('"') else {
-        let (name, rest) = prefix.split_once([' ', '\t'])?;
-        if name.is_empty() || name.contains(['"', '\\']) {
+        let (name, rest) = prefix.split_once(' ')?;
+        if name.is_empty()
+            || name.contains(['(', ')', '{', '%', '*', '"', '\\'])
+            || name.chars().any(char::is_control)
+        {
             return None;
         }
-        return Some((
-            canonical_mailbox(name),
-            rest.trim_start_matches([' ', '\t']),
-        ));
+        return Some((canonical_mailbox(name), rest.trim_start_matches(' ')));
     };
 
     let mut chars = quoted.chars();
@@ -55,10 +55,7 @@ fn append_mailbox(prefix: &str) -> Option<(String, &str)> {
     while let Some(ch) = chars.next() {
         match ch {
             '"' => {
-                let rest = chars
-                    .as_str()
-                    .strip_prefix([' ', '\t'])?
-                    .trim_start_matches([' ', '\t']);
+                let rest = chars.as_str().strip_prefix(' ')?.trim_start_matches(' ');
                 // A stray quote in the name must not redirect the literal to
                 // a shorter mailbox. Only flags or a date can follow it.
                 if name.is_empty() || (!rest.is_empty() && !rest.starts_with(['(', '"'])) {
@@ -75,6 +72,53 @@ fn append_mailbox(prefix: &str) -> Option<(String, &str)> {
         }
     }
     None
+}
+
+/// Consume the entire suffix before inviting the client to send any bytes.
+/// A flag list and an internal date are each optional, in that order.
+fn append_options(mut options: &str) -> Result<[bool; 4], &'static str> {
+    const BAD_FLAGS: &str = "BAD Invalid flag list";
+    const BAD_ARGS: &str = "BAD Invalid APPEND arguments";
+    let mut flags = [false; 4];
+    if let Some(list) = options.strip_prefix('(') {
+        let (list, tail) = list.split_once(')').ok_or(BAD_FLAGS)?;
+        options = tail
+            .strip_prefix(' ')
+            .ok_or(BAD_FLAGS)?
+            .trim_start_matches(' ');
+        if !list.is_empty() {
+            for flag in list.split(' ') {
+                let atom = flag.strip_prefix('\\').unwrap_or(flag);
+                if atom.is_empty()
+                    || !atom
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\]".contains(&b))
+                {
+                    return Err(BAD_FLAGS);
+                }
+                match flag.to_ascii_uppercase().as_str() {
+                    "\\SEEN" => flags[0] = true,
+                    "\\FLAGGED" => flags[1] = true,
+                    "\\ANSWERED" => flags[2] = true,
+                    "\\DRAFT" => flags[3] = true,
+                    // Preserve the existing treatment of other well-formed flags.
+                    _ => {}
+                }
+            }
+        }
+    }
+    if options.contains(['(', ')']) {
+        return Err(BAD_FLAGS);
+    }
+    if !options.is_empty() {
+        let date = options
+            .strip_suffix(' ')
+            .and_then(|s| s.trim_end_matches(' ').strip_prefix('"'))
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or(BAD_ARGS)?;
+        crate::multiappend_batch_plan::validate_internal_date(date).map_err(|_| BAD_ARGS)?;
+    }
+    Ok(flags)
 }
 
 fn dest_row(row: &setjoin_pg::Row) -> Option<Dest> {
@@ -159,22 +203,13 @@ impl Session {
             return true;
         };
 
-        let (mut seen, mut flagged, mut answered, mut draft) = (false, false, false, false);
-        if let (Some(open), Some(close)) = (options.find('('), options.find(')')) {
-            if open != 0 {
-                self.reply(tag, "BAD Invalid flag list");
+        let flags = match append_options(options) {
+            Ok(flags) => flags,
+            Err(message) => {
+                self.reply(tag, message);
                 return true;
             }
-            for flag in options[1..close].split_whitespace() {
-                match flag.to_uppercase().as_str() {
-                    "\\SEEN" => seen = true,
-                    "\\FLAGGED" => flagged = true,
-                    "\\ANSWERED" => answered = true,
-                    "\\DRAFT" => draft = true,
-                    _ => {}
-                }
-            }
-        }
+        };
 
         self.out.extend_from_slice(b"+ Ready for literal data\r\n");
         if !self.flush().await {
@@ -196,9 +231,7 @@ impl Session {
             return true;
         };
         let body = String::from_utf8(literal).ok();
-        let uid = self
-            .append_in_tx(&dest, size, [seen, flagged, answered, draft], args, body)
-            .await;
+        let uid = self.append_in_tx(&dest, size, flags, args, body).await;
         match uid {
             Ok((uid, count)) => {
                 // EXISTS describes only the selected mailbox. The committed
@@ -355,7 +388,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::append_mailbox;
+    use super::{append_mailbox, append_options};
 
     #[test]
     fn append_mailbox_preserves_quoted_edges_and_consumes_exactly_one_name() {
@@ -374,6 +407,38 @@ mod tests {
         }
         for wire in ["\"open\\", "\"name\"", "A\"B ", r#""A\(B" "#] {
             assert!(append_mailbox(wire).is_none(), "{wire:?}");
+        }
+    }
+
+    #[test]
+    fn append_accepts_only_one_flag_list_and_one_valid_date_in_order() {
+        for options in ["", "() ", r#"" 4-Mar-2025 10:20:30 +0000" "#] {
+            assert_eq!(append_options(options), Ok([false; 4]), "{options:?}");
+        }
+        assert_eq!(
+            append_options(r#"(\seen \Flagged $Label)  "29-Feb-2024 23:59:59 -0330" "#),
+            Ok([true, true, false, false])
+        );
+        for invalid in [
+            r"(\Seen ",
+            r"\Seen) ",
+            r"((\Seen)) ",
+            r"(\Seen) (\Draft) ",
+            r"(\Seen)) ",
+            r#"("Inbox") "#,
+            r#"(\Seen)"04-Mar-2025 10:20:30 +0000" "#,
+            r#"(\Seen) "Project" "#,
+            r#""Project" "#,
+            r#""29-Feb-2025 00:00:00 +0000" "#,
+            r#""04-Mar-2025 24:00:00 +0000" "#,
+            r#""04-Mar-2025 10:20:30 +0060" "#,
+            r#""04-Mar-2025 10:20:30 +0000" (\Draft) "#,
+            r#""04-Mar-2025 10:20:30 +0000" "04-Mar-2025 10:20:30 +0000" "#,
+            r#""04-Mar-2025 10:20:30 +0000"junk "#,
+            r#""04-Mar-2025 10:20:30 +0000""#,
+            r"(\Seen)",
+        ] {
+            assert!(append_options(invalid).is_err(), "{invalid:?}");
         }
     }
 }

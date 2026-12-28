@@ -213,8 +213,25 @@ impl Connection {
         if mailbox.trim().is_empty() {
             return Err("BAD mailbox required");
         }
-        if mailbox.contains(") (") {
-            return Err("BAD Invalid flag list");
+        // The replay's destinations contain no spaces. Its only valid date
+        // is the fixed date sent by the client in the APPEND forms case.
+        let prefix = mailbox.trim();
+        let (name, mut rest) = prefix.split_once(' ').unwrap_or((prefix, ""));
+        if name.contains(['(', ')']) {
+            return Err("BAD Invalid mailbox name");
+        }
+        if rest.contains(['(', ')']) {
+            let (list, tail) = rest
+                .strip_prefix('(')
+                .and_then(|s| s.split_once(')'))
+                .ok_or("BAD Invalid flag list")?;
+            if list.contains('(') || tail.contains(['(', ')']) {
+                return Err("BAD Invalid flag list");
+            }
+            rest = tail.trim_start();
+        }
+        if !rest.is_empty() && rest != r#""04-Mar-2025 10:20:30 +0000""# {
+            return Err("BAD Invalid APPEND arguments");
         }
         self.literal = Some((tag.into(), mailbox.trim().into(), len));
         Ok(vec!["+ Ready for literal data".into()])

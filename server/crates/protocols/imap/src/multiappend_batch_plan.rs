@@ -218,7 +218,7 @@ fn decimal(field: &str, width: usize) -> Result<u16, Error> {
     field.parse().map_err(|_| Error::InvalidInternalDate)
 }
 
-fn validate_internal_date(value: &str) -> Result<(), Error> {
+pub(crate) fn validate_internal_date(value: &str) -> Result<(), Error> {
     let invalid = Error::InvalidInternalDate;
     // Fixed-width " 7-Feb-2024 09:08:07 -0330" or "07-Feb-2024 09:08:07 -0330".
     if value.len() != 26 {

@@ -279,10 +279,40 @@ async fn append_quoted_destination_is_distinct_from_prefix_and_flags() {
             client.send(format!("b APPEND {malformed} {{4}}\r\n")).await;
             client.expect("no continuation", "b BAD Invalid mailbox name").await;
         }
+        for malformed in [
+            r#""Project" (\Seen"#,
+            r#""Project" ((\Flagged))"#,
+            r#""Project" (\Seen) (\Draft)"#,
+            r#""Project" (\Seen))"#,
+            r#""Project" ("Inbox")"#,
+        ] {
+            client.send(format!("f APPEND {malformed} {{4}}\r\n")).await;
+            client.expect("no continuation", "f BAD Invalid flag list").await;
+        }
+        for malformed in [
+            r#""Project" "Inbox""#,
+            r#""Project" (\Seen) "Inbox""#,
+            r#""Project" "29-Feb-2025 10:20:30 +0000""#,
+            r#""Project" "04-Mar-2025 10:20:30 +0000" junk"#,
+            r#""Project" "04-Mar-2025 10:20:30 +0000" "Inbox""#,
+        ] {
+            client.send(format!("d APPEND {malformed} {{4}}\r\n")).await;
+            client.expect("no continuation", "d BAD Invalid APPEND arguments").await;
+        }
         client.send(format!("l APPEND {WIRE} {{50000001}}\r\n")).await;
         client.expect("bounded literal", "l BAD Invalid literal size").await;
         client.send("n NOOP\r\n").await;
         client.expect("still synchronized", "n OK NOOP completed").await;
+        let rejected = owner.query_one(
+            "SELECT t.total_count, t.imap_uid_next,
+                    (SELECT count(*) FROM messages WHERE mailbox_id IN (9345021,9345022)
+                     AND raw_ref LIKE 'append-%')
+             FROM tags t WHERE t.mailbox_id = 9345021 AND t.name = 'Project'",
+            &[],
+        ).await.unwrap();
+        assert_eq!(rejected.get::<_, i64>(0), 2, "prefix contents");
+        assert_eq!(rejected.get::<_, i64>(1), 3, "prefix UID allocation");
+        assert_eq!(rejected.get::<_, i64>(2), 0, "no rejected literal was written");
 
         for (tag, flags, body, uid) in [
             ("p", r"(\Flagged \Answered \Draft)", "data", 2),
