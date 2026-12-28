@@ -68,6 +68,64 @@ describe('Note editor', () => {
 		expectPageRights(role);
 	});
 
+	it('keeps an invalid Quick Note draft and counts nonempty lines before case deduplication', async () => {
+		const { store, api } = fixture('owner');
+		store.newQuick();
+		const create = vi.spyOn(api, 'createQuick').mockResolvedValue({ outcome: 'created' });
+		render(NotePageEditor, { store });
+		const categories = screen.getByLabelText('Categories (one per line)');
+		const twenty = Array.from({ length: 20 }, (_, index) => 'Group ' + index);
+		const invalid = [...twenty, '  GROUP\t0  '].join('\n');
+		await fireEvent.input(screen.getByLabelText('Page text'), { target: { value: 'Draft text' } });
+		await fireEvent.input(categories, { target: { value: invalid } });
+		expect(categories).toHaveAttribute('aria-invalid', 'true');
+		expect(categories).toHaveAccessibleDescription(/up to 20 categories/);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		await click('Save');
+		expect(store.write).not.toHaveBeenCalled();
+		expect(store.dirty).toBe(true);
+		expect(categories).toHaveValue(invalid);
+		expect(screen.getByLabelText('Page text')).toHaveValue('Draft text');
+
+		await fireEvent.input(categories, { target: { value: ['\t ', ...twenty, '\f\v', ''].join('\n') } });
+		expect(categories).not.toHaveAttribute('aria-invalid');
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+		await click('Save');
+		expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+			categories: twenty, content: plainDocument('Draft text'),
+		}));
+	});
+
+	it('checks Quick Note revisions in NFC code points and collapses only ASCII whitespace', async () => {
+		const { store, api } = fixture('owner');
+		store.page = {
+			...store.page!, isShared: false, containerKind: 'quick_notes',
+			createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z',
+		};
+		const save = vi.spyOn(api, 'save').mockResolvedValue({ outcome: 'saved' });
+		render(NotePageEditor, { store });
+		const categories = screen.getByLabelText('Categories (one per line)');
+		const boundary = '😀'.repeat(63) + 'e\u0301';
+		await fireEvent.input(categories, { target: { value: boundary + '\u00a0' } });
+		expect(categories).toHaveAccessibleDescription(/64 characters/);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		await click('Save');
+		expect(store.dirty).toBe(true);
+		expect(store.write).not.toHaveBeenCalled();
+		await fireEvent.input(categories, { target: { value: 'bad\0category' } });
+		expect(categories).toHaveAccessibleDescription(/invalid characters/);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+
+		const corrected = '\t' + boundary + ' \n  Board\t \v\fQ1  \n\u00a0Finance\u00a0';
+		await fireEvent.input(categories, { target: { value: corrected } });
+		expect(categories).not.toHaveAttribute('aria-describedby');
+		expect(categories).toHaveValue(corrected);
+		await click('Save');
+		expect(save).toHaveBeenCalledExactlyOnceWith('page', expect.objectContaining({
+			baseRevision: 2, categories: ['😀'.repeat(63) + 'é', 'Board Q1', '\u00a0Finance\u00a0'],
+		}));
+	});
+
 	it('saves a private page revision, reopens the hidden container by page ID and redacts the source', async () => {
 		const store = new NotesStore(() => true);
 		const page = {

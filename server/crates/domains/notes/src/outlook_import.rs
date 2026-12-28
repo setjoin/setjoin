@@ -125,12 +125,24 @@ fn split_paragraph(
     budget: &mut usize,
 ) -> Result<(), NotesError> {
     let mut line = Vec::new();
+    let mut previous_cr = false;
     for (i, leaf) in leaves.iter().enumerate() {
         let text = leaf["text"].as_str().ok_or(NotesError::InvalidDocument)?;
         if !text.chars().any(char::is_control) {
+            if !text.is_empty() {
+                previous_cr = false;
+            }
             line.push(leaf.clone());
             continue;
         }
+        // The preceding run already emitted the CR break. Consume exactly
+        // one adjacent LF, keeping the remaining text under this run's marks.
+        let text = if previous_cr {
+            text.strip_prefix('\n').unwrap_or(text)
+        } else {
+            text
+        };
+        previous_cr = text.ends_with('\r');
         // plainDocument already split on LF and left the CR on the last run.
         let text = if i + 1 == leaves.len() {
             text.strip_suffix('\r').unwrap_or(text)
@@ -175,20 +187,30 @@ fn format_blocks(node: &mut Value, budget: &mut usize) -> Result<(), NotesError>
     let Some(children) = node.get_mut("content").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    for mut child in std::mem::take(children) {
+    let mut source = std::mem::take(children).into_iter().peekable();
+    while let Some(mut child) = source.next() {
         if child["type"] == "paragraph" {
             let Some(leaves) = child["content"].as_array() else {
                 children.push(child);
                 continue;
             };
             split_paragraph(leaves, children, budget)?;
-        } else if child["type"] == "text"
-            && child["text"]
-                .as_str()
-                .is_some_and(|s| s.chars().any(char::is_control))
-        {
-            // List items may also contain text directly.
-            split_paragraph(std::slice::from_ref(&child), children, budget)?;
+        } else if child["type"] == "text" {
+            // Direct list/task text can also split a CRLF across runs.
+            // A structural child ends the run, even if its text starts with LF.
+            let mut runs = vec![child];
+            while let Some(run) = source.next_if(|run| run["type"] == "text") {
+                runs.push(run);
+            }
+            if runs.iter().any(|run| {
+                run["text"]
+                    .as_str()
+                    .is_some_and(|s| s.chars().any(char::is_control))
+            }) {
+                split_paragraph(&runs, children, budget)?;
+            } else {
+                children.extend(runs);
+            }
         } else {
             format_blocks(&mut child, budget)?;
             children.push(child);
@@ -520,6 +542,70 @@ mod tests {
         let patch = json!({"expectedRevision":2,"record":record});
         let corrected = validate(Action::ItemCorrect, patch.to_string().as_bytes()).unwrap();
         assert_eq!(corrected["record"], staged["items"][0]);
+    }
+
+    #[test]
+    fn split_crlf_keeps_marks_empty_lines_and_structural_breaks_on_correction() {
+        let mut record = note("");
+        let bold = json!([{"type":"bold"}]);
+        let italic = json!([{"type":"italic"}]);
+        let link = json!([{"type":"link","attrs":{"href":"https://example.test/"}}]);
+        record["content"]["content"] = json!([
+            {"type":"paragraph","content":[
+                {"type":"text","text":"First\r","marks":bold},
+                {"type":"text","text":"\nMiddle\r","marks":italic},
+                {"type":"text","text":"\n\r","marks":bold},
+                {"type":"text","text":"\n\tLast","marks":link}
+            ]},
+            {"type":"paragraph","content":[{"type":"text","text":"Next\r"}]},
+            {"type":"paragraph","content":[{"type":"text","text":"\nSeparate"}]}
+        ]);
+        let raw = json!({"targetMode":"quick_notes","items":[record]}).to_string();
+        let staged = validate(Action::BatchCreate, raw.as_bytes()).unwrap();
+        assert_eq!(
+            staged["items"][0]["content"]["content"],
+            json!([
+                {"type":"paragraph","content":[{"type":"text","text":"First","marks":bold}]},
+                {"type":"paragraph","content":[{"type":"text","text":"Middle","marks":italic}]},
+                {"type":"paragraph","content":[]},
+                {"type":"paragraph","content":[{"type":"text","text":"    Last","marks":link}]},
+                {"type":"paragraph","content":[{"type":"text","text":"Next"}]},
+                {"type":"paragraph","content":[]},
+                {"type":"paragraph","content":[{"type":"text","text":"Separate"}]}
+            ])
+        );
+        let correction = json!({"expectedRevision":2,"record":record}).to_string();
+        let corrected = validate(Action::ItemCorrect, correction.as_bytes()).unwrap();
+        assert_eq!(corrected["record"], staged["items"][0]);
+        let retry = validate(Action::ItemCorrect, corrected.to_string().as_bytes()).unwrap();
+        assert_eq!(retry, corrected);
+    }
+
+    #[test]
+    fn direct_list_runs_pair_only_adjacent_crlf() {
+        for (list, item) in [("bulletList", "listItem"), ("taskList", "taskItem")] {
+            let mut record = note("");
+            record["content"]["content"] = json!([{"type":list,"content":[{"type":item,"content":[
+                {"type":"paragraph","content":[]},
+                {"type":"text","text":"a\r","marks":[{"type":"bold"}]},
+                {"type":"text","text":"\n\nb\r","marks":[{"type":"italic"}]},
+                {"type":"text","text":"c"},
+                {"type":"text","text":"\nd"}
+            ]}]}]);
+            let raw = json!({"targetMode":"quick_notes","items":[record]}).to_string();
+            let staged = validate(Action::BatchCreate, raw.as_bytes()).unwrap();
+            assert_eq!(
+                staged["items"][0]["content"]["content"][0]["content"][0]["content"],
+                json!([
+                    {"type":"paragraph","content":[]},
+                    {"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"bold"}]}]},
+                    {"type":"paragraph","content":[]},
+                    {"type":"paragraph","content":[{"type":"text","text":"b","marks":[{"type":"italic"}]}]},
+                    {"type":"paragraph","content":[{"type":"text","text":"c"}]},
+                    {"type":"paragraph","content":[{"type":"text","text":"d"}]}
+                ])
+            );
+        }
     }
 
     #[test]

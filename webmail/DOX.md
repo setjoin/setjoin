@@ -1202,6 +1202,11 @@ read. The editor saves body, categories and color against the page revision,
 shows server timestamps in local time and displays only mail link status.
 An inaccessible link never supplies a preview. Sharing remains a separate copy.
 
+The Quick Notes editor normalizes each category to NFC and collapses only
+ASCII whitespace. It allows up to 20 nonempty lines before server-side
+deduplication and 64 Unicode code points per normalized category. Field
+errors block creation and revision saves while keeping the draft editable.
+
 ### Notes sharing
 
 The [Notes route](src/routes/notes/+page.svelte) requires explicit Notes access in
@@ -1997,6 +2002,14 @@ Live server enforcement and audit, admin and member UI, second-device checks
 and approved isolated Teams comparison remain pending. No rollout changed.
 
 ### Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)
+
+If bounded replay returns HTTP 409 with `cannotCalculateChanges`, the
+[Chat adapter](src/lib/sync/webmail/adapters/chatOnline.ts) requests a
+replacement window. A successful replacement can lower both the channel
+cursor and the coordinator's wakeup sequence. It clears the old continuation
+and retains pending and failed local messages. Session reset fences late
+snapshots and access denial evicts the channel. See
+[coordinator coverage](src/lib/sync/webmail/syncWebmail.test.ts).
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive (the `appForPath` route guard in `+layout.svelte`, `'chat'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.chat` (DEFAULT OFF, enforced server-side at the reducer/route layer — the client guard here is UX only).
 

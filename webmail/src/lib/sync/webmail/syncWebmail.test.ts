@@ -543,6 +543,122 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		coord.dispose();
 	});
 
+	it('replaces a future Chat continuation once and admits lower wakeups after a restore', async () => {
+		const store = new ChatStore();
+		store.messagesByChannel[50] = [
+			{ ...makeChatMsg(90, 90), status: 'sent' },
+			{ ...makeChatMsg(-1, Number.MAX_SAFE_INTEGER), clientId: 'pending', status: 'sending' },
+			{ ...makeChatMsg(-2, Number.MAX_SAFE_INTEGER), clientId: 'failed', status: 'failed' },
+		];
+		const page = (seq: number, more: boolean) => Response.json([makeChatMsg(seq, seq)], { headers: {
+			'X-Setjoin-Chat-Cursor': String(seq), 'X-Setjoin-Chat-More': more ? '1' : '0',
+		} });
+		const fetch = vi.fn()
+			.mockResolvedValueOnce(page(91, true))
+			.mockResolvedValueOnce(Response.json({ type: 'cannotCalculateChanges' }, { status: 409 }))
+			.mockResolvedValueOnce(page(3, true))
+			.mockResolvedValueOnce(page(4, false));
+		vi.stubGlobal('fetch', fetch);
+		const coord = new SyncCoordinator({ budget: { maxRecords: 1, maxBytes: 4096 } });
+		try {
+			const adapter = createChatChannelSyncAdapter({ store, channelId: 50, refreshConversations: false });
+			coord.register(adapter);
+			coord.handleWakeup({ scopeKind: 'channel', scopeId: '50', seq: 99 });
+			await coord.flush();
+			const path = '/api/chat/channels/50/messages';
+			expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+				path + '/since?seq=90&limit=1&maxBytes=4096',
+				path + '/since?seq=91&limit=1&maxBytes=4096',
+				path + '?limit=1&maxBytes=4096',
+			]);
+			expect(store.messagesByChannel[50].map(row => [row.messageId, row.status])).toEqual([
+				[3, 'sent'], [-1, 'sending'], [-2, 'failed'],
+			]);
+			expect(store.getReplayCursor(50)).toBe(3);
+			expect(coord.getState(adapter.consumerId, adapter.scope)?.lastAppliedSeq).toBe(3);
+			coord.handleWakeup({ scopeKind: 'channel', scopeId: '50', seq: 4 });
+			await coord.flush();
+			expect(fetch).toHaveBeenCalledTimes(4);
+			expect(fetch.mock.calls[3][0]).toBe(path + '/since?seq=3&limit=1&maxBytes=4096');
+			expect(store.getReplayCursor(50)).toBe(4);
+			expect(store.messagesByChannel[50].filter(row => row.status === 'sent').map(row => row.seq)).toEqual([3, 4]);
+		} finally {
+			coord.dispose();
+		}
+	});
+
+	it('retries the rejected cursor if the conversation refresh fails during replacement', async () => {
+		const store = new ChatStore();
+		store.applyIncrementalReplay(50, { cursor: 90, messages: [makeChatMsg(90, 90)] });
+		vi.spyOn(store, 'loadConversations')
+			.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(undefined);
+		const since = vi.fn().mockRejectedValue({ status: 409, code: 'cannotCalculateChanges' });
+		const readSnapshot = vi.fn().mockResolvedValue({ cursor: 3, messages: [makeChatMsg(3, 3)] });
+		const coord = new SyncCoordinator({ random: () => 1 });
+		try {
+			const adapter = createChatChannelSyncAdapter({ store, channelId: 50, sinceMessages: since, readSnapshot });
+			coord.register(adapter);
+			coord.trigger(adapter.scope);
+			await coord.flush();
+			expect(store.getReplayCursor(50)).toBe(90);
+			expect(store.messagesByChannel[50].map(row => row.messageId)).toEqual([90]);
+			coord.trigger(adapter.scope, { userInitiated: true });
+			await coord.flush();
+			expect(since.mock.calls.map(([, seq]) => seq)).toEqual([90, 90]);
+			expect(readSnapshot).toHaveBeenCalledTimes(2);
+			expect(store.getReplayCursor(50)).toBe(3);
+			expect(store.messagesByChannel[50].map(row => row.messageId)).toEqual([3]);
+		} finally {
+			coord.dispose();
+		}
+	});
+
+	it('fences a pending replacement snapshot when a new session reuses the Chat channel', async () => {
+		const store = new ChatStore();
+		store.applyIncrementalReplay(50, { cursor: 90, messages: [] });
+		const coord = new SyncCoordinator();
+		const old = Promise.withResolvers<ChatReplay>();
+		const readSnapshot = vi.fn<typeof import('$lib/chat/api').readChatPage>(() => old.promise);
+		try {
+			store.replayScopes.register(coord, 50, {
+				sinceMessages: vi.fn().mockRejectedValue({ status: 409, code: 'cannotCalculateChanges' }),
+				readSnapshot, refreshConversations: false,
+			});
+			const pending = store.backfillSince(50);
+			await vi.waitFor(() => expect(readSnapshot).toHaveBeenCalledOnce());
+			expect(store.getReplayCursor(50)).toBe(90);
+			store.reset();
+			expect(readSnapshot.mock.calls[0][3]?.aborted).toBe(true);
+			const fresh = vi.fn().mockResolvedValue({ messages: [makeChatMsg(1, 1)], cursor: 1 });
+			store.replayScopes.register(coord, 50, { sinceMessages: fresh, refreshConversations: false });
+			await store.backfillSince(50);
+			old.resolve({ cursor: 3, messages: [makeChatMsg(3, 3)] });
+			await pending;
+			expect(fresh.mock.calls[0][1]).toBe(0);
+			expect(store.getReplayCursor(50)).toBe(1);
+			expect(store.messagesByChannel[50].map(row => row.messageId)).toEqual([1]);
+		} finally {
+			coord.dispose();
+		}
+	});
+
+	it.each([403, 404])('evicts the stale channel when replacement loses access (%s)', async status => {
+		const store = new ChatStore();
+		store.applyIncrementalReplay(50, { cursor: 90, messages: [makeChatMsg(90, 90)] });
+		const coord = new SyncCoordinator();
+		try {
+			store.replayScopes.register(coord, 50, {
+				sinceMessages: vi.fn().mockRejectedValue({ status: 409, code: 'cannotCalculateChanges' }),
+				readSnapshot: vi.fn().mockRejectedValue({ status }), refreshConversations: false,
+			});
+			await store.backfillSince(50);
+			expect(store.messagesByChannel[50]).toBeUndefined();
+			expect(store.getReplayCursor(50)).toBe(0);
+		} finally {
+			coord.dispose();
+		}
+	});
+
 	it('continues bounded Chat replay in ascending order and holds the cursor at an oversized row', async () => {
 		const store = new ChatStore();
 		const coord = new SyncCoordinator({ budget: { maxRecords: 2, maxBytes: 1024, maxDurationMs: 5_000 } });

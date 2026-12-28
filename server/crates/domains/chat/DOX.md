@@ -127,6 +127,12 @@ This stage changes no live routes or durable state.
 
 ## History and synchronization
 
+Bounded `/messages/since` checks the actor and membership before comparing
+`seq` with the channel head in the same snapshot. A future cursor returns
+HTTP 409 with `{"type":"cannotCalculateChanges"}` and no replay headers.
+Read a fresh bounded `/messages` window before resuming. A cursor exactly at
+the head returns an empty final page. Access denial remains HTTP 403.
+
 The coordinator opts into bounded message replay with `limit` (1–64) and `maxBytes` (3–2097152) on `GET /api/chat/channels/{id}/messages/since`. The body contains an ascending prefix of visible rows. `X-Setjoin-Chat-More: 1` limits the cursor to the last returned row or the input cursor for an oversized first row. The final page carries the same-snapshot high-water mark, including guest-hidden changes. Supplying both budgets on the latest `/messages` list requests a newest-first root snapshot. Older roots outside that window remain available through ordinary history pagination. Unpaged callers retain their existing array and high-water response.
 
 For `GET /api/chat/channels/{id}/changes?since=<seq>&limit=<n>`, `src/channels.rs::changes` calls `chat_changes_since($1,$2,$3,$4)` in a scoped read-only transaction (#553). A pruned cursor, future cursor or compliance purge `resync` sentinel raises `BZ011` and returns 409 with `{"type":"cannotCalculateChanges"}`. `BZ163` maps to 403. See `bins/setjoind/tests/chat_changes_retention.rs` and the channel HTTP cases. This is the 28th channel registration.

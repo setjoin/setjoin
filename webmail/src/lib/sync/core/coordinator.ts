@@ -1040,7 +1040,13 @@ export class SyncCoordinator {
 						mode = 'delta';
 						continue;
 					case 'complete': {
-						if (wakeup && wakeup.seq > entry.lastAppliedSeq) {
+						// A replacement snapshot may follow a server restore. Its
+						// confirmed sequence supersedes both the stale cursor and
+						// the wakeup that triggered the rejected delta.
+						if (mode === 'fullResync' && entry.adapter.scope.kind === 'channel'
+							&& outcome.appliedSeq !== undefined) {
+							entry.lastAppliedSeq = outcome.appliedSeq;
+						} else if (wakeup && wakeup.seq > entry.lastAppliedSeq) {
 							entry.lastAppliedSeq = wakeup.seq;
 						}
 						entry.reconnectPending = false;
@@ -1072,6 +1078,9 @@ export class SyncCoordinator {
 						// Circuit-breaker: max 1 automatic delta → full-resync transition per cycle.
 						if (!transitionedToFullResync && entry.adapter.runFullResyncStep) {
 							transitionedToFullResync = true;
+							// While the replacement is in flight, the rejected channel
+							// sequence cannot be used to suppress lower wakeups.
+							if (entry.adapter.scope.kind === 'channel') entry.reconnectPending = true;
 							mode = 'fullResync';
 							priorCursor = null;
 							continue;

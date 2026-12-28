@@ -37,6 +37,13 @@ export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOpti
 	let pendingFrom = Infinity;
 	const cursor = () => Math.min(continuation ?? store.getReplayCursor(channelId), pendingFrom);
 
+	function revoked(status: unknown): StepOutcome | undefined {
+		if (status === 403 || status === 404) {
+			return { kind: 'scopeRevoked', detail: `chat_http_${String(status)}` };
+		}
+		return undefined;
+	}
+
 	async function runDeltaStep(ctx: SyncStepContext): Promise<StepOutcome> {
 		ctx.fence.assertCommitAllowed();
 		const since = cursor();
@@ -51,9 +58,9 @@ export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOpti
 		} catch (err) {
 			const status = (err as { status?: unknown; code?: unknown } | null)?.status;
 			const code = (err as { code?: unknown } | null)?.code;
-			if (status === 403 || status === 404) {
-				return { kind: 'scopeRevoked', detail: `chat_http_${String(status)}` };
-			}
+			const denial = revoked(status);
+			if (denial) return denial;
+			if (status === 409 && code === 'cannotCalculateChanges') return { kind: 'cannotCalculateChanges' };
 			if (status === 410 || code === 'tombstoneFloorExceeded' || code === 'resync') {
 				return { kind: 'tombstoneFloorExceeded', detail: String(code ?? status) };
 			}
@@ -88,18 +95,27 @@ export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOpti
 	async function reconcile(ctx: SyncStepContext): Promise<StepOutcome> {
 		ctx.fence.assertCommitAllowed();
 		if (ctx.budget.maxBytes < 3) return { kind: 'partial' };
-		const page = await readSnapshot(channelId, null, ctx.budget, ctx.signal);
+		let page: chatApi.ChatReplay;
+		try {
+			page = await readSnapshot(channelId, null, ctx.budget, ctx.signal);
+		} catch (err) {
+			const denial = revoked((err as { status?: unknown } | null)?.status);
+			if (denial) return denial;
+			throw err;
+		}
 		ctx.fence.assertCommitAllowed();
 		// Non-additive replacement preserving server-authoritative ordering
 		// (the snapshot is newest-first DESC → reverse once to ASC, zero TS sort).
 		if (page.hasMore && page.messages.length === 0) return { kind: 'partial' };
 		const asc = page.messages.slice().reverse();
-		store.replaceChannelSnapshot(channelId, asc);
-		continuation = null;
 		if (refreshConversations) {
 			await store.loadConversations({ signal: ctx.signal });
 			ctx.fence.assertCommitAllowed();
 		}
+		// Commit the replacement and its lower wakeup watermark together.
+		// A failed rail refresh must leave the rejected continuation retryable.
+		store.replaceChannelSnapshot(channelId, asc, page.cursor);
+		continuation = null;
 		return {
 			kind: 'complete',
 			recordsProcessed: asc.length,

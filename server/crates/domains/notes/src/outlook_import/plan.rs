@@ -550,10 +550,15 @@ fn multiline_correction_matches_staged_size_and_digest() -> Result<(), Error> {
             {"type":"text","text":"First\r\n\tSecond"}
         ]}]}
     });
+    let mut split = record.clone();
+    split["content"]["content"][0]["content"] = json!([
+        {"type":"text","text":"First\r"},
+        {"type":"text","text":"\n\tSecond"}
+    ]);
     let raw = json!({"targetMode":"quick_notes","items":[{},record]}).to_string();
     let mut ledger = Ledger::new(access.scope)?;
     let mut batch = ledger.stage(&access, Origin::PrivateOriginal, raw.as_bytes())?;
-    batch.correct(&access, 1, record.to_string().as_bytes())?;
+    batch.correct(&access, 1, split.to_string().as_bytes())?;
     assert_eq!(batch.rows[0].bytes, batch.rows[1].bytes);
     let decisions = batch.plan(&access)?;
     let [Decision::Pending(note), Decision::WaitingFor(1)] = decisions.as_slice() else {

@@ -64,6 +64,17 @@ describe('chat replay cursor', () => {
 		await expect(sinceMessages(10, 5, undefined, budget)).rejects.toThrow('cursor');
 	});
 
+	it('recognizes the changes conflict without treating unrelated conflicts as a reset', async () => {
+		const request = () => sinceMessages(10, 90, undefined, { maxRecords: 1, maxBytes: 4096 });
+		vi.stubGlobal('fetch', vi.fn()
+			.mockResolvedValueOnce(Response.json({ type: 'cannotCalculateChanges' }, { status: 409 }))
+			.mockResolvedValueOnce(Response.json({ type: 'other', code: 'busy' }, { status: 409 }))
+			.mockResolvedValueOnce(new Response('bad', { status: 409 })));
+		await expect(request()).rejects.toMatchObject({ status: 409, code: 'cannotCalculateChanges' });
+		await expect(request()).rejects.toMatchObject({ status: 409, code: 'busy' });
+		await expect(request()).rejects.toMatchObject({ status: 409, code: '' });
+	});
+
 	it('falls back monotonically to the largest safe row cursor when an older gateway omits the header', async () => {
 		vi.stubGlobal(
 			'fetch',

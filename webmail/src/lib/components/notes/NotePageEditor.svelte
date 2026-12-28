@@ -17,6 +17,22 @@
 	const quick = untrack(() => store.draftQuick || page?.containerKind === 'quick_notes');
 	const initialCategories = page?.categories.join('\n') ?? '';
 	let categories = $state(initialCategories);
+	const categoryInput = $derived.by(() => {
+		const values: string[] = [];
+		if (!quick) return { values };
+		// Match notes_category_normalize_one. Other Unicode spaces are data.
+		// Count the submitted lines before the server deduplicates by case.
+		for (const [line] of categories.matchAll(/[^\n]+/g)) {
+			const value = line.normalize('NFC').replace(/[ \t\r\n\f\v]+/g, ' ').replace(/^ | $/g, '');
+			if (!value) continue;
+			if (values.length >= 20) return { error: t('notes.tooManyCategories') };
+			if (value.includes('\0') || /\p{Cs}/u.test(value)) return { error: t('notes.invalidCategory') };
+			// A code point takes at most two UTF-16 units. Bound the temporary array on large pastes.
+			if (value.length > 2 * 64 || [...value].length > 64) return { error: t('notes.categoryTooLong') };
+			values.push(value);
+		}
+		return { values };
+	});
 	let color = $state(page?.color ?? '');
 	const colors = ['yellow', 'green', 'blue', 'pink', 'purple', 'white'];
 	const date = new Intl.DateTimeFormat(localeCode(), { dateStyle: 'medium', timeStyle: 'medium', hour12: false });
@@ -83,12 +99,12 @@
 	}
 
 	function save() {
-		if (remaining < 0) return;
+		if (remaining < 0 || !categoryInput.values) return;
 		const content = rich ? (page && JSON.stringify(doc) === initial ? page.content : $state.snapshot(doc))
 			: page && original === text ? page.content : plainDocument(text);
 		const body = { title, content, ...(parent ? { parentPageId: parent } : {}) };
 		const metadata = quick
-			? { categories: categories.split('\n').map(item => item.trim()).filter(Boolean), color: color || null }
+			? { categories: categoryInput.values, color: color || null }
 			: { categories: page?.categories ?? [], color: page?.color ?? null };
 		const sectionId = store.draftSection;
 		const selected = files;
@@ -172,7 +188,8 @@
 			options={parentOptions(outline(section), t('notes.root'))} />
 	{/if}
 	{#if quick}
-		<Textarea label={t('notes.categories')} bind:value={categories} rows={2} disabled={store.blocked}/>
+		<Textarea label={t('notes.categories')} bind:value={categories} rows={2}
+			error={categoryInput.error} disabled={store.blocked}/>
 		<Select label={t('notes.color')} bind:value={color} disabled={store.blocked}
 			options={[{ value: '', label: t('notes.noColor') },
 				...colors.map(value => ({ value, label: t('notes.color.' + value) }))]}/>
@@ -185,7 +202,8 @@
 		</label>
 	{/if}
 	<div>
-		<Button disabled={store.blocked || (!quick && !title.trim()) || !store.dirty || remaining < 0 || (rich && !linksValid(doc))}
+		<Button disabled={store.blocked || (!quick && !title.trim()) || !store.dirty || !categoryInput.values
+			|| remaining < 0 || (rich && !linksValid(doc))}
 			onclick={save}>{t('common.save')}</Button>
 		<Button variant="secondary" disabled={store.blocked}
 			onclick={() => store.load(quick ? undefined : store.tree?.notebook.id, page?.id)}>{t('common.cancel')}</Button>

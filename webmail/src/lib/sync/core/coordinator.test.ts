@@ -375,6 +375,53 @@ describe('SyncCoordinator core', () => {
 		coord.dispose();
 	});
 
+	it('queues a lower Chat wakeup received during replacement of a rejected sequence', async () => {
+		const coord = new SyncCoordinator();
+		const scope = { kind: 'channel' as const, id: '50' };
+		const wake = (seq: number) => coord.handleWakeup({ scopeKind: scope.kind, scopeId: scope.id, seq });
+		const delta = vi.fn<SyncScopeAdapter['runDeltaStep']>()
+			.mockResolvedValueOnce({ kind: 'complete', appliedSeq: 90 })
+			.mockResolvedValueOnce({ kind: 'cannotCalculateChanges' })
+			.mockResolvedValueOnce({ kind: 'complete', appliedSeq: 4 });
+		try {
+			coord.register({
+				consumerId: 'reader', scope, runDeltaStep: delta,
+				runFullResyncStep: async () => {
+					wake(4);
+					return { kind: 'complete', appliedSeq: 3 };
+				},
+			});
+			wake(90);
+			await coord.flush();
+			wake(91);
+			await coord.flush();
+			expect(delta.mock.calls.map(([ctx]) => ctx.wakeup?.seq)).toEqual([90, 91, 4]);
+			expect(coord.getState('reader', scope)?.lastAppliedSeq).toBe(4);
+		} finally {
+			coord.dispose();
+		}
+	});
+
+	it.each(['mailbox', 'space'] as const)('keeps the %s wakeup watermark across a full resync', async kind => {
+		const coord = new SyncCoordinator();
+		const scope = { kind, id: '50' };
+		const delta = vi.fn(async (): Promise<StepOutcome> => ({ kind: 'cannotCalculateChanges' }));
+		try {
+			coord.register({
+				consumerId: 'reader', scope, runDeltaStep: delta,
+				runFullResyncStep: async () => ({ kind: 'complete', appliedSeq: 3 }),
+			});
+			coord.handleWakeup({ scopeKind: kind, scopeId: scope.id, seq: 99 });
+			await coord.flush();
+			expect(coord.getState('reader', scope)?.lastAppliedSeq).toBe(99);
+			coord.handleWakeup({ scopeKind: kind, scopeId: scope.id, seq: 4 });
+			await coord.flush();
+			expect(delta).toHaveBeenCalledOnce();
+		} finally {
+			coord.dispose();
+		}
+	});
+
 	it('enforces circuit breaker (max 1 delta→fullResync per cycle), jittered backoff, and tombstoneFloorExceeded reconciliation', async () => {
 		const coord = new SyncCoordinator({
 			backoff: { baseDelayMs: 1_000, maxDelayMs: 300_000, random: () => 1 },

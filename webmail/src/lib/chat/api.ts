@@ -1,7 +1,7 @@
 // Chat A1 client transport — typed fetch wrappers over every /api/chat/*
 // route (Tasks 9-11, locked shapes). Reuses $lib/http's timeout/auth/DPoP
 // machinery (httpRequest/typedFetch) rather than re-implementing it.
-import { problemFetch, ProblemError, type HttpOptions } from '$lib/http';
+import { problemFetch, ProblemError, problemFromPayload, type HttpOptions } from '$lib/http';
 
 const BASE = '/api/chat';
 
@@ -562,7 +562,19 @@ export async function readChatPage(
 ): Promise<ChatReplay> {
 	const page = `limit=${budget.maxRecords}&maxBytes=${budget.maxBytes}`;
 	const suffix = start === null ? `?${page}` : `/since?seq=${start}&${page}`;
-	const res = await chatFetchResponse(`/channels/${channelId}/messages${suffix}`, { signal });
+	const res = await chatFetchResponse(`/channels/${channelId}/messages${suffix}`, {
+		signal, allowStatuses: start === null ? [] : [409],
+	});
+	if (res.status === 409) {
+		// Chat uses the changes endpoint's {type} envelope. The shared problem
+		// transport normally exposes only {code} to consumers.
+		const body: unknown = await res.json().catch(() => null);
+		const error = problemFromPayload(body, res);
+		if (body && typeof body === 'object' && 'type' in body && body.type === 'cannotCalculateChanges') {
+			error.code = body.type;
+		}
+		throw error;
+	}
 	const more = res.headers.get('X-Setjoin-Chat-More');
 	const cursorHeader = res.headers.get('X-Setjoin-Chat-Cursor');
 	if ((more !== '0' && more !== '1') || cursorHeader === null) {
