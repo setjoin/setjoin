@@ -1,9 +1,13 @@
 //! Unmounted ActiveSync endpoint. The host verifies credentials, resolves the
 //! live partnership independently and serializes it with revocations through
-//! response publication. Persist policy denials and wipes even on errors.
+//! response publication. Use Device::load for durable partnerships. The store
+//! must invalidate cached rows on policy replacement, retaining the issuance
+//! floor and any wipe state. Persist policy denials and wipes even on errors.
 //! Mailbox callbacks retain the individual adapters' authorization, atomic
 //! commit, continuation and replay contracts.
 #![forbid(unsafe_code)]
+
+use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
@@ -20,12 +24,12 @@ use setjoin_http_wire::{
     eas_meeting_response::Source,
     eas_oof_and_settings::Operation,
     eas_policy::{DevicePolicy, DeviceState as Evidence},
-    eas_provision::{self as provision, PolicyKey, Provisioner},
+    eas_provision::{self as provision, PartnershipState, PolicyKey, Provisioner},
     eas_search::GalScope,
     eas_smart_reply_mime::{AuthenticatedMailbox, ComposedMail, Owner, SourceMessage},
     eas_sync::{DeviceState, Provision, ProvisionResponse, SyncKey},
     eas_wbxml_vectors::{request_version, ProtocolVersion},
-    input, query,
+    query,
     response::Body,
     wbxml::{self, Node},
 };
@@ -34,7 +38,7 @@ use zeroize::Zeroizing;
 use crate::{
     eas_air_filter_adapter as filter, eas_attachment_fetch_adapter as attachment,
     eas_command_adapter as command,
-    eas_handler::{EasHandler, MailboxCommand},
+    eas_handler::{self as handler, header as single, EasHandler, MailboxCommand, PolicyStatus},
     eas_oof_settings_adapter as settings, eas_smart_reply_adapter as smart,
 };
 
@@ -65,23 +69,189 @@ pub struct Binding<'a> {
     pub revocation_generation: Generation,
 }
 
-/// One persistent instance per enrollment. Only Provisioner issues wire keys.
-/// Ping and attachment reads use the older sync API and its private key space.
+impl Binding<'_> {
+    fn valid(self) -> bool {
+        self.owner.tenant_id > 0
+            && self.owner.user_id > 0
+            && self.owner.mailbox_id > 0
+            && self.enrollment_generation != Generation(0)
+            && self.revocation_generation != Generation(0)
+            && (1..=32).contains(&self.device_id.len())
+            && self.device_id.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+}
+
+/// Durable facts for one enrollment. Keep the issuance floor through renewal
+/// and revocation. Only a trusted enrollment may create the initial row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub state: PartnershipState,
+    pub last_issued: PolicyKey,
+    pub wipe_delivered: bool,
+}
+
+/// Resolve the full binding against live grants and the current policy in
+/// both operations. None includes revocation. Commit must atomically compare
+/// the entire previous row and binding, returning false on uncertain outcome.
+/// Serialize mailbox effects and publication with revocation in the host.
+pub trait PartnershipStore: Send + Sync {
+    /// Return the independently resolved live identity alongside its row.
+    fn current(&self) -> Option<(Binding<'_>, Checkpoint)>;
+    fn commit(&self, binding: Binding<'_>, previous: Checkpoint, next: Checkpoint) -> bool;
+}
+
+struct Persistence {
+    store: Arc<dyn PartnershipStore>,
+    saved: Checkpoint,
+}
+
+impl Persistence {
+    fn current(&self, binding: Binding<'_>) -> bool {
+        self.store.current() == Some((binding, self.saved))
+    }
+}
+
+/// One instance per enrollment. On recovery the wire issuer resumes above
+/// the saved floor while downstream adapters use process-local keys.
 pub struct Device<'p> {
     binding: Binding<'p>,
     pub provisioner: Provisioner<'p>,
     reads: DeviceState,
     read_key: Option<PolicyKey>,
+    offset: u32,
+    last_issued: PolicyKey,
+    wipe_delivered: bool,
+    persistence: Option<Persistence>,
+    failed: bool,
 }
 
 impl<'p> Device<'p> {
+    /// For a newly enrolled device retained under the host's exclusive
+    /// partnership lock. Hosts with durable rows must use Self::load.
     pub fn new(binding: Binding<'p>, policy: DevicePolicy<'p>) -> Result<Self, provision::Error> {
         Ok(Self {
             binding,
             provisioner: Provisioner::new(policy)?,
             reads: DeviceState::default(),
             read_key: None,
+            offset: 0,
+            last_issued: PolicyKey(0),
+            wipe_delivered: false,
+            persistence: None,
+            failed: false,
         })
+    }
+
+    /// Load only a server-selected enrollment. Never fall back to a new
+    /// device on missing state. Rebuild at most one negotiation, even for
+    /// large issuance floors. Re-evaluate the active policy with live facts.
+    pub fn load(
+        binding: Binding<'p>,
+        policy: DevicePolicy<'p>,
+        evidence: &Evidence<'_>,
+        store: Arc<dyn PartnershipStore>,
+    ) -> Result<Self, StatusCode> {
+        use PartnershipState::*;
+        if !binding.valid() {
+            return Err(DENIED);
+        }
+        let (live, saved) = store.current().ok_or(DENIED)?;
+        if live != binding || (saved.state == ProvisionPending && saved.last_issued.0 == u32::MAX) {
+            return Err(DENIED);
+        }
+        let mut device = Self::new(binding, policy).map_err(|_| UNAVAILABLE)?;
+        device.persistence = Some(Persistence { store, saved });
+        device.last_issued = saved.last_issued;
+        device.offset = saved.last_issued.0;
+        if saved.wipe_delivered && saved.state != WipePending {
+            return Err(DENIED);
+        }
+        match saved.state {
+            Unprovisioned => {}
+            ProvisionPending | Active => {
+                let active = saved.state == Active;
+                device.offset = device
+                    .offset
+                    .checked_sub(if active { 2 } else { 1 })
+                    .ok_or(DENIED)?;
+                // Check for a newly triggered wipe without marking a directive issued.
+                if device.provisioner.verify(PolicyKey(0), evidence)
+                    == Err(provision::Error::WipePending)
+                {
+                    device.persist()?;
+                    return Ok(device);
+                }
+                let Ok(provision::Response::PolicyOffer(key, _)) = device
+                    .provisioner
+                    .handle(provision::Request::RequestPolicy, evidence)
+                else {
+                    return Err(UNAVAILABLE);
+                };
+                if active {
+                    let result = device.provisioner.handle(
+                        provision::Request::AckPolicy(key, provision::PolicyStatus::Applied),
+                        evidence,
+                    );
+                    match result {
+                        Ok(provision::Response::Provisioned(_)) => device.finish_provision()?,
+                        Err(provision::Error::Denied) => {
+                            device.persist()?;
+                            return Err(DENIED);
+                        }
+                        _ => return Err(UNAVAILABLE),
+                    }
+                }
+            }
+            WipePending => {
+                device.provisioner.request_wipe();
+                if saved.wipe_delivered {
+                    device
+                        .provisioner
+                        .handle(provision::Request::RequestPolicy, evidence)
+                        .map_err(|_| UNAVAILABLE)?;
+                    device.wipe_delivered = true;
+                }
+            }
+            Quarantined | Blocked | WipeAcknowledged | Wiped => return Err(DENIED),
+        }
+        device.persist()?;
+        Ok(device)
+    }
+
+    fn current(&self) -> bool {
+        !self.failed
+            && self
+                .persistence
+                .as_ref()
+                .is_none_or(|p| p.current(self.binding))
+    }
+
+    /// Also call after trusted policy replacement, administrative wipe or
+    /// independent completion. A failed commit permanently fences this copy.
+    pub fn persist(&mut self) -> Result<(), StatusCode> {
+        if self.failed {
+            return Err(UNAVAILABLE);
+        }
+        let state = self.provisioner.partnership_state();
+        if state != PartnershipState::Active {
+            self.read_key = None;
+        }
+        let Some(p) = &mut self.persistence else {
+            return Ok(());
+        };
+        let next = Checkpoint {
+            state,
+            last_issued: self.last_issued,
+            wipe_delivered: self.wipe_delivered,
+        };
+        if next != p.saved {
+            if !p.store.commit(self.binding, p.saved, next) {
+                self.failed = true;
+                return Err(UNAVAILABLE);
+            }
+            p.saved = next;
+        }
+        Ok(())
     }
 
     // As in eas_session_engine, a revoked temporary offer can leave the
@@ -104,20 +274,85 @@ impl<'p> Device<'p> {
         Ok(())
     }
 
-    fn authorize_read<B>(
-        &mut self,
-        request: &mut Request<B>,
-        evidence: &Evidence<'_>,
-    ) -> Result<(), StatusCode> {
-        let key = single(request, POLICY_KEY)
-            .and_then(|s| provision::parse_policy_key(s).ok())
-            .unwrap_or(PolicyKey(0));
-        self.provisioner.verify(key, evidence).map_err(|_| DENIED)?;
-        let private = self.read_key.ok_or(DENIED)?;
-        request
-            .headers_mut()
-            .insert(POLICY_KEY, HeaderValue::from(private.0));
-        Ok(())
+    fn local_key(&self, wire: PolicyKey) -> Option<PolicyKey> {
+        if wire != self.last_issued {
+            return None;
+        }
+        wire.0
+            .checked_sub(self.offset)
+            .filter(|k| *k != 0)
+            .map(PolicyKey)
+    }
+
+    fn negotiate(&mut self, bytes: &[u8], evidence: &Evidence<'_>) -> Result<Vec<u8>, StatusCode> {
+        use provision::{Error, Request, Response};
+        let mut action = match Request::decode(bytes) {
+            Ok(action) => action,
+            Err(Error::InvalidPolicyKey) => {
+                return handler::policy_status((14, 5), PolicyStatus::InvalidKey)
+            }
+            Err(_) => return Err(BAD),
+        };
+        let state = self.provisioner.state();
+        let pending = state == provision::State::WipePending;
+        if pending {
+            // Even if the underlying issuer saw an earlier attempt, a receipt
+            // requires a successfully encoded, committed directive.
+            if !self.wipe_delivered {
+                action = Request::RequestPolicy;
+            }
+        } else {
+            match action {
+                Request::RequestPolicy if state != provision::State::TempPolicyKey => {
+                    self.last_issued.0.checked_add(2).ok_or(UNAVAILABLE)?;
+                }
+                Request::AckPolicy(key, status) => {
+                    let Some(local) = self.local_key(key) else {
+                        return handler::policy_status((14, 5), PolicyStatus::InvalidKey);
+                    };
+                    action = Request::AckPolicy(local, status);
+                }
+                _ => {}
+            }
+        }
+        let reply = match self.provisioner.handle(action, evidence) {
+            Ok(reply) => reply,
+            Err(Error::InvalidPolicyKey) => {
+                return handler::policy_status((14, 5), PolicyStatus::InvalidKey)
+            }
+            Err(Error::UnexpectedWipeAck) => return Err(BAD),
+            Err(Error::InvalidPolicy(_) | Error::KeyExhausted) => return Err(UNAVAILABLE),
+            Err(_) => return Err(DENIED),
+        };
+        // An outstanding offer is the only response allowed to repeat a key.
+        let wire = match reply {
+            Response::PolicyOffer(key, _) | Response::Provisioned(key) => {
+                let repeated = matches!(reply, Response::PolicyOffer(..))
+                    && state == provision::State::TempPolicyKey;
+                let expected = self
+                    .last_issued
+                    .0
+                    .checked_add(u32::from(!repeated))
+                    .ok_or(UNAVAILABLE)?;
+                if self.offset.checked_add(key.0) != Some(expected) {
+                    self.failed = true;
+                    return Err(UNAVAILABLE);
+                }
+                self.last_issued = PolicyKey(expected);
+                if let Response::PolicyOffer(_, doc) = reply {
+                    Response::PolicyOffer(self.last_issued, doc)
+                } else {
+                    self.finish_provision()?;
+                    Response::Provisioned(self.last_issued)
+                }
+            }
+            other => other,
+        };
+        let bytes = wire.encode().map_err(|_| UNAVAILABLE)?;
+        if wire == Response::RemoteWipe {
+            self.wipe_delivered = true;
+        }
+        Ok(bytes)
     }
 }
 
@@ -167,20 +402,11 @@ pub struct Session<'a, 'p> {
     pub mailbox: &'a dyn Mailbox,
 }
 
-fn single<'a, B>(request: &'a Request<B>, name: &str) -> Option<&'a str> {
-    let mut values = request.headers().get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
-}
-
 fn authenticate<'a, B>(
     request: &Request<B>,
     verify: impl FnOnce(Credentials<'_>) -> Option<Binding<'a>>,
 ) -> Option<Binding<'a>> {
     let value = single(request, AUTHORIZATION.as_str())?;
-    if value.len() > 8192 {
-        return None;
-    }
     let (scheme, token) = value.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("Basic") {
         let decoded = Zeroizing::new(STANDARD.decode(token).ok()?);
@@ -238,22 +464,23 @@ enum Route {
     Smart,
 }
 
-const COMMANDS: &[(&str, Route)] = &[
-    ("Sync", Route::Sync),
-    ("FolderSync", Route::Command),
-    ("FolderCreate", Route::Command),
-    ("FolderUpdate", Route::Command),
-    ("FolderDelete", Route::Command),
-    ("Ping", Route::Ping),
-    ("Provision", Route::Provision),
-    ("ItemOperations", Route::Items),
-    ("Search", Route::Command),
-    ("MeetingResponse", Route::Command),
-    ("SendMail", Route::Command),
-    ("SmartReply", Route::Smart),
-    ("SmartForward", Route::Smart),
-    ("Settings", Route::Settings),
-    ("GetAttachment", Route::Legacy),
+type CommandTag = (u8, u8);
+const COMMANDS: &[(&str, Route, CommandTag)] = &[
+    ("Sync", Route::Sync, (0, 5)),
+    ("FolderSync", Route::Command, (7, 0x16)),
+    ("FolderCreate", Route::Command, (7, 0x13)),
+    ("FolderUpdate", Route::Command, (7, 0x15)),
+    ("FolderDelete", Route::Command, (7, 0x14)),
+    ("Ping", Route::Ping, (13, 5)),
+    ("Provision", Route::Provision, (14, 5)),
+    ("ItemOperations", Route::Items, (20, 5)),
+    ("Search", Route::Command, (15, 5)),
+    ("MeetingResponse", Route::Command, (8, 7)),
+    ("SendMail", Route::Command, (21, 5)),
+    ("SmartReply", Route::Smart, (21, 7)),
+    ("SmartForward", Route::Smart, (21, 6)),
+    ("Settings", Route::Settings, (18, 5)),
+    ("GetAttachment", Route::Legacy, (0, 0)),
 ];
 
 fn options(minimum: VersionFloor) -> Result<Response<Body>, StatusCode> {
@@ -268,8 +495,8 @@ fn options(minimum: VersionFloor) -> Result<Response<Body>, StatusCode> {
     };
     let commands = COMMANDS
         .iter()
-        .filter(|(_, route)| *route != Route::Legacy || minimum == LegacyAttachment)
-        .map(|(name, _)| *name)
+        .filter(|(_, route, _)| *route != Route::Legacy || minimum == LegacyAttachment)
+        .map(|(name, _, _)| *name)
         .collect::<Vec<_>>()
         .join(",");
     let mut response = empty(StatusCode::OK);
@@ -285,11 +512,11 @@ fn options(minimum: VersionFloor) -> Result<Response<Body>, StatusCode> {
     Ok(response)
 }
 
-fn route<B>(request: &Request<B>, device_id: &str) -> Result<Option<Route>, StatusCode> {
+fn route<B>(
+    request: &Request<B>,
+    device_id: &str,
+) -> Result<Option<(Route, CommandTag)>, StatusCode> {
     let raw = request.uri().query();
-    if raw.is_some_and(|q| q.len() > 4096) {
-        return Err(StatusCode::URI_TOO_LONG);
-    }
     let (pairs, malformed) = query::parse_query(raw);
     if malformed {
         return Err(BAD);
@@ -320,11 +547,14 @@ fn route<B>(request: &Request<B>, device_id: &str) -> Result<Option<Route>, Stat
         return Ok(None);
     }
     let cmd = fields.get("Cmd").ok_or(BAD)?;
-    let (_, route) = COMMANDS.iter().find(|(name, _)| name == cmd).ok_or(BAD)?;
+    let (_, route, tag) = COMMANDS
+        .iter()
+        .find(|(name, _, _)| name == cmd)
+        .ok_or(BAD)?;
     if fields.contains_key("AttachmentName") != (*route == Route::Legacy) {
         return Err(BAD);
     }
-    Ok(Some(*route))
+    Ok(Some((*route, *tag)))
 }
 
 impl EasDispatchService {
@@ -347,10 +577,13 @@ impl EasDispatchService {
         if !matches!(*request.method(), Method::OPTIONS | Method::POST) {
             return empty(StatusCode::METHOD_NOT_ALLOWED);
         }
+        if let Err(status) = handler::bounds(&request) {
+            return empty(status);
+        }
         let Some(grant) = authenticate(&request, verify) else {
             return empty(StatusCode::UNAUTHORIZED);
         };
-        let Some(session) = session else {
+        let Some(mut session) = session else {
             return empty(DENIED);
         };
         if session.live_binding != Some(grant)
@@ -362,26 +595,55 @@ impl EasDispatchService {
                 session.device.provisioner.state(),
                 provision::State::Denied | provision::State::WipeAcked
             )
-            || grant.owner.tenant_id <= 0
-            || grant.owner.user_id <= 0
-            || grant.owner.mailbox_id <= 0
-            || grant.enrollment_generation == Generation(0)
-            || grant.revocation_generation == Generation(0)
-            || !(1..=32).contains(&grant.device_id.len())
-            || !grant.device_id.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !grant.valid()
+            || !session.device.current()
         {
             return empty(DENIED);
         }
-        session.dispatch(request).await.unwrap_or_else(empty)
+        let result = session.dispatch(request).await;
+        // Denials and retry-limit wipes are durable even on error paths.
+        if let Err(status) = session.device.persist() {
+            return empty(status);
+        }
+        if !session.device.current() {
+            return empty(DENIED);
+        }
+        match result {
+            Ok(response) => response,
+            Err(status) => empty(status),
+        }
     }
 }
 
 impl Session<'_, '_> {
     async fn dispatch(
-        self,
+        &mut self,
         mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     ) -> Result<Response<Body>, StatusCode> {
-        let Some(route) = route(&request, self.device.binding.device_id)? else {
+        let target = route(&request, self.device.binding.device_id)?;
+        let evidence = self.evidence;
+        // Zero is never a valid key. Evaluate trusted wipe telemetry even
+        // when the client omits the key, sends a duplicate, or uses OPTIONS.
+        let header = handler::policy_header(&request);
+        let local = header
+            .as_ref()
+            .ok()
+            .copied()
+            .flatten()
+            .and_then(|key| self.device.local_key(key));
+        let key = match local {
+            Some(key) if target.is_some_and(|(route, _)| route != Route::Provision) => key,
+            _ => PolicyKey(0),
+        };
+        let admission = self.device.provisioner.verify(key, &evidence);
+        let pending = self.device.provisioner.state() == provision::State::WipePending;
+        if pending && !matches!(target, Some((Route::Provision, _))) {
+            return Err(DENIED);
+        }
+        let Some((route, tag)) = target else {
+            if matches!(admission, Err(provision::Error::Denied)) {
+                return Err(DENIED);
+            }
             return options(self.minimum_version);
         };
         if request.headers().contains_key(CONTENT_ENCODING) {
@@ -399,12 +661,62 @@ impl Session<'_, '_> {
         } else {
             request_version(&[version], minimum_version).map_err(|_| BAD)?;
         }
+        if route != Route::Legacy
+            && !single(&request, "content-type")
+                .is_some_and(|v| v.eq_ignore_ascii_case(handler::MEDIA_TYPE))
+        {
+            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        if route == Route::Provision {
+            if let Some(key) = header? {
+                if !pending && key != self.device.last_issued {
+                    return Ok(handler::response(handler::policy_status(
+                        tag,
+                        PolicyStatus::InvalidKey,
+                    )));
+                }
+            }
+            let bytes = handler::read_body(&mut request, provision::MAX_PROVISION_BYTES).await?;
+            if !self.device.current() {
+                return Err(DENIED);
+            }
+            return Ok(handler::response(self.device.negotiate(&bytes, &evidence)));
+        }
+        let supplied = header.map_err(|_| DENIED)?;
+        if let Err(error) = admission {
+            if error != provision::Error::InvalidPolicyKey || route == Route::Legacy {
+                return Err(DENIED);
+            }
+            let status = match self.device.provisioner.state() {
+                provision::State::Initial if self.device.last_issued.0 == 0 => {
+                    PolicyStatus::NotProvisioned
+                }
+                provision::State::Initial | provision::State::TempPolicyKey => {
+                    PolicyStatus::Refresh
+                }
+                _ if supplied.is_none() => PolicyStatus::NotProvisioned,
+                _ => PolicyStatus::InvalidKey,
+            };
+            return Ok(handler::response(handler::policy_status(tag, status)));
+        }
+        // Translate only after the exact final wire key has passed verification.
+        let downstream = if matches!(route, Route::Ping | Route::Items | Route::Legacy) {
+            self.device.read_key.ok_or(DENIED)?
+        } else {
+            key
+        };
+        request
+            .headers_mut()
+            .insert(POLICY_KEY, HeaderValue::from(downstream.0));
         let mailbox = self.mailbox;
-        let evidence = self.evidence;
-        let owner = self.device.binding.owner;
+        let binding = self.device.binding;
+        let owner = binding.owner;
+        let persistence = &self.device.persistence;
+        let current = || persistence.as_ref().is_none_or(|p| p.current(binding));
         let provisioner = &mut self.device.provisioner;
         let response = match route {
-            Route::Command | Route::Provision => {
+            Route::Provision => return Err(DENIED),
+            Route::Command => {
                 let session = command::Session {
                     provisioner,
                     evidence,
@@ -412,13 +724,11 @@ impl Session<'_, '_> {
                     folders: self.folders,
                     gal_scope: self.gal_scope,
                 };
-                let reply = command::EasCommandAdapter { enabled: true }
-                    .handle(request, Some(session), |op| mailbox.command(op))
-                    .await;
-                if route == Route::Provision && reply.status() == StatusCode::OK {
-                    self.device.finish_provision()?;
-                }
-                reply
+                command::EasCommandAdapter { enabled: true }
+                    .handle(request, Some(session), |op| {
+                        current().then(|| mailbox.command(op)).flatten()
+                    })
+                    .await
             }
             Route::Sync => {
                 if !self.collections.contains(&self.sync_collection) {
@@ -435,8 +745,8 @@ impl Session<'_, '_> {
                     .handle(
                         request,
                         Some(session),
-                        |options| mailbox.snapshot(options),
-                        |next, cursor| mailbox.publish(next, cursor),
+                        |options| current().then(|| mailbox.snapshot(options)).flatten(),
+                        |next, cursor| current() && mailbox.publish(next, cursor),
                     )
                     .await
             }
@@ -447,7 +757,7 @@ impl Session<'_, '_> {
                 };
                 settings::EasOofSettingsAdapter { enabled: true }
                     .handle(request, Some(session), |op, session| {
-                        mailbox.settings(op, session)
+                        current().then(|| mailbox.settings(op, session)).flatten()
                     })
                     .await
             }
@@ -465,37 +775,48 @@ impl Session<'_, '_> {
                     .handle(
                         request,
                         Some(session),
-                        |owner, source| mailbox.source(owner, source),
-                        |owner, mail| mailbox.submit(owner, mail),
+                        |owner, source| current().then(|| mailbox.source(owner, source)).flatten(),
+                        |owner, mail| current() && mailbox.submit(owner, mail),
                     )
                     .await
             }
-            Route::Ping | Route::Items | Route::Legacy => {
-                self.device.authorize_read(&mut request, &evidence)?;
-                match route {
-                    Route::Ping => self.read(request).await,
-                    Route::Legacy => self.fetch(request).await,
-                    _ => self.items(request).await?,
-                }
-            }
+            Route::Ping => self.read(request).await,
+            Route::Legacy => self.fetch(request).await,
+            Route::Items => self.items(request).await?,
         };
+        if self.device.provisioner.state() != provision::State::Active {
+            return Err(DENIED);
+        }
         Ok(response)
     }
 
     async fn read(
-        self,
+        &mut self,
         request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     ) -> Response<Body> {
+        let binding = self.device.binding;
+        let persistence = &self.device.persistence;
+        let mailbox = self.mailbox;
         EasHandler {
             enabled: true,
             collections: self.collections,
         }
-        .handle(request, &mut self.device.reads, |op| self.mailbox.read(op))
+        .handle_for_device(
+            request,
+            &mut self.device.reads,
+            Some(binding.device_id),
+            |op| {
+                if persistence.as_ref().is_some_and(|p| !p.current(binding)) {
+                    return None;
+                }
+                mailbox.read(op)
+            },
+        )
         .await
     }
 
     async fn fetch(
-        self,
+        &self,
         request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     ) -> Response<Body> {
         let session = attachment::Session {
@@ -505,7 +826,17 @@ impl Session<'_, '_> {
         };
         attachment::EasAttachmentFetchAdapter { enabled: true }
             .handle(request, Some(session), |id, reference| {
-                self.mailbox.attachment(id, reference)
+                if !self.device.current() {
+                    return None;
+                }
+                let (attachment, read) = self.mailbox.attachment(id, reference)?;
+                let reader: Reader<'_> = Box::new(move |plan| {
+                    if !self.device.current() {
+                        return None;
+                    }
+                    read(plan)
+                });
+                Some((attachment, reader))
             })
             .await
     }
@@ -514,23 +845,10 @@ impl Session<'_, '_> {
     // goes exclusively through attachment inspection, including mixed batches.
     // Never retry an invalid attachment as a general mailbox operation.
     async fn items(
-        self,
+        &mut self,
         mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     ) -> Result<Response<Body>, StatusCode> {
-        if !single(&request, "content-type")
-            .is_some_and(|value| value.eq_ignore_ascii_case("application/vnd.ms-sync.wbxml"))
-        {
-            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        }
-        let body = input::read_body(&mut request, fetch::MAX_REQUEST_BYTES)
-            .await
-            .map_err(|code| {
-                if code == 413 {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                } else {
-                    BAD
-                }
-            })?;
+        let body = handler::read_body(&mut request, fetch::MAX_REQUEST_BYTES).await?;
         let doc = wbxml::decode(&body).map_err(|_| BAD)?;
         let attachment = doc.root.children.iter().any(|node| {
             let Node::Element(fetch) = node else {
@@ -553,8 +871,8 @@ impl Session<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::StreamBody;
-    use hyper::{body::Frame, header::CONTENT_TYPE};
+    use handler::unread;
+    use hyper::header::CONTENT_TYPE;
     use setjoin_http_wire::{
         eas_folder_sync::{self as folder, Command as FolderCommand},
         eas_policy::{PinEvidence, ProvisionDoc, Software, Version, VersionRule},
@@ -562,6 +880,7 @@ mod tests {
     };
     use std::sync::Mutex;
 
+    type TestResult<T = ()> = Result<T, String>;
     const ON: EasDispatchService = EasDispatchService { enabled: true };
     const PATH: &str = "/Microsoft-Server-ActiveSync";
     const WBXML: &str = "application/vnd.ms-sync.wbxml";
@@ -621,11 +940,20 @@ mod tests {
 
     impl Store {
         fn record(&self, call: &'static str) {
-            self.0.lock().unwrap().push(call);
+            if let Ok(mut calls) = self.0.lock() {
+                calls.push(call);
+            }
         }
 
         fn check(&self, expected: &[&str]) {
-            assert_eq!(std::mem::take(&mut *self.0.lock().unwrap()), expected);
+            assert_eq!(
+                self.0
+                    .lock()
+                    .ok()
+                    .map(|mut calls| std::mem::take(&mut *calls))
+                    .as_deref(),
+                Some(expected)
+            );
         }
 
         fn session<'a>(&'a self, device: &'a mut Device<'static>) -> Session<'a, 'static> {
@@ -726,7 +1054,7 @@ mod tests {
                     self.record("ItemOperations");
                     (20, 13)
                 }
-                _ => panic!("unexpected read"),
+                _ => return None,
             };
             Some(vec![Node::Element(wbxml::Element {
                 page,
@@ -740,7 +1068,7 @@ mod tests {
             Some(filter::Snapshot {
                 changes: &[],
                 server_ids: &[],
-                now: air::UtcDateTime::new(2026, 1, 1, 0).unwrap(),
+                now: air::UtcDateTime::new(2026, 1, 1, 0).ok()?,
                 body_budget: 8,
                 next_key: SyncKey(8),
             })
@@ -813,7 +1141,7 @@ mod tests {
 
     type Req = Request<Full<Bytes>>;
 
-    fn request(method: Method, uri: &str, body: impl Into<Bytes>) -> Req {
+    fn request(method: Method, uri: &str, body: impl Into<Bytes>) -> TestResult<Req> {
         Request::builder()
             .method(method)
             .uri(uri)
@@ -822,10 +1150,10 @@ mod tests {
             .header(CONTENT_TYPE, WBXML)
             .header(POLICY_KEY, "2")
             .body(Full::new(body.into()))
-            .unwrap()
+            .map_err(|e| e.to_string())
     }
 
-    fn post(cmd: &str, body: impl Into<Bytes>) -> Req {
+    fn post(cmd: &str, body: impl Into<Bytes>) -> TestResult<Req> {
         request(
             Method::POST,
             &format!("{PATH}?DeviceId=Phone7&Cmd={cmd}"),
@@ -833,21 +1161,11 @@ mod tests {
         )
     }
 
-    fn unread(req: Req) -> Request<impl hyper::body::Body<Data = Bytes> + Unpin> {
-        req.map(|_| {
-            StreamBody::new(futures_util::stream::poll_fn(
-                |_| -> std::task::Poll<Option<Result<Frame<Bytes>, ()>>> {
-                    panic!("body polled before admission")
-                },
-            ))
-        })
-    }
-
     fn verify(credentials: Credentials<'_>) -> Option<Binding<'static>> {
         matches!(credentials, Credentials::Bearer("test-grant")).then_some(GRANT)
     }
 
-    async fn check(reply: Response<Body>, status: u16) -> Bytes {
+    async fn check(reply: Response<Body>, status: u16) -> TestResult<Bytes> {
         assert_eq!(reply.status(), status);
         assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
         if status == 401 {
@@ -859,14 +1177,19 @@ mod tests {
         if status != 200 {
             assert!(!reply.headers().contains_key("ms-asprotocolcommands"));
         }
-        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        let bytes = reply
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .to_bytes();
         if status != 200 {
             assert!(bytes.is_empty());
         }
-        bytes
+        Ok(bytes)
     }
 
-    async fn activate(store: &Store, device: &mut Device<'static>, offer: u32) {
+    async fn activate(store: &Store, device: &mut Device<'static>, offer: u32) -> TestResult {
         use provision::{PolicyStatus, Request, Response};
         for (op, expected) in [
             (
@@ -878,24 +1201,431 @@ mod tests {
                 Response::Provisioned(PolicyKey(offer + 1)),
             ),
         ] {
-            let req = post("Provision", op.encode().unwrap());
+            let mut req = post("Provision", op.encode().map_err(|e| format!("{e:?}"))?)?;
+            req.headers_mut().remove(POLICY_KEY);
             let response = ON.handle(req, verify, Some(store.session(device))).await;
-            assert_eq!(Response::decode(&check(response, 200).await), Ok(expected));
+            assert_eq!(Response::decode(&check(response, 200).await?), Ok(expected));
+        }
+        Ok(())
+    }
+
+    struct Ledger {
+        row: Mutex<Option<Checkpoint>>,
+        fail_commit: bool,
+    }
+
+    impl Ledger {
+        fn new(state: PartnershipState, last: u32) -> Self {
+            Self {
+                row: Mutex::new(Some(Checkpoint {
+                    state,
+                    last_issued: PolicyKey(last),
+                    wipe_delivered: false,
+                })),
+                fail_commit: false,
+            }
+        }
+
+        fn reload(self: &Arc<Self>) -> TestResult<Device<'static>> {
+            Device::load(GRANT, POLICY, &EVIDENCE, self.clone()).map_err(|e| e.to_string())
         }
     }
 
+    impl PartnershipStore for Ledger {
+        fn current(&self) -> Option<(Binding<'_>, Checkpoint)> {
+            Some((GRANT, (*self.row.lock().ok()?)?))
+        }
+
+        fn commit(&self, binding: Binding<'_>, previous: Checkpoint, next: Checkpoint) -> bool {
+            let Ok(mut row) = self.row.lock() else {
+                return false;
+            };
+            if self.fail_commit
+                || binding != GRANT
+                || *row != Some(previous)
+                || next.last_issued.0 < previous.last_issued.0
+            {
+                return false;
+            }
+            *row = Some(next);
+            true
+        }
+    }
+
+    fn provision_post(action: provision::Request) -> TestResult<Req> {
+        let mut req = post("Provision", action.encode().map_err(|e| format!("{e:?}"))?)?;
+        req.headers_mut().remove(POLICY_KEY);
+        Ok(req)
+    }
+
+    async fn assert_status(reply: Response<Body>, root: CommandTag, status: &str) -> TestResult {
+        assert_eq!(reply.headers()[CONTENT_TYPE], WBXML);
+        let bytes = check(reply, 200).await?;
+        let doc = wbxml::decode(&bytes).map_err(|e| format!("{e:?}"))?;
+        assert_eq!((doc.root.page, doc.root.tag), root);
+        let [Node::Element(field)] = doc.root.children.as_slice() else {
+            return Err("expected a single status field".into());
+        };
+        let tag = match root.0 {
+            0 => 0x0e,
+            7 => 0x0c,
+            8 | 14 => 0x0b,
+            13 => 7,
+            21 => 0x12,
+            _ => return Err("missing status fixture".into()),
+        };
+        assert_eq!((field.page, field.tag), (root.0, tag));
+        assert_eq!(field.children, [Node::Text(status)]);
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn discovery_requires_verified_credentials_and_advertises_the_version_floor() {
+    async fn durable_offer_ack_and_rotation_never_reissue_a_retired_key() -> TestResult {
+        use provision::{PolicyStatus::Applied, Request::*, Response::*};
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
+        let ledger = Arc::new(Ledger::new(PartnershipState::Unprovisioned, 0));
+        let mut device = ledger.reload()?;
+        let reply = ON
+            .handle(
+                unread(post("Ping", "")?),
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await;
+        assert_status(reply, (13, 5), "142").await?;
+        for _ in 0..2 {
+            let mut device = ledger.reload()?;
+            let reply = ON
+                .handle(
+                    provision_post(RequestPolicy)?,
+                    verify,
+                    Some(store.session(&mut device)),
+                )
+                .await;
+            assert_eq!(
+                provision::Response::decode(&check(reply, 200).await?),
+                Ok(PolicyOffer(PolicyKey(1), POLICY.provision))
+            );
+        }
+        let mut device = ledger.reload()?;
+        let reply = ON
+            .handle(
+                unread(post("Sync", "")?),
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await;
+        assert_status(reply, (0, 5), "143").await?;
+        let reply = ON
+            .handle(
+                provision_post(AckPolicy(PolicyKey(2), Applied))?,
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await;
+        assert_status(reply, (14, 5), "144").await?;
+        let reply = ON
+            .handle(
+                provision_post(AckPolicy(PolicyKey(1), Applied))?,
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await;
+        assert_eq!(
+            provision::Response::decode(&check(reply, 200).await?),
+            Ok(Provisioned(PolicyKey(2)))
+        );
+        let mut device = ledger.reload()?;
+        activate(&store, &mut device, 3).await?;
+        let mut device = ledger.reload()?;
+        let stale = ON
+            .handle(
+                unread(post("Ping", "")?),
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await;
+        assert_status(stale, (13, 5), "144").await?;
+        let mut valid = post("Ping", PING)?;
+        valid
+            .headers_mut()
+            .insert(POLICY_KEY, HeaderValue::from_static("4"));
+        check(
+            ON.handle(valid, verify, Some(store.session(&mut device)))
+                .await,
+            200,
+        )
+        .await?;
+        store.check(&["Ping"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exhausted_wire_key_space_refuses_renewal_without_wrapping() -> TestResult {
+        let store = Store::default();
+        let ledger = Arc::new(Ledger::new(PartnershipState::Active, u32::MAX - 1));
+        let mut device = ledger.reload()?;
+        let req = provision_post(provision::Request::RequestPolicy)?;
+        check(
+            ON.handle(req, verify, Some(store.session(&mut device)))
+                .await,
+            503,
+        )
+        .await?;
+        assert_eq!(device.last_issued, PolicyKey(u32::MAX - 1));
+        assert_eq!(device.provisioner.state(), provision::State::Active);
+        store.check(&[]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_wipe_fences_every_route_and_ack_requires_committed_delivery() -> TestResult {
+        use provision::Request::AckRemoteWipe;
+        let store = Store::default();
+        let ledger = Arc::new(Ledger::new(PartnershipState::Active, 2));
+        let mut device = ledger.reload()?;
+        let mut session = store.session(&mut device);
+        session.evidence.failed_attempts = Some(POLICY.provision.max_failed_attempts);
+        check(
+            ON.handle(unread(post("Sync", "")?), verify, Some(session))
+                .await,
+            403,
+        )
+        .await?;
+        let mut device = ledger.reload()?;
+        for &(name, route, _) in COMMANDS {
+            if route == Route::Provision {
+                continue;
+            }
+            let mut req = post(name, "")?;
+            let mut session = store.session(&mut device);
+            if route == Route::Legacy {
+                session.minimum_version = VersionFloor::LegacyAttachment;
+                req = post("GetAttachment&AttachmentName=part", "")?;
+                req.headers_mut()
+                    .insert("ms-asprotocolversion", HeaderValue::from_static("2.5"));
+            }
+            check(ON.handle(unread(req), verify, Some(session)).await, 403).await?;
+        }
+        check(
+            ON.handle(
+                unread(request(Method::OPTIONS, PATH, "")?),
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await,
+            403,
+        )
+        .await?;
+        for (success, expected) in [
+            (true, provision::Response::RemoteWipe),
+            (false, provision::Response::RemoteWipe),
+            (true, provision::Response::WipeAcked),
+        ] {
+            device = ledger.reload()?;
+            if expected == provision::Response::WipeAcked {
+                let mut mixed = AckRemoteWipe { success: true }
+                    .encode()
+                    .map_err(|e| format!("{e:?}"))?;
+                mixed.pop();
+                mixed.extend_from_slice(&[6, 1]); // Extra Policies element.
+                let req = post("Provision", mixed)?;
+                check(
+                    ON.handle(req, verify, Some(store.session(&mut device)))
+                        .await,
+                    400,
+                )
+                .await?;
+                let mut revoked = store.session(&mut device);
+                revoked.live_binding = None;
+                let req = provision_post(AckRemoteWipe { success: true })?;
+                check(ON.handle(unread(req), verify, Some(revoked)).await, 403).await?;
+                assert_eq!(device.provisioner.state(), provision::State::WipePending);
+            }
+            let reply = ON
+                .handle(
+                    provision_post(AckRemoteWipe { success })?,
+                    verify,
+                    Some(store.session(&mut device)),
+                )
+                .await;
+            assert_eq!(
+                provision::Response::decode(&check(reply, 200).await?),
+                Ok(expected)
+            );
+        }
+        for state in [PartnershipState::WipeAcknowledged, PartnershipState::Wiped] {
+            assert_eq!(ledger.current().map(|(_, row)| row.state), Some(state));
+            assert!(ledger.reload().is_err());
+            for cmd in ["Provision", "Sync", "Ping"] {
+                check(
+                    ON.handle(
+                        unread(post(cmd, "")?),
+                        verify,
+                        Some(store.session(&mut device)),
+                    )
+                    .await,
+                    403,
+                )
+                .await?;
+            }
+            if state == PartnershipState::WipeAcknowledged {
+                assert_eq!(device.provisioner.complete_wipe(), Ok(()));
+                assert_eq!(device.persist(), Ok(()));
+            }
+        }
+        store.check(&[]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_row_is_checked_after_body_and_before_publication() -> TestResult {
+        let store = Store::default();
+        for cmd in ["Ping", "Provision"] {
+            let ledger = Arc::new(Ledger::new(PartnershipState::Active, 2));
+            let mut device = ledger.reload()?;
+            let req = if cmd == "Ping" {
+                post(cmd, PING)?
+            } else {
+                provision_post(provision::Request::RequestPolicy)?
+            };
+            let req = req.map(|body| {
+                body.inspect_frame(|_| {
+                    if let Ok(mut row) = ledger.row.lock() {
+                        *row = None;
+                    }
+                })
+            });
+            check(
+                ON.handle(req, verify, Some(store.session(&mut device)))
+                    .await,
+                403,
+            )
+            .await?;
+            assert_eq!(device.provisioner.state(), provision::State::Active);
+        }
+        let mut ledger = Ledger::new(PartnershipState::Unprovisioned, 0);
+        ledger.fail_commit = true;
+        let mut device = Arc::new(ledger).reload()?;
+        let req = provision_post(provision::Request::RequestPolicy)?;
+        check(
+            ON.handle(req, verify, Some(store.session(&mut device)))
+                .await,
+            503,
+        )
+        .await?;
+        check(
+            ON.handle(
+                unread(post("Provision", "")?),
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await,
+            403,
+        )
+        .await?;
+        store.check(&[]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn foreign_rows_spoofed_ids_and_oversized_provision_are_refused() -> TestResult {
+        let store = Store::default();
+        let ledger = Arc::new(Ledger::new(PartnershipState::WipePending, 2));
+        for grant in [
+            Binding {
+                owner: Owner {
+                    tenant_id: 7,
+                    ..GRANT.owner
+                },
+                ..GRANT
+            },
+            Binding {
+                owner: Owner {
+                    user_id: 7,
+                    ..GRANT.owner
+                },
+                ..GRANT
+            },
+            Binding {
+                device_id: "phone7",
+                ..GRANT
+            },
+            Binding {
+                enrollment_generation: Generation(5),
+                ..GRANT
+            },
+            Binding {
+                revocation_generation: Generation(10),
+                ..GRANT
+            },
+        ] {
+            assert!(Device::load(grant, POLICY, &EVIDENCE, ledger.clone()).is_err());
+        }
+        let mut device = ledger.reload()?;
+        let req = request(
+            Method::POST,
+            &format!("{PATH}?DeviceId=phone7&Cmd=Provision"),
+            "",
+        )?;
+        check(
+            ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                .await,
+            403,
+        )
+        .await?;
+        let mut req = post("Provision", "")?;
+        req.headers_mut()
+            .append(POLICY_KEY, HeaderValue::from_static("2"));
+        check(
+            ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                .await,
+            403,
+        )
+        .await?;
+        let mut req = post("Provision", "")?;
+        req.headers_mut().insert(
+            "x-large",
+            HeaderValue::from_bytes(&vec![b'x'; 8193]).map_err(|e| e.to_string())?,
+        );
+        check(
+            ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                .await,
+            431,
+        )
+        .await?;
+        let req = post("Provision", vec![0; provision::MAX_PROVISION_BYTES + 1])?;
+        check(
+            ON.handle(req, verify, Some(store.session(&mut device)))
+                .await,
+            413,
+        )
+        .await?;
+        assert_eq!(
+            ledger.current().map(|(_, row)| row.wipe_delivered),
+            Some(false)
+        );
+        store.check(&[]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_requires_verified_credentials_and_advertises_the_version_floor() -> TestResult
+    {
+        let store = Store::default();
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
         let mut req = Request::builder()
             .method(Method::OPTIONS)
             .uri(PATH)
             .body(Full::new(Bytes::new()))
-            .unwrap();
+            .map_err(|e| format!("{e:?}"))?;
         let token = STANDARD.encode(b"a:b:c");
-        req.headers_mut()
-            .insert(AUTHORIZATION, format!("bAsIc {token}").parse().unwrap());
+        req.headers_mut().insert(
+            AUTHORIZATION,
+            format!("bAsIc {token}")
+                .parse()
+                .map_err(|e| format!("{e:?}"))?,
+        );
         let reply = ON
             .handle(
                 unread(req),
@@ -919,19 +1649,21 @@ mod tests {
         assert_eq!(h["public"], "OPTIONS, POST");
         assert_eq!(h[ALLOW], "OPTIONS, POST");
         assert!(!h.contains_key(WWW_AUTHENTICATE));
-        assert!(check(reply, 200).await.is_empty());
+        assert!(check(reply, 200).await?.is_empty());
 
         let mut session = store.session(&mut device);
         session.minimum_version = VersionFloor::Modern(ProtocolVersion::V16_0);
         let reply = ON
-            .handle(request(Method::OPTIONS, PATH, ""), verify, Some(session))
+            .handle(request(Method::OPTIONS, PATH, "")?, verify, Some(session))
             .await;
         assert_eq!(reply.headers()["ms-asprotocolversions"], "16.0,16.1");
         store.check(&[]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn no_credentials_invalid_credentials_and_duplicate_fields_challenge_before_parsing() {
+    async fn no_credentials_invalid_credentials_and_duplicate_fields_challenge_before_parsing(
+    ) -> TestResult {
         for method in [Method::OPTIONS, Method::POST] {
             for auth in [
                 None,
@@ -944,7 +1676,7 @@ mod tests {
                 Some("Negotiate x"),
                 Some("Bearer other"),
             ] {
-                let mut req = request(method.clone(), &format!("{PATH}?Cmd=%zz"), "broken");
+                let mut req = request(method.clone(), &format!("{PATH}?Cmd=%zz"), "broken")?;
                 req.headers_mut().remove(AUTHORIZATION);
                 if let Some(value) = auth {
                     req.headers_mut()
@@ -962,52 +1694,68 @@ mod tests {
                     .await,
                     401,
                 )
-                .await;
+                .await?;
             }
-            let mut req = request(method, PATH, "");
+            let mut req = request(method, PATH, "")?;
             req.headers_mut()
                 .append(AUTHORIZATION, HeaderValue::from_static("Bearer test-grant"));
-            check(ON.handle(unread(req), verify, None).await, 401).await;
+            check(ON.handle(unread(req), verify, None).await, 401).await?;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn disabled_wrong_path_and_method_are_not_dispatched() {
+    async fn disabled_wrong_path_and_method_are_not_dispatched() -> TestResult {
         check(
             EasDispatchService::default()
-                .handle(unread(post("Ping", PING)), verify, None)
+                .handle(unread(post("Ping", PING)?), verify, None)
                 .await,
             404,
         )
-        .await;
+        .await?;
         check(
             ON.handle(
-                unread(request(Method::POST, "/elsewhere", "")),
+                unread(request(Method::POST, "/elsewhere", "")?),
                 verify,
                 None,
             )
             .await,
             404,
         )
-        .await;
+        .await?;
         let reply = ON
-            .handle(unread(request(Method::GET, PATH, "")), verify, None)
+            .handle(unread(request(Method::GET, PATH, "")?), verify, None)
             .await;
         assert_eq!(reply.headers()[ALLOW], "OPTIONS, POST");
-        check(reply, 405).await;
+        check(reply, 405).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn missing_revoked_stale_or_cross_owner_partnership_never_polls_the_body() {
+    async fn missing_revoked_stale_or_cross_owner_partnership_never_polls_the_body() -> TestResult {
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
         check(
-            ON.handle(unread(post("Ping", PING)), verify, None).await,
+            ON.handle(unread(post("Ping", PING)?), verify, None).await,
             403,
         )
-        .await;
+        .await?;
         for live in [
             None,
+            Some(Binding {
+                owner: Owner {
+                    tenant_id: 10,
+                    ..GRANT.owner
+                },
+                ..GRANT
+            }),
+            Some(Binding {
+                owner: Owner {
+                    user_id: 12,
+                    ..GRANT.owner
+                },
+                ..GRANT
+            }),
             Some(Binding {
                 revocation_generation: Generation(10),
                 ..GRANT
@@ -1028,10 +1776,10 @@ mod tests {
                 ..GRANT
             }),
         ] {
-            for req in [post("Provision", ""), request(Method::OPTIONS, PATH, "")] {
+            for req in [post("Provision", "")?, request(Method::OPTIONS, PATH, "")?] {
                 let mut session = store.session(&mut device);
                 session.live_binding = live;
-                check(ON.handle(unread(req), verify, Some(session)).await, 403).await;
+                check(ON.handle(unread(req), verify, Some(session)).await, 403).await?;
             }
         }
         for generation in [0, 8, 10] {
@@ -1042,47 +1790,54 @@ mod tests {
             let mut session = store.session(&mut device);
             session.live_binding = Some(grant);
             check(
-                ON.handle(unread(post("Ping", PING)), |_| Some(grant), Some(session))
+                ON.handle(unread(post("Ping", PING)?), |_| Some(grant), Some(session))
                     .await,
                 403,
             )
-            .await;
+            .await?;
         }
         assert_eq!(device.provisioner.state(), provision::State::Initial);
         store.check(&[]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn provision_renewal_and_wipe_fence_both_read_adapters() {
+    async fn provision_renewal_and_wipe_fence_both_read_adapters() -> TestResult {
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
-        activate(&store, &mut device, 1).await;
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
         // Revoke an unacknowledged offer. The next wire key will be 5,
         // while the private read adapter will have issued 4.
         let offer = post(
             "Provision",
-            provision::Request::RequestPolicy.encode().unwrap(),
-        );
+            provision::Request::RequestPolicy
+                .encode()
+                .map_err(|e| format!("{e:?}"))?,
+        )?;
         check(
             ON.handle(offer, verify, Some(store.session(&mut device)))
                 .await,
             200,
         )
-        .await;
-        device.provisioner.replace_policy(POLICY).unwrap();
-        activate(&store, &mut device, 4).await;
+        .await?;
+        device
+            .provisioner
+            .replace_policy(POLICY)
+            .map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 4).await?;
         for (name, body) in [("Ping", PING), ("ItemOperations", FILE)] {
             for bad in ["2", "4", "05", "6"] {
-                let mut req = post(name, body);
-                req.headers_mut().insert(POLICY_KEY, bad.parse().unwrap());
+                let mut req = post(name, body)?;
+                req.headers_mut()
+                    .insert(POLICY_KEY, bad.parse().map_err(|e| format!("{e:?}"))?);
                 check(
                     ON.handle(unread(req), verify, Some(store.session(&mut device)))
                         .await,
-                    403,
+                    if bad == "05" { 403 } else { 200 },
                 )
-                .await;
+                .await?;
             }
-            let mut req = post(name, body);
+            let mut req = post(name, body)?;
             req.headers_mut()
                 .insert(POLICY_KEY, HeaderValue::from_static("5"));
             check(
@@ -1090,11 +1845,11 @@ mod tests {
                     .await,
                 200,
             )
-            .await;
+            .await?;
         }
         store.check(&["Ping", "attachment", "read"]);
         device.provisioner.request_wipe();
-        let mut req = post("Ping", PING);
+        let mut req = post("Ping", PING)?;
         req.headers_mut()
             .insert(POLICY_KEY, HeaderValue::from_static("5"));
         check(
@@ -1102,68 +1857,72 @@ mod tests {
                 .await,
             403,
         )
-        .await;
+        .await?;
         let req = post(
             "Provision",
-            provision::Request::RequestPolicy.encode().unwrap(),
-        );
+            provision::Request::RequestPolicy
+                .encode()
+                .map_err(|e| format!("{e:?}"))?,
+        )?;
         let bytes = check(
             ON.handle(req, verify, Some(store.session(&mut device)))
                 .await,
             200,
         )
-        .await;
+        .await?;
         assert_eq!(
             provision::Response::decode(&bytes),
             Ok(provision::Response::RemoteWipe)
         );
         store.check(&[]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn policy_denial_on_a_read_also_blocks_subsequent_commands() {
+    async fn policy_denial_on_a_read_also_blocks_subsequent_commands() -> TestResult {
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
-        activate(&store, &mut device, 1).await;
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
         let mut session = store.session(&mut device);
         session.evidence.encrypted = None;
         check(
-            ON.handle(unread(post("ItemOperations", FILE)), verify, Some(session))
+            ON.handle(unread(post("ItemOperations", FILE)?), verify, Some(session))
                 .await,
             403,
         )
-        .await;
+        .await?;
         assert_eq!(device.provisioner.state(), provision::State::Denied);
         check(
             ON.handle(
-                unread(post("SendMail", "")),
+                unread(post("SendMail", "")?),
                 verify,
                 Some(store.session(&mut device)),
             )
             .await,
             403,
         )
-        .await;
+        .await?;
         store.check(&[]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ascmd_mobile_lifecycle_dispatches_only_after_policy_ack() {
+    async fn ascmd_mobile_lifecycle_dispatches_only_after_policy_ack() -> TestResult {
         // [MS-ASCMD] and [MS-ASWBXML]. Independent wire fixtures for pages
         // 14 (Provision), 7, 0, 13, 8 and 21. No client captures or encoder.
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
-        let mut options = request(Method::OPTIONS, PATH, "");
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        let mut options = request(Method::OPTIONS, PATH, "")?;
         options.headers_mut().remove(POLICY_KEY);
         let reply = ON
             .handle(options, verify, Some(store.session(&mut device)))
             .await;
         let commands = reply.headers()["ms-asprotocolcommands"]
             .to_str()
-            .unwrap()
+            .map_err(|e| format!("{e:?}"))?
             .to_owned();
         assert!(commands.split(',').any(|cmd| cmd == "Provision"));
-        assert!(check(reply, 200).await.is_empty());
+        assert!(check(reply, 200).await?.is_empty());
 
         let offer =
             b"\x03\x01\x6a\0\0\x0e\x45\x46\x47\x48\x03MS-EAS-Provisioning-WBXML\0\x01\x01\x01\x01";
@@ -1179,26 +1938,26 @@ mod tests {
                 provision::Response::Provisioned(PolicyKey(2)),
             ),
         ] {
-            let mut req = post("Provision", body);
+            let mut req = post("Provision", body)?;
             req.headers_mut().remove(POLICY_KEY);
             let reply = ON
                 .handle(req, verify, Some(store.session(&mut device)))
                 .await;
             assert_eq!(
-                provision::Response::decode(&check(reply, 200).await),
+                provision::Response::decode(&check(reply, 200).await?),
                 Ok(expected)
             );
             if matches!(expected, provision::Response::PolicyOffer(..)) {
                 assert_eq!(device.provisioner.state(), provision::State::TempPolicyKey);
-                let mut req = post("Sync", "");
+                let mut req = post("Sync", "")?;
                 req.headers_mut()
                     .insert(POLICY_KEY, HeaderValue::from_static("1"));
                 check(
                     ON.handle(unread(req), verify, Some(store.session(&mut device)))
                         .await,
-                    403,
+                    200,
                 )
-                .await;
+                .await?;
             }
         }
         assert_eq!(device.provisioner.state(), provision::State::Active);
@@ -1234,40 +1993,42 @@ mod tests {
             if cmd == "FolderSync" {
                 session.folder_key = SyncKey(0);
             }
-            let reply = ON.handle(post(cmd, body), verify, Some(session)).await;
+            let reply = ON.handle(post(cmd, body)?, verify, Some(session)).await;
             if !expected.is_empty() {
                 assert_eq!(reply.headers()[CONTENT_TYPE], WBXML);
             }
-            assert_eq!(check(reply, 200).await.as_ref(), expected, "{cmd}");
+            assert_eq!(check(reply, 200).await?.as_ref(), expected, "{cmd}");
             store.check(calls);
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ascmd_rejects_ambiguous_or_stale_keys_and_revoked_grants_before_body_read() {
+    async fn ascmd_rejects_ambiguous_or_stale_keys_and_revoked_grants_before_body_read(
+    ) -> TestResult {
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
-        activate(&store, &mut device, 1).await;
-        activate(&store, &mut device, 3).await;
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
+        activate(&store, &mut device, 3).await?;
         // Key 2 was valid before renewal. Only 4 is current.
-        for cmd in [
-            "FolderSync",
-            "Sync",
-            "Ping",
-            "MeetingResponse",
-            "SmartReply",
+        for (cmd, root) in [
+            ("FolderSync", (7, 0x16)),
+            ("Sync", (0, 5)),
+            ("Ping", (13, 5)),
+            ("MeetingResponse", (8, 7)),
+            ("SmartReply", (21, 7)),
         ] {
-            for keys in [
-                &[][..],
-                &["0"],
-                &["2"],
-                &["3"],
-                &["04"],
-                &["invalid"],
-                &["4", "2"],
-                &["2", "4"],
+            for (keys, status) in [
+                (&[][..], Some("142")),
+                (&["0"], Some("142")),
+                (&["2"], Some("144")),
+                (&["3"], Some("144")),
+                (&["04"], None),
+                (&["invalid"], None),
+                (&["4", "2"], None),
+                (&["2", "4"], None),
             ] {
-                let mut req = post(cmd, "");
+                let mut req = post(cmd, "")?;
                 req.headers_mut().remove(POLICY_KEY);
                 for &key in keys {
                     req.headers_mut()
@@ -1276,24 +2037,29 @@ mod tests {
                 let reply = ON
                     .handle(unread(req), verify, Some(store.session(&mut device)))
                     .await;
-                check(reply, 403).await;
+                if let Some(status) = status {
+                    assert_status(reply, root, status).await?;
+                } else {
+                    check(reply, 403).await?;
+                }
             }
-            let mut req = post(cmd, "");
+            let mut req = post(cmd, "")?;
             req.headers_mut()
                 .insert(POLICY_KEY, HeaderValue::from_static("4"));
             let mut session = store.session(&mut device);
             session.live_binding = None;
-            check(ON.handle(unread(req), verify, Some(session)).await, 403).await;
+            check(ON.handle(unread(req), verify, Some(session)).await, 403).await?;
             store.check(&[]);
         }
         assert_eq!(device.provisioner.state(), provision::State::Active);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn routes_decoded_commands_and_preserves_wbxml_replies() {
+    async fn routes_decoded_commands_and_preserves_wbxml_replies() -> TestResult {
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
-        activate(&store, &mut device, 1).await;
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
         let sync = b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x03in\0\x01\x01\x01\x01";
         let gal = b"\x03\x01\x6a\0\0\x0f\x45\x47\x48\x03GAL\0\x01\x49\x03Ada\0\x01\x4a\x4b\x030-0\0\x01\x01\x01\x01";
         let meet = b"\x03\x01\x6a\0\0\x08\x47\x49\x4c\x031\0\x01\x46\x03in\0\x01\x48\x03invite\0\x01\x01\x01";
@@ -1308,11 +2074,11 @@ mod tests {
             ("MeetingResponse", meet, &["MeetingResponse"]),
         ] {
             let reply = ON
-                .handle(post(cmd, body), verify, Some(store.session(&mut device)))
+                .handle(post(cmd, body)?, verify, Some(store.session(&mut device)))
                 .await;
             assert_eq!(reply.status(), 200, "{cmd}");
             assert_eq!(reply.headers()[CONTENT_TYPE], WBXML);
-            wbxml::decode(&check(reply, 200).await).unwrap();
+            wbxml::decode(&check(reply, 200).await?).map_err(|e| format!("{e:?}"))?;
             store.check(calls);
         }
         for (name, command) in [
@@ -1343,20 +2109,21 @@ mod tests {
                 command,
             }
             .encode()
-            .unwrap();
+            .map_err(|e| format!("{e:?}"))?;
             let reply = ON
-                .handle(post(name, body), verify, Some(store.session(&mut device)))
+                .handle(post(name, body)?, verify, Some(store.session(&mut device)))
                 .await;
-            wbxml::decode(&check(reply, 200).await).unwrap();
+            wbxml::decode(&check(reply, 200).await?).map_err(|e| format!("{e:?}"))?;
             store.check(&[name]);
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn send_and_smart_commands_preserve_empty_success_after_submission() {
+    async fn send_and_smart_commands_preserve_empty_success_after_submission() -> TestResult {
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
-        activate(&store, &mut device, 1).await;
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
         let mime = b"To: a@example.org\r\n\r\nthanks";
         let source = b"\x4b\x4c\x03in\0\x01\x4d\x032\0\x01\x01";
         for (cmd, tag, fields, calls) in [
@@ -1369,74 +2136,81 @@ mod tests {
                 &[tag],
                 b"\x51\x03Ab9\0\x01",
                 fields,
-                &[0x50, 0xc3, u8::try_from(mime.len()).unwrap()],
+                &[
+                    0x50,
+                    0xc3,
+                    u8::try_from(mime.len()).map_err(|e| format!("{e:?}"))?,
+                ],
                 mime,
                 b"\x01\x01",
             ]
             .concat();
             let reply = ON
-                .handle(post(cmd, body), verify, Some(store.session(&mut device)))
+                .handle(post(cmd, body)?, verify, Some(store.session(&mut device)))
                 .await;
-            assert!(check(reply, 200).await.is_empty());
+            assert!(check(reply, 200).await?.is_empty());
             store.check(calls);
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn legacy_attachment_requires_explicit_admission_and_never_downgrades_modern_commands() {
+    async fn legacy_attachment_requires_explicit_admission_and_never_downgrades_modern_commands(
+    ) -> TestResult {
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
-        activate(&store, &mut device, 1).await;
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
         let legacy = |cmd| {
-            let mut req = post(cmd, "");
+            let mut req = post(cmd, "")?;
             req.headers_mut()
                 .insert("ms-asprotocolversion", HeaderValue::from_static("2.5"));
-            req
+            Ok::<_, String>(req)
         };
         let cmd = "GetAttachment&AttachmentName=part";
         check(
             ON.handle(
-                unread(legacy(cmd)),
+                unread(legacy(cmd)?),
                 verify,
                 Some(store.session(&mut device)),
             )
             .await,
             400,
         )
-        .await;
+        .await?;
         let mut session = store.session(&mut device);
         session.minimum_version = VersionFloor::LegacyAttachment;
         let reply = ON
-            .handle(request(Method::OPTIONS, PATH, ""), verify, Some(session))
+            .handle(request(Method::OPTIONS, PATH, "")?, verify, Some(session))
             .await;
         assert!(reply.headers()["ms-asprotocolcommands"]
             .to_str()
-            .unwrap()
+            .map_err(|e| format!("{e:?}"))?
             .ends_with(",GetAttachment"));
         assert!(reply.headers()["ms-asprotocolversions"]
             .to_str()
-            .unwrap()
+            .map_err(|e| format!("{e:?}"))?
             .starts_with("2.5,"));
         let mut session = store.session(&mut device);
         session.minimum_version = VersionFloor::LegacyAttachment;
         check(
-            ON.handle(unread(legacy("Sync")), verify, Some(session))
+            ON.handle(unread(legacy("Sync")?), verify, Some(session))
                 .await,
             400,
         )
-        .await;
+        .await?;
         let mut session = store.session(&mut device);
         session.minimum_version = VersionFloor::LegacyAttachment;
-        let reply = ON.handle(legacy(cmd), verify, Some(session)).await;
-        assert_eq!(check(reply, 200).await, "hello");
+        let reply = ON.handle(legacy(cmd)?, verify, Some(session)).await;
+        assert_eq!(check(reply, 200).await?, "hello");
         store.check(&["attachment", "read"]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn unknown_ambiguous_and_downgraded_requests_fail_before_body_read() {
+    async fn unknown_ambiguous_and_downgraded_requests_fail_before_body_read() -> TestResult {
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
-        activate(&store, &mut device, 1).await;
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
         for (query, status) in [
             ("Cmd=Ping", 400),
             ("DeviceId=other&Cmd=Ping", 403),
@@ -1447,20 +2221,20 @@ mod tests {
             ("DeviceId=Phone7&Cmd=Ping&DeviceId=Phone7", 400),
             ("DeviceId=Phone7&Cmd=Ping&User=%zz", 400),
         ] {
-            let req = request(Method::POST, &format!("{PATH}?{query}"), "");
+            let req = request(Method::POST, &format!("{PATH}?{query}"), "")?;
             check(
                 ON.handle(unread(req), verify, Some(store.session(&mut device)))
                     .await,
                 status,
             )
-            .await;
+            .await?;
         }
         for (name, value, status) in [
             ("ms-asprotocolversion", "16.1", 400),
             ("x-ms-policykey", "2", 403),
             ("content-encoding", "gzip", 415),
         ] {
-            let mut req = post("Ping", PING);
+            let mut req = post("Ping", PING)?;
             req.headers_mut()
                 .append(name, HeaderValue::from_static(value));
             check(
@@ -1468,23 +2242,25 @@ mod tests {
                     .await,
                 status,
             )
-            .await;
+            .await?;
         }
-        let mut req = post("Ping", PING);
+        let mut req = post("Ping", PING)?;
         req.headers_mut()
             .insert("ms-asprotocolversion", HeaderValue::from_static("14.1"));
         let mut session = store.session(&mut device);
         session.minimum_version = VersionFloor::Modern(ProtocolVersion::V16_1);
-        check(ON.handle(unread(req), verify, Some(session)).await, 400).await;
+        check(ON.handle(unread(req), verify, Some(session)).await, 400).await?;
         store.check(&[]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn truncated_mismatched_trailing_and_mixed_documents_never_reach_the_mailbox() {
+    async fn truncated_mismatched_trailing_and_mixed_documents_never_reach_the_mailbox(
+    ) -> TestResult {
         let store = Store::default();
-        let mut device = Device::new(GRANT, POLICY).unwrap();
-        activate(&store, &mut device, 1).await;
-        for &(name, route) in COMMANDS {
+        let mut device = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+        activate(&store, &mut device, 1).await?;
+        for &(name, route, _) in COMMANDS {
             if route == Route::Legacy {
                 continue;
             }
@@ -1494,31 +2270,35 @@ mod tests {
                 Bytes::from_static(if name == "Ping" { FILE } else { PING }),
                 Bytes::from([PING, &[1]].concat()),
             ] {
-                let req = post(name, body);
+                let mut req = post(name, body)?;
+                if route == Route::Provision {
+                    req.headers_mut().remove(POLICY_KEY);
+                }
                 let reply = ON
                     .handle(req, verify, Some(store.session(&mut device)))
                     .await;
                 assert_eq!(reply.status(), 400, "{name}");
-                check(reply, 400).await;
+                check(reply, 400).await?;
             }
         }
         let mixed = [&ITEM[..ITEM.len() - 1], &[0, 20], &FILE[7..]].concat();
-        wbxml::decode(&mixed).unwrap();
-        let req = post("ItemOperations", mixed);
+        wbxml::decode(&mixed).map_err(|e| format!("{e:?}"))?;
+        let req = post("ItemOperations", mixed)?;
         check(
             ON.handle(req, verify, Some(store.session(&mut device)))
                 .await,
             400,
         )
-        .await;
-        let req = post("ItemOperations", vec![0; fetch::MAX_REQUEST_BYTES + 1]);
+        .await?;
+        let req = post("ItemOperations", vec![0; fetch::MAX_REQUEST_BYTES + 1])?;
         check(
             ON.handle(req, verify, Some(store.session(&mut device)))
                 .await,
             413,
         )
-        .await;
+        .await?;
         assert_eq!(device.provisioner.state(), provision::State::Active);
         store.check(&[]);
+        Ok(())
     }
 }
