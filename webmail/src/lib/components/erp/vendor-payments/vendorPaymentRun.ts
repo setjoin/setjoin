@@ -1,5 +1,18 @@
-/** Already scoped to the active company. IDs identify records, not display names. */
+/** Live session context. Rotate the version when grants change, including re-grants. */
+export interface VendorPaymentAccess {
+	readonly activeCompanyId: string;
+	readonly identityId: string;
+	readonly capabilityVersion: string;
+	readonly canViewPayments: boolean;
+	readonly revoked: boolean;
+}
+
+/** Keep the original scope of the snapshot across session and company changes. */
 export interface VendorPaymentRun {
+	readonly companyId: string;
+	readonly identityId: string;
+	readonly capabilityVersion: string;
+	readonly revoked: false;
 	readonly runId: string;
 	readonly paymentDate: string;
 	readonly preparerId: string;
@@ -14,6 +27,8 @@ export interface VendorPaymentRun {
 		readonly amountMinor: string;
 	}[];
 }
+
+export type VendorPaymentSnapshot = VendorPaymentRun | { readonly revoked: true };
 
 export type ReleaseIssue =
 	| 'invalidRun'
@@ -58,6 +73,23 @@ function validDate(value: string): boolean {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
 	const date = new Date(value);
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+/** A denied snapshot yields no details or validation diagnostics. */
+export function reviewVendorPaymentRun(
+	access: VendorPaymentAccess | null,
+	run: VendorPaymentSnapshot | null
+): ReleaseCheck | null {
+	if (access?.revoked !== false || access.canViewPayments !== true ||
+		!text(access.activeCompanyId) || !text(access.identityId) || !text(access.capabilityVersion)) {
+		return null;
+	}
+	if (run !== null && (run.revoked !== false ||
+		run.companyId !== access.activeCompanyId || run.identityId !== access.identityId ||
+		run.capabilityVersion !== access.capabilityVersion)) {
+		return null;
+	}
+	return validateVendorPaymentRun(run);
 }
 
 /** Local preflight only. A successful comparison cannot authorize a payment. */

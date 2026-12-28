@@ -3,6 +3,7 @@ import type { ReleaseIssue } from './vendorPaymentRun';
 
 const en = {
 	title: 'Vendor payment run',
+	unavailable: 'This item is unavailable.',
 	preview: 'Preview only. This check cannot release payments.',
 	date: 'Payment date',
 	preparer: 'Prepared by',
@@ -35,6 +36,7 @@ export const messages = {
 	en,
 	zh: {
 		title: '供应商批量付款',
+		unavailable: '此项目不可用。',
 		preview: '仅供预览。此检查不会放行付款。',
 		date: '付款日期',
 		preparer: '制单人',
@@ -64,6 +66,7 @@ export const messages = {
 	},
 	de: {
 		title: 'Zahlungslauf für Lieferanten',
+		unavailable: 'Dieser Eintrag ist nicht verfügbar.',
 		preview: 'Nur Vorschau. Diese Prüfung gibt keine Zahlungen frei.',
 		date: 'Zahlungsdatum',
 		preparer: 'Erstellt von',

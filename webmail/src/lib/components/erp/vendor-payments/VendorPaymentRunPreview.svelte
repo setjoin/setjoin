@@ -1,22 +1,30 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Button, Table } from '$lib/components/ui';
+	import { Button, Card, Table } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { messages } from './messages';
-	import { validateVendorPaymentRun, type VendorPaymentRun } from './vendorPaymentRun';
+	import {
+		reviewVendorPaymentRun, type VendorPaymentAccess, type VendorPaymentSnapshot
+	} from './vendorPaymentRun';
 
-	let { enabled = false, run = null }: {
-		/** Explicit opt-in only. The caller supplies an already authorized company snapshot. */
+	let { enabled = false, access = null, run = null }: {
 		enabled?: boolean;
-		run?: VendorPaymentRun | null;
+		access?: VendorPaymentAccess | null;
+		run?: VendorPaymentSnapshot | null;
 	} = $props();
 
 	const uid = $props.id();
-	const review = $derived(enabled === true ? validateVendorPaymentRun(run) : null);
+	const review = $derived(enabled === true ? reviewVendorPaymentRun(access, run) : null);
 	const preview = $derived(review?.preview);
-	// A new snapshot resets the local check. Changing the language preserves it.
-	let checked = $derived(!review?.preview);
+	let checked = $state(false);
+	const showResult = $derived(!preview || checked);
+
+	// The review depends on the live scope and snapshot, independently of locale.
+	$effect.pre(() => {
+		void review;
+		checked = false;
+	});
 
 	function currencyFormatter(currency: string) {
 		const formatter = new Intl.NumberFormat(localeCode(), {
@@ -53,76 +61,82 @@
 	});
 </script>
 
-{#if review}
-	<section lang={$locale} aria-labelledby={uid}>
-		<header>
-			<h2 id={uid}>{copy.title}</h2>
-			{#if preview}<bdi>{preview.runId}</bdi>{/if}
-		</header>
-		<p>{copy.preview}</p>
-		{#if preview && copy.money}
-			<dl>
-				<div>
-					<dt>{copy.date}</dt>
-					<dd><time datetime={preview.paymentDate}>{copy.dateFormat.format(new Date(preview.paymentDate))}</time></dd>
+{#if enabled === true}
+	<section lang={$locale} aria-label={review ? copy.title : copy.unavailable}>
+		<Card>
+			{#if review}
+				<div class="content">
+					<header>
+						<h2>{copy.title}</h2>
+						{#if preview}<bdi>{preview.runId}</bdi>{/if}
+					</header>
+					<p>{copy.preview}</p>
+					{#if preview && copy.money}
+						<dl>
+							<div>
+								<dt>{copy.date}</dt>
+								<dd><time datetime={preview.paymentDate}>{copy.dateFormat.format(new Date(preview.paymentDate))}</time></dd>
+							</div>
+							<div>
+								<dt>{copy.preparer}</dt>
+								<dd><bdi>{preview.preparerId || copy.missing}</bdi></dd>
+							</div>
+							<div>
+								<dt>{copy.releaser}</dt>
+								<dd><bdi>{preview.releaserId || copy.missing}</bdi></dd>
+							</div>
+						</dl>
+						<Table {columns} {rows} scrollLabel={copy.payments} />
+						<dl class="totals">
+							<div>
+								<dt>{copy.declared}</dt>
+								<dd>{copy.money(preview.declaredTotalMinor)}</dd>
+							</div>
+							<div>
+								<dt>{copy.calculated}</dt>
+								<dd>{copy.money(preview.totalMinor)}</dd>
+							</div>
+						</dl>
+					{/if}
+					<footer>
+						{#if preview}
+							<Button type="button" aria-describedby="{uid}-status" onclick={() => { checked = true; }}>
+								{copy.check}
+							</Button>
+						{/if}
+						<p id="{uid}-status" role="status" aria-live="polite" aria-atomic="true"
+							class:passed={showResult && !review.issues.length}
+							class:blocked={showResult && review.issues.length > 0}>
+							{#if !showResult}
+								{copy.pending}
+							{:else if review.issues.length}
+								<strong>{copy.blocked}</strong>
+								{review.issues.map(issue => copy.issues[issue]).join($locale === 'zh' ? '' : ' ')}
+							{:else}
+								{copy.passed}
+							{/if}
+						</p>
+					</footer>
 				</div>
-				<div>
-					<dt>{copy.preparer}</dt>
-					<dd><bdi>{preview.preparerId || copy.missing}</bdi></dd>
-				</div>
-				<div>
-					<dt>{copy.releaser}</dt>
-					<dd><bdi>{preview.releaserId || copy.missing}</bdi></dd>
-				</div>
-			</dl>
-			<Table {columns} {rows} scrollLabel={copy.payments} />
-			<dl class="totals">
-				<div>
-					<dt>{copy.declared}</dt>
-					<dd>{copy.money(preview.declaredTotalMinor)}</dd>
-				</div>
-				<div>
-					<dt>{copy.calculated}</dt>
-					<dd>{copy.money(preview.totalMinor)}</dd>
-				</div>
-			</dl>
-		{/if}
-		<footer>
-			{#if preview}
-				<Button type="button" aria-describedby="{uid}-status" onclick={() => { checked = true; }}>
-					{copy.check}
-				</Button>
+			{:else}
+				<p role="status">{copy.unavailable}</p>
 			{/if}
-			<p id="{uid}-status" role="status" aria-live="polite" aria-atomic="true"
-				class:passed={checked && !review.issues.length}
-				class:blocked={checked && review.issues.length > 0}>
-				{#if !checked}
-					{copy.pending}
-				{:else if review.issues.length}
-					<strong>{copy.blocked}</strong>
-					{review.issues.map(issue => copy.issues[issue]).join($locale === 'zh' ? '' : ' ')}
-				{:else}
-					{copy.passed}
-				{/if}
-			</p>
-		</footer>
+		</Card>
 	</section>
 {/if}
 
 <style>
 	section {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr);
-		gap: var(--space-3);
 		min-width: 0;
-		padding: var(--space-4);
 		color: var(--text-primary);
-		background: var(--surface-card);
-		border: 1px solid var(--border-default);
-		border-radius: var(--radius-md);
 		font-size: var(--text-sm);
 		font-variant-numeric: tabular-nums;
 		overflow-wrap: anywhere;
+	}
+	.content {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: var(--space-3);
 	}
 	h2, p, dl, dd { margin: 0; }
 	h2 { font-size: var(--text-xl); }

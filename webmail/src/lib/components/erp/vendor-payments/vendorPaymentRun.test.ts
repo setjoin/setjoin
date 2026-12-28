@@ -6,6 +6,7 @@ const first = {
 };
 const second = { ...first, invoiceId: 'INV-2', vendorName: 'Oak', amountMinor: '1' };
 const run: VendorPaymentRun = {
+	companyId: 'company-1', identityId: 'viewer-1', capabilityVersion: 'v1', revoked: false,
 	runId: 'RUN-1', paymentDate: '2028-02-29', currency: 'EUR',
 	preparerId: 'user-1', releaserId: 'user-2',
 	declaredTotalMinor: '900719925474099301', payments: [first, second]
