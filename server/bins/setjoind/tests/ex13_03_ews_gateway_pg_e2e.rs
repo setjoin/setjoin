@@ -7,6 +7,7 @@ mod exchange_tls;
 
 use std::net::Ipv4Addr;
 use std::panic::{resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -179,7 +180,8 @@ fn outer_dispatch_rejects_invalid_requests_before_selecting_an_operation() {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
-    Admitted(String),
+    Authenticated(String),
+    Evicted,
     Dispatched(Operation),
 }
 
@@ -188,6 +190,7 @@ struct Provider {
     account: fixture::Account,
     email: String,
     token: String,
+    revoked: Arc<AtomicBool>,
     hierarchy_key: [u8; 32],
     events: mpsc::Sender<Event>,
 }
@@ -224,13 +227,14 @@ impl ExchangeHostProvider for Provider {
                 generation: principal.generation(),
             };
             let id = headers["x-request-id"].to_str().unwrap().to_owned();
-            self.events.send(Event::Admitted(id)).unwrap();
+            self.events.send(Event::Authenticated(id)).unwrap();
             Ok(ExchangeSession {
                 authenticated: key,
                 current: key,
                 host: Box::new(Host {
                     principal,
                     key,
+                    revoked: self.revoked.clone(),
                     tenant: self.account.domain,
                     inbox: self.account.inbox.to_string(),
                     hierarchy_key: self.hierarchy_key,
@@ -244,6 +248,7 @@ impl ExchangeHostProvider for Provider {
 struct Host {
     principal: MailboxPrincipal,
     key: AuthorityKey,
+    revoked: Arc<AtomicBool>,
     tenant: i64,
     inbox: String,
     hierarchy_key: [u8; 32],
@@ -253,12 +258,13 @@ struct Host {
 impl ProtocolHost for Host {
     fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
         assert_eq!(protocol, ExchangeProtocol::Ews);
-        Some(exchange_auth::bearer(
-            protocol,
-            self.tenant,
-            self.key,
-            "ex13-03",
-        ))
+        let mut auth = exchange_auth::bearer(protocol, self.tenant, self.key, "ex13-03");
+        if self.revoked.load(Ordering::SeqCst) {
+            let (live, _) = auth.live.as_mut().unwrap();
+            live.session_revoked_at = Some(auth.session.as_ref().unwrap().token_issued_at + 1);
+            auth.evict = Box::new(move || self.events.send(Event::Evicted).unwrap());
+        }
+        Some(auth)
     }
 
     fn mailbox(&self) -> Option<&MailboxPrincipal> {
@@ -339,7 +345,10 @@ async fn send(
         Some(expected) => assert_eq!(id, expected),
         None => assert_eq!(parse_uuid(id).as_deref(), Some(id)),
     }
-    assert_eq!(events.try_recv().unwrap(), Event::Admitted(id.to_owned()));
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::Authenticated(id.to_owned())
+    );
     if let Some(op) = operation {
         assert_eq!(events.try_recv().unwrap(), Event::Dispatched(op));
         assert_eq!(headers["x-correlation-id"], "service-trace");
@@ -356,20 +365,23 @@ async fn send(
     xml
 }
 
-async fn exercise(client: &Client, url: &str, provider: &Provider, events: &mpsc::Receiver<Event>) {
-    let challenge = client
-        .post(url)
-        .header("x-request-id", "ews-anonymous")
-        .send()
-        .await
-        .unwrap();
+async fn assert_challenge(request: RequestBuilder, id: &str) {
+    let challenge = request.header("x-request-id", id).send().await.unwrap();
     assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(challenge.headers()["x-request-id"], "ews-anonymous");
+    assert_eq!(
+        challenge.headers().get_all("x-request-id").iter().count(),
+        1
+    );
+    assert_eq!(challenge.headers()["x-request-id"], id);
     assert_eq!(
         challenge.headers()[header::WWW_AUTHENTICATE],
         r#"Negotiate, Bearer realm="mailserver""#
     );
     assert!(challenge.bytes().await.unwrap().is_empty());
+}
+
+async fn exercise(client: &Client, url: &str, provider: &Provider, events: &mpsc::Receiver<Event>) {
+    assert_challenge(client.post(url), "ews-anonymous").await;
     assert!(events.try_recv().is_err());
 
     let post = || {
@@ -380,12 +392,13 @@ async fn exercise(client: &Client, url: &str, provider: &Provider, events: &mpsc
             .header(header::COOKIE, "ignored")
             .header("x-correlation-id", "client-trace")
     };
-    let find = post()
-        .header("x-request-id", "ews-find")
-        .header("soapaction", "DeleteItem")
-        .body(envelope(FIND));
+    let find = || {
+        post()
+            .header("soapaction", "DeleteItem")
+            .body(envelope(FIND))
+    };
     let xml = send(
-        find,
+        find().header("x-request-id", "ews-find"),
         events,
         StatusCode::OK,
         Some("ews-find"),
@@ -463,15 +476,19 @@ async fn exercise(client: &Client, url: &str, provider: &Provider, events: &mpsc
             .await
             .is_empty()
     );
+
+    // Replay the successful operation with the same bearer and a revoked live session.
+    provider.revoked.store(true, Ordering::SeqCst);
+    assert_challenge(find(), "ews-revoked").await;
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::Authenticated("ews-revoked".into())
+    );
+    assert_eq!(events.try_recv().unwrap(), Event::Evicted);
+    assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
 
-#[tokio::test]
-async fn https_dispatch_and_refusals_share_one_request_id_with_the_mailbox_provider() {
-    let Some(db) = harness::Db::for_case("ex13-03-ews") else {
-        return;
-    };
-    let tx = harness::request_tx(db.app_dsn(), 2).unwrap();
-    let owner = db.connect().await.unwrap();
+async fn with_https(gateway: Gateway, check: impl AsyncFnOnce(&Client, &str)) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (frontend, root) = exchange_tls::frontend();
@@ -484,7 +501,21 @@ async fn https_dispatch_and_refusals_share_one_request_id_with_the_mailbox_provi
         .build()
         .unwrap();
     let url = format!("https://localhost:{}{PATH}", addr.port());
-    let gateway = Gateway::new(
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(gateway.serve_tls_until(listener, frontend, async {
+        let _ = done.await;
+    }));
+    let result = AssertUnwindSafe(check(&client, &url)).catch_unwind().await;
+    drop(client);
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    if let Err(error) = result {
+        resume_unwind(error);
+    }
+}
+
+fn default_gateway() -> Gateway {
+    Gateway::new(
         Config {
             trusted_proxies: TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: Duration::from_secs(5),
@@ -493,7 +524,61 @@ async fn https_dispatch_and_refusals_share_one_request_id_with_the_mailbox_provi
         RouteTable::default(),
     )
     .unwrap()
-    .with_exchange_protocols(parse_exchange_protocols(Some("ews")).unwrap());
+}
+
+#[tokio::test]
+async fn https_default_off_rejects_ews_before_authentication_or_body_reads() {
+    #[derive(Default)]
+    struct Probe(AtomicBool);
+
+    impl ExchangeHostProvider for Probe {
+        fn authenticate<'a>(
+            &'a self,
+            _: Endpoint<'a>,
+            _: &'a HeaderMap,
+            _: &'a RequestContext,
+        ) -> AuthFuture<'a, Result<ExchangeSession, ExchangeDenial>> {
+            self.0.store(true, Ordering::SeqCst);
+            Box::pin(async { Err(ExchangeDenial::Unauthorized) })
+        }
+    }
+
+    let probe = Arc::new(Probe::default());
+    let gateway = default_gateway().with_exchange_host_provider(probe.clone());
+    with_https(gateway, async |client, url| {
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).unwrap();
+        // Keep the first chunk and EOF pending until the gateway answers.
+        let (sender, body) = http_body_util::channel::Channel::<Bytes>::new(1);
+        let reply = client
+            .post(url)
+            .header(header::ORIGIN, url.strip_suffix(PATH).unwrap())
+            .header("x-request-id", "ews-disabled")
+            .bearer_auth(response::request_id(None, nonce))
+            .header(header::CONTENT_TYPE, "text/xml; charset=utf-8")
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(reqwest::Body::wrap(body))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        assert_eq!(reply.headers()["x-request-id"], "ews-disabled");
+        assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert!(!reply.headers().contains_key(header::ALLOW));
+        assert_eq!(reply.text().await.unwrap(), "404 page not found\n");
+        drop(sender);
+    })
+    .await;
+    assert!(!probe.0.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn https_dispatch_and_refusals_share_one_request_id_with_the_mailbox_provider() {
+    let Some(db) = harness::Db::for_case("ex13-03-ews") else {
+        return;
+    };
+    let tx = harness::request_tx(db.app_dsn(), 2).unwrap();
+    let owner = db.connect().await.unwrap();
     let account = fixture::account(&owner, "ex13-03-ews").await.unwrap();
     let result = AssertUnwindSafe(async {
         let email = owner
@@ -515,23 +600,17 @@ async fn https_dispatch_and_refusals_share_one_request_id_with_the_mailbox_provi
             account: account.clone(),
             email,
             token: response::request_id(None, nonce),
+            revoked: Arc::new(AtomicBool::new(false)),
             hierarchy_key,
             events,
         });
-        let gateway = gateway.with_exchange_host_provider(provider.clone());
-        let (stop, done) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(gateway.serve_tls_until(listener, frontend, async {
-            let _ = done.await;
-        }));
-        let checks = AssertUnwindSafe(exercise(&client, &url, &provider, &received))
-            .catch_unwind()
-            .await;
-        drop(client);
-        stop.send(()).unwrap();
-        task.await.unwrap();
-        if let Err(error) = checks {
-            resume_unwind(error);
-        }
+        let gateway = default_gateway()
+            .with_exchange_protocols(parse_exchange_protocols(Some("ews")).unwrap())
+            .with_exchange_host_provider(provider.clone());
+        with_https(gateway, async |client, url| {
+            exercise(client, url, &provider, &received).await;
+        })
+        .await;
         assert_eq!(
             fixture::snapshot(&owner, account.mailbox).await.unwrap(),
             before
