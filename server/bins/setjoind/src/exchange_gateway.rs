@@ -207,9 +207,8 @@ pub(super) async fn dispatch(
         req,
         ctx,
         |endpoint, mut req, id| async move {
-            let legacy = if ctx.identity.proto == "https"
-                && !matches!(endpoint, Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_))
-            {
+            let exchange = !matches!(endpoint, Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_));
+            let legacy = if ctx.identity.proto == "https" && exchange {
                 provider.legacy_auth(req.uri().path(), ctx)
             } else {
                 None
@@ -226,15 +225,24 @@ pub(super) async fn dispatch(
                 return Err(unauthorized);
             }
             let mut session = match provider.authenticate(endpoint, req.headers(), ctx).await {
-                Err(ExchangeDenial::Unauthorized) => return Err(unauthorized),
+                Err(
+                    ExchangeDenial::Unauthorized | ExchangeDenial::UnauthorizedWithLegacyAuth(_),
+                ) => {
+                    return Err(unauthorized);
+                }
                 result => result?,
             };
             if !session.admits(endpoint) {
                 return Err(ExchangeDenial::Forbidden);
             }
             req.extensions_mut().insert(session.authenticated);
-            let reply = router.dispatch(req, ctx, &id, session.host.as_mut()).await;
-            Ok((reply, legacy.filter(|_| endpoint == Endpoint::Ews)))
+            let mut reply = router.dispatch(req, ctx, &id, session.host.as_mut()).await;
+            if exchange && reply.status() == StatusCode::UNAUTHORIZED {
+                // The router's generic denial has no knowledge of this route's
+                // verifiers. Full-request service continuations bypass this path.
+                reply.headers_mut().remove(WWW_AUTHENTICATE);
+            }
+            Ok((reply, legacy))
         },
     )
     .await
@@ -296,8 +304,8 @@ where
         }
         Err(ExchangeDenial::Forbidden) => (reject(StatusCode::FORBIDDEN), None),
     };
-    // EWS must advertise the same verifiers after live-session denial as on
-    // anonymous requests. Preserve handshake continuations on other routes.
+    // EWS also uses the route policy on full-request service denials. Other
+    // services can supply handshake continuations and Git owns its challenges.
     if reply.status() == StatusCode::UNAUTHORIZED
         && (endpoint == Endpoint::Ews || !reply.headers().contains_key(WWW_AUTHENTICATE))
     {
@@ -463,6 +471,47 @@ mod tests {
             assert_eq!(headers[WWW_AUTHENTICATE], expected);
             assert_eq!(headers["x-request-id"], "ews-revoked");
             assert_eq!(headers["x-correlation-id"], "service-trace");
+        }
+    }
+
+    #[tokio::test]
+    async fn full_request_handshake_continuations_keep_their_tokens_and_distinct_ids() {
+        let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
+        for (path, continuation) in [
+            ("/mapi/emsmdb/", "NTLM TlRMTVNTUAACAAAA"),
+            ("/mapi/nspi/", "Negotiate YII="),
+            ("/OAB/oab.xml", "NTLM TlRMTVNTUAACAAAA"),
+        ] {
+            let req = Request::builder()
+                .method(if path.starts_with("/mapi/") {
+                    Method::POST
+                } else {
+                    Method::GET
+                })
+                .uri(path)
+                .header("x-request-id", "handshake")
+                .body(Body::default())
+                .unwrap();
+            let reply = dispatch_with(&router, path, req, &context("https"), false, |_, _, _| {
+                let mut reply = Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(WWW_AUTHENTICATE, continuation)
+                    .header("x-request-id", "adapter");
+                if path.starts_with("/mapi/") {
+                    reply = reply.header("x-requestid", MAPI_ID);
+                }
+                std::future::ready(Ok(reply.body(Body::default()).unwrap()))
+            })
+            .await;
+            assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+            let headers = reply.headers();
+            assert_eq!(headers.get_all(WWW_AUTHENTICATE).iter().count(), 1);
+            assert_eq!(headers[WWW_AUTHENTICATE], continuation);
+            assert_eq!(headers["x-request-id"], "handshake");
+            if path.starts_with("/mapi/") {
+                assert_eq!(headers["x-requestid"], MAPI_ID);
+                assert_eq!(headers["x-responsecode"], "1");
+            }
         }
     }
 

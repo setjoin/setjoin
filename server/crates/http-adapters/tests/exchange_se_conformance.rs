@@ -54,6 +54,7 @@ const EMSMDB: &str = "/mapi/emsmdb/";
 const NSPI: &str = "/mapi/nspi/";
 const OAB: &str = "/OAB/oab.xml";
 const BASIC: &str = r#"Basic realm="mailserver""#;
+const BEARER: &str = r#"Bearer realm="mailserver""#;
 const MAILBOX: &str = r#"Negotiate, Bearer realm="mailserver""#;
 const EWS_CHALLENGE: &str = r#"Negotiate, Basic realm="mailserver", Bearer realm="mailserver""#;
 const REQUEST_ID: &str = "wire-test";
@@ -302,15 +303,15 @@ async fn gateway_rejects_subject_only_and_spoofed_identity_before_dispatch() {
     let provider = gateway::AuthAuthorityProtocolHost::new(Some(authority.clone()));
     let all = gateway::parse_exchange_protocols(Some("all")).unwrap();
     let off = gateway::parse_exchange_protocols(None).unwrap();
-    for (path, method, scheme) in [
-        (XML, Method::GET, MAILBOX),
-        (XML, Method::POST, MAILBOX),
-        (SVC, Method::POST, MAILBOX),
-        (EWS, Method::POST, MAILBOX),
-        (EAS, Method::POST, BASIC),
-        (EMSMDB, Method::POST, MAILBOX),
-        (NSPI, Method::POST, MAILBOX),
-        (OAB, Method::GET, MAILBOX),
+    for (path, method) in [
+        (XML, Method::GET),
+        (XML, Method::POST),
+        (SVC, Method::POST),
+        (EWS, Method::POST),
+        (EAS, Method::POST),
+        (EMSMDB, Method::POST),
+        (NSPI, Method::POST),
+        (OAB, Method::GET),
     ] {
         let mut disabled = all;
         match path {
@@ -324,7 +325,7 @@ async fn gateway_rejects_subject_only_and_spoofed_identity_before_dispatch() {
         for verb in [method, Method::DELETE, Method::OPTIONS] {
             for flags in [off, disabled, all] {
                 let router = ExchangeProtocolRouter::new(flags);
-                let expected = (flags == all).then_some(scheme);
+                let expected = (flags == all).then_some(BEARER);
                 let request = probe(&verb, path, unread());
                 let reply = gateway::dispatch(&router, &provider, request, &context()).await;
                 let anonymous = assert_refusal(reply, path, expected, "no-store").await;

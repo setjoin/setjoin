@@ -77,6 +77,7 @@ use tokio_postgres::Client;
 
 const POX: &str = "/Autodiscover/Autodiscover.xml";
 const EWS: &str = "/EWS/Exchange.asmx";
+const BEARER: &str = r#"Bearer realm="mailserver""#;
 const DN: &str = "/o=Lab/cn=Recipients/cn=Owner";
 const SERVICES: Endpoints<'static> = Endpoints {
     server: "mail.example.org",
@@ -98,7 +99,8 @@ static BOOK: AddressList<'static> = AddressList {
         filename: "full.lzx",
         bytes: &[
             3, 0, 0, 0, 1, 0, 0, 0, 32, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0,
-            0, 0, 0, 0, 32, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0,
+            // Stored block CRC 0x332b_b191 over little-endian words [32, 7, 1, 4].
+            0x91, 0xb1, 0x2b, 0x33, 32, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0,
         ],
     },
     diffs: &[],
@@ -834,7 +836,15 @@ fn pox(email: &str) -> Request<Body> {
 async fn discovery(lab: &Lab) {
     let anonymous = gateway::AuthAuthorityProtocolHost::new(None);
     let reply = gateway::dispatch(&lab.router, &anonymous, pox(&lab.email), &context()).await;
-    assert!(reply.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(
+        reply
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .count(),
+        1
+    );
+    assert_eq!(reply.headers()[header::WWW_AUTHENTICATE], BEARER);
     denial(reply, StatusCode::UNAUTHORIZED).await;
     let bytes = success(lab.request(pox(&lab.email)).await).await;
     let xml = std::str::from_utf8(&bytes).unwrap();
@@ -863,7 +873,19 @@ async fn discovery(lab: &Lab) {
         assert_eq!(json, json!({"Protocol": protocol, "Url": url}));
     }
     let foreign = lab.request(pox("other@example.org")).await;
-    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        foreign.headers()[header::CONTENT_TYPE],
+        "text/xml; charset=utf-8"
+    );
+    assert_eq!(foreign.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = success(foreign).await;
+    let xml = std::str::from_utf8(&bytes).unwrap();
+    assert!(xml.contains("<ErrorCode>500</ErrorCode>"));
+    assert!(!xml.contains(['@', '&']));
+    assert!(!xml.contains(SERVICES.server));
+    assert!(!xml.contains("<DisplayName>"));
+    assert!(!xml.contains("<Account>"));
+    assert!(!xml.contains("<Protocol"));
 }
 
 fn node(page: u8, tag: u8, children: Vec<Node<'_>>) -> Node<'_> {
@@ -1424,15 +1446,15 @@ async fn replay_denied(lab: &Lab, expected: StatusCode) -> Vec<Probe> {
         .0
         .headers;
         if expected == StatusCode::UNAUTHORIZED {
-            let scheme = if protocol == ExchangeProtocol::Eas {
-                r#"Basic realm="mailserver""#
-            } else {
-                r#"Negotiate, Bearer realm="mailserver""#
-            };
             headers.insert(
                 header::WWW_AUTHENTICATE,
-                header::HeaderValue::from_static(scheme),
+                header::HeaderValue::from_static(BEARER),
             );
+            if protocol == ExchangeProtocol::Autodiscover {
+                for name in ["x-soap-enabled", "x-oauth-enabled"] {
+                    headers.insert(name, header::HeaderValue::from_static("True"));
+                }
+            }
         }
         if matches!(
             protocol,
