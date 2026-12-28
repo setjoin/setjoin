@@ -224,8 +224,10 @@ describe('computeListFilter', () => {
 			name: 'Archive',
 			role: 'archive',
 			myRights: { mayRename: true, mayDelete: true },
+			totalEmails: 12,
 		});
 		const mailboxes = [...FIXTURE, userArchive];
+		expect(computeCounts(mailboxes).tagCounts.mb11).toBe(12);
 		expect(computeListFilter({
 			view: 'all', tagFilter: null, mailboxes,
 			searchFilter: parseSearch('in:Archive Harbor', mailboxes),

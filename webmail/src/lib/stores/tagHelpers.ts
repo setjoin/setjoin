@@ -1,7 +1,8 @@
 import type { Mailbox } from '$lib/types/jmap';
 
 /**
- * Canonical list of mail location-group tag roles.
+ * Candidate mail location roles. Use isSystemLocation for a Mailbox:
+ * Mailbox/get also derives these roles from the names of ordinary labels.
  * Archive = strip location tags; All Mail = exclude Trash/Spam.
  * Single source of truth — do not duplicate this list elsewhere.
  */
@@ -17,6 +18,20 @@ export const LOCATION_ROLES = [
 
 export type LocationRole = (typeof LOCATION_ROLES)[number];
 
+const SYSTEM_TAG_ROLES: readonly string[] = [...LOCATION_ROLES, 'snoozed', 'scheduled', 'templates'];
+
+/** The current Mailbox/get exposes tag_type='user' through management rights.
+ * Prefer explicit tag metadata when present. Neither grants permission to write. */
+export function isUserTag(mailbox: Mailbox): boolean {
+	if (mailbox.tagType != null) return mailbox.tagType === 'user';
+	return !mailbox.role || !SYSTEM_TAG_ROLES.includes(mailbox.role) ||
+		mailbox.myRights?.mayRename === true || mailbox.myRights?.mayDelete === true;
+}
+
+export function isSystemLocation(mailbox: Mailbox | undefined): boolean {
+	return !!mailbox && LOCATION_ROLES.some(role => role === mailbox.role) && !isUserTag(mailbox);
+}
+
 /**
  * Strip all location-group tag entries from a mailboxIds map.
  * Used by archive: result is the All Mail destination (no location tag).
@@ -28,23 +43,12 @@ export function stripLocationTags(
 ): Record<string, boolean> {
 	const mailboxMap = new Map(mailboxes.map((m) => [m.id, m]));
 	return Object.fromEntries(
-		Object.entries(mailboxIds).filter(([id]) => {
-			const mb = mailboxMap.get(id);
-			if (!mb) return true; // unknown id — keep it
-			return !mb.role || !(LOCATION_ROLES as ReadonlyArray<string>).includes(mb.role);
-		}),
+		Object.entries(mailboxIds).filter(([id]) => !isSystemLocation(mailboxMap.get(id))),
 	);
 }
 
-/**
- * Filter mailboxes to only user-created tags (no system location-group tags).
- */
-// System tags that must never appear in the user "Tags" list: location group +
-// the snooze group (Snoozed/Scheduled) + Templates. User labels carry role=null.
-const SYSTEM_TAG_ROLES: ReadonlyArray<string> = [...LOCATION_ROLES, 'snoozed', 'scheduled', 'templates'];
-
 export function userTags(mailboxes: Mailbox[]): Mailbox[] {
-	return mailboxes.filter((m) => !m.role || !SYSTEM_TAG_ROLES.includes(m.role));
+	return mailboxes.filter(isUserTag);
 }
 
 /**

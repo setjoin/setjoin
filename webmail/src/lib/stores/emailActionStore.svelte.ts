@@ -20,7 +20,7 @@ import { emailGet, emailSubmissionCancel, isJmapMethodError, loadSession, setMes
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { applyQuickStep } from '$lib/jmap/quicksteps';
 import { messagePolicy } from '$lib/mail/sensitivity';
-import { LOCATION_ROLES, stripLocationTags } from '$lib/stores/tagHelpers';
+import { isSystemLocation, stripLocationTags } from '$lib/stores/tagHelpers';
 
 // Use the smaller of Setjoin's core maxObjectsInGet (256) and maxObjectsInSet (128).
 const THREAD_BATCH_SIZE = 128;
@@ -314,8 +314,7 @@ export class EmailActionStore {
 
 	private async archiveThread(scope: Scope, email: Email, threadId: string): Promise<Snapshot | PendingEdit> {
 		// Thread/get spans folders. Only archive members in the initiating location.
-		const locations = this.host.mailboxes.filter(m => email.mailboxIds[m.id] === true &&
-			LOCATION_ROLES.some(role => role === m.role));
+		const locations = this.host.mailboxes.filter(m => email.mailboxIds[m.id] === true && isSystemLocation(m));
 		if (locations.length !== 1 || !locations[0].id.trim() || !threadId.trim() || email.threadId !== threadId) {
 			throw new MailWriteIssue('unknown');
 		}
@@ -384,7 +383,7 @@ export class EmailActionStore {
 
 	private async trash(scope: Scope, email: Email): Promise<Snapshot | PendingEdit> {
 		const prevMailboxIds = { ...(email.mailboxIds ?? {}) };
-		const trashMailboxes = this.host.mailboxes.filter((m) => m.role === 'trash');
+		const trashMailboxes = this.host.mailboxes.filter((m) => m.role === 'trash' && isSystemLocation(m));
 		if (trashMailboxes.some((m) => prevMailboxIds[m.id] === true)) {
 			throw new TrashReviewError('already_in_trash');
 		}
@@ -402,7 +401,7 @@ export class EmailActionStore {
 		if (new SvelteSet(currentMailboxIds).size !== currentMailboxIds.length) {
 			throw new TrashReviewError('invalid_target');
 		}
-		const currentTrash = currentMailboxes.filter((m) => m.role === 'trash');
+		const currentTrash = currentMailboxes.filter((m) => m.role === 'trash' && isSystemLocation(m));
 		if (currentTrash.length === 0) throw new TrashReviewError('destination_missing');
 		if (currentTrash.length !== 1 || currentTrash[0].id !== trashMb.id) {
 			throw new TrashReviewError('destination_ambiguous');

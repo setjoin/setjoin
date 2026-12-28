@@ -3,6 +3,7 @@ import { loadSession, mailboxGet } from '$lib/jmap/client';
 import { emailSet } from '$lib/jmap/offline-client';
 import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 import { confirmedEdit, requireCurrent, type Current } from '$lib/stores/mailWrite';
+import { isUserTag } from '$lib/stores/tagHelpers';
 import type { JmapSession, Mailbox } from '$lib/types/jmap';
 
 export class SentCopyUnavailable extends Error {}
@@ -40,8 +41,9 @@ export function writableFolders(rows: Folder[], accountId: string) {
 		if (seen.has(folder.id)) throw new SentCopyUnavailable();
 		seen.add(folder.id);
 		// Some system tags have no role. Unlike user tags they cannot be renamed.
-		const filing = folder.role === 'sent' || folder.role === 'inbox' || folder.role === 'archive' ||
-			(folder.role == null && rights?.mayRename !== false && folder.isSubscribed !== false);
+		const filing = folder.role === 'sent' || folder.role === 'inbox' ||
+			(folder.role === 'archive' && (!isUserTag(folder) || folder.isSubscribed !== false)) ||
+			(folder.role == null && isUserTag(folder) && rights?.mayRename !== false && folder.isSubscribed !== false);
 		return filing && rights?.mayAddItems === true && rights.mayReadItems !== false &&
 			!folder.isReadOnly && !folder.deleted && !folder.isDeleted && !folder.deletedAt &&
 			!folder.revoked && !folder.isRevoked;

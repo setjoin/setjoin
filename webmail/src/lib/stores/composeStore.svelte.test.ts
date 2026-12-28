@@ -1327,11 +1327,14 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		}
 	});
 
-	it('files labels on the accepted Sent id and retries only filing after an unconfirmed patch', async () => {
+	it.each([
+		{ id: 'tag', name: 'Project' },
+		{ id: 'tag', name: 'Archive', role: 'archive' },
+	])('files $name on the accepted Sent id and retries only filing after an unconfirmed patch', async label => {
 		const c = new ComposeStore();
 		c.primaryId = 'owner';
 		const myRights = { mayAddItems: true, mayRemoveItems: true, mayRename: true };
-		c.mailboxes = [...MAILBOXES, { id: 'tag', name: 'Project' }].map(folder => ({ ...folder, accountId: 'owner', myRights }));
+		c.mailboxes = [...MAILBOXES, label].map(folder => ({ ...folder, accountId: 'owner', myRights }));
 		vi.mocked(loadSession).mockResolvedValue({
 			primaryAccounts: { 'urn:ietf:params:jmap:mail': 'owner' }, accounts: { owner: { isPersonal: true } },
 		} as never);

@@ -1,6 +1,3 @@
-import type { Mailbox } from '$lib/types/jmap';
-import { stripLocationTags } from '$lib/stores/tagHelpers';
-
 export type NotificationCommand =
 	| { kind: 'focus'; targetUrl: string }
 	| { kind: 'archive'; messageId: string; targetUrl: string };
@@ -254,7 +251,9 @@ async function archiveViaJmap(
 		if (keyword.trim().length === 0 || enabled !== true) return { ok: false, reason: 'invalid-mail-state-response' };
 	}
 	if (!Object.hasOwn(emailMailboxIds, inboxId)) return { ok: true };
-	const nextMailboxIds = stripLocationTags(emailMailboxIds, mailboxes as Mailbox[]);
+	// This command archives only from the verified Inbox. The role-only
+	// projection cannot distinguish a label named Archive from a folder.
+	delete emailMailboxIds[inboxId];
 
 	let setResponse: Response;
 	try {
@@ -264,7 +263,7 @@ async function archiveViaJmap(
 			redirect: 'error',
 			body: JSON.stringify({
 				using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
-				methodCalls: [['Email/set', { accountId, update: { [messageId]: { mailboxIds: nextMailboxIds } } }, 'set']],
+				methodCalls: [['Email/set', { accountId, update: { [messageId]: { mailboxIds: emailMailboxIds } } }, 'set']],
 			}),
 		});
 	} catch {

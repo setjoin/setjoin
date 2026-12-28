@@ -24,6 +24,10 @@
 	export function viewLabel(view: (typeof VIEWS)[number]): string {
 		return t(`inbox.view.${view.id}`);
 	}
+
+	export function tagLabel(name: string): string {
+		return VIEWS.some(v => viewLabel(v) === name) ? name + ' · ' + t('inbox.tag') : name;
+	}
 </script>
 
 <script lang="ts">
@@ -352,7 +356,7 @@
 			{:else}
 				<div class="sj-mail-sidebar__tag-row">
 					<SidebarItem
-						label={tag.name}
+						label={tagLabel(tag.name)}
 						dotColor={safeTagHue(tag.color)}
 						depth={tag.depth}
 						count={counts.tagCounts[tag.id] ?? null}

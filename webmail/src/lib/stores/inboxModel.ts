@@ -1,7 +1,7 @@
 import type { Email, EmailAddress, Mailbox } from '$lib/types/jmap';
 import type { SearchFilter } from '$lib/stores/searchQuery';
 import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
-import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
+import { isSystemLocation, isUserTag } from '$lib/stores/tagHelpers';
 import { composeSensitivity, type SensitivityChoice } from '$lib/mail/sensitivity';
 import { escapeHTML, sanitizeHTML } from '$lib/sanitize';
 
@@ -143,8 +143,7 @@ const SYSTEM_NAMES = new Set(['Snoozed', 'Scheduled', 'Muted', 'Other']);
  * Rules (mail-kit §3):
  * - inboxUnread = Inbox (role=inbox) unreadEmails count
  * - snoozedTotal = Snoozed (name='Snoozed') totalEmails (total, not unread)
- * - tagCounts[id] = totalEmails for each user-tag mailbox (no location role,
- *   not a system-named mailbox like Snoozed/Scheduled/Muted)
+ * - tagCounts[id] = totalEmails for each user label, excluding system tags.
  */
 export function computeCounts(mailboxes: Mailbox[]): MailCounts {
 	const inboxUnread = mailboxes.find((m) => m.role === 'inbox')?.unreadEmails ?? 0;
@@ -152,7 +151,7 @@ export function computeCounts(mailboxes: Mailbox[]): MailCounts {
 	const tagCounts: Record<string, number> = {};
 
 	for (const mb of mailboxes) {
-		if (mb.role && (LOCATION_ROLES as ReadonlyArray<string>).includes(mb.role)) continue;
+		if (!isUserTag(mb)) continue;
 		if (SYSTEM_NAMES.has(mb.name)) continue;
 		if (mb.totalEmails != null && mb.totalEmails > 0) {
 			tagCounts[mb.id] = mb.totalEmails;
@@ -212,9 +211,7 @@ export function resolveViewMailbox(view: ViewId, mailboxes: Mailbox[]): Mailbox 
  * All Mail instead of escaping its scope.
  */
 function isExplicitAllMailDestination(mailbox: Mailbox | undefined): boolean {
-	if (!mailbox?.role || !(LOCATION_ROLES as readonly string[]).includes(mailbox.role)) return false;
-	if (mailbox.role === 'archive') return false;
-	return !(mailbox.myRights?.mayRename === true || mailbox.myRights?.mayDelete === true);
+	return mailbox?.role !== 'archive' && isSystemLocation(mailbox);
 }
 
 /**

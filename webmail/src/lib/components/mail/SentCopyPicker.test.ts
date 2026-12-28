@@ -234,11 +234,13 @@ describe('Sent copy picker in Compose', () => {
 	});
 
 	it('localizes known roles while preserving user folder names', async () => {
+		const label = { ...target, id: 'user-archive', name: 'Archive', role: 'archive', myRights: { ...rights, mayDelete: true } };
 		folders = [
 			{ ...sent, name: 'Server Sent' },
 			{ ...sent, id: 'inbox', role: 'inbox', name: 'Server Inbox' },
 			{ ...sent, id: 'archive', role: 'archive', name: 'Server Archive' },
 			{ ...target, name: 'Inbox' },
+			label,
 		];
 		render(SentCopyPicker, { props: { copy: new SentCopy(null) } });
 		await screen.findByRole('option', { name: t('compose.sentCopyDefault', { name: t('tags.Sent') }) });
@@ -250,6 +252,7 @@ describe('Sent copy picker in Compose', () => {
 				expect(screen.getByRole('option', { name: t('tags.Inbox') })).toHaveValue('inbox');
 				expect(screen.getByRole('option', { name: t('tags.Archive') })).toHaveValue('archive');
 				expect(screen.getByRole('option', { name: 'Inbox' })).toHaveValue(target.id);
+				expect(screen.getByRole('option', { name: 'Archive' })).toHaveValue(label.id);
 			}
 		} finally {
 			await switchLocale('en');

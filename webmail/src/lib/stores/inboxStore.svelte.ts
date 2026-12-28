@@ -43,6 +43,7 @@ import {
 import { loadList, searchList } from '$lib/offline/readpath';
 import { offline } from '$lib/offline/state.svelte';
 import { parseSearch } from '$lib/stores/searchQuery';
+import { isUserTag } from '$lib/stores/tagHelpers';
 import {
 	computeCounts,
 	computeListFilter,
@@ -154,7 +155,11 @@ export class InboxStore {
 
 	view = $state<ViewId>('inbox');
 	tagFilter = $state<string | null>(null);
-	rawSearch = $state('');
+	/** Only the unfiltered Scheduled destination lists submissions. A tag lists mail. */
+	isScheduled = $derived(this.view === 'scheduled' && !this.tagFilter);
+	#rawSearch = $state('');
+	get rawSearch() { return this.#rawSearch; }
+	set rawSearch(query: string) { this.#rawSearch = this.isScheduled ? '' : query; }
 	/** The query whose result is on screen. Editing the input alone does not run it. */
 	appliedSearch = $state('');
 	/** Flat vs threaded list mode — driven by the topbar Tabs (user intent). */
@@ -213,9 +218,9 @@ export class InboxStore {
 	accessRevoked = $state(false);
 	/** A failed read and an empty, confirmed page have different UI states. */
 	listIssue = $state<'offline' | 'failed' | 'folders' | 'more' | null>(null);
-	#criteria = $derived(JSON.stringify([
-		this.accountOverride, this.view, this.tagFilter, this.rawSearch, this.focusTab, this.sortProperty, this.sortAsc,
-	]));
+	#criteria = $derived(JSON.stringify(this.isScheduled
+		? [this.accountOverride, this.view]
+		: [this.accountOverride, this.view, this.tagFilter, this.rawSearch, this.focusTab, this.sortProperty, this.sortAsc]));
 	#loadedCriteria = $state<string | null>(null);
 	listConfirmed = $derived(this.#loadedCriteria === this.#criteria);
 
@@ -232,7 +237,7 @@ export class InboxStore {
 	otherUnread = $derived(this.mailboxes.find((m) => m.name === 'Other')?.unreadEmails ?? 0);
 
 	selectedRole = $derived(
-		this.mailboxes.find((m) => m.id === this.tagFilter)?.role ??
+		this.mailboxes.find((m) => m.id === this.tagFilter && !isUserTag(m))?.role ??
 			resolveViewMailbox(this.view, this.mailboxes)?.role ??
 			null,
 	);
@@ -308,6 +313,7 @@ export class InboxStore {
 		// The screen no longer shows the previously applied query once its rows
 		// are cleared (reset load, mailbox switch, or All Mail scope withdrawal).
 		this.appliedSearch = '';
+		this.scheduledMap = {};
 		this.#emailState = null;
 		this.#mailboxState = null;
 		this.#pageAccount = null;
@@ -341,7 +347,6 @@ export class InboxStore {
 		this.mailboxes = [];
 		this.primaryFolders = null;
 		this.mutedTagId = null;
-		this.scheduledMap = {};
 		this.bundles = [];
 	}
 
@@ -409,7 +414,13 @@ export class InboxStore {
 		syncExec?.fence?.assertCommitAllowed();
 		const account = this.accountOverride;
 		const allMail = this.view === 'all';
-		if (this.workspaceSignal.aborted || this.accessRevoked || this.listIssue === 'folders' || (allMail && account)) return;
+		if (this.workspaceSignal.aborted || this.accessRevoked || ((allMail || this.isScheduled) && account)) return;
+		if (this.isScheduled) {
+			// EmailSubmission/query does not apply the message search or sort.
+			this.rawSearch = '';
+			this.appliedSearch = '';
+		}
+		if (this.listIssue === 'folders') return;
 		const connected = () => this.online && !offline.effectiveOffline && !offline.needsUnlock;
 		const primary = allMail ? onlineMailPrimary(get(jmapSession)) : null;
 		if (allMail) {
@@ -465,7 +476,7 @@ export class InboxStore {
 				this.#refreshPrimary = false;
 			}
 			// Scheduled view: load via EmailSubmission APIs (B2)
-			if (this.view === 'scheduled' && !this.tagFilter) {
+			if (this.isScheduled) {
 				this.#emailState = null;
 				this.#mailboxState = null;
 				const subResult = await emailSubmissionQuery(
@@ -747,7 +758,7 @@ export class InboxStore {
 	}
 
 	selectView(v: ViewId): void {
-		if (this.accountOverride && v === 'all') return;
+		if (this.accountOverride && (v === 'all' || v === 'scheduled')) return;
 		this.view = v;
 		this.tagFilter = null;
 		this.selectedEmail = null;
@@ -802,6 +813,7 @@ export class InboxStore {
 	}
 
 	async saveSearch(name: string, query = this.rawSearch, current: () => boolean = () => true): Promise<void> {
+		if (this.isScheduled) return;
 		const live = this.personalSearchScope(current);
 		if (!live()) return;
 		const created = await savedSearchSet(name, query, live);
@@ -824,6 +836,7 @@ export class InboxStore {
 	/** Change the list sort property/direction, persist it, and re-query. The property
 	 *  is bounded by the Select's options + the reducer's ORDER BY whitelist (ELSE default). */
 	setSort(property: string, ascending: boolean): void {
+		if (this.isScheduled) return;
 		this.sortProperty = property;
 		this.sortAsc = ascending;
 		if (typeof localStorage !== 'undefined') {

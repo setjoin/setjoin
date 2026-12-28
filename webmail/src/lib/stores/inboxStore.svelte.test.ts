@@ -247,6 +247,56 @@ describe('InboxStore.loadEmails — standard Email/query path', () => {
 });
 
 describe('InboxStore.loadEmails — Scheduled view (B2 EmailSubmission path)', () => {
+	it('drops an unapplied query and does not persist a search or sort for the submissions list', async () => {
+		const s = new InboxStore();
+		s.rawSearch = 'subject:earlier';
+		await s.loadEmails();
+		expect(s.appliedSearch).toBe('subject:earlier');
+		s.rawSearch = 'is:unread';
+		const previousSort = [s.sortProperty, s.sortAsc];
+		s.view = 'scheduled';
+		await s.loadEmails();
+		expect(s.rawSearch).toBe('');
+		expect(s.appliedSearch).toBe('');
+		expect(s.listConfirmed).toBe(true);
+		s.rawSearch = 'late input';
+		s.setSort('subject', !s.sortAsc);
+		await s.saveSearch('Unsupported', 'is:unread');
+		expect(savedSearchSet).not.toHaveBeenCalled();
+		expect([s.sortProperty, s.sortAsc]).toEqual(previousSort);
+		expect(s.rawSearch).toBe('');
+		expect(s.appliedSearch).toBe('');
+		expect(s.listConfirmed).toBe(true);
+		expect(emailSubmissionQuery).toHaveBeenCalledExactlyOnceWith({}, undefined, 50, expect.any(AbortSignal));
+		expect(emailQuery).toHaveBeenCalledOnce();
+	});
+
+	it('discards an earlier search and retires a pending submission read on a mailbox switch', async () => {
+		const search = Promise.withResolvers<{ ids: string[] }>();
+		const submissions = Promise.withResolvers<{ ids: string[] }>();
+		emailQuery.mockReturnValueOnce(search.promise);
+		emailSubmissionQuery.mockReturnValueOnce(submissions.promise);
+		const s = new InboxStore();
+		s.rawSearch = 'report';
+		const old = s.loadEmails();
+		s.selectView('scheduled');
+		expect(s.rawSearch).toBe('');
+		search.resolve({ ids: ['old'] });
+		await old;
+		expect(s.appliedSearch).toBe('');
+		expect(emailGet).not.toHaveBeenCalled();
+		s.accountOverride = 'team';
+		submissions.resolve({ ids: ['personal'] });
+		await submissions.promise;
+		expect(s.view).toBe('inbox');
+		s.selectView('scheduled');
+		expect(s.view).toBe('inbox');
+		expect(s.listConfirmed).toBe(false);
+		expect(emailSubmissionQuery).toHaveBeenCalledOnce();
+		expect(emailSubmissionGet).not.toHaveBeenCalled();
+		expect(s.emails).toEqual([]);
+	});
+
 	it('loads via EmailSubmission APIs and records sendAt in scheduledMap', async () => {
 		emailSubmissionQuery.mockResolvedValue({ ids: ['sub1'], total: 1, position: 0 });
 		emailSubmissionGet.mockResolvedValue([{ id: 'sub1', emailId: 'e9', sendAt: '2026-07-01T10:00:00Z' }]);
@@ -261,6 +311,16 @@ describe('InboxStore.loadEmails — Scheduled view (B2 EmailSubmission path)', (
 		expect(emailQuery).not.toHaveBeenCalled();
 		expect(s.emails.map((e) => e.id)).toEqual(['e9']);
 		expect(s.scheduledMap['e9']).toBe('2026-07-01T10:00:00Z');
+		s.selectTag('mb-finance');
+		await vi.waitFor(() => expect(s.listConfirmed).toBe(true));
+		expect(s.isScheduled).toBe(false);
+		expect(s.scheduledMap).toEqual({});
+		expect(emailQuery.mock.calls[0][0]).toEqual({ inMailbox: 'mb-finance' });
+		s.rawSearch = 'receipt';
+		await s.loadEmails();
+		expect(emailQuery.mock.calls[1][0]).toEqual({ inMailbox: 'mb-finance', text: 'receipt' });
+		expect(s.appliedSearch).toBe('receipt');
+		expect(emailSubmissionQuery).toHaveBeenCalledOnce();
 	});
 
 	it('handles empty reset and appends a later scheduled page without sendAt', async () => {
@@ -401,6 +461,11 @@ describe('InboxStore — derived reactivity', () => {
 			s.view = 'inbox';
 			flushSync();
 			expect(s.flatForView).toBe(true);
+			expect(s.selectedRole).toBe('inbox');
+
+			s.mailboxes = [...MAILBOXES, mb('label', { name: 'Archive', role: 'archive', myRights: { mayRename: true } })];
+			s.tagFilter = 'label';
+			flushSync();
 			expect(s.selectedRole).toBe('inbox');
 		});
 		cleanup();

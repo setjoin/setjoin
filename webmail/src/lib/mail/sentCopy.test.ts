@@ -183,6 +183,8 @@ describe('per-message Sent copy', () => {
 			{ ...project, id: 'other', name: 'Other', myRights: { ...rights, mayRename: false } },
 			{ ...project, id: 'quarantine', name: 'Quarantined', myRights: { ...rights, mayRename: false } },
 			{ ...project, id: 'hidden', isSubscribed: false },
+			{ ...archive, id: 'hidden-archive', isSubscribed: false },
+			{ ...archive, id: 'read-only-archive', myRights: { ...archive.myRights, mayAddItems: false } },
 		], 'owner')).toEqual([sent, inbox, archive, project]);
 	});
 

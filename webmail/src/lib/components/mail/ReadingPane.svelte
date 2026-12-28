@@ -22,7 +22,7 @@
 	import SnoozePicker from '$lib/components/SnoozePicker.svelte';
 	import FollowUpPicker, { type FollowUpSelection } from '$lib/components/FollowUpPicker.svelte';
 	import QuickStepsBar from '$lib/components/QuickStepsBar.svelte';
-	import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
+	import { isSystemLocation, userTags } from '$lib/stores/tagHelpers';
 	import { resolveReceiptAction, type ReceiptPolicy } from '$lib/mail/readReceipt';
 	import { isCiphertext, readMail } from '$lib/mail/protectedMail';
 	import { printMessage } from '$lib/mail/printMessage';
@@ -389,24 +389,17 @@
 	const isSpam = $derived(currentRole === 'spam' || currentRole === 'junk');
 	const isTrash = $derived(
 		currentRole === 'trash' ||
-			mailboxes.some((mailbox) => mailbox.role === 'trash' && email.mailboxIds?.[mailbox.id] === true),
+			mailboxes.some((mailbox) => mailbox.role === 'trash' && isSystemLocation(mailbox) && email.mailboxIds?.[mailbox.id] === true),
 	);
 	const isSent = $derived(currentRole === 'sent');
 
 	const replyPlaceholder = $derived(`Reply to ${senderName}...`);
 
 
-	/** Resolve mailboxIds to user-tag mailboxes for chip rendering (exclude location roles). */
+	/** Keep the chips and picker on the same user-label set as the sidebar. */
+	const userTagMailboxes = $derived(userTags(mailboxes));
 	const tagMailboxes = $derived(
-		Object.keys(email.mailboxIds ?? {})
-			.map((id) => mailboxes.find((m) => m.id === id))
-			.filter((m): m is Mailbox => !!m)
-			.filter((m) => !m.role || !(LOCATION_ROLES as ReadonlyArray<string>).includes(m.role)),
-	);
-
-	/** Filter user-tag mailboxes for the tag picker (exclude system roles). */
-	const userTagMailboxes = $derived(
-		mailboxes.filter((m) => !m.role || !(LOCATION_ROLES as ReadonlyArray<string>).includes(m.role)),
+		userTagMailboxes.filter((m) => email.mailboxIds?.[m.id] === true),
 	);
 
 	const filteredPickerTags = $derived(
@@ -807,14 +800,6 @@
 			/>
 			<div class="sj-reading-body__reply-footer">
 				<div class="sj-reading-body__reply-actions-left">
-					<IconButton
-						label={composeDisabled ? composeDisabledReason : 'Attach'}
-						size="sm"
-						disabled={composeDisabled}
-						onclick={() => { /* coordinator handles attach */ }}
-					>
-						<Icon name="Paperclip" size={14} strokeWidth={1.75} />
-					</IconButton>
 					<IconButton
 						label={composeDisabled ? composeDisabledReason : 'Schedule send'}
 						size="sm"

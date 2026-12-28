@@ -168,6 +168,23 @@ describe('ReadingPane', () => {
 		expect(tagBlock!.textContent).not.toContain('Trash');
 	});
 
+	it('shows a user Archive chip and picker entry while excluding the system folder', async () => {
+		const onAddTag = vi.fn();
+		const onRemoveTag = vi.fn();
+		const label = { ...makeTag('label', 'Archive'), role: 'archive', myRights: { mayRename: true } };
+		const folder = { ...makeTag('system', 'Archive'), role: 'archive', myRights: { mayRename: false } };
+		const view = render(ReadingPane, {
+			email: makeEmail({ mailboxIds: { label: true, system: true } }),
+			mailboxes: [folder, label], currentRole: 'inbox', actions: acts({ onAddTag, onRemoveTag }),
+		});
+		await fireEvent.click(view.getByRole('button', { name: 'Remove tag Archive' }));
+		expect(onRemoveTag).toHaveBeenCalledWith('label');
+		await fireEvent.click(view.getByRole('button', { name: '+ tag' }));
+		const picker = within(view.getByRole('region', { name: 'Tags' }));
+		await fireEvent.click(picker.getByRole('button', { name: /Archive/ }));
+		expect(onAddTag).toHaveBeenCalledWith('label');
+	});
+
 	it('renders breadcrumb label for nested tags', () => {
 		const parent = makeTag('mb1', 'Finance', 'blue');
 		const child = makeTag('mb2', 'Invoices', 'teal', 'mb1');
@@ -1343,6 +1360,32 @@ describe('ReadingPane — Recall (Task 1)', () => {
 });
 
 describe('#756 inline reply outcomes', () => {
+	it.each([true, false])('offers only the wired Send and Schedule actions (read-only %s)', async composeDisabled => {
+		const onSendReply = vi.fn();
+		const onScheduleReply = vi.fn();
+		const view = render(ReadingPane, {
+			email: makeEmail(), mailboxes: [], currentRole: null, composeDisabled, composeDisabledReason: 'Read only',
+			actions: acts({ onSendReply, onScheduleReply }),
+		});
+		const reply = within(view.container.querySelector<HTMLElement>('.sj-reading-body__reply')!);
+		expect(reply.queryByRole('button', { name: 'Attach' })).toBeNull();
+		expect(reply.getAllByRole('button')).toHaveLength(2);
+		expect(reply.getByRole('button', { name: 'Send' })).toBeDisabled();
+		const input = reply.getByRole('textbox');
+		if (composeDisabled) {
+			expect(input).toBeDisabled();
+			expect(reply.getByRole('button', { name: 'Read only' })).toBeDisabled();
+			await fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+		} else {
+			await fireEvent.input(input, { target: { value: 'Unsent reply' } });
+			expect(reply.getByRole('button', { name: 'Schedule send' })).toBeEnabled();
+			expect(reply.getByRole('button', { name: 'Send' })).toBeEnabled();
+			expect(input).toHaveValue('Unsent reply');
+		}
+		expect(onSendReply).not.toHaveBeenCalled();
+		expect(onScheduleReply).not.toHaveBeenCalled();
+	});
+
 	function open(id: string, onSendReply: ReadingPaneActions['onSendReply']) {
 		const view = render(ReadingPane, {
 			email: makeEmail({ id }), mailboxes: [], currentRole: null, actions: acts({ onSendReply }),

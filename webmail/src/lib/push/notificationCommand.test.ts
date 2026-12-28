@@ -269,8 +269,11 @@ describe('runNotificationCommand', () => {
 	it('posts exact JMAP bodies preserving labels, keywords, and unrelated messages', async () => {
 		const { fetchPort, windows, outcome } = await archiveFixture({
 			keywords: { $flagged: true },
-			mailboxIds: { inbox: true, 'label-a': true, 'label-b': true },
-			mailboxList: [{ id: 'inbox', role: 'inbox' }, { id: 'label-a', role: null }, { id: 'label-b', role: null }],
+			mailboxIds: { inbox: true, 'label-a': true, 'label-b': true, 'archive-label': true },
+			mailboxList: [
+				{ id: 'inbox', role: 'inbox' }, { id: 'label-a', role: null }, { id: 'label-b', role: null },
+				{ id: 'archive-label', role: 'archive' },
+			],
 		});
 		expect(outcome).toEqual({ kind: 'archived' });
 		expect(windows.matchAll).not.toHaveBeenCalled();
@@ -286,7 +289,7 @@ describe('runNotificationCommand', () => {
 			['Mailbox/get', { accountId: '71', properties: ['id', 'role'] }, 'mailboxes'],
 		] });
 		expect(JSON.parse(String(calls[2]?.[1]?.body))).toEqual({ using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'], methodCalls: [
-			['Email/set', { accountId: '71', update: { 'message-a': { mailboxIds: { 'label-a': true, 'label-b': true } } } }, 'set'],
+			['Email/set', { accountId: '71', update: { 'message-a': { mailboxIds: { 'label-a': true, 'label-b': true, 'archive-label': true } } } }, 'set'],
 		] });
 	});
 

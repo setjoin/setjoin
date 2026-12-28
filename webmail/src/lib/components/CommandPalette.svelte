@@ -190,7 +190,9 @@
 			});
 		}
 
-		if (hasMail) {
+		// Scheduled has no message search field. Recheck on each palette open.
+		const scheduled = open && typeof document !== 'undefined' && document.querySelector('[data-mail-scheduled]');
+		if (hasMail && !scheduled) {
 			list.push({
 				label: t('command_palette.search_mail'),
 				icon: 'Search',

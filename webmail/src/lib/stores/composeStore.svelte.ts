@@ -52,6 +52,7 @@ import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putB
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { mailDraftLease, mailDraftOpen, mailDraftReplace, type MailDraftSession } from '$lib/mail/mailDraft';
 import { SentCopy, SentCopyUnavailable } from '$lib/mail/sentCopy.svelte';
+import { isUserTag } from './tagHelpers';
 import {
 	suggestRecipients,
 	removeRecipient,
@@ -200,7 +201,7 @@ class ComposeSentCopy extends SentCopy {
 	}
 
 	canLabel(id: string) {
-		return this.folders.some(folder => folder.id === id && !folder.role);
+		return this.folders.some(folder => folder.id === id && (!folder.role || folder.role === 'archive') && isUserTag(folder));
 	}
 
 	checkLabels(labels: string[]) {

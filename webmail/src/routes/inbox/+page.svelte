@@ -48,7 +48,7 @@
 	import { rememberInbox } from '$lib/offline/readpath';
 	import { offline } from '$lib/offline/state.svelte';
 	import { installIdleRelock, lockMail } from '$lib/offline/biometric';
-	import MailSidebar, { SHARED_VIEW_IDS, VIEWS, viewLabel } from '$lib/components/mail/MailSidebar.svelte';
+	import MailSidebar, { SHARED_VIEW_IDS, VIEWS, tagLabel, viewLabel } from '$lib/components/mail/MailSidebar.svelte';
 	import ResponsiveComposeAction from '$lib/components/mail/ResponsiveComposeAction.svelte';
 	import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 	import MessageList, { type MessageListActions } from '$lib/components/mail/MessageList.svelte';
@@ -147,11 +147,9 @@
 	const activeSaved = $derived(!inSharedContext && store.view === 'all' && !store.tagFilter
 		? store.savedSearches.find((search) => search.id === selectedSearch && search.query === store.rawSearch)
 		: undefined);
-	const currentFolderName = $derived(
-		activeSaved?.name ?? store.mailboxes.find((mailbox) => mailbox.id === store.tagFilter)?.name
-		?? t('inbox.view.' + store.view),
-	);
-	let searchInputWrap: HTMLDivElement;
+	const activeTag = $derived(store.mailboxes.find((mailbox) => mailbox.id === store.tagFilter));
+	const currentFolderName = $derived(activeSaved?.name ?? (activeTag ? tagLabel(activeTag.name) : t('inbox.view.' + store.view)));
+	let searchInputWrap = $state<HTMLDivElement>();
 	let workFiltersRow = $state<HTMLDivElement>();
 	const searchId = $props.id();
 
@@ -159,7 +157,7 @@
 		selectedSearch = null;
 		store.rawSearch = '';
 		handleSearch();
-		searchInputWrap.querySelector('input')?.focus();
+		searchInputWrap?.querySelector('input')?.focus();
 	}
 
 	function clearWorkFilter() {
@@ -481,7 +479,7 @@
 		// override it. Typing a label (or text/date) from the All Mail search box
 		// keeps All Mail's scope.
 		leaveFilters();
-		if (store.view === 'trash') store.view = 'all';
+		if (store.view === 'trash' || store.isScheduled) store.view = 'all';
 		store.selectTag(tagId);
 	}
 
@@ -561,7 +559,7 @@
 		const isDraft = email.keywords?.['$draft'] === true || store.mailboxes.some(
 			(mailbox) => mailbox.role === 'drafts' && email.mailboxIds?.[mailbox.id] === true,
 		);
-		if (isDraft && sharedCanMutate && !localInbox && store.view !== 'scheduled' && store.view !== 'trash') {
+		if (isDraft && sharedCanMutate && !localInbox && !store.isScheduled && store.view !== 'trash') {
 			const source = composeSource(email.id, store) ?? email;
 			if (!isCiphertext(source) && messagePolicy(source).kind === 'advisory') {
 				// A minimized editor may have unsaved changes and a new ID after autosave.
@@ -791,7 +789,7 @@
 
 	// ── Scheduled-send cancel (B2) ──
 	async function cancelScheduledEmail(emailId: string) {
-		if (store.mutating.has(emailId)) return;
+		if (!store.isScheduled || store.mutating.has(emailId)) return;
 		await mutate({ type: 'cancelScheduled', emailId }, (_, current) => {
 			showToast('Scheduled send cancelled', {
 				actionLabel: 'Undo',
@@ -1083,7 +1081,7 @@
 		onMuteThread: muteThread,
 		onArchiveThread: archiveThread,
 		onLoadMore: () => loadEmails(false),
-		onCancelScheduled: store.view === 'scheduled' ? cancelScheduledEmail : undefined,
+		onCancelScheduled: store.isScheduled ? cancelScheduledEmail : undefined,
 		// Move-to-Focused/Other is an Inbox-view action (covers both tabs); other views
 		// (sent/trash/archive/search) have no focus split, so it's omitted there.
 		onMoveFocus: store.view === 'inbox' ? moveFocus : undefined,
@@ -1134,12 +1132,13 @@
 
 	// ── Search ──
 	function handleSearch() {
+		if (store.isScheduled) return;
 		store.selectedEmail = null;
 		loadEmails();
 	}
 
 	let searchIntentState = $derived.by(() => {
-		if (!store.rawSearch.trim()) return { preview: null, error: '' };
+		if (store.isScheduled || !store.rawSearch.trim()) return { preview: null, error: '' };
 		try {
 			return { preview: buildSearchIntentPreview(store.rawSearch, store.mailboxes, $locale), error: '' };
 		} catch {
@@ -1216,7 +1215,7 @@
 	}
 
 	function nameSearch() {
-		if (inSharedContext || !store.rawSearch.trim()) return;
+		if (store.isScheduled || inSharedContext || !store.rawSearch.trim()) return;
 		const current = workspace();
 		if (current()) saveSearchDraft = { query: store.rawSearch, current };
 	}
@@ -1434,11 +1433,15 @@
 			if (!store.selectedEmail) return;
 			snoozeEmail(tomorrowMorning());
 		}));
-		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.search, () => {
-			const el = document.querySelector<HTMLInputElement>('input[data-mail-search]');
-			if (el) { el.focus(); el.select(); }
-		}));
 		return () => cleanups.forEach((c) => c());
+	});
+
+	$effect(() => {
+		if (store.isScheduled) return;
+		return registerShortcut(EMAIL_SHORTCUTS.search, () => {
+			const el = searchInputWrap?.querySelector('input');
+			if (el) { el.focus(); el.select(); }
+		});
 	});
 </script>
 
@@ -1461,7 +1464,7 @@
 	{/if}
 {/snippet}
 
-{#if saveSearchDraft && !store.accessRevoked && !inSharedContext}
+{#if saveSearchDraft && !store.accessRevoked && !inSharedContext && !store.isScheduled}
 	<Dialog open title={t('inbox.save_search')} onClose={saveSearchPending ? undefined : resetSearchDraft}>
 		<p class="sj-inbox__saved-query">{saveSearchDraft.query}</p>
 		<Input
@@ -1519,7 +1522,7 @@
 		{inDrawer}
 	/>
 {/snippet}
-<div class="sj-inbox">
+<div class="sj-inbox" data-mail-scheduled={store.isScheduled ? '' : undefined}>
 	{#if !store.selectedEmail}
 		{@render inboxError()}
 	{/if}
@@ -1546,67 +1549,71 @@
 			disabled={sharedReadOnly}
 			disabledReason={t('inbox.shared.read_only_tooltip')}
 		/>
-		<div class="sj-inbox__search-row">
-			<div class="sj-inbox__search-wrap" data-tour="search" bind:this={searchInputWrap}>
-				<div class="sj-inbox__search-caption">
-					<label for={searchId}>{t('inbox.search_label')}</label>
-					<span id={searchId + '-hint'} class="sj-inbox__search-hint">{t('inbox.search_examples')}</span>
+		{#if !store.isScheduled}
+			<div class="sj-inbox__search-row">
+				<div class="sj-inbox__search-wrap" data-tour="search" bind:this={searchInputWrap}>
+					<div class="sj-inbox__search-caption">
+						<label for={searchId}>{t('inbox.search_label')}</label>
+						<span id={searchId + '-hint'} class="sj-inbox__search-hint">{t('inbox.search_examples')}</span>
+					</div>
+					<div class="sj-inbox__search-field">
+						<span class="sj-inbox__search-icon" aria-hidden="true">
+							<Icon name="Search" size={15} strokeWidth={1.75} />
+						</span>
+						<Input
+							id={searchId}
+							aria-describedby={searchId + '-hint'}
+							class="sj-inbox__search-input"
+							data-mail-search=""
+							placeholder={t('inbox.search_placeholder')}
+							bind:value={store.rawSearch}
+							onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing) handleSearchEnter(); }}
+						/>
+					</div>
 				</div>
-				<div class="sj-inbox__search-field">
-					<span class="sj-inbox__search-icon" aria-hidden="true">
-						<Icon name="Search" size={15} strokeWidth={1.75} />
-					</span>
-					<Input
-						id={searchId}
-						aria-describedby={searchId + '-hint'}
-						class="sj-inbox__search-input"
-						data-mail-search=""
-						placeholder={t('inbox.search_placeholder')}
-						bind:value={store.rawSearch}
-						onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing) handleSearchEnter(); }}
-					/>
-				</div>
+				{#if store.rawSearch.trim() && !inSharedContext}
+					<IconButton label={t('inbox.save_search')} size="md" onclick={nameSearch}>
+						<Icon name="FileSearch" size={16} strokeWidth={1.75} />
+					</IconButton>
+				{/if}
 			</div>
-			{#if store.rawSearch.trim() && !inSharedContext}
-				<IconButton label={t('inbox.save_search')} size="md" onclick={nameSearch}>
-					<Icon name="FileSearch" size={16} strokeWidth={1.75} />
-				</IconButton>
+			{#if vipSenders.senders.length > 0}
+				<button
+					type="button"
+					class="sj-inbox__vip-chip"
+					class:sj-inbox__vip-chip--active={vipFilterActive}
+					aria-pressed={vipFilterActive}
+					onclick={toggleVipFilter}
+				>
+					{t('inbox.vip_filter')}
+				</button>
 			{/if}
-		</div>
-		{#if vipSenders.senders.length > 0}
-			<button
-				type="button"
-				class="sj-inbox__vip-chip"
-				class:sj-inbox__vip-chip--active={vipFilterActive}
-				aria-pressed={vipFilterActive}
-				onclick={toggleVipFilter}
-			>
-				{t('inbox.vip_filter')}
-			</button>
 		{/if}
 		<div class="sj-inbox__topbar-actions">
-			<Select
-				class="sj-inbox__sort"
-				aria-label={t('inbox.sort_by')}
-				value={store.sortProperty}
-				options={[
-					{ value: 'receivedAt', label: t('inbox.sort_date_received') },
-					{ value: 'sentAt', label: t('inbox.sort_date_sent') },
-					{ value: 'size', label: t('inbox.sort_size') },
-					{ value: 'subject', label: t('inbox.sort_subject') },
-					{ value: 'from', label: t('inbox.sort_from') },
-				]}
-				onchange={(e: Event & { currentTarget: HTMLSelectElement }) =>
-					store.setSort(e.currentTarget.value, store.sortAsc)}
-			/>
-			<IconButton
-				class="sj-inbox__sort-direction"
-				label={store.sortAsc ? t('inbox.sort_ascending') : t('inbox.sort_descending')}
-				size="md"
-				onclick={() => store.setSort(store.sortProperty, !store.sortAsc)}
-			>
-				<Icon name={store.sortAsc ? 'ChevronUp' : 'ChevronDown'} size={16} strokeWidth={1.75} />
-			</IconButton>
+			{#if !store.isScheduled}
+				<Select
+					class="sj-inbox__sort"
+					aria-label={t('inbox.sort_by')}
+					value={store.sortProperty}
+					options={[
+						{ value: 'receivedAt', label: t('inbox.sort_date_received') },
+						{ value: 'sentAt', label: t('inbox.sort_date_sent') },
+						{ value: 'size', label: t('inbox.sort_size') },
+						{ value: 'subject', label: t('inbox.sort_subject') },
+						{ value: 'from', label: t('inbox.sort_from') },
+					]}
+					onchange={(e: Event & { currentTarget: HTMLSelectElement }) =>
+						store.setSort(e.currentTarget.value, store.sortAsc)}
+				/>
+				<IconButton
+					class="sj-inbox__sort-direction"
+					label={store.sortAsc ? t('inbox.sort_ascending') : t('inbox.sort_descending')}
+					size="md"
+					onclick={() => store.setSort(store.sortProperty, !store.sortAsc)}
+				>
+					<Icon name={store.sortAsc ? 'ChevronUp' : 'ChevronDown'} size={16} strokeWidth={1.75} />
+				</IconButton>
+			{/if}
 			<div class="sj-inbox__view-tabs">
 				<Tabs
 					items={[
@@ -1642,7 +1649,7 @@
 
 	<!-- Quick-filter chips (#15): persistent no-typing filter toggles. Personal
 	     context only (to:me resolves the caller's own address). -->
-	{#if !inSharedContext}
+	{#if !inSharedContext && !store.isScheduled}
 		<div class="sj-inbox__chips" role="group" aria-label={t('inbox.filter_chip.group')}>
 			{#each quickChips as chip (chip.token)}
 				<button
@@ -1771,7 +1778,7 @@
 				loadingMore={store.loadingMore}
 				hasMore={store.hasMore && !store.listIssue}
 				remaining={store.totalEmails - store.currentPosition}
-				scheduledTimes={store.view === 'scheduled' ? store.scheduledMap : undefined}
+				scheduledTimes={store.isScheduled ? store.scheduledMap : undefined}
 				otherTagId={store.otherTagId}
 				focusTab={store.focusTab}
 				otherUnread={store.otherUnread}

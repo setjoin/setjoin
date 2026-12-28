@@ -97,7 +97,7 @@ interface Args {
 	emailIds?: string[];
 }
 
-function gateway() {
+function gateway(scheduledId?: string) {
 	let discoveries = 0;
 	let emailSignal: AbortSignal | null | undefined;
 	const calls: { method: string; args: Args }[] = [];
@@ -150,6 +150,10 @@ function gateway() {
 					ids: matches.slice(position, position + limit).map(row => row.id),
 				}, failure === 'call' ? 'another' : call];
 			}
+			case 'EmailSubmission/query':
+				return [method, { accountId, ids: scheduledId ? ['sub'] : [], total: scheduledId ? 1 : 0, position }, call];
+			case 'EmailSubmission/get':
+				return [method, { accountId, list: ids.map(id => ({ id, emailId: scheduledId, sendAt: '2030-01-01T12:00:00Z' })) }, call];
 			case 'Email/get': {
 				const list = rows.filter(row => ids.includes(row.id) && row.id !== faults.vanished).reverse();
 				const notFound = ids.filter(id => !list.some(row => row.id === id));
@@ -169,6 +173,7 @@ function gateway() {
 	vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
 		if (url.pathname === '/.well-known/jmap') { discoveries++; return Response.json(session); }
+		if (scheduledId && url.pathname === '/api/user/vip-senders') return Response.json({ senders: ['vip@example.test'] });
 		if (url.pathname !== '/jmap') return Response.json({});
 		const body = JSON.parse(String(init?.body)) as { methodCalls: [string, Args, string][] };
 		if (body.methodCalls.some(([method]) => method === 'Email/get')) emailSignal = init?.signal;
@@ -341,6 +346,71 @@ describe('personal Inbox without an admitted cache', () => {
 	});
 });
 
+describe('Scheduled in the inbox', () => {
+	it('keeps submission actions but withdraws search, filters and sort until a label is selected', async () => {
+		const api = gateway('102');
+		const { container } = render(InboxPage);
+		await screen.findByText('Inbox control');
+		expect(await screen.findByRole('button', { name: 'VIP' })).toBeVisible();
+		await search('unmatched');
+		expect(await screen.findByText('No matching messages')).toBeVisible();
+		expect(screen.getByRole('region', { name: 'Review search filters' })).toBeVisible();
+		const queries = api.requests('Email/query').length;
+		const scheduled = screen.getByRole('button', { name: 'Scheduled' });
+		scheduled.focus();
+		await fireEvent.click(scheduled);
+		expect(await screen.findByRole('button', { name: 'Cancel send', hidden: true })).toBeEnabled();
+		expect(container.querySelector('[data-mail-scheduled]')).toBeInTheDocument();
+		expect(screen.queryByRole('textbox', { name: 'Search mail' })).toBeNull();
+		expect(screen.queryByRole('group', { name: 'Quick filters' })).toBeNull();
+		expect(screen.queryByRole('region', { name: 'Review search filters' })).toBeNull();
+		expect(screen.queryByRole('button', { name: /^(VIP|Save search|Clear search|Ascending|Descending)$/ })).toBeNull();
+		expect(screen.queryByLabelText('Sort by')).toBeNull();
+		expect(await fireEvent.keyDown(scheduled, { key: '/' })).toBe(true);
+		expect(scheduled).toHaveFocus();
+		expect(api.requests('EmailSubmission/query')).toEqual([{ accountId: '200', filter: {}, limit: 50 }]);
+		expect(api.requests('Email/query')).toHaveLength(queries);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Archive · Tag' }));
+		await screen.findByText('Harbor labels');
+		expect(api.requests('Email/query').at(-1)?.filter).toEqual({ inMailbox: '17', inAllMail: true });
+		expect(screen.queryByRole('button', { name: 'Cancel send', hidden: true })).toBeNull();
+		expect(container.querySelector('[data-mail-scheduled]')).toBeNull();
+		expect(screen.getByLabelText('Sort by')).toBeEnabled();
+		const input = screen.getByRole('textbox', { name: 'Search mail' });
+		expect(input).toHaveValue('');
+		await fireEvent.keyDown(document.body, { key: '/' });
+		expect(input).toHaveFocus();
+	});
+
+	it('keeps the compact folder drawer and saved searches usable from an empty Scheduled deep link', async () => {
+		vi.stubGlobal('matchMedia', (media: string) => ({
+			matches: media === '(max-width: 1279px)', media,
+			addEventListener: vi.fn(), removeEventListener: vi.fn(),
+		}));
+		const api = gateway();
+		navigate('?folder=scheduled');
+		render(InboxPage);
+		expect(await screen.findByText('Nothing here')).toBeVisible();
+		expect(screen.queryByText('No matching messages')).toBeNull();
+		expect(screen.getByLabelText('Mail view')).toHaveValue('scheduled');
+		expect(screen.queryByRole('textbox', { name: 'Search mail' })).toBeNull();
+		expect(api.requests('Email/query')).toHaveLength(0);
+		const opener = screen.getByRole('button', { name: 'Mail folders, Scheduled' });
+		opener.focus();
+		await fireEvent.click(opener);
+		const drawer = within(screen.getByRole('dialog', { name: 'Mail folders' }));
+		await fireEvent.click(await drawer.findByRole('button', { name: 'Saved harbor' }));
+		expect(await screen.findByText('Harbor labels')).toBeVisible();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(opener).toHaveFocus();
+		expect(opener).toHaveTextContent('Saved harbor');
+		expect(screen.getByRole('textbox', { name: 'Search mail' })).toHaveValue('label:Finance Harbor');
+		expect(api.requests('Email/query').at(-1)?.filter).toEqual({ inMailbox: '13', inAllMail: true, text: 'Harbor' });
+		expect(api.requests('EmailSubmission/query')).toHaveLength(1);
+	});
+});
+
 describe('All Mail in the inbox', () => {
 	it('opens a single personal destination including a tagless archive, separate from Archive', async () => {
 		const api = gateway();
@@ -462,6 +532,17 @@ describe('All Mail in the inbox', () => {
 		expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '2');
 		expect(screen.queryByText('Harbor trash')).not.toBeInTheDocument();
 		expect(screen.queryByText('Harbor spam')).not.toBeInTheDocument();
+
+		const sidebar = within(screen.getByRole('navigation'));
+		const label = sidebar.getByRole('button', { name: 'Archive · Tag' });
+		await fireEvent.click(label);
+		await waitFor(() => expect(api.requests('Email/query').at(-1)?.filter).toEqual({
+			inAllMail: true, inMailbox: '17',
+		}));
+		expect(label).toHaveAttribute('aria-current', 'true');
+		expect(sidebar.getByRole('button', { name: 'Archive' })).not.toHaveAttribute('aria-current');
+		expect(await screen.findByText('Harbor labels')).toBeVisible();
+		expect(screen.queryByText(/Harbor (trash|spam)/)).toBeNull();
 	});
 
 	it('uses the filtered total and next offset, then keeps All Mail scope for a label and keyword search', async () => {

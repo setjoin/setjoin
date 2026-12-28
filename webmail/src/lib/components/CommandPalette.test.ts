@@ -384,6 +384,23 @@ describe('CommandPalette', () => {
 		document.removeEventListener('shortcut:reply', shortcutSpy);
 	});
 
+	it('omits Search mail in Scheduled and offers it again on the next regular open', async () => {
+		const scheduled = document.createElement('div');
+		scheduled.setAttribute('data-mail-scheduled', '');
+		document.body.appendChild(scheduled);
+		try {
+			const view = render(CommandPalette, { open: true });
+			expect(screen.queryByText('Search mail')).toBeNull();
+			expect(screen.getByText('Inbox')).toBeVisible();
+			await view.rerender({ open: false });
+			scheduled.remove();
+			await view.rerender({ open: true });
+			expect(screen.getByText('Search mail')).toBeVisible();
+		} finally {
+			scheduled.remove();
+		}
+	});
+
 	it('invokes onShowShortcuts when Keyboard shortcuts command is selected', async () => {
 		const onShowShortcuts = vi.fn();
 		const onClose = vi.fn();

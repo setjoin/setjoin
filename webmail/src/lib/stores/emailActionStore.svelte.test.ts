@@ -63,6 +63,7 @@ const MAILBOXES: Mailbox[] = [
 	mb('mb-spam', { role: 'spam', name: 'Spam' }),
 	mb('mb-drafts', { role: 'drafts', name: 'Drafts' }),
 	mb('mb-finance', { name: 'Finance', color: 'green' }),
+	mb('archive-label', { name: 'Archive', role: 'archive', myRights: { mayRename: true, mayDelete: true } }),
 	mb('mb-muted', { name: 'Muted' }),
 	mb('mb-other', { name: 'Other' }),
 ];
@@ -143,6 +144,27 @@ describe('EmailActionStore.dispatch — focus (Focused/Other split, V078)', () =
 });
 
 describe('EmailActionStore.dispatch — archive', () => {
+	it.each(['archive', 'trash', 'mute'] as const)('keeps the Archive label through delegated %s and one-shot Undo', async type => {
+		const labels = { 'archive-label': true, 'mb-finance': true, 'unknown': true };
+		const original = { ...labels, 'mb-inbox': true };
+		const email = em('e1', { threadId: 'thread', mailboxIds: original });
+		const host = makeHost({ accountOverride: 'team', selectedEmail: email });
+		host.threads.set('thread', { emails: [email], expanded: true, muted: false });
+		const store = new EmailActionStore(host);
+		const snapshot = asSnap(await store.dispatch({ type, email }));
+		const location = type === 'trash' ? { 'mb-trash': true } : type === 'mute' ? { 'mb-muted': true } : {};
+		expect(emailSet).toHaveBeenCalledWith(null, {
+			e1: { mailboxIds: { ...labels, ...location } },
+		}, null, 'team', { current: expect.any(Function) });
+		expect(snapshot).not.toBeNull();
+		await store.undo(snapshot!);
+		await store.undo(snapshot!);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		expect(emailSet).toHaveBeenLastCalledWith(null, {
+			e1: { mailboxIds: original },
+		}, null, 'team', { current: expect.any(Function) });
+	});
+
 	it('strips the location tag, clears the selection, reloads, and returns an undo snapshot', async () => {
 		const target = em('e1', { mailboxIds: { 'mb-inbox': true, 'mb-finance': true } });
 		const host = makeHost({ selectedEmail: target });
@@ -191,12 +213,13 @@ describe('EmailActionStore.dispatch — archive thread', () => {
 	}
 
 	it('undoes only Inbox removal so later label additions and removals survive on and off page', async () => {
-		const { host, store, ids, archive } = conversation(4);
+		const { host, store, email, ids, archive } = conversation(4);
+		email.mailboxIds['archive-label'] = true;
 		emailGet.mockResolvedValueOnce([
-			em('e2', { threadId: 'thread', mailboxIds: { 'mb-inbox': true, 'mb-finance': true } }),
+			em('e2', { threadId: 'thread', mailboxIds: { 'mb-inbox': true, 'mb-finance': true, 'archive-label': true } }),
 			em('e3', { threadId: 'thread', mailboxIds: { 'mb-sent': true } }),
 			em('e4', { threadId: 'thread', mailboxIds: { 'mb-trash': true } }),
-			em('e1', { threadId: 'thread', mailboxIds: { 'mb-inbox': true, 'mb-other': true } }),
+			em('e1', { threadId: 'thread', mailboxIds: { 'mb-inbox': true, 'mb-other': true, 'archive-label': true } }),
 		]);
 		const snap = asSnap(await archive());
 		const options = { accountId: 'shared-1', errorPolicy: 'throw' };
@@ -215,6 +238,14 @@ describe('EmailActionStore.dispatch — archive thread', () => {
 		}, null, 'shared-1', { current: expect.any(Function) });
 		await store.undo(snap!);
 		expect(emailSet).toHaveBeenCalledTimes(2);
+	});
+
+	it('never uses the Archive label as the initiating location for an already archived thread', async () => {
+		const { email, archive } = conversation();
+		email.mailboxIds = { 'archive-label': true };
+		await expect(archive()).rejects.toMatchObject({ reason: 'unknown' });
+		expect(threadGet).not.toHaveBeenCalled();
+		expect(emailSet).not.toHaveBeenCalled();
 	});
 
 	it('does not restore a thread in another mailbox session', async () => {
@@ -318,6 +349,13 @@ describe('EmailActionStore.dispatch — archive thread', () => {
 });
 
 describe('EmailActionStore.dispatch — trash', () => {
+	it('requires a system Trash destination even if a user label advertises that role', async () => {
+		const email = inboxMember('e1');
+		const mailboxes = MAILBOXES.map(box => box.role === 'trash' ? { ...box, myRights: { mayRename: true } } : box);
+		const store = new EmailActionStore(makeHost({ mailboxes }));
+		await expect(store.dispatch({ type: 'trash', email })).rejects.toMatchObject({ reason: 'destination_missing' });
+		expect(emailSet).not.toHaveBeenCalled();
+	});
 	it('moves the email into Trash and snapshots the prior location for undo', async () => {
 		const target = em('e1', { mailboxIds: { 'mb-inbox': true } });
 		const host = makeHost({ selectedEmail: target });

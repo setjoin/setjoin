@@ -6,6 +6,7 @@
 	import { Button, Select } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import type { SentCopy } from '$lib/mail/sentCopy.svelte';
+	import { isUserTag } from '$lib/stores/tagHelpers';
 
 	let { copy, disabled = false, scheduled = false, retry }: {
 		copy: SentCopy;
@@ -68,7 +69,7 @@
 				{/if}
 				{#each copy.folders as folder (folder.id)}
 					<option value={folder.id} disabled={scheduled && folder.role !== 'sent'}>
-						{folderLabel(folder.role, folder.name)}
+						{isUserTag(folder) ? folder.name : folderLabel(folder.role, folder.name)}
 					</option>
 				{/each}
 			</Select>
