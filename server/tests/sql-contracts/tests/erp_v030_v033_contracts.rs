@@ -1,4 +1,4 @@
-//! DB-free checks for ERP install and reducer reload SQL (#1935 through #1991).
+//! DB-free checks for ERP install and reducer reload SQL (#1935 through #1992).
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
@@ -66,6 +66,23 @@ const CONTRACTS: &[Contract] = &[
             "erp_cn_seal_logs",
         ],
     },
+    Contract {
+        version: "V034",
+        migration: include_str!(
+            "../../../../sql/dbschema/V034__erp_phase2_migration_consolidation.sql"
+        ),
+        reducer: include_str!("../../../../sql/reducers/erp_phase2_migration_consolidation.sql"),
+        tables: &[
+            "erp_migration_batches",
+            "erp_migration_mappings",
+            "erp_consolidation_groups",
+            "erp_intercompany_eliminations",
+            "erp_fixed_assets",
+            "erp_payroll_runs",
+            "erp_helpdesk_tickets",
+            "erp_custom_fields",
+        ],
+    },
 ];
 
 // These fixtures use line comments and no comment delimiters in literals.
@@ -80,8 +97,8 @@ fn sql_code(sql: &str) -> String {
     code
 }
 
-// Compare complete ALTER statements, including any later DISABLE or NO FORCE.
-// Keep duplicates and ignore only the column lists of CREATE statements.
+// Keep complete policies and ALTER statements, including later reversals.
+// Keep duplicates and ignore only the column lists of CREATE TABLE statements.
 fn table_ddl(sql: &str) -> Result<Vec<String>, String> {
     let mut ddl = Vec::new();
     for statement in sql_code(sql).split_inclusive(';') {
@@ -98,7 +115,11 @@ fn table_ddl(sql: &str) -> Result<Vec<String>, String> {
                 return Err(format!("incomplete {header}"));
             }
             ddl.push(header.trim_end().to_owned());
-        } else if upper.starts_with("ALTER TABLE ") {
+        } else if upper.starts_with("ALTER TABLE ")
+            || upper.starts_with("CREATE POLICY ")
+            || upper.starts_with("ALTER POLICY ")
+            || upper.starts_with("DROP POLICY ")
+        {
             ddl.push(statement);
         }
     }
@@ -106,11 +127,33 @@ fn table_ddl(sql: &str) -> Result<Vec<String>, String> {
     Ok(ddl)
 }
 
+fn read_policy(table: &str) -> String {
+    let tenant =
+        "tenant_id = (SELECT nullif(current_setting('app.current_tenant_id',true),'')::bigint)";
+    let company =
+        "company_id = (SELECT nullif(current_setting('app.current_company_id',true),'')::bigint)";
+    // V030 establishes the scope used by all subsequent business tables.
+    let scope = match table {
+        "erp_tenant_settings" => "erp_enabled".to_owned(),
+        "erp_companies" => format!("{company} AND is_active"),
+        "erp_company_memberships" => format!(
+            "{company} AND user_id = (SELECT nullif(current_setting('app.current_user_id',true),'')::bigint) \
+             AND revoked_at IS NULL"
+        ),
+        _ => company.to_owned(),
+    };
+    format!(
+        "CREATE POLICY {table}_read ON public.{table} FOR SELECT TO setjoin_app USING ( \
+         {tenant} AND {scope} AND (SELECT public.erp_current_company_roles()) IS NOT NULL );"
+    )
+}
+
 #[test]
 fn all_erp_tables_enable_and_force_row_level_security() -> Result<(), String> {
     let mut seen = BTreeSet::new();
-    assert_eq!(CONTRACTS.len(), 4);
-    for (contract, count) in CONTRACTS.iter().zip([3, 7, 7, 8]) {
+    let counts = [3, 7, 7, 8, 8];
+    assert_eq!(CONTRACTS.len(), counts.len());
+    for (contract, count) in CONTRACTS.iter().zip(counts) {
         assert_eq!(contract.tables.len(), count, "{}", contract.version);
         let mut expected = Vec::new();
         for &table in contract.tables {
@@ -120,6 +163,7 @@ fn all_erp_tables_enable_and_force_row_level_security() -> Result<(), String> {
                 format!("ALTER TABLE public.{table} OWNER TO setjoin_owner;"),
                 format!("ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;"),
                 format!("ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;"),
+                read_policy(table),
             ]);
         }
         expected.sort_unstable();
@@ -130,7 +174,7 @@ fn all_erp_tables_enable_and_force_row_level_security() -> Result<(), String> {
             contract.version
         );
     }
-    assert_eq!(seen.len(), 3 + 22);
+    assert_eq!(seen.len(), 3 + 30);
     Ok(())
 }
 
@@ -185,11 +229,17 @@ fn switches_role(sql: &str) -> bool {
             .any(|triple| matches!(triple, ["SET", "LOCAL" | "SESSION", "ROLE"]))
 }
 
-fn has_unratified_name(sql: &str) -> bool {
+fn has_forbidden_literal(sql: &str) -> bool {
     let lower = sql.to_ascii_lowercase();
-    [concat!("calendar", "set"), concat!("chat", "set")]
-        .iter()
-        .any(|&name| lower.contains(name))
+    [
+        concat!("calendar", "set"),
+        concat!("chat", "set"),
+        concat!("lg", "pl"),
+        concat!("od", "oo"),
+        concat!("l10n", "_"),
+    ]
+    .iter()
+    .any(|&term| lower.contains(term))
 }
 
 #[test]
@@ -205,8 +255,8 @@ fn migrations_and_reducers_have_no_role_switches_or_unratified_names() {
                 "{version} {kind} switches role"
             );
             assert!(
-                !has_unratified_name(sql),
-                "{version} {kind} contains an unratified name"
+                !has_forbidden_literal(sql),
+                "{version} {kind} contains a forbidden literal"
             );
         }
     }
@@ -254,7 +304,14 @@ fn forbidden_terms_cover_case_whitespace_and_identifier_boundaries() {
     )));
     assert!(switches_role("SET SESSION ROLE example;"));
     assert!(!switches_role("UPDATE t SET user_role = 'viewer';"));
-    for stem in ["Calendar", "Chat"] {
-        assert!(has_unratified_name(&format!("-- {stem}Set")));
+    for term in [
+        concat!("Calendar", "Set"),
+        concat!("Chat", "Set"),
+        concat!("LG", "PL"),
+        concat!("Od", "oo"),
+        concat!("l10n", "_cn"),
+    ] {
+        assert!(has_forbidden_literal(&format!("-- {term}")));
     }
+    assert!(!has_forbidden_literal("Calendar Chat"));
 }
