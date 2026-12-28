@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod envelope;
+pub mod erp_api_contract;
 pub mod erp_sidecar_gate;
 pub mod generated;
 mod route_catalog;
