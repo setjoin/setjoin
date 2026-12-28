@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
-import { t } from '$lib/i18n';
+import { cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { authenticated, authGeneration, authInitializing, authResolution, user } from '$lib/stores/auth';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
+import * as login from '$lib/offline/mailLogin';
+import { messages } from './copy';
+import { limits } from './quickSteps';
+import { setLocale, t } from '$lib/i18n';
 import { clearToasts, toasts } from '$lib/components/ui';
 import type { QuickStep } from '$lib/types/jmap';
 
@@ -32,6 +38,10 @@ const STEPS: QuickStep[] = [
 	  actions: [{ type: 'forward_to', params: { address: 'team@corp.test' } }] },
 ];
 
+const actor = { userId: 51, email: 'member@example.test', isAdmin: false, hasMailbox: true };
+const pinKey = 'sj-quick-commands:v1:51:42';
+const mail = 'urn:ietf:params:jmap:mail';
+
 function dispatchBeforeUnload(): Event {
 	const event = new Event('beforeunload', { cancelable: true });
 	window.dispatchEvent(event);
@@ -40,6 +50,17 @@ function dispatchBeforeUnload(): Event {
 
 describe('Quick Steps settings page (A2)', () => {
 	beforeEach(() => {
+		authenticated.set(true);
+		authInitializing.set(false);
+		user.set(actor);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: actor });
+		jmapSession.set({
+			apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '', state: '1',
+			username: actor.email, capabilities: {}, primaryAccounts: { [mail]: '42' },
+			accounts: { '42': { name: actor.email, isPersonal: true, accountCapabilities: { [mail]: {} } } },
+			effectiveCapabilities: { apps: { mail: true, calendar: true, contacts: true }, features: {} }
+		});
+		sessionResolved.set(true);
 		clearToasts();
 		nav.callbacks.length = 0;
 		nav.beforeNavigate.mockClear();
@@ -50,6 +71,17 @@ describe('Quick Steps settings page (A2)', () => {
 		deleteQuickStep.mockResolvedValue(undefined);
 	});
 	afterEach(() => {
+		cleanup();
+		vi.restoreAllMocks();
+		setLocale('en');
+		localStorage.removeItem(pinKey);
+		authenticated.set(false);
+		user.set(null);
+		authInitializing.set(true);
+		authResolution.set({ state: 'probing', attempt: 0 });
+		authGeneration.set(0);
+		jmapSession.set(null);
+		sessionResolved.set(false);
 		clearToasts();
 		vi.clearAllMocks();
 	});
@@ -777,5 +809,179 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(teamRow).toHaveTextContent('team@corp.test');
 		await fireEvent.click(within(teamRow!).getByRole('button', { name: 'Edit' }));
 		expect(screen.getByLabelText('Action 1 Recipient address (Forward to)')).toHaveValue('team@corp.test');
+	});
+
+	it('moves actions with their targets and saves in the displayed order', async () => {
+		render(QuickStepsPage);
+		await fireEvent.click((await screen.findAllByRole('button', { name: 'Edit' }))[0]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Move Action 2: Add category up' }));
+		expect(screen.getByLabelText('Action 1 Category (Add category)')).toHaveValue('Receipts');
+		expect(screen.getByRole('button', { name: 'Move Action 1: Add category down' })).toHaveFocus();
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		expect(saveQuickStep).toHaveBeenCalledExactlyOnceWith({
+			id: '1', name: 'File receipt', icon: 'FileText',
+			actions: [{ type: 'categorize', params: { category: 'Receipts' } }, { type: 'mark_read', params: {} }]
+		});
+	});
+
+	it('rejects duplicate drafts, duplicate actions and additions past the action limit', async () => {
+		render(QuickStepsPage);
+		await screen.findByText('File receipt');
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: ' FILE  receipt ' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		expect(screen.getByRole('alert')).toHaveTextContent(messages.en.duplicateName);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Triage' } });
+		const add = screen.getByTestId('qs-add-action');
+		await fireEvent.click(add);
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		expect(screen.getByRole('alert')).toHaveTextContent(messages.en.duplicateAction);
+		for (let i = 2; i <= limits.actions; i++) await fireEvent.click(add);
+		expect(add).toBeDisabled();
+		expect(screen.getAllByRole('combobox')).toHaveLength(limits.actions);
+		expect(saveQuickStep).not.toHaveBeenCalled();
+	});
+
+	it('requires a new forwarding decision after cancel, recipient edits and failed saves', async () => {
+		saveQuickStep.mockRejectedValueOnce(new Error('unavailable'));
+		render(QuickStepsPage);
+		await fireEvent.click((await screen.findAllByRole('button', { name: 'Edit' }))[1]);
+		const save = screen.getByTestId('qs-save-btn');
+		const dialog = () => screen.getByRole('dialog', { name: messages.en.review });
+		const approve = () => within(dialog()).getByRole('button', { name: messages.en.approve });
+		await fireEvent.click(save);
+		expect(dialog()).toHaveTextContent('team@corp.test');
+		const previous = approve();
+		await fireEvent.click(within(dialog()).getByRole('button', { name: 'Cancel' }));
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await fireEvent.click(save);
+		previous.click();
+		expect(saveQuickStep).not.toHaveBeenCalled();
+		await fireEvent.click(within(dialog()).getByRole('button', { name: 'Cancel' }));
+		const address = screen.getByLabelText('Action 1 Recipient address (Forward to)');
+		await fireEvent.input(address, { target: { value: 'desk@example.test' } });
+		await fireEvent.click(save);
+		expect(dialog()).toHaveTextContent('desk@example.test');
+		expect(saveQuickStep).not.toHaveBeenCalled();
+		await fireEvent.click(approve());
+		expect(await screen.findByRole('alert')).toHaveTextContent(messages.en.saveFailed('To team'));
+		await fireEvent.click(save);
+		expect(saveQuickStep).toHaveBeenCalledTimes(1);
+		await fireEvent.click(approve());
+		expect(saveQuickStep).toHaveBeenCalledTimes(2);
+		expect(saveQuickStep).toHaveBeenLastCalledWith({
+			id: '2', icon: 'Forward', name: 'To team',
+			actions: [{ type: 'forward_to', params: { address: 'desk@example.test' } }]
+		});
+	});
+
+	it('refuses to save if the recipient changes while the review is open', async () => {
+		render(QuickStepsPage);
+		await fireEvent.click((await screen.findAllByRole('button', { name: 'Edit' }))[1]);
+		const address = screen.getByLabelText('Action 1 Recipient address (Forward to)');
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		address.closest('fieldset')?.removeAttribute('disabled');
+		await fireEvent.input(address, { target: { value: 'changed@example.test' } });
+		expect(screen.getByRole('dialog')).toHaveTextContent('team@corp.test');
+		await fireEvent.click(screen.getByRole('button', { name: messages.en.approve }));
+		expect(saveQuickStep).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		expect(screen.getByRole('dialog')).toHaveTextContent('changed@example.test');
+	});
+
+	it('saves only capability-approved pins in order and resets to the account defaults', async () => {
+		render(QuickStepsPage);
+		const button = (name: string) => screen.getByRole('button', { name });
+		expect(screen.queryByRole('button', { name: 'Pin Tasks' })).toBeNull();
+		await fireEvent.click(button('Pin Contacts'));
+		expect(button('Unpin Contacts')).toHaveFocus();
+		await fireEvent.click(button('Move Contacts up'));
+		await fireEvent.click(button('Move Contacts up'));
+		expect(button('Move Contacts up')).toBeDisabled();
+		expect(button('Move Contacts down')).toHaveFocus();
+		expect(localStorage.getItem(pinKey)).toBe('["contacts","compose","calendar"]');
+		await fireEvent.click(button('Unpin Contacts'));
+		expect(localStorage.getItem(pinKey)).toBe('["compose","calendar"]');
+		await fireEvent.click(button('Unpin Calendar'));
+		await fireEvent.click(button(messages.en.reset));
+		expect(localStorage.getItem(pinKey)).toBe('["compose","calendar"]');
+		expect(saveQuickStep).not.toHaveBeenCalled();
+	});
+
+	it('previews signature markup as inert text and clears it without a write', async () => {
+		const { container } = render(QuickStepsPage);
+		const input = screen.getByLabelText(messages.en.sample);
+		const sample = '<img src="http://example.test/image">';
+		await fireEvent.input(input, { target: { value: sample } });
+		expect(screen.getByText(sample)).toBeVisible();
+		expect(container.querySelector('img')).toBeNull();
+		expect(screen.getByText(messages.en.unsafeLink)).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: messages.en.clear }));
+		expect(input).toHaveValue('');
+		expect(screen.queryByText(sample)).toBeNull();
+		expect(saveQuickStep).not.toHaveBeenCalled();
+	});
+
+	it('keeps the draft through a language switch and withdraws it when authentication ends', async () => {
+		render(QuickStepsPage);
+		await screen.findByText('File receipt');
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipts' } });
+		for (const language of ['zh', 'de'] as const) {
+			setLocale(language);
+			await tick();
+			expect(screen.getByDisplayValue('Receipts')).toBeVisible();
+			expect(screen.getByText(messages[language].sampleHint)).toBeVisible();
+		}
+		authenticated.set(false);
+		await tick();
+		expect(screen.queryByDisplayValue('Receipts')).toBeNull();
+		expect(screen.queryByText('File receipt')).toBeNull();
+		expect(screen.queryByTestId('qs-new-btn')).toBeNull();
+		expect(listQuickSteps).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['auth', 'session', 'abort'] as const)('retires the entire editor and review on %s rotation', async change => {
+		const controller = new AbortController();
+		vi.spyOn(login, 'mailLoginSignal').mockReturnValue(controller.signal);
+		render(QuickStepsPage);
+		await fireEvent.input(screen.getByLabelText(messages.en.sample), { target: { value: 'Private signature' } });
+		await fireEvent.click((await screen.findAllByRole('button', { name: 'Edit' }))[1]);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Private draft' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		const approve = screen.getByRole('button', { name: messages.en.approve });
+		listQuickSteps.mockResolvedValue([]);
+		if (change === 'auth') authGeneration.update(n => n + 1);
+		else if (change === 'session') jmapSession.update(value => value && { ...value });
+		else controller.abort();
+		approve.click();
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByText('To team')).toBeNull();
+		expect(screen.queryByDisplayValue('Private draft')).toBeNull();
+		expect(screen.queryByDisplayValue('Private signature')).toBeNull();
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+		expect(saveQuickStep).not.toHaveBeenCalled();
+		if (change === 'abort') expect(screen.queryByTestId('qs-new-btn')).toBeNull();
+		else expect(await screen.findByText(t('quickSteps.empty'))).toBeVisible();
+	});
+
+	it('ignores a save completion after a new auth generation has loaded', async () => {
+		let finish!: (id: string) => void;
+		saveQuickStep.mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+		render(QuickStepsPage);
+		await screen.findByText('File receipt');
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Old draft' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		expect(saveQuickStep).toHaveBeenCalledTimes(1);
+		listQuickSteps.mockResolvedValue([]);
+		authGeneration.update(n => n + 1);
+		await screen.findByText(t('quickSteps.empty'));
+		finish('99');
+		await tick();
+		expect(listQuickSteps).toHaveBeenCalledTimes(2);
+		expect(toasts).toHaveLength(0);
 	});
 });
