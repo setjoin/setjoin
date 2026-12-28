@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { validateCustomerInvoice, type CustomerInvoice } from './customerInvoice';
 
 const invoice = {
+	companyId: 'company-a',
 	issueDate: '2028-02-28',
 	totalMinor: 10_001,
 	currency: 'CNY',
@@ -48,8 +49,8 @@ describe('customer invoice validation', () => {
 	});
 
 	it('retains the schedule when both dispatch fields are omitted', () => {
-		const { issueDate, totalMinor, currency, terms } = invoice;
-		expect(validateCustomerInvoice({ issueDate, totalMinor, currency, terms })).toEqual({
+		const { companyId, issueDate, totalMinor, currency, terms } = invoice;
+		expect(validateCustomerInvoice({ companyId, issueDate, totalMinor, currency, terms })).toEqual({
 			ready: false,
 			blockers: ['recipient', 'taxId'],
 			schedule: validateCustomerInvoice(invoice).schedule

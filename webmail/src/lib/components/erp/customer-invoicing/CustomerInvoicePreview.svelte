@@ -5,6 +5,7 @@
 
 	const en = {
 		title: 'Customer invoice preview',
+		unavailable: 'This preview is unavailable.',
 		dispatch: 'MailSet dispatch',
 		ready: 'Ready',
 		blocked: 'Blocked',
@@ -27,6 +28,7 @@
 		en,
 		zh: {
 			title: '客户发票预览',
+			unavailable: '此预览暂不可用。',
 			dispatch: '通过 MailSet 发送',
 			ready: '可发送',
 			blocked: '暂无法发送',
@@ -46,6 +48,7 @@
 		},
 		de: {
 			title: 'Vorschau der Kundenrechnung',
+			unavailable: 'Diese Vorschau ist nicht verfügbar.',
 			dispatch: 'Versand über MailSet',
 			ready: 'Bereit',
 			blocked: 'Gesperrt',
@@ -78,12 +81,20 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { validateCustomerInvoice, type CustomerInvoice } from './customerInvoice';
 
-	let { enabled = false, invoice }: {
+	let { enabled = false, activeCompanyId, revoked, invoice }: {
 		enabled?: boolean;
+		/** Current session scope and access must update independently of a retained invoice. */
+		activeCompanyId?: string | null;
+		revoked?: boolean;
 		invoice?: CustomerInvoice | null;
 	} = $props();
 
-	const preview = $derived(enabled === true ? validateCustomerInvoice(invoice) : null);
+	const preview = $derived.by(() => {
+		if (enabled !== true || revoked !== false
+			|| typeof activeCompanyId !== 'string' || !activeCompanyId.trim()
+			|| (invoice != null && invoice.companyId !== activeCompanyId)) return null;
+		return validateCustomerInvoice(invoice);
+	});
 	const text = $derived({
 		...copy[$locale],
 		date: new Intl.DateTimeFormat(localeCode(), { timeZone: 'UTC', dateStyle: 'medium' }),
@@ -98,26 +109,32 @@
 	});
 </script>
 
-{#if preview}
+{#if enabled === true}
 	<section lang={$locale} aria-label={text.title}>
 		<Card title={text.title}>
 			<div role="status" aria-live="polite" aria-atomic="true">
-				<div class="dispatch">
-					<strong>{text.dispatch}</strong>
-					<Badge dot variant={preview.ready ? 'success' : 'warning'}
-						label={preview.ready ? text.ready : text.blocked} />
-				</div>
-				{#if preview.blockers.length}
-					<ul>
-						{#each preview.blockers as reason (reason)}
-							<li>{text[reason]}</li>
-						{/each}
-					</ul>
+				{#if preview}
+					<div class="dispatch">
+						<strong>{text.dispatch}</strong>
+						<Badge dot variant={preview.ready ? 'success' : 'warning'}
+							label={preview.ready ? text.ready : text.blocked} />
+					</div>
+					{#if preview.blockers.length}
+						<ul>
+							{#each preview.blockers as reason (reason)}
+								<li>{text[reason]}</li>
+							{/each}
+						</ul>
+					{/if}
+				{:else}
+					{text.unavailable}
 				{/if}
 			</div>
-			<p>{text.notice}</p>
+			{#if preview}
+				<p>{text.notice}</p>
+			{/if}
 
-			{#if preview.schedule && invoice && currency}
+			{#if preview?.schedule && invoice && currency}
 				<table>
 					<caption>
 						<strong>{text.schedule}</strong>

@@ -1,5 +1,6 @@
-/** ERP-09 (#1943, ARCH-049). The caller supplies an authorized active-company snapshot. */
+/** ERP-09 (#1943, ARCH-049). Keep the snapshot bound to its originating company. */
 export interface CustomerInvoice {
+	readonly companyId: string;
 	readonly issueDate: string;
 	readonly currency: 'CNY' | 'EUR' | 'USD';
 	readonly totalMinor: number;

@@ -6,6 +6,7 @@ import CustomerInvoicePreview from './CustomerInvoicePreview.svelte';
 import type { CustomerInvoice } from './customerInvoice';
 
 const invoice = {
+	companyId: 'company-a',
 	issueDate: '2026-12-02',
 	totalMinor: 123_456,
 	currency: 'EUR',
@@ -13,6 +14,20 @@ const invoice = {
 	recipient: 'billing@example.test',
 	taxId: 'TEST-482'
 } as const satisfies CustomerInvoice;
+
+const access = { activeCompanyId: invoice.companyId, revoked: false };
+
+function expectTombstone(container: HTMLElement) {
+	expect(screen.getByRole('status')).toHaveTextContent(/^This preview is unavailable\.$/);
+	expect(container).toHaveTextContent(/^Customer invoice preview\s*This preview is unavailable\.$/);
+	expect(container.querySelector('table, time, [datetime], ul')).toBeNull();
+	for (const value of [
+		invoice.companyId, invoice.recipient, invoice.taxId, invoice.issueDate, '2027-01-01',
+		invoice.currency, '1,234.56', String(invoice.totalMinor), '100%', 'MailSet', 'Ready', 'Blocked'
+	]) {
+		expect(container.innerHTML).not.toContain(value);
+	}
+}
 
 describe('customer invoice preview', () => {
 	const network = vi.fn();
@@ -30,7 +45,7 @@ describe('customer invoice preview', () => {
 	});
 
 	it('renders nothing by default and removes the preview when disabled', async () => {
-		const { container, rerender } = render(CustomerInvoicePreview, { props: { invoice } });
+		const { container, rerender } = render(CustomerInvoicePreview, { props: { ...access, invoice } });
 		expect(container.childElementCount).toBe(0);
 		expect(container.textContent).toBe('');
 
@@ -46,9 +61,64 @@ describe('customer invoice preview', () => {
 		expect(container.textContent).toBe('');
 	});
 
+	it('requires both a nonblank active company and explicit current access', async () => {
+		const { container, rerender } = render(CustomerInvoicePreview, {
+			props: { enabled: true, activeCompanyId: invoice.companyId, invoice }
+		});
+		expectTombstone(container);
+
+		await rerender({ revoked: false, activeCompanyId: null });
+		expectTombstone(container);
+		await rerender({ activeCompanyId: '   ', invoice: { ...invoice, companyId: '   ' } });
+		expectTombstone(container);
+	});
+
+	it('removes the retained invoice on company switch until a matching snapshot arrives', async () => {
+		const { container, rerender } = render(CustomerInvoicePreview, {
+			props: { enabled: true, ...access, invoice }
+		});
+		expect(screen.getByRole('table')).toHaveTextContent('EUR 1,234.56');
+		expect(screen.getByRole('status')).toHaveTextContent('Ready');
+
+		await rerender({ activeCompanyId: 'company-b' });
+		expectTombstone(container);
+
+		await rerender({ invoice: { ...invoice, companyId: 'company-b', totalMinor: 4200 } });
+		expect(screen.getByRole('table')).toHaveTextContent('EUR 42.00');
+		expect(container).not.toHaveTextContent('1,234.56');
+	});
+
+	it.each([
+		{ readiness: 'Ready', recipient: invoice.recipient },
+		{ readiness: 'Blocked', recipient: null }
+	])('removes $readiness dispatch details on revocation', async ({ readiness, recipient }) => {
+		const { container, rerender } = render(CustomerInvoicePreview, {
+			props: { enabled: true, ...access, invoice: { ...invoice, recipient } }
+		});
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(readiness);
+		expect(screen.getByRole('table')).toHaveTextContent('EUR 1,234.56');
+
+		await rerender({ revoked: true });
+		expect(screen.getByRole('status')).toBe(status);
+		expectTombstone(container);
+
+		setLocale('zh');
+		await tick();
+		expect(status).toHaveTextContent('此预览暂不可用。');
+		setLocale('de');
+		await tick();
+		expect(status).toHaveTextContent('Diese Vorschau ist nicht verfügbar.');
+		expect(screen.queryByRole('table')).toBeNull();
+
+		setLocale('en');
+		await rerender({ invoice: null });
+		expectTombstone(container);
+	});
+
 	it('announces each blocker and readiness change in the same live region', async () => {
 		const { rerender } = render(CustomerInvoicePreview, {
-			props: { enabled: true, invoice: { ...invoice, recipient: '', taxId: null } }
+			props: { enabled: true, ...access, invoice: { ...invoice, recipient: '', taxId: null } }
 		});
 		const status = screen.getByRole('status');
 		expect(status).toHaveAttribute('aria-live', 'polite');
@@ -76,7 +146,7 @@ describe('customer invoice preview', () => {
 	});
 
 	it('replaces installments on term changes and drops stale rows on invalid input', async () => {
-		const { rerender } = render(CustomerInvoicePreview, { props: { enabled: true, invoice } });
+		const { rerender } = render(CustomerInvoicePreview, { props: { enabled: true, ...access, invoice } });
 		const status = screen.getByRole('status');
 		const table = screen.getByRole('table');
 		expect(within(table).getAllByRole('rowheader')).toHaveLength(2);
@@ -100,7 +170,7 @@ describe('customer invoice preview', () => {
 	});
 
 	it('switches copy, UTC dates and currency in place with the active locale', async () => {
-		render(CustomerInvoicePreview, { props: { enabled: true, invoice: { ...invoice, taxId: null } } });
+		render(CustomerInvoicePreview, { props: { enabled: true, ...access, invoice: { ...invoice, taxId: null } } });
 		const region = screen.getByRole('region');
 		const status = screen.getByRole('status');
 		const table = screen.getByRole('table');
