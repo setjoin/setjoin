@@ -7,6 +7,7 @@
 
 use super::{
     cutover_orchestrator::{Phase, Step},
+    delta_checkpoint::Progress,
     ews_throttle_budget::ThrottleBudget,
     exchange_migration_engine::{
         EngineError, ExchangeIo, ExchangeMigrationEngine, MigrationReceipt, SyncStatus,
@@ -31,6 +32,18 @@ pub enum Error {
     Engine(EngineError),
     Storage,
     PropertiesChanged,
+    /// Configure both target policies to match the manifest before retrying.
+    SentCopyMismatch {
+        required_sent_as: bool,
+        required_on_behalf: bool,
+    },
+    /// The adapter acknowledged this page. Reconcile the fence before polling
+    /// again and never replay the page as if the commit had failed.
+    CommittedPageRecheck {
+        progress: Progress,
+        last: bool,
+        cause: Box<Error>,
+    },
 }
 
 impl From<FenceError> for Error {
@@ -52,6 +65,8 @@ pub enum Start {
         authority_epoch: u64,
         frozen_at_unix: u64,
     },
+    /// Resume the source freeze only. Supply the same batch at Freeze with
+    /// its committed folder checkpoints and protected cursors (see freeze_ews).
     Resume(FenceVersion),
 }
 
@@ -64,6 +79,35 @@ struct StoredFence {
 }
 
 impl StoredFence {
+    fn check_successor(
+        &self,
+        successor: FenceScope,
+        epoch: u64,
+        authority: u64,
+    ) -> Result<(), FenceError> {
+        self.checkpoint.verify(self.version)?;
+        let prior = self.version.scope;
+        if prior.tenant_id != successor.tenant_id
+            || prior.mailbox_id != successor.mailbox_id
+            || prior.run_id >= successor.run_id
+        {
+            return Err(FenceError::ScopeMismatch);
+        }
+        let rolled_back = self.checkpoint.rolled_back_at_unix.is_some();
+        if self.checkpoint.cutover_at_unix.is_some() && !rolled_back {
+            return Err(FenceError::AlreadyCutOver);
+        }
+        // freeze_source increments the supplied fence epoch. After rollback
+        // the new run must also start with a strictly newer authority.
+        if epoch < self.version.fence_epoch
+            || authority < self.checkpoint.authority_epoch
+            || (rolled_back && authority == self.checkpoint.authority_epoch)
+        {
+            return Err(FenceError::EpochMismatch);
+        }
+        Ok(())
+    }
+
     fn capture(fence: &MailboxFence, properties: Sha256Digest) -> Result<Self, Error> {
         Ok(Self {
             checkpoint: fence.checkpoint(),
@@ -94,6 +138,18 @@ impl StoredFence {
         )?)
     }
 
+    fn restore_frozen(
+        &self,
+        expected: FenceVersion,
+        properties: &VerifiedProperties,
+    ) -> Result<MailboxFence, Error> {
+        let fence = self.restore(properties.scope, expected, None, &[])?;
+        if self.properties != properties.digest || self.checkpoint.source_frozen_at_unix.is_none() {
+            return Err(Error::PropertiesChanged);
+        }
+        Ok(fence)
+    }
+
     async fn save(&self, tx: &mut WorkerTx) -> Result<(), Error> {
         let state = serde_json::to_string(self).map_err(|_| Error::Storage)?;
         let rows = tx
@@ -114,9 +170,8 @@ impl StoredFence {
     }
 }
 
-// Use one transaction lock across runs, including page polls. A poll may
-// project via a separate worker session, so never hold a mailbox row lock
-// across ExchangeIo. Authority changes also lock the job and grant parent.
+// Serialize each fence check across runs. Release the transaction and its
+// worker connection before any ExchangeIo call.
 async fn serialize(tx: &mut WorkerTx, scope: FenceScope) -> Result<(), Error> {
     let key = format!("ews-cutover:{}:{}", scope.tenant_id, scope.mailbox_id);
     tx.query(
@@ -136,7 +191,7 @@ async fn lock(tx: &mut WorkerTx, scope: FenceScope) -> Result<Option<StoredFence
              JOIN mailboxes m ON m.id=j.target_mailbox_id AND m.user_id=j.user_id \
              JOIN migration_source_instances i ON i.job_id=j.id AND i.source_type='ews' \
              WHERE j.id=$1 AND j.target_mailbox_id=$2 AND m.domain_id=$3 AND j.user_id=$4 \
-               AND j.source_type='ews' AND j.status='completed' AND m.enabled \
+               AND j.status = 'completed' AND j.source_type = 'ews' AND m.enabled \
                AND NOT EXISTS (SELECT 1 FROM migration_jobs newer \
                  WHERE newer.target_mailbox_id=m.id AND newer.id>j.id AND newer.progress ? 'ewsFenceV2') \
                AND jsonb_typeof(j.progress)='object' FOR UPDATE OF j,m",
@@ -167,7 +222,7 @@ async fn check_floor(
 ) -> Result<(), Error> {
     let rows = tx
         .query(
-            "SELECT (progress->'ewsFenceV2')::text FROM migration_jobs \
+            "SELECT (progress->'ewsFenceV2')::text, id, user_id FROM migration_jobs \
          WHERE target_mailbox_id=$1 AND id<$2 AND progress ? 'ewsFenceV2' ORDER BY id DESC LIMIT 1",
             &[(&scope.mailbox_id, Type::INT8), (&scope.run_id, Type::INT8)],
         )
@@ -177,13 +232,12 @@ async fn check_floor(
         let raw: &str = row.try_get(0).map_err(|_| Error::Storage)?;
         let prior: StoredFence =
             setjoin_contracts::json::parse_json(raw.as_bytes()).map_err(|_| Error::Storage)?;
-        if prior.version.scope.mailbox_id != scope.mailbox_id
-            || prior.version.scope.tenant_id != scope.tenant_id
-            || prior.version.fence_epoch > epoch
-            || prior.checkpoint.authority_epoch > authority
-        {
-            return Err(FenceError::EpochMismatch.into());
+        let run: i64 = row.try_get(1).map_err(|_| Error::Storage)?;
+        let holder: i64 = row.try_get(2).map_err(|_| Error::Storage)?;
+        if prior.version.scope.run_id != run || prior.version.scope.holder_id != holder {
+            return Err(FenceError::ScopeMismatch.into());
         }
+        prior.check_successor(scope, epoch, authority)?;
     }
     Ok(())
 }
@@ -223,6 +277,7 @@ async fn migrate_delegates(
     properties: &VerifiedProperties,
 ) -> Result<(), Error> {
     let scope = properties.scope;
+    check_sent_copy(tx, properties).await?;
     for (user, rights) in &properties.grants {
         if *user == scope.holder_id {
             return Err(FenceError::ScopeMismatch.into());
@@ -248,6 +303,44 @@ async fn migrate_delegates(
         }
     }
     check_target(tx, properties).await
+}
+
+fn require_sent_copy(
+    properties: &VerifiedProperties,
+    sent: bool,
+    behalf: bool,
+) -> Result<(), Error> {
+    if sent != properties.sent_as_copy || behalf != properties.behalf_copy {
+        return Err(Error::SentCopyMismatch {
+            required_sent_as: properties.sent_as_copy,
+            required_on_behalf: properties.behalf_copy,
+        });
+    }
+    Ok(())
+}
+
+async fn check_sent_copy(tx: &mut WorkerTx, properties: &VerifiedProperties) -> Result<(), Error> {
+    let scope = properties.scope;
+    let rows = tx
+        .query(
+            "SELECT message_copy_for_sent_as_enabled, message_copy_for_send_on_behalf_enabled \
+             FROM mailboxes WHERE id=$1 AND user_id=$2 AND domain_id=$3 AND enabled",
+            &[
+                (&scope.mailbox_id, Type::INT8),
+                (&scope.holder_id, Type::INT8),
+                (&scope.tenant_id, Type::INT8),
+            ],
+        )
+        .await
+        .map_err(|_| Error::Storage)?;
+    let [row] = rows.as_slice() else {
+        return Err(Error::PropertiesChanged);
+    };
+    require_sent_copy(
+        properties,
+        row.try_get(0).map_err(|_| Error::Storage)?,
+        row.try_get(1).map_err(|_| Error::Storage)?,
+    )
 }
 
 async fn check_target(tx: &mut WorkerTx, properties: &VerifiedProperties) -> Result<(), Error> {
@@ -279,9 +372,7 @@ async fn check_target(tx: &mut WorkerTx, properties: &VerifiedProperties) -> Res
     for row in &rows {
         let sent: bool = row.try_get(0).map_err(|_| Error::Storage)?;
         let behalf: bool = row.try_get(1).map_err(|_| Error::Storage)?;
-        if sent != properties.sent_as_copy || behalf != properties.behalf_copy {
-            return Err(Error::PropertiesChanged);
-        }
+        require_sent_copy(properties, sent, behalf)?;
         if let Some(user) = row
             .try_get::<_, Option<i64>>(2)
             .map_err(|_| Error::Storage)?
@@ -300,6 +391,8 @@ async fn check_target(tx: &mut WorkerTx, properties: &VerifiedProperties) -> Res
 }
 
 /// IO must be bound to the same independently authorized job as the engine.
+/// Fence each durable projection and page acknowledgement against the frozen
+/// version in its own transaction. Poll checks cannot protect an in-flight write.
 pub trait ScopedExchangeIo: ExchangeIo {
     fn scope(&self) -> FenceScope;
 }
@@ -311,16 +404,26 @@ pub struct FrozenMigration<'a> {
     version: FenceVersion,
 }
 
+fn rechecked_page(status: SyncStatus, check: Result<(), Error>) -> Result<SyncStatus, Error> {
+    match (status, check) {
+        (_, Ok(())) => Ok(status),
+        (SyncStatus::Pending, Err(cause)) => Err(cause),
+        (SyncStatus::Committed { progress, last }, Err(cause)) => Err(Error::CommittedPageRecheck {
+            progress,
+            last,
+            cause: Box::new(cause),
+        }),
+    }
+}
+
 impl Orchestrator {
     /// Resolve unknown commits from the worker pool. A missing row or a
     /// malformed checkpoint must not be mistaken for permission to start over.
     pub async fn ews_fence_version(&self, scope: FenceScope) -> Result<FenceVersion, Error> {
         transaction(&self.0.db(), scope, async |_, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
-            if saved.version.scope != scope
-                || saved.checkpoint.scope != scope
-                || saved.version.fence_epoch != saved.checkpoint.fence_epoch
-            {
+            saved.checkpoint.verify(saved.version)?;
+            if saved.version.scope != scope {
                 return Err(FenceError::InvalidCheckpoint.into());
             }
             Ok(saved.version)
@@ -330,6 +433,13 @@ impl Orchestrator {
 
     /// Call after draining the source. Use decimal tenant/mailbox IDs and
     /// the job ID as the engine batch. No unsigned path can publish authority.
+    ///
+    /// For Start::Resume, reconstruct the engine through Freeze by replaying
+    /// trusted page receipts locally. Compare each engine.checkpoint(folder)
+    /// with the protected checkpoint at that boundary. Replay any subsequent
+    /// final pages through sync_next before switching to live requests. The
+    /// engine validates ExchangeIo::cursor against each committed checkpoint.
+    /// Stop on a missing receipt or cursor. The job fence stores neither.
     pub async fn freeze_ews<'a>(
         &self,
         mut engine: ExchangeMigrationEngine<'a>,
@@ -359,12 +469,7 @@ impl Orchestrator {
                 Ok(next.version)
             }
             (Start::Resume(expected), Some(saved)) => {
-                saved.restore(scope, expected, None, &[])?;
-                if saved.properties != properties.digest
-                    || saved.checkpoint.source_frozen_at_unix.is_none()
-                {
-                    return Err(Error::PropertiesChanged);
-                }
+                saved.restore_frozen(expected, &properties)?;
                 check_target(tx, &properties).await?;
                 Ok(expected)
             }
@@ -410,6 +515,16 @@ impl FrozenMigration<'_> {
         self.version
     }
 
+    async fn check_poll_fence(&self) -> Result<(), Error> {
+        let scope = self.version.scope;
+        transaction(&self.db, scope, async |_, saved| {
+            let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
+            saved.restore_frozen(self.version, &self.properties)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn sync_next(
         &mut self,
         folder: &str,
@@ -420,38 +535,11 @@ impl FrozenMigration<'_> {
         if io.scope() != scope {
             return Err(FenceError::ScopeMismatch.into());
         }
-        let mut tx = self.db.begin().await.map_err(|_| Error::Storage)?;
-        let result = async {
-            serialize(&mut tx, scope).await?;
-            let rows = tx
-                .query(
-                    "SELECT (j.progress->'ewsFenceV2')::text FROM migration_jobs j \
-                 JOIN mailboxes m ON m.id=j.target_mailbox_id AND m.user_id=j.user_id \
-                 WHERE j.target_mailbox_id=$1 AND m.domain_id=$2 AND m.enabled \
-                   AND j.progress ? 'ewsFenceV2' ORDER BY j.id DESC LIMIT 1",
-                    &[
-                        (&scope.mailbox_id, Type::INT8),
-                        (&scope.tenant_id, Type::INT8),
-                    ],
-                )
-                .await
-                .map_err(|_| Error::Storage)?;
-            let [row] = rows.as_slice() else {
-                return Err(FenceError::InvalidCheckpoint.into());
-            };
-            let raw: &str = row.try_get(0).map_err(|_| Error::Storage)?;
-            let saved: StoredFence =
-                setjoin_contracts::json::parse_json(raw.as_bytes()).map_err(|_| Error::Storage)?;
-            saved.restore(scope, self.version, None, &[])?;
-            Ok(self
-                .engine
-                .sync_next(self.engine.current(), folder, budget, io)?)
-        }
-        .await;
-        // This transaction only holds the poll lock. The IO adapter owns
-        // durable page acknowledgements and never relies on this rollback.
-        tx.rollback().await.map_err(|_| Error::Storage)?;
-        result
+        self.check_poll_fence().await?;
+        let status = self
+            .engine
+            .sync_next(self.engine.current(), folder, budget, io)?;
+        rechecked_page(status, self.check_poll_fence().await)
     }
 
     /// Sign the bound digest as CutoverCheckpoint.evidence_sha256. Pass the
@@ -467,10 +555,7 @@ impl FrozenMigration<'_> {
         let digest = self.engine.final_digest(verified)?;
         let bound = transaction(&self.db, self.version.scope, async |tx, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
-            let fence = saved.restore(self.version.scope, self.version, None, &[])?;
-            if saved.properties != self.properties.digest {
-                return Err(Error::PropertiesChanged);
-            }
+            let fence = saved.restore_frozen(self.version, &self.properties)?;
             check_target(tx, &self.properties).await?;
             Ok(fence.bind_evidence(digest)?)
         })
@@ -502,10 +587,7 @@ impl FrozenMigration<'_> {
         let scope = self.version.scope;
         let version = transaction(&self.db, scope, async |tx, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
-            let mut fence = saved.restore(scope, self.version, None, &[])?;
-            if saved.properties != self.properties.digest {
-                return Err(Error::PropertiesChanged);
-            }
+            let mut fence = saved.restore_frozen(self.version, &self.properties)?;
             check_target(tx, &self.properties).await?;
             fence.cutover(self.version, signed, now)?;
             let next = StoredFence::capture(&fence, saved.properties)?;
@@ -521,6 +603,7 @@ impl FrozenMigration<'_> {
     pub async fn confirm_mx_flip(&mut self) -> Result<MigrationReceipt, Error> {
         transaction(&self.db, self.version.scope, async |_, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
+            saved.checkpoint.verify(saved.version)?;
             if saved.version.scope != self.version.scope
                 || saved.version.fence_epoch != self.version.fence_epoch
                 || saved.checkpoint.cutover_at_unix.is_none()
@@ -552,11 +635,93 @@ mod tests {
         run_id: 11,
         holder_id: 3,
     };
+    const NEXT_JOB: FenceScope = FenceScope {
+        run_id: 12,
+        ..SCOPE
+    };
 
     fn persisted(fence: &MailboxFence) -> Result<StoredFence, Error> {
         let bytes = serde_json::to_vec(&StoredFence::capture(fence, [9; 32])?)
             .map_err(|_| Error::Storage)?;
         setjoin_contracts::json::parse_json(&bytes).map_err(|_| Error::Storage)
+    }
+
+    #[test]
+    fn failed_recheck_preserves_a_durable_page_acknowledgement() {
+        let progress = Progress {
+            watermark: 41,
+            sequence: 3,
+        };
+        let page = SyncStatus::Committed {
+            progress,
+            last: true,
+        };
+        assert_eq!(rechecked_page(page, Ok(())), Ok(page));
+        assert_eq!(
+            rechecked_page(page, Err(Error::Storage)),
+            Err(Error::CommittedPageRecheck {
+                progress,
+                last: true,
+                cause: Box::new(Error::Storage),
+            })
+        );
+        assert_eq!(
+            rechecked_page(SyncStatus::Pending, Err(Error::PropertiesChanged)),
+            Err(Error::PropertiesChanged)
+        );
+    }
+
+    #[test]
+    fn sent_copy_requires_both_independent_target_policies() {
+        for (sent, behalf) in [(false, false), (false, true), (true, false), (true, true)] {
+            let plan = VerifiedProperties {
+                scope: SCOPE,
+                digest: [9; 32],
+                grants: Default::default(),
+                sent_as_copy: sent,
+                behalf_copy: behalf,
+            };
+            assert_eq!(require_sent_copy(&plan, sent, behalf), Ok(()));
+            for (a, b) in [(!sent, behalf), (sent, !behalf)] {
+                assert_eq!(
+                    require_sent_copy(&plan, a, b),
+                    Err(Error::SentCopyMismatch {
+                        required_sent_as: sent,
+                        required_on_behalf: behalf,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn successor_requires_an_intact_prior_checkpoint() -> Result<(), Error> {
+        let mut fence = MailboxFence::new(SCOPE, 22, 7)?;
+        fence.freeze_source(fence.version()?, 100)?;
+        let mut prior = persisted(&fence)?;
+        prior.check_successor(NEXT_JOB, 23, 7)?;
+        assert_eq!(
+            prior.check_successor(NEXT_JOB, 22, 8),
+            Err(FenceError::EpochMismatch)
+        );
+        prior.checkpoint.scope.run_id += 1;
+        assert_eq!(
+            prior.check_successor(NEXT_JOB, 24, 8),
+            Err(FenceError::ScopeMismatch)
+        );
+        prior.checkpoint = fence.checkpoint();
+        prior.checkpoint.fence_epoch += 1;
+        assert_eq!(
+            prior.check_successor(NEXT_JOB, 24, 8),
+            Err(FenceError::EpochMismatch)
+        );
+        prior.checkpoint = fence.checkpoint();
+        prior.checkpoint.authority_epoch -= 1;
+        assert_eq!(
+            prior.check_successor(NEXT_JOB, 24, 8),
+            Err(FenceError::InvalidCheckpoint)
+        );
+        Ok(())
     }
 
     #[test]
@@ -610,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn target_write_checks_authority_and_same_epoch_journal_after_restart() -> Result<(), Error> {
+    fn active_cutover_survives_restart_and_blocks_newer_jobs_until_rollback() -> Result<(), Error> {
         let mut fence = MailboxFence::new(SCOPE, 22, 7)?;
         fence.freeze_source(fence.version()?, 100)?;
         let frozen = fence.version()?;
@@ -684,6 +849,29 @@ mod tests {
             Err(FenceError::DuplicateOperation)
         );
         assert_eq!(restored.version()?, latest);
+        // A newer job cannot supersede live authority, even with larger
+        // epochs or while the target is frozen for rollback.
+        assert_eq!(
+            saved.check_successor(NEXT_JOB, 100, 100),
+            Err(FenceError::AlreadyCutOver)
+        );
+        let head = restored.freeze_target(latest, 102)?;
+        assert_eq!(
+            persisted(&restored)?.check_successor(NEXT_JOB, 100, 100),
+            Err(FenceError::AlreadyCutOver)
+        );
+        restored.finish_rollback(restored.version()?, head, 103, true)?;
+        let prior = persisted(&restored)?;
+        let epoch = prior.version.fence_epoch;
+        assert_eq!(
+            prior.check_successor(NEXT_JOB, epoch + 1, 9),
+            Err(FenceError::EpochMismatch)
+        );
+        assert_eq!(
+            prior.check_successor(NEXT_JOB, epoch - 1, 10),
+            Err(FenceError::EpochMismatch)
+        );
+        prior.check_successor(NEXT_JOB, epoch, 10)?;
         Ok(())
     }
 }

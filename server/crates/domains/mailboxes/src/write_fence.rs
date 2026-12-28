@@ -491,7 +491,9 @@ impl FenceCheckpoint {
         })
     }
 
-    fn verify(&self, expected: FenceVersion) -> Result<(), FenceError> {
+    /// Check scope, epoch and snapshot digest. This consistency check alone
+    /// cannot authorize writes. Restore the signed journal before doing so.
+    pub fn verify(&self, expected: FenceVersion) -> Result<(), FenceError> {
         if self.scope != expected.scope {
             return Err(FenceError::ScopeMismatch);
         }

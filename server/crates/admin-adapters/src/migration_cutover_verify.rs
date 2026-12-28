@@ -10,6 +10,7 @@ use setjoin_mailboxes::{
     write_fence::{FenceScope, Sha256Digest},
 };
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -206,6 +207,8 @@ pub enum VerificationError {
     Digest,
     Incomplete,
     Scope,
+    /// The owner-scoped grant reducer cannot administer ownerless mailboxes.
+    SharedMailboxUnsupported,
     UnresolvedDelegate,
     Mail,
     Meetings,
@@ -248,6 +251,9 @@ pub fn verify_property_manifest(
         .find(|m| m.0.mailbox_id == binding.mailbox_hash)
         .ok_or(VerificationError::Scope)?
         .0;
+    if mailbox.recipient_type_details == "SharedMailbox" {
+        return Err(VerificationError::SharedMailboxUnsupported);
+    }
     if !complete(facts.mailboxes().status)
         || !complete(facts.accepted_domains().status)
         || !complete(facts.address_book_policies().status)
@@ -329,6 +335,8 @@ pub struct Meeting {
     pub uid: String,
     pub recurrence_id: Option<i64>,
     pub start: i64,
+    pub end: Option<i64>,
+    pub timezone: String,
     pub cancelled: bool,
     pub recurrence_rule: String,
 }
@@ -344,6 +352,49 @@ pub struct CutoverEvidence<'a> {
     pub source: Inventory<'a>,
     pub target: Inventory<'a>,
     pub mapping: &'a Mapping,
+}
+
+// Called only after reconciliation has rejected duplicate IDs and unsupported
+// items. Preserve attachment multiplicity while removing collector order.
+fn canonical_mail(mail: &Snapshot) -> BTreeMap<&str, Cow<'_, Message>> {
+    mail.messages
+        .iter()
+        .map(|message| {
+            let mut sorted = Cow::Borrowed(message);
+            if !message.attachments.is_sorted() {
+                sorted.to_mut().attachments.sort_unstable();
+            }
+            (message.id.as_str(), sorted)
+        })
+        .collect()
+}
+
+type MeetingIndex<'a> = BTreeMap<(&'a str, Option<i64>), &'a Meeting>;
+
+fn meeting_index(meetings: &[Meeting]) -> Result<MeetingIndex<'_>, VerificationError> {
+    let mut index = BTreeMap::new();
+    for event in meetings {
+        if event.uid.is_empty()
+            || event.uid.trim() != event.uid
+            || event.uid.contains(char::is_control)
+            || (event.recurrence_id.is_some() && !event.recurrence_rule.is_empty())
+            || index
+                .insert((event.uid.as_str(), event.recurrence_id), event)
+                .is_some()
+        {
+            return Err(VerificationError::Meetings);
+        }
+    }
+    for &(uid, slot) in index.keys() {
+        if slot.is_some()
+            && index
+                .get(&(uid, None))
+                .is_none_or(|master| master.recurrence_rule.is_empty())
+        {
+            return Err(VerificationError::Meetings);
+        }
+    }
+    Ok(index)
 }
 
 impl VerifiedProperties {
@@ -368,44 +419,20 @@ impl VerifiedProperties {
         if !verify_fidelity(source.mail, target.mail, evidence.mapping).allows_cutover() {
             return Err(VerificationError::Mail);
         }
-        let mut expected = BTreeMap::new();
-        for event in source.meetings {
-            if event.uid.trim().is_empty()
-                || event.uid.contains(char::is_control)
-                || expected
-                    .insert((&event.uid, event.recurrence_id), event)
-                    .is_some()
-            {
-                return Err(VerificationError::Meetings);
-            }
-        }
-        for event in source.meetings {
-            if event.recurrence_id.is_some()
-                && expected
-                    .get(&(&event.uid, None))
-                    .is_none_or(|master| master.recurrence_rule.is_empty())
-            {
-                return Err(VerificationError::Meetings);
-            }
-        }
-        for event in target.meetings {
-            if expected.remove(&(&event.uid, event.recurrence_id)) != Some(event) {
-                return Err(VerificationError::Meetings);
-            }
-        }
-        if !expected.is_empty() {
+        let expected = meeting_index(source.meetings)?;
+        if expected != meeting_index(target.meetings)? {
             return Err(VerificationError::Meetings);
         }
         let mut hash = Sha256::new();
-        hash.update(b"setjoin.exchange.verified-cutover/v2\0");
+        hash.update(b"setjoin.exchange.verified-cutover/v3\0");
         serde_json::to_writer(
             &mut hash,
             &(
                 self.digest,
-                source.mail,
-                target.mail,
+                canonical_mail(source.mail),
+                canonical_mail(target.mail),
                 evidence.mapping,
-                source.meetings,
+                expected.into_values().collect::<Vec<_>>(),
             ),
         )
         .map_err(|_| VerificationError::Digest)?;
@@ -606,6 +633,16 @@ mod tests {
     }
 
     #[test]
+    fn shared_mailbox_never_uses_owner_scoped_grants() {
+        let mut shared = report();
+        shared["mailboxes"]["items"][0]["recipientTypeDetails"] = json!("SharedMailbox");
+        assert!(matches!(
+            verified(shared, &trustees()),
+            Err(VerificationError::SharedMailboxUnsupported)
+        ));
+    }
+
+    #[test]
     fn v025_full_access_never_mints_send_as_or_the_reverse() -> Result<(), VerificationError> {
         let mut map = trustees();
         let plan = verified(report(), &map)?;
@@ -667,47 +704,77 @@ mod tests {
             uid: "series".into(),
             recurrence_id: None,
             start: 1,
+            end: Some(3601),
+            timezone: "UTC".into(),
             cancelled: false,
             recurrence_rule: "FREQ=DAILY".into(),
         };
         let moved = Meeting {
             recurrence_id: Some(86401),
             start: 90001,
+            end: Some(93601),
             recurrence_rule: String::new(),
             ..master.clone()
         };
-        let wrong = Meeting {
-            recurrence_id: Some(moved.start),
-            ..moved.clone()
+        let series = [master, moved];
+        let mut mail = snapshot(&["a", "b"]);
+        for message in &mut mail.messages {
+            message.owner = SCOPE.mailbox_id.to_string();
+        }
+        let mut reordered = mail.clone();
+        reordered.messages.reverse();
+        reordered.messages[0].attachments.reverse();
+        let digest = |source: &[Meeting], target: &[Meeting], source_mail: &Snapshot, scope| {
+            plan.evidence_digest(&CutoverEvidence {
+                source: Inventory {
+                    scope: SCOPE,
+                    mail: source_mail,
+                    meetings: source,
+                },
+                target: Inventory {
+                    scope,
+                    mail: &mail,
+                    meetings: target,
+                },
+                mapping: &Mapping::default(),
+            })
         };
-        let mail = Snapshot::default();
-        let series = [master.clone(), moved];
-        let changed = [master, wrong];
-        let mut evidence = CutoverEvidence {
-            source: Inventory {
-                scope: SCOPE,
-                mail: &mail,
-                meetings: &series,
-            },
-            target: Inventory {
-                scope: SCOPE,
-                mail: &mail,
-                meetings: &series,
-            },
-            mapping: &Mapping::default(),
+        let original = digest(&series, &series, &mail, SCOPE)?;
+        let reversed = [series[1].clone(), series[0].clone()];
+        assert_eq!(digest(&reversed, &series, &reordered, SCOPE)?, original);
+        let foreign = FenceScope {
+            tenant_id: 10,
+            ..SCOPE
         };
-        plan.evidence_digest(&evidence)?;
-        evidence.target.meetings = &changed;
         assert_eq!(
-            plan.evidence_digest(&evidence),
-            Err(VerificationError::Meetings)
-        );
-        evidence.target.meetings = &series;
-        evidence.target.scope.tenant_id = 10;
-        assert_eq!(
-            plan.evidence_digest(&evidence),
+            digest(&series, &series, &mail, foreign),
             Err(VerificationError::Scope)
         );
+        let mut shifted = series.clone();
+        shifted[1].recurrence_id = Some(shifted[1].start);
+        let mut shorter = series.clone();
+        shorter[1].end = Some(91801);
+        let mut zoned = series.clone();
+        zoned[0].timezone = "Europe/Berlin".into();
+        for changed in [shifted, shorter, zoned] {
+            assert_eq!(
+                digest(&series, &changed, &mail, SCOPE),
+                Err(VerificationError::Meetings)
+            );
+            assert_ne!(digest(&changed, &changed, &mail, SCOPE)?, original);
+        }
+        let mut invalid = series.clone();
+        invalid[1].recurrence_rule = "FREQ=DAILY".into();
+        let mut padded = series.clone();
+        for meeting in &mut padded {
+            meeting.uid.push(' ');
+        }
+        for bad in [invalid, padded, [series[0].clone(), series[0].clone()]] {
+            assert_eq!(
+                digest(&bad, &bad, &mail, SCOPE),
+                Err(VerificationError::Meetings)
+            );
+        }
         Ok(())
     }
 

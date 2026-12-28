@@ -180,7 +180,7 @@ pub async fn apply(
         want["status"] = json!("failed");
         want["source_config_enc"] = retained_config(c, fx, id, port, label).await?;
         want["progress"]["connector"] = progress(1, 1, Some("calendar"));
-        want["resume_cursor"] = json!(r#"{"delta": {"inbox": "state-inbox"}}"#);
+        want["resume_cursor"] = json!(r#"{"delta": {"folder:inbox": "state-inbox"}}"#);
         want["error_log"] = json!([
             r#"import source event "calendar-item": projection reducer did not create an object"#
         ]);

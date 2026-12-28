@@ -14,7 +14,10 @@ pub(super) struct Series {
 }
 
 pub(super) fn parse(data: &str) -> Result<Series, &'static str> {
-    let blocks = ics::split_components(data);
+    // Unfold before component splitting so a continuation cannot be mistaken
+    // for a structural marker or dropped as calendar metadata.
+    let data = ics::unfold(data).join("\n");
+    let blocks = ics::split_components(&data);
     if blocks.is_empty()
         || blocks.len() > 4097
         || data
@@ -34,8 +37,23 @@ pub(super) fn parse(data: &str) -> Result<Series, &'static str> {
         let mut slots = 0;
         let mut excluded = 0;
         let mut rules = 0;
-        for line in block.lines().filter(|s| !s.starts_with([' ', '\t'])) {
-            let Some((key, value)) = line.split_once(':') else {
+        let mut in_alarm = false;
+        let mut times = [false; 2];
+        for line in block.lines() {
+            match line.trim() {
+                "BEGIN:VALARM" if !in_alarm => {
+                    in_alarm = true;
+                    continue;
+                }
+                "END:VALARM" if in_alarm => {
+                    in_alarm = false;
+                    continue;
+                }
+                "BEGIN:VALARM" | "END:VALARM" => return Err(INVALID),
+                _ if in_alarm => continue,
+                _ => {}
+            }
+            let Some((key, value)) = line.trim_start().split_once(':') else {
                 continue;
             };
             let mut parts = key.split(';');
@@ -45,7 +63,28 @@ pub(super) fn parse(data: &str) -> Result<Series, &'static str> {
                 "UID" | "RDATE" => return Err(INVALID),
                 "RRULE" if key == "RRULE" && !value.is_empty() => rules += 1,
                 "RRULE" => return Err(INVALID),
-                "RECURRENCE-ID" | "EXDATE" | "DTSTART" | "DTEND" => {
+                "DTSTART" | "DTEND" => {
+                    // The shared parser takes everything after TZID= as the
+                    // zone name. Quotes or another parameter would select UTC.
+                    let seen = &mut times[usize::from(name == "DTEND")];
+                    if *seen || !key.starts_with(name.as_str()) {
+                        return Err(INVALID);
+                    }
+                    *seen = true;
+                    match (parts.next(), parts.next()) {
+                        (None | Some("VALUE=DATE"), None) => {}
+                        (Some(param), None) => {
+                            let tz = param.strip_prefix("TZID=").ok_or(INVALID)?;
+                            if tz.contains('"')
+                                || (tz != "UTC" && matches!(ics::load_location(tz), ics::Zone::Utc))
+                            {
+                                return Err(INVALID);
+                            }
+                        }
+                        _ => return Err(INVALID),
+                    }
+                }
+                "RECURRENCE-ID" | "EXDATE" => {
                     for param in parts {
                         let (kind, val) = param.split_once('=').ok_or(INVALID)?;
                         if kind.eq_ignore_ascii_case("TZID") {
@@ -61,7 +100,7 @@ pub(super) fn parse(data: &str) -> Result<Series, &'static str> {
                     }
                     if name == "RECURRENCE-ID" {
                         slots += 1;
-                    } else if name == "EXDATE" {
+                    } else {
                         excluded += value.split(',').count();
                     }
                 }
@@ -69,7 +108,8 @@ pub(super) fn parse(data: &str) -> Result<Series, &'static str> {
             }
         }
         let event = ics::parse_component(&block).map_err(|_| INVALID)?;
-        if event.component != "VEVENT"
+        if in_alarm
+            || event.component != "VEVENT"
             || ids != 1
             || event.uid.is_empty()
             || event.uid.contains(char::is_control)
@@ -91,7 +131,7 @@ pub(super) fn parse(data: &str) -> Result<Series, &'static str> {
     }
     let master = master.ok_or(INVALID)?;
     for exception in exceptions.values_mut() {
-        let event = exception.as_ref().ok_or(INVALID)?;
+        let event = exception.as_mut().ok_or(INVALID)?;
         if event.uid != master.uid {
             return Err(INVALID);
         }
@@ -99,6 +139,9 @@ pub(super) fn parse(data: &str) -> Result<Series, &'static str> {
             *exception = None;
         } else if !matches!((event.start,event.end), (Some(start),Some(end)) if start < end) {
             return Err(INVALID);
+        } else if !master.timezone.is_empty() && matches!(event.timezone.as_str(), "" | "UTC") {
+            // The parsed instants are already UTC. Keep the series display zone.
+            event.timezone.clone_from(&master.timezone);
         }
     }
     // A detached VEVENT supersedes the matching master exclusion.
@@ -114,6 +157,19 @@ pub(super) fn parse(data: &str) -> Result<Series, &'static str> {
 }
 
 impl Series {
+    fn occurrence_patch(&self, exception: &Option<Event>) -> (String, Option<i32>) {
+        let patch = match exception {
+            Some(event) => ics::events_to_json(std::slice::from_ref(event)),
+            None => json!([{"excluded":true}]).to_string(),
+        };
+        // Explicit sequences preserve detached occurrences. The reducer
+        // rejects a sequence older than the newly imported master.
+        let sequence = exception
+            .as_ref()
+            .map(|event| event.sequence.max(self.master.sequence));
+        (patch, sequence)
+    }
+
     pub fn master_json(&self) -> Result<String, &'static str> {
         let raw = ics::events_to_json(std::slice::from_ref(&self.master));
         let [mut master]: [serde_json::Map<String, serde_json::Value>; 1] =
@@ -132,16 +188,10 @@ impl Series {
         operation: &str,
     ) -> Result<(), String> {
         for (&slot, exception) in &self.exceptions {
-            let patch = match exception {
-                Some(event) => ics::events_to_json(std::slice::from_ref(event)),
-                None => json!([{"excluded":true}]).to_string(),
-            };
+            let (patch, sequence) = self.occurrence_patch(exception);
             let when = jiff::Timestamp::from_second(slot)
                 .map_err(|_| INVALID)?
                 .to_string();
-            // An explicit sequence preserves a detached occurrence even when
-            // its visible fields happen to match the generated occurrence.
-            let sequence = exception.as_ref().map(|event| event.sequence);
             let rows = tx.query(
                 "SELECT (jmap_calendar_event_set_occurrence(c.mailbox_id, e.id, \
                    $5::text::timestamptz, 'this', $6::text::jsonb->0, j.user_id, $7, true)->>'ok')::boolean \
@@ -194,6 +244,75 @@ mod tests {
             series.exceptions.get(&(start + 172800)),
             Some(None)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn folded_properties_and_alarm_uids_use_logical_event_lines() -> Result<(), &'static str> {
+        let folded = MASTER
+            .replace("EXDATE:", "EXDA\r\n TE:")
+            .replace("20261203T090000Z", "20261203T090000Z,\r\n\t20261204T090000Z")
+            .replace(
+                "END:VEVENT",
+                "BEGIN:VALARM\r\nUID:alarm-id\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT",
+            );
+        let series = parse(&folded)?;
+        assert_eq!(series.master.uid, "Case@source");
+        assert_eq!(series.exceptions.len(), 2);
+        assert!(series.exceptions.values().all(Option::is_none));
+        for invalid in [
+            MASTER.replace("EXDATE:", "RD\r\n ATE:"),
+            MASTER.replace(
+                "DTSTART:20261201T090000Z",
+                "DTSTART;TZI\r\n D=Invalid/Zone:20261201T090000",
+            ),
+            MASTER.replace("EXDATE:", "EXDATE;TZID=Invalid/\r\n Zone:"),
+            folded.replace("20261204T090000Z", "invalid"),
+            folded.replace("END:VALARM", ""),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quoted_or_extra_time_parameters_cannot_fall_back_to_utc() {
+        for field in ["DTSTART", "DTEND"] {
+            for params in [
+                "TZID=\"UTC\"",
+                "TZID=UTC;VALUE=DATE-TIME",
+                "VALUE=DATE-TIME",
+                "TZID=UTC;TZID=UTC",
+            ] {
+                let malformed = MASTER
+                    .replace(&format!("{field}:"), &format!("{field};{params}:"))
+                    .replace("Z\r\n", "\r\n");
+                assert!(parse(&malformed).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn utc_exception_inherits_zoned_master_and_sequence_floor() -> Result<(), &'static str> {
+        let master = MASTER
+            .replace(
+                "DTSTART:20261201T090000Z",
+                "SEQUENCE:2\r\nDTSTART;TZID=America/New_York:20261201T040000",
+            )
+            .replace(
+                "DTEND:20261201T100000Z",
+                "DTEND;TZID=America/New_York:20261201T050000",
+            );
+        let moved = MOVED.replace("DTSTART:", "SEQUENCE:0\r\nDTSTART:");
+        let series = parse(&format!("{master}{moved}"))?;
+        let slot = series.master.start.ok_or(INVALID)? + 86400;
+        let exception = series.exceptions.get(&slot).ok_or(INVALID)?;
+        assert_eq!(exception.as_ref().map(|event| event.sequence), Some(0));
+        let (patch, sequence) = series.occurrence_patch(exception);
+        assert_eq!(sequence, Some(2));
+        assert!(patch.contains(r#""timeZone":"America/New_York""#));
+        assert!(patch.contains(r#""start":"2026-12-02T13:00:00Z""#));
+        assert_eq!(series.occurrence_patch(&None).1, None);
         Ok(())
     }
 

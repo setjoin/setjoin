@@ -12,6 +12,9 @@ retired mail ingestion paths stay unregistered on the admin adapter.
 
 The [IMAP connector](src/migration_runner/imap.rs) supplies per-message read
 and flagged state for [initial imports](../domains/mailboxes/RUNNER_EXCHANGE.md).
+The [EWS cutover adapter](src/migration_runner/ews_cutover.rs) verifies the
+[Stage B freeze, restart and sign-off contract](../domains/mailboxes/RUNNER_EXCHANGE.md#ews-cutover-1563-1564-stage-b)
+against a completed job and independently measured inventories.
 
 [ARCH-048 Journey 7](tests/exchange_ga_journey_7_e2e.rs) (#1531, refs #1526)
 drives the migration engine and write fence with an in-memory mailbox and

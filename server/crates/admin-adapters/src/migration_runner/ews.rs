@@ -6,7 +6,12 @@ use super::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 #[derive(Clone, Default)]
 pub struct EwsConfig {
@@ -49,6 +54,7 @@ pub struct EwsConnector {
     folder: usize,
     states: BTreeMap<String, String>,
     legacy: BTreeMap<String, String>,
+    seen_states: BTreeSet<[u8; 32]>,
 }
 impl EwsConnector {
     fn validate(cfg: &EwsConfig) -> Result<(), String> {
@@ -89,10 +95,10 @@ impl EwsConnector {
             folder: 0,
             states: BTreeMap::new(),
             legacy: BTreeMap::new(),
+            seen_states: BTreeSet::new(),
         })
     }
     pub fn identity(&self) -> Result<(String, String), String> {
-        use sha2::{Digest, Sha256};
         let mut selector = self.cfg.impersonate_as.trim();
         if selector.is_empty() {
             selector = self.cfg.username.trim();
@@ -415,9 +421,7 @@ impl EwsConnector {
             message.success()?;
             let state = message.value("m:SyncState")?.to_owned();
             let last = boolean(message.value("m:IncludesLastItemInRange")?)?;
-            if !valid_state(&state) || (!last && state == previous) {
-                return Err("EWS sync page did not advance".into());
-            }
+            check_page_state(&mut self.seen_states, previous, &state, last)?;
             let changes = sync_changes(&message)?;
             let fetch: Vec<_> = changes
                 .iter()
@@ -446,6 +450,7 @@ impl EwsConnector {
             }
             self.states.insert(folder.id.clone(), state.clone());
             if last {
+                self.seen_states.clear();
                 self.folder += 1;
             }
             let legacy_scope = format!("folder:{}", folder.id);
@@ -485,6 +490,32 @@ impl EwsConnector {
         }
         Err("EWS GetItem retry budget exhausted".into())
     }
+}
+
+fn check_page_state(
+    seen: &mut BTreeSet<[u8; 32]>,
+    previous: &str,
+    state: &str,
+    last: bool,
+) -> Result<(), String> {
+    if !valid_state(state) {
+        return Err("invalid EWS SyncState".into());
+    }
+    if !last {
+        // Remember the input, including a restored cursor. The candidate
+        // remains retryable if GetItem fails before this page is delivered.
+        if !previous.is_empty() {
+            seen.insert(Sha256::digest(previous).into());
+        }
+        let next: [u8; 32] = Sha256::digest(state).into();
+        if seen.contains(&next) {
+            return Err("EWS sync page did not advance".into());
+        }
+        if seen.len() >= 100_000 {
+            return Err("EWS folder sync page limit exceeded".into());
+        }
+    }
+    Ok(())
 }
 
 fn valid_state(state: &str) -> bool {
@@ -805,10 +836,8 @@ fn parse_item(message: Element, kind: ItemKind) -> Result<SourceItem, String> {
         }
         ItemKind::Calendar => {
             item.ics = String::from_utf8(raw).map_err(|_| "invalid EWS calendar encoding")?;
-            if let Some(uid) = node.optional("t:UID")? {
-                if uid.scalar()? != super::ews_series::parse(&item.ics)?.master.uid {
-                    return Err("EWS calendar UID mismatch".into());
-                }
+            if node.value("t:UID")? != super::ews_series::parse(&item.ics)?.master.uid {
+                return Err("EWS calendar UID mismatch".into());
             }
         }
         ItemKind::Contact => {
@@ -938,6 +967,19 @@ mod tests {
     }
 
     #[test]
+    fn sync_states_reject_cycles_but_allow_fetch_retry_and_final_echo() -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        check_page_state(&mut seen, "A", "B", false)?;
+        check_page_state(&mut seen, "A", "B", false)?;
+        assert!(check_page_state(&mut seen, "B", "A", false).is_err());
+        assert!(check_page_state(&mut seen, "B", "B", false).is_err());
+        check_page_state(&mut seen, "B", "C", false)?;
+        assert!(check_page_state(&mut seen, "C", "A", false).is_err());
+        check_page_state(&mut seen, "C", "C", true)?;
+        Ok(())
+    }
+
+    #[test]
     fn calendar_item_checks_ews_uid_against_icalendar() {
         let raw="BEGIN:VEVENT\r\nUID:source@example\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nEND:VEVENT\r\n";
         let response = soap(
@@ -951,6 +993,11 @@ mod tests {
         );
         assert!(get_items(&["opaque"], ItemKind::Calendar).contains("calendar:UID"));
         assert!(parse_items(&response, ItemKind::Calendar).is_ok());
+        assert!(parse_items(
+            &response.replace("<t:UID>source@example</t:UID>", ""),
+            ItemKind::Calendar
+        )
+        .is_err());
         assert!(parse_items(
             &response.replace("source@example", "different"),
             ItemKind::Calendar
