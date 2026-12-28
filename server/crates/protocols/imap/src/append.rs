@@ -36,6 +36,47 @@ struct Dest {
     membership: bool,
 }
 
+/// Consume the mailbox and its separator before looking for flags. The prefix
+/// still includes the space before the literal (even when there are no flags).
+fn append_mailbox(prefix: &str) -> Option<(String, &str)> {
+    let Some(quoted) = prefix.strip_prefix('"') else {
+        let (name, rest) = prefix.split_once([' ', '\t'])?;
+        if name.is_empty() || name.contains(['"', '\\']) {
+            return None;
+        }
+        return Some((
+            canonical_mailbox(name),
+            rest.trim_start_matches([' ', '\t']),
+        ));
+    };
+
+    let mut chars = quoted.chars();
+    let mut name = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                let rest = chars
+                    .as_str()
+                    .strip_prefix([' ', '\t'])?
+                    .trim_start_matches([' ', '\t']);
+                // A stray quote in the name must not redirect the literal to
+                // a shorter mailbox. Only flags or a date can follow it.
+                if name.is_empty() || (!rest.is_empty() && !rest.starts_with(['(', '"'])) {
+                    return None;
+                }
+                return Some((canonical_mailbox(&name), rest));
+            }
+            '\\' => match chars.next()? {
+                escaped @ ('\\' | '"') => name.push(escaped),
+                _ => return None,
+            },
+            '\0' | '\r' | '\n' => return None,
+            _ => name.push(ch),
+        }
+    }
+    None
+}
+
 fn dest_row(row: &setjoin_pg::Row) -> Option<Dest> {
     Some(Dest {
         tag_id: row.try_get(0).ok()?,
@@ -108,20 +149,23 @@ impl Session {
             self.reply(tag, "BAD Invalid literal size");
             return true;
         };
-        let prefix = args[..brace].trim();
-        let Some(mailbox_name) = prefix.split_whitespace().next() else {
+        let prefix = &args[..brace];
+        if prefix.trim().is_empty() {
             self.reply(tag, "BAD mailbox required");
             return true;
+        }
+        let Some((mailbox_name, options)) = append_mailbox(prefix) else {
+            self.reply(tag, "BAD Invalid mailbox name");
+            return true;
         };
-        let mailbox_name = canonical_mailbox(mailbox_name.trim_matches('"'));
 
         let (mut seen, mut flagged, mut answered, mut draft) = (false, false, false, false);
-        if let (Some(open), Some(close)) = (prefix.find('('), prefix.find(')')) {
-            if open + 1 > close {
+        if let (Some(open), Some(close)) = (options.find('('), options.find(')')) {
+            if open != 0 {
                 self.reply(tag, "BAD Invalid flag list");
                 return true;
             }
-            for flag in prefix[open + 1..close].split_whitespace() {
+            for flag in options[1..close].split_whitespace() {
                 match flag.to_uppercase().as_str() {
                     "\\SEEN" => seen = true,
                     "\\FLAGGED" => flagged = true,
@@ -305,6 +349,31 @@ impl Session {
                 Err(Abort::OverQuota)
             }
             _ => Err(Abort::Failed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_mailbox;
+
+    #[test]
+    fn append_mailbox_preserves_quoted_edges_and_consumes_exactly_one_name() {
+        for (wire, name, options) in [
+            ("inbox ", "Inbox", ""),
+            ("\"INbox\" ", "Inbox", ""),
+            (r#""  A  B  "   (\Seen) "#, "  A  B  ", r"(\Seen) "),
+            (r#""A\\B\"C\\" "#, "A\\B\"C\\", ""),
+            (
+                r#""() ) (" " 4-Mar-2025 10:20:30 +0000" "#,
+                "() ) (",
+                "\" 4-Mar-2025 10:20:30 +0000\" ",
+            ),
+        ] {
+            assert_eq!(append_mailbox(wire), Some((name.to_owned(), options)));
+        }
+        for wire in ["\"open\\", "\"name\"", "A\"B ", r#""A\(B" "#] {
+            assert!(append_mailbox(wire).is_none(), "{wire:?}");
         }
     }
 }

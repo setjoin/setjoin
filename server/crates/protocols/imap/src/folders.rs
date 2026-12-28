@@ -588,15 +588,20 @@ impl Session {
     }
 
     /// RFC 3501 §6.4.2 / RFC 9051 §6.4.2: expunges `\Deleted` messages only
-    /// when selected read-write (never after EXAMINE), writes `imap_close` audit
-    /// row on read-write close, and clears all selection state (#231).
+    /// when selected read-write (never after EXAMINE). Only a confirmed purge
+    /// permits the read-write close audit and deselection (#231).
     pub(crate) async fn close(&mut self, tag: &str) {
         if !self.selected_mailbox() {
             self.reply(tag, "NO No mailbox selected");
             return;
         }
         if !self.read_only {
-            let _ = self.purge_deleted(false).await;
+            if self.purge_deleted(false).await.is_none() {
+                // A lost COMMIT reply is not proof of either outcome. Keep the
+                // selection so a client can inspect it before retrying CLOSE.
+                self.reply(tag, "NO Server error");
+                return;
+            }
             self.audit("imap_close").await;
         }
         self.reply("*", "OK [CLOSED] Previous mailbox closed");

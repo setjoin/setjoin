@@ -709,6 +709,9 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
     outcome.expect("wave5 #227 client");
 }
 
+#[path = "mailbox_paths.rs"]
+mod mailbox_paths;
+
 /// Wave 5A (#231): verifies LIST completes with all folders when parent_id is
 /// NULL (with hierarchy + special-use flags), CLOSE after EXAMINE does NOT
 /// expunge \Deleted rows while read-write CLOSE expunges and writes `imap_close`
