@@ -261,6 +261,7 @@ fn append(out: &mut String, text: &str, limit: usize, error: Error) -> Result<()
 }
 
 /// Collect simple fields and complex fields with an optional result separator.
+/// For tracked moves, keep fields only at their accepted destination.
 /// Only actual field markers introduce nesting in complex instructions.
 /// Reject fields inside cached results so those cannot advance the record.
 pub fn parse_ooxml(xml: &str) -> Result<Vec<Field>> {
@@ -274,7 +275,17 @@ pub fn parse_ooxml(xml: &str) -> Result<Vec<Field>> {
     let mut depth = 0usize;
     let mut cached = false;
     let mut simple_end = 0;
+    let mut move_from_end = 0;
     for node in doc.descendants().filter(roxmltree::Node::is_element) {
+        // Skip the entire source before its markers or text can affect a live
+        // instruction. Document order leaves moveTo in its original position.
+        if node.range().start < move_from_end {
+            continue;
+        }
+        if node.has_tag_name((WML_NS, "moveFrom")) {
+            move_from_end = node.range().end;
+            continue;
+        }
         let tag = node.tag_name().name();
         if tag == "t" && depth > 0 && !cached && node.tag_name().namespace() == Some(WML_NS) {
             return Err(Error::InvalidInstruction);
@@ -552,6 +563,33 @@ mod tests {
     }
 
     #[test]
+    fn moved_next_advances_once_at_the_destination() -> Result<()> {
+        let complex = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <w:r><w:instrText>NEXT</w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+        let name = r#"<w:fldSimple w:instr="MERGEFIELD Name"/>"#;
+        for next in [complex, r#"<w:fldSimple w:instr="NEXT"/>"#] {
+            let xml = format!(
+                r#"<w:p xmlns:w="{WML_NS}">
+                    <w:moveFromRangeStart w:id="1" w:name="m"/>
+                    <w:moveFrom w:id="2">{next}</w:moveFrom>
+                    <w:moveFromRangeEnd w:id="1"/>
+                    {name}
+                    <w:moveToRangeStart w:id="3" w:name="m"/>
+                    <w:moveTo w:id="4">{next}</w:moveTo>
+                    <w:moveToRangeEnd w:id="3"/>
+                    {name}
+                </w:p>"#
+            );
+            let fields = parse_ooxml(&xml)?;
+            let result = evaluate(&fields, &[record("Alice"), record("Bob")], 0)?;
+            assert_eq!(result.results, ["Alice", "", "Bob"]);
+            assert_eq!(result.record_index, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn comparisons_are_exact_and_use_unescaped_operands() -> Result<()> {
         for (left, op, right, expected) in [
             ("001.200", "=", "1.2", "yes"),
@@ -700,6 +738,7 @@ mod tests {
             end.to_owned(),
             sep.to_owned(),
             format!("{begin}{sep}{sep}{end}"),
+            format!("<w:moveFrom>{begin}</w:moveFrom><w:instrText>NEXT</w:instrText>{end}"),
             format!("{begin}{begin}<w:instrText>NEXT</w:instrText>{end}{end}"),
             format!("{begin}<w:t>ignored</w:t><w:instrText>NEXT</w:instrText>{end}"),
             "<fldSimple instr=\"NEXT\"/>".into(),
