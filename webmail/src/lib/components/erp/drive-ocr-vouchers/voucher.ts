@@ -3,11 +3,16 @@ export const DEFAULT_MIN_CONFIDENCE_BPS = 9000;
 export const voucherFields = ['supplier', 'reference', 'date', 'currency', 'total'] as const;
 export type VoucherField = (typeof voucherFields)[number];
 
-export interface VoucherExtraction {
-	/** Opaque session/company generation supplied by the host. Never a request identity. */
+interface VoucherKey {
+	/** Opaque identity, company and capability generation supplied by the host. */
 	readonly scopeKey: string;
 	readonly extractionId: string;
-	readonly access: 'readable' | 'revoked';
+}
+
+export type VoucherExtraction = ReadableVoucher | (VoucherKey & { readonly access: 'revoked' });
+
+export interface ReadableVoucher extends VoucherKey {
+	readonly access: 'readable';
 	readonly fileName: string;
 	readonly sha256: string;
 	readonly fields: Readonly<Record<VoucherField, {
@@ -23,7 +28,7 @@ export interface GlDraftPreview {
 	readonly reference: string;
 	readonly date: string;
 	readonly currency: string;
-	/** Exact decimal text. No floating-point conversion or implied currency scale. */
+	/** Exact decimal text at the currency's minor-unit scale. */
 	readonly total: string;
 }
 
@@ -31,7 +36,7 @@ function nonblank(value: string): boolean {
 	return typeof value === 'string' && value.trim().length > 0;
 }
 
-function canReview(voucher: VoucherExtraction, activeScope: string): boolean {
+function canReview(voucher: VoucherExtraction, activeScope: string): voucher is ReadableVoucher {
 	return nonblank(activeScope) && voucher.scopeKey === activeScope
 		&& voucher.access === 'readable' && nonblank(voucher.extractionId) && nonblank(voucher.fileName);
 }
@@ -39,31 +44,49 @@ function canReview(voucher: VoucherExtraction, activeScope: string): boolean {
 export function reviewableVouchers(
 	vouchers: readonly VoucherExtraction[],
 	activeScope: string,
-): VoucherExtraction[] {
-	// An ambiguous reference cannot safely identify the file the reviewer chose.
-	const unique = new Map<string, VoucherExtraction | null>();
+): ReadableVoucher[] {
+	// A null tombstone suppresses every copy of a revoked or ambiguous ID in this scope.
+	const unique = new Map<string, ReadableVoucher | null>();
 	for (const item of vouchers) {
-		if (!canReview(item, activeScope)) continue;
-		unique.set(item.extractionId, unique.has(item.extractionId) ? null : item);
+		if (item.scopeKey !== activeScope) continue;
+		const id = item.extractionId;
+		unique.set(id, !unique.has(id) && canReview(item, activeScope) ? item : null);
 	}
 	return [...unique.values()].filter((item) => item !== null);
 }
 
-function validValue(field: VoucherField, value: string): boolean {
-	if (!nonblank(value)) return false;
-	switch (field) {
-		case 'date': {
-			if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false;
-			const day = Date.parse(value + 'T00:00:00Z');
-			return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === value;
-		}
-		case 'currency':
-			return /^[A-Z]{3}$/.test(value);
-		case 'total':
-			return /^(0|[1-9]\d*)(\.\d+)?$/.test(value) && /[1-9]/.test(value);
-		default:
-			return true;
-	}
+function validDate(value: string): boolean {
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false;
+	const day = Date.parse(value + 'T00:00:00Z');
+	return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === value;
+}
+
+// ISO 4217 minor units for preview. Never assume two decimals for an unknown code.
+const currencyScales = new Map<string, number>();
+for (const [scale, codes] of [
+	[0, 'BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF'],
+	[2, `AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BMD BND BOB BOV BRL BSD BTN BWP BYN BZD
+		CAD CDF CHE CHF CHW CNY COP COU CRC CUP CVE CZK DKK DOP DZD EGP ERN ETB EUR FJD FKP
+		GBP GEL GHS GIP GMD GTQ GYD HKD HNL HTG HUF IDR ILS INR IRR JMD KES KGS KHR KPW KYD KZT
+		LAK LBP LKR LRD LSL MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN
+		NAD NGN NIO NOK NPR NZD PAB PEN PGK PHP PKR PLN QAR RON RSD RUB SAR SBD SCR SDG SEK SGD
+		SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TOP TRY TTD TWD TZS UAH USD USN UYU UZS
+		VED VES WST XCD XCG YER ZAR ZMW ZWG`],
+	[3, 'BHD IQD JOD KWD LYD OMR TND'],
+	[4, 'CLF UYW'],
+] as const) {
+	for (const code of codes.split(/\s+/)) currencyScales.set(code, scale);
+}
+
+function draftTotal(value: string, scale: number): string | null {
+	if (typeof value !== 'string' || !/^(0|[1-9]\d*)(\.\d+)?$/.test(value)) return null;
+	const [whole, fraction = ''] = value.split('.');
+	if (fraction.length > scale) return null;
+	const minor = BigInt(whole + fraction.padEnd(scale, '0'));
+	if (minor === 0n) return null;
+	if (scale === 0) return minor.toString();
+	const unit = 10n ** BigInt(scale);
+	return `${minor / unit}.${(minor % unit).toString().padStart(scale, '0')}`;
 }
 
 export type FieldIssue = 'invalid' | 'low';
@@ -88,15 +111,20 @@ export function validateVoucher(
 	const { fields } = voucher;
 	for (const key of voucherFields) {
 		const field = fields?.[key];
-		if (!field || !validValue(key, field.value) || !Number.isInteger(field.confidenceBps)
+		if (!field || !nonblank(field.value) || (key === 'date' && !validDate(field.value))
+			|| !Number.isInteger(field.confidenceBps)
 			|| field.confidenceBps < 0 || field.confidenceBps > 10000) {
 			issues[key] = 'invalid';
 		} else if (validPolicy && field.confidenceBps < minimumBps) {
 			issues[key] = 'low';
 		}
 	}
+	const scale = currencyScales.get(fields?.currency?.value);
+	const total = scale === undefined ? null : draftTotal(fields?.total?.value, scale);
+	if (scale === undefined) issues.currency = 'invalid';
+	else if (total === null) issues.total = 'invalid';
 	const failures = Object.values(issues);
-	if (!validPolicy || !validSource || failures.includes('invalid')) {
+	if (!validPolicy || !validSource || total === null || failures.includes('invalid')) {
 		return { status: 'invalid', issues, draft: null };
 	}
 	if (failures.length) return { status: 'low', issues, draft: null };
@@ -112,7 +140,7 @@ export function validateVoucher(
 			reference: fields.reference.value,
 			date: fields.date.value,
 			currency: fields.currency.value,
-			total: fields.total.value,
+			total,
 		},
 	};
 }

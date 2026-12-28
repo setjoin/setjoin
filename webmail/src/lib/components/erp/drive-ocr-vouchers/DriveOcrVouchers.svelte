@@ -11,6 +11,7 @@
 
 	interface Props {
 		enabled?: boolean;
+		/** Host rotates this key on identity, company or capability changes. */
 		activeScope?: string;
 		vouchers?: readonly VoucherExtraction[];
 		minimumBps?: number;
@@ -39,6 +40,16 @@
 	const phase = $derived(decision?.review === review ? decision.phase : null);
 	const confirmed = $derived(phase === 'confirmed' || phase === 'preparing' || phase === 'prepared');
 	const draft = $derived(confirmed ? validateVoucher(selected, activeScope, minimumBps, true).draft : null);
+
+	$effect.pre(() => {
+		// Forget a lost selection even if the host later restores the same ID and scope.
+		if (selection && (enabled !== true || selection.scope !== activeScope || !selected)) {
+			selection = null;
+			decision = null;
+		} else if (decision && decision.review !== review) {
+			decision = null;
+		}
+	});
 
 	const formats = $derived.by(() => {
 		// localeCode reads the store synchronously. Subscribe for live switches.

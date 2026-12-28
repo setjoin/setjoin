@@ -26,6 +26,14 @@ async function select(id = voucher.extractionId) {
 	await fireEvent.change(screen.getByRole('combobox'), { target: { value: id } });
 }
 
+function expectFreshSelection() {
+	expect(screen.getByRole('combobox')).toHaveValue('');
+	expect(screen.getByRole('status')).toHaveTextContent('Select a voucher');
+	expect(screen.queryByRole('checkbox')).toBeNull();
+	expect(screen.queryByRole('button')).toBeNull();
+	expect(screen.queryByText('Sample Supplies')).toBeNull();
+}
+
 describe('DriveSet voucher review preview', () => {
 	it('is absent by default, even with an extraction and a scope', () => {
 		render(DriveOcrVouchers, { activeScope: props.activeScope, vouchers: [voucher] });
@@ -34,13 +42,15 @@ describe('DriveSet voucher review preview', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
-	it('forgets confirmation when the preview is disabled and supports a local preview', async () => {
+	it('requires fresh selection and confirmation after the preview is disabled', async () => {
 		const { rerender } = render(DriveOcrVouchers, props);
 		await select();
 		await fireEvent.click(screen.getByRole('checkbox'));
 		await rerender({ ...props, enabled: false });
 		expect(screen.queryByRole('region')).toBeNull();
 		await rerender(props);
+		expectFreshSelection();
+		await select();
 		expect(screen.getByRole('checkbox')).not.toBeChecked();
 		expect(screen.getByRole('button')).toBeDisabled();
 		await fireEvent.click(screen.getByRole('checkbox'));
@@ -49,25 +59,80 @@ describe('DriveSet voucher review preview', () => {
 		expect(screen.getByText(/147\.50 EUR/)).toBeInTheDocument();
 	});
 
-	it('keeps revoked and foreign metadata out of the DOM', async () => {
+	it('forgets the selected voucher across a scope change and return with the same ID', async () => {
+		const { rerender } = render(DriveOcrVouchers, props);
+		await select();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		expect(screen.getByRole('button')).toBeEnabled();
+		await rerender({ ...props, activeScope: 'session-b', vouchers: [{ ...voucher, scopeKey: 'session-b' }] });
+		expectFreshSelection();
+		await rerender(props);
+		expectFreshSelection();
+		await select();
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		expect(screen.getByRole('button')).toBeDisabled();
+	});
+
+	it.each(['first', 'last'])('hides every copy when a same-scope revocation comes %s', async (order) => {
 		const { container, rerender } = render(DriveOcrVouchers, props);
 		await select();
 		expect(screen.getByText('Sample Supplies')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(screen.getByRole('button'));
+		expect(await screen.findByText(/Draft preview ready/)).toBeInTheDocument();
+		const revoked = { ...voucher, access: 'revoked', fileName: 'revoked.pdf' } as const;
 		await rerender({
 			...props,
 			vouchers: [
-				{ ...voucher, access: 'revoked' },
+				...(order === 'first' ? [revoked, voucher] : [voucher, revoked]),
 				{ ...voucher, scopeKey: 'session-b', fileName: 'foreign.pdf' },
 			],
 		});
 		expect(screen.getByRole('status')).toHaveTextContent('No vouchers');
-		expect(container.textContent).not.toMatch(/receipt-17|foreign|Sample Supplies|V-17|147\.50/);
+		expect(container.innerHTML).not.toMatch(/scan-17|receipt-17|revoked\.pdf|foreign|Sample Supplies|V-17|147\.50/);
+		expect(container.innerHTML).not.toContain(voucher.sha256);
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.queryByRole('checkbox')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
 		await rerender(props);
+		expectFreshSelection();
 		await select();
 		expect(screen.getByRole('checkbox')).not.toBeChecked();
 		expect(screen.getByRole('button')).toBeDisabled();
+	});
+
+	it.each([
+		['EUR', '0.001'],
+		['JPY', '1.01'],
+		['KWD', '1.0001'],
+	])('blocks excess precision for %s %s before confirmation', async (currency, total) => {
+		const onDraft = vi.fn();
+		const fields = {
+			...voucher.fields,
+			currency: { value: currency, confidenceBps: 10000 },
+			total: { value: total, confidenceBps: 9000 },
+		};
+		render(DriveOcrVouchers, { ...props, vouchers: [{ ...voucher, fields }], onDraft });
+		await select();
+		expect(screen.getByRole('status')).toHaveTextContent('invalid');
+		expect(screen.getByText('Check value or score')).toBeInTheDocument();
+		expect(screen.getByRole('checkbox')).toBeDisabled();
+		expect(screen.getByRole('button')).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onDraft).not.toHaveBeenCalled();
+	});
+
+	it('previews exact minor units beyond the safe integer range', async () => {
+		const onDraft = vi.fn();
+		const fields = { ...voucher.fields, total: { value: '9007199254740993.1', confidenceBps: 9000 } };
+		render(DriveOcrVouchers, { ...props, vouchers: [{ ...voucher, fields }], onDraft });
+		await select();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onDraft).toHaveBeenCalledWith(expect.objectContaining({
+			currency: 'EUR', total: '9007199254740993.10',
+		}));
+		expect(await screen.findByText(/9007199254740993\.10 EUR/)).toBeInTheDocument();
 	});
 
 	it('names a low field, displays the exact score and disables both steps', async () => {

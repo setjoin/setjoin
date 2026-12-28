@@ -1,6 +1,6 @@
-import type { VoucherExtraction } from './voucher';
+import type { ReadableVoucher } from './voucher';
 
-export const voucher: VoucherExtraction = {
+export const voucher: ReadableVoucher = {
 	scopeKey: 'session-a',
 	extractionId: 'scan-17',
 	access: 'readable',
