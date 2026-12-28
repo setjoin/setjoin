@@ -3,6 +3,7 @@ pub mod check;
 pub mod db_gate;
 pub mod dns_fake;
 pub mod email_list;
+pub mod exchange_4client_conformance;
 pub mod fixture;
 pub mod harness;
 pub mod identity;

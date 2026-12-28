@@ -1,5 +1,20 @@
 # Conformance fixture transaction boundaries
 
+## Exchange four-client evidence (#1527, #1556)
+
+[`exchange_4client_conformance::verify`](src/exchange_4client_conformance.rs)
+checks the [v1 capture](../../../scripts/qualify/exchange_4client_scorecard.py)
+as JSON or one complete SSE event. Supply the controller's independent pins
+for the original bytes (including framing), tenant, candidate and tier.
+Customer acceptance also needs the pinned receipt. Pass an explicit UTC clock
+in `YYYY-MM-DDTHH:MM:SSZ` form. Each observation must be between zero and
+seven days old inclusive and match its canonical payload SHA-256.
+
+All 28 cells must be present once. The 21 Outlook observations must succeed.
+The report lists the seven iOS Mail results separately. Synthetic results
+stay synthetic. The [unit fixtures](src/exchange_4client_conformance/tests.rs)
+simulate all tiers and provide no live-client evidence or release approval.
+
 ## Live response and state assertions (#760)
 
 Use [check](src/check.rs) for complete HTTP headers, wire length, JSON fields
