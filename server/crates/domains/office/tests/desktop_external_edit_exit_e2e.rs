@@ -54,6 +54,20 @@ async fn fencing_a_launch_preserves_the_verified_desktop_edit() -> Result<(), Bo
         source,
     ))
     .await;
+    {
+        let tx = client.transaction().await?;
+        for sql in [
+            "DELETE FROM office_save_receipts WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
+            "DELETE FROM office_editor_sessions WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
+            "UPDATE drive_files SET head_version_id=NULL WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
+            "UPDATE drive_file_branches SET head_version_id=NULL WHERE file_node_id IN (SELECT id FROM drive_nodes WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1))",
+            "UPDATE drive_file_versions SET parent_version_id=NULL, conflict_of=NULL WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
+            "DELETE FROM drive_file_versions WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
+        ] {
+            tx.execute(sql, &[&owner.user]).await?;
+        }
+        tx.commit().await?;
+    }
     xlsx_fixture::cleanup(&mut client, owner.user, &provider, vec![sha]).await?;
     fixture::remove(&client, &owner).await?;
     result?
