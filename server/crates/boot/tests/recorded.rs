@@ -1,4 +1,6 @@
 //! Public boot checks through a child process, PostgreSQL and loopback storage.
+#![forbid(unsafe_code)]
+
 use std::process::Command;
 
 /// The tests share one database and the private fixture tables: libtest runs them on parallel
@@ -150,82 +152,37 @@ fn observe(case: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
-fn monthly_partition_fault_stops_boot_with_nonzero_exit() {
+fn runtime_does_not_depend_on_the_partition_ddl_function() {
     let _serial = serial();
-    let r = observe(serde_json::json!({"id":"partition-missing",
-        "before":"ALTER FUNCTION create_monthly_partitions(integer) RENAME TO boot_saved_partitions",
-        "after":"ALTER FUNCTION boot_saved_partitions(integer) RENAME TO create_monthly_partitions"}));
-    assert_eq!(r["exit"], 1);
-    assert!(
-        r["events"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!([
-                "ERROR",
-                "monthly partition ensure failed — refusing to start"
-            ])),
-        "{r}"
-    );
-    assert_eq!(r["storage"], serde_json::json!([]));
+    let r = observe(serde_json::json!({
+        "id": "partition-missing",
+        "before": "ALTER FUNCTION create_monthly_partitions(integer) RENAME TO boot_saved_partitions",
+        "after": "ALTER FUNCTION boot_saved_partitions(integer) RENAME TO create_monthly_partitions"
+    }));
+    assert_eq!(r["exit"], 0, "{r}");
+    assert!(r["events"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!([
+            "INFO",
+            "monthly partition ensure skipped (owned by maintenance timer per DEPLOY-004)"
+        ])));
 }
 
 #[test]
-fn missing_partition_ddl_privilege_error_refuses_boot_297() {
+fn distinct_owner_is_refused_before_any_runtime_work() {
     let _serial = serial();
-    if std::env::var("TEST_DB_DSN").is_err() {
-        assert_ne!(
-            std::env::var("REQUIRE_DB").as_deref(),
-            Ok("1"),
-            "TEST_DB_DSN is required"
-        );
-        eprintln!("BOOT-DB-SKIP (reason=no-dsn)");
-        return;
-    }
-    let tmp_unpriv = format!("boot_unpriv_297_{}", std::process::id());
-    let tmp_unpriv_pw = "unpriv_297_pw";
-    let unpriv_owner_dsn = setjoin_pg::rls_preflight::rewrite_dsn_credentials(
-        &std::env::var("TEST_DB_DSN").unwrap(),
-        &tmp_unpriv,
-        tmp_unpriv_pw,
-    )
-    .unwrap();
     let r = observe(serde_json::json!({
-        "id": "issue297-missing-partition-ddl-denied-refuses-boot",
-        "before": format!(
-            "DO $$DECLARE v_name text:='audit_log_'||to_char(date_trunc('month',now())+interval '1 month','YYYY_MM'); \
-             BEGIN IF to_regclass(format('public.%I',v_name)) IS NOT NULL THEN \
-                   EXECUTE format('ALTER TABLE audit_log DETACH PARTITION %I',v_name); \
-                   EXECUTE format('ALTER TABLE %I RENAME TO boot_saved_audit_297',v_name); END IF; END$$; \
-             DROP ROLE IF EXISTS {tmp_unpriv}; \
-             CREATE ROLE {tmp_unpriv} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{tmp_unpriv_pw}'; \
-             GRANT USAGE ON SCHEMA public TO {tmp_unpriv}; \
-             GRANT EXECUTE ON FUNCTION create_monthly_partitions(integer) TO {tmp_unpriv};"
-        ),
-        "after": format!(
-            "DO $$DECLARE v_start date:=(date_trunc('month',now())+interval '1 month')::date; \
-             v_end date:=(date_trunc('month',now())+interval '2 months')::date; \
-             v_name text:='audit_log_'||to_char(v_start,'YYYY_MM'); \
-             BEGIN IF to_regclass('public.boot_saved_audit_297') IS NOT NULL THEN \
-                   EXECUTE format('DROP TABLE IF EXISTS %I',v_name); \
-                   EXECUTE format('ALTER TABLE boot_saved_audit_297 RENAME TO %I',v_name); \
-                   EXECUTE format('ALTER TABLE audit_log ATTACH PARTITION %I FOR VALUES FROM (%L) TO (%L)',v_name,v_start,v_end); END IF; END$$; \
-             REVOKE ALL ON FUNCTION create_monthly_partitions(integer) FROM {tmp_unpriv}; \
-             REVOKE USAGE ON SCHEMA public FROM {tmp_unpriv}; \
-             DROP ROLE IF EXISTS {tmp_unpriv};"
-        ),
-        "env": { "DB_OWNER_DSN": unpriv_owner_dsn }
+        "id": "distinct-owner-refused",
+        "env": { "DB_OWNER_DSN": "user=operator host=db.example.org" }
     }));
-    assert_eq!(r["exit"], 1, "{r}");
-    assert!(
-        r["events"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!([
-                "ERROR",
-                "monthly partition ensure failed — refusing to start"
-            ])),
-        "{r}"
+    assert_eq!(r["exit"], 1);
+    assert_eq!(
+        r["events"],
+        serde_json::json!([["ERROR", "DB_OWNER_DSN must be absent from runtime units"]])
     );
+    assert_eq!(r["storage"], serde_json::json!([]));
+    assert_eq!(r["health"], serde_json::json!([]));
 }
 
 #[test]
@@ -332,7 +289,6 @@ fn wave19_fail_closed_refuses_superuser_bypassrls_owned_unforced_rls_and_drifted
     //    matching production DEPLOY-004 units) succeeds with FailClosedReleaseNPlus1.
     let r_ok = observe(serde_json::json!({
         "id": "wave19-clean-app-boot",
-        "unset_owner_dsn": true,
         "env": { "BOOT_PRINT_POSTURE": "1" }
     }));
     assert_eq!(r_ok["exit"], 0, "{r_ok}");
@@ -400,71 +356,16 @@ fn wave19_fail_closed_refuses_superuser_bypassrls_owned_unforced_rls_and_drifted
     }));
     assert_refused("drifted-helper", &r_helper, "ARCH-018 scope helper");
 
-    // 7. Unset DB_WORKER_DSN (falls back to DB_DSN -> shared app/worker role) refuses boot.
-    let r_shared_worker = observe(serde_json::json!({
+    // Missing worker credentials must fail before opening the request pool.
+    let missing = observe(serde_json::json!({
         "id": "wave19-unset-worker-dsn-refused",
         "unset_worker_dsn": true
     }));
-    assert_refused(
-        "unset-worker-dsn",
-        &r_shared_worker,
-        "DB_DSN and DB_WORKER_DSN share role",
+    assert_eq!(missing["exit"], 1);
+    assert_eq!(
+        missing["events"],
+        serde_json::json!([["ERROR", "DB_WORKER_DSN is required"]])
     );
-
-    // 8. Companion proof for `shared-owner-refused`: a distinct
-    //    unprivileged non-setjoin_app DB_OWNER_DSN passes Wave 1.9 RLS
-    //    preflight (not rejected as a shared app/owner role), and under #297
-    //    refuses boot when a required monthly partition is missing and DDL is
-    //    denied (42501) instead of silently swallowing the failure.
-    let tmp_unpriv = format!("boot_unpriv_owner_547_{}", std::process::id());
-    let tmp_unpriv_pw = "unpriv_547_pw";
-    let unpriv_owner_dsn = setjoin_pg::rls_preflight::rewrite_dsn_credentials(
-        &std::env::var("TEST_DB_DSN").unwrap(),
-        &tmp_unpriv,
-        tmp_unpriv_pw,
-    )
-    .unwrap();
-    let r_unpriv_owner = observe(serde_json::json!({
-        "id": "wave19-distinct-unpriv-owner-passes-rls-refuses-ddl-297",
-        "before": format!(
-            "DO $$DECLARE v_name text:='audit_log_'||to_char(date_trunc('month',now())+interval '1 month','YYYY_MM'); \
-             BEGIN IF to_regclass(format('public.%I',v_name)) IS NOT NULL THEN \
-                   EXECUTE format('ALTER TABLE audit_log DETACH PARTITION %I',v_name); \
-                   EXECUTE format('ALTER TABLE %I RENAME TO boot_saved_audit_547',v_name); END IF; END$$; \
-             DROP ROLE IF EXISTS {tmp_unpriv}; \
-             CREATE ROLE {tmp_unpriv} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{tmp_unpriv_pw}'; \
-             GRANT USAGE ON SCHEMA public TO {tmp_unpriv}; \
-             GRANT EXECUTE ON FUNCTION create_monthly_partitions(integer) TO {tmp_unpriv};"
-        ),
-        "after": format!(
-            "DO $$DECLARE v_start date:=(date_trunc('month',now())+interval '1 month')::date; \
-             v_end date:=(date_trunc('month',now())+interval '2 months')::date; \
-             v_name text:='audit_log_'||to_char(v_start,'YYYY_MM'); \
-             BEGIN IF to_regclass('public.boot_saved_audit_547') IS NOT NULL THEN \
-                   EXECUTE format('DROP TABLE IF EXISTS %I',v_name); \
-                   EXECUTE format('ALTER TABLE boot_saved_audit_547 RENAME TO %I',v_name); \
-                   EXECUTE format('ALTER TABLE audit_log ATTACH PARTITION %I FOR VALUES FROM (%L) TO (%L)',v_name,v_start,v_end); END IF; END$$; \
-             REVOKE ALL ON FUNCTION create_monthly_partitions(integer) FROM {tmp_unpriv}; \
-             REVOKE USAGE ON SCHEMA public FROM {tmp_unpriv}; \
-             DROP ROLE IF EXISTS {tmp_unpriv};"
-        ),
-        "env": { "DB_OWNER_DSN": unpriv_owner_dsn }
-    }));
-    let unpriv_events = r_unpriv_owner["events"].as_array().unwrap();
-    assert!(
-        unpriv_events.contains(&serde_json::json!([
-            "INFO",
-            "native-RLS boot check: passed"
-        ])),
-        "distinct unprivileged DB_OWNER_DSN must pass Wave 1.9 RLS preflight: {r_unpriv_owner}"
-    );
-    assert_eq!(r_unpriv_owner["exit"], 1, "{r_unpriv_owner}");
-    assert!(
-        unpriv_events.contains(&serde_json::json!([
-            "ERROR",
-            "monthly partition ensure failed — refusing to start"
-        ])),
-        "missing partition DDL privilege failure must refuse boot (#297): {r_unpriv_owner}"
-    );
-    assert_eq!(r_unpriv_owner["storage"], serde_json::json!([]));
+    assert_eq!(missing["storage"], serde_json::json!([]));
+    assert_eq!(missing["health"], serde_json::json!([]));
 }

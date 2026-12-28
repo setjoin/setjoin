@@ -1,6 +1,8 @@
 //! Pre-listener server initialization, preserving frozen Go's refusal classes
 //! while enforcing Wave 1.9 (#547) Release N+1 unconditional fail-closed
 //! least-privilege `FORCE RLS` posture.
+#![forbid(unsafe_code)]
+
 use setjoin_pg::rls_preflight::{inspect_rls_posture_app_pool, DsnRoleSummary, PostureContext};
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
 use setjoin_pg::{boot::MonthlyPartitions, AppPool, WorkerPool};
@@ -9,6 +11,7 @@ mod host_config;
 mod internal_path;
 pub mod notify_drain;
 mod secrets;
+mod startup_guard;
 mod storage;
 pub mod subsystems;
 mod upgrade;
@@ -52,35 +55,70 @@ fn refuse_detail(exit_code: u8, message: &str, error: &str) -> Refusal {
     }
 }
 
-/// No database means the established bare front door, with no local boot work.
-/// Server deployments run these checks before constructing workers/listeners,
-/// unconditionally enforcing Release N+1 (`FailClosedReleaseNPlus1`) `FORCE RLS`
-/// posture with zero bypass flags.
+/// Stage B boot. Only a completely absent database configuration permits bare startup.
 pub async fn run() -> Result<BootPosture, Refusal> {
-    run_for_subsystems(Subsystems::ALL, false).await
+    setjoin_tls::install_default_provider();
+    let Some(database) = startup_guard::from_env().map_err(|message| refuse(1, message))? else {
+        return Ok(BootPosture::bare());
+    };
+    run_database(
+        Subsystems::ALL,
+        true,
+        &database.app,
+        Some(&database.worker),
+        None,
+        database.roles,
+    )
+    .await
 }
 
-/// Subsystem-gated pre-listener initialization.
+/// Legacy setjoind pre-listener initialization pending Stage B migration.
 ///
 /// - `secrets::bootstrap` runs ONLY when `subsystems.auth` is enabled.
-/// - Monthly partition ensure and `startup_recovery()` run ONLY when
-///   `subsystems.workers` is enabled.
-/// - Object storage / WORM bootstrap checks run ONLY when `subsystems.workers`
-///   or `subsystems.http` is enabled.
-/// - When `strict_schema` is `true`, the database schema version must match
-///   this binary's exact expected version (`actual == expected`), refusing both
-///   behind and ahead schemas before any listener binds.
+/// - Only workers run startup recovery and optional explicit-owner partition DDL.
+/// - Object storage / WORM checks run when workers or HTTP are enabled.
+/// - The complete schema and generation must match before any listener binds.
+///   The boolean controls only the switch registry in observe mode.
 pub async fn run_for_subsystems(
     subsystems: Subsystems,
-    strict_schema: bool,
+    strict_registry: bool,
 ) -> Result<BootPosture, Refusal> {
     setjoin_tls::install_default_provider();
     if subsystems.is_empty() {
         return Err(refuse(1, "at least one subsystem must be enabled"));
     }
-    let Some(dsn) = std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()) else {
+    let configured = |key: &str| std::env::var(key).ok().filter(|s| !s.is_empty());
+    let Some(app) = configured("DB_DSN") else {
         return Ok(BootPosture::bare());
     };
+    let worker = configured("DB_WORKER_DSN");
+    let owner = configured("DB_OWNER_DSN");
+    // A missing worker must trigger the shared-role RLS diagnostic. Never use
+    // the request credential to construct a worker or owner connection.
+    let roles = DsnRoleSummary::from_dsns(
+        Some(&app),
+        Some(worker.as_deref().unwrap_or(&app)),
+        owner.as_deref(),
+    );
+    run_database(
+        subsystems,
+        strict_registry,
+        &app,
+        worker.as_deref(),
+        owner.as_deref(),
+        roles,
+    )
+    .await
+}
+
+async fn run_database(
+    subsystems: Subsystems,
+    strict_registry: bool,
+    app: &str,
+    worker_dsn: Option<&str>,
+    owner_dsn: Option<&str>,
+    roles: DsnRoleSummary,
+) -> Result<BootPosture, Refusal> {
     if subsystems.http || subsystems.auth || subsystems.protocols {
         let configured = std::env::var("GEOIP_DB_PATH").unwrap_or_default();
         let path = if configured.is_empty() {
@@ -98,17 +136,14 @@ pub async fn run_for_subsystems(
     }
     let encryption = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
     let audit_hmac = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
-    let db = AppPool::from_dsn(&dsn, 1)
+    let db = AppPool::from_dsn(app, 1)
         .map_err(|_| refuse(1, "database pool failed"))?
         .with_audit_keys(encryption.clone(), audit_hmac.clone());
     db.run_autocommit_query("SELECT 1", &[])
         .await
         .map_err(|_| refuse(1, "database pool failed"))?;
-    let worker_dsn = std::env::var("DB_WORKER_DSN")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let worker = if let (true, Some(worker_dsn)) = (subsystems.workers, worker_dsn.as_deref()) {
-        let pool = WorkerPool::from_dsn(worker_dsn, 1)
+    let worker = if let (true, Some(dsn)) = (subsystems.workers, worker_dsn) {
+        let pool = WorkerPool::from_dsn(dsn, 1)
             .map_err(|_| refuse(1, "worker database pool failed"))?
             .with_audit_keys(encryption, audit_hmac);
         pool.run_autocommit_query("SELECT 1", &[])
@@ -118,24 +153,14 @@ pub async fn run_for_subsystems(
     } else {
         None
     };
-    let raw_owner_dsn = std::env::var("DB_OWNER_DSN").ok().filter(|s| !s.is_empty());
-    // Per DEPLOY-004, production runtime units intentionally omit DB_OWNER_DSN;
-    // never fall back to DB_DSN (setjoin_app) for owner-only partition DDL (#297).
-    let owner = match (subsystems.workers, raw_owner_dsn.as_deref()) {
-        (true, Some(owner_dsn)) => Some(
-            MonthlyPartitions::connect(owner_dsn)
+    let owner = match (subsystems.workers, owner_dsn) {
+        (true, Some(dsn)) => Some(
+            MonthlyPartitions::connect(dsn)
                 .await
                 .map_err(|_| refuse(1, "owner database pool failed"))?,
         ),
         _ => None,
     };
-    // Preserve the startup posture diagnostic for a missing or shared worker
-    // credential without constructing a worker pool from the request DSN.
-    let dsn_roles = DsnRoleSummary::from_dsns(
-        Some(&dsn),
-        Some(worker_dsn.as_deref().unwrap_or(&dsn)),
-        raw_owner_dsn.as_deref(),
-    );
     const PROBE_ERROR: &str = "schema-version probe failed — cannot verify the database schema";
     let rows = match db
         .run_public_read_pipelined(setjoin_schema::SCHEMA_LEDGER_SQL, &[])
@@ -150,15 +175,13 @@ pub async fn run_for_subsystems(
         .map(|row| row.try_get::<_, i32>(0))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| refuse(1, PROBE_ERROR))?;
-    verify_schema_ledger(&versions, strict_schema)?;
-    let row = rows.first().ok_or_else(|| refuse(1, PROBE_ERROR))?;
-    let marker = row.try_get(1).map_err(|_| refuse(1, PROBE_ERROR))?;
-    setjoin_schema::verify_generation(marker).map_err(|_| {
-        refuse(
-            1,
-            "unsupported database schema generation — refusing to start",
-        )
-    })?;
+    let marker = rows
+        .first()
+        .map(|row| row.try_get::<_, Option<&str>>(1))
+        .transpose()
+        .map_err(|_| refuse(1, PROBE_ERROR))?
+        .flatten();
+    startup_guard::verify_schema(&versions, marker).map_err(|message| refuse(1, message))?;
     log("INFO", "database schema version verified");
     let store = if subsystems.workers || subsystems.http {
         Some(
@@ -168,12 +191,18 @@ pub async fn run_for_subsystems(
     } else {
         None
     };
-    let boot_posture = assert_rls(&db, dsn_roles)
+    let boot_posture = assert_rls(&db, roles)
         .await
         .map_err(|_| refuse(1, "native-RLS boot check FAILED — refusing to start"))?;
     if let Some(owner) = owner {
         if owner.ensure().await.is_err() {
-            log("ERROR", "startup: create_monthly_partitions failed — audit/auth inserts will hard-fail once a month boundary passes without its partition");
+            log(
+                "ERROR",
+                concat!(
+                    "startup: create_monthly_partitions failed — audit/auth inserts ",
+                    "will hard-fail once a month boundary passes without its partition"
+                ),
+            );
             return Err(refuse(
                 1,
                 "monthly partition ensure failed — refusing to start",
@@ -186,7 +215,7 @@ pub async fn run_for_subsystems(
     } else if subsystems.workers {
         log(
             "INFO",
-            "monthly partition ensure skipped (DB_OWNER_DSN unset; owned by maintenance timer per DEPLOY-004)",
+            "monthly partition ensure skipped (owned by maintenance timer per DEPLOY-004)",
         );
     }
     if let Some(worker) = &worker {
@@ -256,7 +285,7 @@ pub async fn run_for_subsystems(
         &live_digest,
         unknown_rows,
         &compiled_digest,
-        strict_schema,
+        strict_registry,
     )?;
 
     let flags = db.run_public_read_pipelined("SELECT ft.key, ft.enabled, s.mode FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON true WHERE s.singleton ORDER BY ft.key", &[]).await
@@ -313,7 +342,7 @@ fn verify_registry_state(
     live_digest: &str,
     unknown_rows: i64,
     compiled_digest: &str,
-    strict_schema: bool,
+    strict_registry: bool,
 ) -> Result<(), Refusal> {
     if !matches!(mode, "observe" | "enforce") {
         return Err(refuse_detail(
@@ -323,43 +352,13 @@ fn verify_registry_state(
         ));
     }
     // Observe permits inventory and repair. A production boot still needs a clean registry.
-    if (strict_schema || mode == "enforce") && (live_digest != compiled_digest || unknown_rows != 0)
+    if (strict_registry || mode == "enforce")
+        && (live_digest != compiled_digest || unknown_rows != 0)
     {
         return Err(refuse_detail(
             1,
             "toggle init failed",
             "toggle registry digest mismatch or unknown rows",
-        ));
-    }
-    Ok(())
-}
-
-fn verify_schema_ledger(versions: &[i32], strict: bool) -> Result<(), Refusal> {
-    let expected = setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0);
-    let actual = versions.last().copied().unwrap_or_default();
-    verify_schema_version(actual, expected, strict)?;
-    if strict {
-        setjoin_schema::compare_ledger(versions)
-            .map_err(|_| refuse(1, "incomplete or invalid schema ledger — refusing to start"))?;
-    }
-    Ok(())
-}
-
-fn verify_schema_version(actual: i32, expected: i32, strict_schema: bool) -> Result<(), Refusal> {
-    if actual < expected {
-        return Err(refuse(
-            1,
-            if actual == 0 {
-                "database has no schema — refusing to start"
-            } else {
-                "database schema is behind this binary — refusing to start"
-            },
-        ));
-    }
-    if strict_schema && actual != expected {
-        return Err(refuse(
-            1,
-            "database schema is ahead of this binary — refusing to start",
         ));
     }
     Ok(())
@@ -630,10 +629,7 @@ fn parse_worm_retention_days(raw: Option<&str>) -> Result<i64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        compiled_registry_digest, parse_worm_retention_days, verify_registry_state,
-        verify_schema_version,
-    };
+    use super::{compiled_registry_digest, parse_worm_retention_days, verify_registry_state};
 
     #[test]
     fn compiled_digest_matches_schema_constant() {
@@ -654,30 +650,6 @@ mod tests {
         assert!(verify_registry_state("enforce", "other", 0, &d, false).is_err());
         assert!(verify_registry_state("enforce", &d, 1, &d, false).is_err());
         assert!(verify_registry_state("bad", &d, 0, &d, false).is_err());
-    }
-
-    #[test]
-    fn strict_schema_checks_every_ledger_row() {
-        let mut versions: Vec<_> = setjoin_schema::MIGRATIONS.iter().map(|m| m.0).collect();
-        assert!(super::verify_schema_ledger(&versions, true).is_ok());
-        versions.insert(0, 1);
-        assert!(super::verify_schema_ledger(&versions, true).is_err());
-    }
-
-    #[test]
-    fn strict_schema_version_requires_exact_match() {
-        assert!(verify_schema_version(100, 100, false).is_ok());
-        assert!(verify_schema_version(100, 100, true).is_ok());
-        assert!(verify_schema_version(101, 100, false).is_ok());
-        let ahead = verify_schema_version(101, 100, true).unwrap_err();
-        assert_eq!(ahead.exit_code, 1);
-        assert!(ahead.message.contains("ahead"));
-        let behind = verify_schema_version(99, 100, true).unwrap_err();
-        assert_eq!(behind.exit_code, 1);
-        assert!(behind.message.contains("behind"));
-        let empty = verify_schema_version(0, 100, true).unwrap_err();
-        assert_eq!(empty.exit_code, 1);
-        assert!(empty.message.contains("no schema"));
     }
 
     #[test]
