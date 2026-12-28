@@ -24,7 +24,6 @@
 	]) : undefined);
 	const lists = $derived(scope ? availableLists(quote, access) : []);
 	const options = $derived(lists.map(list => ({ value: list.id, label: list.name })));
-	const defaultListId = $derived(lists[0]?.id);
 	const initialSku = $derived(lists[0]?.products[0].sku);
 	let selectedId = $state<string>();
 	const list = $derived(lists.find(item => item.id === selectedId) ?? lists[0]);
@@ -65,12 +64,22 @@
 		&& handoff?.key === result.calculation.termsKey ? handoff.notice : undefined);
 
 	// Capability loss and revocation both clear scope, even with the same quote.
-	// Drop edits and pending requests before rendering the next session.
+	let draftScope: string | undefined;
 	$effect.pre(() => {
-		selectedId = scope ? defaultListId : undefined;
+		if (draftScope === scope) return;
+		draftScope = scope;
+		selectedId = undefined;
 		editedRows = undefined;
 		nextKey = 1;
 		handoff = undefined;
+	});
+
+	// Pin the first available list and product even if prices arrive after the quote.
+	$effect.pre(() => {
+		if (selectedId !== undefined || !lists.length) return;
+		const first = lists[0];
+		selectedId = first.id;
+		editedRows = [newRow(0, first.products[0].sku)];
 	});
 
 	$effect.pre(() => {

@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/sve
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import QuotationCalculator from './QuotationCalculator.svelte';
-import { access, quote, standard } from './quotation.fixture';
+import { access, quote, retail, standard } from './quotation.fixture';
 import type { DiscountRequest } from './quotation';
 
 const network = vi.fn<typeof fetch>();
@@ -57,7 +57,7 @@ describe('QuotationCalculator', () => {
 	});
 
 	it('withholds the snapshot without independent session context and localizes the tombstone', async () => {
-		render(QuotationCalculator, { enabled: true, quote });
+		const { rerender } = render(QuotationCalculator, { enabled: true, quote });
 		expectUnavailable();
 		setLocale('zh');
 		await tick();
@@ -65,6 +65,9 @@ describe('QuotationCalculator', () => {
 		setLocale('de');
 		await tick();
 		expect(status()).toHaveTextContent('Dieses Angebot ist nicht verfügbar.');
+		await rerender({ access });
+		expect(screen.getByLabelText('Preisliste')).toHaveValue('standard');
+		expect(status()).not.toHaveTextContent('Dieses Angebot ist nicht verfügbar.');
 	});
 
 	it.each([
@@ -106,6 +109,49 @@ describe('QuotationCalculator', () => {
 			}
 		});
 		expectFreshDraft();
+	});
+
+	it('keeps the first available list and product when prices arrive late and then reorder', async () => {
+		const { rerender } = render(QuotationCalculator, { ...props, quote: { ...quote, priceLists: [] } });
+		expect(status()).toHaveTextContent('No valid price list');
+		const other = { ...retail, products: [standard.products[1]] };
+		await rerender({ quote: { ...quote, priceLists: [standard, other] } });
+		expect(screen.getByLabelText('Product')).toHaveValue('A');
+		await rerender({ quote: { ...quote, priceLists: [other, standard] } });
+		expect(screen.getByLabelText('Product')).toHaveValue('A');
+		expectFreshDraft();
+	});
+
+	it('keeps the draft and in-flight approval when price lists change order within a scope', async () => {
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const onRequestApproval = vi.fn(() => pending);
+		const { rerender } = render(QuotationCalculator, { ...props, onRequestApproval });
+		await type('Quantity', '10');
+		await type('Discount (%)', '25');
+		await fireEvent.click(button('Request approval'));
+		expect(status()).toHaveTextContent('Opening Approvals');
+
+		const reordered = { ...quote, priceLists: [retail, standard] };
+		await rerender({ quote: reordered });
+		expect(screen.getByLabelText('Price list')).toHaveValue('standard');
+		expect(screen.getByLabelText('Quantity')).toHaveValue('10');
+		expect(screen.getByLabelText('Discount (%)')).toHaveValue('25');
+		expect(status()).toHaveTextContent('CNY 762.75');
+		expect(status()).toHaveTextContent('Opening Approvals');
+		expect(button('Request approval')).toBeDisabled();
+		finish();
+		await pending;
+		await tick();
+		expect(status()).toHaveTextContent('Please check the request in Approvals');
+		expect(button('Request approval')).toBeDisabled();
+		expect(onRequestApproval).toHaveBeenCalledTimes(1);
+
+		await rerender({ quote: { ...reordered, revision: quote.revision + 1 } });
+		expect(screen.getByLabelText('Price list')).toHaveValue('retail');
+		expect(screen.getByLabelText('Quantity')).toHaveValue('1');
+		expect(screen.getByLabelText('Discount (%)')).toHaveValue('0');
+		expect(status()).toHaveTextContent('No discount approval');
 	});
 
 	it('ignores a late handoff even after re-entering the same terms following revocation', async () => {

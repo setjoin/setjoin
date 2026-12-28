@@ -77,7 +77,7 @@ export const messages = {
 	},
 	de: {
 		title: 'Verkaufsangebot',
-		unavailable: 'Dieses Angebot ist nicht verfügbar.'
+		unavailable: 'Dieses Angebot ist nicht verfügbar.',
 		priceListLabel: 'Preisliste',
 		inclusive: 'Inklusive Steuer',
 		exclusive: 'Zuzüglich Steuer',
