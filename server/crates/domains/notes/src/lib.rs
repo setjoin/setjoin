@@ -17,6 +17,7 @@ pub mod canvas;
 pub mod capture;
 pub mod conflict_merge_plan;
 pub mod cross_ref_relink;
+pub mod erp_ref_tombstone_bridge;
 pub mod export_md_sanitizer;
 pub mod hierarchy_cycle_guard;
 pub mod index_redaction_gate;

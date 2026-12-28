@@ -77,6 +77,15 @@ Retries recheck access and compare the body, mention IDs and attachment hashes
 within the original tenant, thread, sender and client UUID. Admission does
 not confirm a commit. This stage leaves HTTP and durable writes unchanged.
 
+## DM and team recovery (#1192 and #1196)
+
+[`dm_switch_recovery_fence`](src/dm_switch_recovery_fence.rs) checks one tenant,
+mailbox, company and home organization in memory. Supply current private DM
+approvals and exact participant mappings. External peers also require federation
+approval. For a paused team target, compare the complete log since cutover with
+recovered messages and the latest membership per user. Revocation wins ties.
+Neither check grants access or writes data.
+
 ## Collaboration isolation (G01 and G18 Stage B, #1005 and #1189)
 
 [`collaboration_guard`](src/collaboration_guard.rs) checks one channel in

@@ -59,6 +59,7 @@ pub mod dmarc_rua_target_guard;
 pub mod dmarc_rua_target_pin_guard;
 pub mod exchange_smime_facade;
 pub mod http;
+pub mod mobile_shared_send_guard;
 pub mod mta_sts_cache_pin_guard;
 pub mod mta_sts_enforcement_guard;
 pub mod mta_sts_policy_fetch_guard;

@@ -23,6 +23,14 @@ the corresponding recap or search grant and [view access](src/artifact_authz.rs)
 to that recording or transcript. Recheck before exposing text, snippets or
 counts. The guard reserves no seats and enables no routes or features.
 
+## Controlled registration and recap scope (#1198 and #1194)
+
+The [scope guard](src/webinar_recap_scope_guard.rs) binds each verified fact
+to the same mailbox and company within the meeting tenant. Registration
+requires an open window and a live grant for that member. Approval and
+admission remain separate. Recap retrieval reuses the Stage B check per
+source. Recheck against current authority at use, serialized with revocation.
+
 ## External telephony, E911 and meeting rooms (#1044)
 
 [Stage 0](src/telephony_boundary.rs) reports every capability as `Unavailable`.

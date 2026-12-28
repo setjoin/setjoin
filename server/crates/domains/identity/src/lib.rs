@@ -21,6 +21,7 @@ pub async fn password_policy(exec: &AuthDb) -> Result<Value, StatementFailure> {
         json!({"minLength":min_length,"maxBytes":72,"requireUppercase":require_uppercase,"requireLowercase":require_lowercase,"requireDigit":require_digit,"requireSpecial":require_special}),
     )
 }
+pub mod auth_profile_qualification_guard;
 pub mod magic_link_token_guard;
 pub mod passkey_aaguid_allow_guard;
 pub mod passkey_challenge_ttl_guard;

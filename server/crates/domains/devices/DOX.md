@@ -52,6 +52,15 @@ Both attachment capability guards map [wire](../../http-wire/DOX.md#activesync-s
 Malformed ranges and ranges outside the object return `Denial::InvalidRange`.
 Reject spans above the wire transfer limit before invoking the attachment resolver.
 
+### ActiveSync partnership checkpoints (#1559)
+
+The [partnership engine](src/eas_partnership_wipe_engine.rs) plans one transition
+from a committed checkpoint and a fresh, scoped grant. Policy replacement
+preserves the issuance floor and prior activation. A wipe blocks data access
+through delivery, acknowledgement and independent confirmation. The host must
+recheck authority and atomically compare the full previous row before publishing
+any result, including denials. The engine performs no I/O.
+
 ### EAS and MDM client versions
 
 [ClientVersionPolicy](src/client_version_policy.rs) evaluates an effective

@@ -12,6 +12,7 @@ pub mod disclaimer_inject_guard;
 pub mod dlp_action_order_guard;
 pub mod dlp_override_reason_guard;
 pub mod dlp_pattern_gate;
+pub mod eas_push_search_scope_guard;
 pub mod encrypt_policy_gate;
 pub mod exchange_rule_migrator;
 pub mod exchange_transport_rules;

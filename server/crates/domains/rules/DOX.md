@@ -262,3 +262,5 @@ digests, builds, role, locale, region, settings, classifications and reply
 counts per side.
 Separate retries from new deliveries. Keep unexplained differences open and
 cite approval for intentional ones. DB replay cannot prove native behavior.
+## EAS
+No I/O

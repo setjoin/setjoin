@@ -93,3 +93,14 @@ grants rights or sends mail.
 only. Approved isolated Windows Classic comparison remains pending. Record
 direct access, profile reuse and cache redownload separately. IMAP, EWS alone
 and proxy fallback cannot establish direct access.
+
+## Delegation and Sent copies (EX13-05, #1553)
+
+[`delegation_sentcopy_policy`](src/delegation_sentcopy_policy.rs) runs in memory
+under `setjoin_user_settings::webmail15`. Each attempt checks the actor, tenant,
+company, mailbox and current grant instance. FullAccess permits management only.
+SendAs and SendOnBehalfOf each require their own grant and consult only their
+own copy flag. A missing flag denies the send. A false flag limits copies to
+the delegate and blocks sends under shared-only placement. The
+[reducer](../../../../sql/reducers/mail_sent_policy.sql) remains authoritative
+at handoff.

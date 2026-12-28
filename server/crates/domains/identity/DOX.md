@@ -198,6 +198,14 @@ by the live authority for the same tenant and user. A mismatch or
 and reauthorize with current Unix seconds and fresh state on each wake or
 heartbeat.
 
+## Outlook and mobile qualification (EX13-04, #1552)
+
+The [guard](src/auth_profile_qualification_guard.rs) checks one client, protocol
+and mechanism per session. Run Outlook 2024 LTSC, Android Outlook and iOS Outlook
+separately. Report native iOS Mail as a non-blocking probe. Each use requires
+fresh authorization and the original tenant, company, actor, mailbox and grant
+generation. A denial ends the check sequence.
+
 ## Credential writes (#332)
 
 `password::change` validates policy, common-password, email and history checks,

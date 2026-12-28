@@ -159,6 +159,10 @@ CSV audit export reads 1,000-row pages with a 50,000-row ceiling. Escape
 formula cells before CSV quoting. A failed or forbidden first page leaves
 the 200 response with its header row.
 
+## DPV (#1528)
+
+Tags pin chunks.
+
 ## PdfSet envelopes (#1532)
 
 Use one in-memory [`EnvelopeSlot`](src/pdf_envelope.rs) per signed PDF version.

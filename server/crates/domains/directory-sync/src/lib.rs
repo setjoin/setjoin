@@ -5,6 +5,7 @@
 //! `TxFactory`; request ids name targets but never grant authority.
 #![forbid(unsafe_code)]
 pub mod abp_assignment_guard;
+pub mod abp_gal_segmentation_guard;
 pub mod abp_segmentation;
 pub mod ad;
 pub mod ad_diff_planner;

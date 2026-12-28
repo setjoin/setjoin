@@ -154,6 +154,15 @@ cancellations. The returned key grants no further access. The caller must
 protect each read against concurrent revocation. This in-memory check adds
 no protocol routes or storage changes.
 
+### EWS recurrence write fence (EX13-16, #1564)
+
+The [preflight](src/ews_recurrence_fence.rs) compares complete source and
+target expansions by exact UID and original UTC start. EXDATEs and detached
+changes must be unique, disjoint and preserved, including moves and cancellations.
+Supply the live tenant, company, mailbox and calendar grant and verified migration
+checkpoint on every attempt. Both freezes block writes. The caller rechecks
+revocation and version at commit and owns the journal.
+
 ## vCard exchange (U05 Stage A #1018)
 
 [Calendar’s in-memory planner](src/vcard_exchange.rs) checks one

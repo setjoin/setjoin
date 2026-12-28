@@ -14,6 +14,7 @@ pub mod chat_lifecycle_facade;
 pub mod collaboration_guard;
 pub mod direct_msg_block_guard;
 pub mod dm_group_send_policy;
+pub mod dm_switch_recovery_fence;
 pub mod edit_history_guard;
 pub mod file_preview_mime_guard;
 pub mod guest_expiry_sweep;
