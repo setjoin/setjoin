@@ -22,7 +22,11 @@ worker = "server/crates/worker-adapters/src/blob_gc.rs"
 transfer = "server/crates/protocols/imap/src/transfer.rs"
 manifest = "config/blob-reference-manifest.json"
 upgrade = "docs/guides/UPGRADE.md"
-inputs = {p: read(p) for p in (migration, provision, ownership, worker, transfer, manifest, upgrade)}
+loader = "scripts/load-test-schema.sh"
+deployment = "scripts/deploy/unified-deployment-d2.sh"
+preimage = "server/bins/mailctl/tests/schema_preimage.py"
+inputs = {p: read(p) for p in (migration, provision, ownership, worker, transfer, manifest, upgrade,
+                               loader, deployment, preimage)}
 source = re.compile(r"^-- Source: (sql/reducers/\w+\.sql)$", re.M)
 for path in source.findall(inputs[migration]):
     inputs[path] = read(path)
@@ -58,8 +62,36 @@ def check(files):
         require(all(f"'{n}'" in gate for n in smtp)
                 and "has_parameter_privilege('setjoin_owner', setting, 'SET') IS NOT TRUE" in gate
                 and "ERRCODE = '42501'" in gate, "lost owner parameter precondition")
+    require('-v ON_ERROR_STOP=1' in files[loader] and
+            '$PG --single-transaction -f provision-roles.sql' in files[loader],
+            "schema loader grants must be atomic")
+    require('psql -Xw -v ON_ERROR_STOP=1 --single-transaction -f -' in files[deployment],
+            "deployment grants must be atomic")
+    require('"ON_ERROR_STOP=1"' in files[preimage] and
+            files[preimage].count('load("--single-transaction", "--file", "-", stdin=local)') == 3,
+            "preimage grants must be atomic")
+    ordered(local, "DO $v036_inputs$", "pg_catalog.aclexplode(c.relacl)", "pg_catalog.aclexplode(a.attacl)",
+            "g.grantor <> c.relowner OR g.is_grantable", "V036 queue defaults and sequence.",
+            "$v036_inputs$;", "GRANT USAGE ON SCHEMA public", "ON ALL TABLES IN SCHEMA public",
+            "ON ALL FUNCTIONS IN SCHEMA public", "REVOKE EXECUTE ON ALL FUNCTIONS", "DO $v036_acl$")
+    for script in (ddl, local):
+        pre = between(script, "DO $v036_inputs$", "$v036_inputs$;")
+        ordered(pre, "pg_catalog.to_regclass('public.schema_migrations') IS NULL",
+                "WHERE version = 35", "CREATE TEMP TABLE v036_functions ON COMMIT DROP AS",
+                "IF NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 36)",
+                "v_owner = current_user::regrole", "WHERE oid = v_owner AND rolsuper",
+                "NOT EXISTS (SELECT FROM public.users)",
+                "pg_catalog.to_regprocedure(r.signature)", "pg_catalog.aclexplode(",
+                "COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))",
+                "g.grantor <> p.proowner OR g.is_grantable OR g.privilege_type <> 'EXECUTE'",
+                "g.grantee IN (p.proowner, 'setjoin_app'::regrole, 'setjoin_worker'::regrole)",
+                "r.worker_owned AND r.is_definer AND g.grantee = 'setjoin_owner'::regrole",
+                "v_bootstrap AND p.proowner = v_owner AND g.grantee = 0",
+                "RAISE EXCEPTION 'V036 unexpected owner, settings or privileges")
     ordered(ddl, "pg_try_advisory_xact_lock(21322, 21840)", "pg_try_advisory_xact_lock(21322, 21848)",
             "IS DISTINCT FROM ARRAY[" + ",".join(map(str, range(1, 36))) + "]",
+            "DO $v036_inputs$", "AND r.signature IN ('public.meeting_join(bigint,bigint)',",
+            "'public.meeting_admit(bigint,bigint)'))", "$v036_inputs$;",
             "LOCK TABLE public.outbound_queue_hot IN ACCESS EXCLUSIVE MODE",
             "LOCK TABLE public.outbound_queue IN ACCESS EXCLUSIVE MODE",
             "pg_get_serial_sequence('public.outbound_queue','id')",
@@ -108,6 +140,19 @@ def check(files):
 
     block = acl(ddl)
     require(block == acl(files[provision]), "provisioning differs from migration")
+    queue = between(ddl, "-- V036 queue defaults and sequence.", "-- End V036 queue defaults and sequence.")
+    queue = " ".join(between(queue, "IF NOT ", " THEN").split())
+    ordered(queue, "seq.relpersistence = 'p'", "seq.relowner = ledger.relowner",
+            "meta.seqincrement = 1 AND meta.seqcache = 1", "NOT meta.seqcycle",
+            "pg_catalog.pg_get_serial_sequence('public.outbound_queue','id')::regclass = seq.oid",
+            "count(DISTINCT c.oid) = 2", "a.attname = 'id'", "k.conkey = ARRAY[a.attnum]",
+            "pg_catalog.pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', seq.oid::regclass)",
+            "s.last_value::numeric + s.is_called::integer <= meta.seqmax",
+            "s.last_value::numeric + s.is_called::integer > greatest(0,",
+            "max(id) FROM public.outbound_queue_hot", "max(id) FROM public.outbound_queue)",
+            "public.outbound_queue_hot h JOIN public.outbound_queue q USING (id)")
+    for path in (provision, ownership):
+        require(queue in " ".join(files[path].split()), f"queue verification differs in {path}")
     checkpoint = between(ddl, "-- V036 outbound delivery checkpoints.", "-- End V036 outbound delivery checkpoints.")
     require(checkpoint in files[provision], "checkpoint role repair differs from migration")
     checks = " ".join(between(checkpoint, "  IF NOT (\n", "\n  ) THEN").split())
@@ -126,9 +171,22 @@ def check(files):
             "GRANT CREATE ON SCHEMA public TO setjoin_worker",
             "ALTER MATERIALIZED VIEW public.antiphish_contact_graph OWNER TO setjoin_worker",
             "IF NOT v_had_create THEN", "REVOKE CREATE ON SCHEMA public FROM setjoin_worker")
-    values = between(block, "FOR v_fn IN SELECT * FROM (VALUES\n", "\n  ) AS expected(")
-    signature_rows = values.replace("::regprocedure", "")
-    require(signature_rows in files[ownership] and "WHERE version = 36" in files[ownership],
+    ordered(block, "r.signature::regprocedure AS fn FROM pg_temp.v036_functions",
+            "IF v_fn.worker_owned AND v_fn.is_definer THEN",
+            "GRANT EXECUTE ON FUNCTION %s TO setjoin_owner", "REVOKE ALL ON FUNCTION %s FROM setjoin_owner",
+            "SELECT r.signature INTO v_bad", "cardinality(p.proconfig) IS DISTINCT FROM",
+            "bool_and(g.grantor = p.proowner AND g.privilege_type = 'EXECUTE' AND NOT g.is_grantable)",
+            "array_agg(g.grantee ORDER BY g.grantee) = ARRAY(",
+            "('setjoin_app'::regrole::oid, r.app_entry)", "('setjoin_worker'::regrole::oid, r.worker_entry)",
+            "('setjoin_owner'::regrole::oid, r.worker_owned AND r.is_definer)",
+            "FROM pg_catalog.aclexplode(p.proacl) g) IS NOT TRUE", "DROP TABLE pg_temp.v036_functions")
+    inspection = between(block, "SELECT r.signature INTO v_bad FROM pg_temp.v036_functions r",
+                         "ORDER BY r.signature LIMIT 1")
+    require(" ".join(inspection.split()) in " ".join(files[ownership].split()),
+            "operator function privilege inspection differs")
+    values = between(ddl, "CREATE TEMP TABLE v036_functions ON COMMIT DROP AS\n  SELECT * FROM (VALUES\n",
+                     "\n  ) AS expected(signature,")
+    require(values in local and values in files[ownership] and "WHERE version = 36" in files[ownership],
             "late-bound operator matrix differs")
     require("WHERE version = 36" in files[provision], "unguarded V036 repair")
     names = re.findall(r"^    \('public\.(\w+)\(", values, re.M)
@@ -138,9 +196,18 @@ def check(files):
                       "jmap_mailbox_set_create(bigint,jsonb)", "jmap_mailbox_set_update(bigint,jsonb)",
                       "jmap_mailbox_set_destroy(bigint,bigint[])",
                       "jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)",
-                      "jmap_calendar_event_set_update(bigint,jsonb)"):
-        require(f"('public.{signature}'::regprocedure, true, true, false, false, false, NULL)" in values,
+                      "jmap_calendar_event_set_update(bigint,jsonb)",
+                      "jmap_contact_query(bigint,jsonb,jsonb,integer,integer)"):
+        require(f"('public.{signature}', true, true, false, false, false, NULL)" in values,
                 f"{signature} must remain an app and worker invoker")
+    ordered(installed["jmap_contact_query"][0], "ab.mailbox_id = $1",
+            "c.display_name ASC, c.id ASC", "WHERE %s ORDER BY %s LIMIT %s OFFSET %s",
+            "v_where, v_order, p_limit, p_position", "USING p_mailbox_id")
+    definers = re.findall(r"'public\.(\w+)\([^']*\)', (?:true|false), true, true, true,", values)
+    require(sorted(definers) == sorted(["blob_live_catalog", "drive_bound_chunk_size_matches",
+            "guest_set_status", "imap_batch_copy", "meeting_join_request_create",
+            "meeting_join_request_poll", "meeting_local_capture_lease_expire", "meeting_participant_event"]),
+            "unexpected worker definer inventory")
     ordered(installed["jmap_mailbox_parent_valid"][0], "STABLE SECURITY INVOKER",
             "v_max_depth CONSTANT INT := 64", "t.id <> ALL(a.visited)",
             "FROM ancestors WHERE parent_id IS NULL", "FROM subtree WHERE depth > v_max_depth")
@@ -154,43 +221,46 @@ def check(files):
     require("color = CASE WHEN v_patch ? 'color' THEN v_patch->>'color' ELSE ce.color END"
             in installed["jmap_calendar_event_set_update"][0], "event color clear lost")
     for name in ("smtp_submission_plan", "smtp_submission_reserve", "smtp_submission_assert_target"):
-        require(re.search(rf"'public\.{name}\([^']+\)'::regprocedure, false, true, true, false, true, NULL", values),
+        require(re.search(rf"'public\.{name}\([^']+\)', false, true, true, false, true, NULL", values),
                 f"{name} must be a UTC worker-only invoker")
     for name in ("smtp_submission_send", "smtp_submit_resolved"):
-        require(re.search(rf"'public\.{name}\([^']+\)'::regprocedure, false, true, true, false, false, "
+        require(re.search(rf"'public\.{name}\([^']+\)', false, true, true, false, false, "
                           r"'app\.smtp_submission_phase=dispatch'", values), f"{name} dispatch lost")
         require("public.smtp_submission_reserve(" in installed[name][0], f"{name} must reserve first")
     for name in ("mail_deliver_attributed_v3", "deliver_internal_v3", "mail_vacation_reply",
                  "rust_smtp_inbound_security_v2", "smtp_inbound_deliver_v2"):
-        require(re.search(rf"'public\.{name}\([^']+\)'::regprocedure, false, true, true, false,", values),
+        require(re.search(rf"'public\.{name}\([^']+\)', false, true, true, false,", values),
                 f"{name} must stay a worker-owned private invoker")
     for name in ("smtp_outbound_claim", "smtp_outbound_progress", "smtp_outbound_settle", "smtp_outbound_recover"):
-        require(re.search(rf"'public\.{name}\([^']+\)'::regprocedure, false, true, true, false,", values),
+        require(re.search(rf"'public\.{name}\([^']+\)', false, true, true, false,", values),
                 f"{name} must stay a worker-owned private invoker")
         require("pg_catalog.set_config('synchronous_commit', 'on', true)" in installed[name][0],
                 f"{name} must request durable outer commit")
     for name in ("startup_recovery", "rust_mailsec_queue_retry", "rust_mailsec_queue_bounce"):
-        require(re.search(rf"'public\.{name}\([^']*\)'::regprocedure, false, true, false, false,", values),
+        require(re.search(rf"'public\.{name}\([^']*\)', false, true, false, false,", values),
                 f"{name} requires worker execution")
     require("q.status IN ('pending','sending','delivered','uncertain') OR q.attempt_count > 0"
             in installed["rule_replay_eligible"][0], "legacy uncertain handoff lost")
     require("WHEN 'uncertain' THEN 'dead'" in ddl, "jobs view hides uncertain deliveries")
-    require("public.mail_vacation_reply(bigint,text,text)'::regprocedure, false, true, true, false, false, "
+    require("public.mail_vacation_reply(bigint,text,text)', false, true, true, false, false, "
             "'app.smtp_vacation_creates=[]'" in values, "vacation call scope lost")
-    require("public.group_moderation_approval_decide(bigint,bigint,text,text)'::regprocedure, true, true, false, "
+    require("public.group_moderation_approval_decide(bigint,bigint,text,text)', true, true, false, "
             "false, false, 'app.smtp_moderation_replay=true'" in values, "moderation replay scope lost")
     require("CASE WHEN p_params->'p_suppress_vacation'='false'::jsonb THEN p_reverse_path END"
             in installed["deliver_internal_v3"][0], "vacation must use a checked reverse path")
     for name in ("clear_captions_if_unchanged", "finish_meeting_if_stale",
                  "meeting_mark_participant_left_if_unchanged", "calendar_subscription_refresh",
                  "blob_has_live_reference", "blob_live_catalog", "blob_gc_live_sources"):
-        require(re.search(rf"'public\.{name}\([^']*\)'::regprocedure, false, true,", values),
+        require(re.search(rf"'public\.{name}\([^']*\)', false, true,", values),
                 f"{name} must stay worker-only")
-    require("public.imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure, true, false, false, false" in values,
+    require("public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false" in values,
             "STORE must remain an app-only invoker")
-    require("public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure, true, true, true, true, true" in values,
+    require("public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true" in values,
             "COPY must remain a scoped UTC definer")
-    require("public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)'::regprocedure, true, true, true, true" in values,
+    require("GRANT EXECUTE ON FUNCTION public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[]) "
+            "TO setjoin_app, setjoin_worker, setjoin_owner;" in files["sql/reducers/imap_batch_copy.sql"],
+            "COPY reload must preserve direct owner access")
+    require("public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true" in values,
             "Drive length comparison requires a scoped definer")
 
     predicate = "ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved')"
@@ -224,6 +294,19 @@ count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
+        (loader, "$PG --single-transaction -f provision-roles.sql", "$PG -f provision-roles.sql"),
+        (deployment, "--single-transaction -f -", "-f -"),
+        (preimage, '"--file", "-", stdin=local', "stdin=local"),
+        (migration, "c.display_name ASC, c.id ASC", "c.display_name ASC"),
+        (provision, "g.grantor <> p.proowner OR g.is_grantable", "g.grantor <> p.proowner"),
+        (migration, "v_bootstrap AND p.proowner = v_owner AND g.grantee = 0", "g.grantee = 0"),
+        (ownership, "AND NOT g.is_grantable)", ")"),
+        (ownership, "r.worker_owned AND r.is_definer", "r.is_definer OR r.worker_owned"),
+        (ownership, "jmap_contact_query(bigint,jsonb,jsonb,integer,integer)', true, true",
+                    "jmap_contact_query(bigint,jsonb,jsonb,integer,integer)', true, false"),
+        (ownership, "count(DISTINCT c.oid) = 2", "count(*) = 2"),
+        (provision, "s.is_called::integer >", "1 >"),
+        (ownership, "a.attname = 'id'", "a.attname <> 'id'"),
         (provision, '"app.smtp_vacation_creates"\nTO setjoin_owner;',
                     '"app.smtp_vacation_creates"\nTO setjoin_worker;'),
         (migration, "ON DELETE RESTRICT", "ON DELETE CASCADE"),
@@ -232,8 +315,8 @@ if sys.argv[1:]:
         (provision, "pg_catalog.aclexplode(a.attacl)", "pg_catalog.aclexplode(c.relacl)"),
         (migration, "s.id = v_sub.id AND s.user_id = v_sub.user_id", "s.id = v_sub.id"),
         (migration, "SMTP submission routing changed", "stale reducer"),
-        (provision, "imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure, true, false",
-                    "imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure, true, true"),
+        (provision, "imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false",
+                    "imap_store_deleted(bigint,bigint,bigint[],boolean)', true, true"),
         (ownership, "app.smtp_submission_phase=dispatch", "app.smtp_submission_phase="),
         (ownership, "app.smtp_vacation_creates=[]", "app.smtp_vacation_creates=null"),
         (ownership, "app.smtp_moderation_replay=true", "app.smtp_moderation_replay=false"),

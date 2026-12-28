@@ -85,7 +85,8 @@ a missing role. After a failed restore, start again on an empty target.
    `SELECT system_identifier FROM pg_control_system();`; they must differ.
 2. As the [matched bootstrap administrator](#match-the-bootstrap-role),
    run the complete [role provisioning
-   script](../../scripts/provision-roles.sql) in the empty target database.
+   script](../../scripts/provision-roles.sql) in the empty target database
+   with `psql -X -v ON_ERROR_STOP=1 --single-transaction -f scripts/provision-roles.sql`.
    Its default grants cover extensions created during restore. Configure
    separate target logins for `setjoin_owner`, `setjoin_worker` and
    `setjoin_app`. Assign the database to `setjoin_owner`.

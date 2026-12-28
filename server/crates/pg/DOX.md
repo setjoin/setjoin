@@ -42,10 +42,15 @@ settings with SQLSTATE `42501`.
 The transient schema CREATE grant for ARCH-018 repair ends before the
 database-local pass. That pass brackets each new transfer, including the
 antiphish materialized view, and reapplies the [V036 matrix](../../../sql/DOX.md#mail-integrity-and-upgrade-v036)
-after the broad grants. Source inspection tolerates grant drift before repair.
-Target verification checks both queue heaps and their sequence, explicit
-app and worker EXECUTE rights, definer ownership, UTC and the function-local
-SMTP dispatch, vacation and moderation replay settings.
+after the broad grants. The owner pass checks for unexpected grantees,
+grant options and PUBLIC execution before those grants. A failed repair
+rolls back the whole pass. Source inspection permits repair of ordinary
+app and worker grants. Target verification compares all direct EXECUTE
+grants, including the eight worker definers' explicit `setjoin_owner`
+grants. It checks definer ownership, search path, UTC and the function-local
+SMTP dispatch, vacation and moderation replay settings. Both queue ID
+defaults must use the same permanent, non-cycling sequence owned by the
+cold queue. The next value must exceed the highest ID in either heap.
 The checkpoint table must retain worker-only grants, forced RLS, zero
 policies and a restrictive FK. Extra table or column grantees and disabled,
 conditional, column-limited or misdirected queue guards block admission.

@@ -178,7 +178,7 @@ def load_owned_catalog(
             check=True,
         )
 
-    load(stdin=local)
+    load("--single-transaction", "--file", "-", stdin=local)
     for _, filename in catalog:
         load("--single-transaction", "--file", str(MIGRATIONS / filename))
     if mail_predecessor:
@@ -198,7 +198,7 @@ def load_owned_catalog(
     if v005_identity and catalog[-1][0] == 5:
         identity.bootstrap(dsn)
     # Reproduce the fresh install grant phase before the full reducer replay.
-    load(stdin=local)
+    load("--single-transaction", "--file", "-", stdin=local)
     target = urllib.parse.urlsplit(clean_dsn(dsn))
     subprocess.run(
         ["bash", str(ROOT / "scripts/reload-reducers.sh")],
@@ -240,7 +240,7 @@ def load_owned_catalog(
     if v004_adapters:
         load("--single-transaction", "--file", str(adapters.PREDECESSOR))
     restore_predecessor(identity.PREDECESSOR, v005_identity)
-    load(stdin=local)
+    load("--single-transaction", "--file", "-", stdin=local)
     if v006_retention:
         # Restore V006 grants after the current worker-only provisioning pass.
         load("--single-transaction", "--file", str(retention.PREDECESSOR))

@@ -12,6 +12,8 @@
 --
 -- Operator runbook: docs/guides/NATIVE_RLS_FLIP_RUNBOOK.md (plain-language
 -- steps + footgun checklist for a customer sysadmin doing the DSN switch).
+-- Keep each invocation inside the caller's transaction. A standalone psql
+-- invocation must use -X -v ON_ERROR_STOP=1 --single-transaction -f.
 --
 -- 🔒 RUNTIME ROLE BOUNDARY. The gateway's tenant-facing runtime connects ONLY as
 -- setjoin_app. It must NEVER connect as setjoin_owner and must NEVER `SET ROLE` to
@@ -151,6 +153,214 @@ TO setjoin_owner;
 -- additionally constrained by RLS policies at the flip, setjoin_worker is not.
 -- In the test cluster `mail` (the table owner) issues these; in production
 -- setjoin_owner issues them.
+
+-- V036 role inputs. Resolve signatures only after the ledger is present.
+-- Inspect the old ACL before CREATE OR REPLACE or blanket grants can hide it.
+-- Keep these inputs in the caller's transaction for the final repair.
+DO $v036_inputs$
+DECLARE
+  v_owner oid;
+  v_bootstrap boolean := false;
+  v_bad text;
+BEGIN
+  IF pg_catalog.to_regclass('public.schema_migrations') IS NULL THEN
+    RETURN;
+  END IF;
+  IF NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 35) THEN
+    RETURN;
+  END IF;
+  SELECT relowner INTO STRICT v_owner FROM pg_catalog.pg_class
+   WHERE oid = pg_catalog.to_regclass('public.schema_migrations');
+  CREATE TEMP TABLE v036_functions ON COMMIT DROP AS
+  SELECT * FROM (VALUES
+    ('public.blob_has_live_reference(text)', false, true, true, false, false, NULL),
+    ('public.blob_live_catalog()', false, true, true, true, false, NULL),
+    ('public.blob_gc_live_sources(text)', false, true, true, false, false, NULL),
+    ('public.calendar_subscription_refresh(bigint,bigint,jsonb)', false, true, false, false, false, NULL),
+    ('public.calendar_subscription_create(bigint,bigint,text,text)', true, true, false, false, false, NULL),
+    ('public.calendar_subscription_delete(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.clear_captions_if_unchanged(bigint,uuid,text)', false, true, false, false, false, NULL),
+    ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true, false, false, false, NULL),
+    ('public.finish_meeting_if_stale(bigint,uuid,integer)', false, true, false, false, false, NULL),
+    ('public.group_moderation_approval_decide(bigint,bigint,text,text)', true, true, false, false, false, 'app.smtp_moderation_replay=true'),
+    ('public.guest_set_status(bigint,bigint,text,timestamptz)', true, true, true, true, false, NULL),
+    ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true, NULL),
+    ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false, false, NULL),
+    ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)', true, true, false, false, true, NULL),
+    ('public.jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_calendar_event_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_email_read_state(bigint)', true, true, false, false, false, NULL),
+    ('public.jmap_email_set_snooze(bigint,bigint,timestamptz)', true, true, false, false, false, NULL),
+    ('public.jmap_email_get(bigint,bigint[],text[])', true, true, false, false, false, NULL),
+    ('public.jmap_email_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_email_changes(bigint,text,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_email_query_deleted(bigint,integer,integer)', true, true, false, false, true, NULL),
+    ('public.jmap_email_recover(bigint,bigint[])', true, true, false, false, false, NULL),
+    ('public.jmap_email_purge(bigint,bigint[],boolean)', true, true, false, false, false, NULL),
+    ('public.purge_deleted_messages()', false, true, false, false, false, NULL),
+    ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_set_create(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_set_destroy(bigint,bigint[])', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_task_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_thread_get(bigint,text[])', true, true, false, false, false, NULL),
+    ('public.jmap_thread_changes(bigint,text)', true, true, false, false, false, NULL),
+    ('public.jmap_search_snippet_get(bigint,jsonb,bigint[])', true, true, false, false, false, NULL),
+    ('public.mail_attachment_readable(text,bigint,bigint)', false, true, true, false, false, NULL),
+    ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)', false, true, true, false, false, NULL),
+    ('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)', false, true, true, false, false, NULL),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text)', true, true, true, false, false, NULL),
+    ('public.mail_submit_identity(bigint,bigint,text,text,boolean)', false, true, true, false, false, NULL),
+    ('public.mail_vacation_reply(bigint,text,text)', false, true, true, false, false, 'app.smtp_vacation_creates=[]'),
+    ('public.meeting_activity_lock(bigint,boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_breakout_open(bigint,bigint,integer,text[],boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_breakout_assign(bigint,bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_breakout_close(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_breakout_join(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_lock(bigint,bigint,boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_set_guest_allowed(bigint,bigint,boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_captions_set(bigint,bigint,boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_set_role(bigint,bigint,text,text)', true, true, false, false, false, NULL),
+    ('public.meeting_kick(bigint,bigint,text)', true, true, false, false, false, NULL),
+    ('public.meeting_end_transition(bigint,bigint,timestamptz)', true, true, false, false, false, NULL),
+    ('public.meeting_end(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_join(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_join_request_create(text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.meeting_join_request_poll(text,bigint,text)', true, true, true, true, false, NULL),
+    ('public.meeting_admit(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_deny(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_requests_expire()', true, true, false, false, false, NULL),
+    ('public._meeting_local_lease_lock(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_local_capture_lease_acquire(bigint,bigint,text,jsonb,jsonb,integer)', true, true, false, false, false, NULL),
+    ('public.meeting_local_capture_lease_heartbeat(bigint,bigint,bigint,bigint,bigint,text,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_local_capture_lease_expire(integer)', true, true, true, true, false, NULL),
+    ('public.meeting_mark_participant_left_if_unchanged(bigint,text,text)', false, true, false, false, false, NULL),
+    ('public.meeting_participant_event(uuid,text,text,timestamptz)', true, true, true, true, false, NULL),
+    ('public._meeting_presentation_lock(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_presentation_prepare(bigint,bigint,bigint,bigint,text)', true, true, false, false, false, NULL),
+    ('public.meeting_recording_start(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_recording_bind_egress(bigint,text,text,boolean,text)', true, true, false, false, false, NULL),
+    ('public.meeting_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_semantic_recording_start(bigint,bigint,text,jsonb)', true, true, false, false, false, NULL),
+    ('public.meeting_semantic_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.get_queue_summary(text)', true, true, false, false, false, NULL),
+    ('public.list_queue(text,text,integer,integer)', true, true, false, false, false, NULL),
+    ('public.enforce_retention(integer)', false, true, true, false, false, NULL),
+    ('public.rule_replay_eligible(bigint,bigint,timestamptz,boolean,timestamptz,boolean,boolean)', true, true, false, false, false, NULL),
+    ('public.rust_mailsec_queue_retry(bigint)', false, true, false, false, false, NULL),
+    ('public.rust_mailsec_queue_bounce(bigint)', false, true, false, false, false, NULL),
+    ('public.rust_smtp_inbound_security_v2(jsonb,text,text,boolean,text)', false, true, true, false, false, NULL),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)', true, true, false, false, true, NULL),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)', false, true, true, false, true, NULL),
+    ('public.deliver_internal_v3(jsonb,text,bigint,text)', false, true, true, false, false, NULL),
+    ('public.deliver_internal_v2(jsonb,text)', false, true, true, false, false, NULL),
+    ('public.smtp_inbound_deliver_v2(jsonb,text,text)', false, true, true, false, false, NULL),
+    ('public.smtp_outbound_claim(bigint,bigint,integer,text)', false, true, true, false, false, NULL),
+    ('public.smtp_outbound_progress(bigint,bigint,integer,text,text,integer,text)', false, true, true, false, false, NULL),
+    ('public.smtp_outbound_settle(bigint,bigint,integer,text,boolean[],text,text)', false, true, true, false, false, NULL),
+    ('public.smtp_outbound_recover(bigint,bigint,integer,text)', false, true, true, false, false, NULL),
+    ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)', false, true, true, false, true, NULL),
+    ('public.smtp_submission_assert_target(bigint,bigint)', false, true, true, false, true, NULL),
+    ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)', false, true, true, false, true, NULL),
+    ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)', false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
+    ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)', false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
+    ('public.startup_recovery()', false, true, false, false, false, NULL),
+    ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)', true, true, false, false, false, NULL),
+    ('public.trg_outbound_queue_status_guard()', true, true, false, false, false, NULL)
+  ) AS expected(signature, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting);
+
+  IF EXISTS (SELECT FROM public.schema_migrations WHERE version = 36) THEN
+    -- A stale runtime data grant can be narrowed. Unrelated readers,
+    -- delegation and administrative rights need an operator decision.
+    IF EXISTS (
+      SELECT FROM pg_catalog.pg_class c
+        CROSS JOIN LATERAL (
+          SELECT * FROM pg_catalog.aclexplode(c.relacl)
+          UNION ALL
+          SELECT g.* FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) g
+           WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+        ) g
+       WHERE c.oid = pg_catalog.to_regclass('public.smtp_outbound_claims')
+         AND (g.grantor <> c.relowner OR g.is_grantable OR
+              (g.grantee <> c.relowner AND
+                (g.grantee NOT IN ('setjoin_worker'::regrole, 'setjoin_app'::regrole)
+                 OR g.privilege_type NOT IN ('SELECT','INSERT','UPDATE','DELETE'))))
+    ) THEN
+      RAISE EXCEPTION 'V036 requires private durable claims and complete outbound guards';
+    END IF;
+
+    -- V036 queue defaults and sequence. Both IDs must use exactly this sequence.
+    IF NOT EXISTS (
+      SELECT FROM pg_catalog.pg_class seq
+        JOIN pg_catalog.pg_sequence meta ON meta.seqrelid = seq.oid
+        JOIN pg_catalog.pg_class ledger ON ledger.oid = pg_catalog.to_regclass('public.schema_migrations')
+       WHERE seq.oid = pg_catalog.to_regclass('public.outbound_queue_id_seq')
+         AND seq.relkind = 'S' AND seq.relpersistence = 'p' AND seq.relowner = ledger.relowner
+         AND meta.seqtypid = 'bigint'::regtype AND meta.seqincrement = 1 AND meta.seqcache = 1
+         AND NOT meta.seqcycle AND meta.seqmin = 1
+         AND pg_catalog.pg_get_serial_sequence('public.outbound_queue','id')::regclass = seq.oid
+         AND (SELECT count(DISTINCT c.oid) = 2
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'id'
+                JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+                JOIN pg_catalog.pg_constraint k ON k.conrelid = c.oid AND k.contype = 'p'
+                  AND k.conkey = ARRAY[a.attnum]
+               WHERE c.oid IN (pg_catalog.to_regclass('public.outbound_queue'),
+                               pg_catalog.to_regclass('public.outbound_queue_hot'))
+                 AND c.relkind = 'r' AND c.relpersistence = 'p' AND c.relowner = ledger.relowner
+                 AND NOT c.relrowsecurity AND NOT c.relispartition
+                 AND NOT a.attisdropped AND a.atttypid = 'bigint'::regtype
+                 AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', seq.oid::regclass))
+         -- V001 supplies all three relations. Reading a sequence never consumes an ID.
+         AND EXISTS (
+           SELECT FROM public.outbound_queue_id_seq s
+            WHERE s.last_value::numeric + s.is_called::integer <= meta.seqmax
+              AND s.last_value::numeric + s.is_called::integer >
+                  greatest(0, (SELECT max(id) FROM public.outbound_queue_hot),
+                              (SELECT max(id) FROM public.outbound_queue))
+         )
+         AND NOT EXISTS (SELECT FROM public.outbound_queue_hot h JOIN public.outbound_queue q USING (id))
+    ) THEN
+      RAISE EXCEPTION 'V036 requires persistent queues, matching defaults and an available outbound ID';
+    END IF;
+    -- End V036 queue defaults and sequence.
+  END IF;
+
+  -- V023 created two invokers with PostgreSQL's default PUBLIC execution.
+  -- Only a pristine installer can still have that first-load ACL. The
+  -- application and worker grants are repaired separately after replacement.
+  IF NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 36)
+     AND current_user = session_user AND v_owner = current_user::regrole
+     AND EXISTS (SELECT FROM pg_catalog.pg_roles WHERE oid = v_owner AND rolsuper) THEN
+    v_bootstrap := NOT EXISTS (SELECT FROM public.users);
+  END IF;
+  -- Before the initial V035 handover, replay also creates reducers without
+  -- an earlier ACL. The bootstrap role is the only creator in that fixture.
+  SELECT r.signature INTO v_bad
+    FROM pg_temp.v036_functions r
+    JOIN pg_catalog.pg_proc p ON p.oid = pg_catalog.to_regprocedure(r.signature)
+    CROSS JOIN LATERAL pg_catalog.aclexplode(
+      COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) g
+   WHERE p.proowner NOT IN (v_owner, 'setjoin_worker'::regrole)
+      OR g.grantor <> p.proowner OR g.is_grantable OR g.privilege_type <> 'EXECUTE'
+      OR NOT (
+        g.grantee IN (p.proowner, 'setjoin_app'::regrole, 'setjoin_worker'::regrole)
+        OR (r.worker_owned AND r.is_definer AND g.grantee = 'setjoin_owner'::regrole)
+        OR (v_bootstrap AND p.proowner = v_owner AND g.grantee = 0)
+      )
+   ORDER BY r.signature LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'V036 unexpected owner, settings or privileges for %', v_bad;
+  END IF;
+  IF NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 36) THEN
+    DROP TABLE pg_temp.v036_functions;
+  END IF;
+END;
+$v036_inputs$;
+-- End V036 role inputs.
 
 GRANT USAGE ON SCHEMA public TO setjoin_app, setjoin_worker;
 
@@ -1497,7 +1707,7 @@ $v035_acl$;
 DO $v036_acl$
 DECLARE
   v_fn record;
-  v_owner oid;
+  v_bad text;
   v_missing_settings text;
 BEGIN
   IF pg_catalog.to_regclass('public.schema_migrations') IS NULL THEN
@@ -1516,8 +1726,6 @@ BEGIN
     RAISE EXCEPTION 'V036 requires cluster GRANT SET ON PARAMETER % TO setjoin_owner before schema apply or repair',
       v_missing_settings USING ERRCODE = '42501';
   END IF;
-  SELECT relowner INTO STRICT v_owner FROM pg_catalog.pg_class
-    WHERE oid = 'public.schema_migrations'::regclass;
   -- V036 outbound delivery checkpoints. The owner alone controls DDL.
   -- Clear column privileges too, so a partial grant cannot expose tokens.
   REVOKE ALL ON TABLE public.smtp_outbound_claims FROM PUBLIC, setjoin_app, setjoin_worker;
@@ -1584,104 +1792,9 @@ BEGIN
   -- V036 function matrix. Preserve INVOKER owners and caller grants
   -- independently. In particular STORE must remain app-only, while COPY
   -- is a scoped worker-owned DEFINER. Never grant all worker helpers to app.
-  FOR v_fn IN SELECT * FROM (VALUES
-    ('public.blob_has_live_reference(text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.blob_live_catalog()'::regprocedure, false, true, true, true, false, NULL),
-    ('public.blob_gc_live_sources(text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.calendar_subscription_refresh(bigint,bigint,jsonb)'::regprocedure, false, true, false, false, false, NULL),
-    ('public.calendar_subscription_create(bigint,bigint,text,text)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.calendar_subscription_delete(bigint,bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.clear_captions_if_unchanged(bigint,uuid,text)'::regprocedure, false, true, false, false, false, NULL),
-    ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)'::regprocedure, true, true, true, true, false, NULL),
-    ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.finish_meeting_if_stale(bigint,uuid,integer)'::regprocedure, false, true, false, false, false, NULL),
-    ('public.group_moderation_approval_decide(bigint,bigint,text,text)'::regprocedure, true, true, false, false, false, 'app.smtp_moderation_replay=true'),
-    ('public.guest_set_status(bigint,bigint,text,timestamptz)'::regprocedure, true, true, true, true, false, NULL),
-    ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure, true, true, true, true, true, NULL),
-    ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure, true, false, false, false, false, NULL),
-    ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure, true, true, false, false, true, NULL),
-    ('public.jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_email_read_state(bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_email_set_snooze(bigint,bigint,timestamptz)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_email_get(bigint,bigint[],text[])'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_email_query(bigint,jsonb,jsonb,integer,integer)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_email_changes(bigint,text,integer)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_email_query_deleted(bigint,integer,integer)'::regprocedure, true, true, false, false, true, NULL),
-    ('public.jmap_email_recover(bigint,bigint[])'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_email_purge(bigint,bigint[],boolean)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.purge_deleted_messages()'::regprocedure, false, true, false, false, false, NULL),
-    ('public.jmap_entity_changes(bigint,text,text,integer)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_mailbox_set_create(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_mailbox_set_destroy(bigint,bigint[])'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_mailbox_set_update(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_task_set_update(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_thread_get(bigint,text[])'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_thread_changes(bigint,text)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.jmap_search_snippet_get(bigint,jsonb,bigint[])'::regprocedure, true, true, false, false, false, NULL),
-    ('public.mail_attachment_readable(text,bigint,bigint)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.mail_external_approval_decide(bigint,bigint,text,text)'::regprocedure, true, true, true, false, false, NULL),
-    ('public.mail_submit_identity(bigint,bigint,text,text,boolean)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.mail_vacation_reply(bigint,text,text)'::regprocedure, false, true, true, false, false, 'app.smtp_vacation_creates=[]'),
-    ('public.meeting_activity_lock(bigint,boolean)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_breakout_open(bigint,bigint,integer,text[],boolean)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_breakout_assign(bigint,bigint,bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_breakout_close(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_breakout_join(bigint,bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_lock(bigint,bigint,boolean)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_set_guest_allowed(bigint,bigint,boolean)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_captions_set(bigint,bigint,boolean)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_set_role(bigint,bigint,text,text)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_kick(bigint,bigint,text)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_end_transition(bigint,bigint,timestamptz)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_end(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_join(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_join_request_create(text,text,bigint)'::regprocedure, true, true, true, true, false, NULL),
-    ('public.meeting_join_request_poll(text,bigint,text)'::regprocedure, true, true, true, true, false, NULL),
-    ('public.meeting_admit(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_deny(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_requests_expire()'::regprocedure, true, true, false, false, false, NULL),
-    ('public._meeting_local_lease_lock(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_local_capture_lease_acquire(bigint,bigint,text,jsonb,jsonb,integer)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_local_capture_lease_heartbeat(bigint,bigint,bigint,bigint,bigint,text,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_local_capture_lease_expire(integer)'::regprocedure, true, true, true, true, false, NULL),
-    ('public.meeting_mark_participant_left_if_unchanged(bigint,text,text)'::regprocedure, false, true, false, false, false, NULL),
-    ('public.meeting_participant_event(uuid,text,text,timestamptz)'::regprocedure, true, true, true, true, false, NULL),
-    ('public._meeting_presentation_lock(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_presentation_prepare(bigint,bigint,bigint,bigint,text)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_recording_start(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_recording_bind_egress(bigint,text,text,boolean,text)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_recording_stop(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_semantic_recording_start(bigint,bigint,text,jsonb)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.meeting_semantic_recording_stop(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.get_queue_summary(text)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.list_queue(text,text,integer,integer)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.enforce_retention(integer)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.rule_replay_eligible(bigint,bigint,timestamptz,boolean,timestamptz,boolean,boolean)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.rust_mailsec_queue_retry(bigint)'::regprocedure, false, true, false, false, false, NULL),
-    ('public.rust_mailsec_queue_bounce(bigint)'::regprocedure, false, true, false, false, false, NULL),
-    ('public.rust_smtp_inbound_security_v2(jsonb,text,text,boolean,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)'::regprocedure, true, true, false, false, true, NULL),
-    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)'::regprocedure, false, true, true, false, true, NULL),
-    ('public.deliver_internal_v3(jsonb,text,bigint,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.deliver_internal_v2(jsonb,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.smtp_inbound_deliver_v2(jsonb,text,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.smtp_outbound_claim(bigint,bigint,integer,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.smtp_outbound_progress(bigint,bigint,integer,text,text,integer,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.smtp_outbound_settle(bigint,bigint,integer,text,boolean[],text,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.smtp_outbound_recover(bigint,bigint,integer,text)'::regprocedure, false, true, true, false, false, NULL),
-    ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)'::regprocedure, false, true, true, false, true, NULL),
-    ('public.smtp_submission_assert_target(bigint,bigint)'::regprocedure, false, true, true, false, true, NULL),
-    ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)'::regprocedure, false, true, true, false, true, NULL),
-    ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)'::regprocedure, false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
-    ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)'::regprocedure, false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
-    ('public.startup_recovery()'::regprocedure, false, true, false, false, false, NULL),
-    ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)'::regprocedure, true, true, false, false, false, NULL),
-    ('public.trg_outbound_queue_status_guard()'::regprocedure, true, true, false, false, false, NULL)
-  ) AS expected(fn, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting) LOOP
+  FOR v_fn IN
+    SELECT r.*, r.signature::regprocedure AS fn FROM pg_temp.v036_functions r
+  LOOP
     IF v_fn.worker_owned AND EXISTS (
       SELECT FROM pg_catalog.pg_proc p WHERE p.oid = v_fn.fn AND p.proowner <> 'setjoin_worker'::regrole
     ) THEN
@@ -1717,30 +1830,41 @@ BEGIN
     END IF;
     IF v_fn.worker_owned AND v_fn.is_definer THEN
       EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_owner', v_fn.fn);
-    ELSIF v_fn.worker_owned AND NOT v_fn.app_entry THEN
+    ELSIF v_fn.worker_owned THEN
       EXECUTE format('REVOKE ALL ON FUNCTION %s FROM setjoin_owner', v_fn.fn);
     END IF;
-    IF NOT EXISTS (
-      SELECT FROM pg_catalog.pg_proc p
-       WHERE p.oid = v_fn.fn AND p.prosecdef = v_fn.is_definer
-         AND p.proowner = CASE WHEN v_fn.worker_owned THEN 'setjoin_worker'::regrole
-                               ELSE v_owner END
-         AND 'search_path=pg_catalog, public, pg_temp' = ANY(p.proconfig)
-         AND (NOT v_fn.utc OR EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) = 'timezone=utc'))
-         AND (v_fn.local_setting IS NULL OR v_fn.local_setting = ANY(p.proconfig))
-         AND NOT pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')
-         AND pg_catalog.has_function_privilege('setjoin_app', p.oid, 'EXECUTE') = v_fn.app_entry
-         AND pg_catalog.has_function_privilege('setjoin_worker', p.oid, 'EXECUTE') = v_fn.worker_entry
-         AND (v_fn.app_entry OR v_fn.is_definer OR NOT EXISTS (
-           SELECT FROM pg_catalog.aclexplode(p.proacl) g
-            WHERE g.grantee <> p.proowner
-              AND (g.grantee <> 'setjoin_worker'::regrole OR g.is_grantable)
-         ))
-         AND NOT EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) LIKE 'synchronous_commit=%')
-    ) THEN
-      RAISE EXCEPTION 'V036 unexpected owner, settings or privileges for %', v_fn.fn;
-    END IF;
   END LOOP;
+  SELECT r.signature INTO v_bad FROM pg_temp.v036_functions r
+  LEFT JOIN pg_catalog.pg_proc p ON p.oid = pg_catalog.to_regprocedure(r.signature)
+  WHERE p.oid IS NULL OR p.prosecdef <> r.is_definer
+     OR p.proowner IS DISTINCT FROM CASE WHEN r.worker_owned THEN 'setjoin_worker'::regrole::oid
+          ELSE (SELECT relowner FROM pg_catalog.pg_class
+                 WHERE oid = pg_catalog.to_regclass('public.schema_migrations')) END
+     OR ('search_path=pg_catalog, public, pg_temp' = ANY(p.proconfig)) IS NOT TRUE
+     OR (r.utc AND NOT EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) = 'timezone=utc'))
+     OR (r.local_setting IS NOT NULL AND (r.local_setting = ANY(p.proconfig)) IS NOT TRUE)
+     OR cardinality(p.proconfig) IS DISTINCT FROM 1 + r.utc::integer + (r.local_setting IS NOT NULL)::integer
+     OR pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')
+     OR pg_catalog.has_function_privilege('setjoin_app', p.oid, 'EXECUTE') <> r.app_entry
+     OR pg_catalog.has_function_privilege('setjoin_worker', p.oid, 'EXECUTE') <> r.worker_entry
+     -- Effective privileges alone cannot prove the explicit setjoin_owner
+     -- grant on a worker definer because that role inherits setjoin_worker.
+     OR (SELECT bool_and(g.grantor = p.proowner AND g.privilege_type = 'EXECUTE' AND NOT g.is_grantable)
+                AND array_agg(g.grantee ORDER BY g.grantee) = ARRAY(
+                  SELECT DISTINCT allowed.grantee FROM (VALUES
+                    (p.proowner, true),
+                    ('setjoin_app'::regrole::oid, r.app_entry),
+                    ('setjoin_worker'::regrole::oid, r.worker_entry),
+                    ('setjoin_owner'::regrole::oid, r.worker_owned AND r.is_definer)
+                  ) AS allowed(grantee, admitted)
+                  WHERE allowed.admitted ORDER BY allowed.grantee
+                )
+           FROM pg_catalog.aclexplode(p.proacl) g) IS NOT TRUE
+  ORDER BY r.signature LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'V036 unexpected owner, settings or privileges for %', v_bad;
+  END IF;
+  DROP TABLE pg_temp.v036_functions;
   IF pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE')
      OR pg_catalog.has_schema_privilege('setjoin_app','public','CREATE') THEN
     RAISE EXCEPTION 'V036 unexpected runtime schema privilege';

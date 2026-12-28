@@ -276,4 +276,4 @@ $$;
 
 ALTER FUNCTION public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[]) OWNER TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[]) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[]) TO setjoin_app, setjoin_worker;
+GRANT EXECUTE ON FUNCTION public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[]) TO setjoin_app, setjoin_worker, setjoin_owner;

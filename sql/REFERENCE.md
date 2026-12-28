@@ -610,6 +610,12 @@ runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
    Deploy compatible SMTP, IMAP and cleanup workers together. Verify protected
    heads, durable commit settings, both persistent queue heaps, the shared
    sequence and object availability before resuming producers and delivery.
+   Each ID default must be exactly one `nextval` of the permanent sequence
+   owned by `outbound_queue.id`. Keep increment and cache at one and cycling
+   off. If `is_called` is false, `last_value` is the next ID. Otherwise add
+   one. It must exceed both queues' maximum ID and fit the sequence bounds.
+   Provisioning checks those conditions without advancing the sequence.
+   Reconcile rows and restored sequence metadata before retrying any rejection.
    Resume destructive GC last. Repair forward after a failed upgrade and
    retain logged storage.
 

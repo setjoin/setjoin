@@ -146,12 +146,37 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
        -- V036 grant verification uses late binding for pre-upgrade inspection.
        NOT $1::boolean OR NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 36)
        OR (
-           (SELECT count(*) = 3 FROM pg_catalog.pg_class c
-             WHERE c.relpersistence = 'p' AND (
-                 (c.relkind = 'r' AND c.oid IN (pg_catalog.to_regclass('public.outbound_queue'),
-                                                pg_catalog.to_regclass('public.outbound_queue_hot')))
-              OR (c.relkind = 'S' AND c.oid = pg_catalog.to_regclass('public.outbound_queue_id_seq'))
-             ))
+           EXISTS (
+             SELECT FROM pg_catalog.pg_class seq
+               JOIN pg_catalog.pg_sequence meta ON meta.seqrelid = seq.oid
+               JOIN pg_catalog.pg_class ledger ON ledger.oid = pg_catalog.to_regclass('public.schema_migrations')
+              WHERE seq.oid = pg_catalog.to_regclass('public.outbound_queue_id_seq')
+                AND seq.relkind = 'S' AND seq.relpersistence = 'p' AND seq.relowner = ledger.relowner
+                AND meta.seqtypid = 'bigint'::regtype AND meta.seqincrement = 1 AND meta.seqcache = 1
+                AND NOT meta.seqcycle AND meta.seqmin = 1
+                AND pg_catalog.pg_get_serial_sequence('public.outbound_queue','id')::regclass = seq.oid
+                AND (SELECT count(DISTINCT c.oid) = 2
+                       FROM pg_catalog.pg_class c
+                       JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'id'
+                       JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+                       JOIN pg_catalog.pg_constraint k ON k.conrelid = c.oid AND k.contype = 'p'
+                         AND k.conkey = ARRAY[a.attnum]
+                      WHERE c.oid IN (pg_catalog.to_regclass('public.outbound_queue'),
+                                      pg_catalog.to_regclass('public.outbound_queue_hot'))
+                        AND c.relkind = 'r' AND c.relpersistence = 'p' AND c.relowner = ledger.relowner
+                        AND NOT c.relrowsecurity AND NOT c.relispartition
+                        AND NOT a.attisdropped AND a.atttypid = 'bigint'::regtype
+                        AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', seq.oid::regclass))
+                -- V001 supplies all three relations. Reading a sequence never consumes an ID.
+                AND EXISTS (
+                  SELECT FROM public.outbound_queue_id_seq s
+                   WHERE s.last_value::numeric + s.is_called::integer <= meta.seqmax
+                     AND s.last_value::numeric + s.is_called::integer >
+                         greatest(0, (SELECT max(id) FROM public.outbound_queue_hot),
+                                     (SELECT max(id) FROM public.outbound_queue))
+                )
+                AND NOT EXISTS (SELECT FROM public.outbound_queue_hot h JOIN public.outbound_queue q USING (id))
+           )
            AND (
                EXISTS (
                  SELECT FROM pg_catalog.pg_class c
@@ -223,6 +248,7 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)', true, true, false, false, true, NULL),
     ('public.jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_read_state(bigint)', true, true, false, false, false, NULL),
     ('public.jmap_email_set_snooze(bigint,bigint,timestamptz)', true, true, false, false, false, NULL),
     ('public.jmap_email_get(bigint,bigint[],text[])', true, true, false, false, false, NULL),
@@ -305,19 +331,28 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                ) AS r(signature, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting)
                LEFT JOIN pg_catalog.pg_proc p ON p.oid = pg_catalog.to_regprocedure(r.signature)
                WHERE p.oid IS NULL OR p.prosecdef <> r.is_definer
-                  OR p.proowner <> CASE WHEN r.worker_owned THEN 'setjoin_worker'::regrole
-                                        ELSE current_user::regrole END
+                  OR p.proowner IS DISTINCT FROM CASE WHEN r.worker_owned THEN 'setjoin_worker'::regrole::oid
+                       ELSE (SELECT relowner FROM pg_catalog.pg_class
+                              WHERE oid = pg_catalog.to_regclass('public.schema_migrations')) END
                   OR ('search_path=pg_catalog, public, pg_temp' = ANY(p.proconfig)) IS NOT TRUE
-                  OR (r.utc AND NOT EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg)='timezone=utc'))
+                  OR (r.utc AND NOT EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) = 'timezone=utc'))
                   OR (r.local_setting IS NOT NULL AND (r.local_setting = ANY(p.proconfig)) IS NOT TRUE)
-                  OR has_function_privilege('public', p.oid, 'EXECUTE')
-                  OR has_function_privilege('setjoin_app', p.oid, 'EXECUTE') <> r.app_entry
-                  OR has_function_privilege('setjoin_worker', p.oid, 'EXECUTE') <> r.worker_entry
-                  OR (NOT r.app_entry AND NOT r.is_definer AND EXISTS (
-                      SELECT FROM pg_catalog.aclexplode(p.proacl) g
-                       WHERE g.grantee <> p.proowner
-                         AND (g.grantee <> 'setjoin_worker'::regrole OR g.is_grantable)
-                  ))
-                  OR EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) LIKE 'synchronous_commit=%')
+                  OR cardinality(p.proconfig) IS DISTINCT FROM 1 + r.utc::integer + (r.local_setting IS NOT NULL)::integer
+                  OR pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')
+                  OR pg_catalog.has_function_privilege('setjoin_app', p.oid, 'EXECUTE') <> r.app_entry
+                  OR pg_catalog.has_function_privilege('setjoin_worker', p.oid, 'EXECUTE') <> r.worker_entry
+                  -- Effective privileges alone cannot prove the explicit setjoin_owner
+                  -- grant on a worker definer because that role inherits setjoin_worker.
+                  OR (SELECT bool_and(g.grantor = p.proowner AND g.privilege_type = 'EXECUTE' AND NOT g.is_grantable)
+                             AND array_agg(g.grantee ORDER BY g.grantee) = ARRAY(
+                               SELECT DISTINCT allowed.grantee FROM (VALUES
+                                 (p.proowner, true),
+                                 ('setjoin_app'::regrole::oid, r.app_entry),
+                                 ('setjoin_worker'::regrole::oid, r.worker_entry),
+                                 ('setjoin_owner'::regrole::oid, r.worker_owned AND r.is_definer)
+                               ) AS allowed(grantee, admitted)
+                               WHERE allowed.admitted ORDER BY allowed.grantee
+                             )
+                        FROM pg_catalog.aclexplode(p.proacl) g) IS NOT TRUE
            )
        )

@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from backup_support import clean_dsn, exclusive_database, preserve_database, sql
+from backup_support import clean_dsn, exclusive_database, pg_env, preserve_database, sql
 from direct_checks import CATALOG
 from schema_preimage import (
     LOCAL_PASS,
@@ -30,6 +30,14 @@ from schema_preimage import (
 
 COPY = "public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])"
 RESERVE = "public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)"
+CONTACT = "public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)"
+LIVE = "public.blob_live_catalog()"
+LOBBY = "public.meeting_join_request_create(text,text,bigint)"
+ACL_FAILURE = "V036 unexpected owner, settings or privileges"
+QUEUE_FAILURE = "V036 requires persistent queues, matching defaults and an available outbound ID"
+SEQUENCE = "public.outbound_queue_id_seq"
+GRANTS = (ROOT / "scripts/provision-roles.sql").read_text(encoding="utf-8").split(LOCAL_PASS)[1]
+INSPECT = (ROOT / "server/crates/pg/src/operator/schema/ownership.sql").read_text(encoding="utf-8")
 
 PARAMETER_ACL = """
     SELECT p.parname, g.grantor, g.grantee, g.privilege_type, g.is_grantable
@@ -106,6 +114,13 @@ SELECT 73611,k,'sender@v036.invalid',ARRAY['first@outside.invalid','next@outside
     ('v036-ordinary','deferred',1,'failed to mark deliveredness',NULL),
     ('v036-terminal','delivered',2,'failed to mark delivered: prior attempt','2025-03-04 05:06Z')
   ) AS evidence(k,s,n,e,at_time);
+
+INSERT INTO public.addressbooks(id,mailbox_id,name)
+VALUES (73631,73611,'Local'),(73632,73612,'Other');
+INSERT INTO public.contacts(id,addressbook_id,vcard_uid,display_name)
+SELECT n,73631,'card-'||n,'Same name' FROM generate_series(73703,73701,-1) n ORDER BY n DESC;
+INSERT INTO public.contacts(id,addressbook_id,vcard_uid,display_name)
+VALUES (73700,73632,'foreign','Same name'),(73704,73631,'first','A');
 
 INSERT INTO public.calendars(id,mailbox_id,name)
 VALUES (73621,73611,'Subscribed'),(73622,73612,'Mismatched'),(73623,73611,'Ordinary');
@@ -184,7 +199,10 @@ def snapshot(dsn):
             (SELECT jsonb_agg(jsonb_build_array(c,e,s) ORDER BY c.id)
                FROM public.calendars c JOIN public.calendar_events e ON e.calendar_id=c.id
                LEFT JOIN public.calendar_subscriptions s ON s.calendar_id=c.id
-              WHERE c.id IN (73621,73622,73623)))
+              WHERE c.id IN (73621,73622,73623)),
+            (SELECT jsonb_agg(jsonb_build_array(b,c) ORDER BY c.id)
+               FROM public.addressbooks b JOIN public.contacts c ON c.addressbook_id=b.id
+              WHERE (b.mailbox_id,b.id) IN ((73611,73631),(73612,73632))))
     """)
 
 
@@ -248,6 +266,40 @@ def check_state(dsn, worker, *, upgraded):
         return
     assert sql(dsn, ROUTINES) == "t", "unexpected V036 function settings or grants"
     assert sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers"
+    assert sql(dsn, DEFINERS) == "t", "worker definers require exact direct grants"
+    assert sql(dsn, f"""
+        SELECT NOT p.prosecdef AND p.proowner='setjoin_owner'::regrole
+           AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+           AND strpos(p.prosrc,'c.display_name ASC, c.id ASC') > 0
+           AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+           AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+           AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+        FROM pg_proc p WHERE p.oid='{CONTACT}'::regprocedure
+    """) == "t", "missing V036 stable contact paging or invoker authority"
+
+
+DEFINERS = f"""
+    SELECT count(*)=8 AND bool_and(
+        p.proowner='setjoin_worker'::regrole AND p.prosecdef
+        AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+        AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=(r.signature<>'{LIVE}')
+        AND (SELECT count(*)=CASE WHEN r.signature='{LIVE}' THEN 2 ELSE 3 END
+                 AND bool_and(g.grantor=p.proowner AND NOT g.is_grantable
+                              AND g.privilege_type='EXECUTE')
+                 AND count(*) FILTER (WHERE g.grantee='setjoin_owner'::regrole)=1
+                 AND count(*) FILTER (WHERE g.grantee='setjoin_worker'::regrole)=1
+                 AND count(*) FILTER (WHERE g.grantee='setjoin_app'::regrole)
+                     =CASE WHEN r.signature='{LIVE}' THEN 0 ELSE 1 END
+               FROM aclexplode(p.proacl) g) IS TRUE)
+    FROM (VALUES
+        ('{LIVE}'),('{COPY}'),('{LOBBY}'),
+        ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)'),
+        ('public.guest_set_status(bigint,bigint,text,timestamptz)'),
+        ('public.meeting_join_request_poll(text,bigint,text)'),
+        ('public.meeting_local_capture_lease_expire(integer)'),
+        ('public.meeting_participant_event(uuid,text,text,timestamptz)')
+    ) r(signature) JOIN pg_proc p ON p.oid=to_regprocedure(r.signature)
+"""
 
 
 ROUTINES = f"""
@@ -316,7 +368,164 @@ OUTBOUND = """
 """
 
 
-def exercise_authority_drift(owner, run):
+def refusal_state(dsn, upgraded):
+    """Include all catalog grants, definitions, queue defaults and ledger stamps."""
+    catalog = sql(dsn, """
+        SELECT jsonb_build_array(
+            (SELECT jsonb_agg(m ORDER BY version) FROM public.schema_migrations m),
+            (SELECT jsonb_agg(e ORDER BY schema_version) FROM public.schema_migration_evidence e),
+            (SELECT md5(string_agg(md5(to_jsonb(p)::text),'' ORDER BY p.oid))
+               FROM pg_proc p WHERE p.pronamespace='public'::regnamespace),
+            (SELECT md5(jsonb_agg(jsonb_build_array(c.oid,c.relname,c.relowner,c.relacl,
+                      c.relpersistence,c.relrowsecurity,c.relforcerowsecurity) ORDER BY c.oid)::text)
+               FROM pg_class c WHERE c.relnamespace='public'::regnamespace),
+            (SELECT md5(jsonb_agg(jsonb_build_array(a.attrelid,a.attnum,a.attacl,d.adbin)
+                      ORDER BY a.attrelid,a.attnum)::text)
+               FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+               LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+              WHERE c.relnamespace='public'::regnamespace AND a.attnum>0
+                AND (a.attacl IS NOT NULL OR d.oid IS NOT NULL)),
+            (SELECT jsonb_agg(t ORDER BY t.oid) FROM pg_trigger t
+              WHERE t.tgrelid='public.outbound_queue'::regclass),
+            (SELECT nspacl FROM pg_namespace WHERE nspname='public'),
+            (SELECT jsonb_agg(a ORDER BY a.oid) FROM pg_default_acl a),
+            (SELECT jsonb_build_array(last_value,is_called,log_cnt) FROM public.outbound_queue_id_seq),
+            (SELECT to_jsonb(m) FROM pg_sequence m WHERE m.seqrelid='public.outbound_queue_id_seq'::regclass))
+    """)
+    claims = sql(dsn, "SELECT jsonb_agg(c ORDER BY queue_id) FROM public.smtp_outbound_claims c") if upgraded else None
+    return snapshot(dsn), catalog, claims
+
+
+def inspect_target(owner, valid):
+    # Exercise the read-only target query independently of the repair path.
+    flags = sql(owner, f"PREPARE inspect_target(boolean) AS {INSPECT}; EXECUTE inspect_target(true)")
+    assert flags.splitlines()[-1].split("|") == ["t"] * 5 + ["t" if valid else "f"], flags
+
+
+def standalone(owner, failure=None):
+    result = subprocess.run(
+        ["psql", clean_dsn(owner), "-Xwq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"],
+        input=GRANTS,
+        env=pg_env(owner),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if failure is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 3 and failure in result.stderr, result.stderr
+
+
+def reject_drift(dsn, owner, run, damage, repair, failure, *, upgraded, local=True):
+    sql(owner, damage)
+    try:
+        before = refusal_state(dsn, upgraded)
+        if upgraded:
+            inspect_target(owner, False)
+            for action in ("provision-roles", "provision-roles", "apply"):
+                run(action, failure=failure, current=True)
+                assert refusal_state(dsn, True) == before, (action, damage)
+        else:
+            run(failure=failure)
+            assert refusal_state(dsn, False) == before, damage
+        if local:
+            standalone(owner, failure)
+            assert refusal_state(dsn, upgraded) == before, damage
+    finally:
+        # The fixture administrator revokes as the object owner even when
+        # setjoin_owner itself has just received a grant option.
+        sql(dsn, repair)
+    if upgraded:
+        inspect_target(owner, True)
+
+
+def exercise_grant_drift(dsn, owner, run, *, upgraded):
+    """Preexisting ACLs survive CREATE OR REPLACE. Never conceal a delegated right."""
+    cases = [
+        (CONTACT, "PUBLIC", False),
+        (CONTACT, "pg_monitor", False),
+        (CONTACT, "setjoin_app", True),
+        (CONTACT, "setjoin_worker", True),
+        (LOBBY, "pg_monitor", False),
+        (LOBBY, "setjoin_app", True),
+        (LIVE, "pg_monitor", False),
+        (LIVE, "setjoin_owner", True),
+    ]
+    if upgraded:
+        cases.extend([
+            (LIVE, "PUBLIC", False),
+            (COPY, "pg_monitor", False),
+            (COPY, "setjoin_app", True),
+            (RESERVE, "setjoin_owner", False),
+            ("public.smtp_outbound_claim(bigint,bigint,integer,text)", "pg_monitor", False),
+        ])
+    for fn, role, delegate in cases:
+        grant = f"GRANT EXECUTE ON FUNCTION {fn} TO {role}"
+        revoke = f"EXECUTE ON FUNCTION {fn} FROM {role}"
+        if delegate:
+            grant += " WITH GRANT OPTION"
+            revoke = "GRANT OPTION FOR " + revoke
+        reject_drift(dsn, owner, run, grant, "REVOKE " + revoke, ACL_FAILURE, upgraded=upgraded)
+
+
+def exercise_queue_drift(dsn, owner, run, *, upgraded):
+    previous = sql(owner, f"SELECT last_value,is_called FROM {SEQUENCE}").split("|")
+    maximum = int(sql(owner, """
+        SELECT greatest((SELECT max(id) FROM public.outbound_queue),
+                        (SELECT max(id) FROM public.outbound_queue_hot))
+    """))
+    assert maximum > 1
+    restore = f"SELECT setval('{SEQUENCE}',{int(previous[0])},{str(previous[1] == 't').lower()})"
+
+    def refuse(damage, repair):
+        reject_drift(
+            dsn, owner, run, damage, repair, QUEUE_FAILURE if upgraded else "(SQLSTATE P0001)",
+            upgraded=upgraded, local=upgraded,
+        )
+
+    # A shared dependency alone does not prove that nextval supplies both IDs.
+    default = f"nextval('{SEQUENCE}'::regclass)"
+    for table in ("public.outbound_queue_hot", "public.outbound_queue"):
+        alter = f"ALTER TABLE {table} ALTER COLUMN id"
+        fix = f"{alter} SET DEFAULT {default}"
+        refuse(f"{alter} DROP DEFAULT", fix)
+        refuse(f"{alter} SET DEFAULT {default} + {default}", fix)
+        refuse(f"{alter} SET DEFAULT nextval('public.users_id_seq'::regclass)", fix)
+    for invalid, valid in (
+        ("OWNED BY NONE", "OWNED BY public.outbound_queue.id"),
+        ("CACHE 2", "CACHE 1"),
+        ("CYCLE", "NO CYCLE"),
+        ("INCREMENT BY 2", "INCREMENT BY 1"),
+    ):
+        refuse(f"ALTER SEQUENCE {SEQUENCE} {invalid}", f"ALTER SEQUENCE {SEQUENCE} {valid}")
+    # Use an existing cold ID and a new ID ahead of the sequence. Neither
+    # rejection may consume the ID, move the staged row or modify the cold row.
+    for offset in (0, 5):
+        refuse(
+            f"""INSERT INTO public.outbound_queue_hot
+                 (id,mailbox_id,message_id,from_addr,rcpt_addrs,raw_ref,dedup_key)
+                 SELECT {maximum + offset},mailbox_id,'bad-id',from_addr,rcpt_addrs,'bad-id','bad-id'
+                   FROM public.outbound_queue WHERE mailbox_id=73611 AND dedup_key='v036-cold'""",
+            "DELETE FROM public.outbound_queue_hot WHERE mailbox_id=73611 AND dedup_key='bad-id'",
+        )
+    for value, called in ((maximum, "false"), (maximum - 1, "true")):
+        refuse(f"SELECT setval('{SEQUENCE}',{value},{called})", restore)
+    if upgraded:
+        try:
+            for value, called in ((maximum + 1, "false"), (maximum, "true")):
+                sql(owner, f"SELECT setval('{SEQUENCE}',{value},{called})")
+                expected = sql(owner, f"SELECT last_value,is_called FROM {SEQUENCE}")
+                inspect_target(owner, True)
+                standalone(owner)
+                run("provision-roles")
+                assert sql(owner, f"SELECT last_value,is_called FROM {SEQUENCE}") == expected
+        finally:
+            sql(owner, restore)
+
+
+def exercise_authority_drift(dsn, owner, run):
     """An extra grantee or even a partially effective status trigger must block repair."""
     guard = "public.trg_outbound_queue_status_guard()"
     update = "CREATE OR REPLACE TRIGGER outbound_queue_status_guard BEFORE UPDATE"
@@ -333,6 +542,18 @@ def exercise_authority_drift(owner, run):
             "REVOKE SELECT (token) ON public.smtp_outbound_claims FROM pg_monitor",
         ),
         (
+            "GRANT SELECT ON public.smtp_outbound_claims TO PUBLIC",
+            "REVOKE SELECT ON public.smtp_outbound_claims FROM PUBLIC",
+        ),
+        (
+            "GRANT SELECT ON public.smtp_outbound_claims TO setjoin_worker WITH GRANT OPTION",
+            "REVOKE GRANT OPTION FOR SELECT ON public.smtp_outbound_claims FROM setjoin_worker",
+        ),
+        (
+            "GRANT TRUNCATE ON public.smtp_outbound_claims TO setjoin_worker",
+            "REVOKE TRUNCATE ON public.smtp_outbound_claims FROM setjoin_worker",
+        ),
+        (
             "ALTER TABLE public.outbound_queue DISABLE TRIGGER outbound_queue_delete_guard",
             "ALTER TABLE public.outbound_queue ENABLE TRIGGER outbound_queue_delete_guard",
         ),
@@ -340,17 +561,15 @@ def exercise_authority_drift(owner, run):
         (f"{update} {target} WHEN (OLD.status <> NEW.status) EXECUTE FUNCTION {guard}", correct),
         (f"{update} {target} EXECUTE FUNCTION public.trg_outbound_queue_dsn()", correct),
     ):
-        sql(owner, damage)
-        try:
-            run("provision-roles", failure=failure)
-        finally:
-            sql(owner, restore)
-    fn = "public.smtp_outbound_claim(bigint,bigint,integer,text)"
-    sql(owner, f"GRANT EXECUTE ON FUNCTION {fn} TO pg_monitor")
-    try:
-        run("provision-roles", failure="V036 unexpected owner, settings or privileges")
-    finally:
-        sql(owner, f"REVOKE EXECUTE ON FUNCTION {fn} FROM pg_monitor")
+        reject_drift(dsn, owner, run, damage, restore, failure, upgraded=True)
+    # Fail late, after blanket grants and the V036 matrix have executed.
+    # The unrelated missing grant must also remain missing after each failure.
+    reject_drift(
+        dsn, owner, run,
+        f"ALTER FUNCTION {CONTACT} SET statement_timeout='10s'; REVOKE EXECUTE ON FUNCTION {COPY} FROM setjoin_app",
+        f"ALTER FUNCTION {CONTACT} RESET statement_timeout; GRANT EXECUTE ON FUNCTION {COPY} TO setjoin_app",
+        ACL_FAILURE, upgraded=True,
+    )
 
 
 def exercise_checkpoint(dsn, app, worker):
@@ -460,6 +679,14 @@ def exercise_reducers(app, worker):
             dst bigint := public.get_tag_id('Copy target',73611);
             copied record;
         BEGIN
+            IF public.jmap_contact_query(73611,NULL,NULL,0,2)->'ids'
+                    IS DISTINCT FROM '["73704","73701"]'::jsonb
+               OR public.jmap_contact_query(73611,NULL,NULL,2,2)->'ids'
+                    IS DISTINCT FROM '["73702","73703"]'::jsonb
+               OR public.jmap_contact_query(73611,'{"inAddressBook":"73632"}',NULL,0,2)->'ids'
+                    IS DISTINCT FROM '[]'::jsonb THEN
+                RAISE EXCEPTION 'unscoped or unstable V036 contact pages';
+            END IF;
             SELECT * INTO STRICT src FROM public.messages
             WHERE mailbox_id=73611 AND message_id='v036-source';
             SELECT * INTO STRICT copied FROM public.imap_batch_copy(
@@ -501,14 +728,14 @@ def rehearse(binary, dsn, owner, app, worker):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "MAILCTL_", "TEST_"))}
     env["DB_OWNER_DSN"] = owner
 
-    def run(action="apply", *, failure=None):
+    def run(action="apply", *, failure=None, current=False):
         proc = subprocess.run(
             [binary, "schema", action, "--yes"], env=env, text=True,
             capture_output=True, timeout=120, check=False,
         )
         if failure is not None:
             assert proc.returncode == 1 and failure in proc.stderr, proc.stderr
-            if action == "apply":
+            if action == "apply" and not current:
                 assert f"{CATALOG[35][1]} failed (rolled back, schema unchanged)" in proc.stderr
         else:
             assert proc.returncode == 0, proc.stderr
@@ -523,6 +750,11 @@ def rehearse(binary, dsn, owner, app, worker):
 
     with advisory_lock(dsn, 21848):
         run(failure="V036 operator lock unavailable")
+    assert snapshot(dsn) == before
+    check_state(dsn, worker, upgraded=False)
+
+    exercise_grant_drift(dsn, owner, run, upgraded=False)
+    exercise_queue_drift(dsn, owner, run, upgraded=False)
     assert snapshot(dsn) == before
     check_state(dsn, worker, upgraded=False)
 
@@ -570,7 +802,8 @@ def rehearse(binary, dsn, owner, app, worker):
     sql(owner, f"""
         CREATE FUNCTION public.v036_abort() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-            IF ({ROUTINES}) IS NOT TRUE OR ({OUTBOUND}) IS NOT TRUE OR NOT EXISTS (
+            IF ({ROUTINES}) IS NOT TRUE OR ({OUTBOUND}) IS NOT TRUE
+               OR ({DEFINERS}) IS NOT TRUE OR NOT EXISTS (
                 SELECT FROM pg_class WHERE oid='public.outbound_queue_hot'::regclass
                   AND relkind='r' AND relpersistence='p'
             ) THEN RAISE EXCEPTION 'premature V036 ledger insert'; END IF;
@@ -579,7 +812,9 @@ def rehearse(binary, dsn, owner, app, worker):
         CREATE TRIGGER v036_abort BEFORE INSERT ON public.schema_migrations
         FOR EACH ROW WHEN (NEW.version=36) EXECUTE FUNCTION public.v036_abort();
     """)
+    before_abort = refusal_state(dsn, False)
     run(failure="V036 fixture ledger fault (SQLSTATE P0001)")
+    assert refusal_state(dsn, False) == before_abort
     assert snapshot(dsn) == before
     check_state(dsn, worker, upgraded=False)
     sql(owner, """
@@ -592,24 +827,41 @@ def rehearse(binary, dsn, owner, app, worker):
     check_preserved(before, installed_snapshot)
     check_state(dsn, worker, upgraded=True)
     exercise_reducers(app, worker)
-    exercise_authority_drift(owner, run)
+    inspect_target(owner, True)
+    exercise_queue_drift(dsn, owner, run, upgraded=True)
+    exercise_authority_drift(dsn, owner, run)
     assert snapshot(dsn) == installed_snapshot
     exercise_checkpoint(dsn, app, worker)
     checkpoint = live_claim(worker)
     assert checkpoint
     with_claim = snapshot(dsn)
-    sql(owner, """
+    exercise_grant_drift(dsn, owner, run, upgraded=True)
+    assert live_claim(worker) == checkpoint
+    # Effective owner access through membership must not hide missing direct grants.
+    for function in (LIVE, COPY):
+        sql(owner, f"REVOKE EXECUTE ON FUNCTION {function} FROM setjoin_owner")
+        assert sql(owner, f"SELECT has_function_privilege(current_user,'{function}','EXECUTE')") == "t"
+        inspect_target(owner, False)
+        run("provision-roles")
+        inspect_target(owner, True)
+        assert sql(owner, DEFINERS) == "t"
+    sql(owner, f"""
+        REVOKE EXECUTE ON FUNCTION {CONTACT} FROM setjoin_app, setjoin_worker;
+        GRANT EXECUTE ON FUNCTION {LIVE} TO setjoin_app;
+        GRANT EXECUTE ON FUNCTION public.imap_store_deleted(bigint,bigint,bigint[],boolean) TO setjoin_worker;
         GRANT SELECT (token) ON public.smtp_outbound_claims TO setjoin_app;
         GRANT EXECUTE ON FUNCTION public.startup_recovery() TO setjoin_app;
         ALTER FUNCTION public.smtp_outbound_progress(bigint,bigint,integer,text,text,integer,text)
             SET synchronous_commit='off';
         ALTER FUNCTION public.mail_vacation_reply(bigint,text,text) RESET app.smtp_vacation_creates;
     """)
+    inspect_target(owner, False)
     stamps = "SELECT version, applied_at FROM public.schema_migrations ORDER BY version"
     installed = sql(dsn, stamps)
     for _ in range(2):
         run("provision-roles")
         check_state(dsn, worker, upgraded=True)
+        inspect_target(owner, True)
         assert live_claim(worker) == checkpoint
     assert run() == "database schema is up to date (version 36)\n"
     assert sql(dsn, stamps) == installed

@@ -1,7 +1,7 @@
 -- V036 preserves an accepted envelope through a transaction abort, drain
 -- and duplicate drain. Physical crash recovery requires a durable cluster.
 BEGIN;
-SELECT plan(17);
+SELECT plan(19);
 
 SELECT is(
   (SELECT array_agg(relname::text ORDER BY relname) FROM pg_class
@@ -18,6 +18,24 @@ SELECT is(
       AND a.attname='id' AND dep.refclassid='pg_class'::regclass
       AND dep.refobjid='public.outbound_queue_id_seq'::regclass),
   2::bigint,'both queue IDs default to the same persistent sequence');
+
+SELECT is(
+  (SELECT count(DISTINCT c.oid) FROM pg_class c
+     JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='id' AND NOT a.attisdropped
+     JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+    WHERE c.oid IN ('public.outbound_queue'::regclass,'public.outbound_queue_hot'::regclass)
+      AND pg_get_expr(d.adbin,d.adrelid) =
+          format('nextval(%L::regclass)','public.outbound_queue_id_seq'::regclass)),
+  2::bigint,'both queue ID defaults consume exactly one value from the shared sequence');
+SELECT ok(
+  (SELECT meta.seqincrement=1 AND meta.seqcache=1 AND NOT meta.seqcycle
+      AND pg_get_serial_sequence('public.outbound_queue','id')::regclass=meta.seqrelid
+      AND s.last_value::numeric+s.is_called::integer<=meta.seqmax
+      AND s.last_value::numeric+s.is_called::integer>
+          greatest(0,(SELECT max(id) FROM public.outbound_queue),(SELECT max(id) FROM public.outbound_queue_hot))
+    FROM pg_sequence meta CROSS JOIN public.outbound_queue_id_seq s
+    WHERE meta.seqrelid='public.outbound_queue_id_seq'::regclass),
+  'the next available queue ID is ahead of both heaps without calling nextval');
 
 \ir _a03_shared.sql
 SELECT mail_delegation_policy_set(:reviewer,:s,'{"messageCopyForSentAsEnabled":true}',

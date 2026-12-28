@@ -116,7 +116,7 @@ provision_roles() {
   prov_log="$(mktemp)"
   prov_ok=0
   for attempt in 1 2 3 4 5 6; do
-    if (cd "$ROOT/scripts" && $PG -f provision-roles.sql) >"$prov_log" 2>&1; then
+    if (cd "$ROOT/scripts" && $PG --single-transaction -f provision-roles.sql) >"$prov_log" 2>&1; then
       prov_ok=1
       break
     fi

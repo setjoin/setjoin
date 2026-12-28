@@ -401,9 +401,13 @@ The [V036 rehearsal](tests/v036_upgrade.py) requires the pinned V035 tree
 in `REDUCERS_ROOT` and app, worker and direct owner logins on the same
 disposable database with [current cluster grants](../../../docs/guides/UPGRADE.md#function-settings-before-v036).
 It verifies that repeated parameter grants leave existing ACLs unchanged
-and uses the non-superuser owner for apply and repair. It checks rejected hot rows, failure at ledger insert,
-legacy delivery quarantine, Webcal owner matching, exact grants, guard
-drift, and a durable in-flight checkpoint across repeated provisioning.
+and uses the non-superuser owner for apply and repair. It checks rejected
+hot rows, both sequence states, failure at ledger insert, legacy delivery
+quarantine, Webcal owner matching, stable contact pages and a durable
+in-flight checkpoint across repeated provisioning. Inspect the target
+without repairing it first. Exercise extra direct grants and grant options
+on invokers and definers. Compare the ledger, data, definitions, grants and
+queue state after rejected upgrades, standalone grants and operator retries.
 Run it with the candidate mailctl binary before any current reducer reload.
 
 The [calendar fixture](tests/calendar_schedule_upgrade.py) also compares V007

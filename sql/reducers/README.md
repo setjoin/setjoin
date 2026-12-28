@@ -29,6 +29,7 @@ and [transaction boundaries](CONTRACTS.md#mail-integrity-v036).
 | [jmap_email_set_snooze](jmap_email.sql) | App or worker | Mailbox, message and deadline | Converts recognized item errors to JSON, aborts on other failures |
 | [jmap_mailbox_parent_valid](jmap_mailbox.sql) | App or worker | Locked mailbox, proposed parent and optional moving child | Requires a rooted chain and a resulting subtree within 64 levels |
 | [jmap_calendar_event_query](jmap_calendar.sql) | App or worker | Mailbox, filter, sort, offset and limit | Pages personal calendar matches and counts bounded recurring series once per calendar |
+| [jmap_contact_query](jmap_contact.sql) | App or worker | Mailbox, filter, sort, position and limit | Returns mailbox-scoped contact IDs by display name and then numeric ID, with total count and state |
 | [calendar_subscription_refresh](calendar_subscription_refresh.sql) | Worker | Subscription, calendar, complete snapshot | Reconciles master and detached events, resource ETags, calendar state and journal |
 
 The [transport worker](../../server/crates/protocols/smtp/src/outbound/DOX.md#claims-and-recovery)

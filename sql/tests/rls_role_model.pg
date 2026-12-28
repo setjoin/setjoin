@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(11);
+SELECT plan(14);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -97,6 +97,53 @@ SELECT is(
   0,
   'role model: NO partition of messages/message_tags is owned by setjoin_app (no owner-bypass hole)'
 );
+
+-- V036 direct grants are distinct from inherited worker execution.
+WITH expected(signature, app_entry) AS (VALUES
+  ('public.blob_live_catalog()', false),
+  ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
+  ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
+  ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
+  ('public.meeting_join_request_create(text,text,bigint)', true),
+  ('public.meeting_join_request_poll(text,bigint,text)', true),
+  ('public.meeting_local_capture_lease_expire(integer)', true),
+  ('public.meeting_participant_event(uuid,text,text,timestamptz)', true)
+)
+SELECT is(
+  (SELECT count(*)
+     FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+    WHERE p.prosecdef AND p.proowner='setjoin_worker'::regrole
+      AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=e.app_entry
+      AND (SELECT array_agg(g.grantee::regrole::text ORDER BY g.grantee::regrole::text)
+                   = CASE WHEN e.app_entry THEN ARRAY['setjoin_app','setjoin_owner','setjoin_worker']
+                          ELSE ARRAY['setjoin_owner','setjoin_worker'] END
+              AND bool_and(g.privilege_type='EXECUTE' AND NOT g.is_grantable AND g.grantor=p.proowner)
+             FROM aclexplode(p.proacl) g)),
+  8::bigint, 'all worker definers have direct owner execution, no delegation and explicit callers');
+
+SELECT ok(
+  (SELECT NOT p.prosecdef AND p.proowner=c.relowner
+      AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+      AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+      AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND NOT EXISTS (SELECT FROM aclexplode(p.proacl) g
+          WHERE g.is_grantable OR g.grantor<>p.proowner
+             OR g.grantee NOT IN (p.proowner,'setjoin_app'::regrole,'setjoin_worker'::regrole))
+    FROM pg_proc p CROSS JOIN pg_class c
+    WHERE p.oid='public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)'::regprocedure
+      AND c.oid='public.schema_migrations'::regclass),
+  'ContactCard/query is a pinned invoker for the app and worker');
+
+SELECT ok(
+  NOT has_schema_privilege('setjoin_worker','public','CREATE')
+  AND NOT has_schema_privilege('setjoin_app','public','CREATE')
+  AND NOT pg_has_role('setjoin_app','setjoin_worker','MEMBER')
+  AND NOT pg_has_role('setjoin_app','setjoin_owner','MEMBER')
+  AND NOT pg_has_role('setjoin_worker','setjoin_owner','MEMBER'),
+  'no ownership-transfer grants or reverse memberships leak to runtime roles');
 
 SELECT * FROM finish();
 ROLLBACK;

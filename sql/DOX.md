@@ -21,11 +21,22 @@ and COPY and the Drive length comparison scoped to authenticated authority.
 The [operator](../server/crates/pg/DOX.md) checks installed grants and queue
 persistence after repair. The V035 evidence restrictions still apply.
 
+Run each standalone role pass with `psql -X -v ON_ERROR_STOP=1 --single-transaction -f`.
+Before replacing functions or granting broad access, inspect existing grants.
+An unknown grantee, PUBLIC execution or grant option on a protected function
+blocks the transaction. The initial administrative load of an empty V035
+catalog removes first-load PUBLIC defaults. Only two historical Meet invokers
+can have that default when V036 itself runs. The eight worker-owned definers
+require a direct `setjoin_owner` grant. The app cannot call `blob_live_catalog`.
+Repair ordinary app and worker grants and restore the pinned function settings.
+The final matrix checks every direct grant and rejects extra settings.
+
 The [mailbox hierarchy](REFERENCE.md#jmap-mailbox-rfc-8621-2) and
 [calendar event queries](REFERENCE.md#jmap-calendar-rfc-8621-calendar-extension)
 run under caller privileges. Validate every proposed parent after locking
 the mailbox. For bounded calendar searches, resolve the series inside
-the owning calendar before counting and paging masters.
+the owning calendar before counting and paging masters. [ContactCard/query](reducers/jmap_contact.sql)
+orders a mailbox's contacts by display name and then numeric ID before paging.
 
 `smtp_outbound_claims` stores a worker's lease and per-recipient progress.
 The DDL owner retains this permanent table with forced RLS and zero policies.
@@ -38,7 +49,8 @@ Run the [populated rehearsal](../server/bins/mailctl/tests/v036_upgrade.py)
 and fresh installation with two provisioning passes. Check [reservation](tests/smtp_submission_reservation.pg),
 [vacation responses](tests/vacation_delivery.pg),
 [settlement](tests/smtp_outbound_settle.pg), [recovery](tests/smtp_outbound_recover.pg),
-[durability](tests/smtp_queue_durability.pg), [COPY](tests/imap_batch_copy.pg),
+[durability](tests/smtp_queue_durability.pg), [direct grants](tests/rls_role_model.pg),
+[contact paging](tests/jmap_contact.pg), [COPY](tests/imap_batch_copy.pg),
 [STORE](tests/imap_store_deleted.pg), [approval roots](tests/approval_mime_gc.pg),
 [mailbox hierarchy](tests/jmap_mailbox_hierarchy.pg), [calendar events](tests/jmap_calendar.pg),
 [Webcal](tests/calendar_subscription_refresh.pg), [Drive](tests/drive_bound_chunk_size_matches.pg)

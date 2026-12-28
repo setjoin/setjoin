@@ -405,7 +405,7 @@ su postgres -c 'createdb -O mail mailserver'
 provision_b_database_grants() {
   local file=scripts/provision-roles.sql marker='-- === SETJOIN_PROVISION_ROLES_DB_LOCAL_PASS ==='
   [[ "$(grep -Fxc -- "$marker" "$file")" = 1 ]]
-  sed "1,/^${marker}$/d" "$file" | psql -Xw -v ON_ERROR_STOP=1 >/dev/null
+  sed "1,/^${marker}$/d" "$file" | psql -Xw -v ON_ERROR_STOP=1 --single-transaction -f - >/dev/null
 }
 
 load_b_database_schema() {

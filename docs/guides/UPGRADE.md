@@ -121,6 +121,13 @@ cannot issue cluster grants. If V036 reports missing settings with SQLSTATE
 `42501`, keep the prior ledger and data intact, have the administrator
 restore the named grants, then retry through the same verified owner path.
 
+Check the [V036 queue and privilege requirements](../../sql/REFERENCE.md#v036-upgrade)
+during the maintenance window. Review unexpected function grantees, PUBLIC
+execution and grant options with the database administrator before retrying.
+The owner pass can restore ordinary application and worker execution grants.
+Keep the original evidence until both provisioning passes and the target
+inspection succeed.
+
 ## Install a verified package
 
 Authenticate APT metadata and package hashes, DNF repository and package

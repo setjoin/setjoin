@@ -120,10 +120,10 @@ Do not proceed unless every one of these is true:
 **Do steps 1–5 in a test/staging environment first if you have one. Do step 6
 (the rollback rehearsal) before you ever flip production.**
 
-1. **Provision the roles.** Run the role-provisioning script against your
-   database:
+1. **Provision the roles.** Configure `psql` for the verified Setjoin database
+   and direct bootstrap administrator. Keep both passes in one transaction.
    ```bash
-   psql "$DB_DIRECT_DSN" -f scripts/provision-roles.sql
+   psql -X -v ON_ERROR_STOP=1 --single-transaction -f scripts/provision-roles.sql
    ```
    This is idempotent — safe to re-run. It creates `setjoin_app`,
    `setjoin_worker`, `setjoin_owner` if they don't exist, and (re-)asserts
