@@ -27,8 +27,8 @@
 --
 -- Shared edits require a live explicit grant on this calendar and a verified
 -- primary actor. Only inbound workers can supply organizer sequence numbers.
-DROP FUNCTION IF EXISTS jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb);
-CREATE OR REPLACE FUNCTION jmap_calendar_event_set_occurrence(
+DROP FUNCTION IF EXISTS public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb);
+CREATE OR REPLACE FUNCTION public.jmap_calendar_event_set_occurrence(
   p_mailbox_id     BIGINT,
   p_master_id      BIGINT,
   p_recurrence_id  TIMESTAMPTZ,
@@ -37,7 +37,7 @@ CREATE OR REPLACE FUNCTION jmap_calendar_event_set_occurrence(
   p_actor_user_id  BIGINT DEFAULT NULL,
   p_explicit_sequence INT DEFAULT NULL,
   p_suppress_invite BOOLEAN DEFAULT FALSE
-) RETURNS JSONB SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+) RETURNS JSONB SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_master      public.calendar_events%ROWTYPE;
   v_override    public.calendar_events%ROWTYPE;
@@ -47,6 +47,12 @@ DECLARE
   v_actor       bigint := nullif(current_setting('app.current_user_id', true), '')::bigint;
   v_sent_by     text;
   v_delegation  jsonb;
+  v_organizer   text;
+  v_created_at  timestamptz;
+  v_meeting     boolean;
+  v_actor_mbox  bigint;
+  v_grants      uuid[];
+  v_grant       uuid;
   v_next_seq    integer;
   v_cancelled   boolean;
   v_cancel_seq  integer;
@@ -80,19 +86,30 @@ BEGIN
     RETURN jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid occurrence sequence');
   END IF;
   v_actor := coalesce(p_actor_user_id, v_actor);
-  SELECT c.id, c.mailbox_id INTO v_calendar_id, v_owner_mbox
+  SELECT c.id, c.mailbox_id, ce.organizer_email, ce.created_at, ce.is_meeting
+    INTO v_calendar_id, v_owner_mbox, v_organizer, v_created_at, v_meeting
     FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id
    WHERE ce.id = p_master_id AND ce.recurrence_override IS NULL
      AND (c.mailbox_id = p_mailbox_id OR (p_scope = 'this' AND ce.classification = 'PUBLIC'
        AND EXISTS (SELECT 1 FROM public.calendar_acls a WHERE a.calendar_id = c.id
                     AND a.user_id = v_actor AND a.permission IN ('write','admin'))));
 
-  PERFORM 1 FROM public.mailboxes WHERE id IN (p_mailbox_id, v_owner_mbox) ORDER BY id FOR KEY SHARE;
-  PERFORM 1 FROM public.calendars WHERE id = v_calendar_id AND mailbox_id = v_owner_mbox FOR NO KEY UPDATE;
+  -- A delegated series can live on the actor's calendar. Include its
+  -- organizer in the mailbox and grant lock pass before touching the series.
+  IF p_scope = 'series' AND v_actor IS NOT NULL AND NOT p_suppress_invite AND v_meeting
+     AND v_organizer IS NOT NULL THEN
+    SELECT g.actor_mailbox_id, g.grant_instances INTO STRICT v_actor_mbox, v_grants
+      FROM public.calendar_lock_delegate_grants(p_mailbox_id, v_actor, ARRAY[v_organizer]) g;
+  ELSE
+    PERFORM 1 FROM public.mailboxes WHERE id IN (p_mailbox_id, v_owner_mbox) ORDER BY id FOR KEY SHARE;
+  END IF;
+  PERFORM 1 FROM public.calendars WHERE id = v_calendar_id AND mailbox_id = v_owner_mbox
+   ORDER BY id FOR NO KEY UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Recurring master event not found in this account'
       USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
   END IF;
+  v_excluded := COALESCE((p_patch->>'excluded')::BOOLEAN, FALSE);
   IF v_owner_mbox <> p_mailbox_id THEN
     SELECT m.email INTO v_sent_by
       FROM public.mailboxes m JOIN public.calendar_acls a ON a.user_id = m.user_id
@@ -102,6 +119,23 @@ BEGIN
     IF NOT FOUND THEN
       RAISE EXCEPTION 'Calendar edit denied' USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
     END IF;
+  ELSIF v_grants IS NOT NULL AND NOT v_excluded
+     AND NOT EXISTS (SELECT 1 FROM public.mailboxes m WHERE m.id = v_owner_mbox
+                      AND m.user_id = v_actor AND lower(m.email) = lower(v_organizer)) THEN
+    -- A delegated master and an attendee copy can both be on the actor's
+    -- calendar. Only the creation record identifies the original grant.
+    SELECT l.details INTO v_delegation FROM public.mailbox_audit_log l
+     WHERE l.mailbox_id = v_owner_mbox AND l.actor_user_id = v_actor
+       AND l.occurred_at >= v_created_at AND l.action = 'calendar_delegated_create'
+       AND l.details @> jsonb_build_object('calendarId', v_calendar_id, 'eventId', p_master_id,
+                                          'organizerEmail', v_organizer)
+     ORDER BY l.occurred_at DESC, l.id DESC LIMIT 1;
+    IF FOUND THEN
+      SELECT d.sent_by, d.grant_instance INTO v_sent_by, v_grant
+        FROM public.calendar_delegate_invitation(v_owner_mbox, v_calendar_id, v_actor,
+          v_organizer, v_delegation->>'mode', v_actor_mbox, v_grants) d
+       WHERE d.grant_instance::text = v_delegation->>'grantInstance';
+    END IF;
   END IF;
 
   SELECT ce.* INTO v_master
@@ -109,6 +143,8 @@ BEGIN
   WHERE ce.id = p_master_id
     AND ce.calendar_id = v_calendar_id
     AND ce.recurrence_override IS NULL
+    AND (p_scope <> 'series' OR (ce.created_at = v_created_at AND ce.is_meeting = v_meeting
+         AND ce.organizer_email IS NOT DISTINCT FROM v_organizer))
     AND (v_owner_mbox = p_mailbox_id OR ce.classification = 'PUBLIC')
   FOR UPDATE;
 
@@ -123,8 +159,6 @@ BEGIN
     AND uid = v_master.uid
     AND id <> p_master_id
   ORDER BY id FOR UPDATE;
-
-  v_excluded := COALESCE((p_patch->>'excluded')::BOOLEAN, FALSE);
 
   IF NOT public.calendar_valid_timezone(v_master.timezone)
      OR NOT public.calendar_valid_timezone(p_patch->>'timeZone') THEN
@@ -144,7 +178,7 @@ BEGIN
     OR EXISTS (SELECT 1 FROM public.calendar_events WHERE calendar_id = v_calendar_id
                AND uid = v_master.uid AND recurrence_override = p_recurrence_id)
     OR (v_master.rrule IS NOT NULL AND EXISTS (
-      SELECT 1 FROM expand_recurrence_tz(v_master.start_at, v_master.end_at, v_master.rrule,
+      SELECT 1 FROM public.expand_recurrence_tz(v_master.start_at, v_master.end_at, v_master.rrule,
         p_recurrence_id, p_recurrence_id + interval '1 second', v_master.timezone)
        WHERE occ_start = p_recurrence_id))
   ) THEN
@@ -232,7 +266,7 @@ BEGIN
           FROM unnest(COALESCE(exdate, ARRAY[]::TIMESTAMPTZ[]) || ARRAY[p_recurrence_id]) AS d
         ),
         updated_at = now(),
-        etag = generate_etag()
+        etag = public.generate_etag()
     WHERE id = p_master_id AND calendar_id = v_calendar_id;
 
     IF v_excluded THEN
@@ -254,7 +288,7 @@ BEGIN
       -- calendar_events_calendar_id_uid_recurrence_key unique constraint — a repeat
       -- edit of the same occurrence updates the row instead of raising a
       -- unique_violation (the crash this used to be).
-      INSERT INTO public.calendar_events (
+      INSERT INTO public.calendar_events AS target (
         calendar_id, uid, component_type, title, description, location, url,
         start_at, end_at, all_day, timezone, status, transp,
         is_meeting, meeting_url, organizer_email, organizer_name,
@@ -267,7 +301,7 @@ BEGIN
         v_master.transp, v_master.is_meeting, v_master.meeting_url,
         v_master.organizer_email, v_master.organizer_name,
         v_next.color, v_next.classification, v_next.valarm,
-        p_recurrence_id, v_master.uid, generate_etag(), 1, v_next_seq
+        p_recurrence_id, v_master.uid, public.generate_etag(), 1, v_next_seq
       )
       ON CONFLICT (calendar_id, uid, recurrence_override) DO UPDATE SET
         title          = EXCLUDED.title,
@@ -282,9 +316,9 @@ BEGIN
         classification = EXCLUDED.classification,
         valarm         = EXCLUDED.valarm,
         updated_at     = now(),
-        etag           = generate_etag(),
+        etag           = public.generate_etag(),
         sequence       = EXCLUDED.sequence,
-        jmap_state     = calendar_events.jmap_state + 1
+        jmap_state     = target.jmap_state + 1
       RETURNING id INTO v_new_id;
 
       -- Copy attendees onto the override row (once — ON CONFLICT DO NOTHING
@@ -325,7 +359,7 @@ BEGIN
     UPDATE public.calendar_events
     SET rrule = v_new_rrule,
         updated_at = now(),
-        etag = generate_etag()
+        etag = public.generate_etag()
     WHERE id = p_master_id AND calendar_id = v_calendar_id;
 
     IF v_excluded THEN
@@ -372,14 +406,14 @@ BEGIN
         v_master.organizer_name,
         v_tail_rrule,
         NULL,
-        generate_etag(),
+        public.generate_etag(),
         1
       ) RETURNING id INTO v_new_id;
 
       -- Re-parent tail overrides (>= cut) onto the new master's series — they no
       -- longer belong to the old (now UNTIL-truncated) master's recurrence.
       UPDATE public.calendar_events
-      SET uid = v_new_uid, parent_event_uid = v_new_uid, updated_at = now(), etag = generate_etag()
+      SET uid = v_new_uid, parent_event_uid = v_new_uid, updated_at = now(), etag = public.generate_etag()
       WHERE calendar_id = v_calendar_id AND uid = v_master.uid
         AND recurrence_override >= p_recurrence_id;
 
@@ -402,7 +436,7 @@ BEGIN
       v_event_name := 'event_destroyed';
     ELSE
       IF p_patch ? 'recurrenceRule' THEN
-        v_rrule_err := validate_rrule(p_patch->>'recurrenceRule');
+        v_rrule_err := public.validate_rrule(p_patch->>'recurrenceRule');
         IF v_rrule_err IS NOT NULL THEN
           RETURN jsonb_build_object('type', 'invalidArguments', 'description', v_rrule_err);
         END IF;
@@ -429,22 +463,12 @@ BEGIN
         RETURN jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid series timing or sequence');
       END IF;
 
-      -- A delegate may have created this master on their own calendar.
-      -- Only that creation record can distinguish it from an attendee copy.
+      -- The master still matches the organizer used for the ordered lock pass.
       IF v_actor IS NOT NULL AND NOT p_suppress_invite AND v_master.is_meeting
          AND NOT EXISTS (SELECT 1 FROM public.mailboxes m WHERE m.id = v_owner_mbox
                           AND m.user_id = v_actor AND lower(m.email) = lower(v_master.organizer_email)) THEN
-        SELECT l.details INTO v_delegation FROM public.mailbox_audit_log l
-         WHERE l.mailbox_id = v_owner_mbox AND l.actor_user_id = v_actor
-           AND l.occurred_at >= v_master.created_at AND l.action = 'calendar_delegated_create'
-           AND l.details @> jsonb_build_object('calendarId', v_calendar_id, 'eventId', p_master_id,
-                                              'organizerEmail', v_master.organizer_email)
-         ORDER BY l.occurred_at DESC, l.id DESC LIMIT 1;
-        IF FOUND THEN
-          SELECT d.sent_by INTO v_sent_by FROM public.calendar_delegate_invitation(
-            v_owner_mbox, v_calendar_id, v_actor, v_master.organizer_email, v_delegation->>'mode') d
-           WHERE d.grant_instance::text = v_delegation->>'grantInstance';
-          IF NOT FOUND OR v_master.classification <> 'PUBLIC' THEN
+        IF v_delegation IS NOT NULL THEN
+          IF v_grant IS NULL OR v_master.classification <> 'PUBLIC' THEN
             RAISE EXCEPTION 'Calendar delegation unavailable' USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
           END IF;
         ELSIF NOT EXISTS (SELECT 1 FROM public.mailboxes m
@@ -466,7 +490,7 @@ BEGIN
         sequence    = ce.sequence + 1,
         jmap_state  = ce.jmap_state + 1,
         updated_at  = now(),
-        etag        = generate_etag()
+        etag        = public.generate_etag()
       WHERE ce.id = p_master_id AND ce.calendar_id = v_calendar_id AND ce.recurrence_override IS NULL
       RETURNING ce.* INTO STRICT v_next;
       v_new_id := v_next.id;
@@ -547,7 +571,7 @@ BEGIN
       jsonb_build_object('calendarId', v_calendar_id, 'masterId', p_master_id,
         'recurrenceId', p_recurrence_id, 'excluded', v_excluded, 'sequence', v_next_seq));
   END IF;
-  v_new_state := notify_calendar_state(v_owner_mbox, v_new_id, v_calendar_id, v_event_name);
+  v_new_state := public.notify_calendar_state(v_owner_mbox, v_new_id, v_calendar_id, v_event_name);
 
   RETURN jsonb_build_object(
     'ok', TRUE,
@@ -567,7 +591,7 @@ SELECT public.apply_worker_ownership(
 CREATE OR REPLACE FUNCTION public.jmap_calendar_event_set_occurrence_as_actor(
   p_mailbox_id bigint, p_actor_user_id bigint, p_master_id bigint,
   p_recurrence_id timestamptz, p_scope text, p_patch jsonb
-) RETURNS jsonb LANGUAGE sql VOLATILE SET search_path = pg_catalog, public AS $$
+) RETURNS jsonb LANGUAGE sql VOLATILE SET search_path = pg_catalog, public, pg_temp AS $$
   SELECT public.jmap_calendar_event_set_occurrence(
     p_mailbox_id, p_master_id, p_recurrence_id, p_scope, p_patch,
     p_actor_user_id => p_actor_user_id);

@@ -1,6 +1,6 @@
 -- EX13-05 (#1553). V017 dispatch stays worker-only even for authorized delegates.
 BEGIN;
-SELECT plan(64);
+SELECT plan(70);
 INSERT INTO domains(name,is_local) VALUES ('ex13-other.test',true) RETURNING id AS other_domain \gset
 INSERT INTO users(username,email,display_name,domain_id)
 VALUES ('ex13-other','other@ex13-other.test','Other',:other_domain) RETURNING id AS outsider \gset
@@ -88,8 +88,8 @@ END;
 $$;
 
 \ir _a03_shared.sql
-SELECT ok((SELECT message_copy_for_sent_as_enabled AND message_copy_for_send_on_behalf_enabled
-  FROM mailboxes WHERE id=:s),'both target copy flags default to true');
+SELECT ok((SELECT message_copy_for_sent_as_enabled IS FALSE AND message_copy_for_send_on_behalf_enabled IS FALSE
+  FROM public.mailboxes WHERE id=:s),'both target copy flags default to false');
 SELECT throws_ok($q$SELECT public.mail_sent_policy(NULL::public.mailboxes,'send_as')$q$,
   'BZ003',NULL,'a missing target has no Sent destination');
 SELECT throws_ok($q$SELECT public.mail_sent_policy(jsonb_populate_record(NULL::public.mailboxes,
@@ -106,14 +106,14 @@ SELECT throws_ok($q$SELECT public.mail_sent_policy(jsonb_populate_record(NULL::p
   'BZ003',NULL,'an enabled flag cannot pass through an unknown Sent policy');
 
 SELECT throws_ok(format($q$INSERT INTO public.mailboxes(domain_id,email,display_name,message_copy_for_sent_as_enabled)
-  VALUES (%s,'ex13-as@mk.test','EX13 As',false)$q$,:domain),
-  '42501','mailboxes must be created with the default Sent policy','INSERT cannot disable Send As copies');
+  VALUES (%s,'ex13-as@mk.test','EX13 As',true)$q$,:domain),
+  '42501','mailboxes must be created with the default Sent policy','INSERT cannot enable only Send As copies');
 SELECT throws_ok(format($q$INSERT INTO public.mailboxes(domain_id,email,display_name,message_copy_for_send_on_behalf_enabled)
-  VALUES (%s,'ex13-behalf@mk.test','EX13 Behalf',false)$q$,:domain),
-  '42501','mailboxes must be created with the default Sent policy','INSERT cannot disable behalf copies');
+  VALUES (%s,'ex13-behalf@mk.test','EX13 Behalf',true)$q$,:domain),
+  '42501','mailboxes must be created with the default Sent policy','INSERT cannot enable only behalf copies');
 SELECT set_config('app.current_user_id',:reviewer::text,true);
 SET LOCAL app.mail_policy_actor = '';
-SELECT throws_ok(format('UPDATE public.mailboxes SET message_copy_for_sent_as_enabled=false WHERE id=%s',:s),
+SELECT throws_ok(format('UPDATE public.mailboxes SET message_copy_for_sent_as_enabled=true WHERE id=%s',:s),
   '42501','administrator policy command required','worker UPDATE requires the policy actor even for a manager');
 SELECT set_config('app.current_user_id',:actor::text,true);
 
@@ -148,9 +148,9 @@ SELECT throws_ok(format('SELECT mail_submit_identity(%s,%s,%L,NULL,false)',:acto
   '42501',NULL,'identity resolver stays worker-only');
 SELECT throws_ok(format('SELECT jmap_email_submission_set(%s,%s,''{}'')',:s,:actor),
   '42501',NULL,'app cannot invoke worker submission');
-SELECT throws_ok(format('UPDATE mailboxes SET message_copy_for_sent_as_enabled=false WHERE id=%s',:s),
+SELECT throws_ok(format('UPDATE public.mailboxes SET message_copy_for_sent_as_enabled=true WHERE id=%s',:s),
   '42501',NULL,'FullAccess cannot change Send As placement');
-SELECT throws_ok(format('UPDATE mailboxes SET message_copy_for_send_on_behalf_enabled=false WHERE id=%s',:s),
+SELECT throws_ok(format('UPDATE public.mailboxes SET message_copy_for_send_on_behalf_enabled=true WHERE id=%s',:s),
   '42501',NULL,'FullAccess cannot change behalf placement');
 SELECT throws_ok(format($q$INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
   VALUES (%s,%s,'send_as',%s)$q$,:s,:actor,:actor),'42501',NULL,'no self-grant');
@@ -235,7 +235,26 @@ SELECT ok(:'self_event'::jsonb->>'status'='executed' AND EXISTS (
   SELECT 1 FROM public.calendar_events WHERE calendar_id=:cal
     AND id=(:'self_event'::jsonb#>>'{resultSummary,eventId}')::bigint AND organizer_email=:'personal'),
   'the resolved owner can create an event without a self-grant');
+
+-- One batch must keep the organizer, mode and grant scoped to each item.
+SELECT public.jmap_calendar_event_set_create(:d,:actor,:'personal',jsonb_build_object(
+  'series',jsonb_build_object('calendarId',:cal,'delegatedFrom',:'recipient','delegateMode','send_as',
+    'uid','ex13-delegated-series','start','2027-02-01T09:00:00Z','end','2027-02-01T10:00:00Z',
+    'recurrenceRule','FREQ=DAILY;COUNT=2','attendees',jsonb_build_array(jsonb_build_object('email',:'personal'))),
+  'wrongMode',jsonb_build_object('calendarId',:cal,'delegatedFrom',:'recipient','delegateMode','send_on_behalf'),
+  'unknown',jsonb_build_object('calendarId',:cal,'delegatedFrom','unknown@mk.test'))) AS batch \gset
+SELECT ok(:'batch'::jsonb#>>'{created,series}' IS NOT NULL
+  AND :'batch'::jsonb#>>'{notCreated,wrongMode,type}'='forbidden'
+  AND :'batch'::jsonb#>>'{notCreated,unknown,type}'='forbidden','a batch cannot borrow another item''s grant');
+SELECT (:'batch'::jsonb#>>'{created,series}')::bigint AS series_id \gset
+SELECT public.jmap_calendar_event_set_occurrence_as_actor(:d,:actor,:series_id,'2027-02-01 09:00Z',
+  'series','{"title":"Revised"}')->'invitePayload' AS invite \gset
+SELECT ok(:'invite'::jsonb @> jsonb_build_object('organizerEmail',:'recipient','sequence',1,'method','REQUEST'),
+  'the delegated series keeps its verified organizer');
+SELECT ok(public.calendar_enqueue_imip(:actor,'ex13-delegated-series',:'recipient',ARRAY[:'personal'],
+  'imip/'||repeat('b',64)||'.eml',:'invite'::jsonb),'queue admission rechecks the same delegated revision');
 SET LOCAL ROLE setjoin_worker;
+DELETE FROM public.mailbox_delegates WHERE mailbox_id=:r AND user_id=:actor AND permission='full_access';
 SELECT set_config('app.current_mailbox_id',:s::text,true);
 SET LOCAL app.current_agent_grant_id = '';
 
@@ -244,7 +263,17 @@ SET LOCAL ROLE setjoin_app;
 SELECT is(jmap_mailbox_get(:s,ARRAY[:inbox]::bigint[])->'list' @> '[{"myRights":{"maySubmit":true}}]'
   AND jsonb_array_length(jmap_mailbox_get(:s,ARRAY[:inbox]::bigint[])->'list')=1,true,
   'two grants yield one submittable Inbox');
+SELECT set_config('app.current_mailbox_id',:r::text,true);
+SELECT ok(public.jmap_mailbox_get(:r,ARRAY[public.get_tag_id('Inbox',:r)])#>'{list,0,myRights}'
+  @> '{"mayReadItems":false,"maySetSeen":false,"maySubmit":true}','send-only cannot mark messages seen');
+SELECT set_config('app.current_mailbox_id',:d::text,true);
+SELECT throws_ok(format($q$SELECT public.jmap_calendar_event_set_occurrence_as_actor(
+  %s,%s,%s,'2027-02-01 09:00Z','series','{"title":"Denied"}')$q$,:d,:actor,:series_id),
+  'BZ001',NULL,'send-only cannot revise the delegated series after calendar access is revoked');
+SELECT set_config('app.current_mailbox_id',:s::text,true);
 SET LOCAL ROLE setjoin_worker;
+DELETE FROM public.mailbox_delegates WHERE mailbox_id=:r AND user_id=:actor AND permission='send_as';
+INSERT INTO public.mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:r,:actor,'read',:reviewer);
 SELECT ok(pg_temp.try_send(:actor,:s,:'shared') IS NOT NULL,'FullAccess plus Send As uses the primary');
 SELECT ok(pg_temp.try_send(:actor,:s,'ex13-alias@mk.test') IS NOT NULL,'FullAccess plus Send As uses a target alias');
 DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor AND permission='send_as';
@@ -252,6 +281,11 @@ INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (
 SET LOCAL ROLE setjoin_app;
 SELECT is(jmap_mailbox_get(:s,ARRAY[:inbox]::bigint[])#>>'{list,0,myRights,maySubmit}',
   'true','behalf permission also enables submission');
+SELECT set_config('app.current_mailbox_id',:r::text,true);
+SELECT ok(public.jmap_mailbox_get(:r,ARRAY[public.get_tag_id('Inbox',:r)])#>'{list,0,myRights}'
+  @> '{"mayReadItems":true,"maySetSeen":true,"maySetKeywords":false,"maySubmit":false}',
+  'read-only delegates can mark messages seen without acquiring management or send rights');
+SELECT set_config('app.current_mailbox_id',:s::text,true);
 SET LOCAL ROLE setjoin_worker;
 SELECT throws_ok(format('SELECT mail_draft_submission_authorize(%s,%s,%L,1,1,%s,%L)',
   :s,:actor,:'lease',:draft,:'draft_at'),'BZ003',NULL,'behalf cannot consume a lease for the shared primary');

@@ -15,11 +15,11 @@ $$ LANGUAGE sql IMMUTABLE;
 
 -- jmap_mailbox_get: return Mailbox objects for the given account.
 -- If p_ids is NULL, returns all tags (mailboxes) for the account.
-CREATE OR REPLACE FUNCTION jmap_mailbox_get(
+CREATE OR REPLACE FUNCTION public.jmap_mailbox_get(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[] DEFAULT NULL,
   p_properties TEXT[]   DEFAULT NULL
-) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_actor     BIGINT := NULLIF(current_setting('app.current_user_id',true),'')::bigint;
   v_owner     BIGINT;
@@ -31,7 +31,7 @@ DECLARE
 BEGIN
   -- Only trusted legacy mailbox-only calls can infer an owner. A selected
   -- mailbox alone never establishes an application caller's identity.
-  SELECT user_id INTO v_owner FROM account_scope(p_mailbox_id);
+  SELECT user_id INTO v_owner FROM public.account_scope(p_mailbox_id);
   SELECT mb.jmap_mailbox_state INTO v_state
   FROM public.mailboxes mb
   WHERE mb.id=p_mailbox_id AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id)
@@ -89,7 +89,7 @@ BEGIN
         'mayReadItems', v_row.can_read,
         'mayAddItems', v_row.can_manage,
         'mayRemoveItems', v_row.can_manage,
-        'maySetSeen', v_row.can_manage,
+        'maySetSeen', v_row.can_read,
         'maySetKeywords', v_row.can_manage,
         'mayCreateChild', v_row.can_manage,
         'mayRename', v_row.can_manage AND v_row.tag_type = 'user',
@@ -120,7 +120,7 @@ BEGIN
     v_found := v_found || v_row.id::TEXT;
   END LOOP;
 
-  RETURN build_jmap_get_response(
+  RETURN public.build_jmap_get_response(
     p_mailbox_id, v_state, v_result, v_found,
     CASE WHEN p_ids IS NOT NULL
       THEN ARRAY(SELECT x::TEXT FROM unnest(p_ids) AS x) END
