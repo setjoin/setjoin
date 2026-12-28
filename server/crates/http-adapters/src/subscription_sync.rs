@@ -29,19 +29,19 @@ impl GatewaySubscriptionSyncStore {
             .and_then(|rows| {
                 rows.iter()
                     .map(|row| {
-                        Ok(DueSubscription {
-                            id: row.try_get(0)?,
-                            calendar: row.try_get(1)?,
-                            owner: row.try_get(2)?,
-                            mailbox: row.try_get(3)?,
-                            claimed_at: row.try_get(4)?,
-                            url: row.try_get(5)?,
-                            etag: row.try_get(6)?,
-                            last_modified: row.try_get(7)?,
+                        Some(DueSubscription {
+                            id: row.try_get(0).ok()?,
+                            calendar: row.try_get(1).ok()?,
+                            owner: row.try_get(2).ok()?,
+                            mailbox: row.try_get(3).ok()?,
+                            claimed_at: row.try_get(4).ok()?,
+                            url: row.try_get(5).ok()?,
+                            etag: row.try_get(6).ok()?,
+                            last_modified: row.try_get(7).ok()?,
                         })
                     })
-                    .collect::<Result<Vec<_>, tokio_postgres::Error>>()
-                    .map_err(|e| e.to_string())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| "invalid subscription claim row".to_owned())
             });
         match result {
             Ok(subs) => {
