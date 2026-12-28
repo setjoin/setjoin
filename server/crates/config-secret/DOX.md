@@ -40,6 +40,35 @@ header. A missing key, bad header, binding mismatch, failed authentication or
 invalid plaintext JSON returns a typed `ConfigSecretError`. Debug output and errors
 omit key material. The keyring and codec zeroize their keys on drop.
 
+## Scoped secret material (Stage B)
+
+[`secret_material`](src/secret_material.rs) is an opt-in, in-memory guard.
+Existing EK01 and PdfSet callers keep their own formats and key policies.
+`SecretMaterial::new` checks positive tenant, owner, secret and generation IDs
+before copying at most 4,096 visible ASCII bytes. Keys require at least 16
+bytes. Tokens require a 16-byte or longer body of URI unreserved characters,
+`+` or `/`, with up to two trailing `=` characters. Algorithm-specific strength
+and entropy checks remain the producer's responsibility.
+
+DSNs use a restricted `postgres` or `postgresql` URI with one DNS name or IPv4 address,
+optional user information and port (1–65535), a required database name and
+optional query pairs. Components accept URI unreserved characters and percent
+escapes for printable ASCII. The driver owns connection semantics.
+
+Bootstrap one `RotationGuard` per secret from trusted active state. Supply a
+fresh grant from authenticated context for each operation. The actor must own
+the secret and the tenant, owner, secret ID, kind, current generation and
+operation must match. Only `with_secret` lends bytes to a trusted callback.
+The caller protects the source buffer and any copies. The guard zeroizes
+owned bytes on drop, formats only fixed redactions and returns input-free errors.
+
+`rotate` requires the next consecutive generation and rejects reuse of either
+retained value. Zero overlap cuts over immediately. A positive overlap permits
+only the previous generation for reads until the exclusive deadline, at most
+86,400 seconds after rotation. Positive windows cannot stack. Each operation
+advances trusted nondecreasing Unix seconds and drops expired material, even on
+denial. The host owns durable state and revocation across restarts.
+
 ## PdfSet envelope encryption (#1532)
 
 [`pdf_envelope`](src/pdf_envelope.rs) implements the standalone Stage A
@@ -81,6 +110,9 @@ Run `cargo test --locked -p setjoin-config-secret`. Tests cover the binary heade
 associated data, cross-profile reads, key rotation, field types, byte truncation and
 the public column API. SM4 uses RustCrypto `sm4` with the generic `aes-gcm`
 implementation. The GB/T 32907-2016 block test pins the primitive.
+
+Stage B tests cover redaction, input boundaries, authorization, generation
+conflicts, immediate retirement, exclusive expiry, rollback and overflow.
 
 PdfSet tests cover signed bytes, fresh keys and nonces, key lookup, tenant
 and document binding, every truncation and single-byte mutation position,
