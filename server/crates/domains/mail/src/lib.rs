@@ -1,6 +1,7 @@
 //! W15 (#905) in-memory checks on decoded fixtures. No dispatch or persistence.
 #![forbid(unsafe_code)]
 
+pub mod delegation_sentcopy_policy;
 mod editor;
 mod items;
 pub mod welcome;
