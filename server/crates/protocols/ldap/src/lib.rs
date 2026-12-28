@@ -29,6 +29,7 @@ pub mod filter_ast_depth_guard;
 pub mod gal_filter;
 pub mod group_nesting_cap;
 pub mod ldap_abandon_cancel_bind_guard;
+pub mod ldap_abp_gal_filter_guard;
 pub mod ldap_abp_gal_guard;
 pub mod ldap_bind_dn_escape_guard;
 pub mod ldap_bind_dn_syntax_guard;

@@ -68,6 +68,25 @@ Group links must stay under the authorized root even outside the search window.
 Pass the decoded LDAP filter unchanged. The guard evaluates assertions as
 data within the authorized set and never builds a textual filter.
 
+For [batched GAL searches](src/ldap_abp_gal_filter_guard.rs), call
+`LdapAbpGalFilterGuard::begin_bind` once per Bind before verification.
+Use a fresh Bind ID, trusted peer and principal scope, actual TLS state and
+one shared [`BindThrottleGuard`](src/bind_throttle_guard.rs). Sample monotonic
+seconds under its lock. Release the lock during verification, then call
+`PendingBind::finish` with the verified member or `None` on failure.
+Pending attempts and failures share rate limits across Simple and SASL.
+Any refusal, including a late completion, denies the Bind. Discard the old
+snapshot on rebind. Each search requires a successful `BindThrottleSnapshot`
+matching the tenant, Bind ID, reader and authentication generation at enqueue.
+Searches and batches consume no further Bind slots.
+
+Pin the room list and offline book IDs along with the GAL. At dispatch,
+a changed assignment returns `AclError::InvalidScope` before filter validation.
+Supply trusted substring indexes for the current scope. The guard checks depth
+and wildcard budgets before reading disjoint batches in directory order.
+Visible matches share one result limit. A failed read or mismatched batch
+binding discards all buffered matches.
+
 Search and base-DN lookup share the public GAL scope guard and attribute ACL.
 Validate the filter, size and time limits and attribute bounds before checking
 the base DN. Violations return `AclError::InvalidRequest` for any base.
