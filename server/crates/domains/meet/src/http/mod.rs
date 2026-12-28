@@ -722,16 +722,19 @@ struct Envelope {
     room_name: String,
 }
 
-async fn evict_ended_rooms(
-    parent: &str,
-    children: Result<Vec<String>, StatementFailure>,
-    mut delete: impl AsyncFnMut(&str) -> Result<(), ()>,
-) -> Result<(), ()> {
+async fn evict_ended_rooms<'a, F>(
+    parent: &'a str,
+    children: &'a Result<Vec<String>, StatementFailure>,
+    mut delete: impl FnMut(&'a str) -> F,
+) -> Result<(), ()>
+where
+    F: std::future::Future<Output = Result<(), ()>> + Send,
+{
     let mut result = Ok(());
     match children {
         Ok(rooms) => {
             for room in rooms {
-                if delete(&room).await.is_err() {
+                if delete(room).await.is_err() {
                     eprintln!("meet: breakout child DeleteRoom at end failed: {room}");
                     result = Err(());
                 }
@@ -895,11 +898,9 @@ impl Authed<'_> {
                         Err(_) => eprintln!("meet: stopping-recordings query at end failed"),
                     }
                 }
-                evict_ended_rooms(&room, children, async |name| {
-                    livekit.delete_room(name).await
-                })
-                .await
-                .map_err(|()| self.plain(502, "ended, but eviction failed; will be retried"))?;
+                evict_ended_rooms(&room, &children, |name| livekit.delete_room(name))
+                    .await
+                    .map_err(|()| self.plain(502, "ended, but eviction failed; will be retried"))?;
                 Ok(empty_reply(204, self.scheme, self.id.clone()))
             }
             Kind::Knock => {
@@ -1480,13 +1481,13 @@ mod tests {
         for failed in [Some("first"), Some("second"), Some("main"), None] {
             let mut calls = Vec::new();
             let children = Ok(vec!["first".into(), "second".into()]);
-            let result = evict_ended_rooms("main", children, async |room| {
+            let result = evict_ended_rooms("main", &children, |room| {
                 calls.push(room.to_owned());
-                if Some(room) == failed {
+                std::future::ready(if Some(room) == failed {
                     Err(())
                 } else {
                     Ok(())
-                }
+                })
             })
             .await;
             assert_eq!(calls, ["first", "second", "main"]);
@@ -1497,9 +1498,9 @@ mod tests {
     #[tokio::test]
     async fn meeting_end_still_evicts_parent_on_child_lookup_failure() {
         let mut calls = Vec::new();
-        let result = evict_ended_rooms("main", Err(crate::invalid_result()), async |room| {
+        let result = evict_ended_rooms("main", &Err(crate::invalid_result()), |room| {
             calls.push(room.to_owned());
-            Ok(())
+            std::future::ready(Ok(()))
         })
         .await;
         assert_eq!(calls, ["main"]);
