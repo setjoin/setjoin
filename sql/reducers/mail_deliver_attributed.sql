@@ -1,4 +1,6 @@
-CREATE OR REPLACE FUNCTION public.mail_deliver_attributed(
+-- Evidence is local to this call, including nested groups and duplicate
+-- destinations. Only the rule evaluator can supply a discard rule ID.
+CREATE OR REPLACE FUNCTION public.mail_deliver_attributed_v2(
   p_held_group       BIGINT,
   p_expected_member  BIGINT,
   p_raw_ref         TEXT,
@@ -43,7 +45,7 @@ CREATE OR REPLACE FUNCTION public.mail_deliver_attributed(
   p_source_received_at  TIMESTAMPTZ,
   p_source_mailbox_id bigint,
   p_sender_addr text
-) RETURNS BIGINT SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+) RETURNS jsonb SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_mailbox         RECORD;
   v_folder_id       BIGINT;
@@ -66,9 +68,13 @@ DECLARE
   v_muted_tag_id    BIGINT;
   v_is_first_time   BOOL := TRUE;
   v_group_id        BIGINT;
-  v_delivered_id    BIGINT;
-  v_member_copy     BIGINT;
+  v_member_copy     jsonb;
+  v_leaves          jsonb[] := '{}';
+  v_discard_rule_id bigint;
 BEGIN
+  IF current_user <> 'setjoin_worker' AND NOT public.rls_caller_is_privileged() THEN
+    RAISE insufficient_privilege USING MESSAGE='Delivery worker required';
+  END IF;
   -- 1. Resolve the target mailbox (alias → mailbox, or direct mailbox email)
   SELECT mb.* INTO v_mailbox
   FROM mailboxes mb
@@ -101,16 +107,18 @@ BEGIN
   END IF;
 
   -- Cycle guard: abort if recursion depth exceeds 10 (max nested groups).
-  IF p_depth > 10 THEN
+  IF p_depth IS NULL OR p_depth NOT BETWEEN 0 AND 10 THEN
     RAISE EXCEPTION 'delivery_loop: distribution group nesting exceeded max depth';
   END IF;
 
   -- 1a. Distribution group expansion (detected via satellite table, not type enum)
   SELECT id INTO v_group_id FROM distribution_groups WHERE mailbox_id = v_mailbox.id;
 
-  IF p_held_group IS NOT NULL AND
-     ((p_expected_member IS NULL AND v_group_id IS DISTINCT FROM p_held_group)
-      OR (p_expected_member IS NOT NULL AND v_mailbox.id IS DISTINCT FROM p_expected_member)) THEN
+  IF p_expected_member IS NOT NULL AND v_mailbox.id IS DISTINCT FROM p_expected_member THEN
+    RAISE serialization_failure USING MESSAGE='Group member binding changed';
+  END IF;
+  IF p_held_group IS NOT NULL AND p_expected_member IS NULL
+     AND v_group_id IS DISTINCT FROM p_held_group THEN
     RAISE EXCEPTION 'held group delivery target changed' USING ERRCODE = 'BZ108';
   END IF;
 
@@ -122,7 +130,7 @@ BEGIN
       -- unexpected errors must roll back the entire group delivery.
       BEGIN
         -- Deliver individually to each member's primary email
-        v_member_copy := public.mail_deliver_attributed(
+        v_member_copy := public.mail_deliver_attributed_v2(
           p_held_group, v_member.id,
           p_raw_ref, p_message_id, p_from_addr, p_from_name,
           (SELECT email FROM mailboxes WHERE id = v_member.id),
@@ -145,21 +153,29 @@ BEGIN
           p_source_received_at => p_source_received_at,
           p_source_mailbox_id => p_source_mailbox_id, p_sender_addr => p_sender_addr
         );
-        IF v_member_copy IS NOT NULL THEN
-          v_delivered_id := v_member_copy;
+        IF v_member_copy->>'outcome' = 'expanded' THEN
+          v_leaves := v_leaves || ARRAY(SELECT jsonb_array_elements(v_member_copy->'leaves'));
+        ELSE
+          v_leaves := array_append(v_leaves, v_member_copy);
         END IF;
       EXCEPTION WHEN SQLSTATE 'BZ001' OR SQLSTATE 'BZ007' THEN
         RAISE WARNING 'distribution group % fan-out: delivery to member % skipped: %',
           v_group_id, v_member.id, SQLERRM;
       END;
     END LOOP;
-    -- Keep ordinary group delivery's NULL result. Only moderation consumes
-    -- a surviving leaf copy as evidence, never a group mailbox ID.
-    RETURN CASE WHEN p_held_group IS NOT NULL THEN v_delivered_id END;
+    RETURN jsonb_build_object('outcome','expanded', 'group_id',v_group_id,
+                              'envelope_to',p_rcpt_addr, 'leaves',v_leaves);
   END IF;
 
   -- Canonical lock order: mailboxes FOR UPDATE before check_quota()/tags/messages/journal.
   PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE serialization_failure USING MESSAGE='Delivery mailbox disappeared';
+  END IF;
+  SELECT mb.* INTO STRICT v_mailbox FROM public.mailboxes mb
+   WHERE mb.id=v_mailbox.id AND mb.domain_id=v_mailbox.domain_id
+     AND mb.user_id IS NOT DISTINCT FROM v_mailbox.user_id
+     AND public.mailbox_lifecycle_delivery_mode(mb.id) <> 'rejecting';
 
   -- 2. Quota check (advisory early-exit; atomic enforcement at step 7b)
   IF NOT check_quota(v_mailbox.id, p_size_bytes) THEN
@@ -360,16 +376,14 @@ BEGIN
 
   -- 8. Rules (test-isolation GUC only; feature.rules_engine retired in V311)
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
-    PERFORM apply_rules(v_message_id, now()::TIMESTAMPTZ, v_mailbox.id, 'server');
+    v_discard_rule_id := public.apply_rules_result(
+      v_message_id, v_received_at, v_mailbox.id, 'server', FALSE, NULL, NULL, NULL);
   END IF;
 
   -- 10. Skip retention tagging for discarded mail. Journal the envelope
   -- even on discard and let enqueue failures abort the transaction.
   IF current_setting('app.skip_retention', true) IS DISTINCT FROM 'true'
-     AND EXISTS (
-       SELECT 1 FROM messages
-        WHERE id = v_message_id AND received_at = v_received_at AND mailbox_id = v_mailbox.id
-     ) THEN
+     AND v_discard_rule_id IS NULL THEN
     PERFORM tag_retention(v_message_id, v_received_at, v_mailbox.id);
   END IF;
   IF current_setting('app.skip_journaling', true) IS DISTINCT FROM 'true' THEN
@@ -485,7 +499,10 @@ BEGIN
      WHERE id = v_message_id
        AND received_at = v_received_at
        AND mailbox_id = v_mailbox.id
-  ) THEN
+  ) IS DISTINCT FROM (v_discard_rule_id IS NULL) THEN
+    RAISE serialization_failure USING MESSAGE='Delivery result and message presence disagree';
+  END IF;
+  IF v_discard_rule_id IS NULL THEN
     PERFORM notify_state_change(v_mailbox.id, v_folder_id, v_message_id, 'created');
 
     -- 14. Push intent (QoL #9): enqueue for the mail-push worker when the feature is
@@ -499,11 +516,90 @@ BEGIN
       VALUES (v_mailbox.id, v_message_id, v_received_at)
       ON CONFLICT (mailbox_id, message_id) DO NOTHING;
     END IF;
-  ELSIF p_held_group IS NOT NULL THEN
-    RETURN NULL; -- discarded by an inbound rule
   END IF;
 
-  RETURN v_message_id;
+  RETURN jsonb_build_object(
+    'outcome', CASE WHEN v_discard_rule_id IS NULL THEN 'delivered' ELSE 'discarded' END,
+    'envelope_to', p_rcpt_addr,
+    'subject_user_id', v_mailbox.user_id, 'subject_mailbox_id', v_mailbox.id,
+    'message_id', CASE WHEN v_discard_rule_id IS NULL THEN v_message_id END,
+    'received_at', CASE WHEN v_discard_rule_id IS NULL THEN v_received_at END,
+    'discard', CASE WHEN v_discard_rule_id IS NOT NULL THEN jsonb_build_object(
+      'rule_id', v_discard_rule_id, 'message_id', v_message_id, 'received_at', v_received_at) END);
+END;
+$$ LANGUAGE plpgsql;
+
+ALTER FUNCTION public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text) FROM PUBLIC, setjoin_app, setjoin_owner;
+GRANT EXECUTE ON FUNCTION public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text) TO setjoin_worker;
+
+-- Keep scalar callers (including held replay) on the same delivery path.
+-- A legacy non-SMTP caller can still correlate a destroyed delta by ID.
+CREATE OR REPLACE FUNCTION public.mail_deliver_attributed(
+  p_held_group       BIGINT,
+  p_expected_member  BIGINT,
+  p_raw_ref         TEXT,
+  p_message_id      TEXT,
+  p_from_addr       TEXT,
+  p_from_name       TEXT,
+  p_rcpt_addr       TEXT,
+  p_to_addrs        JSONB,
+  p_cc_addrs        JSONB,
+  p_bcc_addrs       JSONB,
+  p_subject         TEXT,
+  p_in_reply_to     TEXT,
+  p_references_hdr  TEXT,
+  p_body_text       TEXT,
+  p_body_html       TEXT,
+  p_size_bytes      BIGINT,
+  p_has_attachments BOOL,
+  p_sent_at         TIMESTAMPTZ,
+  p_spf_result      TEXT,
+  p_dkim_result     TEXT,
+  p_dmarc_result    TEXT,
+  p_spam_score      REAL,
+  p_spam_headers    JSONB,
+  p_vote_response   TEXT,
+  p_crypto_type     TEXT,
+  p_is_external       BOOL,
+  p_sender_display_name TEXT,
+  p_is_name_spoof     BOOL,
+  p_depth           INT,
+  p_list_id         TEXT,
+  p_smime_status        TEXT,
+  p_smime_signer_email  TEXT,
+  p_smime_signer_cn     TEXT,
+  p_smime_issuer_cn     TEXT,
+  p_is_encrypted        BOOLEAN, -- SP1: TRUE = encrypted-at-rest (raw_ref is ciphertext); null the body cols
+  p_source_message_id   BIGINT,
+  p_source_received_at  TIMESTAMPTZ,
+  p_source_mailbox_id bigint,
+  p_sender_addr text
+) RETURNS BIGINT SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_result jsonb;
+  v_survivor bigint;
+BEGIN
+  v_result := public.mail_deliver_attributed_v2(
+    p_held_group, p_expected_member, p_raw_ref, p_message_id,
+    p_from_addr, p_from_name, p_rcpt_addr, p_to_addrs,
+    p_cc_addrs, p_bcc_addrs, p_subject, p_in_reply_to,
+    p_references_hdr, p_body_text, p_body_html, p_size_bytes,
+    p_has_attachments, p_sent_at, p_spf_result, p_dkim_result,
+    p_dmarc_result, p_spam_score, p_spam_headers, p_vote_response,
+    p_crypto_type, p_is_external, p_sender_display_name, p_is_name_spoof,
+    COALESCE(p_depth,0), p_list_id, p_smime_status, p_smime_signer_email,
+    p_smime_signer_cn, p_smime_issuer_cn, p_is_encrypted, p_source_message_id,
+    p_source_received_at, p_source_mailbox_id, p_sender_addr);
+  IF v_result->>'outcome' = 'expanded' THEN
+    IF p_held_group IS NOT NULL THEN
+      SELECT (leaf->>'message_id')::bigint INTO v_survivor
+        FROM jsonb_array_elements(v_result->'leaves') WITH ORDINALITY AS l(leaf, ord)
+       WHERE leaf->>'outcome' = 'delivered' ORDER BY ord DESC LIMIT 1;
+    END IF;
+    RETURN v_survivor;
+  END IF;
+  RETURN COALESCE(v_result->>'message_id', v_result#>>'{discard,message_id}')::bigint;
 END;
 $$ LANGUAGE plpgsql;
 

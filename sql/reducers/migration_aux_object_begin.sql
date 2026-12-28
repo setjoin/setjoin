@@ -1,5 +1,5 @@
 -- Lock and classify one calendar/contact source object before projection.
-CREATE OR REPLACE FUNCTION migration_aux_object_begin(
+CREATE OR REPLACE FUNCTION public.migration_aux_object_begin(
   p_job_id bigint,p_operation_id uuid,p_object_type text,
   p_source_object_id text,p_source_version text,p_source_folder_id text,
   p_source_change text,p_content_hash text
@@ -7,6 +7,8 @@ CREATE OR REPLACE FUNCTION migration_aux_object_begin(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_instance_id uuid;
+  v_mailbox_id bigint;
+  v_user_id bigint;
   v_existing public.migration_source_objects%ROWTYPE;
   v_operation public.migration_object_operations%ROWTYPE;
   v_same_version boolean;
@@ -16,11 +18,26 @@ BEGIN
      OR p_source_object_id='' OR p_source_change NOT IN ('upsert','move','delete') THEN
     RAISE EXCEPTION 'Invalid auxiliary source object envelope' USING ERRCODE='BZ265';
   END IF;
-  SELECT i.id INTO v_instance_id
-    FROM public.migration_source_instances i
-    JOIN public.migration_jobs j ON j.id=i.job_id
-   WHERE i.job_id=p_job_id AND j.target_mailbox_id IS NOT NULL
-   FOR UPDATE OF i,j;
+  -- Lock only the mailbox during discovery. Recheck the binding under the
+  -- job lock before locking the instance, matching migration_source_bind.
+  -- The legacy auxiliary caller already holds KEY SHARE. Never wait on a
+  -- competing upgrade here. Propagate 55P03 to the transaction owner.
+  SELECT m.id, m.user_id INTO v_mailbox_id, v_user_id
+    FROM public.mailboxes m
+    JOIN public.migration_jobs j ON j.target_mailbox_id=m.id AND j.user_id=m.user_id
+   WHERE j.id=p_job_id FOR UPDATE OF m NOWAIT;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Migration target mailbox is missing'
+      USING ERRCODE='BZ270', HINT=jsonb_build_object('type','notFound','job_id',p_job_id)::text;
+  END IF;
+  PERFORM 1 FROM public.migration_jobs j
+   WHERE j.id=p_job_id AND j.target_mailbox_id=v_mailbox_id AND j.user_id=v_user_id
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE serialization_failure USING MESSAGE='Migration target binding changed';
+  END IF;
+  SELECT i.id INTO v_instance_id FROM public.migration_source_instances i
+   WHERE i.job_id=p_job_id FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Migration source instance is not bound' USING ERRCODE='BZ265';
   END IF;
