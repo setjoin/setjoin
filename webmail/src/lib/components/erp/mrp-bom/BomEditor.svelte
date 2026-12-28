@@ -16,7 +16,8 @@
 	// Rebuild both formatters when the live locale changes, even with the same order.
 	const display = $derived({
 		labels: copy[$locale],
-		number: new Intl.NumberFormat(localeCode(), { maximumSignificantDigits: 15 }),
+		// Seventeen significant digits preserve round trips for finite JS numbers.
+		number: new Intl.NumberFormat(localeCode(), { maximumSignificantDigits: 17 }),
 		date: new Intl.DateTimeFormat(localeCode(), { timeZone: 'UTC', dateStyle: 'medium' })
 	});
 	const labels = $derived(display.labels);

@@ -2,6 +2,7 @@ import type { Locale } from '$lib/i18n';
 
 const en = {
 	title: 'Bill of materials preview',
+	unavailable: 'Preview unavailable.',
 	empty: 'Please select a work order.',
 	order: 'Work order',
 	due: 'Due date (UTC)',
@@ -28,6 +29,7 @@ export const copy: Record<Locale, typeof en> = {
 	en,
 	zh: {
 		title: '物料清单预览',
+		unavailable: '无法预览。',
 		empty: '请选择您要查看的工单。',
 		order: '工单',
 		due: '到期日期（UTC）',
@@ -51,6 +53,7 @@ export const copy: Record<Locale, typeof en> = {
 	},
 	de: {
 		title: 'Stücklistenvorschau',
+		unavailable: 'Vorschau nicht verfügbar.',
 		empty: 'Bitte wählen Sie einen Fertigungsauftrag aus.',
 		order: 'Fertigungsauftrag',
 		due: 'Fälligkeitsdatum (UTC)',
