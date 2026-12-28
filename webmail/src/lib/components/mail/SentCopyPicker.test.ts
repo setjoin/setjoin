@@ -60,8 +60,12 @@ describe('Sent copy picker in Compose', () => {
 			['/jmap', { methodResponses: [] }],
 		]);
 		folders = [sent, target, replacement];
+		vi.mocked(mailboxGet).mockImplementation(async (_ids, options) =>
+			typeof options === 'object' && options?.stillCurrent
+				? folders.map(folder => ({ ...folder, accountId: options.accountId ?? 'owner' }))
+				: [{ id: 'drafts', role: 'drafts', name: 'Drafts', accountId: 'owner' }]);
 		vi.mocked(jmapCall).mockImplementation(async ([[name, , tag]]) => ({
-			methodResponses: [[name, { accountId: 'owner', list: name === 'Mailbox/get' ? folders : [] }, tag]],
+			methodResponses: [[name, { accountId: 'owner', list: [] }, tag]],
 		}));
 		vi.mocked(emailSet).mockImplementation(async (create, _update, destroy) => {
 			if (create) return { kind: 'online', response: { accountId: 'owner', created: { 'email-1': { id: 'draft' } } } };
@@ -98,7 +102,7 @@ describe('Sent copy picker in Compose', () => {
 	});
 
 	it('clears shared tags during personal reload and keeps shared filing recovery live', async () => {
-		const team = { id: 'team', name: 'team@example.test', isReadOnly: false, grants: ['full_access'], sendAsAliases: [] };
+		const team = { id: 'team', name: 'team@example.test', isReadOnly: false, grants: ['full_access', 'send_as'], sendAsAliases: [] };
 		vi.mocked(getDelegatedAccounts).mockResolvedValueOnce([team]);
 		const discovery = await loadSession();
 		discovery.accounts.team = {
@@ -106,11 +110,16 @@ describe('Sent copy picker in Compose', () => {
 			accountCapabilities: { 'urn:setjoin:params:jmap:mail': { delegateGrants: team.grants } },
 		};
 		const personal = Promise.withResolvers<Awaited<ReturnType<typeof mailboxGet>>>();
-		vi.mocked(mailboxGet).mockResolvedValueOnce([
-			{ id: 'team-drafts', role: 'drafts', name: 'Drafts' }, { id: 'team-tag', name: 'Team tag' },
-		]).mockReturnValueOnce(personal.promise);
+		vi.mocked(mailboxGet).mockImplementation(async (_ids, options) => {
+			if (options === 'owner') return personal.promise;
+			if (options === team.id) return [
+				{ id: 'team-drafts', role: 'drafts', name: 'Drafts', accountId: team.id },
+				{ id: 'team-tag', name: 'Team tag', accountId: team.id },
+			];
+			return folders.map(folder => ({ ...folder, accountId: team.id }));
+		});
 		vi.mocked(jmapCall).mockImplementation(async ([[name, , tag]]) => ({
-			methodResponses: [[name, { accountId: team.id, list: name === 'Mailbox/get' ? folders : [] }, tag]],
+			methodResponses: [[name, { accountId: team.id, list: [] }, tag]],
 		}));
 		vi.mocked(emailSet).mockResolvedValueOnce({
 			kind: 'online', response: { accountId: team.id, created: { 'email-1': { id: 'draft' } } },
@@ -124,13 +133,16 @@ describe('Sent copy picker in Compose', () => {
 			render(ComposeScreen);
 			await screen.findByText('Team tag');
 			await screen.findByRole('option', { name: 'Project' });
-			const signal = vi.mocked(mailboxGet).mock.calls[0][2];
+			const signal = vi.mocked(mailboxGet).mock.calls.find(([, options]) => options === team.id)?.[2];
 			await fireEvent.change(picker(), { target: { value: target.id } });
 			await fireEvent.click(send());
 			await screen.findByText(t('compose.sentCopyFailed'));
 			expect(screen.queryByText('Team tag')).toBeNull();
-			expect(mailboxGet).toHaveBeenLastCalledWith(undefined, null, signal);
-			personal.resolve([{ id: 'mine', name: 'Personal tag' }, { id: 'my-drafts', name: 'Drafts', role: 'drafts' }]);
+			expect(mailboxGet).toHaveBeenCalledWith(undefined, 'owner', signal);
+			personal.resolve([
+				{ id: 'mine', name: 'Personal tag', accountId: 'owner' },
+				{ id: 'my-drafts', name: 'Drafts', role: 'drafts', accountId: 'owner' },
+			]);
 			await screen.findByText('Personal tag');
 			expect(signal?.aborted).toBe(false);
 			vi.mocked(emailSet).mockResolvedValueOnce({

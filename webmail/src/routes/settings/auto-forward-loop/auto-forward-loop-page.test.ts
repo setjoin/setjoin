@@ -1,12 +1,13 @@
-import { cleanup, screen, within } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as panelModule from '$lib/components/mail/AutoForwardLoopPanel.svelte';
 import * as i18n from '$lib/i18n';
 import { pageTitle } from '$lib/nav/pageTitle';
 import * as login from '$lib/offline/mailLogin';
 import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
-import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { discoveryRevision, jmapSession, sessionResolved } from '$lib/stores/session';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import Page from './+page.svelte';
 import source from './+page.svelte?raw';
@@ -16,10 +17,25 @@ const member = { userId: 1, accountType: 'member' } as const;
 const session = {
 	effectiveCapabilities: { apps: { mail: true }, features: {} }
 };
-const openPage = () => renderAsUser(Page, {}, member, session);
+const openPage = () => renderAsUser(Page, { forwarding: undefined }, member, session);
 const panel = () => screen.getByRole('region', { name: 'Automatic forwarding' });
 const heading = () => screen.getByRole('heading', { level: 1 });
 const control = () => screen.getByRole('link');
+
+function checkedChange() {
+	return {
+		userId: member.userId,
+		authGeneration: get(authGeneration),
+		discoveryRevision: get(discoveryRevision),
+		login: login.mailLoginSignal(),
+		report: {
+			tier: 'allowlist' as const, maxHops: 3, externalRefusals: 0,
+			hopLimitRefusals: 1, cycleRefusals: 2, adminOverrides: 0
+		},
+		check: { hops: 3, external: true, tenantApproved: true, loopDetected: false },
+		onSave: vi.fn<() => Promise<boolean>>()
+	};
+}
 
 function focusAndTrackBlur(element: HTMLElement) {
 	const connected: boolean[] = [];
@@ -108,8 +124,103 @@ describe(path, () => {
 		await openPage();
 		expect(renderPanel).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ report: null }));
 		expect(within(panel()).getByRole('status')).toHaveTextContent('Forwarding status is unavailable. Please try again later.');
+		expect(panel()).toHaveTextContent('External forwarding is blocked by default');
+		expect(panel()).toHaveTextContent('at most 10 hops');
+		expect(within(panel()).getByText('Loop check unavailable')).toHaveClass('badge');
 		expect(panel().querySelector('button, form, dl, ol, ul, meter, table, a')).toBeNull();
 		expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings');
+	});
+
+	it('withholds confirmation for loops, over-limit hops and unapproved external destinations', async () => {
+		const { rerender } = await openPage();
+		const forwarding = checkedChange();
+		for (const [change, reason] of [
+			[{ loopDetected: true }, 'Loop detected'],
+			[{ hops: 4 }, 'This change exceeds the hop limit.'],
+			[{ tenantApproved: false }, 'External forwarding is blocked for this destination.']
+		] as const) {
+			await rerender({ forwarding: { ...forwarding, check: { ...forwarding.check, ...change } } });
+			expect(screen.getByText(reason)).toBeVisible();
+			expect(screen.queryByRole('checkbox')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		expect(forwarding.onSave).not.toHaveBeenCalled();
+	});
+
+	it('requires explicit confirmation for each change and submits only once', async () => {
+		const { rerender } = await openPage();
+		const forwarding = checkedChange();
+		const receipt = Promise.withResolvers<boolean>();
+		forwarding.onSave.mockReturnValue(receipt.promise);
+		await rerender({ forwarding });
+		expect(screen.getByText('No loop detected')).toHaveClass('badge');
+		expect(panel()).toHaveTextContent('Proposed hops 3 / 3');
+		expect(panel()).toHaveTextContent('Your organization approved this external destination.');
+		const consent = screen.getByRole('checkbox', { name: /outside my organization/ });
+		const save = screen.getByRole('button', { name: 'Save' });
+		expect(save).toHaveAttribute('aria-disabled', 'true');
+		await fireEvent.click(save);
+		await fireEvent.click(consent);
+		expect(save).toHaveAttribute('aria-disabled', 'false');
+		await rerender({ forwarding: { ...forwarding, check: { ...forwarding.check } } });
+		expect(consent).not.toBeChecked();
+		await fireEvent.click(save);
+		expect(forwarding.onSave).not.toHaveBeenCalled();
+		await fireEvent.click(consent);
+		save.click();
+		save.click();
+		await tick();
+		expect(forwarding.onSave).toHaveBeenCalledExactlyOnceWith();
+		expect(save).toHaveAttribute('aria-busy', 'true');
+		receipt.resolve(true);
+		await receipt.promise;
+		await tick();
+		expect(panel()).toHaveTextContent('Forwarding changes saved.');
+		expect(save).toHaveAttribute('aria-disabled', 'true');
+		expect(consent).toBeDisabled();
+	});
+
+	it('rejects stale scopes and drops a pending receipt when discovery changes', async () => {
+		const { rerender } = await openPage();
+		const forwarding = checkedChange();
+		for (const stale of [
+			{ userId: 2 }, { authGeneration: forwarding.authGeneration + 1 },
+			{ discoveryRevision: forwarding.discoveryRevision + 1 }, { login: new AbortController().signal }
+		]) {
+			await rerender({ forwarding: { ...forwarding, ...stale } });
+			expect(screen.queryByRole('checkbox')).toBeNull();
+			expect(panel()).toHaveTextContent('Loop check unavailable');
+		}
+		const receipt = Promise.withResolvers<boolean>();
+		forwarding.onSave.mockReturnValue(receipt.promise);
+		await rerender({ forwarding });
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(screen.getByRole('button'));
+		expect(forwarding.onSave).toHaveBeenCalledOnce();
+		jmapSession.update(value => value && { ...value });
+		await tick();
+		receipt.resolve(true);
+		await receipt.promise;
+		await tick();
+		expect(screen.queryByRole('checkbox')).toBeNull();
+		expect(panel()).toHaveTextContent('Loop check unavailable');
+		expect(panel()).not.toHaveTextContent('Forwarding changes saved.');
+	});
+
+	it('blocks the save immediately on logout, even before the controls unmount', async () => {
+		const active = new AbortController();
+		vi.spyOn(login, 'mailLoginSignal').mockReturnValue(active.signal);
+		const { rerender } = await openPage();
+		const forwarding = checkedChange();
+		await rerender({ forwarding });
+		await fireEvent.click(screen.getByRole('checkbox'));
+		const save = screen.getByRole('button');
+		expect(save).toHaveAttribute('aria-disabled', 'false');
+		active.abort();
+		save.click();
+		await tick();
+		expect(forwarding.onSave).not.toHaveBeenCalled();
+		expectDenied();
 	});
 
 	it.each([

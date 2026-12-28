@@ -196,10 +196,37 @@ describe('ExchangeOofSchedulePanel', () => {
 		await input(external(), '\n ');
 		expect(external()).toHaveAccessibleDescription('Enter a reply.');
 		expect(save()).toBeDisabled();
+		await input(external(), '  ' + initial.internalReply);
+		expect(external()).toHaveAccessibleDescription('Write a separate reply for external senders.');
+		await fireEvent.submit(screen.getByRole('form'));
+		expect(onChange).not.toHaveBeenCalled();
 		await input(external(), 'Public reply');
 		expect(internal()).toHaveValue(initial.internalReply);
 		await fireEvent.click(save());
 		expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...initial, externalAudience, externalReply: 'Public reply' });
+	});
+
+	it('requires a fresh external opt-in after loading or selecting Off', async () => {
+		mountPanel({ ...enabled, state: 'Disabled' });
+		await select(mode(), 'Enabled');
+		expect(audience()).toHaveValue('None');
+		await select(audience(), 'All');
+		expect(external()).toHaveValue('');
+		await input(external(), 'Public reply');
+		await select(mode(), 'Disabled');
+		await select(mode(), 'Enabled');
+		expect(audience()).toHaveValue('None');
+		expect(screen.queryByLabelText('Reply to external senders')).toBeNull();
+	});
+
+	it('offers a safe correction for an active audience with no external template', async () => {
+		const { onChange } = mountPanel({ ...enabled, externalReply: '' });
+		expect(audience()).toHaveValue('None');
+		expect(screen.getByRole('status')).toHaveTextContent(/External replies are currently enabled/);
+		expect(onChange).not.toHaveBeenCalled();
+		await fireEvent.click(save());
+		expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...enabled, externalAudience: 'None', externalReply: '' });
+		expect(screen.queryByText(/External replies are currently enabled/)).toBeNull();
 	});
 
 	it('omits inactive dates and never sends hidden draft text', async () => {
@@ -234,8 +261,8 @@ describe('ExchangeOofSchedulePanel', () => {
 
 	it('bounds each reply independently by UTF-8 bytes', async () => {
 		const { onChange } = mountPanel(enabled);
-		const limit = '界'.repeat(21845) + 'a';
-		for (const field of [internal(), external()]) {
+		const prefix = '界'.repeat(21845);
+		for (const [field, limit] of [[internal(), prefix + 'a'], [external(), prefix + 'b']] as const) {
 			expect(field).toHaveAttribute('maxlength', '65536');
 			await input(field, limit + 'a');
 			expect(field).toHaveAccessibleDescription(/64 KiB/);
@@ -244,7 +271,9 @@ describe('ExchangeOofSchedulePanel', () => {
 			expect(save()).toBeEnabled();
 		}
 		await fireEvent.click(save());
-		expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...enabled, internalReply: limit, externalReply: limit });
+		expect(onChange).toHaveBeenCalledExactlyOnceWith({
+			...enabled, internalReply: prefix + 'a', externalReply: prefix + 'b'
+		});
 	});
 
 	it('blocks duplicate submissions and allows retry after a safe localized error', async () => {

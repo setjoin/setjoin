@@ -8,10 +8,10 @@
 	import PptxAnimationTimeline from '$lib/components/office/PptxAnimationTimeline.svelte';
 	import PptxPresenterConsole from '$lib/components/office/PptxPresenterConsole.svelte';
 	import PptxMediaNarrationPanel from '$lib/components/office/PptxMediaNarrationPanel.svelte';
-	import { Button, Select } from '$lib/components/ui';
+	import { Badge, Button, Select } from '$lib/components/ui';
 	import { getNodesMeta } from '$lib/drive/api';
 	import { editorErrorKey } from '$lib/drive/errors';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import {
 		exportOfficePdf, OfficeApiError, openOfficeDocument, type OfficeVersion
@@ -20,12 +20,15 @@
 	import { user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
+	import { compatibility, overwriteBlock, readProtection, validPart, type Protection } from '../compatibility';
 
 	type Slide = PptxSlide & { transition: boolean; timing: boolean; media: boolean };
 	type Deck = {
 		name: string;
 		pin: OfficeVersion;
 		slides: Slide[];
+		objects: 'unsupported' | 'unreadable' | null;
+		protection: Protection;
 		signal: AbortSignal;
 	};
 
@@ -72,7 +75,7 @@
 		if (offset !== end) throw new RangeError();
 
 		let remaining = 8 * 1024 * 1024;
-		return async (name: string) => {
+		async function read(name: string) {
 			signal.throwIfAborted();
 			const entry = entries[name];
 			if (entry === undefined || (word(entry + 8) & 1) !== 0) throw new RangeError();
@@ -101,21 +104,27 @@
 				if (written !== size) throw new RangeError();
 				data = output;
 			}
-			if (data.length !== size) throw new RangeError();
+			if (data.length !== size || !validPart(data, dword(entry + 16))) throw new RangeError();
 			const xml = utf8.decode(data);
 			if (xml.includes('<!DOCTYPE')) throw new RangeError();
 			const doc = new DOMParser().parseFromString(xml, 'application/xml');
 			if (doc.querySelector('parsererror')) throw new RangeError();
 			return doc;
-		};
+		}
+		const embedded = Object.keys(entries).some(path =>
+			/^ppt\/(?:embeddings|activeX|charts|diagrams|media|model3d)\/|\.bin$/i.test(path));
+		return { read, embedded };
 	}
 
-	async function previewSlides(encoded: string, signal: AbortSignal): Promise<Slide[]> {
-		const read = xmlReader(encoded, signal);
+	async function previewSlides(encoded: string, signal: AbortSignal): Promise<Pick<Deck, 'slides' | 'objects'>> {
+		const { read, embedded } = xmlReader(encoded, signal);
+		let unsupported = embedded;
 		const presentation = await read('ppt/presentation.xml');
 		const relationships = await read('ppt/_rels/presentation.xml.rels');
 		const ppt = 'http://schemas.openxmlformats.org/presentationml/2006/main';
 		const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+		if (presentation.documentElement.namespaceURI !== ppt || presentation.documentElement.localName !== 'presentation'
+			|| relationships.documentElement.localName !== 'Relationships') throw new RangeError();
 		const paths: Record<string, string> = Object.create(null);
 		for (const link of relationships.getElementsByTagNameNS('*', 'Relationship')) {
 			if (link.getAttribute('Type') !== rel + '/slide') continue;
@@ -138,7 +147,8 @@
 			const slide = (await read(path)).documentElement;
 			if (slide.namespaceURI !== ppt || slide.localName !== 'sld') throw new RangeError();
 			// The workspace slideshow cannot skip hidden slides. Omit them entirely.
-			if (['0', 'false', 'off'].includes(slide.getAttribute('show') ?? '')) continue;
+			const show = slide.getAttribute('show');
+			if (show !== null && !['1', 'true', 'on'].includes(show)) continue;
 			const tree = slide.getElementsByTagNameNS(ppt, 'spTree')[0];
 			if (!tree) throw new RangeError();
 			const paragraphs = tree.getElementsByTagNameNS('http://schemas.openxmlformats.org/drawingml/2006/main', 'p');
@@ -147,19 +157,24 @@
 				Array.from(p.getElementsByTagNameNS(p.namespaceURI, 't'), run => run.textContent).join('')
 			).filter(line => line.trim());
 			const has = (tag: string) => slide.getElementsByTagNameNS('*', tag).length > 0;
+			const transition = has('transition');
+			const timing = has('timing');
+			const media = has('audioFile') || has('videoFile') || has('media') || has('wavAudioFile');
+			if (transition || timing || media ||
+				['pic', 'graphicFrame', 'oleObj', 'control', 'AlternateContent', 'extLst'].some(has)) unsupported = true;
 			slides.push({
 				id, title: lines[0] ?? '', elements: lines.slice(1), layout: 'PPTX',
-				transition: has('transition'), timing: has('timing'),
-				media: has('audioFile') || has('videoFile') || has('media') || has('wavAudioFile')
+				transition, timing, media
 			});
 		}
-		return slides;
+		return { slides, objects: unsupported ? 'unsupported' : null };
 	}
 
 	const fileId = $derived(queryId('fileId'));
 	const versionId = $derived(queryId('versionId'));
-	const allowed = $derived(!!$user && $user.accountType !== 'guest'
-		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
+	const owner = $derived($sessionResolved && $user?.accountType === 'member'
+		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive') ? $user : null);
+	const labels = $derived(compatibility[$locale]);
 	let attempt = $state(0);
 	let deck = $state.raw<Deck>();
 	let errorKey = $state('');
@@ -175,7 +190,7 @@
 			signal.throwIfAborted();
 			const file = rows[0];
 			if (rows.length !== 1 || file.nodeId !== nodeId || file.kind !== 'file' || file.deletedAt !== null
-				|| file.traverseOnly || !/\.pptx$/i.test(file.name)
+				|| file.traverseOnly !== false || !/\.pptx$/i.test(file.name)
 				|| !Array.isArray(file.capabilities) || !file.capabilities.includes('download')) {
 				throw new OfficeApiError('revoked');
 			}
@@ -188,8 +203,10 @@
 				{ nodeId, versionId: pin, family: 'pptx' }, signal
 			);
 			signal.throwIfAborted();
-			const slides = await previewSlides(contentBase64, signal).catch(() => []);
-			if (!signal.aborted) deck = { name: file.name, pin: version, slides, signal };
+			const preview = await previewSlides(contentBase64, signal).catch(() =>
+				({ slides: [], objects: 'unreadable' as const }));
+			const protection = await readProtection(version, signal);
+			if (!signal.aborted) deck = { name: file.name, pin: version, ...preview, protection, signal };
 		} catch (error) {
 			if (signal.aborted) return;
 			errorKey = error instanceof OfficeApiError && error.code === 'revoked'
@@ -201,7 +218,7 @@
 		void attempt;
 		deck = undefined;
 		errorKey = '';
-		if (!fileId || versionId === null || !allowed) return;
+		if (!fileId || versionId === null || !owner) return;
 		const controller = new AbortController();
 		const login = mailLoginSignal();
 		const revoke = () => {
@@ -219,7 +236,7 @@
 	});
 
 	async function exportPdf(source: Deck, baseVersionId: number) {
-		if (source !== deck || source.pin.versionId !== baseVersionId || !allowed) refuse();
+		if (source !== deck || source.signal.aborted || source.pin.versionId !== baseVersionId || !owner) refuse();
 		try {
 			const pdf = await exportOfficePdf(source.pin, source.signal);
 			source.signal.throwIfAborted();
@@ -238,7 +255,7 @@
 <h1 class="sr-only">{t('drive.office.pptx')}</h1>
 {#if !fileId || versionId === null}
 	<p class="notice" role="alert">{t('drive.errors.BZ322')}</p>
-{:else if !allowed && $sessionResolved}
+{:else if !owner && $sessionResolved}
 	<p class="notice" role="alert">{t('drive.errors.BZ323')}</p>
 {:else if errorKey}
 	<div class="notice">
@@ -247,12 +264,19 @@
 			<Button variant="secondary" onclick={() => attempt++}>{t('common.retry')}</Button>
 		{/if}
 	</div>
-{:else if deck && allowed}
+{:else if deck && owner}
 	{@const source = deck}
 	{@const slides = source.slides}
+	{@const block = overwriteBlock($locale, source.protection, source.objects)}
 	<OfficeWorkspaceShell title={source.name} family="presentation" baseVersionId={source.pin.versionId}
 		readOnly revoked={false} onExport={pin => exportPdf(source, pin)}>
 		{#snippet preview()}
+			<div role="status" class="compatibility">
+				<Badge dot variant="warning" label="MS Compatibility" />
+				{#if block}<strong>{block}</strong>{/if}
+				<span>{labels.presenter}</span>
+				<span>{slides.some(slide => slide.transition) ? labels.transitions : labels.fidelity}</span>
+			</div>
 			{#if slides.length}
 				{@const item = slides.find(slide => slide.id === detailId)}
 				<div class="preview">
@@ -262,8 +286,11 @@
 						<Select label={t('drive.office.pptx')} bind:value={detailId}
 							options={slides.map((slide, i) => ({ value: slide.id, label: `${i + 1}. ${slide.title}` }))} />
 						{#if item}
-							<PptxTransitionInspector slideId={item.id} readOnly
-								value={item.transition ? 'unknown' : undefined} onSave={refuse} />
+							{#if item.transition}
+								<p>{labels.fidelity}</p>
+							{:else}
+								<PptxTransitionInspector slideId={item.id} readOnly onSave={refuse} />
+							{/if}
 							{#if item.timing}
 								<p>{t('meet.presentation.warningAnimation')}</p>
 							{:else}
@@ -290,6 +317,16 @@
 {/if}
 
 <style>
+	.compatibility {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		padding: var(--space-3);
+		background: var(--warning-bg);
+		color: var(--warning-fg);
+		overflow-wrap: anywhere;
+	}
 	.notice, .preview {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);

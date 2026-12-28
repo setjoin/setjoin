@@ -97,32 +97,18 @@
 		offline.lockState !== 'unlocked' || !$personalLease?.isCurrent()));
 	const sharedScope = $derived(mailIdentity('shared', mbxParam ?? '', currentShared?.name ?? ''));
 	let sharedGrants = $derived(currentShared?.grants ?? []);
-	/** DANGER STATE: no send capability at all — compose/reply/forward disable. */
-	let sharedReadOnly = $derived(
-		inSharedContext && !sharedGrants.some((g) => g === 'send_as' || g === 'send_on_behalf' || g === 'full_access'),
-	);
+	// Full access allows organizing mail and composing drafts. Sending is separate.
+	const sharedCanSend = $derived(!inSharedContext || sharedGrants.includes('send_as') || sharedGrants.includes('send_on_behalf'));
+	const sharedCanMutate = $derived(!inSharedContext || sharedGrants.includes('full_access'));
+	const sharedReadOnly = $derived(!sharedCanSend && !sharedCanMutate);
 	let sharedPermissionLabel = $derived.by(() => {
 		if (!inSharedContext) return '';
-		if (sharedGrants.includes('full_access')) return t('inbox.shared.perm_full');
-		if (sharedGrants.includes('send_as')) return t('inbox.shared.perm_send_as');
-		if (sharedGrants.includes('send_on_behalf')) return t('inbox.shared.perm_send_on_behalf');
-		return t('inbox.shared.perm_read');
+		const labels = [];
+		if (sharedCanMutate) labels.push(t('inbox.shared.perm_full'));
+		if (sharedGrants.includes('send_as')) labels.push(t('inbox.shared.perm_send_as'));
+		if (sharedGrants.includes('send_on_behalf')) labels.push(t('inbox.shared.perm_send_on_behalf'));
+		return labels.join(' · ') || t('inbox.shared.perm_read');
 	});
-	/**
-	 * True when the caller may MUTATE messages in the current context (the
-	 * server's gateMutate class — Email/set, incl. the auto mark-$seen below —
-	 * requires full_access specifically). Personal mail always allows it.
-	 * NOT the same predicate as `sharedReadOnly` (which asks "can send" —
-	 * send_as/send_on_behalf grant sending but NOT the mutate gate): a
-	 * send_as-only or send_on_behalf-only delegate has `sharedReadOnly=false`
-	 * yet still can't Email/set. Bug found finishing #13: without this, simply
-	 * OPENING a message under any non-full_access grant fired the read-on-
-	 * expand auto-mark-$seen mutation, which the server correctly 403s — and
-	 * EmailActionStore.dispatch's catch (any denied call in shared context ⇒
-	 * "access removed") read that as a revoked grant, breaking the read-only
-	 * reading flow the design explicitly requires to keep working.
-	 */
-	let sharedCanMutate = $derived(!inSharedContext || sharedGrants.includes('full_access'));
 
 	// ── Shared-context mutate gate (S20 hardening) ──
 	// The server's gateMutate class 403s every Email/set under a delegate
@@ -273,7 +259,7 @@
 		return () => login() && epoch === workspaceEpoch && !store.accessRevoked &&
 			account === store.accountOverride && account === mbxParam &&
 			(account === null || (currentShared?.id === account && grants === sharedGrants.join(',') &&
-				(send ? !sharedReadOnly : sharedCanMutate)));
+				(send ? sharedCanSend : sharedCanMutate)));
 	}
 
 	function routeCurrent() {
@@ -465,8 +451,7 @@
 	// Relay the recipient's read-receipt consent to the server. The reducer is the hard
 	// privacy gate: 'never' suppresses regardless of consent, 'ask' needs consent=true.
 	async function sendReadReceipt(consent: boolean) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
+		if (!sharedCanSend || !guardMutate()) return;
 
 		if (!store.selectedEmail) return;
 		try {
@@ -1127,8 +1112,7 @@
 		// Read-on-expand (WAVE-5 #6): the pane fires this for an UNREAD message
 		// whose card becomes visible (auto-expanded newest on open, or a collapsed
 		// card the user expands). Collapsed older messages stay unread.
-		// #13: omitted entirely (never wired, never attempted) without the
-		// mutate grant — see sharedCanMutate's comment.
+		// A send-only delegate cannot mark a message as seen.
 		onMarkSeen: !localInbox && sharedCanMutate ? (email) => setRead(true, email) : undefined,
 		onSenderControlChanged: () => loadEmails(),
 	});
@@ -1797,7 +1781,7 @@
 							currentRole={store.selectedRole}
 							quickSteps={inSharedContext ? [] : store.quickSteps}
 							applyingQuickStep={store.applyingQuickStep}
-							readReceiptPolicy={store.readReceiptPolicy}
+							readReceiptPolicy={sharedCanSend && sharedCanMutate ? store.readReceiptPolicy : 'never'}
 							onBack={closeReadingPane}
 							actions={readingActions}
 							accountId={mbxParam ?? accountIdVal}

@@ -7,13 +7,15 @@ import {
 	impersonating,
 	user,
 } from '$lib/stores/auth';
-import { isGuestSession, sessionResolved } from '$lib/stores/session';
+import { isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
+import type { ReviewOwner } from './migrationStatus';
 
 type MigrationAccess = {
 	key: string;
 	ready: boolean;
 	denied: boolean;
 	adminDefaults: boolean;
+	reviewOwner?: ReviewOwner;
 };
 
 export const migrationAccess = derived(
@@ -26,6 +28,7 @@ export const migrationAccess = derived(
 		isGuestSession,
 		sessionResolved,
 		adminConsoles,
+		jmapSession,
 	],
 	([
 		$authenticated,
@@ -36,15 +39,22 @@ export const migrationAccess = derived(
 		$isGuestSession,
 		$sessionResolved,
 		$adminConsoles,
+		$session,
 	]): MigrationAccess => {
 		const member = $authenticated && $user !== null && $user.accountType !== 'guest' && !$isGuestSession;
 		const ready = !$authInitializing && (!member || $sessionResolved);
 		const denied = !$authInitializing && !member;
 		const adminDefaults = ready && !denied && $user?.isAdmin === true && $adminConsoles.includes('mail');
+		const mailboxId = $session?.primaryAccounts?.['urn:ietf:params:jmap:mail'];
+		const reviewOwner = ready && !denied && $user?.userId && $user.hasMailbox
+			&& $session?.effectiveCapabilities?.apps?.mail === true
+			&& typeof mailboxId === 'string' && mailboxId.trim() && $session.accounts
+			&& Object.prototype.hasOwnProperty.call($session.accounts, mailboxId) && $session.accounts[mailboxId]
+			? { userId: $user.userId, mailboxId } : undefined;
 		const key = JSON.stringify([
 			$authGeneration, $authenticated, $authInitializing, $user?.userId, $user?.email,
-			$user?.accountType, $isGuestSession, $sessionResolved, $impersonating, adminDefaults
+			$user?.accountType, $isGuestSession, $sessionResolved, $impersonating, adminDefaults, reviewOwner
 		]);
-		return { key, ready, denied, adminDefaults };
+		return { key, ready, denied, adminDefaults, reviewOwner };
 	}
 );

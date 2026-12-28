@@ -3,7 +3,7 @@
 //! conformance suites can exercise the same gateway boundary.
 #![forbid(unsafe_code)]
 
-use hyper::header::{HeaderValue, ALLOW, AUTHORIZATION, COOKIE, WWW_AUTHENTICATE};
+use hyper::header::{HeaderValue, AUTHORIZATION, COOKIE, WWW_AUTHENTICATE};
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use setjoin_authz::auth_authority::{AuthAuthority, AuthFuture};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
@@ -57,21 +57,23 @@ pub struct ExchangeSession {
 impl ExchangeSession {
     fn admits(&self, endpoint: Endpoint<'_>) -> bool {
         let key = self.authenticated;
-        if key.check_current(self.current).is_err() {
+        if key.generation.0 == 0 || key.check_current(self.current).is_err() {
             return false;
         }
         match endpoint {
             Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => {
                 matches!(key.scope, ResourceScope::Drive(_))
             }
-            Endpoint::Eas | Endpoint::Oab(_) => matches!(key.scope, ResourceScope::Mailbox(_)),
-            Endpoint::Autodiscover | Endpoint::Ews | Endpoint::Mapi => {
-                self.host.mailbox().is_some_and(|principal| {
-                    principal.actor() == key.actor
-                        && ResourceScope::Mailbox(principal.mailbox()) == key.scope
-                        && principal.generation() == key.generation
-                })
-            }
+            Endpoint::Autodiscover
+            | Endpoint::Ews
+            | Endpoint::Mapi
+            | Endpoint::Eas
+            | Endpoint::Oab(_) => self.host.mailbox().is_some_and(|principal| {
+                principal.actor() == key.actor
+                    && ResourceScope::Mailbox(principal.mailbox()) == key.scope
+                    && principal.generation() == key.generation
+                    && principal.require_read().is_ok()
+            }),
         }
     }
 }
@@ -152,6 +154,20 @@ fn credential(headers: &HeaderMap) -> Option<(&str, &str)> {
     Some((scheme, token))
 }
 
+// Never let the policy gate and the service select different IDs from a
+// repeated field. The wire helper replaces invalid or absent IDs with a UUID.
+pub(super) fn dispatch_id(headers: &HeaderMap, random: Option<[u8; 16]>) -> Option<String> {
+    let mut values = headers.get_all("x-request-id").iter();
+    let single = values
+        .next()
+        .filter(|_| values.next().is_none())
+        .filter(|v| v.to_str().is_ok());
+    let id = request_id(single, random.unwrap_or_default());
+    // Without entropy only a validated, unchanged inbound ID is usable.
+    // Never publish the wire helper's deterministic fallback.
+    (random.is_some() || single.is_some_and(|v| v.as_bytes() == id.as_bytes())).then_some(id)
+}
+
 pub(super) async fn dispatch(
     router: &ExchangeProtocolRouter,
     provider: &dyn ExchangeHostProvider,
@@ -191,11 +207,16 @@ pub(super) async fn dispatch_with<'a, F>(
 where
     F: Future<Output = Result<Response<Body>, ExchangeDenial>> + Send,
 {
-    let Some(random) = jmap::random() else {
-        return empty_response(StatusCode::SERVICE_UNAVAILABLE, ctx.identity.proto, "");
+    let Some(id) = dispatch_id(req.headers(), jmap::random()) else {
+        let mut reply = empty_response(StatusCode::SERVICE_UNAVAILABLE, ctx.identity.proto, "");
+        reply.headers_mut().remove("x-request-id");
+        return reply;
     };
-    let id = request_id(req.headers().get("x-request-id"), random);
     let reject = |status| empty_response(status, ctx.identity.proto, &id);
+    let Ok(http_id) = HeaderValue::from_str(&id) else {
+        return reject(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    req.headers_mut().insert("x-request-id", http_id.clone());
     req.headers_mut().remove(COOKIE);
     if path != req.uri().path() || !router.matches(path) {
         return reject(StatusCode::NOT_FOUND);
@@ -216,8 +237,10 @@ where
         Err(ExchangeDenial::Forbidden) => reject(StatusCode::FORBIDDEN),
     };
     if reply.status() == StatusCode::UNAUTHORIZED {
-        reply.headers_mut().remove(ALLOW);
-        reply.headers_mut().insert(WWW_AUTHENTICATE, challenge);
+        reply
+            .headers_mut()
+            .entry(WWW_AUTHENTICATE)
+            .or_insert(challenge);
     }
     if mapi
         && matches!(
@@ -227,16 +250,70 @@ where
     {
         reply
             .headers_mut()
-            .insert("x-responsecode", HeaderValue::from_static("1"));
+            .entry("x-responsecode")
+            .or_insert(HeaderValue::from_static("1"));
     }
-    with_request_id(reply, &id)
+    // The HTTP ID belongs to this request even if an adapter minted its own.
+    // Leave MAPI X-RequestId and all other service headers intact.
+    reply.headers_mut().insert("x-request-id", http_id);
+    reply
 }
 
 // Some protocol adapters emit their own responses without an HTTP ID.
 // MAPI's X-RequestId is a separate protocol field.
 pub(crate) fn with_request_id(mut reply: Response<Body>, id: &str) -> Response<Body> {
-    if let Ok(value) = HeaderValue::from_str(id) {
-        reply.headers_mut().insert("x-request-id", value);
-    }
+    let valid = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b > 32 && b < 127);
+    let Some(Ok(value)) = valid.then(|| HeaderValue::from_str(id)) else {
+        // A direct service caller violated the validated-ID contract. Keep
+        // the protocol result and any existing ID. Never log the input.
+        eprintln!("Exchange dispatch received an invalid HTTP request ID");
+        return reply;
+    };
+    reply.headers_mut().insert("x-request-id", value);
     reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
+
+    const MAPI_ID: &str = "{12345678-9ABC-DEF0-1234-56789ABCDEF0}:23";
+
+    #[test]
+    fn invalid_direct_service_id_keeps_the_existing_error_and_headers() {
+        let mut reply = Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .header("x-request-id", "existing")
+            .header("x-requestid", MAPI_ID)
+            .body(Body::default())
+            .unwrap();
+        for id in ["", "a b", "invalid\r\nid", "caf\u{00e9}", &"a".repeat(65)] {
+            reply = with_request_id(reply, id);
+            assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(reply.headers()["x-request-id"], "existing");
+            assert_eq!(reply.headers()["x-requestid"], MAPI_ID);
+        }
+        let limit = "a".repeat(64);
+        let reply = with_request_id(reply, &limit);
+        assert_eq!(reply.headers()["x-request-id"], limit);
+    }
+
+    #[test]
+    fn matching_keys_without_a_mailbox_principal_do_not_authorize_eas_or_oab() {
+        struct Unbound;
+        impl ProtocolHost for Unbound {}
+        let key = AuthorityKey {
+            actor: ActorId::new(1).unwrap(),
+            scope: ResourceScope::Mailbox(MailboxId::new(2).unwrap()),
+            generation: Generation(1),
+        };
+        let session = ExchangeSession {
+            authenticated: key,
+            current: key,
+            host: Box::new(Unbound),
+        };
+        assert!(!session.admits(Endpoint::Eas));
+        assert!(!session.admits(Endpoint::Oab("oab.xml")));
+    }
 }

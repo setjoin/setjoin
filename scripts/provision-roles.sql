@@ -623,6 +623,11 @@ BEGIN
     REVOKE ALL ON TABLE public.blob_dedup_uploads FROM PUBLIC, setjoin_app;
     GRANT SELECT, INSERT ON public.blob_dedup_uploads TO setjoin_app, setjoin_worker;
   END IF;
+  IF to_regclass('public.mailbox_proxy_addresses') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.mailbox_proxy_addresses FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON SEQUENCE public.mailbox_proxy_addresses_id_seq FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.mailbox_proxy_addresses TO setjoin_app;
+  END IF;
   IF to_regclass('public.rule_applications') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.rule_applications FROM PUBLIC, setjoin_app;
     REVOKE ALL ON SEQUENCE public.rule_applications_id_seq FROM PUBLIC, setjoin_app;

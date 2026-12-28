@@ -24,13 +24,13 @@ function mockFetch(initial: Partial<AutoReplyWire>) {
 	const current: AutoReplyWire = {
 		enabled: false,
 		subject: '',
-		body_internal: '',
+		body_internal: 'Back Monday',
 		body_internal_html: '',
 		body_external: '',
 		body_external_html: '',
 		start_date: null,
 		end_date: null,
-		external_audience: 'all',
+		external_audience: 'none',
 		...initial,
 	};
 	return vi.fn((url: string, opts?: RequestInit) => {
@@ -66,13 +66,23 @@ describe('Automatic replies settings page (A5)', () => {
 	});
 
 	it('requires an explicit duration when enabling previously disabled undated replies', async () => {
-		vi.stubGlobal('fetch', mockFetch({ enabled: false }));
+		vi.stubGlobal('fetch', mockFetch({ enabled: false, external_audience: 'all', body_external: 'Old reply' }));
 		render(AutoRepliesPage);
-		await fireEvent.click(await screen.findByRole('switch'));
+		const toggle = await screen.findByRole('switch');
+		expect(screen.getByText(/prevent reply loops/i)).toBeVisible();
+		const audience = screen.getByLabelText('Reply to people outside my organization');
+		expect(audience).toBeDisabled();
+		expect(audience).toHaveValue('none');
+		await fireEvent.click(toggle);
+		expect(audience).toHaveValue('none');
+		expect(screen.queryByLabelText('Reply to external senders')).toBeNull();
 		expect(screen.getByTestId('ar-save')).toBeDisabled();
 		await fireEvent.change(screen.getByLabelText(/how long/i), { target: { value: 'indefinite' } });
 		await fireEvent.click(screen.getByTestId('ar-save'));
-		await waitFor(() => expect(putBodies[0]).toMatchObject({ enabled: true, start_date: null, end_date: null }));
+		await waitFor(() => expect(putBodies[0]).toMatchObject({
+			enabled: true, start_date: null, end_date: null,
+			external_audience: 'none', body_external: '', body_external_html: ''
+		}));
 	});
 
 	it('loads existing config and renders the enable switch + subject', async () => {
@@ -100,8 +110,16 @@ describe('Automatic replies settings page (A5)', () => {
 		expect(values).toEqual(['all', 'contacts', 'none']);
 	});
 
+	it.each(['', 'everyone', 'ALL'])('blocks an unknown saved audience %j', async external_audience => {
+		vi.stubGlobal('fetch', mockFetch({ enabled: true, external_audience, body_external: 'Public' }));
+		render(AutoRepliesPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent(/could not load/i);
+		expect(screen.queryByTestId('ar-save')).toBeNull();
+		expect(putBodies).toHaveLength(0);
+	});
+
 	it('saves the chosen audience and bodies through PUT', async () => {
-		vi.stubGlobal('fetch', mockFetch({ enabled: true, external_audience: 'all' }));
+		vi.stubGlobal('fetch', mockFetch({ enabled: true, body_internal: '' }));
 		render(AutoRepliesPage);
 		const sel = (await screen.findByLabelText(
 			'Reply to people outside my organization'
@@ -109,12 +127,28 @@ describe('Automatic replies settings page (A5)', () => {
 		await fireEvent.change(sel, { target: { value: 'contacts' } });
 
 		const internal = await screen.findByLabelText('Reply to people inside my organization');
+		const external = screen.getByLabelText('Reply to external senders');
+		const save = screen.getByTestId('ar-save');
+		await fireEvent.click(save);
+		await waitFor(() => expect(internal).toHaveFocus());
+		expect(internal).toHaveAccessibleDescription('Enter a reply.');
 		await fireEvent.input(internal, { target: { value: 'Internal note' } });
+		expect(external).toHaveValue('');
+		await fireEvent.input(external, { target: { value: '  ' } });
+		await fireEvent.click(save);
+		await waitFor(() => expect(external).toHaveFocus());
+		expect(external).toHaveAccessibleDescription('Enter a reply.');
+		await fireEvent.input(external, { target: { value: ' Internal note ' } });
+		await fireEvent.click(save);
+		expect(external).toHaveAccessibleDescription('Write a separate reply for external senders.');
+		expect(putBodies).toHaveLength(0);
+		await fireEvent.input(external, { target: { value: 'Public note' } });
 
 		await fireEvent.click(screen.getByTestId('ar-save'));
 		await waitFor(() => expect(putBodies.length).toBe(1));
 		expect(putBodies[0].external_audience).toBe('contacts');
 		expect(putBodies[0].body_internal).toBe('Internal note');
+		expect(putBodies[0].body_external).toBe('Public note');
 		expect(putBodies[0].enabled).toBe(true);
 	});
 
@@ -126,6 +160,11 @@ describe('Automatic replies settings page (A5)', () => {
 		)) as HTMLSelectElement;
 		for (const v of ['all', 'contacts', 'none']) {
 			await fireEvent.change(sel, { target: { value: v } });
+			if (v !== 'none') {
+				await fireEvent.input(screen.getByLabelText('Reply to external senders'), {
+					target: { value: 'Public note' }
+				});
+			}
 			await fireEvent.click(screen.getByTestId('ar-save'));
 			await waitFor(() =>
 				expect(putBodies[putBodies.length - 1]?.external_audience).toBe(v)
@@ -133,9 +172,36 @@ describe('Automatic replies settings page (A5)', () => {
 			await waitFor(() => expect(screen.getByTestId('ar-save')).not.toBeDisabled());
 		}
 		expect(putBodies.map((b) => b.external_audience)).toEqual(['all', 'contacts', 'none']);
+		expect(putBodies.map((b) => b.body_external)).toEqual(['Public note', 'Public note', '']);
+		expect(screen.queryByLabelText('Reply to external senders')).toBeNull();
 	});
 
-	it('blocks save and shows an error when the date range is inverted', async () => {
+	it('does not restore a previous opt-in after switching replies off and on', async () => {
+		vi.stubGlobal('fetch', mockFetch({ enabled: true, external_audience: 'contacts', body_external: 'Public' }));
+		render(AutoRepliesPage);
+		const toggle = await screen.findByRole('switch');
+		expect(screen.getByLabelText('Reply to external senders')).toHaveValue('Public');
+		await fireEvent.click(toggle);
+		await fireEvent.click(toggle);
+		expect(screen.getByLabelText('Reply to people outside my organization')).toHaveValue('none');
+		await fireEvent.click(screen.getByTestId('ar-save'));
+		await waitFor(() => expect(putBodies[0]).toMatchObject({
+			enabled: true, external_audience: 'none', body_external: ''
+		}));
+	});
+
+	it.each(['', ' Back Monday '])('flags unsafe saved external text %j until corrected', async body_external => {
+		vi.stubGlobal('fetch', mockFetch({ enabled: true, external_audience: 'all', body_external }));
+		render(AutoRepliesPage);
+		const warning = await screen.findByText(/External replies are currently enabled/);
+		expect(screen.getByLabelText('Reply to people outside my organization')).toHaveValue('none');
+		expect(putBodies).toHaveLength(0);
+		await fireEvent.click(screen.getByTestId('ar-save'));
+		await waitFor(() => expect(warning).not.toBeInTheDocument());
+		expect(putBodies[0]).toMatchObject({ external_audience: 'none', body_external: '' });
+	});
+
+	it.each(['2026-07-01', '2026-07-10'])('rejects an earlier or equal end date %s', async endDate => {
 		vi.stubGlobal('fetch', mockFetch({ enabled: true }));
 		render(AutoRepliesPage);
 		// Explicitly choose the scheduled range (indefinite is the loaded default).
@@ -147,17 +213,18 @@ describe('Automatic replies settings page (A5)', () => {
 		const start = (await screen.findByLabelText('Start date')) as HTMLInputElement;
 		const end = (await screen.findByLabelText('End date')) as HTMLInputElement;
 		await fireEvent.input(start, { target: { value: '2026-07-10' } });
-		await fireEvent.input(end, { target: { value: '2026-07-01' } });
+		await fireEvent.input(end, { target: { value: endDate } });
+		expect(screen.getByTestId('ar-summary')).toBeEmptyDOMElement();
 
 		await fireEvent.click(screen.getByTestId('ar-save'));
 		await waitFor(() =>
 			expect(
-				screen.getByText('The start date must be on or before the end date.')
+				screen.getByText('Choose an end date after the start date.')
 			).toBeInTheDocument()
 		);
 		expect(end).toHaveAttribute('aria-invalid', 'true');
 		expect(end).toHaveAccessibleDescription(
-			'The start date must be on or before the end date.'
+			'Choose an end date after the start date.'
 		);
 		expect(putBodies.length).toBe(0);
 	});
@@ -497,7 +564,7 @@ describe('Automatic replies settings page (A5)', () => {
 						json: async () => ({
 							enabled: true,
 							subject: 'Initial',
-							body_internal: '',
+							body_internal: 'Back Monday',
 							body_internal_html: '',
 							body_external: '',
 							body_external_html: '',
@@ -708,7 +775,7 @@ describe('Automatic replies settings page (A5)', () => {
 						json: async () => ({
 							enabled: true,
 							subject: 'Initial',
-							body_internal: '',
+							body_internal: 'Back Monday',
 							body_internal_html: '',
 							body_external: '',
 							body_external_html: '',
@@ -754,7 +821,7 @@ describe('Automatic replies settings page (A5)', () => {
 						json: async () => ({
 							enabled: true,
 							subject: 'Initial',
-							body_internal: '',
+							body_internal: 'Back Monday',
 							body_internal_html: '',
 							body_external: '',
 							body_external_html: '',

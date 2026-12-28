@@ -40,7 +40,8 @@ struct Wiring {
     https_listener: bool,
     tls_frontend: bool,
     authority: bool,
-    backend: bool,
+    service_backend: bool,
+    request_pool: bool,
 }
 
 fn validate_gateway(flags: ProtocolSurfaceFlags, wiring: Wiring) -> Result<(), String> {
@@ -50,19 +51,30 @@ fn validate_gateway(flags: ProtocolSurfaceFlags, wiring: Wiring) -> Result<(), S
     if !wiring.http {
         return Err(format!("{PROTOCOLS} requires the HTTP subsystem"));
     }
-    if !wiring.https_listener || !wiring.tls_frontend {
+    if !wiring.https_listener {
+        return Err(format!("{PROTOCOLS} requires an activated HTTPS listener"));
+    }
+    if !wiring.tls_frontend {
         return Err(format!(
-            "{PROTOCOLS} requires an activated HTTPS listener and TLS frontend"
+            "{PROTOCOLS} requires a loaded TLS frontend for HTTPS"
         ));
     }
     if !wiring.authority {
         return Err(format!("{PROTOCOLS} requires an auth authority"));
     }
-    if !wiring.backend {
-        return Err(format!("{PROTOCOLS} requires an Exchange service backend"));
+    if !wiring.request_pool && !wiring.service_backend {
+        return Err(format!(
+            "{PROTOCOLS} requires an Exchange service backend (configure the DB_DSN request pool)"
+        ));
     }
     if flags.drive_git {
         return Err(format!("{PROTOCOLS} cannot mount drive_git"));
+    }
+    if (flags.eas || flags.oab) && wiring.service_backend {
+        return Err(format!(
+            "{PROTOCOLS} eas/oab qualification requires the production Exchange backend \
+             with the DB_DSN request pool. Remove the injected service backend"
+        ));
     }
     Ok(())
 }
@@ -138,35 +150,47 @@ impl ExchangeRuntimeBoot {
                 // Frontend loads certificates and admits only TLS 1.2/1.3.
                 tls_frontend: frontend.is_some(),
                 authority: options.auth_authority.is_some(),
-                backend: backend.is_some() || options.tx_factory.is_some(),
+                service_backend: backend.is_some() || options.exchange_backend.is_some(),
+                request_pool: options.tx_factory.is_some(),
             },
         )?;
         if flags == ProtocolSurfaceFlags::default() {
             return Ok(None);
         }
-        for (enabled, gate) in [(flags.eas, ALLOW_EAS), (flags.oab, ALLOW_OAB)] {
+        if options.exchange_host_provider.is_some() {
+            return Err(format!(
+                "{PROTOCOLS} cannot use a header-only provider. Configure a full-request backend"
+            ));
+        }
+        if backend.is_some() && options.exchange_backend.is_some() {
+            return Err(format!(
+                "{PROTOCOLS} received two Exchange service backends"
+            ));
+        }
+        for (enabled, name, gate) in [(flags.eas, "eas", ALLOW_EAS), (flags.oab, "oab", ALLOW_OAB)]
+        {
             if !enabled {
                 continue;
             }
-            if !explicit || get(gate).as_deref() != Ok("1") {
+            if !explicit {
                 return Err(format!(
-                    "qualification requires explicit {PROTOCOLS} and {gate}=1"
+                    "{name} qualification requires explicit selection in {PROTOCOLS} and {gate}=1"
                 ));
             }
-            // Only the factory branch below constructs ProductionExchangeBackend.
-            if backend.is_some()
-                || options.exchange_backend.is_some()
-                || options.exchange_host_provider.is_some()
-            {
-                return Err(format!(
-                    "{PROTOCOLS} qualification requires the production Exchange backend"
-                ));
+            match get(gate) {
+                Ok(value) if value == "1" => {}
+                Err(VarError::NotUnicode(_)) => return Err(format!("{gate} must be UTF-8")),
+                _ => {
+                    return Err(format!(
+                        "{PROTOCOLS} {name} qualification requires {gate}=1"
+                    ))
+                }
             }
         }
         let (Some(authority), Some(frontend)) = (options.auth_authority.clone(), frontend) else {
             return Err(format!("{PROTOCOLS} missing service wiring"));
         };
-        let (provider, probe) = match backend {
+        let (provider, probe) = match backend.or_else(|| options.exchange_backend.take()) {
             Some(service) => (
                 BoundProvider::Service((service.bind)(authority)),
                 service.probe,
@@ -175,7 +199,7 @@ impl ExchangeRuntimeBoot {
                 let factory = options
                     .tx_factory
                     .as_ref()
-                    .ok_or("missing Exchange request pool")?;
+                    .ok_or("Exchange requires the DB_DSN request pool")?;
                 let hostname = flags
                     .autodiscover
                     .then(|| get("HOSTNAME").map_err(|_| "Autodiscover requires HOSTNAME"))
@@ -231,7 +255,8 @@ mod tests {
     use super::*;
     use crate::exchange_service_host::ServiceGrant;
     use setjoin_authz::{
-        auth_authority::{AuthFuture, RemoteAuthAuthority},
+        auth_authority::{AuthFuture, AuthKeySource, RemoteAuthAuthority},
+        policy_gate::PolicyGate,
         principals::TxFactory,
     };
     use setjoin_contracts::ids::ActorId;
@@ -242,7 +267,8 @@ mod tests {
         https_listener: true,
         tls_frontend: true,
         authority: true,
-        backend: true,
+        service_backend: false,
+        request_pool: true,
     };
 
     fn http_options() -> RuntimeOptions {
@@ -339,7 +365,11 @@ mod tests {
 
     async fn production_options() -> RuntimeOptions {
         let mut options = http_options();
-        options.activated.https = Some(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        options.activated.https = Some(
+            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
         options.auth_authority = Some(Arc::new(
             RemoteAuthAuthority::new("https://auth.invalid", None, "", None).unwrap(),
         ));
@@ -359,6 +389,94 @@ mod tests {
                 .map(|(_, value)| (*value).to_owned())
                 .ok_or(VarError::NotPresent)
         }
+    }
+
+    #[tokio::test]
+    async fn production_selection_is_opt_in_and_requires_a_policy_gate() {
+        use setjoin_http_adapters::http_gate::PolicyGateHttpAdapter;
+
+        let (frontend, _) = exchange_tls::frontend();
+        for selection in ["ews", "mapi_http", "eas", "oab", "ews,mapi_http,eas,oab"] {
+            let mut options = production_options().await;
+            let prepare = |options: &mut RuntimeOptions, vars: &[(&str, &str)]| {
+                ExchangeRuntimeBoot::prepare_with_env(
+                    options,
+                    Some(&frontend),
+                    None,
+                    environment(vars),
+                )
+            };
+            let gates = [(ALLOW_EAS, "1"), (ALLOW_OAB, "1")];
+            assert!(prepare(&mut options, &gates).unwrap().is_none());
+            let selected = [(PROTOCOLS, selection), gates[0], gates[1]];
+            let factory = options.tx_factory.take().unwrap();
+            assert!(matches!(
+                prepare(&mut options, &selected),
+                Err(error) if error.contains("DB_DSN")
+            ));
+            assert!(options.activated.https.is_some());
+            options.tx_factory = Some(factory.clone());
+            let boot = prepare(&mut options, &selected).unwrap().unwrap();
+            assert_eq!(boot.flags.ews, selection.contains("ews"));
+            assert_eq!(boot.flags.mapi_http, selection.contains("mapi_http"));
+            assert_eq!(boot.flags.eas, selection.contains("eas"));
+            assert_eq!(boot.flags.oab, selection.contains("oab"));
+            assert!(!boot.flags.autodiscover && !boot.flags.drive_git);
+            assert_eq!(options.exchange_protocols, ProtocolSurfaceFlags::default());
+            assert!(options.activated.https.is_none());
+            let mut routes = crate::RouteTable::default();
+            assert!(boot
+                .bind_routes(&mut routes)
+                .unwrap_err()
+                .contains("HTTP policy gate"));
+            let keys = Arc::new(AuthKeySource::new(options.auth_authority.clone().unwrap()));
+            let gate = PolicyGate::from_tx_factory(factory, keys, "mailserver");
+            routes = routes.with_policy_gate(PolicyGateHttpAdapter::new(Arc::new(gate)));
+            boot.bind_routes(&mut routes).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_services_are_exclusive_and_cannot_qualify_eas_or_oab() {
+        let (frontend, _) = exchange_tls::frontend();
+        let mut options = production_options().await;
+        let service = || ServiceBackend::new(Arc::new(TestBackend));
+        let prepare = |options: &mut RuntimeOptions, selection: &str, backend| {
+            ExchangeRuntimeBoot::prepare_with_env(
+                options,
+                Some(&frontend),
+                backend,
+                environment(&[(PROTOCOLS, selection), (ALLOW_EAS, "1"), (ALLOW_OAB, "1")]),
+            )
+        };
+        options.exchange_host_provider = Some(Arc::new(crate::AuthAuthorityProtocolHost::new(
+            options.auth_authority.clone(),
+        )));
+        assert!(matches!(
+            prepare(&mut options, "ews,eas", None),
+            Err(error) if error.contains("header-only")
+        ));
+        options.exchange_host_provider = None;
+        options.exchange_backend = Some(service());
+        for selection in ["ews,eas", "mapi_http,oab", "eas,oab"] {
+            assert!(matches!(
+                prepare(&mut options, selection, None),
+                Err(error) if error.contains("production Exchange backend")
+            ));
+        }
+        assert!(matches!(
+            prepare(&mut options, "ews", Some(service())),
+            Err(error) if error.contains("two Exchange service backends")
+        ));
+        assert!(options.activated.https.is_some());
+        assert!(options.exchange_backend.is_some());
+        options.tx_factory = None;
+        let boot = prepare(&mut options, "ews,mapi_http", None)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(boot.provider, BoundProvider::Service(_)));
+        assert!(boot.flags.ews && boot.flags.mapi_http && !boot.flags.eas && !boot.flags.oab);
+        boot.bind_routes(&mut crate::RouteTable::default()).unwrap();
     }
 
     #[tokio::test]
@@ -583,7 +701,7 @@ mod tests {
                 ),
                 (
                     Wiring {
-                        backend: false,
+                        request_pool: false,
                         ..READY
                     },
                     "service backend",

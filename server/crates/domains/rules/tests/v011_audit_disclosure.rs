@@ -38,7 +38,7 @@ fn admin_update_refusals_do_not_echo_private_program_fields() {
 #[test]
 fn structural_contract_update_audits_only_scope_enabled_and_priority_after_write() {
     assert_eq!(ADMIN_UPDATE.scope, SqlScope::AdminWrite);
-    assert_eq!(ADMIN_UPDATE.audit, SqlAuditPosture::ReducerWritesCoreAudit);
+    assert!(ADMIN_UPDATE.audit.writes_core_audit());
     assert_eq!(
         ADMIN_UPDATE.sql,
         "SELECT rule_config_update($1,$2,$3,$4,$5,$6,$7,$8,$9::text::jsonb,$10::text::jsonb,$11)::text"

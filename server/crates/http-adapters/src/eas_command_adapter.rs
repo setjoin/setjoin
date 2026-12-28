@@ -437,6 +437,7 @@ fn send_mail<'a>(
         mime,
     };
     let client_id = mail.validate().map_err(|_| BAD)?;
+    crate::eas_smart_reply_adapter::send_mail_parts(mail.mime)?;
     match execute(Command::SendMail {
         client_id,
         save_in_sent_items: mail.save_in_sent_items,
@@ -953,6 +954,8 @@ mod tests {
             ("Search&cmd=Search", GAL.to_vec(), 400),
             ("SendMail", mail("bad id", b"Subject: Mail\r\n\r\n"), 400),
             ("SendMail", mail("id", b"Subject: Mail\n\n"), 400),
+            ("SendMail", mail("id", b"Subject: a\tb\r\n\r\n"), 400),
+            ("SendMail", mail("id", b"Content-Type: a/b/c\r\n\r\n"), 400),
             ("SendMail", MEET.to_vec(), 400),
         ] {
             let reply = ON

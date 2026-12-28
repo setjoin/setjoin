@@ -1,25 +1,55 @@
-import { cleanup, screen, within } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as panelModule from '$lib/components/mail/OnlineArchiveSearchPanel.svelte';
 import * as i18n from '$lib/i18n';
 import { pageTitle } from '$lib/nav/pageTitle';
 import * as login from '$lib/offline/mailLogin';
 import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
-import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { discoveryRevision, jmapSession, sessionResolved } from '$lib/stores/session';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import Page from './+page.svelte';
 import source from './+page.svelte?raw';
+import { archiveQuery, resolveArchive, type ArchiveSnapshot } from './archiveSearch';
 
 const path = '/settings/online-archive-search';
 const titleKey = 'shell.page.settings_online_archive_search';
 const heading = () => screen.getByRole('heading', { level: 1 });
+const member = { userId: 1, accountType: 'member', email: 'member@example.test' } as const;
 
 function openPage(overrides: Record<string, unknown> = {}) {
-	return renderAsUser(Page, {}, { userId: 1, accountType: 'member' }, {
+	return renderAsUser(Page, { archive: null }, member, {
 		effectiveCapabilities: { apps: { mail: true }, features: {} },
 		...overrides
 	});
+}
+
+const personal = {
+	username: member.email,
+	primaryAccounts: { 'urn:ietf:params:jmap:mail': '41' },
+	accounts: { '41': { name: 'Personal', isPersonal: true, accountCapabilities: {} } }
+};
+
+function snapshot(generation: number) {
+	const owner = { userId: '1', accountId: '41', primaryMailboxId: '41', scope: 'online-archive' } as const;
+	const vault = {
+		...owner, mailboxId: 'vault', revision: 'r1', retentionId: 'long', canRead: true, canRestore: false
+	};
+	const row = {
+		...vault, id: '1', receivedOn: '2024-02-29', held: false, redacted: false,
+		subject: 'Archive invoice', text: 'Receipt'
+	};
+	return {
+		authGeneration: 0,
+		session: { ...owner, generation, source: vault },
+		batch: { ...vault, generation, rows: [
+			row,
+			{ ...row, scope: 'primary', mailboxId: '41', subject: 'Primary invoice' },
+			{ ...row, accountId: 'other', subject: 'Foreign invoice' },
+			{ ...row, id: '2', receivedOn: '2024-03-01', subject: 'March invoice' }
+		] }
+	} satisfies ArchiveSnapshot;
 }
 
 function expectDenied() {
@@ -64,7 +94,141 @@ afterEach(() => {
 	expect(requests).toBe(0);
 });
 
+describe('archive query boundaries', () => {
+	it('uses inclusive and exclusive UTC midnights across leap day and a full leap year', () => {
+		expect(archiveQuery(' invoice ', '2024-02-29', '2024-03-01')).toEqual({
+			ok: true, text: 'invoice', fromUtc: '2024-02-29T00:00:00.000Z', beforeUtc: '2024-03-01T00:00:00.000Z'
+		});
+		expect(archiveQuery('x', '2024-01-01', '2025-01-01').ok).toBe(true);
+		expect(archiveQuery('x'.repeat(256), '', '')).toEqual({
+			ok: true, text: 'x'.repeat(256), fromUtc: null, beforeUtc: null
+		});
+	});
+
+	it.each(['', '   ', 'x'.repeat(257), 'a\u0000b'])('rejects invalid search text %j', term => {
+		expect(archiveQuery(term, '', '')).toEqual({ ok: false, reason: 'term' });
+	});
+
+	it.each([
+		['', '2024-01-01'], ['2024-01-01', ''], ['2024-02-29', '2024-02-29'],
+		['2024-03-01', '2024-02-29'], ['2024-01-01', '2025-01-02'],
+		['2023-02-29', '2023-03-02'], ['2024-04-01', '2024-04-31'],
+		['2024-1-01', '2024-01-02'], ['2024-01-01T00:00:00Z', '2024-01-02']
+	])('rejects invalid range [%s, %s)', (from, before) => {
+		expect(archiveQuery('invoice', from, before)).toEqual({ ok: false, reason: 'range' });
+	});
+});
+
+describe('archive access', () => {
+	const owner = { userId: 1, primary: '41', auth: 0, discovery: 7 };
+	const archive = snapshot(owner.discovery);
+	const { session, batch } = archive;
+
+	it('binds both the grant and batch to the current personal mailbox', () => {
+		expect(resolveArchive(owner, archive)).toEqual({ session, batch });
+		for (const invalid of [
+			null, { ...archive, authGeneration: 1 },
+			{ ...archive, session: { ...session, source: null } },
+			{ ...archive, session: { ...session, source: { ...session.source, mailboxId: '41' } } },
+			{ ...archive, session: { ...session, source: { ...session.source, canRead: false } } },
+			{ ...archive, session: { ...session, source: { ...session.source, accountId: 'other' } } },
+			{ ...archive, batch: { ...batch, userId: '2' } },
+			{ ...archive, batch: { ...batch, accountId: 'other' } },
+			{ ...archive, batch: { ...batch, scope: 'primary' } },
+			{ ...archive, batch: { ...batch, revision: 'old' } },
+			{ ...archive, batch: { ...batch, generation: 6 } }
+		] as const) {
+			expect(resolveArchive(owner, invalid)).toBeNull();
+		}
+		expect(resolveArchive({ ...owner, primary: null }, archive)).toBeNull();
+		expect(resolveArchive({ ...owner, userId: undefined }, archive)).toBeNull();
+		expect(resolveArchive({ ...owner, primary: '42' }, archive)).toBeNull();
+	});
+});
+
 describe(path, () => {
+	it.each([
+		['another user', { username: 'other@example.test' }],
+		['missing primary', { primaryAccounts: {} }],
+		['delegated mailbox', { accounts: { '41': { ...personal.accounts['41'], isPersonal: false } } }]
+	] as const)('keeps search unavailable for discovery with %s', async (_, change) => {
+		const { rerender } = await openPage({ ...personal, ...change });
+		await rerender({ archive: snapshot(get(discoveryRevision)) });
+		expect(screen.getByRole('searchbox')).toBeDisabled();
+		expect(screen.getByText(/Online archive unavailable/)).toBeVisible();
+		expect(screen.queryByRole('list')).toBeNull();
+	});
+
+	it('searches the online archive alone and enforces UTC day boundaries before displaying results', async () => {
+		const { rerender } = await openPage(personal);
+		await rerender({ archive: snapshot(get(discoveryRevision)) });
+		expect(screen.getByText('Online archive')).toBeVisible();
+		expect(screen.getByText(/primary mailbox is excluded/)).toBeVisible();
+		expect(screen.getByText(/midnight UTC/)).toBeVisible();
+		expect(screen.queryByText(i18n.t('shell.settings_online_archive_search_hint'))).toBeNull();
+		const form = screen.getByRole('search');
+		const from = screen.getByLabelText('Received from');
+		const before = screen.getByLabelText('Before');
+		await fireEvent.submit(form);
+		expect(screen.getByText(/Enter a search term/)).toBeVisible();
+		await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'invoice' } });
+		await fireEvent.input(from, { target: { value: '2024-02-29' } });
+		for (const value of ['', '2024-02-28', '2025-03-02']) {
+			await fireEvent.input(before, { target: { value } });
+			await fireEvent.submit(form);
+			expect(screen.getByText(/up to 366 days/)).toBeVisible();
+			expect(screen.queryByRole('list')).toBeNull();
+		}
+		await fireEvent.input(before, { target: { value: '2024-03-01' } });
+		await fireEvent.submit(form);
+		expect(screen.queryByText(/up to 366 days/)).toBeNull();
+		const range = screen.getByText(/up to but excluding/);
+		expect(within(range).getByText('2024-02-29')).toHaveAttribute('datetime', '2024-02-29T00:00:00.000Z');
+		expect(within(range).getByText('2024-03-01')).toHaveAttribute('datetime', '2024-03-01T00:00:00.000Z');
+		expect(screen.getByText('1–1 of 1 message')).toBeVisible();
+		expect(screen.getByText('Archive invoice')).toBeVisible();
+		expect(screen.queryByText(/(Primary|Foreign|March) invoice/)).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+		expect(screen.queryByText(/up to but excluding/)).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+	});
+
+	it.each(['revoked', 'unavailable', 'rediscovery', 'reauthentication'])(
+		'discards the entire result page and search draft on %s', async reason => {
+			const { rerender } = await openPage(personal);
+			const data = snapshot(get(discoveryRevision));
+			const rows = Array.from({ length: 21 }, (_, index) => ({ ...data.batch.rows[0], id: String(index) }));
+			const archive = { ...data, batch: { ...data.batch, rows } };
+			await rerender({ archive });
+			const query = screen.getByRole('searchbox');
+			await fireEvent.input(query, { target: { value: 'invoice' } });
+			await fireEvent.submit(screen.getByRole('search'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+			expect(screen.getByText('21–21 of 21 messages')).toBeVisible();
+			expect(screen.getByText('Archive invoice')).toBeVisible();
+			query.focus();
+			if (reason === 'rediscovery') jmapSession.update(s => s && { ...s });
+			else if (reason === 'reauthentication') authGeneration.update(n => n + 1);
+			else if (reason === 'unavailable') await rerender({ archive: null });
+			else await rerender({ archive: { ...archive, session: {
+				...archive.session, source: { ...archive.session.source, canRead: false }
+			} } });
+			await tick();
+			expect(heading()).toHaveFocus();
+			expect(screen.getByText(/Online archive unavailable/)).toBeVisible();
+			expect(screen.getByRole('searchbox')).toBeDisabled();
+			expect(screen.getByRole('searchbox')).toHaveValue('');
+			expect(screen.queryByText('Archive invoice')).toBeNull();
+			expect(screen.queryByText(/of 21 messages/)).toBeNull();
+			expect(screen.queryByRole('navigation')).toBeNull();
+			await rerender({ archive });
+			expect(screen.queryByRole('list')).toBeNull();
+			expect(screen.getByRole('searchbox')).toHaveValue('');
+			expect(screen.getByRole('searchbox')).toHaveProperty('disabled',
+				reason === 'rediscovery' || reason === 'reauthentication');
+		}
+	);
+
 	it('keeps one heading and stable announcements through discovery, reauthentication and logout', async () => {
 		sessionResolved.set(false);
 		const mount = vi.spyOn(panelModule, 'default');

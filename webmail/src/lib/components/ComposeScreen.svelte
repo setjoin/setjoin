@@ -194,10 +194,14 @@
 	// Only discovery binds a delegated sender to a mailbox and its grants.
 	// Both modes can coexist and produce distinct recipient headers.
 	let sharedAccounts = $state<DelegatedAccount[]>([]);
+	const sharedAccount = $derived(sharedAccounts.find(a => a.id === compose.sharedAccountId));
 	const submitOnly = $derived(compose.sharedAccountId !== null && !compose.sharedDraftSession &&
-		!sharedAccounts.some(a => a.id === compose.sharedAccountId && a.grants.includes('full_access')));
+		!sharedAccount?.grants.includes('full_access'));
+	// EX13-05: the draft can belong to this mailbox without a delegated sender.
+	const draftOnlyMailbox = $derived(sharedAccount?.grants.includes('full_access') &&
+		!sharedAccount.grants.includes('send_as') && !sharedAccount.grants.includes('send_on_behalf') ? sharedAccount : null);
 	let sendAsShared = $derived(
-		sharedAccounts.filter((a) => a.grants.includes('send_as') || a.grants.includes('full_access')),
+		sharedAccounts.filter(a => a.grants.includes('send_as')),
 	);
 	let onBehalfShared = $derived(
 		sharedAccounts.filter(a => a.grants.includes('send_on_behalf')),
@@ -205,7 +209,6 @@
 	// Only a current sender option can supply the mailbox and From address.
 	// A personal sender and an on-behalf sender have distinct values even
 	// when both use the same address.
-	let primaryId = $state('');
 	type SenderOption = {
 		kind: MailIdentityKind;
 		displayAddress?: string;
@@ -219,9 +222,10 @@
 	let fromSelectValue = $state('own');
 	const closeBlocked = $derived(cancellingInline || (sending && (submitOnly || compose.sentCopy.choice !== null)));
 	const discardBlocked = $derived(exitSaveBusy || compose.draftSaving || sending || pendingInline || cancellingInline || writeState === 'queued');
-	const draftBlocked = $derived(sensitivityBlocked || encryptionRequested || submitOnly || !fromSelectValue);
 	let senderSelection = $state<'default' | 'restore' | 'reselect'>('default');
 	let recoveredMode = $state<ComposeOpts['delegateMode']>();
+	const draftBlocked = $derived(sensitivityBlocked || encryptionRequested || submitOnly ||
+		(!fromSelectValue && (!draftOnlyMailbox || !!recoveredMode)));
 	const delegateMode = (kind: MailIdentityKind) => kind === 'behalf' ? 'send_on_behalf' : 'send_as';
 	let senderOptions = $derived.by(() => {
 		const options: SenderOption[] = [];
@@ -251,7 +255,7 @@
 		return options.filter((option, index) => options.findIndex(other => other.value === option.value) === index)
 			.map(option => ({
 				...option,
-				identity: mailIdentity(option.kind, option.account ?? primaryId, option.displayAddress ?? option.email, option.value)
+				identity: mailIdentity(option.kind, option.account ?? compose.primaryId, option.displayAddress ?? option.email, option.value)
 			}));
 	});
 	const activeSender = $derived(senderOptions.find(option => option.value === fromSelectValue));
@@ -499,23 +503,13 @@
 		if (initialized || !session || !mountedLogin()) return;
 		initialized = true;
 		const opts = session.opts;
-		// #13 shared-mailbox use-surface: opts.accountId (set when Compose is
-		// opened from a shared-mailbox workspace, or from a reply/forward on a
-		// shared message) presets the From Select to that mailbox's identity —
-		// send_as/full_access preset "send as {shared}", else (send_on_behalf
-		// only) preset "on behalf of" (From stays own). Resolved once
-		// sharedAccounts loads (loadSenders, called from loadMailboxes); until then this
-		// falls back to opts.from/userEmail like the personal path.
+		// Pin the workspace immediately. Only discovery can select a shared sender.
 		const sharedId = opts.accountId ?? null;
 		compose.sharedAccountId = sharedId;
 		senderSelection = opts.from && (opts.isRecoveredSnapshot || (sharedId && opts.restored)) ? 'restore' : 'default';
 		recoveredMode = senderSelection === 'restore' ? opts.delegateMode : undefined;
-		if (sharedId) {
-			fromSelectValue = 's:' + sharedId + ':as'; // corrected below once sharedAccounts loads, if onbehalf-only
-		} else {
-			fromSelectValue = 'own';
-		}
-		compose.fromEmail = opts.from || userEmail || '';
+		fromSelectValue = sharedId ? '' : 'own';
+		compose.fromEmail = opts.from || (sharedId ? '' : userEmail || '');
 		compose.to = opts.to ?? '';
 		compose.cc = opts.cc ?? '';
 		compose.bcc = opts.bcc ?? '';
@@ -663,7 +657,8 @@
 		const sender = senderSelection === 'restore' && matches.length !== 1 ? undefined :
 			matches.find(option => option.value === fromSelectValue) ?? matches[0] ?? (id ? choices[0] : undefined);
 		if (!sender) {
-			if (senderSelection === 'restore') fromSelectValue = '';
+			if (id || senderSelection === 'restore') fromSelectValue = '';
+			if (draftOnlyMailbox && !compose.fromEmail) compose.fromEmail = draftOnlyMailbox.name;
 			return;
 		}
 		fromSelectValue = sender.value;
@@ -992,12 +987,12 @@
 			if (!foldersOnly) {
 				const discovery = await loadSession({ signal, fresh: senderSelection !== 'default' });
 				if (!current()) return;
-				primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
+				compose.primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
 				// Use the same discovery as the primary ID. A folder error
 				// must not suppress the session's authorized From choices.
 				void loadSenders(discovery, current);
 			}
-			const folders = await mailboxGet(undefined, account, signal);
+			const folders = await mailboxGet(undefined, account ?? (compose.primaryId || null), signal);
 			if (!current()) return;
 			compose.mailboxes = folders;
 			if (foldersOnly) return;
@@ -1015,8 +1010,9 @@
 		try {
 			const all = await getDelegatedAccounts(discovery);
 			if (!current()) return;
+			// Keep draft workspaces here even when they supply no From options.
 			sharedAccounts = all.filter(a => nonempty(a.id) && nonempty(a.name) &&
-				(a.grants.includes('send_as') || a.grants.includes('send_on_behalf') || a.grants.includes('full_access')));
+				(a.grants.includes('full_access') || a.grants.includes('send_as') || a.grants.includes('send_on_behalf')));
 		} catch {
 			if (current()) sharedAccounts = [];
 		}
@@ -1202,7 +1198,9 @@
 			}
 			const editorHydration = compose.applyHydration(hydration, () => {
 				// On-behalf mail can have the shared From header but uses the actor selector.
-				if (senderSelection === 'default') compose.fromEmail = email.from?.[0]?.email || userEmail || '';
+				if (senderSelection === 'default') {
+					compose.fromEmail = email.from?.[0]?.email || (compose.sharedAccountId ? draftOnlyMailbox?.name ?? '' : userEmail || '');
+				}
 				compose.to = email.to?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.cc = email.cc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.bcc = email.bcc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
@@ -1299,7 +1297,7 @@
 	}
 
 	async function handleSend() {
-		if (sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly ||
+		if (!fromSelectValue || sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly ||
 			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
@@ -1863,7 +1861,11 @@
 					<label class="cp-label" for={`${uid}-from`}>{t('compose.from_label')}</label>
 					<select id={`${uid}-from`} class="cp-input cp-input--select" value={fromSelectValue} disabled={sharedSenderLocked} aria-describedby={`${uid}-sender`}
 						onchange={(event) => handleFromSelectChange(event.currentTarget)}>
-						{#if !fromSelectValue}<option disabled value="">{t('compose.reselect_sender')}</option>{/if}
+						{#if draftOnlyMailbox}
+							<option disabled value="">{t('inbox.view.drafts')} · {draftOnlyMailbox.name}</option>
+						{:else if !fromSelectValue}
+							<option disabled value="">{t('compose.reselect_sender')}</option>
+						{/if}
 						{#each senderOptions as sender (sender.identity.key)}
 							<optgroup label={sender.identity.label}>
 								<option value={sender.value} disabled={!canSelectSender(sender)}>{sender.label}</option>
@@ -1873,7 +1875,9 @@
 					<svg class="cp-select-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
 				</div>
 				<p class="cp-from-caption" id={`${uid}-sender`} role="status" aria-live="polite" aria-atomic="true">
-					{#if activeSender}
+					{#if draftOnlyMailbox}
+						{t('compose.mailtip.no_send_as', { address: draftOnlyMailbox.name })}
+					{:else if activeSender}
 						<span data-identity={activeSender.identity.key}>{activeSender.identity.label}</span>
 						{#if activeSender.caption}<span>{activeSender.caption}</span>{/if}
 					{/if}
@@ -2266,7 +2270,7 @@
 
 				<!-- Task 5: Delivery -->
 				<h3 class="cp-section-head">{t('compose.delivery')}</h3>
-				{#if !filing && !submitOnly}
+				{#if !filing && !submitOnly && !draftOnlyMailbox}
 					{#key compose.sentCopy}
 						<SentCopyPicker bind:this={sentCopyPicker} copy={compose.sentCopy} disabled={writeBlocked} scheduled={scheduleMode !== 'now'} />
 					{/key}
