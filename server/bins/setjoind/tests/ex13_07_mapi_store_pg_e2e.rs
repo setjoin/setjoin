@@ -60,14 +60,15 @@ impl ems::MailboxStore for PgStore {
         folder_id: u64,
         operation: StoreOperation<'a>,
     ) -> BoxFuture<'a, Result<StoreReply, StatusCode>> {
+        // Only the cross-mailbox submission reducer requires the worker.
+        let sending = matches!(operation, StoreOperation::SubmitMessage(_));
+        let client = if sending { &self.worker } else { &self.app };
         Box::pin(async move {
             let mailbox = principal.mailbox().get();
             let actor = principal.actor().get();
             let tenant = scope.context.tenant_id();
             let folder = i64::try_from(folder_id).map_err(|_| DENIED)?;
-            // Only the cross-mailbox submission reducer requires the worker.
-            let sending = matches!(operation, StoreOperation::SubmitMessage(_));
-            let mut conn = if sending { &self.worker } else { &self.app }.lock().await;
+            let mut conn = client.lock().await;
             let tx = conn.transaction().await.expect("begin store operation");
             if !sending {
                 tx.query_one(
@@ -100,7 +101,7 @@ impl ems::MailboxStore for PgStore {
             let data = match operation {
                 StoreOperation::SubmitMessage(target) => {
                     return self
-                        .submit(tx, principal, scope, target, owner.get(3))
+                        .submit(tx, principal, tenant, target, owner.get(3))
                         .await
                         .map(reply);
                 }
@@ -163,17 +164,19 @@ impl ems::MailboxStore for PgStore {
                     }
                 }
                 StoreOperation::CreateMessage { .. } if owner.get::<_, String>(4) == "Drafts" => {
+                    let size = self.bytes.lock().await.len();
                     let create = json!({"draft": {
                         "mailboxIds": { (folder.to_string()): true },
                         "to": [{"email": self.recipient}], "subject": SUBJECT,
                         "bodyValues": {"text": {"value": "Cover note"}},
                         "attachments": [{"name": FILE, "type": "text/plain",
-                            "blobId": self.digest, "size": self.bytes.lock().await.len()}]
-                    }});
+                            "blobId": self.digest, "size": size}]
+                    }})
+                    .to_string();
                     let row = tx
                         .query_one(
                             "SELECT jmap_email_set_create($1,$2::text::jsonb)::text",
-                            &[&mailbox, &create.to_string()],
+                            &[&mailbox, &create],
                         )
                         .await
                         .expect("create draft");
@@ -200,11 +203,12 @@ impl PgStore {
         &self,
         tx: Transaction<'_>,
         principal: &MailboxPrincipal,
-        scope: Scope<'_>,
+        tenant: i64,
         target: submit::SubmitTarget,
         address: &str,
     ) -> Result<StoreData, StatusCode> {
         let mailbox = principal.mailbox().get();
+        let actor = principal.actor().get();
         let folder = i64::try_from(target.folder_id()).map_err(|_| DENIED)?;
         let mid = i64::try_from(target.message_id()).map_err(|_| DENIED)?;
         // Keep the exact draft and its attachment locked through the reducer.
@@ -217,7 +221,7 @@ impl PgStore {
                  ON (a.message_id,a.received_at)=(m.id,m.received_at)
               WHERE m.mailbox_id=$1 AND m.folder_id=$2 AND m.id=$3 AND m.is_draft AND NOT m.is_deleted
               FOR UPDATE OF m FOR SHARE OF a",
-            &[&mailbox, &folder, &mid, &principal.actor().get()],
+            &[&mailbox, &folder, &mid, &actor],
         ).await.expect("resolve submission").ok_or(DENIED)?;
         let bytes = self.bytes.lock().await;
         let files = [wire::StagedAttachment {
@@ -236,8 +240,8 @@ impl PgStore {
                 key: submit::IdempotencyKey {
                     id: row.get::<_, &[u8]>(7).try_into().expect("stage key"),
                     scope: submit::SubmissionScope {
-                        tenant_id: scope.context.tenant_id(),
-                        actor_id: principal.actor().get(),
+                        tenant_id: tenant,
+                        actor_id: actor,
                         mailbox_id: mailbox,
                     },
                 },
@@ -278,40 +282,65 @@ impl PgStore {
                 },
             },
         };
-        let confirmed = self.submission.submit_store(principal, target, snapshot,
-            async move |caps, resolved, plan| {
-                assert_eq!(plan.mode, wire::SendMode::Owner);
-                assert_eq!(plan.sent_mailbox_ids, [mailbox]);
-                assert_eq!(plan.recipient_count, 1);
-                assert_eq!(plan.deferred_send_time_utc, None);
-                assert!(caps.send_as.is_none());
-                let file = resolved.message.attachments[0];
-                // The fixture contains one ASCII text file. Supply the assembled
-                // wire in the reducer's processed-raw map, keyed by creation ID.
-                let (headers, body) = raw.split_once("Content-Type: ").expect("draft MIME");
-                let content = STANDARD.encode(file.content);
-                let wire = format!(
-                    "{headers}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=store\r\n\r\n\
-                     --store\r\nContent-Type: {body}\r\n--store\r\nContent-Type: text/plain\r\n\
-                     Content-Transfer-Encoding: base64\r\n\
-                     Content-Disposition: attachment; filename=\"{}\"\r\n\r\n{content}\r\n--store--\r\n",
-                    file.filename
-                );
-                let create = json!({"send": {"emailId": mid.to_string()}}).to_string();
-                let processed = json!({"send": {
-                    "authority": authority, "source": source, "raw_ref": wire, "size": wire.len()
-                }}).to_string();
-                let reply = tx.query_one(
-                    "SELECT jmap_email_submission_set($1,$2,$3::text::jsonb,$4::text::jsonb,NULL)::text",
-                    &[&caps.submit.mailbox().get(), &caps.submit.actor().get(), &create, &processed],
-                ).await.expect("submission reducer");
-                let result: Value = serde_json::from_str(reply.get(0)).expect("submission result");
-                assert_eq!(result["notCreated"], json!({}));
-                assert_eq!(result["created"]["send"]["emailId"], mid.to_string());
-                assert_eq!(result["created"]["send"]["heldForApproval"], false);
-                tx.commit().await.map_err(|_| submit::DispatchError::Unavailable)
-            }).await?;
+        // Finish reading the borrowed snapshot before constructing the reducer future.
+        let commit = move |caps: submit::SendCapabilities,
+                           resolved: submit::ResolvedMessage<'_>,
+                           plan: wire::SubmitPlan| {
+            assert_eq!(plan.mode, wire::SendMode::Owner);
+            assert_eq!(plan.sent_mailbox_ids, [mailbox]);
+            assert_eq!(plan.recipient_count, 1);
+            assert_eq!(plan.deferred_send_time_utc, None);
+            assert!(caps.send_as.is_none());
+            let file = resolved.message.attachments[0];
+            // The fixture contains one ASCII text file. Supply the assembled
+            // wire in the reducer's processed-raw map, keyed by creation ID.
+            let (headers, body) = raw.split_once("Content-Type: ").expect("draft MIME");
+            let content = STANDARD.encode(file.content);
+            let wire = format!(
+                "{headers}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=store\r\n\r\n\
+                 --store\r\nContent-Type: {body}\r\n--store\r\nContent-Type: text/plain\r\n\
+                 Content-Transfer-Encoding: base64\r\n\
+                 Content-Disposition: attachment; filename=\"{}\"\r\n\r\n{content}\r\n--store--\r\n",
+                file.filename
+            );
+            let processed = json!({"send": {
+                "authority": authority, "source": source, "raw_ref": wire, "size": wire.len()
+            }})
+            .to_string();
+            Self::commit_submission(tx, caps, mid, processed)
+        };
+        // Check Send here while the snapshot's local borrows are concrete.
+        let confirmed = self
+            .submission
+            .submit_store(principal, target, snapshot, commit)
+            .boxed()
+            .await?;
         Ok(StoreData::Submitted(confirmed))
+    }
+
+    async fn commit_submission(
+        tx: Transaction<'_>,
+        caps: submit::SendCapabilities,
+        mid: i64,
+        processed: String,
+    ) -> Result<(), submit::DispatchError> {
+        let mailbox = caps.submit.mailbox().get();
+        let actor = caps.submit.actor().get();
+        let create = json!({"send": {"emailId": mid.to_string()}}).to_string();
+        let reply = tx
+            .query_one(
+                "SELECT jmap_email_submission_set($1,$2,$3::text::jsonb,$4::text::jsonb,NULL)::text",
+                &[&mailbox, &actor, &create, &processed],
+            )
+            .await
+            .expect("submission reducer");
+        let result: Value = serde_json::from_str(reply.get(0)).expect("submission result");
+        assert_eq!(result["notCreated"], json!({}));
+        assert_eq!(result["created"]["send"]["emailId"], mid.to_string());
+        assert_eq!(result["created"]["send"]["heldForApproval"], false);
+        tx.commit()
+            .await
+            .map_err(|_| submit::DispatchError::Unavailable)
     }
 }
 
