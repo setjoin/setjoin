@@ -1346,7 +1346,7 @@ mod tests {
                 .await
             };
             let reply = sync(&[]).await;
-            if permission == ManageCalendar {
+            if matches!(permission, ManageCalendar | SendAs | SendOnBehalf) {
                 refused(reply, 403).await;
             } else {
                 assert_eq!(reply.status(), StatusCode::NO_CONTENT);

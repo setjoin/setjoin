@@ -5,7 +5,7 @@
 //!
 //! EX13-07 Stage B uses Reply::StoreConnect for a verified transport. Logon
 //! and property reads use the original dispatch callback. A plain Execute
-//! can chain store reads after Logon. Writes stay isolated. OpenFolder,
+//! can chain store reads and Release after Logon. Writes stay isolated. OpenFolder,
 //! GetContentsTable, OpenMessage and CreateMessage publish handles only
 //! after encoding succeeds. Release and
 //! confirmed SubmitMessage retire them. The host keeps the transport locked
@@ -359,7 +359,7 @@ pub enum Reply<'a> {
     /// Only Connect, Disconnect or a protocol failure.
     Mailbox(mapi::Response<'a>),
     /// Return the complete resulting table. Only successful Logon and
-    /// OpenFolder operations may populate their reserved output slots.
+    /// local OpenFolder operations may populate their reserved output slots.
     Execute {
         responses: Vec<rop::Response<'a>>,
         handles: Vec<u32>,
@@ -614,6 +614,26 @@ fn frame<T>(body: T) -> mapi::Frame<'static, T> {
     }
 }
 
+// parse_request reserves the exchange before dispatch can yield. If dispatch
+// is cancelled or its reply fails validation, a local failure clears only
+// that reservation. A failed Bind stays new and a failed Unbind stays bound.
+struct DirectoryExchange<'a, 's> {
+    handle: &'a mut nspi::SessionHandle<'s>,
+    context: nspi::SessionContext<'a>,
+    completed: bool,
+}
+
+impl Drop for DirectoryExchange<'_, '_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self.handle.encode_response(
+                self.context,
+                &frame(nspi::Response::Failure { status_code: 1 }),
+            );
+        }
+    }
+}
+
 impl Session<'_> {
     async fn serve<'a>(
         &mut self,
@@ -720,10 +740,15 @@ impl Session<'_> {
                     nspi::Error::InvalidSession | nspi::Error::InvalidScope => DENIED,
                     _ => INVALID_REPLY,
                 };
+                let mut exchange = DirectoryExchange {
+                    handle: &mut self.directory,
+                    context: scope.context,
+                    completed: false,
+                };
                 let active = nspi::DirectoryPrincipal::Active(book);
                 let result = match dispatch(Operation::Directory(input.body)).await {
-                    Ok(Reply::Directory(body)) => self
-                        .directory
+                    Ok(Reply::Directory(body)) => exchange
+                        .handle
                         .encode_response(scope.context, &frame(body))
                         .map_err(directory_error),
                     Ok(
@@ -735,37 +760,27 @@ impl Session<'_> {
                         columns,
                         candidates,
                         code_page,
-                    }) => self
-                        .directory
+                    }) => exchange
+                        .handle
                         .encode_lookup(scope.context, columns, candidates, code_page)
                         .map_err(directory_error),
-                    Ok(Reply::DirectoryPage { columns, page }) => self
-                        .directory
+                    Ok(Reply::DirectoryPage { columns, page }) => exchange
+                        .handle
                         .encode_query_page(scope.context, columns, page)
                         .map_err(directory_error),
                     Ok(Reply::DirectoryResolveNames {
                         columns,
                         groups,
                         code_page,
-                    }) => self
-                        .directory
+                    }) => exchange
+                        .handle
                         .encode_resolve_names(scope.context, columns, groups, code_page)
                         .map_err(directory_error),
                     Ok(_) => Err(INVALID_REPLY),
                     Err(error) => Err(error.into()),
-                };
-                if result.is_err() {
-                    // Finish the pending exchange without activating a failed
-                    // Bind or dropping a valid binding after a rejected row.
-                    // The HTTP error replaces this internal failure frame.
-                    self.directory
-                        .encode_response(
-                            scope.context,
-                            &frame(nspi::Response::Failure { status_code: 1 }),
-                        )
-                        .map_err(|_| INVALID_REPLY)?;
-                }
-                result?
+                }?;
+                exchange.completed = true;
+                result
             }
             Kind::Mailbox(kind) => {
                 let input = mapi::parse_request(kind, &bytes).map_err(|e| {
@@ -901,10 +916,12 @@ impl Session<'_> {
                     {
                         return Err(BAD); // Never route a store open to the legacy resolver.
                     }
+                    // Release has no response, even in the minimum failure budget.
+                    let replies = calls.iter().filter(|r| r.first() != Some(&RELEASE)).count();
                     if !fits(
                         max_out,
                         batch.handles.len(),
-                        6 * (batch.requests.len() + calls.len()),
+                        6 * (batch.requests.len() + replies),
                     ) {
                         return buffer_too_small();
                     }
@@ -1036,7 +1053,9 @@ const QUERY_ROWS: u8 = 0x15;
 fn store_parts<'a>(rgb: &'a [u8], list: &'a [u8]) -> Result<(&'a [u8], Vec<&'a [u8]>)> {
     use mapi_rop::RopCode;
     match list.first().copied() {
-        Some(rop::ROP_LOGON | rop::ROP_OPEN_FOLDER | OPEN_MESSAGE | GET_CONTENTS_TABLE) => {}
+        Some(
+            rop::ROP_LOGON | rop::ROP_OPEN_FOLDER | OPEN_MESSAGE | GET_CONTENTS_TABLE | RELEASE,
+        ) => {}
         Some(rop::ROP_GET_PROPERTIES_SPECIFIC) | None => return Ok((list, Vec::new())),
         _ => return Ok((&[], vec![list])),
     }
@@ -1060,9 +1079,10 @@ fn store_parts<'a>(rgb: &'a [u8], list: &'a [u8]) -> Result<(&'a [u8], Vec<&'a [
         let (record, tail) = rest.split_at_checked(size).ok_or(BAD)?;
         match request.opcode {
             RopCode::Logon if calls.is_empty() => prefix += size,
-            RopCode::OpenFolder | RopCode::OpenMessage | RopCode::GetContentsTable => {
-                calls.push(record)
-            }
+            RopCode::OpenFolder
+            | RopCode::OpenMessage
+            | RopCode::GetContentsTable
+            | RopCode::Release => calls.push(record),
             _ => return Err(BAD),
         }
         rest = tail;
@@ -1846,6 +1866,12 @@ impl<'a> Batch<'a> {
                             ..
                         } => {
                             require_assigned(&expected, *input_handle_index)?;
+                            if matches!(response, rop::Response::OpenFolder { ghost: Some(_), .. })
+                            {
+                                // A referral names a remote server. It cannot supply a
+                                // handle to a dependent read or enter the local session.
+                                continue;
+                            }
                             (*output_handle_index, *logon_id)
                         }
                         rop::Request::GetPropertiesSpecific {
@@ -2117,11 +2143,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             [rop::ROP_LOGON, rop::ROP_OPEN_FOLDER, GET_CONTENTS_TABLE]
         );
+        // The very same records followed by Release still produce exactly
+        // three replies. Releasing this logon also retires its table lease.
+        let list = [list, &[RELEASE, 4, 0]].concat();
+        let input = rgb_out(&list, &[mapi_rop::EMPTY_HANDLE; 3], 512).ok_or(BAD)?;
+        let (prefix, records) = store_parts(&input, &list)?;
+        assert_eq!(prefix, logon);
+        assert_eq!(records, [FOLDER, &table[..], &[RELEASE, 4, 0]]);
+        let ObjectKind::Table { lease } = &staged.objects[2].kind else {
+            return Err(INVALID_REPLY);
+        };
+        let live = Arc::downgrade(lease);
+        let StoreStep::Call(release) =
+            StoreStep::parse(records[2], out.handles, &staged, &authority, &mut failed)?
+        else {
+            return Err(INVALID_REPLY);
+        };
+        assert!(release.fits_after(out.list.len(), rgb.len()));
+        assert!(!release.fits_after(out.list.len(), rgb.len() - 1));
+        let released = staged.release(release)?;
+        assert!(released.list.is_empty());
+        assert_eq!(released.handles, [mapi_rop::EMPTY_HANDLE; 3]);
+        assert!(live.upgrade().is_none());
+        assert!(staged.objects.is_empty());
+        assert_eq!(staged.next_handle()?, 45);
         let handles = [42, mapi_rop::EMPTY_HANDLE, mapi_rop::EMPTY_HANDLE];
         for tail in [&table[..4], CREATE, SUBMIT] {
             let list = [FOLDER, tail].concat();
             let input = rgb_out(&list, &handles, 512).ok_or(BAD)?;
             assert!(store_parts(&input, &list).is_err());
+        }
+        for tail in [&[RELEASE, 4, 2][..], &[RELEASE, 4, 1, RELEASE, 4, 1]] {
+            let list = [FOLDER, tail].concat();
+            let input = rgb_out(&list, &handles, 512).ok_or(BAD)?;
+            assert_eq!(store_parts(&input, &list), Err(DENIED));
         }
         Ok(())
     }
@@ -2979,6 +3034,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ghost_folder_referral_keeps_the_output_slot_empty() -> Result<()> {
+        let mut session = logged_on()?;
+        let input = [42, mapi_rop::EMPTY_HANDLE];
+        let ghost = rop::Response::OpenFolder {
+            has_rules: true,
+            ghost: Some(rop::GhostServers {
+                cheap_servers: 1,
+                servers: vec!["remote.example.test"],
+            }),
+        };
+        for handle in [43, mapi_rop::EMPTY_HANDLE] {
+            let result = session
+                .serve(
+                    execute_list(FOLDER, &input, 512)?,
+                    owner()?,
+                    None,
+                    async |_| {
+                        Ok(Reply::Execute {
+                            responses: vec![ghost.clone()],
+                            handles: vec![42, handle],
+                        })
+                    },
+                )
+                .await;
+            if handle == mapi_rop::EMPTY_HANDLE {
+                let done = result?;
+                let (list, handles) = split_buffer(rgb(&done)?)?;
+                assert_eq!(handles, input);
+                let requests = rop::decode_requests(FOLDER).map_err(|_| BAD)?;
+                assert_eq!(
+                    rop::decode_responses(list, &requests).map_err(|_| BAD)?,
+                    [ghost.clone()]
+                );
+            } else {
+                assert_eq!(result, Err(INVALID_REPLY));
+            }
+            assert_eq!(session.objects.len(), 1);
+            assert_eq!(session.last_handle, 42);
+        }
+        // A successful dependent read would require a local object.
+        let mut next = FOLDER.to_vec();
+        next[2..4].copy_from_slice(&[1, 2]);
+        let list = [FOLDER, &next].concat();
+        let result = session
+            .serve(
+                execute_list(
+                    &list,
+                    &[42, mapi_rop::EMPTY_HANDLE, mapi_rop::EMPTY_HANDLE],
+                    512,
+                )?,
+                owner()?,
+                None,
+                async |_| {
+                    Ok(Reply::Execute {
+                        responses: vec![
+                            ghost,
+                            rop::Response::OpenFolder {
+                                has_rules: false,
+                                ghost: None,
+                            },
+                        ],
+                        handles: vec![42, mapi_rop::EMPTY_HANDLE, 43],
+                    })
+                },
+            )
+            .await;
+        assert_eq!(result, Err(INVALID_REPLY));
+        assert_eq!(session.objects.len(), 1);
+        assert_eq!(session.last_handle, 42);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn free_busy_requires_matching_scope_and_encodes_paired_values() -> Result<()> {
         let mut session = Session::from_owner(owner()?);
         session.phase = Phase::Connected;
@@ -3099,6 +3227,110 @@ mod tests {
             )
             .map_err(|_| BAD)?;
         Ok((session, client))
+    }
+
+    #[tokio::test]
+    async fn cancelled_nspi_dispatch_retries_bind_lookup_and_unbind() -> Result<()> {
+        let mut current = owner()?;
+        let context = current
+            .scope
+            .context
+            .with_principal(nspi::DirectoryPrincipal::Active(BOOK));
+        current.scope.context = context;
+        let mut session = Session::from_owner(current);
+        let mut client = nspi::SessionHandle::new(context);
+        for (verb, request) in [
+            (
+                "Bind",
+                nspi::Request::Bind {
+                    flags: 0,
+                    state: None,
+                },
+            ),
+            (
+                "QueryRows",
+                nspi::Request::QueryRows {
+                    flags: 0,
+                    state: None,
+                    explicit_table: None,
+                    row_count: 1,
+                    columns: Some(vec![0x3001_001f]),
+                },
+            ),
+            ("Unbind", nspi::Request::Unbind { reserved: 0 }),
+        ] {
+            let bytes = client
+                .encode_request(context, &frame(request))
+                .map_err(|_| BAD)?;
+            let mut entered = false;
+            {
+                let mut pending = Box::pin(session.serve(
+                    post(DIRECTORY, verb, bytes.clone())?,
+                    current,
+                    None,
+                    async |op| {
+                        assert!(matches!(op, Operation::Directory(_)));
+                        entered = true;
+                        std::future::pending().await
+                    },
+                ));
+                assert!(futures_util::poll!(&mut pending).is_pending());
+            }
+            assert!(entered, "cancel {verb} while the backend is pending");
+            let done = session
+                .serve(post(DIRECTORY, verb, bytes)?, current, None, async |op| {
+                    Ok(match op {
+                        Operation::Directory(nspi::Request::Bind { .. }) => {
+                            Reply::Directory(nspi::Response::Bind {
+                                error_code: 0,
+                                server_guid: [7; 16],
+                            })
+                        }
+                        Operation::Directory(nspi::Request::QueryRows { row_count: 1, .. }) => {
+                            Reply::DirectoryLookup {
+                                columns: vec![0x3001_001f],
+                                candidates: vec![Some(candidate(7, false, "Alice"))],
+                                code_page: 1252,
+                            }
+                        }
+                        Operation::Directory(nspi::Request::Unbind { .. }) => {
+                            Reply::Directory(nspi::Response::Unbind { error_code: 1 })
+                        }
+                        _ => return Err(DispatchError::Unavailable),
+                    })
+                })
+                .await?;
+            let reply = client
+                .parse_response(
+                    context,
+                    done.bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
+                )
+                .map_err(|_| BAD)?;
+            match (verb, reply.body) {
+                ("Bind", nspi::Response::Bind { error_code: 0, .. })
+                | ("Unbind", nspi::Response::Unbind { error_code: 1 }) => {}
+                (
+                    "QueryRows",
+                    nspi::Response::QueryRows {
+                        error_code: 0,
+                        rows: Some(rows),
+                        ..
+                    },
+                ) => {
+                    assert_eq!(rows.rows.len(), 1);
+                    assert_eq!(rows.rows[0].values, [nspi::Value::Unicode("Alice".into())]);
+                }
+                _ => return Err(INVALID_REPLY),
+            }
+        }
+        reject(
+            &mut session,
+            post(DIRECTORY, "Unbind", vec![0; 8])?,
+            current,
+            DENIED,
+        )
+        .await;
+        Ok(())
     }
 
     #[tokio::test]

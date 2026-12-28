@@ -119,22 +119,24 @@ fn logon(slot: u8, dn: &str) -> rop::Request<'_> {
 
 fn execute(requests: &[rop::Request<'_>]) -> Request<Body> {
     let list = rop::encode_requests(requests).unwrap();
+    execute_list(&list, &vec![EMPTY_HANDLE; requests.len()], 512)
+}
+
+fn execute_list(list: &[u8], handles: &[u32], max_rop_out: u32) -> Request<Body> {
     let rop_size = u16::try_from(2 + list.len()).unwrap();
-    let size = rop_size + 4 * u16::try_from(requests.len()).unwrap();
-    // Single uncompressed LAST block with one output slot per Logon.
+    let size = rop_size + 4 * u16::try_from(handles.len()).unwrap();
+    // Single uncompressed LAST block with the complete input table.
     let mut rgb = vec![0, 0, 4, 0];
     rgb.extend(size.to_le_bytes());
     rgb.extend(size.to_le_bytes());
     rgb.extend(rop_size.to_le_bytes());
-    rgb.extend(list);
-    for _ in requests {
-        rgb.extend(EMPTY_HANDLE.to_le_bytes());
-    }
+    rgb.extend_from_slice(list);
+    rgb.extend(handles.iter().copied().flat_map(u32::to_le_bytes));
     let bytes = mapi::encode_request(&mapi::Frame {
         body: mapi::Request::Execute {
             flags: 0,
             rop_buffer: &rgb,
-            max_rop_out: 512,
+            max_rop_out,
         },
         auxiliary: vec![],
     })
@@ -325,6 +327,208 @@ async fn connect_execute_private_logon_and_disconnect() {
         transport
             .reject(execute(&requests), StatusCode::FORBIDDEN)
             .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn store_release_uses_no_reply_bytes_and_commits_only_the_final_table() {
+    use setjoin_http_adapters::mapi_emsmdb_adapter::{
+        MailboxStore, StoreData, StoreOperation, StoreReply,
+    };
+    use setjoin_http_wire::mapi_rop::{decode_rgb_out, RopCode};
+    use std::sync::Arc;
+
+    struct ReadStore(u64);
+    impl MailboxStore for ReadStore {
+        fn execute<'a>(
+            &'a self,
+            principal: &'a MailboxPrincipal,
+            scope: Scope<'a>,
+            folder_id: u64,
+            operation: StoreOperation<'a>,
+        ) -> futures_util::future::BoxFuture<'a, Result<StoreReply, StatusCode>> {
+            Box::pin(async move {
+                assert_eq!(folder_id, self.0);
+                assert!(matches!(operation, StoreOperation::OpenFolder));
+                Ok(StoreReply {
+                    tenant_id: scope.context.tenant_id(),
+                    mailbox: principal.mailbox(),
+                    folder_id,
+                    data: StoreData::Folder { has_rules: true },
+                })
+            })
+        }
+    }
+
+    with_transport("mapirelease", async |transport| {
+        let inbox = transport.inbox;
+        transport
+            .dispatch(connect(DN), StatusCode::OK, "0", |_| Reply::StoreConnect {
+                response: mapi::Response::Connect {
+                    error_code: 0,
+                    polls_max: 10,
+                    retry_count: 3,
+                    retry_delay: 5,
+                    dn_prefix: "/o=Example",
+                    display_name: "Owner".into(),
+                },
+                store: Arc::new(ReadStore(inbox)),
+            })
+            .await;
+        let guid = i128::from(transport.principal.mailbox().get()).to_le_bytes();
+        transport
+            .dispatch(execute(&[logon(0, DN)]), StatusCode::OK, "0", |_| {
+                Reply::Execute {
+                    responses: vec![rop::Response::Logon {
+                        logon_flags: 1,
+                        folder_ids: [inbox; 13],
+                        store: rop::LogonStore::Private {
+                            response_flags: 0,
+                            mailbox_guid: guid,
+                            repl_id: 1,
+                            repl_guid: [2; 16],
+                            logon_time: [0; 8],
+                            gwart_time: 0,
+                            store_state: 0,
+                        },
+                    }],
+                    handles: vec![42],
+                }
+            })
+            .await;
+
+        let open = rop::encode_requests(&[rop::Request::OpenFolder {
+            logon_id: 0,
+            input_handle_index: 0,
+            output_handle_index: 1,
+            folder_id: inbox,
+            open_mode_flags: 0,
+        }])
+        .unwrap();
+        let slots = [42, EMPTY_HANDLE];
+        let list = [&open[..], &[1, 0, 1]].concat();
+        // 10 bytes of framing, 8 of handles and 8 for OpenFolder.
+        for max in [25, 26] {
+            let bytes = transport
+                .dispatch(
+                    execute_list(&list, &slots, max),
+                    StatusCode::OK,
+                    "0",
+                    |_| panic!("store reads and Release do not reach the legacy backend"),
+                )
+                .await;
+            let reply = mapi::parse_response(mapi::RequestType::Execute, &bytes).unwrap();
+            if max == 25 {
+                assert!(matches!(
+                    reply.body,
+                    mapi::Response::Execute {
+                        error_code: 0x047d,
+                        rop_buffer: [],
+                        ..
+                    }
+                ));
+            } else {
+                let mapi::Response::Execute {
+                    error_code: 0,
+                    rop_buffer,
+                    ..
+                } = reply.body
+                else {
+                    panic!("expected a successful Execute");
+                };
+                assert_eq!(rop_buffer.len(), 26);
+                let output = decode_rgb_out(rop_buffer).unwrap();
+                assert_eq!(output.handles, slots);
+                assert_eq!(output.rops.len(), 1);
+                assert_eq!(output.rops[0].opcode, RopCode::OpenFolder);
+                assert_eq!(output.rops[0].payload, [1, 0]);
+            }
+        }
+        transport
+            .reject(execute_list(&[1, 0, 0], &[43], 14), StatusCode::FORBIDDEN)
+            .await;
+        // The short attempt did not advance the allocator, but the successful
+        // Release retired 43 permanently. The next folder gets 44.
+        let bytes = transport
+            .dispatch(execute_list(&open, &slots, 26), StatusCode::OK, "0", |_| {
+                panic!("store OpenFolder reached the legacy backend")
+            })
+            .await;
+        let mapi::Response::Execute {
+            error_code: 0,
+            rop_buffer,
+            ..
+        } = mapi::parse_response(mapi::RequestType::Execute, &bytes)
+            .unwrap()
+            .body
+        else {
+            panic!("expected a local folder")
+        };
+        assert_eq!(decode_rgb_out(rop_buffer).unwrap().handles, [42, 44]);
+
+        // A failed new Logon plus Release of the original root fits exactly
+        // one six-byte failure, including when that root still has children.
+        let login = rop::encode_requests(&[logon(1, DN)]).unwrap();
+        let list = [&login[..], &[1, 0, 0]].concat();
+        let handles = [42, EMPTY_HANDLE, 44];
+        for max in [27, 28] {
+            let bytes = transport
+                .dispatch(
+                    execute_list(&list, &handles, max),
+                    StatusCode::OK,
+                    "0",
+                    |op| {
+                        assert_eq!(max, 28);
+                        assert!(matches!(
+                            op,
+                            Operation::Execute {
+                                requests: [rop::Request::Logon { logon_id: 1, .. }],
+                                ..
+                            }
+                        ));
+                        Reply::Execute {
+                            responses: vec![rop::Response::Failure(0x8004_010f)],
+                            handles: handles.to_vec(),
+                        }
+                    },
+                )
+                .await;
+            let reply = mapi::parse_response(mapi::RequestType::Execute, &bytes).unwrap();
+            if max == 27 {
+                assert!(matches!(
+                    reply.body,
+                    mapi::Response::Execute {
+                        error_code: 0x047d,
+                        rop_buffer: [],
+                        ..
+                    }
+                ));
+            } else {
+                let mapi::Response::Execute {
+                    error_code: 0,
+                    rop_buffer,
+                    ..
+                } = reply.body
+                else {
+                    panic!("expected the Logon failure record");
+                };
+                assert_eq!(rop_buffer.len(), 28);
+                let output = decode_rgb_out(rop_buffer).unwrap();
+                assert_eq!(output.handles, [EMPTY_HANDLE; 3]);
+                assert_eq!(output.rops.len(), 1);
+                assert_eq!(output.rops[0].opcode, RopCode::Logon);
+                assert_eq!(output.rops[0].return_value, 0x8004_010f);
+            }
+        }
+        for stale in [42, 44] {
+            transport
+                .reject(
+                    execute_list(&[1, 0, 0], &[stale], 14),
+                    StatusCode::FORBIDDEN,
+                )
+                .await;
+        }
     })
     .await;
 }
@@ -698,7 +902,9 @@ mod ics {
             ] {
                 let mut host = Host::new(transport);
                 host.snapshot = state(host.scope, 2, current.is_none());
-                let reply = host.dispatch(transport, operation, current, generation).await;
+                let reply = host
+                    .dispatch(transport, operation, current, generation)
+                    .await;
                 assert_eq!(reply.status(), StatusCode::CONFLICT);
                 assert_eq!(
                     reply.extensions().get::<Error>(),
@@ -725,7 +931,10 @@ mod ics {
                     ))),
                     StatusCode::CONFLICT,
                 ),
-                (Some(HostError::Unavailable), StatusCode::SERVICE_UNAVAILABLE),
+                (
+                    Some(HostError::Unavailable),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ),
                 (Some(HostError::Revoked), StatusCode::FORBIDDEN),
             ] {
                 let mut host = Host::new(transport);

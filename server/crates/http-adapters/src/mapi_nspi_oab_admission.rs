@@ -76,7 +76,9 @@ impl Binding {
             || self.session_id == [0; 16]
             || self.generation == Generation(0)
             || self.grant.as_ref().is_some_and(|id| id.trim().is_empty())
-            || !self.authority.can_read()
+            // A submit grant can bind the draft and submission operations
+            // without granting a store, ICS or directory read.
+            || !(self.authority.can_read() || self.authority.can_submit())
         {
             return Err(Error::Denied);
         }
@@ -432,21 +434,46 @@ mod tests {
     fn store_rights_distinguish_drafts_edits_and_submission() {
         use DelegatePermission::{FullAccess, Read, SendAs, SendOnBehalf};
         use StoreAccess::{CreateMessage, Mutate, Submit};
-        for (permission, create, mutate, submit) in [
-            (Read, false, false, false),
-            (FullAccess, true, true, false),
-            (SendAs, true, false, true),
-            (SendOnBehalf, true, false, true),
+        for (permission, read, create, mutate, submit) in [
+            (Read, true, false, false, false),
+            (FullAccess, true, true, true, false),
+            (SendAs, false, true, false, true),
+            (SendOnBehalf, false, true, false, true),
         ] {
             let bound = Binding {
                 authority: MailboxAuthority::Delegated([permission].into()),
                 ..binding()
             };
+            assert_eq!(bound.validate(), Ok(()));
             let check = |access| active(&bound).admit_store(bound.store, access).is_ok();
-            assert!(check(StoreAccess::Read));
+            assert_eq!(check(StoreAccess::Read), read);
             assert_eq!(check(CreateMessage), create);
             assert_eq!(check(Mutate), mutate);
             assert_eq!(check(Submit), submit);
+            if !read {
+                let admission = active(&bound);
+                let state = snapshot(&[], &[], &[]);
+                let floor = watermark(&state);
+                assert_eq!(
+                    admission.admit_ics(floor, &state.checkpoint().unwrap(), floor, false),
+                    Err(Error::Denied)
+                );
+                assert_eq!(
+                    admission.admit_directory(bound.store, ACTIVE, Nspi::Available),
+                    Err(Error::Denied)
+                );
+                assert_eq!(
+                    admission.admit_directory(
+                        bound.store,
+                        ACTIVE,
+                        Nspi::Unavailable(&fallback(&publication()))
+                    ),
+                    Err(Error::Denied)
+                );
+                for target in foreign(bound.store) {
+                    assert_eq!(admission.admit_store(target, Submit), Err(Error::Denied));
+                }
+            }
         }
         let bound = binding();
         for access in [StoreAccess::Read, CreateMessage, Mutate, Submit] {

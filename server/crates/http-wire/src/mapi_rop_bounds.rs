@@ -36,10 +36,10 @@ pub struct RopChain<'a> {
     max_out: usize,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Exact(u32),
-    Assigned,
+    Assigned { logon: u8, root: bool },
 }
 
 fn slot<T>(table: &mut [T], index: u8) -> Result<&mut T, Error> {
@@ -52,25 +52,35 @@ fn slot<T>(table: &mut [T], index: u8) -> Result<&mut T, Error> {
 /// the Execute field, including space for the response RPC_HEADER_EXT.
 /// Reject budgets that cannot hold even a list of failure responses.
 pub fn preflight_rgb_in(rgb_in: &[u8], max_rop_out: u32) -> Result<RopChain<'_>, Error> {
+    let chain = decode_execute(rgb_in, max_rop_out)?;
+    // The decoder caps both counts at 256. Release has no reply record.
+    let records = chain
+        .input
+        .rops
+        .iter()
+        .filter(|r| r.opcode != RopCode::Release)
+        .count();
+    let minimum = 8 + 2 + chain.input.handles.len() * 4 + records * 6;
+    if minimum > chain.max_out {
+        return Err(Error::OutputLimit);
+    }
+    Ok(chain)
+}
+
+/// Retain the same validated chain and byte budget at the HTTP boundary.
+/// A short budget can still yield a protocol failure with no RgbOut.
+pub fn decode_execute(rgb_in: &[u8], max_rop_out: u32) -> Result<RopChain<'_>, Error> {
     let max_out = usize::try_from(max_rop_out).map_err(|_| Error::OutputLimit)?;
     if max_out > MAX_ROP_BYTES {
         return Err(Error::OutputLimit);
     }
     let input = decode_rgb_in(rgb_in).map_err(Error::Wire)?;
-    // RPC_HEADER_EXT, RopSize and the entire server object handle table.
-    let mut minimum = input
-        .handles
-        .len()
-        .checked_mul(4)
-        .and_then(|bytes| bytes.checked_add(8 + 2))
-        .ok_or(Error::OutputLimit)?;
+    if input.handles.contains(&0) {
+        return Err(Error::HandleMismatch);
+    }
     let mut logons = [false; 256];
     let mut slots = [false; MAX_HANDLES];
     for request in &input.rops {
-        if request.opcode != RopCode::Release {
-            // RopId, handle index and ReturnValue, before any result data.
-            minimum = minimum.checked_add(6).ok_or(Error::OutputLimit)?;
-        }
         match request.opcode {
             RopCode::Logon => {
                 let output = request.output_handle_index.ok_or(Error::HandleMismatch)?;
@@ -88,9 +98,6 @@ pub fn preflight_rgb_in(rgb_in: &[u8], max_rop_out: u32) -> Result<RopChain<'_>,
             RopCode::SyncConfigure => check_sync(request.payload)?,
             _ => {}
         }
-    }
-    if minimum > max_out {
-        return Err(Error::OutputLimit);
     }
     Ok(RopChain { input, max_out })
 }
@@ -123,9 +130,26 @@ impl<'a> RopChain<'a> {
             .collect();
         let mut replies = output.rops.iter();
         for request in &self.input.rops {
+            let input = request
+                .input_handle_index
+                .map(|i| slot(&mut slots, i).copied())
+                .transpose()?;
+            if matches!(input, Some(Slot::Assigned { logon, .. }) if logon != request.logon_id) {
+                return Err(Error::HandleMismatch);
+            }
             if request.opcode == RopCode::Release {
                 let index = request.input_handle_index.ok_or(Error::HandleMismatch)?;
                 *slot(&mut slots, index)? = Slot::Exact(EMPTY_HANDLE);
+                // A logon issued in this chain owns its newly opened children.
+                // Ownership of incoming handles stays with the session.
+                if matches!(input, Some(Slot::Assigned { root: true, .. })) {
+                    for child in &mut slots {
+                        if matches!(child, Slot::Assigned { logon, .. } if *logon == request.logon_id)
+                        {
+                            *child = Slot::Exact(EMPTY_HANDLE);
+                        }
+                    }
+                }
                 continue;
             }
             let reply = replies.next().ok_or(Error::ResponseMismatch)?;
@@ -136,12 +160,24 @@ impl<'a> RopChain<'a> {
             }
             if reply.return_value == 0 {
                 // A failed producer cannot supply a later successful input.
-                if let Some(index) = request.input_handle_index {
-                    if *slot(&mut slots, index)? == Slot::Exact(EMPTY_HANDLE) {
+                if matches!(input, Some(Slot::Exact(EMPTY_HANDLE))) {
+                    return Err(Error::HandleMismatch);
+                }
+                let target = slot(&mut slots, reply.handle_index)?;
+                if matches!(target, Slot::Exact(h) if *h != EMPTY_HANDLE) {
+                    return Err(Error::HandleMismatch);
+                }
+                if reply.opcode == RopCode::OpenFolder && reply.payload.get(1) != Some(&0) {
+                    // IsGhosted indicates a referral, never a local object.
+                    if *target != Slot::Exact(EMPTY_HANDLE) {
                         return Err(Error::HandleMismatch);
                     }
+                } else {
+                    *target = Slot::Assigned {
+                        logon: request.logon_id,
+                        root: request.opcode == RopCode::Logon,
+                    };
                 }
-                *slot(&mut slots, reply.handle_index)? = Slot::Assigned;
             }
         }
         if replies.next().is_some() {
@@ -150,7 +186,12 @@ impl<'a> RopChain<'a> {
         for (expected, &actual) in slots.into_iter().zip(&output.handles) {
             let valid = match expected {
                 Slot::Exact(value) => actual == value,
-                Slot::Assigned => actual != EMPTY_HANDLE,
+                Slot::Assigned { .. } => {
+                    actual != 0
+                        && actual != EMPTY_HANDLE
+                        && !self.input.handles.contains(&actual)
+                        && output.handles.iter().filter(|&&h| h == actual).count() == 1
+                }
             };
             if !valid {
                 return Err(Error::HandleMismatch);
@@ -404,7 +445,7 @@ mod tests {
         }
         reply.resize(MAX_BUFFER_SIZE - 2 - 8 - 1, b'b');
         reply.push(0);
-        let mut output = frame(&reply, &[1, 2]);
+        let mut output = frame(&reply, &[1, EMPTY_HANDLE]);
         assert_eq!(output.len(), MAX_BUFFER_SIZE + 8);
         assert!(chain.preflight_rgb_out(&output).is_ok());
         output.push(0);

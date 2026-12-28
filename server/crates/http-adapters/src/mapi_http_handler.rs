@@ -9,7 +9,7 @@ use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, S
 use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_http_wire::{
     input::read_body, mapi_emsmdb_rop_table as table, mapi_freebusy as fb, mapi_http,
-    mapi_notification as notify, mapi_rop, mapi_rop_codec as rop,
+    mapi_notification as notify, mapi_rop, mapi_rop_bounds as bounds, mapi_rop_codec as rop,
     mapi_submit_message::ROP_SUBMIT_MESSAGE,
 };
 
@@ -24,7 +24,7 @@ pub struct ValidatedRequest<'a> {
     pub frame: mapi_http::Frame<'a, mapi_http::Request<'a>>,
     /// Decoded core ROPs. Other mailbox operations are validated separately
     /// and dispatched via the original Execute frame.
-    pub rops: Option<mapi_rop::RopBuffer<mapi_rop::RopRequest<'a>>>,
+    pub rops: Option<&'a mapi_rop::RopBuffer<mapi_rop::RopRequest<'a>>>,
 }
 
 impl MapiHttpHandler {
@@ -103,23 +103,23 @@ async fn authenticated(
         Err(mapi_http::Error::LimitExceeded) => return refusal(StatusCode::PAYLOAD_TOO_LARGE),
         Err(_) => return refusal(StatusCode::BAD_REQUEST),
     };
-    let (rops, mailbox_batch, max_out) = match frame.body {
+    let (chain, mailbox_batch, max_out) = match frame.body {
         mapi_http::Request::Execute {
             flags,
             rop_buffer,
             max_rop_out,
         } => {
             let max_out = max_rop_out as usize;
-            match mapi_rop::decode_rgb_in(rop_buffer) {
-                Ok(rops) => (Some(rops), None, max_out),
-                Err(mapi_rop::RopError::UnknownOpcode(
+            match bounds::decode_execute(rop_buffer, max_rop_out) {
+                Ok(chain) => (Some(chain), None, max_out),
+                Err(bounds::Error::Wire(mapi_rop::RopError::UnknownOpcode(
                     rop::ROP_GET_PROPERTIES_SPECIFIC
                     | CREATE_MESSAGE
                     | ROP_SUBMIT_MESSAGE
                     | SET_COLUMNS
                     | QUERY_ROWS
                     | notify::ROP_REGISTER_NOTIFICATION,
-                )) => {
+                ))) => {
                     let Some(batch) = MailboxBatch::decode(rop_buffer, flags) else {
                         return refusal(StatusCode::BAD_REQUEST);
                     };
@@ -133,7 +133,7 @@ async fn authenticated(
     let Ok(reply) = dispatch(ValidatedRequest {
         headers,
         frame,
-        rops,
+        rops: chain.as_ref().map(bounds::RopChain::input),
     })
     .await
     else {
@@ -152,9 +152,10 @@ async fn authenticated(
             return refusal(StatusCode::INTERNAL_SERVER_ERROR);
         }
         if error_code == 0 || !rop_buffer.is_empty() {
-            let valid = match mailbox_batch {
-                Some(batch) => batch.check_reply(rop_buffer).is_some(),
-                None => mapi_rop::decode_rgb_out(rop_buffer).is_ok(),
+            let valid = match (chain, mailbox_batch) {
+                (Some(chain), None) => chain.preflight_rgb_out(rop_buffer).is_ok(),
+                (None, Some(batch)) => batch.check_reply(rop_buffer).is_some(),
+                _ => false,
             };
             if !valid {
                 return refusal(StatusCode::INTERNAL_SERVER_ERROR);
@@ -232,6 +233,9 @@ fn mailbox_buffer(rgb: &[u8]) -> Option<(&[u8], Vec<u32>)> {
 impl<'a> MailboxBatch<'a> {
     fn decode(rgb: &'a [u8], flags: u32) -> Option<Self> {
         let (list, handles) = mailbox_buffer(rgb)?;
+        if handles.contains(&0) {
+            return None;
+        }
         let assigned = |index: u8| {
             handles
                 .get(usize::from(index))
@@ -260,7 +264,6 @@ impl<'a> MailboxBatch<'a> {
                 let request = notify::RopRegisterNotification::decode(list).ok()?;
                 let index = request.output_handle_index;
                 if !assigned(request.input_handle_index)
-                    || handles.contains(&0)
                     || handles.get(usize::from(index)) != Some(&mapi_rop::EMPTY_HANDLE)
                 {
                     return None;
@@ -368,6 +371,9 @@ impl<'a> MailboxBatch<'a> {
                         if *expected.get(index)? == mapi_rop::EMPTY_HANDLE {
                             return None;
                         }
+                    }
+                    if matches!(reply, rop::Response::OpenFolder { ghost: Some(_), .. }) {
+                        continue;
                     }
                     if let Some(index) = output {
                         assign_handle(&mut expected, &handles, index)?;
@@ -713,6 +719,166 @@ mod tests {
     const ROWS: &[u8] = &[0x15, 0, 0, 0, 0, 0, 2, 1, 0, 0, 12, 0, 0, 0];
     const REGISTER: &[u8] = &[0x29, 4, 0, 1, 0x3e, 0, 1];
     const REGISTERED: &[u8] = &[0x29, 1, 0, 0, 0, 0];
+    const FOLDER: &[u8] = &[2, 4, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0, 0];
+    const OPENED: &[u8] = &[2, 1, 0, 0, 0, 0, 1, 0];
+    const GHOST: &[u8] = &[2, 1, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0, b'a', 0];
+
+    #[tokio::test]
+    async fn core_replies_match_every_record_and_the_final_table() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        let table = [5, 4, 1, 2, 0];
+        let rows = [5, 2, 0, 0, 0, 0, 7, 0, 0, 0];
+        let input = rgb(&[FOLDER, &table].concat(), &[42, e, e]);
+        let success = [OPENED, &rows].concat();
+        let output = rgb(&success, &[42, 43, 44]);
+        completed(exchange(&input, &output, output.len() as u32).await).await;
+        refused(
+            exchange(&input, &output, output.len() as u32 - 1).await,
+            500,
+        )
+        .await;
+        let failed = [2, 1, 1, 0, 0, 0];
+        let dependent_error = [5, 2, 0xb9, 4, 0, 0];
+        completed(
+            exchange(
+                &input,
+                &rgb(&[failed, dependent_error].concat(), &[42, e, e]),
+                512,
+            )
+            .await,
+        )
+        .await;
+        for bad in [
+            rgb(OPENED, &[42, 43, 44]),
+            rgb(&[success.as_slice(), &rows].concat(), &[42, 43, 44]),
+            rgb(&[&rows[..], OPENED].concat(), &[42, 43, 44]),
+            rgb(
+                &[OPENED, &[5, 1, 0, 0, 0, 0, 7, 0, 0, 0]].concat(),
+                &[42, 43, 44],
+            ),
+            rgb(
+                &[OPENED, &[4, 2, 0, 0, 0, 0, 7, 0, 0, 0]].concat(),
+                &[42, 43, 44],
+            ),
+            rgb(&[&failed[..], &rows].concat(), &[42, e, 44]),
+            rgb(&[failed, dependent_error].concat(), &[42, 43, e]),
+            rgb(&success, &[41, 43, 44]),
+            rgb(&success, &[42, e, 44]),
+            rgb(&success, &[42, 43, 0]),
+            rgb(&success, &[42, 42, 44]),
+            rgb(&success, &[42, 43, 43]),
+            rgb(&success, &[42, 43, 44, e]),
+        ] {
+            refused(exchange(&input, &bad, 512).await, 500).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn release_has_no_record_and_clears_only_retired_handles() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        let input = rgb(&[FOLDER, &[1, 4, 1]].concat(), &[42, e]);
+        let released = rgb(OPENED, &[42, e]);
+        completed(exchange(&input, &released, released.len() as u32).await).await;
+        for bad in [
+            rgb(&[], &[42, e]),
+            rgb(OPENED, &[42, 43]),
+            rgb(OPENED, &[e, e]),
+            rgb(&[OPENED, &[1, 1, 0, 0, 0, 0]].concat(), &[42, e]),
+        ] {
+            refused(exchange(&input, &bad, 512).await, 500).await;
+        }
+        for handles in [&[42][..], &[e, e], &[]] {
+            refused(
+                exchange(&rgb(&[1, 4, 0], &[42]), &rgb(&[], handles), 512).await,
+                500,
+            )
+            .await;
+        }
+        // The logon and its child are created and retired within one Execute.
+        let mut logon = vec![0xfe, 4, 0];
+        logon.extend([0; 11]);
+        let input = rgb(&[&logon[..], FOLDER, &[1, 4, 0]].concat(), &[e, e, 47]);
+        let mut reply = vec![0xfe, 0, 0, 0, 0, 0];
+        reply.extend([0; 1 + 13 * 8 + 2 + 16 + 16]);
+        reply.extend(OPENED);
+        completed(exchange(&input, &rgb(&reply, &[e, e, 47]), 512).await).await;
+        for handles in [[e, 43, 47], [e, e, e], [42, e, 47]] {
+            refused(exchange(&input, &rgb(&reply, &handles), 512).await, 500).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ghost_referrals_keep_empty_slots_in_core_and_property_batches() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        for (request, reply) in [
+            (FOLDER.to_vec(), GHOST.to_vec()),
+            ([FOLDER, GET].concat(), [GHOST, ROW].concat()),
+        ] {
+            let input = rgb(&request, &[42, e]);
+            let out = rgb(&reply, &[42, e]);
+            completed(exchange(&input, &out, out.len() as u32).await).await;
+            refused(exchange(&input, &rgb(&reply, &[42, 43]), 512).await, 500).await;
+        }
+        let mut get = GET.to_vec();
+        get[2] = 1;
+        let mut row = ROW.to_vec();
+        row[1] = 1;
+        let input = rgb(&[FOLDER, &get].concat(), &[42, e]);
+        refused(
+            exchange(&input, &rgb(&[GHOST, &row].concat(), &[42, e]), 512).await,
+            500,
+        )
+        .await;
+        completed(
+            exchange(
+                &input,
+                &rgb(&[GHOST, &[7, 1, 0xb9, 4, 0, 0]].concat(), &[42, e]),
+                512,
+            )
+            .await,
+        )
+        .await;
+        completed(exchange(&input, &rgb(&[OPENED, &row].concat(), &[42, 43]), 512).await).await;
+        let input = rgb(&[FOLDER, &[5, 4, 1, 2, 0]].concat(), &[42, e, e]);
+        let invalid = rgb(
+            &[GHOST, &[5, 2, 0, 0, 0, 0, 7, 0, 0, 0]].concat(),
+            &[42, e, 43],
+        );
+        refused(exchange(&input, &invalid, 512).await, 500).await;
+    }
+
+    #[tokio::test]
+    async fn short_execute_budget_allows_an_empty_protocol_failure_only() {
+        let reply = authenticated(execute(0), async |_| {
+            encode(Reply::Execute {
+                error_code: 0x047d,
+                flags: 0,
+                rop_buffer: &[],
+            })
+        })
+        .await;
+        let bytes = completed(reply).await;
+        assert!(matches!(
+            mapi_http::parse_response(mapi_http::RequestType::Execute, &bytes)
+                .unwrap()
+                .body,
+            Reply::Execute {
+                error_code: 0x047d,
+                rop_buffer: [],
+                ..
+            }
+        ));
+        let wrong = rgb(&[], &[42]);
+        let reply = authenticated(execute(512), async |_| {
+            encode(Reply::Execute {
+                error_code: 0x047d,
+                flags: 0,
+                rop_buffer: &wrong,
+            })
+        })
+        .await;
+        refused(reply, 500).await;
+    }
 
     #[tokio::test]
     async fn execute_forwards_mailbox_rops_and_checks_the_reply_budget() {
@@ -772,6 +938,11 @@ mod tests {
     async fn malformed_mailbox_rops_stop_before_dispatch() {
         let empty = mapi_rop::EMPTY_HANDLE;
         for input in [
+            rgb(&[1, 4, 0], &[empty]),
+            rgb(&[1, 4, 0], &[0]),
+            rgb(&[1, 4, 0, 1, 4, 0], &[42]),
+            rgb(&FOLDER.repeat(mapi_rop::MAX_ROPS + 1), &[42, empty]),
+            rgb(GET, &[0]),
             rgb(&GET[..GET.len() - 1], &[42]),
             rgb(GET, &[empty]),
             rgb(CREATE, &[42]),
