@@ -11,6 +11,7 @@ vi.mock('$lib/jmap/client', async (importOriginal) => ({
 	JmapMethodError: (await importOriginal<typeof import('$lib/jmap/client')>()).JmapMethodError,
 	jmapCall: (...a: unknown[]) => jmapCall(...a),
 	loadSession: () => loadSession(),
+	resetJmapAuthContext: vi.fn(),
 	taskQuery: (...a: unknown[]) => taskQuery(...a),
 	taskGet: (...a: unknown[]) => taskGet(...a),
 	taskSet: (...a: unknown[]) => taskSet(...a),
