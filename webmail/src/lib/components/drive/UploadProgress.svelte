@@ -3,13 +3,15 @@
 <script lang="ts">
 	import { formatBytes } from '$lib/utils/display';
 	import Icon from '$lib/components/Icon.svelte';
-	import { Progress, IconButton } from '$lib/components/ui';
+	import { Button, Progress, IconButton } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import type { UploadItem } from './uploads';
 
-	let { uploads, onDismiss }: {
+	const trayId = $props.id();
+	let { uploads, onDismiss, onRetry }: {
 		uploads: UploadItem[];
 		onDismiss: (id: string) => void;
+		onRetry: (id: string) => void;
 	} = $props();
 </script>
 
@@ -18,10 +20,12 @@
 		{#each uploads as item (item.id)}
 			<div class="up-item">
 				<div class="up-item__head">
-					<span class="up-item__name">{item.name}</span>
-					<IconButton label={t('common.close')} size="sm" onclick={() => onDismiss(item.id)}>
-						<Icon name="X" size={12} />
-					</IconButton>
+					<span class="up-item__name" id={trayId + item.id}>{item.name}</span>
+					{#if !item.location || item.status !== 'uploading'}
+						<IconButton label={t('common.close')} size="sm" aria-describedby={trayId + item.id} onclick={() => onDismiss(item.id)}>
+							<Icon name="X" size={12} />
+						</IconButton>
+					{/if}
 				</div>
 				{#if item.status === 'uploading'}
 					<Progress
@@ -33,13 +37,18 @@
 				{:else if item.status === 'done'}
 					<span class="up-item__status up-item__status--done">
 						<Icon name="CheckCircle" size={12} />
-						{t('drive.upload.complete')}
+						{t(item.receipt ?? 'drive.upload.complete')}
 					</span>
 				{:else if item.status === 'error'}
 					<span class="up-item__status up-item__status--error" role="alert">
 						<Icon name="AlertTriangle" size={12} />
 						{item.errorMessage ?? t('drive.upload.failed')}
 					</span>
+					{#if item.retryable}
+						<Button variant="secondary" aria-describedby={trayId + item.id} onclick={() => onRetry(item.id)}>
+							{t('common.retry')}
+						</Button>
+					{/if}
 				{/if}
 			</div>
 		{/each}
@@ -52,6 +61,9 @@
 		right: var(--space-4);
 		bottom: var(--space-4);
 		width: 280px;
+		max-width: calc(100% - var(--space-8));
+		max-height: calc(100% - var(--space-8));
+		overflow: auto;
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-2);
@@ -85,7 +97,7 @@
 		display: flex;
 		align-items: center;
 		gap: 4px;
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 	}
 	.up-item__status--done {
 		color: var(--success-fg);

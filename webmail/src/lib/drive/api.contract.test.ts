@@ -209,4 +209,36 @@ describe('Drive REST helper endpoint contracts', () => {
 			})
 		);
 	});
+
+	it('binds both ACL chunk calls and propagates cancellation throughout an initial upload', async () => {
+		const signal = new AbortController().signal;
+		const binding = { target: 5, aclEpoch: 0 };
+		await drive.createNode({ spaceId: 3, parentId: null, kind: 'file', name: 'New' }, signal);
+		await drive.listSpaces(signal);
+		await drive.getNodesMeta([5], signal);
+		await drive.headChunk(3, 'abc', { binding, signal });
+		await drive.putChunk(3, 'abc', new Uint8Array([1]), { binding, signal });
+		await drive.putVersion(5, { contentSha256: 'abc', size: 1, baseVersionId: null, manifest: [{ sha256: 'abc', size: 1 }] }, signal);
+		expect(direct.mock.calls.map(([url, opts]) => [opts.method, url])).toEqual([
+			['POST', '/api/drive/nodes'],
+			['GET', '/api/drive/spaces'],
+			['GET', '/api/drive/nodes?ids=5'],
+			['HEAD', '/api/drive/chunks/abc?space=3&target=5&aclEpoch=0'],
+			['PUT', '/api/drive/chunks/abc?space=3&target=5&aclEpoch=0'],
+			['POST', '/api/drive/files/5/versions'],
+		]);
+		for (const [, options] of direct.mock.calls) {
+			expect(options.signal).toBe(signal);
+			if (options.method === 'GET' || options.method === 'HEAD') expect(options.cache).toBe('no-store');
+		}
+	});
+
+	it.each([[0, 3], [5, -1], [5, 0.5], [Number.MAX_SAFE_INTEGER + 1, 0]])(
+		'refuses an invalid target %s or ACL epoch %s without falling back to an unbound request', async (target, aclEpoch) => {
+			const binding = { target, aclEpoch };
+			await expect(drive.headChunk(3, 'abc', { binding })).rejects.toThrow('binding');
+			await expect(drive.putChunk(3, 'abc', new Uint8Array([1]), { binding })).rejects.toThrow('binding');
+			expect(direct).not.toHaveBeenCalled();
+		},
+	);
 });

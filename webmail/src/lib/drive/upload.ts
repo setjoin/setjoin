@@ -26,11 +26,8 @@ export class UploadAbortedError extends Error {
 	}
 }
 
-// ponytail: coarse-grained cancel — checked BETWEEN chunk reads/uploads, not
-// threaded into the underlying fetch/digest calls themselves (headChunk/
-// putChunk/crypto.subtle take no signal param). An in-flight chunk finishes;
-// the NEXT one never starts. Good enough for a composer attach/remove click;
-// upgrade to real in-flight abort if a multi-GiB chat attachment ever needs it.
+// File reads and digests cannot be interrupted. Check again before sending
+// any bytes, and pass the same signal to the transport for in-flight work.
 function checkAborted(signal?: AbortSignal | null): void {
 	if (signal?.aborted) throw new UploadAbortedError();
 }
@@ -96,9 +93,11 @@ export interface UploadOptions {
 	/** Save-as-branch (P4 Task 14): land this save on a branch ref instead of main. */
 	branchId?: number | null;
 	onProgress?: (sent: number, total: number) => void;
-	/** Chat A2 Task 7 (composer cancel) — checked between chunks; see
-	 *  UploadAbortedError's ponytail note above for the granularity. */
 	signal?: AbortSignal | null;
+	/** In ACL mode both probes and writes are bound to this file and epoch. */
+	aclEpoch?: number;
+	/** Revalidate the initial reservation after the possibly long byte phase. */
+	beforeCommit?: () => Promise<void>;
 }
 
 /**
@@ -110,19 +109,30 @@ export interface UploadOptions {
  */
 export async function uploadFile(spaceId: number, nodeId: number, file: Blob, opts: UploadOptions): Promise<PutVersionResult> {
 	const manifest = await splitManifest(file, (done) => opts.onProgress?.(done, file.size), opts.signal);
+	const chunkOptions = {
+		binding: opts.aclEpoch === undefined ? undefined : { target: nodeId, aclEpoch: opts.aclEpoch },
+		signal: opts.signal,
+	};
 	let off = 0;
 	for (const chunk of manifest.chunks) {
 		checkAborted(opts.signal);
 		const end = off + chunk.size;
-		const already = await headChunk(spaceId, chunk.sha256);
+		const already = await headChunk(spaceId, chunk.sha256, chunkOptions);
+		checkAborted(opts.signal);
 		if (!already) {
 			const bytes: Uint8Array<ArrayBuffer> = new Uint8Array(await file.slice(off, end).arrayBuffer());
-			await putChunk(spaceId, chunk.sha256, bytes);
+			checkAborted(opts.signal);
+			await putChunk(spaceId, chunk.sha256, bytes, chunkOptions);
+			checkAborted(opts.signal);
 		}
 		opts.onProgress?.(end, file.size);
 		off = end;
 	}
 	checkAborted(opts.signal);
+	if (opts.beforeCommit) {
+		await opts.beforeCommit();
+		checkAborted(opts.signal);
+	}
 	return putVersion(nodeId, {
 		contentSha256: manifest.contentSha256,
 		size: manifest.size,
@@ -136,5 +146,5 @@ export async function uploadFile(spaceId: number, nodeId: number, file: Blob, op
 		note: opts.note,
 		deviceLabel: opts.deviceLabel,
 		branchId: opts.branchId,
-	});
+	}, opts.signal);
 }

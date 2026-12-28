@@ -12,13 +12,18 @@ const BASE = '/api/drive';
 export const DriveError = ProblemError;
 export type DriveError = ProblemError;
 
-const driveEdge = createEdgeClient({
+const driveOptions = {
 	allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 416, 423],
 	onError: problemFromResponse,
-});
+};
+const driveEdge = createEdgeClient(driveOptions);
+// A cached projection cannot establish whether a reservation is still empty.
+const driveMetadataEdge = createEdgeClient({ ...driveOptions, cache: 'no-store' });
 
 const driveHeadEdge = createEdgeClient({
 	allowStatuses: [404],
+	onError: problemFromResponse,
+	cache: 'no-store',
 });
 
 async function runDrive<T>(
@@ -51,7 +56,7 @@ export interface DriveSpace {
 	usedBytes: number;
 	quotaBytes: number | null;
 	changeSeq: number;
-	aclMode?: 'acl';
+	aclMode?: 'legacy' | 'shadow' | 'acl';
 	aclEpoch?: number;
 	rootCapabilities?: DriveCapability[];
 	accessGovernanceEnabled?: boolean;
@@ -276,8 +281,8 @@ export interface PutVersionResult {
 
 // ── spaces ───────────────────────────────────────────────────────────────
 
-export const listSpaces = () =>
-	runDrive(() => driveEdge.GET('/api/drive/spaces')) as Promise<DriveSpace[]>;
+export const listSpaces = (signal?: AbortSignal) =>
+	runDrive(() => driveMetadataEdge.GET('/api/drive/spaces', { signal })) as Promise<DriveSpace[]>;
 
 export const listSpacesAdmin = () =>
 	runDrive(() => driveEdge.GET('/api/drive/spaces', { params: { query: { admin: '1' } } })) as Promise<DriveSpace[]>;
@@ -409,10 +414,11 @@ export async function treePage(space: number, parent: number | null, deleted: bo
 
 // ── nodes ────────────────────────────────────────────────────────────────
 
-export const getNodesMeta = (ids: number[]) =>
+export const getNodesMeta = (ids: number[], signal?: AbortSignal) =>
 	runDrive(() =>
-		driveEdge.GET('/api/drive/nodes', {
+		driveMetadataEdge.GET('/api/drive/nodes', {
 			params: { query: { ids: ids.join(',') } },
+			signal,
 		})
 	) as Promise<DriveNodeMeta[]>;
 
@@ -422,7 +428,7 @@ export const createNode = (body: {
 	kind: 'folder' | 'file';
 	name: string;
 	contentType?: string | null;
-}) => runDrive(() => driveEdge.POST('/api/drive/nodes', { body }));
+}, signal?: AbortSignal) => runDrive(() => driveEdge.POST('/api/drive/nodes', { body, signal }));
 
 export const renameNode = (id: number, newName: string) =>
 	runDriveVoid(() =>
@@ -549,18 +555,36 @@ export const createDriveAccessRequest = (nodeId: number, body: DriveAccessReques
 
 // ── chunks (spec §3.3) ───────────────────────────────────────────────────
 
-export async function headChunk(spaceId: number, sha256: string): Promise<boolean> {
-	const { response } = await driveHeadEdge.HEAD('/api/drive/chunks/{sha256}', {
-		params: { path: { sha256 }, query: { space: spaceId } },
-		parseAs: 'stream',
-	});
-	return response.status === 200;
+export interface ChunkUploadOptions {
+	binding?: { target: number; aclEpoch: number };
+	signal?: AbortSignal | null;
 }
 
-export const putChunk = (spaceId: number, sha256: string, bytes: Uint8Array<ArrayBuffer>) =>
+function chunkQuery(space: number, binding: ChunkUploadOptions['binding']) {
+	if (binding === undefined) return { space };
+	const { target, aclEpoch } = binding;
+	if (!Number.isSafeInteger(target) || target <= 0 || !Number.isSafeInteger(aclEpoch) || aclEpoch < 0) {
+		throw new Error('Invalid Drive chunk upload binding');
+	}
+	return { space, target, aclEpoch };
+}
+
+export async function headChunk(spaceId: number, sha256: string, opts: ChunkUploadOptions = {}): Promise<boolean> {
+	const { response } = await driveHeadEdge.HEAD('/api/drive/chunks/{sha256}', {
+		params: { path: { sha256 }, query: chunkQuery(spaceId, opts.binding) },
+		signal: opts.signal,
+		parseAs: 'stream',
+	});
+	if (response.status === 404) return false;
+	if (response.status !== 200) throw problemFromPayload(undefined, response);
+	return true;
+}
+
+export const putChunk = (spaceId: number, sha256: string, bytes: Uint8Array<ArrayBuffer>, opts: ChunkUploadOptions = {}) =>
 	runDriveVoid(() =>
 		driveEdge.PUT('/api/drive/chunks/{sha256}', {
-			params: { path: { sha256 }, query: { space: spaceId } },
+			params: { path: { sha256 }, query: chunkQuery(spaceId, opts.binding) },
+			signal: opts.signal,
 			headers: { 'Content-Type': 'application/octet-stream' },
 			body: bytes as unknown as string,
 			bodySerializer: (b) => b as unknown as BodyInit,
@@ -581,11 +605,13 @@ export const putVersion = (
 		deviceLabel?: string;
 		branchId?: number | null;
 	},
+	signal?: AbortSignal | null,
 ) =>
 	runDrive(() =>
 		driveEdge.POST('/api/drive/files/{id}/versions', {
 			params: { path: { id: nodeId } },
 			body,
+			signal,
 		})
 	) as Promise<PutVersionResult>;
 

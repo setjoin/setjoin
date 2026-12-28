@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { onMount, tick } from 'svelte';
+	import { derived } from 'svelte/store';
 	import * as api from '$lib/drive/api';
 	import {
 		type DriveSpace,
@@ -10,7 +11,9 @@
 		type PutVersionResult,
 		type DriveSearchItem,
 	} from '$lib/drive/api';
-	import { user } from '$lib/stores/auth';
+	import { authenticated, authIdentity, impersonating, user } from '$lib/stores/auth';
+	import { isGuestSession } from '$lib/stores/session';
+	import { mailLoginGeneration, mailTeardownPending } from '$lib/offline/personalSession';
 	import { Button, Dialog, Input, Select, Spinner, ListSkeleton, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatDateTime } from '$lib/i18n';
@@ -43,7 +46,8 @@
 	import { getWebmailSyncCoordinator, subscribeMemberWsConnected } from '$lib/sync/webmail/runtime.svelte';
 	import { createDriveOnlineSyncAdapter } from '$lib/sync/webmail/adapters/driveOnline';
 	import { createDriveVaultSyncAdapter } from '$lib/sync/webmail/adapters/driveNative';
-	import { uploadOrchestrator, uploadErrorMessage } from '$lib/drive/uploadOrchestrator.svelte';
+	import { uploadOrchestrator } from '$lib/drive/uploadOrchestrator.svelte';
+	import { InitialUploads, type UploadLocation } from '$lib/drive/initialUploads';
 	import { VersionSaveFlow, versionReceipt, type VersionStatus } from '$lib/drive/versionSave.svelte';
 
 	const POLL_MS = 30_000; // §4.2 floor: SSE nudge is P2's sync engine
@@ -71,7 +75,8 @@
 	} | null>(null);
 	let folderNavError = $state('');
 	let folderAccessLost = $state(false);
-	let canCreate = $derived(!folderAccessLost && currentFolderCapabilities.includes('create_child'));
+	let canCreate = $derived(!folderAccessLost && !$isGuestSession && $user?.accountType !== 'guest' &&
+		currentFolderCapabilities.includes('create_child'));
 	let deletedView = $state(false);
 	let listing = $state<DriveNode[]>([]);
 	let listingLoading = $state(false);
@@ -128,6 +133,8 @@
 	}
 
 	function clearFolderAccess() {
+		pickedLocation = null;
+		if (selectedSpaceId !== null) initialUploads.clear(selectedSpaceId);
 		folderAccessLost = true;
 		quickGeneration++;
 		quickView = null;
@@ -160,6 +167,7 @@
 	}
 
 	function handleSessionExpired() {
+		initialUploads.clear();
 		clearFolderAccess();
 		bannerError = t('drive.errors.sessionExpired');
 	}
@@ -349,7 +357,9 @@
 		getSpaceId: () => selectedSpaceId,
 		getSelectedFile: () => selectedFile,
 		isGxpSpace: () => selectedSpace?.classification === 'gxp',
-		startNewUpload: (file, note) => void startUpload(file, note),
+		startNewUpload: (file, note) => {
+			if (pickedLocation) initialUploads.start(pickedLocation, file, note);
+		},
 		onHeadChanged: (head) => {
 			// Invalidate any listing started before the receipt. A conflict or
 			// replay can name a different version from the live main head.
@@ -365,17 +375,23 @@
 		onError: (message) => (versionStatus = { message, urgent: message !== 'drive.office.conflict' }),
 	});
 
+	let loginGeneration = 0;
 	async function loadSpaces() {
+		const login = loginGeneration;
 		spacesLoading = true;
 		try {
-			spaces = await api.listSpaces();
+			const fresh = await api.listSpaces();
+			if (login !== loginGeneration) return;
+			spaces = fresh;
 			if (selectedSpaceId === null && spaces.length > 0) {
 				selectSpace(spaces[0].id);
+			} else if (currentFolderId === null && !virtualAnchor) {
+				currentFolderCapabilities = selectedSpace?.rootCapabilities ?? [];
 			}
 		} catch (e) {
-			bannerError = driveErrorMessage(e);
+			if (login === loginGeneration) bannerError = driveErrorMessage(e);
 		} finally {
-			spacesLoading = false;
+			if (login === loginGeneration) spacesLoading = false;
 		}
 	}
 
@@ -504,6 +520,7 @@
 	const spaceRevocationEpoch = new Map<number, number>();
 
 	function bumpSpaceRevocationEpoch(spaceId: number): void {
+		initialUploads.clear(spaceId);
 		listingGen += 1;
 		spaceRevocationEpoch.set(spaceId, (spaceRevocationEpoch.get(spaceId) ?? 0) + 1);
 	}
@@ -852,6 +869,11 @@
 		const coord = getWebmailSyncCoordinator('member');
 		const unsubs: Array<() => void> = [];
 
+		// A paused upload can still belong to a space whose listing adapter
+		// was detached on navigation.
+		unsubs.push(coord.onScopeRevoked(event => {
+			if (event.scopeKind === 'space') initialUploads.clear(Number(event.scopeId));
+		}));
 		unsubs.push(
 			coord.register(
 				createDriveOnlineSyncAdapter({
@@ -1145,44 +1167,90 @@
 	}
 
 	// ── upload ──────────────────────────────────────────────────────────────
-	// Progress-tray bookkeeping (entry push, onProgress wiring, done/error
-	// transitions, error mapping) lives in uploadOrchestrator.svelte.ts — see
-	// task-14-report.md. This site's own job is just: create the node first,
-	// then hand the file to the orchestrator.
-	async function startUpload(file: File, note?: string) {
-		if (selectedSpaceId === null) return;
-		const spaceId = selectedSpaceId;
-		let node: { id: number };
-		try {
-			node = await api.createNode({
-				spaceId,
-				parentId: currentFolderId,
-				kind: 'file',
-				name: file.name,
-				contentType: file.type || null,
-			});
-		} catch (e) {
-			bannerError = uploadErrorMessage(e);
-			return;
-		}
-		const outcome = await uploadOrchestrator.start(spaceId, node.id, file, {
-			baseVersionId: null,
-			contentType: file.type || null,
-			note,
-		});
-		if (!outcome.ok) {
-			bannerError = uploadErrorMessage(outcome.error);
-			return;
-		}
-		surfaceWormPending(outcome.result);
-		await loadListing();
+	let pickedLocation: UploadLocation | null = null;
+	let lastUploadError = '';
+
+	function activeUploadLocation(location: Pick<UploadLocation, 'spaceId' | 'parentId'>) {
+		return !!$user && $authenticated && !mailTeardownPending() && canCreate && !deletedView && !asOfMode &&
+			!quickView && location.spaceId === selectedSpace?.id && location.parentId === currentFolderId;
 	}
+
+	function uploadRevocationEpoch(spaceId: number) {
+		return getWebmailSyncCoordinator('member').getRevocationEpoch({ kind: 'space', id: String(spaceId) });
+	}
+
+	const initialUploads = new InitialUploads({
+		active: location => activeUploadLocation(location) && location.classification === selectedSpace?.classification &&
+			location.aclMode === selectedSpace?.aclMode && location.revocationEpoch === uploadRevocationEpoch(location.spaceId),
+		error: message => {
+			if (message || bannerError === lastUploadError) bannerError = message;
+			lastUploadError = message;
+		},
+		expired: handleSessionExpired,
+		refresh: permissionsChanged => {
+			if (permissionsChanged) void loadSpaces();
+			if (!listingLoading) void loadListing({ background: true });
+		},
+		saved: result => {
+			surfaceWormPending(result);
+			if (!listingLoading) void loadListing({ background: true });
+		},
+	});
+	let visibleUploads = $derived(uploadOrchestrator.uploads.filter(item => !item.location || activeUploadLocation(item.location)));
+
+	// Navigation pauses this folder's transfers. Return to the same folder to
+	// retry explicitly, after fresh Drive metadata and permission checks.
+	$effect(() => {
+		const spaceId = selectedSpaceId;
+		const parentId = currentFolderId;
+		if (spaceId === null || quickView || deletedView || asOfMode) return;
+		return () => {
+			initialUploads.pause(spaceId, parentId);
+			if (versionSave.pendingGxpUpload?.kind === 'new') versionSave.cancelChangeNote();
+			pickedLocation = null;
+			if (bannerError === lastUploadError) bannerError = '';
+			lastUploadError = '';
+		};
+	});
+
+	// Observe the login lifetime synchronously, including logout followed by a
+	// new login of the same user. Ordinary credential refresh keeps that lifetime.
+	onMount(() => {
+		const session = derived([user, authenticated, impersonating, mailLoginGeneration, isGuestSession],
+			([actor, signedIn, delegated, generation, guest]) =>
+				JSON.stringify([actor && authIdentity(actor), actor?.accountType, signedIn, delegated, generation, guest]));
+		let mounted = false;
+		const unsubscribe = session.subscribe(() => {
+			if (!mounted) return;
+			loginGeneration++;
+			initialUploads.clear();
+			clearFolderAccess();
+			selectedSpaceId = null;
+			spaces = [];
+			bannerError = '';
+			if ($user && $authenticated && !$isGuestSession && $user.accountType !== 'guest' && !mailTeardownPending()) {
+				void loadSpaces();
+			} else spacesLoading = false;
+		});
+		mounted = true;
+		return () => {
+			unsubscribe();
+			loginGeneration++;
+			initialUploads.clear();
+		};
+	});
 
 	function handleFilePicked(e: Event) {
 		const files = (e.target as HTMLInputElement).files;
-		if (!files) return;
+		if (!files?.length || !selectedSpace || versionSave.showChangeNote) return;
 		const list = Array.from(files);
 		(e.target as HTMLInputElement).value = '';
+		pickedLocation = {
+			spaceId: selectedSpace.id, parentId: currentFolderId,
+			classification: selectedSpace.classification, aclMode: selectedSpace.aclMode, aclEpoch: selectedSpace.aclEpoch,
+			revocationEpoch: uploadRevocationEpoch(selectedSpace.id),
+		};
+		if (!activeUploadLocation(pickedLocation)) return;
 		versionSave.handleFilePicked(list);
 	}
 
@@ -1191,10 +1259,6 @@
 	// canonical save authority for capability, lock, conflict, quota and WORM.
 	async function handleRestoreAsNew(version: DriveVersion) {
 		if (!versionStatus?.saving) await versionSave.restoreAsNew(version);
-	}
-
-	function dismissUpload(id: string) {
-		uploadOrchestrator.remove(id);
 	}
 
 	// ── in-app viewer (P3 SecureViewer) ─────────────────────────────────────
@@ -1589,7 +1653,7 @@
 	{/snippet}
 </Dialog>
 
-<UploadProgress uploads={uploadOrchestrator.uploads} onDismiss={dismissUpload} />
+<UploadProgress uploads={visibleUploads} onDismiss={id => initialUploads.dismiss(id)} onRetry={id => initialUploads.retry(id)} />
 
 {#if versionSave.saveAsBranchPrompt}
 	<Dialog
@@ -1638,11 +1702,13 @@
 	</svelte:boundary>
 {/if}
 
-<ChangeNoteDialog
-	open={versionSave.showChangeNote}
-	onSubmit={(note) => versionSave.submitChangeNote(note)}
-	onCancel={() => versionSave.cancelChangeNote()}
-/>
+{#if versionSave.showChangeNote}
+	<ChangeNoteDialog
+		open={true}
+		onSubmit={(note) => versionSave.submitChangeNote(note)}
+		onCancel={() => versionSave.cancelChangeNote()}
+	/>
+{/if}
 
 <Dialog open={showAsOfDialog} title={t('drive.asof.title')} onClose={() => (showAsOfDialog = false)}>
 	<div class="ns-form">
