@@ -60,6 +60,15 @@ Before commit, compare all removals, preserved versions, holds, deadlines
 and permanent deletions with the plan. Roll back every mismatch. Report
 success only after known commit. Verify with `imap_recoverable_hold_guard::tests`.
 
+## Exchange reply addresses (#1554, EX13-06)
+
+Build the [resolver](src/proxy_reply_dn_resolver.rs) from a visible directory
+snapshot and its trusted IMCEAEX domain. Recheck the live viewer, tenant,
+company, selected mailbox and generation on each call. Advance the generation
+on access or directory changes. SMTP aliases, current DNs and X500 history
+resolve to one declared primary. Unresolved addresses reject the whole
+envelope. This helper leaves live FETCH unchanged.
+
 ## Verification and interop
 
 From `server/` run `cargo test --locked -p setjoin-imap -- --test-threads=1` with the disposable PostgreSQL roles in the [verification guide](../../../../docs/guides/VERIFICATION_COMMANDS.md). The template and per-case clones also support the lane's nextest wrapper. Developer hosts need the pinned `setjoin-interop-imap:local` image from `scripts/build-interop-images.sh`. Docker and PostgreSQL are required. Tests launch only disposable clients and leave the image intact.
