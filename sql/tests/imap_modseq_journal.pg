@@ -25,7 +25,7 @@
 --      destroyed rows), handles pruned & 'resync' cursors cleanly, and enforces
 --      fail-closed R1/RLS under setjoin_app.
 BEGIN;
-SELECT plan(53);
+SELECT plan(60);
 
 -- ── Fixture: divergent user/mailbox ids via mk_account() (ADR-003) ──────────
 SELECT mk_account('modseq554') AS mb \gset
@@ -35,6 +35,25 @@ SELECT id AS inbox_tag FROM tags WHERE mailbox_id = :mb AND name = 'Inbox' \gset
 SELECT id AS other_inbox_tag FROM tags WHERE mailbox_id = :other_mb AND name = 'Inbox' \gset
 SELECT id AS trash_tag FROM tags WHERE mailbox_id = :mb AND name = 'Trash' \gset
 SELECT id AS drafts_tag FROM tags WHERE mailbox_id = :mb AND name = 'Drafts' \gset
+
+-- Delivery attaches the default retention policy using the actual receipt
+-- time. Model elapsed retention only for each specific hard-delete fixture.
+-- Leave holds, indefinite tags and all other deliveries untouched.
+CREATE FUNCTION pg_temp.modseq_expire_delivery(
+  p_mailbox_id BIGINT, p_message_id BIGINT, p_raw_ref TEXT
+) RETURNS BIGINT LANGUAGE sql AS $$
+  WITH expired AS (
+    UPDATE public.message_retention_tags r
+       SET expires_at = now() - interval '1 day'
+      FROM public.messages m, public.retention_policies p
+     WHERE m.mailbox_id = p_mailbox_id AND m.id = p_message_id AND m.raw_ref = p_raw_ref
+       AND (r.message_id, r.received_at) = (m.id, m.received_at)
+       AND p.id = r.policy_id AND p.is_default AND p.domain_id IS NULL AND p.action = 'delete'
+       AND isfinite(r.expires_at) AND r.expires_at > now()
+    RETURNING r.message_id
+  )
+  SELECT count(*) FROM expired;
+$$;
 
 INSERT INTO tags (mailbox_id, name, tag_type, exclusive_group, sort_order, imap_expose, imap_uid_validity)
 VALUES
@@ -278,9 +297,14 @@ SELECT is(
 -- Soft-delete again and purge permanently (p_notify = TRUE)
 UPDATE messages SET is_deleted = TRUE, deleted_at = now()
  WHERE id = :m_deliv2 AND mailbox_id = :mb;
-DELETE FROM message_tags WHERE message_id = :m_deliv2;
+DELETE FROM message_tags mt USING messages m
+ WHERE m.mailbox_id = :mb AND m.id = :m_deliv2
+   AND (mt.message_id, mt.received_at) = (m.id, m.received_at);
+SELECT is(pg_temp.modseq_expire_delivery(:mb, :m_deliv2, 'raw-d2'), 1::BIGINT,
+          'expire only the recovered delivery before testing a detached purge');
 SELECT imap_mailbox_highestmodseq(:mb) AS before_purge \gset
-SELECT jmap_email_purge(:mb, ARRAY[:m_deliv2::BIGINT], TRUE);
+SELECT is(jmap_email_purge(:mb, ARRAY[:m_deliv2::BIGINT], TRUE)->'purged',
+          jsonb_build_array(:m_deliv2::TEXT), 'detached purge removes the expired delivery');
 SELECT is(
   (SELECT op FROM jmap_changes_journal
     WHERE mailbox_id = :mb AND datatype = 'email' AND entity_id = :m_deliv2
@@ -370,7 +394,20 @@ SELECT ok(
 );
 UPDATE messages SET is_deleted = TRUE, deleted_at = now()
  WHERE id = :m_deliv3 AND mailbox_id = :mb;
-SELECT jmap_email_purge(:mb, ARRAY[:m_deliv3::BIGINT], TRUE);
+SELECT imap_mailbox_highestmodseq(:mb) AS before_veto \gset
+SELECT is(jmap_email_purge(:mb, ARRAY[:m_deliv3::BIGINT], TRUE)->'notPurged',
+          jsonb_build_object(:m_deliv3::TEXT, jsonb_build_object('type','litigation_hold')),
+          'unexpired default retention vetoes the purge');
+SELECT ok(imap_mailbox_highestmodseq(:mb) = :before_veto AND EXISTS (
+            SELECT 1 FROM message_tags mt JOIN messages m
+              ON (mt.message_id, mt.received_at) = (m.id, m.received_at)
+             WHERE m.mailbox_id = :mb AND m.id = :m_deliv3 AND m.is_deleted
+               AND mt.tag_id = :inbox_tag AND mt.is_primary AND mt.imap_uid = :d3_mem_uid2
+          ), 'retention veto preserves MODSEQ and the current Inbox UID');
+SELECT is(pg_temp.modseq_expire_delivery(:mb, :m_deliv3, 'raw-d3'), 1::BIGINT,
+          'expire only the moved delivery before retrying its purge');
+SELECT is(jmap_email_purge(:mb, ARRAY[:m_deliv3::BIGINT], TRUE)->'purged',
+          jsonb_build_array(:m_deliv3::TEXT), 'purge retry removes the expired delivery');
 SELECT is(
   (imap_vanished_uids_since(:mb, :inbox_tag, :after_first_retire, TRUE, NULL)->'vanished'),
   jsonb_build_array(:d3_mem_uid2::BIGINT),
@@ -434,6 +471,10 @@ SELECT deliver(
   'Discard Subject', NULL, NULL, 'body discard', NULL, 120, FALSE, now(),
   'pass', 'pass', 'pass', 0.0, NULL
 ) AS m_disc \gset
+-- Unlike delivery-time discard below, a retroactive rule sees an already
+-- tagged message and can delete it only after retention has elapsed.
+SELECT is(pg_temp.modseq_expire_delivery(:mb, :m_disc, 'raw-d5-disc'), 1::BIGINT,
+          'expire only the retroactive discard candidate');
 INSERT INTO rules (mailbox_id, name, priority, enabled, run_on, conditions, actions)
 VALUES (
   :mb, 'DiscardRule', 1, TRUE, 'server',
