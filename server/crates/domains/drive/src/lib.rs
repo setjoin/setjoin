@@ -5,6 +5,7 @@ pub mod checkout_guard;
 pub mod collab_save_conflict;
 pub mod controlled_file_api;
 pub mod core;
+pub mod dpv_or_precedence_guard;
 pub mod files_on_demand_policy;
 pub mod git_archive_cap;
 pub mod git_blob_gc_plan;
