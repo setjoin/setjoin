@@ -250,7 +250,7 @@ impl Command {
         if date.len() != 10
             || !date
                 .parse::<jiff::civil::Date>()
-                .is_ok_and(|d| d.to_string() == *date)
+                .is_ok_and(|d| d.year() > 0 && d.to_string() == *date)
         {
             return Err(Error::Invalid);
         }
@@ -701,7 +701,7 @@ mod tests {
             JournalEntryPostRequest::CONTRACT,
             JournalEntryReverseRequest::CONTRACT,
         ] {
-            for date in ["today", "2026-02-29", "2026-01-31T00:00:00Z"] {
+            for date in ["today", "0000-01-01", "2026-02-29", "2026-01-31T00:00:00Z"] {
                 let mut bad = fixture(contract);
                 bad["postingDate"] = json!(date);
                 assert_eq!(decode(contract, &bad).err(), Some(Error::Invalid));
