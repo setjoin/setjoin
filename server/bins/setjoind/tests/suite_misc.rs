@@ -280,3 +280,5 @@ mod workers_standalone;
 mod in_process_boot;
 #[path = "exchange_wiring_e2e.rs"]
 mod exchange_wiring_e2e;
+#[path = "ex13_07_mapi_store_pg_e2e.rs"]
+mod ex13_07_mapi_store_pg_e2e;
