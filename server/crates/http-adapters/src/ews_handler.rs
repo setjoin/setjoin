@@ -55,12 +55,17 @@ impl EwsHandler {
             );
             return reply;
         };
-        if principal.generation() == Generation(0) || principal.require_read().is_err() {
+        let authority = principal.authority();
+        // A sender may submit without a content grant. The selected operation
+        // must still pass its own check before the callback sees any request.
+        if principal.generation() == Generation(0)
+            || !(authority.can_read() || authority.can_send_as())
+        {
             return refusal(StatusCode::FORBIDDEN, ctx, request_id);
         }
         handle_authenticated(
             request,
-            principal.authority(),
+            authority,
             principal.mailbox().get(),
             ctx,
             request_id,
@@ -101,14 +106,15 @@ pub(super) fn authorize_operation(
         | Operation::Unsubscribe
         | Operation::GetStreamingEvents => authority.is_owner(),
         Operation::SendItem => authority.can_send_as(),
+        // The item codec below selects the required grant from MessageDisposition.
+        Operation::CreateItem => authority.can_mutate() || authority.can_send_as(),
         // Polling still requires the host to verify the subscription binding.
         Operation::GetEvents
         | Operation::GetFolder
         | Operation::GetUserOofSettings
         | Operation::FindConversation
         | Operation::GetConversationItems
-        | Operation::GetUserAvailability
-        | Operation::CreateItem => authority.can_read(),
+        | Operation::GetUserAvailability => authority.can_read(),
         _ => operation.route() == Route::Read && authority.can_read(),
     };
     if !allowed {
@@ -896,7 +902,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn delegate_grants_are_checked_before_dispatch() -> Result<(), BoxError> {
         use setjoin_authz::principals::DelegatePermission::{
-            FullAccess, ManageCalendar, Read, SendAs,
+            FullAccess, ManageCalendar, Read, SendAs, SendOnBehalf,
         };
         use std::cell::Cell;
 
@@ -943,12 +949,34 @@ pub(super) mod tests {
                 true,
             ),
             (
+                SendAs,
+                sample("CreateItem").replace("SaveOnly", "SendAndSaveCopy"),
+                true,
+            ),
+            (
+                FullAccess,
+                sample("CreateItem").replace("SaveOnly", "SendOnly"),
+                false,
+            ),
+            (
                 FullAccess,
                 sample("CreateItem").replace("SaveOnly", "SendAndSaveCopy"),
                 false,
             ),
             (FullAccess, sample("SendItem"), false),
             (SendAs, sample("SendItem"), true),
+            (SendOnBehalf, sample("SendItem"), false),
+            (SendOnBehalf, sample("CreateItem"), false),
+            (
+                SendOnBehalf,
+                sample("CreateItem").replace("SaveOnly", "SendOnly"),
+                false,
+            ),
+            (
+                SendOnBehalf,
+                sample("CreateItem").replace("SaveOnly", "SendAndSaveCopy"),
+                false,
+            ),
         ];
         let denied = owner_only.into_iter().flat_map(|name| {
             [
@@ -976,6 +1004,57 @@ pub(super) mod tests {
             } else {
                 assert_status(&reply, StatusCode::FORBIDDEN);
                 assert_fault(reply, "ErrorAccessDenied").await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submission_needs_a_separate_grant_to_read_content() -> Result<(), BoxError> {
+        use setjoin_authz::principals::DelegatePermission::{
+            FullAccess, Read, SendAs, SendOnBehalf,
+        };
+        for grant in [SendAs, SendOnBehalf] {
+            let sender = MailboxAuthority::Delegated([grant].into());
+            let reader = MailboxAuthority::Delegated([grant, Read].into());
+            let full = MailboxAuthority::Delegated([grant, FullAccess].into());
+            for name in [
+                "GetItem",
+                "FindItem",
+                "FindFolder",
+                "SyncFolderHierarchy",
+                "SyncFolderItems",
+                "ResolveNames",
+                "GetFolder",
+                "GetEvents",
+                "GetUserOofSettings",
+                "GetUserAvailability",
+                "FindConversation",
+                "GetConversationItems",
+            ] {
+                let reply = handle_authenticated(
+                    post(sample(name)),
+                    &sender,
+                    MAILBOX_ID,
+                    &context(),
+                    REQUEST_ID,
+                    |_, _| async { panic!("sender without read reached {name}") },
+                )
+                .await;
+                assert_status(&reply, StatusCode::FORBIDDEN);
+                assert_fault(reply, "ErrorAccessDenied").await?;
+                for authority in [&reader, &full] {
+                    let reply = handle_authenticated(
+                        post(sample(name)),
+                        authority,
+                        MAILBOX_ID,
+                        &context(),
+                        REQUEST_ID,
+                        |op, _| async move { success(op) },
+                    )
+                    .await;
+                    assert_status(&reply, StatusCode::OK);
+                }
             }
         }
         Ok(())

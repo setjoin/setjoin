@@ -18,6 +18,7 @@ use setjoin_http_adapters::{
     ews_batch_item_ops_adapter as batch, ews_delegate_ops_adapter as delegate,
     ews_dispatch::{EwsDispatchService, EwsHost, MailboxScope},
     ews_folder_perms_adapter as folder,
+    ews_handler::EwsHandler,
     ews_oof_adapter::{Delivery, DispatchError, EwsRequest, SubscriptionRequest},
     ews_streaming_notify_adapter as streaming, Body, ClientIdentity, RequestContext,
 };
@@ -165,12 +166,7 @@ impl Host {
             .await
     }
 
-    async fn post_xml(
-        &self,
-        principal: &MailboxPrincipal,
-        xml: String,
-        expected: StatusCode,
-    ) -> String {
+    fn request(xml: String) -> (Request<Body>, RequestContext) {
         let request = Request::post("/EWS/Exchange.asmx")
             .header(header::CONTENT_TYPE, "text/xml; charset=utf-8")
             .header(header::CONTENT_LENGTH, xml.len())
@@ -186,6 +182,16 @@ impl Host {
                 proto: "https",
             },
         };
+        (request, ctx)
+    }
+
+    async fn post_xml(
+        &self,
+        principal: &MailboxPrincipal,
+        xml: String,
+        expected: StatusCode,
+    ) -> String {
+        let (request, ctx) = Self::request(xml);
         let reply = EwsDispatchService { enabled: true }
             .handle(request, Some(principal), &ctx, ID, self)
             .await;
@@ -321,6 +327,17 @@ impl EwsHost for Host {
             ));
         }
         if let EwsRequest::CreateItem(ref op) = request {
+            if matches!(
+                op,
+                item::Request::CreateItem {
+                    disposition: item::MessageDisposition::SendOnly,
+                    ..
+                }
+            ) {
+                assert!(p.require_send_as().is_ok());
+                return item::encode_response(op, &[item::ItemResult::Sent])
+                    .map_err(|_| DispatchError::Internal);
+            }
             let item::Request::CreateItem {
                 disposition: item::MessageDisposition::SaveOnly,
                 saved_item_folder_id: Some(item::FolderId::Folder(folder)),
@@ -757,6 +774,63 @@ async fn rejects_another_mailbox_in_the_session_or_soap_target() {
                     StatusCode::FORBIDDEN,
                 )
                 .await;
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn send_as_without_read_can_submit_but_cannot_read_or_save_through_either_gateway() {
+    with_fixture("ewssendtarget", async |host, db| {
+        with_host("ewssender", async |sender| {
+            host.grant_delegate(db, sender, "send_as").await;
+            let principal = &host.principal;
+            assert_eq!(principal.actor(), sender.principal.actor());
+            assert_eq!(principal.mailbox().get(), host.account.mailbox);
+            assert!(principal.require_send_as().is_ok());
+            assert!(principal.require_read().is_err());
+            assert!(principal.require_mutate().is_err());
+            let send = "<m:CreateItem MessageDisposition='SendOnly'><m:Items><t:Message>\
+                <t:ToRecipients><t:Mailbox><t:EmailAddress>recipient@example.test</t:EmailAddress>\
+                </t:Mailbox></t:ToRecipients></t:Message></m:Items></m:CreateItem>";
+            let draft = create_draft(host.account.label, &host.email);
+            for (operation, expected) in [
+                (send, StatusCode::OK),
+                (GET, StatusCode::FORBIDDEN),
+                (draft.as_str(), StatusCode::FORBIDDEN),
+            ] {
+                let result = host.post(principal, operation, expected).await;
+                if expected == StatusCode::OK {
+                    assert!(result.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+                }
+                let (request, ctx) = Host::request(envelope(operation));
+                let reply = EwsHandler { enabled: true }
+                    .handle(
+                        request,
+                        Some(principal),
+                        &ctx,
+                        ID,
+                        |p, op, body| async move {
+                            assert_eq!(p, principal);
+                            assert_eq!(op, Operation::CreateItem);
+                            assert_eq!(body, envelope(send).as_bytes());
+                            let request = item::decode_request(&body).unwrap();
+                            let xml =
+                                item::encode_response(&request, &[item::ItemResult::Sent]).unwrap();
+                            response::plain_response(xml, StatusCode::OK, "https", ID)
+                        },
+                    )
+                    .await;
+                assert_eq!(reply.status(), expected);
+                assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(
+                    reply.into_body().collect().await.unwrap().to_bytes(),
+                    result
+                );
+            }
+            assert!(host.reads.lock().unwrap().is_empty());
+            assert!(host.drafts.lock().unwrap().is_empty());
         })
         .await;
     })
