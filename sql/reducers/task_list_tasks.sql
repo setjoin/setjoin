@@ -317,7 +317,8 @@ BEGIN
                  AND list_id = p_list_id AND id <> v_id)
             ELSE parent_id
           END,
-          categories = COALESCE(array(SELECT jsonb_array_elements_text(v_patch->'categories')), categories),
+          categories = CASE WHEN v_patch ? 'categories'
+            THEN ARRAY(SELECT jsonb_array_elements_text(v_patch->'categories')) ELSE categories END,
           rrule = COALESCE(v_patch->>'recurrenceRule', rrule),
           sort_order = COALESCE((v_patch->>'sortOrder')::DOUBLE PRECISION, sort_order),
           checklist = CASE WHEN v_patch ? 'checklist'

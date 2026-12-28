@@ -1305,7 +1305,8 @@
 				status: form.status,
 				priority: form.priority,
 				...dates,
-				categories: form.categories.length > 0 ? form.categories : undefined,
+				// An empty array clears the last category. Omission keeps the stored array.
+				categories: modalMode === 'edit' || form.categories.length > 0 ? form.categories : undefined,
 				// Sent present-but-empty (not undefined) so an edit can UNASSIGN / clear the
 				// rule: the reducer treats a present blank assigneeEmail as unassign and a
 				// blank recurrenceRule as "no recurrence"; an omitted key would keep the old

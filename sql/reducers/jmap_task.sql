@@ -601,7 +601,8 @@ BEGIN
                AND mailbox_id = p_mailbox_id AND id <> v_id)
           ELSE parent_id
         END,
-        categories = COALESCE(array(SELECT jsonb_array_elements_text(v_patch->'categories')), categories),
+        categories = CASE WHEN v_patch ? 'categories'
+          THEN ARRAY(SELECT jsonb_array_elements_text(v_patch->'categories')) ELSE categories END,
         rrule = COALESCE(v_patch->>'recurrenceRule', rrule),
         -- QoL #20: drag/reorder rides the same Task/set path as every other field.
         sort_order = COALESCE((v_patch->>'sortOrder')::DOUBLE PRECISION, sort_order),

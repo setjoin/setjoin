@@ -2,7 +2,7 @@
 -- task_activity membership arm + personal-view split (jmap_task.sql).
 -- Plan: 2026-07-08-shared-team-task-lists.md, Task 4.
 BEGIN;
-SELECT plan(29);
+SELECT plan(33);
 
 -- A = owner/creator, B = member, C = stranger.
 SELECT mk_account('lttA') AS mba \gset
@@ -24,7 +24,7 @@ SELECT throws_ok(
 -- ── member B creates a task in the list → visible cross-mailbox to A ──────
 SET LOCAL app.capture_notify = 'on';
 SELECT task_list_task_set(:ub, :lid,
-  jsonb_build_object('c1', jsonb_build_object('title', 'Ship it')),
+  jsonb_build_object('c1', jsonb_build_object('title', 'Ship it', 'categories', ARRAY['work','review'])),
   NULL, NULL) AS set_json \gset
 SELECT is(jsonb_object_keys((:'set_json'::jsonb)->'created')::TEXT, 'c1', 'B''s create landed under client key c1');
 SELECT task_id AS tid FROM (
@@ -55,6 +55,24 @@ SELECT is(
 SELECT is(
   (SELECT author_user_id FROM task_activity WHERE task_id = :tid AND kind = 'status_change'),
   :ua::BIGINT, 'task_activity status_change row is authored by A (the editor), not the creator');
+
+-- A edits the task and B reads the persisted categories.
+SELECT task_list_task_set(:ua, :lid, NULL, jsonb_build_object(:'tid', '{"status":"completed"}'::JSONB));
+SELECT ok(
+  (SELECT status = 'completed' AND categories = ARRAY['work','review']
+   FROM tasks WHERE mailbox_id = :mbb AND list_id = :lid AND id = :tid),
+  'completing a shared task preserves its categories');
+SELECT task_list_task_set(:ua, :lid, NULL, jsonb_build_object(:'tid', '{"sortOrder":-1}'::JSONB));
+SELECT ok(
+  (SELECT sort_order = -1 AND categories = ARRAY['work','review']
+   FROM tasks WHERE mailbox_id = :mbb AND list_id = :lid AND id = :tid),
+  'reordering preserves shared task categories');
+SELECT task_list_task_set(:ua, :lid, NULL, jsonb_build_object(:'tid', '{"categories":["home"]}'::JSONB));
+SELECT is(task_list_tasks(:ub, :lid) #> '{list,0,categories}',
+  '["home"]'::JSONB, 'a supplied array replaces shared task categories');
+SELECT task_list_task_set(:ua, :lid, NULL, jsonb_build_object(:'tid', '{"categories":[]}'::JSONB));
+SELECT is(task_list_tasks(:ub, :lid) #> '{list,0,categories}',
+  '[]'::JSONB, 'an explicit empty array clears shared task categories');
 
 -- ── assign to a non-member → notUpdated (BZ133 inside the per-key block) ──
 SELECT task_list_task_set(:ua, :lid, NULL,

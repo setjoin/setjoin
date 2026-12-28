@@ -1,7 +1,7 @@
 -- pgTAP: jmap_task.sql — task query with filters + the notFound scope FIX +
 -- assignee authz (assigneeEmail resolve, raw-id oracle closed) + recurring tasks.
 BEGIN;
-SELECT plan(67);
+SELECT plan(71);
 
 INSERT INTO domains (name, is_local) VALUES ('tsk.test', TRUE);
 -- ADR-003: DIVERGENT ids (user 105101 != mailbox 5101). Reducer takes the MAILBOX id.
@@ -419,9 +419,9 @@ SELECT throws_ok(
 -- sort_order 1,2,3 → Task/query returns them in that order; Task/get re-sorts by
 -- the same leading key so the persisted order wins on both read paths).
 CREATE TEMP TABLE _so AS SELECT mk_account('taskSort') AS mb;
-SELECT (jmap_task_set_create((SELECT mb FROM _so), '{"o1":{"title":"Ord1"}}'::JSONB)->'created'->'o1'->>'id') AS o1 \gset
+SELECT (jmap_task_set_create((SELECT mb FROM _so), '{"o1":{"title":"Ord1","categories":["work","review"]}}'::JSONB)->'created'->'o1'->>'id') AS o1 \gset
 SELECT (jmap_task_set_create((SELECT mb FROM _so), '{"o2":{"title":"Ord2"}}'::JSONB)->'created'->'o2'->>'id') AS o2 \gset
-SELECT (jmap_task_set_create((SELECT mb FROM _so), '{"o3":{"title":"Ord3"}}'::JSONB)->'created'->'o3'->>'id') AS o3 \gset
+SELECT (jmap_task_set_create((SELECT mb FROM _so), '{"o3":{"title":"Ord3","categories":["work","review"]}}'::JSONB)->'created'->'o3'->>'id') AS o3 \gset
 
 -- 45: new tasks append to the end → creation order under sort_order ASC.
 SELECT is(
@@ -443,6 +443,22 @@ SELECT is(
   jmap_task_query((SELECT mb FROM _so))->'ids'->0,
   to_jsonb(:'o3'::TEXT),
   'QoL#20: a status-only move keeps the manual sort position (o3 stays first)');
+
+SELECT is(
+  jmap_task_get((SELECT mb FROM _so), ARRAY[:o3::BIGINT]) #> '{list,0,categories}',
+  '["work","review"]'::JSONB, 'reordering preserves personal task categories');
+SELECT ok(
+  (SELECT status = 'completed' AND categories = ARRAY['work','review']
+   FROM tasks WHERE mailbox_id = (SELECT mb FROM _so) AND id = :o1),
+  'completing a personal task preserves its categories');
+SELECT jmap_task_set_update((SELECT mb FROM _so), jsonb_build_object(:'o3', '{"categories":["home"]}'::JSONB));
+SELECT is(
+  jmap_task_get((SELECT mb FROM _so), ARRAY[:o3::BIGINT]) #> '{list,0,categories}',
+  '["home"]'::JSONB, 'a supplied array replaces personal task categories');
+SELECT jmap_task_set_update((SELECT mb FROM _so), jsonb_build_object(:'o3', '{"categories":[]}'::JSONB));
+SELECT is(
+  jmap_task_get((SELECT mb FROM _so), ARRAY[:o3::BIGINT]) #> '{list,0,categories}',
+  '[]'::JSONB, 'an explicit empty array clears personal task categories');
 
 -- ── QoL #21: in-task checklist ──────────────────────────────────────────────
 SELECT (jmap_task_set_create(5101,
