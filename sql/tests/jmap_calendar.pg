@@ -5,7 +5,7 @@
 -- both bump calendar jmap_state scoped by the account; coincident ids would mask the bug where
 -- that bump (or the destroy itself) was scoped by user_id instead of mailbox_id.
 BEGIN;
-SELECT plan(84);
+SELECT plan(115);
 
 INSERT INTO domains (name, is_local) VALUES ('cal2.test', TRUE), ('cal2-sister.test', TRUE);
 -- ADR-004: the owner carries a sister-domain alias + a UPN; a delegate naming the
@@ -175,6 +175,23 @@ SELECT is(
   '#00ff00',
   'set_update persists the new color (reflected in event_get)'
 );
+
+SELECT id AS color_id FROM _cevt \gset
+SELECT is(jmap_calendar_event_set_update(5301, jsonb_build_object(:'color_id',
+  '{"title":"Still colored"}'::jsonb))->'updated', jsonb_build_array(:color_id),
+  'an unrelated event patch succeeds');
+SELECT is(jmap_calendar_event_get(5301, ARRAY[:color_id]::bigint[]) #>> '{list,0,color}',
+  '#00ff00', 'omitting color retains the event override');
+SELECT is(jmap_calendar_event_set_update(5301, jsonb_build_object(:'color_id',
+  '{"color":null,"attendees":[{"email":"bad@example.test","role":"invalid"}]}'::jsonb))
+  ->'notUpdated'->:'color_id'->>'type', 'invalidArguments', 'invalid roster rejects the color patch');
+SELECT is(jmap_calendar_event_get(5301, ARRAY[:color_id]::bigint[]) #>> '{list,0,color}',
+  '#00ff00', 'a failed item rolls back the color change');
+SELECT is(jmap_calendar_event_set_update(5301, jsonb_build_object(:'color_id',
+  '{"color":null}'::jsonb))->'updated', jsonb_build_array(:color_id),
+  'an explicit null color patch succeeds');
+SELECT is(jmap_calendar_event_get(5301, ARRAY[:color_id]::bigint[]) #> '{list,0,color}',
+  'null'::jsonb, 'event_get returns explicit JSON null to inherit the calendar color');
 
 -- Test 17: create WITHOUT color → color is null (colored-by-calendar fallback, no error).
 CREATE TEMP TABLE _nevt AS
@@ -715,6 +732,129 @@ SELECT jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _
 SELECT ok((SELECT is_meeting AND meeting_url = '/meet/join/dav'
     FROM calendar_events WHERE calendar_id = 5301 AND id = (SELECT id FROM _dav_event)),
   'Removing all attendees preserves an attached meeting');
+
+-- CalendarEvent/query returns master IDs for a finite window. The application
+-- role can also read the shared calendar, which must stay out of personal results.
+SELECT mk_account('query-owner') AS query_mb, mk_account('query-peer') AS peer_mb \gset
+SELECT user_id AS query_user FROM mailboxes WHERE id = :query_mb \gset
+SELECT user_id AS peer_user FROM mailboxes WHERE id = :peer_mb \gset
+INSERT INTO calendars (id, mailbox_id, name) VALUES
+  (59300, :query_mb, 'Series'), (59301, :query_mb, 'Moves'), (59302, :peer_mb, 'Shared');
+INSERT INTO calendar_acls (calendar_id, user_id, permission) VALUES (59302, :query_user, 'read');
+
+INSERT INTO calendar_events (id, calendar_id, uid, title, description, start_at, end_at,
+                             timezone, rrule, rdate, exdate, all_day) VALUES
+  (59310, 59300, 'ny', 'O''Brien review', NULL, '2026-03-02 14:00Z', '2026-03-02 15:00Z',
+   'America/New_York', 'FREQ=WEEKLY', NULL, NULL, false),
+  (59311, 59300, 'daily', 'Planning', 'Team briefing', '2026-03-02 14:00Z', '2026-03-02 15:00Z',
+   'UTC', 'FREQ=DAILY;COUNT=10', NULL, NULL, false),
+  (59312, 59300, 'dates', 'Parking', NULL, '2026-02-28 16:00Z', '2026-02-28 17:00Z',
+   'UTC', NULL, ARRAY['2026-03-09 16:00Z','2026-03-10 16:00Z']::timestamptz[], NULL, false),
+  (59313, 59300, 'allday', 'Offsite', NULL, '2026-03-02 00:00Z', '2026-03-03 00:00Z',
+   'UTC', 'FREQ=WEEKLY;COUNT=2', NULL, NULL, true),
+  (59314, 59300, 'ended', 'Expired', NULL, '2026-03-02 16:00Z', '2026-03-02 17:00Z',
+   'UTC', 'FREQ=DAILY;COUNT=2', NULL, NULL, false),
+  (59315, 59300, 'skip', 'Excluded', NULL, '2026-03-02 17:00Z', '2026-03-02 18:00Z',
+   'UTC', 'FREQ=WEEKLY;COUNT=2', NULL, ARRAY['2026-03-09 17:00Z']::timestamptz[], false);
+INSERT INTO calendar_events (id, calendar_id, uid, title, start_at, end_at, status) VALUES
+  (59316, 59300, 'left', 'Ends at lower bound', '2026-03-08 23:00Z', '2026-03-09 00:00Z', 'confirmed'),
+  (59317, 59300, 'right', 'Starts at upper bound', '2026-03-10 00:00Z', '2026-03-10 01:00Z', 'confirmed'),
+  (59318, 59300, 'cancelled', 'Cancelled', '2026-03-09 10:00Z', '2026-03-09 11:00Z', 'cancelled'),
+  (59319, 59300, 'same', 'Other calendar', '2026-03-05 09:00Z', '2026-03-05 10:00Z', 'confirmed'),
+  (59330, 59302, 'same', 'Peer event', '2026-03-09 10:00Z', '2026-03-09 11:00Z', 'confirmed'),
+  (59331, 59300, 'overlap', 'Overnight', '2026-03-08 23:45Z', '2026-03-09 00:15Z', 'confirmed');
+
+-- Override rows use both supported UID conventions. Deliberately omit EXDATE
+-- here so suppressing the original slots depends on matching the overrides.
+INSERT INTO calendar_events (id, calendar_id, uid, title, start_at, end_at, rrule) VALUES
+  (59320, 59301, 'same', 'From earlier', '2026-03-08 09:00Z', '2026-03-08 10:00Z', 'FREQ=WEEKLY;COUNT=2'),
+  (59322, 59301, 'later', 'From later', '2026-03-10 12:00Z', '2026-03-10 13:00Z', 'FREQ=WEEKLY;COUNT=2'),
+  (59324, 59301, 'back', 'To earlier', '2026-03-09 13:00Z', '2026-03-09 14:00Z', 'FREQ=WEEKLY;COUNT=2'),
+  (59326, 59301, 'ahead', 'To later', '2026-03-09 14:00Z', '2026-03-09 15:00Z', 'FREQ=WEEKLY;COUNT=2'),
+  (59328, 59301, 'cancel', 'One cancellation', '2026-03-09 15:00Z', '2026-03-09 16:00Z', 'FREQ=WEEKLY;COUNT=2');
+INSERT INTO calendar_events (id, calendar_id, uid, parent_event_uid, recurrence_override,
+                             title, start_at, end_at, status) VALUES
+  (59321, 59301, 'detached', 'same', '2026-03-08 09:00Z', 'Moved', '2026-03-09 09:00Z', '2026-03-09 10:00Z', 'confirmed'),
+  (59323, 59301, 'later', NULL, '2026-03-10 12:00Z', 'Moved', '2026-03-09 12:00Z', '2026-03-09 13:00Z', 'confirmed'),
+  (59325, 59301, 'back', NULL, '2026-03-09 13:00Z', 'Moved', '2026-03-08 13:00Z', '2026-03-08 14:00Z', 'confirmed'),
+  (59327, 59301, 'ahead', NULL, '2026-03-09 14:00Z', 'Moved', '2026-03-10 14:00Z', '2026-03-10 15:00Z', 'confirmed'),
+  (59329, 59301, 'cancel', NULL, '2026-03-09 15:00Z', 'Cancelled', '2026-03-09 15:00Z', '2026-03-09 16:00Z', 'cancelled');
+
+SELECT '{"after":"2026-03-09T00:00:00Z","before":"2026-03-10T00:00:00Z"}'::jsonb AS day_filter \gset
+SELECT :'day_filter'::jsonb || '{"inCalendar":"59300"}'::jsonb AS series_filter,
+       :'day_filter'::jsonb || '{"inCalendar":"59301"}'::jsonb AS moves_filter \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :'query_user', true);
+SELECT set_config('app.current_mailbox_id', :'query_mb', true);
+SELECT is(jmap_calendar_event_query(:query_mb, :'series_filter')->'ids',
+  '["59331","59310","59311","59313","59312"]'::jsonb,
+  'half-open overlap includes recurring and RDATE-only masters, omitting expired, excluded and cancelled rows');
+SELECT is(jmap_calendar_event_query(:query_mb,
+  '{"inCalendar":"59300","after":"2026-03-09T13:10:00Z","before":"2026-03-09T13:20:00Z"}')->'ids',
+  '["59310","59313"]'::jsonb, 'New York 09:00 moves to 13:00 UTC after DST and overlaps the all-day event');
+SELECT is(jmap_calendar_event_query(:query_mb, :'moves_filter')->'ids', '["59322","59320"]'::jsonb,
+  'moves into the window return their masters and moves out or cancelled slots disappear');
+SELECT is(jmap_calendar_event_query(:query_mb,
+  '{"inCalendar":"59301","after":"2026-03-08T00:00:00Z","before":"2026-03-09T00:00:00Z"}')->'ids',
+  '["59324"]'::jsonb, 'the previous day loses its moved slot and gains the instance moved back');
+SELECT is(jmap_calendar_event_query(:query_mb,
+  '{"inCalendar":"59301","after":"2026-03-10T00:00:00Z","before":"2026-03-11T00:00:00Z"}')->'ids',
+  '["59326"]'::jsonb, 'the following day loses its moved slot and gains the instance moved forward');
+SELECT is(jmap_calendar_event_query(:query_mb, :'day_filter')->'ids',
+  '["59322","59331","59320","59310","59311","59313","59312"]'::jsonb,
+  'a matching UID in another owned calendar or a shared calendar cannot add a master');
+SELECT is(jmap_calendar_event_query(:query_mb,
+  '{"inCalendar":"59301","before":"2026-03-09T00:00:00Z"}')->'ids',
+  '["59325","59320"]'::jsonb, 'before alone compares stored starts and retains detached IDs');
+SELECT is(jmap_calendar_event_query(:query_mb,
+  '{"inCalendar":"59301","after":"2026-03-10T00:00:00Z"}')->'ids',
+  '["59327","59322"]'::jsonb, 'after alone compares stored ends without expanding indefinitely');
+
+SELECT is(jmap_calendar_event_query(:query_mb, '{"text":"rEVieW"}')->'ids',
+  '["59310"]'::jsonb, 'a title substring matches without case sensitivity');
+SELECT is(jmap_calendar_event_query(:query_mb, :'series_filter'::jsonb || '{"text":"BRIEF"}'::jsonb)->'ids',
+  '["59311"]'::jsonb, 'description search uses the same bounded matches as title search');
+SELECT is(jmap_calendar_event_query(:query_mb, :'series_filter'::jsonb || '{"text":"O''Br_en%view"}'::jsonb)->'ids',
+  '["59310"]'::jsonb, 'quoted text remains data and ILIKE wildcards keep their meaning');
+SELECT is(jmap_calendar_event_query(:query_mb, :'series_filter', NULL, 1, 1)->'ids',
+  '["59310"]'::jsonb, 'first tied master is selected by numeric ID');
+SELECT is(jmap_calendar_event_query(:query_mb, :'series_filter', NULL, 2, 1)->'ids',
+  '["59311"]'::jsonb, 'the next page contains the other tied master');
+SELECT is(jmap_calendar_event_query(:query_mb,
+  '{"inCalendar":"59300","after":"2026-03-09T00:00:00Z","before":"2026-03-12T00:00:00Z","text":"briefing"}',
+  NULL, 1, 1), jsonb_build_object('accountId', :'query_mb', 'state', entity_state(:query_mb, 'CalendarEvent')::text,
+    'canCalculateChanges', false, 'position', 1, 'total', 1, 'ids', '[]'::jsonb),
+  'three matching occurrences count as one master and an empty page retains the filtered total');
+SELECT is(jmap_calendar_event_query(:query_mb, :'moves_filter', '[{"property":"startAt","isAscending":true}]')->'ids',
+  '["59320","59322"]'::jsonb, 'ascending sort uses master properties after resolving detached rows');
+SELECT is(jmap_calendar_event_query(:query_mb,
+  '{"inCalendar":"59301","after":"2026-03-09T00:00:00Z","before":"2026-03-16T00:00:00Z","text":"from earlier"}')->'ids',
+  '["59320"]'::jsonb, 'a moved instance and a regular occurrence of the same master yield one ID');
+SELECT is(jmap_calendar_event_query(:query_mb,
+  '{"after":"2026-03-09T13:15:00Z","before":"2026-03-09T13:15:00Z"}')->'ids',
+  '[]'::jsonb, 'a zero-width window cannot match a spanning event');
+SELECT throws_ok(format('SELECT jmap_calendar_event_query(%s, %L)', :query_mb, '{"after":"bad-date"}'),
+  '22007', NULL, 'malformed dates cannot silently drop a filter');
+SELECT throws_ok(format('SELECT jmap_calendar_event_query(%s, %L)', :query_mb,
+  '{"inCalendar":"59300","after":"2026-03-09T00:00:00Z","before":"2200-03-10T00:00:00Z"}'),
+  '22023', NULL, 'exceeding the recurrence projection bound fails the whole query');
+
+SELECT ok(EXISTS (SELECT 1 FROM calendar_events WHERE id = 59330 AND calendar_id = 59302),
+  'the shared event is visible under the read grant');
+SELECT is(jmap_calendar_event_query(:query_mb, :'day_filter'::jsonb || '{"inCalendar":"59302"}'::jsonb)->>'total',
+  '0', 'inCalendar cannot turn a shared read grant into personal query access');
+SELECT is(jmap_calendar_event_set_update(:query_mb, '{"59330":{"color":"#123456"}}') #>> '{notUpdated,59330,type}',
+  'notFound', 'a shared calendar cannot be recolored through the personal event update');
+SELECT set_config('app.current_user_id', :'peer_user', true);
+SELECT set_config('app.current_mailbox_id', :'peer_mb', true);
+SELECT is(jmap_calendar_event_query(:query_mb, :'day_filter')->'ids',
+  '[]'::jsonb, 'RLS denies a foreign mailbox argument under the peer scope');
+SELECT is(jmap_calendar_event_query(:peer_mb, :'day_filter')->'ids',
+  '["59330"]'::jsonb, 'the peer retrieves its own same-UID event');
+SELECT set_config('app.current_user_id', '', true), set_config('app.current_mailbox_id', '', true);
+SELECT is(jmap_calendar_event_query(:query_mb, :'day_filter')->>'total',
+  '0', 'missing application scope exposes no personal count');
+RESET ROLE;
 
 SELECT * FROM finish();
 ROLLBACK;

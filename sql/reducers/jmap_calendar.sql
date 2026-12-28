@@ -934,11 +934,12 @@ DECLARE
   v_state       BIGINT;
   v_ids         TEXT[];  -- JMAP Id[] is strings; numeric ids 400 in CalendarEvent/get ([]string)
   v_total       INT;
-  v_where       TEXT := 'c.mailbox_id = $1';
+  v_calendar_id BIGINT := (p_filter->>'inCalendar')::BIGINT;
+  v_after       TIMESTAMPTZ := (p_filter->>'after')::TIMESTAMPTZ;
+  v_before      TIMESTAMPTZ := (p_filter->>'before')::TIMESTAMPTZ;
+  v_pattern     TEXT := '%' || (p_filter->>'text') || '%';
   v_order       TEXT := 'ce.start_at DESC';
 BEGIN
-  v_state := public.entity_state(p_mailbox_id, 'CalendarEvent');
-
   -- Parse sort (simplified: only property + isAscending)
   IF p_sort IS NOT NULL AND jsonb_array_length(p_sort) > 0 THEN
     v_order := CASE p_sort->0->>'property'
@@ -950,31 +951,38 @@ BEGIN
     END;
   END IF;
 
-  IF p_filter IS NOT NULL THEN
-    IF p_filter ? 'inCalendar' THEN
-      v_where := v_where || format(' AND ce.calendar_id = %s', (p_filter->>'inCalendar')::BIGINT);
-    END IF;
-    IF p_filter ? 'before' THEN
-      v_where := v_where || format(' AND ce.start_at < %L', p_filter->>'before');
-    END IF;
-    IF p_filter ? 'after' THEN
-      v_where := v_where || format(' AND ce.end_at > %L', p_filter->>'after');
-    END IF;
-    IF p_filter ? 'text' THEN
-      v_where := v_where || format(' AND (ce.title ILIKE %L OR ce.description ILIKE %L)',
-        '%' || p_filter->>'text' || '%', '%' || p_filter->>'text' || '%');
-    END IF;
-  END IF;
-
-  EXECUTE format('SELECT COUNT(*) FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id WHERE %s', v_where)
-    INTO v_total USING p_mailbox_id;
-
-  EXECUTE format(
-    'SELECT array_agg(id::TEXT) FROM (
-      SELECT ce.id FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id WHERE %s ORDER BY %s LIMIT %s OFFSET %s
-    ) sub',
-    v_where, v_order, p_limit, p_position
-  ) INTO v_ids USING p_mailbox_id;
+  -- Only the fixed sort expressions above enter the SQL. Count and page the
+  -- same set of masters, even when the requested page is empty.
+  EXECUTE format($query$
+    WITH scoped AS MATERIALIZED (
+      SELECT c.id FROM public.calendars c
+       WHERE c.mailbox_id = $1 AND ($2 IS NULL OR c.id = $2)
+    ), hits AS (
+      -- A detached instance may have its own UID. Resolve its series only
+      -- within this calendar, after applying moves, cancellations and EXDATE.
+      SELECT DISTINCT c.id AS calendar_id, coalesce(e.parent_event_uid, e.uid) AS uid
+        FROM scoped c
+        CROSS JOIN LATERAL public.calendar_event_occurrences(c.id, $3, $4) o
+        JOIN public.calendar_events e ON e.calendar_id = c.id AND e.id = o.event_id
+       WHERE $3 < $4
+    ), matches AS MATERIALIZED (
+      SELECT ce.id, ce.start_at, ce.end_at, ce.title, ce.created_at
+        FROM scoped c
+        JOIN public.calendar_events ce ON ce.calendar_id = c.id
+        LEFT JOIN hits h ON h.calendar_id = c.id AND h.uid = ce.uid
+       WHERE CASE WHEN $3 IS NOT NULL AND $4 IS NOT NULL THEN
+                    h.calendar_id IS NOT NULL AND ce.recurrence_override IS NULL
+                    AND ce.component_type = 'VEVENT' AND ce.status <> 'cancelled'
+                  -- Open-ended queries retain the stored master/override rows.
+                  ELSE ($3 IS NULL OR ce.end_at > $3) AND ($4 IS NULL OR ce.start_at < $4)
+             END
+         AND ($5 IS NULL OR ce.title ILIKE $5 OR ce.description ILIKE $5)
+    )
+    SELECT public.entity_state($1, 'CalendarEvent'), count(*),
+           ARRAY(SELECT ce.id::TEXT FROM matches ce ORDER BY %s, ce.id LIMIT $6 OFFSET $7)
+      FROM matches
+  $query$, v_order) INTO v_state, v_total, v_ids
+    USING p_mailbox_id, v_calendar_id, v_after, v_before, v_pattern, p_limit, p_position;
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
@@ -1100,7 +1108,7 @@ BEGIN
         title = COALESCE(v_patch->>'title', ce.title),
         description = COALESCE(v_patch->>'description', ce.description),
         location = COALESCE(v_patch->>'location', ce.location),
-        color = COALESCE(v_patch->>'color', ce.color),
+        color = CASE WHEN v_patch ? 'color' THEN v_patch->>'color' ELSE ce.color END,
         -- A DAV replacement sends explicit nulls. An omitted JMAP property stays unchanged.
         start_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'start' THEN (v_patch->>'start')::TIMESTAMPTZ
                         ELSE COALESCE((v_patch->>'start')::TIMESTAMPTZ, ce.start_at) END,
