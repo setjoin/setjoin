@@ -52,7 +52,9 @@ pub struct Binding {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     /// Exact revision of the actor's visible projection.
-    List { revision: u64 },
+    List {
+        revision: u64,
+    },
     /// Read the current journal under the same independent List scope.
     Changes,
     Download(FileVersion),
@@ -741,10 +743,16 @@ mod tests {
         }
         let mut changed = listing(&rows);
         changed.revision += 1;
-        assert_eq!(api.list(changed, Some(cursor), 2).err(), Some(InvalidCursor));
+        assert_eq!(
+            api.list(changed, Some(cursor), 2).err(),
+            Some(InvalidCursor)
+        );
         let mut changed = listing(&rows);
         changed.head += 1;
-        assert_eq!(api.list(changed, Some(cursor), 2).err(), Some(InvalidCursor));
+        assert_eq!(
+            api.list(changed, Some(cursor), 2).err(),
+            Some(InvalidCursor)
+        );
         assert_eq!(
             api.list(listing(&rows), Some(cursor), 1).err(),
             Some(InvalidCursor)
@@ -798,7 +806,10 @@ mod tests {
 
     fn refused(api: &mut FileApi<Live>, feed: &mut Subscription, cursor: Cursor, reason: Error) {
         let rows = [file(1), file(2)];
-        assert_eq!(api.list(listing(&rows), Some(cursor), 1).err(), Some(reason));
+        assert_eq!(
+            api.list(listing(&rows), Some(cursor), 1).err(),
+            Some(reason)
+        );
         assert_eq!(api.download(file(1), file(1), b"abc"), Err(reason));
         assert_eq!(write(api, file(1)), Err(reason));
         let event = Notification {
@@ -1049,7 +1060,10 @@ mod tests {
             assert_eq!(feed.watermark(), 10);
         }
         for space in foreign_spaces() {
-            let foreign = Change { space, ..change(12) };
+            let foreign = Change {
+                space,
+                ..change(12)
+            };
             let bad = delta(q, 12, vec![change(11), foreign]);
             assert_eq!(
                 api.reconcile(&mut feed, None, |_| Ok(bad), |_| panic!("apply")),
@@ -1063,7 +1077,12 @@ mod tests {
     fn a_pruned_journal_requires_a_fresh_listing_before_reconciliation() {
         let mut api = api();
         let mut feed = subscribe(&mut api);
-        let result = api.reconcile(&mut feed, None, |_| Err(RescanRequired), |_| panic!("apply"));
+        let result = api.reconcile(
+            &mut feed,
+            None,
+            |_| Err(RescanRequired),
+            |_| panic!("apply"),
+        );
         assert_eq!(result, Err(RescanRequired));
         assert_eq!(
             api.reconcile(&mut feed, None, |_| panic!("read"), |_| panic!("apply")),
