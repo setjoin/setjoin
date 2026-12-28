@@ -1,0 +1,163 @@
+BEGIN;
+SELECT plan(36);
+SELECT mk_account('imap-store') AS mb, mk_account('imap-other') AS other \gset
+SELECT user_id AS owner_id, domain_id AS tenant FROM mailboxes WHERE id=:mb \gset
+SELECT user_id AS delegate_id FROM mailboxes WHERE id=:other \gset
+SELECT get_tag_id('Inbox', :mb) AS inbox, get_tag_id('Trash', :mb) AS trash,
+       get_tag_id('Inbox', :other) AS foreign_tag \gset
+INSERT INTO tags(mailbox_id, name) VALUES (:mb, 'second') RETURNING id AS label \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref,
+                     size_bytes, imap_uid)
+VALUES (:mb, :inbox, '<ordinary@test>', 'from@test', 'ordinary', 'ordinary', 60, 41)
+RETURNING id AS ordinary, received_at AS ordinary_at \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref,
+                     size_bytes, imap_uid, held)
+VALUES (:mb, :inbox, '<held@test>', 'from@test', 'held', 'held', 90, 42, true)
+RETURNING id AS held_id, received_at AS held_at \gset
+INSERT INTO message_tags(message_id, received_at, tag_id, is_primary)
+VALUES (:ordinary, :'ordinary_at', :inbox, true), (:held_id, :'held_at', :inbox, true),
+       (:ordinary, :'ordinary_at', :label, false), (:held_id, :'held_at', :label, false);
+SELECT imap_uid AS original_uid FROM message_tags
+ WHERE message_id = :ordinary AND received_at = :'ordinary_at' AND tag_id = :inbox \gset
+UPDATE mailboxes SET used_bytes = 150 WHERE id = :mb RETURNING jmap_email_state AS initial_state \gset
+SELECT 'public.imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure::oid AS fn \gset
+SELECT ok(has_function_privilege('setjoin_app', :fn::oid, 'EXECUTE')
+          AND NOT (SELECT prosecdef FROM pg_proc WHERE oid=:fn),
+          'STORE executes as the restricted application invoker');
+SELECT ok(NOT has_function_privilege('setjoin_worker', :fn::oid, 'EXECUTE')
+          AND NOT EXISTS (SELECT 1 FROM pg_proc p, LATERAL aclexplode(p.proacl) a
+                          WHERE p.oid=:fn AND a.grantee=0 AND a.privilege_type='EXECUTE'),
+          'neither PUBLIC nor the worker gains STORE execution');
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],true)',
+                         :mb, :inbox, :ordinary), '42501', NULL, 'worker execution denied');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_mailbox_id', :mb::text, true);
+SELECT set_config('app.current_user_id', '', true);
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],true)',
+                         :mb, :inbox, :ordinary), 'BZ268', NULL, 'missing actor fails closed');
+SELECT set_config('app.current_user_id', :owner_id::text, true);
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],true)',
+                         :mb, :foreign_tag, :ordinary),
+                 'BZ268', NULL, 'foreign folder cannot select a target');
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],true)',
+                         :other, :foreign_tag, :ordinary),
+                 'BZ268', NULL, 'foreign mailbox cannot borrow the selection');
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],true)',
+                         :mb, :trash, :ordinary),
+                 'BZ020', NULL, 'the selected membership must still exist');
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s,%s],true)',
+                         :mb, :inbox, :ordinary, :ordinary),
+                 'BZ020', NULL, 'duplicate targets fail atomically');
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s,-1],true)',
+                         :mb, :inbox, :ordinary),
+                 'BZ020', NULL, 'one missing target refuses the entire batch');
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,array_fill(1::bigint,ARRAY[10001]),true)',
+                         :mb, :inbox), 'BZ040', NULL, 'oversized arrays are rejected');
+SELECT is((SELECT ARRAY[changed_count, charged_bytes, used_after]
+             FROM imap_store_deleted(:mb, :inbox, ARRAY[:held_id,:ordinary], true)),
+          ARRAY[2,150,0]::bigint[], 'all soft-deleted messages leave live quota, including held mail');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id = :mb AND is_deleted
+             AND deleted_at IS NOT NULL AND folder_id = :inbox),
+          2::bigint, 'both messages are flagged in their original folder');
+SELECT is((SELECT imap_uid FROM message_tags WHERE message_id = :ordinary
+             AND received_at = :'ordinary_at' AND tag_id = :inbox AND is_primary),
+          :original_uid::bigint, 'STORE retains the membership UID until EXPUNGE');
+SELECT is((SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id = :mb
+             AND datatype = 'email' AND op = 'destroyed' AND entity_id IN (:ordinary,:held_id)
+             AND state_seq > :initial_state),
+          2::bigint, 'each deletion has a precise journal entry');
+SELECT is((SELECT ARRAY[changed_count, charged_bytes, used_after]
+             FROM imap_store_deleted(:mb, :inbox, ARRAY[:ordinary,:held_id], true)),
+          ARRAY[0,0,0]::bigint[], 'repeated STORE does not deduct twice');
+SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id = :mb),
+          :initial_state::bigint + 2, 'repeated flags do not advance state');
+RESET ROLE;
+SELECT ok(EXISTS (SELECT 1 FROM recoverable_item_versions WHERE mailbox_id=:mb
+                 AND tenant_id=:tenant AND message_id=:held_id AND received_at=:'held_at'
+                 AND folder='Deletions' AND raw_ref='held'),
+          'held preimage survives soft deletion');
+UPDATE mailboxes SET quota_bytes = 149 WHERE id = :mb;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s,%s],false)',
+                         :mb, :inbox, :held_id, :ordinary),
+                 'BZ001', NULL, 'a restore exceeding capacity is refused');
+SELECT ok((SELECT used_bytes = 0 AND jmap_email_state = :initial_state + 2
+             FROM mailboxes WHERE id = :mb)
+          AND (SELECT count(*) = 2 FROM messages WHERE mailbox_id = :mb AND is_deleted),
+          'refusal rolls back flags, charge and state for the whole batch');
+RESET ROLE;
+UPDATE mailboxes SET quota_bytes = 150 WHERE id = :mb;
+UPDATE messages SET held=false WHERE mailbox_id=:mb AND id=:held_id;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT ARRAY[changed_count, charged_bytes, used_after]
+             FROM imap_store_deleted(:mb, :inbox, ARRAY[:ordinary,:held_id], false)),
+          ARRAY[2,150,150]::bigint[], 'restore after hold release charges each message once');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id = :mb
+             AND NOT is_deleted AND deleted_at IS NULL),
+          2::bigint, 'restore clears both timestamps');
+SELECT is((SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id = :mb
+             AND datatype = 'email' AND op = 'created' AND entity_id IN (:ordinary,:held_id)
+             AND state_seq > :initial_state),
+          2::bigint, 'restores publish precise creation changes');
+
+RESET ROLE;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:mb,:delegate_id,'read',:owner_id), (:mb,:delegate_id,'send_as',:owner_id),
+       (:mb,:delegate_id,'send_on_behalf',:owner_id), (:mb,:delegate_id,'manage_calendar',:owner_id);
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :delegate_id::text, true);
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],true)',
+                         :mb, :inbox, :ordinary), 'BZ268', NULL,
+                 'read, calendar and both send rights cannot mutate mail');
+RESET ROLE;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:mb,:delegate_id,'full_access',:owner_id);
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT used_after FROM imap_store_deleted(:mb,:inbox,ARRAY[:ordinary],true)),
+          90::bigint, 'full_access permits STORE on this mailbox');
+RESET ROLE;
+DELETE FROM mailbox_delegates WHERE mailbox_id=:mb AND user_id=:delegate_id AND permission='full_access';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],false)',
+                         :mb, :inbox, :ordinary), 'BZ268', NULL,
+                 'a stale selected mailbox cannot override revocation');
+SELECT set_config('app.current_user_id', :owner_id::text, true);
+SELECT is((SELECT used_after FROM imap_store_deleted(:mb,:inbox,ARRAY[:ordinary],false)),
+          150::bigint, 'owner can restore after delegate revocation');
+
+RESET ROLE;
+UPDATE mailboxes SET litigation_hold=true WHERE id=:mb;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT used_after FROM imap_store_deleted(:mb,:inbox,ARRAY[:ordinary],true)),
+          90::bigint, 'litigation hold does not change the live quota model');
+SELECT is(jmap_email_purge(:mb,ARRAY[:ordinary],true)->'purged','[]'::jsonb,
+          'litigation hold vetoes physical purge');
+RESET ROLE;
+SELECT startup_recovery();
+SELECT is((SELECT used_bytes FROM mailboxes WHERE id=:mb),90::bigint,
+          'recount after a held delete leaves only the surviving message charged');
+UPDATE mailboxes SET litigation_hold=false WHERE id=:mb;
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_recover(:mb,ARRAY[:ordinary])->'recovered',jsonb_build_array(:ordinary::text),
+          'JMAP can recover a message marked by IMAP after hold release');
+SELECT is((SELECT ARRAY[changed_count,charged_bytes,used_after]
+           FROM imap_store_deleted(:mb,:inbox,ARRAY[:ordinary],false)),ARRAY[0,0,150]::bigint[],
+          'IMAP restore retry after JMAP recovery cannot double charge');
+RESET ROLE;
+SELECT startup_recovery();
+SELECT is((SELECT used_bytes FROM mailboxes WHERE id=:mb),150::bigint,
+          'second recount confirms restore across two labels is charged once');
+
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT used_after FROM imap_store_deleted(:mb,:inbox,ARRAY[:ordinary],true)),
+          90::bigint, 'STORE releases only the expunged message charge');
+SELECT is(jmap_email_purge(:mb,ARRAY[:ordinary],true)->'purged',jsonb_build_array(:ordinary::text),
+          'EXPUNGE purges the selected message');
+SELECT is((SELECT count(*) FROM tags WHERE mailbox_id=:mb AND id IN (:inbox,:label)
+           AND total_count=1 AND unread_count=1 AND size_bytes=90),2::bigint,
+          'EXPUNGE subtracts once from both labels and keeps the unread survivor');
+SELECT is((SELECT used_bytes FROM mailboxes WHERE id=:mb),90::bigint,
+          'EXPUNGE does not release the same bytes twice');
+SELECT * FROM finish();
+ROLLBACK;

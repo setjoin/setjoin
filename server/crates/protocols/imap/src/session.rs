@@ -26,6 +26,21 @@ use tokio::{sync::watch, time::timeout};
 
 const HANDSHAKE: Duration = Duration::from_secs(30);
 
+type BlobRead = futures_util::future::BoxFuture<'static, Result<Vec<u8>, String>>;
+pub(crate) type BlobReader = dyn Fn(String, usize) -> BlobRead + Send + Sync;
+
+impl Server {
+    /// Bind a reader to this listener. The host enforces the supplied limit
+    /// while streaming. FETCH validates the selected membership and digest.
+    pub fn with_blob_reader(
+        mut self,
+        read: impl Fn(String, usize) -> BlobRead + Send + Sync + 'static,
+    ) -> Self {
+        self.blob_reader = Some(Arc::new(read));
+        self
+    }
+}
+
 pub(crate) struct Session {
     pub(crate) server: Arc<Server>,
     pub(crate) conn: Conn,
@@ -1232,6 +1247,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn blob_reader_is_scoped_to_one_live_server() {
+        let server = || {
+            Server::new(
+                TxFactory::new(setjoin_pg::AppPool::from_dsn("", 1).unwrap()),
+                ThreatPolicy::Unwired,
+                WebhookPolicy::Unwired,
+            )
+        };
+        let first = server().with_blob_reader(|_, _| Box::pin(async { Ok(vec![42]) }));
+        let second = server();
+        assert!(second.blob_reader.is_none());
+        let reader = first.blob_reader.as_ref().unwrap();
+        assert_eq!(reader("key".into(), 1).await.unwrap(), [42]);
+    }
 
     #[derive(Default)]
     struct LockedGate {

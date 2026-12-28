@@ -888,7 +888,7 @@ pub async fn run_with_options(
         None
     };
     let imap = if subsystems.protocols {
-        crate::imap_runtime::start_with_tx_factory(
+        crate::imap_runtime::start_with_store(
             activated.imap,
             activated.imaps,
             &|name| std::env::var(name).ok(),
@@ -897,6 +897,9 @@ pub async fn run_with_options(
                 .map(|gate| gate as Arc<dyn setjoin_imap::ThreatGate>),
             webhook.clone(),
             shared_tx_factory.clone(),
+            promote_store
+                .clone()
+                .map(|store| store as Arc<dyn crate::blob_store::ObjectStore>),
         )?
         .map(|rt| match options.listen_hub.clone() {
             Some(hub) => rt.with_listen_hub(hub),

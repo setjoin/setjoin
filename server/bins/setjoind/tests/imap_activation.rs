@@ -184,6 +184,309 @@ async fn executable_refuses_imap_sockets_without_live_admission() {
     }
 }
 
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/../../crates/protocols/imap/oracle/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+async fn say(socket: &mut TcpStream, text: &str, until: &str) -> String {
+    socket.write_all(text.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf))
+            .await
+            .expect("reply")
+            .unwrap();
+        assert!(n > 0, "closed: {}", String::from_utf8_lossy(&out));
+        out.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&out).to_string();
+        if text.lines().any(|l| l.starts_with(until)) {
+            return text;
+        }
+    }
+}
+
+#[derive(Default)]
+struct FetchStore {
+    objects: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+    reads: std::sync::Mutex<Vec<String>>,
+}
+
+impl setjoin_worker_adapters::blob_store::ObjectStore for FetchStore {
+    fn read<'a>(&'a self, key: &'a str, max: usize) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            self.reads.lock().unwrap().push(key.to_owned());
+            self.objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .filter(|object| object.len() <= max)
+                .cloned()
+                .ok_or_else(|| "object unavailable".to_owned())
+        })
+    }
+
+    fn remove<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("read-only fixture".to_owned()) })
+    }
+}
+
+#[tokio::test]
+async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atomically() {
+    use sha2::{Digest as _, Sha256};
+    let _serial = SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-activation-fetch") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    for sql in [fixture("session-cleanup.sql"), fixture("session-seed.sql")] {
+        owner.batch_execute(&sql).await.unwrap();
+    }
+
+    let store = Arc::new(FetchStore::default());
+    let signed = concat!(
+        "From: Team <team@example.org>\r\n",
+        "Sender: \"Last, First\"\r\n <ACTOR@Example.Org>\r\n",
+        "Content-Type: multipart/signed; boundary=sig\r\n\r\n",
+        "--sig\r\nContent-Type: text/plain\r\n\r\noriginal signed content\r\n",
+        "--sig\r\nContent-Type: application/pkcs7-signature\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAEC\r\n--sig--\r\n"
+    );
+    let key = format!("inbound/{:x}", Sha256::digest(signed.as_bytes()));
+    store
+        .objects
+        .lock()
+        .unwrap()
+        .insert(key.clone(), signed.as_bytes().to_vec());
+    owner
+        .execute(
+            "UPDATE messages SET raw_ref=$1, crypto_type='smime-signed', \
+             from_addr='team@example.org', sender_addr='actor@example.org', is_read=false \
+             WHERE mailbox_id=9345021 AND id=9345101",
+            &[&key],
+        )
+        .await
+        .unwrap();
+    let other = format!("blobs/{:x}", Sha256::digest(b"unavailable"));
+    owner
+        .execute(
+            "UPDATE messages SET raw_ref=$1 WHERE mailbox_id=9345021 AND id=9345102",
+            &[&other],
+        )
+        .await
+        .unwrap();
+
+    owner
+        .execute(
+            "UPDATE messages SET crypto_type='smime-encrypted', body_text='never a wire fallback' \
+             WHERE mailbox_id=9345021 AND id=9345105",
+            &[],
+        )
+        .await
+        .unwrap();
+    let first = format!("{:x}", Sha256::digest(b"one"));
+    let last = format!("{:x}", Sha256::digest(b"two"));
+    owner
+        .execute(
+            "INSERT INTO blobs(sha256,minio_ref,size_bytes) VALUES ($1,$1,3),($2,$2,3)",
+            &[&first, &last],
+        )
+        .await
+        .unwrap();
+    let draft: i64 = owner
+        .query_one(
+            "SELECT (jmap_email_set_create(9345021,jsonb_build_object('d',jsonb_build_object( \
+              'mailboxIds',jsonb_build_object(get_tag_id('Empty',9345021)::text,true), \
+              'to','[{\"email\":\"reader@example.org\"}]'::jsonb, 'subject','Detached', \
+              'bodyValues','{\"text\":{\"value\":\"draft text\"},\"html\":{\"value\":\"<b>rich</b>\"}}'::jsonb, \
+              'attachments',jsonb_build_array( \
+                jsonb_build_object('blobId',$1::text,'size',3,'name','first.bin'), \
+                jsonb_build_object('blobId',$2::text,'size',3,'name','last.bin', \
+                                   'cid','part2','disposition','inline')) \
+             )))#>>'{created,d,id}')::bigint",
+            &[&first, &last],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    store
+        .objects
+        .lock()
+        .unwrap()
+        .insert(first.clone(), b"one".to_vec());
+
+    let plain = listener().await;
+    let addr = plain.local_addr().unwrap();
+    let runtime = imap_runtime::start_with_store(
+        Some(plain),
+        None,
+        &env(&[("DB_DSN", db.app_dsn()), ("DB_WORKER_DSN", db.worker_dsn())]),
+        gate(),
+        hooks(),
+        None,
+        Some(store.clone()),
+    )
+    .unwrap()
+    .unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(runtime.run(rx));
+    let mut peer = TcpStream::connect(addr).await.unwrap();
+    let deny = say(&mut peer, "u FETCH 1 BODY[]\r\n", "u ").await;
+    assert!(!deny.contains("u OK"), "{deny}");
+    let login = say(
+        &mut peer,
+        "l LOGIN alice@imap3.test imap3-app-token-alice\r\n",
+        "l ",
+    )
+    .await;
+    assert!(login.contains("l OK"), "{login}");
+    let inbox = say(&mut peer, "s SELECT Inbox\r\n", "s ").await;
+    assert!(inbox.contains("s OK"), "{inbox}");
+    let envelope = say(&mut peer, "e UID FETCH 3 ENVELOPE\r\n", "e ").await;
+    assert!(
+        envelope.contains(concat!(
+            "((NIL NIL \"team\" \"example.org\")) ",
+            "((NIL NIL \"actor\" \"example.org\")) ",
+            "((NIL NIL \"team\" \"example.org\"))"
+        )),
+        "{envelope}"
+    );
+    assert!(store.reads.lock().unwrap().is_empty());
+
+    let protected = say(&mut peer, "z UID FETCH 11 (BODY[] MODSEQ)\r\n", "z ").await;
+    assert_eq!(protected, "z NO Server error\r\n");
+    let plain = say(&mut peer, "t UID FETCH 14 BODY.PEEK[TEXT]\r\n", "t ").await;
+    assert!(plain.contains("BODY[TEXT] {10}\r\nfifth body"), "{plain}");
+    let repeated = format!("x UID FETCH 3 ({})\r\n", "BODY[] ".repeat(257));
+    let refused = say(&mut peer, &repeated, "x ").await;
+    assert_eq!(refused, "x BAD Too many FETCH items\r\n");
+    assert!(store.reads.lock().unwrap().is_empty());
+
+    let failed = say(&mut peer, "f UID FETCH 3,5 (BODY[] MODSEQ)\r\n", "f ").await;
+    assert_eq!(failed, "f NO Server error\r\n");
+    assert_eq!(*store.reads.lock().unwrap(), [key.clone(), other]);
+    let seen: i64 = owner.query_one(
+        "SELECT count(*) FROM messages WHERE mailbox_id=9345021 AND id IN (9345101,9345102) AND is_read",
+        &[],
+    ).await.unwrap().get(0);
+    assert_eq!(seen, 0);
+    let reply = say(
+        &mut peer,
+        "p UID FETCH 3 (BODY.PEEK[] RFC822.SIZE)\r\n",
+        "p ",
+    )
+    .await;
+    assert!(
+        reply.contains(&format!(
+            "BODY[] {{{}}}\r\n{signed} RFC822.SIZE {}",
+            signed.len(),
+            signed.len()
+        )),
+        "{reply}"
+    );
+
+    let selected = say(&mut peer, "d SELECT Empty\r\n", "d ").await;
+    assert!(selected.contains("* 1 EXISTS"), "{selected}");
+    for corrupt in [false, true] {
+        if corrupt {
+            store
+                .objects
+                .lock()
+                .unwrap()
+                .insert(last.clone(), b"bad".to_vec());
+        }
+        store.reads.lock().unwrap().clear();
+        let failed = say(&mut peer, "b FETCH 1 (BODY[] MODSEQ)\r\n", "b ").await;
+        assert_eq!(failed, "b NO Server error\r\n");
+        assert_eq!(*store.reads.lock().unwrap(), [first.clone(), last.clone()]);
+        let is_read: bool = owner
+            .query_one(
+                "SELECT is_read FROM messages WHERE mailbox_id=9345021 AND id=$1",
+                &[&draft],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(!is_read);
+    }
+    store
+        .objects
+        .lock()
+        .unwrap()
+        .insert(last.clone(), b"two".to_vec());
+    // Same mailbox and message ID, different partition key. An id-only
+    // attachment join would add a third part to the selected JMAP draft.
+    owner
+        .execute(
+            "INSERT INTO messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,received_at) \
+             SELECT m.id,m.mailbox_id,get_tag_id('Trash',m.mailbox_id),'<decoy@imap3.test>', \
+                    'decoy@example.org','decoy','decoy',m.received_at - interval '1 day' \
+               FROM messages m WHERE m.mailbox_id=9345021 AND m.id=$1",
+            &[&draft],
+        )
+        .await
+        .unwrap();
+    let added = owner
+        .execute(
+            "INSERT INTO message_attachments(message_id,received_at,blob_sha256,filename,content_type,size_bytes) \
+             SELECT id,received_at,$2,'decoy.bin','application/octet-stream',3 FROM messages \
+             WHERE mailbox_id=9345021 AND id=$1 AND message_id='<decoy@imap3.test>'",
+            &[&draft, &first],
+        )
+        .await
+        .unwrap();
+    assert_eq!(added, 1);
+    let peek = "v FETCH 1 (BODY.PEEK[] BODY.PEEK[1.1] BODY.PEEK[2] BODY.PEEK[3] ENVELOPE)\r\n";
+    let wire = say(&mut peer, peek, "v ").await;
+    assert_eq!(wire, say(&mut peer, peek, "v ").await);
+    assert!(wire.contains("Content-Type: multipart/mixed;"), "{wire}");
+    assert!(wire.contains("filename=\"first.bin\""), "{wire}");
+    assert!(
+        wire.contains("inline; filename=\"last.bin\"\r\nContent-ID: <part2>"),
+        "{wire}"
+    );
+    assert!(
+        wire.contains("BODY[1.1] {10}\r\ndraft text BODY[2] {4}\r\nb25l BODY[3] {4}\r\ndHdv"),
+        "{wire}"
+    );
+    assert!(
+        wire.contains("((NIL NIL \"reader\" \"example.org\"))"),
+        "{wire}"
+    );
+    assert!(!wire.contains("decoy.bin"), "{wire}");
+    owner
+        .execute(
+            "DELETE FROM messages WHERE mailbox_id=9345021 AND id=$1 AND message_id='<decoy@imap3.test>'",
+            &[&draft],
+        )
+        .await
+        .unwrap();
+    let reply = say(&mut peer, "w FETCH 1 (BODY[3] MODSEQ)\r\n", "w ").await;
+    assert!(reply.contains("BODY[3] {4}\r\ndHdv MODSEQ ("), "{reply}");
+    assert!(
+        reply.contains("\\Seen") && reply.ends_with("w OK FETCH completed\r\n"),
+        "{reply}"
+    );
+    drop(peer);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    owner
+        .batch_execute(&fixture("session-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM blobs WHERE sha256 IN ($1,$2)",
+            &[&first, &last],
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn gateway_wiring_serves_logins_on_the_request_role_and_enforces_limits() {
     let _serial = SERIAL.lock().await;
@@ -191,13 +494,6 @@ async fn gateway_wiring_serves_logins_on_the_request_role_and_enforces_limits() 
         return;
     };
     let owner = db.connect().await.unwrap();
-    let fixture = |name: &str| {
-        std::fs::read_to_string(format!(
-            "{}/../../crates/protocols/imap/oracle/{name}",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap()
-    };
     for sql in [fixture("session-cleanup.sql"), fixture("session-seed.sql")] {
         owner.batch_execute(&sql).await.unwrap();
     }
@@ -221,23 +517,6 @@ async fn gateway_wiring_serves_logins_on_the_request_role_and_enforces_limits() 
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(runtime.run(rx));
 
-    async fn say(socket: &mut TcpStream, text: &str, until: &str) -> String {
-        socket.write_all(text.as_bytes()).await.unwrap();
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf))
-                .await
-                .expect("reply")
-                .unwrap();
-            assert!(n > 0, "closed: {}", String::from_utf8_lossy(&out));
-            out.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&out).to_string();
-            if text.lines().any(|l| l.starts_with(until)) {
-                return text;
-            }
-        }
-    }
     let login = "l1 LOGIN \"alice@imap3.test\" \"imap3-app-token-alice\"\r\n";
     let mut first = TcpStream::connect(addr).await.unwrap();
     let reply = say(&mut first, login, "l1 ").await;

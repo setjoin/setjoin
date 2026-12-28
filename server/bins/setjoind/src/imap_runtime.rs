@@ -85,6 +85,23 @@ pub fn start_with_tx_factory(
     webhooks: Option<crate::webhook::Dispatcher>,
     shared_tx: Option<setjoin_authz::principals::TxFactory>,
 ) -> Result<Option<ImapRuntime>, String> {
+    let store = crate::blob_store::S3Store::from_env()
+        .ok()
+        .map(|s| Arc::new(s) as Arc<dyn crate::blob_store::ObjectStore>);
+    start_with_store(plain, implicit, get, gate, webhooks, shared_tx, store)
+}
+
+/// Both activated listeners use the gateway's existing bounded object reader.
+/// Without a store, only messages that need no objects can supply body bytes.
+pub fn start_with_store(
+    plain: Option<TcpListener>,
+    implicit: Option<TcpListener>,
+    get: &dyn Fn(&str) -> Option<String>,
+    gate: Option<Arc<dyn ThreatGate>>,
+    webhooks: Option<crate::webhook::Dispatcher>,
+    shared_tx: Option<setjoin_authz::principals::TxFactory>,
+    store: Option<Arc<dyn crate::blob_store::ObjectStore>>,
+) -> Result<Option<ImapRuntime>, String> {
     if plain.is_none() && implicit.is_none() {
         return Ok(None);
     }
@@ -154,6 +171,14 @@ pub fn start_with_tx_factory(
         .with_org_enabled(org_enabled.clone())
         .with_max_connections(max_conns)
         .with_per_user_max(per_user);
+        let server = if let Some(store) = store.clone() {
+            server.with_blob_reader(move |key, maximum| {
+                let store = store.clone();
+                Box::pin(async move { store.read(&key, maximum).await })
+            })
+        } else {
+            server
+        };
         let server = match (tls, implicit) {
             (Some((cert, key)), true) => server.with_tls_files(cert.clone(), key.clone())?,
             (Some((cert, key)), false) => server.with_starttls_files(cert.clone(), key.clone())?,

@@ -123,6 +123,7 @@ pub struct Server {
     pub(crate) webhooks: WebhookPolicy,
     auth_hooks: Option<Arc<dyn AuthHooks>>,
     mailbox_changes: Option<Arc<dyn MailboxChanges>>,
+    blob_reader: Option<Arc<session::BlobReader>>,
     pub(crate) registry: Option<Arc<ProtocolSessionRegistry>>,
     pub(crate) users: tracker::ConnTracker,
     /// Bounded 60 s verification cache per listener (#355-0).
@@ -147,6 +148,7 @@ impl Server {
             webhooks,
             auth_hooks: None,
             mailbox_changes: None,
+            blob_reader: None,
             registry: None,
             users: tracker::ConnTracker::default(),
             passwords: setjoin_authz::basic::PasswordCache::new(),
