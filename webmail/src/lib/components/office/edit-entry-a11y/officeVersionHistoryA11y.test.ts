@@ -86,6 +86,7 @@ describe('Office version history keyboard and live announcements (#1061, #1064)'
 		expect(send).toHaveAccessibleDescription('Editable. Couldn’t send version 31 to DriveSet.');
 		expect(send).toHaveFocus();
 		await fireEvent.keyDown(send, { key: 'Enter' });
+		expect(onAction).toHaveBeenCalledExactlyOnceWith('handoff', 31);
 		expect(screen.getByRole('alert')).toBe(alert);
 		expect(status.textContent).toBe('Editable.');
 
@@ -94,6 +95,8 @@ describe('Office version history keyboard and live announcements (#1061, #1064)'
 		expect(send).toHaveAttribute('aria-describedby', status.id);
 		expect(send).toHaveAccessibleDescription('Editable. Sending version 31 to DriveSet.');
 		await fireEvent.keyDown(send, { key: ' ' });
+		expect(onAction).toHaveBeenCalledExactlyOnceWith('handoff', 31);
+
 		await rerender({ entry: { ...selected, handoff: 'complete' } });
 		expect(status.textContent).toBe('Editable. Version 31 sent to DriveSet.');
 		expect(send).toHaveAttribute('aria-disabled', 'true');
