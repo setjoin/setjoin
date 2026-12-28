@@ -24,10 +24,7 @@ use setjoin_http_wire::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{Arc, Mutex},
 };
 
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
@@ -104,6 +101,8 @@ struct FolderInfo {
 pub(crate) struct Receipt {
     previous: SyncKey,
     next: SyncKey,
+    // Compare both fields verbatim, including when restoring older receipts.
+    // A process-local policy key cannot prove a match to a later wire key.
     generation: u64,
     policy: PolicyKey,
     version: String,
@@ -157,6 +156,13 @@ impl Exchange<'_> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct HierarchyReset {
+    generation: u64,
+    policy: PolicyKey,
+    version: String,
+}
+
 /// Host-owned checkpoint. The enrollment issuer survives device deletion.
 /// The private policy key is internal to the wire state machine. The live
 /// Provisioner still verifies every HTTP request, including retries.
@@ -171,7 +177,7 @@ pub struct SyncState {
     // A Status 9 hint shared only by snapshots of this hierarchy key. It
     // permits a subsequent zero baseline without rewinding any live cursor.
     // Losing the hint on reload costs one more Status 9.
-    hierarchy_reset: Arc<AtomicBool>,
+    hierarchy_reset: Arc<Mutex<Option<HierarchyReset>>>,
     pub(crate) items: BTreeMap<String, Receipt>,
 }
 
@@ -308,10 +314,23 @@ impl EasCommandAdapter {
         session: Option<Session<'_, '_>>,
         execute: impl FnOnce(Command<'_>) -> Option<Reply<'a>>,
     ) -> Response<Body> {
+        self.handle_with_receipt_policy(request, session, Some, execute)
+            .await
+    }
+
+    /// The dispatcher translates the verified local key back to its wire
+    /// identity after the body read. Standalone callers use the key as-is.
+    pub(crate) async fn handle_with_receipt_policy<'a>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        session: Option<Session<'_, '_>>,
+        receipt_policy: impl FnOnce(PolicyKey) -> Option<PolicyKey>,
+        execute: impl FnOnce(Command<'_>) -> Option<Reply<'a>>,
+    ) -> Response<Body> {
         let result = match session {
             _ if !self.enabled => Err(StatusCode::NOT_FOUND),
             None => Err(StatusCode::UNAUTHORIZED),
-            Some(session) => process(request, session, execute).await,
+            Some(session) => process(request, session, receipt_policy, execute).await,
         };
         let (status, bytes) = match result {
             Ok(bytes) => (StatusCode::OK, bytes),
@@ -397,6 +416,7 @@ async fn read(
 async fn process<'a>(
     mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     session: Session<'_, '_>,
+    receipt_policy: impl FnOnce(PolicyKey) -> Option<PolicyKey>,
     execute: impl FnOnce(Command<'_>) -> Option<Reply<'a>>,
 ) -> Result<Vec<u8>> {
     let cmd = command(&request)?;
@@ -490,7 +510,7 @@ async fn process<'a>(
                     context,
                     previous: req.sync_key,
                     version: header(&request, "ms-asprotocolversion").ok_or(BAD)?,
-                    policy: key,
+                    policy: receipt_policy(key).ok_or(DENIED)?,
                     bytes: &bytes,
                 };
                 return enrolled_folder(exchange, req, session.folder_key, session.folders);
@@ -523,10 +543,17 @@ fn enrolled_folder(
         folder::Command::FolderSync => None,
         _ => Some(exchange.context.store.folder_writer().ok_or(DENIED)?),
     };
+    // A stale caller's Status 9 must not turn another grant's exact retry
+    // into a new baseline. The shared hint already belongs to this key.
+    let authority = || HierarchyReset {
+        generation: exchange.context.grant_generation,
+        policy: exchange.policy,
+        version: exchange.version.to_owned(),
+    };
     let error = |e| {
         let bytes = req.encode_error(e).map_err(|_| UNAVAILABLE)?;
         if e == folder::Error::InvalidSyncKey {
-            state.hierarchy_reset.store(true, Ordering::Relaxed);
+            *state.hierarchy_reset.lock().map_err(|_| UNAVAILABLE)? = Some(authority());
         }
         Ok(bytes)
     };
@@ -535,7 +562,12 @@ fn enrolled_folder(
     }
     let refresh = writer.is_none()
         && req.sync_key == SyncKey(0)
-        && state.hierarchy_reset.load(Ordering::Relaxed);
+        && state
+            .hierarchy_reset
+            .lock()
+            .map_err(|_| UNAVAILABLE)?
+            .as_ref()
+            == Some(&authority());
     let baseline = if refresh { SyncKey(0) } else { current };
     if req.sync_key != baseline {
         let Some(bytes) = state.hierarchy.as_ref().and_then(|r| r.replay(&exchange)) else {
@@ -866,6 +898,7 @@ fn send_mail<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     type TestResult<T = ()> = std::result::Result<T, String>;
     fn diagnostic(error: impl std::fmt::Debug) -> String {
         format!("{error:?}")

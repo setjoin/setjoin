@@ -121,13 +121,27 @@ impl EasAirFilterAdapter {
         load: impl FnOnce(air::SyncOptions) -> Option<Snapshot<'a>>,
         publish: impl FnOnce(SyncKey, Option<air::Cursor<'a>>) -> bool,
     ) -> Response<Body> {
+        self.handle_with_receipt_policy(request, session, Some, load, publish)
+            .await
+    }
+
+    /// Recheck the partnership after buffering and keep the verified wire
+    /// policy key on both receipts and collection reset hints.
+    pub(crate) async fn handle_with_receipt_policy<'a>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        session: Option<Session<'_, '_>>,
+        receipt_policy: impl FnOnce(PolicyKey) -> Option<PolicyKey>,
+        load: impl FnOnce(air::SyncOptions) -> Option<Snapshot<'a>>,
+        publish: impl FnOnce(SyncKey, Option<air::Cursor<'a>>) -> bool,
+    ) -> Response<Body> {
         let result = match session {
             _ if !self.enabled => Err(StatusCode::NOT_FOUND),
             None => Err(StatusCode::UNAUTHORIZED),
             Some(_) if request.headers().contains_key(CONTENT_ENCODING) => {
                 Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
             }
-            Some(session) => process(request, session, load, publish).await,
+            Some(session) => process(request, session, receipt_policy, load, publish).await,
         };
         let (status, bytes) = match result {
             Ok(bytes) => (StatusCode::OK, bytes),
@@ -194,6 +208,7 @@ fn check_sync<B>(request: &Request<B>, minimum: ProtocolVersion) -> Result<()> {
 async fn process<'a>(
     mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     session: Session<'_, '_>,
+    receipt_policy: impl FnOnce(PolicyKey) -> Option<PolicyKey>,
     load: impl FnOnce(air::SyncOptions) -> Option<Snapshot<'a>>,
     publish: impl FnOnce(SyncKey, Option<air::Cursor<'a>>) -> bool,
 ) -> Result<Vec<u8>> {
@@ -242,7 +257,7 @@ async fn process<'a>(
         let exchange = Exchange {
             context,
             previous,
-            policy: key,
+            policy: receipt_policy(key).ok_or(DENIED)?,
             version: header(&request, "ms-asprotocolversion").ok_or(BAD)?,
             bytes: &bytes,
         };
