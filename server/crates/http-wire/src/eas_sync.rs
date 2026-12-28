@@ -197,7 +197,7 @@ impl Error {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() <= MAX_ID_BYTES
         && !id.is_empty()
         && id != "0"

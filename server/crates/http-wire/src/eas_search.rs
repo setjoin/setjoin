@@ -182,7 +182,11 @@ struct Budget {
 }
 
 impl Budget {
-    fn term<'a>(&mut self, doc: &Document<'a>, nodes: &[Node<'a>]) -> Result<&'a str, Error> {
+    fn charged_text<'a>(
+        &mut self,
+        doc: &Document<'a>,
+        nodes: &[Node<'a>],
+    ) -> Result<&'a str, Error> {
         let term = text(doc, nodes)?;
         self.bytes = self
             .bytes
@@ -194,6 +198,11 @@ impl Budget {
             .terms
             .checked_sub(term.split_whitespace().count())
             .ok_or(Error::QueryTooLarge)?;
+        Ok(term)
+    }
+
+    fn term<'a>(&mut self, doc: &Document<'a>, nodes: &[Node<'a>]) -> Result<&'a str, Error> {
+        let term = self.charged_text(doc, nodes)?;
         if term.contains([
             '*', '?', '%', '_', '\\', '[', ']', '(', ')', '{', '}', '^', '$', '|', '+',
         ]) || term.contains(['\u{2028}', '\u{2029}'])
@@ -237,8 +246,14 @@ impl Budget {
                     MailboxQuery::Or(terms)
                 })
             }
-            CLASS if self.term(doc, &e.children)? == "Email" => Ok(MailboxQuery::Email),
-            COLLECTION_ID => Ok(MailboxQuery::CollectionId(self.term(doc, &e.children)?)),
+            CLASS if self.charged_text(doc, &e.children)? == "Email" => Ok(MailboxQuery::Email),
+            COLLECTION_ID => {
+                let id = self.charged_text(doc, &e.children)?;
+                if !crate::eas_sync::valid_id(id) {
+                    return Err(Error::InvalidQuery);
+                }
+                Ok(MailboxQuery::CollectionId(id))
+            }
             FREE_TEXT => Ok(MailboxQuery::FreeText(self.term(doc, &e.children)?)),
             _ => Err(Error::InvalidQuery),
         }
@@ -808,6 +823,61 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_collection_ids_preserve_sync_identifiers_verbatim() {
+        let limit = "\u{00e9}".repeat(crate::eas_meeting_response::MAX_ID_BYTES / 2);
+        for id in ["Sales_Q4", "folder:*?%[1]+", limit.as_str()] {
+            let expr = node(
+                AND,
+                vec![value(COLLECTION_ID, id), value(FREE_TEXT, "review")],
+            );
+            let wire = search("Mailbox", expr, "0-0");
+            assert_eq!(decode(&wire, Some(VIEWER)), Err(Error::InvalidScope));
+            assert_eq!(
+                decode_scoped(&wire, OWNER, None).unwrap().query(),
+                &Query::Mailbox {
+                    scope: OWNER,
+                    expression: MailboxQuery::And(vec![
+                        MailboxQuery::CollectionId(id),
+                        MailboxQuery::FreeText("review"),
+                    ]),
+                }
+            );
+        }
+        let over = format!("{limit}x");
+        for (id, error) in [
+            ("", Error::InvalidText),
+            ("0", Error::InvalidQuery),
+            (" leading", Error::InvalidQuery),
+            ("trailing ", Error::InvalidQuery),
+            ("a\u{2003}b", Error::InvalidQuery),
+            ("a\tb", Error::InvalidText),
+            ("a\u{7f}b", Error::InvalidText),
+            (over.as_str(), Error::InvalidQuery),
+        ] {
+            let wire = search("Mailbox", value(COLLECTION_ID, id), "0-0");
+            assert_eq!(decode_scoped(&wire, OWNER, None), Err(error), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_collection_table_references_share_byte_and_term_limits_with_free_text() {
+        // Each STR_T resolves to a 32-byte ID, excluding the first table byte.
+        let id = "A_\u{00e9}".repeat(8);
+        let table = format!("!{id}\0");
+        let refs = vec![node(COLLECTION_ID, vec![Node::TableString(1)]); MAX_QUERY_TERMS - 1];
+        let remaining = MAX_QUERY_BYTES - refs.len() * id.len();
+        for (text, error) in [
+            ("x".repeat(remaining), None),
+            ("x".repeat(remaining + 1), Some(Error::QueryTooLarge)),
+            ("two words".to_owned(), Some(Error::QueryTooLarge)),
+        ] {
+            let expr = node(AND, vec![node(OR, refs.clone()), value(FREE_TEXT, &text)]);
+            let wire = request(&table, "Mailbox", vec![expr], vec![value(RANGE, "0-0")]);
+            assert_eq!(decode_scoped(&wire, OWNER, None).err(), error);
+        }
+    }
+
+    #[test]
     fn mailbox_scope_is_required_and_filters_before_validation_count_and_range() {
         let wire = search("Mailbox", value(FREE_TEXT, "alpha"), "1-9");
         for viewer in [None, Some(VIEWER)] {
@@ -1007,6 +1077,7 @@ mod tests {
             "a?",
             "%",
             "_",
+            "Sales_Q4",
             ".*",
             "(a+)+$",
             "[a-z]",

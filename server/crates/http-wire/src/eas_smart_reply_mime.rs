@@ -153,12 +153,13 @@ pub fn compose<'a>(
     let text_start = mime.len();
     append_text(&mut mime, limit, "", body)?;
     if !request.replace_mime {
-        let text = original
-            .text
-            .filter(|s| !s.is_empty() || !parts.is_empty())
-            .ok_or(Error::InvalidBody)?;
-        append_text(&mut mime, limit, "", separator)?;
-        append_text(&mut mime, limit, prefix, text)?;
+        let text = original.text.ok_or(Error::InvalidBody)?;
+        if !text.is_empty() || !parts.is_empty() {
+            append_text(&mut mime, limit, "", separator)?;
+            append_text(&mut mime, limit, prefix, text)?;
+        } else if request.command == MailCommand::SmartForward {
+            return Err(Error::InvalidBody);
+        }
     }
     if !parts.is_empty() {
         if contains_boundary(mime.get(text_start..).ok_or(Error::InvalidAttachment)?) {
@@ -606,6 +607,37 @@ mod tests {
             "\r\n\r\nthanks\r\n\r\n---------- Forwarded message ---------\r\n\
              original\r\nFrom: body only\r\n"
         ));
+    }
+
+    #[test]
+    fn attachment_only_reply_omits_the_quote_and_requires_known_text() {
+        let original = SourceMessage {
+            text: Some(""),
+            attachments: Some(&[BINARY, INLINE]),
+            ..ORIGINAL
+        };
+        let send =
+            |source, request| compose(&mut active(), &DEVICE, KEY, MAILBOX, Some(source), request);
+        let reply = send(original, REPLY).unwrap();
+        assert_eq!(
+            reply.mime,
+            "From: me@example.org\r\nTo: a@example.org\r\nCc: b@example.org\r\n\
+            Subject: Re: hello\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
+            Content-Transfer-Encoding: 8bit\r\n\r\nthanks\r\n"
+        );
+        let unknown = SourceMessage {
+            text: None,
+            ..original
+        };
+        for request in [REPLY, FORWARD] {
+            assert_eq!(send(unknown, request).err(), Some(Error::InvalidBody));
+        }
+        let empty = SourceMessage {
+            attachments: Some(&[]),
+            ..original
+        };
+        assert_eq!(send(empty, REPLY).unwrap().mime, reply.mime);
+        assert_eq!(send(empty, FORWARD).err(), Some(Error::InvalidBody));
     }
 
     #[test]
