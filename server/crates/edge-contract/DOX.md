@@ -49,6 +49,8 @@ as canonical decimal strings in the positive signed `i64` range
 leading zeros, zero and overflow. The host binds the actor, checks tenant
 and company against authenticated scope and enters `CompanyTx`.
 
+Tenant bootstrap (`erp_company_create`) precedes `CompanyTx` entry and explicitly rejects an active `CompanyTx`.
+
 ## Stage B envelope
 
 [`envelope::validate`](src/envelope.rs) requires an independent live grant for
