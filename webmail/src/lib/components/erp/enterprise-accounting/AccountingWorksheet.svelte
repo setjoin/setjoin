@@ -6,8 +6,17 @@
 	import { exampleDraft, validateAccounting, type AccountingDraft } from './accounting';
 	import { copy, errors } from './copy';
 
-	const draft = $state(exampleDraft());
+	let { fence }: { fence: string } = $props();
+	let draft = $state(exampleDraft());
 	let currency = $state('CNY');
+
+	$effect.pre(() => {
+		// Track only the validated context, so edits and locale changes keep the draft.
+		void fence;
+		draft = exampleDraft();
+		currency = 'CNY';
+	});
+
 	const preview = $derived(validateAccounting(draft));
 	const asset = $derived(draft.kind === 'asset');
 	const budget = $derived(draft.kind === 'budget');
@@ -22,8 +31,12 @@
 	const kinds = ['revenue', 'expense', 'asset', 'budget'] as const;
 	const methods = ['straight', 'declining'] as const;
 
-	function money(cents: number): string {
-		return view.money.format(cents / 100);
+	function money(cents: bigint): string {
+		// All supported currencies have two decimal places. Keep the cents exact.
+		const fraction = (cents % 100n).toString().padStart(2, '0');
+		return view.money.formatToParts(cents / 100n)
+			.map((part) => part.type === 'fraction' ? fraction : part.value)
+			.join('');
 	}
 
 	function date(iso: string): string {
@@ -94,11 +107,12 @@
 					<strong>{text[preview.field]}</strong>
 					<span>{text[errors[preview.field]]}</span>
 				{:else if preview.kind === 'budget'}
+					{@const over = preview.remaining < 0n}
 					<strong>{preview.account}</strong>
 					<span>{text.end} {date(preview.end)}</span>
 					<span>{text.used} {money(preview.used)}</span>
-					<strong class:over={preview.remaining < 0}>
-						{preview.remaining < 0 ? text.over : text.remaining} {money(Math.abs(preview.remaining))}
+					<strong class:over>
+						{over ? text.over : text.remaining} {money(over ? -preview.remaining : preview.remaining)}
 					</strong>
 				{:else}
 					<strong>{text[preview.kind]}</strong>

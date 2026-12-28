@@ -25,22 +25,21 @@ export function exampleDraft(): AccountingDraft {
 
 type ScheduleRow = {
 	end: string;
-	charge: number;
-	accumulated: number;
-	balance: number;
+	charge: bigint;
+	accumulated: bigint;
+	balance: bigint;
 };
 
 export type AccountingPreview =
 	| { kind: 'invalid'; field: keyof AccountingDraft }
-	| { kind: 'budget'; account: string; end: string; used: number; remaining: number }
-	| { kind: 'revenue' | 'expense' | 'asset'; rows: ScheduleRow[]; total: number };
+	| { kind: 'budget'; account: string; end: string; used: bigint; remaining: bigint }
+	| { kind: 'revenue' | 'expense' | 'asset'; rows: ScheduleRow[]; total: bigint };
 
-// Ten whole digits keep cent amounts and their sums safely within integer precision.
-// Accept ungrouped decimal input in all three languages, without floating-point parsing.
-function hundredths(value: string): number | null {
+// Parse ungrouped decimal amounts and percentages directly into cents and basis points.
+function hundredths(value: string): bigint | null {
 	const parts = /^(\d{1,10})(?:[.,](\d{1,2}))?$/.exec(value.trim());
 	if (!parts) return null;
-	return Number(parts[1]) * 100 + Number((parts[2] ?? '').padEnd(2, '0'));
+	return BigInt(parts[1] + (parts[2] ?? '').padEnd(2, '0'));
 }
 
 function periodCount(value: string, limit: number): number | null {
@@ -76,7 +75,7 @@ export function validateAccounting(draft: AccountingDraft): AccountingPreview {
 		const planned = hundredths(draft.planned);
 		const actual = hundredths(draft.actual);
 		const committed = hundredths(draft.committed);
-		if (planned === null || planned === 0) return invalid('planned');
+		if (planned === null || planned === 0n) return invalid('planned');
 		if (actual === null) return invalid('actual');
 		if (committed === null) return invalid('committed');
 		const used = actual + committed;
@@ -84,13 +83,13 @@ export function validateAccounting(draft: AccountingDraft): AccountingPreview {
 	}
 
 	const opening = hundredths(asset ? draft.cost : draft.amount);
-	if (opening === null || opening === 0) return invalid(asset ? 'cost' : 'amount');
-	const floor = asset ? hundredths(draft.residual) : 0;
+	if (opening === null || opening === 0n) return invalid(asset ? 'cost' : 'amount');
+	const floor = asset ? hundredths(draft.residual) : 0n;
 	if (floor === null || floor >= opening) return invalid('residual');
 	if (asset && method !== 'straight' && method !== 'declining') return invalid('method');
 	const declining = asset && method === 'declining';
-	const basisPoints = declining ? hundredths(draft.rate) : 0;
-	if (basisPoints === null || (declining && (basisPoints === 0 || basisPoints >= 10000))) {
+	const basisPoints = declining ? hundredths(draft.rate) : 0n;
+	if (basisPoints === null || (declining && (basisPoints === 0n || basisPoints >= 10_000n))) {
 		return invalid('rate');
 	}
 
@@ -99,11 +98,12 @@ export function validateAccounting(draft: AccountingDraft): AccountingPreview {
 	for (let i = 0; i < count; i++) {
 		const remaining = balance - floor;
 		// Allocate spare cents earliest. Switch to straight-line when it recovers more.
-		const straight = Math.ceil(remaining / (count - i));
-		// Split before multiplying so the intermediate stays exact, even at the input limit.
-		const reducing = Math.floor(balance / 10000) * basisPoints
-			+ Math.round((balance % 10000) * basisPoints / 10000);
-		const charge = Math.min(remaining, Math.max(straight, reducing));
+		const periods = BigInt(count - i);
+		const straight = (remaining + periods - 1n) / periods;
+		// Round half cents up before applying the residual floor.
+		const reducing = (balance * basisPoints + 5_000n) / 10_000n;
+		const preferred = straight > reducing ? straight : reducing;
+		const charge = preferred > remaining ? remaining : preferred;
 		balance -= charge;
 		rows.push({ end: endDate(i + 1), charge, accumulated: opening - balance, balance });
 	}

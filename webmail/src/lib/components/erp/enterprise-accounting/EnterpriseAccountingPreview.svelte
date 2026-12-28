@@ -3,16 +3,26 @@
 <script lang="ts">
 	import AccountingWorksheet from './AccountingWorksheet.svelte';
 
-	// The host supplies the effective gate and changes this opaque revision on session
-	// or active-company changes. Only the server can establish CompanyTx authority.
-	let { enabled = false, contextRevision = 0 }: {
+	// The host advances each revision independently, even while access stays enabled.
+	let { enabled = false, contextRevision }: {
 		enabled?: boolean;
-		contextRevision?: number;
+		contextRevision: Readonly<{
+			company: number;
+			identity: number;
+			capability: number;
+			scope: number;
+		}> | null;
 	} = $props();
+
+	const fence = $derived.by(() => {
+		if (enabled !== true || !contextRevision) return null;
+		const { company, identity, capability, scope } = contextRevision;
+		const revisions = [company, identity, capability, scope];
+		if (!revisions.every((value) => Number.isSafeInteger(value) && value >= 0)) return null;
+		return revisions.join(':');
+	});
 </script>
 
-{#if enabled === true}
-	{#key contextRevision}
-		<AccountingWorksheet />
-	{/key}
+{#if fence !== null}
+	<AccountingWorksheet {fence} />
 {/if}

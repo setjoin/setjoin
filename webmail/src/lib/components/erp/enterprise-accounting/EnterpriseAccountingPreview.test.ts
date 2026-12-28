@@ -5,6 +5,16 @@ import { switchLocale } from '$lib/i18n';
 import EnterpriseAccountingPreview from './EnterpriseAccountingPreview.svelte';
 
 const network = vi.fn();
+const contextRevision = { company: 1, identity: 2, capability: 3, scope: 4 };
+
+function renderEnabled() {
+	return render(EnterpriseAccountingPreview, { enabled: true, contextRevision });
+}
+
+function expectHidden(container: HTMLElement) {
+	expect(container.childElementCount).toBe(0);
+	expect(container.textContent).toBe('');
+}
 
 beforeEach(async () => {
 	network.mockClear();
@@ -31,25 +41,53 @@ async function choose(label: string, value: string) {
 }
 
 describe('enterprise accounting preview', () => {
-	it('renders nothing by default and discards edits on revocation or a context change', async () => {
-		const { rerender } = render(EnterpriseAccountingPreview);
+	it('renders nothing by default and discards edits on disablement', async () => {
+		const { rerender, container } = render(EnterpriseAccountingPreview, { contextRevision });
 		expect(screen.queryByRole('heading')).toBeNull();
 		expect(screen.queryByRole('status')).toBeNull();
-		await rerender({ enabled: true, contextRevision: 1 });
-		await edit('Deferred amount', '456');
-		await rerender({ enabled: true, contextRevision: 2 });
-		expect(screen.getByLabelText('Deferred amount')).toHaveValue('12000');
+		await rerender({ enabled: true, contextRevision });
 		await choose('Calculation', 'budget');
 		await edit('Analytic account', 'Project A');
-		await rerender({ enabled: false, contextRevision: 2 });
-		expect(screen.queryByRole('region')).toBeNull();
-		await rerender({ enabled: true, contextRevision: 2 });
+		await rerender({ enabled: false, contextRevision });
+		expectHidden(container);
+		await rerender({ enabled: true, contextRevision });
 		await choose('Calculation', 'budget');
 		expect(screen.getByLabelText('Analytic account')).toHaveValue('A-100');
 	});
 
+	it.each(['company', 'identity', 'capability', 'scope'] as const)(
+		'clears visible and hidden edits when only the %s revision changes while enabled', async (key) => {
+			const { rerender } = renderEnabled();
+			await choose('Currency', 'EUR');
+			await edit('Deferred amount', '456');
+			await choose('Calculation', 'budget');
+			await edit('Analytic account', 'Project A');
+			await rerender({ enabled: true, contextRevision: { ...contextRevision } });
+			expect(screen.getByRole('status')).toHaveTextContent('Project A');
+
+			await rerender({ enabled: true, contextRevision: { ...contextRevision, [key]: 5 } });
+			expect(screen.getByLabelText('Currency')).toHaveValue('CNY');
+			expect(screen.getByLabelText('Calculation')).toHaveValue('revenue');
+			expect(screen.getByLabelText('Deferred amount')).toHaveValue('12000');
+			expect(screen.getByRole('status')).not.toHaveTextContent('Project A');
+			await choose('Calculation', 'budget');
+			expect(screen.getByLabelText('Analytic account')).toHaveValue('A-100');
+		}
+	);
+
+	it('leaves no worksheet or identifying text on revocation or an invalid revision', async () => {
+		const { rerender, container } = renderEnabled();
+		await edit('Deferred amount', '456');
+		await rerender({ enabled: true, contextRevision: null });
+		expectHidden(container);
+		await rerender({ enabled: true, contextRevision: { ...contextRevision, scope: NaN } });
+		expectHidden(container);
+		await rerender({ enabled: true, contextRevision });
+		expect(screen.getByLabelText('Deferred amount')).toHaveValue('12000');
+	});
+
 	it('updates one live summary and removes stale rows until the input is valid', async () => {
-		render(EnterpriseAccountingPreview, { enabled: true });
+		renderEnabled();
 		const status = screen.getByRole('status');
 		expect(status).toHaveAttribute('aria-live', 'polite');
 		expect(status).toHaveTextContent('Deferred revenue');
@@ -71,7 +109,7 @@ describe('enterprise accounting preview', () => {
 	});
 
 	it('recalculates depreciation as the method changes and validates only visible fields', async () => {
-		render(EnterpriseAccountingPreview, { enabled: true });
+		renderEnabled();
 		const status = screen.getByRole('status');
 		await choose('Calculation', 'asset');
 		expect(status).toHaveTextContent('Straight-line');
@@ -91,8 +129,30 @@ describe('enterprise accounting preview', () => {
 		expect(screen.queryByRole('table')).toBeNull();
 	});
 
+	it('rounds a half cent up at a high declining rate and preserves the residual cent', async () => {
+		renderEnabled();
+		await choose('Calculation', 'asset');
+		await choose('Currency', 'USD');
+		await choose('Depreciation method', 'declining');
+		await edit('Acquisition cost', '9999999950.00');
+		await edit('Residual value', '0.01');
+		await edit('Annual rate (%)', '99,99');
+		expect(screen.getByRole('status')).toHaveTextContent('First period amount $9,998,999,950.01');
+		const rows = screen.getAllByRole('row');
+		expect(within(rows[1]).getAllByRole('cell')[3]).toHaveTextContent('$999,999.99');
+		const last = within(rows[5]).getAllByRole('cell');
+		expect(last[2]).toHaveTextContent('$9,999,999,949.99');
+		expect(last[3]).toHaveTextContent('$0.01');
+
+		// One more cent of cost puts the next charge just below the half-cent boundary.
+		await edit('Acquisition cost', '9999999950.01');
+		expect(screen.getByRole('status')).toHaveTextContent('First period amount $9,998,999,950.01');
+		const first = within(screen.getAllByRole('row')[1]).getAllByRole('cell');
+		expect(first[3]).toHaveTextContent('$1,000,000.00');
+	});
+
 	it('announces the available amount and overspend for the selected analytic account', async () => {
-		render(EnterpriseAccountingPreview, { enabled: true });
+		renderEnabled();
 		const status = screen.getByRole('status');
 		await choose('Calculation', 'budget');
 		expect(screen.queryByRole('table')).toBeNull();
@@ -107,7 +167,7 @@ describe('enterprise accounting preview', () => {
 	});
 
 	it('keeps the worksheet mounted while switching language, currency formatting and UTC dates', async () => {
-		render(EnterpriseAccountingPreview, { enabled: true });
+		renderEnabled();
 		const region = screen.getByRole('region', { name: 'Enterprise accounting preview' });
 		expect(region).toHaveAttribute('lang', 'en');
 		expect(within(region).getByRole('heading', { level: 2 })).toHaveTextContent('Enterprise accounting preview');
