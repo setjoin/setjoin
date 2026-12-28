@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, Collected, Full, Limited};
 use hyper::body::Body as _;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::NsReader;
 use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal};
@@ -71,6 +71,12 @@ impl EwsHandler {
 }
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
+// Carry field validation separately through both status-based dispatchers.
+// SOAP clients still receive HTTP 400 for either kind of invalid input.
+const SCHEMA: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
+const SOAP: &[u8] = b"http://schemas.xmlsoap.org/soap/envelope/";
+const MESSAGES: &[u8] = b"http://schemas.microsoft.com/exchange/services/2006/messages";
+const TYPES: &[u8] = b"http://schemas.microsoft.com/exchange/services/2006/types";
 
 /// Preserve the exact message whose disposition was authorized. Other
 /// adapters own their field decoding and must receive the original entity.
@@ -110,7 +116,7 @@ pub(super) fn authorize_operation(
     }
     match operation {
         Operation::CreateItem | Operation::SendItem => {
-            let request = item::decode_request(body).map_err(|_| BAD)?;
+            let request = item::decode_request(body).map_err(|_| SCHEMA)?;
             // Only the item codec interprets MessageDisposition. A draft
             // grant cannot authorize either submission mode (V025).
             let allowed = match (&request, operation) {
@@ -131,7 +137,7 @@ pub(super) fn authorize_operation(
             Ok(Target::Decoded(EwsRequest::CreateItem(request)))
         }
         Operation::GetUserAvailability => {
-            let request = ews_availability::decode_request(body).map_err(|_| BAD)?;
+            let request = ews_availability::decode_request(body).map_err(|_| SCHEMA)?;
             Ok(Target::Decoded(EwsRequest::Availability(request)))
         }
         _ => Ok(Target::Adapter(operation)),
@@ -178,14 +184,85 @@ fn check_unresolved_entry(xml: &mut NsReader<&[u8]>) -> Result<(), StatusCode> {
     }
 }
 
+fn check_read_id(tag: &BytesStart<'_>, name: &[u8]) -> Result<(), StatusCode> {
+    let required: &[u8] = match name {
+        b"OccurrenceItemId" => b"RecurringMasterId",
+        b"RecurringMasterItemId" => b"OccurrenceId",
+        _ => b"Id",
+    };
+    let mut has_id = false;
+    let mut has_index = false;
+    for attr in tag.attributes() {
+        let attr = attr.map_err(|_| BAD)?;
+        if attr.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        match attr.key.as_ref() {
+            b"InstanceIndex" if name == b"OccurrenceItemId" => {
+                bounded_count(&attr.value, i32::MAX as u32)?;
+                has_index = true;
+            }
+            key if key == required || key == b"ChangeKey" => {
+                if attr.value.is_empty() || attr.value.len() > 1024 {
+                    return Err(BAD);
+                }
+                let value = attr
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map_err(|_| BAD)?;
+                if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    return Err(BAD);
+                }
+                has_id |= key == required;
+            }
+            _ => return Err(BAD),
+        }
+    }
+    if !has_id || (name == b"OccurrenceItemId" && !has_index) {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+/// Consume one nonempty, flat list. The enclosing reader counts the container
+/// and adds the returned child count to the same document-wide element budget.
+fn check_id_list(xml: &mut NsReader<&[u8]>, operation: Operation) -> Result<usize, StatusCode> {
+    let mut count = 0;
+    loop {
+        match xml.read_resolved_event().map_err(|_| BAD)? {
+            (ns, Event::Start(tag)) if ns == ResolveResult::Bound(Namespace(TYPES)) => {
+                let name = tag.local_name().into_inner();
+                let allowed = match operation {
+                    Operation::GetItem => matches!(
+                        name,
+                        b"ItemId" | b"OccurrenceItemId" | b"RecurringMasterItemId"
+                    ),
+                    Operation::ResolveNames => {
+                        matches!(name, b"FolderId" | b"DistinguishedFolderId")
+                    }
+                    _ => false,
+                };
+                if !allowed || count >= ews_batch_item_ops::MAX_BATCH_ITEMS {
+                    return Err(BAD);
+                }
+                check_read_id(&tag, name)?;
+                if !matches!(xml.read_event(), Ok(Event::End(_))) {
+                    return Err(BAD);
+                }
+                count += 1;
+            }
+            (_, Event::Text(text)) if text.trim_ascii().is_empty() => {}
+            (_, Event::End(_)) if count > 0 => return Ok(count),
+            _ => return Err(BAD),
+        }
+    }
+}
+
 /// Host reads have no intervening adapter. Bound their work before handing
 /// over the original bytes. The host still validates shapes, cursors and IDs.
 fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode> {
-    const SOAP: &[u8] = b"http://schemas.xmlsoap.org/soap/envelope/";
-    const MESSAGES: &[u8] = b"http://schemas.microsoft.com/exchange/services/2006/messages";
-    const TYPES: &[u8] = b"http://schemas.microsoft.com/exchange/services/2006/types";
     const MAX_ELEMENTS: usize = 256;
     const MAX_CHANGES: u32 = 512;
+    const MAX_FIND_ENTRIES: u32 = 1_000;
 
     let mut xml = NsReader::from_reader(body);
     xml.config_mut().expand_empty_elements = true;
@@ -194,7 +271,6 @@ fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode
     let mut in_body = false;
     let mut elements = 0;
     let mut ids = 0;
-    let mut item_ids = false;
     let mut has_name = false;
     let mut has_changes = false;
     let mut has_page = false;
@@ -214,67 +290,101 @@ fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode
                 if !in_body || depth < 4 {
                     continue;
                 }
-                if operation == Operation::GetItem && depth == 4 {
-                    item_ids =
-                        name == b"ItemIds" && ns == ResolveResult::Bound(Namespace(MESSAGES));
+                if operation == Operation::ResolveNames
+                    || (operation == Operation::GetItem && name == b"ItemIds")
+                {
+                    if depth != 4 || ns != ResolveResult::Bound(Namespace(MESSAGES)) || has_name {
+                        return Err(BAD);
+                    }
+                    for attr in tag.attributes() {
+                        if attr.map_err(|_| BAD)?.key.as_namespace_binding().is_none() {
+                            return Err(BAD);
+                        }
+                    }
+                    match (operation, name) {
+                        (Operation::GetItem, b"ItemIds")
+                        | (Operation::ResolveNames, b"ParentFolderIds")
+                            if ids == 0 =>
+                        {
+                            ids = check_id_list(&mut xml, operation)?;
+                            elements += ids;
+                            if elements > MAX_ELEMENTS {
+                                return Err(BAD);
+                            }
+                        }
+                        (Operation::ResolveNames, b"UnresolvedEntry") => {
+                            check_unresolved_entry(&mut xml)?;
+                            has_name = true;
+                        }
+                        _ => return Err(BAD),
+                    }
+                    depth -= 1;
+                    continue;
                 }
-                let is_id = matches!(name, b"ItemId" | b"FolderId" | b"DistinguishedFolderId");
-                if is_id {
+                // GetItem IDs are only legal in the direct ItemIds list above.
+                if matches!(name, b"OccurrenceItemId" | b"RecurringMasterItemId") {
+                    return Err(BAD);
+                }
+                if matches!(name, b"ItemId" | b"FolderId" | b"DistinguishedFolderId") {
                     if ns != ResolveResult::Bound(Namespace(TYPES))
-                        || (operation == Operation::GetItem
-                            && (!item_ids || depth != 5 || name != b"ItemId"))
+                        || operation == Operation::GetItem
                     {
                         return Err(BAD);
                     }
+                    check_read_id(&tag, name)?;
                     ids += 1;
                     if ids > ews_batch_item_ops::MAX_BATCH_ITEMS {
                         return Err(BAD);
                     }
+                    continue;
                 }
-                let mut has_id = false;
                 for attr in tag.attributes() {
                     let attr = attr.map_err(|_| BAD)?;
-                    if is_id && attr.key.as_ref() == b"Id" {
-                        if attr.value.is_empty()
-                            || attr.value.len() > 1024
-                            || attr.value.iter().any(u8::is_ascii_whitespace)
-                        {
-                            return Err(BAD);
-                        }
-                        has_id = true;
-                    }
                     if attr.key.as_ref() == b"MaxEntriesReturned" {
                         if has_page {
                             return Err(BAD);
                         }
-                        bounded_count(&attr.value, ews_sync_hierarchy::MAX_PAGE_SIZE)?;
+                        let find_view = matches!(
+                            (operation, name),
+                            (
+                                Operation::FindItem,
+                                b"IndexedPageItemView"
+                                    | b"FractionalPageItemView"
+                                    | b"CalendarView"
+                                    | b"ContactsView"
+                            ) | (
+                                Operation::FindFolder,
+                                b"IndexedPageFolderView" | b"FractionalPageFolderView"
+                            )
+                        );
+                        let limit = if find_view
+                            && depth == 4
+                            && ns == ResolveResult::Bound(Namespace(MESSAGES))
+                        {
+                            MAX_FIND_ENTRIES
+                        } else {
+                            ews_sync_hierarchy::MAX_PAGE_SIZE
+                        };
+                        bounded_count(&attr.value, limit)?;
                         has_page = true;
                     }
                 }
-                if is_id && !has_id {
-                    return Err(BAD);
-                }
-                if operation == Operation::ResolveNames || name == b"MaxChangesReturned" {
-                    if depth != 4 || ns != ResolveResult::Bound(Namespace(MESSAGES)) {
+                if name == b"MaxChangesReturned" {
+                    if operation != Operation::SyncFolderItems
+                        || has_changes
+                        || depth != 4
+                        || ns != ResolveResult::Bound(Namespace(MESSAGES))
+                    {
                         return Err(BAD);
                     }
-                    match (operation, name) {
-                        (Operation::ResolveNames, b"UnresolvedEntry") if !has_name => {
-                            check_unresolved_entry(&mut xml)?;
-                            has_name = true;
-                        }
-                        (Operation::SyncFolderItems, b"MaxChangesReturned") if !has_changes => {
-                            let Event::Text(value) = xml.read_event().map_err(|_| BAD)? else {
-                                return Err(BAD);
-                            };
-                            bounded_count(&value, MAX_CHANGES)?;
-                            if !matches!(xml.read_event(), Ok(Event::End(_))) {
-                                return Err(BAD);
-                            }
-                            has_changes = true;
-                        }
-                        _ => return Err(BAD),
+                    let Event::Text(value) = xml.read_event().map_err(|_| BAD)? else {
+                        return Err(BAD);
+                    };
+                    bounded_count(&value, MAX_CHANGES)?;
+                    if !matches!(xml.read_event(), Ok(Event::End(_))) {
+                        return Err(BAD);
                     }
+                    has_changes = true;
                     depth -= 1;
                 }
             }
@@ -357,11 +467,12 @@ pub(super) async fn read_operation(
         ews_dispatch::Error::MailboxScope => StatusCode::FORBIDDEN,
         ews_dispatch::Error::Soap(SoapError::UnsupportedOperation) => StatusCode::NOT_IMPLEMENTED,
         ews_dispatch::Error::Soap(SoapError::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
+        ews_dispatch::Error::Soap(SoapError::InvalidEnvelope) => SCHEMA,
         ews_dispatch::Error::Soap(_) => BAD,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     })?;
     if operation.route() == Route::Read {
-        check_read_limits(operation, &body)?;
+        check_read_limits(operation, &body).map_err(|_| SCHEMA)?;
     }
     Ok((operation, body))
 }
@@ -372,9 +483,10 @@ pub(super) fn refusal(
     request_id: &str,
 ) -> Response<Body> {
     let (class, code) = match status {
-        StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED | StatusCode::CONFLICT => {
-            ("Client", "ErrorUnsupported")
-        }
+        BAD => ("Client", "ErrorInvalidRequest"),
+        SCHEMA => return soap_fault(BAD, "Client", "ErrorSchemaValidation", ctx, request_id),
+        StatusCode::NOT_IMPLEMENTED => ("Client", "ErrorUnsupported"),
+        StatusCode::CONFLICT => ("Client", "ErrorIrresolvableConflict"),
         StatusCode::FORBIDDEN => ("Client", "ErrorAccessDenied"),
         status if status.is_server_error() => ("Server", "ErrorInternalServerError"),
         _ => {
@@ -387,6 +499,16 @@ pub(super) fn refusal(
             return reply;
         }
     };
+    soap_fault(status, class, code, ctx, request_id)
+}
+
+fn soap_fault(
+    status: StatusCode,
+    class: &'static str,
+    code: &'static str,
+    ctx: &RequestContext,
+    request_id: &str,
+) -> Response<Body> {
     let xml = format!(
         r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors"><s:Body><s:Fault><faultcode>s:{class}</faultcode><faultstring>{code}</faultstring><detail><e:ResponseCode>{code}</e:ResponseCode></detail></s:Fault></s:Body></s:Envelope>"#
     );
@@ -406,6 +528,46 @@ fn collect_response(
     Limited::new(body, ews_soap::MAX_BODY_BYTES).collect()
 }
 
+// validate_response checks the complete envelope and operation, but accepts
+// success codes too. Never relay a success or mixed result on an HTTP error.
+fn only_error_codes(body: &[u8]) -> bool {
+    let mut xml = NsReader::from_reader(body);
+    xml.config_mut().expand_empty_elements = true;
+    xml.resolver_mut().set_max_declarations_per_element(64);
+    let mut found = false;
+    loop {
+        match xml.read_resolved_event() {
+            Ok((ns, Event::Start(tag))) => {
+                for attr in tag.attributes() {
+                    let Ok(attr) = attr else { return false };
+                    if attr.key.as_ref() == b"ResponseClass" && attr.value.as_ref() != b"Error" {
+                        return false;
+                    }
+                }
+                if tag.local_name().as_ref() == b"ResponseCode" {
+                    if ns != ResolveResult::Bound(Namespace(MESSAGES)) {
+                        return false;
+                    }
+                    let Ok(Event::Text(code)) = xml.read_event() else {
+                        return false;
+                    };
+                    if !code.starts_with(b"Error")
+                        || code.len() <= 5
+                        || !code.iter().all(u8::is_ascii_alphanumeric)
+                        || !matches!(xml.read_event(), Ok(Event::End(_)))
+                    {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
+            Ok((_, Event::Eof)) => return found,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 /// An unavailable callback, missing result or wrong operation must never
 /// become a successful SOAP response. Keep live notifications streaming.
 pub(super) async fn finish(
@@ -418,16 +580,41 @@ pub(super) async fn finish(
     reply
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    match reply.status() {
+    let status = reply.status();
+    let fallback = || match (operation, status) {
+        (Operation::GetStreamingEvents, StatusCode::NOT_FOUND) => soap_fault(
+            status,
+            "Client",
+            "ErrorSubscriptionNotFound",
+            ctx,
+            request_id,
+        ),
+        (Operation::GetStreamingEvents, StatusCode::CONFLICT) => soap_fault(
+            status,
+            "Client",
+            "ErrorExceededConnectionCount",
+            ctx,
+            request_id,
+        ),
+        (_, StatusCode::NOT_FOUND) => refusal(StatusCode::NOT_IMPLEMENTED, ctx, request_id),
+        (_, StatusCode::OK) => internal(),
+        _ => refusal(status, ctx, request_id),
+    };
+    match status {
         StatusCode::OK => {}
         StatusCode::UNAUTHORIZED => return reply,
-        StatusCode::NOT_FOUND => return refusal(StatusCode::NOT_IMPLEMENTED, ctx, request_id),
+        StatusCode::FORBIDDEN => return fallback(),
+        // Expired, revoked and foreign subscriptions must be indistinguishable.
+        StatusCode::NOT_FOUND if operation == Operation::GetStreamingEvents => return fallback(),
         status if status.is_client_error() || status.is_server_error() => {
-            return refusal(status, ctx, request_id);
+            if reply.body().is_end_stream() {
+                return fallback();
+            }
         }
         _ => return internal(),
     }
-    if operation.route() == Route::Streaming
+    if status == StatusCode::OK
+        && operation.route() == Route::Streaming
         && reply.extensions().get::<NotificationStream>().is_some()
     {
         if reply.body().is_end_stream() {
@@ -436,11 +623,13 @@ pub(super) async fn finish(
     } else {
         let body = std::mem::take(reply.body_mut());
         let Ok(collected) = collect_response(body).await else {
-            return internal();
+            return fallback();
         };
         let bytes = collected.to_bytes();
-        if ews_soap::validate_response(&bytes, operation).is_err() {
-            return internal();
+        if ews_soap::validate_response(&bytes, operation).is_err()
+            || (status != StatusCode::OK && !only_error_codes(&bytes))
+        {
+            return fallback();
         }
         *reply.body_mut() = Full::new(bytes).map_err(|never| match never {}).boxed();
     }
@@ -478,7 +667,7 @@ where
                 ews_batch_item_ops::Error::TooLarge | ews_batch_item_ops::Error::TooManyItems => {
                     StatusCode::PAYLOAD_TOO_LARGE
                 }
-                _ => BAD,
+                _ => SCHEMA,
             };
             return refusal(status, ctx, request_id);
         }
@@ -737,9 +926,12 @@ pub(super) mod tests {
             (FullAccess, sample("SendItem"), false),
             (SendAs, sample("SendItem"), true),
         ];
-        let denied = owner_only
-            .into_iter()
-            .flat_map(|name| [(Read, sample(name), false), (FullAccess, sample(name), false)]);
+        let denied = owner_only.into_iter().flat_map(|name| {
+            [
+                (Read, sample(name), false),
+                (FullAccess, sample(name), false),
+            ]
+        });
         for (grant, xml, allowed) in cases.into_iter().chain(denied) {
             let called = Cell::new(false);
             let reply = handle_authenticated(
@@ -785,12 +977,92 @@ pub(super) mod tests {
         for name in [
             "",
             " &#32;&#x9; ",
-            "&unknown;",
             "a<t:Name/>b",
             &format!("{}&amp;y", "x".repeat(251)),
             &"&#64;".repeat(52),
         ] {
-            assert_fault(refused(post(resolve(name)), BAD).await, "ErrorUnsupported").await?;
+            assert_fault(
+                refused(post(resolve(name)), BAD).await,
+                "ErrorSchemaValidation",
+            )
+            .await?;
+        }
+        assert_fault(
+            refused(post(resolve("&unknown;")), BAD).await,
+            "ErrorInvalidRequest",
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_item_counts_recurring_ids_in_the_same_batch() -> Result<(), BoxError> {
+        let get = |ids: &str| sample("GetItem").replace("<t:ItemId Id='a'/>", ids);
+        let occurrence = "<t:OccurrenceItemId RecurringMasterId='master' InstanceIndex='1'/>";
+        let master = "<t:RecurringMasterItemId OccurrenceId='occurrence' ChangeKey='v1'/>";
+        let mixed = format!(
+            "{}{}{}",
+            "<t:ItemId Id='a'/>".repeat(98),
+            occurrence,
+            master
+        );
+        for ids in [occurrence, master, &mixed] {
+            let xml = get(ids);
+            assert_eq!(
+                read_operation(&mut post(xml.clone())).await,
+                Ok((Operation::GetItem, xml.into_bytes()))
+            );
+        }
+        for invalid in [
+            get(&format!("{mixed}{master}")),
+            get("<t:OccurrenceItemId RecurringMasterId='a'/>"),
+            get("<t:OccurrenceItemId Id='a' InstanceIndex='1'/>"),
+            get("<t:RecurringMasterItemId OccurrenceId='&#32;'/>"),
+            get("<t:RecurringMasterItemId Id='a'/>"),
+            get(&occurrence.replace("'1'", "'0'")),
+            get(&occurrence.replace("'1'", "'2147483648'")),
+            get(&occurrence.replace("t:", "m:")),
+            get(&format!("<t:Wrapper>{master}</t:Wrapper>")),
+            get(master).replace("m:ItemIds", "m:Other"),
+        ] {
+            assert_fault(refused(post(invalid), BAD).await, "ErrorSchemaValidation").await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_names_accepts_one_bounded_folder_scope_before_the_entry(
+    ) -> Result<(), BoxError> {
+        let contacts = "<t:DistinguishedFolderId Id='contacts'/>";
+        let scope = |ids: &str| {
+            sample("ResolveNames")
+                .replace("ReturnFullContactData='false'", "SearchScope='Contacts'")
+                .replace(
+                    "<m:UnresolvedEntry>",
+                    &format!("<m:ParentFolderIds>{ids}</m:ParentFolderIds><m:UnresolvedEntry>"),
+                )
+        };
+        for xml in [scope(contacts), scope("<t:FolderId Id='custom'/>")] {
+            assert_eq!(
+                read_operation(&mut post(xml.clone())).await,
+                Ok((Operation::ResolveNames, xml.into_bytes()))
+            );
+        }
+        for invalid in [
+            scope(""),
+            scope(&contacts.repeat(101)),
+            scope("<m:FolderId Id='custom'/>"),
+            scope("<t:FolderId Id=''/>"),
+            scope("<t:ItemId Id='custom'/>"),
+            scope(contacts).replace("m:ParentFolderIds", "t:ParentFolderIds"),
+            scope(contacts).replace("Alice", " "),
+            scope(contacts).replace("<m:UnresolvedEntry>Alice</m:UnresolvedEntry>", ""),
+            scope(contacts).replace(
+                "</m:ParentFolderIds>",
+                &format!("</m:ParentFolderIds><m:ParentFolderIds>{contacts}</m:ParentFolderIds>"),
+            ),
+        ] {
+            assert_fault(refused(post(invalid), BAD).await, "ErrorSchemaValidation").await?;
         }
         Ok(())
     }
@@ -802,17 +1074,19 @@ pub(super) mod tests {
             sample("GetItem").replace("<t:ItemId Id='a'/>", &"<t:ItemId Id='a'/>".repeat(count))
         };
         let sync = |count: &str| sample("SyncFolderItems").replace(">25<", &format!(">{count}<"));
-        let page = |count: &str| {
+        let page = |kind: &str, count: &str| {
             let view = format!(
-                "<m:IndexedPageItemView MaxEntriesReturned='{count}' \
+                "<m:IndexedPage{kind}View MaxEntriesReturned='{count}' \
                 Offset='0' BasePoint='Beginning'/><m:ParentFolderIds>"
             );
-            sample("FindItem").replace("<m:ParentFolderIds>", &view)
+            sample(&format!("Find{kind}")).replace("<m:ParentFolderIds>", &view)
         };
         for valid in [
             ids(100),
             sync("512"),
-            page("100"),
+            page("Item", "500"),
+            page("Item", "1000"),
+            page("Folder", "1000"),
             sample("ResolveNames").replace("Alice", &"x".repeat(256)),
         ] {
             assert!(read_operation(&mut post(valid)).await.is_ok());
@@ -830,8 +1104,19 @@ pub(super) mod tests {
             sync("0"),
             sync("513"),
             sync("1e2"),
-            page("101"),
-            page("-1"),
+            page("Item", "1001"),
+            page("Folder", "1001"),
+            page("Item", "0"),
+            page("Item", "-1"),
+            page("Item", "500").replace("m:IndexedPageItemView", "t:IndexedPageItemView"),
+            page("Item", "500").replace(
+                "<m:ParentFolderIds>",
+                "<m:IndexedPageItemView MaxEntriesReturned='1'/><m:ParentFolderIds>",
+            ),
+            sample("SyncFolderHierarchy").replace(
+                "<m:FolderShape>",
+                "<m:FolderShape MaxEntriesReturned='101'>",
+            ),
             sample("ResolveNames").replace("Alice", &"x".repeat(257)),
             sample("ResolveNames").replace("Alice", "  "),
             sample("ResolveNames").replace("m:UnresolvedEntry", "t:UnresolvedEntry"),
@@ -856,7 +1141,7 @@ pub(super) mod tests {
                 ),
             ),
         ] {
-            assert_fault(refused(post(invalid), BAD).await, "ErrorUnsupported").await?;
+            assert_fault(refused(post(invalid), BAD).await, "ErrorSchemaValidation").await?;
         }
         Ok(())
     }
@@ -867,12 +1152,7 @@ pub(super) mod tests {
         for bad in [
             format!("{xml}trailing"),
             "<!DOCTYPE x>".to_owned(),
-            xml.replace("<m:CreateItem/>", ""),
             xml.replace("<m:CreateItem/>", "<m:CreateItem><m:Items></m:CreateItem>"),
-            xml.replace("<m:CreateItem/>", "<m:CreateItem/><m:GetItem/>"),
-            xml.replace("<m:CreateItem/>", "<m:CreateItem xmlns:m='urn:spoof'/>"),
-            xml.replace("2006/messages", "2006/types"),
-            xml.replace("soap/envelope/", "soap/other/"),
             xml.replace(
                 "<m:CreateItem/>",
                 &format!(
@@ -883,7 +1163,16 @@ pub(super) mod tests {
             ),
         ] {
             let reply = refused(post(bad), BAD).await;
-            assert_fault(reply, "ErrorUnsupported").await?;
+            assert_fault(reply, "ErrorInvalidRequest").await?;
+        }
+        for bad in [
+            xml.replace("<m:CreateItem/>", ""),
+            xml.replace("<m:CreateItem/>", "<m:CreateItem/><m:GetItem/>"),
+            xml.replace("<m:CreateItem/>", "<m:CreateItem xmlns:m='urn:spoof'/>"),
+            xml.replace("2006/messages", "2006/types"),
+            xml.replace("soap/envelope/", "soap/other/"),
+        ] {
+            assert_fault(refused(post(bad), BAD).await, "ErrorSchemaValidation").await?;
         }
         let reply = refused(
             post(envelope("HiddenOperation")),
@@ -915,6 +1204,76 @@ pub(super) mod tests {
         assert!(xml.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
         assert!(!xml.contains("HiddenOperation"));
         assert!(!xml.contains("NoError"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subscription_faults_survive_both_gateways() -> Result<(), BoxError> {
+        for (operation, status, expected, code) in [
+            (
+                Operation::GetStreamingEvents,
+                StatusCode::NOT_FOUND,
+                StatusCode::NOT_FOUND,
+                "ErrorSubscriptionNotFound",
+            ),
+            (
+                Operation::GetStreamingEvents,
+                StatusCode::CONFLICT,
+                StatusCode::CONFLICT,
+                "ErrorExceededConnectionCount",
+            ),
+            (
+                Operation::GetItem,
+                StatusCode::NOT_FOUND,
+                StatusCode::NOT_IMPLEMENTED,
+                "ErrorUnsupported",
+            ),
+        ] {
+            let mut reply = response::empty_response(status, "https", REQUEST_ID);
+            for _ in 0..2 {
+                reply = finish(operation, reply, &context(), REQUEST_ID).await;
+                assert_status(&reply, expected);
+            }
+            assert_fault(reply, code).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preserves_only_bounded_operation_errors_on_http_failure() -> Result<(), BoxError> {
+        let op = Operation::GetItem;
+        let xml = ews_soap::response_envelope(op, "ErrorInvalidRequest", Some("Invalid shape"))
+            .map_err(|_| "invalid SOAP error fixture")?;
+        let mut reply = response::plain_response(xml.clone(), BAD, "https", REQUEST_ID);
+        for _ in 0..2 {
+            reply = finish(op, reply, &context(), REQUEST_ID).await;
+            assert_status(&reply, BAD);
+            assert_eq!(
+                reply.headers()[header::CONTENT_TYPE],
+                "text/xml; charset=utf-8"
+            );
+        }
+        assert_eq!(
+            reply.into_body().collect().await?.to_bytes(),
+            xml.as_bytes()
+        );
+
+        for invalid in [
+            xml.replace("GetItem", "FindItem"),
+            xml.replace("ErrorInvalidRequest", "NoError"),
+            xml.replace("ResponseClass=\"Error\"", "ResponseClass=\"Success\""),
+            xml.replace(
+                "</m:ResponseCode>",
+                "</m:ResponseCode><m:ResponseCode>NoError</m:ResponseCode>",
+            ),
+            format!("{xml}trailing"),
+            format!("{xml}{}", " ".repeat(ews_soap::MAX_BODY_BYTES)),
+        ] {
+            let reply = response::plain_response(invalid, BAD, "https", REQUEST_ID);
+            let reply = finish(op, reply, &context(), REQUEST_ID).await;
+            assert_status(&reply, BAD);
+            assert_fault(reply, "ErrorInvalidRequest").await?;
+        }
         Ok(())
     }
 
