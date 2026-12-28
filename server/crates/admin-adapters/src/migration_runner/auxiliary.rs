@@ -14,7 +14,7 @@ fn merge_ews_config(job: &Value, global: Option<&Value>) -> Result<EwsConfig, St
         Some(_) => return Err("invalid EWS impersonation mailbox".into()),
     };
     let self_service = job.get("self_service").and_then(Value::as_bool);
-    if self_service == Some(true) && !impersonate_as.is_empty() {
+    if self_service != Some(false) && !impersonate_as.is_empty() {
         return Err("EWS impersonation is admin-only".into());
     }
 
@@ -705,6 +705,21 @@ mod tests {
             job["ews"]["impersonateAs"] = invalid;
             assert!(merge_ews_config(&job, Some(&service)).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn non_global_impersonation_requires_explicit_admin_marker() -> Result<(), String> {
+        let mut job = json!({"ews": user_job(false)["ews"]});
+        job["ews"]["impersonateAs"] = json!("other@example.test");
+        assert!(merge_ews_config(&job, None).is_err());
+
+        job["self_service"] = json!("false");
+        assert!(merge_ews_config(&job, None).is_err());
+
+        job["self_service"] = json!(false);
+        let cfg = merge_ews_config(&job, None)?;
+        assert_eq!(cfg.impersonate_as, "other@example.test");
         Ok(())
     }
 
