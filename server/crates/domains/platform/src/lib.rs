@@ -26,6 +26,7 @@ pub mod health_alerts;
 pub mod http;
 pub mod jit;
 pub mod jobs;
+pub mod jurisdiction_pack_manifest;
 pub mod migration_project;
 pub mod monitor;
 mod registry_data;
