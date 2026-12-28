@@ -64,11 +64,13 @@ function expectBlank() {
 describe('CN travel expense preview', () => {
 	it('renders nothing by default, even with a permitted snapshot', async () => {
 		const { container, rerender } = render(CnExpenseTravel, { canPreview: true, scope, snapshot });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender({ enabled: true });
 		await fillClaim();
 		await rerender({ enabled: false });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender({ enabled: true });
 		expectBlank();
 	});
