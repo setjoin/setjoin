@@ -76,9 +76,9 @@
 
 	// Pin the fallback list across reorders, seeding the product only for a fresh draft.
 	$effect.pre(() => {
-		if (selectedId === list?.id) return;
-		selectedId = list?.id;
-		if (list) editedRows ??= [newRow(0, list.products[0].sku)];
+		if (!list || selectedId === list.id) return;
+		selectedId = list.id;
+		editedRows ??= [newRow(0, list.products[0].sku)];
 	});
 
 	$effect.pre(() => {

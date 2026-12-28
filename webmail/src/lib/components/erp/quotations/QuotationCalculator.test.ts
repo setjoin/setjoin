@@ -122,6 +122,19 @@ describe('QuotationCalculator', () => {
 		expectFreshDraft();
 	});
 
+	it('preserves the selected price list and draft when lists temporarily become empty', async () => {
+		const { rerender } = render(QuotationCalculator, { ...props });
+		await selectList('retail');
+		await type('Quantity', '10');
+		await rerender({ quote: { ...quote, priceLists: [] } });
+		expect(status()).toHaveTextContent('No valid price list');
+
+		await rerender({ quote });
+		expect(screen.getByLabelText('Price list')).toHaveValue('retail');
+		expect(screen.getByLabelText('Quantity')).toHaveValue('10');
+		expect(status()).toHaveTextContent('CNY 1,130.00');
+	});
+
 	it('keeps the draft and in-flight approval when price lists change order within a scope', async () => {
 		let finish!: () => void;
 		const pending = new Promise<void>(resolve => { finish = resolve; });
