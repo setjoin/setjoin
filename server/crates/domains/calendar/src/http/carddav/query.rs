@@ -72,7 +72,7 @@ pub(super) fn report_tree(bytes: &[u8]) -> Result<Input, ()> {
                 depth = depth.checked_sub(1).ok_or(())?;
                 complete = depth == 0;
             }
-            Event::Text(t) if depth == 0 && !t.as_ref().iter().all(u8::is_ascii_whitespace) => {
+            Event::Text(t) if depth == 0 && !t.iter().all(u8::is_ascii_whitespace) => {
                 return Err(())
             }
             Event::DocType(_) => return Err(()),
