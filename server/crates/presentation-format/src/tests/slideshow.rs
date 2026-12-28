@@ -218,10 +218,29 @@ fn next_and_previous_skip_hidden_slides_and_resolve_preview() {
     assert!(next.presenter_frames[0].next_slide_preview().is_none());
     assert_eq!(controller.next_preview_index(), None);
 
-    let at_end = controller.next_slide().expect("next clamps");
-    assert!(at_end.is_empty());
-    assert_eq!(at_end.current_slide, Some(4));
+    let at_end = controller.next_slide().expect("end of show");
+    assert_eq!(at_end.phase, SlideshowPhase::EndOfShow);
+    assert_eq!(at_end.current_slide, None);
+    assert_eq!(at_end.audience_frames.len(), 1);
+    assert_eq!(
+        at_end.audience_frames[0].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(
+        at_end.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::EndOfShow)
+    );
+    assert!(at_end.presenter_frames.is_empty());
+    assert!(at_end.focus_restored.is_none());
     assert_no_canary(&at_end.audience_frames);
+
+    let last = controller
+        .previous_slide()
+        .expect("return from end of show");
+    assert_eq!(last.phase, SlideshowPhase::Fullscreen);
+    assert_eq!(last.current_slide, Some(4));
+    assert_eq!(last.audience_frames[0].slide().expect("slide").index, 4);
+    assert_no_canary(&last.audience_frames);
 
     let previous = controller.previous_slide().expect("previous");
     assert_eq!(previous.current_slide, Some(3));
@@ -347,10 +366,7 @@ fn keyboard_keys_map_to_commands_and_drive_the_session() {
     );
     assert_eq!(PresentationKey::Home.command(), KeyboardCommand::FirstSlide);
     assert_eq!(PresentationKey::End.command(), KeyboardCommand::LastSlide);
-    assert_eq!(
-        PresentationKey::P.command(),
-        KeyboardCommand::ToggleTimerPause
-    );
+    assert_eq!(PresentationKey::P.command(), KeyboardCommand::PreviousSlide);
     assert_eq!(PresentationKey::R.command(), KeyboardCommand::ResetTimer);
 
     let mut controller = new_controller();
@@ -386,12 +402,21 @@ fn keyboard_keys_map_to_commands_and_drive_the_session() {
         .expect("page down");
     assert_eq!(next.current_slide, Some(4));
 
-    let paused = controller.handle_key(PresentationKey::P).expect("pause");
+    let previous = controller.handle_key(PresentationKey::P).expect("previous");
+    assert_eq!(previous.current_slide, Some(3));
+    assert!(previous.timer.is_running());
+    assert_no_canary(&previous.audience_frames);
+
+    let paused = controller
+        .handle_command(KeyboardCommand::ToggleTimerPause)
+        .expect("pause");
     assert!(paused.timer.is_paused());
     let ticked = controller.tick(Duration::from_secs(3));
     assert_eq!(ticked.timer.elapsed(), Duration::ZERO);
     assert!(ticked.presenter_frames.is_empty());
-    let resumed = controller.handle_key(PresentationKey::P).expect("resume");
+    let resumed = controller
+        .handle_command(KeyboardCommand::ToggleTimerPause)
+        .expect("resume");
     assert!(resumed.timer.is_running());
     let ticked = controller.tick(Duration::from_secs(2));
     assert_eq!(ticked.timer.elapsed(), Duration::from_secs(2));
@@ -405,9 +430,9 @@ fn keyboard_keys_map_to_commands_and_drive_the_session() {
     assert_eq!(reset.presenter_frames.len(), 1);
 
     let jump = controller
-        .handle_command(KeyboardCommand::JumpToSlide(3))
+        .handle_command(KeyboardCommand::JumpToSlide(4))
         .expect("jump command");
-    assert_eq!(jump.current_slide, Some(3));
+    assert_eq!(jump.current_slide, Some(4));
     assert_eq!(
         controller.handle_command(KeyboardCommand::JumpToSlide(9)),
         Err(SlideshowError::SlideIndexOutOfRange {
