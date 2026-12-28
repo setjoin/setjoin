@@ -214,9 +214,9 @@ fn validate_request(request: &Request<Body>) -> Result<(), Failure> {
         || !parts
             .next()
             .is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
-        || parts
-            .next()
-            .is_some_and(|v| !v.eq_ignore_ascii_case("charset=utf-8"))
+        || parts.next().is_some_and(|v| {
+            !v.eq_ignore_ascii_case("charset=utf-8") && !v.eq_ignore_ascii_case("charset=\"utf-8\"")
+        })
         || parts.next().is_some()
     {
         return Err(Failure::MediaType);
@@ -674,6 +674,16 @@ mod tests {
         assert!(!req.body().is_end_stream());
     }
 
+    #[test]
+    fn accepts_quoted_utf8_charset() {
+        let mut req = request(ENTER);
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=\"UTF-8\""),
+        );
+        assert_eq!(validate_request(&req), Ok(()));
+    }
+
     #[tokio::test]
     async fn json_media_type_and_framing_are_checked_before_reading() {
         let contract = CompanyTxEnterRequest::CONTRACT;
@@ -684,6 +694,8 @@ mod tests {
             &["application/json", "application/json"],
             &["application/json, application/json"],
             &["application/json; charset=utf-16"],
+            &["application/json; charset=\"UTF-16\""],
+            &["application/json; charset=\"UTF-8"],
             &["application/json; charset=utf-8; charset=utf-8"],
         ] {
             req.headers_mut().remove(header::CONTENT_TYPE);
