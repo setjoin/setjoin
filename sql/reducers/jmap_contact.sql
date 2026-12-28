@@ -291,7 +291,7 @@ DECLARE
   v_ids         TEXT[];  -- JMAP Id[] is strings; numeric ids 400 in ContactCard/get ([]string)
   v_total       INT;
   v_where       TEXT := 'ab.mailbox_id = $1';
-  v_order       TEXT := 'c.display_name ASC';
+  v_order       TEXT := 'c.display_name ASC, c.id ASC';
   v_pat         TEXT;
 BEGIN
   -- A4: the ContactCard /changes token is the monotonic entity_state counter

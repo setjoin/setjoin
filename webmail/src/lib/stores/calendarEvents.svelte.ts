@@ -75,8 +75,8 @@ function checkedEvents(body: JmapMethodResponse): CalendarEvent[] {
 	return events;
 }
 
-// The legacy array helpers deliberately tolerate absent collections. A window
-// needs the original envelope, including metadata even on a short or empty page.
+// A window needs the original envelope, including state and pagination
+// metadata even on a short or empty page.
 async function readWindow(
 	scope: WindowRead,
 	method: 'CalendarEvent/query' | 'CalendarEvent/get' | 'CalendarEvent/getShared',

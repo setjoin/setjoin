@@ -74,26 +74,70 @@ let galSearchSeq = 0;
 // refresh within a login does not advance mailLoginGeneration.
 mailLoginGeneration.subscribe(reset);
 
+const CONTACT_PAGE_SIZE = 100;
+
 export async function loadContacts(abId: string | null, text = '', signal?: AbortSignal): Promise<void> {
-	if (!abId) return;
 	const seq = ++contactsLoadSeq;
+	const current = () => seq === contactsLoadSeq && !signal?.aborted;
+	if (!current()) return;
+	if (!abId) {
+		contacts.set([]);
+		return;
+	}
 	const filter = text ? { inAddressBook: abId, text } : { inAddressBook: abId };
-	const result = await contactQuery(filter, null, 0, 100, signal);
-	if (seq !== contactsLoadSeq || signal?.aborted) return;
-	const list = result.ids && result.ids.length > 0 ? await contactGet(result.ids, undefined, signal) : [];
-	if (seq !== contactsLoadSeq || signal?.aborted) return; // superseded by a newer load or aborted
-	contacts.set(list);
+	const list: ContactCard[] = [];
+	const seen = new Set<string>();
+	let snapshot: { accountId: string; state: string; total: number } | undefined;
+	try {
+		do {
+			const position = list.length;
+			const page = await contactQuery(filter, null, position, CONTACT_PAGE_SIZE, signal, snapshot?.accountId);
+			if (!current()) return;
+			const { ids, total, accountId, state } = page;
+			if (!accountId || !state || page.position !== position || typeof total !== 'number' ||
+				!Number.isSafeInteger(total) || total < position || total > 2_147_483_647 ||
+				!Array.isArray(ids) || ids.length !== Math.min(CONTACT_PAGE_SIZE, total - position)) {
+				throw new Error('Invalid contact page');
+			}
+			snapshot ??= { accountId, state, total };
+			if (accountId !== snapshot.accountId || state !== snapshot.state || total !== snapshot.total) {
+				throw new Error('The address book changed. Please refresh.');
+			}
+			for (const id of ids) {
+				if (typeof id !== 'string' || !id.trim() || seen.has(id)) throw new Error('Invalid contact IDs');
+				seen.add(id);
+			}
+			if (!ids.length) break;
+			const cards = await contactGet(ids, undefined, signal, snapshot);
+			if (!current()) return;
+			// /get may return equal-name contacts in a different order than /query.
+			const byId = new Map(cards.map((card) => [card.id, card]));
+			if (cards.length !== ids.length) throw new Error('Incomplete contact details');
+			for (const id of ids) {
+				const card = byId.get(id);
+				if (!card || card.addressbookId !== abId) throw new Error('Unexpected contact details');
+				list.push(card);
+			}
+		} while (list.length < snapshot.total);
+		contacts.set(list);
+	} catch (error) {
+		if (current()) throw error;
+	}
 }
 
 export async function searchGAL(text: string, signal?: AbortSignal): Promise<void> {
 	const seq = ++galSearchSeq;
-	if (!text) {
+	if (signal?.aborted) return;
+	if (!text.trim()) {
 		galResults.set([]);
 		return;
 	}
-	const list = await galSearch(text, 50, signal);
-	if (seq !== galSearchSeq || signal?.aborted) return; // superseded by a newer search or aborted
-	galResults.set(list);
+	try {
+		const list = await galSearch(text, 50, signal);
+		if (seq === galSearchSeq && !signal?.aborted) galResults.set(list);
+	} catch (error) {
+		if (seq === galSearchSeq && !signal?.aborted) throw error;
+	}
 }
 
 // Contact reducers return numeric ID lists for update and destroy. Also accept
@@ -121,10 +165,12 @@ function checkRejection(
 }
 
 export async function createContact(contactData: Partial<ContactCard>): Promise<string> {
+	const owner = ownerRevision;
 	const result = await contactSet({ k1: contactData }, null, null);
 	checkRejection(result.notCreated, 'k1');
 	const id = contactId(result.created?.k1?.id);
 	if (!id) throw new Error('Creation was not confirmed. Check your contacts before retrying.');
+	if (owner === ownerRevision) contactsLoadSeq++;
 	return id;
 }
 
@@ -165,6 +211,7 @@ export async function updateContact(id: string, contactData: Partial<ContactCard
 		throw new Error('The server did not confirm the edit. Please try again.');
 	}
 	if (owner !== ownerRevision) return;
+	contactsLoadSeq++;
 	contacts.update((list) =>
 		list.map((card) => (card.id === id ? { ...card, ...contactData } : card))
 	);
@@ -230,6 +277,7 @@ export async function merge(keepId: string, dropId: string): Promise<void | { re
 	const query = get(searchText);
 	await contactMerge(keepId, dropId);
 	if (owner !== ownerRevision) return;
+	contactsLoadSeq++;
 	clearDuplicates();
 	contacts.update((list) => list.filter((card) => card.id !== dropId));
 	if (get(selectedAddressBookId) !== book || get(searchText) !== query) return;

@@ -213,7 +213,7 @@ function createHarness() {
 
 			for (const [name, args, callId] of methodCalls) {
 				if (name === 'Calendar/get') {
-					responses.push([name, { list: [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }], state: 'c1' }, callId]);
+					responses.push([name, { accountId: '71', list: [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }], state: 'c1' }, callId]);
 				} else if (name === 'Identity/get') {
 					responses.push([name, { list: [], state: 'i1' }, callId]);
 				} else if (name === 'Calendar/delegateList') {

@@ -1542,7 +1542,7 @@ describe('jmap client', () => {
 
 		it('contactQuery rejects with AbortError when passed a pre-aborted signal', async () => {
 			const controller = new AbortController();
-			controller.abort();
+			controller.abort(new DOMException('cancelled', 'AbortError'));
 
 			const fetchMock = mockRejectingOnAbortedSignal({
 				sessionState: 's1',
@@ -1551,11 +1551,12 @@ describe('jmap client', () => {
 			vi.stubGlobal('fetch', fetchMock);
 
 			await expect(contactQuery({}, null, 0, 100, controller.signal)).rejects.toThrow('cancelled');
+			expect(fetchMock).not.toHaveBeenCalled();
 		});
 
 		it('contactGet rejects with AbortError when passed a pre-aborted signal', async () => {
 			const controller = new AbortController();
-			controller.abort();
+			controller.abort(new DOMException('cancelled', 'AbortError'));
 
 			const fetchMock = mockRejectingOnAbortedSignal({
 				sessionState: 's1',
@@ -1564,11 +1565,12 @@ describe('jmap client', () => {
 			vi.stubGlobal('fetch', fetchMock);
 
 			await expect(contactGet(['c1'], undefined, controller.signal)).rejects.toThrow('cancelled');
+			expect(fetchMock).not.toHaveBeenCalled();
 		});
 
 		it('galSearch rejects with AbortError when passed a pre-aborted signal', async () => {
 			const controller = new AbortController();
-			controller.abort();
+			controller.abort(new DOMException('cancelled', 'AbortError'));
 
 			const fetchMock = mockRejectingOnAbortedSignal({
 				sessionState: 's1',
@@ -1577,6 +1579,7 @@ describe('jmap client', () => {
 			vi.stubGlobal('fetch', fetchMock);
 
 			await expect(galSearch('test', 50, controller.signal)).rejects.toThrow('cancelled');
+			expect(fetchMock).not.toHaveBeenCalled();
 		});
 
 		it('active signal — function resolves normally when signal is not aborted', async () => {

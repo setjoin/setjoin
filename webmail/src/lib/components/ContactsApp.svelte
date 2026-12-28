@@ -34,7 +34,7 @@
 	import CsvImportModal from '$lib/components/CsvImportModal.svelte';
 	import { contactGroups, loadGroups, deleteGroup, expandGroup } from '$lib/stores/contactGroups';
 	import type { ContactGroup } from '$lib/types/jmap';
-	import { normalizeAddresses, addressKindKey } from '$lib/utils/directoryAddresses';
+	import { normalizeAddresses, addressKindKey, personalContactChannels } from '$lib/utils/directoryAddresses';
 	import { t } from '$lib/i18n';
 
 	const startInDirectory = localStorage.getItem('directoryMode') !== 'false';
@@ -321,6 +321,8 @@
 		void $selectedAddressBookId;
 		const query = $searchText;
 		void $isGAL;
+		// Stop a previous page chain immediately, including during the debounce.
+		abortController?.abort();
 		if (searchTimeout) {
 			clearTimeout(searchTimeout);
 			searchTimeout = null;
@@ -604,26 +606,30 @@
 
 	async function importFromGAL() {
 		if (!active() || !$isGAL || selectedGroupId || !editingContact || busy) return;
+		if (!editorBook || editorBook !== $selectedAddressBookId ||
+			!$addressBooks.some((book) => book.id === editorBook) || !$galResults.includes(editingContact)) {
+			contactError = t('contacts.review.changed');
+			return;
+		}
 		contactError = '';
 		importing = true;
 		try {
 			await createContact({
-				addressbookId: $selectedAddressBookId || undefined,
+				addressbookId: editorBook,
 				displayName: editingContact.displayName || '',
 				firstName: editingContact.firstName || '',
 				lastName: editingContact.lastName || '',
 				company: editingContact.company || '',
 				jobTitle: editingContact.jobTitle || '',
 				department: editingContact.department || '',
-				emails: editingContact.emails || [],
-				phones: editingContact.phones || [],
+				...personalContactChannels(editingContact),
 				notes: editingContact.notes || ''
 			});
 			if (!active() || editorBook !== $selectedAddressBookId) return;
 			dismissContact();
 			await refreshContacts();
 		} catch (e) {
-			contactError = parseError(e).message;
+			if (active()) contactError = parseError(e).message;
 		} finally {
 			importing = false;
 		}
@@ -1284,11 +1290,12 @@
 						</div>
 					</div>
 				{/if}
-				{#if editingContact?.phones?.length}
+				{#if editingContact && (editingContact.phones?.length || editingContact.phone?.trim())}
+					{@const numbers = $isGAL ? personalContactChannels(editingContact).phones : editingContact.phones ?? []}
 					<div class="detail-row">
 						<span class="label">{t('contacts.editor.phones')}</span>
 						<div class="multi">
-							{#each editingContact.phones as p, i (`${p.type}-${p.number}-${i}`)}
+							{#each numbers as p, i (`${p.type}-${p.number}-${i}`)}
 								<div>{contactType(p.type)} · {p.number}</div>
 							{/each}
 						</div>

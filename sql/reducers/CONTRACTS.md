@@ -403,7 +403,7 @@ keeps it. The address book is always bound to the caller's mailbox.
 | `jmap_addressbook_set_update` | jmap_contact.sql | Update address book properties (name, description, isDefault) | p_mailbox_id, p_updates | N/A (jmap_state bumped inline) |
 | `jmap_addressbook_set_destroy` | jmap_contact.sql | Delete address book (prevents deleting default) | p_mailbox_id, p_ids | N/A |
 | `jmap_contact_get` | jmap_contact.sql | Return Contact objects with all fields (emails, phones, addresses, URLs, avatar) | p_mailbox_id, p_ids | Reads addressbooks.jmap_state |
-| `jmap_contact_query` | jmap_contact.sql | Search contacts by address book, text filter with sort/pagination | p_mailbox_id, p_filter, p_sort, p_position, p_limit | Reads addressbooks.jmap_state |
+| `jmap_contact_query` | jmap_contact.sql | Search the caller's contacts by address book and text. Page IDs in ascending display name and numeric ID order, including [ties across pages](../tests/jmap_contact.pg). | p_mailbox_id, p_filter, p_sort, p_position, p_limit | Reads ContactCard entity state |
 | `jmap_contact_changes` | jmap_contact.sql | Return contact IDs changed since state token | p_mailbox_id, p_since_state | Reads addressbooks.jmap_state |
 | `jmap_contact_set_create` | jmap_contact.sql | Create contact with addressbook ownership verification, preserving supplied non-blank `displayName` before falling back to `firstName` + `lastName` (#304) | p_mailbox_id, p_creates | `notify_contact_state(p_mailbox_id, 'contact_created', id)` (contact seam) |
 | `jmap_contact_set_update` | jmap_contact.sql | Update contact fields with etag regeneration | p_mailbox_id, p_updates | `notify_contact_state(p_mailbox_id, 'contact_updated', id)` (contact seam) |

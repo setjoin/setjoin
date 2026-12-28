@@ -5,7 +5,7 @@ import { endMailLogin, rotateMailCredentials } from '$lib/offline/personalSessio
 vi.mock('$lib/jmap/client', async (original) => ({
 	...await original<typeof import('$lib/jmap/client')>(),
 	addressBookGet: vi.fn().mockResolvedValue([]),
-	contactQuery: vi.fn().mockResolvedValue({ ids: ['1'] }),
+	contactQuery: vi.fn().mockResolvedValue({ ids: [], accountId: '71', state: 'q1', position: 0, total: 0 }),
 	contactGet: vi.fn().mockResolvedValue([
 		{ id: '1', displayName: 'Ann A', emails: [{ type: 'work', address: 'a@x.test' }] },
 		{ id: '2', displayName: 'Ann', emails: [{ type: 'home', address: 'a@x.test' }] }
@@ -140,6 +140,76 @@ describe('contact changes', () => {
 		respond({ destroyed: ['13'] });
 		await deleteContact('13');
 		expect(suggestRecipients('new@p.test')).toHaveLength(0);
+	});
+});
+
+describe('personal address book paging', () => {
+	const rows = Array.from({ length: 103 }, (_, i) => ({
+		id: String(60001 + i), addressbookId: 'ab', displayName: 'Same name'
+	}));
+	const page = (position: number) => ({
+		accountId: '71', state: 'q1', position, total: rows.length,
+		ids: rows.slice(position, position + 100).map(row => row.id)
+	});
+	const previous = [{ id: 'old', addressbookId: 'ab' }];
+	beforeEach(() => {
+		reset();
+		vi.clearAllMocks();
+		contacts.set(previous);
+		vi.mocked(client.contactQuery).mockResolvedValueOnce(page(0));
+		vi.mocked(client.contactGet).mockResolvedValueOnce(rows.slice(0, 100).reverse());
+	});
+
+	it('uses bounded pages and publishes the complete query order only after the last get', async () => {
+		const last = Promise.withResolvers<typeof rows>();
+		vi.mocked(client.contactQuery).mockResolvedValueOnce(page(100));
+		vi.mocked(client.contactGet).mockReturnValueOnce(last.promise);
+		const controller = new AbortController();
+		const loading = loadContacts('ab', 'Same', controller.signal);
+		await vi.waitFor(() => expect(client.contactGet).toHaveBeenCalledTimes(2));
+		expect(get(contacts)).toEqual(previous);
+		const filter = { inAddressBook: 'ab', text: 'Same' };
+		expect(client.contactQuery).toHaveBeenNthCalledWith(1, filter, null, 0, 100, controller.signal, undefined);
+		expect(client.contactQuery).toHaveBeenNthCalledWith(2, filter, null, 100, 100, controller.signal, '71');
+		expect(client.contactGet).toHaveBeenLastCalledWith(page(100).ids, undefined, controller.signal,
+			expect.objectContaining({ accountId: '71', state: 'q1' }));
+		last.resolve(rows.slice(100).reverse());
+		await loading;
+		expect(get(contacts)).toEqual(rows);
+		expect(client.contactQuery).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ position: 0 }, { total: 102 }, { state: 'q2' }, { accountId: '72' },
+		{ ids: [] }, { ids: ['60001', '60102', '60103'] }, { ids: ['60101', '60102', '60102'] }
+	])('rejects an inconsistent next page %j without publishing incomplete results', async change => {
+		vi.mocked(client.contactQuery).mockResolvedValueOnce({ ...page(100), ...change });
+		await expect(loadContacts('ab')).rejects.toThrow();
+		expect(get(contacts)).toEqual(previous);
+		expect(client.contactGet).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects a card from another book on the final page', async () => {
+		vi.mocked(client.contactQuery).mockResolvedValueOnce(page(100));
+		vi.mocked(client.contactGet).mockResolvedValueOnce(rows.slice(100).map(row => ({ ...row, addressbookId: 'other' })));
+		await expect(loadContacts('ab')).rejects.toThrow();
+		expect(get(contacts)).toEqual(previous);
+	});
+
+	it.each(['abort', 'clear', 'logout', 'supersede'])('stops after a delayed second query on %s', async reason => {
+		const delayed = Promise.withResolvers<ReturnType<typeof page>>();
+		vi.mocked(client.contactQuery).mockReturnValueOnce(delayed.promise);
+		const controller = new AbortController();
+		const loading = loadContacts('ab', '', controller.signal);
+		await vi.waitFor(() => expect(client.contactQuery).toHaveBeenCalledTimes(2));
+		if (reason === 'abort') controller.abort();
+		if (reason === 'clear') await loadContacts(null);
+		if (reason === 'logout') endMailLogin();
+		if (reason === 'supersede') await loadContacts('another');
+		delayed.resolve(page(100));
+		await loading;
+		expect(client.contactGet).toHaveBeenCalledTimes(1);
+		expect(get(contacts)).toEqual(reason === 'abort' ? previous : []);
 	});
 });
 
@@ -279,6 +349,7 @@ describe('contacts store — find & merge duplicates', () => {
 			null,
 			0,
 			100,
+			undefined,
 			undefined
 		);
 		// …and re-run duplicate detection.

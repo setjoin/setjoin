@@ -1,4 +1,4 @@
-import { registerAuthSessionTeardown } from '$lib/stores/auth';
+import { registerAuthSessionTeardown, user } from '$lib/stores/auth';
 import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { writable, derived, get } from 'svelte/store';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -52,15 +52,31 @@ export const identities = writable<Identity[]>([]);
 
 export const visibleCalendars = derived(
 	[calendars, selectedCalendarIds],
-	([$calendars, $selectedCalendarIds]) => {
-		if ($selectedCalendarIds.length === 0) return $calendars;
-		return $calendars.filter((c) => $selectedCalendarIds.includes(c.id));
-	}
+	([$calendars, $selectedCalendarIds]) => $calendars.filter((c) => $selectedCalendarIds.includes(c.id))
 );
 
 export const visibleCalendarIds = derived(visibleCalendars, ($cals) => $cals.map((c) => c.id));
 
 let calendarsLoadSeq = 0;
+let selectionKey: string | undefined;
+// null means the default (every personal calendar). An empty set is explicit.
+let personalSelection: ReadonlySet<string> | null = null;
+
+function readSelection(key: string, list: Calendar[]): ReadonlySet<string> | null {
+	try {
+		const stored = localStorage.getItem(key);
+		const raw = stored ?? localStorage.getItem('selected_calendar_ids');
+		if (raw === null) return null;
+		const ids: unknown = JSON.parse(raw);
+		if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string' && id.trim())) return null;
+		// Pre-existing preferences were global. Don't apply another mailbox's IDs.
+		if (stored === null && ids.length && !list.some((calendar) => ids.includes(calendar.id))) return null;
+		return new Set(ids);
+	} catch {
+		return null;
+	}
+}
+
 let sharedRequestSeq = 0;
 const sharedRequests = new SvelteMap<string, number>();
 // Keep generations even after revocation so an older, previously unknown alias
@@ -69,35 +85,35 @@ const permissionGeneration = new SvelteMap<string, number>();
 
 export async function loadCalendars(): Promise<void> {
 	const seq = ++calendarsLoadSeq;
-	await loadSession();
+	const session = await loadSession();
 	if (seq !== calendarsLoadSeq) return;
-	const list = (await calendarGet()) || [];
+	const list = await calendarGet();
 	if (seq !== calendarsLoadSeq) return;
 	const owners = get(sharedOwners);
 	if (owners.length) {
 		await Promise.allSettled(owners.map((owner) => refreshSharedOwner(owner, false)));
 		if (seq !== calendarsLoadSeq) return;
-		const selected = get(selectedCalendarIds);
-		// Keep owners opened while the refresh was pending.
-		const merged = mergeCalendars(list, get(calendars).filter((c) => c.isShared));
-		calendars.set(merged);
-		selectedCalendarIds.set(merged.filter((c) => selected.includes(c.id)).map((c) => c.id));
-		return;
 	}
-	calendars.set(list);
-	if (list.length > 0) {
-		const stored =
-			typeof localStorage !== 'undefined' ? localStorage.getItem('selected_calendar_ids') : null;
-		if (stored) {
-			selectedCalendarIds.set(JSON.parse(stored) as string[]);
-		} else {
-			selectedCalendarIds.set(list.map((c) => c.id));
-		}
+	const account = session.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? session.primaryAccounts?.[CALENDAR_CAPABILITY];
+	const key = account ? 'selected_calendar_ids:' + account : undefined;
+	if (selectionKey !== key) {
+		selectionKey = key;
+		personalSelection = key ? readSelection(key, list) : null;
 	}
+	// Keep owners opened while the refresh was pending. Only their own
+	// selections carry over from the current visit.
+	const selected = get(selectedCalendarIds);
+	const merged = mergeCalendars(list, get(calendars).filter((c) => c.isShared && c.ownerEmail));
+	calendars.set(merged);
+	selectedCalendarIds.set(merged.filter((c) => c.isShared && c.ownerEmail
+		? selected.includes(c.id)
+		: personalSelection === null || personalSelection.has(c.id)).map((c) => c.id));
 }
 
 export function reset() {
 	calendarsLoadSeq += 1;
+	selectionKey = undefined;
+	personalSelection = null;
 	sharedRequests.clear();
 	permissionGeneration.clear();
 	identitiesLoadSeq += 1;
@@ -264,7 +280,8 @@ async function refreshSharedOwner(owner: string, opening: boolean): Promise<Cale
 	try {
 		if (opening) await loadSession();
 		if (sharedRequests.get(owner) !== request) return [];
-		const result = await calendarGetShared(owner).catch((error) => {
+		const viewerId = get(user)?.userId;
+		const result = await calendarGetShared(owner, viewerId).catch((error) => {
 			// Purge only the failed owner's grants before reconnect reloads events.
 			if (sharedRequests.get(owner) === request) applySharedCalendars(owner, [], request, opening);
 			throw error;
@@ -310,7 +327,6 @@ function applySharedCalendars(owner: string, result: Calendar[], request: number
 	selectedCalendarIds.update((selected) => {
 		const kept = selected.filter((id) => ids.has(id));
 		if (!opening || !shared.length) return kept;
-		if (!selected.length) return [...ids];
 		return [...new Set([...kept, ...shared.map((c) => c.id)])];
 	});
 	sharedOwners.update((owners) => {
@@ -362,8 +378,14 @@ export function toggleCalendarVisibility(calendarId: string): void {
 		} else {
 			ids = [...ids, calendarId];
 		}
-		if (typeof localStorage !== 'undefined') {
-			localStorage.setItem('selected_calendar_ids', JSON.stringify(ids));
+		const personal = get(calendars).filter((c) => !(c.isShared && c.ownerEmail));
+		if (personal.some((c) => c.id === calendarId)) {
+			personalSelection = new Set(personal.filter((c) => ids.includes(c.id)).map((c) => c.id));
+			try {
+				if (selectionKey) localStorage.setItem(selectionKey, JSON.stringify([...personalSelection]));
+			} catch {
+				// Private browsing may deny storage. Keep the current selection in memory.
+			}
 		}
 		return ids;
 	});

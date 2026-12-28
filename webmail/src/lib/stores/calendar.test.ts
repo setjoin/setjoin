@@ -53,6 +53,7 @@ import {
 	calendars,
 	selectedCalendarIds,
 	visibleCalendarIds,
+	toggleCalendarVisibility,
 	identities,
 	loadCalendars,
 	loadIdentities,
@@ -63,6 +64,7 @@ import { calendarEvents } from './calendarEvents.svelte';
 describe('calendar store — A3 actions', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		localStorage.clear();
 		reset();
 		vi.mocked(client.jmapCall).mockImplementation(async ([[method, request, id]]): Promise<JmapResponse> => {
 			const args = request as {
@@ -110,7 +112,7 @@ describe('calendar store — A3 actions', () => {
 		calendars.set([{ id: 'mine', name: 'Mine' }]);
 		selectedCalendarIds.set(['mine']);
 		await openSharedCalendar('alice@x.test');
-		expect(client.calendarGetShared).toHaveBeenCalledWith('alice@x.test');
+		expect(client.calendarGetShared).toHaveBeenCalledWith('alice@x.test', undefined);
 		expect(get(visibleCalendarIds)).toEqual(['mine', 'c9']);
 		const start = new Date('2026-06-01');
 		const end = new Date('2026-07-01');
@@ -121,6 +123,48 @@ describe('calendar store — A3 actions', () => {
 		const cals = get(calendars);
 		expect(cals.some((c) => c.id === 'c9' && c.isReadOnly)).toBe(true);
 		expect(calendarEvents.events.some((e) => e.id === 'e9' && e.isReadOnly)).toBe(true);
+	});
+
+	it('preserves an intentional empty selection across refresh, reset and shared owner changes', async () => {
+		// Personal calendars can be shared out. Only opened calendars carry an ownerEmail.
+		const mine = [{ id: 'mine', name: 'Mine', isShared: true }, { id: 'other', name: 'Other' }];
+		vi.mocked(client.calendarGet).mockResolvedValueOnce(mine).mockResolvedValueOnce(mine)
+			.mockResolvedValueOnce(mine).mockResolvedValueOnce(mine);
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual(['mine', 'other']);
+		toggleCalendarVisibility('other');
+		toggleCalendarVisibility('mine');
+		expect(get(visibleCalendarIds)).toEqual([]);
+		await loadCalendars();
+		expect(get(selectedCalendarIds)).toEqual([]);
+		reset();
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual([]);
+		await openSharedCalendar('alice@x.test');
+		expect(get(visibleCalendarIds)).toEqual(['c9']);
+		toggleCalendarVisibility('c9');
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual([]);
+		toggleCalendarVisibility('mine');
+		expect(get(visibleCalendarIds)).toEqual(['mine']);
+		expect(JSON.parse(localStorage.getItem('selected_calendar_ids:71')!)).toEqual(['mine']);
+	});
+
+	it('is selective by mailbox and tolerates malformed preferences', async () => {
+		const mine = [{ id: 'mine', name: 'Mine' }];
+		localStorage.setItem('selected_calendar_ids:71', '[]');
+		localStorage.setItem('selected_calendar_ids:72', '{malformed');
+		vi.mocked(client.calendarGet).mockResolvedValueOnce(mine).mockResolvedValueOnce(mine);
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual([]);
+		reset();
+		const session = await client.loadSession();
+		vi.mocked(client.loadSession).mockResolvedValueOnce({
+			...session, primaryAccounts: { 'urn:ietf:params:jmap:mail': '72', 'urn:ietf:params:jmap:calendars': '72' },
+			accounts: { '72': session.accounts['71'] }
+		});
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual(['mine']);
 	});
 
 	it('replaces read access and drops cached details when reopened through an alias', async () => {

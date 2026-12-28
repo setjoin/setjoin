@@ -122,7 +122,7 @@ function setupCalendarTest(): CalendarTestHarness {
 						]);
 						break;
 					case 'Calendar/get':
-						responses.push([name, { list: mockCalendars, state: 's1' }, callId]);
+						responses.push([name, { accountId: '71', list: mockCalendars, state: 's1' }, callId]);
 						break;
 					case 'Identity/get':
 						responses.push([name, { list: [], state: 's1' }, callId]);

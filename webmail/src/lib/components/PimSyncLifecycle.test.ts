@@ -201,13 +201,13 @@ function createLifecycleHarness() {
 						const d = createDeferred<Array<{ id: string; name: string; color: string }>>();
 						pendingCalendarGet.push(d);
 						const list = await d.promise;
-						responses.push([name, { list, state: 'c1' }, callId]);
+						responses.push([name, { accountId: '71', list, state: 'c1' }, callId]);
 					} else {
-						responses.push([name, { list: [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }], state: 'c1' }, callId]);
+						responses.push([name, { accountId: '71', list: [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }], state: 'c1' }, callId]);
 					}
 				} else if (name === 'Calendar/getShared') {
 					const list = sharedAccess ? [{ id: 'shared', name: 'Shared', shareLevel: sharedAccess }] : [];
-					responses.push([name, { list }, callId]);
+					responses.push([name, { accountId: '97', ownerEmail: args.ownerEmail, list }, callId]);
 				} else if (name === 'CalendarEvent/getShared') {
 					const event = { ...CAL_INIT_EVENT, id: 'other', calendarId: 'shared',
 						isReadOnly: true, isAllDay: false, timeZone: 'UTC', status: 'confirmed', recurrenceRule: null,
@@ -251,9 +251,9 @@ function createLifecycleHarness() {
 						const d = createDeferred<Array<{ id: string; name: string }>>();
 						pendingAddressBookGet.push(d);
 						const list = await d.promise;
-						responses.push([name, { list, state: 'ab1' }, callId]);
+						responses.push([name, { accountId: '71', list, state: 'ab1' }, callId]);
 					} else {
-						responses.push([name, { list: [{ id: 'ab1', name: 'Personal' }], state: 'ab1' }, callId]);
+						responses.push([name, { accountId: '71', list: [{ id: 'ab1', name: 'Personal' }], state: 'ab1' }, callId]);
 					}
 				} else if (name === 'ContactCard/directoryTree') {
 					responses.push([name, { list: [], state: 'dt1' }, callId]);
@@ -261,6 +261,7 @@ function createLifecycleHarness() {
 					responses.push([name, { ids: [] }, callId]);
 				} else if (name === 'ContactCard/query') {
 					counts.contactsRefresh += 1;
+					const page = { accountId: '71', state: 'cg1', position: args.position };
 					const filter = (args.filter ?? {}) as Record<string, unknown>;
 					recordedContactFilters.push(filter);
 					if (holdNextContactQuery) {
@@ -268,17 +269,19 @@ function createLifecycleHarness() {
 						const d = createDeferred<ContactCard[]>();
 						pendingContactQuery.push(d);
 						const list = await d.promise;
-						responses.push([name, { ids: list.map((c) => c.id), total: list.length }, callId]);
+						responses.push([name, { ...page, ids: list.map((c) => c.id), total: list.length }, callId]);
 					} else {
 						const q = typeof filter.text === 'string' ? filter.text.trim().toLowerCase() : '';
 						const matched = q
 							? currentContacts.filter((c) => (c.displayName || '').toLowerCase().includes(q))
 							: currentContacts;
-						responses.push([name, { ids: matched.map((c) => c.id), total: matched.length }, callId]);
+						const position = Number(args.position);
+						const ids = matched.slice(position, position + Number(args.limit)).map((c) => c.id);
+						responses.push([name, { ...page, ids, total: matched.length }, callId]);
 					}
 				} else if (name === 'ContactCard/get') {
 					const ids = new Set((args.ids as string[]) || []);
-					responses.push([name, { list: currentContacts.filter((c) => ids.has(c.id)), state: 'cg1' }, callId]);
+					responses.push([name, { accountId: '71', list: currentContacts.filter((c) => ids.has(c.id)), state: 'cg1' }, callId]);
 				} else if (name === 'ContactCard/galSearch') {
 					counts.galSearch += 1;
 					const text = typeof args.text === 'string' ? args.text : '';
@@ -288,9 +291,9 @@ function createLifecycleHarness() {
 						const deferred = createDeferred<ContactCard[]>();
 						pendingGalSearch.push({ text, deferred });
 						const list = await deferred.promise;
-						responses.push([name, { list }, callId]);
+						responses.push([name, { accountId: '71', list }, callId]);
 					} else {
-						responses.push([name, { list: currentContacts }, callId]);
+						responses.push([name, { accountId: '71', list: currentContacts }, callId]);
 					}
 				} else if (name === 'TaskList/get') {
 					if (holdNextTaskListGet) {
@@ -498,6 +501,21 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 	});
 
 	describe('CalendarApp', () => {
+		it('keeps the last calendar hidden on reconnect and shows it again only when checked', async () => {
+			createLifecycleHarness();
+			render(CalendarApp);
+			await screen.findByText(/Cal Initial Event/);
+			const checkbox = screen.getByRole('checkbox', { name: 'Personal' });
+			expect(checkbox).toBeChecked();
+			await fireEvent.click(checkbox);
+			expect(checkbox).not.toBeChecked();
+			expect(screen.queryByText(/Cal Initial Event/)).toBeNull();
+			await triggerControlledReconnect();
+			expect(screen.queryByText(/Cal Initial Event/)).toBeNull();
+			await fireEvent.click(screen.getByRole('checkbox', { name: 'Personal' }));
+			await screen.findByText(/Cal Initial Event/);
+		});
+
 		it.each(['freebusy', null, 'private', 'removed'] as const)('clears shared details on reconnect after %s', async (level) => {
 			const h = createLifecycleHarness();
 			const view = render(CalendarApp);
@@ -987,6 +1005,18 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 			} finally {
 				offSibling();
 			}
+		});
+
+		it('renders tied names beyond the first 100 personal contacts through the real query and get adapters', async () => {
+			const h = createLifecycleHarness();
+			h.setContacts(Array.from({ length: 103 }, (_, i) => ({
+				id: String(60001 + i), addressbookId: 'ab1', displayName: 'Same name',
+				emails: [{ type: 'work', address: 'member' + i + '@example.test' }]
+			})));
+			render(ContactsApp);
+			await screen.findByText('member102@example.test');
+			expect(screen.getAllByText('Same name')).toHaveLength(103);
+			expect(h.counts.contactsRefresh).toBe(2);
 		});
 
 		it('replays a search change made while initial ContactCard/query is still in flight and drops obsolete initial errors', async () => {

@@ -653,6 +653,7 @@ export interface ContactCard {
   notes?: string;
   avatar?: string | ContactAvatar;
   email?: string; // fallback for GAL entries
+  phone?: string | null; // GAL supplies one work number
   // ARCH-004: a GAL/directory person's full address set (primary ∪ aliases ∪ UPN).
   // Present only on GAL result cards, not on personal contacts.
   addresses?: DirectoryAddress[];

@@ -84,7 +84,7 @@ function assertOk(resp: JmapMethodResponse): JmapMethodResponse {
 function strictMethodResponse(
   data: JmapResponse,
   method: string,
-  accountId: string,
+  scope: string | { ownerEmail: string; viewerId?: number },
   callId: string,
 ): Record<string, unknown> {
   const responses: unknown = data.methodResponses;
@@ -104,25 +104,27 @@ function strictMethodResponse(
   if (id !== callId) {
     throw new Error("JMAP error: mismatched call id");
   }
-  if (name === "error") {
-    if (typeof body !== "object" || body === null || Array.isArray(body)) {
-      throw new Error("JMAP error: malformed error response");
-    }
-    const envelope = body as Record<string, unknown>;
-    const type = envelope.type;
-    if (typeof type !== "string" || type.length === 0) {
-      throw new Error("JMAP error: malformed error response");
-    }
-    throw new JmapMethodError(type);
-  }
-  if (name !== method) {
+  if (name !== method && name !== "error") {
     throw new Error("JMAP error: unexpected method response");
   }
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     throw new Error("JMAP error: malformed method response");
   }
   const record = body as Record<string, unknown>;
-  if (record.accountId !== accountId) {
+  if (name === "error" || "type" in record) {
+    if (typeof record.type !== "string" || !record.type.trim() ||
+        (record.description !== undefined && typeof record.description !== "string") ||
+        (typeof scope === "string" && record.accountId !== undefined && record.accountId !== scope)) {
+      throw new Error("JMAP error: malformed error response");
+    }
+    assertOk({ type: record.type, description: record.description });
+  }
+  if (typeof scope !== "string") {
+    if (!isPositiveBigIntId(record.accountId) || record.ownerEmail !== scope.ownerEmail ||
+        (scope.viewerId !== undefined && record.accountId !== String(scope.viewerId))) {
+      throw new Error("JMAP error: mismatched shared calendar");
+    }
+  } else if (record.accountId !== scope) {
     throw new Error("JMAP error: mismatched account");
   }
   return record;
@@ -231,6 +233,8 @@ const scopedReads = new Set<string>([
   "Mailbox/get", "Mailbox/query", "Email/query", "Email/get", "Email/changes", "Email/bundles",
   "Email/nudges", "EmailSubmission/query", "EmailSubmission/get", "Thread/get",
   "SearchSnippet/get", "ContactCard/get", "ContactCard/query", "ContactCard/galSearch",
+  "AddressBook/get", "Calendar/get", "CalendarEvent/get", "CalendarEvent/query",
+  "Calendar/getShared", "CalendarEvent/getShared",
   "ContactCard/directorySearch", "ContactGroup/get", "ContactGroup/query", "ContactGroup/expand", "SavedSearch/list",
   "QuickStep/get", "EmailTemplate/list", "Reminder/get", "CalendarEvent/resourceList",
   "MailWork/get", "MailComment/get", "MailWorkCollaborators/get", "MailWorkPolicy/get",
@@ -932,35 +936,110 @@ export async function identityGet(): Promise<Identity[]> {
   );
 }
 
+function personalPimAccount(app: "calendar" | "contacts"): string {
+  const account = accountId;
+  const capability = CAP_BY_PREFIX[app === "calendar" ? "Calendar" : "ContactCard"];
+  if (!validPimId(account) || !session?.accounts?.[account] ||
+      session.accounts[account].isPersonal === false || session.isGuest ||
+      session.effectiveCapabilities?.apps?.[app] === false ||
+      (session.primaryAccounts?.[capability] !== undefined && session.primaryAccounts[capability] !== account)) {
+    throw new Error("JMAP error: missing or changed personal account");
+  }
+  return account;
+}
+
+// Personal PIM methods echo the primary mailbox. Shared calendar methods
+// instead echo the authenticated viewer's user ID.
+async function pimRead(
+  method: "Calendar/get" | "CalendarEvent/query" | "CalendarEvent/get" |
+    "Calendar/getShared" | "CalendarEvent/getShared" |
+    "AddressBook/get" | "ContactCard/query" | "ContactCard/get" | "ContactCard/galSearch",
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+  expectedAccount?: string,
+  viewerId?: number,
+) {
+  const generation = authGeneration;
+  signal?.throwIfAborted();
+  if (!accountId && !expectedAccount) await loadSession({ signal });
+  const account = personalPimAccount(method.startsWith("Calendar") ? "calendar" : "contacts");
+  const username = session?.username;
+  const current = () => generation === authGeneration && account === accountId &&
+    username === session?.username && !signal?.aborted;
+  requireCurrent(current);
+  if (expectedAccount !== undefined && account !== expectedAccount) {
+    throw new Error("JMAP error: missing or changed personal account");
+  }
+  const data = await jmapCall([[method, { ...args, accountId: account }, "0"]], undefined, signal, current);
+  signal?.throwIfAborted();
+  requireCurrent(current);
+  const scope = method.endsWith("/getShared") && typeof args.ownerEmail === "string"
+    ? { ownerEmail: args.ownerEmail, viewerId } : account;
+  return strictMethodResponse(data, method, scope, "0");
+}
+
+function validPimId(value: unknown): value is string {
+  return typeof value === "string" && value !== "" && value === value.trim();
+}
+
+function pimIds(ids: unknown, limit: number): string[] {
+  if (!Array.isArray(ids) || ids.length > limit ||
+      !ids.every(validPimId) || new Set(ids).size !== ids.length) {
+    throw new Error("JMAP error: invalid result IDs");
+  }
+  return ids;
+}
+
+function pimRows<T extends { id: string }>(
+  body: Record<string, unknown>,
+  requested?: string[],
+  limit?: number,
+): T[] {
+  const { list, notFound } = body;
+  if (!Array.isArray(list) || (limit !== undefined && list.length > limit) ||
+      (notFound != null && (!Array.isArray(notFound) || notFound.length))) {
+    throw new Error("JMAP error: incomplete result list");
+  }
+  const pending = requested && new Set(requested);
+  const seen = new Set<string>();
+  for (const row of list) {
+    if (!row || typeof row !== "object" || Array.isArray(row) ||
+        !validPimId(row.id) || seen.has(row.id) || (pending && !pending.delete(row.id))) {
+      throw new Error("JMAP error: unexpected result row");
+    }
+    seen.add(row.id);
+  }
+  if (pending?.size) throw new Error("JMAP error: missing result row");
+  return list;
+}
+
 // Calendar JMAP helpers
 
-export async function calendarGet(ids?: string[]): Promise<Calendar[]> {
-  const args: { accountId: string | null; ids?: string[] } = { accountId };
-  if (ids) args.ids = ids;
-  const data = await jmapCall([["Calendar/get", args, "0"]]);
-  return (
-    ((data.methodResponses[0][1] as JmapMethodResponse).list as Calendar[]) ??
-    []
-  );
+export async function calendarGet(ids?: string[], signal?: AbortSignal): Promise<Calendar[]> {
+  const list = pimRows<Calendar>(await pimRead("Calendar/get", { ids }, signal), ids);
+  if (list.some(row => typeof row.name !== "string" || row.ownerEmail != null)) {
+    throw new Error("JMAP error: invalid personal calendar");
+  }
+  return list;
 }
 
 export async function calendarEventQuery(
   filter: Record<string, unknown>,
   limit = 500,
+  signal?: AbortSignal,
 ): Promise<string[]> {
-  const args = { accountId, filter, limit };
-  const data = await jmapCall([["CalendarEvent/query", args, "0"]]);
-  return (data.methodResponses[0][1] as JmapMethodResponse).ids ?? [];
+  const body = await pimRead("CalendarEvent/query", { filter, limit }, signal);
+  return pimIds(body.ids, limit);
 }
 
 export async function calendarEventGet(
   ids: string[],
+  signal?: AbortSignal,
 ): Promise<CalendarEvent[]> {
-  const data = await jmapCall([["CalendarEvent/get", { accountId, ids }, "0"]]);
-  return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
-      .list as CalendarEvent[]) ?? []
-  );
+  const list = pimRows<CalendarEvent>(await pimRead("CalendarEvent/get", { ids }, signal), ids);
+  if (list.some(row => !validPimId(row.calendarId) || typeof row.start !== "string" ||
+      !Number.isFinite(Date.parse(row.start)))) throw new Error("JMAP error: invalid calendar event");
+  return list;
 }
 
 export async function calendarEventSet(
@@ -1073,29 +1152,30 @@ export async function calendarEventQueryAvailability(
 
 export async function calendarGetShared(
   ownerEmail: string,
+  viewerId?: number,
 ): Promise<Calendar[]> {
-  const data = await jmapCall([
-    ["Calendar/getShared", { accountId, ownerEmail }, "0"],
-  ]);
-  return (
-    (assertOk(data.methodResponses[0][1] as JmapMethodResponse).list as Calendar[]) ??
-    []
-  );
+  const body = await pimRead("Calendar/getShared", { ownerEmail }, undefined, undefined, viewerId);
+  const list = pimRows<Calendar>(body);
+  if (list.some(row => typeof row.name !== "string" ||
+      (row.ownerEmail !== undefined && row.ownerEmail !== ownerEmail))) {
+    throw new Error("JMAP error: unexpected shared calendar");
+  }
+  return list;
 }
 
 export async function calendarEventGetShared(
   ownerEmail: string,
   after?: string,
   before?: string,
+  viewerId?: number,
 ): Promise<CalendarEvent[]> {
-  const args: Record<string, unknown> = { accountId, ownerEmail };
-  if (after) args.after = after;
-  if (before) args.before = before;
-  const data = await jmapCall([["CalendarEvent/getShared", args, "0"]]);
-  return (
-    (assertOk(data.methodResponses[0][1] as JmapMethodResponse)
-      .list as CalendarEvent[]) ?? []
-  );
+  const body = await pimRead("CalendarEvent/getShared", { ownerEmail, after, before }, undefined, undefined, viewerId);
+  // The server expands recurrences. Distinct starts may share a master ID.
+  if (!Array.isArray(body.list) || body.list.some(row => !validPimId(row?.id) ||
+      !validPimId(row.calendarId) || typeof row.start !== "string" || !Number.isFinite(Date.parse(row.start)))) {
+    throw new Error("JMAP error: invalid shared calendar events");
+  }
+  return body.list;
 }
 
 export async function calendarShareGet(
@@ -1169,13 +1249,9 @@ export async function calendarEventRsvpOnBehalf(
 // Contact JMAP helpers
 
 export async function addressBookGet(ids?: string[]): Promise<AddressBook[]> {
-  const args: { accountId: string | null; ids?: string[] } = { accountId };
-  if (ids) args.ids = ids;
-  const data = await jmapCall([["AddressBook/get", args, "0"]]);
-  return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
-      .list as AddressBook[]) ?? []
-  );
+  const list = pimRows<AddressBook>(await pimRead("AddressBook/get", { ids }), ids);
+  if (list.some(row => typeof row.name !== "string")) throw new Error("JMAP error: invalid address book");
+  return list;
 }
 
 export async function addressBookSet(
@@ -1202,41 +1278,28 @@ export async function contactQuery(
   position: number | undefined,
   limit: number | undefined,
   signal?: AbortSignal,
-): Promise<{ ids: string[]; total?: number; position?: number }> {
-  const args: Record<string, unknown> = { accountId, filter };
-  if (sort !== undefined) args.sort = sort;
-  if (position !== undefined) args.position = position;
-  if (limit !== undefined) args.limit = limit;
-  const data = await jmapCall(
-    [["ContactCard/query", args, "0"]],
-    undefined,
-    signal,
-  );
-  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
-  return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
+  expectedAccount?: string,
+): Promise<{ ids: string[]; total?: number; position?: number; accountId?: string; state?: string }> {
+  const body = await pimRead("ContactCard/query", { filter, sort, position, limit }, signal, expectedAccount);
+  const ids = pimIds(body.ids, limit ?? 50);
+  const { total, state, accountId } = body;
+  if (!validPimId(accountId) || !validPimId(state) || typeof total !== "number" ||
+      !Number.isSafeInteger(total) || total < 0 || total > 2_147_483_647 ||
+      body.position !== (position ?? 0)) {
+    throw new Error("JMAP error: invalid contact page");
+  }
+  return { ids, total, position: position ?? 0, accountId, state };
 }
 
 export async function contactGet(
   ids: string[],
   properties?: string[],
   signal?: AbortSignal,
+  snapshot?: { accountId: string; state: string },
 ): Promise<ContactCard[]> {
-  const args: {
-    accountId: string | null;
-    ids: string[];
-    properties?: string[];
-  } = {
-    accountId,
-    ids,
-  };
-  if (properties) args.properties = properties;
-  const data = await jmapCall(
-    [["ContactCard/get", args, "0"]],
-    undefined,
-    signal,
-  );
-  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
-  return (resp.list as ContactCard[]) ?? [];
+  const body = await pimRead("ContactCard/get", { ids, properties }, signal, snapshot?.accountId);
+  if (snapshot && body.state !== snapshot.state) throw new Error("JMAP error: contacts changed during retrieval");
+  return pimRows<ContactCard>(body, ids);
 }
 
 export async function contactSet(
@@ -1244,24 +1307,26 @@ export async function contactSet(
   update: Record<string, Partial<ContactCard>> | null,
   destroy: string[] | null,
 ): Promise<JmapMethodResponse> {
+  // A write belongs to the already discovered mailbox. Never rediscover a
+  // target on behalf of an expired editor.
+  const generation = authGeneration;
+  const username = session?.username;
   const args: {
-    accountId: string | null;
+    accountId: string;
     create?: Record<string, Partial<ContactCard>>;
     update?: Record<string, Partial<ContactCard>>;
     destroy?: string[];
-  } = { accountId };
+  } = { accountId: personalPimAccount("contacts") };
   if (create) args.create = create;
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
-  const data = await jmapCall([["ContactCard/set", args, "0"]]);
-  if (destroy?.length) {
-    const receipt = contactResult(data, "ContactCard/set");
-    if (receipt.accountId !== undefined && receipt.accountId !== args.accountId) {
-      throw new Error("Unconfirmed contact deletion");
-    }
-    return receipt;
+  const current = () => generation === authGeneration && username === session?.username && args.accountId === accountId;
+  const data = await jmapCall([["ContactCard/set", args, "0"]], undefined, undefined, current);
+  const receipt = contactResult(data, "ContactCard/set");
+  if (!current() || receipt.accountId !== args.accountId) {
+    throw new Error("Unconfirmed contact change");
   }
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  return receipt;
 }
 
 export async function galSearch(
@@ -1269,15 +1334,22 @@ export async function galSearch(
   limit = 50,
   signal?: AbortSignal,
 ): Promise<ContactCard[]> {
-  const data = await jmapCall(
-    [["ContactCard/galSearch", { accountId, text, limit }, "0"]],
-    undefined,
-    signal,
-  );
-  return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
-      .list as ContactCard[]) ?? []
-  );
+  const body = await pimRead("ContactCard/galSearch", { text, limit }, signal);
+  const cards = pimRows<ContactCard>(body, undefined, limit);
+  for (const card of cards) {
+    if (card.addresses !== undefined) checkedDirectoryAddresses(card.addresses);
+    if ((card.phone != null && typeof card.phone !== "string") ||
+        (card.email != null && typeof card.email !== "string") ||
+        (card.displayName != null && typeof card.displayName !== "string") ||
+        (card.emails != null && (!Array.isArray(card.emails) ||
+          card.emails.some(entry => typeof entry?.address !== "string"))) ||
+        (card.phones != null && (!Array.isArray(card.phones) ||
+          card.phones.some(entry => typeof entry?.number !== "string"))) ||
+        (!card.email?.trim() && !card.addresses?.length && !card.emails?.length)) {
+      throw new Error("JMAP error: malformed directory card");
+    }
+  }
+  return cards;
 }
 
 const MAX_DIRECTORY_SEARCH_TEXT = 200;

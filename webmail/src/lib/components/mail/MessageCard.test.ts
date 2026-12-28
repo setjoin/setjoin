@@ -439,6 +439,10 @@ describe('MessageCard concurrent vCard import with empty address-book cache', ()
 					const u =
 						typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 					if (u.startsWith('/api/settings/trusted-senders')) return json([]);
+					if (u === '/.well-known/jmap') return json({
+						accounts: { '71': { isPersonal: true } },
+						primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' }
+					});
 					if (u.startsWith('/jmap/download/')) {
 						return new Response('BEGIN:VCARD\nVERSION:3.0\nFN:Sample\nEND:VCARD', {
 							status: 200,
@@ -456,7 +460,7 @@ describe('MessageCard concurrent vCard import with empty address-book cache', ()
 							await new Promise<void>((res) => resolvers.push(res));
 							return json({
 								methodResponses: [
-									[c[0], { list: [{ id: 'ab-1', name: 'Personal', isDefault: true }] }, c[2]],
+									[c[0], { accountId: '71', list: [{ id: 'ab-1', name: 'Personal', isDefault: true }] }, c[2]],
 								],
 							});
 						}

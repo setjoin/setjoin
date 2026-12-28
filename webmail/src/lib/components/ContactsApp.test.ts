@@ -712,8 +712,26 @@ describe('ContactsApp', () => {
 
 		beforeEach(() => {
 			localStorage.setItem('directoryMode', 'false');
+			addressBooks.set([{ id: 'ab1', name: 'Personal' }]);
+			selectedAddressBookId.set('ab1');
 			isGAL.set(true);
 			galResults.set([galPerson]);
+		});
+
+		it.each(['book', 'result'])('refuses an import when the original %s has been replaced', async change => {
+			render(ContactsApp);
+			await fireEvent.click(await screen.findByText('Alice Smith'));
+			if (change === 'book') {
+				addressBooks.set([{ id: 'ab2', name: 'Replacement' }]);
+				selectedAddressBookId.set('ab2');
+			} else {
+				galResults.set([{ ...galPerson, displayName: 'Refreshed card' }]);
+			}
+			await tick();
+			const dialog = within(screen.getByRole('dialog'));
+			await fireEvent.click(dialog.getByRole('button', { name: 'Add to Contacts' }));
+			expect(dialog.getByRole('alert')).toHaveTextContent('These details have changed');
+			expect(createContact).not.toHaveBeenCalled();
 		});
 
 		it('shows the primary address plus a "+N more" indicator in the list card', async () => {
