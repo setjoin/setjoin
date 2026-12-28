@@ -94,6 +94,7 @@ pub mod transport_sender_rewrite_pin_guard;
 pub mod transport_subject_prefix_cap_guard;
 pub mod transport_subject_prepend_cap_guard;
 pub mod transport_tls_route_pin_guard;
+pub mod triage_hygiene;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal};

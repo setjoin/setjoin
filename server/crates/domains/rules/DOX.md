@@ -104,12 +104,13 @@ within 30 days. Any open, read, reply, Safe Sender, contact, VIP or matching
 opt-out excludes the group. Supply complete history, deliveries and dismissals
 with lowercase ASCII sender and list keys. Each collection allows 4,096 rows.
 
-The [SR4 Stage A planner](src/hygiene/review.rs) (#768) binds offers to the
-tenant, owner, mailbox, revision and evaluation time. Both triage and cleanup
-archive rules require a zero-HURT preview. Confirmation consumes the offer
-and returns only a plan. Bundle and opt-out need no preview. Unsubscribe
-requires caller-verified RFC 8058 evidence for a recent group member.
-The [unit tests](src/hygiene/tests.rs) cover bounds, replay and scope changes.
+[SR4](src/triage_hygiene.rs) (#768) checks the direct owner and binds evidence
+to tenant, user, mailbox, revision and time. Engagement on ordinary mail
+also excludes that sender's lists. Reload dismissal keys across revisions.
+The [planner](src/hygiene/review.rs) requires zero HURT for rules and verified
+RFC 8058 evidence for unsubscribe. Bundle and dismissal need no replay.
+Confirmation rechecks authorization generation and dismissals, consumes
+the offer and returns only a plan.
 
 ## Mail merge dispatch
 
