@@ -41,7 +41,7 @@ async function completeDraft() {
 
 describe('VendorBillsPanel', () => {
 	it('renders nothing by default and clears edits when the gate closes', async () => {
-		const { container, rerender } = render(VendorBillsPanel, { access, context });
+		const { container, rerender } = render(VendorBillsPanel, { props: { access, context } });
 		expect(container.childElementCount).toBe(0);
 		expect(container.textContent).toBe('');
 		await rerender({ enabled: true, context });
@@ -54,7 +54,7 @@ describe('VendorBillsPanel', () => {
 	});
 
 	it('keeps the live region in place as duplicate numbers block and release the preview', async () => {
-		render(VendorBillsPanel, { enabled: true, access, context });
+		render(VendorBillsPanel, { props: { enabled: true, access, context } });
 		const status = screen.getByRole('status');
 		const button = screen.getByRole('button', { name: 'Preview voucher link' });
 		expect(status).toHaveAttribute('aria-live', 'polite');
@@ -86,7 +86,7 @@ describe('VendorBillsPanel', () => {
 	});
 
 	it.each(['0.001', '1,230'])('blocks excess EUR precision for %s and accepts an exact correction', async amount => {
-		render(VendorBillsPanel, { enabled: true, access, context });
+		render(VendorBillsPanel, { props: { enabled: true, access, context } });
 		await completeDraft();
 		const input = screen.getByLabelText('Amount (EUR)');
 		const button = screen.getByRole('button', { name: 'Preview voucher link' });
@@ -102,7 +102,7 @@ describe('VendorBillsPanel', () => {
 	});
 
 	it('offers only bills as debit note originals and rechecks a refreshed number index', async () => {
-		const { rerender } = render(VendorBillsPanel, { enabled: true, access, context });
+		const { rerender } = render(VendorBillsPanel, { props: { enabled: true, access, context } });
 		await completeDraft();
 		await fireEvent.change(screen.getByLabelText('Document type'), { target: { value: 'debitNote' } });
 		const original = screen.getByLabelText('Original vendor bill');
@@ -124,7 +124,7 @@ describe('VendorBillsPanel', () => {
 	});
 
 	it('switches languages in place, including errors and the UTC calendar day', async () => {
-		render(VendorBillsPanel, { enabled: true, access, context });
+		render(VendorBillsPanel, { props: { enabled: true, access, context } });
 		const panel = screen.getByRole('region', { name: 'Vendor bills and debit notes' });
 		const status = screen.getByRole('status');
 		expect(panel).toHaveAttribute('lang', 'en');
@@ -156,7 +156,7 @@ describe('VendorBillsPanel', () => {
 	});
 
 	it('discards edits on a direct identity switch within the same company and voucher version', async () => {
-		const { rerender } = render(VendorBillsPanel, { enabled: true, access, context });
+		const { rerender } = render(VendorBillsPanel, { props: { enabled: true, access, context } });
 		await completeDraft();
 		await fireEvent.change(screen.getByLabelText('Document type'), { target: { value: 'debitNote' } });
 		await fireEvent.change(screen.getByLabelText('Original vendor bill'), { target: { value: 'INV-10' } });
@@ -178,7 +178,7 @@ describe('VendorBillsPanel', () => {
 		{ reason: 'another identity', grant: { ...access, identityId: 'U2' } },
 		{ reason: 'no live access', grant: null },
 	])('shows only an opaque tombstone for a retained snapshot with $reason', async ({ grant }) => {
-		const { rerender, container } = render(VendorBillsPanel, { enabled: true, access, context });
+		const { rerender, container } = render(VendorBillsPanel, { props: { enabled: true, access, context } });
 		await completeDraft();
 		await fireEvent.click(screen.getByRole('button'));
 		expect(screen.getByText('INV-12')).toBeVisible();
@@ -194,7 +194,7 @@ describe('VendorBillsPanel', () => {
 	});
 
 	it('withdraws all metadata and actions when access or the digest is lost', async () => {
-		const { rerender, container } = render(VendorBillsPanel, { enabled: true, access, context });
+		const { rerender, container } = render(VendorBillsPanel, { props: { enabled: true, access, context } });
 		await completeDraft();
 		await fireEvent.click(screen.getByRole('button'));
 		const status = screen.getByRole('status');
@@ -215,7 +215,7 @@ describe('VendorBillsPanel', () => {
 		{ companyId: 'C2' }, { vendorId: 'V2' }, { voucher: { ...voucher, id: 83 } },
 		{ voucher: { ...voucher, sha256: 'b'.repeat(64) } },
 	])('never carries a preview to a changed scope or version %j', async change => {
-		const { rerender } = render(VendorBillsPanel, { enabled: true, access, context });
+		const { rerender } = render(VendorBillsPanel, { props: { enabled: true, access, context } });
 		await completeDraft();
 		await fireEvent.click(screen.getByRole('button'));
 		const next = { ...context, ...change };
