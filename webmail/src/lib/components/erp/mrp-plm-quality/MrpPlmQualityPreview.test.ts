@@ -208,7 +208,7 @@ describe('MrpPlmQualityPreview', () => {
 
 	it('starts over for another reviewer and hides records without a valid reviewer', async () => {
 		const { container, rerender } = render(MrpPlmQualityPreview, {
-			enabled: true, context: sampleContext, order: sampleOrder
+			props: { enabled: true, context: sampleContext, order: sampleOrder }
 		});
 		await clearChecks();
 		await rerender({ context: { ...sampleContext, reviewerId: 'second-reviewer' } });
@@ -223,7 +223,7 @@ describe('MrpPlmQualityPreview', () => {
 		const companyId = 'second-works';
 		const onPreview = vi.fn();
 		const { rerender } = render(MrpPlmQualityPreview, {
-			enabled: true, context: sampleContext, order: sampleOrder, onPreview
+			props: { enabled: true, context: sampleContext, order: sampleOrder, onPreview }
 		});
 		await clearChecks();
 		await fireEvent.click(screen.getByRole('button', { name: copy.en.action }));
@@ -248,7 +248,7 @@ describe('MrpPlmQualityPreview', () => {
 
 	it('removes all record details on access loss and never reuses the previous approval', async () => {
 		const { container, rerender } = render(MrpPlmQualityPreview, {
-			enabled: true, context: sampleContext, order: sampleOrder
+			props: { enabled: true, context: sampleContext, order: sampleOrder }
 		});
 		await clearChecks();
 		await rerender({ context: { ...sampleContext, canReview: false } });
