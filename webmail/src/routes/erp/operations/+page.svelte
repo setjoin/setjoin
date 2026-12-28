@@ -2,30 +2,139 @@
 
 <script lang="ts">
 	import type { ComponentProps } from 'svelte';
+	import {
+		V033ProblemError, type createV033OpsCnClient, type SubscriptionTransitionRequest
+	} from '$lib/api/erp/v033OpsCn';
 	import HelpdeskFieldService from '$lib/components/erp/helpdesk-field-service/HelpdeskFieldService.svelte';
 	import SubscriptionPreview from '$lib/components/erp/subscriptions/SubscriptionPreview.svelte';
+	import {
+		dunningHold, validateSubscription, type SubscriptionSnapshot, type SubscriptionTombstone
+	} from '$lib/components/erp/subscriptions/subscription';
 	import SuiteBindingsPanel from '$lib/components/erp/suite-bindings/SuiteBindingsPanel.svelte';
+	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 
-	type OperationsData = { enabled?: boolean }
+	type OperationsData = {
+		enabled?: boolean;
+		liveClient?: Pick<ReturnType<typeof createV033OpsCnClient>, 'subscriptionTransition'>;
+		subscription?: (SubscriptionSnapshot & { subId?: string }) | SubscriptionTombstone | null;
+	}
 		& Pick<ComponentProps<typeof SuiteBindingsPanel>, 'record' | 'references'>
-		& Pick<ComponentProps<typeof SubscriptionPreview>, 'scope' | 'subscription'>
+		& Pick<ComponentProps<typeof SubscriptionPreview>, 'scope'>
 		& Pick<ComponentProps<typeof HelpdeskFieldService>, 'scopeKey' | 'snapshot'>;
 
 	let { data = { enabled: false } }: { data?: OperationsData } = $props();
-	const title = $derived({
-		en: 'ERP operations',
-		zh: 'ERP 运营',
-		de: 'ERP-Vorgänge'
+	const labels = $derived({
+		en: {
+			title: 'ERP operations', live: 'Live subscription', pause: 'Pause subscription',
+			resume: 'Resume subscription', pending: 'Updating subscription…',
+			success: 'Subscription updated.', error: 'Could not confirm the change. Check the subscription before retrying.',
+			stale: 'Live changes are unavailable. Check the company and subscription access.'
+		},
+		zh: {
+			title: 'ERP 运营', live: '在线订阅', pause: '暂停订阅', resume: '恢复订阅',
+			pending: '正在更新订阅…', success: '订阅已更新。', error: '无法确认更改。请先检查订阅状态再重试。',
+			stale: '当前无法更改订阅。请检查公司和订阅访问权限。'
+		},
+		de: {
+			title: 'ERP-Vorgänge', live: 'Live-Abonnement', pause: 'Abonnement pausieren',
+			resume: 'Abonnement fortsetzen', pending: 'Abonnement wird aktualisiert…',
+			success: 'Abonnement aktualisiert.', error: 'Änderung unbestätigt. Prüfen Sie das Abonnement vor einem erneuten Versuch.',
+			stale: 'Änderungen sind nicht verfügbar. Prüfen Sie das Unternehmen und die Zugriffsrechte.'
+		}
 	}[$locale]);
+
+	function ownValue<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
+		const desc = source == null ? undefined : Object.getOwnPropertyDescriptor(source, key);
+		return desc && 'value' in desc ? desc.value : undefined;
+	}
+
+	// Admit only explicit host data. Neither the gate nor the previews should run getters.
+	const host = $derived(ownValue(data, 'enabled') === true ? {
+		liveClient: ownValue(data, 'liveClient'),
+		scope: ownValue(data, 'scope'),
+		subscription: ownValue(data, 'subscription'),
+		record: ownValue(data, 'record'),
+		references: ownValue(data, 'references'),
+		scopeKey: ownValue(data, 'scopeKey'),
+		snapshot: ownValue(data, 'snapshot')
+	} : null);
+
+	// Only a host-supplied row can identify a live target. Preview events stay local.
+	const subscriptionTransition = $derived(ownValue(host?.liveClient, 'subscriptionTransition'));
+	const request = $derived.by((): SubscriptionTransitionRequest | null => {
+		if (!host || !subscriptionTransition) return null;
+		const { scope, subscription, record } = host;
+		if (!scope || !subscription || subscription.revoked) return null;
+		const subId = ownValue(subscription, 'subId');
+		if (!subId) return null;
+		if (record && (record.access !== 'granted' || record.tenantId !== scope.tenantId ||
+			record.companyId !== scope.companyId)) return null;
+		const row = validateSubscription(scope, subscription);
+		if (!row || row === 'revoked' || dunningHold(row) ||
+			(row.status !== 'active' && row.status !== 'paused')) return null;
+		return {
+			tenantId: scope.tenantId, companyId: scope.companyId, subId,
+			state: row.status === 'active' ? 'paused' : 'active'
+		};
+	});
+
+	// An equivalent refresh must keep the submit lock. A restored grant gets a fresh signal.
+	const context = $derived(request && JSON.stringify([host?.scope?.identityId, host?.scopeKey, request]));
+	let status = $state<'idle' | 'pending' | 'success' | 'error' | 'stale'>('idle');
+	let controller: AbortController | undefined;
+	$effect.pre(() => {
+		status = 'idle';
+		const current = subscriptionTransition && context ? new AbortController() : undefined;
+		controller = current;
+		return () => current?.abort();
+	});
+
+	async function updateSubscription() {
+		const send = subscriptionTransition;
+		if (!send || !request || !controller || (status !== 'idle' && status !== 'error')) return;
+		const key = context;
+		const { signal } = controller;
+		const stillCurrent = () => !signal.aborted && send === subscriptionTransition && key === context;
+		status = 'pending';
+		try {
+			const result = await send.call(host?.liveClient, request, { enabled: true, signal, stillCurrent });
+			if (stillCurrent()) status = result === null ? 'success' : 'error';
+		} catch (error) {
+			if (!stillCurrent()) return;
+			// The transport can reject before the V033 client receives a problem response.
+			const failure = error instanceof V033ProblemError ? error.problem : error;
+			const httpStatus = failure && typeof failure === 'object' && 'status' in failure
+				? ownValue(failure, 'status') : undefined;
+			status = httpStatus === 401 || httpStatus === 403 ? 'stale' : 'error';
+		}
+	}
 </script>
 
-{#if data?.enabled === true}
+{#if host}
 	<div class="operations" lang={$locale}>
-		<h1>{title}</h1>
-		<SuiteBindingsPanel enabled record={data.record} references={data.references} />
-		<SubscriptionPreview enabled scope={data.scope} subscription={data.subscription} />
-		<HelpdeskFieldService enabled scopeKey={data.scopeKey} snapshot={data.snapshot} />
+		<h1>{labels.title}</h1>
+		{#if host.liveClient && (!request || status === 'stale')}
+			<p role="status">{labels.stale}</p>
+		{:else}
+			<SuiteBindingsPanel enabled record={host.record} references={host.references} />
+			{#if request}
+				<Card title={labels.live + ' · ' + request.subId}>
+					<Button disabled={status === 'pending' || status === 'success'}
+						onclick={() => void updateSubscription()}>
+						{request.state === 'paused' ? labels.pause : labels.resume}
+					</Button>
+					{#if status === 'error'}
+						<p role="alert">{labels.error}</p>
+					{:else if status === 'pending' || status === 'success'}
+						<p role="status">{labels[status]}</p>
+					{/if}
+				</Card>
+			{:else}
+				<SubscriptionPreview enabled scope={host.scope} subscription={host.subscription} />
+			{/if}
+			<HelpdeskFieldService enabled scopeKey={host.scopeKey} snapshot={host.snapshot} />
+		{/if}
 	</div>
 {/if}
 
