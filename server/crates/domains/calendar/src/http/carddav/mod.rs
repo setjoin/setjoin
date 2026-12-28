@@ -1,5 +1,6 @@
 //! CardDAV HTTP compatibility layer (#427, #684).
 pub mod gal;
+mod query;
 pub mod report;
 pub mod write;
 pub mod xml;

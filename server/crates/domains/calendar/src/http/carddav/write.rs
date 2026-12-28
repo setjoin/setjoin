@@ -88,8 +88,23 @@ fn acknowledged(result: &Value, kind: Operation, contact: i64) -> Result<i64, Wr
 }
 
 fn payload(vc: &contacts_vcard::VCard, book: i64) -> Value {
-    let parts = vc.n.split(';').collect::<Vec<_>>();
-    let mut value = json!({"addressbookId":book,"uid":vc.uid,"displayName":vc.fn_,"firstName":if vc.n.is_empty(){""}else{parts.get(1).copied().unwrap_or("")},"lastName":if vc.n.is_empty(){""}else{parts[0]},"company":vc.org,"jobTitle":vc.title,"department":vc.role,"notes":vc.note,"emails":vc.emails.iter().map(|e|json!({"type":e.kind,"address":e.value})).collect::<Vec<_>>(),"phones":vc.phones.iter().map(|e|json!({"type":e.kind,"number":e.value})).collect::<Vec<_>>(),"addresses":vc.addresses.iter().map(|a|json!({"type":a.kind,"street":a.street,"city":a.city,"region":a.region,"code":a.code,"country":a.country})).collect::<Vec<_>>(),"urls":vc.urls.iter().map(|e|json!({"type":e.kind,"url":e.value})).collect::<Vec<_>>(),"categories":vc.categories});
+    let (family, given) = contacts_vcard::name_parts(&vc.n);
+    let mut value = json!({
+        "addressbookId": book,
+        "uid": vc.uid,
+        "displayName": vc.fn_,
+        "firstName": given,
+        "lastName": family,
+        "company": vc.org,
+        "jobTitle": vc.title,
+        "department": vc.role,
+        "notes": vc.note,
+        "emails": vc.emails.iter().map(|e|json!({"type":e.kind,"address":e.value})).collect::<Vec<_>>(),
+        "phones": vc.phones.iter().map(|e|json!({"type":e.kind,"number":e.value})).collect::<Vec<_>>(),
+        "addresses": vc.addresses,
+        "urls": vc.urls.iter().map(|e|json!({"type":e.kind,"url":e.value})).collect::<Vec<_>>(),
+        "categories": vc.categories
+    });
     if let Some(day) = &vc.birthday {
         value["birthday"] = json!(day);
     }

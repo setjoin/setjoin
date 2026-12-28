@@ -121,19 +121,37 @@ pub async fn list_contacts(
     rows.iter().map(contact).collect()
 }
 
-pub async fn search_contacts(
+/// Personal address-book conditions compiled by the REPORT handler. Only
+/// property values become operands, never serialized JSON or type labels.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct PropertyFilter<'a> {
+    pub property: String,
+    pub mode: &'a str,
+    pub needle: &'a str,
+    pub negate: bool,
+    pub mapping: &'static str,
+}
+
+#[derive(Debug)]
+pub(crate) struct ContactSearch<'a> {
+    pub filters: Vec<PropertyFilter<'a>>,
+    pub all: bool,
+    pub limit: i64,
+}
+
+pub(crate) async fn search_contacts(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
     book: i64,
-    text: &str,
+    search: &ContactSearch<'_>,
 ) -> Result<Vec<Contact>, StatementFailure> {
     let uid = user.user().get();
-    let pattern = format!("%{text}%");
+    let filters = serde_json::to_string(&search.filters).map_err(|_| crate::invalid())?;
     let rows = tx_factory
         .run_user_read_contract(
             user,
             &crate::sql::CARDDAV_SEARCH_CONTACTS,
-            &[&uid, &book, &text, &pattern],
+            &[&uid, &book, &filters, &search.all, &search.limit],
         )
         .await?;
     rows.iter().map(contact).collect()

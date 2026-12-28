@@ -389,7 +389,11 @@ pub fn row_to_vcard(
     };
     let mut vc = VCard {
         fn_: fn_.clone(),
-        n: format!("{last};{first};;;"),
+        n: format!(
+            "{};{};;;",
+            super::contacts_vcard::escape(&last),
+            super::contacts_vcard::escape(&first)
+        ),
         org: cell(row, m.company),
         title: cell(row, m.job_title),
         note: cell(row, m.notes),
@@ -489,6 +493,15 @@ mod tests {
             ],
         );
         assert_eq!(out, "a b,\" lead\",\"q\"\"x\",,\"\\.\",\"c,d\"\n");
+    }
+
+    #[test]
+    fn mapped_names_are_independent_vcard_components() {
+        let headers = ["First Name".to_owned(), "Last Name".to_owned()];
+        let row = ["Jo;Ann".to_owned(), r"Family\n,One".to_owned()];
+        let card = row_to_vcard(&detect_mapping(&headers), &row, 1, &str::to_owned);
+        assert_eq!(super::super::contacts_vcard::first_name(&card.n), row[0]);
+        assert_eq!(super::super::contacts_vcard::last_name(&card.n), row[1]);
     }
 
     #[test]

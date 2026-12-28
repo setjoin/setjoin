@@ -11,10 +11,13 @@ pub struct Value {
     pub value: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Address {
+    #[serde(rename = "type")]
     pub kind: String,
+    #[serde(rename = "pobox")]
     pub po_box: String,
+    #[serde(rename = "extaddr")]
     pub ext: String,
     pub street: String,
     pub city: String,
@@ -27,6 +30,7 @@ pub struct Address {
 pub struct VCard {
     pub uid: String,
     pub fn_: String,
+    /// Structured N stays escaped until the family and given names are separated.
     pub n: String,
     pub org: String,
     pub title: String,
@@ -45,11 +49,40 @@ pub struct VCard {
 }
 
 pub fn unescape(s: &str) -> String {
-    s.replace("\\n", "\n")
-        .replace("\\r", "\r")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'N') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(ch @ ('\\' | ',' | ';')) => out.push(ch),
+            other => {
+                out.push('\\');
+                out.extend(other);
+            }
+        }
+    }
+    out
+}
+
+/// A pair of backslashes encodes one literal slash. Only an odd run
+/// immediately before a separator quotes that separator.
+fn components(value: &str, separator: char) -> impl Iterator<Item = String> + '_ {
+    let mut quoted = false;
+    value
+        .split(move |ch| {
+            if quoted {
+                quoted = false;
+                return false;
+            }
+            quoted = ch == '\\';
+            ch == separator
+        })
+        .map(unescape)
 }
 
 pub fn escape(s: &str) -> String {
@@ -67,10 +100,10 @@ fn upper(s: &str) -> String {
 fn unfold(data: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in data.split('\n') {
-        let line = line.trim_end_matches('\r');
-        if line.starts_with([' ', '\t']) {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(continuation) = line.strip_prefix([' ', '\t']) {
             if let Some(last) = out.last_mut() {
-                last.push_str(line.trim_start_matches([' ', '\t']));
+                last.push_str(continuation);
             }
         } else {
             out.push(line.to_owned());
@@ -102,25 +135,27 @@ fn param_value(line: &str) -> Option<Value> {
     })
 }
 
-fn address(line: &str) -> Option<Address> {
-    let end = line.find(':')?;
-    let mut kind = param_type(&line[..end]);
+fn address(line: &str) -> Result<Address, String> {
+    let (property, value) = line.split_once(':').ok_or("missing ADR value")?;
+    let mut kind = param_type(property);
     if kind.is_empty() {
         kind = "other".into();
     }
-    let value = unescape(&line[end + 1..]);
-    let parts: Vec<&str> = value.split(';').collect();
-    let at = |i: usize| parts.get(i).copied().unwrap_or("").to_owned();
-    Some(Address {
+    let mut parts = components(value, ';');
+    let address = Address {
         kind,
-        po_box: at(0),
-        ext: at(1),
-        street: at(2),
-        city: at(3),
-        region: at(4),
-        code: at(5),
-        country: at(6),
-    })
+        po_box: parts.next().unwrap_or_default(),
+        ext: parts.next().unwrap_or_default(),
+        street: parts.next().unwrap_or_default(),
+        city: parts.next().unwrap_or_default(),
+        region: parts.next().unwrap_or_default(),
+        code: parts.next().unwrap_or_default(),
+        country: parts.next().unwrap_or_default(),
+    };
+    if parts.next().is_some() {
+        return Err("too many ADR components".into());
+    }
+    Ok(address)
 }
 
 /// Go's `time.Parse("20060102", s)` rendered `YYYY-MM-DD`.
@@ -142,7 +177,7 @@ fn day(s: &str) -> Option<String> {
 pub fn parse(data: &str) -> Result<VCard, String> {
     let mut vc = VCard::default();
     for line in unfold(data) {
-        let line = line.trim();
+        let line = line.as_str();
         let up = upper(line);
         if up == "BEGIN:VCARD" || up == "END:VCARD" {
             continue;
@@ -153,7 +188,7 @@ pub fn parse(data: &str) -> Result<VCard, String> {
         } else if up.starts_with("FN:") {
             vc.fn_ = unescape(after_colon());
         } else if up.starts_with("N:") {
-            vc.n = unescape(after_colon());
+            vc.n = after_colon().to_owned();
         } else if up.starts_with("ORG:") {
             vc.org = unescape(after_colon());
         } else if up.starts_with("TITLE:") {
@@ -187,22 +222,16 @@ pub fn parse(data: &str) -> Result<VCard, String> {
             if let Some(v) = param_value(line) {
                 vc.phones.push(v);
             }
-        } else if up.starts_with("ADR") {
-            if let Some(a) = address(line) {
-                vc.addresses.push(a);
-            }
+        } else if up.starts_with("ADR:") || up.starts_with("ADR;") {
+            vc.addresses.push(address(line)?);
         } else if up.starts_with("URL") {
             if let Some(v) = param_value(line) {
                 vc.urls.push(v);
             }
         }
-        if up.starts_with("CATEGORIES:") {
-            vc.categories = unescape(after_colon())
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-                .collect();
+        if up.starts_with("CATEGORIES:") || up.starts_with("CATEGORIES;") {
+            let (_, value) = line.split_once(':').ok_or("missing CATEGORIES value")?;
+            vc.categories.extend(components(value, ','));
         } else if up.starts_with("PHOTO") && line.contains("/blobs/") {
             let parts = line.split("/blobs/").collect::<Vec<_>>();
             if parts.len() == 2 {
@@ -212,12 +241,8 @@ pub fn parse(data: &str) -> Result<VCard, String> {
         // The importer intentionally does not store these three CardDAV fields.
     }
     if vc.fn_.is_empty() && !vc.n.is_empty() {
-        let parts: Vec<&str> = vc.n.split(';').collect();
-        vc.fn_ = if parts.len() >= 2 {
-            format!("{} {}", parts[1], parts[0]).trim().to_owned()
-        } else {
-            parts[0].trim().to_owned()
-        };
+        let (family, given) = name_parts(&vc.n);
+        vc.fn_ = format!("{given} {family}").trim().to_owned();
     }
     if vc.uid.is_empty() {
         return Err("missing UID".into());
@@ -231,15 +256,15 @@ pub fn split(data: &str) -> Vec<String> {
     let mut current = String::new();
     let mut depth = 0i32;
     for line in data.split_inclusive('\n') {
-        let up = upper(line.trim());
-        if up.starts_with("BEGIN:VCARD") {
+        let up = upper(line.trim_end_matches(['\r', '\n']));
+        if up == "BEGIN:VCARD" {
             current.clear();
             depth += 1;
         }
         if depth > 0 {
             current.push_str(line);
         }
-        if up.starts_with("END:VCARD") {
+        if up == "END:VCARD" {
             if !current.is_empty() {
                 blocks.push(current.clone());
             }
@@ -266,42 +291,31 @@ pub fn values_json(values: &[Value], key: &str) -> String {
 }
 
 pub fn addresses_json(values: &[Address]) -> String {
-    let items: Vec<String> = values
-        .iter()
-        .map(|a| {
-            format!(
-                "{{\"type\":{},\"street\":{},\"city\":{},\"region\":{},\"code\":{},\"country\":{}}}",
-                json_string(&a.kind),
-                json_string(&a.street),
-                json_string(&a.city),
-                json_string(&a.region),
-                json_string(&a.code),
-                json_string(&a.country)
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(","))
+    serde_json::json!(values).to_string()
 }
 
 use setjoin_http_wire::json_string;
 
-/// Go's `parseFirstName`: the Given part of `Family;Given;..`, trimmed.
+pub(super) fn name_parts(n: &str) -> (String, String) {
+    let mut parts = components(n, ';');
+    (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    )
+}
+
 pub fn first_name(n: &str) -> String {
-    let parts: Vec<&str> = n.splitn(3, ';').collect();
-    if parts.len() >= 2 {
-        return parts[1].trim().to_owned();
-    }
-    String::new()
+    name_parts(n).1.trim().to_owned()
 }
 
 pub fn last_name(n: &str) -> String {
-    n.split(';').next().unwrap_or("").trim().to_owned()
+    name_parts(n).0.trim().to_owned()
 }
 
 // ---- export ----
 
 /// Go's JSON decoding of a jsonb array into `[]T` where `T` has the given string
-/// fields (matched case-insensitively, other keys ignored). `None` is Go's
+/// fields (exact names only, other keys ignored). `None` is Go's
 /// scan error.
 pub fn decode_objects(text: &str, fields: &[&str]) -> Option<Vec<Vec<String>>> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -429,20 +443,21 @@ pub fn render(c: &crate::contacts::ContactRow) -> Option<String> {
     }
     for a in &addresses {
         let code = if !a[6].is_empty() { &a[6] } else { &a[7] };
-        let adr = format!(
-            "{};{};{};{};{};{};{}",
-            a[1], a[2], a[3], a[4], a[5], code, a[8]
-        );
-        line2(&mut b, format!("ADR;TYPE={}:{}", a[0], escape(&adr)));
+        let adr = [&a[1], &a[2], &a[3], &a[4], &a[5], code, &a[8]]
+            .map(|field| crate::ical_wire::escape_text(field))
+            .join(";");
+        line2(&mut b, format!("ADR;TYPE={}:{}", a[0], adr));
     }
     for (kind, val) in &urls {
         line2(&mut b, format!("URL;TYPE={kind}:{}", escape(val)));
     }
     if !categories.is_empty() {
-        line2(
-            &mut b,
-            format!("CATEGORIES:{}", escape(&categories.join(","))),
-        );
+        let values = categories
+            .iter()
+            .map(|category| crate::ical_wire::escape_text(category))
+            .collect::<Vec<_>>()
+            .join(",");
+        line2(&mut b, format!("CATEGORIES:{values}"));
     }
     b.push_str(&format!("REV:{}\r\nEND:VCARD\r\n", c.updated_at));
     Some(b)
@@ -531,11 +546,53 @@ mod tests {
         assert!(out.contains("TEL;TYPE=work:+15550100\r\n"), "{out}");
         assert!(out.contains("URL;TYPE=work:https://seed.test\r\n"), "{out}");
         assert!(
-            out.contains("ADR;TYPE=home:\\;\\;1 Main\\;Paris\\;IDF\\;75001\\;FR\r\n"),
+            out.contains("ADR;TYPE=home:;;1 Main;Paris;IDF;75001;FR\r\n"),
             "{out}"
         );
         assert_eq!(out.matches("ROLE:").count(), 1, "ROLE duplicated: {out}");
         assert_eq!(out.matches("NOTE:").count(), 1, "NOTE duplicated: {out}");
+    }
+
+    #[test]
+    fn structured_text_keeps_escaped_separators_and_empty_slots() {
+        let body = concat!(
+            "BEGIN:VCARD\r\nUID:structured\r\nN:Van\\;Dyke;Jo\\,Ann;;;\r\n",
+            "ADR;TYPE=WORK:Box\\\\;Suite\\;3;A\\,B\\\\\\;C;City;;123;\r\n",
+            "ADR:;;;;;;\r\nCATEGORIES:Blue\\,Red,,A\\\\,B\\;C,\r\n",
+            "CATEGORIES;LANGUAGE=en:Blue\\,Red,\\\\n,one\\Ntwo\r\nEND:VCARD\r\n"
+        );
+        let vc = parse(body).unwrap();
+        assert_eq!(vc.fn_, "Jo,Ann Van;Dyke");
+        assert_eq!(first_name(&vc.n), "Jo,Ann");
+        assert_eq!(last_name(&vc.n), "Van;Dyke");
+        assert_eq!(
+            vc.categories,
+            ["Blue,Red", "", "A\\", "B;C", "", "Blue,Red", "\\n", "one\ntwo"]
+        );
+        let addresses: serde_json::Value =
+            serde_json::from_str(&addresses_json(&vc.addresses)).unwrap();
+        assert_eq!(
+            addresses,
+            serde_json::json!([
+                {"type":"work","pobox":"Box\\","extaddr":"Suite;3","street":"A,B\\;C","city":"City","region":"","code":"123","country":""},
+                {"type":"other","pobox":"","extaddr":"","street":"","city":"","region":"","code":"","country":""}
+            ])
+        );
+        assert!(parse("UID:bad\nADR:one;two;three;four;five;six;seven;eight").is_err());
+    }
+
+    #[test]
+    fn unfolding_consumes_only_the_continuation_marker() {
+        let card = "BEGIN:VCARD\r\nUID:folded\r\nNOTE:one\r\n  two\r\n\t\tthree \r\n END:VCARD\r\nEND:VCARD\r\n";
+        assert_eq!(split(card), [card]);
+        assert_eq!(parse(card).unwrap().note, "one two\tthree END:VCARD");
+        let prefix = "x".repeat(64);
+        let folded = escape_line(&format!("CATEGORIES:{prefix}   next,\tlast "));
+        assert_eq!(folded, format!("CATEGORIES:{prefix}\r\n    next,\tlast "));
+        assert_eq!(
+            parse(&format!("UID:u\r\n{folded}\r\n")).unwrap().categories,
+            [format!("{prefix}   next"), "\tlast ".to_owned()]
+        );
     }
 
     #[test]

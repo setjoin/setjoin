@@ -791,15 +791,69 @@ pub const CARDDAV_LIST_CONTACTS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Apply the complete filter to each owned contact before ordering/limiting.
+// Typed arrays use the same canonical-then-legacy preference as vCard GET.
+// Negation inverts the match across the property's values, never its presence.
 pub const CARDDAV_SEARCH_CONTACTS: SqlContract = SqlContract {
     id: "calendar.carddav.search_contacts",
     domain: "calendar",
     sql: concat!(
         "SELECT ",
         contact_columns!(),
-        ",c.id,c.etag,c.addressbook_id FROM contacts c JOIN addressbooks ab ON ab.id=c.addressbook_id JOIN mailboxes mb ON mb.id=ab.mailbox_id WHERE mb.user_id=$1 AND ($2<=0 OR c.addressbook_id=$2) AND ($3='' OR c.display_name ILIKE $4 OR c.emails::text ILIKE $4) ORDER BY c.display_name LIMIT 1000"
+        r#",c.id,c.etag,c.addressbook_id
+        FROM contacts c
+        JOIN addressbooks ab ON ab.id=c.addressbook_id
+        JOIN mailboxes mb ON mb.id=ab.mailbox_id
+        WHERE mb.user_id=$1 AND ($2=0 OR c.addressbook_id=$2)
+          AND ($3='[]' OR (
+            SELECT CASE WHEN $4 THEN bool_and(test.hit) ELSE bool_or(test.hit) END
+            FROM jsonb_to_recordset($3::text::jsonb)
+                AS f(property text, mode text, needle text, negate boolean, mapping text)
+            CROSS JOIN LATERAL (
+                SELECT CASE f.mode
+                    WHEN 'absent' THEN count(*)=0
+                    WHEN 'present' THEN count(*)>0
+                    ELSE count(*)>0 AND f.negate <> bool_or(CASE f.mode
+                        WHEN 'equals' THEN t.haystack=t.needle
+                        WHEN 'contains' THEN strpos(t.haystack,t.needle)>0
+                        WHEN 'starts-with' THEN starts_with(t.haystack,t.needle)
+                        WHEN 'ends-with' THEN right(t.haystack,length(t.needle))=t.needle
+                        ELSE false END)
+                    END AS hit
+                FROM unnest(CASE f.property
+                    WHEN 'FN' THEN ARRAY[c.display_name]
+                    WHEN 'UID' THEN ARRAY[c.vcard_uid]
+                    WHEN 'ORG' THEN ARRAY[nullif(c.company,'')]
+                    WHEN 'TITLE' THEN ARRAY[nullif(c.job_title,'')]
+                    WHEN 'ROLE' THEN ARRAY[nullif(c.department,'')]
+                    WHEN 'NOTE' THEN ARRAY[nullif(c.notes,'')]
+                    WHEN 'CATEGORIES' THEN c.categories
+                    WHEN 'EMAIL' THEN ARRAY(
+                        SELECT coalesce(nullif(item->>'address',''),item->>'value','')
+                        FROM jsonb_array_elements(nullif(c.emails,'null'::jsonb)) item)
+                    WHEN 'TEL' THEN ARRAY(
+                        SELECT coalesce(nullif(item->>'number',''),item->>'value','')
+                        FROM jsonb_array_elements(nullif(c.phones,'null'::jsonb)) item)
+                    WHEN 'URL' THEN ARRAY(
+                        SELECT coalesce(nullif(item->>'url',''),item->>'value','')
+                        FROM jsonb_array_elements(nullif(c.urls,'null'::jsonb)) item)
+                    END) AS v(content)
+                CROSS JOIN LATERAL (
+                    SELECT CASE f.mapping
+                        WHEN 'ascii' THEN lower(v.content COLLATE "C")
+                        WHEN 'octet' THEN v.content
+                        ELSE lower(normalize(v.content)) END AS haystack,
+                        CASE f.mapping
+                        WHEN 'ascii' THEN lower(f.needle COLLATE "C")
+                        WHEN 'octet' THEN f.needle
+                        ELSE lower(normalize(f.needle)) END AS needle
+                ) t
+                WHERE v.content IS NOT NULL
+            ) test
+          ))
+        ORDER BY c.display_name,c.id LIMIT LEAST(1000,$5)"#
     ),
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::BOOL, Type::INT8],
     columns: CARDDAV_CONTACT_COLUMNS,
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -1029,8 +1083,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        CARDDAV_LOCK_BOOKS, CARDDAV_LOCK_CONTACT, DAV_CREATE, DAV_EVENTS, DAV_LOCK_CALENDAR,
-        DAV_LOCK_MAILBOX, DAV_LOCK_VERSION, DAV_UPDATE, DAV_VERIFY_MASTER,
+        CARDDAV_LOCK_BOOKS, CARDDAV_LOCK_CONTACT, CARDDAV_SEARCH_CONTACTS, DAV_CREATE, DAV_EVENTS,
+        DAV_LOCK_CALENDAR, DAV_LOCK_MAILBOX, DAV_LOCK_VERSION, DAV_UPDATE, DAV_VERIFY_MASTER,
     };
     use serde_json::json;
     use tokio_postgres::{Client, Error, Transaction};
@@ -1115,6 +1169,55 @@ mod tests {
             .is_empty());
         let row = tx.query_one(&contact, &[&book, &"card", &user]).await?;
         assert_eq!(row.get::<_, &str>("etag"), "current");
+        tx.rollback().await
+    }
+
+    #[tokio::test]
+    async fn carddav_search_binds_the_actor_even_for_home_queries() -> Result<(), Error> {
+        let Some(mut client) = client("carddav_search").await? else {
+            return Ok(());
+        };
+        let (tx, user, mailbox, _) = fixture(&mut client).await?;
+        let book: i64 = tx
+            .query_one(
+                "INSERT INTO addressbooks (mailbox_id, name) VALUES ($1, 'Scoped') RETURNING id",
+                &[&mailbox],
+            )
+            .await?
+            .get(0);
+        tx.execute(
+            "INSERT INTO contacts (addressbook_id, vcard_uid, display_name) \
+             SELECT id,'scoped-card','Scoped contact' FROM addressbooks WHERE id=$1 AND mailbox_id=$2",
+            &[&book, &mailbox]
+        ).await?;
+        let foreign: i64 = tx
+            .query_one(
+                "SELECT (a->>'user_id')::bigint FROM provision_account( \
+                 'other@dav-' || gen_random_uuid()::text || '.test') a",
+                &[],
+            )
+            .await?
+            .get(0);
+        let query = tx
+            .prepare_typed(CARDDAV_SEARCH_CONTACTS.sql, CARDDAV_SEARCH_CONTACTS.params)
+            .await?;
+        let predicate = json!([{
+            "property":"FN", "mode":"contains", "needle":"scoped", "mapping":"unicode", "negate":false
+        }]).to_string();
+        for scope in [0, book] {
+            for filters in ["[]", predicate.as_str()] {
+                let rows = tx
+                    .query(&query, &[&user, &scope, &filters, &false, &1000_i64])
+                    .await?;
+                assert!(rows
+                    .iter()
+                    .any(|row| row.get::<_, i64>("addressbook_id") == book));
+                let rows = tx
+                    .query(&query, &[&foreign, &scope, &filters, &false, &1000_i64])
+                    .await?;
+                assert!(rows.is_empty());
+            }
+        }
         tx.rollback().await
     }
 

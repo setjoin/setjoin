@@ -914,6 +914,129 @@ mod basic_tests {
         .await
     }
 
+    #[tokio::test]
+    async fn personal_queries_match_scoped_property_values_before_the_limit() -> Result<(), BoxError>
+    {
+        with_fixture(|db, owner, exec, keys, a, _email| async move {
+            let books = owner.query(
+                "INSERT INTO addressbooks(mailbox_id,name) VALUES($1,'Primary'),($1,'Other') RETURNING id",
+                &[&a.mailbox]
+            ).await?;
+            let book: i64 = books[0].get(0);
+            let other: i64 = books[1].get(0);
+            // Same UID and values in another owned book must not match this collection.
+            owner.execute(
+                r#"INSERT INTO contacts(addressbook_id,vcard_uid,display_name,etag,emails,phones,urls,company,categories)
+                   SELECT b.id,f.uid,f.name,'version',f.mail::jsonb,f.phone::jsonb,f.url::jsonb,f.company,f.categories
+                   FROM addressbooks b CROSS JOIN (VALUES
+                     ('a','Alpha','[{"type":"work","address":"Beta@example.test","value":"shadow"},{"address":"second@test"}]',
+                      '[{"number":"+134"}]','[{"url":"https://test/a"}]','A & B',ARRAY['One,Two','Three']),
+                     ('b','Beta@example.test','[{"address":"","value":"legacy%_\\box@test"}]',
+                      '[{"value":"+235"}]','[{"value":"https://test/b"}]','',ARRAY[]::text[]),
+                     ('c','Empty','[]','[]','[]',NULL,ARRAY[]::text[])
+                   ) AS f(uid,name,mail,phone,url,company,categories)
+                   WHERE b.mailbox_id=$1 AND b.id IN ($2,$3)"#,
+                &[&a.mailbox, &book, &other]
+            ).await?;
+            let route = fixture_route(&db, exec, keys, DavBasicAuth::default()).await?;
+            let (addr, server) = spawn_gateway(None, route).await?;
+            let token = format!("Bearer {}", common::recovery_token(a.user));
+            let report = |collection: &str, filter: &str| {
+                let body = format!(
+                    r#"<c:addressbook-query xmlns:c="urn:ietf:params:xml:ns:carddav" xmlns:d="DAV:"><d:prop><d:getetag/></d:prop>{filter}</c:addressbook-query>"#
+                );
+                let request = Request::builder().method("REPORT")
+                    .uri(format!("/carddav/{collection}/"))
+                    .header("host","mail.test").header("origin","http://mail.test")
+                    .header("authorization",&token).body(common::full(body));
+                async move {
+                    let resp = common::send(addr, request?).await;
+                    let status = resp.status().as_u16();
+                    let text = String::from_utf8(common::body_bytes(resp).await.to_vec())?;
+                    Ok::<_, BoxError>((status, text))
+                }
+            };
+            let collection = book.to_string();
+            for (conditions, test, expected) in [
+                (r#"<c:prop-filter name="FN"><c:text-match match-type="equals">BETA@example.test</c:text-match></c:prop-filter>"#, "anyof", "b"),
+                (r#"<c:prop-filter name="email"><c:text-match match-type="starts-with">beta@</c:text-match></c:prop-filter>"#, "anyof", "a"),
+                (r#"<c:prop-filter name="EMAIL"><c:text-match match-type="equals">beta@</c:text-match></c:prop-filter>"#, "anyof", ""),
+                (r#"<c:prop-filter name="EMAIL"><c:text-match match-type="ends-with">Beta@</c:text-match></c:prop-filter>"#, "anyof", ""),
+                (r#"<c:prop-filter name="EMAIL"><c:text-match>work</c:text-match></c:prop-filter>"#, "anyof", ""),
+                (r#"<c:prop-filter name="EMAIL"><c:text-match>address</c:text-match></c:prop-filter>"#, "anyof", ""),
+                (r#"<c:prop-filter name="EMAIL"><c:text-match>shadow</c:text-match></c:prop-filter>"#, "anyof", ""),
+                (r#"<c:prop-filter name="EMAIL"><c:text-match>%_\box</c:text-match></c:prop-filter>"#, "anyof", "b"),
+                (r#"<c:prop-filter name="EMAIL"><c:text-match>_</c:text-match></c:prop-filter>"#, "anyof", "b"),
+                (r#"<c:prop-filter name="EMAIL"><c:text-match>%</c:text-match></c:prop-filter>"#, "anyof", "b"),
+                (r#"<c:prop-filter name="EMAIL"><c:text-match negate-condition="yes">second@test</c:text-match></c:prop-filter>"#, "anyof", "b"),
+                (r#"<c:prop-filter name="EMAIL"><c:is-not-defined/></c:prop-filter>"#, "anyof", "c"),
+                (r#"<c:prop-filter name="EMAIL"/>"#, "anyof", "ab"),
+                (r#"<c:prop-filter name="TEL"><c:text-match match-type="ends-with">35</c:text-match></c:prop-filter>"#, "anyof", "b"),
+                (r#"<c:prop-filter name="URL"><c:text-match match-type="ends-with">/b</c:text-match></c:prop-filter>"#, "anyof", "b"),
+                (r#"<c:prop-filter name="ORG"><c:is-not-defined/></c:prop-filter>"#, "anyof", "bc"),
+                (r#"<c:prop-filter name="ORG"><c:text-match>A &amp; B</c:text-match></c:prop-filter>"#, "anyof", "a"),
+                (r#"<c:prop-filter name="CATEGORIES"><c:text-match match-type="equals">One,Two</c:text-match></c:prop-filter>"#, "anyof", "a"),
+                (r#"<c:prop-filter name="UID"><c:text-match>a</c:text-match></c:prop-filter><c:prop-filter name="TEL"><c:text-match>35</c:text-match></c:prop-filter>"#, "anyof", "ab"),
+                (r#"<c:prop-filter name="UID"><c:text-match>a</c:text-match></c:prop-filter><c:prop-filter name="TEL"><c:text-match>35</c:text-match></c:prop-filter>"#, "allof", ""),
+                (r#"<c:prop-filter name="EMAIL"/><c:prop-filter name="TEL"><c:text-match>134</c:text-match></c:prop-filter>"#, "allof", "a"),
+                (r#"<c:prop-filter name="FN"><c:text-match collation="i;octet">alpha</c:text-match></c:prop-filter>"#, "anyof", ""),
+                (r#"<c:prop-filter name="FN"><c:text-match collation="i;ascii-casemap">alpha</c:text-match></c:prop-filter>"#, "anyof", "a"),
+            ] {
+                let filter = format!(r#"<c:filter test="{test}">{conditions}</c:filter>"#);
+                let (status, xml) = report(&collection, &filter).await?;
+                assert_eq!(status,207,"{filter} {xml}");
+                assert_eq!(xml.matches("<response>").count(),expected.len(),"{filter} {xml}");
+                for uid in expected.chars() {
+                    assert!(xml.contains(&format!("<href>/carddav/{book}/{uid}.vcf</href>")),"{filter} {xml}");
+                }
+            }
+            for (filter, code, marker) in [
+                ("<d:filter/>", 400, ""),
+                (r#"<c:filter><d:prop-filter name="EMAIL"/></c:filter>"#, 400, ""),
+                (r#"<c:filter><c:prop-filter name="FN"><d:text-match>Alpha</d:text-match></c:prop-filter></c:filter>"#, 400, ""),
+                (r#"<c:filter><c:prop-filter name="UNKNOWN"/></c:filter>"#, 403, "supported-filter"),
+                (r#"<c:filter><c:prop-filter name="FN"><c:text-match collation="bad">Alpha</c:text-match></c:prop-filter></c:filter>"#, 403, "supported-collation"),
+                (r#"<c:filter><c:prop-filter name="FN"><c:text-match match-type="regex">.*</c:text-match></c:prop-filter></c:filter>"#, 403, "supported-filter"),
+                (r#"<c:filter><c:prop-filter name="FN"><c:text-match>Alpha</c:text-match><c:text-match>Beta</c:text-match></c:prop-filter></c:filter>"#, 403, "supported-filter"),
+            ] {
+                let (status, xml) = report(&collection, filter).await?;
+                assert_eq!(status, code, "{filter} {xml}");
+                assert!(!xml.contains("<response>") && !xml.contains("<href>"), "{xml}");
+                if code == 400 {
+                    assert!(xml.is_empty(), "{xml}");
+                } else {
+                    assert!(xml.contains(marker), "{xml}");
+                }
+            }
+            for bad in ["0", "-1", "not-a-book"] {
+                let (status, body) = report(bad, "").await?;
+                assert_eq!((status, body), (404, String::new()));
+            }
+            owner.execute(
+                "INSERT INTO contacts(addressbook_id,vcard_uid,display_name,etag) \
+                 SELECT b.id,'filler-'||n,'A filler '||n,'v' FROM addressbooks b \
+                 CROSS JOIN generate_series(1,1001) n WHERE b.mailbox_id=$1 AND b.id=$2",
+                &[&a.mailbox, &book]
+            ).await?;
+            for (filter, expected) in [
+                ("", 1000),
+                ("<c:limit><c:nresults>2</c:nresults></c:limit>", 2),
+                (r#"<c:filter><c:prop-filter name="TEL"><c:text-match>235</c:text-match></c:prop-filter></c:filter>"#, 1),
+            ] {
+                let (status, xml) = report(&collection, filter).await?;
+                assert_eq!(status, 207);
+                assert_eq!(xml.matches("<response>").count(), expected);
+                if expected == 1 {
+                    assert!(xml.contains(&format!("<href>/carddav/{book}/b.vcf</href>")), "{xml}");
+                }
+            }
+            server.abort();
+            let _ = server.await;
+            owner.execute("DELETE FROM addressbooks WHERE mailbox_id=$1 AND id IN ($2,$3)", &[&a.mailbox, &book, &other]).await?;
+            Ok(())
+        }).await
+    }
+
     /// End-to-end DB-backed regression tests for #304 (CardDAV & GAL fixes).
     #[tokio::test]
     async fn wave5c_carddav_gal_fixes() -> Result<(), BoxError> {
@@ -960,11 +1083,16 @@ mod basic_tests {
             };
 
             // 1. PUT -> GET round-trip preserves email, phone, url, postal code, supplied FN, and single ROLE/NOTE.
-            let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:w5c-card-1\r\nFN:Dr. Jane Doe, MD\r\n\
-                N:Doe;Jane;;;\r\nORG:Clinic\r\nTITLE:Doctor\r\nROLE:Surgeon\r\nNOTE:On call\r\n\
-                EMAIL;TYPE=WORK:jane@clinic.test\r\nTEL;TYPE=CELL:+15550123\r\n\
-                URL;TYPE=WORK:https://clinic.test/jane\r\n\
-                ADR;TYPE=WORK:;;100 Med Way;Boston;MA;02115;USA\r\nEND:VCARD\r\n".to_string();
+            let vcard = concat!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:w5c-card-1\r\nFN:Dr. Jane Doe, MD\r\n",
+                "N:Doe\\;MD;Jane\\, A;;;\r\nORG:Clinic\r\nTITLE:Doctor\r\nROLE:Surgeon\r\nNOTE:On call\r\n",
+                "EMAIL;TYPE=WORK:jane@clinic.test\r\nTEL;TYPE=CELL:+15550123\r\n",
+                "URL;TYPE=WORK:https://clinic.test/jane\r\n",
+                "ADR;TYPE=WORK:PO\\;1;Suite\\,2;100 Med Way;Boston;MA;02115;USA\r\n",
+                "ADR;TYPE=HOME:;;East\\\\;Town;;;\r\n",
+                "CATEGORIES:Friends\\,Family,,Lab\\;Team,Slash\\\\,A\\nB,\r\n",
+                "CATEGORIES:Fold\r\n  words\r\nEND:VCARD\r\n"
+            ).to_owned();
             let (status, body) = call("PUT", format!("/carddav/{book1}/w5c-card-1.vcf"), vcard, vec![]).await?;
             assert_eq!(status, 201, "PUT failed: {body}");
             let (status, got) = call("GET", format!("/carddav/{book1}/w5c-card-1.vcf"), String::new(), vec![]).await?;
@@ -976,6 +1104,37 @@ mod basic_tests {
             assert!(got.contains("02115"), "postal code lost: {got}");
             assert_eq!(got.matches("ROLE:Surgeon\r\n").count(), 1, "{got}");
             assert_eq!(got.matches("NOTE:On call\r\n").count(), 1, "{got}");
+
+            let target = format!("/carddav/{book1}/w5c-card-1.vcf");
+            // Update from the actual wire bytes. A malformed replacement must
+            // leave the complete last version intact.
+            let (status, _) = call("PUT", target.clone(), got.clone(), vec![]).await?;
+            assert_eq!(status, 204);
+            let (status, saved) = call("GET", target.clone(), String::new(), vec![]).await?;
+            assert_eq!(status, 200);
+            for wire in [&got, &saved] {
+                assert!(wire.contains("N:Doe\\;MD;Jane\\, A;;;\r\n"), "{wire}");
+                assert!(wire.contains("ADR;TYPE=work:PO\\;1;Suite\\,2;100 Med Way;Boston;MA;02115;USA\r\nADR;TYPE=home:;;East\\\\;Town;;;\r\n"), "{wire}");
+                assert!(wire.contains("CATEGORIES:Friends\\,Family,,Lab\\;Team,Slash\\\\,A\\nB,,Fold words\r\n"), "{wire}");
+                assert_eq!(wire.matches("CATEGORIES:").count(), 1);
+            }
+            let bad = saved.replace("02115;USA", "02115;USA;extra");
+            let (status, _) = call("PUT", target.clone(), bad, vec![]).await?;
+            assert_eq!(status, 400);
+            assert_eq!(call("GET", target, String::new(), vec![]).await?, (200, saved));
+            let row = owner.query_one(
+                "SELECT c.addresses::text, to_jsonb(c.categories)::text FROM contacts c \
+                 JOIN addressbooks ab ON ab.id=c.addressbook_id \
+                 WHERE ab.mailbox_id=$1 AND ab.id=$2 AND c.vcard_uid='w5c-card-1'",
+                &[&a.mailbox, &book1]
+            ).await?;
+            let addresses: serde_json::Value = serde_json::from_str(row.get(0))?;
+            let categories: serde_json::Value = serde_json::from_str(row.get(1))?;
+            assert_eq!(addresses, serde_json::json!([
+                {"type":"work","pobox":"PO;1","extaddr":"Suite,2","street":"100 Med Way","city":"Boston","region":"MA","code":"02115","country":"USA"},
+                {"type":"home","pobox":"","extaddr":"","street":"East\\","city":"Town","region":"","code":"","country":""}
+            ]));
+            assert_eq!(categories, serde_json::json!(["Friends,Family","","Lab;Team","Slash\\","A\nB","","Fold words"]));
 
             // 2. PROPFIND emits mounted /carddav/ hrefs, <collection/>/<addressbook/>, and valid supported-report-set XML.
             let pf_body = r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:resourcetype/><d:displayname/><d:current-user-principal/><d:supported-report-set/></d:prop></d:propfind>"#.to_string();

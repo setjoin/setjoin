@@ -2,7 +2,7 @@
 use super::super::caldav::xml as caldav_xml;
 use super::super::contacts_vcard;
 use super::CardDavGalPort;
-use super::{contact_props, read_body, reply, xml, MOUNT};
+use super::{contact_props, query, read_body, reply, xml, MOUNT};
 use crate::http::{Body, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -67,27 +67,18 @@ pub(super) async fn handle(
     if MOUNT.path(r).1.first().is_some_and(|p| p == "gal") {
         return super::gal::report(tx, gal, user, &bytes, c, id).await;
     }
-    let body = String::from_utf8_lossy(&bytes);
-    let kind = if body.contains("sync-collection") {
-        "sync-collection"
-    } else if body.contains("addressbook-multiget") {
-        "addressbook-multiget"
-    } else if body.contains("addressbook-query") {
-        "addressbook-query"
-    } else {
-        return reply(501, String::new(), None, c.scheme, id);
-    };
-    let namespace = if kind == "sync-collection" {
-        "DAV:"
-    } else {
-        xml::CARD
-    };
-    let Some(root) = xml::parse(&bytes)
-        .ok()
-        .filter(|r| r.name == kind && r.ns == namespace)
-    else {
+    let Ok(root) = query::report_tree(&bytes) else {
         return reply(400, String::new(), None, c.scheme, id);
     };
+    let kind = root.name.as_str();
+    let namespace = match kind {
+        "sync-collection" => "DAV:",
+        "addressbook-multiget" | "addressbook-query" => xml::CARD,
+        _ => return reply(501, String::new(), None, c.scheme, id),
+    };
+    if root.ns != namespace {
+        return reply(400, String::new(), None, c.scheme, id);
+    }
     let (_, parts) = MOUNT.path(r);
     let book = parts
         .first()
@@ -175,6 +166,10 @@ pub(super) async fn handle(
                 .collect()
         }
     } else {
+        // Only the home collection can search all of this actor's books.
+        if !parts.is_empty() && (parts.len() != 1 || book <= 0) {
+            return reply(404, String::new(), None, c.scheme, id);
+        }
         if book > 0 {
             match crate::carddav::book(tx, user, book).await {
                 Ok(Some(_)) => {}
@@ -182,20 +177,29 @@ pub(super) async fn handle(
                 Err(_) => return reply(500, String::new(), None, c.scheme, id),
             }
         }
-        let text = root
-            .child("filter")
-            .and_then(|f| {
-                f.children
-                    .iter()
-                    .find(|n| n.name == "prop-filter" && n.ns == xml::CARD)
-            })
-            .and_then(|f| {
-                f.children
-                    .iter()
-                    .find(|n| n.name == "text-match" && n.ns == xml::CARD)
-            })
-            .map_or("", |n| n.text.as_str());
-        let Ok(contacts) = crate::carddav::search_contacts(tx, user, book, text).await else {
+        let search = match query::compile(&root) {
+            Ok(search) => search,
+            Err(query::Error::Invalid) => return reply(400, String::new(), None, c.scheme, id),
+            Err(error) => {
+                let precondition = if error == query::Error::Collation {
+                    "supported-collation"
+                } else {
+                    "supported-filter"
+                };
+                return reply(
+                    403,
+                    format!(
+                        "{}<D:error xmlns:D=\"DAV:\" xmlns:C=\"{}\"><C:{precondition}/></D:error>",
+                        caldav_xml::HEADER,
+                        xml::CARD
+                    ),
+                    Some("application/xml; charset=utf-8"),
+                    c.scheme,
+                    id,
+                );
+            }
+        };
+        let Ok(contacts) = crate::carddav::search_contacts(tx, user, book, &search).await else {
             return reply(500, String::new(), None, c.scheme, id);
         };
         contacts

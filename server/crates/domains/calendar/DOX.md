@@ -103,7 +103,12 @@ gateway target for both scheduled refresh and immediate refresh.
   `src/http/contacts_vcard.rs`. Statements live in `src/contacts.rs`.
   Exports use [CSV record and formula escaping](../../contracts/DOX.md#csv-records)
   on data rows and keep the header literal. vCard uses the same UTF-8
-  line folding as booking and CalDAV.
+  line folding as booking and CalDAV. Unfolding removes one leading space
+  or tab per continuation. Split N and ADR at unescaped semicolons and
+  CATEGORIES at unescaped commas before decoding text. Escape each field
+  separately on export. Imports retain all seven ADR slots. The
+  [personal CardDAV API](carddav.DOX.md#personal-addressbook-query)
+  additionally writes CATEGORIES and filters by projected vCard values.
 - The contacts entitlement gate checks every operation. Denial or a failed
   lookup produces 403 and `audit_app_blocked`. Reads verify address-book
   ownership. Each write repeats the verified mailbox predicate.
