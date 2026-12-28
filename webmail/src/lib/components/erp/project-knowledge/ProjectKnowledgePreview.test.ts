@@ -73,12 +73,14 @@ async function expectClearedDraft() {
 describe('Project knowledge preview', () => {
 	it('renders nothing by default and discards pending selections when disabled', async () => {
 		const { container, rerender } = render(ProjectKnowledgePreview, { tx, snapshot });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender(props);
 		await selectLink();
 		expect(screen.getByRole('button')).toBeEnabled();
 		await rerender({ enabled: false });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender(props);
 		expect(screen.getByRole('button')).toBeDisabled();
 	});
