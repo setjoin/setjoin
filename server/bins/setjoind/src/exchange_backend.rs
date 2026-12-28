@@ -247,9 +247,10 @@ impl ProductionExchangeBackend {
             }
         }
         if reply.status() == StatusCode::OK {
-            if let Service::Ews(ews) = &grant.host.service {
-                if let Some(lease) = ews.opened.get().cloned() {
-                    return Ok(reply.map(|body| grant.host.watch(body, lease)));
+            if let Service::Ews(ews) = &mut grant.host.service {
+                let leases = ews.take_opened();
+                if !leases.is_empty() {
+                    return Ok(reply.map(|body| grant.host.watch(body, leases)));
                 }
             }
         }
@@ -543,7 +544,7 @@ impl ExchangeBackend<GateAdmission> for ProductionExchangeBackend {
                 Endpoint::Ews => Service::Ews(Ews {
                     hierarchy_key: self.hierarchy_key,
                     subscriptions: self.subscriptions.clone(),
-                    opened: std::sync::OnceLock::new(),
+                    opened: Mutex::default(),
                 }),
                 Endpoint::Eas | Endpoint::Oab(_) => Service::Qualification,
                 Endpoint::Mapi => {
@@ -1617,8 +1618,33 @@ type Subscriptions = Arc<Mutex<BTreeMap<String, Arc<InboxLease>>>>;
 struct Ews {
     hierarchy_key: [u8; 32],
     subscriptions: Subscriptions,
-    // Only this request's successful GetStreamingEvents lookup sets this.
-    opened: std::sync::OnceLock<Arc<InboxLease>>,
+    // Successful GetStreamingEvents lookups for this request only.
+    opened: Mutex<Vec<Arc<InboxLease>>>,
+}
+
+impl Ews {
+    async fn open_subscription(
+        &self,
+        id: &str,
+        account: &Account,
+        family: &str,
+    ) -> Result<Arc<streaming::Subscription>, streaming::LookupError> {
+        let lease = self
+            .subscriptions
+            .lock()
+            .await
+            .get(id)
+            .filter(|lease| lease.matches(account, family))
+            .cloned()
+            .ok_or(streaming::LookupError::NotFound)?;
+        let handle = lease.handle.clone();
+        self.opened.lock().await.push(lease);
+        Ok(handle)
+    }
+
+    fn take_opened(&mut self) -> Vec<Arc<InboxLease>> {
+        std::mem::take(self.opened.get_mut())
+    }
 }
 
 struct InboxLease {
@@ -1643,11 +1669,11 @@ impl InboxLease {
             && tokio::time::Instant::now() < self.expires
     }
 
-    fn matches(&self, host: &AccountHost) -> bool {
+    fn matches(&self, account: &Account, family: &str) -> bool {
         self.active()
-            && self.tenant == host.account.tenant
-            && self.owner == host.account.key
-            && self.family == host.session.evidence.token_family()
+            && self.tenant == account.tenant
+            && self.owner == account.key
+            && self.family == family
     }
 
     async fn revoke(&self) {
@@ -1655,6 +1681,19 @@ impl InboxLease {
             .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.handle.revoke().await;
     }
+}
+
+async fn recheck_leases(leases: &[Arc<InboxLease>], live: Option<&Account>, family: &str) -> bool {
+    // Losing the session revokes every lease. An individual unsubscribe
+    // ends the shared response but leaves the other subscriptions reusable.
+    let mut valid = !leases.is_empty();
+    for lease in leases {
+        if !live.is_some_and(|account| lease.matches(account, family)) {
+            lease.revoke().await;
+            valid = false;
+        }
+    }
+    valid
 }
 
 fn subscription_response(id: Option<&str>) -> String {
@@ -1678,13 +1717,14 @@ impl AccountHost {
         let Service::Ews(ews) = &self.service else {
             return Err(DispatchError::Forbidden);
         };
+        let auth = &self.session.evidence;
         let unavailable = DispatchError::Unavailable;
         match request {
             SubscriptionRequest::Unsubscribe { subscription_id } => {
                 let mut registry = ews.subscriptions.lock().await;
                 if !registry
                     .get(&subscription_id)
-                    .is_some_and(|lease| lease.matches(self))
+                    .is_some_and(|lease| lease.matches(&self.account, auth.token_family()))
                 {
                     return Err(DispatchError::Forbidden);
                 }
@@ -1723,7 +1763,6 @@ impl AccountHost {
         let id = setjoin_pg::operation_hex(OperationId(
             response::random_operation().ok_or(unavailable)?,
         ));
-        let auth = &self.session.evidence;
         let lifetime = auth
             .expires_at()
             .ok_or(unavailable)?
@@ -1840,24 +1879,25 @@ impl AccountHost {
     }
 
     // Drive journal reads only while the client is polling the response.
-    // Dropping the body also drops the adapter's exclusive connection.
-    fn watch(self, body: Body, lease: Arc<InboxLease>) -> Body {
+    // Dropping the body releases all of the adapter's exclusive connections.
+    fn watch(self, body: Body, leases: Vec<Arc<InboxLease>>) -> Body {
         use futures_util::{stream, Stream};
-        let frames = stream::unfold((self, body, lease), |(host, mut body, lease)| async move {
+        let frames = stream::unfold((self, body, leases), |(host, mut body, leases)| async move {
             loop {
                 let next =
                     tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await;
-                if host.live_key(&host.principal).await.is_none() || !lease.matches(&host) {
-                    lease.revoke().await;
+                let live = host.live_key(&host.principal).await.map(|_| &host.account);
+                if !recheck_leases(&leases, live, host.session.evidence.token_family()).await {
                     return None;
                 }
-                match next {
-                    Ok(frame) => return Some((frame?, (host, body, lease))),
-                    Err(_) if host.refresh_inbox(&lease).await.is_none() => {
+                if let Ok(frame) = next {
+                    return Some((frame?, (host, body, leases)));
+                }
+                for lease in &leases {
+                    if host.refresh_inbox(lease).await.is_none() {
                         lease.revoke().await;
                         return None;
                     }
-                    Err(_) => {}
                 }
             }
         });
@@ -2471,18 +2511,8 @@ impl EwsHost for AccountHost {
         if self.mailbox_scope(principal).is_none() || self.live_key(principal).await.is_none() {
             return Err(streaming::LookupError::NotFound);
         }
-        let lease = ews
-            .subscriptions
-            .lock()
+        ews.open_subscription(id, &self.account, self.session.evidence.token_family())
             .await
-            .get(id)
-            .filter(|lease| lease.matches(self))
-            .cloned()
-            .ok_or(streaming::LookupError::NotFound)?;
-        ews.opened
-            .set(lease.clone())
-            .map_err(|_| streaming::LookupError::Unavailable)?;
-        Ok(lease.handle.clone())
     }
 }
 
@@ -2739,6 +2769,110 @@ mod tests {
                 id.is_some()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_request_opens_and_rechecks_both_inbox_leases() {
+        use setjoin_conformance::{fixture, harness};
+        use tokio::time::{Duration, Instant};
+
+        // Mint a sealed owner through the normal request pool. The streaming
+        // registry and the clock are local once the principal is available.
+        let Some(db) = harness::Db::for_case("ews_streaming_multiple_leases") else {
+            return;
+        };
+        let tx = harness::request_tx(db.app_dsn(), 2).unwrap();
+        let client = db.connect().await.unwrap();
+        let mailbox = fixture::account(&client, "streaming").await.unwrap();
+        let principal = tx
+            .mint_capability_mailbox(
+                ActorId::new(mailbox.user).unwrap(),
+                MailboxId::new(mailbox.mailbox).unwrap(),
+                "",
+                "",
+            )
+            .await;
+        fixture::remove(&client, &mailbox).await.unwrap();
+        let principal = principal.unwrap();
+        let account = Account {
+            key: AuthorityKey {
+                actor: principal.actor(),
+                scope: ResourceScope::Mailbox(principal.mailbox()),
+                generation: principal.generation(),
+            },
+            tenant: mailbox.domain,
+            email: "streaming@example.org".into(),
+            display_name: "Streaming".into(),
+        };
+        tokio::time::pause();
+        let mut ews = Ews {
+            hierarchy_key: [0; 32],
+            subscriptions: Subscriptions::default(),
+            opened: Mutex::default(),
+        };
+        let family = "streaming";
+        for id in ["first", "second"] {
+            let lease = InboxLease {
+                owner: account.key,
+                tenant: account.tenant,
+                family: family.into(),
+                inbox: mailbox.inbox,
+                expires: Instant::now() + Duration::from_secs(120),
+                handle: Arc::new(streaming::Subscription::new(&principal, id, 0, 120, 1).unwrap()),
+                cursor: Mutex::new(InboxCursor {
+                    revision: 0,
+                    watermark: 0,
+                }),
+                revoked: false.into(),
+            };
+            ews.subscriptions
+                .lock()
+                .await
+                .insert(id.into(), Arc::new(lease));
+        }
+        let xml = soap(
+            "<m:GetStreamingEvents><m:SubscriptionIds>\
+             <t:SubscriptionId>first</t:SubscriptionId>\
+             <t:SubscriptionId>second</t:SubscriptionId></m:SubscriptionIds>\
+             <m:ConnectionTimeout>1</m:ConnectionTimeout></m:GetStreamingEvents>",
+        );
+        let request = Request::post("/EWS/Exchange.asmx")
+            .header(header::CONTENT_TYPE, "text/xml")
+            .body(
+                Full::new(bytes::Bytes::from(xml))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap();
+        let ctx = RequestContext {
+            identity: ClientIdentity {
+                proto: "https",
+                client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            },
+        };
+        let mut reply = streaming::EwsStreamingNotifyAdapter { enabled: true }
+            .handle(request, Some(&principal), &ctx, "streaming", async |_, id| {
+                ews.open_subscription(id, &account, family).await
+            })
+            .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let leases = ews.take_opened();
+        assert_eq!(leases.len(), 2);
+        assert!(recheck_leases(&leases, Some(&account), family).await);
+        tokio::time::advance(Duration::from_secs(notify::HEARTBEAT_SECS)).await;
+        let mut frames = String::new();
+        for _ in 0..2 {
+            let frame = reply.body_mut().frame().await.unwrap().unwrap();
+            frames.push_str(std::str::from_utf8(frame.data_ref().unwrap()).unwrap());
+        }
+        for id in ["first", "second"] {
+            assert!(frames.contains(&format!("<t:SubscriptionId>{id}</t:SubscriptionId>")));
+        }
+        leases[1].revoke().await;
+        assert!(!recheck_leases(&leases, Some(&account), family).await);
+        assert!(leases[0].active());
+        assert!(!recheck_leases(&leases, None, family).await);
+        assert!(!leases[0].active());
     }
 
     #[test]
