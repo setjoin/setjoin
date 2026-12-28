@@ -58,7 +58,13 @@ async fn request_form(req: &mut Request<Body>) -> Result<BTreeMap<String, String
             .headers()
             .get("content-type")
             .and_then(|s| s.to_str().ok())
-            .is_some_and(|s| s.split(';').next() == Some("application/x-www-form-urlencoded"))
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            })
     {
         let raw = setjoin_http_wire::input::read_body(req, 1 << 20)
             .await
@@ -893,7 +899,71 @@ mod authorization_tests {
 
 #[cfg(test)]
 mod form_tests {
-    use super::form;
+    use super::{body, form, request_form, Body, Method, Request};
+
+    const FORM: &str = " Application/X-WWW-Form-Urlencoded \t; charset=UTF-8";
+
+    fn request(method: Method, media_type: &str, payload: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri("/authorize?%73tate=from+query")
+            .header("content-type", media_type)
+            .body(body(payload.to_owned()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_form_accepts_case_and_whitespace_around_the_media_type() {
+        for method in [Method::POST, Method::PUT, Method::PATCH] {
+            let mut req = request(method, FORM, "scope=openid+email&hint=%E9%9B%AA");
+            let fields = request_form(&mut req).await.unwrap();
+            assert_eq!(fields["state"], "from query");
+            assert_eq!(fields["scope"], "openid email");
+            assert_eq!(fields["hint"], "雪");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_form_ignores_non_form_bodies_and_get_bodies() {
+        for (method, media_type) in [
+            (Method::GET, FORM),
+            (Method::POST, "application/x-www-form-urlencoded-extra"),
+            (
+                Method::POST,
+                "text/plain; type=application/x-www-form-urlencoded",
+            ),
+            (Method::POST, "application/json"),
+            (Method::POST, ""),
+        ] {
+            let mut req = request(method, media_type, "state=from+body");
+            let fields = request_form(&mut req).await.unwrap();
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields["state"], "from query");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_form_rejects_duplicate_decoded_names_and_malformed_fields() {
+        for payload in ["st%61te=from+body", "scope=a&%73cope=b"] {
+            let mut req = request(Method::POST, FORM, payload);
+            assert_eq!(request_form(&mut req).await, Err("duplicate parameter"));
+        }
+        for payload in ["scope=openid&other=%2", "%ff=bad"] {
+            let mut req = request(Method::POST, FORM, payload);
+            assert_eq!(request_form(&mut req).await, Err("invalid request body"));
+        }
+    }
+
+    #[tokio::test]
+    async fn request_form_limits_the_encoded_body_to_one_mebibyte() {
+        let len = (1 << 20) - "hint=".len();
+        let mut payload = format!("hint={}", "x".repeat(len));
+        let mut req = request(Method::POST, FORM, &payload);
+        assert_eq!(request_form(&mut req).await.unwrap()["hint"].len(), len);
+        payload.push('x');
+        let mut req = request(Method::POST, FORM, &payload);
+        assert_eq!(request_form(&mut req).await, Err("invalid request body"));
+    }
 
     #[test]
     fn oidc_rejects_invalid_encoded_utf8_and_duplicate_parameters() {

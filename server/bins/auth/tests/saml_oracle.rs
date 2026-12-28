@@ -214,6 +214,62 @@ async fn metadata_ssrf_private_literal_and_dns() {
     ssrf::run().await;
 }
 
+#[tokio::test]
+async fn reload_withdraws_only_the_idp_with_an_unusable_sso_endpoint() -> Result<(), Err> {
+    use flows::{wait, ENTITY};
+    use setjoin_conformance::identity::metadata;
+
+    let _serial = SERIAL.lock().await;
+    let env = flows::Env::start(false).await?;
+    let result = async {
+        wait(&env, ENTITY, true).await?;
+        env.c.execute(
+            "INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings)
+             SELECT 34102,'idfed3-sentinel',idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings
+             FROM saml_sp_registrations WHERE id=34101",
+            &[],
+        ).await?;
+        wait(&env, "idfed3-sentinel", true).await?;
+
+        let destination = "https://idp.idfed3.test/sso";
+        let no_service = r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata"><IDPSSODescriptor/></EntityDescriptor>"#;
+        for (xml, stored) in [
+            (no_service.to_owned(), ""),
+            (metadata("Artifact"), destination),
+            (metadata("Redirect"), "/invalid-override"),
+        ] {
+            env.c.execute(
+                "UPDATE saml_sp_registrations SET idp_metadata_url=$1,idp_sso_url=$2 WHERE id=34101",
+                &[&xml, &stored],
+            ).await?;
+            wait(&env, ENTITY, false).await?;
+            let watch = observation::Watch::start(&env, &[]).await?;
+            for (method, path) in [
+                ("GET", "/auth/saml/idfed3/metadata"),
+                ("POST", "/auth/saml/idfed3/acs"),
+            ] {
+                let reply = request(env.gw.addr, method, path, String::new(), &[]).await?;
+                verify(path, reply, not_found())?;
+            }
+            let path = "/auth/saml/idfed3-sentinel/login";
+            let reply = request(env.gw.addr, "GET", path, String::new(), &[]).await?;
+            tracking::login(reply, watch.started, "idfed3-sentinel", path, false, false)?;
+            watch.unchanged(&env).await?;
+
+            // A stored URL repairs the location while retaining the declared binding.
+            env.c.execute(
+                "UPDATE saml_sp_registrations SET idp_metadata_url=$1,idp_sso_url=$2 WHERE id=34101",
+                &[&metadata("Redirect").replace(destination, ""), &destination],
+            ).await?;
+            wait(&env, ENTITY, true).await?;
+        }
+        Ok(())
+    }
+    .await;
+    env.close().await?;
+    result
+}
+
 unlink_floor!(unlink_floor_invalid_owner, "invalid-owner");
 
 unlink_floor!(unlink_releases_owned_realtime_connections, "realtime");

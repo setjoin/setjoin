@@ -212,17 +212,10 @@ impl Registry {
                     root.query().map(|q| format!("?{q}")).unwrap_or_default(),
                     root.fragment().map(|f| format!("#{f}")).unwrap_or_default()
                 );
-                let stored_sso = idp_sso_url.trim();
-                let (binding, destination) = if metadata.trim().is_empty() && !stored_sso.is_empty()
-                {
-                    let parsed =
-                        url::Url::parse(stored_sso).map_err(|_| "invalid SAML IdP SSO URL")?;
-                    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                        return Err("invalid SAML IdP SSO URL".into());
-                    }
-                    (REDIRECT, stored_sso.to_owned())
+                let bindings = if metadata.trim().is_empty() {
+                    None
                 } else {
-                    let bindings = match parse_metadata(&metadata) {
+                    Some(match parse_metadata(&metadata) {
                         Ok(bindings) => bindings,
                         Err(_) => {
                             let url =
@@ -260,24 +253,13 @@ impl Registry {
                                     .map_err(|_| "SAML metadata UTF-8")?,
                             )?
                         }
-                    };
-                    let (binding, mut destination) =
-                        if let Some(v) = bindings.get(REDIRECT).filter(|s| !s.is_empty()) {
-                            (REDIRECT, v.clone())
-                        } else {
-                            (POST, bindings.get(POST).cloned().unwrap_or_default())
-                        };
-                    if !stored_sso.is_empty() {
-                        let parsed =
-                            url::Url::parse(stored_sso).map_err(|_| "invalid SAML IdP SSO URL")?;
-                        if !matches!(parsed.scheme(), "http" | "https")
-                            || parsed.host_str().is_none()
-                        {
-                            return Err("invalid SAML IdP SSO URL".into());
-                        }
-                        destination = stored_sso.to_owned();
-                    }
-                    (binding, destination)
+                    })
+                };
+                let Some((binding, destination)) = sso_endpoint(bindings.as_ref(), &idp_sso_url)
+                else {
+                    // A known unusable endpoint withdraws only this row. A reload
+                    // error would invalidate the entire watched snapshot.
+                    return Ok(None);
                 };
                 let issuer = root
                     .join("saml/metadata")
@@ -299,7 +281,7 @@ impl Registry {
                         .extend(["auth", "saml", name.as_str(), "acs"]);
                     acs
                 };
-                Ok(Registration {
+                Ok(Some(Registration {
                     id,
                     root: root_text,
                     acs,
@@ -315,19 +297,49 @@ impl Registry {
                     group_attribute,
                     attribute_map,
                     mappings: full_mappings,
-                })
+                }))
             }
             .await;
             match build {
-                Ok(reg) => {
+                Ok(Some(reg)) => {
                     entries.insert(name, Arc::new(reg));
                 }
+                Ok(None) => eprintln!("SAML registration {id} omitted: unusable SSO endpoint"),
                 Err(e) => errors.push(e),
             }
         }
         Ok((entries, errors))
     }
 }
+
+fn sso_endpoint(
+    bindings: Option<&BTreeMap<String, String>>,
+    stored: &str,
+) -> Option<(&'static str, String)> {
+    let stored = stored.trim();
+    let (binding, destination) = match bindings {
+        // An explicit URL without metadata uses the existing Redirect profile.
+        None => (REDIRECT, stored),
+        Some(bindings) => [REDIRECT, POST].into_iter().find_map(|binding| {
+            let location = bindings.get(binding)?.trim();
+            let destination = if stored.is_empty() { location } else { stored };
+            (!destination.is_empty()).then_some((binding, destination))
+        })?,
+    };
+    let url = url::Url::parse(destination).ok()?;
+    // URL parsing can repair a missing authority (e.g. https:///path).
+    let (scheme, rest) = destination.split_once("://")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !scheme.eq_ignore_ascii_case(url.scheme())
+        || rest.starts_with(['/', '\\'])
+        || destination.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some((binding, destination.to_owned()))
+}
+
 fn parse_metadata(raw: &str) -> Result<BTreeMap<String, String>, String> {
     let doc = roxmltree::Document::parse(raw).map_err(|_| "invalid SAML metadata XML")?;
     let root = doc.root_element();
@@ -773,6 +785,80 @@ mod tests {
     use bergshamra_c14n::{canonicalize_doc, C14nMode};
     use bergshamra_xml::{uppsala, NodeSet, XmlDocument};
     use sha2::{Digest, Sha256};
+
+    fn bindings(services: &str) -> BTreeMap<String, String> {
+        parse_metadata(&format!(
+            r#"<EntityDescriptor xmlns="{MD}"><IDPSSODescriptor>{services}</IDPSSODescriptor></EntityDescriptor>"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn sso_endpoint_requires_a_declared_binding_when_metadata_is_present() {
+        let stored = "https://idp.example.test/stored";
+        assert_eq!(sso_endpoint(None, stored), Some((REDIRECT, stored.into())));
+        assert_eq!(sso_endpoint(None, " "), None);
+        for services in [
+            "",
+            r#"<SingleSignOnService Location="https://idp.example.test/"/>"#,
+            r#"<SingleSignOnService Binding="unsupported" Location="https://idp.example.test/"/>"#,
+        ] {
+            let map = bindings(services);
+            assert_eq!(sso_endpoint(Some(&map), ""), None);
+            assert_eq!(sso_endpoint(Some(&map), stored), None);
+        }
+    }
+
+    #[test]
+    fn sso_endpoint_prefers_redirect_then_post_and_preserves_the_first_location() {
+        let map = bindings(&format!(
+            r#"<SingleSignOnService Binding="{POST}" Location="https://idp.example.test/post"/>
+               <SingleSignOnService Binding="{REDIRECT}" Location=" http://idp.example.test/first "/>
+               <SingleSignOnService Binding="{REDIRECT}" Location="https://idp.example.test/second"/>"#
+        ));
+        assert_eq!(
+            sso_endpoint(Some(&map), " "),
+            Some((REDIRECT, "http://idp.example.test/first".into()))
+        );
+        let map = bindings(&format!(
+            r#"<SingleSignOnService Binding="{REDIRECT}"/>
+               <SingleSignOnService Binding="{POST}" Location="https://idp.example.test/post"/>"#
+        ));
+        assert_eq!(
+            sso_endpoint(Some(&map), ""),
+            Some((POST, "https://idp.example.test/post".into()))
+        );
+    }
+
+    #[test]
+    fn sso_endpoint_validates_the_final_destination_after_override() {
+        let stored = "https://idp.example.test/custom?tenant=1";
+        for binding in [REDIRECT, POST] {
+            let mut map = bindings(&format!(r#"<SingleSignOnService Binding="{binding}"/>"#));
+            for invalid in [
+                "",
+                "   ",
+                "/relative",
+                "https://",
+                "https:///missing-host",
+                "mailto:user@example.test",
+                "ftp://idp.example.test/sso",
+                "https://idp.example.test/\npath",
+            ] {
+                map.insert(binding.into(), invalid.into());
+                assert_eq!(sso_endpoint(Some(&map), ""), None, "{invalid:?}");
+                assert_eq!(
+                    sso_endpoint(Some(&map), &format!(" {stored} ")),
+                    Some((binding, stored.into()))
+                );
+                if !invalid.trim().is_empty() {
+                    map.insert(binding.into(), "https://idp.example.test/valid".into());
+                    assert_eq!(sso_endpoint(Some(&map), invalid), None, "{invalid:?}");
+                    assert_eq!(sso_endpoint(None, invalid), None, "{invalid:?}");
+                }
+            }
+        }
+    }
 
     fn test_registration(destination: &str, acs: &str, issuer: &str) -> (Registration, Vec<u8>) {
         let cert_pem = include_bytes!("../../../../tests/conformance/identity-saml/sp-cert.pem");

@@ -54,8 +54,11 @@ types and trailing bytes. A supplied `uid` returns 400. Refresh accepts only
 Supplying `email`, `user_id` or a duplicate `refresh_token` returns 400 and
 leaves the refresh family intact.
 OIDC browser, callback and token requests reject duplicate decoded parameter
-names and malformed percent-encoded UTF-8. Preserve OAuth error, cache and
-challenge headers.
+names and malformed percent-encoded UTF-8. The provider's authorization and
+OAuth handlers match `application/x-www-form-urlencoded` without regard to
+ASCII case or whitespace around the media type before any parameters.
+They limit form bodies to 1 MiB and reject names repeated across the query
+and body. Preserve OAuth error, cache and challenge headers.
 WebAuthn and OIDC failures omit PostgreSQL diagnostics. Credential proof
 alone supplies identity. Force-password-change returns a five-minute restricted
 JWT and no session. Ordinary login commits the refresh family before

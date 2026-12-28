@@ -4,8 +4,9 @@
 authority. It reads enabled registrations through DB_DSN, binds the trusted
 startup encryption key to pgcrypto, validates the complete Go row shape, and
 publishes the healthy subset atomically. Query, decryption or row-type failure
-clears the whole snapshot. Invalid per-registration metadata or group mappings
-excludes that registration. No HTTP input selects configuration or keys.
+clears the whole snapshot. A watched registry also clears the snapshot on
+metadata retrieval, parsing or group mapping errors. No HTTP input selects
+configuration or keys.
 
 The SP certificate/private key are startup-bound existing files. Certificate
 and RSA private key must match. They are neither generated nor rotated by the
@@ -20,9 +21,15 @@ credential or write user data; only a verified ACS response does (ACS.md).
 Metadata may be inline XML or fetched from an HTTPS URL through the shared
 `rp::Http` external-I/O seam. Production transport retains the shared literal
 and post-DNS SSRF guard, ten-second bound, and disabled proxy/redirect behavior.
-Metadata selects the first Redirect endpoint, otherwise the first POST endpoint.
-Non-empty stored `idp_sso_url` and `sp_acs_url` are validated and honored over
-the metadata/default URLs (#315).
+Metadata must declare HTTP-Redirect or HTTP-POST. Prefer the first Redirect
+service, then the first POST service if Redirect has no destination. A nonempty
+stored `idp_sso_url` supplies the destination for a declared binding, even if
+its metadata location is empty. With no metadata, an explicit URL uses Redirect.
+The final destination must be an absolute HTTP(S) URL with a host. An invalid
+override never falls back to metadata. At startup and on reload, a missing
+binding or unusable destination excludes only that registration. The
+`saml_oracle` reload test checks withdrawal, sibling availability and recovery.
+A nonempty validated `sp_acs_url` overrides the default ACS URL (#315).
 
 The verified [ACS](ACS.md) accepts signed assertions (#546).
 `GET/HEAD /auth/saml/{idp}/metadata` serves SAML 2.0 `SPSSODescriptor`
@@ -77,11 +84,11 @@ GET link alias and wrong-method requests. A valid existing RS256 SP `token`
 cookie can redirect login to `/`; issuer, scalar audience, session marker,
 registered claim types/times and the SP signature are checked. It never supplies
 a user principal. Malformed signatures, foreign audiences and ordinary
-first-party cookies instead initiate SSO. Metadata keeps the frozen
-404. The ACS verifies (ACS.md); login now advertises it: the AuthnRequest's
-AssertionConsumerServiceURL is `{root}/auth/saml/{idp}/acs`, the tracking cookie's Path is
-that endpoint, and the NameIDPolicy no longer demands a transient NameID (which cannot key a
-link). Issuer and the other request fields are unchanged.
+first-party cookies instead initiate SSO. Login, metadata and ACS return 404
+for an omitted registration. The AuthnRequest advertises the registered ACS
+URL (default `{root}/auth/saml/{idp}/acs`) and the tracking cookie uses its path.
+NameIDPolicy permits a stable NameID for linking. Issuer and the other request
+fields are unchanged.
 
 Shared link management: `identity_links::list` retains the verified session's
 `user_id` predicate, Go's authenticate-purpose filter/order/limit and timestamp
