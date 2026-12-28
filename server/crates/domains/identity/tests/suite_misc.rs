@@ -8,3 +8,5 @@ mod saml_acs_c14n;
 mod totp;
 #[path = "webauthn.rs"]
 mod webauthn;
+#[path = "auth_qualification_e2e.rs"]
+mod auth_qualification_e2e;

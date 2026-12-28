@@ -15,3 +15,5 @@ mod replay;
 mod runtime;
 #[path = "stream.rs"]
 mod stream;
+#[path = "coexistence_delegation_e2e.rs"]
+mod coexistence_delegation_e2e;
