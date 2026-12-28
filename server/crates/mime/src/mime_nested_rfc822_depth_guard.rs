@@ -30,7 +30,7 @@ impl Policy {
         max_headers_per_message: headers::Policy::MAX.max_headers,
     };
 
-    fn validate(self) -> Result<(), Error> {
+    pub(crate) fn validate(self) -> Result<(), Error> {
         let max = Self::MAX;
         if !(1..=max.max_wire_bytes).contains(&self.max_wire_bytes)
             || !(1..=max.max_depth).contains(&self.max_depth)
@@ -129,6 +129,16 @@ enum Kind {
 /// Inspect original bytes before extraction. Any malformed frame, declaration
 /// or transfer invalidates the entire message, including completed siblings.
 pub fn inspect(raw: &[u8], policy: Policy) -> Result<Report, Error> {
+    inspect_with_headers(raw, policy, |_, _, _| Ok(()))
+}
+
+// Internal preflight only. Callers can tighten limits on validated header
+// blocks before transfer processing. Never publish results from a partial walk.
+pub(crate) fn inspect_with_headers(
+    raw: &[u8],
+    policy: Policy,
+    mut check: impl FnMut(usize, &str, usize) -> Result<(), Error>,
+) -> Result<Report, Error> {
     policy.validate()?;
     if raw.len() > policy.max_wire_bytes {
         return Err(Error::WireLimit);
@@ -147,7 +157,8 @@ pub fn inspect(raw: &[u8], policy: Policy) -> Result<Report, Error> {
             return Err(Error::PartLimit);
         }
         let depth = entity.depth;
-        let (kind, body, encoding, fields) = entity.parse(policy.max_headers_per_message)?;
+        let (kind, body, encoding, fields) =
+            entity.parse(policy.max_headers_per_message, &mut check)?;
         let count = decoded_len(body, encoding)?;
         report.charge(count, policy.max_decoded_bytes)?;
         report.headers = add(report.headers, fields)?;
@@ -182,7 +193,11 @@ pub fn inspect(raw: &[u8], policy: Policy) -> Result<Report, Error> {
 }
 
 impl<'a> Entity<'a> {
-    fn parse(self, max_headers: usize) -> Result<(Kind, &'a [u8], Encoding, usize), Error> {
+    fn parse(
+        self,
+        max_headers: usize,
+        check: &mut impl FnMut(usize, &str, usize) -> Result<(), Error>,
+    ) -> Result<(Kind, &'a [u8], Encoding, usize), Error> {
         let digest = matches!(self.source, Source::Part { digest: true });
         // The shared header and transfer checks require a nonempty block.
         // A headerless MIME part still has a separator and defaults to 7bit.
@@ -210,6 +225,8 @@ impl<'a> Entity<'a> {
                 (block, body, fields)
             }
         };
+
+        check(self.depth, block, fields)?;
 
         // The CRLF before a delimiter belongs to framing, except that an
         // empty part can share the separator's CRLF. Never strip a message's
@@ -619,7 +636,8 @@ mod tests {
             "Content-Transfer-Encoding: base64\r\n\r\nCg==",
             "Content-Transfer-Encoding: quoted-printable\r\n\r\n=0A",
             "Content-Type: message/global\r\nContent-Transfer-Encoding: base64\r\n\r\nCg==",
-            "Content-Type: multipart/mixed; boundary=x\r\nContent-Transfer-Encoding: base64\r\n\r\nCg==",
+            "Content-Type: multipart/mixed; boundary=x\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\nCg==",
             "Content-Transfer-Encoding: 7bit, base64\r\n\r\n\r\nx",
             "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\nYR==",
             "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\nYQ==\r\nYQ==",
@@ -656,7 +674,10 @@ mod tests {
             "--b\r\nContent-Type: message/rfc822\r\n\r\n--b--",
             "--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\n\r\nx\r\n--b--",
         ] {
-            let raw = format!("Content-Type: multipart/mixed; boundary=b\r\nContent-Transfer-Encoding: binary\r\n\r\n{body}");
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\
+                 Content-Transfer-Encoding: binary\r\n\r\n{body}"
+            );
             assert!(check(&raw).is_err());
         }
         for raw in [
@@ -666,7 +687,8 @@ mod tests {
             "Subject: no separator\r\n",
             "Content-Type: multipart/mixed\r\n\r\nx",
             "Content-Type: multipart/mixed; boundary=b; BOUNDARY=c\r\n\r\n--b\r\n\r\nx\r\n--b--",
-            "Content-Type:\r\n multipart/mixed; boundary=\"a \r\n b\"\r\n\r\n--a  b\r\n\r\nx\r\n--a  b--",
+            "Content-Type:\r\n multipart/mixed; boundary=\"a \r\n b\"\r\n\r\n\
+             --a  b\r\n\r\nx\r\n--a  b--",
         ] {
             assert!(check(raw).is_err());
         }
@@ -689,7 +711,8 @@ mod tests {
     #[test]
     fn rfc2231_boundaries_stay_literal_and_header_controls_fail_closed() {
         let raw = concat!(
-            "Content-Type: multipart/mixed; boundary*0*=UTF-8''%3D%3Futf-8; boundary*1*=%3FQ%3Fx%3F%3D\r\n\r\n",
+            "Content-Type: multipart/mixed; boundary*0*=UTF-8''%3D%3Futf-8; ",
+            "boundary*1*=%3FQ%3Fx%3F%3D\r\n\r\n",
             "--=?utf-8?Q?x?=\r\n\r\nbody\r\n--=?utf-8?Q?x?=--"
         );
         assert_eq!(check(raw).unwrap().parts, 2);
@@ -744,7 +767,9 @@ mod tests {
         })]
 
         #[test]
-        fn validated_leaf_sizes_match_the_decoder(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        fn validated_leaf_sizes_match_the_decoder(
+            bytes in prop::collection::vec(any::<u8>(), 0..512)
+        ) {
             for (token, encoding) in [
                 ("base64", crate::TransferEncoding::Base64),
                 ("quoted-printable", crate::TransferEncoding::QuotedPrintable),
@@ -753,7 +778,8 @@ mod tests {
                 let encoded = encoding.encode(&bytes);
                 raw.extend_from_slice(&encoded);
                 let report = inspect(&raw, Policy::default()).unwrap();
-                prop_assert_eq!(report.decoded_bytes, encoding.decode(&encoded).unwrap().len() as u64);
+                let decoded = encoding.decode(&encoded).unwrap();
+                prop_assert_eq!(report.decoded_bytes, decoded.len() as u64);
             }
         }
     }

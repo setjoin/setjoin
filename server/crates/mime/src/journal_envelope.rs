@@ -17,7 +17,7 @@ use crate::{bytes::find, header_value, parse_address, parse_media_type};
 pub const MAX_RECIPIENTS: usize = 1_000;
 pub const MAX_ORIGINAL_BYTES: usize = 150 << 20;
 pub const MAX_METADATA_BYTES: usize = 256 << 10;
-const MAX_FRAMING_BYTES: usize = 1024;
+pub(crate) const MAX_FRAMING_BYTES: usize = 1024;
 const TEXT_HEADERS: &str =
     "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n";
 const MESSAGE_HEADERS: &str = concat!(
@@ -26,7 +26,7 @@ const MESSAGE_HEADERS: &str = concat!(
     "Content-Disposition: attachment; filename=\"original.eml\"\r\n\r\n",
 );
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Recipient<'a> {
     To(&'a str),
     Cc(&'a str),
@@ -34,13 +34,13 @@ pub enum Recipient<'a> {
 }
 
 /// One list-to-member association. Keep separate entries for overlapping lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Expansion<'a> {
     pub list: &'a str,
     pub member: &'a str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JournalEnvelope<'a> {
     /// Supply bare mailbox paths for all addresses, without display names.
     pub sender: &'a str,
@@ -51,6 +51,24 @@ pub struct JournalEnvelope<'a> {
     pub on_behalf_of: Option<&'a str>,
     /// Whole UTC seconds since the Unix epoch, through the end of year 9999.
     pub timestamp_unix: u64,
+}
+
+impl std::fmt::Debug for Recipient<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recipient [redacted]")
+    }
+}
+
+impl std::fmt::Debug for Expansion<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Expansion [redacted]")
+    }
+}
+
+impl std::fmt::Debug for JournalEnvelope<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JournalEnvelope [redacted]")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +122,7 @@ fn mailbox(value: &str) -> Result<(), JournalError> {
     Ok(())
 }
 
-fn message_id(id: &str) -> Result<(), JournalError> {
+pub(crate) fn message_id(id: &str) -> Result<(), JournalError> {
     field(id, 512)?;
     let bare = id
         .strip_prefix('<')
