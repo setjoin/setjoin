@@ -2,6 +2,9 @@
 
 The [server contract](../../../AGENTS.md) applies.
 
+[Method contracts](methods.DOX.md) cover shared calendar occurrences, contact cards,
+mail commands, Core and Blob metadata, and request validation.
+
 ## HTTP, push and synchronization (#685)
 
 [HTTP](src/http/mod.rs) owns command classification, argument decoding,
@@ -111,17 +114,6 @@ filter before pagination and map disallowed single IDs to BZ038 (notFound).
 Task/get and TaskList/tasks include both live message fields only for the
 mailbox owner. Verify with the mounted 373 and 377 suites.
 
-## Shared calendar occurrences
-
-`CalendarEvent/setOccurrence` uses the personal account and verified actor
-in the first two SQL positions. The [wrapper](../../../../sql/reducers/calendar_recurrence.sql)
-passes the actor to the locked occurrence edit. Explicit writers can change
-one public instance. They cannot book a room on the owner's behalf.
-`CalendarEvent/freeBusy` preserves mailbox order and returns null intervals
-for unknown targets. Both `freeBusy` and `queryFreeSlots` take mailbox IDs in
-`userIds`. With unknown coverage `queryFreeSlots` yields no suggestions. This
-does not restrict whom the organizer may invite.
-
 ## Personal calendar availability
 
 `CalendarEvent/queryAvailability` uses `urn:ietf:params:jmap:calendars` over
@@ -164,64 +156,11 @@ receipt checks in `setjoin-jmap`. This source contract alone does not
 establish installed schema support, client enablement or release approval.
 
 
-## Contact cards
-
-`ContactCard/set` runs the registered `jmap_contact_set_create`,
-`jmap_contact_set_update` and `jmap_contact_set_destroy` reducers through the
-mailbox-scoped batch handler. All three SQL contracts are verified on the live
-schema. Actor review rejects missing reducers. Photo writes take the uploaded
-SHA-256 string and ContactCard/get returns `avatar.blobId`. The download endpoint
-requires a live personal contact and a verified upload by the same user.
-
 ## Mail command contracts
 
-For `Email/set`, `set_message_seen` uses the `MARK_SEEN` statement in
-[src/set_seen.rs](src/set_seen.rs). Its scoped transaction calls
-`jmap_email_set_update` and writes the actor's `email_set` audit row in one
-statement. A per-item reducer error can commit with a `notUpdated`
-entry. A repeated read writes only the audit row. An unknown commit returns
-the operation ID in `details.operation`. Use `lookup_set_seen` with the
-same actor and mailbox to resolve it.
-
-`query_email_list` and general `Email/query` use `jmap_email_query` in a
-read-only mailbox transaction. Preserve the JSON type of `inAllMail` through
-classification. Its presence routes the query through the scoped reducer even
-when the request includes an Inbox tag. The [V010 filter](../../../../sql/DOX.md#all-mail-v010)
-applies archive, trash, spam and quarantine rules before computing total and
-page IDs. The exact Inbox shortcut remains limited to its supported shape.
-
-`Email/changes` uses
-`jmap_email_changes` for journal collapse and the change limit. SQLSTATE
-`BZ011` and `BZ006` map to `ChangesError`. Other failures map to `Other`.
-These reads produce no audit row, state bump, journal entry or push.
-
-`Email/get` calls `jmap_email_get` and writes an `email_get` audit row
-with null details through `run_mailbox_audited_read_contract`. It creates no
-receipt. [Decrypt-on-read](src/http/smime_decrypt.rs) runs afterwards for
-`smime-encrypted` mail and audits `email_decrypt_read`.
-
-A single update or destroy uses `run_mailbox_write_contract_pipelined`.
-`email_set_batch` executes create, ordinary update and destroy in order in
-`run_mailbox_locked_tx` with one `email_set` audit row. The worker checks
-`owned_blob_set` against `blob_uploaded_by` for both first and deduplicated
-uploads or readable message attachments on an owned mailbox or the verified source account. Each snooze calls
-`message_snooze`. Map deterministic reducer errors through `failure::classify`.
-
-`Email/recover` and `Email/purge` each use one reducer statement with the
-matching mailbox audit and `details.operation`. Use `read_paged` for
-`Email/deletedQuery`, `Email/bundles` and `Email/nudges`.
-`Email/nudgeDismiss` preserves unrelated view preferences and appends
-a thread ID at most once.
-
-The retired `feature.rust_mark_read` and `feature.rust_inbox_list` switches
-do not affect mail commands. The host admits once through the shared policy
-gate. For a foreign mailbox, [family account resolution](src/http/account.rs)
-returns `accountNotFound` without a live grant, even during suspension.
-After the grant passes the method gate, capability minting rechecks it
-before reporting suspended or detached access as `forbidden`.
-[Database tests](../../../bins/setjoind/tests/jmap_db.rs) check both
-switch settings, encrypted mail without a key and the 429 response from
-`EdgeLimit::for_front_door`.
+See [Email reads, writes and recovery](methods.DOX.md#mail-command-contracts),
+[message REST routes](methods.DOX.md#message-rest-routes-469-jmap1b) and
+[request validation](methods.DOX.md#request-and-response-text-760).
 
 ## Mailbox methods (#316, JMAP2)
 
@@ -240,22 +179,20 @@ read adapter. Omitted thread IDs select all non-deleted threads. Validate
 state tokens first. Expose only the permitted validation message on
 `BZ040`. Foreign threads and messages appear in `notFound`.
 
-## Core and Blob metadata (#316)
-
-`Core/echo` reflects any JSON argument, including null or a foreign account
-ID, without touching user data. `Blob/get`, `Blob/copy` and `Blob/lookup`
-use the explicit worker pool in `JmapServices`. The attachment join in
-`OwnedBlobs` binds the verified actor across owned mailboxes. Echoed
-account strings confer no authority. `Blob/copy` writes nothing.
-Empty error details are omitted by the JMAP problem encoder.
-
 ## Discovery and HTTP peripherals (#316)
 
 Session discovery reads capabilities, configuration and the actor's
-delegations. Native device registration uses `jmap_session_device_register`.
+delegations. A mailbox with only `full_access` stays listed with
+`delegateGrants` and `isReadOnly: false`. Advertising delegated submission
+and `inlineDelegatedSubmission` requires `send_as` or `send_on_behalf`.
+Only `send_as` populates `sendAsAliases`.
+
+Native device registration uses `jmap_session_device_register`.
 Tests check the device timestamp
 and the effective offline policy returned for a registered device.
 An unresolved commit returns 503 without a lookup ID.
+
+See also [guest discovery](discovery.DOX.md#mailbox-less-discovery-406).
 
 ### Deleted items discovery
 
@@ -270,201 +207,77 @@ exercise both keys against the real session endpoint.
 
 ### Blob upload and download
 
-Upload stages the measured bytes, calls `blob_upload_account` with the
-authenticated actor and quota policy, and promotes the canonical object
-after commit. Upload writes no mailbox audit.
-Token minting, download and token redemption require the exact selected mailbox,
-the full message partition key, enabled actor and mailbox, lifecycle and live
-read authority before metadata, validators, ranges or S3. Invalid selectors
-return unavailable. Delegated responses use `private, no-store`. Apply download ETag conditions before the
-[shared byte-range parser](../../http-wire/DOX.md#responses). Preserve
-range framing and untrusted-content headers. The [download tests](../../../bins/setjoind/tests/jmap_other.rs)
-check full, partial, disjoint, conditional and foreign reads.
-
-The server does not issue or accept client ingestion receipts. Removed
-methods yield `unknownMethod` per call. The other calls in a valid HTTP or
-WebSocket batch still run. See the [batch tests](../../../bins/setjoind/tests/jmap_batch_delegate.rs).
-
-Attachment transfer accepts one JSON object of at most 4,096 bytes with
-exactly the string fields `accountId` and `sha256`. Reject repeated keys
-after JSON escape decoding before issuing any token. Attachment transfer
-writes no rows. Bind actor, device and platform on the lookup. Use the
-policy reducer's exact JSONB text for the generation digest
-and the same attachment scope as download. `http::transfer::Signer` mints
-a fresh UUID with a 300-second lifetime. Tests check the existing public
-vector, identity and device binding, freshness and expiry on repeated requests.
+See [transfer limits, authorization and HTTP ranges](discovery.DOX.md#blob-upload-and-download).
 
 ### Identity and submission (#317, #328, #356)
 
-`Identity/get` and `Identity/changes` validate a personal account and use
-`users.updated_at` at microsecond resolution for state. The list includes
-personal primary and alias identities. Retired `d` selectors are missing. Delegated senders are discovered on their own enabled accounts. Respect `ids` and
-`properties`, retaining `id`. `Identity/set` uses
-`jmap_identity_set_batch`. Reducers
-enforce alias ownership, user state and per-item errors. SQL faults become
-`serverFail`.
-
-Under V025, delegated `EmailSubmission/*` calls require `send_as` or
-`send_on_behalf` through `Gate::Submit`. A delegate with only `full_access`
-can still edit shared drafts and participate in mail work through
-`Gate::Collaborate`. Both account resolution and writes enforce the
-[mailbox capabilities](../../authz/DOX.md).
-
-`EmailSubmission/get` reports missing and malformed IDs in `notFound`.
-Query applies `before`, `after`, `undoStatus`, `emailIds`, `identityIds`
-and `threadIds` filters and counts matches before paging. Cancel calls
-`message_cancel` for the authenticated mailbox. A submit-only inline undo
-returns `restore=memory` after retiring the stage. Editable sources use `restore=draft`. Set merges
-`onSuccessUpdateEmail` patches by creation ID and calls
-`jmap_email_submission_set` with the authenticated actor. Submission uses
-the worker for local recipient fan-out. Lock the submission under the
-authenticated actor, mailbox and operation before taking parent row locks.
-Reconcile every submitted key with exactly one creation ID or refusal type.
-Only a batch with at least one creation writes a `jmap/submission.set`
-receipt, once per transaction. All-rejected batches and cancellations
-write none. Reducers own state, journal and notifications. The executor
-accumulates top-level `createdIds`.
-
-Targeted mailbox revocations also reach the named user’s non-guest connections
-without a data subscription. The hub keeps attached generation checks and
-never adds a subscription to deliver this control frame.
-
-For [V017](../../../../sql/DOX.md#delegated-send-v017), use a delegated account
-with submission capability. A single inline creation requires the vendor mail
-capability in the batch, an explicit delegate mode and inline content. It cannot
-carry a draft id, patch or signing and encryption request. Existing drafts retain
-S/MIME preparation. The adapter normalizes delegated originator and blind headers
-on inline and object-backed wire before assembly or crypto. Encryption requires
-exactly one live sender row at the original receipt timestamp. Cancellation of
-a prepared plain or signed delegated draft reopens the original source. When
-only the delegate retains a copy, the shared result uses the draft identifier
-or an inline submission identifier, with a null inline emailId.
-The reducer verifies prepared authority, source fingerprint,
-lease and attachment metadata under locks. Send-as projects the shared identity.
-Behalf projects shared From plus the actor as Sender.
-
-The [outbound MIME adapter](src/http/smime_outbound.rs) assembles attachments,
-signs and encrypts with actor-scoped keys before submitting
-`p_processed_raw_ref` and `p_is_encrypted`. Requested signing fails closed.
-Reply drafts retain the local parent ID and received timestamp. An owner
-reply counts at submission or deferred release. Approval preserves the
-original parent even if the draft is removed. Only a persisted return to
-Inbox counts for the [rescue contract](../../../../sql/DOX.md#rule-attribution-and-rescue).
-
-The REST actions under `/api/messages/{id}` do not create submission
-receipts. Undo runs `undo_send` on the request pool,
-scopes queue deletion to the mailbox and reports 410 after the window
-expires. Recall resolves a sender-owned mailbox, including secondary owned
-mailboxes, then checks the sender or alias and five-minute window.
-`recall_message` runs on the worker, requires a Sent source, serializes by
-Message-ID and rejects repeats with `alreadyRecalled`. Recipient writes,
-audit and pushes commit in the reducer transaction.
-
-The [submission tests](../../../bins/setjoind/tests/jmap_submission.rs)
-interrupt the worker before COMMIT and after its acknowledgement. Both
-responses report an unknown outcome. Each uncertain submission with at
-least one accepted creation includes its operation ID in the method error
-on both transports. HTTP sets `X-Operation-ID` only when exactly one such
-call exists in the batch. Cancel, undo and recall omit the header.
-`TxFactory::lookup_submission`
-requires fresh submit authority. Check the scoped marker alongside all
-observed rows to distinguish an absent operation from a single commit.
+[Identity and submission contracts](discovery.DOX.md#identity-and-submission-317-328-356)
+cover delegated sends, cancellation, recall and receipt lookup.
 
 ### Live push and presence (#318, #319)
 
-[WebSocket](../../../tests/conformance/jmap/push/README.md), [EventSource](../../../tests/conformance/jmap/sse/README.md)
-and presence share one `ConnectionRegistry`. A verified user, resolved
-mailbox and chat entitlement determine presence. Dropping a connection
-removes it from the registry. User and mailbox eviction invoke callbacks
-outside the lock. Shutdown permanently closes registration. The default
-1,000-client limit covers both transports. Drop the event body to release
-its permit and session guards.
+See [subscription checks and connection lifetime](discovery.DOX.md#live-push-and-presence-318-319).
 
-`GET /api/chat/presence` preserves the trimmed spelling of numeric ID keys.
-Members can read directory-wide presence. Guests see only channel
-co-members through a scoped membership query. Outsiders and missing IDs
-both yield false. Invalid encoded query bytes fail at the front door.
-Ignore query pairs containing semicolons. Invalid decoded IDs yield the
-shared problem response.
+## Organization templates (U02 Stage A #986)
 
-Both transports use the direct notification dispatcher, with independent
-bounded queues for state, revocation and application events.
-Only mail-entitled members subscribe to `tag:<mailbox>`. Both transports
-track `mail` for periodic eviction and recheck it before reading or emitting
-`Email`, `Mailbox` and `Thread`, including the initial EventSource snapshot.
-`push_state::tokens` returns `unavailable` for each failed lookup.
-Batch mailbox events for 20 ms and send controls
-ahead of the new state. Read authoritative state from PostgreSQL.
-A WebSocket frame must pass its own admission check before dispatch.
-Preserve outer request IDs, created IDs, inner call order and numeric
-precision across result references.
+[`setjoin_jmap::org_templates`](../mail/src/org_templates.rs) plans saves for a verified
+organization editor. Insert and reply previews require live membership, a matching
+draft owner and the current approved template revision from the caller's catalog.
+Only generic fonts at 12–36 pt and solid black/white pairs are admitted.
+Render the blocks as literal text in reading order. Plain text preserves their
+contents with one LF between blocks and fails above 128 KiB.
 
-EventSource prefers a Bearer header to a cookie. Cookie requests require
-an allowed origin. Verified members use the primary mailbox. Guests have
-no mailbox and receive only eligible application events. Membership,
-entitlements and Drive admin permissions are revalidated during the
-stream lifetime. Encode each line of raw JSON with a separate data field.
-Lifetime tests check clean revocation and explicit write deadlines.
-See the [profile cases](../../../tests/conformance/jmap/push-profiles/README.md).
+The module performs no I/O, HTML rendering or stationery import. Existing
+`EmailTemplate/*` handlers are unchanged. Synthetic unit tests cover the planner.
+Outlook Classic comparison and assistive technology checks remain pending.
 
-## Mailbox-less discovery (#406)
+## Cross-terminal notifications and accessibility
 
-The discovery branch accepts active guests using verified user proof and
-returns the minimal guest capability object before constructing a
-mailstore scope. Delegated
-reads use `setjoin_authz::mailbox::can_read` under the authenticated user
-with a current grant and per-request revocation checks.
+The [A18 Stage A verifier](src/notification_a11y.rs) (#984) lives in
+`setjoin-jmap` after the mail crate rename (#252). For each reader in the
+[Webmail matrix](../../../../webmail/DOX.md#cross-terminal-notifications-and-accessibility-984),
+it checks nine zh/en/de paths for reading, sending and meeting responses,
+including keyboard exit, focus, announcements, contrast and reflow at 200%.
+Missing paths stay pending. A synthetic pass covers only that reader.
 
-## Message REST routes (#469, JMAP1B)
+Share one in-memory guard per tenant, actor, mailbox and generation. Supply a
+fresh scoped check with an increasing sequence on receive, reconnect and click.
+Do Not Disturb suppresses alerts. Locked, shared or uncertain surfaces withhold
+visual and spoken details. Up to 256 receipts suppress duplicates across devices.
+Only the original terminal can open once with a fresh grant on a private surface.
 
-[Message commands](src/messages.rs) cover focus, download,
-`attachments.zip` and unsubscribe under `/api/messages/{id}`.
-Resolve the owning mailbox on the worker using the verified user.
-`jmap/message.focus` binds the message and received timestamp in the
-same statement as `set_message_focus`. `jmap/message.unsubscribe` writes
-the core-tier audit and sender-list block atomically. Report failed writes
-with 500. The ZIP writer renames dot entries to `attachment`, refuses
-more than 200 attachments with 413 and stops at 1 GiB.
+[Unit tests](src/notification_a11y/tests.rs) use synthetic data only.
+Live delivery, second-device replay, revocation and isolated Outlook Classic
+and Windows screen reader comparisons remain pending. No runtime wiring.
 
-## Wave 1.8c cutover (#546c)
+## Mail follow-up tasks
 
-Keep typed `SqlContract` entries in [src/sql.rs](src/sql.rs).
-Use `TxFactory` with the required mailbox capability. `EMAIL_GET` uses `SqlScope::MailboxAuditedRead`
-through `run_mailbox_audited_read_contract`. Unsubscribe uses
-`rust_jmap_unsubscribe_record` bound to the current user. Submission
-prelocks the user, then the mailbox, before locking draft messages.
+Stage A (#979, A08) lives in [setjoin-jmap](src/mail_task.rs), the
+mail crate renamed in #252. One in-memory plan represents a single linked
+task. Completion or cancellation clears its flag and reminder. The task and
+calendar keep the deadline. Fresh task access governs the body, calendar
+access gates the agenda, and only the owner with a live message ID and
+matching received instant sees the reference.
 
-## Wave 3A JMAP SQL & Seam fixes (#22, #255, #263, #252, #261)
+The plan accepts titles up to 512 bytes and bodies up to 16 KiB. Initial
+reminders may precede or equal the deadline. A snooze can pass it. Reconnects
+reuse the plan and each task fires once per absolute microsecond timestamp.
+[V020](../../../../sql/DOX.md#mail-tasks-and-reminders-v020) owns durable
+delivery and reconciliation across multiple linked tasks.
 
-* `jmap_email_set_update` accepts keyword and mailbox patch paths,
-  rejects conflicts with `invalidPatch` and returns an ID-keyed `updated`
-  object.
-* `Email/get`, `Mailbox/get`, `EmailSubmission/get` and the family ID
-  parser distinguish omitted or null IDs from an empty list.
-* [Registration metadata](../../../bins/setjoind/data/jmap_methods.tsv)
-  binds method, capability, app and delegation gate. The
-  [family fixture](tests/family_methods.tsv) independently checks scope,
-  mutation and state preconditions. Test dispatch from the HTTP module
-  to keep family files within their declared dependencies.
-* [Integration tests](../../../tests/conformance/jmap/README.md) compare
-  full responses and committed rows after each setup, action and repeat.
-  Keep generated IDs linked to their fixture owner, verify the journal
-  and audit rows, and observe actual notifications.
+Run the [synthetic tests](src/mail_task/tests.rs) from `server/` with
+`cargo test --locked -p setjoin-jmap --lib mail_task::`. Live integration,
+second-device delivery and Outlook Classic comparison remain unverified.
 
-## Request and response text (#760)
+## Native My Day (U07 Stage A #1020)
 
-Validate the full UTF-8 JSON document, including raw arguments and extension
-values. Match declared keys exactly. Reject repeated keys and malformed
-escapes. Undeclared method extensions cannot override a declared field.
-RFC 8620 §3.6.1 distinguishes `notJSON` for invalid I-JSON from
-`notRequest` for a valid document with invalid envelope or tuple types.
-Report each WebSocket request error as a `RequestError`. Preserve the
-outer request ID even if a malformed tuple precedes it or the ID is an
-empty string. Omit `requestId` when no ID was supplied (RFC 8887 §§4.3.3–4).
-The REST focus mutation requires a `focused` boolean. Email submission
-rejects ambiguous signing or encryption intent as `invalidProperties`.
-[Persisted request digests](../../contracts/DOX.md#uuid-identifiers-760)
-remain stable independently of ordinary HTTP JSON escaping.
+[my_day](../mail/src/my_day.rs) runs in memory under [setjoin-jmap](src/lib.rs).
+Each day holds up to 256 ordered task IDs for one tenant, user and mailbox.
+Reordering requires a permutation. Removal only changes membership. Completion
+targets the original task and leaves status and timestamps to its native writer.
+At the next local date in the user's IANA zone, open tasks carry forward in
+order. Missing originals, mixed scopes and backward dates reject the plan.
 
-Family and submission type errors identify the public argument path and
-expected JSON type. For `ids[0]`, report the expected element type.
+The synthetic unit cases cover up to 4,096 input tasks and local midnight
+across DST. No persistence, cloud dependency or Microsoft To Do sync claim.
+Outlook Classic and separately authorized To Do comparisons remain unverified.

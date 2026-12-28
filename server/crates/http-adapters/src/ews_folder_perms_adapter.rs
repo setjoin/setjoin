@@ -206,8 +206,7 @@ fn authorize<'a>(
         return Err(DENIED);
     }
 
-    // General mailbox submission checks include FullAccess. Only explicit
-    // delegation entries may set either delegated send flag here.
+    // FullAccess controls folder access. Each send flag needs its own grant.
     let grants = match scope.authority {
         MailboxAuthority::Owner => None,
         MailboxAuthority::Delegated(permissions) => Some(MailboxGrants {
