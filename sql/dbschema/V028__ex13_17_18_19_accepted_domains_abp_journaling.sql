@@ -283,9 +283,17 @@ BEGIN
   IF NEW.tenant_id IS DISTINCT FROM public.ex13_policy_admin(TG_ARGV[0]) THEN
     RAISE EXCEPTION 'Exchange tenant mismatch' USING ERRCODE='42501';
   END IF;
-  INSERT INTO public.admin_audit_log(user_id, action, target_type, target_id, before_state, after_state)
-    VALUES (v_actor, 'exchange.' || TG_TABLE_NAME, TG_TABLE_NAME, NEW.tenant_id,
-      CASE WHEN TG_OP = 'UPDATE' THEN to_jsonb(OLD) END, to_jsonb(NEW));
+  PERFORM public.audit_write(
+    v_actor,
+    'exchange.' || TG_TABLE_NAME,
+    TG_TABLE_NAME,
+    NEW.tenant_id,
+    CASE WHEN TG_OP = 'UPDATE' THEN to_jsonb(OLD) END,
+    to_jsonb(NEW),
+    NULL,
+    NULL,
+    'core'
+  );
   PERFORM public.app_notify('exchange:' || NEW.tenant_id, jsonb_build_object('event',TG_TABLE_NAME)::text);
   RETURN NEW;
 END;
@@ -417,7 +425,9 @@ BEGIN
       RAISE EXCEPTION 'Stale address book policy' USING ERRCODE='40001';
     END IF;
   END IF;
-  PERFORM public.abp_check_lists(v_policy);
+  IF p_enabled THEN
+    PERFORM public.abp_check_lists(v_policy);
+  END IF;
   RETURN v_policy.generation;
 END;
 $$;
@@ -436,11 +446,19 @@ BEGIN
   v_tenant := public.ex13_policy_admin('identity.write');
   SELECT s.user_id INTO v_owner FROM public.account_scope(p_mailbox_id) s
     WHERE s.domain_id = v_tenant AND s.mailbox_id = nullif(current_setting('app.current_mailbox_id',true),'')::bigint;
-  IF v_owner IS NULL OR NOT EXISTS (
-    SELECT 1 FROM public.users u JOIN public.mailboxes m ON u.id = m.user_id AND u.domain_id = m.domain_id
-      WHERE m.id = p_mailbox_id AND m.domain_id = v_tenant AND u.id = v_owner AND m.enabled AND u.enabled
-        AND public.mailbox_lifecycle_access_allowed(m.id) FOR SHARE OF m, u
-  ) THEN
+  -- Match ex13_lock_mailbox lock order and recheck the original owner binding.
+  PERFORM 1 FROM public.users u
+    WHERE u.id = v_owner AND u.domain_id = v_tenant AND u.enabled FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Invalid policy viewer' USING ERRCODE='42501';
+  END IF;
+  PERFORM 1 FROM public.mailboxes m
+    WHERE m.id = p_mailbox_id AND m.domain_id = v_tenant AND m.user_id = v_owner AND m.enabled FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Invalid policy viewer' USING ERRCODE='42501';
+  END IF;
+  PERFORM 1 FROM public.mailbox_lifecycle l WHERE l.mailbox_id = p_mailbox_id FOR SHARE;
+  IF public.mailbox_lifecycle_access_allowed(p_mailbox_id) IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'Invalid policy viewer' USING ERRCODE='42501';
   END IF;
   IF p_policy_id IS NULL THEN

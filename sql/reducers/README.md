@@ -15,7 +15,7 @@ take a zero create token or the last observed revision. A stale update raises
 | Application function | Inputs | Result and effects |
 |---|---|---|
 | `accepted_domain_apply` | Domain, revision, kind, connector ID or NULL, enabled | Atomically replace routing and return the accepted domain |
-| `address_book_policy_apply` | Policy ID, generation, name, GAL, rooms, OAB, ordinary list IDs, enabled | Validate typed lists and return the new generation |
+| `address_book_policy_apply` | Policy ID, generation, name, GAL, rooms, OAB, ordinary list IDs, enabled | Require live typed lists for enabled policies and return the new generation |
 | `address_book_policy_assign` | Selected mailbox, generation, policy ID or NULL to revoke | Bind live owner or revoke and return assignment generation |
 | `address_book_policy_resolve` | Selected mailbox | Lock the live viewer binding and return policy plus assignment generation, raising `42501` on missing or ambiguous scope |
 | `journaling_rule_apply` | Rule ID, revision, scope, optional group, journal and alternate mailbox IDs, failure policy, enabled | Replace tenant rule and return revision |

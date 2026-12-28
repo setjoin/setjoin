@@ -243,6 +243,11 @@
       "reason": "External directory source principal key (AD/LDAP/SCIM), not an S3 object key."
     },
     {
+      "table": "journaling_envelopes",
+      "column": "report_sha256",
+      "reason": "Integrity and deduplication digest of the inline bytea journal report. No public.blobs S3 key is stored."
+    },
+    {
       "table": "meeting_presentation_annotations",
       "column": "content_sha256",
       "reason": "Annotation payload integrity checksum, not a public.blobs key."

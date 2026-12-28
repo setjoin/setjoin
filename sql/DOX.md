@@ -9,7 +9,7 @@ links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 
 [V028](dbschema/V028__ex13_17_18_19_accepted_domains_abp_journaling.sql)
 installs the [policy reducers](reducers/ex13_17_18_19_routing_abp_journal.sql)
-after the exact V001?V027 prefix in one runner transaction. The direct owner
+after the exact V001–V027 prefix in one runner transaction. The direct owner
 takes advisory locks (21322, 21840) and (21322, 21846). Failure rolls back
 the temporary schema grant, objects, ACLs and version together. Keep the
 embedded reducer source byte-identical. Deployment leaves protocol admission

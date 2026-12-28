@@ -149,7 +149,8 @@ SELECT is((SELECT revision FROM accepted_domains WHERE tenant_id=:tenant AND dom
 SELECT is((SELECT count(*) FROM notify_intents WHERE channel='exchange:'||:tenant
   AND payload=jsonb_build_object('event','accepted_domains')::text),3::bigint,'failed and rolled back domains publish no intent');
 SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:ub AND target_id=:tenant
-  AND action='exchange.accepted_domains'),3::bigint,'only successful domain transitions leave audit evidence');
+  AND action='exchange.accepted_domains' AND target_type='accepted_domains'),3::bigint,
+  'only successful domain transitions leave audit evidence');
 
 SET LOCAL ROLE setjoin_app;
 SELECT is(address_book_policy_apply(1,0,'Staff',1,2,3,ARRAY[4]::bigint[],true),1::bigint,
@@ -167,7 +168,8 @@ SELECT throws_ok($$SELECT address_book_policy_apply(2,0,'Bad',1,2,3,ARRAY[4,4]::
 SELECT throws_ok($$SELECT address_book_policy_apply(2,0,'Bad',1,2,3,ARRAY[9]::bigint[],true)$$,
   '42501',NULL,'foreign ordinary list fails closed');
 SELECT set_config('app.current_mailbox_id',:c::text,true);
-SELECT throws_ok(format('SELECT address_book_policy_assign(%s,0,1)',:c),'42501',NULL,'foreign target is denied');
+SELECT throws_ok(format('SELECT address_book_policy_assign(%s,0,1)',:c),'42501','Invalid policy viewer',
+  'foreign target is denied');
 SELECT set_config('app.current_mailbox_id',:a::text,true),set_config('app.current_user_id',:ua::text,true);
 SELECT throws_ok(format('SELECT address_book_policy_resolve(%s)',:a),'42501',NULL,'missing assignment has no default GAL');
 SELECT throws_ok(format('SELECT address_book_policy_assign(%s,0,1)',:a),'42501',NULL,'viewer cannot self assign');
@@ -190,12 +192,15 @@ UPDATE address_book_lists SET enabled=false WHERE tenant_id=:tenant AND list_id=
 RESET ROLE;
 SET LOCAL ROLE setjoin_app;
 SELECT throws_ok(format('SELECT address_book_policy_resolve(%s)',:a),'42501',NULL,'missing live list denies resolution');
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT address_book_policy_apply(1,1,'Staff',1,2,3,ARRAY[4]::bigint[],false) AS disabled_generation \gset
 RESET ROLE;
+SELECT enabled AS policy_enabled FROM address_book_policies WHERE tenant_id=:tenant AND policy_id=1 \gset
 UPDATE address_book_lists SET enabled=true WHERE tenant_id=:tenant AND list_id=4;
 SET LOCAL ROLE setjoin_app;
-SELECT set_config('app.current_user_id',:ub::text,true);
-SELECT is(address_book_policy_apply(1,1,'Staff V2',1,2,3,ARRAY[4]::bigint[],true),2::bigint,
-  'policy edits bump policy generation');
+SELECT ok(NOT :'policy_enabled'::boolean AND :disabled_generation=2
+  AND address_book_policy_apply(1,:disabled_generation,'Staff V2',1,2,3,ARRAY[4]::bigint[],true)=3,
+  'disabling after list withdrawal and re-enabling after restoration each advance policy generation');
 SELECT throws_ok($$SELECT address_book_policy_apply(1,1,'Stale',1,2,3,ARRAY[4]::bigint[],true)$$,
   '40001',NULL,'stale policy replacement is denied');
 SELECT is(address_book_policy_assign(:a,1,NULL),2::bigint,'revocation bumps assignment generation');
@@ -223,14 +228,18 @@ SELECT is((SELECT count(*) FROM journaling_envelopes WHERE tenant_id=:tenant),0:
   'failed primary leaves no partial report');
 RESET ROLE;
 SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.core_audit_written','0',true);
 SELECT is(journaling_rule_apply(1,1,'External',NULL,:j,:alt,'defer',true),2::bigint,
   'rule scope and failure policy change atomically');
 SELECT throws_ok(format($$SELECT journaling_rule_apply(1,1,'Global',NULL,%s,%s,'defer',true)$$,:j,:alt),
   '40001',NULL,'stale rule change rejected');
 RESET ROLE;
-SELECT ok(EXISTS (SELECT 1 FROM admin_audit_log WHERE user_id=:ub AND target_id=:tenant
-  AND action='exchange.journaling_rules' AND before_state->>'scope'='Global' AND after_state->>'scope'='External'
-  AND after_state->>'failure_policy'='defer' AND checksum IS NOT NULL),'immutable audit captures old and new rule scope');
+SELECT ok(current_setting('app.core_audit_written',true)='1' AND EXISTS (
+  SELECT 1 FROM admin_audit_log WHERE user_id=:ub AND target_id=:tenant
+    AND action='exchange.journaling_rules' AND target_type='journaling_rules'
+    AND before_state->>'scope'='Global' AND after_state->>'scope'='External'
+    AND after_state->>'failure_policy'='defer' AND checksum IS NOT NULL),
+  'core audit captures old and new rule scope');
 SELECT throws_ok(format($$DELETE FROM admin_audit_log WHERE user_id=%s AND action='exchange.journaling_rules'$$,:ub),
   'BZ017',NULL,'journal scope audit cannot be deleted');
 
