@@ -69,9 +69,24 @@ Both EWS entry points use the [wire operation table](../http-wire/DOX.md#ews-soa
 The [dispatcher](src/ews_dispatch.rs) checks the live actor, mailbox and
 generation and the host's trusted tenant and mailbox binding before and after
 reading the entity. Supply `EwsHost::mailbox_scope` independently of SOAP.
-Recheck targets and grants in the owning transaction. Only the notification
-adapter can return a live stream. Other HTTP 200 replies require a bounded
-SOAP response for the requested operation with an EWS response code.
+Both gateways require mutation authority for item batches and saved drafts.
+`SendItem` and both sending modes of `CreateItem` require owner or explicit
+`send_as` authority under V025. The dispatcher passes the decoded item or
+availability request to `EwsHost::oof`. Both gateways require mailbox ownership
+for all delegate operations, `UpdateFolder`, `SetUserOofSettings`, `Subscribe`,
+`Unsubscribe` and `GetStreamingEvents`. `GetEvents` requires read access and
+the host must verify the subscription belongs to the principal. The folder
+adapter also checks target permissions.
+
+Host reads allow 256 XML elements, 100 IDs, pages of up to 100 entries and
+up to 512 changes per item sync. `ResolveNames` accepts one nonblank
+`UnresolvedEntry` of up to 256 UTF-8 bytes including the full spelling of
+predefined and numeric XML references. Check for nonblank text after resolving
+references. Apply the tenant's live address book
+visibility rules in `EwsHost::read`. Validate read fields and signed cursors
+against the bound account. Recheck targets and grants in the owning transaction.
+Only the notification adapter can return a live stream. Other HTTP 200 replies
+require a bounded SOAP response for the requested operation with an EWS response code.
 Unsupported or malformed operations, access denials and missing or invalid
 results produce SOAP faults. Missing or revoked credentials retain the HTTP
 401 challenge. Verify the operation manifest and refusals in `ews_dispatch`
