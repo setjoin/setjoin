@@ -574,7 +574,11 @@ mod tests {
         rows[4] = delivery(5);
         rows[4].value.message.received_at -= DAY * 10;
         let candidates = |rows: &[Scoped<Delivery<'static>>]| {
-            review.cleanup(rows).unwrap().candidates().collect::<Vec<_>>()
+            review
+                .cleanup(rows)
+                .unwrap()
+                .candidates()
+                .collect::<Vec<_>>()
         };
         let list = scoped(Subject::ListId(LIST));
         let sender = scoped(Subject::FromAddr(FROM));
@@ -639,7 +643,11 @@ mod tests {
         let cleanup = review.cleanup(&rows).unwrap();
         let key = scoped(Subject::FromAddr(FROM));
         let plain = || cleanup.suggestion(key, None, None).unwrap();
-        for choice in [Decision::Decline, Decision::CreateRule, Decision::Unsubscribe] {
+        for choice in [
+            Decision::Decline,
+            Decision::CreateRule,
+            Decision::Unsubscribe,
+        ] {
             assert_eq!(review.confirm(plain(), choice), None);
         }
         let bundle = review.confirm(plain(), Decision::Bundle).unwrap();
@@ -767,7 +775,10 @@ mod tests {
         ] {
             assert!(Review::load(invalid, s, &[]).is_none());
         }
-        for invalid in [Snapshot { tenant_id: 0, ..s }, Snapshot { revision: 0, ..s }] {
+        for invalid in [
+            Snapshot { tenant_id: 0, ..s },
+            Snapshot { revision: 0, ..s },
+        ] {
             assert!(Review::load(session(invalid), invalid, &[]).is_none());
         }
     }
