@@ -6,12 +6,13 @@
 	import { copy } from './copy';
 	import {
 		prepareVendorBills, validateVendorBill,
-		type VendorBillContext, type VendorBillDraft, type VendorBillReference,
+		type VendorBillAccess, type VendorBillContext, type VendorBillDraft, type VendorBillReference,
 	} from './vendorBills';
 
-	let { enabled = false, context = null }: {
+	let { enabled = false, access = null, context = null }: {
 		/** Effective capability from the host. This component never authorizes access. */
 		enabled?: boolean;
+		access?: VendorBillAccess | null;
 		context?: VendorBillContext | null;
 	} = $props();
 
@@ -26,16 +27,24 @@
 
 	const uid = $props.id();
 	const text = $derived(copy[$locale]);
-	const scope = $derived(enabled === true ? prepareVendorBills(context) : null);
+	const scope = $derived(enabled === true ? prepareVendorBills(context, access) : null);
 	// Keep edits across locale and history refreshes, never across scopes or versions.
 	const scopeKey = $derived(scope?.key);
-	const draft = $derived(enabled === true && scopeKey ? new Draft() : null);
+	let editing = $state.raw<{ key: string; draft: Draft } | null>(null);
+	$effect.pre(() => {
+		editing = scopeKey ? { key: scopeKey, draft: new Draft() } : null;
+	});
+
+	// An event can read the new scope before the pre-effect has replaced the old draft.
+	const draft = $derived(editing && editing.key === scopeKey ? editing.draft : null);
 	const check = $derived(draft && validateVendorBill(scope, draft));
 	// A refreshed index must pass validation again before the user can preview it.
 	const preview = $derived(draft && draft.pinned === check?.reference ? draft.pinned : null);
 	const numberLabel = $derived(draft?.kind === 'debitNote' ? text.noteNumber : text.invoiceNumber);
 	const numberInvalid = $derived(check?.issue === 'duplicate'
 		|| (check?.issue === 'numberRequired' && !!draft?.invoiceNumber));
+	const amountInvalid = $derived(check?.issue === 'amountPrecision'
+		|| (check?.issue === 'amountRequired' && !!draft?.amount));
 
 	const message = $derived.by(() => {
 		if (!scope || !check) return text.unavailable;
@@ -52,7 +61,8 @@
 	const formattedAmount = $derived($locale === 'de' ? preview?.amount.replace('.', ',') : preview?.amount);
 
 	function togglePreview() {
-		if (draft && check?.reference) draft.pinned = preview ? null : check.reference;
+		const reference = check?.reference;
+		if (draft && reference) draft.pinned = preview ? null : reference;
 	}
 </script>
 
@@ -94,7 +104,7 @@
 								aria-describedby="{uid}-status" />
 							<Input label="{text.amount} ({scope.currency})" inputmode="decimal" required
 								bind:value={draft.amount} aria-describedby="{uid}-status"
-								aria-invalid={check.issue === 'amountRequired' && !!draft.amount} />
+								aria-invalid={amountInvalid} />
 						</div>
 					{/if}
 
@@ -110,7 +120,7 @@
 
 				<div class="feedback">
 					<p id="{uid}-status" role="status" aria-live="polite" aria-atomic="true"
-						class:blocked={numberInvalid} class:ready={!!check?.reference}>
+						class:blocked={numberInvalid || amountInvalid} class:ready={!!check?.reference}>
 						{message}
 					</p>
 					{#if check}

@@ -1,13 +1,20 @@
 import type { DriveVersion } from '$lib/drive/api';
+import { localeCode } from '$lib/i18n';
 
 type DocumentKind = 'bill' | 'debitNote';
 type Voucher = Readonly<Pick<DriveVersion, 'id' | 'sha256'>>;
 
-/**
- * The host supplies one authorized company/vendor snapshot. Existing numbers
- * cover both document kinds in that scope. Withdraw the snapshot on revocation.
- */
+/** Live session state, supplied independently of the cached vendor snapshot. */
+export interface VendorBillAccess {
+	readonly identityId: string;
+	readonly activeCompanyId: string;
+	/** Covers both the ERP record and its linked DriveSet voucher. */
+	readonly revoked: boolean;
+}
+
+/** Bind the snapshot to the identity and company that loaded both document kinds. */
 export interface VendorBillContext {
+	readonly identityId: string;
 	readonly companyId: string;
 	readonly vendorId: string;
 	readonly vendorName: string;
@@ -32,14 +39,23 @@ function invoiceKey(number: string): string {
 	return number.normalize('NFKC').trim().replace(/\s+/gu, ' ').toUpperCase();
 }
 
-/** Index the host's snapshot once per refresh, independently of draft edits. */
-export function prepareVendorBills(context: VendorBillContext | null) {
-	if (!context || !visible(context.companyId) || !visible(context.vendorId)
-		|| !visible(context.vendorName) || typeof context.currency !== 'string'
-		|| !/^[A-Z]{3}$/.test(context.currency)) return null;
+// NumberFormat alone assigns a default precision even to unknown currency codes.
+const currencies = new Set(Intl.supportedValuesOf?.('currency'));
+
+/** Return the same opaque result for revoked, stale and unavailable snapshots. */
+export function prepareVendorBills(context: VendorBillContext | null, access: VendorBillAccess | null) {
+	if (access?.revoked !== false || !visible(access.activeCompanyId) || !visible(access.identityId)
+		|| !context || context.companyId !== access.activeCompanyId
+		|| context.identityId !== access.identityId) return null;
+
+	if (!visible(context.vendorId) || !visible(context.vendorName) || !currencies.has(context.currency)) return null;
 
 	const { companyId, vendorId, vendorName, currency, voucher, existing } = context;
-	if (!Array.isArray(context.existing) || !voucher || !Number.isSafeInteger(voucher.id) || voucher.id <= 0
+	const { maximumFractionDigits: digits } = new Intl.NumberFormat(localeCode(), {
+		style: 'currency', currency,
+	}).resolvedOptions();
+	if (digits === undefined) return null;
+	if (!Array.isArray(existing) || !voucher || !Number.isSafeInteger(voucher.id) || voucher.id <= 0
 		|| typeof voucher.sha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(voucher.sha256)) return null;
 
 	const numbers = new Set<string>();
@@ -55,8 +71,8 @@ export function prepareVendorBills(context: VendorBillContext | null) {
 
 	const version = Object.freeze({ id: voucher.id, sha256: voucher.sha256.toLowerCase() });
 	return Object.freeze({
-		companyId, vendorId, vendorName, currency, version,
-		key: JSON.stringify([companyId, vendorId, currency, version.id, version.sha256]),
+		companyId, vendorId, vendorName, currency, digits, version,
+		key: JSON.stringify([access.identityId, companyId, vendorId, currency, version.id, version.sha256]),
 		bills: Object.freeze(bills),
 		hasNumber: (number: string) => numbers.has(invoiceKey(number)),
 	});
@@ -65,7 +81,7 @@ export function prepareVendorBills(context: VendorBillContext | null) {
 type Scope = NonNullable<ReturnType<typeof prepareVendorBills>>;
 
 export type BillIssue = 'numberRequired' | 'duplicate' | 'originalRequired' | 'dateRequired'
-	| 'amountRequired' | 'unavailable';
+	| 'amountRequired' | 'amountPrecision' | 'unavailable';
 
 export type VendorBillReference = Readonly<VendorBillDraft & {
 	companyId: string;
@@ -93,10 +109,17 @@ export function validateVendorBill(scope: Scope | null, draft: VendorBillDraft):
 		|| issueDate.startsWith('0000') || !Number.isFinite(Date.parse(issueDate))
 		|| new Date(issueDate).toISOString().slice(0, 10) !== issueDate) return { issue: 'dateRequired' };
 
-	// Preserve decimal precision without a floating-point conversion.
-	if (typeof amount !== 'string' || !/^\d+(?:[.,]\d+)?$/.test(amount) || !/[1-9]/.test(amount)) {
+	if (typeof amount !== 'string' || !/^\d+(?:[.,]\d+)?$/.test(amount)) {
 		return { issue: 'amountRequired' };
 	}
+	const [whole, fraction = ''] = amount.split(/[.,]/);
+	const { digits } = scope;
+	if (fraction.length > digits) return { issue: 'amountPrecision' };
+	const minor = BigInt(whole + fraction.padEnd(digits, '0'));
+	if (minor <= 0n) return { issue: 'amountRequired' };
+	const scale = 10n ** BigInt(digits);
+	const decimal = digits === 0 ? minor.toString()
+		: `${minor / scale}.${(minor % scale).toString().padStart(digits, '0')}`;
 
 	return {
 		issue: null,
@@ -107,7 +130,7 @@ export function validateVendorBill(scope: Scope | null, draft: VendorBillDraft):
 			invoiceNumber: draft.invoiceNumber.trim(),
 			originalInvoice,
 			issueDate,
-			amount: amount.replace(',', '.'),
+			amount: decimal,
 			currency: scope.currency,
 			voucher: scope.version,
 		}),

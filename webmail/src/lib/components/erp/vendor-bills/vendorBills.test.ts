@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
 	prepareVendorBills, validateVendorBill,
-	type VendorBillContext, type VendorBillDraft,
+	type VendorBillAccess, type VendorBillContext, type VendorBillDraft,
 } from './vendorBills';
 
 const voucher = { id: 23, sha256: 'Ab09'.repeat(16) };
+const access: VendorBillAccess = { identityId: 'U1', activeCompanyId: 'C1', revoked: false };
 const context: VendorBillContext = {
+	identityId: 'U1',
 	companyId: 'C1',
 	vendorId: 'V1',
 	vendorName: 'Example Trading',
@@ -16,7 +18,7 @@ const context: VendorBillContext = {
 	],
 	voucher,
 };
-const scope = prepareVendorBills(context);
+const scope = prepareVendorBills(context, access);
 const bill: VendorBillDraft = {
 	kind: 'bill',
 	invoiceNumber: ' INV-03 ',
@@ -29,7 +31,8 @@ describe('DriveSet voucher references', () => {
 	it('pins the exact version and digest without retaining mutable inputs or unrelated metadata', () => {
 		const source = { ...voucher, extra: 'unused' };
 		const draft = { ...bill, originalInvoice: 'INV 01' };
-		const { reference } = validateVendorBill(prepareVendorBills({ ...context, voucher: source }), draft);
+		const snapshot = prepareVendorBills({ ...context, voucher: source }, access);
+		const { reference } = validateVendorBill(snapshot, draft);
 		source.id++;
 		source.sha256 = 'b'.repeat(64);
 		draft.invoiceNumber = 'replacement';
@@ -43,22 +46,43 @@ describe('DriveSet voucher references', () => {
 
 	it.each(['', 'a'.repeat(63), '0'.repeat(65), 'g'.repeat(64), voucher.sha256 + '\n', ' ' + voucher.sha256])(
 		'refuses a malformed digest %j', sha256 => {
-			expect(prepareVendorBills({ ...context, voucher: { ...voucher, sha256 } })).toBeNull();
+			expect(prepareVendorBills({ ...context, voucher: { ...voucher, sha256 } }, access)).toBeNull();
 		},
 	);
 
 	it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Infinity])('rejects version %s', id => {
-		expect(prepareVendorBills({ ...context, voucher: { ...voucher, id } })).toBeNull();
+		expect(prepareVendorBills({ ...context, voucher: { ...voucher, id } }, access)).toBeNull();
+	});
+
+	it('rejects retained snapshots without a live grant for the same company and identity', () => {
+		for (const grant of [null, { ...access, revoked: true }, { ...access, activeCompanyId: 'C2' },
+			{ ...access, identityId: 'U2' }]) {
+			expect(prepareVendorBills(context, grant)).toBeNull();
+		}
+		for (const invalid of [{ identityId: '' }, { companyId: ' ' }]) {
+			const snapshot = { ...context, ...invalid };
+			expect(prepareVendorBills(snapshot, {
+				...access, identityId: snapshot.identityId, activeCompanyId: snapshot.companyId,
+			})).toBeNull();
+		}
+	});
+
+	it('changes the draft key when only the authenticated identity changes', () => {
+		const identityId = 'U2';
+		const next = prepareVendorBills({ ...context, identityId }, { ...access, identityId });
+		expect(next).not.toBeNull();
+		expect(next?.key).not.toBe(scope?.key);
 	});
 
 	it('fails closed on withdrawn, incomplete or ambiguous context', () => {
 		const snapshots: (VendorBillContext | null)[] = [
 			null, { ...context, voucher: null }, { ...context, companyId: ' ' }, { ...context, vendorId: '' },
+			{ ...context, currency: 'ZZZ' },
 			{ ...context, existing: [{ kind: 'bill', invoiceNumber: '' }] },
 			{ ...context, existing: [...context.existing, { kind: 'bill', invoiceNumber: 'inv 01' }] },
 		];
 		for (const snapshot of snapshots) {
-			expect(validateVendorBill(prepareVendorBills(snapshot), bill)).toEqual({ issue: 'unavailable' });
+			expect(validateVendorBill(prepareVendorBills(snapshot, access), bill)).toEqual({ issue: 'unavailable' });
 		}
 	});
 });
@@ -74,7 +98,7 @@ describe('vendor bill validation', () => {
 	);
 
 	it('keeps independent vendor histories and preserves significant punctuation and zeros', () => {
-		const other = prepareVendorBills({ ...context, vendorId: 'V2', existing: [] });
+		const other = prepareVendorBills({ ...context, vendorId: 'V2', existing: [] }, access);
 		expect(validateVendorBill(other, { ...bill, invoiceNumber: 'INV 01' }).issue).toBeNull();
 		for (const invoiceNumber of ['INV-01', 'INV 1']) {
 			expect(validateVendorBill(scope, { ...bill, invoiceNumber }).issue).toBeNull();
@@ -102,5 +126,22 @@ describe('vendor bill validation', () => {
 
 	it.each(['', '0.00', '-1', '1e2', '1,000.00', 'NaN'])('rejects amount %j', amount => {
 		expect(validateVendorBill(scope, { ...bill, amount })).toEqual({ issue: 'amountRequired' });
+	});
+
+	it.each([
+		['EUR', '0.001'], ['EUR', '1,230'], ['JPY', '1.0'], ['KWD', '0.0001'],
+	])('refuses excess %s precision without rounding %s', (currency, amount) => {
+		const snapshot = prepareVendorBills({ ...context, currency }, access);
+		expect(validateVendorBill(snapshot, { ...bill, amount })).toEqual({ issue: 'amountPrecision' });
+	});
+
+	it.each([
+		['EUR', '9007199254740993,01', '9007199254740993.01'],
+		['EUR', '0.1', '0.10'],
+		['JPY', '9007199254740993', '9007199254740993'],
+		['KWD', '0.001', '0.001'],
+	])('preserves exact %s minor units for %s', (currency, amount, expected) => {
+		const snapshot = prepareVendorBills({ ...context, currency }, access);
+		expect(validateVendorBill(snapshot, { ...bill, amount }).reference?.amount).toBe(expected);
 	});
 });

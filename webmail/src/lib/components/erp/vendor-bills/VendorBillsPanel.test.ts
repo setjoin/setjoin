@@ -3,10 +3,12 @@ import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { localeCode, setLocale } from '$lib/i18n';
 import VendorBillsPanel from './VendorBillsPanel.svelte';
-import type { VendorBillContext } from './vendorBills';
+import type { VendorBillAccess, VendorBillContext } from './vendorBills';
 
 const voucher = { id: 82, sha256: 'ab19'.repeat(16) };
+const access: VendorBillAccess = { identityId: 'U1', activeCompanyId: 'C1', revoked: false };
 const context: VendorBillContext = {
+	identityId: 'U1',
 	companyId: 'C1',
 	vendorId: 'V1',
 	vendorName: 'Example Trading',
@@ -39,7 +41,7 @@ async function completeDraft() {
 
 describe('VendorBillsPanel', () => {
 	it('renders nothing by default and clears edits when the gate closes', async () => {
-		const { container, rerender } = render(VendorBillsPanel, { context });
+		const { container, rerender } = render(VendorBillsPanel, { access, context });
 		expect(container.childElementCount).toBe(0);
 		expect(container.textContent).toBe('');
 		await rerender({ enabled: true, context });
@@ -52,7 +54,7 @@ describe('VendorBillsPanel', () => {
 	});
 
 	it('keeps the live region in place as duplicate numbers block and release the preview', async () => {
-		render(VendorBillsPanel, { enabled: true, context });
+		render(VendorBillsPanel, { enabled: true, access, context });
 		const status = screen.getByRole('status');
 		const button = screen.getByRole('button', { name: 'Preview voucher link' });
 		expect(status).toHaveAttribute('aria-live', 'polite');
@@ -83,8 +85,24 @@ describe('VendorBillsPanel', () => {
 		expect(screen.getByLabelText('Invoice number')).toHaveValue('INV-12');
 	});
 
+	it.each(['0.001', '1,230'])('blocks excess EUR precision for %s and accepts an exact correction', async amount => {
+		render(VendorBillsPanel, { enabled: true, access, context });
+		await completeDraft();
+		const input = screen.getByLabelText('Amount (EUR)');
+		const button = screen.getByRole('button', { name: 'Preview voucher link' });
+		await fireEvent.input(input, { target: { value: amount } });
+		expect(input).toHaveAttribute('aria-invalid', 'true');
+		expect(input).toHaveAccessibleDescription(/too many decimal places/);
+		expect(button).toBeDisabled();
+		await fireEvent.input(input, { target: { value: '9007199254740993,01' } });
+		expect(input).toHaveAttribute('aria-invalid', 'false');
+		expect(button).toBeEnabled();
+		await fireEvent.click(button);
+		expect(screen.getByText('9007199254740993.01 EUR')).toBeVisible();
+	});
+
 	it('offers only bills as debit note originals and rechecks a refreshed number index', async () => {
-		const { rerender } = render(VendorBillsPanel, { enabled: true, context });
+		const { rerender } = render(VendorBillsPanel, { enabled: true, access, context });
 		await completeDraft();
 		await fireEvent.change(screen.getByLabelText('Document type'), { target: { value: 'debitNote' } });
 		const original = screen.getByLabelText('Original vendor bill');
@@ -106,7 +124,7 @@ describe('VendorBillsPanel', () => {
 	});
 
 	it('switches languages in place, including errors and the UTC calendar day', async () => {
-		render(VendorBillsPanel, { enabled: true, context });
+		render(VendorBillsPanel, { enabled: true, access, context });
 		const panel = screen.getByRole('region', { name: 'Vendor bills and debit notes' });
 		const status = screen.getByRole('status');
 		expect(panel).toHaveAttribute('lang', 'en');
@@ -137,8 +155,46 @@ describe('VendorBillsPanel', () => {
 		}
 	});
 
+	it('discards edits on a direct identity switch within the same company and voucher version', async () => {
+		const { rerender } = render(VendorBillsPanel, { enabled: true, access, context });
+		await completeDraft();
+		await fireEvent.change(screen.getByLabelText('Document type'), { target: { value: 'debitNote' } });
+		await fireEvent.change(screen.getByLabelText('Original vendor bill'), { target: { value: 'INV-10' } });
+		expect(screen.getByRole('button')).toBeEnabled();
+		const identityId = 'U2';
+		await rerender({ access: { ...access, identityId }, context: { ...context, identityId } });
+		expect(screen.getByLabelText('Document type')).toHaveValue('bill');
+		expect(screen.getByLabelText('Invoice number')).toHaveValue('');
+		expect(screen.getByLabelText('Issue date')).toHaveValue('');
+		expect(screen.getByLabelText('Amount (EUR)')).toHaveValue('');
+		expect(screen.getByRole('button')).toBeDisabled();
+		await fireEvent.change(screen.getByLabelText('Document type'), { target: { value: 'debitNote' } });
+		expect(screen.getByLabelText('Original vendor bill')).toHaveValue('');
+	});
+
+	it.each([
+		{ reason: 'revoked', grant: { ...access, revoked: true } },
+		{ reason: 'another active company', grant: { ...access, activeCompanyId: 'C2' } },
+		{ reason: 'another identity', grant: { ...access, identityId: 'U2' } },
+		{ reason: 'no live access', grant: null },
+	])('shows only an opaque tombstone for a retained snapshot with $reason', async ({ grant }) => {
+		const { rerender, container } = render(VendorBillsPanel, { enabled: true, access, context });
+		await completeDraft();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByText('INV-12')).toBeVisible();
+		expect(screen.getByText(voucher.sha256)).toBeVisible();
+		await rerender({ access: grant });
+		expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+		expect(container.innerHTML).not.toContain(voucher.sha256);
+		expect(container.innerHTML).not.toMatch(/Example Trading|INV-1[02]|Version 82|95\.50|EUR|2024-02-29/);
+		expect(container.querySelector('input, select, button, code, time')).toBeNull();
+		await rerender({ access });
+		expect(screen.getByLabelText('Invoice number')).toHaveValue('');
+		expect(screen.getByRole('button')).toBeDisabled();
+	});
+
 	it('withdraws all metadata and actions when access or the digest is lost', async () => {
-		const { rerender, container } = render(VendorBillsPanel, { enabled: true, context });
+		const { rerender, container } = render(VendorBillsPanel, { enabled: true, access, context });
 		await completeDraft();
 		await fireEvent.click(screen.getByRole('button'));
 		const status = screen.getByRole('status');
@@ -159,10 +215,11 @@ describe('VendorBillsPanel', () => {
 		{ companyId: 'C2' }, { vendorId: 'V2' }, { voucher: { ...voucher, id: 83 } },
 		{ voucher: { ...voucher, sha256: 'b'.repeat(64) } },
 	])('never carries a preview to a changed scope or version %j', async change => {
-		const { rerender } = render(VendorBillsPanel, { enabled: true, context });
+		const { rerender } = render(VendorBillsPanel, { enabled: true, access, context });
 		await completeDraft();
 		await fireEvent.click(screen.getByRole('button'));
-		await rerender({ context: { ...context, ...change } });
+		const next = { ...context, ...change };
+		await rerender({ access: { ...access, activeCompanyId: next.companyId }, context: next });
 		expect(screen.getByLabelText('Invoice number')).toHaveValue('');
 		expect(screen.getByRole('button')).toBeDisabled();
 		expect(screen.queryByText('INV-12')).toBeNull();

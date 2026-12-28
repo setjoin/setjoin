@@ -27,6 +27,7 @@ const en = {
 	noBills: 'This vendor has no bill to adjust.',
 	dateRequired: 'Please enter a valid issue date.',
 	amountRequired: 'Please enter a positive amount without digit grouping.',
+	amountPrecision: 'The amount has too many decimal places for this currency.',
 } satisfies Record<BillIssue, string> & Record<string, string>;
 
 export const copy = {
@@ -57,6 +58,7 @@ export const copy = {
 		noBills: '该供应商暂无可调整的账单。',
 		dateRequired: '请您输入有效的开具日期。',
 		amountRequired: '请您输入大于零的金额，无需千位分隔符。',
+		amountPrecision: '金额的小数位数超出了该币种允许的范围。',
 	},
 	de: {
 		title: 'Eingangsrechnungen und Belastungsanzeigen',
@@ -84,5 +86,6 @@ export const copy = {
 		noBills: 'Für diesen Lieferanten liegt keine Rechnung zur Korrektur vor.',
 		dateRequired: 'Geben Sie ein gültiges Ausstellungsdatum ein.',
 		amountRequired: 'Geben Sie einen positiven Betrag ohne Tausendertrennzeichen ein.',
+		amountPrecision: 'Der Betrag hat für diese Währung zu viele Nachkommastellen.',
 	},
 } satisfies Record<Locale, typeof en>;
