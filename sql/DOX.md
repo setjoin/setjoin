@@ -606,6 +606,32 @@ and cascade on page deletion. See [pgTAP](tests/notes_e02.pg) and the
 - **BZ codes**: BZ036 (bad action_kind), BZ037 (fire_at required), BZ038 (reminder not found/ownership), BZ039 (reminder past-snooze).
 - [V005](#v005-retired-entry-points) drops the historical backfill. Use `message_snooze` and `message_schedule` for explicit writes. A tag alone does not authorize creating work.
 
+### Exchange proxy addresses (V026)
+
+[V026 / EX13-06](dbschema/V026__ex13_06_proxy_addresses_and_legacy_dn.sql)
+stores mailbox proxies separately from delivery aliases. The mailbox domain
+supplies the tenant. A composite foreign key enforces that binding on imports.
+Each tenant owns one claim per lowercase lookup key. SMTP and SIP keep their
+prefixes. Current and historical X500 names share a bare DN key with outer
+spaces removed. Keep the original case for replies. Decode IMCEAEX once in
+the [directory codec](../server/crates/domains/directory-sync/src/proxy_addresses.rs)
+before calling SQL. Its routing domain never selects a tenant.
+
+The [reducers](reducers/mailbox_proxy_addresses.sql) require both transaction
+settings. FORCE RLS gives the enabled owner SELECT on the selected active
+mailbox. The worker-owned writer also accepts an active `users.create`
+assignment covering the target domain without an object restriction.
+Direct application writes stay denied after role provisioning. Mutations
+advance the bound owner's Identity timestamp, record a mailbox audit event
+and enqueue an identity notification in the same transaction.
+
+Only `SMTP` denotes primary SMTP. Each scheme permits at most one primary.
+Setting a new LegacyExchangeDN preserves its predecessor as an X500 alias.
+Both forms resolve to the selected mailbox's current primary SMTP address.
+A missing primary or unmatched key yields NULL. This migration changes no
+delivery routes or send permissions. See the [pgTAP cases](tests/ex13_06_proxy_addresses.pg)
+and the [two-setting RLS probes](../server/crates/pg/tests/rls_full_matrix.rs).
+
 ### Delegated send (V017)
 
 [V025 / EX13-05](dbschema/V025__ex13_05_delegate_send_decouple_and_sent_copy_flags.sql)

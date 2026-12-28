@@ -326,7 +326,7 @@ impl<'a> JsonParser<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// 194-table RLS probe specification
+// RLS probe specification (totals derived from PROBES and checked against the manifest)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,7 +373,7 @@ struct TableProbe {
 // H1 = 'a1...' (64 hex chars), H2 = 'b2...' (64 hex chars)
 // UUIDs: 91000100-0000-4000-8000-0000000000XX
 
-/// Non-scoped parent fixture rows required by foreign keys of the 194 scoped tables.
+/// Non-scoped parent fixture rows required by foreign keys of the scoped tables.
 const NON_SCOPED_PARENT_SETUP_BEFORE_USERS: &str = r#"
 INSERT INTO domains (id, name) VALUES (900001, 'rls-matrix-546e.test') ON CONFLICT (id) DO NOTHING;
 INSERT INTO blobs (sha256, minio_ref, size_bytes) VALUES
@@ -723,6 +723,15 @@ const PROBES: &[TableProbe] = &[
         where_a: "mailbox_id = 920001 AND user_id = 910003 AND permission = 'read'",
         update_set: "permission = permission",
         insert_a_sql: "INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by) VALUES (920001, 910003, 'send_as', 910001)",
+    },
+    TableProbe {
+        table: "mailbox_proxy_addresses",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: "INSERT INTO mailbox_proxy_addresses (tenant_id, mailbox_id, scheme, address_value, lookup_key, is_legacy_exchange_dn) VALUES (900001, 920001, 'X500', '/o=Matrix/cn=Old A', '/o=matrix/cn=old a', true)",
+        where_a: "mailbox_id = 920001 AND tenant_id = 900001 AND lookup_key = '/o=matrix/cn=old a'",
+        update_set: "is_legacy_exchange_dn = false",
+        insert_a_sql: "INSERT INTO mailbox_proxy_addresses (tenant_id, mailbox_id, scheme, address_value, lookup_key) VALUES (900001, 920001, 'smtp', 'proxy@rls-matrix-546e.test', 'smtp:proxy@rls-matrix-546e.test')",
     },
     TableProbe {
         table: "mailbox_address_claims",
@@ -3494,10 +3503,9 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                         rollback_tx(app).await;
                     }
                     // The probe seeds a read grant for 910003 on MAILBOX_A.
-                    for (user, visible, ctx) in [
-                        (USER_B, 0, "unrelated user"),
-                        (910003, 1, "named delegate"),
-                    ] {
+                    for (user, visible, ctx) in
+                        [(USER_B, 0, "unrelated user"), (910003, 1, "named delegate")]
+                    {
                         set_scope(app, Some(user), Some(MAILBOX_A)).await;
                         assert_eq!(
                             select_count_in_tx(app, probe.table, probe.where_a).await,

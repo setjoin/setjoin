@@ -1,0 +1,144 @@
+-- EX13-06 (#1554). Two owners in one tenant and a third in a separate tenant.
+BEGIN;
+SELECT plan(58);
+SELECT mk_account('proxy-a') AS a, mk_account('proxy-b') AS b \gset
+SELECT user_id AS ua, domain_id AS tenant FROM account_scope(:a) \gset
+SELECT user_id AS ub FROM account_scope(:b) \gset
+INSERT INTO domains(name) VALUES ('proxy-other.test') RETURNING id AS other_tenant \gset
+INSERT INTO users(id,username,email,display_name,domain_id)
+VALUES (nextval('mk_account_user_seq'),'proxy-c','c@proxy-other.test','C',:other_tenant)
+RETURNING id AS uc \gset
+INSERT INTO mailboxes(id,user_id,email,display_name,domain_id,is_primary)
+VALUES (nextval('mk_account_mb_seq'),:uc,'c@proxy-other.test','C',:other_tenant,true)
+RETURNING id AS c \gset
+
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+  WHERE oid='public.mailbox_proxy_addresses'::regclass),'proxy addresses force RLS');
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($q$INSERT INTO mailbox_proxy_addresses(tenant_id,mailbox_id,scheme,address_value,lookup_key)
+  VALUES (%s,%s,'smtp','alias@mk.test','smtp:alias@mk.test')$q$,:other_tenant,:a),
+  '23503',NULL,'a privileged import cannot forge the tenant');
+SELECT throws_ok(format($q$INSERT INTO mailbox_proxy_addresses(tenant_id,mailbox_id,scheme,address_value,lookup_key)
+  VALUES (%s,%s,'smtp','alias@mk.test','smtp:other@mk.test')$q$,:tenant,:a),
+  '23514',NULL,'a privileged import cannot forge the canonical key');
+
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles
+  WHERE rolname=current_user AND rolname='setjoin_app'),'constrained application role');
+SELECT set_config('app.current_user_id',:ua::text,true), set_config('app.current_mailbox_id',:a::text,true);
+SELECT ok(public.mailbox_proxy_address_set(:a,'upsert','SMTP','Owner@mk.test') IS NOT NULL,
+  'owner writes a primary proxy through setjoin_app');
+SELECT is((SELECT lookup_key FROM mailbox_proxy_addresses WHERE mailbox_id=:a AND tenant_id=:tenant),
+  'smtp:owner@mk.test','owner reads the canonical key directly');
+SELECT ok(public.mailbox_proxy_address_set(:a,'upsert','smtp','alias@mk.test') IS NOT NULL,
+  'owner adds a secondary SMTP address');
+SELECT ok(public.mailbox_proxy_address_set(:a,'upsert','SIP','Owner@mk.test',true) IS NOT NULL,
+  'SIP primary is independent of SMTP');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','sip','second@mk.test',true)$q$,:a),
+  '23505',NULL,'mixed-case SIP schemes share the primary index');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','SMTP','second@mk.test')$q$,:a),
+  '23505',NULL,'a second primary SMTP address is rejected');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','smtp','other@mk.test',true)$q$,:a),
+  '23514',NULL,'a secondary SMTP prefix cannot claim primary status');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','SIP','other@mk.test',false,true)$q$,:a),
+  '23514',NULL,'only X500 can be a LegacyExchangeDN');
+
+SELECT ok(mailbox_proxy_address_set(:a,'upsert','X500',' /o=Org/cn=Old A:1 ',false,true) IS NOT NULL,
+  'import the original LegacyExchangeDN');
+SELECT ok(mailbox_proxy_address_set(:a,'upsert','x500','/o=Org/cn=New',false,true) IS NOT NULL,
+  'rotate the current LegacyExchangeDN');
+SELECT is((SELECT lookup_key FROM mailbox_proxy_address_list(:a) WHERE is_legacy_exchange_dn),
+  '/o=org/cn=new','only the new DN is current');
+SELECT is(mailbox_proxy_address_resolve(:a,'X500:/O=ORG/CN=OLD A:1'),'Owner@mk.test',
+  'historical X500 proxy still replies to the primary SMTP address');
+SELECT is(mailbox_proxy_address_resolve(:a,' /o=Org/cn=Old A:1 '),'Owner@mk.test',
+  'bare historical LegacyExchangeDN resolves with outer spaces and an internal colon');
+SELECT is(mailbox_proxy_address_resolve(:a,'x500:/o=org/cn=new'),'Owner@mk.test',
+  'current X500 proxy resolves case insensitively');
+SELECT is(mailbox_proxy_address_resolve(:a,'/o=Org/cn=Old  A:1'),NULL,'internal DN whitespace matters');
+SELECT is(mailbox_proxy_address_resolve(:a,'sip:owner@mk.test'),'Owner@mk.test','typed SIP key resolves');
+SELECT is(mailbox_proxy_address_resolve(:a,'X500:smtp:owner@mk.test'),NULL,'X500 cannot wrap a different scheme');
+SELECT is((SELECT count(*) FROM mailbox_proxy_address_list(:a)),5::bigint,'list returns only owned addresses');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','FAX','bad')$q$,:a),
+  'BZ040',NULL,'unknown scheme is rejected');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','Smtp','bad@mk.test')$q$,:a),
+  'BZ040',NULL,'mixed-case SMTP scheme is rejected');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','smtp',E'a@mk.test\r\nBcc: x')$q$,:a),
+  'BZ040',NULL,'CRLF is rejected');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','X500','/o=Org/cn=')$q$,:a),
+  '23514',NULL,'empty DN component is rejected');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','X500','/cn='||repeat('a',1021))$q$,:a),
+  'BZ040',NULL,'oversize DN is rejected');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','smtp','IMCEAEX-_cn=Bob@mk.test')$q$,:a),
+  '23514',NULL,'the codec must decode IMCEAEX before storage');
+SELECT throws_ok(format('DELETE FROM mailbox_proxy_addresses WHERE mailbox_id=%s',:a),
+  '42501',NULL,'even the owner cannot bypass reducer audit');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'remove','smtp','alias@mk.test')$q$,:b),
+  '42501',NULL,'a request cannot override the selected mailbox');
+
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT is((SELECT count(*) FROM mailbox_proxy_addresses WHERE mailbox_id=:a),0::bigint,
+  'swapped user cannot read the selected mailbox');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'remove','smtp','alias@mk.test')$q$,:a),
+  '42501',NULL,'swapped user cannot remove a proxy');
+SELECT set_config('app.current_mailbox_id',:b::text,true);
+SELECT is((SELECT count(*) FROM mailbox_proxy_addresses WHERE mailbox_id=:a),0::bigint,
+  'another owner in the same tenant cannot see proxy addresses');
+SELECT is(mailbox_proxy_address_resolve(:a,'/o=org/cn=new'),NULL,'a foreign DN cannot be resolved by mailbox ID');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','smtp','OWNER@mk.test')$q$,:b),
+  '23505',NULL,'case-insensitive SMTP tenant collision cannot transfer ownership');
+SELECT ok(mailbox_proxy_address_set(:b,'upsert','X500','/o=Org/cn=B',false,true) IS NOT NULL,
+  'second owner has a separate DN');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','x500','/o=ORG/cn=OLD A:1',false,true)$q$,:b),
+  '23505',NULL,'current DN cannot claim another mailbox history');
+SELECT ok((SELECT is_legacy_exchange_dn FROM mailbox_proxy_address_list(:b) WHERE lookup_key='/o=org/cn=b'),
+  'failed rotation rolls back demotion');
+
+SELECT set_config('app.current_user_id',:uc::text,true), set_config('app.current_mailbox_id',:c::text,true);
+SELECT is((SELECT count(*) FROM mailbox_proxy_addresses WHERE mailbox_id=:a),0::bigint,
+  'foreign tenant cannot see proxy addresses');
+SELECT is(mailbox_proxy_address_resolve(:c,'X500:/o=org/cn=Old A:1'),NULL,'no cross-tenant reply fallback');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'upsert','smtp','bad@mk.test')$q$,:a),
+  '42501',NULL,'foreign tenant cannot mutate another mailbox');
+SELECT ok(mailbox_proxy_address_set(:c,'upsert','X500','/o=Org/cn=Old A:1') IS NOT NULL,
+  'same historical DN is allowed in a separate tenant');
+SELECT ok(mailbox_proxy_address_set(:c,'upsert','SMTP','c@proxy-other.test') IS NOT NULL,
+  'other tenant has its own primary');
+SELECT is(mailbox_proxy_address_resolve(:c,'/o=org/cn=old a:1'),'c@proxy-other.test',
+  'identical DN resolves to the selected tenant only');
+
+SELECT set_config('app.current_user_id',:ua::text,true), set_config('app.current_mailbox_id',:a::text,true);
+SELECT is(mailbox_proxy_address_resolve(:a,'smtp:alias@mk.test'),'Owner@mk.test','denied removal left alias intact');
+SELECT ok(mailbox_proxy_address_set(:a,'remove','SMTP','owner@mk.test') IS NOT NULL,'owner removes primary');
+SELECT is(mailbox_proxy_address_resolve(:a,'/o=org/cn=old a:1'),NULL,'no fallback to a secondary SMTP address');
+SELECT ok(mailbox_proxy_address_set(:a,'upsert','SMTP','Alias@mk.test') IS NOT NULL,'owner promotes an alias');
+SELECT is(mailbox_proxy_address_resolve(:a,'/o=org/cn=old a:1'),'Alias@mk.test','history follows the new primary');
+SELECT is((SELECT count(*) FROM mailbox_proxy_address_list(:a)),4::bigint,'upsert reuses the existing key');
+SELECT set_config('app.current_user_id','',true);
+SELECT is((SELECT count(*) FROM mailbox_proxy_addresses),0::bigint,'empty user scope fails closed');
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'remove','SMTP','alias@mk.test')$q$,:a),
+  '42501',NULL,'empty scope cannot mutate');
+
+RESET ROLE;
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=:a AND actor_user_id=:ua
+  AND action IN ('proxy_address_upsert','proxy_address_remove')),7::bigint,'only successful changes are audited');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='identity:'||:a
+  AND payload='{"event":"proxy_addresses_changed"}'),7::bigint,'only successful changes enqueue notifications');
+SELECT ok((SELECT updated_at > now() FROM users WHERE id=:ua),'owner Identity timestamp advanced');
+INSERT INTO admin_role_groups(name,permissions,domain_scope)
+VALUES ('Proxy admin',ARRAY['users.create'],:tenant) RETURNING id AS role_id \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES (:ub,:role_id,:ua);
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT ok(mailbox_proxy_address_set(:a,'upsert','sip','admin@mk.test') IS NOT NULL,
+  'active domain administrator can manage a selected mailbox');
+SELECT set_config('app.current_mailbox_id',:c::text,true);
+SELECT throws_ok(format($q$SELECT mailbox_proxy_address_set(%s,'remove','SMTP','c@proxy-other.test')$q$,:c),
+  '42501',NULL,'domain administrator cannot cross the tenant boundary');
+
+RESET ROLE;
+SELECT ok(EXISTS (SELECT 1 FROM mailbox_audit_log WHERE mailbox_id=:a AND actor_user_id=:ub
+  AND action='proxy_address_upsert'),'administrative change records the actual actor');
+SELECT * FROM finish();
+ROLLBACK;
