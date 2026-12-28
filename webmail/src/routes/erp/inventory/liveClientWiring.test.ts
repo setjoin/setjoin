@@ -25,6 +25,20 @@ function inventory() {
 	};
 }
 
+function inherited<T extends object>(source: T, key: keyof T, get: () => unknown): T {
+	const copy = { ...source };
+	Reflect.deleteProperty(copy, key);
+	Object.setPrototypeOf(copy, Object.defineProperty({}, key, { get }));
+	return copy;
+}
+
+function refresh(data: ReturnType<typeof inventory>) {
+	return {
+		...data, moveGrant: { ...data.moveGrant },
+		liveMove: { ...data.liveMove, request: { ...data.liveMove.request } }
+	};
+}
+
 beforeEach(() => {
 	setLocale('en');
 	vi.stubGlobal('fetch', network.mockClear());
@@ -48,6 +62,68 @@ describe('inventory live stock moves', () => {
 			expect(container.textContent).toBe('');
 		}
 		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
+	it('requires an own data flag and never invokes inherited or own accessors to opt in', async () => {
+		const data = inventory();
+		const enable = vi.fn(() => true);
+		const throwing = vi.fn(() => { throw new Error('Unexpected host read'); });
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		for (const input of [
+			inherited(data, 'enabled', enable),
+			inherited(data, 'enabled', throwing),
+			Object.defineProperty({ ...data }, 'enabled', { get: enable }),
+			inherited({ ...data, enabled: false }, 'liveClient', throwing)
+		]) {
+			await rerender({ data: input });
+			expect(container.childElementCount).toBe(0);
+			expect(container.textContent).toBe('');
+		}
+		expect(enable).not.toHaveBeenCalled();
+		expect(throwing).not.toHaveBeenCalled();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
+	it('ignores inherited client, scope, grant and command fields while enabled', async () => {
+		const data = inventory();
+		const read = vi.fn(() => { throw new Error('Unexpected inherited read'); });
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		for (const input of [
+			inherited(data, 'liveClient', read), inherited(data, 'liveMove', read),
+			inherited(data, 'activeCompanyId', read), inherited(data, 'activeTenantId', read),
+			inherited(data, 'actorId', read), inherited(data, 'identityId', read),
+			inherited(data, 'moveGrant', read),
+			{ ...data, liveClient: inherited(data.liveClient, 'stockMovePost', read) },
+			{ ...data, moveGrant: inherited(moveGrant, 'canPost', read) },
+			{ ...data, liveMove: inherited(liveMove, 'request', read) },
+			{ ...data, liveMove: { ...liveMove, request: inherited(request, 'companyId', read) } }
+		]) {
+			await rerender({ data: input });
+			expect(screen.queryByRole('button', action)).toBeNull();
+			expect(container).not.toHaveTextContent('IN-42');
+		}
+		expect(read).not.toHaveBeenCalled();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
+	it('reads only own warehouse scope and snapshot fields for the local preview', async () => {
+		const data = {
+			enabled: true, activeCompanyId: scope.companyId, actorId: scope.actorId, warehouseScope: scope, snapshot
+		};
+		const read = vi.fn(() => { throw new Error('Unexpected warehouse read'); });
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(container).toHaveTextContent('Central');
+		for (const input of [
+			inherited(data, 'warehouseScope', read), inherited(data, 'snapshot', read),
+			{ ...data, warehouseScope: inherited(scope, 'actorId', read) },
+			{ ...data, snapshot: inherited(snapshot, 'warehouses', read) }
+		]) {
+			await rerender({ data: input });
+			expect(container).not.toHaveTextContent('Central');
+		}
+		expect(read).not.toHaveBeenCalled();
 	});
 
 	it('posts only on click, preserves exact fields and retries an unconfirmed move with its original key', async () => {
@@ -86,6 +162,50 @@ describe('inventory live stock moves', () => {
 		await rerender({ data: { ...data, moveGrant: { ...moveGrant, revoked: true } } });
 		expect(container).not.toHaveTextContent(/IN-42|Move posted|9223372036854775807/);
 		expect(screen.queryByRole('button', action)).toBeNull();
+	});
+
+	it('keeps a denied move unavailable across an equivalent command refresh', async () => {
+		const data = inventory();
+		const post = data.liveClient.stockMovePost.mockRejectedValueOnce(new TradeError({ status: 403 }));
+		const { container, rerender } = render(Page, { props: { data } });
+		await fireEvent.click(screen.getByRole('button', action));
+		expect(await screen.findByText(/We could not verify your company access/)).toBeVisible();
+		await rerender({ data: refresh(data) });
+		expect(container).toHaveTextContent('We could not verify your company access.');
+		expect(container).not.toHaveTextContent('IN-42');
+		expect(screen.queryByRole('button', action)).toBeNull();
+		expect(post.mock.calls[0][1].stillCurrent()).toBe(false);
+		expect(post).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps the pending request and posted receipt locked across equivalent refreshes', async () => {
+		const data = inventory();
+		const pending = Promise.withResolvers<string>();
+		const post = data.liveClient.stockMovePost.mockReturnValueOnce(pending.promise);
+		const { container, rerender } = render(Page, { props: { data } });
+		await fireEvent.click(screen.getByRole('button', action));
+		const [, options] = post.mock.calls[0];
+
+		await rerender({ data: { ...refresh(data), liveClient: { ...data.liveClient } } });
+		expect(options.signal?.aborted).toBe(false);
+		expect(options.stillCurrent()).toBe(true);
+		expect(screen.getByText('Posting stock move…')).toBeVisible();
+		expect(screen.getByRole('button', action)).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', action));
+		expect(post).toHaveBeenCalledTimes(1);
+
+		pending.resolve('81234');
+		expect(await screen.findByText('Move posted. 81234')).toBeVisible();
+		await rerender({ data: refresh(data) });
+		expect(screen.getByText('Move posted. 81234')).toBeVisible();
+		expect(screen.getByRole('button', action)).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', action));
+		expect(post).toHaveBeenCalledTimes(1);
+
+		await rerender({ data: { ...data, liveMove: { ...liveMove, request: { ...request, qtyMilli: 1251n } } } });
+		expect(options.signal?.aborted).toBe(true);
+		expect(container).not.toHaveTextContent('Move posted. 81234');
+		expect(screen.getByRole('button', action)).toBeEnabled();
 	});
 
 	it.each([
