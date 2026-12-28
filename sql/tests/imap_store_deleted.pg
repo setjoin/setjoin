@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(36);
+SELECT plan(38);
 SELECT mk_account('imap-store') AS mb, mk_account('imap-other') AS other \gset
 SELECT user_id AS owner_id, domain_id AS tenant FROM mailboxes WHERE id=:mb \gset
 SELECT user_id AS delegate_id FROM mailboxes WHERE id=:other \gset
@@ -58,8 +58,8 @@ SELECT is((SELECT ARRAY[changed_count, charged_bytes, used_after]
              FROM imap_store_deleted(:mb, :inbox, ARRAY[:held_id,:ordinary], true)),
           ARRAY[2,150,0]::bigint[], 'all soft-deleted messages leave live quota, including held mail');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id = :mb AND is_deleted
-             AND deleted_at IS NOT NULL AND folder_id = :inbox),
-          2::bigint, 'both messages are flagged in their original folder');
+             AND deleted_at IS NULL AND folder_id = :inbox),
+          2::bigint, 'IMAP marks retain the folder without arming scheduled JMAP purge');
 SELECT is((SELECT imap_uid FROM message_tags WHERE message_id = :ordinary
              AND received_at = :'ordinary_at' AND tag_id = :inbox AND is_primary),
           :original_uid::bigint, 'STORE retains the membership UID until EXPUNGE');
@@ -77,6 +77,24 @@ SELECT ok(EXISTS (SELECT 1 FROM recoverable_item_versions WHERE mailbox_id=:mb
                  AND tenant_id=:tenant AND message_id=:held_id AND received_at=:'held_at'
                  AND folder='Deletions' AND raw_ref='held'),
           'held preimage survives soft deletion');
+-- Advance both potential clocks. A genuine dated JMAP tombstone must
+-- expire, while the live IMAP membership is still FETCHable and reversible.
+UPDATE mailboxes SET deleted_purge_days=1 WHERE id=:mb;
+UPDATE messages SET deleted_at=deleted_at - interval '3 days'
+WHERE mailbox_id=:mb AND id=:ordinary AND received_at=:'ordinary_at';
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,
+                     size_bytes,is_deleted,deleted_at)
+VALUES (:mb,:trash,'<expired@test>','from@test','expired','imap-expired',5,true,now()-interval '3 days')
+RETURNING id AS expired \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is(purge_deleted_messages(),1,'only the dated JMAP tombstone reaches retention expiry');
+RESET ROLE;
+SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:expired)
+          AND EXISTS (SELECT 1 FROM messages m JOIN message_tags mt
+                       ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+                      WHERE m.mailbox_id=:mb AND m.id=:ordinary AND mt.tag_id=:inbox
+                        AND mt.imap_uid=:original_uid AND m.is_deleted AND m.deleted_at IS NULL),
+          'the scheduled sweep cannot silently retire an unexpunged UID');
 UPDATE mailboxes SET quota_bytes = 149 WHERE id = :mb;
 SET LOCAL ROLE setjoin_app;
 SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s,%s],false)',

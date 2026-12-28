@@ -188,6 +188,7 @@ struct QResyncDelta {
     rows: Vec<FetchRow>,
     vanished: Vec<i64>,
     resync_required: bool,
+    aligned_floor: i64,
 }
 
 impl Session {
@@ -262,14 +263,21 @@ impl Session {
         let tx_factory = self.tx_factory()?;
         let read_cap = self.read_cap()?;
         let mailbox = read_cap.mailbox().get();
-        let rows = tx_factory
-            .run_mailbox_read_pipelined(
-                &read_cap,
+        let mut tx = tx_factory
+            .begin_mailbox_read_repeatable(&read_cap)
+            .await
+            .ok()?;
+        let snapshot = async {
+            crate::messages::require_live_folder(&mut tx, self.tag_id).await?;
+            tx.query(
                 "SELECT imap_mailbox_highestmodseq($1)::bigint",
                 &[(&mailbox, Type::INT8)],
             )
             .await
-            .ok()?;
+        }
+        .await;
+        tx.finish().await.ok()?;
+        let rows = snapshot.ok()?;
         rows.first()?
             .try_get::<_, Option<i64>>(0)
             .ok()?
@@ -766,6 +774,7 @@ impl Session {
             return;
         };
         let snap_res: Result<QResyncSelectSnapshot, StatementFailure> = async {
+            crate::messages::require_live_folder(&mut tx, tag_id).await?;
             let meta_rows = tx
                 .query(
                     "SELECT COALESCE(t.total_count, 0)::bigint, \
@@ -823,18 +832,8 @@ impl Session {
             }
 
             let delta = if req_validity == uid_validity {
-                let rows =
-                    crate::messages::read_fetch_rows_in_tx(&mut tx, tag_id, mailbox_id, uid_col)
-                        .await?;
-                let max_active_uid = rows.iter().map(|r| r.msg.uid).max().unwrap_or(0);
-                let legacy_bound = if use_membership_uid {
-                    0
-                } else {
-                    mailbox_max_uid
-                };
-                let star_uid = max_active_uid
-                    .max(next_uid.saturating_sub(1))
-                    .max(legacy_bound);
+                let legacy_bound = if use_membership_uid { 0 } else { mailbox_max_uid };
+                let star_uid = next_uid.saturating_sub(1).max(legacy_bound);
                 let (vanished, resync_required) = query_vanished_uids_in_tx(
                     &mut tx,
                     mailbox_id,
@@ -845,10 +844,36 @@ impl Session {
                     star_uid,
                 )
                 .await?;
+                let rows = crate::messages::read_fetch_rows_in_tx(
+                    &mut tx,
+                    tag_id,
+                    use_membership_uid,
+                    known_ref.as_deref(),
+                    true,
+                    (!resync_required).then_some(last_modseq),
+                )
+                .await?;
+                let aligned_floor = if let Some((seqs, uids)) = &qr.seq_match {
+                    // Sequence anchors need not belong to the known UIDs or
+                    // have changed since the cursor. Use original positions.
+                    let anchors = crate::messages::read_fetch_rows_in_tx(
+                        &mut tx,
+                        tag_id,
+                        use_membership_uid,
+                        Some(seqs),
+                        false,
+                        None,
+                    )
+                    .await?;
+                    crate::messages::compute_qresync_aligned_uid_floor(seqs, uids, &anchors)
+                } else {
+                    0
+                };
                 Some(QResyncDelta {
                     rows,
                     vanished,
                     resync_required,
+                    aligned_floor,
                 })
             } else {
                 None
@@ -895,9 +920,7 @@ impl Session {
             let star_uid = max_active_uid
                 .max(snap.next_uid.saturating_sub(1))
                 .max(legacy_bound);
-            let aligned_floor = qr.seq_match.as_ref().map_or(0, |(seqs, uids)| {
-                crate::messages::compute_qresync_aligned_uid_floor(seqs, uids, &delta.rows)
-            });
+            let aligned_floor = delta.aligned_floor;
             let vanished_str = if delta.resync_required {
                 let mut fallback_ranges = if let Some(known) = qr.known_uids.as_deref() {
                     crate::messages::subtract_live_from_ranges(known, &delta.rows, star_uid)
@@ -936,21 +959,14 @@ impl Session {
                 self.reply("*", &format!("VANISHED (EARLIER) {vanished_str}"));
             }
             for row in &delta.rows {
-                if let Some(known) = qr.known_uids.as_deref() {
-                    if !crate::messages::uid_in_ranges(row.msg.uid, known, star_uid) {
-                        continue;
-                    }
-                }
-                if delta.resync_required || row.msg.modseq > qr.last_modseq {
-                    let flags = crate::messages::flag_names_joined(&row.msg);
-                    self.reply(
-                        "*",
-                        &format!(
-                            "{} FETCH (UID {} FLAGS ({}) MODSEQ ({}))",
-                            row.msg.seq, row.msg.uid, flags, row.msg.modseq
-                        ),
-                    );
-                }
+                let flags = crate::messages::flag_names_joined(&row.msg);
+                self.reply(
+                    "*",
+                    &format!(
+                        "{} FETCH (UID {} FLAGS ({}) MODSEQ ({}))",
+                        row.msg.seq, row.msg.uid, flags, row.msg.modseq
+                    ),
+                );
             }
         }
 
@@ -1015,6 +1031,12 @@ fn fallback_uid_validity() -> i64 {
     micros + i64::from(jitter)
 }
 
+const VANISHED_SQL: &str = "\
+    SELECT CASE WHEN octet_length(value) <= 4194304 THEN value END \
+    FROM (WITH delta AS MATERIALIZED ( \
+      SELECT imap_vanished_uids_since($1,$2,$3,$4,$5)::text AS value \
+    ) SELECT value FROM delta) AS journal";
+
 /// Fail-closed query to `imap_vanished_uids_since` inside an existing snapshot
 /// transaction (`MailboxTx<ReadOnly>`). Any DB error or malformed JSON returns `Err`.
 pub(crate) async fn query_vanished_uids_in_tx(
@@ -1026,14 +1048,29 @@ pub(crate) async fn query_vanished_uids_in_tx(
     known_ranges: Option<&[Range]>,
     star_uid: i64,
 ) -> Result<(Vec<i64>, bool), StatementFailure> {
+    // Push small explicit UID sets into the journal reducer. Never expand
+    // arbitrary spans such as 1:4294967295. Bound the payload before transfer.
+    let known = known_ranges.and_then(|ranges| {
+        let mut ids = Vec::new();
+        for range in ranges {
+            let lo = range.lo.min(range.hi);
+            let hi = range.lo.max(range.hi);
+            if lo <= 0 || hi - lo >= 4096 - ids.len() as i64 {
+                return None;
+            }
+            ids.extend(lo..=hi);
+        }
+        Some(ids)
+    });
     let rows = tx
         .query(
-            "SELECT imap_vanished_uids_since($1, $2, $3, $4, NULL::bigint[])::text",
+            VANISHED_SQL,
             &[
                 (&mailbox_id, Type::INT8),
                 (&tag_id, Type::INT8),
                 (&since_modseq, Type::INT8),
                 (&use_membership_uid, Type::BOOL),
+                (&known, Type::INT8_ARRAY),
             ],
         )
         .await?;
@@ -1057,7 +1094,12 @@ pub(crate) async fn query_vanished_uids_in_tx(
         .ok_or_else(|| crate::messages::failure("invalid UID in vanished payload"))?;
     if let Some(ranges) = known_ranges {
         let max_uid = vanished.iter().copied().max().unwrap_or(0).max(star_uid);
-        vanished.retain(|uid| crate::messages::uid_in_ranges(*uid, ranges, max_uid));
+        if ranges.len() == 1 {
+            vanished.retain(|uid| crate::messages::uid_in_ranges(*uid, ranges, max_uid));
+        } else {
+            let contains = crate::messages::range_membership(ranges, max_uid);
+            vanished.retain(|uid| contains(*uid));
+        }
     }
     Ok((vanished, resync_required))
 }
@@ -1247,6 +1289,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn vanished_query_passes_read_only_admission() {
+        assert_eq!(setjoin_pg::statement::admit_select(VANISHED_SQL), Ok(()));
+    }
 
     #[tokio::test]
     async fn blob_reader_is_scoped_to_one_live_server() {
