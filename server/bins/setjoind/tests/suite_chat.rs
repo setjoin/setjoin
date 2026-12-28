@@ -10,5 +10,6 @@ mod chat_compliance;
 mod chat_contract; // precheck: helper
 mod chat_messages;
 mod compliance_routes;
+mod dm_dlp_export_e2e;
 mod ediscovery;
 mod retention_audit;
