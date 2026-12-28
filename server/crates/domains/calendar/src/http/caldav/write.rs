@@ -5,27 +5,320 @@ use super::{read_body, reply, MOUNT};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
+use setjoin_calendar_format::Event;
 use setjoin_http_wire::response::request_id;
 use setjoin_http_wire::response::status_problem;
-use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
-use std::collections::BTreeMap;
+use setjoin_pg::{CommandOutcome, ReadWrite, Rejection, Row, StatementFailure, UserTx};
+use std::collections::{BTreeMap, BTreeSet};
 
-fn timestamp(unix: Option<i64>) -> String {
-    jiff::Timestamp::from_second(unix.unwrap_or(-62_135_596_800))
-        .map(|time| {
-            time.to_zoned(jiff::tz::TimeZone::UTC)
-                .strftime("%Y-%m-%dT%H:%M:%SZ")
-                .to_string()
-        })
-        .unwrap_or_else(|_| "0001-01-01T00:00:00Z".into())
+// calendar_query_availability refuses larger recurrence arrays.
+const MAX_RDATES: usize = 4096;
+
+#[derive(Debug, PartialEq)]
+enum WriteError {
+    Changed,
+    Incomplete,
+    Invalid,
 }
-fn object(event: &setjoin_calendar_format::Event) -> Value {
+
+impl From<StatementFailure> for WriteError {
+    fn from(_: StatementFailure) -> Self {
+        Self::Invalid
+    }
+}
+
+fn preconditions(headers: &hyper::HeaderMap, event: Option<&Value>) -> bool {
+    let tag = event
+        .and_then(|ev| ev["etag"].as_str())
+        .filter(|tag| !tag.is_empty())
+        .map(|tag| format!("\"{tag}\""));
+    for name in ["if-match", "if-none-match"] {
+        let mut fields = headers.get_all(name).iter();
+        let Some(field) = fields.next() else {
+            continue;
+        };
+        let Ok(value) = field.to_str() else {
+            return false;
+        };
+        if fields.next().is_some() || value.trim().is_empty() {
+            return false;
+        }
+        let positive = name == "if-match";
+        let matches = if value.trim() == "*" {
+            event.is_some()
+        } else {
+            value.split(',').any(|item| {
+                let item = item.trim();
+                let item = if positive {
+                    item
+                } else {
+                    item.strip_prefix("W/").unwrap_or(item)
+                };
+                tag.as_deref() == Some(item)
+            })
+        };
+        if positive != matches {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_version(
+    observed: Option<&Value>,
+    locked: Option<(i64, Option<&str>)>,
+) -> Result<(), WriteError> {
+    match (observed, locked) {
+        (None, None) => Ok(()),
+        (Some(event), Some((id, tag)))
+            if event["id"].as_i64() == Some(id) && event["etag"].as_str() == tag =>
+        {
+            Ok(())
+        }
+        _ => Err(WriteError::Changed),
+    }
+}
+
+async fn lock_version(
+    tx: &mut UserTx<ReadWrite>,
+    actor: i64,
+    calendar: i64,
+    uid: &str,
+    observed: Option<&Value>,
+) -> Result<(), WriteError> {
+    let rows = tx
+        .query_contract(&crate::sql::DAV_LOCK_CALENDAR, &[&calendar, &actor])
+        .await?;
+    if rows.len() != 1 {
+        return Err(WriteError::Invalid);
+    }
+    let rows = tx
+        .query_contract(&crate::sql::DAV_LOCK_VERSION, &[&calendar, &uid, &actor])
+        .await?;
+    let locked = match rows.as_slice() {
+        [] => None,
+        [row] => Some((
+            row.try_get(0).map_err(|_| crate::invalid())?,
+            row.try_get(1).map_err(|_| crate::invalid())?,
+        )),
+        _ => return Err(WriteError::Invalid),
+    };
+    check_version(observed, locked)
+}
+
+fn changed(headers: &hyper::HeaderMap) -> u16 {
+    if headers.contains_key("if-match") || headers.contains_key("if-none-match") {
+        412
+    } else {
+        409
+    }
+}
+
+fn timestamp(unix: i64) -> Option<String> {
+    Some(jiff::Timestamp::from_second(unix).ok()?.to_string())
+}
+
+fn duration_end(event: &Event, duration: &str) -> Option<i64> {
+    // RFC 5545 allows weeks alone, or days and/or a clock duration.
+    // Add nominal days in the start zone before adding elapsed clock time.
+    let duration = duration.strip_prefix('+').unwrap_or(duration);
+    let units = duration.strip_prefix('P')?;
+    let (date, clock) = units.split_once('T').unwrap_or((units, ""));
+    if !date
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'D' | b'W'))
+        || !clock
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'H' | b'M' | b'S'))
+        || (date.contains('W') && (date.contains('D') || units.contains('T')))
+        || (event.all_day && units.contains('T'))
+    {
+        return None;
+    }
+    let span = duration.parse::<jiff::Span>().ok()?;
+    let zone = if event.timezone.is_empty() {
+        jiff::tz::TimeZone::UTC
+    } else {
+        jiff::tz::TimeZone::get(&event.timezone).ok()?
+    };
+    let start = jiff::Timestamp::from_second(event.start?).ok()?;
+    let end = start.to_zoned(zone).checked_add(span).ok()?.timestamp();
+    (end > start).then_some(end.as_second())
+}
+
+fn prepare_rdates(event: &mut Event, lines: &[(&str, &str)]) -> Option<()> {
+    let Some(((_, last), earlier)) = lines.split_last() else {
+        return Some(());
+    };
+    if event.recurrence_id.is_some() {
+        return None;
+    }
+    let mut dates = Vec::new();
+    // Reuse the shared parser's TZID aliases and civil-time rules. Only
+    // earlier lines need another parse, as the final list is in migration.
+    for (line, value) in earlier {
+        let parsed = setjoin_calendar_format::parse_component(&format!(
+            "BEGIN:VEVENT\nUID:dates\n{line}\nEND:VEVENT"
+        ))
+        .ok()?;
+        let values = parsed.migration.get("rdate")?.as_array()?;
+        if values.len() != value.split(',').count() || dates.len() + values.len() > MAX_RDATES {
+            return None;
+        }
+        dates.extend_from_slice(values);
+    }
+    let values = event.migration.get_mut("rdate")?.as_array_mut()?;
+    if values.len() != last.split(',').count() || dates.len() + values.len() > MAX_RDATES {
+        return None;
+    }
+    if !dates.is_empty() {
+        dates.append(values);
+        *values = dates;
+    }
+    Some(())
+}
+
+// The shared feed parser tolerates malformed dates, ignores TRANSP and
+// DURATION, and retains only the last RDATE line. Check the corresponding
+// unfolded properties per component, excluding nested alarms.
+fn prepare(text: &str, objects: &mut [Event]) -> Option<()> {
+    let lines = setjoin_calendar_format::unfold(text);
+    let mut lines = lines.iter().map(|s| s.trim());
+    let mut detached = BTreeSet::new();
+    for event in objects {
+        if event.recurrence_id.is_some_and(|id| !detached.insert(id)) {
+            return None;
+        }
+        let begin = format!("BEGIN:{}", event.component);
+        let end = format!("END:{}", event.component);
+        lines.find(|line| *line == begin)?;
+        let mut duration = None;
+        let mut busy = None;
+        let mut start_date = None;
+        let mut end_date = None;
+        let mut rdates = Vec::new();
+        let mut alarm = false;
+        loop {
+            let line = lines.next()?;
+            if line == end {
+                break;
+            }
+            match line {
+                "BEGIN:VALARM" => alarm = true,
+                "END:VALARM" => alarm = false,
+                _ => {}
+            }
+            if alarm {
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let (name, value) = line.split_once(':')?;
+            let key = name.split(';').next()?.to_ascii_uppercase();
+            match key.as_str() {
+                "DTSTART" | "DTEND" => {
+                    let date = name.split(';').any(|p| p.eq_ignore_ascii_case("VALUE=DATE"));
+                    let (field, parsed) = if key == "DTSTART" {
+                        (&mut start_date, event.start)
+                    } else {
+                        (&mut end_date, event.end)
+                    };
+                    if field.replace(date).is_some() || parsed.is_none() {
+                        return None;
+                    }
+                }
+                "DURATION" if duration.is_some() => return None,
+                "DURATION" => duration = Some(value),
+                "STATUS" if value.eq_ignore_ascii_case("CANCELLED") => {
+                    event.status = "cancelled".into();
+                }
+                "TRANSP" => {
+                    let status = match value.to_ascii_uppercase().as_str() {
+                        "TRANSPARENT" => "free",
+                        "OPAQUE" => "busy",
+                        _ => return None,
+                    };
+                    if busy.replace(status).is_some() {
+                        return None;
+                    }
+                }
+                "RDATE" => {
+                    if rdates.len() >= MAX_RDATES
+                        || name
+                            .split(';')
+                            .any(|p| p.eq_ignore_ascii_case("VALUE=PERIOD"))
+                    {
+                        return None;
+                    }
+                    rdates.push((line, value));
+                }
+                "DUE" if !event.migration.contains_key("due_at") => return None,
+                "COMPLETED" if !event.migration.contains_key("completed_at") => return None,
+                "PRIORITY" if !matches!(value.parse::<u8>(), Ok(0..=9)) => return None,
+                "PERCENT-COMPLETE" if !matches!(value.parse::<u8>(), Ok(0..=100)) => return None,
+                _ => {}
+            }
+        }
+        if event.recurrence_id.is_some() && event.status == "cancelled" {
+            continue;
+        }
+        if event.component == "VEVENT" {
+            let start = event.start?;
+            event.end = Some(match (event.end, duration) {
+                (Some(end), None) if start_date == end_date && end > start => end,
+                (None, Some(value)) => duration_end(event, value)?,
+                (None, None) if event.all_day => start.checked_add(86_400)?,
+                (None, None) => start,
+                _ => return None,
+            });
+            jiff::Timestamp::from_second(event.end?).ok()?;
+            event
+                .migration
+                .insert("free_busy_status".into(), json!(busy.unwrap_or("busy")));
+        } else if let Some(value) = duration {
+            if event.migration.contains_key("due_at") || event.end.is_some() {
+                return None;
+            }
+            let due = timestamp(duration_end(event, value)?)?;
+            event.migration.insert("due_at".into(), json!(due));
+        }
+        prepare_rdates(event, &rdates)?;
+        for attendee in &mut event.attendees {
+            if attendee["role"] == "" {
+                attendee["role"] = json!("required");
+            }
+        }
+    }
+    Some(())
+}
+
+fn object(event: &Event) -> Value {
     let zone = if event.timezone.is_empty() {
         "UTC"
     } else {
         &event.timezone
     };
-    let mut obj = json!({"uid":event.uid,"title":event.title,"description":event.description,"location":event.location,"start":timestamp(event.start),"end":timestamp(event.end),"isAllDay":event.all_day,"timeZone":zone,"status":event.status,"recurrenceRule":event.rrule,"attendees":event.attendees});
+    let mut obj = json!({
+        "uid": event.uid, "title": event.title, "description": event.description,
+        "location": event.location, "componentType": event.component,
+        "start": event.start.and_then(timestamp), "end": event.end.and_then(timestamp),
+        "isAllDay": event.all_day, "timeZone": zone, "status": event.status,
+        "recurrenceRule": event.rrule, "rdate": event.migration.get("rdate"),
+        "attendees": event.attendees,
+    });
+    if event.component == "VTODO" {
+        for (key, field) in [
+            ("dueAt", "due_at"),
+            ("completedAt", "completed_at"),
+            ("percentComplete", "percent_complete"),
+            ("priority", "priority"),
+        ] {
+            obj[key] = event.migration.get(field).cloned().unwrap_or(Value::Null);
+        }
+    } else {
+        obj["freeBusyStatus"] = json!(event.migration.get("free_busy_status"));
+    }
     if let Some(org_email) = event
         .migration
         .get("organizer_email")
@@ -46,12 +339,9 @@ fn object(event: &setjoin_calendar_format::Event) -> Value {
     obj
 }
 
-fn occurrence_patches(
-    master: &setjoin_calendar_format::Event,
-    objects: &[setjoin_calendar_format::Event],
-) -> BTreeMap<i64, Value> {
+fn occurrence_patches(master: &Event, objects: &[Event]) -> BTreeMap<i64, Value> {
     let mut patches = BTreeMap::new();
-    if master.rrule.is_empty() {
+    if master.rrule.is_empty() && !master.migration.contains_key("rdate") {
         return patches;
     }
     for &instant in &master.exdates {
@@ -60,14 +350,19 @@ fn occurrence_patches(
     // A detached instance takes precedence over its backing EXDATE.
     for event in objects {
         if let Some(instant) = event.recurrence_id {
+            if event.status == "cancelled" {
+                patches.insert(instant, json!({"excluded": true}));
+                continue;
+            }
             patches.insert(
                 instant,
                 json!({
                     "title": event.title,
                     "description": event.description,
                     "location": event.location,
-                    "start": timestamp(event.start),
-                    "end": timestamp(event.end),
+                    "start": event.start.and_then(timestamp),
+                    "end": event.end.and_then(timestamp),
+                    "status": event.status,
                     "isAllDay": event.all_day,
                 }),
             );
@@ -174,7 +469,7 @@ pub(super) async fn put(
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return reply(400, String::new(), None, c.scheme, id);
     };
-    let objects = match setjoin_calendar_format::parse_objects(text) {
+    let mut objects = match setjoin_calendar_format::parse_objects(text) {
         Ok(events) => events,
         Err(_) => return reply(400, String::new(), None, c.scheme, id),
     };
@@ -189,6 +484,9 @@ pub(super) async fn put(
             &c,
             id,
         );
+    }
+    if prepare(text, &mut objects).is_none() {
+        return reply(400, String::new(), None, c.scheme, id);
     }
     let Some(event) = objects.iter().find(|event| event.recurrence_id.is_none()) else {
         return reply(400, String::new(), None, c.scheme, id);
@@ -212,30 +510,16 @@ pub(super) async fn put(
     {
         return reply(403, String::new(), None, c.scheme, id);
     }
-    if event.rrule.is_empty() && objects.iter().any(|item| item.recurrence_id.is_some()) {
+    if event.rrule.is_empty()
+        && !event.migration.contains_key("rdate")
+        && (!event.exdates.is_empty() || objects.iter().any(|item| item.recurrence_id.is_some()))
+    {
         return reply(400, String::new(), None, c.scheme, id);
     }
     let Ok(existing) = crate::dav::event(tx, user, calendar, uid).await else {
         return write_failed(&r, &c, id);
     };
-    let if_match = r
-        .headers()
-        .get("if-match")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    let if_none = r
-        .headers()
-        .get("if-none-match")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    if (existing.is_some() && if_none == "*")
-        || (!if_match.is_empty()
-            && existing.as_ref().is_none_or(|ev| {
-                if_match != "*"
-                    && if_match.trim_matches('"')
-                        != ev["etag"].as_str().unwrap_or("").trim_matches('"')
-            }))
-    {
+    if !preconditions(r.headers(), existing.as_ref()) {
         return reply(412, String::new(), None, c.scheme, id);
     }
     let Some(operation) = random_operation() else {
@@ -247,7 +531,11 @@ pub(super) async fn put(
         let Some(event_id) = existing["id"].as_i64() else {
             return write_failed(&r, &c, id);
         };
-        if !event.rrule.is_empty() || existing["rrule"].as_str().is_some_and(|s| !s.is_empty()) {
+        if !event.rrule.is_empty()
+            || event.migration.contains_key("rdate")
+            || existing["rrule"].as_str().is_some_and(|s| !s.is_empty())
+            || existing["rdate"].is_array()
+        {
             let Ok(overrides) = crate::dav::overrides(tx, user, calendar, uid).await else {
                 return write_failed(&r, &c, id);
             };
@@ -281,6 +569,7 @@ pub(super) async fn put(
     );
     let outcome = tx
         .run_user_write(user, &env, crate::deadline(), async |tx| {
+            lock_version(tx, actor, calendar, uid, existing.as_ref()).await?;
             let rows = if let Some(event_id) = existing_id {
                 tx.query_contract(
                     &crate::sql::DAV_UPDATE,
@@ -295,8 +584,20 @@ pub(super) async fn put(
                 .await?
             };
             let master = master_id(&one_result(&rows)?, existing_id)?;
+            let rows = tx
+                .query_contract(
+                    &crate::sql::DAV_VERIFY_MASTER,
+                    &[&actor, &calendar, &master, &payload],
+                )
+                .await?;
+            let [row] = rows.as_slice() else {
+                return Err(WriteError::Invalid);
+            };
+            if !row.try_get::<_, bool>(0).map_err(|_| crate::invalid())? {
+                return Err(WriteError::Incomplete);
+            }
             for (&instant, patch) in &patches {
-                let instant = timestamp(Some(instant));
+                let instant = timestamp(instant).ok_or(WriteError::Invalid)?;
                 let patch = patch.to_string();
                 let rows = tx
                     .query_contract(
@@ -317,7 +618,7 @@ pub(super) async fn put(
                 || saved["rrule"].as_str().unwrap_or_default() != event.rrule
                 || !retains_exdates(&saved, &patches)?
             {
-                return Err(crate::invalid());
+                return Err(WriteError::Invalid);
             }
             let etag = saved["etag"]
                 .as_str()
@@ -325,12 +626,18 @@ pub(super) async fn put(
                 .ok_or_else(crate::invalid)?;
             format!("\"{etag}\"")
                 .parse::<hyper::header::HeaderValue>()
-                .map_err(|_| crate::invalid())
+                .map_err(|_| WriteError::Invalid)
         })
         .await;
     let etag = match outcome {
         CommandOutcome::Committed(etag) => etag,
         CommandOutcome::Unknown { .. } => return crate::http::unknown_outcome(c.scheme, &id),
+        CommandOutcome::RolledBack(Rejection::Body(WriteError::Changed)) => {
+            return reply(changed(r.headers()), String::new(), None, c.scheme, id);
+        }
+        CommandOutcome::RolledBack(Rejection::Body(WriteError::Incomplete)) => {
+            return reply(409, String::new(), None, c.scheme, id);
+        }
         CommandOutcome::RolledBack(Rejection::Statement(err))
             if err.sqlstate.as_deref() == Some("BZ123") =>
         {
@@ -373,18 +680,13 @@ pub(super) async fn delete(
     let uid = parts[1].strip_suffix(".ics").unwrap_or(&parts[1]);
     let event = match crate::dav::event(tx, user, calendar, uid).await {
         Ok(Some(event)) => event,
+        Ok(None) if r.headers().contains_key("if-match") => {
+            return reply(412, String::new(), None, c.scheme, id);
+        }
         Ok(None) => return reply(404, String::new(), None, c.scheme, id),
         Err(_) => return write_failed(&r, &c, id),
     };
-    let if_match = r
-        .headers()
-        .get("if-match")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    if !if_match.is_empty()
-        && if_match != "*"
-        && if_match.trim_matches('"') != event["etag"].as_str().unwrap_or("").trim_matches('"')
-    {
+    if !preconditions(r.headers(), Some(&event)) {
         return reply(412, String::new(), None, c.scheme, id);
     }
     match crate::dav::calendar(tx, user, calendar).await {
@@ -398,9 +700,31 @@ pub(super) async fn delete(
     let Some(event_id) = event["id"].as_i64().filter(|id| *id > 0) else {
         return write_failed(&r, &c, id);
     };
-    match crate::dav::destroy(tx, user, calendar, event_id, operation).await {
+    let actor = user.user().get();
+    let env = crate::user_envelope(
+        user,
+        setjoin_contracts::ids::OperationId(operation),
+        &format!("destroy:{calendar}:{event_id}"),
+    );
+    let outcome = tx
+        .run_user_write(user, &env, crate::deadline(), async |tx| {
+            lock_version(tx, actor, calendar, uid, Some(&event)).await?;
+            let rows = tx
+                .query_contract(&crate::sql::DAV_DESTROY, &[&actor, &calendar, &event_id])
+                .await?;
+            let result = one_result(&rows)?;
+            if result["destroyed"] != json!([event_id]) || result["notDestroyed"] != json!({}) {
+                return Err(WriteError::Invalid);
+            }
+            Ok(())
+        })
+        .await;
+    match outcome {
         CommandOutcome::Committed(()) => reply(204, String::new(), None, c.scheme, id),
         CommandOutcome::Unknown { .. } => crate::http::unknown_outcome(c.scheme, &id),
+        CommandOutcome::RolledBack(Rejection::Body(WriteError::Changed)) => {
+            reply(changed(r.headers()), String::new(), None, c.scheme, id)
+        }
         CommandOutcome::RolledBack(_) => write_failed(&r, &c, id),
     }
 }
@@ -624,6 +948,173 @@ pub(super) async fn mkcalendar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepared(text: &str) -> Option<Vec<Event>> {
+        let mut events = setjoin_calendar_format::parse_objects(text).ok()?;
+        prepare(text, &mut events)?;
+        Some(events)
+    }
+
+    fn appointment(fields: &str) -> Option<Value> {
+        let text = format!("BEGIN:VEVENT\nUID:one\n{fields}\nEND:VEVENT");
+        Some(object(prepared(&text)?.first()?))
+    }
+
+    #[test]
+    fn put_and_delete_require_the_same_locked_master_and_strong_version() {
+        let event = json!({"id": 42, "etag": "prior"});
+        let observed = Some(&event);
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("if-match", "\"prior\"".parse().unwrap());
+        assert!(preconditions(&headers, observed));
+        assert!(!preconditions(&headers, None));
+        assert_eq!(check_version(observed, Some((42, Some("prior")))), Ok(()));
+        for locked in [Some((42, Some("new"))), Some((43, Some("prior"))), None] {
+            assert_eq!(check_version(observed, locked), Err(WriteError::Changed));
+            assert_eq!(changed(&headers), 412);
+        }
+        headers.insert("if-match", "W/\"prior\"".parse().unwrap());
+        assert!(!preconditions(&headers, observed));
+        headers.clear();
+        headers.insert("if-none-match", "*".parse().unwrap());
+        assert!(preconditions(&headers, None));
+        assert!(!preconditions(&headers, observed));
+        assert_eq!(check_version(None, None), Ok(()));
+        assert_eq!(
+            check_version(None, Some((42, Some("prior")))),
+            Err(WriteError::Changed)
+        );
+        assert_eq!(changed(&headers), 412);
+    }
+
+    #[test]
+    fn todo_preserves_typed_fields_without_fabricating_event_times() {
+        let events = prepared(
+            "BEGIN:VTODO\nUID:task\nDUE;VALUE=DATE:20261203\nSTATUS:COMPLETED\n\
+             COMPLETED:20261202T132000Z\nPRIORITY:2\nPERCENT-COMPLETE:100\nEND:VTODO",
+        )
+        .unwrap();
+        let task = object(&events[0]);
+        assert_eq!(task["componentType"], "VTODO");
+        assert_eq!(task["dueAt"], "2026-12-03T00:00:00Z");
+        assert_eq!(task["completedAt"], "2026-12-02T13:20:00Z");
+        assert_eq!(task["percentComplete"], 100);
+        assert_eq!(task["priority"], 2);
+        assert_eq!(task["status"], "completed");
+        assert_eq!(task["isAllDay"], true);
+        assert!(task["start"].is_null() && task["end"].is_null());
+        for invalid in [
+            "DUE:bad",
+            "COMPLETED:bad",
+            "PRIORITY:10",
+            "PERCENT-COMPLETE:101",
+        ] {
+            assert!(prepared(&format!("BEGIN:VTODO\nUID:task\n{invalid}\nEND:VTODO")).is_none());
+        }
+    }
+
+    #[test]
+    fn event_end_uses_duration_or_rfc_defaults_and_rejects_bad_timing() {
+        let start = "DTSTART:20261201T090000Z";
+        for (fields, expected) in [
+            (start, "2026-12-01T09:00:00Z"),
+            ("DTSTART;VALUE=DATE:20261231", "2027-01-01T00:00:00Z"),
+            (
+                "DTSTART:20261201T090000Z\nDURATION:PT1H30M",
+                "2026-12-01T10:30:00Z",
+            ),
+            (
+                "DTSTART;VALUE=DATE:20261201\nDURATION:P1W",
+                "2026-12-08T00:00:00Z",
+            ),
+        ] {
+            assert_eq!(appointment(fields).unwrap()["end"], expected);
+        }
+        assert!(appointment("DURATION:PT1H").is_none());
+        for invalid in [
+            "DTEND:bad",
+            "DTEND:20261201T080000Z",
+            "DTEND:20261201T100000Z\nDURATION:PT1H",
+            "DURATION:P1M",
+            "DURATION:-PT1H",
+            "DURATION:PT0S",
+            "DURATION:P99999999999999999999D",
+        ] {
+            assert!(
+                appointment(&format!("{start}\n{invalid}")).is_none(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn transparency_and_duration_ignore_alarm_properties() {
+        let fields = "DTSTART:20261201T090000Z\nTRANSP:trans\n parent\n\
+                      BEGIN:VALARM\nDURATION:PT1M\nTRANSP:OPAQUE\nEND:VALARM";
+        let event = appointment(fields).unwrap();
+        assert_eq!(event["freeBusyStatus"], "free");
+        assert_eq!(event["end"], event["start"]);
+        let opaque = appointment("DTSTART:20261201T090000Z\nTRANSP:OPAQUE").unwrap();
+        assert_eq!(opaque["freeBusyStatus"], "busy");
+        assert!(appointment("DTSTART:20261201T090000Z\nTRANSP:unknown").is_none());
+    }
+
+    #[test]
+    fn cancelled_detached_instances_never_replace_exclusions_with_moves() {
+        let events = prepared(
+            "BEGIN:VEVENT\nUID:one\nDTSTART:20261201T090000Z\nDURATION:PT1H\n\
+             RRULE:FREQ=DAILY;COUNT=3\nEXDATE:20261202T090000Z\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20261202T090000Z\nSTATUS:CANCELLED\n\
+             DTSTART:20261202T110000Z\nDTEND:20261202T120000Z\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20261203T090000Z\nSTATUS:CANCELLED\nEND:VEVENT",
+        )
+        .unwrap();
+        let patches = occurrence_patches(&events[0], &events);
+        assert_eq!(patches.len(), 2);
+        for patch in patches.values() {
+            assert_eq!(patch, &json!({"excluded": true}));
+        }
+    }
+
+    #[test]
+    fn rdate_lists_accumulate_without_rrule_and_reject_partial_parse() {
+        let start = "DTSTART:20261201T090000Z";
+        let event = appointment(&format!(
+            "{start}\nRDATE:20261202T090000Z,20261203T090000Z\nRDATE:20261205T090000Z"
+        ))
+        .unwrap();
+        assert_eq!(
+            event["rdate"],
+            json!(["2026-12-02T09:00:00Z", "2026-12-03T09:00:00Z", "2026-12-05T09:00:00Z"])
+        );
+        assert!(appointment(&format!("{start}\nRDATE:20261202T090000Z,bad")).is_none());
+        assert!(appointment(&format!("{start}\nRDATE:bad\nRDATE:20261202T090000Z")).is_none());
+        let events = prepared(
+            "BEGIN:VEVENT\nUID:one\nDTSTART:20261201T090000Z\nRDATE:20261202T090000Z\n\
+             EXDATE:20261202T090000Z\nEND:VEVENT",
+        )
+        .unwrap();
+        let event = &events[0];
+        assert_eq!(
+            occurrence_patches(event, &events)[&event.exdates[0]],
+            json!({"excluded": true})
+        );
+    }
+
+    #[test]
+    fn put_projects_the_complete_roster_including_removal() {
+        let start = "DTSTART:20261201T090000Z";
+        let event = appointment(&format!(
+            "{start}\nATTENDEE;PARTSTAT=ACCEPTED;RSVP=FALSE:mailto:guest@example.test"
+        ))
+        .unwrap();
+        assert_eq!(
+            event["attendees"],
+            json!([{"email":"guest@example.test","name":"","role":"required",
+                    "participationStatus":"accepted","expectReply":false}])
+        );
+        assert_eq!(appointment(start).unwrap()["attendees"], json!([]));
+    }
 
     #[test]
     fn omitted_move_or_cancellation_is_not_a_delete_patch() {

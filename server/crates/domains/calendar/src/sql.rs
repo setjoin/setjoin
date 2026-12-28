@@ -542,6 +542,39 @@ pub const DAV_FREE_BUSY: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Match the reducers' mailbox -> calendar -> master lock order. Use a
+// separate statement for the master so a competing creator that committed
+// while we waited on the calendar is visible at READ COMMITTED.
+pub const DAV_LOCK_CALENDAR: SqlContract = SqlContract {
+    id: "calendar.dav.lock_calendar",
+    domain: "calendar",
+    sql: "SELECT c.id FROM calendars c JOIN mailboxes mb ON mb.id = c.mailbox_id \
+          WHERE c.id = $1 AND mb.user_id = $2 \
+          FOR KEY SHARE OF mb FOR NO KEY UPDATE OF c",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DAV_LOCK_VERSION: SqlContract = SqlContract {
+    id: "calendar.dav.lock_version",
+    domain: "calendar",
+    sql: "SELECT ce.id, ce.etag FROM calendar_events ce \
+          JOIN calendars c ON c.id = ce.calendar_id JOIN mailboxes mb ON mb.id = c.mailbox_id \
+          WHERE ce.calendar_id = $1 AND ce.uid = $2 AND mb.user_id = $3 \
+            AND ce.recurrence_override IS NULL FOR UPDATE OF ce",
+    params: &[Type::INT8, Type::TEXT, Type::INT8],
+    columns: &[
+        ColumnSpec::named("id", Type::INT8),
+        ColumnSpec::named("etag", Type::TEXT),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const DAV_CREATE: SqlContract = SqlContract {
     id: "calendar.dav.create",
     domain: "calendar",
@@ -570,6 +603,40 @@ pub const DAV_UPDATE: SqlContract = SqlContract {
     sql: "SELECT jmap_calendar_event_set_update(c.mailbox_id,$4::text::jsonb)::text FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id JOIN mailboxes mb ON mb.id=c.mailbox_id WHERE c.id=$2 AND ce.id=$3 AND mb.user_id=$1 AND ce.recurrence_override IS NULL",
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+// Acknowledgement alone does not prove the reducer consumed all DAV fields.
+// Check the owned, locked master before applying any occurrence patches.
+pub const DAV_VERIFY_MASTER: SqlContract = SqlContract {
+    id: "calendar.dav.verify_master",
+    domain: "calendar",
+    sql: "SELECT ce.component_type = p.obj->>'componentType' \
+             AND (ce.component_type <> 'VTODO' OR ( \
+                 ce.start_at IS NOT DISTINCT FROM (p.obj->>'start')::timestamptz \
+                 AND ce.end_at IS NOT DISTINCT FROM (p.obj->>'end')::timestamptz \
+                 AND ce.due_at IS NOT DISTINCT FROM (p.obj->>'dueAt')::timestamptz \
+                 AND ce.completed_at IS NOT DISTINCT FROM (p.obj->>'completedAt')::timestamptz \
+                 AND ce.percent_complete IS NOT DISTINCT FROM (p.obj->>'percentComplete')::int \
+                 AND ce.priority IS NOT DISTINCT FROM (p.obj->>'priority')::int)) \
+             AND COALESCE(ce.rdate, '{}'::timestamptz[]) = ARRAY( \
+                 SELECT d::timestamptz FROM jsonb_array_elements_text(NULLIF(p.obj->'rdate','null'::jsonb)) d) \
+             AND ce.is_meeting = (ce.meeting_url IS NOT NULL OR jsonb_array_length(p.obj->'attendees') > 0) \
+             AND (SELECT jsonb_agg(jsonb_build_object( \
+                     'email', a.email, 'name', COALESCE(a.name,''), 'role', a.role, \
+                     'participationStatus', a.status, 'expectReply', a.rsvp) ORDER BY a.email) \
+                    FROM event_attendees a WHERE a.event_id = ce.id) \
+                 IS NOT DISTINCT FROM (SELECT jsonb_agg(v ORDER BY v->>'email') \
+                                         FROM jsonb_array_elements(p.obj->'attendees') v) AS matches \
+          FROM calendar_events ce JOIN calendars c ON c.id = ce.calendar_id \
+          JOIN mailboxes mb ON mb.id = c.mailbox_id \
+          CROSS JOIN jsonb_each($4::text::jsonb) p(key, obj) \
+          WHERE mb.user_id = $1 AND c.id = $2 AND ce.id = $3 \
+            AND ce.uid = p.obj->>'uid' AND ce.recurrence_override IS NULL",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::named("matches", Type::BOOL)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -883,9 +950,12 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     DAV_EVENTS,
     DAV_SYNC,
     DAV_FREE_BUSY,
+    DAV_LOCK_CALENDAR,
+    DAV_LOCK_VERSION,
     DAV_CREATE,
     DAV_EVENT_ETAG,
     DAV_UPDATE,
+    DAV_VERIFY_MASTER,
     DAV_OCCURRENCE,
     DAV_DESTROY,
     DAV_BLOCKED_AUDIT,
@@ -912,21 +982,26 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::DAV_EVENTS;
+    use super::{DAV_EVENTS, DAV_LOCK_CALENDAR, DAV_LOCK_VERSION, DAV_VERIFY_MASTER};
+    use serde_json::json;
+    use tokio_postgres::{Client, Error, Transaction};
 
-    #[tokio::test]
-    async fn dav_range_matches_effective_occurrences() -> Result<(), tokio_postgres::Error> {
+    async fn client(case: &str) -> Result<Option<Client>, Error> {
         let Some(dsn) = std::env::var("TEST_DB_DSN").ok().filter(|s| !s.is_empty()) else {
             assert!(
                 !std::env::var("REQUIRE_DB")
                     .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
                 "REQUIRE_DB needs TEST_DB_DSN"
             );
-            eprintln!("SETJOIN-CALENDAR-DB-SKIP (reason=no-dsn case=dav_range)");
-            return Ok(());
+            eprintln!("SETJOIN-CALENDAR-DB-SKIP (reason=no-dsn case={case})");
+            return Ok(None);
         };
-        let (mut client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
         tokio::spawn(connection);
+        Ok(Some(client))
+    }
+
+    async fn fixture(client: &mut Client) -> Result<(Transaction<'_>, i64, i64), Error> {
         let tx = client.transaction().await?;
         tx.batch_execute("SELECT set_config('app.audit_hmac_key', gen_random_uuid()::text, true)")
             .await?;
@@ -946,6 +1021,93 @@ mod tests {
             )
             .await?
             .get(0);
+        Ok((tx, user, calendar))
+    }
+
+    #[tokio::test]
+    async fn dav_locks_and_verifies_only_the_owned_master() -> Result<(), Error> {
+        let Some(mut client) = client("dav_write").await? else {
+            return Ok(());
+        };
+        let (tx, user, calendar) = fixture(&mut client).await?;
+        let id: i64 = tx
+            .query_one(
+                "INSERT INTO calendar_events (calendar_id, uid, title, etag, component_type, \
+                     due_at, completed_at, priority, percent_complete, rdate, is_meeting) \
+                 VALUES ($1, 'item', 'Task', 'current', 'VTODO', '2026-12-03 00:00Z', \
+                     '2026-12-02 13:20Z', 2, 100, ARRAY['2026-12-05 09:00Z'::timestamptz], true) \
+                 RETURNING id",
+                &[&calendar],
+            )
+            .await?
+            .get(0);
+        tx.execute(
+            "INSERT INTO event_attendees (event_id, email) VALUES ($1, 'guest@example.test')",
+            &[&id],
+        )
+        .await?;
+        let lock = tx
+            .prepare_typed(DAV_LOCK_CALENDAR.sql, DAV_LOCK_CALENDAR.params)
+            .await?;
+        let version = tx
+            .prepare_typed(DAV_LOCK_VERSION.sql, DAV_LOCK_VERSION.params)
+            .await?;
+        let verify = tx
+            .prepare_typed(DAV_VERIFY_MASTER.sql, DAV_VERIFY_MASTER.params)
+            .await?;
+        let task = json!({
+            "uid":"item", "componentType":"VTODO", "dueAt":"2026-12-03T00:00:00Z",
+            "completedAt":"2026-12-02T13:20:00Z", "priority":2, "percentComplete":100,
+            "rdate":["2026-12-05T09:00:00Z"],
+            "attendees":[{"email":"guest@example.test", "name":"", "role":"required",
+                          "participationStatus":"needs-action", "expectReply":true}]
+        });
+        let payload = json!({"k1":task}).to_string();
+        let foreign = user + 1;
+        assert!(tx.query(&lock, &[&calendar, &foreign]).await?.is_empty());
+        assert!(tx
+            .query(&version, &[&calendar, &"item", &foreign])
+            .await?
+            .is_empty());
+        assert!(tx
+            .query(&verify, &[&foreign, &calendar, &id, &payload])
+            .await?
+            .is_empty());
+        tx.query_one(&lock, &[&calendar, &user]).await?;
+        let row = tx.query_one(&version, &[&calendar, &"item", &user]).await?;
+        assert_eq!(row.get::<_, i64>(0), id);
+        assert_eq!(row.get::<_, &str>(1), "current");
+        let saved = tx
+            .query_one(&verify, &[&user, &calendar, &id, &payload])
+            .await?;
+        assert!(saved.get::<_, bool>(0));
+        for (key, replacement) in [
+            ("componentType", json!("VEVENT")),
+            ("dueAt", json!(null)),
+            ("completedAt", json!(null)),
+            ("priority", json!(1)),
+            ("percentComplete", json!(50)),
+            ("rdate", json!([])),
+            ("attendees", json!([])),
+            ("attendees", json!([{"email":"other@example.test"}])),
+        ] {
+            let mut changed = task.clone();
+            changed[key] = replacement;
+            let payload = json!({id.to_string(): changed}).to_string();
+            let saved = tx
+                .query_one(&verify, &[&user, &calendar, &id, &payload])
+                .await?;
+            assert!(!saved.get::<_, bool>(0), "{key}");
+        }
+        tx.rollback().await
+    }
+
+    #[tokio::test]
+    async fn dav_range_matches_effective_occurrences() -> Result<(), Error> {
+        let Some(mut client) = client("dav_range").await? else {
+            return Ok(());
+        };
+        let (tx, user, calendar) = fixture(&mut client).await?;
         tx.execute(
             "INSERT INTO calendar_events \
                 (calendar_id, uid, title, start_at, end_at, rrule, exdate, recurrence_override) \
