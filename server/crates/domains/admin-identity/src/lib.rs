@@ -31,6 +31,7 @@ pub mod api_key_scope_floor_guard;
 pub mod audit_export_scope_guard;
 pub mod break_glass_account_guard;
 pub mod break_glass_use_guard;
+pub mod estate_delegate_collector_guard;
 pub mod idv2;
 pub mod idv2_ops;
 pub mod idv2_source;

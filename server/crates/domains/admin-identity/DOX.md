@@ -244,6 +244,16 @@ or across batches reject the batch without changing state or advancing the
 cursor. Membership changes may arrive out of order. Revocation wins ties.
 Verification grants no access and performs no durable writes.
 
+## Exchange estate and delegate migration (EX13-15, #1563)
+
+The [offline guard](src/estate_delegate_collector_guard.rs) collects complete
+permission probes for one mapped user or shared mailbox. Resolve effective
+individual trustees first. Bind the tenant, company, mailbox and generation
+independently. Advance the generation on mapping, source, policy or revocation
+changes. Full Access permits only read. Each send mode needs its own evidence.
+Recheck every proposed grant against live decisions on a V025 target with
+matching ownership, visibility and Sent-copy flags. The guard makes no writes.
+
 ## Verification
 
 Run the `setjoind` targets `suite_admin` and `admin_identity_v2` through
