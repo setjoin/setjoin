@@ -38,7 +38,11 @@ database-local pass. That pass brackets each new transfer, including the
 antiphish materialized view, and reapplies the [V036 matrix](../../../sql/DOX.md#mail-integrity-and-upgrade-v036)
 after the broad grants. Source inspection tolerates grant drift before repair.
 Target verification checks both queue heaps and their sequence, explicit
-app and worker EXECUTE rights, definer ownership, UTC and SMTP dispatch settings.
+app and worker EXECUTE rights, definer ownership, UTC and the function-local
+SMTP dispatch, vacation and moderation replay settings.
+The checkpoint table must retain worker-only grants, forced RLS, zero
+policies and a restrictive FK. Extra table or column grantees and disabled,
+conditional, column-limited or misdirected queue guards block admission.
 
 Run `cargo test --locked -p setjoin-pg --features operator --test suite_misc rls_preflight`
 with a disposable `TEST_DB_DSN` and a matching direct `TEST_OWNER_DSN`.

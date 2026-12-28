@@ -15,18 +15,28 @@ PostgreSQL reducers own the business transactions. The Rust gateway supplies aut
 The [entry points](README.md#mail-integrity-v036) keep the short `send`
 overload available to the app and reserve the extended overload for the
 worker. The SMTP wrappers set `app.smtp_submission_phase=dispatch` locally.
-Acquire distinct signed publication keys, then cutover keys, then user
-and mailbox rows in ascending ID order. Recheck routing and grants under
+Acquire the raw-reference lock, sorted cutover keys, then user and mailbox
+rows in ascending ID order. Recheck routing and grants under
 lock. Reject a changed plan or unreserved write. Approval replay defers on
 contention because it may already hold a decision row. The immediate queue
 and Sent effects commit together, including any protected journal writes.
+
+Only a checked reverse path can authorize an automatic reply. A legacy
+delivery without a suppression verdict or envelope cannot generate one.
+The worker sends inline MIME and returns its digest and surviving locators.
+The responder initializes `app.smtp_vacation_creates` to an empty array on
+entry. The held-group wrapper sets `app.smtp_moderation_replay` for nested
+delivery. Both settings unwind on return, including a failed replay.
 
 COPY accepts up to 4,096 aligned source locators. It rechecks the actor,
 tenant, mailbox, grant and selected memberships before allocating independent
 IDs, destination UIDs and attachment rows. Only immutable blob content is
 shared. Check quota for the batch and publish one created change per copy.
 Repeated and same-folder COPY consume additional quota. A failed batch
-leaves no new rows, audit or notifications.
+leaves no new rows, audit or notifications. Only the application role may
+execute STORE. It preserves memberships and UIDs until EXPUNGE. A deletion mark releases live
+quota and leaves `deleted_at` null. Only the separate JMAP soft-delete
+path starts the retention clock.
 
 IMAP STORE retains memberships and UIDs while removing marked messages
 from live quota. Startup recovery counts each retained label, including
@@ -257,8 +267,8 @@ external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescu
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `deliver` | deliver_group_vacation.sql | Deliver inbound message to mailbox: alias resolution, group expansion, spam check, quota enforcement, vacation auto-reply (A5: internal-vs-external body selection by sender locality + `external_audience` all/contacts/none gate); copies `message_attachments` rows from p_source_message_id/p_source_received_at (DEFAULT NULL — set on send()'s local-delivery fan-out so the delivered copy's Email/get shows attachments/inlineImages; NULL for SMTP inbound/system sends) | p_raw_ref, p_message_id, p_from_addr, p_rcpt_addr, p_to_addrs, p_cc_addrs, p_bcc_addrs, p_subject, p_size_bytes, p_spam_score, p_source_message_id, p_source_received_at | `notify_state_change(mailbox_id, folder_tag_id, message_id, 'created')` |
-| `deliver_json`, `deliver_json_internal`, `deliver_internal` | deliver_json.sql, deliver_json_internal.sql, deliver_internal.sql | Map the 32 stored arguments once for SMTP and moderation. Ordinary group delivery returns NULL. Held replay requires a surviving copy for a member of the authorized group. V014 passes `'[]'` for `bcc_addrs` on group fan-out and recipient `INSERT`. | p_params, held group and expected member from reducer context | same as `deliver` |
+| `deliver` | deliver_group_vacation.sql | Deliver inbound message to mailbox: alias resolution, group expansion, spam check, quota enforcement and attachment transfer. Only the V036 transport path can supply an eligible vacation reverse path. Copies `message_attachments` rows from p_source_message_id/p_source_received_at (DEFAULT NULL — set on send()'s local-delivery fan-out so the delivered copy's Email/get shows attachments/inlineImages; NULL for SMTP inbound/system sends) | p_raw_ref, p_message_id, p_from_addr, p_rcpt_addr, p_to_addrs, p_cc_addrs, p_bcc_addrs, p_subject, p_size_bytes, p_spam_score, p_source_message_id, p_source_received_at | `notify_state_change(mailbox_id, folder_tag_id, message_id, 'created')` |
+| `deliver_json`, `deliver_json_internal`, `deliver_internal` | deliver_json.sql, deliver_json_internal.sql, deliver_internal.sql | Map legacy stored arguments without enabling automatic replies. Ordinary group delivery returns NULL. The V036 moderation path uses the stored envelope and requires a surviving copy for a member of the authorized group. V014 passes `'[]'` for `bcc_addrs` on group fan-out and recipient `INSERT`. | p_params, held group and expected member from reducer context | same as `deliver` |
 | `mail_external_approval_decide` | mail_external_approval_decide.sql | Enforce decision authority, then replay the original submission with its approved request id scoped to this function | request id, actor, decision, comment | approval audit and notifications, denial NDR or send and publication on release |
 | `dlp_check` | dlp_check.sql | Canonical outbound & draft DLP evaluator over `dlp_policies` (regex, keyword confidence, attachment type/size) under a cooperative 500ms `clock_timestamp()` budget checked between and after operations raising `57014` without altering `statement_timeout` | p_mailbox_id, p_domain_id, p_subject, p_body_text, p_body_html, p_attachments | none (read-only) |
 | `dlp_check_outbound` | dlp_check_outbound.sql | Calls `dlp_check()`, logs `dlp_violations` when `p_message_id IS NOT NULL`, and raises `BZ005` on blocking verdicts (`dlp_blocked` structured `HINT`) | p_mailbox_id, p_domain_id, p_subject, p_body_text, p_body_html, p_attachments, p_message_id | Inserts into `dlp_violations` when matched & `p_message_id` set |
@@ -597,7 +607,7 @@ These functions share [the SQL ownership and verification contract](../DOX.md#au
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `startup_recovery` | startup_recovery.sql | Detect and repair inconsistent state after crash: reset stuck outbound queue, repair tag total/unread/byte counters, and recompute mailbox quota from each live message once (never tag sums) | _none_ | Returns JSONB summary; inserts crash_events only if repairs are needed |
+| `startup_recovery` | startup_recovery.sql | Recover bounded SMTP claims and hold uncertain transfers. Count every retained tag membership including IMAP deletion marks, and recompute mailbox quota once per live message | Worker only | Returns a JSONB summary and records repairs in crash_events |
 
 ### Retention
 
@@ -1157,8 +1167,8 @@ the worker credential and grant no additional permissions.
 |----------|------|---------|----------------|----------------------|
 | `rust_mailsec_quarantine_release` | rust_mailsec_quarantine.sql | Frozen-Go quarantine Release (user and admin): ownership-gated UPDATE then `release_quarantine_tags`, one transaction. False when no row matched. | actor, quarantine id, admin | tag |
 | `rust_mailsec_quarantine_reject` | rust_mailsec_quarantine.sql | Frozen-Go quarantine Reject: ownership-gated UPDATE, then the user soft-delete or the admin hard delete (error swallowed as Go). False when no row matched. | actor, quarantine id, admin | none |
-| `rust_mailsec_queue_retry` | rust_mailsec_queue.sql | Frozen-Go queue ForceRetry: UPDATE deferred/pending item to pending. False when no row matched. | queue id | none |
-| `rust_mailsec_queue_bounce` | rust_mailsec_queue.sql | Frozen-Go queue Bounce: UPDATE any item to bounced (DSN trigger and status guard run in the statement). False when no row matched. | queue id | scheduled action (DSN) |
+| `rust_mailsec_queue_retry` | rust_mailsec_queue.sql | Retry pending or deferred mail unless the last error records a possible prior acceptance | Worker and queue ID | Updates the next attempt time |
+| `rust_mailsec_queue_bounce` | rust_mailsec_queue.sql | Reject sending, uncertain and legacy ambiguous transfers. Keep delivered items immutable and repeated bounces idempotent | Worker and queue ID | Schedules a DSN only on a new bounce |
 | `rust_mailsec_sender_list_replace` | rust_mailsec_spam.sql | Frozen-Go `PUT /settings/senders` (center OFF): delete the user's list, re-insert every entry with plain INSERTs (a duplicate rolls it all back). | user, safe[], blocked[] | none |
 | `rust_mailsec_sender_never_block` | rust_mailsec_spam.sql | Frozen-Go never-block (center OFF): drop the sender from blocked, add to safe. | user, sender | none |
 | `rust_mailsec_report` | rust_mailsec_spam.sql | Frozen-Go `POST /report` (center OFF): ownership-gated audit row `report_<type>`; a spam report also emits the `spam_train` notification. False when the message is not the caller's. | user, message, type, note | spam_train (spam) |

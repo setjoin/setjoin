@@ -49,6 +49,31 @@ INSERT INTO public.outbound_queue
 VALUES (73611,'v036-cold','sender@v036.invalid',ARRAY['to@outside.invalid'],
         'blobs/'||repeat('b',64),'v036-cold');
 
+-- The old sender could lose its final response or the local settlement.
+-- Keep a rejected prefix lookalike and a terminal control alongside those rows.
+INSERT INTO public.outbound_queue
+    (mailbox_id,message_id,from_addr,rcpt_addrs,raw_ref,dedup_key,status,
+     attempt_count,last_error,delivered_at)
+SELECT 73611,k,'sender@v036.invalid',ARRAY['first@outside.invalid','next@outside.invalid'],
+       'legacy/'||k,k,s,n,e,at_time
+  FROM (VALUES
+    ('v036-sending','sending',0,'connection interrupted',NULL::timestamptz),
+    ('v036-reset','pending',0,'reset by startup_recovery after crash',NULL),
+    ('v036-failed','deferred',0,'failed to mark delivered',NULL),
+    ('v036-detail','deferred',3,'failed to mark delivered: stale response','2025-02-03 04:05Z'),
+    ('v036-ordinary','deferred',1,'failed to mark deliveredness',NULL),
+    ('v036-terminal','delivered',2,'failed to mark delivered: prior attempt','2025-03-04 05:06Z')
+  ) AS evidence(k,s,n,e,at_time);
+
+INSERT INTO public.calendars(id,mailbox_id,name)
+VALUES (73621,73611,'Subscribed'),(73622,73612,'Mismatched'),(73623,73611,'Ordinary');
+INSERT INTO public.calendar_subscriptions(user_id,calendar_id,url,etag,last_modified,updated_at)
+SELECT 73601,c.id,'https://v036.invalid/'||c.id,'feed-validator','remote-time','2001-01-01 00:00Z'
+FROM public.calendars c WHERE c.id IN (73621,73622);
+INSERT INTO public.calendar_events(calendar_id,uid,title,etag,start_at,end_at)
+SELECT c.id,'event-'||c.id,'Existing event',NULL,'2035-01-01 09:00Z','2035-01-01 10:00Z'
+FROM public.calendars c WHERE c.id IN (73621,73622,73623);
+
 INSERT INTO public.blobs (sha256,minio_ref,size_bytes)
 SELECT repeat(k,64),'blobs/'||repeat(k,64),10 FROM unnest(ARRAY['c','d','e','f']) k;
 INSERT INTO public.approval_requests
@@ -113,8 +138,35 @@ def snapshot(dsn):
              WHERE j.target_mailbox_id=73612 AND j.user_id=73602 AND j.progress ? 'ewsFenceV2'),
             (SELECT jsonb_agg(s ORDER BY version) FROM public.schema_migrations s WHERE version<=35),
             'public.outbound_queue_hot'::regclass::oid,
-            'public.outbound_queue_id_seq'::regclass::oid)
+            'public.outbound_queue_id_seq'::regclass::oid,
+            (SELECT jsonb_agg(jsonb_build_array(c,e,s) ORDER BY c.id)
+               FROM public.calendars c JOIN public.calendar_events e ON e.calendar_id=c.id
+               LEFT JOIN public.calendar_subscriptions s ON s.calendar_id=c.id
+              WHERE c.id IN (73621,73622,73623)))
     """)
+
+
+def check_preserved(before, after):
+    expected, actual = json.loads(before), json.loads(after)
+    held = {"v036-sending", "v036-reset", "v036-failed", "v036-detail"}
+    assert {row["message_id"] for row in expected[1]} >= held
+    for row in expected[1]:
+        if row["message_id"] in held:
+            row["status"] = "uncertain"
+    # Exactly one verified subscription can change. Compare every other
+    # value, including unknown delivery diagnostics and zero-attempt rows.
+    calendar, event, subscription = expected[8][0]
+    new_calendar, new_event, new_subscription = actual[8][0]
+    assert calendar["id"] == 73621 and len(actual[8]) == 3
+    assert new_event["etag"] and new_subscription["updated_at"] > subscription["updated_at"]
+    calendar.update(jmap_state=calendar["jmap_state"] + 1, updated_at=new_calendar["updated_at"])
+    event.update(
+        jmap_state=event["jmap_state"] + 1,
+        updated_at=new_event["updated_at"],
+        etag=new_event["etag"],
+    )
+    subscription.update(etag=None, last_modified=None, updated_at=new_subscription["updated_at"])
+    assert actual == expected
 
 
 def check_state(dsn, worker, *, upgraded):
@@ -146,9 +198,14 @@ def check_state(dsn, worker, *, upgraded):
     if not upgraded:
         assert sql(dsn, f"""
             SELECT to_regprocedure('{COPY}') IS NULL AND to_regprocedure('{RESERVE}') IS NULL
+               AND to_regclass('public.smtp_outbound_claims') IS NULL
+               AND NOT EXISTS (SELECT FROM pg_constraint
+                    WHERE conrelid='public.outbound_queue_hot'::regclass
+                      AND conname='outbound_queue_hot_staging_check')
         """) == "t"
         return
     assert sql(dsn, ROUTINES) == "t", "unexpected V036 function settings or grants"
+    assert sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers"
 
 
 ROUTINES = f"""
@@ -163,6 +220,175 @@ ROUTINES = f"""
          AS r(signature,is_copy)
     JOIN pg_proc p ON p.oid=r.signature
 """
+
+
+OUTBOUND = """
+    SELECT EXISTS (
+        SELECT FROM pg_class c WHERE c.oid='public.smtp_outbound_claims'::regclass
+          AND c.relowner='setjoin_owner'::regrole AND c.relpersistence='p'
+          AND c.relrowsecurity AND c.relforcerowsecurity
+          AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid)
+          AND NOT has_any_column_privilege('setjoin_app',c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
+          AND NOT has_table_privilege('setjoin_app',c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+          AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) g
+                          WHERE g.grantee NOT IN (c.relowner,'setjoin_worker'::regrole))
+          AND NOT EXISTS (SELECT FROM pg_attribute a, LATERAL aclexplode(a.attacl) g
+                          WHERE a.attrelid=c.oid AND g.grantee<>c.relowner)
+          AND (SELECT array_agg(g.privilege_type ORDER BY g.privilege_type)
+               FROM aclexplode(c.relacl) g WHERE g.grantee='setjoin_worker'::regrole)
+              = ARRAY['DELETE','INSERT','SELECT','UPDATE']
+    ) AND (
+        SELECT count(*)=3 FROM pg_trigger
+        WHERE tgrelid='public.outbound_queue'::regclass AND NOT tgisinternal AND tgenabled='O'
+          AND tgfoid='public.trg_outbound_queue_status_guard()'::regprocedure
+          AND tgqual IS NULL AND tgattr::text='' AND tgnargs=0 AND tgconstraint=0
+          AND (tgname::text,tgtype) IN (('outbound_queue_insert_guard',7),
+              ('outbound_queue_delete_guard',11),('outbound_queue_status_guard',19))
+    ) AND (
+        SELECT count(*)=7 AND bool_and(
+            NOT p.prosecdef AND p.proowner=CASE WHEN r.worker_owned
+                THEN 'setjoin_worker'::regrole ELSE 'setjoin_owner'::regrole END
+            AND ('search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)) IS TRUE
+            AND NOT EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE cfg LIKE 'synchronous_commit=%')
+            AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+            AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+            AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE'))
+        FROM (VALUES
+            ('public.smtp_outbound_claim(bigint,bigint,integer,text)'::regprocedure,true),
+            ('public.smtp_outbound_progress(bigint,bigint,integer,text,text,integer,text)'::regprocedure,true),
+            ('public.smtp_outbound_settle(bigint,bigint,integer,text,boolean[],text,text)'::regprocedure,true),
+            ('public.smtp_outbound_recover(bigint,bigint,integer,text)'::regprocedure,true),
+            ('public.startup_recovery()'::regprocedure,false),
+            ('public.rust_mailsec_queue_retry(bigint)'::regprocedure,false),
+            ('public.rust_mailsec_queue_bounce(bigint)'::regprocedure,false)
+        ) AS r(signature,worker_owned) JOIN pg_proc p ON p.oid=r.signature
+    ) AND (
+        SELECT count(*)=4 AND bool_and((r.setting=ANY(p.proconfig)) IS TRUE)
+        FROM (VALUES
+            ('smtp_submission_send','app.smtp_submission_phase=dispatch'),
+            ('smtp_submit_resolved','app.smtp_submission_phase=dispatch'),
+            ('group_moderation_approval_decide','app.smtp_moderation_replay=true'),
+            ('mail_vacation_reply','app.smtp_vacation_creates=[]')
+        ) AS r(name,setting) JOIN pg_proc p ON p.proname=r.name AND p.pronamespace='public'::regnamespace
+    )
+"""
+
+
+def exercise_authority_drift(owner, run):
+    """An extra grantee or even a partially effective status trigger must block repair."""
+    guard = "public.trg_outbound_queue_status_guard()"
+    update = "CREATE OR REPLACE TRIGGER outbound_queue_status_guard BEFORE UPDATE"
+    target = "ON public.outbound_queue FOR EACH ROW"
+    correct = f"{update} {target} EXECUTE FUNCTION {guard}"
+    failure = "V036 requires private durable claims and complete outbound guards"
+    for damage, restore in (
+        (
+            "GRANT SELECT ON public.smtp_outbound_claims TO pg_monitor",
+            "REVOKE SELECT ON public.smtp_outbound_claims FROM pg_monitor",
+        ),
+        (
+            "GRANT SELECT (token) ON public.smtp_outbound_claims TO pg_monitor",
+            "REVOKE SELECT (token) ON public.smtp_outbound_claims FROM pg_monitor",
+        ),
+        (
+            "ALTER TABLE public.outbound_queue DISABLE TRIGGER outbound_queue_delete_guard",
+            "ALTER TABLE public.outbound_queue ENABLE TRIGGER outbound_queue_delete_guard",
+        ),
+        (f"{update} OF status {target} EXECUTE FUNCTION {guard}", correct),
+        (f"{update} {target} WHEN (OLD.status <> NEW.status) EXECUTE FUNCTION {guard}", correct),
+        (f"{update} {target} EXECUTE FUNCTION public.trg_outbound_queue_dsn()", correct),
+    ):
+        sql(owner, damage)
+        try:
+            run("provision-roles", failure=failure)
+        finally:
+            sql(owner, restore)
+    fn = "public.smtp_outbound_claim(bigint,bigint,integer,text)"
+    sql(owner, f"GRANT EXECUTE ON FUNCTION {fn} TO pg_monitor")
+    try:
+        run("provision-roles", failure="V036 unexpected owner, settings or privileges")
+    finally:
+        sql(owner, f"REVOKE EXECUTE ON FUNCTION {fn} FROM pg_monitor")
+
+
+def exercise_checkpoint(dsn, app, worker):
+    """Leave one real in-flight attempt for the double provisioning check."""
+    sql(worker, """
+        BEGIN;
+        SET LOCAL synchronous_commit=off;
+        DO $claim$
+        DECLARE q bigint; version text; token text;
+        BEGIN
+            SELECT id,xmin::text INTO STRICT q,version FROM public.outbound_queue
+             WHERE mailbox_id=73611 AND dedup_key='v036-cold';
+            SELECT claim INTO STRICT token FROM public.smtp_outbound_claim(q,73611,0,version);
+            IF current_setting('synchronous_commit') <> 'on' THEN
+                RAISE EXCEPTION 'claim did not require durable commit';
+            END IF;
+            PERFORM set_config('synchronous_commit','off',true);
+            IF public.smtp_outbound_progress(q,73611,0,token,'begin',1,NULL) IS NOT TRUE THEN
+                RAISE EXCEPTION 'body checkpoint was refused';
+            END IF;
+            IF current_setting('synchronous_commit') <> 'on' THEN
+                RAISE EXCEPTION 'body checkpoint was not made durable';
+            END IF;
+            IF public.rust_mailsec_queue_bounce(q) OR public.rust_mailsec_queue_retry(q) THEN
+                RAISE EXCEPTION 'admin operation interrupted a live transfer';
+            END IF;
+        END $claim$;
+        COMMIT;
+    """)
+    for role in (app, worker):
+        sql(role, """
+            DO $guard$
+            DECLARE key text;
+            BEGIN
+                FOREACH key IN ARRAY ARRAY['v036-cold','v036-reset'] LOOP
+                    BEGIN
+                        UPDATE public.outbound_queue SET last_error='overwrite'
+                         WHERE mailbox_id=73611 AND dedup_key=key;
+                        RAISE EXCEPTION 'protected evidence was writable';
+                    EXCEPTION WHEN SQLSTATE 'BZ012' THEN NULL;
+                    END;
+                    BEGIN
+                        DELETE FROM public.outbound_queue WHERE mailbox_id=73611 AND dedup_key=key;
+                        RAISE EXCEPTION 'protected evidence was removable';
+                    EXCEPTION WHEN SQLSTATE 'BZ012' THEN NULL;
+                    END;
+                END LOOP;
+                BEGIN
+                    INSERT INTO public.outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status)
+                    VALUES ('forged','from@v036.invalid',ARRAY['to@outside.invalid'],'forged','sending');
+                    RAISE EXCEPTION 'runtime inserted a protected state';
+                EXCEPTION WHEN SQLSTATE 'BZ012' THEN NULL;
+                END;
+            END $guard$;
+        """)
+    sql(dsn, """
+        DO $probe$
+        BEGIN
+            BEGIN
+                DELETE FROM public.outbound_queue WHERE mailbox_id=73611 AND dedup_key='v036-cold';
+                RAISE EXCEPTION 'deletion cascaded through a live claim';
+            EXCEPTION WHEN foreign_key_violation THEN NULL;
+            END;
+            BEGIN
+                UPDATE public.outbound_queue_hot SET status='uncertain'
+                 WHERE mailbox_id=73611 AND dedup_key='v036-hot';
+                RAISE EXCEPTION 'undrainable staging row admitted';
+            EXCEPTION WHEN check_violation THEN NULL;
+            END;
+        END $probe$;
+    """)
+
+
+def live_claim(dsn):
+    return sql(dsn, """
+        SELECT to_jsonb(c) FROM public.smtp_outbound_claims c
+        JOIN public.outbound_queue q ON q.id=c.queue_id AND q.mailbox_id=c.mailbox_id
+        WHERE q.mailbox_id=73611 AND q.dedup_key='v036-cold' AND q.status='sending'
+          AND c.attempt=q.attempt_count AND c.in_flight=1 AND c.accepted=ARRAY[false]
+    """)
 
 
 def exercise_reducers(app, worker):
@@ -240,7 +466,8 @@ def rehearse(binary, dsn, owner, app, worker):
         )
         if failure is not None:
             assert proc.returncode == 1 and failure in proc.stderr, proc.stderr
-            assert f"{CATALOG[35][1]} failed (rolled back, schema unchanged)" in proc.stderr
+            if action == "apply":
+                assert f"{CATALOG[35][1]} failed (rolled back, schema unchanged)" in proc.stderr
         else:
             assert proc.returncode == 0, proc.stderr
         return proc.stdout
@@ -248,7 +475,7 @@ def rehearse(binary, dsn, owner, app, worker):
     load_owned_catalog(dsn, CATALOG[:35])
     sql(dsn, SEED)
     before = snapshot(dsn)
-    assert [len(rows) for rows in json.loads(before)[:6]] == [1, 1, 3, 1, 1, 35]
+    assert [len(rows) for rows in json.loads(before)[:6]] == [1, 7, 3, 1, 1, 35]
     check_state(dsn, worker, upgraded=False)
 
     with advisory_lock(dsn, 21848):
@@ -259,6 +486,21 @@ def rehearse(binary, dsn, owner, app, worker):
     # The migration must reject incompatible drain layouts and conflicting
     # queue IDs without consuming, rewriting or re-enqueuing either row.
     for damage, repair in (
+        *(
+            (
+                f"""UPDATE public.outbound_queue_hot SET status='{status}'
+                     WHERE mailbox_id=73611 AND dedup_key='v036-hot'""",
+                """UPDATE public.outbound_queue_hot SET status='pending'
+                    WHERE mailbox_id=73611 AND dedup_key='v036-hot'""",
+            )
+            for status in ("sending", "uncertain", "bounced", "invalid")
+        ),
+        (
+            """UPDATE public.outbound_queue_hot SET dedup_key='v036-cold'
+               WHERE mailbox_id=73611 AND dedup_key='v036-hot'""",
+            """UPDATE public.outbound_queue_hot SET dedup_key='v036-hot'
+               WHERE mailbox_id=73611 AND dedup_key='v036-cold'""",
+        ),
         (
             "ALTER TABLE public.outbound_queue_hot RENAME forward_unwrap_links TO drifted",
             "ALTER TABLE public.outbound_queue_hot RENAME drifted TO forward_unwrap_links",
@@ -285,7 +527,7 @@ def rehearse(binary, dsn, owner, app, worker):
     sql(owner, f"""
         CREATE FUNCTION public.v036_abort() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-            IF ({ROUTINES}) IS NOT TRUE OR NOT EXISTS (
+            IF ({ROUTINES}) IS NOT TRUE OR ({OUTBOUND}) IS NOT TRUE OR NOT EXISTS (
                 SELECT FROM pg_class WHERE oid='public.outbound_queue_hot'::regclass
                   AND relkind='r' AND relpersistence='p'
             ) THEN RAISE EXCEPTION 'premature V036 ledger insert'; END IF;
@@ -303,17 +545,33 @@ def rehearse(binary, dsn, owner, app, worker):
     """)
 
     assert f"  applied {CATALOG[35][1]}\n" in run()
-    assert snapshot(dsn) == before
+    installed_snapshot = snapshot(dsn)
+    check_preserved(before, installed_snapshot)
     check_state(dsn, worker, upgraded=True)
     exercise_reducers(app, worker)
+    exercise_authority_drift(owner, run)
+    assert snapshot(dsn) == installed_snapshot
+    exercise_checkpoint(dsn, app, worker)
+    checkpoint = live_claim(worker)
+    assert checkpoint
+    with_claim = snapshot(dsn)
+    sql(owner, """
+        GRANT SELECT (token) ON public.smtp_outbound_claims TO setjoin_app;
+        GRANT EXECUTE ON FUNCTION public.startup_recovery() TO setjoin_app;
+        ALTER FUNCTION public.smtp_outbound_progress(bigint,bigint,integer,text,text,integer,text)
+            SET synchronous_commit='off';
+        ALTER FUNCTION public.mail_vacation_reply(bigint,text,text) RESET app.smtp_vacation_creates;
+    """)
     stamps = "SELECT version, applied_at FROM public.schema_migrations ORDER BY version"
     installed = sql(dsn, stamps)
     for _ in range(2):
         run("provision-roles")
         check_state(dsn, worker, upgraded=True)
+        assert live_claim(worker) == checkpoint
     assert run() == "database schema is up to date (version 36)\n"
     assert sql(dsn, stamps) == installed
-    assert snapshot(dsn) == before
+    assert snapshot(dsn) == with_claim
+    assert live_claim(worker) == checkpoint
     check_state(dsn, worker, upgraded=True)
 
 

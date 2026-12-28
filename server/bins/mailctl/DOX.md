@@ -397,6 +397,13 @@ that checkout. The harness rebuilds the exact predecessor using the
 [numbered files and canonical reducers](tests/schema_preimage.py), checks refusal
 and rollback, then verifies one committed apply and a repeatable no-op.
 
+The [V036 rehearsal](tests/v036_upgrade.py) requires the pinned V035 tree
+in `REDUCERS_ROOT` and app, worker and direct owner logins on the same
+disposable database. It checks rejected hot rows, failure at ledger insert,
+legacy delivery quarantine, Webcal owner matching, exact grants, guard
+drift, and a durable in-flight checkpoint across repeated provisioning.
+Run it with the candidate mailctl binary before any current reducer reload.
+
 The [calendar fixture](tests/calendar_schedule_upgrade.py) also compares V007
 and V008 predecessors against the [canonical window and availability functions](../../../sql/DOX.md#scheduling-windows).
 The historical path restores the V007 slot body only for that prefix and

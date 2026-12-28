@@ -58,10 +58,23 @@ def check(files):
             "SET LOCAL ROLE NONE;", "DO $v036_acl$", "INSERT INTO public.schema_migrations (version) VALUES (36);")
     require(ddl.rstrip().endswith("INSERT INTO public.schema_migrations (version) VALUES (36);"), "ledger must be last")
     require("SET UNLOGGED" not in ddl and "TRUNCATE public.outbound_queue" not in ddl, "destructive queue conversion")
+    ordered(ddl, "LOCK TABLE public.outbound_queue_hot IN ACCESS EXCLUSIVE MODE",
+            "WHERE status IS NULL OR status NOT IN ('pending','deferred')",
+            "ADD CONSTRAINT outbound_queue_hot_staging_check",
+            "CHECK (status IS NOT NULL AND status IN ('pending','deferred'))",
+            "CREATE TABLE public.smtp_outbound_claims (",
+            "REFERENCES public.outbound_queue(id) ON DELETE RESTRICT",
+            "ALTER TABLE public.smtp_outbound_claims FORCE ROW LEVEL SECURITY",
+            "SET status = 'uncertain'", "WHERE q.status = 'sending'",
+            "q.last_error IN ('reset by startup_recovery after crash','failed to mark delivered')",
+            "q.last_error LIKE 'failed to mark delivered:%'",
+            "CREATE OR REPLACE FUNCTION public.trg_outbound_queue_status_guard()",
+            "CREATE TRIGGER outbound_queue_insert_guard BEFORE INSERT ON public.outbound_queue",
+            "CREATE TRIGGER outbound_queue_delete_guard BEFORE DELETE ON public.outbound_queue")
 
     # Compare full marked declarations and bodies, including default arguments,
     # language and per-function settings. Do not replay source-only DROP / ACL SQL.
-    parts = source.split(ddl.split("DO $v036_acl$", 1)[0])
+    parts = source.split(ddl.split("-- End V036 canonical reducers.", 1)[0])
     installed = {}
     for path, section in zip(parts[1::2], parts[2::2]):
         for statement in re.split(r"(?m)(?=^CREATE OR REPLACE (?:FUNCTION|VIEW) )", section.strip()):
@@ -80,6 +93,16 @@ def check(files):
 
     block = acl(ddl)
     require(block == acl(files[provision]), "provisioning differs from migration")
+    checkpoint = between(ddl, "-- V036 outbound delivery checkpoints.", "-- End V036 outbound delivery checkpoints.")
+    require(checkpoint in files[provision], "checkpoint role repair differs from migration")
+    checks = " ".join(between(checkpoint, "  IF NOT (\n", "\n  ) THEN").split())
+    require(checks in " ".join(files[ownership].split()), "operator checkpoint inspection differs")
+    ordered(checks, "pg_catalog.aclexplode(c.relacl)", "pg_catalog.aclexplode(a.attacl)",
+            "fk.confdeltype = 'r'", "t.tgrelid = pg_catalog.to_regclass('public.outbound_queue')",
+            "t.tgfoid = pg_catalog.to_regprocedure('public.trg_outbound_queue_status_guard()')",
+            "t.tgenabled = 'O'", "t.tgqual IS NULL AND t.tgattr::text = ''",
+            "('outbound_queue_insert_guard',7)", "('outbound_queue_delete_guard',11)",
+            "('outbound_queue_status_guard',19)")
     ordered(block, "GRANT CREATE ON SCHEMA public TO setjoin_worker",
             "ALTER FUNCTION %s OWNER TO setjoin_worker", "REVOKE CREATE ON SCHEMA public FROM setjoin_worker",
             "REVOKE ALL ON FUNCTION %s FROM PUBLIC, setjoin_app, setjoin_worker",
@@ -103,6 +126,27 @@ def check(files):
         require(re.search(rf"'public\.{name}\([^']+\)'::regprocedure, false, true, true, false, false, "
                           r"'app\.smtp_submission_phase=dispatch'", values), f"{name} dispatch lost")
         require("public.smtp_submission_reserve(" in installed[name][0], f"{name} must reserve first")
+    for name in ("mail_deliver_attributed_v3", "deliver_internal_v3", "mail_vacation_reply",
+                 "rust_smtp_inbound_security_v2", "smtp_inbound_deliver_v2"):
+        require(re.search(rf"'public\.{name}\([^']+\)'::regprocedure, false, true, true, false,", values),
+                f"{name} must stay a worker-owned private invoker")
+    for name in ("smtp_outbound_claim", "smtp_outbound_progress", "smtp_outbound_settle", "smtp_outbound_recover"):
+        require(re.search(rf"'public\.{name}\([^']+\)'::regprocedure, false, true, true, false,", values),
+                f"{name} must stay a worker-owned private invoker")
+        require("pg_catalog.set_config('synchronous_commit', 'on', true)" in installed[name][0],
+                f"{name} must request durable outer commit")
+    for name in ("startup_recovery", "rust_mailsec_queue_retry", "rust_mailsec_queue_bounce"):
+        require(re.search(rf"'public\.{name}\([^']*\)'::regprocedure, false, true, false, false,", values),
+                f"{name} requires worker execution")
+    require("q.status IN ('pending','sending','delivered','uncertain') OR q.attempt_count > 0"
+            in installed["rule_replay_eligible"][0], "legacy uncertain handoff lost")
+    require("WHEN 'uncertain' THEN 'dead'" in ddl, "jobs view hides uncertain deliveries")
+    require("public.mail_vacation_reply(bigint,text,text)'::regprocedure, false, true, true, false, false, "
+            "'app.smtp_vacation_creates=[]'" in values, "vacation call scope lost")
+    require("public.group_moderation_approval_decide(bigint,bigint,text,text)'::regprocedure, true, true, false, "
+            "false, false, 'app.smtp_moderation_replay=true'" in values, "moderation replay scope lost")
+    require("CASE WHEN p_params->'p_suppress_vacation'='false'::jsonb THEN p_reverse_path END"
+            in installed["deliver_internal_v3"][0], "vacation must use a checked reverse path")
     for name in ("clear_captions_if_unchanged", "finish_meeting_if_stale",
                  "meeting_mark_participant_left_if_unchanged", "calendar_subscription_refresh",
                  "blob_has_live_reference", "blob_live_catalog", "blob_gc_live_sources"):
@@ -130,7 +174,9 @@ def check(files):
             "AND ar.status IN ('pending','approved') AND ar.payload->>'p_raw_ref' = $1)", "self.check_lease")
 
     reserve = " ".join(installed["smtp_submission_reserve"][0].split())
-    ordered(reserve, "public.smtp_submission_plan(", "public.blob_gc_lock_key(ref)", "ORDER BY k",
+    # Vacation replies are inline MIME. Only the original object needs a
+    # publication lock, followed by distinct sorted cutover advisory keys.
+    ordered(reserve, "public.smtp_submission_plan(", "v_key := public.blob_gc_lock_key(p_raw_ref)",
             "pg_advisory_xact_lock_shared(v_key)", "hashtextextended('ews-cutover:'", "ORDER BY k",
             "pg_advisory_xact_lock(v_key)", "ORDER BY u.id FOR UPDATE", "ORDER BY m.id FOR UPDATE",
             "public.smtp_submission_plan(", "IS DISTINCT FROM v_plan")
@@ -144,11 +190,17 @@ count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
+        (migration, "ON DELETE RESTRICT", "ON DELETE CASCADE"),
+        (migration, "WHERE status IS NULL OR status NOT IN", "WHERE status IS NULL AND status NOT IN"),
+        (ownership, "t.tgqual IS NULL AND t.tgattr::text = ''", "t.tgqual IS NULL"),
+        (provision, "pg_catalog.aclexplode(a.attacl)", "pg_catalog.aclexplode(c.relacl)"),
         (migration, "s.id = v_sub.id AND s.user_id = v_sub.user_id", "s.id = v_sub.id"),
         (migration, "SMTP submission routing changed", "stale reducer"),
         (provision, "imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure, true, false",
                     "imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure, true, true"),
         (ownership, "app.smtp_submission_phase=dispatch", "app.smtp_submission_phase="),
+        (ownership, "app.smtp_vacation_creates=[]", "app.smtp_vacation_creates=null"),
+        (ownership, "app.smtp_moderation_replay=true", "app.smtp_moderation_replay=false"),
         (provision, "AND matviewowner <> 'setjoin_worker'", ""),
         (manifest, "AND ar.payload->>'p_raw_ref'", "AND ar.payload ? 'evidence' AND ar.payload->>'p_raw_ref'"),
         (worker, "ar.payload->>'p_raw_ref' = $1", "ar.payload->>'p_raw_ref' <> $1"),

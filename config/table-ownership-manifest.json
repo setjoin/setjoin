@@ -4002,6 +4002,12 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "smtp_outbound_claims": {
+      "owner": "mail-security",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": []
+    },
     "smtp_sessions": {
       "owner": "mail-security",
       "security_class": "system_only",

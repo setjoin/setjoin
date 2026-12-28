@@ -300,3 +300,4 @@ pst_import_deliveries	COVERED	ex13_09_11_ics_eas.pg	worker reads pst_import_deli
 pst_import_job_bindings	COVERED	ex13_09_11_ics_eas.pg	worker reads pst_import_job_bindings	V035 worker writes and reads private evidence under FORCE RLS.
 ews_cutover_heads	COVERED	ex13_09_11_ics_eas.pg	worker reads ews_cutover_heads	V035 worker writes and reads private evidence under FORCE RLS.
 ews_target_write_journal	COVERED	ex13_09_11_ics_eas.pg	worker reads ews_target_write_journal	V035 worker writes and reads private evidence under FORCE RLS.
+smtp_outbound_claims	COVERED	smtp_outbound_settle.pg	the rolled-back settlement retains its durable checkpoint	V036 worker reads the exact acceptance mask under FORCE RLS after a failed settlement.

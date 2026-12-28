@@ -31,7 +31,19 @@ those gaps against delivery evidence before any manual resend. Sent copies
 and submission receipts alone cannot prove whether a remote server accepted
 mail. Keep the queues logged during recovery.
 
-### 2. Go Gateway Crash
+### 2. Gateway Crash
+
+Before sending a message body, the [outbound worker](../../server/crates/protocols/smtp/src/outbound/DOX.md#claims-and-recovery)
+commits the recipient position with synchronous WAL flush. On restart,
+leave unexpired claims with their current owner. Recovery checks up to 32
+expired or legacy attempts per sweep. It settles confirmed positions,
+returns unstarted work to pending and places any unconfirmed transfer
+in `uncertain`. The jobs attention view lists these entries.
+
+Preserve the original recipient order, last error, attempt and delivery
+evidence. Check remote acceptance before any manual resend. Stop destructive
+cleanup while evidence is unresolved. Retry and bounce controls cannot
+override a live claim or uncertain transfer.
 
 The gateway is stateless — all state lives in PostgreSQL. On restart:
 - All WebSocket connections are dropped; clients reconnect with exponential backoff
@@ -54,7 +66,7 @@ Read the committed state before retrying.
 
 | State | Detection | Recovery |
 |---|---|---|
-| Outbound queue items with `status='sending'` for > 5 min | Startup recovery query | Reset to `status='pending'` |
+| Outbound queue items with `status='sending'` | Check the claim token and lease | Recover expired claims under lock. Hold unresolved transfers for review. |
 | SeaweedFS multipart uploads > 1 hour old | S3 ListMultipartUploads on startup | Abort and delete incomplete uploads |
 | DKIM-signed messages mid-delivery | Check the queue and delivery attempts | Reconcile uncertain remote acceptance. A Message-ID does not guarantee recipient deduplication. |
 | Calendar invite emails mid-send | outbound_queue recovery above covers this | Same |
@@ -105,7 +117,7 @@ On every gateway startup, before accepting connections, run:
 1. Check PostgreSQL connectivity → if fail, wait and retry (do not start)
 2. Check SeaweedFS connectivity → log warning if fail, continue (mail works without attachments)
 3. Call PostgreSQL startup_recovery() function:
-   a. Reset outbound_queue items stuck in 'sending' → 'pending'
+   a. Recover bounded expired claims and hold ambiguous deliveries
    b. Clean up sessions older than max_session_age
    c. Log all recovery actions to crash_events table
    d. Return summary: {reset_count, cleaned_sessions, ...}

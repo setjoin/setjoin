@@ -1495,6 +1495,69 @@ BEGIN
   END IF;
   SELECT relowner INTO STRICT v_owner FROM pg_catalog.pg_class
     WHERE oid = 'public.schema_migrations'::regclass;
+  -- V036 outbound delivery checkpoints. The owner alone controls DDL.
+  -- Clear column privileges too, so a partial grant cannot expose tokens.
+  REVOKE ALL ON TABLE public.smtp_outbound_claims FROM PUBLIC, setjoin_app, setjoin_worker;
+  REVOKE ALL (queue_id, mailbox_id, attempt, token, claimed_at, lease_until,
+              in_flight, accepted, first_host)
+    ON public.smtp_outbound_claims FROM PUBLIC, setjoin_app, setjoin_worker;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.smtp_outbound_claims TO setjoin_worker;
+  IF NOT (
+    EXISTS (
+      SELECT FROM pg_catalog.pg_class c
+       WHERE c.oid = pg_catalog.to_regclass('public.smtp_outbound_claims')
+         AND c.relkind = 'r' AND c.relpersistence = 'p' AND c.relowner = 'setjoin_owner'::regrole
+         AND c.relrowsecurity AND c.relforcerowsecurity
+         AND NOT EXISTS (SELECT FROM pg_catalog.pg_policy WHERE polrelid = c.oid)
+         AND NOT EXISTS (
+           SELECT FROM pg_catalog.aclexplode(c.relacl) g
+            WHERE g.grantee <> c.relowner
+              AND (g.grantee <> 'setjoin_worker'::regrole OR g.is_grantable
+                   OR g.privilege_type NOT IN ('SELECT','INSERT','UPDATE','DELETE'))
+         )
+         AND NOT EXISTS (
+           SELECT FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) g
+            WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND g.grantee <> c.relowner
+         )
+         AND NOT pg_catalog.has_table_privilege('setjoin_app', c.oid,
+                 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+         AND NOT pg_catalog.has_any_column_privilege('setjoin_app', c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+         AND pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'SELECT')
+         AND pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'INSERT')
+         AND pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'UPDATE')
+         AND pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'DELETE')
+         AND NOT pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+         AND NOT pg_catalog.has_any_column_privilege('setjoin_worker', c.oid, 'REFERENCES')
+         AND EXISTS (
+           SELECT FROM pg_catalog.pg_constraint fk
+            WHERE fk.conrelid = c.oid AND fk.contype = 'f' AND fk.confdeltype = 'r' AND fk.convalidated
+              AND fk.confrelid = pg_catalog.to_regclass('public.outbound_queue')
+              AND fk.conkey = ARRAY[(SELECT attnum FROM pg_catalog.pg_attribute
+                                      WHERE attrelid = c.oid AND attname = 'queue_id' AND NOT attisdropped)]
+              AND fk.confkey = ARRAY[(SELECT attnum FROM pg_catalog.pg_attribute
+                                       WHERE attrelid = fk.confrelid AND attname = 'id' AND NOT attisdropped)]
+         )
+    )
+    AND EXISTS (
+      SELECT FROM pg_catalog.pg_constraint
+       WHERE conrelid = pg_catalog.to_regclass('public.outbound_queue_hot')
+         AND conname = 'outbound_queue_hot_staging_check' AND contype = 'c' AND convalidated
+    )
+    AND (SELECT count(*) FROM pg_catalog.pg_trigger t
+          WHERE t.tgrelid = pg_catalog.to_regclass('public.outbound_queue')
+            AND t.tgfoid = pg_catalog.to_regprocedure('public.trg_outbound_queue_status_guard()')
+            AND t.tgenabled = 'O' AND NOT t.tgisinternal AND t.tgconstraint = 0
+            AND t.tgqual IS NULL AND t.tgattr::text = '' AND t.tgnargs = 0
+            AND (t.tgname::text, t.tgtype::integer) IN (
+              ('outbound_queue_insert_guard',7),
+              ('outbound_queue_delete_guard',11),
+              ('outbound_queue_status_guard',19)
+            )) = 3
+  ) THEN
+    RAISE EXCEPTION 'V036 requires private durable claims and complete outbound guards';
+  END IF;
+  -- End V036 outbound delivery checkpoints.
+
   -- V036 function matrix. Preserve INVOKER owners and caller grants
   -- independently. In particular STORE must remain app-only, while COPY
   -- is a scoped worker-owned DEFINER. Never grant all worker helpers to app.
@@ -1509,6 +1572,7 @@ BEGIN
     ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)'::regprocedure, true, true, true, true, false, NULL),
     ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)'::regprocedure, true, true, false, false, false, NULL),
     ('public.finish_meeting_if_stale(bigint,uuid,integer)'::regprocedure, false, true, false, false, false, NULL),
+    ('public.group_moderation_approval_decide(bigint,bigint,text,text)'::regprocedure, true, true, false, false, false, 'app.smtp_moderation_replay=true'),
     ('public.guest_set_status(bigint,bigint,text,timestamptz)'::regprocedure, true, true, true, true, false, NULL),
     ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure, true, true, true, true, true, NULL),
     ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure, true, false, false, false, false, NULL),
@@ -1520,6 +1584,7 @@ BEGIN
     ('public.jmap_email_query(bigint,jsonb,jsonb,integer,integer)'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_email_changes(bigint,text,integer)'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_email_query_deleted(bigint,integer,integer)'::regprocedure, true, true, false, false, true, NULL),
+    ('public.jmap_email_recover(bigint,bigint[])'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_email_purge(bigint,bigint[],boolean)'::regprocedure, true, true, false, false, false, NULL),
     ('public.purge_deleted_messages()'::regprocedure, false, true, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)'::regprocedure, true, true, false, false, false, NULL),
@@ -1531,9 +1596,11 @@ BEGIN
     ('public.jmap_thread_changes(bigint,text)'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_search_snippet_get(bigint,jsonb,bigint[])'::regprocedure, true, true, false, false, false, NULL),
     ('public.mail_attachment_readable(text,bigint,bigint)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)'::regprocedure, false, true, true, false, false, NULL),
     ('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)'::regprocedure, false, true, true, false, false, NULL),
     ('public.mail_external_approval_decide(bigint,bigint,text,text)'::regprocedure, true, true, true, false, false, NULL),
     ('public.mail_submit_identity(bigint,bigint,text,text,boolean)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.mail_vacation_reply(bigint,text,text)'::regprocedure, false, true, true, false, false, 'app.smtp_vacation_creates=[]'),
     ('public.meeting_activity_lock(bigint,boolean)'::regprocedure, true, true, false, false, false, NULL),
     ('public.meeting_breakout_open(bigint,bigint,integer,text[],boolean)'::regprocedure, true, true, false, false, false, NULL),
     ('public.meeting_breakout_assign(bigint,bigint,bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
@@ -1565,15 +1632,30 @@ BEGIN
     ('public.meeting_recording_stop(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
     ('public.meeting_semantic_recording_start(bigint,bigint,text,jsonb)'::regprocedure, true, true, false, false, false, NULL),
     ('public.meeting_semantic_recording_stop(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.get_queue_summary(text)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.list_queue(text,text,integer,integer)'::regprocedure, true, true, false, false, false, NULL),
     ('public.enforce_retention(integer)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.rule_replay_eligible(bigint,bigint,timestamptz,boolean,timestamptz,boolean,boolean)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.rust_mailsec_queue_retry(bigint)'::regprocedure, false, true, false, false, false, NULL),
+    ('public.rust_mailsec_queue_bounce(bigint)'::regprocedure, false, true, false, false, false, NULL),
+    ('public.rust_smtp_inbound_security_v2(jsonb,text,text,boolean,text)'::regprocedure, false, true, true, false, false, NULL),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)'::regprocedure, true, true, false, false, true, NULL),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)'::regprocedure, false, true, true, false, true, NULL),
+    ('public.deliver_internal_v3(jsonb,text,bigint,text)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.deliver_internal_v2(jsonb,text)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.smtp_inbound_deliver_v2(jsonb,text,text)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.smtp_outbound_claim(bigint,bigint,integer,text)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.smtp_outbound_progress(bigint,bigint,integer,text,text,integer,text)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.smtp_outbound_settle(bigint,bigint,integer,text,boolean[],text,text)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.smtp_outbound_recover(bigint,bigint,integer,text)'::regprocedure, false, true, true, false, false, NULL),
     ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)'::regprocedure, false, true, true, false, true, NULL),
     ('public.smtp_submission_assert_target(bigint,bigint)'::regprocedure, false, true, true, false, true, NULL),
     ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)'::regprocedure, false, true, true, false, true, NULL),
     ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)'::regprocedure, false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
     ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)'::regprocedure, false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
-    ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)'::regprocedure, true, true, false, false, false, NULL)
+    ('public.startup_recovery()'::regprocedure, false, true, false, false, false, NULL),
+    ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.trg_outbound_queue_status_guard()'::regprocedure, true, true, false, false, false, NULL)
   ) AS expected(fn, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting) LOOP
     IF v_fn.worker_owned AND EXISTS (
       SELECT FROM pg_catalog.pg_proc p WHERE p.oid = v_fn.fn AND p.proowner <> 'setjoin_worker'::regrole
@@ -1583,11 +1665,23 @@ BEGIN
       REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
     END IF;
     EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, public, pg_temp', v_fn.fn);
+    -- A function-local synchronous_commit would undo the worker's
+    -- transaction-local durability request before the caller commits.
+    IF EXISTS (
+      SELECT FROM pg_catalog.pg_proc p CROSS JOIN LATERAL unnest(p.proconfig) cfg
+       WHERE p.oid = v_fn.fn AND lower(cfg) LIKE 'synchronous_commit=%'
+    ) THEN
+      EXECUTE format('ALTER FUNCTION %s RESET synchronous_commit', v_fn.fn);
+    END IF;
     IF v_fn.utc THEN
       EXECUTE format('ALTER FUNCTION %s SET timezone = %L', v_fn.fn, 'UTC');
     END IF;
     IF v_fn.local_setting = 'app.smtp_submission_phase=dispatch' THEN
       EXECUTE format('ALTER FUNCTION %s SET app.smtp_submission_phase = %L', v_fn.fn, 'dispatch');
+    ELSIF v_fn.local_setting = 'app.smtp_moderation_replay=true' THEN
+      EXECUTE format('ALTER FUNCTION %s SET app.smtp_moderation_replay = %L', v_fn.fn, 'true');
+    ELSIF v_fn.local_setting = 'app.smtp_vacation_creates=[]' THEN
+      EXECUTE format('ALTER FUNCTION %s SET app.smtp_vacation_creates = %L', v_fn.fn, '[]');
     END IF;
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, setjoin_app, setjoin_worker', v_fn.fn);
     IF v_fn.app_entry THEN
@@ -1612,6 +1706,12 @@ BEGIN
          AND NOT pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')
          AND pg_catalog.has_function_privilege('setjoin_app', p.oid, 'EXECUTE') = v_fn.app_entry
          AND pg_catalog.has_function_privilege('setjoin_worker', p.oid, 'EXECUTE') = v_fn.worker_entry
+         AND (v_fn.app_entry OR v_fn.is_definer OR NOT EXISTS (
+           SELECT FROM pg_catalog.aclexplode(p.proacl) g
+            WHERE g.grantee <> p.proowner
+              AND (g.grantee <> 'setjoin_worker'::regrole OR g.is_grantable)
+         ))
+         AND NOT EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) LIKE 'synchronous_commit=%')
     ) THEN
       RAISE EXCEPTION 'V036 unexpected owner, settings or privileges for %', v_fn.fn;
     END IF;

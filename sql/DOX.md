@@ -21,8 +21,17 @@ and COPY and the Drive length comparison scoped to authenticated authority.
 The [operator](../server/crates/pg/DOX.md) checks installed grants and queue
 persistence after repair. The V035 evidence restrictions still apply.
 
+`smtp_outbound_claims` stores a worker's lease and per-recipient progress.
+The DDL owner retains this permanent table with forced RLS and zero policies.
+Only the worker can read or write checkpoints. The queue FK prevents cascading
+deletion. INSERT, UPDATE and DELETE guards protect live and uncertain sends.
+Use [manual reconciliation](../docs/ref/CRASH_RECOVERY.md#1-postgresql-crash-most-common)
+for an unknown remote outcome.
+
 Run the [populated rehearsal](../server/bins/mailctl/tests/v036_upgrade.py)
 and fresh installation with two provisioning passes. Check [reservation](tests/smtp_submission_reservation.pg),
+[vacation responses](tests/vacation_delivery.pg),
+[settlement](tests/smtp_outbound_settle.pg), [recovery](tests/smtp_outbound_recover.pg),
 [durability](tests/smtp_queue_durability.pg), [COPY](tests/imap_batch_copy.pg),
 [STORE](tests/imap_store_deleted.pg), [approval roots](tests/approval_mime_gc.pg),
 [Webcal](tests/calendar_subscription_refresh.pg), [Drive](tests/drive_bound_chunk_size_matches.pg)

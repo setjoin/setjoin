@@ -14,12 +14,23 @@ and [transaction boundaries](CONTRACTS.md#mail-integrity-v036).
 | [smtp_submission_plan](smtp_submission_reserve.sql) | Worker | Actor, mailbox, selector, mode, envelope | Discovers ordered routes and distinct lock targets without a sender lock |
 | [smtp_submission_reserve](smtp_submission_reserve.sql) | Worker | Plan inputs and exact MIME reference | Locks publication, cutover, authority and routing. Revalidates the plan and binds it to this transaction |
 | [smtp_submission_assert_target](smtp_submission_reserve.sql) | Worker | Tenant and mailbox | Rejects an unreserved destination |
+| [deliver_internal_v3](smtp_inbound_deliver.sql) | Worker | Validated delivery parameters, recipient, optional held group and reverse path | Propagates an eligible envelope sender into attributed delivery |
+| [mail_deliver_attributed_v3](mail_deliver_attributed.sql) | Worker | Delivery arguments and checked reverse path | Preserves per-leaf evidence through group expansion and automatic replies |
+| [mail_vacation_reply](mail_vacation_reply.sql) | Worker | Recipient mailbox, reverse path and original Message-ID | Claims the reply window, sends inline MIME and returns its digest and created locators |
+| [smtp_outbound_claim](smtp_outbound_claim.sql) | Worker | Queue ID, mailbox, attempt and selected row version | Claims one due row with an independent token and five-minute lease |
+| [smtp_outbound_progress](smtp_outbound_progress.sql) | Worker | Attempt token, recipient position and outcome | Renews or durably records transfer progress before and after sending the body |
+| [smtp_outbound_settle](smtp_outbound_settle.sql) | Worker | Attempt token, acceptance vector, first MX and error | Narrows the remaining envelope, commits acceptance evidence and holds uncertain transfers |
+| [smtp_outbound_recover](smtp_outbound_recover.sql) | Worker | Matching live token or four NULLs | Releases one owned transfer or sweeps up to 32 expired or legacy senders |
+| [trg_outbound_queue_status_guard](trg_outbound_queue_status_guard.sql) | Queue triggers | Operation and queue row | Protects live, uncertain and terminal delivery state |
 | [imap_batch_copy](imap_batch_copy.sql) | App or worker with authenticated scope | Mailbox, source and destination tags, aligned IDs, timestamps and UIDs | Returns one ordered UID mapping per fresh message, charges quota and publishes created changes |
 | [imap_store_deleted](imap_store_deleted.sql) | App | Selected mailbox and tag, message IDs, deletion flag | Changes JMAP visibility, usage and journal state. [Memberships and counters](CONTRACTS.md#mail-integrity-v036) survive restart until physical purge |
 | [drive_bound_chunk_size_matches](drive_bound_chunk_size_matches.sql) | App or worker | Bound actor, space, file, ACL epoch, scope key, digest, length | Compares the authorized chunk length without exposing other chunk data |
 | [jmap_email_read_state](jmap_email.sql) | App or worker | Mailbox | Reads state under item-read authority |
 | [jmap_email_set_snooze](jmap_email.sql) | App or worker | Mailbox, message and deadline | Converts recognized item errors to JSON, aborts on other failures |
 | [calendar_subscription_refresh](calendar_subscription_refresh.sql) | Worker | Subscription, calendar, complete snapshot | Reconciles master and detached events, resource ETags, calendar state and journal |
+
+The [transport worker](../../server/crates/protocols/smtp/src/outbound/DOX.md#claims-and-recovery)
+commits each checkpoint before acting on it. No database lock spans network I/O.
 
 ## Meet reconciliation
 

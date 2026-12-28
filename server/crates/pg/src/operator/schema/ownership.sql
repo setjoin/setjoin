@@ -152,6 +152,58 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                                                 pg_catalog.to_regclass('public.outbound_queue_hot')))
               OR (c.relkind = 'S' AND c.oid = pg_catalog.to_regclass('public.outbound_queue_id_seq'))
              ))
+           AND (
+               EXISTS (
+                 SELECT FROM pg_catalog.pg_class c
+                  WHERE c.oid = pg_catalog.to_regclass('public.smtp_outbound_claims')
+                    AND c.relkind = 'r' AND c.relpersistence = 'p' AND c.relowner = 'setjoin_owner'::regrole
+                    AND c.relrowsecurity AND c.relforcerowsecurity
+                    AND NOT EXISTS (SELECT FROM pg_catalog.pg_policy WHERE polrelid = c.oid)
+                    AND NOT EXISTS (
+                      SELECT FROM pg_catalog.aclexplode(c.relacl) g
+                       WHERE g.grantee <> c.relowner
+                         AND (g.grantee <> 'setjoin_worker'::regrole OR g.is_grantable
+                              OR g.privilege_type NOT IN ('SELECT','INSERT','UPDATE','DELETE'))
+                    )
+                    AND NOT EXISTS (
+                      SELECT FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) g
+                       WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND g.grantee <> c.relowner
+                    )
+                    AND NOT pg_catalog.has_table_privilege('setjoin_app', c.oid,
+                            'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+                    AND NOT pg_catalog.has_any_column_privilege('setjoin_app', c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+                    AND pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'SELECT')
+                    AND pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'INSERT')
+                    AND pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'UPDATE')
+                    AND pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'DELETE')
+                    AND NOT pg_catalog.has_table_privilege('setjoin_worker', c.oid, 'TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+                    AND NOT pg_catalog.has_any_column_privilege('setjoin_worker', c.oid, 'REFERENCES')
+                    AND EXISTS (
+                      SELECT FROM pg_catalog.pg_constraint fk
+                       WHERE fk.conrelid = c.oid AND fk.contype = 'f' AND fk.confdeltype = 'r' AND fk.convalidated
+                         AND fk.confrelid = pg_catalog.to_regclass('public.outbound_queue')
+                         AND fk.conkey = ARRAY[(SELECT attnum FROM pg_catalog.pg_attribute
+                                                 WHERE attrelid = c.oid AND attname = 'queue_id' AND NOT attisdropped)]
+                         AND fk.confkey = ARRAY[(SELECT attnum FROM pg_catalog.pg_attribute
+                                                  WHERE attrelid = fk.confrelid AND attname = 'id' AND NOT attisdropped)]
+                    )
+               )
+               AND EXISTS (
+                 SELECT FROM pg_catalog.pg_constraint
+                  WHERE conrelid = pg_catalog.to_regclass('public.outbound_queue_hot')
+                    AND conname = 'outbound_queue_hot_staging_check' AND contype = 'c' AND convalidated
+               )
+               AND (SELECT count(*) FROM pg_catalog.pg_trigger t
+                     WHERE t.tgrelid = pg_catalog.to_regclass('public.outbound_queue')
+                       AND t.tgfoid = pg_catalog.to_regprocedure('public.trg_outbound_queue_status_guard()')
+                       AND t.tgenabled = 'O' AND NOT t.tgisinternal AND t.tgconstraint = 0
+                       AND t.tgqual IS NULL AND t.tgattr::text = '' AND t.tgnargs = 0
+                       AND (t.tgname::text, t.tgtype::integer) IN (
+                         ('outbound_queue_insert_guard',7),
+                         ('outbound_queue_delete_guard',11),
+                         ('outbound_queue_status_guard',19)
+                       )) = 3
+           )
            AND NOT EXISTS (
                SELECT FROM (VALUES
     ('public.blob_has_live_reference(text)', false, true, true, false, false, NULL),
@@ -164,6 +216,7 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
     ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true, false, false, false, NULL),
     ('public.finish_meeting_if_stale(bigint,uuid,integer)', false, true, false, false, false, NULL),
+    ('public.group_moderation_approval_decide(bigint,bigint,text,text)', true, true, false, false, false, 'app.smtp_moderation_replay=true'),
     ('public.guest_set_status(bigint,bigint,text,timestamptz)', true, true, true, true, false, NULL),
     ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true, NULL),
     ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false, false, NULL),
@@ -175,6 +228,7 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.jmap_email_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_changes(bigint,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_email_query_deleted(bigint,integer,integer)', true, true, false, false, true, NULL),
+    ('public.jmap_email_recover(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_email_purge(bigint,bigint[],boolean)', true, true, false, false, false, NULL),
     ('public.purge_deleted_messages()', false, true, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
@@ -186,9 +240,11 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.jmap_thread_changes(bigint,text)', true, true, false, false, false, NULL),
     ('public.jmap_search_snippet_get(bigint,jsonb,bigint[])', true, true, false, false, false, NULL),
     ('public.mail_attachment_readable(text,bigint,bigint)', false, true, true, false, false, NULL),
+    ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)', false, true, true, false, false, NULL),
     ('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)', false, true, true, false, false, NULL),
     ('public.mail_external_approval_decide(bigint,bigint,text,text)', true, true, true, false, false, NULL),
     ('public.mail_submit_identity(bigint,bigint,text,text,boolean)', false, true, true, false, false, NULL),
+    ('public.mail_vacation_reply(bigint,text,text)', false, true, true, false, false, 'app.smtp_vacation_creates=[]'),
     ('public.meeting_activity_lock(bigint,boolean)', true, true, false, false, false, NULL),
     ('public.meeting_breakout_open(bigint,bigint,integer,text[],boolean)', true, true, false, false, false, NULL),
     ('public.meeting_breakout_assign(bigint,bigint,bigint,bigint)', true, true, false, false, false, NULL),
@@ -220,15 +276,30 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
     ('public.meeting_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
     ('public.meeting_semantic_recording_start(bigint,bigint,text,jsonb)', true, true, false, false, false, NULL),
     ('public.meeting_semantic_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.get_queue_summary(text)', true, true, false, false, false, NULL),
+    ('public.list_queue(text,text,integer,integer)', true, true, false, false, false, NULL),
     ('public.enforce_retention(integer)', false, true, true, false, false, NULL),
+    ('public.rule_replay_eligible(bigint,bigint,timestamptz,boolean,timestamptz,boolean,boolean)', true, true, false, false, false, NULL),
+    ('public.rust_mailsec_queue_retry(bigint)', false, true, false, false, false, NULL),
+    ('public.rust_mailsec_queue_bounce(bigint)', false, true, false, false, false, NULL),
+    ('public.rust_smtp_inbound_security_v2(jsonb,text,text,boolean,text)', false, true, true, false, false, NULL),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)', true, true, false, false, true, NULL),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)', false, true, true, false, true, NULL),
+    ('public.deliver_internal_v3(jsonb,text,bigint,text)', false, true, true, false, false, NULL),
+    ('public.deliver_internal_v2(jsonb,text)', false, true, true, false, false, NULL),
+    ('public.smtp_inbound_deliver_v2(jsonb,text,text)', false, true, true, false, false, NULL),
+    ('public.smtp_outbound_claim(bigint,bigint,integer,text)', false, true, true, false, false, NULL),
+    ('public.smtp_outbound_progress(bigint,bigint,integer,text,text,integer,text)', false, true, true, false, false, NULL),
+    ('public.smtp_outbound_settle(bigint,bigint,integer,text,boolean[],text,text)', false, true, true, false, false, NULL),
+    ('public.smtp_outbound_recover(bigint,bigint,integer,text)', false, true, true, false, false, NULL),
     ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)', false, true, true, false, true, NULL),
     ('public.smtp_submission_assert_target(bigint,bigint)', false, true, true, false, true, NULL),
     ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)', false, true, true, false, true, NULL),
     ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)', false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
     ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)', false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
-    ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)', true, true, false, false, false, NULL)
+    ('public.startup_recovery()', false, true, false, false, false, NULL),
+    ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)', true, true, false, false, false, NULL),
+    ('public.trg_outbound_queue_status_guard()', true, true, false, false, false, NULL)
                ) AS r(signature, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting)
                LEFT JOIN pg_catalog.pg_proc p ON p.oid = pg_catalog.to_regprocedure(r.signature)
                WHERE p.oid IS NULL OR p.prosecdef <> r.is_definer
@@ -240,5 +311,11 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                   OR has_function_privilege('public', p.oid, 'EXECUTE')
                   OR has_function_privilege('setjoin_app', p.oid, 'EXECUTE') <> r.app_entry
                   OR has_function_privilege('setjoin_worker', p.oid, 'EXECUTE') <> r.worker_entry
+                  OR (NOT r.app_entry AND NOT r.is_definer AND EXISTS (
+                      SELECT FROM pg_catalog.aclexplode(p.proacl) g
+                       WHERE g.grantee <> p.proowner
+                         AND (g.grantee <> 'setjoin_worker'::regrole OR g.is_grantable)
+                  ))
+                  OR EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) LIKE 'synchronous_commit=%')
            )
        )
