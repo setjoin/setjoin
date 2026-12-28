@@ -39,11 +39,17 @@ describe('#1969 licensing evidence', () => {
 	}) => {
 		setLocale(language);
 		const text = copy[language];
-		const view = render(OracleScorecard, { props: { enabled: true, evidence: passed } });
+		const view = render(OracleScorecard, { props: { enabled: true } });
 		const status = screen.getByRole('status');
-		expect(status).toHaveTextContent(`${text.overall} · ${pass}`);
+
+		async function restorePass() {
+			await view.rerender({ evidence: passed });
+			expect(status).toHaveTextContent(`${text.overall} · ${pass}`);
+			expect(screen.getByText(text.check.licensing).closest('li')).toHaveTextContent(pass);
+		}
 
 		for (const evidence of [others, [...others, pending]]) {
+			await restorePass();
 			await view.rerender({ evidence });
 			expect(status).toHaveTextContent(`${text.overall} · ${open}`);
 			expect(status).not.toHaveTextContent(`${text.overall} · ${pass}`);
@@ -53,8 +59,7 @@ describe('#1969 licensing evidence', () => {
 			expect(row).not.toHaveTextContent(pass);
 		}
 
-		await view.rerender({ evidence: passed });
-		expect(status).toHaveTextContent(`${text.overall} · ${pass}`);
+		await restorePass();
 		// @ts-expect-error A blocked result from an untyped caller is outside the evidence contract.
 		const blocked: Evidence = { ...pending, status: 'blocked' };
 		await view.rerender({ evidence: [...others, blocked] });
@@ -68,6 +73,21 @@ describe('#1969 scorecard naming', () => {
 	const forbidden = new RegExp([
 		'Calendar' + 'Set', 'Chat' + 'Set', 'Approvals' + 'Set', 'l10' + 'n_'
 	].join('|'), 'i');
+	const allowed = new Set<string>(SUITE_TEN_APPS.map((app) => app.name));
+
+	function suiteNames(content: string) {
+		const names = content.match(/\b[A-Za-z][A-Za-z0-9]*Set\b/g) ?? [];
+		return { names, unknown: names.filter((name) => !allowed.has(name)) };
+	}
+
+	it('recognizes ratified suite names and flags only unlisted names', () => {
+		expect(suiteNames('MailSet, FlowSet.')).toEqual({
+			names: ['MailSet', 'FlowSet'], unknown: []
+		});
+		expect(suiteNames('MailSet, ExampleSet.')).toEqual({
+			names: ['MailSet', 'ExampleSet'], unknown: ['ExampleSet']
+		});
+	});
 
 	it.each(['en', 'zh', 'de'] as const)('uses only ratified suite names in %s', (language) => {
 		setLocale(language);
@@ -78,7 +98,6 @@ describe('#1969 scorecard naming', () => {
 		// Include messages outside the default view, such as the invalid and empty states.
 		const content = JSON.stringify(copy[language]) + ' ' + region.textContent;
 		expect(content).not.toMatch(forbidden);
-		const names = content.match(/\b[A-Za-z][A-Za-z0-9]*Set\b/g) ?? [];
-		expect(SUITE_TEN_APPS.map((app) => app.name)).toEqual(expect.arrayContaining(names));
+		expect(suiteNames(content).unknown).toEqual([]);
 	});
 });
