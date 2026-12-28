@@ -26,7 +26,7 @@ export type ExpenseDraft = Readonly<{
 export type ExpenseClaim = Readonly<{
 	purpose: string;
 	expenseDate: string;
-	amountMinor: number;
+	amountMinor: bigint;
 	currency: (typeof currencies)[number];
 	receipt: ReceiptLink;
 	approverId: string;
@@ -81,11 +81,11 @@ function validDate(value: string): boolean {
 }
 
 // All preview currencies have two minor digits. Never round a floating-point amount.
-function parseMinorUnits(value: string): number | null {
+function parseMinorUnits(value: string): bigint | null {
 	const parts = /^(\d+)(?:[.,](\d{1,2}))?$/.exec(value.trim());
 	if (!parts) return null;
-	const minor = Number(parts[1] + (parts[2] ?? '').padEnd(2, '0'));
-	return Number.isSafeInteger(minor) && minor > 0 ? minor : null;
+	const minor = BigInt(parts[1]) * 100n + BigInt((parts[2] ?? '').padEnd(2, '0'));
+	return minor > 0n ? minor : null;
 }
 
 export function validateExpenseClaim(context: ExpenseContext | null, draft: ExpenseDraft): Validation {

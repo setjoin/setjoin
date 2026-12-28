@@ -24,17 +24,15 @@
 	const scope = $derived(active && JSON.stringify([active.tenantId, active.companyId, active.requesterId]));
 	const choices = $derived(expenseChoices(active));
 
-	function emptyFields() {
-		return { purpose: '', expenseDate: '', amount: '', currency: '', receiptKey: '', approverId: '' };
+	type Phase = 'editing' | 'pending' | 'submitted' | 'failed';
+	function emptyForm(scope: string | null, phase: Phase = 'editing') {
+		return {
+			scope, phase, purpose: '', expenseDate: '', amount: '', currency: '',
+			receiptKey: '', approverId: '', receiptCleared: false, approverCleared: false
+		};
 	}
 
-	// Keep edits on locale and option refreshes. A new identity gets fresh state, even mid-submit.
-	type Phase = 'editing' | 'pending' | 'submitted' | 'failed';
-	const session = $derived.by(() => {
-		const state = $state({ ...emptyFields(), phase: 'editing' as Phase });
-		return { enabled, scope, state };
-	});
-	const form = $derived(session.state);
+	let form = $state(emptyForm(null));
 
 	// A new version of the same file requires a deliberate new selection.
 	function receiptKey(link: ExpenseClaim['receipt']) {
@@ -42,6 +40,23 @@
 	}
 
 	const receipt = $derived(choices.receipts.find(row => receiptKey(row) === form.receiptKey));
+
+	$effect.pre(() => {
+		// Replace the draft on access or identity changes, isolating pending submissions.
+		if (form.scope !== scope) form = emptyForm(scope);
+
+		// Keep only a generic notice when a selected grant or file version disappears.
+		if (form.receiptKey) {
+			form.receiptCleared = !receipt;
+			if (!receipt) form.receiptKey = '';
+		}
+		if (form.approverId) {
+			const eligible = choices.approvers.some(row => row.userId === form.approverId);
+			form.approverCleared = !eligible;
+			if (!eligible) form.approverId = '';
+		}
+	});
+
 	const result = $derived(validateExpenseClaim(active, {
 		purpose: form.purpose,
 		expenseDate: form.expenseDate,
@@ -55,6 +70,7 @@
 		if (!active) return text.unavailable;
 		if (!choices.receipts.length) return text.noReceipts;
 		if (!choices.approvers.length) return text.noApprovers;
+		if (form.phase === 'failed' && !result.ok) return text[result.issue];
 		if (form.phase !== 'editing') return text[form.phase];
 		return result.ok ? text.ready : text[result.issue];
 	});
@@ -68,21 +84,20 @@
 	}
 
 	async function submit() {
-		if (!active || pending || !result.ok) return;
+		if (!active || form.scope !== scope || pending || !result.ok) return;
 		const current = form;
 		const claim = result.claim;
 		current.phase = 'pending';
 		try {
 			await onSubmit?.(claim);
-			Object.assign(current, emptyFields());
-			current.phase = 'submitted';
+			if (form === current) form = emptyForm(current.scope, 'submitted');
 		} catch {
-			current.phase = 'failed';
+			if (form === current) current.phase = 'failed';
 		}
 	}
 </script>
 
-{#if session.enabled}
+{#if enabled}
 	<section lang={$locale} aria-label={text.title}>
 		<Card title={text.title}>
 			<form novalidate autocomplete="off" oninput={edit} onchange={edit}
@@ -117,6 +132,8 @@
 				{/if}
 				<div class="actions">
 					<p role="status" aria-live="polite" aria-atomic="true">
+						{#if form.receiptCleared}<span>{text.receiptCleared}</span>{/if}
+						{#if form.approverCleared}<span>{text.approverCleared}</span>{/if}
 						{status}
 						{#if result.ok}
 							<time datetime={result.claim.expenseDate}>

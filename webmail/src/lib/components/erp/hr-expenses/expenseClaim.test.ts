@@ -20,7 +20,7 @@ describe('validateExpenseClaim', () => {
 		expect(result).toEqual({
 			ok: true,
 			claim: {
-				purpose: 'Client visit', expenseDate: '2028-02-29', amountMinor: 1230, currency: 'EUR',
+				purpose: 'Client visit', expenseDate: '2028-02-29', amountMinor: 1230n, currency: 'EUR',
 				receipt: { fileId: 'train', sha256: 'ab'.repeat(32) }, approverId: 'reviewer'
 			}
 		});
@@ -29,16 +29,18 @@ describe('validateExpenseClaim', () => {
 	});
 
 	it.each([
-		['0.01', 1], ['0.29', 29], ['13', 1300], ['13,5', 1350],
-		['90071992547409.91', Number.MAX_SAFE_INTEGER]
+		['0.01', 1n], ['0.29', 29n], ['13', 1300n], ['13,5', 1350n],
+		['90071992547409.91', 9007199254740991n],
+		['90071992547409.92', 9007199254740992n],
+		['9007199254740993,07', 900719925474099307n]
 	] as const)('converts %s without rounding', (amount, amountMinor) => {
 		expect(validateExpenseClaim(context, { ...draft, amount })).toMatchObject({
 			ok: true, claim: { amountMinor }
 		});
 	});
 
-	it.each(['', '0', '-1', '0,00', '1e2', '1.234', '1,000.00', 'NaN', '90071992547409.92'])(
-		'rejects invalid or unsafe amounts (%s)', amount => {
+	it.each(['', '0', '-1', '0,00', '1e2', '1.234', '1,000.00', 'NaN', '90071992547409.925'])(
+		'rejects invalid amounts (%s)', amount => {
 			expect(validateExpenseClaim(context, { ...draft, amount })).toEqual({
 				ok: false, issue: 'invalidAmount'
 			});

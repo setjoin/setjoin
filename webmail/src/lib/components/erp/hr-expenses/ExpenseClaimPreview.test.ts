@@ -7,9 +7,9 @@ import type { ExpenseContext } from './expenseClaim';
 
 const scope = { tenantId: 'tenant-a', companyId: 'company-a' };
 const receipt = {
-	...scope, fileId: 'rail', sha256: 'a1'.repeat(32), name: 'Rail ticket', available: true
+	...scope, fileId: 'rail-42', sha256: 'a1'.repeat(32), name: 'Rail ticket', available: true
 };
-const reviewer = { ...scope, userId: 'reviewer', name: 'Robin', canApprove: true };
+const reviewer = { ...scope, userId: 'reviewer-42', name: 'Robin', canApprove: true };
 const context: ExpenseContext = {
 	...scope, requesterId: 'requester', canSubmit: true,
 	receipts: [receipt], approvers: [reviewer]
@@ -50,6 +50,17 @@ async function fillClaim() {
 	await select('Approvals reviewer', reviewer.name);
 }
 
+function expectEmptyDraft() {
+	for (const label of [
+		'Business purpose', 'Expense date', 'Amount', 'Currency', 'DriveSet receipt', 'Approvals reviewer'
+	]) {
+		expect(screen.getByLabelText(label)).toHaveValue('');
+	}
+	expect(screen.queryByText(receipt.sha256)).toBeNull();
+	expect(status()).toHaveTextContent(/^Please enter the business purpose\.$/);
+	expect(submit()).toBeDisabled();
+}
+
 function pausedSubmission() {
 	let finish!: () => void;
 	const pending = new Promise<void>(resolve => { finish = resolve; });
@@ -74,9 +85,53 @@ describe('ExpenseClaimPreview', () => {
 		await view.rerender({ enabled: false });
 		expect(screen.queryByRole('region')).toBeNull();
 		await view.rerender({ enabled: true });
-		expect(screen.getByLabelText('Business purpose')).toHaveValue('');
-		expect(screen.queryByText(receipt.sha256)).toBeNull();
-		expect(submit()).toBeDisabled();
+		expectEmptyDraft();
+	});
+
+	it.each(['requesterId', 'companyId', 'tenantId'] as const)(
+		'resets the draft when %s changes and returns with the same choices', async key => {
+			const view = render(ExpenseClaimPreview, { props: { ...props } });
+			await fillClaim();
+			const next = { ...context, [key]: 'other' };
+			const nextScope = { tenantId: next.tenantId, companyId: next.companyId };
+			await view.rerender({ context: {
+				...next, receipts: [{ ...receipt, ...nextScope }], approvers: [{ ...reviewer, ...nextScope }]
+			} });
+			expectEmptyDraft();
+			await fillClaim();
+			await view.rerender({ context });
+			expectEmptyDraft();
+		}
+	);
+
+	it('clears both notices when the requester changes after revocation', async () => {
+		const view = render(ExpenseClaimPreview, { props: { ...props } });
+		await fillClaim();
+		await view.rerender({ context: { ...context, receipts: [], approvers: [] } });
+		expect(status()).toHaveTextContent('previous receipt was unavailable');
+		expect(status()).toHaveTextContent('previous reviewer was unavailable');
+		await view.rerender({ context: { ...context, requesterId: 'other' } });
+		expectEmptyDraft();
+	});
+
+	it('discards the draft on submission access loss and ignores late completion after restoration', async () => {
+		const { onSubmit, finish } = pausedSubmission();
+		const view = render(ExpenseClaimPreview, { props: { ...props, onSubmit } });
+		await fillClaim();
+		await fireEvent.click(submit());
+		expect(status()).toHaveTextContent('Submitting');
+		await view.rerender({ context: { ...context, canSubmit: false } });
+		expect(status()).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.queryByLabelText('Business purpose')).toBeNull();
+		expect(view.container.innerHTML).not.toContain(receipt.sha256);
+		await view.rerender({ context });
+		expectEmptyDraft();
+		await input('Business purpose', 'New draft');
+		finish();
+		await tick();
+		expect(screen.getByLabelText('Business purpose')).toHaveValue('New draft');
+		expect(status()).toHaveTextContent('valid expense date');
 	});
 
 	it('updates one live status and submits a snapshot before resetting the selections', async () => {
@@ -96,7 +151,7 @@ describe('ExpenseClaimPreview', () => {
 		await input('Amount', '24,50');
 		await fireEvent.click(submit());
 		expect(onSubmit).toHaveBeenCalledExactlyOnceWith({
-			purpose: 'Client visit', expenseDate: '2028-02-29', amountMinor: 2450, currency: 'EUR',
+			purpose: 'Client visit', expenseDate: '2028-02-29', amountMinor: 2450n, currency: 'EUR',
 			receipt: { fileId: receipt.fileId, sha256: receipt.sha256 }, approverId: reviewer.userId
 		});
 		expect(live).toHaveTextContent('Preview submitted. No approval request was sent.');
@@ -104,6 +159,18 @@ describe('ExpenseClaimPreview', () => {
 		expect(screen.getByLabelText('Approvals reviewer')).toHaveValue('');
 		expect(screen.queryByText(receipt.sha256)).toBeNull();
 		expect(submit()).toBeDisabled();
+	});
+
+	it('passes exact bigint minor units above the safe integer range to the observer', async () => {
+		const onSubmit = vi.fn();
+		render(ExpenseClaimPreview, { props: { ...props, onSubmit } });
+		await fillClaim();
+		await input('Amount', '90071992547409,93');
+		expect(submit()).toBeEnabled();
+		await fireEvent.click(submit());
+		expect(onSubmit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+			amountMinor: 9007199254740993n
+		}));
 	});
 
 	it('keeps the draft and updates the region, heading, UTC day and status in place', async () => {
@@ -153,11 +220,13 @@ describe('ExpenseClaimPreview', () => {
 	});
 
 	it('requires a new selection after replacement and removes revoked receipt details', async () => {
-		const view = render(ExpenseClaimPreview, { props });
+		const view = render(ExpenseClaimPreview, { props: { ...props } });
 		await fillClaim();
 		const replacement = { ...receipt, sha256: 'b2'.repeat(32) };
 		await view.rerender({ context: { ...context, receipts: [replacement] } });
 		expect(screen.queryByText(receipt.sha256)).toBeNull();
+		expect(screen.getByLabelText('DriveSet receipt')).toHaveValue('');
+		expect(status()).toHaveTextContent('previous receipt was unavailable');
 		expect(status()).toHaveTextContent('Please select an available DriveSet receipt');
 		expect(submit()).toBeDisabled();
 		await select('DriveSet receipt', receipt.name);
@@ -168,6 +237,50 @@ describe('ExpenseClaimPreview', () => {
 		expect(screen.queryByText(receipt.name)).toBeNull();
 		expect(status()).toHaveTextContent('No DriveSet receipt');
 		expect(submit()).toBeDisabled();
+	});
+
+	it('keeps a revoked receipt cleared after the same file and digest return', async () => {
+		const onSubmit = vi.fn();
+		const view = render(ExpenseClaimPreview, { props: { ...props, onSubmit } });
+		await fillClaim();
+		await view.rerender({ context: { ...context, receipts: [{ ...receipt, available: false }] } });
+		expect(status()).toHaveTextContent('previous receipt was unavailable');
+		for (const detail of [receipt.fileId, receipt.sha256, receipt.name]) {
+			expect(view.container.innerHTML).not.toContain(detail);
+		}
+		expect(screen.getByLabelText('DriveSet receipt')).not.toHaveAttribute('aria-describedby');
+		expect(screen.getByLabelText('Approvals reviewer')).toHaveValue(reviewer.userId);
+		await view.rerender({ context });
+		expect(screen.getByLabelText('DriveSet receipt')).toHaveValue('');
+		expect(screen.queryByText(receipt.sha256)).toBeNull();
+		expect(submit()).toBeDisabled();
+		await fireEvent.submit(submit().closest('form')!);
+		expect(onSubmit).not.toHaveBeenCalled();
+		await select('DriveSet receipt', receipt.name);
+		expect(status()).not.toHaveTextContent('previous receipt');
+		expect(submit()).toBeEnabled();
+	});
+
+	it('requires explicit reviewer reselection after a grant returns and preserves the receipt', async () => {
+		const onSubmit = vi.fn();
+		const view = render(ExpenseClaimPreview, { props: { ...props, onSubmit } });
+		await fillClaim();
+		await view.rerender({ context: { ...context, approvers: [
+			{ ...reviewer, canApprove: false }, { ...reviewer, userId: 'alternate', name: 'Alex' }
+		] } });
+		expect(status()).toHaveTextContent('previous reviewer was unavailable');
+		expect(view.container.innerHTML).not.toContain(reviewer.userId);
+		expect(view.container.innerHTML).not.toContain(reviewer.name);
+		expect(screen.getByLabelText('Approvals reviewer')).toHaveValue('');
+		expect(screen.getByText(receipt.sha256)).toBeVisible();
+		await view.rerender({ context });
+		expect(screen.getByLabelText('Approvals reviewer')).toHaveValue('');
+		expect(submit()).toBeDisabled();
+		await fireEvent.submit(submit().closest('form')!);
+		expect(onSubmit).not.toHaveBeenCalled();
+		await select('Approvals reviewer', reviewer.name);
+		expect(status()).not.toHaveTextContent('previous reviewer');
+		expect(submit()).toBeEnabled();
 	});
 
 	it('blocks duplicate submissions and ignores completion in a different company', async () => {
