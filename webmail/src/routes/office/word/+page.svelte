@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { page } from '$app/state';
+	import DocEditEntryA11y from '$lib/components/office/edit-entry-a11y/DocEditEntryA11y.svelte';
 	import OfficeWorkspaceShell from '$lib/components/office/OfficeWorkspaceShell.svelte';
 	import DocxEditorWorkspace from '$lib/components/office/DocxEditorWorkspace.svelte';
 	import DocxOutlineTocPanel from '$lib/components/office/DocxOutlineTocPanel.svelte';
@@ -24,6 +25,8 @@
 		inspectedParts, supportsWordPackage, versionProtection, word, wordLabels, type WordParts
 	} from './wordCompatibility';
 
+	let { data }: { data?: { editEntryA11yEnabled?: unknown } } = $props();
+	const editEntryA11yEnabled = $derived(data?.editEntryA11yEnabled === true);
 	const fileId = $derived.by(() => {
 		const ids = page.url.searchParams.getAll('fileId');
 		if (ids.length !== 1 || !/^[1-9]\d*$/.test(ids[0])) return null;
@@ -416,6 +419,17 @@
 	{@const file = replacement}
 	{@const upload = canUpload(current)}
 	{#snippet content()}
+		{#if editEntryA11yEnabled}
+			<!-- Replacement uploads never make the text preview editable. -->
+			<DocEditEntryA11y
+				featureEnabled={editEntryA11yEnabled}
+				entry={{ app: 'WordSet', title: current.name, baseVersionId: current.version.versionId, admission: 'ReadOnly' }}
+				locale={$locale}
+				onAction={(action, baseVersionId) => {
+					if (action !== 'view' || baseVersionId !== current.version.versionId || current.signal.aborted) return;
+					(editor?.querySelector<HTMLButtonElement>('[data-current]') ?? editor)?.focus();
+				}} />
+		{/if}
 		<div class="compatibility" lang={$locale}>
 			<strong>{labels.mode}</strong>
 			<Badge dot variant="info" label={labels.macros} />
@@ -448,7 +462,7 @@
 		<div class="panes">
 			<DocxOutlineTocPanel headings={report.headings} readOnly
 				onJump={index => editor?.querySelectorAll<HTMLButtonElement>('[data-block]')[index]?.click()} />
-			<div bind:this={editor}>
+			<div bind:this={editor} tabindex={editEntryA11yEnabled ? -1 : undefined}>
 				{#if report.sections[0].blocks.length}
 					<DocxEditorWorkspace
 						document={{ nodeId: fileId, versionId: current.version.versionId, name: current.name, sections: report.sections }}
