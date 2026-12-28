@@ -863,8 +863,8 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
 
     for (perm_str, want_read, want_mutate, want_submit, want_send_as, want_collaborate, want_cal) in [
         ("full_access", true, true, false, false, true, true),
-        ("send_as", true, false, true, true, true, false),
-        ("send_on_behalf", true, false, true, false, true, false),
+        ("send_as", false, false, true, true, true, false),
+        ("send_on_behalf", false, false, true, false, true, false),
         ("read", true, false, false, false, false, false),
         ("manage_calendar", false, false, false, false, false, true),
     ] {
@@ -887,6 +887,14 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
         assert_eq!(p.require_read().is_ok(), want_read, "{perm_str} read");
         assert_eq!(p.require_mutate().is_ok(), want_mutate, "{perm_str} mutate");
         assert_eq!(p.require_submit().is_ok(), want_submit, "{perm_str} submit");
+        if want_submit {
+            let metadata = p.require_submit().unwrap().metadata_read();
+            assert!(factory.begin_mailbox_read(&metadata).await.is_err());
+            assert!(factory
+                .begin_mailbox_read_repeatable(&metadata)
+                .await
+                .is_err());
+        }
         assert_eq!(
             p.require_send_as().is_ok(),
             want_send_as,

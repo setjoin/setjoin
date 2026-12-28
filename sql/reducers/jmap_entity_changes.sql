@@ -1,8 +1,6 @@
 -- jmap_entity_changes: real per-(mailbox,datatype) JMAP /changes delta from the
--- shared journal. Byte-for-byte the jmap_email_changes algorithm (collapse per
--- entity, created+destroyed→noop, soft cap at state_seq group boundaries, resync/
--- pruned/future → BZ011), generalized by datatype with entity_state() as the token
--- source. Every satellite *_changes reducer delegates here with its datatype string.
+-- shared journal. Like jmap_email_changes, page complete state groups before
+-- collapsing each entity. Satellite reducers use entity_state() as their token.
 CREATE OR REPLACE FUNCTION jmap_entity_changes(
   p_mailbox_id  BIGINT,
   p_datatype    TEXT,
@@ -14,8 +12,7 @@ DECLARE
   v_since     BIGINT := p_since_state::BIGINT;
   v_oldest    BIGINT;
   v_new_state BIGINT;
-  v_count     INT    := 0;
-  v_prev_seq  BIGINT;
+  v_next_seq  BIGINT;
   v_created   BIGINT[] := '{}';
   v_updated   BIGINT[] := '{}';
   v_destroyed BIGINT[] := '{}';
@@ -69,8 +66,30 @@ BEGIN
 
   v_new_state := v_current;
 
-  -- Collapse per entity_id (latest op; created+destroyed cancels). Walk in state_seq
-  -- order; apply the soft cap at state_seq GROUP boundaries only (never split a group).
+  -- Count each ID at first appearance. Equal ranks keep a state group atomic,
+  -- even when it exceeds the soft cap. Repeated IDs cost no extra slots.
+  IF p_max_changes > 0 THEN
+    WITH first_seen AS (
+      SELECT MIN(state_seq) AS seq
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = p_datatype
+         AND state_seq > v_since AND state_seq <= v_current
+       GROUP BY entity_id
+    ), ranked AS (
+      SELECT seq, rank() OVER (ORDER BY seq) AS first_position FROM first_seen
+    )
+    SELECT MIN(seq) INTO v_next_seq FROM ranked WHERE first_position > p_max_changes;
+
+    IF v_next_seq IS NOT NULL THEN
+      SELECT MAX(state_seq) INTO v_new_state
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = p_datatype
+         AND state_seq > v_since AND state_seq < v_next_seq;
+      v_has_more := TRUE;
+    END IF;
+  END IF;
+
+  -- An update or destruction on a later page must not hide an earlier creation.
   FOR r IN
     WITH per_id AS (
       SELECT entity_id,
@@ -79,7 +98,7 @@ BEGIN
              MAX(state_seq)            AS max_seq
         FROM jmap_changes_journal
        WHERE mailbox_id = p_mailbox_id AND datatype = p_datatype
-         AND state_seq > v_since AND op <> 'resync'  -- R1
+         AND state_seq > v_since AND state_seq <= v_new_state AND op <> 'resync'  -- R1
        GROUP BY entity_id
     )
     SELECT entity_id, latest_op, had_created, max_seq
@@ -91,17 +110,6 @@ BEGIN
       CONTINUE;
     END IF;
 
-    -- Soft cap: only trigger at a state_seq GROUP boundary, never mid-group.
-    IF p_max_changes IS NOT NULL
-       AND v_count >= p_max_changes
-       AND v_prev_seq IS NOT NULL
-       AND r.max_seq > v_prev_seq
-    THEN
-      v_has_more  := TRUE;
-      v_new_state := v_prev_seq;
-      EXIT;
-    END IF;
-
     IF r.latest_op = 'destroyed' THEN
       v_destroyed := v_destroyed || r.entity_id;
     ELSIF r.had_created THEN
@@ -109,8 +117,6 @@ BEGIN
     ELSE
       v_updated   := v_updated   || r.entity_id;
     END IF;
-    v_count    := v_count + 1;
-    v_prev_seq := r.max_seq;
   END LOOP;
 
   RETURN jsonb_build_object(
@@ -118,9 +124,9 @@ BEGIN
     'oldState',      p_since_state,
     'newState',      v_new_state::TEXT,
     'hasMoreChanges', v_has_more,
-    'created',   COALESCE(to_jsonb(v_created),   '[]'::JSONB),
-    'updated',   COALESCE(to_jsonb(v_updated),   '[]'::JSONB),
-    'destroyed', COALESCE(to_jsonb(v_destroyed), '[]'::JSONB)
+    'created',   v_created::TEXT[],
+    'updated',   v_updated::TEXT[],
+    'destroyed', v_destroyed::TEXT[]
   );
 END;
 $$ LANGUAGE plpgsql STABLE;

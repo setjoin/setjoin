@@ -164,7 +164,7 @@ impl<'a> Call<'a> {
                     "calendar_events",
                     json!({"calendar_id":seed[0],"uid":"uid-changes-delta"}),
                 )?;
-                self.changes(json!([generated_id(&event)?]), 1)
+                self.changes(json!([generated_id(&event)?.to_string()]), 1)
             }
             "CalendarEvent/set" if self.args.get("create").is_some() => {
                 let key = if self.step == Step::Setup { "d1" } else { "c1" };

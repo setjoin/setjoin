@@ -57,15 +57,15 @@ use crate::ports::{
     Worker,
 };
 use crate::{
-    email_batch, email_changes, email_get, email_set_batch, nudge_dismiss, query_email,
-    query_email_list, read_paged, set_message_seen, set_message_seen_empty, snooze_message,
-    ChangesError, EmailBatch, EmailGet, EmailSet, EmptySeen, GetOutcome, SeenEffect, SetBatch,
-    SetBatchOutcome, SetOutcome, SnoozeOutcome,
+    email_batch, email_changes, email_get, nudge_dismiss, query_email, query_email_list,
+    read_paged, set_message_seen, set_message_seen_empty, ChangesError, EmailBatch, EmailGet,
+    EmptySeen, GetOutcome, SeenEffect, SetOutcome,
 };
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde_json::value::RawValue;
+use setjoin_authz::principals::{MailboxAuthority, ReadCapability};
 use setjoin_contracts::command::{CommandEnvelope, OperationResult, SetMessageSeen};
 use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId, MessageId, OperationId};
 use sha2::{Digest as _, Sha256};
@@ -396,11 +396,11 @@ fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
             identity::classify_call(name, raw_args, client_id).map(Claimed::Identity)
         }
         "Mailbox/set" | "Identity/set" => {
-            mailbox_set::classify_call(name, raw_args, client_id).map(Claimed::MailboxSet)
+            mailbox_set::classify_locked_call(name, raw_args, client_id).map(Claimed::MailboxSet)
         }
         "Email/set" => seen::classify_call(name, raw_args, client_id)
             .map(Claimed::Seen)
-            .or_else(|| set::classify_call(raw_args, client_id).map(Claimed::Set)),
+            .or_else(|| set::classify_locked_call(raw_args, client_id).map(Claimed::Set)),
         "Email/query" => list::classify_call(name, raw_args, client_id)
             .map(Claimed::List)
             .or_else(|| query::classify_call(raw_args, client_id).map(Claimed::Query)),
@@ -437,7 +437,51 @@ fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
     }
 }
 
+// Mailbox/get exposes rights even to send-only delegates, with
+// counts suppressed. All content reads require an independent mail grant.
+fn mail_read_allowed(authority: &MailboxAuthority, method: &str) -> bool {
+    authority.can_read() || (method == "Mailbox/get" && authority.can_submit())
+}
+
 impl JmapCommands {
+    async fn resolve_mail_read(
+        &self,
+        authorized: &setjoin_authz::Authorized,
+        client_ip: &str,
+        method: &str,
+        account_id: &str,
+    ) -> Result<(account::ResolvedPrincipal, ReadCapability), account::AccountError> {
+        let forbidden = account::AccountError {
+            kind: "forbidden",
+            detail: "insufficient delegate permission for this method",
+        };
+        let resolve = |gate| {
+            account::resolve_principal(&self.tx_factory, authorized, account_id, gate, client_ip)
+        };
+        // Retry only the grant mismatch for rights discovery. Account lookup
+        // errors and lifecycle denials remain terminal.
+        let resolved = match resolve(family::Gate::Read).await {
+            Err(e) if method == "Mailbox/get" && e == forbidden => {
+                resolve(family::Gate::Submit).await?
+            }
+            result => result?,
+        };
+        if !mail_read_allowed(resolved.principal.authority(), method) {
+            return Err(forbidden);
+        }
+        let cap = resolved
+            .principal
+            .require_read()
+            .or_else(|_| {
+                resolved
+                    .principal
+                    .require_submit()
+                    .map(|s| s.metadata_read())
+            })
+            .map_err(|_| forbidden)?;
+        Ok((resolved, cap))
+    }
+
     async fn serve(
         &self,
         req: Request<Body>,
@@ -730,6 +774,11 @@ impl JmapCommands {
                 return (m.into(), json);
             }
             Claimed::MailboxSet(request) => {
+                if request.method == "Mailbox/set" {
+                    return request
+                        .execute_locked(self, authorized, client_ip, operation, digest)
+                        .await;
+                }
                 let (create, update, destroy, bad) = match request.args {
                     mailbox_set::MailboxSetArgs::Invalid(msg) => {
                         return (
@@ -744,17 +793,12 @@ impl JmapCommands {
                         bad,
                     } => (create, update, destroy, bad),
                 };
-                // Identity/set rejects ANY delegated account (Gate::Personal); Mailbox/set uses Gate::Mutate.
-                let gate = if request.method == "Identity/set" {
-                    family::Gate::Personal
-                } else {
-                    family::Gate::Mutate
-                };
+                // Identity/set is always personal, even with full mailbox access.
                 let resolved = match account::resolve_principal(
                     tx,
                     authorized,
                     &request.raw_account_id,
-                    gate,
+                    family::Gate::Personal,
                     client_ip,
                 )
                 .await
@@ -769,19 +813,12 @@ impl JmapCommands {
                     payload_digest: digest,
                     command: (),
                 };
-                let outcome = if request.method == "Identity/set" {
-                    let Ok(owner_cap) = resolved.principal.require_owner() else {
-                        return ("error".into(), ws_request::server_fail());
-                    };
-                    crate::identity::set(tx, &owner_cap, &envelope, &create, &update, &destroy)
-                        .await
-                } else {
-                    let Ok(mutate_cap) = resolved.principal.require_mutate() else {
-                        return ("error".into(), ws_request::server_fail());
-                    };
-                    crate::mailbox_set::set(tx, &mutate_cap, &envelope, &create, &update, &destroy)
-                        .await
+                let Ok(owner_cap) = resolved.principal.require_owner() else {
+                    return ("error".into(), ws_request::server_fail());
                 };
+                let outcome =
+                    crate::identity::set(tx, &owner_cap, &envelope, &create, &update, &destroy)
+                        .await;
                 return match outcome {
                     SetOutcome::Done(raw) => {
                         let Some(merged) = set::merged(&raw) else {
@@ -817,20 +854,12 @@ impl JmapCommands {
                         too_many,
                     } => (read, bad, too_many),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &request.raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (_, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &request.raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 if too_many {
                     return (
@@ -886,12 +915,10 @@ impl JmapCommands {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
                 };
-                let (Ok(submit_cap), Ok(read_cap)) = (
-                    resolved.principal.require_submit(),
-                    resolved.principal.require_read(),
-                ) else {
+                let Ok(submit_cap) = resolved.principal.require_submit() else {
                     return ("error".into(), ws_request::server_fail());
                 };
+                let read_cap = submit_cap.metadata_read();
                 let Some(worker) = self.worker.as_ref() else {
                     return ("error".into(), ws_request::server_fail());
                 };
@@ -924,20 +951,12 @@ impl JmapCommands {
                         max_changes,
                     } => (raw_account_id, since_state, max_changes),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (_, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 if !changes::since_state_is_well_formed(&since_state) {
                     return (
@@ -971,139 +990,9 @@ impl JmapCommands {
                 };
             }
             Claimed::Set(request) => {
-                let (raw_account_id, create, ordinary_update, snooze_updates, destroy) =
-                    match request.args {
-                        set::SetArgs::Invalid(msg) => {
-                            return (
-                                "error".into(),
-                                reply::jmap_error_json("invalidArguments", 400, &msg),
-                            );
-                        }
-                        set::SetArgs::Valid {
-                            raw_account_id,
-                            create,
-                            ordinary_update,
-                            snooze_updates,
-                            destroy,
-                        } => (
-                            raw_account_id,
-                            create,
-                            ordinary_update,
-                            snooze_updates,
-                            destroy,
-                        ),
-                    };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &raw_account_id,
-                    family::Gate::Mutate,
-                    client_ip,
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(mutate_cap) = resolved.principal.require_mutate() else {
-                    return ("error".into(), ws_request::server_fail());
-                };
-                let gated_create = if let Some(raw_create) = create.as_deref() {
-                    let worker = self
-                        .services
-                        .as_ref()
-                        .map(|s| &s.worker)
-                        .or(self.worker.as_ref());
-                    let Ok(read_cap) = resolved.principal.require_read() else {
-                        return ("error".into(), ws_request::server_fail());
-                    };
-                    match set::gate_attachment_blob_ownership(
-                        worker,
-                        user_id,
-                        read_cap.mailbox().get(),
-                        raw_create,
-                    )
-                    .await
-                    {
-                        Ok(gated) => Some(gated),
-                        Err(()) => return ("error".into(), ws_request::server_fail()),
-                    }
-                } else {
-                    None
-                };
-                let envelope = CommandEnvelope {
-                    operation: OperationId(operation),
-                    authority: resolved.auth.authority(),
-                    binding: setjoin_db::lifecycle::accepted_contract(),
-                    payload_digest: digest,
-                    command: EmailSet,
-                };
-                let mut snooze_updated = Vec::new();
-                let mut snooze_not_updated = Vec::new();
-                let deadline = Instant::now() + COMMAND_DEADLINE;
-                for (id_str, until) in &snooze_updates {
-                    let Ok(msg_id) = id_str.parse::<i64>() else {
-                        snooze_not_updated.push((
-                            id_str.clone(),
-                            r#"{"description":"invalid message id","type":"invalidArguments"}"#
-                                .to_owned(),
-                        ));
-                        continue;
-                    };
-                    match snooze_message(tx, &envelope, &mutate_cap, deadline, msg_id, until).await
-                    {
-                        SnoozeOutcome::Committed => snooze_updated.push(id_str.clone()),
-                        SnoozeOutcome::Failed(_) => snooze_not_updated.push((
-                            id_str.clone(),
-                            r#"{"description":"snooze failed","type":"invalidArguments"}"#
-                                .to_owned(),
-                        )),
-                        SnoozeOutcome::Unknown => {
-                            return (
-                                "error".into(),
-                                reply::jmap_error_json("serverFail", 500, "commit outcome unknown"),
-                            );
-                        }
-                    }
-                }
-                let batch = SetBatch {
-                    create: gated_create.as_ref().map(|g| g.filtered_json.as_str()),
-                    update: ordinary_update.as_deref(),
-                    destroy: destroy.as_ref().map(|(ids, _)| ids.as_slice()),
-                };
-                let outcome = email_set_batch(
-                    tx,
-                    &envelope,
-                    &mutate_cap,
-                    Instant::now() + COMMAND_DEADLINE,
-                    batch,
-                )
-                .await;
-                return match outcome {
-                    SetBatchOutcome::Done(parts) => {
-                        let empty_denied = std::collections::BTreeMap::new();
-                        let denied = gated_create.as_ref().map_or(&empty_denied, |g| &g.denied);
-                        let bad = destroy.as_ref().map_or(&[][..], |(_, b)| b.as_slice());
-                        let Some(result) = set::merge_response(
-                            &parts,
-                            denied,
-                            bad,
-                            ordinary_update.is_some(),
-                            &snooze_updated,
-                            &snooze_not_updated,
-                        ) else {
-                            return ("error".into(), ws_request::server_fail());
-                        };
-                        ("Email/set".into(), result)
-                    }
-                    SetBatchOutcome::Failed(failure) => {
-                        ("error".into(), reply::failure_or_server_fail(failure))
-                    }
-                    SetBatchOutcome::Unknown { .. } => (
-                        "error".into(),
-                        reply::jmap_error_json("serverFail", 500, "commit outcome unknown"),
-                    ),
-                };
+                return request
+                    .execute_locked(self, authorized, client_ip, operation, digest)
+                    .await;
             }
             Claimed::Batch(request) => {
                 let (ids, bad) = match &request.args {
@@ -1233,20 +1122,12 @@ impl JmapCommands {
                     }
                     batch::PagedArgs::Valid { limit, position } => (limit, position),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &request.raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (_, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &request.raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 return match read_paged(tx, &read_cap, request.which, limit, position).await {
                     Ok(raw) => {
@@ -1277,20 +1158,12 @@ impl JmapCommands {
                         limit,
                     } => (raw_account_id, filter, sort, position, limit),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (resolved, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 let Ok(position) = position else {
                     return (
@@ -1357,20 +1230,12 @@ impl JmapCommands {
                         too_many,
                     } => (raw_account_id, ids, bad, properties, too_many),
                 };
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &raw_account_id,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (resolved, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &raw_account_id)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 if too_many {
                     return (
@@ -1425,20 +1290,12 @@ impl JmapCommands {
             }
             Claimed::List(list) => {
                 let raw_acct = list.account_id.to_string();
-                let resolved = match account::resolve_principal(
-                    tx,
-                    authorized,
-                    &raw_acct,
-                    family::Gate::Read,
-                    client_ip,
-                )
-                .await
+                let (resolved, read_cap) = match self
+                    .resolve_mail_read(authorized, client_ip, method_name, &raw_acct)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return ("error".into(), e.json()),
-                };
-                let Ok(read_cap) = resolved.principal.require_read() else {
-                    return ("error".into(), ws_request::server_fail());
                 };
                 let Ok(page) = query_email_list(tx, &read_cap, &list.query).await else {
                     return ("error".into(), ws_request::server_fail());
@@ -1672,6 +1529,65 @@ pub(super) async fn push_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submission_metadata_contracts_exclude_mail_content() {
+        use crate::sql;
+        use setjoin_authz::principals::SubmitCapability;
+
+        for contract in [sql::MAILBOX_GET, sql::SUBMISSION_GET, sql::SUBMISSION_QUERY] {
+            assert!(SubmitCapability::permits_metadata(&contract));
+        }
+        for contract in [
+            sql::EMAIL_GET,
+            sql::EMAIL_QUERY,
+            sql::EMAIL_CHANGES,
+            sql::MAILBOX_QUERY,
+            sql::MAILBOX_THREAD_GET,
+            sql::MAILBOX_THREAD_CHANGES,
+            sql::MAILBOX_SEARCH_SNIPPET,
+        ] {
+            assert!(!SubmitCapability::permits_metadata(&contract));
+        }
+        let mut mislabeled = sql::MAILBOX_THREAD_GET;
+        mislabeled.id = sql::MAILBOX_GET.id;
+        assert!(!SubmitCapability::permits_metadata(&mislabeled));
+    }
+
+    #[test]
+    fn send_only_delegates_can_submit_and_discover_rights_but_cannot_read_mail() {
+        use setjoin_authz::principals::DelegatePermission::{
+            FullAccess, Read, SendAs, SendOnBehalf,
+        };
+
+        for grant in [SendAs, SendOnBehalf] {
+            let sender = MailboxAuthority::Delegated([grant].into());
+            assert!(sender.can_submit());
+            assert!(mail_read_allowed(&sender, "Mailbox/get"));
+            for method in [
+                "Email/get",
+                "Email/query",
+                "Email/changes",
+                "Email/deletedQuery",
+                "Thread/get",
+                "Thread/changes",
+                "SearchSnippet/get",
+                "MailDraft/get",
+            ] {
+                assert!(!mail_read_allowed(&sender, method), "{grant:?} {method}");
+                for read in [Read, FullAccess] {
+                    let both = MailboxAuthority::Delegated([grant, read].into());
+                    assert!(mail_read_allowed(&both, method));
+                }
+            }
+        }
+        assert!(mail_read_allowed(&MailboxAuthority::Owner, "Email/get"));
+        for grant in [Read, FullAccess] {
+            let reader = MailboxAuthority::Delegated([grant].into());
+            assert!(mail_read_allowed(&reader, "Email/get"));
+            assert!(!reader.can_submit());
+        }
+    }
 
     #[test]
     fn only_one_uncertain_submission_sets_the_http_header() -> Result<(), serde_json::Error> {

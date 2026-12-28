@@ -22,7 +22,7 @@ requires a live personal contact and a verified upload by the same user.
 
 ## Mail command contracts
 
-For `Email/set`, `set_message_seen` uses the `MARK_SEEN` statement in
+For an unconditional, single `$seen` patch, `set_message_seen` uses the `MARK_SEEN` statement in
 [src/set_seen.rs](src/set_seen.rs). Its scoped transaction calls
 `jmap_email_set_update` and writes the actor's `email_set` audit row in one
 statement. A per-item reducer error can commit with a `notUpdated`
@@ -37,8 +37,9 @@ when the request includes an Inbox tag. The [V010 filter](../../../../sql/DOX.md
 applies archive, trash, spam and quarantine rules before computing total and
 page IDs. The exact Inbox shortcut remains limited to its supported shape.
 
-`Email/changes` uses
-`jmap_email_changes` for journal collapse and the change limit. SQLSTATE
+`Email/changes` and the shared entity changes reducer return decimal ID
+strings. Each ID consumes a slot on its first appearance. Page at whole
+state boundaries before collapsing the selected changes. SQLSTATE
 `BZ011` and `BZ006` map to `ChangesError`. Other failures map to `Other`.
 These reads produce no audit row, state bump, journal entry or push.
 
@@ -47,12 +48,20 @@ with null details through `run_mailbox_audited_read_contract`. It creates no
 receipt. [Decrypt-on-read](src/http/smime_decrypt.rs) runs afterwards for
 `smime-encrypted` mail and audits `email_decrypt_read`.
 
-A single update or destroy uses `run_mailbox_write_contract_pipelined`.
-`email_set_batch` executes create, ordinary update and destroy in order in
-`run_mailbox_locked_tx` with one `email_set` audit row. The worker checks
+HTTP and WebSocket dispatch general `Email/set`, including conditional
+`$seen`, through `execute_locked`. Compare a non-null `ifInState` exactly
+under the mailbox lock before any write. A mismatch returns `stateMismatch`
+without an audit, state bump, journal entry or scheduled action.
+Snooze, create, ordinary update and destroy share one transaction and one
+`email_set` audit row. Return the original state and the final phase's
+state, including successful snoozes. The worker checks
 `owned_blob_set` against `blob_uploaded_by` for both first and deduplicated
-uploads or readable message attachments on an owned mailbox or the verified source account. Each snooze calls
-`message_snooze`. Map deterministic reducer errors through `failure::classify`.
+uploads or readable message attachments on an owned mailbox or the verified source account.
+Limit snoozes to 128 per call before taking locks. Each
+`jmap_email_set_snooze` call isolates `message_snooze` in a PostgreSQL
+exception block. Missing messages and past dates become `notUpdated` entries.
+A missing system tag or unexpected database failure aborts the batch.
+Map deterministic reducer errors through `failure::classify`.
 
 `Email/recover` and `Email/purge` each use one reducer statement with the
 matching mailbox audit and `details.operation`. Use `read_paged` for

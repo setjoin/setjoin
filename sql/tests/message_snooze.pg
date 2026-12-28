@@ -1,7 +1,7 @@
 -- message_snooze.pg: Tests for the B1 snooze set-path reducer.
 -- Requires: message_snooze, create_system_tags, message_tags, tags.
 BEGIN;
-SELECT plan(11);
+SELECT plan(16);
 
 -- Fixtures: two separate mailboxes to prove cross-account rejection.
 INSERT INTO domains (name, is_local) VALUES ('snz.test', TRUE)
@@ -125,6 +125,28 @@ SELECT ok(
     (jmap_email_query(88001, jsonb_build_object('inMailbox',
          (SELECT id FROM tags WHERE mailbox_id = 88001 AND name = 'Snoozed')))->'ids' ? '88001'),
     'snoozed message is visible in the Snoozed view');
+
+-- The JMAP wrapper catches just the two client failures, without losing a
+-- valid sibling or turning a server-side missing-tag failure into success.
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id','188001',true);
+SELECT set_config('app.current_mailbox_id','88001',true);
+SELECT is(jmap_email_set_snooze(88001,88001,now()+interval '10 hours')->>'snoozed',
+    'true','a JMAP snooze succeeds under the application role');
+SELECT is(jmap_email_set_snooze(88001,88001,now()-interval '1 minute'),
+    '{"messageId":"88001","snoozed":false,"type":"invalidArguments"}'::jsonb,
+    'a past date returns an item error');
+SELECT is(jmap_email_set_snooze(88001,88002,now()+interval '1 hour'),
+    '{"messageId":"88002","snoozed":false,"type":"notFound"}'::jsonb,
+    'a missing message returns an item error');
+SELECT is((SELECT fire_at FROM scheduled_actions WHERE mailbox_id=88001
+    AND action_kind='snooze' AND payload->>'message_id'='88001'),
+    now()+interval '10 hours','failed siblings preserve the successful schedule');
+RESET ROLE;
+UPDATE tags SET name='Unavailable Snooze' WHERE mailbox_id=88001 AND name='Snoozed';
+SELECT throws_ok(
+    $$ SELECT jmap_email_set_snooze(88001,88001,now()+interval '11 hours') $$,
+    'BZ030','Snoozed tag missing for mailbox','a missing system tag aborts the caller');
 
 SELECT * FROM finish();
 ROLLBACK;

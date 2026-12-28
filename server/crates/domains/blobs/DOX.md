@@ -154,9 +154,9 @@ validators do not replace its strong hash ETag. Authority checks precede every
 conditional/range response, including 304. Multipart boundaries are independently
 validated 60-hex values. S3 parts open sequentially as
 the response is consumed and cancellation drops the current read. Delegates are native through `setjoin_authz::mailbox::can_read` (#419).
-The request credential sets authenticated user scope for FORCE-RLS grants. Read,
-send_as, send_on_behalf and full_access admit the exact selected shared mailbox,
-while manage_calendar alone does not. Each request rechecks grants, so revocation
+The request credential sets authenticated user scope for FORCE-RLS grants.
+Delegates need `read` or `full_access` on the exact selected shared mailbox.
+Submission and calendar permissions alone deny access. Each request rechecks grants, so revocation
 denies the next range or conditional read before any bytes or 304. Only attachments on the exact selected mailbox qualify. Redemption checks the
 enabled actor, enabled mailbox, lifecycle, live grant and non-deleted message
 including its partition timestamp. Delegated responses use `private, no-store`.
@@ -166,7 +166,8 @@ linked through the user's personal address book and verified by
 `blob_uploaded_by`. An upload alone gives no download authority. Deduplicated
 uploads record each additional uploader without a second quota charge. Only the
 linked contact is a GC root for its photo.
-JMAP HTTP upload and download reuse the same foundation read gate.
+JMAP permits a sender to stage a new, actor-owned upload. Download and
+transfer redemption independently check current attachment read authority.
 The standard verifier never accepts this narrow token on ordinary routes.
 
 ## Object storage

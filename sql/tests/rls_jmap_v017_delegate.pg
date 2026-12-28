@@ -1,10 +1,13 @@
 BEGIN;
-SELECT plan(30);
+SELECT plan(61);
 -- Force a different local day regardless of the UTC time of this run.
 SELECT set_config('TimeZone', CASE WHEN extract(hour FROM now() AT TIME ZONE 'UTC') >= 10
   THEN 'Pacific/Kiritimati' ELSE 'Pacific/Pago_Pago' END, true);
 SELECT mk_account('v024outside') AS outsider_mb \gset
 SELECT user_id AS outsider FROM mailboxes WHERE id=:outsider_mb \gset
+SELECT mk_account('jmapas') AS as_mb, mk_account('jmapbehalf') AS behalf_mb \gset
+SELECT user_id AS as_actor FROM mailboxes WHERE id=:as_mb \gset
+SELECT user_id AS behalf_actor FROM mailboxes WHERE id=:behalf_mb \gset
 \ir _a03_shared.sql
 
 SELECT E'\r\nDate: ' || to_char(now() AT TIME ZONE 'UTC','Dy, DD Mon YYYY HH24:MI:SS +0000')
@@ -25,6 +28,7 @@ SELECT ok((SELECT sending_sent_today=0 AND sending_quota_reset_at=(now() AT TIME
 
 INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
 VALUES (:s,:actor,'full_access',:reviewer),(:s,:reviewer,'manage_calendar',:reviewer),
+       (:s,:as_actor,'send_as',:reviewer),(:s,:behalf_actor,'send_on_behalf',:reviewer),
        (:r,:actor,'full_access',:reviewer),(:r,:reviewer,'read',:reviewer);
 INSERT INTO user_smime_certs(user_id,label,cert_pem)
 VALUES (:actor,'V024','actor cert'),(:reviewer,'V024','owner cert');
@@ -37,6 +41,14 @@ RETURNING id AS local_sealed \gset
 INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,crypto_type)
 VALUES (:s,get_tag_id('Inbox',:s),'<plain@mk.test>',:'personal','plain','plaintext',NULL)
 RETURNING id AS plain \gset
+INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type)
+VALUES (repeat('c',64),'jmap-delegate-attachment',1,'text/plain');
+INSERT INTO message_attachments(message_id,received_at,blob_sha256,content_type,size_bytes)
+SELECT id,received_at,repeat('c',64),'text/plain',1
+FROM messages WHERE mailbox_id=:s AND id=:plain;
+SELECT ok(mail_attachment_readable(repeat('c',64),:actor,:s),'full access admits the attachment');
+SELECT ok(NOT mail_attachment_readable(repeat('c',64),:as_actor,:s),'send_as cannot read the attachment');
+SELECT ok(NOT mail_attachment_readable(repeat('c',64),:behalf_actor,:s),'send_on_behalf cannot read the attachment');
 INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,crypto_type,
                      received_at,is_deleted,deleted_at)
 VALUES (:s,get_tag_id('Inbox',:s),'<deleted@mk.test>',:'shared','deleted','ciphertext',
@@ -68,6 +80,12 @@ SELECT is(jmap_email_get(:s,ARRAY[:sealed]::bigint[])#>>'{list,0,receivedAt}',
   '2024-06-15T23:59:59.123456+00:00','delegate reads the original receipt instant in UTC');
 SELECT is(jmap_email_query_deleted(:s)#>>'{list,0,deletedAt}',
   '2024-06-16T00:00:01.123456+00:00','deletedAt uses UTC');
+SELECT jmap_thread_get(:s,ARRAY['plain']) AS thread_page \gset
+SELECT is(:'thread_page'::jsonb#>>'{list,0,emailIds,0}',:plain::text,'full access reads thread members');
+SELECT is(jmap_thread_changes(:s,:'thread_page'::jsonb->>'state')->>'newState',
+  :'thread_page'::jsonb->>'state','thread reads use the same state counter');
+SELECT is(jmap_search_snippet_get(:s,'{"text":"plain"}',ARRAY[:plain]::bigint[])#>>'{list,0,emailId}',
+  :plain::text,'full access reads search snippets');
 SELECT jmap_email_submission_get(:s,ARRAY[:plain]::bigint[])#>'{list,0}' AS pending \gset
 SELECT is(:'pending'::jsonb->>'sendAt','2031-06-16T00:00:01+00:00','sendAt uses UTC');
 SELECT is(:'pending'::jsonb->>'undoSendBefore','2031-06-16T00:00:01+00:00','undoSendBefore uses UTC');
@@ -86,6 +104,42 @@ SELECT throws_ok(format($$SELECT mail_inline_prepare(%s,%s,'{}')$$,:s,:actor),
 SELECT set_config('app.current_user_id',:reviewer::text,true);
 SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
   'BZ006',NULL,'calendar-only access cannot read mail');
+SELECT set_config('app.current_user_id',:as_actor::text,true);
+SELECT ok(jmap_mailbox_get(:s,ARRAY[get_tag_id('Inbox',:s)])#>'{list,0,myRights}'
+  @> '{"mayReadItems":false,"maySubmit":true}', 'send_as retains submission rights');
+SELECT ok(NOT ((jmap_mailbox_get(:s,ARRAY[get_tag_id('Inbox',:s)])#>'{list,0}')
+  ?| ARRAY['totalEmails','unreadEmails','totalThreads','unreadThreads']),
+  'send_as gets no counts in the default projection');
+SELECT throws_ok(format('SELECT jmap_email_read_state(%s)',:s),
+  'BZ006',NULL,'send_as cannot probe the Email state counter directly');
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
+  'BZ006',NULL,'send_as alone cannot fetch shared mail');
+SELECT throws_ok(format('SELECT jmap_email_query(%s)',:s),
+  'BZ006',NULL,'send_as alone cannot enumerate shared mail');
+SELECT throws_ok(format('SELECT jmap_thread_get(%s)',:s),
+  'BZ006',NULL,'send_as cannot list threads');
+SELECT throws_ok(format('SELECT jmap_thread_changes(%s,%L)',:s,:'thread_page'::jsonb->>'state'),
+  'BZ006',NULL,'send_as cannot probe thread state');
+SELECT throws_ok(format($$SELECT jmap_search_snippet_get(%s,'{"text":"plain"}',ARRAY[%s]::bigint[])$$,:s,:plain),
+  'BZ006',NULL,'send_as cannot read snippets');
+SELECT set_config('app.current_user_id',:behalf_actor::text,true);
+SELECT ok(jmap_mailbox_get(:s,ARRAY[get_tag_id('Inbox',:s)])#>'{list,0,myRights}'
+  @> '{"mayReadItems":false,"maySubmit":true}', 'send_on_behalf retains submission rights');
+SELECT is((jmap_mailbox_get(:s,ARRAY[get_tag_id('Inbox',:s)],
+  ARRAY['myRights','totalEmails','unreadEmails','totalThreads','unreadThreads'])#>'{list,0}')
+  - 'id' - 'myRights','{}'::jsonb,'explicit property selection cannot recover counts');
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:plain),
+  'BZ006',NULL,'send_on_behalf alone cannot fetch shared mail');
+SELECT throws_ok(format('SELECT jmap_email_query_deleted(%s)',:s),
+  'BZ006',NULL,'send_on_behalf alone cannot read deleted mail');
+SELECT throws_ok(format($$SELECT jmap_email_changes(%s,'0')$$,:s),
+  'BZ006',NULL,'send_on_behalf alone cannot read the change journal');
+SELECT throws_ok(format($$SELECT jmap_thread_get(%s,ARRAY['plain'])$$,:s),
+  'BZ006',NULL,'send_on_behalf cannot read a known thread');
+SELECT throws_ok(format('SELECT jmap_thread_changes(%s,%L)',:s,:'thread_page'::jsonb->>'state'),
+  'BZ006',NULL,'send_on_behalf cannot probe thread state');
+SELECT throws_ok(format($$SELECT jmap_search_snippet_get(%s,'{"text":"plain"}',ARRAY[%s]::bigint[])$$,:s,:plain),
+  'BZ006',NULL,'send_on_behalf cannot read snippets');
 SELECT set_config('app.current_user_id',:outsider::text,true);
 SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:sealed),
   'BZ006',NULL,'a user without grants cannot read mail');
@@ -93,6 +147,38 @@ SELECT is((SELECT count(*) FROM mailbox_delegates WHERE mailbox_id IN (:r,:s)),
   0::bigint,'a user without grants sees no delegates');
 SELECT throws_ok(format($$INSERT INTO mailbox_audit_log(mailbox_id,actor_user_id,action,message_id)
   VALUES (%s,%s,'email_decrypt_read',%s)$$,:s,:outsider,:sealed),'42501',NULL,'no grant for decrypt audit');
+
+-- The independent read grant can be added and revoked while send_as survives.
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:s,:as_actor,'read',:reviewer);
+SELECT ok(mail_attachment_readable(repeat('c',64),:as_actor,:s),
+  'a live read grant admits this mailbox attachment');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:as_actor::text,true);
+SELECT is(jmap_email_get(:s,ARRAY[:plain]::bigint[])#>>'{list,0,id}',:plain::text,
+  'read plus send_as admits Email/get');
+SELECT is(jmap_thread_get(:s,ARRAY['plain'])#>>'{list,0,emailIds,0}',:plain::text,
+  'read plus send_as admits Thread/get');
+SELECT ok((jmap_mailbox_get(:s,ARRAY[get_tag_id('Inbox',:s)])#>'{list,0}')
+  ?& ARRAY['totalEmails','unreadEmails','totalThreads','unreadThreads'],
+  'a live read grant restores all counts');
+SET LOCAL ROLE setjoin_worker;
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:as_actor AND permission='read';
+SELECT ok(NOT mail_attachment_readable(repeat('c',64),:as_actor,:s),
+  'revoking only the read grant blocks this attachment');
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT jmap_email_get(%s,ARRAY[%s]::bigint[])',:s,:plain),
+  'BZ006',NULL,'revocation denies the next read with the same selected mailbox');
+SELECT throws_ok(format('SELECT jmap_email_changes(%s,%L)',:s,:'thread_page'::jsonb->>'state'),
+  'BZ006',NULL,'revocation also blocks the journal at a previously authorized cursor');
+SELECT ok(jmap_mailbox_get(:s,ARRAY[get_tag_id('Inbox',:s)])#>'{list,0,myRights}'
+  @> '{"mayReadItems":false,"maySubmit":true}', 'revoking read preserves submission');
+SELECT set_config('app.current_mailbox_id',:r::text,true);
+SELECT set_config('app.current_user_id',:reviewer::text,true);
+SELECT is(jmap_email_get(:r,ARRAY[:local_sealed]::bigint[])#>>'{list,0,id}',:local_sealed::text,
+  'the owner reads the personal mailbox under the application role');
+SELECT set_config('app.current_mailbox_id',:s::text,true);
 
 -- Suspend only lifecycle access while the mailbox and delegate grant remain enabled.
 RESET ROLE;

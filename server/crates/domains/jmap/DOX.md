@@ -167,9 +167,14 @@ See [Email reads, writes and recovery](methods.DOX.md#mail-command-contracts),
 `mailbox::read` runs get, query, changes and queryChanges reducers under the
 authenticated mailbox. Malformed IDs appear in `notFound`. Requested
 properties always include `id`. The owner's `myRights.maySubmit` is true.
+Send-only delegates can discover rights through `Mailbox/get`. They see
+`maySubmit` without `mayReadItems` or any message or thread counts, even
+when explicitly requested. Other mailbox reads require `read` or `full_access`.
 HTTP/1.1 responses larger than 2 KiB use chunked framing.
 
-`mailbox_set::set` calls `jmap_mailbox_set_batch` once. The wrapper owns
+`Mailbox/set` takes the mailbox lock and compares a non-null `ifInState`
+to the exact mailbox state token before calling `jmap_mailbox_set_batch`
+once. The response spans the initial and final states. The wrapper owns
 the atomic phase order and merges results from the effect-owning reducers.
 The transaction adds no operation receipt or extra
 mailbox audit. Only the verified context determines actor and database scope.

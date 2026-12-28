@@ -72,7 +72,7 @@ impl<'a> Call<'a> {
                     return self.changes(json!([]), 0);
                 }
                 let task = e.original("tasks", json!({"mailbox_id":m,"title":"Delta task"}))?;
-                self.changes(json!([generated_id(&task)?]), 1)
+                self.changes(json!([generated_id(&task)?.to_string()]), 1)
             }
             "Task/set" | "TaskList/taskSet" if self.args.get("create").is_some() => {
                 self.create_task(e)

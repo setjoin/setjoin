@@ -84,10 +84,7 @@ impl Gate {
     pub(crate) fn allows(self, grants: &[String]) -> bool {
         grants.iter().any(|grant| match self {
             Gate::Personal => false,
-            Gate::Read => matches!(
-                grant.as_str(),
-                "read" | "send_as" | "send_on_behalf" | "full_access"
-            ),
+            Gate::Read => matches!(grant.as_str(), "read" | "full_access"),
             Gate::Mutate => grant == "full_access",
             Gate::Submit => matches!(grant.as_str(), "send_as" | "send_on_behalf"),
             Gate::Collaborate => {
@@ -458,6 +455,9 @@ mod tests {
         let grants = |g: &[&str]| g.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(!Gate::Personal.allows(&grants(&["full_access"])));
         assert!(Gate::Read.allows(&grants(&["read"])));
+        assert!(Gate::Read.allows(&grants(&["full_access"])));
+        assert!(!Gate::Read.allows(&grants(&["send_as"])));
+        assert!(!Gate::Read.allows(&grants(&["send_on_behalf"])));
         assert!(!Gate::Read.allows(&grants(&["manage_calendar"])));
         assert!(Gate::Mutate.allows(&grants(&["full_access"])));
         assert!(!Gate::Mutate.allows(&grants(&["send_as"])));

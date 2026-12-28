@@ -152,7 +152,7 @@ SELECT 'hidden', jmap_task_get(:other, ARRAY[(:'made'::jsonb #>> '{created,follo
     assert!(state(&r["made"], "newState") > state(&r["made"], "oldState"));
     assert_eq!(r["own"]["state"], r["made"]["newState"]);
     assert_eq!(r["delta"]["newState"], r["own"]["state"]);
-    assert_eq!(r["delta"]["created"], json!([id.parse::<i64>().unwrap()]));
+    assert_eq!(r["delta"]["created"], json!([id]));
     assert_eq!(r["own"]["list"].as_array().unwrap().len(), 1);
     let task = &r["own"]["list"][0];
     assert_eq!(task["id"], id);
@@ -309,7 +309,7 @@ SELECT 'pending', count(*) FROM scheduled_actions WHERE mailbox_id = :mb
     }
     assert!(state(&r["cleared"], "state") > state(&r["kept"], "state"));
     assert_eq!(r["delta"]["newState"], r["cleared"]["state"]);
-    assert_eq!(r["delta"]["updated"], json!([mid.parse::<i64>().unwrap()]));
+    assert_eq!(r["delta"]["updated"], json!([mid]));
     assert!(state(&r["after"], "state") > state(&r["remaining"], "state"));
     assert_eq!(r["after"]["list"], json!([]));
     assert_eq!(r["pending"], 0);

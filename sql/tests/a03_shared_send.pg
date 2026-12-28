@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(21);
+SELECT plan(22);
 \ir _a03_shared.sql
 
 SELECT throws_ok(format('SELECT send(%s,%s,''raw'',''<bypass>'',%L,''[]'',''[]'',''[]'',''x'',NULL,NULL,NULL,NULL,1,false)',
@@ -27,6 +27,8 @@ SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('bad',:'item'::
   'invalidProperties','invalid undo interval fails before dispatch');
 
 -- One hash and message id in separate partitions cannot bridge authority.
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:s,:actor,'read',:reviewer);
 INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type)
 VALUES(repeat('b',64),'a03-attachment',1,'text/plain');
 INSERT INTO messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,received_at)
@@ -38,6 +40,9 @@ SELECT ok(NOT mail_attachment_readable(repeat('b',64),:actor,:s),'equal id in ot
 INSERT INTO message_attachments(message_id,received_at,blob_sha256,content_type,size_bytes)
 VALUES(318703,'2024-06-15',repeat('b',64),'text/plain',1);
 SELECT ok(mail_attachment_readable(repeat('b',64),:actor,:s),'live shared attachment allowed');
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor AND permission='read';
+SELECT ok(NOT mail_attachment_readable(repeat('b',64),:actor,:s),
+  'both send grants together cannot replace the revoked read grant');
 -- Prepare with the original grant, then revoke before the final handoff.
 SELECT jsonb_set(:'item','{inlineEmail,subject}','"Unsent A03"') AS pending \gset
 SELECT mail_inline_prepare(:s,:actor,:'pending') AS prepared \gset

@@ -117,8 +117,7 @@ async fn env(db: Db) -> Env {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec =
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
+    let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).expect("pool");
     let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).expect("worker pool");
     let services = Arc::new(JmapServices::new(
         worker.clone(),
@@ -739,8 +738,13 @@ async fn assert_rejected_batch(e: &Env, websocket: bool, rejection: Rejection) {
 }
 
 async fn assert_batch(e: &Env, websocket: bool, body: String, expected: Value) {
+    let actual = send_batch(e, websocket, body, expected.get("type").is_some()).await;
+    assert_eq!(actual, expected);
+}
+
+async fn send_batch(e: &Env, websocket: bool, body: String, problem: bool) -> Value {
     let token = e.token(e.a.user);
-    let actual: Value = if websocket {
+    if websocket {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
         let mut request = format!("ws://{}/jmap/ws", e.gateway)
@@ -757,7 +761,7 @@ async fn assert_batch(e: &Env, websocket: bool, body: String, expected: Value) {
         reply
     } else {
         let (status, ct, body, hit) = e.post_raw(Some(&token), &body).await;
-        let (wanted_status, wanted_type) = if expected.get("type").is_some() {
+        let (wanted_status, wanted_type) = if problem {
             (400, "application/problem+json")
         } else {
             (200, "application/json")
@@ -767,8 +771,29 @@ async fn assert_batch(e: &Env, websocket: bool, body: String, expected: Value) {
             (wanted_status, wanted_type, false)
         );
         serde_json::from_str(&body).unwrap()
-    };
-    assert_eq!(actual, expected);
+    }
+}
+
+async fn method_responses(e: &Env, websocket: bool, calls: Value) -> Vec<Value> {
+    let mut batch = json!({
+        "using": ["urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
+        "methodCalls": calls
+    });
+    if websocket {
+        batch["@type"] = json!("Request");
+        batch["id"] = json!("mail-batch");
+    }
+    let response = send_batch(e, websocket, batch.to_string(), false).await;
+    if websocket {
+        assert_eq!(response["@type"], "Response");
+        assert_eq!(response["requestId"], "mail-batch");
+    }
+    let replies = response["methodResponses"].as_array().unwrap();
+    assert_eq!(replies.len(), calls.as_array().unwrap().len(), "{response}");
+    for (reply, call) in replies.iter().zip(calls.as_array().unwrap()) {
+        assert_eq!(reply[2], call[2]);
+    }
+    replies.clone()
 }
 
 wave1_case!(
@@ -1204,6 +1229,191 @@ wave1_case!(all_mail_delegation_requires_a_live_read_grant, |e| {
     }
 });
 
+async fn mailbox_state(e: &Env, mailbox: i64) -> String {
+    e.owner
+        .query_one(
+            "SELECT jmap_mailbox_state::text FROM mailboxes WHERE id = $1",
+            &[&mailbox],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn snoozes(e: &Env, mailbox: i64) -> Vec<(i64, String)> {
+    e.owner
+        .query(
+            "SELECT (payload->>'message_id')::bigint, fire_at::text FROM scheduled_actions \
+             WHERE mailbox_id = $1 AND action_kind = 'snooze' ORDER BY id",
+            &[&mailbox],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect()
+}
+
+wave1_case!(conditional_sets_lock_and_isolate_snooze_errors, |e| {
+    let account = e.a.mailbox.to_string();
+    let ordinary = e.a.inbox_only.to_string();
+    let snoozed = e.a.two_labels.to_string();
+    let foreign = e.b.inbox_only.to_string();
+    for websocket in [false, true] {
+        let before = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
+        let other = fixture::snapshot(&e.owner, e.b.mailbox).await.unwrap();
+        let tags = mailbox_state(&e, e.a.mailbox).await;
+        let audits = e.audit_rows(e.a.mailbox).await;
+        let actions = snoozes(&e, e.a.mailbox).await;
+        let state = before.email_state.to_string();
+        let stale = format!("0{state}");
+        let seen = !before.is_read[&e.a.inbox_only];
+        let future = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)).to_string();
+        let label = format!("Conditional {websocket}");
+        let calls = json!([
+            ["Email/set", {"accountId":account,"ifInState":stale,
+                "update":{ordinary.clone():{"keywords":{"$seen":seen}}}}, "seen"],
+            ["Email/set", {"accountId":account,"ifInState":stale,
+                "create":{"draft":{"subject":"must not commit"}},
+                "update":{snoozed.clone():{"snoozeUntil":future}},"destroy":[ordinary]}, "mixed"],
+            ["Mailbox/set", {"accountId":account,"ifInState":format!("0{tags}"),
+                "create":{"x":{"name":label}}}, "mailbox"],
+            ["Identity/set", {"accountId":account,"ifInState":tags,
+                "update":{"1":{"name":"invalid"}}}, "identity"]
+        ]);
+        let rejected = method_responses(&e, websocket, calls).await;
+        for reply in &rejected[..3] {
+            assert_eq!(reply[0], "error", "{reply}");
+            assert_eq!(reply[1]["type"], "urn:ietf:params:jmap:error:stateMismatch");
+        }
+        assert_eq!(rejected[3][0], "error");
+        assert_eq!(
+            rejected[3][1]["type"],
+            "urn:ietf:params:jmap:error:invalidArguments"
+        );
+        assert_eq!(
+            fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap(),
+            before
+        );
+        assert_eq!(mailbox_state(&e, e.a.mailbox).await, tags);
+        assert_eq!(e.audit_rows(e.a.mailbox).await, audits);
+        assert_eq!(snoozes(&e, e.a.mailbox).await, actions);
+
+        let calls = json!([
+            ["Mailbox/set", {"accountId":account,"ifInState":tags,
+                "create":{"x":{"name":label}}}, "mailbox"],
+            ["Email/set", {"accountId":account,"ifInState":state,
+                "update":{ordinary.clone():{"keywords":{"$seen":seen}}}}, "seen"],
+            ["Email/set", {"accountId":account,"ifInState":state,
+                "update":{ordinary.clone():{"keywords":{"$seen":!seen}}}}, "stale-retry"]
+        ]);
+        let accepted = method_responses(&e, websocket, calls).await;
+        assert_eq!(accepted[0][0], "Mailbox/set", "{accepted:?}");
+        assert!(accepted[0][1]["created"]["x"]["id"].is_string());
+        assert_eq!(accepted[0][1]["oldState"], tags);
+        assert_ne!(accepted[0][1]["newState"], tags);
+        assert_eq!(
+            accepted[0][1]["newState"],
+            mailbox_state(&e, e.a.mailbox).await
+        );
+        assert_eq!(accepted[1][0], "Email/set", "{accepted:?}");
+        assert_eq!(accepted[1][1]["oldState"], state);
+        assert_eq!(accepted[1][1]["updated"], json!({ordinary.clone():null}));
+        assert_eq!(accepted[2][0], "error");
+        assert_eq!(
+            accepted[2][1]["type"],
+            "urn:ietf:params:jmap:error:stateMismatch"
+        );
+        let after_seen = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
+        assert_eq!(after_seen.is_read[&e.a.inbox_only], seen);
+        let current = after_seen.email_state.to_string();
+        assert_eq!(accepted[1][1]["newState"], current);
+        assert_eq!(e.audit_rows(e.a.mailbox).await, audits + 1);
+
+        let calls = json!([["Email/set", {
+            "accountId":account,"ifInState":current,
+            "update":{
+                snoozed.clone():{"snoozeUntil":future},
+                ordinary.clone():{"snoozeUntil":"2001-01-01T00:00:00Z"},
+                foreign.clone():{"snoozeUntil":future}
+            }
+        }, "snooze"]]);
+        let replies = method_responses(&e, websocket, calls).await;
+        assert_eq!(replies[0][0], "Email/set", "{replies:?}");
+        let result = &replies[0][1];
+        assert_eq!(result["oldState"], current);
+        assert_eq!(result["updated"], json!({snoozed.clone():null}));
+        assert_eq!(result["notUpdated"][&ordinary]["type"], "invalidArguments");
+        assert_eq!(result["notUpdated"][&foreign]["type"], "notFound");
+        let after = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
+        assert_eq!(after.email_state, after_seen.email_state + 1);
+        assert_eq!(result["newState"], after.email_state.to_string());
+        assert_eq!(e.audit_rows(e.a.mailbox).await, audits + 2);
+        let scheduled = snoozes(&e, e.a.mailbox).await;
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled[0].0, e.a.two_labels);
+        assert_eq!(
+            fixture::snapshot(&e.owner, e.b.mailbox).await.unwrap(),
+            other
+        );
+    }
+});
+
+wave1_case!(send_only_mail_read_boundaries_on_both_transports, |e| {
+    let mb = e.b.mailbox.to_string();
+    let id = e.b.inbox_only.to_string();
+    let inbox = e.b.inbox.to_string();
+    let calls = json!([
+        ["Mailbox/get", {"accountId":mb,"ids":[inbox],"properties":[
+            "myRights","totalEmails","unreadEmails","totalThreads","unreadThreads"
+        ]}, "rights"],
+        ["EmailSubmission/get", {"accountId":mb,"ids":[]}, "submissions"],
+        ["EmailSubmission/query", {"accountId":mb}, "submission-ids"],
+        ["Email/get", {"accountId":mb,"ids":[id]}, "email"],
+        ["Email/query", {"accountId":mb,"filter":{"inMailbox":inbox}}, "inbox"],
+        ["Email/query", {"accountId":mb}, "query"],
+        ["Email/changes", {"accountId":mb,"sinceState":"0"}, "delta"],
+        ["Email/deletedQuery", {"accountId":mb}, "deleted"],
+        ["Thread/get", {"accountId":mb}, "threads"],
+        ["Thread/changes", {"accountId":mb,"sinceState":"0"}, "thread-delta"],
+        ["SearchSnippet/get", {"accountId":mb,"emailIds":[id],"filter":{"text":"test"}}, "text"],
+        ["Mailbox/query", {"accountId":mb}, "tags"],
+        ["Mailbox/changes", {"accountId":mb,"sinceState":"0"}, "tag-delta"]
+    ]);
+    for websocket in [false, true] {
+        for permission in ["send_as", "send_on_behalf"] {
+            e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+            let before = e.audit_rows(e.b.mailbox).await;
+            let replies = method_responses(&e, websocket, calls.clone()).await;
+            assert_eq!(replies[0][0], "Mailbox/get", "{replies:?}");
+            let item = &replies[0][1]["list"][0];
+            assert_eq!(item["id"], inbox);
+            assert_eq!(item["myRights"]["maySubmit"], true);
+            assert_eq!(item["myRights"]["mayReadItems"], false);
+            assert_eq!(item.as_object().unwrap().len(), 2, "{item}");
+            assert_eq!(replies[1][0], "EmailSubmission/get");
+            assert_eq!(replies[2][0], "EmailSubmission/query");
+            for reply in &replies[3..] {
+                assert_eq!(reply[0], "error", "{permission} {reply}");
+                assert_eq!(reply[1]["type"], "urn:ietf:params:jmap:error:forbidden");
+                for field in ["list", "ids", "state", "newState", "queryState"] {
+                    assert!(reply[1].get(field).is_none(), "{reply}");
+                }
+            }
+            assert_eq!(e.audit_rows(e.b.mailbox).await, before);
+            e.revoke(e.b.mailbox, e.a.user).await;
+            let revoked = method_responses(&e, websocket, json!([calls[0], calls[1]])).await;
+            for reply in revoked {
+                assert_eq!(reply[0], "error");
+                assert_eq!(
+                    reply[1]["type"],
+                    "urn:ietf:params:jmap:error:accountNotFound"
+                );
+            }
+        }
+    }
+});
+
 wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
     let delegate_token = e.token(e.a.user);
     let target_mb = e.b.mailbox.to_string();
@@ -1584,13 +1794,14 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
 
     // 1. Both personal uploads succeed. The foreign-only attachment is forbidden.
     let audit0 = e.audit_rows(e.a.mailbox).await;
+    let initial = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
     let create_req = json!({
         "using": ["urn:ietf:params:jmap:mail"],
         "methodCalls": [[
             "Email/set",
             {
                 "accountId": mb,
-                "ifInState": "0",
+                "ifInState": initial.email_state.to_string(),
                 "create": {
                     "c_own": {
                         "mailboxIds": { inbox_tag.clone(): true },
@@ -1620,6 +1831,7 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     assert_eq!((status, hit), (200, false));
     let doc: Value = serde_json::from_str(&body).unwrap();
     let res = &doc["methodResponses"][0][1];
+    assert_eq!(res["oldState"], initial.email_state.to_string());
     assert!(res["created"]["c_own"]["id"].as_str().is_some(), "{doc}");
     assert_eq!(res["notCreated"]["c_foreign"]["type"], "forbidden", "{doc}");
     assert!(doc["createdIds"]["c_own"].is_string(), "{doc}");

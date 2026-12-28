@@ -1,0 +1,39 @@
+BEGIN;
+SELECT plan(5);
+SELECT mk_account('entitypages') AS mb \gset
+
+INSERT INTO jmap_entity_state(mailbox_id,datatype,seq) VALUES (:mb,'Task',5);
+INSERT INTO jmap_changes_journal(mailbox_id,datatype,state_seq,entity_id,op) VALUES
+  (:mb,'Task',1,9007199254740993,'created'),
+  (:mb,'Task',1,20,'updated'),
+  (:mb,'Task',2,20,'updated'),
+  (:mb,'Task',3,9007199254740993,'updated'),
+  (:mb,'Task',3,21,'destroyed'),
+  (:mb,'Task',4,22,'created'),
+  (:mb,'Task',5,22,'destroyed'),
+  (:mb,'ContactCard',2,23,'created');
+
+-- The first state group exceeds the cap. State 2 repeats an admitted ID.
+SELECT jmap_entity_changes(:mb,'Task','0',1) AS first_page \gset
+SELECT is(:'first_page'::jsonb - 'accountId',
+  '{"oldState":"0","newState":"2","hasMoreChanges":true,
+    "created":["9007199254740993"],"updated":["20"],"destroyed":[]}'::jsonb,
+  'page before collapse preserves the creation and the whole first group');
+SELECT jmap_entity_changes(:mb,'Task',:'first_page'::jsonb->>'newState',1) AS second_page \gset
+SELECT is(:'second_page'::jsonb - 'accountId',
+  '{"oldState":"2","newState":"3","hasMoreChanges":true,
+    "created":[],"updated":["9007199254740993"],"destroyed":["21"]}'::jsonb,
+  'resuming returns the later update and destruction as decimal strings');
+SELECT is(jmap_entity_changes(:mb,'Task',:'second_page'::jsonb->>'newState',1) - 'accountId',
+  '{"oldState":"3","newState":"5","hasMoreChanges":false,
+    "created":[],"updated":[],"destroyed":[]}'::jsonb,
+  'a creation and destruction on the same page cancel and advance the cursor');
+SELECT is(jmap_entity_changes(:mb,'Task','0') - 'accountId',
+  '{"oldState":"0","newState":"5","hasMoreChanges":false,
+    "created":["9007199254740993"],"updated":["20"],"destroyed":["21"]}'::jsonb,
+  'an unlimited page collapses the entire datatype history');
+SELECT is(jmap_entity_changes(:mb,'Task','0',2), :'first_page'::jsonb,
+  'two IDs sharing a state consume two slots before the next group');
+
+SELECT * FROM finish();
+ROLLBACK;

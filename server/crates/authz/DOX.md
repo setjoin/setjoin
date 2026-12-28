@@ -143,6 +143,11 @@ Live mailbox minting checks enablement and lifecycle for the selected mailbox. S
   `send_as` or `send_on_behalf`. Only owners and `send_as` delegates can obtain
   a `SendAsCapability` from `require_send_as()`. `FullAccess` alone grants
   read, mutation and calendar access without either send proof.
+  General `ReadCapability` requires ownership, `read` or `full_access`.
+  `SubmitCapability::metadata_read` admits only the exact registered SQL
+  for Mailbox/get and EmailSubmission/get or query. The factory rejects raw
+  SQL, interactive transactions, audited Email reads and decrypt audit with
+  this restricted capability.
   `require_collaborate()` issues a distinct `CollaborateCapability` to owners
   and delegates with `full_access`, `send_as` or `send_on_behalf` for shared
   drafts and `mail_work`. Neither collaboration nor submission satisfies
@@ -394,13 +399,14 @@ and evaluator semantics are otherwise unchanged.
 
 `mailbox::can_read` accepts a verified `MailboxAuthContext` and a target mailbox
 selector. The primary account passes directly; other accounts require a live
-read/send_as/send_on_behalf/full_access grant. manage_calendar alone denies mail.
+read or full_access grant. Submission and calendar permissions alone deny content.
 Its one SELECT carries authenticated user ownership and uses `read_user_scoped`
 for FORCE-RLS `mailbox_delegates`, with no pooled role change or cached grant.
-F16 narrow attachments and JMAP HTTP account admission share this gate. Their
-object reads still constrain rows to the authenticated actor or the freshly
-admitted exact delegated mailbox. An unrelated account selector does not remove
-the own-attachments fallback. No write, audit, state bump or notification occurs.
+F16 uses this gate before its worker verifies the selected attachment.
+JMAP download uses the same live grant and exact mailbox through
+`mail_attachment_readable`. An identical attachment in a personal mailbox
+cannot restore a revoked delegated read. No write, audit, state bump or
+notification occurs.
 The attachment HTTP tests check all grant levels, cross-user/selector denial,
 revocation between reads, range and 304, using the app request credential.
 

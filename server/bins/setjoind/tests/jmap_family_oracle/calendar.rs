@@ -44,7 +44,7 @@ impl<'a> Call<'a> {
                         "mayUpdatePrivate":true,"mayRSVP":true,"mayDelete":false}
                 }]}))
             }
-            "Calendar/changes" => self.changes(json!([id]), 2),
+            "Calendar/changes" => self.changes(json!([id.to_string()]), 2),
             "Calendar/set" => {
                 let Some(update) = self.args.get("update") else {
                     return self.ok(Value::Null);

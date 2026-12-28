@@ -127,7 +127,7 @@ SELECT ok(EXISTS (SELECT 1 FROM push_intents WHERE mailbox_id = 970511 AND messa
 SELECT is((SELECT array_agg(j.op ORDER BY j.state_seq) FROM jmap_changes_journal j
             WHERE j.mailbox_id = 970511 AND j.entity_id = :delivered AND j.datatype = 'email'),
           ARRAY['updated','created']::text[], 'delivery adds its created change after the rule updated the tags');
-SELECT ok((jmap_email_changes(970511, :'pre_delivery')->'created') @> jsonb_build_array(:delivered::bigint),
+SELECT ok((jmap_email_changes(970511, :'pre_delivery')->'created') @> jsonb_build_array(:delivered::text),
           'Email/changes reports the newly delivered archived message as created');
 SELECT deliver('other-raw', '<other@rule-archive.test>', 'post@rule-archive.test', 'Post',
     'alice@rule-archive.test', '[]', '[]', '[]', 'Different', NULL, NULL, 'body', NULL,

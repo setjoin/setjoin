@@ -5,9 +5,9 @@ use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
 use crate::sql;
 
-/// Check whether `user` has read access to `account` (own primary mailbox or
-/// any mail delegate grant on `account`).
-pub async fn account_read(
+/// Admit an actor-owned upload for this mailbox. Submission-only grants
+/// permit staging new content but never reading existing attachments.
+pub(crate) async fn upload_allowed(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
     primary_mailbox: Option<i64>,
@@ -21,7 +21,7 @@ pub async fn account_read(
     }
     let uid = user.user().get();
     let rows = tx_factory
-        .run_user_read_contract(user, &sql::HTTP_BLOB_ACCOUNT_READ, &[&account, &uid])
+        .run_user_read_contract(user, &sql::HTTP_BLOB_UPLOAD_ALLOWED, &[&account, &uid])
         .await?;
     Ok(rows
         .first()

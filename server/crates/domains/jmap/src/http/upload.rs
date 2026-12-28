@@ -45,7 +45,7 @@ impl JmapCommands {
             },
         };
         let primary_mailbox = auth.mailbox_optional().map(|m| m.get());
-        if !crate::http_blob::account_read(tx, &user, primary_mailbox, account_id)
+        if !crate::http_blob::upload_allowed(tx, &user, primary_mailbox, account_id)
             .await
             .unwrap_or(false)
         {
