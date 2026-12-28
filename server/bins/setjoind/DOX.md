@@ -30,6 +30,15 @@
 
 ## Exchange HTTP
 
+The library-only [Exchange service wiring](src/exchange_service_wiring.rs)
+validates one gated boot snapshot and the production HTTPS, authority, backend
+and policy bindings. It mounts no routes. Dispatch checks the selected protocol
+and a fresh grant for EWS, ActiveSync and OAB. MAPI store and ICS checks require
+`mapi_http`. Only unavailable NSPI can use a separately qualified `oab` fallback
+with host-supplied UTC time. The host still authorizes each operation and
+rechecks access before delivery. Run the `exchange_service_wiring` filter in
+the library and [exchange_protocol_mount](tests/exchange_protocol_mount.rs) tests.
+
 On HTTP startup, `SETJOIN_EXCHANGE_PROTOCOLS` overrides `RuntimeOptions.exchange_protocols`.
 Leave it unset for the all-off default. Use a comma-separated subset of
 `autodiscover`, `ews`, `eas`, `mapi_http` and `oab`.

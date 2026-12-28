@@ -49,6 +49,7 @@ pub mod cert_monitor;
 pub mod exchange_protocols_admin_http;
 pub mod exchange_runtime_boot;
 pub mod exchange_service_host;
+pub mod exchange_service_wiring;
 pub mod http_limits;
 pub mod imap_runtime;
 pub mod jmap_admission_hook;
