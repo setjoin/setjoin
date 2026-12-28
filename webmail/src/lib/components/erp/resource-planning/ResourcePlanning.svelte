@@ -3,16 +3,29 @@
 <script lang="ts">
 	import { Button, Card, Input, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
-	import { validateAllocation, validResources, type Allocation, type Schedule } from './capacity';
+	import {
+		validateAllocation, validResources, visibleResources, type Allocation, type Schedule
+	} from './capacity';
 	import { copy } from './copy';
 
 	let {
 		enabled = false,
+		companyId,
+		identityKey,
+		capabilityKey,
+		scopeKey,
+		revokedResourceIds = [],
 		schedule = { resources: [], allocations: [] },
 		onallocate
 	}: {
 		enabled?: boolean;
-		/** Replace the entire snapshot on a company change or refresh. */
+		/** Host-provided reset keys for the active session, grants and planning scope. */
+		companyId?: string;
+		identityKey?: string;
+		capabilityKey?: string;
+		scopeKey?: string;
+		/** Live revocations can arrive before the next immutable schedule. */
+		revokedResourceIds?: readonly string[];
 		schedule?: Schedule;
 		/** Local preview notification only. No identity fields or persistence. */
 		onallocate?: (proposal: Allocation) => void;
@@ -27,17 +40,27 @@
 	});
 	const text = $derived(view.text);
 
-	function createDraft(snapshot?: Schedule) {
-		const fields = $state({
-			resourceId: snapshot?.resources[0]?.id ?? '',
+	const resources = $derived(enabled === true ? visibleResources(schedule.resources, revokedResourceIds) : []);
+
+	function createDraft() {
+		return {
+			resourceId: resources[0]?.id ?? '',
 			start: '', end: '', units: '1', added: false,
 			proposals: [] as Allocation[]
-		});
-		return fields;
+		};
 	}
 
-	const draft = $derived(createDraft(enabled === true ? schedule : undefined));
-	const options = $derived(schedule.resources.map((item) => ({
+	let draft = $state(createDraft());
+	$effect.pre(() => {
+		// These keys can change independently of the enabled flag, snapshot and revocations.
+		void companyId;
+		void identityKey;
+		void capabilityKey;
+		void scopeKey;
+		draft = createDraft();
+	});
+
+	const options = $derived(resources.map((item) => ({
 		value: item.id,
 		label: `${item.name} · ${text.capacity} ${item.capacity}`
 	})));
@@ -46,10 +69,11 @@
 		resourceId: draft.resourceId,
 		startUtc: `${draft.start}Z`,
 		endUtc: `${draft.end}Z`,
-		units: Number(draft.units)
+		// Check the original digits before Number can round a fraction to an integer.
+		units: /^\d+$/.test(draft.units) ? Number(draft.units) : NaN
 	});
 	const check = $derived(validateAllocation({
-		resources: schedule.resources,
+		resources,
 		allocations: [...schedule.allocations, ...draft.proposals]
 	}, request));
 
@@ -87,11 +111,14 @@
 {#if enabled === true}
 	<section lang={$locale} aria-label={text.title}>
 		<Card title={text.title}>
+			{#if resources.length < schedule.resources.length}
+				<p role="status">{text.revoked}</p>
+			{/if}
 			{#if !schedule.resources.length}
 				<p role="status">{text.empty}</p>
-			{:else if !validResources(schedule.resources)}
+			{:else if !validResources(resources)}
 				<p role="status">{text.invalidSchedule}</p>
-			{:else}
+			{:else if resources.length}
 				<form aria-label={text.add} onsubmit={add} oninput={() => { draft.added = false; }}
 					onchange={() => { draft.added = false; }} novalidate>
 					<p class="note">{text.preview}</p>
@@ -121,11 +148,14 @@
 					<h3>{text.list}</h3>
 					<ul>
 						{#each draft.proposals as proposal (proposal)}
-							<li>
-								<strong>{schedule.resources.find((item) => item.id === proposal.resourceId)?.name}</strong>
-								<span>{text.units} · {proposal.units}</span>
-								<span>{view.time.formatRange(Date.parse(proposal.startUtc), Date.parse(proposal.endUtc))} UTC</span>
-							</li>
+							{@const resource = resources.find((item) => item.id === proposal.resourceId)}
+							{#if resource}
+								<li>
+									<strong>{resource.name}</strong>
+									<span>{text.units} · {proposal.units}</span>
+									<span>{view.time.formatRange(Date.parse(proposal.startUtc), Date.parse(proposal.endUtc))} UTC</span>
+								</li>
+							{/if}
 						{/each}
 					</ul>
 				{/if}

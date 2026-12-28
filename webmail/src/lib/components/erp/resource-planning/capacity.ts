@@ -1,7 +1,13 @@
 export interface Resource {
 	readonly id: string;
+	readonly revoked?: false;
 	readonly name: string;
 	readonly capacity: number;
+}
+
+export interface RevokedResource {
+	readonly id: string;
+	readonly revoked: true;
 }
 
 export interface Allocation {
@@ -13,8 +19,17 @@ export interface Allocation {
 
 /** Immutable snapshot for one active CompanyTx. Only the server can authorize or commit bookings. */
 export interface Schedule {
-	readonly resources: readonly Resource[];
+	readonly resources: readonly (Resource | RevokedResource)[];
 	readonly allocations: readonly Allocation[];
+}
+
+/** A revocation overrides every stale copy of the same resource in the snapshot. */
+export function visibleResources(resources: Schedule['resources'], revokedResourceIds: readonly string[] = []) {
+	const revoked = new Set(revokedResourceIds);
+	for (const item of resources) {
+		if (item.revoked) revoked.add(item.id);
+	}
+	return resources.filter((item): item is Resource => !item.revoked && !revoked.has(item.id));
 }
 
 export type CapacityCheck =
@@ -46,8 +61,9 @@ export function validResources(resources: readonly Resource[]): boolean {
 
 /** Minimum free units across [start, end). Capacity one makes the resource exclusive. */
 export function validateAllocation(schedule: Schedule, request: Allocation): CapacityCheck {
-	if (!validResources(schedule.resources)) return { kind: 'invalidSchedule' };
-	const resource = schedule.resources.find((item) => item.id === request.resourceId);
+	const resources = visibleResources(schedule.resources);
+	if (!validResources(resources)) return { kind: 'invalidSchedule' };
+	const resource = resources.find((item) => item.id === request.resourceId);
 	if (!resource) return { kind: 'unknownResource' };
 	if (!positiveInteger(request.units)) return { kind: 'invalidUnits' };
 	const start = instant(request.startUtc);

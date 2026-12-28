@@ -42,6 +42,26 @@ async function interval(from = start, until = end) {
 	await input(screen.getByLabelText('End (UTC)'), until);
 }
 
+async function preparePreview() {
+	await fireEvent.change(select(), { target: { value: 'pool' } });
+	await input(units(), '2');
+	await interval();
+	await fireEvent.click(add());
+	expect(screen.getByRole('listitem')).toHaveTextContent('Workstations');
+	await interval('2028-03-01T01:00', '2028-03-01T01:30');
+	expect(add()).toBeEnabled();
+}
+
+function expectReset() {
+	expect(screen.queryByRole('list')).toBeNull();
+	expect(select()).toHaveValue('room');
+	expect(units()).toHaveValue(1);
+	expect(screen.getByLabelText('Start (UTC)')).toHaveValue('');
+	expect(screen.getByLabelText('End (UTC)')).toHaveValue('');
+	expect(screen.getByText(/Please enter the start and end times/)).toBeVisible();
+	expect(add()).toBeDisabled();
+}
+
 describe('ResourcePlanning', () => {
 	it('renders nothing by default, including when a schedule is present', () => {
 		const { container } = render(ResourcePlanning, { schedule });
@@ -81,6 +101,22 @@ describe('ResourcePlanning', () => {
 		expect(status).toHaveTextContent('positive whole number');
 		expect(add()).toBeDisabled();
 	});
+
+	it.each(['1.0000000000000001', '0.99999999999999999', '1e0', '9007199254740992'])(
+		'rejects %s units before a direct submit can add a proposal', async (value) => {
+			const onallocate = vi.fn();
+			render(ResourcePlanning, { enabled: true, schedule, onallocate });
+			await interval('2028-03-01T01:00', '2028-03-01T01:30');
+			expect(add()).toBeEnabled();
+			await input(units(), value);
+			expect(units()).toHaveAttribute('aria-invalid', 'true');
+			expect(screen.getByRole('status')).toHaveTextContent('positive whole number');
+			expect(add()).toBeDisabled();
+			await fireEvent.submit(screen.getByRole('form'));
+			expect(screen.queryByRole('list')).toBeNull();
+			expect(onallocate).not.toHaveBeenCalled();
+		}
+	);
 
 	it('emits the chosen allocation once and counts local proposals until cleared', async () => {
 		const onallocate = vi.fn<(proposal: Allocation) => void>();
@@ -137,6 +173,63 @@ describe('ResourcePlanning', () => {
 		expect(status).toHaveTextContent('Bitte ändern Sie');
 		expect(screen.getByLabelText('Ende (UTC)')).toHaveValue(end);
 		expect(screen.getByRole('button', { name: 'Zur Vorschau hinzufügen' })).toBeDisabled();
+	});
+
+	it.each([
+		{ companyId: 'company-b' },
+		{ identityKey: 'user-b' },
+		{ capabilityKey: 'grants-b' },
+		{ scopeKey: 'team-b' }
+	])('resets the same schedule when only %o changes', async (change) => {
+		const onallocate = vi.fn();
+		const { rerender } = render(ResourcePlanning, {
+			enabled: true, schedule, onallocate,
+			companyId: 'company-a', identityKey: 'user-a', capabilityKey: 'grants-a', scopeKey: 'team-a'
+		});
+		await preparePreview();
+		await rerender(change);
+		expectReset();
+		await fireEvent.submit(screen.getByRole('form'));
+		expect(onallocate).toHaveBeenCalledTimes(1);
+	});
+
+	it('redacts live revocations and resets the preview without replacing the schedule', async () => {
+		const onallocate = vi.fn();
+		const { container, rerender } = render(ResourcePlanning, { enabled: true, schedule, onallocate });
+		await preparePreview();
+		await rerender({ revokedResourceIds: ['pool'] });
+		expectReset();
+		expect(screen.getByText('Resource access revoked.')).toBeVisible();
+		expect(screen.getAllByRole('option')).toHaveLength(1);
+		expect(container.innerHTML).not.toMatch(/pool|Workstations|Capacity 4|2028/);
+		await fireEvent.submit(screen.getByRole('form'));
+		expect(onallocate).toHaveBeenCalledTimes(1);
+
+		await interval();
+		expect(screen.getByText(/Capacity exceeded/)).toHaveTextContent('00:15 UTC');
+		await rerender({ revokedResourceIds: ['pool', 'room'] });
+		expect(screen.queryByRole('form')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Resource access revoked.');
+		expect(container.innerHTML).not.toMatch(/pool|Workstations|room|Studio|Capacity|00:15|2028/);
+		await rerender({ revokedResourceIds: [] });
+		expect(screen.queryByText('Resource access revoked.')).toBeNull();
+		expectReset();
+	});
+
+	it('lets an opaque snapshot tombstone override stale metadata for the same ID', async () => {
+		const { container } = render(ResourcePlanning, {
+			enabled: true,
+			schedule: {
+				resources: [...schedule.resources, { id: 'room', revoked: true }],
+				allocations: schedule.allocations
+			}
+		});
+		expect(screen.getByText('Resource access revoked.')).toBeVisible();
+		expect(container.innerHTML).not.toMatch(/room|Studio|Capacity 1/);
+		expect(select()).toHaveValue('pool');
+		await interval();
+		expect(add()).toBeEnabled();
+		expect(screen.getByText(/2 units are available/)).toBeVisible();
 	});
 
 	it('drops proposals and draft values on snapshot replacement or disable', async () => {

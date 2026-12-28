@@ -78,6 +78,16 @@ describe('validateAllocation', () => {
 		expect(check([invalid]).kind).toBe('invalidSchedule');
 	});
 
+	it('treats a revoked ID as absent even with stale resource and booking details', () => {
+		const snapshot = {
+			resources: [room, pool, { id: room.id, revoked: true } as const],
+			allocations: [request]
+		};
+		expect(validateAllocation(snapshot, request)).toEqual({ kind: 'unknownResource' });
+		expect(validateAllocation(snapshot, { ...request, resourceId: pool.id }))
+			.toEqual({ kind: 'available', available: pool.capacity });
+	});
+
 	it('rejects absent or ambiguous resources', () => {
 		expect(check([], { ...request, resourceId: 'missing' }).kind).toBe('unknownResource');
 		expect(validateAllocation({ resources: [room, room], allocations: [] }, request).kind)
