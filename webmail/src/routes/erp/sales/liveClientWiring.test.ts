@@ -59,6 +59,61 @@ describe('Sales live confirmation', () => {
 		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
 	});
 
+	it('ignores inherited opt-in and never invokes flag or payload getters while off', async () => {
+		const { enabled, ...fields } = liveSales();
+		const read = vi.fn(() => { throw new Error('Unexpected getter'); });
+		const inherited = { ...fields };
+		Object.setPrototypeOf(inherited, { enabled });
+		const { container, rerender } = render(Page, { props: { data: inherited } });
+		expectEmpty(container);
+
+		const prototype = {};
+		for (const key of ['enabled', 'liveClient', 'snapshot', 'activeCompanyId', 'revoked', 'salesOrder']) {
+			Object.defineProperty(prototype, key, { get: read });
+		}
+		const getters = { liveClient: fields.liveClient };
+		Object.setPrototypeOf(getters, prototype);
+		await rerender({ data: getters });
+		expectEmpty(container);
+		const disabled = { enabled: false };
+		Object.setPrototypeOf(disabled, prototype);
+		await rerender({ data: disabled });
+		expectEmpty(container);
+		await rerender({ data: Object.defineProperty({ ...fields }, 'enabled', { get: read }) });
+		expectEmpty(container);
+		expect(read).not.toHaveBeenCalled();
+		expect(fields.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
+	});
+
+	it('isolates inherited clients, snapshots and nested scope even with an own opt-in', async () => {
+		const data = liveSales();
+		const read = vi.fn(() => { throw new Error('Unexpected getter'); });
+		const prototype = { liveClient: data.liveClient };
+		for (const key of ['snapshot', 'activeCompanyId', 'revoked']) {
+			Object.defineProperty(prototype, key, { get: read });
+		}
+		const local = { enabled: true, salesOrder: data.salesOrder };
+		Object.setPrototypeOf(local, prototype);
+		const { container, rerender } = render(Page, { props: { data: local } });
+		await fireEvent.click(confirmation().getByRole('button', { name: 'Check order' }));
+		expect(confirmation().getByRole('status')).toHaveTextContent('No changes were saved.');
+
+		const withGetter = { enabled: true, snapshot: { salesOrder: data.salesOrder } };
+		Object.setPrototypeOf(withGetter, Object.defineProperty({}, 'liveClient', { get: read }));
+		await rerender({ data: withGetter });
+		expect(confirmation().getByRole('button', { name: 'Check order' })).toBeVisible();
+
+		const pipeline = {};
+		Object.setPrototypeOf(pipeline, Object.defineProperty({}, 'scope', { get: read }));
+		const salesOrder = { order: data.salesOrder.order, fulfillment: data.salesOrder.fulfillment };
+		Object.setPrototypeOf(salesOrder, Object.defineProperty({}, 'access', { get: read }));
+		await rerender({ data: { ...data, snapshot: { pipeline, salesOrder } } });
+		expect(confirmation().queryByRole('button')).toBeNull();
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(read).not.toHaveBeenCalled();
+		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
+	});
+
 	it('sends only the trade fields on submit, guards duplicates and reuses the key on retry', async () => {
 		const data = liveSales();
 		const send = data.liveClient.salesOrderConfirm;
@@ -136,6 +191,35 @@ describe('Sales live confirmation', () => {
 		expect(await confirmation().findByText('Confirmation requested.')).toBeVisible();
 	});
 
+	it('withdraws a retained live order and fences late success when company scope disappears', async () => {
+		const data = liveSales();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.salesOrderConfirm.mockReturnValueOnce(pending.promise);
+		const { container, rerender } = render(Page, { props: { data } });
+		await submit();
+		const [, options] = send.mock.calls[0];
+		expect(options.stillCurrent()).toBe(true);
+		await rerender({ data: { ...data, activeCompanyId: undefined } });
+		expect(options.signal?.aborted).toBe(true);
+		expect(options.stillCurrent()).toBe(false);
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(confirmation().queryByRole('button')).toBeNull();
+
+		const { activeCompanyId, ...missing } = data;
+		Object.setPrototypeOf(missing, { activeCompanyId });
+		await rerender({ data: missing });
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(confirmation().queryByRole('button')).toBeNull();
+		await rerender({ data });
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(options.stillCurrent()).toBe(false);
+		expect(confirmation().getByRole('status')).toHaveTextContent('All lines cover their cost');
+		expect(confirmation().getByRole('button')).toBeEnabled();
+		expect(send).toHaveBeenCalledTimes(1);
+	});
+
 	it('discards a late denial even when the same company grant is restored', async () => {
 		const data = liveSales();
 		const pending = Promise.withResolvers<void>();
@@ -157,14 +241,33 @@ describe('Sales live confirmation', () => {
 		expect(confirmation().getByRole('button')).toBeEnabled();
 	});
 
-	it('hides the order after a current permission denial', async () => {
+	it.each([401, 403])('keeps a %i denial across client replacements until a fresh grant', async status => {
 		const data = liveSales();
-		data.liveClient.salesOrderConfirm.mockRejectedValueOnce(new TradeError({ status: 403 }));
-		const { container } = render(Page, { props: { data } });
+		const send = data.liveClient.salesOrderConfirm.mockRejectedValueOnce(new TradeError({ status }));
+		const { container, rerender } = render(Page, { props: { data } });
 		await submit();
 		expect(await confirmation().findByText(/unavailable/)).toBeVisible();
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(send.mock.calls[0][1].stillCurrent()).toBe(false);
 		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
 		expect(confirmation().queryByRole('button')).toBeNull();
+
+		const { liveClient } = liveSales();
+		await rerender({ data: { ...data, liveClient } });
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(confirmation().queryByRole('button')).toBeNull();
+		const changed = liveSales('21', '42');
+		await rerender({ data: { ...changed, liveClient } });
+		expect(confirmation().getByRole('status')).toHaveTextContent(/unavailable/);
+		expect(confirmation().queryByRole('button')).toBeNull();
+		expect(liveClient.salesOrderConfirm).not.toHaveBeenCalled();
+
+		const access = { ...data.salesOrder.access, sessionGeneration: data.salesOrder.access.sessionGeneration + 1 };
+		liveClient.salesOrderConfirm.mockResolvedValueOnce(undefined);
+		await rerender({ data: { ...data, liveClient, salesOrder: { ...data.salesOrder, access } } });
+		await submit();
+		expect(liveClient.salesOrderConfirm).toHaveBeenCalledTimes(1);
+		expect(await confirmation().findByText('Confirmation requested.')).toBeVisible();
 	});
 
 	it('keeps snapshot checks local without a client and respects explicit withdrawal', async () => {
