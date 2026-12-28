@@ -1,19 +1,170 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { V030RequestError, type V030Session, type v030CompanyTx } from '$lib/api/erp/v030CompanyTx';
+	import { copy } from '$lib/components/erp/shell-gate/copy';
 	import ErpShellGate from '$lib/components/erp/shell-gate/ErpShellGate.svelte';
-	import type { ErpShellSnapshot } from '$lib/components/erp/shell-gate/shellGate';
+	import { validateErpShell, type ErpShellSnapshot } from '$lib/components/erp/shell-gate/shellGate';
+	import { Button } from '$lib/components/ui';
+	import { locale, t } from '$lib/i18n';
+
+	// Forward the originating V030 session's signal and abort it on revocation.
+	// The reducer methods alone cannot withdraw an already displayed preview.
+	type LiveClient = Pick<ReturnType<typeof v030CompanyTx>, 'companyTxEnter' | 'currentCompanyRoles'>
+		& Required<Pick<V030Session, 'signal'>>
+		& Partial<Pick<V030Session, 'stillCurrent'>>;
+
+	type LiveState =
+		| { status: 'loading' | 'error' | 'stale' | 'denied' }
+		| { status: 'ready'; snapshot?: ErpShellSnapshot };
 
 	interface Props {
 		data?: {
 			enabled?: unknown;
+			// In live mode omission requests roles only. Null withdraws the preview.
 			snapshot?: ErpShellSnapshot | null;
+			liveClient?: LiveClient;
 		};
 	}
 
-	let { data = { enabled: false } }: Props = $props();
+	function ownData<T extends object, K extends keyof T>(source: T, key: K): T[K] | undefined {
+		const desc = Object.getOwnPropertyDescriptor(source, key);
+		return desc && Object.hasOwn(desc, 'value') ? desc.value : undefined;
+	}
+
+	// Copy only the fields used by the gate so a later role check cannot invoke a getter.
+	function ownFields<T extends object, K extends keyof T>(source: T | undefined, ...keys: K[]) {
+		if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+		const fields: Pick<T, K> = Object.create(null);
+		for (const key of keys) {
+			const value = ownData(source, key);
+			if (value === undefined) return null;
+			fields[key] = value;
+		}
+		return fields;
+	}
+
+	function ownSnapshot(snapshot: ErpShellSnapshot): ErpShellSnapshot | null {
+		if (ownData(snapshot, 'enabled') !== true) return null;
+		const scope = ['tenantId', 'companyId', 'subjectId'] as const;
+		const session = ownFields(ownData(snapshot, 'session'), ...scope, 'companyName', 'guest');
+		const asOf = ownData(snapshot, 'asOf');
+		const rows = ownData(snapshot, 'bindings');
+		if (!session || asOf === undefined || !Array.isArray(rows)) return null;
+		type Binding = ErpShellSnapshot['bindings'][number];
+		const bindings: Binding[] = [];
+		for (let i = 0; i < rows.length; i++) {
+			const binding: Binding | undefined = ownData(rows, i);
+			const row = ownFields(binding, ...scope, 'role', 'active');
+			if (row) bindings.push(row);
+		}
+		return { enabled: true, session, asOf, bindings };
+	}
+
+	let { data }: Props = $props();
+	const input = $derived.by(() => {
+		if (!data || ownData(data, 'enabled') !== true) return null;
+		const client = ownData(data, 'liveClient');
+		const snapshot = ownData(data, 'snapshot');
+		// An inherited field or accessor must not select a different preview mode.
+		if (('liveClient' in data && !client) || ('snapshot' in data && snapshot === undefined)) return null;
+		return { client, snapshot: snapshot == null ? snapshot : ownSnapshot(snapshot) };
+	});
+	let live = $state.raw<LiveState>({ status: 'loading' });
+	let retry = $state(0);
+	const noPreview = {
+		en: 'Company roles loaded. Company details are required for the preview.',
+		zh: '已加载公司角色。预览需要公司信息。',
+		de: 'Firmenrollen geladen. Für die Vorschau sind Firmendaten erforderlich.'
+	};
+
+	async function load(client: LiveClient, snapshot?: ErpShellSnapshot | null): Promise<LiveState> {
+		if (snapshot === null || (snapshot && validateErpShell(snapshot).state !== 'ready')) {
+			return { status: 'stale' };
+		}
+		try {
+			if (!snapshot) {
+				const currentCompanyRoles = ownData(client, 'currentCompanyRoles');
+				if (typeof currentCompanyRoles !== 'function') return { status: 'stale' };
+				const roles = await currentCompanyRoles({});
+				return roles?.length ? { status: 'ready' } : { status: 'denied' };
+			}
+			// Entry checks the exact IDs against the bound session. Live roles
+			// can only narrow the host's grants for the current subject.
+			const companyTxEnter = ownData(client, 'companyTxEnter');
+			if (typeof companyTxEnter !== 'function') return { status: 'stale' };
+			const { tenantId, companyId } = snapshot.session;
+			const roles = await companyTxEnter({ tenantId, companyId });
+			const bindings = snapshot.bindings.filter(binding => roles.includes(binding.role));
+			return { status: 'ready', snapshot: { ...snapshot, bindings } };
+		} catch (error) {
+			const stale = (error instanceof DOMException && error.name === 'AbortError')
+				|| (error instanceof V030RequestError && [401, 403].includes(error.problem.status));
+			return { status: stale ? 'stale' : 'error' };
+		}
+	}
+
+	$effect.pre(() => {
+		live = { status: 'loading' };
+		if (!input?.client) return;
+		const { client, snapshot } = input;
+		const signal = ownData(client, 'signal');
+		const stillCurrent = ownData(client, 'stillCurrent');
+		if (!(signal instanceof AbortSignal) || signal.aborted
+			|| ('stillCurrent' in client && typeof stillCurrent !== 'function')) {
+			live = { status: 'stale' };
+			return;
+		}
+		void retry;
+
+		// Each run owns its own guard, including a switch back to the same company.
+		let active = true;
+		function expire() {
+			active = false;
+			live = { status: 'stale' };
+		}
+		const current = () => {
+			if (!active) return false;
+			try {
+				if ((!stillCurrent || stillCurrent() === true) && !signal.aborted) return true;
+			} catch {
+				// An unavailable grant check cannot confirm access.
+			}
+			expire();
+			return false;
+		};
+
+		if (!current()) return;
+		signal.addEventListener('abort', expire, { once: true });
+		void load(client, snapshot).then(result => {
+			if (current()) live = result;
+		});
+		return () => {
+			active = false;
+			signal.removeEventListener('abort', expire);
+		};
+	});
 </script>
 
-{#if data?.enabled === true}
-	<ErpShellGate snapshot={data.snapshot} />
+{#if input}
+	{#if !input.client}
+		<ErpShellGate snapshot={input.snapshot} />
+	{:else if live.status === 'ready' && live.snapshot}
+		<ErpShellGate snapshot={live.snapshot} />
+	{:else if live.status === 'error'}
+		<p role="alert">{t('errors.request_failed')}</p>
+		<Button variant="secondary" onclick={() => retry++}>{t('common.retry')}</Button>
+	{:else}
+		<p role="status" data-state={live.status}>
+			{#if live.status === 'loading'}
+				{t('shell.checking_access')}
+			{:else if live.status === 'ready'}
+				{noPreview[$locale]}
+			{:else if live.status === 'denied'}
+				{copy[$locale].denied}
+			{:else}
+				{copy[$locale].unavailable}
+			{/if}
+		</p>
+	{/if}
 {/if}
