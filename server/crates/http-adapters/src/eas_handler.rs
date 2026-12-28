@@ -13,7 +13,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
-use setjoin_http_wire::eas_activesync_air_filter::{BodyType, SyncOptions};
+use setjoin_http_wire::eas_activesync_air_filter::{BodyType, MimeSupport, SyncOptions};
 use setjoin_http_wire::eas_provision as wire;
 use setjoin_http_wire::eas_sync::{
     DeviceState, Error, ItemOperation, PolicyKey, Provision, ProvisionResponse, RemoteWipe,
@@ -69,6 +69,9 @@ const ITEM_OPERATIONS: Tag = (20, 5);
 const FETCH: Tag = (20, 6);
 const STORE: Tag = (20, 7);
 const FETCH_OPTIONS: Tag = (20, 8);
+const FETCH_PROPERTIES: Tag = (20, 0x0b);
+const ITEM_STATUS: Tag = (20, 0x0d);
+const ITEM_RESPONSE: Tag = (20, 0x0e);
 
 #[derive(Default)]
 pub struct EasHandler<'a> {
@@ -204,7 +207,25 @@ impl EasHandler<'_> {
             PING => self.ping(device, policy, &doc, execute),
             ITEM_OPERATIONS => {
                 let batch = self.fetches(device, policy, &doc)?;
-                encode(ITEM_OPERATIONS, execute(batch)?)
+                // The host consumes the batch. Retain only the bounded bindings
+                // needed to check complete renditions in its ordered reply.
+                let checks = match &batch {
+                    MailboxCommand::ItemOperationsWithPreferences {
+                        operations,
+                        preferences,
+                    } => preferences
+                        .iter()
+                        .filter(|(_, pref)| pref.body_type.all_or_none())
+                        .map(|&(index, pref)| Ok((index, *operations.get(index).ok_or(BAD)?, pref)))
+                        .collect::<Result<Vec<_>>>()?,
+                    _ => Vec::new(),
+                };
+                let reply = execute(batch)?;
+                if !checks.is_empty() {
+                    check_fetch_bodies(&reply, doc.root.children.len(), &checks)
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                }
+                encode(ITEM_OPERATIONS, reply)
             }
             _ => Err(BAD),
         }
@@ -402,6 +423,90 @@ fn body_preference(doc: &Document<'_>, options: &Element<'_>) -> Result<BodyPref
         body_type: parsed.body_type.ok_or(BAD)?,
         truncation_size: parsed.truncation_size,
     })
+}
+
+fn check_fetch_bodies(
+    reply: &[Node<'_>],
+    count: usize,
+    checks: &[(usize, ItemOperation<'_>, BodyPreference)],
+) -> Result<()> {
+    let status = |field: &Element<'_>| match field.children.as_slice() {
+        [Node::Text(code)] => number::<u32>(code),
+        _ => Err(BAD),
+    };
+    let [command, rest @ ..] = reply else {
+        return Err(BAD);
+    };
+    if status(element(command, ITEM_STATUS)?)? != 1 {
+        return rest.is_empty().then_some(()).ok_or(BAD);
+    }
+    let [results] = rest else {
+        return Err(BAD);
+    };
+    let results = &element(results, ITEM_RESPONSE)?.children;
+    if results.len() != count {
+        return Err(BAD);
+    }
+    for &(index, operation, pref) in checks {
+        let ItemOperation::Fetch {
+            collection_id,
+            server_id,
+        } = operation
+        else {
+            return Err(BAD);
+        };
+        let fetch = element(results.get(index).ok_or(BAD)?, FETCH)?;
+        let [result, collection, server, _, properties] = fields(
+            fetch,
+            [
+                ITEM_STATUS,
+                COLLECTION_ID,
+                SERVER_ID,
+                (0, 0x10),
+                FETCH_PROPERTIES,
+            ],
+        )?;
+        // Errors may omit identifiers. They never carry a successful body.
+        if status(result.ok_or(BAD)?)? != 1 {
+            if properties.is_some() {
+                return Err(BAD);
+            }
+            continue;
+        }
+        if collection.ok_or(BAD)?.children != [Node::Text(collection_id)]
+            || server.ok_or(BAD)?.children != [Node::Text(server_id)]
+        {
+            return Err(BAD);
+        }
+        let mut bodies = properties
+            .ok_or(BAD)?
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                Node::Element(field) if tag(field) == (17, 0x0a) => Some(field),
+                _ => None,
+            });
+        let body = bodies.next().ok_or(BAD)?;
+        if bodies.next().is_some() {
+            return Err(BAD);
+        }
+        // Fetch has no Sync MIMESupport field. Only a MIME preference
+        // authorizes a raw rendition, after the host checks item access.
+        crate::eas_air_filter_adapter::server_body(
+            body,
+            SyncOptions {
+                body_type: Some(pref.body_type),
+                truncation_size: pref.truncation_size,
+                mime_support: if pref.body_type.is_mime() {
+                    MimeSupport::All
+                } else {
+                    MimeSupport::Never
+                },
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn response(result: Result<Vec<u8>>) -> Response<Body> {
@@ -1208,6 +1313,98 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn fetch_all_or_none_checks_each_repeated_id_before_publication() -> TestResult {
+        let request = || {
+            let fetch = |kind, cap: Option<&'static str>, complete| {
+                let mut fields = vec![value((17, 6), kind), value((17, 8), complete)];
+                if let Some(cap) = cap {
+                    fields.push(value((17, 7), cap));
+                }
+                message_fetch(
+                    "inbox",
+                    vec![node(FETCH_OPTIONS, vec![node(BODY_PREFERENCE, fields)])],
+                )
+            };
+            item_request(vec![
+                fetch("1", Some("2"), "0"),
+                fetch("2", Some("2"), "1"),
+                fetch("4", Some("2"), "1"),
+                fetch("4", None, "1"),
+            ])
+        };
+        let fetched = |kind, truncated, data: Option<Node<'static>>| {
+            let mut fields = vec![
+                value((17, 6), kind),
+                value((17, 12), if truncated == "1" { "3" } else { "2" }),
+                value((17, 13), truncated),
+            ];
+            if let Some(data) = data {
+                fields.push(node((17, 11), vec![data]));
+            }
+            node(
+                FETCH,
+                vec![
+                    value(ITEM_STATUS, "1"),
+                    value(COLLECTION_ID, "inbox"),
+                    value(SERVER_ID, "item"),
+                    node(FETCH_PROPERTIES, vec![node((17, 10), fields)]),
+                ],
+            )
+        };
+        let partial = fetched("1", "1", Some(Node::Text("é")));
+        let text = fetched("1", "0", Some(Node::Text("é")));
+        let mime = fetched("4", "0", Some(Node::Opaque(b"\0\xff")));
+        let prefix = fetched("4", "1", Some(Node::Opaque(b"\0")));
+        let omitted = fetched("4", "1", None);
+        let error = node(FETCH, vec![value(ITEM_STATUS, "6")]);
+        for (second, third, fourth, status) in [
+            (&text, &mime, &error, 200),
+            (&text, &omitted, &mime, 200),
+            (&partial, &mime, &error, 503),
+            (&mime, &mime, &error, 503),
+            (&text, &prefix, &error, 503),
+            (&text, &mime, &prefix, 503),
+        ] {
+            let results = vec![
+                partial.clone(),
+                second.clone(),
+                third.clone(),
+                fourth.clone(),
+            ];
+            let reply = vec![value(ITEM_STATUS, "1"), node(ITEM_RESPONSE, results)];
+            let result = ON
+                .handle(request()?, &mut active(), |command| {
+                    let MailboxCommand::ItemOperationsWithPreferences { preferences, .. } = command
+                    else {
+                        return None;
+                    };
+                    assert_eq!(preferences.len(), 4);
+                    for ((position, pref), (index, kind, cap)) in preferences.iter().zip([
+                        (0, BodyType::PlainText, Some(2)),
+                        (1, BodyType::CompletePlainText, Some(2)),
+                        (2, BodyType::CompleteMime, Some(2)),
+                        (3, BodyType::CompleteMime, None),
+                    ]) {
+                        assert_eq!(
+                            (*position, pref.body_type, pref.truncation_size),
+                            (index, kind, cap)
+                        );
+                    }
+                    Some(reply.clone())
+                })
+                .await;
+            let bytes = check(result, status).await?;
+            if status == 200 {
+                assert_eq!(
+                    bytes,
+                    encode(ITEM_OPERATIONS, reply).map_err(|e| e.to_string())?
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn invalid_fetch_preferences_reject_the_whole_batch() -> TestResult {
         let kind = value((17, 6), "1");
         let preference = node(BODY_PREFERENCE, vec![kind.clone()]);
@@ -1220,6 +1417,10 @@ mod tests {
             vec![node(BODY_PREFERENCE, vec![kind.clone(), kind.clone()])],
             vec![node(BODY_PREFERENCE, vec![value((20, 6), "1")])],
             vec![node(BODY_PREFERENCE, vec![value((17, 6), "99")])],
+            vec![node(
+                BODY_PREFERENCE,
+                vec![kind.clone(), value((17, 8), "2")],
+            )],
             vec![node(BODY_PREFERENCE, vec![kind, value((17, 7), "-1")])],
         ] {
             let bad = message_fetch("inbox", vec![node(FETCH_OPTIONS, fields)]);

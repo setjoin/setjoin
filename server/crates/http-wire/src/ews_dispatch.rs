@@ -146,7 +146,32 @@ pub enum SearchScope {
 pub enum GetItemResult<'a> {
     Found(&'a item::ItemId),
     NotFound,
+    InvalidChangeKey,
     AccessDenied,
+}
+
+/// An IdOnly batch never uses a hierarchy cursor. Keep the original IDs
+/// for result validation without asking a mailbox reader for a signing key.
+pub struct GetItemBatch(Vec<item::ItemId>);
+
+impl GetItemBatch {
+    pub fn decode(body: &[u8]) -> Result<Self, Error> {
+        if classify(body)? != Operation::GetItem {
+            return Err(Error::InvalidReadRequest);
+        }
+        let Request::GetItem { item_ids } = read::decode(body, Operation::GetItem)? else {
+            return Err(Error::InvalidReadRequest);
+        };
+        Ok(Self(item_ids))
+    }
+
+    pub fn ids(&self) -> &[item::ItemId] {
+        &self.0
+    }
+
+    pub fn encode_response(&self, results: &[GetItemResult<'_>]) -> Result<String, Error> {
+        read::get_item(&self.0, results)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -765,7 +790,9 @@ mod read {
         for (requested, result) in ids.iter().zip(results) {
             match result {
                 GetItemResult::Found(id) => {
-                    if id.id != requested.id {
+                    if id.id != requested.id
+                        || (requested.change_key.is_some() && id.change_key != requested.change_key)
+                    {
                         return Err(BadResult);
                     }
                     reply.message("Success", "NoError")?;
@@ -774,6 +801,12 @@ mod read {
                     reply.push("</m:Items>")?;
                 }
                 GetItemResult::NotFound => reply.message("Error", "ErrorItemNotFound")?,
+                GetItemResult::InvalidChangeKey => {
+                    if requested.change_key.is_none() {
+                        return Err(BadResult);
+                    }
+                    reply.message("Error", "ErrorInvalidChangeKey")?;
+                }
                 GetItemResult::AccessDenied => reply.message("Error", "ErrorAccessDenied")?,
             }
             reply.end_message()?;
@@ -1003,6 +1036,35 @@ mod tests {
             .unwrap();
         let (_, success) = reply.split_once("ErrorItemNotFound").unwrap();
         assert!(success.contains(r#"<t:ItemId Id="b&amp;c" ChangeKey="v1"/>"#));
+        let missing_key = item_id("b&c");
+        for invalid in [
+            [GetItemResult::InvalidChangeKey, GetItemResult::NotFound],
+            [
+                GetItemResult::Found(&id),
+                GetItemResult::Found(&missing_key),
+            ],
+        ] {
+            assert_eq!(
+                call.encode_response(Response::GetItem(&invalid)),
+                Err(Error::InvalidReadResponse)
+            );
+        }
+        let reply = call
+            .encode_response(Response::GetItem(&[
+                GetItemResult::AccessDenied,
+                GetItemResult::InvalidChangeKey,
+            ]))
+            .unwrap();
+        let (_, stale) = reply.split_once("ErrorAccessDenied").unwrap();
+        assert!(stale.contains("<m:ResponseCode>ErrorInvalidChangeKey</m:ResponseCode>"));
+        assert!(!reply.contains("<m:Items>"));
+        let batch = GetItemBatch::decode(xml.as_bytes()).unwrap();
+        assert_eq!(batch.ids(), [id, other]);
+        assert_eq!(
+            batch.encode_response(&[GetItemResult::AccessDenied, GetItemResult::InvalidChangeKey]),
+            Ok(reply)
+        );
+        assert!(GetItemBatch::decode(envelope("", SYNC).as_bytes()).is_err());
     }
 
     #[test]

@@ -839,7 +839,7 @@ fn received_time(s: &str) -> Result<air::UtcDateTime> {
     .map_err(|_| BAD)
 }
 
-fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
+pub(super) fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
     // AirSyncBase Type, EstimatedDataSize, Truncated and Data. The enrolled
     // store supplies the prefix, so verify its length before publication.
     let [kind, size, truncated, data] = fields(&body.children, 17, [0x06, 0x0c, 0x0d, 0x0b])?;
@@ -852,9 +852,10 @@ fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
         None if truncated => &[],
         None => return Err(BAD),
     };
-    // ItemSnapshot has no trusted S/MIME classification.
+    // ItemSnapshot has no trusted S/MIME classification. Even an explicit
+    // MIMESupport=2 must not override a selected text rendition.
     let mime_allowed = options.mime_support == air::MimeSupport::All
-        && options.body_type != Some(air::BodyType::PlainText);
+        && options.body_type.is_none_or(air::BodyType::is_mime);
     let len = match (inline(kind.ok_or(BAD)?)?, data) {
         ("1", [Node::Text(s)]) if s.len() <= wbxml::MAX_BODY_BYTES && !s.contains('\0') => s.len(),
         ("1", []) => 0,
@@ -864,6 +865,7 @@ fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
     };
     let len = u32::try_from(len).map_err(|_| BAD)?;
     if len as usize > wbxml::MAX_BODY_BYTES
+        || (truncated && len != 0 && options.body_type.is_some_and(air::BodyType::all_or_none))
         || options.truncation_size.is_some_and(|cap| len > cap)
         || size
             .map(decimal)
@@ -1583,6 +1585,10 @@ mod tests {
     }
 
     fn fixture() -> TestResult<(Arc<Store>, SyncContext)> {
+        fixture_with_mail(vec![node(2, 0x14, vec![Node::Text("server")])])
+    }
+
+    fn fixture_with_mail(mail: Vec<Node<'static>>) -> TestResult<(Arc<Store>, SyncContext)> {
         let mut enrollment = 0;
         let store = Arc::new(Store {
             state: Mutex::new(SyncState::enroll(OWNER, &mut enrollment).map_err(diagnostic)?),
@@ -1590,7 +1596,7 @@ mod tests {
             writes: AtomicUsize::new(0),
             fail: AtomicBool::new(false),
             foreign: AtomicBool::new(false),
-            mail: vec![node(2, 0x14, vec![Node::Text("server")])],
+            mail,
             event: vec![
                 node(4, 0x27, vec![Node::Text("20261227T230000Z")]),
                 node(4, 0x12, vec![Node::Text("20261228T000000Z")]),
@@ -2729,9 +2735,87 @@ mod tests {
         assert_eq!(server_body(&body("0"), options), Err(BAD));
         options.body_type = Some(air::BodyType::PlainText);
         assert_eq!(server_body(&body("1"), options), Err(BAD));
+        options.body_type = Some(air::BodyType::CompletePlainText);
+        assert_eq!(server_body(&body("1"), options), Err(BAD));
+        options.body_type = Some(air::BodyType::CompleteMime);
+        assert_eq!(server_body(&body("1"), options), Ok(()));
         options.body_type = Some(air::BodyType::Mime);
         options.mime_support = air::MimeSupport::SmimeOnly;
         assert_eq!(server_body(&body("1"), options), Err(BAD));
+    }
+
+    #[tokio::test]
+    async fn enrolled_all_or_none_checks_payload_before_committing_writes_or_keys() -> TestResult {
+        let text = Node::Text("é");
+        let raw = Node::Opaque(b"\0\xff");
+        for (requested, kind, truncated, payload, status) in [
+            ("1", "1", "0", Some(text.clone()), 200),
+            ("1", "1", "1", Some(text), 503),
+            ("1", "1", "1", None, 200),
+            ("1", "4", "0", Some(raw.clone()), 503),
+            ("4", "4", "0", Some(raw.clone()), 200),
+            ("4", "4", "1", Some(raw), 503),
+            ("4", "4", "1", Some(Node::Opaque(b"")), 200),
+            ("4", "4", "1", None, 200),
+            ("4", "1", "1", Some(Node::Text("a")), 503),
+        ] {
+            let mut fields = vec![
+                property(17, 6, kind),
+                property(17, 12, if truncated == "1" { "3" } else { "2" }),
+                property(17, 13, truncated),
+            ];
+            if let Some(data) = payload {
+                fields.push(node(17, 11, vec![data]));
+            }
+            let (store, ctx) = fixture_with_mail(vec![node(17, 10, fields)])?;
+            hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+            let key = initialize(&ctx, "in").await?;
+            let preference = node(
+                17,
+                5,
+                vec![
+                    property(17, 6, requested),
+                    property(17, 7, "2"),
+                    property(17, 8, "1"),
+                ],
+            );
+            let options = node(0, OPTIONS, vec![value(0x22, "2"), preference]);
+            let write = node(0, COMMANDS, vec![mark_read("other")]);
+            let request = batch("in", key, vec![options, write])?;
+            let reply = run(&ctx, "in", request.clone(), status).await?;
+            let committed = usize::from(status == 200);
+            assert_eq!(checkpoint(&ctx)?.item_key("in").0, key.0 + committed as u64);
+            assert_eq!(run(&ctx, "in", request, status).await?, reply);
+            assert_eq!(store.writes.load(Ordering::SeqCst), committed);
+            assert_eq!(checkpoint(&ctx)?.high_water().0, key.0 + committed as u64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_or_none_still_checks_truncated_bodies_without_an_estimate_or_cap() {
+        for (kind, requested, payload) in [
+            ("1", air::BodyType::CompletePlainText, Node::Text("x")),
+            ("4", air::BodyType::CompleteMime, Node::Opaque(b"x")),
+        ] {
+            let body = Element {
+                page: 17,
+                tag: 10,
+                children: vec![
+                    property(17, 6, kind),
+                    property(17, 13, "1"),
+                    node(17, 11, vec![payload]),
+                ],
+            };
+            let mut options = air::SyncOptions {
+                body_type: Some(requested),
+                mime_support: air::MimeSupport::All,
+                ..Default::default()
+            };
+            assert_eq!(server_body(&body, options), Err(BAD));
+            options.body_type = None;
+            assert_eq!(server_body(&body, options), Ok(()));
+        }
     }
 
     #[test]
