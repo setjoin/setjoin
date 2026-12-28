@@ -183,7 +183,7 @@ fn check_document_signing(cert: &X509Certificate<'_>) -> Result<(), leaf::Denial
         return Err(ExtendedKeyUsage);
     }
     let mut reader = SliceReader::new(sequence.value()).map_err(|_| ExtendedKeyUsage)?;
-    let id = ObjectIdentifier::decode(&mut reader).map_err(|_| ExtendedKeyUsage)?;
+    let id: ObjectIdentifier = ObjectIdentifier::decode(&mut reader).map_err(|_| ExtendedKeyUsage)?;
     if !reader.is_finished() {
         return Err(TooManyEkus);
     }
