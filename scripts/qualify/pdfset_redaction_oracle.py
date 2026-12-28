@@ -32,9 +32,12 @@ MIB = 1024 * 1024
 CRITICAL = "FailCriticalFauxRedaction"
 STATUS = ("Pass", "Pending", "Fail", CRITICAL)
 HEX_STRING = rb"<([0-9a-fA-F\s\x00]++)>"
-HEX_OR_COMMENT = HEX_STRING + rb"|(?P<comment>%[^\r\n]*)"
-STRING_START = re.compile(HEX_OR_COMMENT + rb"|\(")
-FLAT_START = re.compile(HEX_OR_COMMENT + rb"|\((?=(?:\\.|[^()\\])*+\))", re.S)
+STRING_START_RAW = re.compile(HEX_STRING + rb"|\(")
+STRING_START_COMMENT = re.compile(HEX_STRING + rb"|\(|%[^\r\n]*")
+FLAT_START_RAW = re.compile(HEX_STRING + rb"|\((?=(?:\\.|[^()\\])*+\))", re.S)
+FLAT_START_COMMENT = re.compile(
+    HEX_STRING + rb"|\((?=(?:\\.|[^()\\])*+\))|%[^\r\n]*", re.S
+)
 LITERAL_MARK = re.compile(rb"\\([0-7]{1,3}|\r\n?|.)|[()]", re.S)
 Observation = tuple[list[list[int]], str, bytes]
 
@@ -119,18 +122,20 @@ def append_literal(data: bytes, pos: int, strings: bytearray) -> int | None:
     return None
 
 
-def leaks(data: bytes, targets: tuple[bytes, ...]) -> bool:
-    """Check decoded bytes and PDF string operands, including split TJ strings."""
-    if any(token in data for token in targets):
-        return True
+def leaks_in_strings(
+    data: bytes,
+    targets: tuple[bytes, ...],
+    balanced: re.Pattern[bytes],
+    flat: re.Pattern[bytes],
+) -> bool:
     # A stray '(' in binary data can swallow later operands. Retry with
     # independently balanced strings only if a literal was unterminated.
-    for pattern in (STRING_START, FLAT_START):
+    for pattern in (balanced, flat):
         strings = bytearray()
         pos: int | None = 0
         while pos is not None and (match := pattern.search(data, pos)):
             pos = match.end()
-            if match.lastgroup == "comment":
+            if data[match.start()] == ord("%"):
                 continue
             if match[1] is None:
                 pos = append_literal(data, pos, strings)
@@ -144,6 +149,16 @@ def leaks(data: bytes, targets: tuple[bytes, ...]) -> bool:
         if pos is not None:
             break
     return False
+
+
+def leaks(data: bytes, targets: tuple[bytes, ...]) -> bool:
+    """Check decoded bytes and PDF string operands, including split TJ strings."""
+    if any(token in data for token in targets):
+        return True
+    # A '%' can be inline-image data, but real comments can hide unmatched '('.
+    return leaks_in_strings(data, targets, STRING_START_RAW, FLAT_START_RAW) or (
+        leaks_in_strings(data, targets, STRING_START_COMMENT, FLAT_START_COMMENT)
+    )
 
 
 def capture(
@@ -429,9 +444,21 @@ def self_test() -> int:
         (candidate / "redacted.pdf").write_bytes(burned)
         probe(objects, b"BT <7461 72676574> Tj ET", CRITICAL)
         probe(objects, rb"BT [(t\141r) -20 (get)] TJ ET", CRITICAL)
+        probe(
+            objects,
+            rb"BI /W 1 /H 1 /CS /G /BPC 8 ID % EI BT /F1 10 Tf [(t\141r) -20 (get)] TJ ET",
+            CRITICAL,
+        )
         probe(objects, b"% (\nBT [(t\\141r) -20 (get)] TJ ET\n% )", CRITICAL)
         probe(objects, b"% comment\nBT (target) Tj ET", CRITICAL)
-        probe(objects, b"\xff(\n% (t\\141r)(get)\nBT (public) Tj ET", "Pass")
+        # Only the raw fallback should recover the token after this ambiguous '%'.
+        ambiguous = b"\xff(\n% (t\\141r)(get)\nBT (public) Tj ET"
+        probe(objects, ambiguous, CRITICAL)
+        require(
+            not leaks_in_strings(
+                ambiguous, (b"target",), STRING_START_COMMENT, FLAT_START_COMMENT
+            )
+        )
         probe(objects, rb"BT [((a(b\)c))t\141r) -20 <676574>] TJ ET", CRITICAL)
         probe(objects, rb"BT ((t\141r)(get)) Tj ET", "Pass")
         probe(objects, b"\xff(\x00BT <746172676574> Tj ET", CRITICAL)
