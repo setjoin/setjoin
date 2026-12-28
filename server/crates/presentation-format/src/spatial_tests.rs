@@ -260,18 +260,21 @@ fn external_defaults_flag_mapping_and_unknown_preservation() {
             .any(|r| r.code == ReadOnlyCode::LimitExceeded));
     }
 
-    let wrapped = transition(SpatialTransition::Preset {
+    let wind = transition(SpatialTransition::Preset {
         preset: PaperPreset::Wind,
         inv_x: true,
         inv_y: false,
-    })
-    .to_alternate_content_xml()
-    .expect("canonical");
+    });
+    let wrapped = wind.to_alternate_content_xml().expect("canonical");
+    for raw in [
+        wrapped.replace("<p:fade/>", "<p:fade thruBlk=\"1\"/>"),
+        wrapped.replace("<p:fade/>", "<p159:morph/>"),
+    ] {
+        assert_eq!(parse(&raw), wind);
+    }
     for raw in [
         wrapped.replace("Requires=\"p15\"", "Requires=\"p159\""),
         wrapped.replace(P15_NS, P159_NS),
-        wrapped.replace("<p:fade/>", "<p:fade thruBlk=\"1\"/>"),
-        wrapped.replace("<p:fade/>", "<p159:morph/>"),
         wrapped.replace("<mc:Fallback>", "<mc:Fallback p159:custom=\"1\">"),
         wrapped.replace("wind", "unknown"),
     ] {

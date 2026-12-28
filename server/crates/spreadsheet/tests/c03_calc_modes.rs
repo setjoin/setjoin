@@ -146,7 +146,7 @@ fn manual_spill_release_marks_blocked_anchor_and_cross_sheet_dependents_stale() 
 }
 
 #[test]
-fn cross_sheet_jacobi_stops_on_exact_epsilon_and_reopens_without_trusting_caches() -> Result<()> {
+fn cross_sheet_gauss_seidel_stops_at_exact_epsilon_and_ignores_saved_caches() -> Result<()> {
     let mut book = Workbook::new();
     book.add_sheet("Other")?;
     book.set_calc_mode(CalcMode::Manual)?;
@@ -164,7 +164,9 @@ fn cross_sheet_jacobi_stops_on_exact_epsilon_and_reopens_without_trusting_caches
         book.effective_value(0, a1("C1")),
         Some(&CellValue::Error("#VALUE!".into()))
     );
-    book.set_iteration_settings(settings(4, 0.5))?;
+    // In each sweep, Other!A1 uses the new Sheet1!A1 value.
+    // (0, 0) -> (4, 6) -> (7, 7.5) -> (7.75, 7.875).
+    book.set_iteration_settings(settings(3, 0.75))?;
     let report = book.calculate_now()?;
     assert_eq!(report.cycle_cells, [location(0, "A1"), location(1, "A1")]);
     assert_eq!(report.iterations.len(), 1);
@@ -172,32 +174,34 @@ fn cross_sheet_jacobi_stops_on_exact_epsilon_and_reopens_without_trusting_caches
     assert_eq!(diag.cells, report.cycle_cells);
     assert!(diag.converged);
     assert_eq!(diag.failure, None);
-    assert_eq!(diag.iterations_run, 4);
-    assert_eq!(diag.max_delta_observed, 0.5);
-    assert_eq!(number(&book, 0, "C1"), 15.0);
-    let poisoned = replace_part_text(&book.to_bytes()?, "xl/worksheets/sheet1.xml", |xml| {
-        xml.replace("<v>7.5</v>", "<v>999</v>")
+    assert_eq!(diag.iterations_run, 3);
+    assert_eq!(diag.max_delta_observed, 0.75);
+    assert_eq!(number(&book, 0, "C1"), 15.625);
+    // Sheet1 reads Other!A1 before the first sweep overwrites it.
+    let poisoned = replace_part_text(&book.to_bytes()?, "xl/worksheets/sheet2.xml", |xml| {
+        xml.replace("<v>7.875</v>", "<v>999</v>")
     });
     let mut copy = Workbook::from_bytes(&poisoned)?;
-    assert_eq!(number(&copy, 0, "A1"), 999.0);
-    assert!(copy.is_stale(0, a1("A1")));
-    assert_eq!(copy.iteration_settings(), settings(4, 0.5));
+    assert_eq!(number(&copy, 1, "A1"), 999.0);
+    assert!(copy.is_stale(1, a1("A1")));
+    assert_eq!(copy.iteration_settings(), settings(3, 0.75));
     assert_eq!(copy.calculate_now()?, report);
-    assert_eq!(number(&copy, 0, "A1"), 7.5);
-    assert_eq!(number(&copy, 1, "A1"), 7.5);
+    assert_eq!(number(&copy, 0, "A1"), 7.75);
+    assert_eq!(number(&copy, 1, "A1"), 7.875);
     copy.set_formula(0, a1("C1"), "A1+Other!A1+1")?;
     assert_eq!(copy.calculate_now()?.dirty, 1);
-    assert_eq!(number(&copy, 0, "C1"), 16.0);
+    assert_eq!(number(&copy, 0, "C1"), 16.625);
     copy.set_formula(0, a1("B1"), "16")?;
     let incremental = copy.calculate_now()?;
     assert_eq!(incremental, copy.recalculate()?);
-    assert_eq!(number(&copy, 0, "C1"), 31.0);
+    assert_eq!(number(&copy, 0, "C1"), 32.25);
+    assert_eq!(incremental.iterations[0].iterations_run, 3);
     assert!(!incremental.iterations[0].converged);
     assert_eq!(
         incremental.iterations[0].failure,
         Some(IterationFailure::IterationLimit)
     );
-    assert_eq!(incremental.iterations[0].max_delta_observed, 1.0);
+    assert_eq!(incremental.iterations[0].max_delta_observed, 1.5);
     Ok(())
 }
 

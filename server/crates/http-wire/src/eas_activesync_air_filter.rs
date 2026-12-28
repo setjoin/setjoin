@@ -233,6 +233,8 @@ const MIME_SUPPORT: Tag = (0, 0x22);
 const BODY_PREFERENCE: Tag = (17, 0x05);
 const TYPE: Tag = (17, 0x06);
 const TRUNCATION_SIZE: Tag = (17, 0x07);
+const ALL_OR_NONE: Tag = (17, 0x08);
+const PREVIEW: Tag = (17, 0x18);
 
 fn number(doc: &Document<'_>, element: &Element<'_>) -> Result<u32, Error> {
     let value = match element.children.as_slice() {
@@ -277,10 +279,55 @@ fn fields<'d, 'a, const N: usize>(
     Ok(result)
 }
 
+#[derive(Default)]
+struct BodyPreferences {
+    plain: Option<BodyPreference>,
+    html: Option<BodyPreference>,
+    mime: Option<BodyPreference>,
+}
+
+struct BodyPreference {
+    truncation_size: Option<u32>,
+    all_or_none: bool,
+}
+
+impl BodyPreferences {
+    fn insert(&mut self, doc: &Document<'_>, preference: &Element<'_>) -> Result<(), Error> {
+        let [kind, size, all, preview] = fields(
+            &preference.children,
+            [TYPE, TRUNCATION_SIZE, ALL_OR_NONE, PREVIEW],
+        )?;
+        let slot = match number(doc, kind.ok_or(Error::MalformedOptions)?)? {
+            1 => &mut self.plain,
+            2 => &mut self.html,
+            4 => &mut self.mime,
+            _ => return Err(Error::MalformedOptions),
+        };
+        if slot.is_some() {
+            return Err(Error::MalformedOptions);
+        }
+        let all_or_none = match all.map(|e| number(doc, e)).transpose()? {
+            None | Some(0) => false,
+            Some(1) => true,
+            _ => return Err(Error::MalformedOptions),
+        };
+        // Preview is an optional character count independent of the body byte cap.
+        if let Some(preview) = preview {
+            u8::try_from(number(doc, preview)?).map_err(|_| Error::MalformedOptions)?;
+        }
+        *slot = Some(BodyPreference {
+            truncation_size: size.map(|e| number(doc, e)).transpose()?,
+            all_or_none,
+        });
+        Ok(())
+    }
+}
+
 impl SyncOptions {
     /// Pass just the WindowSize and Options children of one decoded Collection.
     /// The command layer handles envelope fields, SyncKey and client commands.
-    /// This profile accepts one plain-text or MIME BodyPreference.
+    /// Negotiate one rendition for the snapshot. HTML uses the host's safe
+    /// plain text, with an explicit text preference taking precedence.
     pub fn from_wbxml(doc: &Document<'_>, nodes: &[Node<'_>]) -> Result<Self, Error> {
         if doc.string_table.len() > wbxml::MAX_STRING_TABLE_BYTES {
             return Err(Error::MalformedOptions);
@@ -292,10 +339,28 @@ impl SyncOptions {
         }
         out.validate()?;
         if let Some(options) = options {
-            let [filter, conflict, mime, preference] = fields(
-                &options.children,
-                [FILTER_TYPE, CONFLICT, MIME_SUPPORT, BODY_PREFERENCE],
-            )?;
+            let mut filter = None;
+            let mut conflict = None;
+            let mut mime = None;
+            let mut preferences = BodyPreferences::default();
+            for child in &options.children {
+                let Node::Element(field) = child else {
+                    return Err(Error::MalformedOptions);
+                };
+                let slot = match (field.page, field.tag) {
+                    FILTER_TYPE => &mut filter,
+                    CONFLICT => &mut conflict,
+                    MIME_SUPPORT => &mut mime,
+                    BODY_PREFERENCE => {
+                        preferences.insert(doc, field)?;
+                        continue;
+                    }
+                    _ => return Err(Error::MalformedOptions),
+                };
+                if slot.replace(field).is_some() {
+                    return Err(Error::MalformedOptions);
+                }
+            }
             if let Some(filter) = filter {
                 out.filter_type = FilterType::try_from(number(doc, filter)?)?;
             }
@@ -314,14 +379,20 @@ impl SyncOptions {
                     _ => return Err(Error::InvalidMimeSupport),
                 };
             }
-            if let Some(preference) = preference {
-                let [kind, size] = fields(&preference.children, [TYPE, TRUNCATION_SIZE])?;
-                out.body_type = Some(match number(doc, kind.ok_or(Error::MalformedOptions)?)? {
-                    1 => BodyType::PlainText,
-                    4 => BodyType::Mime,
-                    _ => return Err(Error::MalformedOptions),
-                });
-                out.truncation_size = size.map(|e| number(doc, e)).transpose()?;
+            let selected = preferences
+                .plain
+                .or(preferences.html)
+                .map(|p| (BodyType::PlainText, p))
+                .or_else(|| preferences.mime.map(|p| (BodyType::Mime, p)));
+            if let Some((kind, preference)) = selected {
+                out.body_type = Some(kind);
+                // Both response paths enforce a prefix cap. Without a per-item
+                // completeness check, only zero guarantees no partial payload.
+                out.truncation_size = if preference.all_or_none {
+                    Some(0)
+                } else {
+                    preference.truncation_size
+                };
             }
         }
         Ok(out)
@@ -623,6 +694,99 @@ mod tests {
             tag: tag.1,
             children,
         })
+    }
+
+    fn scalar(tag: Tag, value: &str) -> Node<'_> {
+        node(tag, vec![Node::Text(value)])
+    }
+
+    #[test]
+    fn html_uses_bounded_plain_text_even_when_mime_is_available() {
+        // Collection/Options: MIMESupport=2, BodyPreference(Type=2,
+        // TruncationSize=3, AllOrNone=0, Preview=255).
+        let bytes = b"\x03\x01\x6a\0\x4f\x57\x62\x032\0\x01\0\x11\x45\
+            \x46\x032\0\x01\x47\x033\0\x01\x48\x030\0\x01\x58\x03255\0\x01\x01\x01\x01";
+        let doc = wbxml::decode(bytes).unwrap();
+        let options = SyncOptions::from_wbxml(&doc, &doc.root.children).unwrap();
+        assert_eq!(options.body_type, Some(BodyType::PlainText));
+        assert_eq!(options.truncation_size, Some(3));
+        let now = utc(2026, 1, 1);
+        let items = [Change {
+            text: "ab🌍",
+            mime: Some(b"raw"),
+            ..change(now)
+        }];
+        let page = plan_sync(&items, options, now, 8).unwrap();
+        assert_eq!(
+            page.changes,
+            [PlannedChange {
+                index: 0,
+                body: Body::PlainText("ab"),
+                estimated_data_size: 6,
+                truncated: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn multiple_preferences_keep_the_selected_types_own_limit() {
+        let doc = wbxml::decode(&[3, 1, 106, 0, 0x0f]).unwrap();
+        let parse = |children| SyncOptions::from_wbxml(&doc, &[node(OPTIONS, children)]).unwrap();
+        let plain = node(
+            BODY_PREFERENCE,
+            vec![scalar(TYPE, "1"), scalar(TRUNCATION_SIZE, "2")],
+        );
+        let html = node(
+            BODY_PREFERENCE,
+            vec![
+                scalar(TYPE, "2"),
+                scalar(TRUNCATION_SIZE, "3"),
+                scalar(ALL_OR_NONE, "1"),
+            ],
+        );
+        let mime = node(BODY_PREFERENCE, vec![scalar(TYPE, "4")]);
+        let mut fields = vec![html.clone(), scalar(MIME_SUPPORT, "2"), mime, plain];
+        let options = parse(fields.clone());
+        fields.reverse();
+        assert_eq!(parse(fields), options);
+        assert_eq!(options.body_type, Some(BodyType::PlainText));
+        assert_eq!(options.truncation_size, Some(2));
+
+        let now = utc(2026, 1, 1);
+        let items = [change(now)];
+        let page = plan_sync(&items, parse(vec![html]), now, 8).unwrap();
+        assert_eq!(page.changes[0].body, Body::PlainText(""));
+        assert!(page.changes[0].truncated);
+    }
+
+    #[test]
+    fn rejects_duplicate_types_and_malformed_unselected_preferences() {
+        let doc = wbxml::decode(&[3, 1, 106, 0, 0x0f]).unwrap();
+        let plain = node(BODY_PREFERENCE, vec![scalar(TYPE, "1")]);
+        let html = |extra| node(BODY_PREFERENCE, vec![scalar(TYPE, "2"), extra]);
+        for other in [
+            plain.clone(),
+            node(BODY_PREFERENCE, vec![scalar(TYPE, "5")]),
+            html(scalar(ALL_OR_NONE, "2")),
+            html(scalar(PREVIEW, "256")),
+            html(scalar(PREVIEW, "01")),
+            html(scalar((0, 0x08), "1")),
+            html(node(PREVIEW, vec![Node::Opaque(b"1")])),
+            node(
+                BODY_PREFERENCE,
+                vec![
+                    scalar(TYPE, "2"),
+                    scalar(PREVIEW, "0"),
+                    scalar(PREVIEW, "1"),
+                ],
+            ),
+        ] {
+            let nodes = [node(OPTIONS, vec![plain.clone(), other])];
+            assert_eq!(
+                SyncOptions::from_wbxml(&doc, &nodes),
+                Err(Error::MalformedOptions)
+            );
+        }
     }
 
     #[test]

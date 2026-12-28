@@ -1,6 +1,6 @@
-//! Unmounted SOAP 1.1 adapter for one GetFolder property or one complete
-//! UpdateFolder permission set. The host resolves the target in the verified
-//! mailbox and must bind any write atomically to that same live snapshot.
+//! SOAP 1.1 adapter for single-folder reads and complete permission replacements.
+//! The host resolves the target in the verified mailbox and must bind any write
+//! atomically to that same live snapshot.
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
@@ -17,6 +17,7 @@ use setjoin_http_wire::ews_conversation::FolderId;
 use setjoin_http_wire::ews_folder_perms::{
     Account, Caller, Folder, MailboxGrants, Permission, PermissionSet, Rights, UserId, MAX_ENTRIES,
 };
+use setjoin_http_wire::ews_sync_hierarchy::FolderShape;
 use setjoin_http_wire::{ews_soap, input, response};
 
 #[derive(Default)]
@@ -37,6 +38,9 @@ pub struct Snapshot<'a> {
 /// solely to the resolved folder and confer no message submission authority.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Operation<'a> {
+    /// Return the resolved folder ID and only the selected hierarchy fields.
+    /// Even AllProperties excludes the ACL and effective rights.
+    GetFolder(FolderShape),
     EffectiveRights(Rights),
     GetPermissions(PermissionSet<'a>),
     ReplacePermissions(PermissionSet<'a>),
@@ -49,6 +53,7 @@ struct Scope<'a> {
 }
 
 enum Action<'a> {
+    GetFolder(FolderShape),
     EffectiveRights,
     GetPermissions,
     ReplaceFolder(Vec<Permission<'a>>),
@@ -222,6 +227,9 @@ fn authorize<'a>(
         .evaluate(actor, current, grants)
         .map_err(|_| DENIED)?;
     let proposed = match action {
+        Action::GetFolder(shape) if rights.folder_visible => {
+            return Ok(Operation::GetFolder(*shape))
+        }
         Action::EffectiveRights if rights.folder_visible => {
             return Ok(Operation::EffectiveRights(rights))
         }
@@ -402,21 +410,60 @@ impl<'a> Soap<'a> {
     fn get(&mut self) -> Result<(FolderId, Action<'a>)> {
         self.open(MESSAGES, b"GetFolder")?;
         self.open(MESSAGES, b"FolderShape")?;
-        if self.field(b"BaseShape")? != "IdOnly" {
-            return Err(BAD);
-        }
-        self.open(TYPES, b"AdditionalProperties")?;
-        let action = match self.property()?.as_str() {
-            "folder:EffectiveRights" => Action::EffectiveRights,
-            "folder:PermissionSet" => Action::GetPermissions,
+        // Use the same metadata projection as FindFolder and SyncFolderHierarchy.
+        let shape = match self.field(b"BaseShape")? {
+            "IdOnly" => FolderShape::default(),
+            base @ ("Default" | "AllProperties") => FolderShape {
+                parent_id: base == "AllProperties",
+                folder_class: base == "AllProperties",
+                display_name: true,
+                total_count: true,
+                child_folder_count: true,
+                unread_count: true,
+            },
             _ => return Err(BAD),
         };
-        self.close()?; // AdditionalProperties
+        let action = if self.at(TYPES, b"AdditionalProperties") {
+            self.open(TYPES, b"AdditionalProperties")?;
+            let action = self.get_properties(shape)?;
+            self.close()?; // AdditionalProperties
+            action
+        } else {
+            Action::GetFolder(shape)
+        };
         self.close()?; // FolderShape
         self.open(MESSAGES, b"FolderIds")?;
         let id = self.target()?;
         self.close()?;
         Ok((id, action))
+    }
+
+    fn get_properties(&mut self, mut shape: FolderShape) -> Result<Action<'a>> {
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let property = self.property()?;
+            // Permission reads still require IdOnly and a single selector.
+            // The caller requires the closing tag immediately after we return.
+            let permissions = seen.is_empty() && shape == FolderShape::default();
+            match property.as_str() {
+                "folder:EffectiveRights" if permissions => return Ok(Action::EffectiveRights),
+                "folder:PermissionSet" if permissions => return Ok(Action::GetPermissions),
+                "folder:FolderId" => {}
+                "folder:ParentFolderId" => shape.parent_id = true,
+                "folder:FolderClass" => shape.folder_class = true,
+                "folder:DisplayName" => shape.display_name = true,
+                "folder:TotalCount" => shape.total_count = true,
+                "folder:ChildFolderCount" => shape.child_folder_count = true,
+                "folder:UnreadCount" => shape.unread_count = true,
+                _ => return Err(BAD),
+            }
+            if !seen.insert(property) {
+                return Err(BAD);
+            }
+            if !self.at(TYPES, b"FieldURI") {
+                return Ok(Action::GetFolder(shape));
+            }
+        }
     }
 
     fn update(&mut self) -> Result<(FolderId, Action<'a>)> {
@@ -510,6 +557,9 @@ mod tests {
     const GET: &str = "<m:GetFolder><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape>\
         <t:AdditionalProperties><t:FieldURI FieldURI='folder:EffectiveRights'/>\
         </t:AdditionalProperties></m:FolderShape><m:FolderIds><t:FolderId Id='target'/>\
+        </m:FolderIds></m:GetFolder>";
+    const INBOX: &str = "<m:GetFolder><m:FolderShape><t:BaseShape>Default</t:BaseShape>\
+        </m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id='inbox'/>\
         </m:FolderIds></m:GetFolder>";
     const ENTRY: &str = "<t:Permission><t:UserId><t:SID>S-1-5-21-1-2-3-1002</t:SID></t:UserId>\
         <t:PermissionLevel>Owner</t:PermissionLevel></t:Permission>";
@@ -710,6 +760,127 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_get_folder_dispatches_the_requested_inbox_shape() {
+        let id = FolderId::Distinguished("inbox".into());
+        let default = FolderShape {
+            display_name: true,
+            total_count: true,
+            child_folder_count: true,
+            unread_count: true,
+            ..FolderShape::default()
+        };
+        let all = FolderShape {
+            parent_id: true,
+            folder_class: true,
+            ..default
+        };
+        for (base, expected) in [
+            ("Default", default),
+            ("IdOnly", FolderShape::default()),
+            ("AllProperties", all),
+        ] {
+            let name = if expected.display_name {
+                "<t:DisplayName>Inbox</t:DisplayName>"
+            } else {
+                ""
+            };
+            let response = envelope(&format!(
+                "<m:GetFolderResponse><m:ResponseMessages>\
+                 <m:GetFolderResponseMessage ResponseClass='Success'>\
+                 <m:ResponseCode>NoError</m:ResponseCode><m:Folders><t:Folder>\
+                 <t:FolderId Id='resolved-id'/>{name}</t:Folder></m:Folders>\
+                 </m:GetFolderResponseMessage></m:ResponseMessages></m:GetFolderResponse>"
+            ));
+            let reply = authenticated(
+                post(envelope(&INBOX.replace("Default", base))),
+                &context(),
+                REQUEST_ID,
+                scope(&MailboxAuthority::Owner),
+                async |target| {
+                    assert_eq!(target, &id);
+                    Ok(snapshot(&id, OWNER))
+                },
+                async |target, op| {
+                    assert_eq!(target, &id);
+                    assert_eq!(op, Operation::GetFolder(expected));
+                    Ok(response.clone())
+                },
+            )
+            .await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            let body = reply.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), response.as_bytes());
+            ews_soap::validate_response(&body, ews_soap::Operation::GetFolder).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn inbox_requires_a_live_snapshot() {
+        let reply = authenticated(
+            post(envelope(INBOX)),
+            &context(),
+            REQUEST_ID,
+            scope(&MailboxAuthority::Owner),
+            async |_| Err(DispatchError::Unavailable),
+            async |_, _| panic!("unresolved folder reached dispatch"),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn metadata_selectors_require_a_visible_matching_folder() {
+        let xml = envelope(&GET.replace(
+            "<t:FieldURI FieldURI='folder:EffectiveRights'/>",
+            "<t:FieldURI FieldURI='folder:DisplayName'/><t:FieldURI FieldURI='folder:UnreadCount'/>",
+        ));
+        let (id, action) = decode(xml.as_bytes()).unwrap();
+        let send = MailboxAuthority::Delegated([DelegatePermission::SendAs].into());
+        let full = MailboxAuthority::Delegated([DelegatePermission::FullAccess].into());
+        assert_eq!(
+            authorize(scope(&send), &id, snapshot(&id, USER), &action),
+            Err(DENIED)
+        );
+        let other = FolderId::Folder("other".into());
+        assert_eq!(
+            authorize(scope(&full), &id, snapshot(&other, USER), &action),
+            Err(DENIED)
+        );
+        assert_eq!(
+            authorize(scope(&full), &id, snapshot(&id, USER), &action),
+            Ok(Operation::GetFolder(FolderShape {
+                display_name: true,
+                unread_count: true,
+                ..FolderShape::default()
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_or_mixed_folder_shapes_fail_before_lookup() {
+        for xml in [
+            INBOX.replace("Default", "Unknown"),
+            GET.replace("IdOnly", "AllProperties"),
+            GET.replace("folder:EffectiveRights", "item:Subject"),
+            GET.replace("<t:FieldURI FieldURI='folder:EffectiveRights'/>", ""),
+            GET.replace(
+                "<t:FieldURI FieldURI='folder:EffectiveRights'/>",
+                "<t:FieldURI FieldURI='folder:DisplayName'/><t:FieldURI FieldURI='folder:DisplayName'/>",
+            ),
+            GET.replace(
+                "</t:AdditionalProperties>",
+                "<t:FieldURI FieldURI='folder:DisplayName'/></t:AdditionalProperties>",
+            ),
+            GET.replace(
+                "<t:AdditionalProperties>",
+                "<t:AdditionalProperties><t:FieldURI FieldURI='folder:DisplayName'/>",
+            ),
+        ] {
+            refused(post(envelope(&xml)), BAD).await;
+        }
     }
 
     #[tokio::test]

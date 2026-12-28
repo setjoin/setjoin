@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use PdfSidecarError::*;
 
 const SAFE: &str = "source file.pdf";
+const OTHER: &str = "other.pdf";
+const SAFE_PDF: &[u8] = b"%PDF-1.7\n%%EOF";
 const RISKY: &str = "risky.pdf";
 const INVALID: &str = "invalid.pdf";
 
@@ -16,14 +18,20 @@ impl Workspace {
         let dir = std::env::temp_dir().join(format!("setjoin-pdf-{}-{id}", std::process::id()));
         fs::create_dir(&dir)?;
         let workspace = Self(dir);
-        fs::write(workspace.0.join(SAFE), b"%PDF-1.7\n%%EOF")?;
+        fs::write(workspace.0.join(SAFE), SAFE_PDF)?;
         fs::write(workspace.0.join(RISKY), b"%PDF-2.0\n/JS\n%%EOF")?;
         fs::write(workspace.0.join(INVALID), b"broken")?;
         Ok(workspace)
     }
 
     fn service<E: PdfEngineSidecar>(&self, engine: E) -> PdfResult<PdfSidecarService<E>> {
-        PdfSidecarService::new(engine, &self.0, PdfAdmissionLimits::default())
+        let service = PdfSidecarService::new(engine, &self.0, PdfAdmissionLimits::default())?;
+        let safe = service.work_root.join(SAFE);
+        let other = service.work_root.join(OTHER);
+        let digest = source_digest(SAFE_PDF);
+        Ok(service.with_signature_lookup(move |path| {
+            (path == safe || path == other).then_some((digest, Signature::Unsigned))
+        }))
     }
 }
 
@@ -86,12 +94,14 @@ impl PdfEngineSidecar for Spy {
     }
 
     fn edit_pages(&self, req: &Admitted<PdfEditRequest>) -> PdfResult<PdfOutput> {
+        fs::write(&req.request().out, SAFE_PDF)?;
         self.record(PdfOutput {
             path: req.request().out.clone(),
         })
     }
 
     fn combine(&self, req: &Admitted<PdfCombineRequest>) -> PdfResult<PdfOutput> {
+        fs::write(&req.request().out, SAFE_PDF)?;
         self.record(PdfOutput {
             path: req.request().out.clone(),
         })
@@ -187,6 +197,16 @@ fn disabled_cli_still_requires_admission() -> PdfResult<()> {
 }
 
 #[test]
+fn missing_pdf_output_is_malformed() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let service = workspace.service(Spy::default())?;
+    let path = service.work_root.join("missing.pdf");
+    let output = PdfOutput { path: path.clone() };
+    assert_eq!(service.pdf_output(&path, output), Err(MalformedOutput));
+    Ok(())
+}
+
+#[test]
 fn regular_file_cannot_be_an_output_parent() -> PdfResult<()> {
     let workspace = Workspace::new()?;
     let service = workspace.service(Spy::default())?;
@@ -275,7 +295,7 @@ mod cli {
     #[test]
     fn exact_argv_and_typed_results_for_all_operations() -> PdfResult<()> {
         let workspace = Workspace::new()?;
-        fs::copy(workspace.0.join(SAFE), workspace.0.join("other.pdf"))?;
+        fs::copy(workspace.0.join(SAFE), workspace.0.join(OTHER))?;
         let service = cli(
             &workspace,
             r#"
@@ -292,12 +312,12 @@ mod cli {
                 [ "$#" = 8 ] && [ "$2" = "$PWD/source file.pdf" ] &&
                 [ "$3" = --out ] && [ "$4" = "$PWD/copy.pdf" ] &&
                 [ "$5 $6 $7 $8" = "--rotate 1:90 --delete 1" ] || exit 13
-                printf copy > "$4" ;;
+                printf '%s\n' '%PDF-1.7' 'copy' '%%EOF' > "$4" ;;
             combine)
                 [ "$#" = 5 ] && [ "$2" = "$PWD/other.pdf" ] &&
                 [ "$3" = "$PWD/source file.pdf" ] && [ "$4" = --out ] &&
                 [ "$5" = "$PWD/joined.pdf" ] || exit 14
-                printf combined > "$5" ;;
+                printf '%s\n' '%PDF-1.7' 'combined' '%%EOF' > "$5" ;;
             audit)
                 [ "$#" = 2 ] && [ "$2" = "$PWD/risky.pdf" ] || exit 15
                 printf '{"faux_redaction_count":4}' ;;
@@ -312,10 +332,10 @@ mod cli {
         );
         let image = service.render_page(render(RISKY))?;
         let copy = service.edit_pages(edit(SAFE, "copy.pdf"))?;
-        let joined = service.combine(combine(&["other.pdf", SAFE]))?;
+        let joined = service.combine(combine(&[OTHER, SAFE]))?;
         assert_eq!(fs::read(image.path)?, b"png");
-        assert_eq!(fs::read(copy.path)?, b"copy");
-        assert_eq!(fs::read(joined.path)?, b"combined");
+        assert_eq!(fs::read(copy.path)?, b"%PDF-1.7\ncopy\n%%EOF\n");
+        assert_eq!(fs::read(joined.path)?, b"%PDF-1.7\ncombined\n%%EOF\n");
         Ok(())
     }
 
@@ -372,20 +392,20 @@ mod cli {
     #[test]
     fn stdout_and_output_file_limits_are_independent_and_inclusive() -> PdfResult<()> {
         let workspace = Workspace::new()?;
-        let mut service = cli(&workspace, r#"printf abcdef > "$4"; printf abcd"#)?;
+        let mut service = cli(&workspace, r#"/bin/cat "$2" > "$4"; printf abcd"#)?;
         service.engine.max_stdout_bytes = 4;
-        service.engine.max_output_file_bytes = 6;
+        service.engine.max_output_file_bytes = SAFE_PDF.len();
         let copy = service.edit_pages(edit(SAFE, "copy.pdf"))?;
-        assert_eq!(fs::read(copy.path)?, b"abcdef");
+        assert_eq!(fs::read(copy.path)?, SAFE_PDF);
 
         service.engine.max_stdout_bytes = 3;
-        service.engine.max_output_file_bytes = 8;
+        service.engine.max_output_file_bytes = SAFE_PDF.len() + 1;
         assert_eq!(
             service.edit_pages(edit(SAFE, "stdout.pdf")),
             Err(OutputLimitExceeded)
         );
         service.engine.max_stdout_bytes = 8;
-        service.engine.max_output_file_bytes = 5;
+        service.engine.max_output_file_bytes = SAFE_PDF.len() - 1;
         assert_eq!(
             service.edit_pages(edit(SAFE, "file.pdf")),
             Err(OutputLimitExceeded)

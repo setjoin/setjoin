@@ -736,6 +736,8 @@ mod tests {
         let end = CellAddr::new(2, 1)?;
         book.add_table(0, "Sales", start, end, 1, 0, false)?;
         book.set_table_calculated_column_formula("Sales", "Column1", "REGISTER.ID(B1)")?;
+        // Clear the generated cell so only the table definition carries this risk.
+        book.clear_cell(0, end)?;
         book.add_data_validation(
             0,
             crate::DataValidationRule {

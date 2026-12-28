@@ -35,7 +35,7 @@ pub async fn imported(
             message_id: Some("<m7@example.test>".into()),
             tag: "Inbox",
             provider: true,
-            received: ews.then_some("2026-11-07T09:00:00+00:00"),
+            received: Some("2026-11-07T09:00:00+00:00"),
             is_read: false,
             is_flagged: false,
         };

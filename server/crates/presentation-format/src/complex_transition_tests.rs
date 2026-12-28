@@ -285,11 +285,26 @@ fn unrecognized_variants_and_noncanonical_branches_block_group_pass_verbatim() {
     .iter()
     .map(|child| format!("<p:transition p14:dur='720'> {child} </p:transition>"))
     .collect();
-    let alt = configured(TransitionEffect::Complex(ComplexTransition::Crush))
-        .to_alternate_content_xml()
-        .unwrap();
-    blocks.push(alt.replace("<p:fade/>", "<p159:morph/>"));
-    blocks.push(alt.replace("Requires=\"p15\"", "Requires=\"p14\""));
+    let crush = configured(TransitionEffect::Complex(ComplexTransition::Crush));
+    let alt = crush.to_alternate_content_xml().unwrap();
+    // The slide binds p14, so both choices play but neither wrapper is safe to rewrite.
+    for raw in [
+        alt.replace("<p:fade/>", "<p159:morph/>"),
+        alt.replace("Requires=\"p15\"", "Requires=\"p14\""),
+    ] {
+        let mut doc = editable(fixture(&raw));
+        assert_eq!(doc.slide_transition(ID).unwrap().as_ref(), Some(&crush));
+        assert!(!doc.snapshot().transition_inventory().blocks_group_pass());
+        assert!(doc.clear_slide_transition(ID).is_err());
+        assert!(doc
+            .apply_transition_to_all(SlideTransition::none())
+            .is_err());
+        assert_eq!(doc.revision(), 0);
+        assert!(std::str::from_utf8(&entries_of(&doc)[PART])
+            .unwrap()
+            .contains(&raw));
+    }
+    blocks.push(alt.replace("Requires=\"p15\"", "Requires=\"p159\""));
     blocks.push(alt.replace("prst=\"crush\"", "prst=\"unlisted\""));
     for raw in blocks {
         let mut doc = editable(fixture(&raw));

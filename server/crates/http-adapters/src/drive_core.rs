@@ -903,7 +903,9 @@ fn rejected(
     let mut p = crate::problem::Problem::new(status, detail)
         .kind(&kind)
         .instance(path.unwrap_or(""));
-    if !slug.is_empty() {
+    // Sync needs BZ254 to retain a rejected upload until it refreshes the ACL epoch.
+    let upload_conflict = code == "BZ254" && path.is_some_and(|p| p.starts_with("/drive/chunks/"));
+    if !slug.is_empty() || upload_conflict {
         p = p.code(code);
     }
     if code == "BZ149" {
@@ -1226,6 +1228,48 @@ fn problem(
 fn segment(r: &Request<Body>, index: usize) -> Option<String> {
     let raw = r.uri().path().strip_prefix("/api")?.split('/').nth(index)?;
     String::from_utf8(crate::routes::unescape(raw)).ok()
+}
+
+#[cfg(test)]
+mod response_projection {
+    use crate::response_projection::*;
+    use serde_json::json;
+    use setjoin_pg::{CommandOutcome, Rejection};
+
+    #[tokio::test]
+    async fn chunk_upload_preserves_the_acl_retry_code() {
+        let ctx = context();
+        let path = "/drive/chunks/abc";
+        for rejection in [
+            Rejection::Statement(failure("BZ254")),
+            Rejection::Body(failure("BZ254")),
+        ] {
+            let reply = super::result(
+                CommandOutcome::RolledBack(rejection),
+                201,
+                false,
+                path,
+                &ctx,
+                REQUEST_ID.into(),
+            );
+            let fields = json!({"code": "BZ254"});
+            assert_problem(reply, 409, "conflict", path, Some("en"), fields).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn other_acl_conflicts_keep_their_generic_response() {
+        let ctx = context();
+        for (path, code) in [
+            ("/drive/visibility-snapshot", "BZ254"),
+            ("/drive/chunks/abc", "BZ255"),
+            ("/drive/chunks/abc", "BZ256"),
+        ] {
+            let rejection = Rejection::Statement(failure(code));
+            let reply = super::rejected(&rejection, Some(path), &ctx, REQUEST_ID.into());
+            assert_problem(reply, 409, "conflict", path, Some("en"), json!({})).await;
+        }
+    }
 }
 
 #[cfg(test)]

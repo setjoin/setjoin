@@ -831,15 +831,15 @@ impl SlideTransition {
 
     /// Effective transition duration in milliseconds for timeline playback.
     ///
-    /// `TransitionEffect::None` and `Cut` without an explicit `p14:dur` run
-    /// instantaneously (`0` ms). Other effects use `duration_ms` when set,
-    /// otherwise `effective_speed().default_duration_ms()`.
+    /// Without an explicit `p14:dur`, only `None` and a plain cut are
+    /// instantaneous. A cut through black needs the speed-based interval
+    /// between its outgoing and incoming frames.
     pub const fn effective_duration_ms(&self) -> u32 {
         if let Some(duration) = self.duration_ms {
             return duration;
         }
         match self.effect {
-            TransitionEffect::None | TransitionEffect::Cut { .. } => 0,
+            TransitionEffect::None | TransitionEffect::Cut { thru_blk: false } => 0,
             _ => self.effective_speed().default_duration_ms(),
         }
     }
@@ -891,17 +891,9 @@ impl SlideTransition {
             return self.to_xml_with_namespaces(false, false, false);
         };
         let choice_xml = self.to_xml_with_namespaces(uri == P14_NS, uri == P15_NS, false)?;
-        let fallback = SlideTransition {
-            effect: TransitionEffect::Fade {
-                thru_blk: self.effect.fallback_through_black(),
-            },
-            speed: self.speed,
-            duration_ms: None,
-            sound: self.sound.clone(),
-            advance_on_click: self.advance_on_click,
-            advance_after_ms: self.advance_after_ms,
-        };
-        let fallback_xml = fallback.to_xml_with_namespaces(false, false, false)?;
+        let fallback_xml = self
+            .compatibility_fade()
+            .to_xml_with_namespaces(false, false, false)?;
         // A slide can use a default or alternate PresentationML prefix.
         // Make newly authored spatial wrappers independent of that binding.
         let pm = if matches!(self.effect, TransitionEffect::Spatial(_)) {
@@ -912,6 +904,19 @@ impl SlideTransition {
         Ok(format!(
             "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"{pm}><mc:Choice xmlns:{prefix}=\"{uri}\" Requires=\"{prefix}\">{choice_xml}</mc:Choice><mc:Fallback>{fallback_xml}</mc:Fallback></mc:AlternateContent>"
         ))
+    }
+
+    fn compatibility_fade(&self) -> Self {
+        Self {
+            effect: TransitionEffect::Fade {
+                thru_blk: self.effect.fallback_through_black(),
+            },
+            speed: self.speed,
+            duration_ms: None,
+            sound: self.sound.clone(),
+            advance_on_click: self.advance_on_click,
+            advance_after_ms: self.advance_after_ms,
+        }
     }
 
     fn to_xml_with_namespaces(
@@ -1289,29 +1294,25 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
 
 fn parse_preset(node: Node<'_, '_>) -> Option<TransitionEffect> {
     let spatial = SpatialTransition::parse(node)?;
-    // D07 and D09 omit axes for shared presets and accept legacy false
-    // spellings. D08 always writes both numeric axes, even at the default.
+    // The spatial writer supplies both axes even at the default. Their
+    // presence distinguishes the shared presets, regardless of boolean spelling.
+    if node.has_attribute("invX") && node.has_attribute("invY") {
+        return Some(TransitionEffect::Spatial(spatial));
+    }
     if let SpatialTransition::Preset {
         preset,
         inv_x: false,
         inv_y: false,
     } = spatial
     {
-        if (node.attribute("invX"), node.attribute("invY")) != (Some("0"), Some("0")) {
-            let texture = match preset {
-                PaperPreset::Fracture => crate::TextureEffect::Fracture,
-                PaperPreset::Crush => crate::TextureEffect::Crush,
-                PaperPreset::Curtains => crate::TextureEffect::Curtains,
-                PaperPreset::FallOver => {
-                    return Some(TransitionEffect::Complex(ComplexTransition::FallOver))
-                }
-                PaperPreset::Wind => {
-                    return Some(TransitionEffect::Complex(ComplexTransition::Wind))
-                }
-                _ => return Some(TransitionEffect::Spatial(spatial)),
-            };
-            return Some(TransitionEffect::Texture(texture));
-        }
+        return Some(match preset {
+            PaperPreset::Fracture => TransitionEffect::Texture(crate::TextureEffect::Fracture),
+            PaperPreset::Crush => TransitionEffect::Texture(crate::TextureEffect::Crush),
+            PaperPreset::Curtains => TransitionEffect::Texture(crate::TextureEffect::Curtains),
+            PaperPreset::FallOver => TransitionEffect::Complex(ComplexTransition::FallOver),
+            PaperPreset::Wind => TransitionEffect::Complex(ComplexTransition::Wind),
+            _ => TransitionEffect::Spatial(spatial),
+        });
     }
     Some(TransitionEffect::Spatial(spatial))
 }
@@ -1535,88 +1536,85 @@ pub(crate) fn parse_transition_element(
 fn validate_alternate_content_branches<'a, 'input>(
     node: Node<'a, 'input>,
     part: &str,
-) -> Result<Option<Node<'a, 'input>>, ReadOnlyReason> {
-    let kids = element_children(node);
-    if kids.is_empty() || has_non_whitespace_text(node) {
+) -> Result<Node<'a, 'input>, ReadOnlyReason> {
+    if has_non_whitespace_text(node) {
         return Err(ro(
             ReadOnlyCode::UnsupportedSlide,
-            format!("{part}: mc:AlternateContent must contain transition branches"),
+            format!("{part}: mc:AlternateContent contains mixed text"),
         ));
     }
-    let mut primary_transition: Option<Node<'a, 'input>> = None;
-    for branch in &kids {
-        if !(is_el(*branch, MC_NS, "Choice") || is_el(*branch, MC_NS, "Fallback")) {
+    let mut primary_transition = None;
+    for branch in node.children().filter(Node::is_element) {
+        if !(is_el(branch, MC_NS, "Choice") || is_el(branch, MC_NS, "Fallback")) {
             return Err(ro(
                 ReadOnlyCode::UnsupportedSlide,
                 format!(
                     "{part}: mc:AlternateContent child {} is outside the transition slice",
-                    element_label(*branch)
+                    element_label(branch)
                 ),
             ));
         }
-        if has_non_whitespace_text(*branch) {
+        if has_non_whitespace_text(branch) {
             return Err(ro(
                 ReadOnlyCode::UnsupportedSlide,
                 format!("{part}: mc:AlternateContent branch contains mixed text"),
             ));
         }
-        let branch_kids = element_children(*branch);
+        let branch_kids = element_children(branch);
         if branch_kids.len() != 1 || !is_el(branch_kids[0], PM_NS, "transition") {
             return Err(ro(
                 ReadOnlyCode::UnsupportedSlide,
                 format!("{part}: mc:AlternateContent branch must wrap exactly one p:transition"),
             ));
         }
-        if primary_transition.is_none() {
-            primary_transition = Some(branch_kids[0]);
-        }
+        primary_transition.get_or_insert(branch_kids[0]);
     }
-    Ok(primary_transition)
+    primary_transition.ok_or_else(|| {
+        ro(
+            ReadOnlyCode::UnsupportedSlide,
+            format!("{part}: mc:AlternateContent must contain transition branches"),
+        )
+    })
 }
 
-fn try_parse_canonical_alternate_content(
-    node: Node<'_, '_>,
-    xml: &str,
-    part: &str,
-) -> Option<SlideTransition> {
+// Resolve Requires in each Choice's own namespace context. The effect can
+// be standard PresentationML even when its enclosing transition uses p14.
+fn supported_choice<'a, 'input>(node: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
     if !is_only_known_attrs(node, &[]) {
         return None;
     }
-    let kids = element_children(node);
-    if kids.len() != 2 {
-        return None;
+    let mut selected = None;
+    let mut saw_fallback = false;
+    for branch in node.children().filter(Node::is_element) {
+        if saw_fallback {
+            return None;
+        }
+        if is_el(branch, MC_NS, "Fallback") {
+            if !is_only_known_attrs(branch, &[]) {
+                return None;
+            }
+            saw_fallback = true;
+            continue;
+        }
+        if !is_only_known_attrs(branch, &[("Requires", None)]) {
+            return None;
+        }
+        let requires = branch.attribute("Requires")?.trim_ascii();
+        if requires.is_empty() {
+            return None;
+        }
+        if selected.is_none()
+            && requires.split_ascii_whitespace().all(|prefix| {
+                matches!(
+                    branch.lookup_namespace_uri(Some(prefix)),
+                    Some(PM_NS | P14_NS | P15_NS)
+                )
+            })
+        {
+            selected = branch.first_element_child();
+        }
     }
-    let (choice, fallback) = (kids[0], kids[1]);
-    if !is_el(choice, MC_NS, "Choice") || !is_only_known_attrs(choice, &[("Requires", None)]) {
-        return None;
-    }
-    if !is_el(fallback, MC_NS, "Fallback") || !is_only_known_attrs(fallback, &[]) {
-        return None;
-    }
-    let choice_trans = element_children(choice).first().copied()?;
-    let fallback_trans = element_children(fallback).first().copied()?;
-
-    let parsed_choice = parse_transition_element(choice_trans, xml, part).ok()?;
-    let (_, uri) = parsed_choice.effect.extension_ns()?;
-    if choice.lookup_namespace_uri(Some(choice.attribute("Requires")?)) != Some(uri) {
-        return None;
-    }
-
-    let parsed_fallback = parse_transition_element(fallback_trans, xml, part).ok()?;
-    let TransitionEffect::Fade { thru_blk: fb_thru } = parsed_fallback.effect else {
-        return None;
-    };
-    if fb_thru != parsed_choice.effect.fallback_through_black()
-        || parsed_fallback.speed != parsed_choice.speed
-        || parsed_fallback.duration_ms.is_some()
-        || parsed_fallback.advance_on_click != parsed_choice.advance_on_click
-        || parsed_fallback.advance_after_ms != parsed_choice.advance_after_ms
-        || parsed_fallback.sound != parsed_choice.sound
-    {
-        return None;
-    }
-
-    Some(parsed_choice)
+    selected
 }
 
 /// Parse an `<mc:AlternateContent>` block directly under `p:sld`.
@@ -1624,11 +1622,9 @@ fn try_parse_canonical_alternate_content(
 /// Only admitted when every `mc:Choice` / `mc:Fallback` branch contains solely
 /// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
 ///
-/// A recognized extension choice stays editable when its fade fallback
-/// matches the black-frame, speed, advance and sound settings emitted by
-/// [`SlideTransition::to_alternate_content_xml`]. All other `<mc:AlternateContent>`
-/// blocks (including mismatched fallbacks or unknown effects) are preserved
-/// **verbatim** as [`TransitionEffect::Unknown`].
+/// Play the first choice whose required namespaces are understood. If no
+/// choice qualifies or its transition is opaque, preserve the entire wrapper
+/// as [`TransitionEffect::Unknown`] without substituting a compatibility fade.
 pub(crate) fn parse_alternate_content_transition(
     node: Node<'_, '_>,
     xml: &str,
@@ -1637,7 +1633,10 @@ pub(crate) fn parse_alternate_content_transition(
     check_transition_bounds(node, part)?;
     let primary_transition = validate_alternate_content_branches(node, part)?;
 
-    if let Some(transition) = try_parse_canonical_alternate_content(node, xml, part) {
+    let selected = supported_choice(node);
+    let mut transition =
+        parse_transition_element(selected.unwrap_or(primary_transition), xml, part)?;
+    if selected.is_some() && !transition.is_unknown() {
         return Ok(transition);
     }
 
@@ -1651,25 +1650,11 @@ pub(crate) fn parse_alternate_content_transition(
         })?
         .to_owned();
 
-    let (speed, duration_ms, advance_on_click, advance_after_ms, sound) = match primary_transition {
-        Some(trans) => {
-            let (speed, dur, adv_click, adv_tm, sound, _) = parse_transition_metadata(trans);
-            (speed, dur, adv_click, adv_tm, sound)
-        }
-        None => (None, None, true, None, SoundAction::None),
+    transition.effect = TransitionEffect::Unknown {
+        raw_xml,
+        namespace_hints: collect_namespace_hints(node),
     };
-
-    Ok(SlideTransition {
-        effect: TransitionEffect::Unknown {
-            raw_xml,
-            namespace_hints: collect_namespace_hints(node),
-        },
-        speed,
-        duration_ms,
-        sound,
-        advance_on_click,
-        advance_after_ms,
-    })
+    Ok(transition)
 }
 
 fn find_transition_node<'a, 'input>(root: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
@@ -1763,10 +1748,42 @@ fn root_ns_decls(root: Node<'_, '_>) -> String {
     out
 }
 
-/// Set or replace a slide's transition XML. When `allow_overwrite_unknown` is
-/// `false`, attempting to replace an existing [`TransitionEffect::Unknown`]
-/// with anything other than its exact verbatim XML returns
-/// [`TransitionError::UnknownOverwriteRefused`].
+// Playback only needs the selected branch. Ordinary edits may replace the
+// entire wrapper only when the writer can reproduce its compatibility path.
+fn can_rewrite_transition(node: Node<'_, '_>, xml: &str, parsed: &SlideTransition) -> bool {
+    if is_el(node, PM_NS, "transition") {
+        return !parsed.is_unknown();
+    }
+    let Some((_, uri)) = parsed.effect.extension_ns() else {
+        return false;
+    };
+    let branches = element_children(node);
+    let [choice, fallback] = branches.as_slice() else {
+        return false;
+    };
+    if !is_el(*fallback, MC_NS, "Fallback")
+        || choice.lookup_namespace_uri(choice.attribute("Requires")) != Some(uri)
+    {
+        return false;
+    }
+    let Some(child) = fallback.first_element_child() else {
+        return false;
+    };
+    parse_transition_element(child, xml, "slide")
+        .is_ok_and(|compat| compat == parsed.compatibility_fade())
+}
+
+fn existing_transition(node: Node<'_, '_>, xml: &str) -> Result<SlideTransition, TransitionError> {
+    if is_el(node, MC_NS, "AlternateContent") {
+        parse_alternate_content_transition(node, xml, "slide")
+    } else {
+        parse_transition_element(node, xml, "slide")
+    }
+    .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))
+}
+
+/// Set or replace a slide's transition XML. Replacing an unknown transition
+/// or a wrapper with branches the writer cannot reproduce requires opt-in.
 pub(crate) fn splice_slide_transition(
     xml: &str,
     transition: &SlideTransition,
@@ -1813,37 +1830,28 @@ pub(crate) fn splice_slide_transition(
         })?;
         if let TransitionEffect::Unknown { raw_xml, .. } = &transition.effect {
             if existing_raw == raw_xml.as_str() {
-                let parsed_existing = if is_el(node, MC_NS, "AlternateContent") {
-                    parse_alternate_content_transition(node, xml, "slide")
-                } else {
-                    parse_transition_element(node, xml, "slide")
-                };
-                if let Ok(parsed) = parsed_existing {
-                    if parsed.speed != transition.speed
-                        || parsed.duration_ms != transition.duration_ms
-                        || parsed.advance_on_click != transition.advance_on_click
-                        || parsed.advance_after_ms != transition.advance_after_ms
-                        || parsed.sound != transition.sound
-                    {
-                        return Err(TransitionError::InvalidUnknownXml(
-                            "cannot modify timing or sound fields on an unknown transition while leaving raw_xml unchanged"
-                                .to_owned(),
-                        ));
-                    }
+                let parsed = existing_transition(node, xml)?;
+                if parsed.speed != transition.speed
+                    || parsed.duration_ms != transition.duration_ms
+                    || parsed.advance_on_click != transition.advance_on_click
+                    || parsed.advance_after_ms != transition.advance_after_ms
+                    || parsed.sound != transition.sound
+                {
+                    return Err(TransitionError::InvalidUnknownXml(
+                        "cannot modify timing or sound fields on an unknown transition while leaving raw_xml unchanged"
+                            .to_owned(),
+                    ));
                 }
                 return Ok(xml.to_owned());
             }
         }
         if !allow_overwrite_unknown {
-            let parsed_existing = if is_el(node, MC_NS, "AlternateContent") {
-                parse_alternate_content_transition(node, xml, "slide")
-            } else {
-                parse_transition_element(node, xml, "slide")
-            };
-            if let Ok(parsed) = parsed_existing {
-                if parsed.is_unknown() {
-                    return Err(TransitionError::UnknownOverwriteRefused);
+            let parsed = existing_transition(node, xml)?;
+            if !can_rewrite_transition(node, xml, &parsed) {
+                if &parsed == transition {
+                    return Ok(xml.to_owned());
                 }
+                return Err(TransitionError::UnknownOverwriteRefused);
             }
         }
         let markup = slide_markup(is_el(node, MC_NS, "AlternateContent"))?;
@@ -1868,8 +1876,7 @@ pub(crate) fn splice_slide_transition(
     })
 }
 
-/// Remove a known transition element from a slide. Refuses to remove an
-/// [`TransitionEffect::Unknown`] transition unless explicitly allowed.
+/// Removing an opaque transition or noncanonical wrapper requires opt-in.
 pub(crate) fn remove_slide_transition(
     xml: &str,
     allow_remove_unknown: bool,
@@ -1881,18 +1888,142 @@ pub(crate) fn remove_slide_transition(
         return Ok(xml.to_owned());
     };
     if !allow_remove_unknown {
-        let parsed = if is_el(node, MC_NS, "AlternateContent") {
-            parse_alternate_content_transition(node, xml, "slide")
-        } else {
-            parse_transition_element(node, xml, "slide")
-        };
-        if let Ok(parsed) = parsed {
-            if parsed.is_unknown() {
-                return Err(TransitionError::UnknownOverwriteRefused);
-            }
+        let parsed = existing_transition(node, xml)?;
+        if !can_rewrite_transition(node, xml, &parsed) {
+            return Err(TransitionError::UnknownOverwriteRefused);
         }
     }
     splice(xml, node.range().start, node.range().end, "").ok_or_else(|| {
         TransitionError::InvalidUnknownXml("could not remove transition element".to_owned())
     })
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+    use crate::{
+        FocusTarget, SlideId, SlideshowController, SlideshowDeck, SlideshowSlide,
+        TransitionTimeline,
+    };
+
+    fn slide(markup: &str) -> String {
+        format!(
+            r#"<p:sld xmlns:p="{PM_NS}" xmlns:mc="{MC_NS}" xmlns:p14="{P14_NS}" xmlns:p15="{P15_NS}">{markup}</p:sld>"#
+        )
+    }
+
+    fn read(xml: &str) -> SlideTransition {
+        let doc = parse_xml("slide", xml).expect("slide XML");
+        let node = find_transition_node(doc.root_element()).expect("transition");
+        existing_transition(node, xml).expect("valid transition")
+    }
+
+    #[test]
+    fn standard_fade_in_choice_uses_extension_duration_and_preserves_wrapper() {
+        let xml = slide(
+            r#"<mc:AlternateContent>
+            <mc:Choice Requires="p14"><p:transition p14:dur="1200"><p:fade/></p:transition></mc:Choice>
+            <mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback>
+        </mc:AlternateContent>"#,
+        );
+        let transition = read(&xml);
+        assert_eq!(
+            transition.effect,
+            TransitionEffect::Fade { thru_blk: false }
+        );
+        let item = SlideshowSlide::new(SlideId(256), false, vec![], "")
+            .with_transition(transition.clone());
+        let controller =
+            SlideshowController::new(SlideshowDeck::new(vec![item]), FocusTarget::new("slides"));
+        controller.preflight_transitions().expect("basic fade");
+        let mut preview = controller.preview_transition(0).expect("preview");
+        preview.advance_ms(600);
+        assert_eq!(preview.progress_fraction(), 0.5);
+        assert_eq!(
+            splice_slide_transition(&xml, &transition, false).expect("no-op"),
+            xml
+        );
+        assert_eq!(
+            remove_slide_transition(&xml, false),
+            Err(TransitionError::UnknownOverwriteRefused)
+        );
+        assert_eq!(
+            splice_slide_transition(&xml, &SlideTransition::none(), false),
+            Err(TransitionError::UnknownOverwriteRefused)
+        );
+    }
+
+    #[test]
+    fn first_choice_requires_every_namespace_in_scope() {
+        let xml = slide(&format!(
+            r#"<mc:AlternateContent xmlns:ext="{P14_NS}">
+            <mc:Choice xmlns:ext="urn:future" Requires="p15 ext"><p:transition><p:cut/></p:transition></mc:Choice>
+            <mc:Choice Requires="ext p15"><p:transition ext:dur="850" advClick="0"><p:wipe/></p:transition></mc:Choice>
+            <mc:Choice Requires="p14"><p:transition><p:fade/></p:transition></mc:Choice>
+            <mc:Fallback><p:transition><p:circle/></p:transition></mc:Fallback>
+        </mc:AlternateContent>"#
+        ));
+        assert_eq!(
+            read(&xml),
+            SlideTransition::new(TransitionEffect::Wipe {
+                dir: CardinalDirection::Left
+            })
+            .with_duration_ms(850)
+            .with_advance_on_click(false)
+        );
+        assert!(read(&xml.replace("p:wipe", "p:future")).is_unknown());
+        assert!(read(&xml.replace(P14_NS, "urn:unsupported")).is_unknown());
+        let invalid = xml.replace("<mc:Fallback>", "<mc:Fallback><p:timing/>");
+        let doc = parse_xml("slide", &invalid).expect("well-formed XML");
+        let node = find_transition_node(doc.root_element()).expect("wrapper");
+        assert!(parse_alternate_content_transition(node, &invalid, "slide").is_err());
+    }
+
+    #[test]
+    fn explicit_false_preset_axes_always_use_the_spatial_renderer() {
+        for preset in [
+            PaperPreset::Curtains,
+            PaperPreset::Crush,
+            PaperPreset::Fracture,
+            PaperPreset::Wind,
+            PaperPreset::FallOver,
+        ] {
+            for (x, y) in [("0", "0"), ("false", "false"), ("0", "false"), ("off", "0")] {
+                let xml = slide(&format!(
+                    r#"<p:transition><p15:prstTrans prst="{}" invX="{x}" invY="{y}"/></p:transition>"#,
+                    preset.as_str()
+                ));
+                let effect = read(&xml).effect;
+                assert_eq!(
+                    effect,
+                    TransitionEffect::Spatial(SpatialTransition::Preset {
+                        preset,
+                        inv_x: false,
+                        inv_y: false
+                    })
+                );
+                assert_eq!(
+                    effect.required_capability(),
+                    TransitionCapability::Perspective3d
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cut_through_black_has_an_intermediate_frame_without_explicit_duration() {
+        let cut = read(&slide(
+            r#"<p:transition><p:cut thruBlk="1"/></p:transition>"#,
+        ));
+        let (mut timeline, _) = TransitionTimeline::start_preview(SlideId(256), Some(&cut));
+        timeline.advance_ms(TransitionSpeed::Fast.default_duration_ms() / 2);
+        let frame = timeline.frame_descriptor(&cut.effect);
+        assert_eq!(frame.black_backdrop_opacity, 1.0);
+        assert!(!frame.outgoing.visible && !frame.incoming.visible);
+        assert_eq!(cut.with_duration_ms(75).effective_duration_ms(), 75);
+        assert_eq!(
+            read(&slide("<p:transition><p:cut/></p:transition>")).effective_duration_ms(),
+            0
+        );
+    }
 }

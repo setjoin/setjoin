@@ -102,6 +102,13 @@ pub struct CutoverOwners {
 }
 
 impl CutoverCheckpoint {
+    fn check_rollback_window(&self, now: u64) -> Result<(), FenceError> {
+        if !(self.cutover_at..self.rollback_until).contains(&now) {
+            return Err(FenceError::OutsideRollbackWindow);
+        }
+        Ok(())
+    }
+
     /// Both owners sign these exact 32 bytes, with identities in role order.
     pub fn signing_digest(&self, owners: &CutoverOwners) -> Result<Sha256Digest, FenceError> {
         let customer = owners.customer_acceptance;
@@ -289,9 +296,7 @@ impl WriteFence {
             return Err(FenceError::EpochMismatch);
         }
         let sha256 = receipt.verify(&checkpoint, owners)?;
-        if !(checkpoint.cutover_at..checkpoint.rollback_until).contains(&now) {
-            return Err(FenceError::OutsideRollbackWindow);
-        }
+        checkpoint.check_rollback_window(now)?;
         let anchor = JournalHead {
             sequence: 0,
             sha256,
@@ -394,9 +399,7 @@ impl WriteFence {
             return Err(FenceError::NotFrozen);
         }
         let checkpoint = &journal.checkpoint;
-        if !(checkpoint.cutover_at..checkpoint.rollback_until).contains(&now) {
-            return Err(FenceError::OutsideRollbackWindow);
-        }
+        checkpoint.check_rollback_window(now)?;
         if !source_reconciled {
             return Err(FenceError::SourceUnreconciled);
         }
@@ -668,6 +671,12 @@ impl MailboxFence {
         {
             return Err(FenceError::InvalidTransition);
         }
+        let journal = self
+            .gate
+            .journal
+            .as_ref()
+            .ok_or(FenceError::SourceAuthoritative)?;
+        journal.checkpoint.check_rollback_window(now)?;
         let epoch = self.saved.next_epoch()?;
         let head = self.gate.freeze(self.saved.authority_epoch)?;
         self.saved.fence_epoch = epoch;
@@ -954,6 +963,22 @@ mod tests {
             Err(InvalidCheckpoint)
         );
         assert_eq!(fence.records().len(), 1);
+    }
+
+    #[test]
+    fn expired_target_freeze_preserves_live_writes() {
+        let mut fence = frozen_source(SCOPE, 20);
+        let approval = approval(&fence);
+        fence
+            .cutover(fence.version().unwrap(), signed(&approval), 100)
+            .unwrap();
+        let live = fence.version().unwrap();
+        let saved = fence.checkpoint();
+        for now in [200, 201, u64::MAX] {
+            assert_eq!(fence.freeze_target(live, now), Err(OutsideRollbackWindow));
+            assert_eq!(fence.checkpoint(), saved);
+        }
+        assert_eq!(fence.append(live, create(1, Smtp)).unwrap().sequence, 1);
     }
 
     #[test]
