@@ -17,8 +17,12 @@ pub(crate) type BoxStream = Box<dyn Stream>;
 pub(crate) struct Peer(BufReader<BoxStream>);
 
 pub(crate) fn fixture(name: &str) -> PathBuf {
+    // Shared with setjoind's gateway tests, one directory nearer the workspace root.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../tests/conformance/directory-sync/ldap-fixture")
+        .ancestors()
+        .find(|dir| dir.ends_with("server"))
+        .expect("server workspace")
+        .join("tests/conformance/directory-sync/ldap-fixture")
         .join(name)
 }
 

@@ -3,14 +3,12 @@
 use crate::smtp_peer::{fixture, Peer};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{future::BoxFuture, FutureExt};
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::json;
 use setjoin_authz::principals::TxFactory;
 use setjoin_conformance::harness::Db;
 use setjoin_contracts::ids::ActorId;
 use setjoin_pg::WorkerPool;
 use setjoin_smtp::{EwsApproverKeys, RawBlobs, Submission};
-use sha2::{Digest, Sha256};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -21,16 +19,12 @@ use tokio_postgres::Client;
 #[path = "../../../domains/mailboxes/src/write_fence.rs"]
 #[allow(dead_code)]
 mod write_fence;
-use write_fence::{
-    Approver, CutoverCheckpoint, CutoverOwners, CutoverReceipt, FenceScope, MailboxFence, Protocol,
-    SignedCutover, WriteKind,
-};
+use write_fence::FenceScope;
+#[path = "support/ews_fence.rs"]
+mod ews_fence;
+use ews_fence::{Proof, A, ALICE, B, BOB, CLEAN_FENCES};
 
-const A: i64 = 9501021;
-const B: i64 = 9501022;
 const C: i64 = 9501023;
-const ALICE: &str = "alice@smtp5.test";
-const BOB: &str = "bob@smtp5.test";
 const GUEST: &str = "guest@smtp5.test";
 const REMOTE: &str = "blind@outside.example";
 const OK: (u16, &str) = (250, "OK");
@@ -47,26 +41,6 @@ pub(crate) enum Check {
     Fanout,
     Delegation,
     Durability,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Proof {
-    Valid,
-    Frozen,
-    Expired,
-    BadSignature,
-    MissingHead,
-    StaleVersion,
-    MissingDigest,
-    SequenceOverflow,
-    NoSmtp,
-}
-
-fn signer(seed: u8) -> (Approver, Ed25519KeyPair) {
-    let key = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
-    let actor = ActorId::new(i64::from(seed)).unwrap();
-    let public_key = key.public_key().as_ref().try_into().unwrap();
-    (Approver { actor, public_key }, key)
 }
 
 // The resolver trusts a fixture-controlled binding, never receipt data.
@@ -89,12 +63,7 @@ impl EwsApproverKeys for Keys {
                 run_id,
                 holder_id,
             })
-            .then(|| {
-                [31, 57].map(|seed| {
-                    let (owner, _) = signer(seed);
-                    (owner.actor, owner.public_key)
-                })
-            })
+            .then(ews_fence::approvers)
     }
 }
 
@@ -123,136 +92,8 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
-    // A signed cutover starts at sequence zero with a non-null anchor digest.
     async fn protect(&self, mailbox: i64, proof: Proof, capacity: u32) {
-        let holder = match mailbox {
-            A => 9501011_i64,
-            B => 9501012_i64,
-            _ => panic!("only the two fixture principals have protected mailboxes"),
-        };
-        let row = self
-            .db
-            .query_one(
-                "INSERT INTO public.migration_jobs(user_id,target_mailbox_id,source_type,status)
-             SELECT user_id,id,'ews','completed' FROM public.mailboxes
-             WHERE id=$1 AND domain_id=9501001 AND user_id=$2 RETURNING id,user_id",
-                &[&mailbox, &holder],
-            )
-            .await
-            .unwrap();
-        let scope = FenceScope {
-            run_id: row.get(0),
-            tenant_id: 9501001,
-            mailbox_id: mailbox,
-            holder_id: row.get(1),
-        };
-        self.db.execute(
-            "INSERT INTO public.migration_source_instances(job_id,source_type,source_mailbox_key,selector_digest)
-             SELECT id,'ews','smtp36:'||id::text,repeat('c',64) FROM public.migration_jobs
-             WHERE id=$1 AND user_id=$2 AND target_mailbox_id=$3",
-            &[&scope.run_id,&scope.holder_id,&mailbox],
-        ).await.unwrap();
-        let now = u64::try_from(jiff::Timestamp::now().as_second()).unwrap();
-        let mut fence = MailboxFence::new(scope, 1, 7).unwrap();
-        fence
-            .freeze_source(fence.version().unwrap(), now - 120)
-            .unwrap();
-        let (customer_acceptance, a) = signer(31);
-        let (product_release, b) = signer(57);
-        let owners = CutoverOwners {
-            customer_acceptance,
-            product_release,
-        };
-        let evidence = [9; 32];
-        let protocol = if proof == Proof::NoSmtp {
-            Protocol::Imap
-        } else {
-            Protocol::Smtp
-        };
-        let checkpoint = CutoverCheckpoint {
-            run_id: scope.run_id,
-            authority_epoch: 8,
-            evidence_sha256: fence.bind_evidence(evidence).unwrap(),
-            cutover_at: now - 90,
-            rollback_until: if proof == Proof::Expired {
-                now - 30
-            } else {
-                now + 3600
-            },
-            max_writes: capacity,
-            reversible_writes: [(protocol, WriteKind::Create)].into(),
-        };
-        let digest = checkpoint.signing_digest(&owners).unwrap();
-        let mut receipt = CutoverReceipt {
-            customer_signature: a.sign(&digest).as_ref().try_into().unwrap(),
-            release_signature: b.sign(&digest).as_ref().try_into().unwrap(),
-        };
-        let signed = SignedCutover {
-            checkpoint: &checkpoint,
-            owners: &owners,
-            receipt: &receipt,
-            evidence_sha256: evidence,
-        };
-        let head = fence
-            .cutover(fence.version().unwrap(), signed, checkpoint.cutover_at)
-            .unwrap();
-        assert_eq!(head.sequence, 0);
-        assert_ne!(head.sha256, [0; 32]);
-        if proof == Proof::Frozen {
-            fence
-                .freeze_target(fence.version().unwrap(), now - 10)
-                .unwrap();
-        }
-        if proof == Proof::BadSignature {
-            receipt.release_signature[0] ^= 1;
-        }
-        let signed_bytes = serde_json::to_vec(&json!({
-            "checkpoint":checkpoint,"evidence_sha256":evidence,
-            "customer":{"actor":31,"key_sha256":Sha256::digest(customer_acceptance.public_key).to_vec(),
-                        "signature":receipt.customer_signature.as_slice()},
-            "release":{"actor":57,"key_sha256":Sha256::digest(product_release.public_key).to_vec(),
-                       "signature":receipt.release_signature.as_slice()}
-        })).unwrap();
-        let version = fence.version().unwrap();
-        let properties = [3u8; 32];
-        let progress = json!({"copied":7,"ewsFenceV2":{
-            "checkpoint":fence.checkpoint(),"version":version,"properties":properties
-        }})
-        .to_string();
-        self.db.execute(
-            "INSERT INTO public.ews_cutover_heads(run_id,tenant_id,mailbox_id,holder_id,
-                fence_epoch,authority_epoch,version_sha256,signed_evidence,journal_sequence,journal_sha256)
-             VALUES ($1,$2,$3,$4,$5::bigint,8,$6,$7,0,$8)",
-            &[&scope.run_id,&scope.tenant_id,&mailbox,&scope.holder_id,
-              &(version.fence_epoch as i64),&version.sha256.as_slice(),&signed_bytes,&head.sha256.as_slice()],
-        ).await.unwrap();
-        assert_eq!(
-            self.db
-                .execute(
-                    "UPDATE public.migration_jobs SET progress=$4::text::jsonb
-             WHERE id=$1 AND user_id=$2 AND target_mailbox_id=$3",
-                    &[&scope.run_id, &scope.holder_id, &mailbox, &progress],
-                )
-                .await
-                .unwrap(),
-            1
-        );
-        let corrupt = match proof {
-            Proof::MissingHead => Some("DELETE FROM public.ews_cutover_heads WHERE run_id=$1 AND mailbox_id=$2"),
-            Proof::StaleVersion => Some("UPDATE public.ews_cutover_heads SET version_sha256=sha256('stale') WHERE run_id=$1 AND mailbox_id=$2"),
-            Proof::MissingDigest => Some("UPDATE public.ews_cutover_heads SET journal_sha256=NULL WHERE run_id=$1 AND mailbox_id=$2"),
-            Proof::SequenceOverflow => Some("UPDATE public.ews_cutover_heads SET journal_sequence=4294967295 WHERE run_id=$1 AND mailbox_id=$2"),
-            _=>None,
-        };
-        if let Some(sql) = corrupt {
-            assert_eq!(
-                self.db
-                    .execute(sql, &[&scope.run_id, &mailbox])
-                    .await
-                    .unwrap(),
-                1
-            );
-        }
+        let scope = ews_fence::protect(self.db, mailbox, proof, capacity).await;
         self.keys.0.lock().unwrap().push(scope);
     }
 
@@ -518,18 +359,6 @@ async fn signed(session: &mut Session<'_>, pool: &WorkerPool) {
         .await;
     assert_eq!(clean_backend(pool).await, pid);
 }
-
-const CLEAN_FENCES: &str = "
-    BEGIN;
-    SET LOCAL session_replication_role='replica';
-    DELETE FROM public.ews_target_write_journal WHERE tenant_id=9501001 AND mailbox_id BETWEEN 9501021 AND 9501023;
-    DELETE FROM public.ews_cutover_heads WHERE tenant_id=9501001 AND mailbox_id BETWEEN 9501021 AND 9501023;
-    DELETE FROM public.migration_source_instances s USING public.migration_jobs j
-      WHERE j.id=s.job_id AND j.target_mailbox_id BETWEEN 9501021 AND 9501023
-        AND j.user_id BETWEEN 9501011 AND 9501013 AND j.source_type='ews';
-    DELETE FROM public.migration_jobs WHERE target_mailbox_id BETWEEN 9501021 AND 9501023
-        AND user_id BETWEEN 9501011 AND 9501013 AND source_type='ews';
-    COMMIT;";
 
 async fn refusals(session: &mut Session<'_>) {
     for proof in [

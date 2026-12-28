@@ -268,7 +268,10 @@ The V036 SQL and Rust interfaces must agree on these details.
   Qualify durable acceptance with both `fsync` and `synchronous_commit`
   enabled on the V036 database.
 
-Supply independent role-bound keys via `Submission::with_ews_approver_keys`.
+Supply independent role-bound keys via `Server::with_ews_approver_keys`
+and `Submission::with_ews_approver_keys`. The [gateway](../../../bins/setjoind/src/smtp_runtime.rs)
+shares the host resolver across SMTP, SMTPS and submission. Recheck the
+locked tenant, mailbox, run and holder on every lookup.
 Without a trusted resolver, protected targets defer. A frozen or unverifiable
 run, unsupported write, expired window, exhausted journal, missing capture or
 lock timeout returns `451 4.3.0`. Retry a deadlock or changed reservation once

@@ -17,15 +17,35 @@
 use crate::blob_store::{ObjectStore, S3Store};
 use futures_util::future::BoxFuture;
 use setjoin_smtp::{
-    mail_auth::{Features, MailAuth, SystemDns},
+    mail_auth::{Dns, Features, MailAuth, SystemDns},
     runtime_guard_chain::{Admission, Data, Denial, SmtpRuntimeGuardChain},
     smtp_pipelining_sync_ban_guard as pipeline,
     submission::Flags,
-    RawBlobs, Server, Submission,
+    EwsApproverKeys, RawBlobs, Server, Submission,
 };
 use setjoin_threat::{registry::ProtocolSessionRegistry, Gate, ThreatGate};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
+
+/// Host bindings shared by every activated SMTP listener.
+#[derive(Default)]
+pub struct ListenerServices {
+    pub shared_tx: Option<setjoin_authz::principals::TxFactory>,
+    /// Resolve each locked target independently of receipt and request data.
+    pub ews_approver_keys: Option<Arc<dyn EwsApproverKeys>>,
+    pub(crate) blobs: Option<Arc<dyn RawBlobs>>,
+    pub(crate) dns: Option<Arc<dyn Dns>>,
+}
+
+#[cfg(any(test, feature = "route-tests"))]
+impl ListenerServices {
+    /// Exercise real sockets and transactions without external DNS or S3.
+    pub fn with_test_io(mut self, blobs: Arc<dyn RawBlobs>, dns: Arc<dyn Dns>) -> Self {
+        self.blobs = Some(blobs);
+        self.dns = Some(dns);
+        self
+    }
+}
 
 pub struct SmtpRuntime {
     inbound: Vec<(Arc<Server>, TcpListener)>,
@@ -311,6 +331,32 @@ pub fn start_with_trust_cache_and_tx(
     cache: Arc<setjoin_mail_security::smime::trust::TrustCache>,
     shared_tx: Option<setjoin_authz::principals::TxFactory>,
 ) -> Result<Option<SmtpRuntime>, String> {
+    start_with_services(
+        inbound,
+        implicit,
+        submission,
+        get,
+        gate,
+        webhooks,
+        cache,
+        ListenerServices {
+            shared_tx,
+            ..Default::default()
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_services(
+    inbound: Option<TcpListener>,
+    implicit: Option<TcpListener>,
+    submission: Option<TcpListener>,
+    get: &dyn Fn(&str) -> Option<String>,
+    gate: Option<Arc<Gate>>,
+    webhooks: Option<crate::webhook::Dispatcher>,
+    cache: Arc<setjoin_mail_security::smime::trust::TrustCache>,
+    services: ListenerServices,
+) -> Result<Option<SmtpRuntime>, String> {
     if inbound.is_none() && implicit.is_none() && submission.is_none() {
         return Ok(None);
     }
@@ -353,16 +399,22 @@ pub fn start_with_trust_cache_and_tx(
     let submission_max: usize = number(get, "SMTP_SUBMISSION_MAX_CONNS", 200)?;
     let per_user: i64 = number(get, "SMTP_PER_USER_MAX_CONNS", 5)?;
     let enforce = boolean(get, "SMTP_INBOUND_TLS_ENFORCE")?;
-    let blobs = Arc::new(MessageBlobs(S3Store::from_env()?));
+    let blobs: Arc<dyn RawBlobs> = match services.blobs {
+        Some(blobs) => blobs,
+        None => Arc::new(MessageBlobs(S3Store::from_env()?)),
+    };
     let registry = Arc::new(ProtocolSessionRegistry::default());
     let revocations = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
         db.admin_pool(),
     ));
     revocations.attach_protocol(registry.clone());
-    let dns = Arc::new(SystemDns::new()?);
+    let dns: Arc<dyn Dns> = match services.dns {
+        Some(dns) => dns,
+        None => Arc::new(SystemDns::new()?),
+    };
     let pipeline = inbound_config(get, cache)?;
     let inbound_server = || -> Server {
-        Server::new()
+        let server = Server::new()
             .with_database(db.clone())
             .with_recipient_proxy_routing(recipient_proxy_key)
             .with_spam_store(Arc::new(
@@ -377,7 +429,11 @@ pub fn start_with_trust_cache_and_tx(
             )))
             .with_blob_store(blobs.clone())
             .with_max_connections(inbound_max)
-            .with_tls_enforce(enforce)
+            .with_tls_enforce(enforce);
+        match &services.ews_approver_keys {
+            Some(keys) => server.with_ews_approver_keys(keys.clone()),
+            None => server,
+        }
     };
     let mut inbound_listeners = Vec::new();
     if let Some(socket) = inbound {
@@ -409,7 +465,7 @@ pub fn start_with_trust_cache_and_tx(
                 "submission listener {addr} is beyond loopback and has no TLS certificate pair"
             ));
         }
-        let tx_factory = match shared_tx {
+        let tx_factory = match services.shared_tx {
             Some(tx) => tx,
             None => {
                 let mut app_pool = setjoin_pg::AppPool::from_dsn(&dsn, 8)
@@ -450,6 +506,9 @@ pub fn start_with_trust_cache_and_tx(
             .with_max_connections(submission_max)
             .with_per_user_max(per_user)
             .with_session_registry(registry.clone());
+        if let Some(keys) = services.ews_approver_keys {
+            server = server.with_ews_approver_keys(keys);
+        }
         if let Some((cert, key)) = pair.clone() {
             server = server.with_starttls_files(cert, key)?;
         }

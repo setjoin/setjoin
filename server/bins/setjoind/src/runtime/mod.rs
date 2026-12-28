@@ -63,6 +63,9 @@ pub struct RuntimeOptions {
     /// Legacy provider alone cannot satisfy the TLS service preflight.
     pub exchange_host_provider: Option<Arc<dyn crate::ExchangeHostProvider>>,
     pub exchange_backend: Option<ServiceBackend>,
+    /// Independent, live customer/release bindings for SMTP cutover writes.
+    /// Without a resolver, protected DATA defers while ordinary mail can flow.
+    pub smtp_ews_approver_keys: Option<Arc<dyn setjoin_smtp::EwsApproverKeys>>,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
     /// Use [`spawn_listen_hub`] so cancelling `shutdown` leaves LISTEN
     /// available until this runtime has drained its peers.
@@ -102,6 +105,7 @@ impl RuntimeOptions {
             exchange_protocols: Default::default(),
             exchange_host_provider: None,
             exchange_backend: None,
+            smtp_ews_approver_keys: None,
             auth_authority: None,
             listen_hub: None,
             activated,
@@ -909,7 +913,7 @@ pub async fn run_with_options(
         None
     };
     let smtp = if subsystems.protocols {
-        crate::smtp_runtime::start_or_log(crate::smtp_runtime::start_with_trust_cache_and_tx(
+        crate::smtp_runtime::start_or_log(crate::smtp_runtime::start_with_services(
             activated.smtp,
             activated.smtps,
             activated.submission,
@@ -917,7 +921,11 @@ pub async fn run_with_options(
             threat_gate,
             webhook.clone(),
             smime_cache,
-            shared_tx_factory,
+            crate::smtp_runtime::ListenerServices {
+                shared_tx: shared_tx_factory,
+                ews_approver_keys: options.smtp_ews_approver_keys,
+                ..Default::default()
+            },
         ))
         .map(|rt| match options.listen_hub.clone() {
             Some(hub) => rt.with_listen_hub(hub),

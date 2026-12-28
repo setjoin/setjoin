@@ -980,6 +980,21 @@ FTRL memory warning to stderr before spawning listener tasks. Submission alone
 does not trigger it. When `feature.ml_spam` is active, each inbound connection
 can retain up to 50 user models in its [scoring batch](../../crates/spam/DOX.md).
 Contract: [SMTP crate](../../crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501).
+
+The gateway passes `RuntimeOptions.smtp_ews_approver_keys` to both inbound
+listeners and authenticated submission. Each protected write resolves the
+customer and release approvers for the locked tenant, mailbox, migration run
+and holder. The resolver must consult a current independent snapshot and
+return no binding on revocation or stale data. The [SMTP verifier](../../crates/protocols/smtp/DOX.md#v036-submission-reservation-and-ews-evidence)
+checks the signed evidence on each transaction. An absent binding or invalid
+evidence defers DATA with `451 4.3.0`. Ordinary mail needs no resolver.
+
+The standalone binary has no provisioned approver source. Keep MX cutover
+on hold until the host supplies and verifies the independent source for
+each protected mailbox. Systemd readiness cannot certify an MX cutover.
+The [gateway test](tests/smtp_ews_tests.rs) exercises all three loopback
+listeners with synthetic evidence in `suite_misc` under `smtp_activation::ews_tests`.
+
 OIDC OP completion POST (#523, owner-approved security fix 2026-11-05):
 The native auth listener registers both `GET /auth/oidc/op/complete` and
 `POST /auth/oidc/op/complete`. The gateway forwards the CSRF-protected POST
