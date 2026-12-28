@@ -184,6 +184,15 @@ describe('V032 request boundaries', () => {
 		expect(send).not.toHaveBeenCalled();
 	});
 
+	it('requires an active scope before dispatch', async () => {
+		for (const stillCurrent of [undefined, () => false, () => 'true']) {
+			const invalid = { ...options };
+			Object.assign(invalid, { stillCurrent });
+			await expect(trade.warehouseCreate(warehouse, invalid)).rejects.toMatchObject({ name: 'AbortError' });
+		}
+		expect(send).not.toHaveBeenCalled();
+	});
+
 	it.each(['', 'two words', 'A\r\nB', 'x'.repeat(129)])('rejects invalid command key %j', async idempotencyKey => {
 		await expect(trade.warehouseCreate(warehouse, { ...options, idempotencyKey })).rejects.toThrow(TypeError);
 		expect(send).not.toHaveBeenCalled();
@@ -224,6 +233,43 @@ describe('V032 request boundaries', () => {
 });
 
 describe('V032 command results and failures', () => {
+	it('discards a successful response before reading it after a mid-flight company switch', async () => {
+		let companyId = scope.companyId;
+		let respond!: (response: Response) => void;
+		send.mockReturnValueOnce(new Promise<Response>(resolve => { respond = resolve; }));
+		const pending = trade.warehouseCreate(warehouse, {
+			...options, stillCurrent: () => companyId === warehouse.companyId
+		});
+		expect(send).toHaveBeenCalledTimes(1);
+		companyId = maxId;
+		const response = Response.json('3');
+		respond(response);
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(response.bodyUsed).toBe(false);
+	});
+
+	it('withholds a successful ID when access is revoked while reading the body', async () => {
+		let active = true;
+		const response = Response.json('3');
+		vi.spyOn(response, 'json').mockImplementationOnce(() => {
+			active = false;
+			return Promise.resolve('3');
+		});
+		send.mockResolvedValueOnce(response);
+		await expect(trade.productCreate(product, { ...options, stillCurrent: () => active }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+	});
+
+	it('discards a 204 approval if access is revoked before the response arrives', async () => {
+		let active = true;
+		send.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		const pending = trade.purchaseOrderApprove({ ...scope, poId: '5' }, {
+			...options, stillCurrent: () => active
+		});
+		active = false;
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+	});
+
 	it.each([42, '0', '01', '-2', '9223372036854775808', { id: '3' }, null])(
 		'rejects an invalid scalar ID result %j', async result => {
 			send.mockResolvedValueOnce(Response.json(result));

@@ -8,8 +8,10 @@ import {
 	type ErpProblemDetails
 } from './shared-types';
 
-export interface TradeOptions extends Pick<HttpOptions, 'signal' | 'stillCurrent'> {
+export interface TradeOptions extends Pick<HttpOptions, 'signal'> {
 	enabled?: boolean;
+	/** Verify the original session, tenant, company and ERP grant are still active. */
+	stillCurrent: () => boolean;
 	/** Keep the same key when retrying the same command. */
 	idempotencyKey: string;
 }
@@ -144,12 +146,23 @@ export function createV032TradeClient(routes: V032TradeRoutes) {
 				'Idempotency-Key': validateIdempotencyKey(options.idempotencyKey)
 			};
 			const body = encode(reducer, tenantId, companyId, input);
+			const { signal, stillCurrent } = options;
+			const requireCurrent = () => {
+				if (signal?.aborted || typeof stillCurrent !== 'function' || stillCurrent() !== true) {
+					throw new DOMException('Operation expired', 'AbortError');
+				}
+			};
 			try {
+				requireCurrent();
 				const response = await httpRequest(path, {
 					method: 'POST', headers, body, cache: 'no-store', onError: problemFromResponse,
-					signal: options.signal, stillCurrent: options.stillCurrent
+					signal, stillCurrent
 				});
-				return decode(response.status === 204 ? null : await response.json());
+				requireCurrent();
+				if (response.status === 204) return decode(null);
+				const result: unknown = await response.json();
+				requireCurrent();
+				return decode(result);
 			} catch (cause) {
 				if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
 				throw new TradeError(cause);
