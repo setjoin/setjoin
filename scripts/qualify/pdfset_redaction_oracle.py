@@ -65,8 +65,14 @@ INLINE_KEYS = {
 INLINE_COMPONENTS = {
     b"/G": 1,
     b"/DeviceGray": 1,
+    b"/CalGray": 1,
+    b"/I": 1,
+    b"/Indexed": 1,
+    b"/Separation": 1,
     b"/RGB": 3,
     b"/DeviceRGB": 3,
+    b"/CalRGB": 3,
+    b"/Lab": 3,
     b"/CMYK": 4,
     b"/DeviceCMYK": 4,
 }
@@ -164,6 +170,7 @@ def skip_inline_image(data: bytes, pos: int) -> int | None:
     fields: dict[bytes, bytes] = {}
     key = None
     depth = 0
+    capture_cs_head = False
     while match := INLINE_DICT_TOKEN.search(data, pos):
         pos = match.end()
         token = match[0]
@@ -178,9 +185,13 @@ def skip_inline_image(data: bytes, pos: int) -> int | None:
         if token in (b"]", b">>"):
             if not depth:
                 return None
+            capture_cs_head = False
             depth -= 1
             continue
-        if not depth:
+        if capture_cs_head:
+            fields[b"/CS"] = token
+            capture_cs_head = False
+        elif not depth:
             if match["id"]:
                 break
             if key is None:
@@ -188,6 +199,7 @@ def skip_inline_image(data: bytes, pos: int) -> int | None:
             else:
                 if key in INLINE_KEYS.values():
                     fields[key] = token
+                    capture_cs_head = key == b"/CS" and token == b"["
                 key = None
         if token in (b"[", b"<<"):
             depth += 1
@@ -203,13 +215,16 @@ def skip_inline_image(data: bytes, pos: int) -> int | None:
 
     id_end = pos
     color_space = fields.get(b"/CS", b"")
-    if b"/F" not in fields and key != b"/F" and color_space != b"[":
+    if b"/F" not in fields and key != b"/F":
         w, h = positive(b"/W"), positive(b"/H")
         if fields.get(b"/IM") == b"true":
             components = bpc = 1
         else:
             components = INLINE_COMPONENTS.get(color_space, 0)
             bpc = positive(b"/BPC")
+            # ISO 32000-1 §8.6.6.3 limits Indexed samples to at most 8 bits.
+            if color_space in (b"/I", b"/Indexed") and bpc not in (1, 2, 4, 8):
+                components = 0
         if w and h and components and bpc in (1, 2, 4, 8, 16):
             # ISO 32000-1 §8.9.5. Each unfiltered row ends on a byte boundary.
             row_bytes = (w * components * bpc + 7) // 8
@@ -567,6 +582,16 @@ def self_test() -> int:
         probe(
             objects,
             b"BI%comment\n/W 6 /H 1 /CS /G /BPC 8 ID ( EI%) EI " + split,
+            CRITICAL,
+        )
+        probe(
+            objects,
+            b"BI /W 6 /H 1 /CS [/I /RGB 0 <000000>] /BPC 8 ID ( EI%) EI " + split,
+            CRITICAL,
+        )
+        probe(
+            objects,
+            b"BI /W 6 /H 1 /CS [/DeviceGray] /BPC 8 ID ( EI%) EI " + split,
             CRITICAL,
         )
         probe(objects, rb"BI /W 1 ID (target) Tj", CRITICAL)
