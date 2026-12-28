@@ -1,6 +1,6 @@
 -- EX13-20/21. Run after role replay and the shared test fixtures.
 BEGIN;
-SELECT plan(57);
+SELECT plan(68);
 SELECT mk_account('ex29-owner') AS a, mk_account('ex29-admin') AS b \gset
 SELECT user_id AS ua,domain_id AS tenant FROM account_scope(:a) \gset
 SELECT user_id AS ub FROM account_scope(:b) \gset
@@ -51,11 +51,17 @@ SELECT ok(position('admin_authority_fence()' IN pg_get_functiondef(
   'mailbox_quota_apply(bigint,text,bigint,bigint,bigint)'::regprocedure)) > 0,'quota writer takes admin_authority_fence()');
 UPDATE mailboxes SET used_bytes=10 WHERE id=:a;
 SELECT is((SELECT status FROM mailbox_quota_status(:a)),'IssueWarning','warning starts at equality');
-UPDATE mailboxes SET sending_sent_today=sending_sent_today+1,used_bytes=19 WHERE id=:a;
+UPDATE mailboxes SET sending_sent_today=2,sending_quota_reset_at=current_date - 1,used_bytes=19 WHERE id=:a;
 UPDATE mailboxes SET used_bytes=20 WHERE id=:a;
 SELECT is((SELECT status FROM mailbox_quota_status(:a)),'ProhibitSend','second threshold still permits receipt');
 SELECT throws_ok(format('UPDATE mailboxes SET sending_sent_today=sending_sent_today+1 WHERE id=%s',:a),
   'BZ001','ProhibitSend','submit blocked at send boundary');
+SELECT throws_ok(format('UPDATE mailboxes SET sending_sent_today=1,sending_quota_reset_at=current_date WHERE id=%s',:a),
+  'BZ001','ProhibitSend','first send of the new day is blocked even when the count falls');
+SELECT throws_ok(format('UPDATE mailboxes SET sending_quota_reset_at=current_date WHERE id=%s',:a),
+  'BZ001','ProhibitSend','advancing only the date with a positive count is blocked');
+SELECT lives_ok(format('UPDATE mailboxes SET sending_sent_today=0,sending_quota_reset_at=current_date WHERE id=%s',:a),
+  'daily reset to zero remains possible at ProhibitSend');
 SELECT throws_ok(format('UPDATE mailboxes SET used_bytes=30 WHERE id=%s',:a),
   'BZ001','ProhibitSendReceive','projected receive boundary blocked');
 SELECT set_config('app.current_user_id',:ub::text,true);
@@ -112,6 +118,13 @@ SELECT throws_ok(format('DELETE FROM recoverable_item_versions WHERE mailbox_id=
 
 SELECT gen_random_uuid() AS transport \gset
 SET LOCAL ROLE setjoin_worker;
+-- Leave only the worker-created retention tag protecting this message.
+UPDATE messages SET held=false WHERE mailbox_id=:a AND id=:mid RETURNING received_at AS held_at \gset
+INSERT INTO retention_policies(name,domain_id,action) VALUES ('V029 hold',:tenant,'hold')
+  RETURNING id AS policy \gset
+INSERT INTO message_retention_tags(message_id,received_at,policy_id,expires_at)
+  VALUES (:mid,:'held_at',:policy,now() - interval '1 day');
+
 SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'a@example.test',1,'receive')$$,:b,:'transport'),
   '42501',NULL,'worker cannot substitute an unselected mailbox');
 SELECT message_tracking_append(:a,:'transport','a@example.test',1,'receive');
@@ -128,6 +141,23 @@ SELECT throws_ok(format($$SELECT message_tracking_append(%s,%L,'a@example.test',
   '22023',NULL,'no retry follows terminal delivery');
 RESET ROLE;
 SET LOCAL ROLE setjoin_app;
+SELECT ok(NOT has_table_privilege('setjoin_app','public.retention_policies','INSERT,UPDATE,DELETE,TRUNCATE')
+  AND NOT has_table_privilege('setjoin_app','public.message_retention_tags','INSERT,UPDATE,DELETE,TRUNCATE'),
+  'application has no retention write privileges after role replay');
+SELECT throws_ok(format($$INSERT INTO retention_policies(name,domain_id,action) VALUES ('V029 app',%s,'hold')$$,:tenant),
+  '42501',NULL,'application cannot insert retention policies');
+SELECT throws_ok(format($$UPDATE retention_policies SET action='delete' WHERE id=%s AND domain_id=%s$$,:policy,:tenant),
+  '42501',NULL,'application cannot weaken retention policies');
+SELECT throws_ok(format('DELETE FROM retention_policies WHERE id=%s AND domain_id=%s',:policy,:tenant),
+  '42501',NULL,'application cannot delete retention policies');
+SELECT throws_ok(format('INSERT INTO message_retention_tags(message_id,received_at,policy_id) VALUES (%s,%L,%s)',
+  :mid,:'held_at',:policy),'42501',NULL,'application cannot insert retention tags');
+SELECT throws_ok(format('UPDATE message_retention_tags SET expires_at=now() WHERE message_id=%s AND received_at=%L',
+  :mid,:'held_at'),'42501',NULL,'application cannot expire retention tags');
+SELECT throws_ok(format('DELETE FROM message_retention_tags WHERE message_id=%s AND received_at=%L',:mid,:'held_at'),
+  '42501',NULL,'application cannot delete retention tags');
+SELECT throws_ok(format('DELETE FROM messages WHERE mailbox_id=%s AND id=%s',:a,:mid),
+  'BZ015',NULL,'worker hold policy prevents hard purge even after tag expiry');
 SELECT is((SELECT array_agg(outcome ORDER BY recipient,event_no) FROM message_tracking_events
   WHERE mailbox_id=:a AND transport_id=:'transport'),
   ARRAY['receive','expand','redirect','retry','deliver','submit','fail'],'owner sees each recipient history exactly once');

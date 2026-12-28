@@ -204,6 +204,7 @@ REVOKE ALL ON TABLE public.recoverable_item_versions, public.tenant_quota_defaul
   public.mailbox_quota_overrides, public.message_tracking_events, public.pst_import_batches,
   public.pst_import_items FROM PUBLIC, setjoin_app, setjoin_worker;
 REVOKE ALL ON SEQUENCE public.recoverable_item_versions_version_id_seq FROM PUBLIC, setjoin_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.message_retention_tags, public.retention_policies FROM PUBLIC, setjoin_app;
 GRANT SELECT ON TABLE public.mailbox_quota_overrides, public.message_tracking_events,
   public.pst_import_batches, public.pst_import_items TO setjoin_app;
 GRANT SELECT, INSERT ON TABLE public.recoverable_item_versions, public.message_tracking_events,
@@ -453,7 +454,9 @@ BEGIN
   IF NEW.used_bytes > OLD.used_bytes AND NEW.used_bytes >= v_limits.prohibit_send_receive THEN
     RAISE EXCEPTION 'ProhibitSendReceive' USING ERRCODE='BZ001', HINT='{"type":"over_quota"}';
   END IF;
-  IF NEW.sending_sent_today > OLD.sending_sent_today AND NEW.used_bytes >= v_limits.prohibit_send THEN
+  IF (NEW.sending_sent_today > OLD.sending_sent_today
+      OR (NEW.sending_quota_reset_at > OLD.sending_quota_reset_at AND NEW.sending_sent_today > 0))
+     AND NEW.used_bytes >= v_limits.prohibit_send THEN
     RAISE EXCEPTION 'ProhibitSend' USING ERRCODE='BZ001', HINT='{"type":"over_quota"}';
   END IF;
   IF OLD.used_bytes < v_limits.issue_warning AND NEW.used_bytes >= v_limits.issue_warning THEN
@@ -907,8 +910,9 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_ex13_quota_charge BEFORE UPDATE OF used_bytes, sending_sent_today ON public.mailboxes
-  FOR EACH ROW WHEN (NEW.used_bytes > OLD.used_bytes OR NEW.sending_sent_today > OLD.sending_sent_today)
+CREATE TRIGGER trg_ex13_quota_charge BEFORE UPDATE OF used_bytes, sending_sent_today, sending_quota_reset_at ON public.mailboxes
+  FOR EACH ROW WHEN (NEW.used_bytes > OLD.used_bytes OR NEW.sending_sent_today > OLD.sending_sent_today
+    OR (NEW.sending_quota_reset_at > OLD.sending_quota_reset_at AND NEW.sending_sent_today > 0))
   EXECUTE FUNCTION public.ex13_quota_charge();
 CREATE TRIGGER trg_tenant_quota_audit AFTER INSERT OR UPDATE ON public.tenant_quota_defaults
   FOR EACH ROW EXECUTE FUNCTION public.ex13_policy_audit('domains.write');

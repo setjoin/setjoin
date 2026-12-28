@@ -641,6 +641,7 @@ BEGIN
       public.mailbox_quota_overrides, public.message_tracking_events, public.pst_import_batches,
       public.pst_import_items FROM PUBLIC, setjoin_app, setjoin_worker;
     REVOKE ALL ON SEQUENCE public.recoverable_item_versions_version_id_seq FROM PUBLIC, setjoin_app;
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.message_retention_tags, public.retention_policies FROM PUBLIC, setjoin_app;
     GRANT SELECT ON TABLE public.mailbox_quota_overrides, public.message_tracking_events,
       public.pst_import_batches, public.pst_import_items TO setjoin_app;
     GRANT SELECT, INSERT ON TABLE public.recoverable_item_versions, public.message_tracking_events,

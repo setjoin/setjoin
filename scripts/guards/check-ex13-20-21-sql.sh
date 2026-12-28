@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # The installer and reducer replay must expose the same V029 contract.
 set -euo pipefail
+if (( $# > 1 )) || [[ $# == 1 && $1 != --self-test ]]; then
+  echo "Usage: $0 [--self-test]" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/../.."
 name=ex13_20_21_recoverable_quotas_pst
 migration=sql/dbschema/V029__${name}.sql
@@ -8,6 +12,10 @@ reducer=sql/reducers/${name}.sql
 test_file=sql/tests/${name}.pg
 
 diff -u "$reducer" <(sed -n '/^-- EX13-20\/21\./,/^GRANT EXECUTE ON FUNCTION public.pst_import_checkpoint/p' "$migration")
+grep -Fq 'trg_ex13_quota_charge BEFORE UPDATE OF used_bytes, sending_sent_today, sending_quota_reset_at' "$migration"
+rollover='OR (NEW.sending_quota_reset_at > OLD.sending_quota_reset_at AND NEW.sending_sent_today > 0)'
+grep -Fq "$rollover" "$reducer"
+sed -n '/^CREATE TRIGGER trg_ex13_quota_charge/,/EXECUTE FUNCTION/p' "$migration" | grep -Fq "$rollover"
 for fn in blob_has_live_reference blob_live_catalog blob_gc_live_sources; do
   signature="^CREATE OR REPLACE FUNCTION $fn("
   grep -q "$signature" "$migration"
@@ -17,6 +25,10 @@ done
 
 # Role provisioning follows a broad grant pass. Check every exception,
 # including the worker-only functions and the identity sequence.
+if ! grep -Fxq 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.message_retention_tags, public.retention_policies FROM PUBLIC, setjoin_app;' "$migration"; then
+  echo 'V029 missing retention write revoke' >&2
+  exit 1
+fi
 diff -u <(sed -n '/^REVOKE ALL ON TABLE public.recoverable_item_versions/,/^GRANT SELECT, INSERT, UPDATE ON TABLE public.tenant_quota_defaults/p' "$migration"
           sed -n '/^REVOKE ALL ON FUNCTION public.ex13_bound_owner/,$p' "$reducer") \
         <(sed -n '/^    REVOKE ALL ON TABLE public.recoverable_item_versions/,/^    GRANT EXECUTE ON FUNCTION public.pst_import_checkpoint/p' scripts/provision-roles.sql | sed 's/^    //')
@@ -32,3 +44,25 @@ grep -Fq "IS DISTINCT FROM ARRAY[$(seq -s, 1 28)]" "$migration"
 grep -Fq 'INSERT INTO public.schema_migrations (version) VALUES (29);' "$migration"
 grep -Fxq "SELECT plan($(grep -Ec '^SELECT (is|ok|throws_ok|lives_ok)\(' "$test_file"));" "$test_file"
 echo 'V029 migration, reducer, blob roots, provisioning and pgTAP plan agree.'
+
+if [[ ${1:-} == --self-test ]]; then
+  fixture=$(mktemp -d "${TMPDIR:-/tmp}/ex13-20-21.XXXXXX")
+  trap 'rm -rf -- "$fixture"' EXIT
+  guard=scripts/guards/check-ex13-20-21-sql.sh
+  mkdir "$fixture"/{scripts,sql}
+  mkdir "$fixture"/{scripts/guards,sql/dbschema,sql/reducers,sql/tests}
+  for file in "$guard" "$migration" "$reducer" "$test_file" sql/reducers/blob_gc.sql scripts/provision-roles.sql; do
+    cp "$file" "$fixture/$file"
+  done
+  bash "$fixture/$guard" >/dev/null
+  # Remove both copies so parity alone cannot catch the missing protection.
+  for file in "$migration" scripts/provision-roles.sql; do
+    sed '/REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public\.message_retention_tags/d' "$file" >"$fixture/$file"
+  done
+  if bash "$fixture/$guard" >"$fixture/result" 2>&1; then
+    echo 'V029 self-test accepted missing retention revokes' >&2
+    exit 1
+  fi
+  grep -Fxq 'V029 missing retention write revoke' "$fixture/result"
+  echo 'V029 self-test passed. Missing retention revokes were rejected.'
+fi

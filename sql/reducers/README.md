@@ -28,7 +28,8 @@ records as bytes. A failed destination write rolls back the ordinal.
 Private functions `ex13_bound_owner` and `ex13_evidence_owner` enforce live
 binding. `ex13_hold_authority` protects hold flags. `recoverable_item_capture`
 records protected preimages. `ex13_quota_limits` resolves inheritance and
-`ex13_quota_charge` checks send and storage increases.
+`ex13_quota_charge` checks storage growth, send increments and daily
+rollovers with a positive send count.
 
 ## Exchange policies V028
 

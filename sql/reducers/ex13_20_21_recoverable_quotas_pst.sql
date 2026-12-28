@@ -239,7 +239,9 @@ BEGIN
   IF NEW.used_bytes > OLD.used_bytes AND NEW.used_bytes >= v_limits.prohibit_send_receive THEN
     RAISE EXCEPTION 'ProhibitSendReceive' USING ERRCODE='BZ001', HINT='{"type":"over_quota"}';
   END IF;
-  IF NEW.sending_sent_today > OLD.sending_sent_today AND NEW.used_bytes >= v_limits.prohibit_send THEN
+  IF (NEW.sending_sent_today > OLD.sending_sent_today
+      OR (NEW.sending_quota_reset_at > OLD.sending_quota_reset_at AND NEW.sending_sent_today > 0))
+     AND NEW.used_bytes >= v_limits.prohibit_send THEN
     RAISE EXCEPTION 'ProhibitSend' USING ERRCODE='BZ001', HINT='{"type":"over_quota"}';
   END IF;
   IF OLD.used_bytes < v_limits.issue_warning AND NEW.used_bytes >= v_limits.issue_warning THEN
