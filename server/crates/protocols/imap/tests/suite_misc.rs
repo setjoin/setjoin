@@ -3,6 +3,8 @@
 #[allow(dead_code)]
 pub mod common;
 
+#[path = "copy_lifecycle.rs"]
+mod copy_lifecycle;
 #[path = "extra.rs"]
 mod extra;
 #[path = "hooks.rs"]
