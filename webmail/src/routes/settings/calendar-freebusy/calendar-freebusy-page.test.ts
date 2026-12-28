@@ -1,4 +1,4 @@
-import { cleanup, screen, within } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as i18n from '$lib/i18n';
@@ -18,6 +18,8 @@ function openPage() {
 
 function expectDenied() {
 	expect(screen.queryByRole('region')).toBeNull();
+	expect(screen.queryByRole('combobox')).toBeNull();
+	expect(screen.queryByRole('definition')).toBeNull();
 	expect(screen.getByRole('status')).toBeEmptyDOMElement();
 	expect(screen.getByRole('alert')).toHaveTextContent(i18n.t('shell.page_access_denied'));
 	expect(screen.queryByRole('link')).toBeNull();
@@ -43,6 +45,65 @@ afterEach(() => {
 });
 
 describe('/settings/calendar-freebusy', () => {
+	it('requires a warning and confirmation for each increase, and narrows immediately', async () => {
+		await openPage();
+		const level = screen.getByRole('combobox', { name: 'Preview visibility' });
+		const choose = (value: string) => fireEvent.change(level, { target: { value } });
+		const results = () => screen.getAllByRole('definition').map(row => row.textContent?.trim());
+		const confirmButton = () => screen.getByRole('button', { name: 'Show sample details' });
+		expect(screen.getByText(/Free, Busy, Tentative or Out of office \(OOF\)/)).toBeVisible();
+		expect(screen.getByText(/sharing settings stay unchanged/)).toBeVisible();
+		expect(level).toHaveValue('BusyOnly');
+		expect(results()).toEqual(['Busy', 'Busy']);
+		expect(screen.queryByRole('button')).toBeNull();
+
+		await choose('Full');
+		expect(confirmButton()).toHaveAccessibleDescription(/subject, location and attendee list/);
+		expect(results()).toEqual(['Busy', 'Busy']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		expect(level).toHaveFocus();
+		expect(level).toHaveValue('BusyOnly');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(results()).toEqual(['Busy', 'Busy']);
+
+		await choose('Full');
+		await choose('Limited');
+		expect(confirmButton()).toHaveAccessibleDescription(/subject and location/);
+		expect(screen.queryByText(/attendee list/)).toBeNull();
+		expect(results()).toEqual(['Busy', 'Busy']);
+		await fireEvent.click(confirmButton());
+		expect(level).toHaveFocus();
+		const limited = ['Busy · Project review · Room A', 'Busy'];
+		expect(results()).toEqual(limited);
+		await choose('Full');
+		expect(results()).toEqual(limited);
+		expect(confirmButton()).toHaveAccessibleDescription(/attendee list/);
+		await fireEvent.click(confirmButton());
+		expect(results()).toEqual(['Busy · Project review · Room A · Alex, Sam', 'Busy']);
+		await choose('Limited');
+		expect(results()).toEqual(limited);
+		await choose('BusyOnly');
+		expect(results()).toEqual(['Busy', 'Busy']);
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('discards both confirmed and pending visibility when the session changes', async () => {
+		await openPage();
+		for (const confirmed of [false, true]) {
+			const level = screen.getByRole('combobox');
+			await fireEvent.change(level, { target: { value: 'Full' } });
+			const button = screen.getByRole('button', { name: 'Show sample details' });
+			button.focus();
+			if (confirmed) await fireEvent.click(button);
+			authGeneration.update(n => n + 1);
+			await tick();
+			expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
+			expect(screen.getByRole('combobox')).toHaveValue('BusyOnly');
+			expect(screen.queryByRole('button')).toBeNull();
+			expect(screen.queryByText('Project review')).toBeNull();
+		}
+	});
+
 	it('keeps the heading and live regions through discovery, reauthentication and denial', async () => {
 		sessionResolved.set(false);
 		const { container } = await openPage();
@@ -166,11 +227,13 @@ describe('/settings/calendar-freebusy', () => {
 	});
 
 	it.each([
-		['zh', '日历忙闲信息共享', '您'],
-		['de', 'Kalenderfreigabe für Frei/Gebucht-Zeiten', 'Sie']
-	] as const)('switches to %s in place and retains focus', async (language, title, formal) => {
+		['zh', '日历忙闲信息共享', '您', /参与者名单/, '忙碌'],
+		['de', 'Kalenderfreigabe für Frei/Gebucht-Zeiten', 'Sie', /Teilnehmerliste/, 'Gebucht']
+	] as const)('switches to %s in place and retains focus', async (language, title, formal, warning, busy) => {
 		await openPage();
 		const panel = screen.getByRole('region');
+		const level = screen.getByRole('combobox');
+		await fireEvent.change(level, { target: { value: 'Full' } });
 		const back = screen.getByRole('link');
 		back.focus();
 		i18n.setLocale(language);
@@ -180,6 +243,9 @@ describe('/settings/calendar-freebusy', () => {
 		expect(pageTitle('/settings/calendar-freebusy')).toContain(title);
 		expect(screen.getByRole('region')).toBe(panel);
 		expect(panel).toHaveAttribute('lang', language);
+		expect(level).toHaveValue('Full');
+		expect(screen.getByText(warning)).toHaveAttribute('role', 'alert');
+		expect(screen.getAllByRole('definition').map(row => row.textContent)).toEqual([busy, busy]);
 		expect(back).toHaveAccessibleName(i18n.t('settings.title'));
 		expect(back).toHaveFocus();
 		user.set(null);
