@@ -242,11 +242,16 @@ describe('Settings → Rules live preview', () => {
 			return new Response(null, { status: 204 });
 		});
 		const toggle = await screen.findByRole('switch', { name: stored.name });
+		expect(toggle).toBeChecked();
+		expect(toggle).toBeEnabled();
 		expect(screen.queryByRole('button', { name: 'Apply to existing mail' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
 		await fireEvent.click(toggle);
-		await waitFor(() => expect(screen.getByRole('switch')).not.toBeChecked());
-		expect(screen.getByRole('switch')).toBeDisabled();
+		// The native switch unchecks immediately. Wait for the confirming list read to unlock row actions.
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Delete rule' })).toBeEnabled());
+		const reloaded = screen.getByRole('switch', { name: stored.name });
+		expect(reloaded).not.toBeChecked();
+		expect(reloaded).toBeDisabled();
 		await click('Delete rule');
 		expect(screen.getByRole('dialog')).toHaveTextContent(t('rules.deleteReasonStored'));
 		await click('Cancel');
