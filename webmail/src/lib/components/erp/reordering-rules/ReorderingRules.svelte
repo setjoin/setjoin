@@ -7,8 +7,29 @@
 	import { messages } from './copy';
 	import { bounds, stock, validateReorderingRule, type RuleDraft } from './reorderingRules';
 
-	/** The host must explicitly admit the preview for the active scope. */
-	let { enabled = false }: { enabled?: boolean } = $props();
+	/** Host snapshot for the current session. Rotate capabilityKey on grant changes. */
+	interface PreviewScope {
+		companyId: string;
+		identityKey: string;
+		capabilityKey: string;
+		canPreview: boolean;
+		revoked: boolean;
+	}
+
+	let { enabled = false, activeCompanyId, scope }: {
+		enabled?: boolean;
+		activeCompanyId?: string | null;
+		scope?: PreviewScope | null;
+	} = $props();
+
+	const scopeKey = $derived.by(() => {
+		if (enabled !== true || scope?.canPreview !== true || scope.revoked !== false
+			|| scope.companyId !== activeCompanyId) return null;
+
+		const keys = [scope.companyId, scope.identityKey, scope.capabilityKey];
+		if (!keys.every(key => typeof key === 'string' && key.trim().length > 0)) return null;
+		return JSON.stringify(keys);
+	});
 
 	const groups = [
 		{ title: 'rule', hint: 'trigger', fields: bounds },
@@ -43,12 +64,14 @@
 		draft = initialDraft();
 	}
 
-	$effect(() => {
-		if (enabled !== true) reset();
+	$effect.pre(() => {
+		// Track the admitted values so refreshing an unchanged snapshot preserves edits.
+		void scopeKey;
+		reset();
 	});
 </script>
 
-{#if enabled === true}
+{#if scopeKey !== null}
 	<section lang={$locale} aria-label={copy.title}>
 		<Card title={copy.title}>
 			{#snippet actions()}
@@ -107,6 +130,8 @@
 			</div>
 		</Card>
 	</section>
+{:else if enabled === true}
+	<p lang={$locale} role="status">{copy.unavailable}</p>
 {/if}
 
 <style>

@@ -5,6 +5,14 @@ import { localeCode, setLocale } from '$lib/i18n';
 import ReorderingRules from './ReorderingRules.svelte';
 
 const fetchSpy = vi.fn();
+const scope = {
+	companyId: 'company-a',
+	identityKey: 'identity-a',
+	capabilityKey: 'grant-a',
+	canPreview: true,
+	revoked: false
+};
+const admitted = { enabled: true, activeCompanyId: scope.companyId, scope };
 
 beforeEach(() => {
 	fetchSpy.mockClear();
@@ -24,7 +32,7 @@ async function enter(label: string, value: string) {
 }
 
 async function plan() {
-	render(ReorderingRules, { props: { enabled: true } });
+	const view = render(ReorderingRules, { props: { ...admitted } });
 	await enter('Maximum stock', '30');
 	await enter('Minimum stock', '10');
 	await enter('Safety stock', '4');
@@ -32,6 +40,7 @@ async function plan() {
 	await enter('Already reserved', '3');
 	await enter('New demand', '5');
 	await enter('Planning date (UTC)', '2028-02-29');
+	return view;
 }
 
 describe('ReorderingRules', () => {
@@ -39,13 +48,79 @@ describe('ReorderingRules', () => {
 		const { container, rerender } = render(ReorderingRules);
 		expect(container.querySelector('section')).toBeNull();
 		expect(screen.queryByRole('status')).toBeNull();
-		await rerender({ enabled: true });
+		await rerender(admitted);
 		await enter('New demand', '7');
 		expect(screen.getByRole('status')).toHaveTextContent('Suggested order 7');
 		await rerender({ enabled: false });
 		expect(screen.queryByRole('region')).toBeNull();
 		expect(screen.queryByRole('textbox')).toBeNull();
-		await rerender({ enabled: true });
+		await rerender(admitted);
+		expect(screen.getByLabelText('New demand')).toHaveValue('0');
+		expect(screen.getByRole('status')).toHaveTextContent('No order needed');
+	});
+
+	it('requires a scope even when enabled and localizes the tombstone', async () => {
+		const { container } = render(ReorderingRules, { props: { enabled: true } });
+		for (const [language, message] of [
+			['en', 'This item is unavailable.'],
+			['zh', '此项暂不可用。'],
+			['de', 'Dieser Eintrag ist nicht verfügbar.']
+		] as const) {
+			setLocale(language);
+			await tick();
+			expect(container.textContent?.trim()).toBe(message);
+			expect(screen.getByRole('status')).toHaveAttribute('lang', language);
+			expect(screen.queryByRole('region')).toBeNull();
+		}
+	});
+
+	it.each([
+		{ change: 'company', next: { ...scope, companyId: 'company-b' } },
+		{ change: 'identity', next: { ...scope, identityKey: 'identity-b' } },
+		{ change: 'capability', next: { ...scope, capabilityKey: 'grant-b' } }
+	])('clears the draft when the $change changes while enabled', async ({ next }) => {
+		const { rerender } = await plan();
+		await enter('New demand', '6');
+		expect(screen.getByRole('status')).toHaveTextContent('Suggested order 21');
+		await enter('Planning date (UTC)', '');
+		expect(screen.getByLabelText('Planning date (UTC)')).toHaveAttribute('aria-invalid', 'true');
+
+		await rerender({ enabled: true, activeCompanyId: next.companyId, scope: next });
+		for (const input of screen.getAllByRole('textbox')) expect(input).toHaveValue('0');
+		expect(screen.getByLabelText('Planning date (UTC)')).not.toHaveValue('');
+		expect(screen.getByLabelText('Planning date (UTC)')).not.toHaveAttribute('aria-invalid');
+		expect(screen.getByRole('status')).toHaveTextContent('No order needed');
+
+		await enter('New demand', '9');
+		await rerender(admitted);
+		expect(screen.getByLabelText('New demand')).toHaveValue('0');
+		expect(screen.getByRole('status')).toHaveTextContent('No order needed');
+	});
+
+	it('preserves edits across an equivalent scope refresh', async () => {
+		const { rerender } = await plan();
+		await rerender({ ...admitted, scope: { ...scope } });
+		expect(screen.getByLabelText('New demand')).toHaveValue('5');
+		expect(screen.getByLabelText('Planning date (UTC)')).toHaveValue('2028-02-29');
+	});
+
+	it.each([
+		{ reason: 'missing scope', props: { scope: null } },
+		{ reason: 'missing active company', props: { activeCompanyId: null } },
+		{ reason: 'company mismatch', props: { activeCompanyId: 'company-b' } },
+		{ reason: 'blank company', props: { activeCompanyId: ' ', scope: { ...scope, companyId: ' ' } } },
+		{ reason: 'blank identity', props: { scope: { ...scope, identityKey: ' ' } } },
+		{ reason: 'blank capability', props: { scope: { ...scope, capabilityKey: '' } } },
+		{ reason: 'lost capability', props: { scope: { ...scope, canPreview: false } } },
+		{ reason: 'revocation', props: { scope: { ...scope, revoked: true } } }
+	])('shows only an opaque tombstone on $reason and discards edits', async ({ props }) => {
+		const { container, rerender } = await plan();
+		await rerender({ ...admitted, ...props });
+		expect(container.textContent?.trim()).toBe('This item is unavailable.');
+		expect(container.querySelector('section, input, button, time')).toBeNull();
+		expect(container.innerHTML).not.toMatch(/company-a|identity-a|grant-a|2028-02-29/);
+
+		await rerender(admitted);
 		expect(screen.getByLabelText('New demand')).toHaveValue('0');
 		expect(screen.getByRole('status')).toHaveTextContent('No order needed');
 	});

@@ -2,6 +2,7 @@ import type { Locale } from '$lib/i18n';
 
 const en = {
 	title: 'Reordering rule',
+	unavailable: 'This item is unavailable.',
 	preview: 'Use whole units. This preview does not reserve stock or place orders.',
 	rule: 'Stock limits',
 	minimum: 'Minimum stock',
@@ -33,6 +34,7 @@ export const messages = {
 	en,
 	zh: {
 		title: '补货规则',
+		unavailable: '此项暂不可用。',
 		preview: '请您用整数填写各项数量。此预览不会预留库存或下单。',
 		rule: '库存限额',
 		minimum: '最低库存',
@@ -61,6 +63,7 @@ export const messages = {
 	},
 	de: {
 		title: 'Nachbestellregel',
+		unavailable: 'Dieser Eintrag ist nicht verfügbar.',
 		preview: 'Geben Sie ganze Stückzahlen ein. Diese Vorschau reserviert keine Ware und löst keine Bestellung aus.',
 		rule: 'Bestandsgrenzen',
 		minimum: 'Mindestbestand',
