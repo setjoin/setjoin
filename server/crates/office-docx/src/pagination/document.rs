@@ -8,6 +8,7 @@
 //! [`LayoutDocument::layout`] afterwards recomputes the full deterministic
 //! layout from scratch, so pagination follows every edit automatically.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use roxmltree::Node;
@@ -16,6 +17,8 @@ use crate::package::{self, WML_NS};
 use crate::pagination::engine::{layout_document, Layout, LayoutConfig, LayoutError};
 use crate::pagination::font::FontMetricsTable;
 use crate::pagination::section::Section;
+use crate::style_cascade::{Error as StyleError, Kind, StyleCascade, Value};
+use crate::style_inheritance_cap::MAX_EXPANDED_PROPERTY_BYTES;
 use crate::{Document, Paragraph, Run, RunStyle};
 
 /// Vertical line spacing rule for a paragraph.
@@ -219,9 +222,10 @@ impl LayoutParagraph {
         Self::new(vec![LayoutRun::plain(text)])
     }
 
-    /// Build from a B01 body paragraph, preserving run text/formatting and the
+    /// Build from a detached B01 paragraph, preserving direct formatting and the
     /// allowlisted paragraph properties (`spacing`, `ind`, `keepNext`,
     /// `keepLines`, `widowControl`, `pageBreakBefore`, `jc`, `kinsoku`).
+    /// Use [`LayoutDocument::from_document`] for the full namespace and style context.
     pub fn from_docx_paragraph(paragraph: &Paragraph) -> Self {
         let runs = paragraph
             .runs()
@@ -305,7 +309,16 @@ impl Default for LayoutParagraph {
 }
 
 fn apply_docx_paragraph_properties(paragraph: &mut LayoutParagraph, ppr_raw: &str) {
-    let wrapped = format!("<w:pprWrapper xmlns:w=\"{WML_NS}\">{ppr_raw}</w:pprWrapper>");
+    // B01 only retains a pPr whose expanded name was WordprocessingML.
+    // For a detached paragraph that name is the binding we can recover.
+    let Some((_, name)) = crate::model::opening_tag(ppr_raw) else {
+        return;
+    };
+    let declaration = match name.split_once(':') {
+        Some((prefix, _)) => format!("xmlns:{prefix}"),
+        None => "xmlns".into(),
+    };
+    let wrapped = format!("<root {declaration}=\"{WML_NS}\">{ppr_raw}</root>");
     let Ok(document) = package::parse_xml("word/document.xml#pPr", &wrapped) else {
         return;
     };
@@ -320,6 +333,14 @@ fn apply_docx_paragraph_properties(paragraph: &mut LayoutParagraph, ppr_raw: &st
 }
 
 pub(crate) fn apply_properties(paragraph: &mut LayoutParagraph, ppr: Node<'_, '_>) {
+    apply_direct_properties(paragraph, ppr, &LayoutStyle::default());
+}
+
+fn apply_direct_properties(
+    paragraph: &mut LayoutParagraph,
+    ppr: Node<'_, '_>,
+    inherited: &LayoutStyle<'_>,
+) {
     for child in ppr.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(WML_NS) {
             continue;
@@ -330,18 +351,26 @@ pub(crate) fn apply_properties(paragraph: &mut LayoutParagraph, ppr: Node<'_, '_
             "widowControl" => paragraph.widow_orphan_control = on_off(child),
             "pageBreakBefore" => paragraph.page_break_before = on_off(child),
             "kinsoku" => paragraph.kinsoku = on_off(child),
-            "spacing" => parse_spacing(paragraph, child),
-            "ind" => parse_indent(paragraph, child),
-            "jc" => {
-                paragraph.alignment = match wml_attr(child, "val") {
-                    Some("center") => Alignment::Center,
-                    Some("right") | Some("end") => Alignment::Right,
-                    Some("both") | Some("distribute") => Alignment::Justified,
-                    _ => Alignment::Left,
-                };
-            }
+            "spacing" => parse_spacing(paragraph, |name| {
+                wml_attr(child, name).or(match name {
+                    "line" => inherited.line,
+                    "lineRule" => inherited.line_rule,
+                    _ => None,
+                })
+            }),
+            "ind" => parse_indent(paragraph, |name| wml_attr(child, name)),
+            "jc" => paragraph.alignment = alignment(wml_attr(child, "val")),
             _ => {}
         }
+    }
+}
+
+fn alignment(value: Option<&str>) -> Alignment {
+    match value {
+        Some("center") => Alignment::Center,
+        Some("right") | Some("end") => Alignment::Right,
+        Some("both") | Some("distribute") => Alignment::Justified,
+        _ => Alignment::Left,
     }
 }
 
@@ -359,18 +388,18 @@ fn on_off(node: Node<'_, '_>) -> bool {
     wml_attr(node, "val").is_none_or(|value| !package::is_false_value(value))
 }
 
-fn parse_spacing(paragraph: &mut LayoutParagraph, node: Node<'_, '_>) {
-    if let Some(before) = wml_attr(node, "before").and_then(|value| value.parse::<i32>().ok()) {
+fn parse_spacing<'a>(paragraph: &mut LayoutParagraph, attr: impl Fn(&str) -> Option<&'a str>) {
+    if let Some(before) = attr("before").and_then(|value| value.parse::<i32>().ok()) {
         paragraph.spacing_before_twips = before.max(0);
     }
-    if let Some(after) = wml_attr(node, "after").and_then(|value| value.parse::<i32>().ok()) {
+    if let Some(after) = attr("after").and_then(|value| value.parse::<i32>().ok()) {
         paragraph.spacing_after_twips = after.max(0);
     }
-    let line = wml_attr(node, "line")
+    let line = attr("line")
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap_or(0)
         .max(0);
-    let rule = wml_attr(node, "lineRule").unwrap_or("auto");
+    let rule = attr("lineRule").unwrap_or("auto");
     paragraph.line_spacing = match rule {
         "exact" if line > 0 => LineSpacing::ExactTwips(line),
         "atLeast" if line >= 0 => LineSpacing::AtLeastTwips(line),
@@ -383,26 +412,159 @@ fn parse_spacing(paragraph: &mut LayoutParagraph, node: Node<'_, '_>) {
     };
 }
 
-fn parse_indent(paragraph: &mut LayoutParagraph, node: Node<'_, '_>) {
-    if let Some(left) = wml_attr(node, "left")
-        .or_else(|| wml_attr(node, "start"))
+fn parse_indent<'a>(paragraph: &mut LayoutParagraph, attr: impl Fn(&str) -> Option<&'a str>) {
+    if let Some(left) = attr("left")
+        .or_else(|| attr("start"))
         .and_then(|value| value.parse::<i32>().ok())
     {
         paragraph.left_indent_twips = left;
     }
-    if let Some(right) = wml_attr(node, "right")
-        .or_else(|| wml_attr(node, "end"))
+    if let Some(right) = attr("right")
+        .or_else(|| attr("end"))
         .and_then(|value| value.parse::<i32>().ok())
     {
         paragraph.right_indent_twips = right;
     }
-    if let Some(first_line) =
-        wml_attr(node, "firstLine").and_then(|value| value.parse::<i32>().ok())
-    {
+    if let Some(first_line) = attr("firstLine").and_then(|value| value.parse::<i32>().ok()) {
         paragraph.first_line_indent_twips = first_line;
     }
-    if let Some(hanging) = wml_attr(node, "hanging").and_then(|value| value.parse::<i32>().ok()) {
+    if let Some(hanging) = attr("hanging").and_then(|value| value.parse::<i32>().ok()) {
         paragraph.first_line_indent_twips = -hanging.max(0);
+    }
+}
+
+// Keep the resolved layout fields once per style. Retaining whole property
+// maps would duplicate unrelated fields for every descendant of a large style.
+#[derive(Clone, Default)]
+struct LayoutStyle<'a> {
+    paragraph: LayoutParagraph,
+    line: Option<&'a str>,
+    line_rule: Option<&'a str>,
+    size: Option<u32>,
+    fonts: [Option<&'a str>; 4],
+}
+
+impl<'a> LayoutStyle<'a> {
+    fn resolve<'doc>(
+        sheet: Option<&'a StyleCascade>,
+        cache: &mut BTreeMap<Option<&'doc str>, Self>,
+        kind: Kind,
+        id: Option<&'doc str>,
+    ) -> Result<Self, LayoutError> {
+        let Some(sheet) = sheet else {
+            return Ok(Self::default());
+        };
+        if let Some(style) = cache.get(&id) {
+            return Ok(style.clone());
+        }
+        let properties = match sheet.resolve(kind, id) {
+            Ok(properties) => properties,
+            Err(StyleError::Missing { .. }) => return Ok(Self::default()),
+            Err(_) => return Err(invalid_styles()),
+        };
+        let get = |key: &str| {
+            let property = properties.get(key)?;
+            // Run defaults already sit below the paragraph style. Only
+            // character style declarations can override that layer.
+            if kind == Kind::Character && property.source.is_none() {
+                return None;
+            }
+            match property.value {
+                Value::Set(value) => Some(value),
+                Value::Unset => None,
+            }
+        };
+        let mut style = Self {
+            size: get("rPr.sz").and_then(|s| s.parse().ok()),
+            fonts: [
+                get("rPr.rFonts.ascii"),
+                get("rPr.rFonts.hAnsi"),
+                get("rPr.rFonts.eastAsia"),
+                get("rPr.rFonts.cs"),
+            ],
+            ..Self::default()
+        };
+        if kind == Kind::Paragraph {
+            style.line = get("pPr.spacing.line");
+            style.line_rule = get("pPr.spacing.lineRule");
+            let p = &mut style.paragraph;
+            for (key, flag) in [
+                ("pPr.keepNext", &mut p.keep_with_next),
+                ("pPr.keepLines", &mut p.keep_lines_together),
+                ("pPr.widowControl", &mut p.widow_orphan_control),
+                ("pPr.pageBreakBefore", &mut p.page_break_before),
+                ("pPr.kinsoku", &mut p.kinsoku),
+            ] {
+                if let Some(value) = properties.get(key) {
+                    *flag = value.value != Value::Unset;
+                }
+            }
+            p.alignment = alignment(get("pPr.jc"));
+            parse_spacing(p, |name| get(&format!("pPr.spacing.{name}")));
+            parse_indent(p, |name| get(&format!("pPr.ind.{name}")));
+        }
+        cache.insert(id, style.clone());
+        Ok(style)
+    }
+
+    fn inherit_font(
+        &self,
+        character: &Self,
+        style: &mut RunStyle,
+        remaining: &mut usize,
+    ) -> Result<(), LayoutError> {
+        style.size_half_points = style.size_half_points.or(character.size).or(self.size);
+        let slots = [
+            &mut style.fonts.ascii,
+            &mut style.fonts.h_ansi,
+            &mut style.fonts.east_asia,
+            &mut style.fonts.complex_script,
+        ];
+        for (index, slot) in slots.into_iter().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            if let Some(family) = character.fonts[index].or(self.fonts[index]) {
+                *remaining = remaining
+                    .checked_sub(family.len())
+                    .ok_or_else(invalid_styles)?;
+                *slot = Some(family.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn invalid_styles() -> LayoutError {
+    LayoutError::InvalidConfig {
+        detail: "invalid or oversized DOCX styles".into(),
+    }
+}
+
+fn layout_styles(document: &Document) -> Result<Option<StyleCascade>, LayoutError> {
+    // The style-aware inspection shares the document's actual decompression
+    // budget across the body, metadata and optional style sheet.
+    let parts = package::inspect(
+        &document.original,
+        &document.limits,
+        package::InspectionMode::Toc,
+    )
+    .map_err(|_| invalid_styles())?;
+    if !parts.reasons.is_empty() {
+        return Err(LayoutError::ReadOnlyDocument {
+            reasons: parts.reasons,
+        });
+    }
+    let Some(bytes) = parts.styles_xml.as_deref() else {
+        return Ok(None);
+    };
+    let xml = std::str::from_utf8(bytes).map_err(|_| invalid_styles())?;
+    match StyleCascade::parse(xml) {
+        Ok(sheet) => Ok(Some(sheet)),
+        // B01 also accepts incomplete sheets (e.g. a reference to an
+        // absent Normal). Do not apply a partially resolved cascade.
+        Err(StyleError::Missing { .. }) => Ok(None),
+        Err(_) => Err(invalid_styles()),
     }
 }
 
@@ -500,18 +662,75 @@ impl LayoutDocument {
         })
     }
 
-    /// Build from the editable body paragraphs of a B01 [`Document`]. A
-    /// read-only B01 document exposes no paragraph model and is refused with
-    /// [`LayoutError::ReadOnlyDocument`].
+    /// Build from a B01 [`Document`], resolving paragraph properties and run
+    /// fonts before applying direct formatting. Read-only documents are
+    /// refused with [`LayoutError::ReadOnlyDocument`].
     pub fn from_document(document: &Document, section: Section) -> Result<Self, LayoutError> {
-        let Some(paragraphs) = document.paragraphs() else {
+        let Some(editable) = document.editable.as_ref() else {
             return Err(LayoutError::ReadOnlyDocument {
                 reasons: document.read_only_reasons().to_vec(),
             });
         };
+        let sheet = layout_styles(document)?;
+        let invalid_body = || LayoutError::InvalidConfig {
+            detail: "invalid DOCX body for pagination".into(),
+        };
+        // Retain the exact document/body/paragraph namespace scopes in a
+        // single parse. Only copy properties, never reserialize edited text
+        // or pair live paragraphs with stale indices in the original ZIP.
+        let mut xml = editable.head.clone();
+        for paragraph in &editable.paragraphs {
+            if let Some(ppr) = &paragraph.ppr_raw {
+                xml.push_str(&paragraph.open_tag);
+                xml.push_str(ppr);
+                xml.push_str("</");
+                xml.push_str(&paragraph.qname);
+                xml.push('>');
+            }
+        }
+        xml.push_str(&editable.tail);
+        let parsed =
+            package::parse_xml(package::DOCUMENT_PART, &xml).map_err(|_| invalid_body())?;
+        let body = parsed
+            .root_element()
+            .children()
+            .find(|n| is_wml(n, "body"))
+            .ok_or_else(invalid_body)?;
+        let mut nodes = body.children().filter(|n| is_wml(n, "p"));
+        let mut paragraph_styles = BTreeMap::new();
+        let mut character_styles = BTreeMap::new();
+        let mut remaining = MAX_EXPANDED_PROPERTY_BYTES;
         let mut layout = Self::new(section);
-        for paragraph in paragraphs {
-            layout.append_paragraph(LayoutParagraph::from_docx_paragraph(paragraph));
+        for paragraph in &editable.paragraphs {
+            let inherited = LayoutStyle::resolve(
+                sheet.as_ref(),
+                &mut paragraph_styles,
+                Kind::Paragraph,
+                paragraph.style_id(),
+            )?;
+            let mut formatted = inherited.paragraph.clone();
+            if paragraph.ppr_raw.is_some() {
+                let ppr = nodes
+                    .next()
+                    .and_then(|node| node.children().find(|n| is_wml(n, "pPr")))
+                    .ok_or_else(invalid_body)?;
+                apply_direct_properties(&mut formatted, ppr, &inherited);
+            }
+            for run in paragraph.runs() {
+                let character = LayoutStyle::resolve(
+                    sheet.as_ref(),
+                    &mut character_styles,
+                    Kind::Character,
+                    run.style().run_style.as_deref(),
+                )?;
+                let mut converted = LayoutRun::from_docx_run(run);
+                inherited.inherit_font(&character, &mut converted.style, &mut remaining)?;
+                formatted.runs.push(converted);
+            }
+            layout.append_paragraph(formatted);
+        }
+        if nodes.next().is_some() {
+            return Err(invalid_body());
         }
         Ok(layout)
     }
@@ -676,6 +895,133 @@ impl LayoutDocument {
 mod tests {
     use super::*;
     use crate::pagination::section::Section;
+
+    fn body_document(xml: &str, styles: &str) -> Document {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        let types = format!(
+            "<Types xmlns='{}'><Override PartName='/word/document.xml' ContentType='{}'/></Types>",
+            package::CONTENT_TYPES_NS,
+            package::NORMAL_DOCUMENT_TYPE,
+        );
+        let rels = format!(
+            "<Relationships xmlns='{}'><Relationship Id='r1' Type='{}' Target='word/document.xml'/></Relationships>",
+            package::PACKAGE_RELS_NS,
+            package::OFFICE_DOCUMENT_REL,
+        );
+        let styles = format!("<w:styles xmlns:w='{WML_NS}'>{styles}</w:styles>");
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, part) in [
+            (package::CONTENT_TYPES_PART, types.as_str()),
+            (package::PACKAGE_RELS_PART, rels.as_str()),
+            (package::DOCUMENT_PART, xml),
+            ("word/styles.xml", styles.as_str()),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default())
+                .expect("part");
+            zip.write_all(part.as_bytes()).expect("write part");
+        }
+        Document::open(&zip.finish().expect("package").into_inner()).expect("open DOCX")
+    }
+
+    #[test]
+    fn inherited_break_keep_and_font_reach_pagination_and_pdf_after_edits() {
+        let styles = "<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val='20'/></w:rPr></w:rPrDefault></w:docDefaults>
+            <w:style w:type='paragraph' w:styleId='Derived'><w:basedOn w:val='Base'/></w:style>
+            <w:style w:type='paragraph' w:styleId='Base'>
+              <w:pPr><w:pageBreakBefore/><w:keepNext/><w:spacing w:line='420' w:lineRule='exact'/></w:pPr>
+              <w:rPr><w:sz w:val='36'/></w:rPr>
+            </w:style>
+            <w:style w:type='character' w:styleId='Small'><w:rPr><w:sz w:val='16'/></w:rPr></w:style>";
+        let xml = format!(
+            "<x:document xmlns:x='{WML_NS}'><x:body>
+            <x:p><x:pPr><x:pStyle x:val='Derived'/></x:pPr><x:r><x:t>Title</x:t></x:r></x:p>
+            <x:p><x:pPr><x:pStyle x:val='Derived'/><x:pageBreakBefore x:val='off'/>
+              <x:keepNext x:val='0'/><x:spacing x:after='40'/></x:pPr>
+              <x:r><x:rPr><x:rStyle x:val='Small'/></x:rPr><x:t>Small</x:t></x:r>
+              <x:r><x:rPr><x:rStyle x:val='Small'/><x:sz x:val='22'/></x:rPr><x:t>Direct</x:t></x:r>
+            </x:p></x:body></x:document>"
+        );
+        let mut doc = body_document(&xml, styles);
+        doc.insert_paragraph(
+            0,
+            &[crate::RunDraft::plain("Intro")],
+            &crate::ParagraphFormat::default(),
+        )
+        .expect("insert before styled paragraph");
+        let layout = LayoutDocument::from_document(&doc, Section::a4()).expect("convert");
+        let paragraphs = layout.paragraphs();
+        assert_eq!(paragraphs[0].runs[0].style.size_half_points, Some(20));
+        assert!(paragraphs[1].page_break_before && paragraphs[1].keep_with_next);
+        assert_eq!(paragraphs[1].runs[0].style.size_half_points, Some(36));
+        assert!(!paragraphs[2].page_break_before && !paragraphs[2].keep_with_next);
+        assert_eq!(paragraphs[2].line_spacing, LineSpacing::ExactTwips(420));
+        assert_eq!(paragraphs[2].spacing_after_twips, 40);
+        assert_eq!(paragraphs[2].runs[0].style.size_half_points, Some(16));
+        assert_eq!(paragraphs[2].runs[1].style.size_half_points, Some(22));
+        let pdf =
+            crate::export_document_pdf(&doc, &crate::PdfExportOptions::default()).expect("PDF");
+        assert_eq!(pdf.total_pages, 2);
+        assert!(String::from_utf8_lossy(&pdf.bytes).contains("/F1 18.000 Tf"));
+    }
+
+    #[test]
+    fn paragraph_prefixes_preserve_page_breaks_and_qualified_attributes() {
+        let xml = format!(
+            "<w:document xmlns:w='{WML_NS}'><w:body>
+            <w:p><w:r><w:t>A</w:t></w:r></w:p>
+            <w:p><w:pPr><w:pageBreakBefore/><w:spacing w:before='80'/></w:pPr>
+            <w:r><w:t>B</w:t></w:r></w:p></w:body></w:document>"
+        );
+        let canonical = body_document(&xml, "");
+        let expected = LayoutDocument::from_document(&canonical, Section::a4()).expect("canonical");
+        assert!(expected.paragraphs()[1].page_break_before);
+        assert_eq!(expected.paragraphs()[1].spacing_before_twips, 80);
+        let alternate = xml.replace("xmlns:w=", "xmlns:x=").replace("w:", "x:");
+        let doc = body_document(&alternate, "");
+        let detached = LayoutParagraph::from_docx_paragraph(&doc.paragraphs().expect("body")[1]);
+        assert_eq!(detached, expected.paragraphs()[1]);
+        let mixed = alternate
+            .replace("<x:body>", &format!("<x:body xmlns:y='{WML_NS}'>"))
+            .replace("x:before=", "y:before=");
+        let default_ns = format!(
+            "<document xmlns='{WML_NS}' xmlns:x='{WML_NS}'><body>
+             <p><r><t>A</t></r></p>
+             <p><pPr><pageBreakBefore/><spacing x:before='80'/></pPr>
+             <r><t>B</t></r></p></body></document>"
+        );
+        for document in [
+            doc,
+            body_document(&mixed, ""),
+            body_document(&default_ns, ""),
+        ] {
+            let converted =
+                LayoutDocument::from_document(&document, Section::a4()).expect("convert");
+            assert_eq!(converted, expected);
+            let pages = converted
+                .layout(&FontMetricsTable::synthetic(), &LayoutConfig::default())
+                .expect("layout");
+            assert_eq!(pages.page_count(), 2);
+        }
+    }
+
+    #[test]
+    fn incomplete_sheet_keeps_direct_formatting_but_cycles_fail() {
+        let xml = format!(
+            "<w:document xmlns:w='{WML_NS}'><w:body><w:p><w:pPr>
+            <w:pStyle w:val='Body'/><w:keepNext/></w:pPr></w:p></w:body></w:document>"
+        );
+        let missing = "<w:style w:styleId='Body'><w:basedOn w:val='Normal'/></w:style>";
+        let doc = body_document(&xml, missing);
+        let layout = LayoutDocument::from_document(&doc, Section::a4()).expect("direct formatting");
+        assert!(layout.paragraphs()[0].keep_with_next);
+        let cyclic = body_document(&xml, &missing.replace("Normal", "Body"));
+        assert!(matches!(
+            LayoutDocument::from_document(&cyclic, Section::a4()),
+            Err(LayoutError::InvalidConfig { .. })
+        ));
+    }
 
     #[test]
     fn paragraph_builders_set_formatting_and_line_spacing() {
