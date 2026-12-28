@@ -5,7 +5,12 @@ use crate::booking_mail::{self, BookingMailObjectStore, BoxFuture};
 use crate::ical_wire::{
     clean_rrule, param_value, strip_header_ctrl, valid_tzid_syntax as valid_tzid, MailAttendee,
 };
-use jiff::{civil::DateTime as CivilDateTime, Timestamp};
+use jiff::{
+    civil::DateTime as CivilDateTime,
+    tz::{Offset, TimeZone},
+    SignedDuration, Timestamp,
+};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// One serialized iMIP message.
@@ -428,18 +433,18 @@ fn render_imip_mime(mut p: RenderParams<'_>) -> String {
 
     let zone =
         if !p.all_day && !p.timezone.is_empty() && p.timezone != "UTC" && valid_tzid(p.timezone) {
-            jiff::tz::TimeZone::get(p.timezone).ok()
+            TimeZone::get(p.timezone).ok().filter(|tz| !tz.is_unknown())
         } else {
             None
         };
-    let known_tz = zone.is_some();
     if !p.all_day {
-        let zone = zone.unwrap_or(jiff::tz::TimeZone::UTC);
-        if !known_tz {
+        if zone.is_none() {
             p.timezone = "UTC";
         }
-        p.start.0 = p.start.1.to_zoned(zone.clone()).datetime();
-        p.end.0 = p.end.1.to_zoned(zone).datetime();
+        let utc = TimeZone::UTC;
+        let local = zone.as_ref().unwrap_or(&utc);
+        p.start.0 = local.to_datetime(p.start.1);
+        p.end.0 = local.to_datetime(p.end.1);
     }
 
     let mut text = String::new();
@@ -475,7 +480,7 @@ fn render_imip_mime(mut p: RenderParams<'_>) -> String {
         let _ = writeln!(&mut text, "\n{}", p.description);
     }
 
-    let ical = build_itip_calendar(&p, known_tz, now);
+    let ical = build_itip_calendar(&p, zone.as_ref(), now);
 
     let mut to_addrs = Vec::new();
     if p.method == "COUNTER" && !p.organizer_email.eq_ignore_ascii_case(p.from_email) {
@@ -533,18 +538,120 @@ fn render_imip_mime(mut p: RenderParams<'_>) -> String {
     mail
 }
 
-fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: Timestamp) -> String {
+fn ical_offset(offset: Offset) -> String {
+    let seconds = offset.seconds();
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let n = seconds.unsigned_abs();
+    let mut value = format!("{sign}{:02}{:02}", n / 3600, n / 60 % 60);
+    if !n.is_multiple_of(60) {
+        let _ = write!(value, "{:02}", n % 60);
+    }
+    value
+}
+
+// Only compress annual onsets when the ordinal weekday and wall time match
+// every sampled year, including years with a fifth weekday.
+fn annual_onset(dates: &[CivilDateTime], through: i16) -> Option<String> {
+    let first = *dates.first()?;
+    if dates.len() < 28
+        || dates.last()?.year() < through - 1
+        || dates
+            .windows(2)
+            .any(|pair| pair[1].year() != pair[0].year() + 1)
+    {
+        return None;
+    }
+    let ordinal = (first.day() - 1) / 7 + 1;
+    let weekday = first.weekday();
+    let nth = [ordinal, -1].into_iter().find(|&n| {
+        dates.iter().all(|date| {
+            date.month() == first.month()
+                && date.time() == first.time()
+                && date.nth_weekday_of_month(n, weekday).ok() == Some(*date)
+        })
+    })?;
+    let day = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"][weekday.to_sunday_zero_offset() as usize];
+    Some(format!(
+        "FREQ=YEARLY;BYMONTH={};BYDAY={nth}{day}",
+        first.month()
+    ))
+}
+
+fn push_vtimezone(out: &mut String, p: &RenderParams<'_>, zone: &TimeZone, recurring: bool) {
+    out.push_str("BEGIN:VTIMEZONE\r\n");
+    push_folded(out, "TZID:", p.timezone);
+
+    // Include the observance in effect at DTSTART. Scan at most a century
+    // ahead regardless of COUNT/UNTIL. Irregular changes use explicit RDATEs.
+    let start = p.start.1;
+    let since = start.saturating_sub(SignedDuration::from_hours(366 * 24));
+    let horizon = start.saturating_add(SignedDuration::from_hours(36_525 * 24));
+    let through = if recurring {
+        horizon
+    } else {
+        p.end.1.min(horizon)
+    };
+    let mut onsets = BTreeMap::<_, Vec<CivilDateTime>>::new();
+    let initial = zone.to_offset(since);
+    let mut from = initial;
+    let mut has_initial = false;
+    for t in zone
+        .following(since)
+        .take_while(|t| t.timestamp() <= through)
+    {
+        let to = t.offset();
+        if from != to {
+            // RFC 5545 section 3.6.5 expresses the onset in the pre-transition offset.
+            onsets
+                .entry((t.dst().is_dst(), from, to))
+                .or_default()
+                .push(from.to_datetime(t.timestamp()));
+            has_initial |= t.timestamp() <= start;
+            from = to;
+        }
+    }
+    if !has_initial {
+        onsets.insert((false, initial, initial), vec![initial.to_datetime(since)]);
+    }
+    for ((daylight, from, to), dates) in onsets {
+        let kind = if daylight { "DAYLIGHT" } else { "STANDARD" };
+        let _ = write!(out, "BEGIN:{kind}\r\nDTSTART:");
+        push_ical_local(out, dates[0]);
+        let _ = write!(
+            out,
+            "\r\nTZOFFSETFROM:{}\r\nTZOFFSETTO:{}\r\n",
+            ical_offset(from),
+            ical_offset(to)
+        );
+        if let Some(rule) = annual_onset(&dates, zone.to_datetime(through).year()) {
+            push_folded(out, "RRULE:", &rule);
+        } else {
+            for &date in &dates[1..] {
+                out.push_str("RDATE:");
+                push_ical_local(out, date);
+                out.push_str("\r\n");
+            }
+        }
+        let _ = write!(out, "END:{kind}\r\n");
+    }
+    out.push_str("END:VTIMEZONE\r\n");
+}
+
+fn build_itip_calendar(p: &RenderParams<'_>, zone: Option<&TimeZone>, now: Timestamp) -> String {
     let mut cal = String::new();
     let _ = write!(
         &mut cal,
         "BEGIN:VCALENDAR\r\n\
          VERSION:2.0\r\n\
          METHOD:{}\r\n\
-         PRODID:-//Mailserver//iMIP//EN\r\n\
-         BEGIN:VEVENT\r\n",
+         PRODID:-//Mailserver//iMIP//EN\r\n",
         p.method,
     );
-    cal.push_str("DTSTAMP:");
+    let rule = clean_rrule(p.rrule);
+    if let Some(zone) = zone.filter(|_| !p.all_day) {
+        push_vtimezone(&mut cal, p, zone, rule.is_some());
+    }
+    cal.push_str("BEGIN:VEVENT\r\nDTSTAMP:");
     push_ical_utc(&mut cal, now);
     cal.push_str("\r\n");
     let _ = write!(&mut cal, "SEQUENCE:{}\r\n", p.sequence);
@@ -563,7 +670,7 @@ fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: Timestamp) -> 
         cal.push_str("\r\nDTEND;VALUE=DATE:");
         push_ical_date(&mut cal, p.end.0);
         cal.push_str("\r\n");
-    } else if known_tz {
+    } else if zone.is_some() {
         let safe_tz = param_value(p.timezone);
         cal.push_str("DTSTART;TZID=");
         cal.push_str(&safe_tz);
@@ -585,14 +692,19 @@ fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: Timestamp) -> 
     if !p.status.is_empty() {
         let _ = write!(&mut cal, "STATUS:{}\r\n", p.status.to_ascii_uppercase());
     }
-    if let Some(rule) = clean_rrule(p.rrule) {
+    if let Some(rule) = rule {
         cal.push_str("RRULE:");
         cal.push_str(rule);
         cal.push_str("\r\n");
     }
     if let Some(rec_id) = p.recurrence_id {
-        cal.push_str("RECURRENCE-ID:");
-        push_ical_utc(&mut cal, rec_id.1);
+        if p.all_day {
+            cal.push_str("RECURRENCE-ID;VALUE=DATE:");
+            push_ical_date(&mut cal, rec_id.0);
+        } else {
+            cal.push_str("RECURRENCE-ID:");
+            push_ical_utc(&mut cal, rec_id.1);
+        }
         cal.push_str("\r\n");
     }
 
@@ -887,6 +999,77 @@ mod tests {
     }
 
     #[test]
+    fn all_day_cancel_preserves_the_original_civil_date() {
+        let payload = r#"{
+            "method":"CANCEL","uid":"all-day","allDay":true,"timezone":"Asia/Shanghai",
+            "start":"2026-12-22T00:00:00+08:00","end":"2026-12-23T00:00:00+08:00",
+            "recurrenceId":"2026-12-21T00:00:00+08:00",
+            "organizerEmail":"host@example.test","attendees":[{"email":"guest@example.test"}]
+        }"#;
+        let mail = Imip::invite(payload).unwrap();
+        assert!(mail.mime.contains("METHOD:CANCEL\r\n"));
+        assert!(mail.mime.contains(concat!(
+            "DTSTART;VALUE=DATE:20261222\r\nDTEND;VALUE=DATE:20261223\r\n",
+            "RECURRENCE-ID;VALUE=DATE:20261221\r\n"
+        )));
+        assert!(!mail.mime.contains("RECURRENCE-ID:"));
+        assert!(!mail.mime.contains("VTIMEZONE"));
+    }
+
+    #[test]
+    fn recurring_invite_defines_new_york_across_both_dst_changes() {
+        let payload = r#"{
+            "uid":"weekly","timezone":"America/New_York","rrule":"FREQ=WEEKLY;COUNT=40",
+            "start":"2026-03-02T14:00:00Z","end":"2026-03-02T15:00:00Z",
+            "organizerEmail":"host@example.test","attendees":[{"email":"guest@example.test"}]
+        }"#;
+        let mail = Imip::invite(payload).unwrap();
+        let (_, calendar) = mail.mime.split_once("BEGIN:VCALENDAR\r\n").unwrap();
+        assert_eq!(calendar.matches("BEGIN:VTIMEZONE").count(), 1);
+        let (header, event) = calendar.split_once("BEGIN:VEVENT\r\n").unwrap();
+        let definition = &header[header.find("BEGIN:VTIMEZONE").unwrap()..];
+        assert!(definition.ends_with("END:VTIMEZONE\r\n"));
+        assert!(definition.contains("RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\n"));
+        assert!(definition.contains("RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\n"));
+        assert!(event.contains(concat!(
+            "DTSTART;TZID=America/New_York:20260302T090000\r\n",
+            "DTEND;TZID=America/New_York:20260302T100000\r\n",
+            "RRULE:FREQ=WEEKLY;COUNT=40\r\n"
+        )));
+
+        // Resolve the wire definition alone, without consulting the IANA catalog.
+        let start = "2026-03-01T00:00:00Z".parse().unwrap();
+        let end = "2026-12-01T00:00:00Z".parse().unwrap();
+        let zone = crate::vtimezone_validator::validate_vtimezone(definition, start..end).unwrap();
+        assert_eq!(zone.tzid(), "America/New_York");
+        let changes = zone.transitions();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            changes[0].at,
+            "2026-03-08T07:00:00Z".parse::<Timestamp>().unwrap()
+        );
+        assert_eq!(changes[0].to.seconds(), -4 * 3600);
+        assert_eq!(
+            changes[1].at,
+            "2026-11-01T06:00:00Z".parse::<Timestamp>().unwrap()
+        );
+        assert_eq!(changes[1].to.seconds(), -5 * 3600);
+    }
+
+    #[test]
+    fn timezone_keeps_explicit_dates_when_dst_rules_change() {
+        // US daylight saving began in April in 2006 and March in 2007.
+        let payload = r#"{
+            "uid":"historical","timezone":"America/New_York","rrule":"FREQ=MONTHLY;COUNT=18",
+            "start":"2006-03-01T14:00:00Z","end":"2006-03-01T15:00:00Z",
+            "organizerEmail":"host@example.test","attendees":[{"email":"guest@example.test"}]
+        }"#;
+        let mail = Imip::invite(payload).unwrap();
+        assert!(mail.mime.contains("RDATE:20060402T020000\r\n"));
+        assert!(mail.mime.contains("RDATE:20070311T020000\r\n"));
+    }
+
+    #[test]
     fn build_counter_mime_targets_organizer_and_omits_role_for_attendee() {
         let payload = r#"{
             "uid":"evt-2@setjoin.test",
@@ -1070,6 +1253,7 @@ mod tests {
             assert!(mail.mime.contains("at 2:00 PM UTC"));
             assert!(mail.mime.contains("DTSTART:20260309T130000Z"));
             assert!(!mail.mime.contains("No/SuchZone"));
+            assert!(!mail.mime.contains("VTIMEZONE"));
         }
     }
 
@@ -1099,7 +1283,7 @@ mod tests {
     }
 
     #[test]
-    fn known_zone_times_are_local_but_recurrence_id_is_utc() {
+    fn timed_recurrence_id_is_utc_and_all_day_recurrence_id_is_a_date() {
         let now: Timestamp = "2025-02-27T12:30:00Z".parse().unwrap();
         let start = (
             "2025-03-04T09:20:35".parse().unwrap(),
@@ -1129,18 +1313,24 @@ mod tests {
             from_email: "host@example.test",
             from_name: "",
         };
-        let local = build_itip_calendar(&input, true, now);
+        let zone = TimeZone::get(input.timezone).unwrap();
+        let local = build_itip_calendar(&input, Some(&zone), now);
+        assert!(local.contains("BEGIN:VTIMEZONE\r\nTZID:Asia/Shanghai\r\nBEGIN:STANDARD\r\n"));
+        assert!(local.contains("TZOFFSETFROM:+0800\r\nTZOFFSETTO:+0800\r\n"));
+        assert!(!local.contains("BEGIN:DAYLIGHT"));
         assert!(local.contains("DTSTAMP:20250227T123000Z\r\n"));
         assert!(local.contains("DTSTART;TZID=Asia/Shanghai:20250304T092035\r\nDTEND;TZID=Asia/Shanghai:20250304T102116\r\nRECURRENCE-ID:20250304T012035Z\r\n"));
-        let utc = build_itip_calendar(&input, false, now);
+        let utc = build_itip_calendar(&input, None, now);
         assert!(utc.contains("DTSTART:20250304T012035Z\r\nDTEND:20250304T022116Z\r\n"));
         input.all_day = true;
         input.end = (
             "2025-03-05T00:00:00".parse().unwrap(),
             "2025-03-04T16:00:00Z".parse().unwrap(),
         );
-        let entire = build_itip_calendar(&input, true, now);
+        let entire = build_itip_calendar(&input, Some(&zone), now);
         assert!(entire.contains("DTSTART;VALUE=DATE:20250304\r\nDTEND;VALUE=DATE:20250305\r\n"));
+        assert!(entire.contains("RECURRENCE-ID;VALUE=DATE:20250304\r\n"));
+        assert!(!entire.contains("VTIMEZONE"));
         assert!(!entire.contains("TZID="));
     }
 
