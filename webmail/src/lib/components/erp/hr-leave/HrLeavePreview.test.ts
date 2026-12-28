@@ -33,6 +33,15 @@ async function enterDates(first: string, last: string) {
 	await fireEvent.input(screen.getByLabelText('Last day off'), { target: { value: last } });
 }
 
+async function expectDraftCleared() {
+	expect(screen.getByRole('combobox')).toHaveValue('');
+	expect(screen.queryByRole('status')).toBeNull();
+	expect(screen.queryByLabelText('First day off')).toBeNull();
+	await selectEmployee();
+	expect(screen.getByLabelText('First day off')).toHaveValue('');
+	expect(screen.getByLabelText('Last day off')).toHaveValue('');
+}
+
 beforeEach(() => {
 	setLocale('en');
 	vi.spyOn(globalThis, 'fetch');
@@ -49,21 +58,36 @@ afterEach(() => {
 });
 
 describe('HR leave preview', () => {
-	it('stays off by default and drops the draft on access or scope changes', async () => {
+	it('stays off by default and drops the draft when re-enabled in the same scope', async () => {
 		const { container, rerender } = render(HrLeavePreview, { props: { snapshot } });
 		expect(container).toBeEmptyDOMElement();
-		await rerender(props);
+		await rerender({ enabled: true });
+		await selectEmployee();
+		await enterDates('2028-03-03', '2028-03-06');
+		await rerender({ enabled: false });
+		expect(container).toBeEmptyDOMElement();
+		await rerender({ enabled: true });
+		await expectDraftCleared();
+	});
+
+	it('drops the draft when the scope changes with the same employees', async () => {
+		const { rerender } = render(HrLeavePreview, { props });
 		await selectEmployee();
 		await enterDates('2028-03-03', '2028-03-06');
 		await rerender({ snapshot: { ...snapshot, scopeKey: 'second' } });
-		expect(screen.getByRole('combobox')).toHaveValue('');
-		expect(screen.queryByRole('status')).toBeNull();
+		await expectDraftCleared();
+	});
+
+	it('drops the draft when the selected employee disappears and returns in the same scope', async () => {
+		const { rerender } = render(HrLeavePreview, { props });
 		await selectEmployee();
-		expect(screen.getByLabelText('First day off')).toHaveValue('');
-		await rerender({ enabled: false });
-		expect(container).toBeEmptyDOMElement();
-		await rerender(props);
+		await enterDates('2028-03-03', '2028-03-06');
+		const employees = snapshot.employees.filter((person) => person.id !== lead.id);
+		await rerender({ snapshot: { ...snapshot, employees } });
 		expect(screen.getByRole('combobox')).toHaveValue('');
+		expect(screen.queryByLabelText('First day off')).toBeNull();
+		await rerender({ snapshot });
+		await expectDraftCleared();
 	});
 
 	it('distinguishes empty and unavailable directories and hides ambiguous rows', async () => {

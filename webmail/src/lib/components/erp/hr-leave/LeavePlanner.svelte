@@ -40,6 +40,18 @@
 		return result.reason === 'unavailable' ? copy.noBalance : copy[result.reason];
 	});
 
+	function clearDates() {
+		first = '';
+		last = '';
+	}
+
+	$effect.pre(() => {
+		if (employeeId && !employee) {
+			employeeId = '';
+			clearDates();
+		}
+	});
+
 	function preview() {
 		if (!result?.ok || !onpreview) return;
 		const entry = result.preview;
@@ -47,15 +59,7 @@
 	}
 </script>
 
-<Select
-	label={copy.employee}
-	{options}
-	bind:value={employeeId}
-	onchange={() => {
-		first = '';
-		last = '';
-	}}
-/>
+<Select label={copy.employee} {options} bind:value={employeeId} onchange={clearDates} />
 
 {#if employee}
 	<div class="columns">
