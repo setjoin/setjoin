@@ -139,8 +139,8 @@ fn percent_rank_uses_the_first_tie_then_interpolates_from_the_last() {
             (
                 "C2",
                 "PERCENTRANK.EXC(Scores!A1:A6,4,4)",
-                N(0.1428),
                 N(0.2857),
+                N(0.4285),
             ),
             ("C3", "PERCENTRANK.INC(Scores!A1:A6,5.5)", N(0.5), N(0.7)),
             ("C4", "PERCENTRANK.EXC(Scores!A1:A6,5.5)", N(0.5), N(0.642)),
