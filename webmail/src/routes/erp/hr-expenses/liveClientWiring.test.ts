@@ -26,6 +26,11 @@ const data = {
 };
 const panel = () => within(screen.getByRole('region', { name: 'Payroll' }));
 const button = () => panel().getByRole('button', { name: 'Prepare payroll run' });
+const directory = () => within(screen.getByRole('region', { name: 'Employee directory' }));
+const employee = {
+	id: 'lead', name: 'Toni Lin', jobTitle: 'Team lead', department: 'Design',
+	managerId: null, availableDays: 5, timeOff: []
+};
 
 beforeEach(() => {
 	setLocale('en');
@@ -47,6 +52,60 @@ describe('HR expenses live client', () => {
 			expect(container.childElementCount).toBe(0);
 			expect(container.textContent).toBe('');
 		}
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it('never evaluates inherited flags or accessors to decide whether to opt in', async () => {
+		const flag = vi.fn(() => true);
+		const unexpected = vi.fn(() => { throw new Error('unexpected input read'); });
+		const prototype = Object.defineProperties({}, {
+			enabled: { get: unexpected }, liveClient: { get: unexpected }
+		});
+		const { container, rerender } = render(Page, { props: {} });
+		for (const input of [
+			Object.create(data),
+			Object.create(Object.defineProperty({ ...data }, 'enabled', { get: flag })),
+			Object.create(prototype),
+			Object.defineProperty({ ...data }, 'enabled', { get: unexpected }),
+			Object.defineProperty({ enabled: false }, 'liveClient', { get: unexpected })
+		]) {
+			await rerender({ data: input });
+			expect(container.childElementCount).toBe(0);
+			expect(container.textContent).toBe('');
+		}
+		expect(flag).not.toHaveBeenCalled();
+		expect(unexpected).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it('ignores inherited and accessor inputs even with an own opt-in', async () => {
+		const read = vi.fn(() => { throw new Error('unexpected input read'); });
+		const fields = ['liveClient', 'payroll', 'snapshot', 'context', 'scope', 'project'];
+		const getters = Object.fromEntries(fields.map(key => [key, { get: read }]));
+		const prototype = Object.defineProperties({}, getters);
+		const { rerender } = render(Page, { props: { data: Object.create(prototype, { enabled: { value: true } }) } });
+		expect(screen.queryByRole('region', { name: 'Payroll' })).toBeNull();
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+		expect(screen.getByText('Expense claims are unavailable for this company.')).toBeVisible();
+		expect(screen.getByText('No project is available.')).toBeVisible();
+
+		await rerender({ data: Object.create(prototype, {
+			enabled: { value: true }, liveClient: { value: data.liveClient }
+		}) });
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		expect(panel().queryByRole('button')).toBeNull();
+		await rerender({ data: Object.defineProperties({ enabled: true }, getters) });
+		expect(screen.queryByRole('region', { name: 'Payroll' })).toBeNull();
+		const inherited = (key: string) => Object.create(Object.defineProperty({}, key, { get: read }));
+		await rerender({ data: {
+			...data, liveClient: inherited('payrollRunPrepare'), snapshot: inherited('scopeKey'),
+			context: inherited('tenantId'), scope: inherited('companyId')
+		} });
+		expect(screen.queryByRole('region', { name: 'Payroll' })).toBeNull();
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+		await rerender({ data: { ...data, payroll: { ...data.payroll, request: inherited('tenantId') } } });
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(read).not.toHaveBeenCalled();
 		expect(prepare).not.toHaveBeenCalled();
 	});
 
@@ -93,25 +152,61 @@ describe('HR expenses live client', () => {
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
 	});
 
-	it('rejects a retained action on company switch and ignores a late success after returning', async () => {
+	it('clears retained employees, leave and payroll on company switch and ignores a late success', async () => {
 		const old = Promise.withResolvers<string>();
 		prepare.mockReturnValueOnce(old.promise).mockResolvedValueOnce('812');
-		const { rerender } = render(Page, { props: { data } });
+		const original = { ...data, snapshot: { ...data.snapshot, employees: [employee] } };
+		const { rerender } = render(Page, { props: { data: original } });
+		const select = () => directory().getByRole('combobox', { name: 'Employee' });
+		await fireEvent.change(select(), { target: { value: employee.id } });
+		await fireEvent.input(directory().getByLabelText('First day off'), { target: { value: '2026-01-05' } });
+		await fireEvent.input(directory().getByLabelText('Last day off'), { target: { value: '2026-01-06' } });
+		expect(directory().getByText(employee.name)).toBeVisible();
+		expect(directory().getByRole('status')).toHaveTextContent('This would use 2 days');
 		await fireEvent.click(button());
 		const options = prepare.mock.calls[0][1];
 		await rerender({ data: {
-			...data, context: { ...data.context, companyId: '23' }, scope: { ...data.scope, companyId: '23' }
+			...original, context: { ...data.context, companyId: '23' }, scope: { ...data.scope, companyId: '23' }
 		} });
 		expect(options?.signal?.aborted).toBe(true);
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
 		expect(panel().queryByRole('button')).toBeNull();
-		await rerender({ data });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+		expect(directory().queryByText(/Toni Lin/)).toBeNull();
+		expect(directory().queryByRole('combobox')).toBeNull();
+		expect(directory().queryByLabelText('First day off')).toBeNull();
+		expect(directory().queryByLabelText('Last day off')).toBeNull();
+
+		await rerender({ data: original });
+		expect(select()).toHaveValue('');
+		await fireEvent.change(select(), { target: { value: employee.id } });
+		expect(directory().getByLabelText('First day off')).toHaveValue('');
+		expect(directory().getByLabelText('Last day off')).toHaveValue('');
 		await fireEvent.click(button());
 		old.resolve('711');
 		await old.promise;
 		await tick();
 		expect(options?.stillCurrent?.()).toBe(false);
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 812');
+	});
+
+	it('rejects a copied directory in local preview until the new company supplies a fresh key', async () => {
+		const snapshot = { scopeKey: 'directory-a', employees: [employee] };
+		const local = { enabled: true, context: data.context, snapshot };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(directory().getByRole('option', { name: /Toni Lin/ })).toBeInTheDocument();
+
+		const switched = { ...local, context: { ...local.context, companyId: '23' }, snapshot: { ...snapshot } };
+		await rerender({ data: switched });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+		expect(directory().queryByText(/Toni Lin/)).toBeNull();
+
+		await rerender({ data: {
+			...switched, snapshot: { scopeKey: 'directory-b', employees: [{ ...employee, name: 'Kai Hart' }] }
+		} });
+		expect(directory().getByRole('option', { name: /Kai Hart/ })).toBeInTheDocument();
+		expect(directory().queryByText(/Toni Lin/)).toBeNull();
+		expect(prepare).not.toHaveBeenCalled();
 	});
 
 	it('drops late failures after a grant change and aborts pending work on disable', async () => {

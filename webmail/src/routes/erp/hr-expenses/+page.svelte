@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { V034RequestError, type createV034Phase2Client, type V034Request } from '$lib/api/erp/v034Phase2';
 	import HrLeavePreview from '$lib/components/erp/hr-leave/HrLeavePreview.svelte';
 	import type { DirectorySnapshot } from '$lib/components/erp/hr-leave/hrLeave';
@@ -49,20 +50,65 @@
 		}
 	}[$locale]);
 
-	const client = $derived(data?.enabled === true ? data.liveClient : null);
-	const payroll = $derived(client ? data.payroll : null);
+	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
+		// Track field changes on Svelte state proxies without invoking an accessor.
+		if (!source || typeof source !== 'object' || !(key in source)) return undefined;
+		const desc = Object.getOwnPropertyDescriptor(source, key);
+		return desc && 'value' in desc ? desc.value : undefined;
+	}
+
+	function withOwnFields<T extends object>(value: T | null | undefined, ...fields: (keyof T)[]): T | null {
+		return value && fields.every(key => own(value, key) !== undefined) ? value : null;
+	}
+
+	const enabled = $derived(own(data, 'enabled') === true);
+	const client = $derived(enabled ? withOwnFields(own(data, 'liveClient'), 'payrollRunPrepare') : null);
+	const payroll = $derived(client ? withOwnFields(own(data, 'payroll'),
+		'request', 'identityId', 'scopeKey', 'capabilityKey', 'idempotencyKey') : null);
+	const context = $derived(enabled ? withOwnFields(own(data, 'context'),
+		'tenantId', 'companyId', 'requesterId', 'canSubmit', 'receipts', 'approvers') : null);
+	const scope = $derived(enabled ? withOwnFields(own(data, 'scope'),
+		'companyId', 'identityId', 'scopeKey', 'capabilityKey') : null);
+	const project = $derived.by(() => {
+		const value = enabled ? withOwnFields(own(data, 'project'), 'id', 'name', 'tasks') : null;
+		if (!value) return null;
+		const { id, name, tasks } = value;
+		const billableCap = own(value, 'billableCap');
+		return billableCap === undefined ? { id, name, tasks } : { id, name, tasks, billableCap };
+	});
+	const snapshot = $derived(enabled ? withOwnFields(own(data, 'snapshot'), 'scopeKey', 'employees') : null);
+
+	// A directory key belongs to one CompanyTx. Keep only its binding, never employee rows.
+	const directoryOwners = new SvelteMap<string, string>();
+	const directoryOwner = $derived.by(() => {
+		if (context && scope && (context.companyId !== scope.companyId || context.requesterId !== scope.identityId)) {
+			return null;
+		}
+		return JSON.stringify([context?.tenantId, context?.companyId ?? scope?.companyId,
+			context?.requesterId ?? scope?.identityId, scope?.scopeKey, scope?.capabilityKey]);
+	});
+	$effect.pre(() => {
+		if (snapshot && directoryOwner && !directoryOwners.has(snapshot.scopeKey)) {
+			directoryOwners.set(snapshot.scopeKey, directoryOwner);
+		}
+	});
+	const directory = $derived.by(() => {
+		if (!snapshot || !directoryOwner) return null;
+		const owner = directoryOwners.get(snapshot.scopeKey);
+		return owner === undefined || owner === directoryOwner ? snapshot : null;
+	});
+
 	const inScope = $derived.by(() => {
 		if (!payroll) return false;
-		const { context, scope } = data;
 		if (!context || !canSubmit(context) || !scope) return false;
 		const { request, identityId, scopeKey, capabilityKey } = payroll;
-		return request.tenantId === context.tenantId && request.companyId === context.companyId &&
+		return own(request, 'tenantId') === context.tenantId && own(request, 'companyId') === context.companyId &&
 			scope.companyId === context.companyId && identityId === context.requesterId &&
 			identityId === scope.identityId && !!scopeKey?.trim() && scopeKey === scope.scopeKey &&
 			!!capabilityKey?.trim() && capabilityKey === scope.capabilityKey;
 	});
 	const action = $derived(client && payroll && inScope ? {
-		...payroll, request: { ...payroll.request }, client, controller: new AbortController()
+		idempotencyKey: payroll.idempotencyKey, request: { ...payroll.request }, client, controller: new AbortController()
 	} : null);
 
 	let status = $state<'idle' | 'pending' | 'failed' | 'prepared' | 'stale'>('idle');
@@ -99,7 +145,7 @@
 	}
 </script>
 
-{#if data?.enabled === true}
+{#if enabled}
 	<div class="previews">
 		{#if client}
 			<section lang={$locale} aria-label={text.title}>
@@ -125,9 +171,9 @@
 				</Card>
 			</section>
 		{/if}
-		<HrLeavePreview enabled snapshot={data.snapshot} />
-		<ExpenseClaimPreview enabled context={data.context} />
-		<ProjectTimesheets enabled scope={data.scope} project={data.project} />
+		<HrLeavePreview enabled snapshot={directory} />
+		<ExpenseClaimPreview enabled {context} />
+		<ProjectTimesheets enabled {scope} {project} />
 	</div>
 {/if}
 
