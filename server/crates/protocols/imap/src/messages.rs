@@ -422,6 +422,7 @@ fn quote(s: &str) -> String {
     if s.is_empty() {
         return "NIL".into();
     }
+    let s = s.replace(['\r', '\n'], " ");
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -1218,28 +1219,37 @@ impl Session {
             self.reply(tag, "BAD Invalid sequence number");
             return;
         }
-        if req.wants_modseq || req.changed_since.is_some() {
-            self.activate_condstore().await;
-        }
-        let (mut rows, vanished_str) = if let (true, Some(since)) =
-            (req.vanished, req.changed_since)
-        {
-            let (Some(tx_factory), Some(read_cap)) = (self.tx_factory(), self.read_cap()) else {
-                self.reply(tag, "NO Server error");
-                return;
+        let activate_condstore =
+            !self.condstore_enabled && (req.wants_modseq || req.changed_since.is_some());
+        let (Some(tx_factory), Some(read_cap)) = (self.tx_factory(), self.read_cap()) else {
+            self.reply(tag, "NO Server error");
+            return;
+        };
+        let (tag_id, mailbox_id, membership) =
+            (self.tag_id, read_cap.mailbox().get(), self.use_membership_uid);
+        let Ok(mut tx) = tx_factory.begin_mailbox_read_repeatable(&read_cap).await else {
+            self.reply(tag, "NO Server error");
+            return;
+        };
+        let snapshot = async {
+            let highest = if activate_condstore {
+                let rows = tx
+                    .query(
+                        "SELECT imap_mailbox_highestmodseq($1)::bigint",
+                        &[(&mailbox_id, Type::INT8)],
+                    )
+                    .await?;
+                let row = rows.first().ok_or_else(|| failure("missing HIGHESTMODSEQ"))?;
+                let state = row
+                    .try_get::<_, i64>(0)
+                    .map_err(|_| failure("invalid HIGHESTMODSEQ"))?;
+                Some(state.max(1))
+            } else {
+                None
             };
-            let (tag_id, mailbox_id, uid_col, membership) = (
-                self.tag_id,
-                read_cap.mailbox().get(),
-                self.uid_column(),
-                self.use_membership_uid,
-            );
-            let Ok(mut tx) = tx_factory.begin_mailbox_read_repeatable(&read_cap).await else {
-                self.reply(tag, "NO Server error");
-                return;
-            };
-            let snap: Result<(Vec<FetchRow>, String), StatementFailure> = async {
-                let rows = read_fetch_rows_in_tx(&mut tx, tag_id, mailbox_id, uid_col).await?;
+            let mut rows =
+                read_fetch_rows_in_tx(&mut tx, tag_id, mailbox_id, self.uid_column()).await?;
+            let vanished = if let (true, Some(since)) = (req.vanished, req.changed_since) {
                 let uid_bounds = tx
                     .query(
                         "SELECT COALESCE(t.imap_uid_next, 1)::bigint, \
@@ -1277,82 +1287,66 @@ impl Session {
                 } else {
                     format_uid_set(&vanished)
                 };
-                Ok((rows, formatted))
+                (!formatted.is_empty()).then_some(formatted)
+            } else {
+                None
+            };
+            let all: Vec<Msg> = rows.iter().map(|r| r.msg.clone()).collect();
+            let mut matched = Vec::new();
+            for target in resolve_seq_set(&ranges, &all, is_uid) {
+                if req.changed_since.is_some_and(|since| target.modseq <= since) {
+                    continue;
+                }
+                let row = rows
+                    .get_mut((target.seq - 1) as usize)
+                    .filter(|row| row.msg.id == target.id)
+                    .ok_or_else(|| failure("missing FETCH target"))?;
+                matched.push(std::mem::take(row));
             }
-            .await;
-            let (Ok((rows, formatted)), Ok(())) = (snap, tx.finish().await) else {
-                self.reply(tag, "NO Server error");
-                return;
-            };
-            (rows, (!formatted.is_empty()).then_some(formatted))
-        } else {
-            let Some(rows) = self.read_fetch_rows().await else {
-                self.reply(tag, "NO Server error");
-                return;
-            };
-            (rows, None)
-        };
-        if let Some(formatted) = vanished_str {
-            self.reply("*", &format!("VANISHED (EARLIER) {formatted}"));
+            if !matched.is_empty() && req.items.iter().any(FetchItem::needs_body) {
+                load_fetch_bodies(&mut tx, mailbox_id, &mut matched).await?;
+            }
+            Ok::<_, StatementFailure>((matched, vanished, highest))
         }
-        let all: Vec<Msg> = rows.iter().map(|r| r.msg.clone()).collect();
+        .await;
+        let (Ok((matched, vanished, highest)), Ok(())) = (snapshot, tx.finish().await) else {
+            self.reply(tag, "NO Server error");
+            return;
+        };
         let include_modseq =
             req.wants_modseq || req.changed_since.is_some() || self.condstore_enabled;
         let sets_seen = !self.read_only && req.items.iter().any(FetchItem::sets_seen);
-        let mut matched: Vec<(Msg, usize)> = Vec::new();
-        for target in resolve_seq_set(&ranges, &all, is_uid) {
-            if let Some(since) = req.changed_since {
-                if target.modseq <= since {
-                    continue;
-                }
-            }
-            let idx = usize::try_from(target.seq - 1)
-                .ok()
-                .filter(|&i| rows.get(i).is_some_and(|r| r.msg.id == target.id));
-            if let Some(idx) = idx {
-                matched.push((target, idx));
-            }
-        }
-        if req.items.iter().any(FetchItem::needs_body)
-            && !matched.is_empty()
-            && !self.load_fetch_bodies(&mut rows, &matched).await
-        {
+        // Withhold even VANISHED until the entire snapshot and any implicit
+        // \Seen changes have succeeded with known commit outcomes.
+        let unread: Vec<Msg> = matched
+            .iter()
+            .filter(|r| sets_seen && !r.msg.read)
+            .map(|r| r.msg.clone())
+            .collect();
+        let mut seen = if unread.is_empty() {
+            std::collections::HashMap::new()
+        } else if let Some(updated) = self.mark_fetched_seen(unread).await {
+            updated
+        } else {
             self.reply(tag, "NO Server error");
             return;
+        };
+        if let Some(hms) = highest {
+            self.condstore_enabled = true;
+            self.selected_highest_modseq = Some(hms);
+            self.reply("*", &format!("OK [HIGHESTMODSEQ {hms}] Highest"));
         }
-        // RFC 3501 §6.4.5: non-PEEK BODY[...]/RFC822/RFC822.TEXT implicitly set
-        // \Seen on fetched unread messages (when selected read-write) through the
-        // jmap_email_set_update reducer so state/counters/MODSEQ stay consistent.
-        let mut seen_marked = std::collections::HashSet::<i64>::new();
-        let mut updated_modseqs = std::collections::HashMap::<i64, i64>::new();
-        if sets_seen {
-            let unread_ids: Vec<i64> = matched
-                .iter()
-                .filter(|(t, _)| !t.read)
-                .map(|(t, _)| t.id)
-                .collect();
-            if !unread_ids.is_empty() {
-                if let Some(ms_map) = self.mark_fetched_seen(&unread_ids).await {
-                    for id in unread_ids {
-                        seen_marked.insert(id);
-                    }
-                    updated_modseqs = ms_map;
-                }
-            }
+        if let Some(formatted) = vanished {
+            self.reply("*", &format!("VANISHED (EARLIER) {formatted}"));
         }
-        for (mut target, idx) in matched {
-            if seen_marked.contains(&target.id) {
-                target.read = true;
-                if let Some(&ms) = updated_modseqs.get(&target.id) {
-                    target.modseq = ms;
-                }
-            }
-            let row = &rows[idx];
+        for row in &matched {
+            let seen_update = seen.remove(&row.msg.id);
+            let target = seen_update.as_ref().unwrap_or(&row.msg);
             let mut render_items = req.items.clone();
             if is_uid && !render_items.iter().any(|i| matches!(i, FetchItem::Uid)) {
                 render_items.insert(0, FetchItem::Uid);
             }
-            if seen_marked.contains(&target.id)
+            if seen_update.is_some()
                 && !render_items.iter().any(|i| matches!(i, FetchItem::Flags))
             {
                 render_items.push(FetchItem::Flags);
@@ -1366,7 +1360,7 @@ impl Session {
                 if pos > 0 {
                     self.out.push(b' ');
                 }
-                render_fetch_item(&mut self.out, &target, row, item);
+                render_fetch_item(&mut self.out, target, row, item);
             }
             self.out.extend_from_slice(b")\r\n");
             if include_modseq {
@@ -1380,123 +1374,42 @@ impl Session {
         self.audit("imap_fetch").await;
     }
 
-    async fn mark_fetched_seen(&self, ids: &[i64]) -> Option<std::collections::HashMap<i64, i64>> {
+    async fn mark_fetched_seen(
+        &self,
+        mut unread: Vec<Msg>,
+    ) -> Option<std::collections::HashMap<i64, Msg>> {
         let (tx_factory, mutate_cap) = (self.tx_factory()?, self.mutate_cap()?);
         let mailbox = mutate_cap.mailbox().get();
         let mut patch = serde_json::Map::new();
-        for &id in ids {
+        for msg in &mut unread {
+            msg.read = true;
             patch.insert(
-                id.to_string(),
+                msg.id.to_string(),
                 serde_json::json!({ "keywords": { "$seen": true } }),
             );
         }
-        let patch_str = serde_json::Value::Object(patch).to_string();
-        let envelope = self.mailbox_envelope(&mutate_cap, patch_str.as_bytes());
-        let ids_vec = ids.to_vec();
+        let patch = serde_json::Value::Object(patch);
+        let envelope = self.mailbox_envelope(&mutate_cap, patch.to_string().as_bytes());
         let outcome = tx_factory
             .run_mailbox_write(
                 &mutate_cap,
                 &envelope,
                 Instant::now() + STORE_DEADLINE,
-                async |tx: &mut MailboxTx<ReadWrite>| -> Result<std::collections::HashMap<i64, i64>, StatementFailure> {
+                async |tx: &mut MailboxTx<ReadWrite>| {
                     tx.execute(
                         "SELECT id FROM mailboxes WHERE id = $1 FOR UPDATE",
                         &[(&mailbox, Type::INT8)],
                     )
                     .await?;
-                    tx.execute(
-                        "SELECT jmap_email_set_update($1, $2::jsonb)",
-                        &[(&mailbox, Type::INT8), (&patch_str, Type::TEXT)],
-                    )
-                    .await?;
-                    let rows = tx
-                        .query(
-                            "SELECT id, COALESCE(imap_modseq, 1)::bigint FROM messages \
-                             WHERE id = ANY($1) AND mailbox_id = $2",
-                            &[(&ids_vec, Type::INT8_ARRAY), (&mailbox, Type::INT8)],
-                        )
-                        .await?;
-                    let mut map = std::collections::HashMap::with_capacity(rows.len());
-                    for row in &rows {
-                        if let (Ok(id), Ok(ms)) =
-                            (row.try_get::<_, i64>(0), row.try_get::<_, i64>(1))
-                        {
-                            map.insert(id, ms.max(1));
-                        }
-                    }
-                    Ok(map)
+                    update_keywords(tx, mailbox, &patch).await?;
+                    verify_stored_flags(tx, mailbox, &mut unread).await
                 },
             )
             .await;
         match outcome {
-            CommandOutcome::Committed(map) => Some(map),
+            CommandOutcome::Committed(()) => Some(unread.into_iter().map(|m| (m.id, m)).collect()),
             _ => None,
         }
-    }
-
-    async fn load_fetch_bodies(&self, rows: &mut [FetchRow], matched: &[(Msg, usize)]) -> bool {
-        let (Some(tx_factory), Some(read_cap)) = (self.tx_factory(), self.read_cap()) else {
-            return false;
-        };
-        let mailbox = read_cap.mailbox().get();
-        let ids: Vec<i64> = matched.iter().map(|(m, _)| m.id).collect();
-        let Ok(body_rows) = tx_factory
-            .run_mailbox_read_pipelined(
-                &read_cap,
-                "SELECT id, body_text, body_html, raw_ref FROM messages \
-                 WHERE id = ANY($1) AND mailbox_id = $2",
-                &[(&ids, Type::INT8_ARRAY), (&mailbox, Type::INT8)],
-            )
-            .await
-        else {
-            return false;
-        };
-        let mut by_id = std::collections::HashMap::with_capacity(body_rows.len());
-        for row in &body_rows {
-            if let Ok(id) = row.try_get::<_, i64>(0) {
-                by_id.insert(
-                    id,
-                    (
-                        row.try_get::<_, Option<String>>(1)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default(),
-                        row.try_get::<_, Option<String>>(2)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default(),
-                        row.try_get::<_, Option<String>>(3)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default(),
-                    ),
-                );
-            }
-        }
-        for &(ref target, idx) in matched {
-            if let Some((body_text, body_html, raw_ref)) = by_id.remove(&target.id) {
-                rows[idx].body_text = body_text;
-                rows[idx].body_html = body_html;
-                rows[idx].raw_ref = raw_ref;
-            }
-        }
-        true
-    }
-
-    pub(crate) async fn read_fetch_rows(&self) -> Option<Vec<FetchRow>> {
-        let tx_factory = self.tx_factory()?;
-        let read_cap = self.read_cap()?;
-        let mailbox = read_cap.mailbox().get();
-        let sql = fetch_rows_sql(self.use_membership_uid);
-        let rows = tx_factory
-            .run_mailbox_read_pipelined(
-                &read_cap,
-                sql,
-                &[(&self.tag_id, Type::INT8), (&mailbox, Type::INT8)],
-            )
-            .await
-            .ok()?;
-        decode_fetch_rows(&rows).ok()
     }
 
     pub(crate) async fn search(&mut self, tag: &str, is_uid: bool, args: &str) {
@@ -1714,7 +1627,7 @@ fn fetch_rows_sql(use_membership_uid: bool) -> &'static str {
     if use_membership_uid {
         "SELECT m.id, mt.imap_uid, m.subject, m.from_addr, m.to_addrs::text, m.cc_addrs::text, \
                 m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
-                m.size_bytes, \
+                m.sender_addr, \
                 to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
                 COALESCE(m.imap_modseq, 1)::bigint, \
                 to_char(m.received_at AT TIME ZONE 'UTC', 'DD-Mon-YYYY HH24:MI:SS') || ' +0000', \
@@ -1726,7 +1639,7 @@ fn fetch_rows_sql(use_membership_uid: bool) -> &'static str {
     } else {
         "SELECT m.id, m.imap_uid, m.subject, m.from_addr, m.to_addrs::text, m.cc_addrs::text, \
                 m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
-                m.size_bytes, \
+                m.sender_addr, \
                 to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
                 COALESCE(m.imap_modseq, 1)::bigint, \
                 to_char(m.received_at AT TIME ZONE 'UTC', 'DD-Mon-YYYY HH24:MI:SS') || ' +0000', \
@@ -1770,16 +1683,14 @@ fn decode_fetch_rows(rows: &[setjoin_pg::Row]) -> Result<Vec<FetchRow>, Statemen
             from: text(3)?,
             to: decode_addresses(&text(4)?),
             cc: decode_addresses(&text(5)?),
-            size: row.try_get::<_, Option<i64>>(11).map_err(bad)?.unwrap_or(0),
+            sender: text(11)?,
             date: text(12)?,
             internal_date: text(14)?,
             message_id: text(15)?,
             in_reply_to: text(16)?,
             references_hdr: text(17)?,
             reply_to: text(18)?,
-            body_text: String::new(),
-            body_html: String::new(),
-            raw_ref: String::new(),
+            ..FetchRow::default()
         });
     }
     Ok(out)
@@ -1805,16 +1716,51 @@ pub(crate) struct FetchRow {
     from: String,
     to: Vec<String>,
     cc: Vec<String>,
-    size: i64,
+    sender: String,
     date: String,
     internal_date: String,
     message_id: String,
     in_reply_to: String,
     references_hdr: String,
     reply_to: String,
-    body_text: String,
-    body_html: String,
-    raw_ref: String,
+    wire: String,
+    mime: MimePart,
+}
+
+async fn load_fetch_bodies(
+    tx: &mut MailboxTx<ReadOnly>,
+    mailbox: i64,
+    matched: &mut [FetchRow],
+) -> Result<(), StatementFailure> {
+    let ids: Vec<i64> = matched.iter().map(|row| row.msg.id).collect();
+    let rows = tx
+        .query(
+            "SELECT m.id, m.body_text, m.body_html, m.raw_ref, m.crypto_type IS NOT NULL, \
+                    GREATEST(m.has_attachments::int, \
+                      (SELECT count(*) FROM message_attachments a \
+                       WHERE a.message_id = m.id AND a.received_at = m.received_at)) \
+             FROM messages m WHERE m.id = ANY($1) AND m.mailbox_id = $2",
+            &[(&ids, Type::INT8_ARRAY), (&mailbox, Type::INT8)],
+        )
+        .await?;
+    let bodies = reconcile_rows(
+        &ids,
+        rows.iter().map(|row| {
+            let id = row.try_get(0).map_err(|_| failure("invalid body ID"))?;
+            Ok((id, row))
+        }),
+    )?;
+    for (row, body) in matched.iter_mut().zip(bodies) {
+        let bad = |_| failure("invalid FETCH body");
+        row.prepare_wire(
+            body.try_get(1).map_err(bad)?,
+            body.try_get(2).map_err(bad)?,
+            body.try_get(3).map_err(bad)?,
+            body.try_get(4).map_err(bad)?,
+            body.try_get(5).map_err(bad)?,
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1824,8 +1770,10 @@ enum BodySectionSpec {
     Text,
     HeaderFields(Vec<String>),
     HeaderFieldsNot(Vec<String>),
-    Part(usize),
-    PartMime(usize),
+    Part(Vec<usize>),
+    PartMime(Vec<usize>),
+    PartHeader(Vec<usize>),
+    PartText(Vec<usize>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1860,7 +1808,8 @@ impl FetchItem {
     fn needs_body(&self) -> bool {
         matches!(
             self,
-            FetchItem::BodyStructure
+            FetchItem::Rfc822Size
+                | FetchItem::BodyStructure
                 | FetchItem::BodySummary
                 | FetchItem::Rfc822
                 | FetchItem::Rfc822Header
@@ -1892,178 +1841,368 @@ fn normalize_crlf(s: &str) -> String {
     out
 }
 
-/// Synthesize canonical RFC 5322 `(headers_lines, body_bytes)` for IMAP BODY /
-/// RFC822 downloads (#227). Appended raw RFC 5322 messages preserve their
-/// header/body split verbatim.
-fn synthesize_rfc822(row: &FetchRow) -> (Vec<(String, String)>, Vec<u8>) {
-    if row.raw_ref.starts_with("append-")
-        && row.from.is_empty()
-        && row.subject == "(appended)"
-        && !row.body_text.is_empty()
-    {
-        let norm = normalize_crlf(&row.body_text);
-        if let Some(split) = norm.find("\r\n\r\n") {
-            let hdr_block = &norm[..split];
-            let first_line = hdr_block.lines().next().unwrap_or("");
-            if first_line.contains(':') {
-                let mut headers = Vec::new();
-                for line in hdr_block.split("\r\n") {
-                    if let Some((name, val)) = line.split_once(':') {
-                        headers.push((name.trim().to_string(), val.trim_start().to_string()));
-                    } else if let Some(last) = headers.last_mut() {
-                        last.1.push_str("\r\n");
-                        last.1.push_str(line);
-                    }
-                }
-                if !headers.is_empty() {
-                    return (headers, norm.as_bytes()[split + 4..].to_vec());
-                }
+impl FetchRow {
+    fn prepare_wire(
+        &mut self,
+        text: Option<&str>,
+        html: Option<&str>,
+        raw_ref: &str,
+        encrypted: bool,
+        attachments: i64,
+    ) -> Result<(), StatementFailure> {
+        // PST/import and composed mail can store the RFC 5322 document inline.
+        // APPEND keeps the document in body_text and uses raw_ref for identity.
+        let mut wire = if raw_ref.contains('\n') {
+            normalize_crlf(raw_ref)
+        } else if raw_ref.starts_with("append-")
+            && self.from.is_empty()
+            && self.subject == "(appended)"
+        {
+            let raw = normalize_crlf(text.ok_or_else(|| failure("missing APPEND literal"))?);
+            if raw.contains("\r\n\r\n") || raw.starts_with("\r\n") {
+                raw
+            } else {
+                synthesize_rfc822(self, &raw, "")
+            }
+        } else {
+            // A blob key is never message content. Without a blob reader the
+            // body cache cannot stand in for encrypted or detached MIME.
+            if encrypted || attachments != 0 || (text.is_none() && html.is_none()) {
+                return Err(failure("original MIME unavailable"));
+            }
+            synthesize_rfc822(self, text.unwrap_or_default(), html.unwrap_or_default())
+        };
+        if !self.sender.is_empty() {
+            if self.sender.contains(['\r', '\n']) {
+                return Err(failure("invalid Sender"));
+            }
+            let end = header_end(&wire)?;
+            let mut senders = wire[..end].lines().filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("Sender").then(|| value.trim())
+            });
+            match senders.next() {
+                None => wire.insert_str(0, &format!("Sender: {}\r\n", self.sender)),
+                Some(value) if value == self.sender && senders.next().is_none() => {}
+                Some(_) => return Err(failure("conflicting Sender")),
             }
         }
+        let mut remaining = 1024;
+        let mime = MimePart::parse(&wire, 0, 1, &mut remaining)?;
+        if mime.attachments < attachments {
+            return Err(failure("missing MIME attachment"));
+        }
+        self.wire = wire;
+        self.mime = mime;
+        Ok(())
     }
-    let mut headers = Vec::new();
-    if !row.date.is_empty() {
-        headers.push(("Date".into(), row.date.clone()));
+}
+
+fn synthesize_rfc822(row: &FetchRow, text: &str, html: &str) -> String {
+    let mut wire = String::new();
+    for (name, value) in [
+        ("Date", row.date.as_str()),
+        ("From", &row.from),
+        ("Sender", &row.sender),
+        ("To", &row.to.join(", ")),
+        ("Cc", &row.cc.join(", ")),
+        ("Subject", &row.subject),
+        ("Message-ID", &row.message_id),
+        ("In-Reply-To", &row.in_reply_to),
+        ("References", &row.references_hdr),
+        ("Reply-To", &row.reply_to),
+        ("MIME-Version", "1.0"),
+    ] {
+        if !value.is_empty() {
+            wire.push_str(&format!("{name}: {}\r\n", value.replace(['\r', '\n'], " ")));
+        }
     }
-    if !row.from.is_empty() {
-        headers.push(("From".into(), row.from.clone()));
-    }
-    if !row.to.is_empty() {
-        headers.push(("To".into(), row.to.join(", ")));
-    }
-    if !row.cc.is_empty() {
-        headers.push(("Cc".into(), row.cc.join(", ")));
-    }
-    if !row.subject.is_empty() {
-        headers.push(("Subject".into(), row.subject.clone()));
-    }
-    if !row.message_id.is_empty() {
-        headers.push(("Message-ID".into(), row.message_id.clone()));
-    }
-    if !row.in_reply_to.is_empty() {
-        headers.push(("In-Reply-To".into(), row.in_reply_to.clone()));
-    }
-    if !row.references_hdr.is_empty() {
-        headers.push(("References".into(), row.references_hdr.clone()));
-    }
-    if !row.reply_to.is_empty() {
-        headers.push(("Reply-To".into(), row.reply_to.clone()));
-    }
-    headers.push(("MIME-Version".into(), "1.0".into()));
-    let body = if !row.body_text.is_empty() && !row.body_html.is_empty() {
-        let boundary = "setjoin-alt-boundary";
-        headers.push((
-            "Content-Type".into(),
-            format!("multipart/alternative; boundary=\"{boundary}\""),
+    if !text.is_empty() && !html.is_empty() {
+        let mut boundary = "setjoin-alt-boundary".to_string();
+        if text.contains(&boundary) || html.contains(&boundary) {
+            let digest = Sha256::new()
+                .chain_update(text.as_bytes())
+                .chain_update(html.as_bytes())
+                .finalize();
+            boundary = format!("{digest:x}");
+        }
+        wire.push_str(&format!(
+            "Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n\
+             --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n\
+             --{boundary}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}\r\n\
+             --{boundary}--\r\n",
+            normalize_crlf(text),
+            normalize_crlf(html)
         ));
-        format!(
-            "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}\r\n--{boundary}--\r\n",
-            normalize_crlf(&row.body_text),
-            normalize_crlf(&row.body_html)
-        )
-        .into_bytes()
-    } else if !row.body_html.is_empty() {
-        headers.push(("Content-Type".into(), "text/html; charset=utf-8".into()));
-        normalize_crlf(&row.body_html).into_bytes()
     } else {
-        headers.push(("Content-Type".into(), "text/plain; charset=utf-8".into()));
-        normalize_crlf(&row.body_text).into_bytes()
-    };
-    (headers, body)
-}
-
-fn format_headers_block(headers: &[(String, String)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (name, val) in headers {
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(val.as_bytes());
-        out.extend_from_slice(b"\r\n");
+        let (kind, body) = if html.is_empty() {
+            ("plain", text)
+        } else {
+            ("html", html)
+        };
+        wire.push_str(&format!("Content-Type: text/{kind}; charset=utf-8\r\n\r\n"));
+        wire.push_str(&normalize_crlf(body));
     }
-    out.extend_from_slice(b"\r\n");
-    out
+    wire
 }
 
-fn render_body_section_bytes(row: &FetchRow, spec: &BodySectionSpec) -> Vec<u8> {
-    let (headers, body) = synthesize_rfc822(row);
+fn header_end(wire: &str) -> Result<usize, StatementFailure> {
+    if wire.starts_with("\r\n") {
+        return Ok(2);
+    }
+    wire.find("\r\n\r\n")
+        .map(|pos| pos + 4)
+        .ok_or_else(|| failure("missing MIME header separator"))
+}
+
+// Split only unquoted semicolons, including for folded boundary and filename parameters.
+fn mime_parameters(value: &str) -> (&str, Vec<(&str, &str)>) {
+    let (mut quoted, mut escaped) = (false, false);
+    let mut fields = value.split(|ch| {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted && ch == ';' {
+            return true;
+        }
+        false
+    });
+    let main = fields.next().unwrap_or_default().trim();
+    let params = fields
+        .filter_map(|field| field.split_once('='))
+        .map(|(name, value)| (name.trim(), value.trim().trim_matches('"')))
+        .collect();
+    (main, params)
+}
+
+fn render_parameters(params: &[(&str, &str)]) -> String {
+    if params.is_empty() {
+        return "NIL".into();
+    }
+    let fields: Vec<_> = params
+        .iter()
+        .map(|(key, value)| format!("{} {}", quote(&key.to_ascii_uppercase()), quote(value)))
+        .collect();
+    format!("({})", fields.join(" "))
+}
+
+// Byte offsets into one canonical wire image. Part bodies stay transfer encoded.
+#[derive(Default)]
+struct MimePart {
+    start: usize,
+    body: usize,
+    end: usize,
+    children: Vec<MimePart>,
+    encapsulated: bool,
+    fields: String,
+    extension: String,
+    attachments: i64,
+}
+
+impl MimePart {
+    fn parse(
+        wire: &str,
+        start: usize,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Result<Self, StatementFailure> {
+        if depth > crate::fetch_body_budget_guard::MAX_MIME_DEPTH || *remaining == 0 {
+            return Err(failure("MIME limit exceeded"));
+        }
+        *remaining -= 1;
+        let split = header_end(wire)?;
+        let (headers, body) = wire.split_at(split);
+        let unfolded = headers.replace("\r\n ", " ").replace("\r\n\t", " ");
+        let header = |key: &str| {
+            unfolded.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case(key).then(|| value.trim())
+            })
+        };
+        let (media, params) = mime_parameters(header("Content-Type").unwrap_or("text/plain"));
+        let (kind, subtype) = media
+            .split_once('/')
+            .ok_or_else(|| failure("invalid MIME type"))?;
+        let (disposition, attributes) =
+            mime_parameters(header("Content-Disposition").unwrap_or_default());
+        let disp = if disposition.is_empty() {
+            "NIL".into()
+        } else {
+            format!(
+                "({} {})",
+                quote(&disposition.to_ascii_uppercase()),
+                render_parameters(&attributes)
+            )
+        };
+        let mut part = Self {
+            start,
+            body: start + split,
+            end: start + wire.len(),
+            encapsulated: media.eq_ignore_ascii_case("message/rfc822"),
+            ..Self::default()
+        };
+        let subtype = quote(&subtype.to_ascii_uppercase());
+        let parameters = render_parameters(&params);
+        if kind.eq_ignore_ascii_case("multipart") {
+            let boundary = params
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("boundary"))
+                .map(|(_, value)| *value)
+                .filter(|value| !value.is_empty() && value.len() <= 70)
+                .ok_or_else(|| failure("missing MIME boundary"))?;
+            let marker = format!("--{boundary}");
+            let mut offset = 0;
+            let mut child_start = None;
+            for line in body.split_inclusive('\n') {
+                let pos = offset;
+                offset += line.len();
+                let line = line.trim_end_matches([' ', '\t', '\r', '\n']);
+                let Some(suffix) = line.strip_prefix(&marker) else {
+                    continue;
+                };
+                if !matches!(suffix, "" | "--") {
+                    continue;
+                }
+                if let Some(begin) = child_start {
+                    let raw: &str = &body[begin..pos];
+                    let raw = if raw.ends_with("\r\n\r\n") && header_end(raw)? == raw.len() {
+                        raw
+                    } else {
+                        raw.strip_suffix("\r\n").unwrap_or(raw)
+                    };
+                    let child = Self::parse(raw, part.body + begin, depth + 1, remaining)?;
+                    part.attachments += child.attachments;
+                    part.children.push(child);
+                }
+                if suffix == "--" {
+                    if part.children.is_empty() {
+                        return Err(failure("empty multipart body"));
+                    }
+                    part.fields = format!(" {subtype}");
+                    part.extension = format!(" {parameters} {disp}");
+                    return Ok(part);
+                }
+                child_start = Some(offset);
+            }
+            return Err(failure("incomplete multipart body"));
+        }
+        let encoding = header("Content-Transfer-Encoding").unwrap_or("7BIT");
+        let id = header("Content-ID").unwrap_or_default();
+        let description = header("Content-Description").unwrap_or_default();
+        part.fields = format!(
+            "{} {subtype} {parameters} {} {} {} {}",
+            quote(&kind.to_ascii_uppercase()),
+            quote(id),
+            quote(description),
+            quote(&encoding.to_ascii_uppercase()),
+            body.len()
+        );
+        if kind.eq_ignore_ascii_case("text") {
+            part.fields.push_str(&format!(" {}", body.lines().count()));
+        }
+        part.extension = format!(" NIL {disp}");
+        if disposition.eq_ignore_ascii_case("attachment")
+            || !kind.eq_ignore_ascii_case("text")
+            || !id.is_empty()
+            || params.iter().any(|(k, _)| k.eq_ignore_ascii_case("name"))
+            || attributes.iter().any(|(k, _)| k.eq_ignore_ascii_case("filename"))
+        {
+            part.attachments = 1;
+        }
+        Ok(part)
+    }
+
+    fn structure(&self, extended: bool, out: &mut String) {
+        out.push('(');
+        for child in &self.children {
+            child.structure(extended, out);
+        }
+        out.push_str(&self.fields);
+        if extended {
+            out.push_str(&self.extension);
+        }
+        out.push(')');
+    }
+}
+
+fn filtered_headers(headers: &str, keep: impl Fn(&str) -> bool) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut include = false;
+    for line in headers.split_inclusive('\n') {
+        if line == "\r\n" {
+            break;
+        }
+        if !line.starts_with([' ', '\t']) {
+            include = line.split_once(':').is_some_and(|(key, _)| keep(key));
+        }
+        if include {
+            result.extend_from_slice(line.as_bytes());
+        }
+    }
+    result.extend_from_slice(b"\r\n");
+    result
+}
+
+fn render_body_section_bytes<'a>(
+    row: &'a FetchRow,
+    spec: &BodySectionSpec,
+) -> std::borrow::Cow<'a, [u8]> {
+    let wire = row.wire.as_bytes();
+    let root = &row.mime;
     match spec {
-        BodySectionSpec::All => {
-            let mut full = format_headers_block(&headers);
-            full.extend_from_slice(&body);
-            full
+        BodySectionSpec::All => wire.into(),
+        BodySectionSpec::Header => (&wire[..root.body]).into(),
+        BodySectionSpec::Text => (&wire[root.body..]).into(),
+        BodySectionSpec::HeaderFields(fields) | BodySectionSpec::HeaderFieldsNot(fields) => {
+            let exclude = matches!(spec, BodySectionSpec::HeaderFieldsNot(_));
+            filtered_headers(&row.wire[..root.body], |key| {
+                fields.iter().any(|f| key.eq_ignore_ascii_case(f)) != exclude
+            })
+            .into()
         }
-        BodySectionSpec::Header => format_headers_block(&headers),
-        BodySectionSpec::Text => body,
-        BodySectionSpec::HeaderFields(wanted) => {
-            let filtered: Vec<(String, String)> = headers
-                .into_iter()
-                .filter(|(k, _)| wanted.iter().any(|w| k.eq_ignore_ascii_case(w)))
-                .collect();
-            format_headers_block(&filtered)
-        }
-        BodySectionSpec::HeaderFieldsNot(excluded) => {
-            let filtered: Vec<(String, String)> = headers
-                .into_iter()
-                .filter(|(k, _)| !excluded.iter().any(|w| k.eq_ignore_ascii_case(w)))
-                .collect();
-            format_headers_block(&filtered)
-        }
-        BodySectionSpec::Part(1) => {
-            if !row.body_text.is_empty() || row.body_html.is_empty() {
-                normalize_crlf(&row.body_text).into_bytes()
+        BodySectionSpec::Part(path)
+        | BodySectionSpec::PartMime(path)
+        | BodySectionSpec::PartHeader(path)
+        | BodySectionSpec::PartText(path) => {
+            let mut part = root;
+            if !root.children.is_empty() || path.as_slice() != [1] {
+                for number in path {
+                    let Some(child) = part.children.get(number - 1) else {
+                        return Vec::new().into();
+                    };
+                    part = child;
+                }
+            }
+            if matches!(spec, BodySectionSpec::PartHeader(_) | BodySectionSpec::PartText(_))
+                && part.encapsulated
+            {
+                let inner = &row.wire[part.body..part.end];
+                let Ok(split) = header_end(inner) else {
+                    return Vec::new().into();
+                };
+                return if matches!(spec, BodySectionSpec::PartHeader(_)) {
+                    (&inner.as_bytes()[..split]).into()
+                } else {
+                    (&inner.as_bytes()[split..]).into()
+                };
+            }
+            if matches!(spec, BodySectionSpec::PartHeader(_)) {
+                (&wire[part.start..part.body]).into()
+            } else if matches!(spec, BodySectionSpec::PartMime(_)) {
+                if root.children.is_empty() {
+                    return filtered_headers(&row.wire[..part.body], |key| {
+                        key.to_ascii_lowercase().starts_with("content-")
+                    })
+                    .into();
+                }
+                (&wire[part.start..part.body]).into()
             } else {
-                normalize_crlf(&row.body_html).into_bytes()
+                (&wire[part.body..part.end]).into()
             }
         }
-        BodySectionSpec::Part(2) => {
-            if !row.body_text.is_empty() && !row.body_html.is_empty() {
-                normalize_crlf(&row.body_html).into_bytes()
-            } else {
-                Vec::new()
-            }
-        }
-        BodySectionSpec::Part(_) => Vec::new(),
-        BodySectionSpec::PartMime(1) => {
-            let ct = if !row.body_text.is_empty() || row.body_html.is_empty() {
-                "Content-Type: text/plain; charset=utf-8\r\n\r\n"
-            } else {
-                "Content-Type: text/html; charset=utf-8\r\n\r\n"
-            };
-            ct.as_bytes().to_vec()
-        }
-        BodySectionSpec::PartMime(2) if !row.body_text.is_empty() && !row.body_html.is_empty() => {
-            b"Content-Type: text/html; charset=utf-8\r\n\r\n".to_vec()
-        }
-        BodySectionSpec::PartMime(_) => b"\r\n".to_vec(),
-    }
-}
-
-fn render_bodystructure(row: &FetchRow) -> String {
-    let lines_of = |s: &str| s.bytes().filter(|&b| b == b'\n').count().max(1);
-    if !row.body_text.is_empty() && !row.body_html.is_empty() {
-        let t = normalize_crlf(&row.body_text);
-        let h = normalize_crlf(&row.body_html);
-        format!(
-            "((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} {})(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} {}) \"ALTERNATIVE\")",
-            t.len(),
-            lines_of(&t),
-            h.len(),
-            lines_of(&h)
-        )
-    } else if !row.body_html.is_empty() {
-        let h = normalize_crlf(&row.body_html);
-        format!(
-            "(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} {})",
-            h.len(),
-            lines_of(&h)
-        )
-    } else {
-        let t = normalize_crlf(&row.body_text);
-        format!(
-            "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} {})",
-            t.len(),
-            lines_of(&t)
-        )
     }
 }
 
@@ -2089,10 +2228,15 @@ fn render_fetch_item(out: &mut Vec<u8>, target: &Msg, row: &FetchRow, item: &Fet
             out.extend_from_slice(format!("INTERNALDATE {d}").as_bytes());
         }
         FetchItem::Rfc822Size => {
-            out.extend_from_slice(format!("RFC822.SIZE {}", row.size).as_bytes());
+            out.extend_from_slice(format!("RFC822.SIZE {}", row.wire.len()).as_bytes());
         }
         FetchItem::Envelope => {
             let from = address_tuple(&row.from);
+            let sender = if row.sender.is_empty() {
+                from.clone()
+            } else {
+                address_tuple(&row.sender)
+            };
             let reply_to = if row.reply_to.is_empty() {
                 from.clone()
             } else {
@@ -2111,20 +2255,18 @@ fn render_fetch_item(out: &mut Vec<u8>, target: &Msg, row: &FetchRow, item: &Fet
             let message_id = quote(&row.message_id);
             out.extend_from_slice(
                 format!(
-                    "ENVELOPE ({date} {} {from} {from} {reply_to} {to} {} NIL {in_reply_to} {message_id})",
+                    "ENVELOPE ({date} {} {from} {sender} {reply_to} {to} {} NIL {in_reply_to} {message_id})",
                     quote(&row.subject),
                     address_tuples(&row.cc),
                 )
                 .as_bytes(),
             );
         }
-        FetchItem::BodyStructure => {
-            out.extend_from_slice(
-                format!("BODYSTRUCTURE {}", render_bodystructure(row)).as_bytes(),
-            );
-        }
-        FetchItem::BodySummary => {
-            out.extend_from_slice(format!("BODY {}", render_bodystructure(row)).as_bytes());
+        FetchItem::BodyStructure | FetchItem::BodySummary => {
+            let extended = matches!(item, FetchItem::BodyStructure);
+            let mut result = String::from(if extended { "BODYSTRUCTURE " } else { "BODY " });
+            row.mime.structure(extended, &mut result);
+            out.extend_from_slice(result.as_bytes());
         }
         FetchItem::Rfc822 => {
             let data = render_body_section_bytes(row, &BodySectionSpec::All);
@@ -2200,33 +2342,31 @@ fn parse_body_section(raw_inside: &str) -> Result<BodySectionSpec, &'static str>
             BodySectionSpec::HeaderFields(fields)
         });
     }
-    if let Some(num_s) = upper.strip_suffix(".MIME") {
-        if let Ok(n) = num_s.parse::<usize>() {
-            if n >= 1 {
-                return Ok(BodySectionSpec::PartMime(n));
-            }
+    let (numbers, section): (&str, fn(Vec<usize>) -> BodySectionSpec) =
+        if let Some(prefix) = upper.strip_suffix(".MIME") {
+            (prefix, BodySectionSpec::PartMime)
+        } else if let Some(prefix) = upper.strip_suffix(".HEADER") {
+            (prefix, BodySectionSpec::PartHeader)
+        } else if let Some(prefix) = upper.strip_suffix(".TEXT") {
+            (prefix, BodySectionSpec::PartText)
+        } else {
+            (&upper, BodySectionSpec::Part)
+        };
+    let mut path = Vec::new();
+    for component in numbers.split('.') {
+        if path.len() == crate::fetch_body_budget_guard::MAX_MIME_DEPTH
+            || !component.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err("BAD Unsupported BODY section");
         }
+        let number = component
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n != 0)
+            .ok_or("BAD Unsupported BODY section")?;
+        path.push(number);
     }
-    if let Ok(n) = upper.parse::<usize>() {
-        if n >= 1 {
-            return Ok(BodySectionSpec::Part(n));
-        }
-    }
-    if let Some(prefix) = upper.strip_suffix(".TEXT") {
-        if let Ok(n) = prefix.parse::<usize>() {
-            if n >= 1 {
-                return Ok(BodySectionSpec::Part(n));
-            }
-        }
-    }
-    if let Some(prefix) = upper.strip_suffix(".HEADER") {
-        if let Ok(n) = prefix.parse::<usize>() {
-            if n >= 1 {
-                return Ok(BodySectionSpec::Header);
-            }
-        }
-    }
-    Err("BAD Unsupported BODY section")
+    Ok(section(path))
 }
 
 fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
@@ -2489,6 +2629,161 @@ fn parse_store_args(args: &str) -> Result<StoreRequest, &'static str> {
     })
 }
 
+/// Require an exact match before using any part of a second projection.
+fn reconcile_rows<T>(
+    ids: &[i64],
+    rows: impl IntoIterator<Item = Result<(i64, T), StatementFailure>>,
+) -> Result<Vec<T>, StatementFailure> {
+    let mut by_id = std::collections::HashMap::with_capacity(ids.len());
+    for row in rows {
+        let (id, data) = row?;
+        if by_id.insert(id, data).is_some() {
+            return Err(failure("duplicate message row"));
+        }
+    }
+    if by_id.len() != ids.len() {
+        return Err(failure("incomplete message result"));
+    }
+    ids.iter()
+        .map(|id| by_id.remove(id).ok_or_else(|| failure("missing message")))
+        .collect()
+}
+
+fn validate_keyword_result(
+    mailbox: i64,
+    patch: &serde_json::Value,
+    result: &str,
+) -> Result<(), StatementFailure> {
+    let invalid = || failure("keyword update refused or incomplete");
+    let result: serde_json::Value =
+        setjoin_contracts::json::parse_json(result.as_bytes()).map_err(|_| invalid())?;
+    let expected = patch.as_object().ok_or_else(invalid)?;
+    let updated = result["updated"].as_object().ok_or_else(invalid)?;
+    let refused = result["notUpdated"].as_object().ok_or_else(invalid)?;
+    if result["accountId"] != mailbox.to_string()
+        || !refused.is_empty()
+        || updated.len() != expected.len()
+        || !expected
+            .keys()
+            .all(|id| updated.get(id).is_some_and(serde_json::Value::is_null))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn update_keywords(
+    tx: &mut MailboxTx<ReadWrite>,
+    mailbox: i64,
+    patch: &serde_json::Value,
+) -> Result<(), StatementFailure> {
+    let rows = tx
+        .query(
+            "SELECT jmap_email_set_update($1, $2::jsonb)::text",
+            &[(&mailbox, Type::INT8), (&patch.to_string(), Type::TEXT)],
+        )
+        .await?;
+    let [row] = rows.as_slice() else {
+        return Err(failure("missing keyword update result"));
+    };
+    let result: &str = row
+        .try_get(0)
+        .map_err(|_| failure("invalid keyword result"))?;
+    validate_keyword_result(mailbox, patch, result)
+}
+
+async fn locked_flags(
+    tx: &mut MailboxTx<ReadWrite>,
+    mailbox: i64,
+    targets: &[Msg],
+) -> Result<Vec<Msg>, StatementFailure> {
+    let ids: Vec<i64> = targets.iter().map(|m| m.id).collect();
+    let rows = tx
+        .query(
+            "SELECT id, is_read, is_flagged, is_answered, is_draft, is_deleted, \
+                    COALESCE(imap_modseq, 1)::bigint FROM messages \
+             WHERE id = ANY($1) AND mailbox_id = $2 ORDER BY id FOR UPDATE",
+            &[(&ids, Type::INT8_ARRAY), (&mailbox, Type::INT8)],
+        )
+        .await?;
+    reconcile_rows(
+        &ids,
+        rows.iter().map(|row| {
+            let bad = |_| failure("invalid stored flags");
+            let id = row.try_get(0).map_err(bad)?;
+            let flags = Msg {
+                id,
+                read: row.try_get(1).map_err(bad)?,
+                flagged: row.try_get(2).map_err(bad)?,
+                answered: row.try_get(3).map_err(bad)?,
+                draft: row.try_get(4).map_err(bad)?,
+                deleted: row.try_get(5).map_err(bad)?,
+                modseq: row.try_get::<_, i64>(6).map_err(bad)?.max(1),
+                ..Msg::default()
+            };
+            Ok((id, flags))
+        }),
+    )
+}
+
+async fn verify_stored_flags(
+    tx: &mut MailboxTx<ReadWrite>,
+    mailbox: i64,
+    expected: &mut [Msg],
+) -> Result<(), StatementFailure> {
+    let stored = locked_flags(tx, mailbox, expected).await?;
+    for (msg, actual) in expected.iter_mut().zip(stored) {
+        if msg.read != actual.read
+            || msg.flagged != actual.flagged
+            || msg.answered != actual.answered
+            || msg.draft != actual.draft
+            || msg.deleted != actual.deleted
+        {
+            return Err(failure("stored flags do not match update"));
+        }
+        msg.modseq = actual.modseq;
+    }
+    Ok(())
+}
+
+// JMAP destroy/recover move memberships. IMAP must keep the selected tag
+// and UID until EXPUNGE. Charge only rows that actually change state under
+// the mailbox and message locks. A refused batch rolls back the whole STORE.
+const STORE_DELETED: &str = "
+    WITH changed AS (
+        UPDATE messages
+           SET is_deleted = $3, deleted_at = CASE WHEN $3 THEN now() END
+         WHERE id = ANY($1) AND mailbox_id = $2 AND is_deleted <> $3
+        RETURNING size_bytes, deleted_at
+    ), totals AS (
+        SELECT count(*) AS n, sum(size_bytes)::bigint AS bytes FROM changed
+         WHERE (deleted_at IS NOT NULL) = $3 AND size_bytes >= 0
+    )
+    UPDATE mailboxes
+       SET used_bytes = CASE WHEN $3 THEN GREATEST(0, used_bytes - totals.bytes)
+                             ELSE used_bytes + totals.bytes END
+      FROM totals
+     WHERE id = $2 AND totals.n = cardinality($1)
+       AND ($3 OR used_bytes + totals.bytes <= quota_bytes)
+    RETURNING totals.bytes, used_bytes";
+
+fn verify_quota_change(
+    before: i64,
+    after: i64,
+    bytes: i64,
+    deleted: bool,
+) -> Result<(), StatementFailure> {
+    let expected = if deleted {
+        before.checked_sub(bytes).map(|n| n.max(0))
+    } else {
+        before.checked_add(bytes)
+    };
+    if bytes < 0 || before < 0 || expected != Some(after) {
+        return Err(failure("inconsistent deletion accounting"));
+    }
+    Ok(())
+}
+
 struct StoreOutcome {
     updated: Vec<Msg>,
     modified: Vec<i64>,
@@ -2514,15 +2809,15 @@ async fn store_in_tx(
     // concurrent JMAP/IMAP writes serialize cleanly with zero deadlock inversion.
     let mb_rows = tx
         .query(
-            "SELECT (COALESCE(jmap_email_state, 0) + 1)::bigint FROM mailboxes WHERE id = $1 FOR UPDATE",
+            "SELECT (COALESCE(jmap_email_state, 0) + 1)::bigint, used_bytes \
+             FROM mailboxes WHERE id = $1 FOR UPDATE",
             &[(&mailbox, Type::INT8)],
         )
         .await?;
-    let before_modseq = mb_rows
-        .first()
-        .and_then(|r| r.try_get::<_, i64>(0).ok())
-        .unwrap_or(1)
-        .max(1);
+    let mb = mb_rows.first().ok_or_else(|| failure("missing mailbox"))?;
+    let bad = |_| failure("invalid mailbox state");
+    let before_modseq = mb.try_get::<_, i64>(0).map_err(bad)?.max(1);
+    let mut used = mb.try_get::<_, i64>(1).map_err(bad)?;
     let sql = format!(
         "SELECT m.id, {uid_column}, m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
                 COALESCE(m.imap_modseq, 1)::bigint \
@@ -2563,48 +2858,12 @@ async fn store_in_tx(
     }
     // Lock target message rows in ascending id order BEFORE evaluating
     // UNCHANGEDSINCE and mutating, eliminating any check-then-write race.
-    let target_ids: Vec<i64> = targets.iter().map(|m| m.id).collect();
-    let locked_rows = tx
-        .query(
-            "SELECT id, is_read, is_flagged, is_answered, is_draft, is_deleted, \
-                    COALESCE(imap_modseq, 1)::bigint \
-               FROM messages \
-              WHERE id = ANY($1) AND mailbox_id = $2 \
-              ORDER BY id \
-              FOR UPDATE",
-            &[(&target_ids, Type::INT8_ARRAY), (&mailbox, Type::INT8)],
-        )
-        .await?;
-    let mut locked_by_id = std::collections::HashMap::with_capacity(locked_rows.len());
-    for row in &locked_rows {
-        let scan_locked = || -> Option<(i64, bool, bool, bool, bool, bool, i64)> {
-            Some((
-                row.try_get(0).ok()?,
-                row.try_get(1).ok()?,
-                row.try_get(2).ok()?,
-                row.try_get(3).ok()?,
-                row.try_get(4).ok()?,
-                row.try_get(5).ok()?,
-                row.try_get::<_, i64>(6).ok()?.max(1),
-            ))
-        };
-        if let Some((id, read, flagged, answered, draft, deleted, modseq)) = scan_locked() {
-            locked_by_id.insert(id, (read, flagged, answered, draft, deleted, modseq));
-        }
-    }
+    let locked = locked_flags(tx, mailbox, &targets).await?;
     let mut eligible = Vec::with_capacity(targets.len());
     let mut modified = Vec::new();
-    for mut m in targets {
-        let Some(&(read, flagged, answered, draft, deleted, modseq)) = locked_by_id.get(&m.id)
-        else {
-            continue;
-        };
-        m.read = read;
-        m.flagged = flagged;
-        m.answered = answered;
-        m.draft = draft;
-        m.deleted = deleted;
-        m.modseq = modseq;
+    for (target, mut m) in targets.into_iter().zip(locked) {
+        m.uid = target.uid;
+        m.seq = target.seq;
         if let Some(limit) = unchanged_since {
             if m.modseq > limit {
                 modified.push(if is_uid { m.uid } else { m.seq });
@@ -2651,21 +2910,7 @@ async fn store_in_tx(
         post.push(np);
     }
     if !patch.is_empty() {
-        let patch = serde_json::Value::Object(patch).to_string();
-        tx.execute(
-            "SELECT jmap_email_set_update($1, $2::jsonb)",
-            &[(&mailbox, Type::INT8), (&patch, Type::TEXT)],
-        )
-        .await?;
-    }
-    // \Deleted is the expunge mark (messages.is_deleted); the reducer's keyword
-    // path does not own it. Ownership is re-asserted in the same WHERE (R3).
-    if !delete_ids.is_empty() || !restore_ids.is_empty() {
-        tx.execute(
-            "SELECT 1 FROM mailboxes WHERE id = $1 FOR KEY SHARE",
-            &[(&mailbox, Type::INT8)],
-        )
-        .await?;
+        update_keywords(tx, mailbox, &serde_json::Value::Object(patch)).await?;
     }
     for (ids, value, operation) in [
         (&delete_ids, true, "destroyed"),
@@ -2674,15 +2919,23 @@ async fn store_in_tx(
         if ids.is_empty() {
             continue;
         }
-        tx.execute(
-            "UPDATE messages SET is_deleted = $3 WHERE id = ANY($1) AND mailbox_id = $2",
-            &[
-                (ids, Type::INT8_ARRAY),
-                (&mailbox, Type::INT8),
-                (&value, Type::BOOL),
-            ],
-        )
-        .await?;
+        let charged = tx
+            .query(
+                STORE_DELETED,
+                &[
+                    (ids, Type::INT8_ARRAY),
+                    (&mailbox, Type::INT8),
+                    (&value, Type::BOOL),
+                ],
+            )
+            .await?;
+        let [receipt] = charged.as_slice() else {
+            return Err(failure("deletion or quota update refused"));
+        };
+        let bytes = receipt.try_get(0).map_err(bad)?;
+        let after = receipt.try_get(1).map_err(bad)?;
+        verify_quota_change(used, after, bytes, value)?;
+        used = after;
         for id in ids {
             tx.execute(
                 "SELECT notify_state_change($1, NULL::BIGINT, $2, $3)",
@@ -2695,27 +2948,7 @@ async fn store_in_tx(
             .await?;
         }
     }
-    if !post.is_empty() {
-        let ids: Vec<i64> = post.iter().map(|m| m.id).collect();
-        let modseq_rows = tx
-            .query(
-                "SELECT id, COALESCE(imap_modseq, 1)::bigint FROM messages \
-                 WHERE id = ANY($1) AND mailbox_id = $2",
-                &[(&ids, Type::INT8_ARRAY), (&mailbox, Type::INT8)],
-            )
-            .await?;
-        let mut by_id = std::collections::HashMap::with_capacity(modseq_rows.len());
-        for row in &modseq_rows {
-            if let (Ok(id), Ok(ms)) = (row.try_get::<_, i64>(0), row.try_get::<_, i64>(1)) {
-                by_id.insert(id, ms.max(1));
-            }
-        }
-        for m in &mut post {
-            if let Some(&ms) = by_id.get(&m.id) {
-                m.modseq = ms;
-            }
-        }
-    }
+    verify_stored_flags(tx, mailbox, &mut post).await?;
     let after_rows = tx
         .query(
             "SELECT (COALESCE(jmap_email_state, 0) + 1)::bigint FROM mailboxes WHERE id = $1",
@@ -2724,8 +2957,9 @@ async fn store_in_tx(
         .await?;
     let after_modseq = after_rows
         .first()
-        .and_then(|r| r.try_get::<_, i64>(0).ok())
-        .unwrap_or(before_modseq)
+        .ok_or_else(|| failure("missing mailbox state"))?
+        .try_get::<_, i64>(0)
+        .map_err(bad)?
         .max(1);
     Ok(StoreOutcome {
         updated: post,
@@ -2741,6 +2975,158 @@ mod tests {
 
     fn r(lo: i64, hi: i64) -> Range {
         Range { lo, hi }
+    }
+
+    #[test]
+    fn deleted_releases_quota_once_and_restore_recharges_the_same_bytes() {
+        let (delete, _) = parse_store_flags("+FLAGS", "(\\Deleted)").unwrap();
+        let (restore, _) = parse_store_flags("-FLAGS", "(\\Deleted)").unwrap();
+        let original = Msg::default();
+        let deleted = apply_delta(&original, &delete);
+        assert!(deleted.deleted);
+        assert!(verify_quota_change(150, 90, 60, deleted.deleted).is_ok());
+        assert!(verify_quota_change(150, 150, 60, deleted.deleted).is_err());
+        assert_eq!(apply_delta(&deleted, &delete).deleted, deleted.deleted);
+        let restored = apply_delta(&deleted, &restore);
+        assert!(!restored.deleted);
+        assert!(verify_quota_change(90, 150, 60, restored.deleted).is_ok());
+        assert!(verify_quota_change(90, 210, 60, restored.deleted).is_err());
+        assert!(verify_quota_change(10, 0, 60, true).is_ok());
+        assert!(verify_quota_change(i64::MAX, 0, 1, false).is_err());
+    }
+
+    #[test]
+    fn store_and_implicit_seen_require_exact_reducer_acknowledgements() {
+        let patch = serde_json::json!({
+            "4": {"keywords": {"$seen": true}},
+            "9": {"keywords": {"$flagged": false}}
+        });
+        let validate = |s| validate_keyword_result(7, &patch, s);
+        assert!(validate(r#"{"accountId":"7","updated":{"9":null,"4":null},"notUpdated":{}}"#)
+            .is_ok());
+        for bad in [
+            r#"{"accountId":"7","updated":{"4":null},"notUpdated":{"9":{"type":"notFound"}}}"#,
+            r#"{"accountId":"7","updated":{"4":null,"9":null},"notUpdated":{"9":{}}}"#,
+            r#"{"accountId":"7","updated":{"4":null},"notUpdated":{}}"#,
+            r#"{"accountId":"7","updated":{"4":null,"8":null},"notUpdated":{}}"#,
+            r#"{"accountId":"7","updated":{"4":null,"9":false},"notUpdated":{}}"#,
+            r#"{"accountId":"8","updated":{"4":null,"9":null},"notUpdated":{}}"#,
+            r#"{"accountId":"7","updated":{"4":null,"9":null}}"#,
+            r#"{"updated":[], "notUpdated":null}"#,
+            "invalid",
+        ] {
+            assert!(validate(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fetch_snapshot_requires_exactly_one_body_per_target() {
+        let ids = [7, 3];
+        let first = || Ok((7, "first"));
+        let second = || Ok((3, "second"));
+        assert_eq!(
+            reconcile_rows(&ids, [second(), first()]).unwrap(),
+            ["first", "second"]
+        );
+        assert!(reconcile_rows(&ids, [first()]).is_err());
+        assert!(reconcile_rows(&ids, [first(), first(), second()]).is_err());
+        assert!(reconcile_rows(&ids, [first(), Ok((8, "foreign"))]).is_err());
+        assert!(reconcile_rows(&ids, [first(), Err(failure("bad body"))]).is_err());
+        assert!(FetchItem::Rfc822Size.needs_body());
+        assert!(!FetchItem::Flags.needs_body());
+    }
+
+    fn fetch_item(row: &FetchRow, item: FetchItem) -> String {
+        let mut out = Vec::new();
+        render_fetch_item(&mut out, &row.msg, row, &item);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn delegated_sender_is_distinct_from_from_and_default_reply_to() {
+        let mut row = FetchRow {
+            from: "team@example.org".into(),
+            sender: "actor@example.org".into(),
+            ..FetchRow::default()
+        };
+        row.prepare_wire(Some("hello"), None, "", false, 0).unwrap();
+        let team = address_tuple(&row.from);
+        let actor = address_tuple(&row.sender);
+        assert!(fetch_item(&row, FetchItem::Envelope)
+            .contains(&format!("{team} {actor} {team}")));
+        assert!(row
+            .wire
+            .contains("From: team@example.org\r\nSender: actor@example.org\r\n"));
+        let wire = row.wire.clone();
+        row.prepare_wire(None, None, &wire, false, 0).unwrap();
+        assert_eq!(row.wire, wire);
+        let raw = "From: team@example.org\r\n\r\nhello";
+        row.prepare_wire(None, None, raw, false, 0).unwrap();
+        assert_eq!(row.wire, format!("Sender: actor@example.org\r\n{raw}"));
+        let conflict = format!("Sender: other@example.org\r\n{raw}");
+        assert!(row.prepare_wire(None, None, &conflict, false, 0).is_err());
+        row.sender.clear();
+        row.prepare_wire(Some("hello"), None, "", false, 0).unwrap();
+        assert!(fetch_item(&row, FetchItem::Envelope)
+            .contains(&format!("{team} {team} {team}")));
+        assert!(!row.wire.contains("Sender:"));
+    }
+
+    #[test]
+    fn inline_import_and_append_share_wire_sections_structure_and_size() {
+        let raw = concat!(
+            "Subject: imported\r\n\tcontinued: here\r\n",
+            "Content-Type: multipart/mixed;\r\n boundary=\"outer\"\r\n\r\n",
+            "preamble\r\n--outer\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n",
+            "--alt\r\nContent-Type: text/plain\r\n\r\ncafé\r\n--alt--\r\n",
+            "--outer\r\nContent-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename=\"a;b.bin\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\nYWJj\r\n--outer--\r\nepilogue"
+        );
+        let mut row = FetchRow::default();
+        row.prepare_wire(Some("stale"), None, raw, false, 1).unwrap();
+        assert_eq!(
+            fetch_item(&row, FetchItem::Rfc822),
+            format!("RFC822 {{{}}}\r\n{raw}", raw.len())
+        );
+        assert_eq!(
+            fetch_item(&row, FetchItem::Rfc822Size),
+            format!("RFC822.SIZE {}", raw.len())
+        );
+        let section =
+            |s| render_body_section_bytes(&row, &parse_body_section(s).unwrap()).into_owned();
+        assert_eq!(section("1.1"), "café".as_bytes());
+        assert_eq!(section("2"), b"YWJj");
+        assert!(section("2.MIME").ends_with(b"Content-Transfer-Encoding: base64\r\n\r\n"));
+        assert_eq!(
+            section("HEADER.FIELDS (Subject)"),
+            b"Subject: imported\r\n\tcontinued: here\r\n\r\n"
+        );
+        assert_eq!([section("HEADER"), section("TEXT")].concat(), raw.as_bytes());
+        let structure = fetch_item(&row, FetchItem::BodyStructure);
+        assert!(structure.contains(r#""APPLICATION" "OCTET-STREAM" NIL NIL NIL "BASE64" 4"#));
+        assert!(structure.contains(r#""ATTACHMENT" ("FILENAME" "a;b.bin")"#));
+        assert!(structure.contains(r#""MIXED" ("BOUNDARY" "outer")"#));
+        let partial = parse_fetch_items("BODY.PEEK[2]<1.2>").unwrap().remove(0);
+        assert_eq!(fetch_item(&row, partial), "BODY[2]<1> {2}\r\nWJ");
+        row.subject = "(appended)".into();
+        row.prepare_wire(Some(raw), None, "append-1-2-3", false, 0).unwrap();
+        assert_eq!(row.wire, raw);
+        assert_eq!(fetch_item(&row, FetchItem::BodyStructure), structure);
+    }
+
+    #[test]
+    fn missing_detached_or_incomplete_mime_fails_instead_of_serving_the_cache() {
+        let mut row = FetchRow::default();
+        for raw in [
+            "blobs/missing",
+            "Content-Type: text/plain\r\n\r\npartial",
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nincomplete",
+        ] {
+            assert!(row.prepare_wire(Some("cache"), None, raw, false, 1).is_err());
+        }
+        assert!(row.prepare_wire(None, None, "missing", false, 0).is_err());
+        assert!(row.prepare_wire(Some("cache"), None, "missing", true, 0).is_err());
     }
 
     #[test]
