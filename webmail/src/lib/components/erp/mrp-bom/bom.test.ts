@@ -1,0 +1,98 @@
+import { describe, expect, it } from 'vitest';
+import { planWorkOrder, validateBom, type BomEdge, type WorkOrder } from './bom';
+
+function edge(parentId: string, componentId: string, quantity = 1): BomEdge {
+	return { parentId, componentId, quantity };
+}
+
+function order(edges: readonly BomEdge[], quantity = 2): WorkOrder {
+	return { reference: 'WO-1', productId: 'A', quantity, edges };
+}
+
+describe('validateBom', () => {
+	it('rejects empty identifiers and self references after trimming', () => {
+		expect(validateBom([edge(' ', 'A')])).toMatchObject({ ok: false, issue: 'missingPart' });
+		expect(validateBom([edge('A', '')])).toMatchObject({ ok: false, issue: 'missingPart' });
+		expect(validateBom([edge(' X ', 'X')])).toEqual({
+			ok: false, issue: 'self', path: ['X', 'X']
+		});
+	});
+
+	it('reports only the closed path, including a back edge below a noncyclic root', () => {
+		const edges = [edge('A', 'B'), edge('B', 'C'), edge('C', 'D'), edge('D', ' B ')];
+		expect(validateBom(edges)).toEqual({
+			ok: false, issue: 'cycle', path: ['B', 'C', 'D', 'B']
+		});
+	});
+
+	it('rejects a cycle outside the selected assembly', () => {
+		const edges = [edge('A', 'B'), edge('Y', 'Z'), edge('Z', 'Y')];
+		expect(planWorkOrder(order(edges))).toEqual({
+			ok: false, issue: 'cycle', path: ['Y', 'Z', 'Y']
+		});
+	});
+
+	it.each([0, -1, NaN, Infinity, -Infinity])('rejects %s on both edges and orders', (quantity) => {
+		expect(validateBom([edge('A', 'B', quantity)])).toMatchObject({ ok: false, issue: 'quantity' });
+		expect(planWorkOrder(order([], quantity))).toMatchObject({ ok: false, issue: 'quantity' });
+	});
+
+	it('finds a late back edge without using the call stack', () => {
+		const chain = Array.from({ length: 12000 }, (_, i) => edge(String(i), String(i + 1)));
+		expect(validateBom(chain).ok).toBe(true);
+		expect(validateBom([...chain, edge('12000', '11999')])).toEqual({
+			ok: false, issue: 'cycle', path: ['11999', '12000', '11999']
+		});
+	});
+});
+
+describe('planWorkOrder', () => {
+	it('starts an empty BOM at the ordered quantity', () => {
+		expect(planWorkOrder(order([]))).toEqual({
+			ok: true, parents: ['A'], root: { id: 'A', quantity: 1, required: 2, children: [] }
+		});
+		expect(planWorkOrder({ ...order([]), productId: ' ' })).toMatchObject({
+			ok: false, issue: 'missingPart'
+		});
+	});
+
+	it('expands a shared component independently on both paths without changing the input', () => {
+		const edges = Object.freeze([
+			Object.freeze(edge('A', 'B', 3)), edge('A', 'C', 4),
+			edge('B', 'D', 0.5), edge('C', 'D', 2), edge('D', 'E', 2)
+		]);
+		const result = planWorkOrder(Object.freeze(order(edges)));
+		expect(result).toMatchObject({
+			ok: true,
+			parents: ['A', 'B', 'C', 'D', 'E'],
+			root: {
+				children: [
+					{ id: 'B', required: 6, children: [
+						{ id: 'D', required: 3, children: [{ id: 'E', required: 6 }] }
+					] },
+					{ id: 'C', required: 8, children: [
+						{ id: 'D', required: 16, children: [{ id: 'E', required: 32 }] }
+					] }
+				]
+			}
+		});
+	});
+
+	it('rejects overflow and underflow in cumulative requirements', () => {
+		for (const quantity of [Number.MAX_VALUE, Number.MIN_VALUE]) {
+			expect(planWorkOrder(order([edge('A', 'B', quantity)], quantity))).toMatchObject({
+				ok: false, issue: 'range'
+			});
+		}
+	});
+
+	it('bounds preview expansion separately from cycle detection', () => {
+		const edges = Array.from({ length: 2000 }, (_, i) => edge('A', String(i)));
+		expect(validateBom(edges).ok).toBe(true);
+		expect(planWorkOrder(order(edges))).toMatchObject({ ok: false, issue: 'tooLarge' });
+		const chain = Array.from({ length: 65 }, (_, i) => edge(String(i), String(i + 1)));
+		expect(planWorkOrder({ ...order(chain), productId: '0' })).toMatchObject({
+			ok: false, issue: 'tooLarge'
+		});
+	});
+});
